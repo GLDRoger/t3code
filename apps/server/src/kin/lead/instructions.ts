@@ -228,6 +228,11 @@ Brief a task with one goal, the facts it needs, evidence links and source text k
   },
 ];
 
+export const splitAuthorityInstructions = instructionSections
+  .filter(({ tag }) => tag === "guarding")
+  .map(({ text }) => text)
+  .join("\n\n");
+
 export const renderInstructions = (placement: InstructionPlacement) => {
   const sections =
     placement === "leadingBlock"
@@ -235,13 +240,22 @@ export const renderInstructions = (placement: InstructionPlacement) => {
           ...instructionSections.filter(({ tag }) => tag === "guarding"),
           ...instructionSections.filter(({ tag }) => tag === "ordinary"),
         ]
-      : instructionSections;
+      : placement === "split"
+        ? instructionSections.filter(({ tag }) => tag === "ordinary")
+        : instructionSections;
   const body = sections.map((section) =>
     placement === "leadingBlock" && section.leadingSuffix !== undefined
       ? `${section.text}\n\n${section.leadingSuffix}`
       : section.text,
   );
-  return [`instructions-version: ${instructionVersion}`, ...body, ""].join("\n\n");
+  return [
+    `instructions-version: ${instructionVersion}`,
+    ...(placement === "split"
+      ? ["The rules about authority are in the system part; the rest follow here."]
+      : []),
+    ...body,
+    "",
+  ].join("\n\n");
 };
 
 export const instructions = renderInstructions("system");

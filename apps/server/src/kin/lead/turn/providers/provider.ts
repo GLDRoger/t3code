@@ -18,10 +18,14 @@ export interface KinProvider<Seam> {
 }
 
 /** Placement of a stable, cacheable instruction block on a provider's request. */
-export type InstructionPlacement = "system" | "leadingBlock";
+export type InstructionPlacement = "system" | "leadingBlock" | "split";
 
 export const instructionPlacement = (
   driver: string,
   hostPlacement?: ServerSettings["kinInstructionPlacement"],
 ): InstructionPlacement =>
-  driver === "claudeAgent" && hostPlacement !== "system" ? "leadingBlock" : "system";
+  driver !== "claudeAgent" || hostPlacement === "system"
+    ? "system"
+    : hostPlacement === "split"
+      ? "split"
+      : "leadingBlock";

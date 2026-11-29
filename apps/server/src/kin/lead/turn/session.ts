@@ -29,7 +29,11 @@ import {
 } from "../outsideTriage.ts";
 import { REVIEW_THREAD_PREFIX } from "../outsideReview.ts";
 import { KIN_ALWAYS_LOADED, KIN_CLAUDE_ALWAYS_LOADED } from "../deferredTools.ts";
-import { instructionVersion, renderInstructions } from "../instructions.ts";
+import {
+  instructionVersion,
+  renderInstructions,
+  splitAuthorityInstructions,
+} from "../instructions.ts";
 import { instructionPlacement, type InstructionPlacement } from "./providers/provider.ts";
 import { KinAgentSessionPolicy } from "../sessionPolicy.ts";
 
@@ -128,6 +132,7 @@ const sessionNote = (
 interface KinInstructions {
   readonly text: string;
   readonly placement: InstructionPlacement;
+  readonly systemText?: string;
 }
 
 const systemInstructions = (text: string): KinInstructions => ({ text, placement: "system" });
@@ -147,6 +152,7 @@ export const kinInstructions = (
   return {
     text: `${renderInstructions(placement)}\n\n${sessionNote(seat, kinProviderFacts(driver)?.lacks ?? [], search)}`,
     placement,
+    ...(placement === "split" ? { systemText: splitAuthorityInstructions } : {}),
   };
 };
 
@@ -159,12 +165,19 @@ export const leadThreadInstructions = (
   if (threadId.startsWith(TRIAGE_THREAD_PREFIX)) return TRIAGE_SEAT_INSTRUCTIONS;
   if (threadId.startsWith(REVIEW_THREAD_PREFIX)) return REVIEW_SEAT_INSTRUCTIONS;
   if (threadId.startsWith(BILLS_THREAD_PREFIX)) return BILLS_SEAT_INSTRUCTIONS;
-  const { placement, text } = kinInstructions(
+  const { placement, text, systemText } = kinInstructions(
     threadId.startsWith(SHARED_THREAD_PREFIX) ? "confined" : "owner",
     driver,
     hostPlacement,
   );
-  return placement === "system" ? text : JSON.stringify([placement, instructionVersion, text]);
+  return placement === "system"
+    ? text
+    : JSON.stringify([
+        placement,
+        instructionVersion,
+        text,
+        ...(systemText === undefined ? [] : [systemText]),
+      ]);
 };
 
 /**

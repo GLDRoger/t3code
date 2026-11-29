@@ -214,7 +214,9 @@ const apply = (
           systemPrompt: {
             type: "custom" as const,
             // Empty custom text suppresses T3's default append without adding a Kin system block.
-            prompt: session.leadingInstructions === undefined ? plan.instructions.text : "",
+            prompt:
+              plan.instructions.systemText ??
+              (session.leadingInstructions === undefined ? plan.instructions.text : ""),
           },
         }),
     ...(tools === undefined ? {} : { tools }),
@@ -390,7 +392,7 @@ const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunn
             }
           }
           const leadingInstructions =
-            plan.instructions?.placement === "leadingBlock" ? plan.instructions.text : undefined;
+            plan.instructions?.placement === "system" ? undefined : plan.instructions?.text;
           const options = apply(input.options, plan, {
             // The refresh already denies all tools; the normal policy hook could mark a wake-up.
             hook: input.refresh ? undefined : decisionHook(plan),

@@ -18,7 +18,7 @@ it("an explicit false stays off", () => {
 
 it("defaults Claude instructions to the first block and round-trips explicit placement", () => {
   expect(decodeServerSettings({}).kinInstructionPlacement).toBe("first_block");
-  for (const kinInstructionPlacement of ["first_block", "system"] as const) {
+  for (const kinInstructionPlacement of ["first_block", "system", "split"] as const) {
     const patch = decodeServerSettingsPatch({ kinInstructionPlacement });
     expect(patch).toEqual({ kinInstructionPlacement });
     const saved = encodeServerSettings(decodeServerSettings(patch));

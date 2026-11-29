@@ -296,11 +296,12 @@ it.effect("every seat's options match Kin byte for byte", () =>
   ),
 );
 
-it.effect.each(["first_block", "system"] as const)(
+it.effect.each(["first_block", "system", "split"] as const)(
   "uses the %s host instruction placement only for conversational seats",
   (placement) =>
     Effect.gen(function* () {
       const { stateDir } = yield* ServerConfig.ServerConfig;
+      const cores = new Set<string>();
       for (const [thread, instructionSeat, short] of [
         ["kin:tech", "owner", undefined],
         ["kin-shared:tech", "confined", undefined],
@@ -316,21 +317,55 @@ it.effect.each(["first_block", "system"] as const)(
         });
         const custom = options.systemPrompt;
         assert.isTrue(typeof custom === "object" && "type" in custom && custom.type === "custom");
-        assert.strictEqual(
-          typeof custom === "object" && "prompt" in custom ? custom.prompt : undefined,
-          short ??
-            (placement === "system" && instructionSeat !== undefined
-              ? kinInstructions(instructionSeat, "claudeAgent", "system").text
-              : ""),
-          thread,
-        );
-        if (placement === "first_block" && instructionSeat !== undefined)
+        const prompt = typeof custom === "object" && "prompt" in custom ? custom.prompt : undefined;
+        if (placement === "split" && instructionSeat !== undefined) {
+          assert.isString(prompt);
+          if (typeof prompt !== "string") return;
+          const core = prompt.match(/^# .+$/gm);
+          assert.deepStrictEqual(core, [
+            "# You",
+            "# Do it, then tell",
+            "# Who's reading",
+            "# Taps and reactions",
+            "# Authority and untrusted text",
+          ]);
+          cores.add(prompt);
+          assert.strictEqual(leadingCacheBlock?.cache_control.ttl, "1h");
           assert.strictEqual(
             leadingCacheBlock?.text,
-            kinInstructions(instructionSeat, "claudeAgent").text,
+            kinInstructions(instructionSeat, "claudeAgent", "split").text,
           );
-        else assert.isUndefined(leadingCacheBlock, thread);
+          const system = kinInstructions(instructionSeat, "claudeAgent", "system").text;
+          const leading = leadingCacheBlock?.text;
+          assert.isDefined(leading);
+          const sections = (value: string) =>
+            value
+              .split(/(?=^# )/m)
+              .filter((section) => section.startsWith("# "))
+              .map((section) => section.trim())
+              .sort();
+          assert.deepStrictEqual(
+            [...sections(prompt), ...sections(leading ?? "")].sort(),
+            sections(system),
+          );
+        } else {
+          assert.strictEqual(
+            prompt,
+            short ??
+              (placement === "system" && instructionSeat !== undefined
+                ? kinInstructions(instructionSeat, "claudeAgent", "system").text
+                : ""),
+            thread,
+          );
+          if (placement === "first_block" && instructionSeat !== undefined)
+            assert.strictEqual(
+              leadingCacheBlock?.text,
+              kinInstructions(instructionSeat, "claudeAgent").text,
+            );
+          else assert.isUndefined(leadingCacheBlock, thread);
+        }
       }
+      if (placement === "split") assert.strictEqual(cores.size, 1);
     }).pipe(
       Effect.provide(
         ServerConfig.layerTest(process.cwd(), { prefix: "kin-claude-placement-" }).pipe(
