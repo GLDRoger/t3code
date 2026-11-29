@@ -121,12 +121,14 @@ import {
   expectationsForLayout,
   kinCarrySchema,
   kinSessionReplay,
+  kinPromptSubmitText,
   kinSessionWireMessages,
   loadKinCarry,
   sessionLayout,
   type KinLayout,
   type KinPlacement,
 } from "./kin-session-wire.ts";
+import { KIN_FIRST_BLOCK_ARMS } from "./kin-first-block.ts";
 import { runAppServerSample } from "./kinAppServer.ts";
 // What kinAppServer.ts runs a sample with.
 export { EvalToolCallError, settle };
@@ -972,6 +974,8 @@ type Base = ReturnType<typeof buildBase> & {
   readonly kinClaude?: true;
   readonly kinPlacement?: KinPlacement | undefined;
   readonly leadingInstructions?: string | undefined;
+  /** A first-block arm's fixed per-turn reminder (`kin-first-block.ts`). */
+  readonly turnReminder?: string | undefined;
   readonly deferredAnnouncement?: string;
 };
 
@@ -1474,17 +1478,20 @@ export const buildMessages = (sample: Sample, layout: KinLayout = "legacy", appS
       push("user", sample.priorErrors.has(prior) ? { ...answer, is_error: true } : answer);
     }
   };
-  for (const turn of priorTurns) {
-    replayCalls(turn.toolCalls);
-    if (turn.text) push(turn.role, text(fillKinRules(turn.text)));
-  }
-  let firstWake = true;
   // The CLI's per-turn system position does not replay across all Messages routes. Keep its
   // context beside the same user content instead; the tail mark still follows the context.
   const pushContext = (context: string) => {
     if (compacted) push("user", reminder(context));
     else push("system", text(context));
   };
+  const turnReminder =
+    base.turnReminder === undefined ? undefined : kinPromptSubmitText(base.turnReminder);
+  for (const turn of priorTurns) {
+    replayCalls(turn.toolCalls);
+    if (turn.text) push(turn.role, text(fillKinRules(turn.text)));
+    if (turn.text && turn.role === "user" && turnReminder) pushContext(turnReminder);
+  }
+  let firstWake = true;
   const pushPrompt = (prompt: string, files?: KinTurnFiles, context?: string) => {
     push("user", ...kinTurnBlocks(files, prompt, base.codex !== undefined));
     const restoration = firstWake ? session?.restoration : undefined;
@@ -1496,12 +1503,13 @@ export const buildMessages = (sample: Sample, layout: KinLayout = "legacy", appS
         "<total_tokens>15000000 tokens left</total_tokens>",
         context ?? (date === undefined ? undefined : `Today's date is ${date}.`),
         restoration,
+        turnReminder,
       ]
         .filter(Boolean)
         .join("\n\n");
       pushContext(environment);
     } else {
-      const perTurn = [context, restoration].filter(Boolean).join("\n\n");
+      const perTurn = [context, restoration, turnReminder].filter(Boolean).join("\n\n");
       if (perTurn) pushContext(perTurn);
     }
     firstWake = false;
@@ -3856,6 +3864,7 @@ const Flags = Schema.Struct({
   arm: Schema.Literals(ARMS),
   "kin-layout": Schema.Literals(KIN_LAYOUTS),
   "kin-placement": Schema.optional(Schema.Literals(KIN_PLACEMENTS)),
+  "kin-first-block": Schema.Literals(KIN_FIRST_BLOCK_ARMS),
   "dry-run": Schema.Boolean,
   estimate: Schema.Boolean,
   "first-per-area": Schema.Boolean,
@@ -3946,6 +3955,8 @@ const main = Effect.gen(function* () {
       arm: { ...string, default: "tools" },
       "kin-layout": { ...string, default: "legacy" },
       "kin-placement": string,
+      // An experiment arm for the first block (`kin-first-block.ts`); y0 is what ships.
+      "kin-first-block": { ...string, default: "y0" },
       help: { type: "boolean" },
       "dry-run": { type: "boolean", default: false },
       // Prices the selected cases from the requests a dry run builds, then exits. No model call.
@@ -4117,6 +4128,7 @@ const main = Effect.gen(function* () {
             const built = buildBase(capture.request.provider_native, {
               model: flags.model,
               kinPlacement: codex ? undefined : flags["kin-placement"],
+              kinFirstBlock: flags["kin-first-block"],
               keepUserInstructions,
               subagent: role === "delegated-child",
               nativeSubagent: role === "native-subagent",
@@ -4361,6 +4373,7 @@ const main = Effect.gen(function* () {
     harness: appServer ? "app-server" : harness,
     ...(flags["kin-layout"] === "session" ? { kinLayout: "session" as const } : {}),
     kinPlacement: kinRunPlacement(codex ? "codex" : "claudeAgent", flags["kin-placement"]),
+    ...(flags["kin-first-block"] === "y0" ? {} : { kinFirstBlock: flags["kin-first-block"] }),
     ...(flags.arm === "tools" ? {} : { arm: flags.arm }),
     shellModel: config.shellModel,
     maxSteps: config.maxSteps,

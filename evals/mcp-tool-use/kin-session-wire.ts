@@ -18,7 +18,8 @@ export const KIN_SESSION_BETAS =
 export const KIN_SESSION_CACHE = { type: "ephemeral", ttl: "1h" } as const;
 
 const MAX_HOOK_CHANGE_CHARS = 9_000;
-const kinPromptSubmitText = (delta: string) => `UserPromptSubmit hook additional context: ${delta}`;
+export const kinPromptSubmitText = (delta: string) =>
+  `UserPromptSubmit hook additional context: ${delta}`;
 const kinSessionStartText = (instructions: string) =>
   `SessionStart hook additional context: ${instructions}`;
 

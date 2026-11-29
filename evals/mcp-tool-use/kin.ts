@@ -7,6 +7,14 @@
 import * as NodeFS from "node:fs";
 import { instructionPlacement } from "../../apps/server/src/kin/lead/turn/providers/provider.ts";
 import type { KinPlacement } from "./kin-session-wire.ts";
+import {
+  armFrames,
+  armReminds,
+  framedFirstBlock,
+  type KinFirstBlockArm,
+  TOOL_SENTENCES,
+  TURN_REMINDER,
+} from "./kin-first-block.ts";
 import * as NodeURL from "node:url";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type * as Contracts from "@t3tools/contracts";
@@ -317,6 +325,8 @@ export const KIN_TOOLKITS = [
 /** The world flags that shape a Kin turn's tool list and system text. */
 export type KinSeatOptions = {
   readonly kinPlacement?: KinPlacement | undefined;
+  /** An experiment arm for the first block (`kin-first-block.ts`); the product sends y0. */
+  readonly kinFirstBlock?: KinFirstBlockArm | undefined;
   readonly kinSeat?: KinSeat;
   readonly kinAgent?: boolean;
   readonly kinLead?: boolean;
@@ -428,7 +438,17 @@ export const kinLeadBase = <M, E>(input: {
   readonly nativeDeferred: ReadonlyArray<string>;
   readonly nativeSchema: (name: string) => object;
 }) => {
-  const { options, t3 } = input;
+  const { options } = input;
+  const arm = options.kinFirstBlock;
+  const t3 =
+    arm === "y4"
+      ? input.t3.map((tool) => {
+          const sentence = TOOL_SENTENCES[tool.name.slice(T3_PREFIX.length)];
+          return sentence === undefined
+            ? tool
+            : { ...tool, description: `${String(tool.description ?? "")} ${sentence}` };
+        })
+      : input.t3;
   const outsideTriage = options.kinSeat === "outside-triage";
   const ownerSeat =
     !outsideTriage &&
@@ -463,7 +483,13 @@ export const kinLeadBase = <M, E>(input: {
   return {
     model: input.model,
     system: kinPlacement === "first_block" ? [] : [text(instructions)],
-    leadingInstructions: kinPlacement === "first_block" ? instructions : undefined,
+    leadingInstructions:
+      kinPlacement !== "first_block"
+        ? undefined
+        : armFrames(arm)
+          ? framedFirstBlock(instructions)
+          : instructions,
+    turnReminder: kinPlacement === "first_block" && armReminds(arm) ? TURN_REMINDER : undefined,
     kinPlacement,
     kinClaude: true as const,
     deferredAnnouncement:
