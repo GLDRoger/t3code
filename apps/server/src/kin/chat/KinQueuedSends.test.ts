@@ -20,9 +20,12 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import { provideDeterministicTestRuntime } from "../../orchestration-v2/testkit/DeterministicRuntime.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as ChatWake from "../lead/ChatWake.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
+import * as WakeupRunner from "../lead/WakeupRunner.ts";
+import * as Runner from "../lead/WakeupRunner.testkit.ts";
 import * as KinPersistence from "../persistence/KinPersistence.ts";
 import * as Presence from "../reply/KinPresence.ts";
 import * as Hub from "./KinChatHub.ts";
@@ -466,5 +469,30 @@ describe("KinQueuedSends", () => {
       yield* queued.remove([owner], { chatId: direct, queuedId: rows[0]!.queuedId });
       queuedOf(yield* add(owner, direct, "Item 6"));
     }).pipe(Effect.provide(layer)),
+  );
+});
+
+describe("WakeupRunner", () => {
+  it.effect("sends what waited once a wake-up ends or recovery runs, and never fails a run", () =>
+    Effect.gen(function* () {
+      const asked: Array<string> = [];
+      const recorded = Layer.mock(Queued.KinQueuedSends)({
+        deliverDue: (orgId) =>
+          Effect.sync(() => {
+            asked.push(orgId);
+          }).pipe(Effect.andThen(Effect.die("an invented failure"))),
+      });
+      yield* Effect.gen(function* () {
+        yield* Runner.seed;
+        yield* Runner.wake("queued-run", "owner-chat");
+        assert.deepStrictEqual(asked, [Runner.orgId]);
+        const sql = yield* SqlClient.SqlClient;
+        assert.deepStrictEqual(yield* sql`SELECT status FROM kin_wakeups`, [
+          { status: "completed" },
+        ]);
+        yield* (yield* WakeupRunner.WakeupRunner).recover;
+        assert.deepStrictEqual(asked, [Runner.orgId, Runner.orgId]);
+      }).pipe(Effect.provide(Runner.harnessWith({}, recorded)));
+    }).pipe(provideDeterministicTestRuntime),
   );
 });
