@@ -736,6 +736,8 @@ describe("ChatWake", () => {
       .toSorted();
     assert.deepStrictEqual(readers, [
       "kin/chat/KinChatHub.ts",
+      // Only `member.removed`, so a leaver's own list of waiting messages is read again.
+      "kin/chat/KinQueuedSends.ts",
       "kin/lead/ChatWake.ts",
       "kin/lead/layer.ts",
       "kin/push/KinPushDispatch.ts",
