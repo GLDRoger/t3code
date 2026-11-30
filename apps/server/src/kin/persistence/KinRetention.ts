@@ -33,8 +33,14 @@ export const prune = Effect.fn("KinRetention.prune")(function* () {
     if (gone.length < BATCH) break;
   }
   // A composer's waiting message, once sent or removed, keeps 7 days (`chat/KinQueuedSends.ts`).
-  yield* sql`DELETE FROM kin_queued_sends WHERE state IN ('sent', 'removed')
-    AND updated_at < ${now - Duration.toMillis(QUEUED_KEEP)}`;
+  for (let batch = 0; batch < BATCHES; batch++) {
+    const gone = yield* sql`DELETE FROM kin_queued_sends WHERE rowid IN (
+        SELECT rowid FROM kin_queued_sends WHERE state IN ('sent', 'removed')
+          AND updated_at < ${now - Duration.toMillis(QUEUED_KEEP)}
+        ORDER BY updated_at LIMIT ${BATCH})
+      RETURNING 1`;
+    if (gone.length < BATCH) break;
+  }
   // What Kin checked keeps 30 days (`watches/KinWatches.ts`).
   yield* pruneLooks(yield* Clock.currentTimeMillis);
   yield* pruneHeldAlerts(now);

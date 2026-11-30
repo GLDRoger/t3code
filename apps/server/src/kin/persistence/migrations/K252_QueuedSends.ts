@@ -24,8 +24,12 @@ export default Effect.gen(function* () {
     PRIMARY KEY (org_id, queued_id),
     UNIQUE (org_id, chat_id, member_id, client_message_id)
   )`;
-  yield* sql`CREATE INDEX IF NOT EXISTS kin_queued_sends_open ON kin_queued_sends(org_id, state)
-    WHERE state IN ('waiting', 'held')`;
+  // The sweep after each run: each author's waiting rows per chat, oldest first.
+  yield* sql`CREATE INDEX IF NOT EXISTS kin_queued_sends_waiting
+    ON kin_queued_sends(org_id, chat_id, member_id, created_at) WHERE state = 'waiting'`;
+  // Retention: rows that are over, by when.
+  yield* sql`CREATE INDEX IF NOT EXISTS kin_queued_sends_over ON kin_queued_sends(updated_at)
+    WHERE state IN ('sent', 'removed')`;
   // Every person's message is looked up here as it wakes a lead (`ChatWake`).
   yield* sql`CREATE INDEX IF NOT EXISTS kin_queued_sends_message ON kin_queued_sends(org_id, message_id)
     WHERE message_id IS NOT NULL`;

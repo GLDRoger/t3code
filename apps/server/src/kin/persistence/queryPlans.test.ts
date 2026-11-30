@@ -19,7 +19,9 @@ import { KinLevelGate } from "../lead/LevelGate.ts";
 import * as KinRecords from "../work/KinRecords.ts";
 import * as Work from "../work/ownerWork.ts";
 import * as Touches from "../work/touches.ts";
+import { waitingCohorts } from "../chat/KinQueuedSends.ts";
 import * as KinPersistence from "./KinPersistence.ts";
+import * as KinRetention from "./KinRetention.ts";
 
 // The server's own SQLite on the migrated schema with no statistics, as every host runs once
 // startup clears sqlite_stat1 (`Sqlite.ts`): the plan a hot query gets there is the one it ships.
@@ -94,6 +96,20 @@ const HOT_QUERIES: ReadonlyArray<HotQuery> = [
     match: /category = 'obligation'/,
     alias: "kin_records",
     index: "idx_kin_records_register",
+  },
+  {
+    name: "The sweep of waiting messages",
+    run: waitingCohorts(orgId),
+    match: /state = 'waiting'/,
+    alias: "kin_queued_sends",
+    index: "kin_queued_sends_waiting",
+  },
+  {
+    name: "Retention of sent and removed waiting messages",
+    run: KinRetention.prune(),
+    match: /DELETE FROM kin_queued_sends/,
+    alias: "kin_queued_sends",
+    index: "kin_queued_sends_over",
   },
 ];
 

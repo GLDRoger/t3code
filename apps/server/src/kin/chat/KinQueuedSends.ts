@@ -134,6 +134,17 @@ export class KinQueuedSends extends Context.Service<
   }
 >()("t3/kin/chat/KinQueuedSends") {}
 
+/** Each author's waiting messages in each chat, oldest first: what one sweep goes through. */
+export const waitingCohorts = Effect.fn("KinQueuedSends.waitingCohorts")(function* (
+  orgId: KinOrgId,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  return yield* sql<{ chatId: string; memberId: string }>`SELECT chat_id AS "chatId",
+      member_id AS "memberId" FROM kin_queued_sends
+    WHERE org_id = ${orgId} AND state = 'waiting'
+    GROUP BY chat_id, member_id ORDER BY MIN(created_at), chat_id, member_id`;
+});
+
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const chat = yield* KinChatService;
@@ -637,12 +648,9 @@ const make = Effect.gen(function* () {
       );
     }),
     deliverDue: Effect.fn("KinQueuedSends.deliverDue")(function* (orgId) {
-      const cohorts = yield* query(
-        "KinQueuedSends.waiting",
-        sql<{ chatId: string; memberId: string }>`SELECT chat_id AS "chatId",
-            member_id AS "memberId" FROM kin_queued_sends
-          WHERE org_id = ${orgId} AND state = 'waiting'
-          GROUP BY chat_id, member_id ORDER BY MIN(created_at), chat_id, member_id`,
+      const cohorts = yield* waitingCohorts(orgId).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+        Effect.mapError(toPersistenceSqlError("KinQueuedSends.waiting")),
       );
       // Each on its own: one that fails leaves the rest to go, and the next sweep tries it again.
       let failed = 0;
