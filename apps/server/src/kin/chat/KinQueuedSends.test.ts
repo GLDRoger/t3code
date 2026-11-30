@@ -224,6 +224,10 @@ const reason = <A, E extends { readonly _tag: string }, R>(effect: Effect.Effect
     Effect.flip,
     Effect.map((error) => ("reason" in error ? error.reason : error._tag)),
   );
+/** KinStop's own mark on what a run it stops held, made before the interrupt goes out. */
+const stopMark = (sql: SqlClient.SqlClient, orgId: string, wakeupId: KinWakeupId) =>
+  sql`UPDATE kin_events SET state = 'done', json = json_set(json, '$._personStopped', 1)
+    WHERE org_id = ${orgId} AND wakeup_id = ${wakeupId} AND state = 'claimed'`;
 const eventMessages = (events: ReadonlyArray<KinEvent>) =>
   events.flatMap((event) => (event._tag === "chat.message" ? [event.messageId] : []));
 
@@ -535,6 +539,36 @@ describe("KinQueuedSends", () => {
         (yield* said(group, "Never revive these words")).length,
         0,
         "a draft from a previous membership must never be posted",
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("a group's deletion ends its held drafts, words and all, and tells their author", () =>
+    Effect.gen(function* () {
+      const { owner, priya, group, running, add, queue, queued, groups, orgId, sql } = yield* seed;
+      const run = yield* running(group);
+      const held = queuedOf(yield* add(priya, group, "Held, then the group went"));
+      yield* stopMark(sql, orgId, run);
+      yield* queue.finish({ orgId, wakeupId: run, status: "interrupted" });
+      yield* queued.deliverDue(orgId);
+      const first = yield* Deferred.make<void>();
+      const live = yield* queued.subscribe([priya], { chatId: group }).pipe(
+        Stream.tap(() => Deferred.succeed(first, undefined)),
+        Stream.take(2),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* Deferred.await(first);
+      yield* groups.remove([owner], { chatId: group });
+      assert.deepStrictEqual(
+        yield* sql`SELECT state, body, mentions_json AS mentions FROM kin_queued_sends
+          WHERE queued_id = ${held.queuedId}`,
+        [{ state: "removed", body: "", mentions: "[]" }],
+      );
+      const lists = yield* Fiber.join(live);
+      assert.deepStrictEqual(
+        Array.from(lists, (list) => list.queued.map((one) => one.state)),
+        [["held"], []],
       );
     }).pipe(Effect.provide(layer)),
   );

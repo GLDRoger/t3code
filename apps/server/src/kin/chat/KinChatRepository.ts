@@ -2059,6 +2059,12 @@ const make = Effect.gen(function* () {
             const changed = yield* sql`UPDATE kin_chat_members SET left_at = ${input.leftAt}
  WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId} AND member_id = ${input.memberId} AND left_at IS NULL RETURNING member_id`;
             if (changed.length === 0) return [];
+            // Their waiting messages (`KinQueuedSends`) end with the membership, words and all, so
+            // a return to the chat never revives one.
+            yield* sql`UPDATE kin_queued_sends SET state = 'removed', body = '', mentions_json = '[]',
+                refs_json = NULL, reply_to = NULL, updated_at = ${Date.parse(input.leftAt)}
+              WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId}
+                AND member_id = ${input.memberId} AND state IN ('waiting', 'held')`;
             const member = yield* requireRecord(memberOne(input));
             if (member.principal._tag !== "person") return [];
             const personId = member.principal.personId;
