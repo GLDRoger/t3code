@@ -231,6 +231,8 @@ const UNCOPIED_TABLES: ReadonlyArray<string> = [
   "kin_connection_cursors",
   // Which mailbox's mail each bank alert came from, and the balance it printed.
   "kin_bank_alerts",
+  // A person's messages waiting to be sent: theirs alone, and a copy's recovery would post them.
+  "kin_queued_sends",
 ];
 
 const PROVIDER_SESSIONS_TABLE = "orchestration_v2_projection_provider_sessions";

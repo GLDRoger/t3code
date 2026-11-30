@@ -152,6 +152,9 @@ const createFixtureSource = Effect.fn("createMigrateDevDbFixtureSource")(functio
       // Kin's own track adds this table; a connection names one of the owner's outside accounts.
       yield* sql`CREATE TABLE kin_connections (org_id TEXT, connection_id TEXT, label TEXT)`;
       yield* sql`INSERT INTO kin_connections VALUES ('org', 'conn-1', 'PostHog')`;
+      // A person's message still waiting to be sent: theirs alone, and it may yet be posted.
+      yield* sql`CREATE TABLE kin_queued_sends (org_id TEXT, queued_id TEXT, body TEXT)`;
+      yield* sql`INSERT INTO kin_queued_sends VALUES ('org', 'queued-1', 'Invented draft')`;
     }),
   );
   return databasePath;
@@ -196,6 +199,7 @@ it.layer(NodeServices.layer)("migrate-dev-db", (it) => {
             transfers: number;
             links: number;
             connections: number;
+            drafts: number;
           }>`
             SELECT
               (SELECT COUNT(*) FROM auth_sessions) AS auth,
@@ -204,7 +208,8 @@ it.layer(NodeServices.layer)("migrate-dev-db", (it) => {
                 (SELECT COUNT(*) FROM scheduled_task_webhook_pending) AS webhooks,
               (SELECT COUNT(*) FROM orchestration_v2_projection_context_transfers) AS transfers,
               (SELECT COUNT(*) FROM peer_environment_links) AS links,
-              (SELECT COUNT(*) FROM kin_connections) AS connections`;
+              (SELECT COUNT(*) FROM kin_connections) AS connections,
+              (SELECT COUNT(*) FROM kin_queued_sends) AS drafts`;
           return { threads, events, sessions, pullRequest, project, leftovers };
         }),
       );
@@ -252,6 +257,7 @@ it.layer(NodeServices.layer)("migrate-dev-db", (it) => {
         transfers: 0,
         links: 0,
         connections: 0,
+        drafts: 0,
       });
     }),
   );
