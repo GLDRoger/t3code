@@ -27,6 +27,7 @@ import { KinChatService } from "./KinChatService.ts";
 import { KinGroups, companyChatOf } from "./KinGroups.ts";
 import { KinVisualHosts } from "./KinVisualHosts.ts";
 import { KinChatPins } from "./pins.ts";
+import { KinQueuedSends } from "./KinQueuedSends.ts";
 
 const rpcs = RpcGroup.make(...KinChatAndBudgetRpcs);
 const unavailable = new KinChatError({ reason: "unavailable", message: "Kin is unavailable." });
@@ -82,6 +83,7 @@ export const makeKinChatHandlers = Effect.fn("makeKinChatHandlers")(function* (
       timeZone: Context.get(kin.value.services.value, KinOwnerTimeZone),
       chat: Context.get(kin.value.services.value, KinChatService),
       pins: Context.get(kin.value.services.value, KinChatPins),
+      queued: Context.get(kin.value.services.value, KinQueuedSends),
       groups: Context.get(kin.value.services.value, KinGroups),
       visualHosts: Context.get(kin.value.services.value, KinVisualHosts),
     };
@@ -124,6 +126,21 @@ export const makeKinChatHandlers = Effect.fn("makeKinChatHandlers")(function* (
     services.pipe(
       Effect.flatMap(({ identity, pins }) =>
         identity.resolve(session).pipe(Effect.flatMap((people) => run(pins, people))),
+      ),
+      Effect.tapError(logInfra),
+      Effect.mapError(mapError),
+      Effect.catchDefect(defect),
+    );
+  // The composer's waiting messages: who the session is, then the one service call.
+  const queued = <A, E>(
+    run: (
+      queued: KinQueuedSends["Service"],
+      people: ReadonlyArray<PersonIdentity>,
+    ) => Effect.Effect<A, E>,
+  ) =>
+    services.pipe(
+      Effect.flatMap(({ identity, queued }) =>
+        identity.resolve(session).pipe(Effect.flatMap((people) => run(queued, people))),
       ),
       Effect.tapError(logInfra),
       Effect.mapError(mapError),
@@ -347,6 +364,22 @@ export const makeKinChatHandlers = Effect.fn("makeKinChatHandlers")(function* (
         Effect.mapError(mapError),
         Effect.catchDefect(defect),
       ),
+    "kin.queued.subscribe": (input) =>
+      Stream.unwrap(
+        services.pipe(
+          Effect.flatMap(({ identity, queued }) =>
+            identity.resolve(session).pipe(Effect.map((people) => queued.subscribe(people, input))),
+          ),
+        ),
+      ).pipe(
+        Stream.tapError(logInfra),
+        Stream.mapError(mapError),
+        Stream.catchDefect((cause) => Stream.fromEffect(defect(cause))),
+      ),
+    "kin.queued.add": (input) => queued((service, people) => service.add(people, input)),
+    "kin.queued.edit": (input) => queued((service, people) => service.edit(people, input)),
+    "kin.queued.remove": (input) => queued((service, people) => service.remove(people, input)),
+    "kin.queued.send": (input) => queued((service, people) => service.send(people, input)),
     "kin.messages.markRead": (input) =>
       viewer.pipe(
         Effect.flatMap(({ chat, people }) => chat.markRead(people, input)),

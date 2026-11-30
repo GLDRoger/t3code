@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   KinAgentId,
   KinChatId,
+  KinMemberId,
   KinMessageId,
   KinPersonId,
   KinWakeupId,
@@ -26,6 +27,7 @@ import * as ChatWake from "../lead/ChatWake.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
 import * as WakeupRunner from "../lead/WakeupRunner.ts";
 import * as Runner from "../lead/WakeupRunner.testkit.ts";
+import { leaverChatOwn } from "../people/leaver.ts";
 import * as KinPersistence from "../persistence/KinPersistence.ts";
 import * as Presence from "../reply/KinPresence.ts";
 import * as Hub from "./KinChatHub.ts";
@@ -274,7 +276,10 @@ describe("KinQueuedSends", () => {
       })).messages;
       assert.strictEqual(replayed?.messageId, sent?.messageId);
       const added = yield* add(owner, direct, "Only once", { clientMessageId });
-      assert.strictEqual(added._tag === "sent" && added.message.messageId, sent?.messageId);
+      assert.strictEqual(
+        sent?.messageId,
+        added._tag === "sent" ? added.message.messageId : "not sent",
+      );
       assert.strictEqual((yield* said(direct, "Only once")).length, 1);
     }).pipe(Effect.provide(layer)),
   );
@@ -448,9 +453,15 @@ describe("KinQueuedSends", () => {
       const result = yield* add(owner, direct, "Straight in", { clientMessageId: "typed-now" });
       assert.strictEqual(result._tag, "sent");
       const [sent] = yield* said(direct, "Straight in");
-      assert.strictEqual(result._tag === "sent" && result.message.messageId, sent?.messageId);
+      assert.strictEqual(
+        sent?.messageId,
+        result._tag === "sent" ? result.message.messageId : "not sent",
+      );
       const again = yield* add(owner, direct, "Straight in", { clientMessageId: "typed-now" });
-      assert.strictEqual(again._tag === "sent" && again.message.messageId, sent?.messageId);
+      assert.strictEqual(
+        sent?.messageId,
+        again._tag === "sent" ? again.message.messageId : "not sent",
+      );
       assert.deepStrictEqual(yield* sql`SELECT queued_id FROM kin_queued_sends`, []);
     }).pipe(Effect.provide(layer)),
   );
@@ -468,6 +479,39 @@ describe("KinQueuedSends", () => {
       );
       yield* queued.remove([owner], { chatId: direct, queuedId: rows[0]!.queuedId });
       queuedOf(yield* add(owner, direct, "Item 6"));
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("a person who leaves never has a waiting message sent", () =>
+    Effect.gen(function* () {
+      const { owner, priya, group, running, add, end, groups, orgId, sql, said } = yield* seed;
+      const first = yield* running(group);
+      const left = queuedOf(yield* add(priya, group, "Sent by someone who left the chat"));
+      const [member] = yield* sql<{ memberId: string }>`SELECT member_id AS "memberId"
+        FROM kin_chat_members WHERE chat_id = ${group} AND person_id = ${priya.personId}`;
+      yield* groups.removeMember([owner], {
+        chatId: group,
+        memberId: KinMemberId.make(member!.memberId),
+      });
+      yield* end(first);
+      assert.deepStrictEqual(yield* said(group, "Sent by someone who left the chat"), []);
+      assert.deepStrictEqual(
+        yield* sql`SELECT state FROM kin_queued_sends WHERE queued_id = ${left.queuedId}`,
+        [{ state: "removed" }],
+      );
+      // Leaving the company removes what they set to wait anywhere.
+      const second = yield* running(group);
+      const mine = queuedOf(yield* add(owner, group, "The owner's, before removal"));
+      yield* leaverChatOwn({
+        orgId,
+        gone: { personId: owner.personId, displayName: "Owner" },
+        removedAt: 1,
+      });
+      yield* end(second);
+      assert.deepStrictEqual(
+        yield* sql`SELECT state FROM kin_queued_sends WHERE queued_id = ${mine.queuedId}`,
+        [{ state: "removed" }],
+      );
     }).pipe(Effect.provide(layer)),
   );
 });

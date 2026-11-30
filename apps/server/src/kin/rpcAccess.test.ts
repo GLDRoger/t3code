@@ -127,6 +127,12 @@ const MEMBER = [
   "kin.push.registerDevice",
   "kin.push.unregisterDevice",
   "kin.push.watch",
+  // Their own waiting messages; another person's answers not found (`KinQueuedSends`).
+  "kin.queued.add",
+  "kin.queued.edit",
+  "kin.queued.remove",
+  "kin.queued.send",
+  "kin.queued.subscribe",
   "kin.refreshes.subscribe",
   "kin.search",
   "kin.tasksKeys.issue",

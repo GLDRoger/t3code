@@ -29,6 +29,7 @@ import * as Bills from "./work/bills.ts";
 import * as KinRecords from "./work/KinRecords.ts";
 import { KinChatHub } from "./chat/KinChatHub.ts";
 import { KinChatService } from "./chat/KinChatService.ts";
+import * as KinQueuedSends from "./chat/KinQueuedSends.ts";
 import * as FileSystem from "effect/FileSystem";
 import { ServerConfig } from "../config.ts";
 import {
@@ -240,6 +241,7 @@ const enabled = Layer.effect(
       Layer.merge(FollowUps.itemsLayer),
       Layer.merge(KinNumbers.layer),
       Layer.merge(OwnerNotices.layer),
+      Layer.merge(KinQueuedSends.layer),
       Layer.provideMerge(KinChat.layerWithWork),
       (core) => Bills.previewLayer.pipe(Layer.provideMerge(core)),
       (core) => MailRules.layer.pipe(Layer.provideMerge(core)),

@@ -487,6 +487,11 @@ const reach: Readonly<Record<string, ReadonlyArray<string> | string>> = {
   "kin.widgets.act": "stays in the app: 1 (tapping a card)",
   "kin.messages.react":
     "stays in the app: 1 (tapping a card) (a reaction is an answer to an agent's ask)",
+  "kin.queued.subscribe": "not a person action (screens only: the composer's own waiting messages)",
+  "kin.queued.add": "not reached yet: waiting messages are the composer's; ask_agent sends now",
+  "kin.queued.edit": "not reached yet: waiting messages are the composer's; ask_agent sends now",
+  "kin.queued.remove": "not reached yet: waiting messages are the composer's; ask_agent sends now",
+  "kin.queued.send": "not reached yet: waiting messages are the composer's; ask_agent sends now",
   "kin.groups.create": "stays in the app: 3 (people, roles, switches, invitations, removing)",
   "kin.groups.setCompany": "stays in the app: 5 (host, company sections and settings)",
   "kin.groups.addMember": "stays in the app: 3 (people, roles, switches, invitations, removing)",

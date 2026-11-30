@@ -1992,3 +1992,8 @@ unlisted:
   "rpc:kin.refreshes.announce": The host CLI uses the owner's session; a co-owner client may announce too.
   "rpc:kin.open.read": Served; clients follow kin.open.subscribe instead, and an agent's list_waiting reads the same list on the host.
   "rpc:kin.mailRules.create": Served; a rule is made only from its card in chat, by the tap, so no Settings form calls it.
+  "rpc:kin.queued.subscribe": Served; the composer queue clients land next.
+  "rpc:kin.queued.add": Served; the composer queue clients land next.
+  "rpc:kin.queued.edit": Served; the composer queue clients land next.
+  "rpc:kin.queued.remove": Served; the composer queue clients land next.
+  "rpc:kin.queued.send": Served; the composer queue clients land next.

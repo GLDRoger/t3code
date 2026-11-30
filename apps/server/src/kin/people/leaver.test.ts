@@ -1058,6 +1058,7 @@ const HOLDS_SOMEONE: Record<string, string> = {
   kin_reactions: "member_id",
   kin_read_state: "member_id",
   kin_receipt_proposals: "agent_id",
+  kin_queued_sends: "member_id person_id",
   kin_recipe_defaults: "set_by_person_id",
   kin_recipe_labels: "cleared_by_person_id",
   kin_recommendations: "decided_by",

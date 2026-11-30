@@ -342,7 +342,8 @@ export const runLeaver = Effect.fn("KinLeaver.run")(function* (
 const decodeAsked = Schema.decodeUnknownOption(Schema.Struct({ askedBy: KinCardAsker }));
 
 /**
- * In the removal's transaction: what `gone` asked for in shared chats stays, as the chat's. Their
+ * In the removal's transaction: their waiting messages are removed, and what `gone` asked for in
+ * shared chats stays, as the chat's. Their
  * reminder and routine cards there say they left; their routines pause, and the owner is told
  * once, in his chat with the Chief of staff, which ones and that each resumes from its card.
  */
@@ -356,6 +357,9 @@ export const leaverChatOwn = Effect.fn("KinLeaver.chatOwn")(function* (input: {
   const repo = yield* KinChatRepository;
   const hub = yield* KinChatHub;
   const at = DateTime.formatIso(DateTime.makeUnsafe(removedAt));
+  // What they set to wait in any chat never goes: nobody else may see or send it.
+  yield* sql`UPDATE kin_queued_sends SET state = 'removed', updated_at = ${removedAt}
+    WHERE org_id = ${orgId} AND person_id = ${gone.personId} AND state IN ('waiting', 'held')`;
   const cards = yield* sql<{ widgetId: string }>`SELECT widget_id AS "widgetId" FROM kin_widgets
     WHERE org_id = ${orgId} AND closed_at IS NULL
       AND type IN ('reminder', 'scheduled_task', 'deferral')
