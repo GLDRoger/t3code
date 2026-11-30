@@ -32,6 +32,7 @@ import {
   EnvironmentId,
   KinAgentId,
   KinChatId,
+  KinPendingAction,
   KinKeyThumbprint,
   KinMemberId,
   type KinChatListEvent,
@@ -75,7 +76,12 @@ import { ServerSettingsService } from "../../serverSettings.ts";
 import type { AuthenticatedSession } from "../../auth/EnvironmentAuth.ts";
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
 import { KinKeyNotices } from "../approvals/ExecutionNotices.ts";
-import { keyNoticeBody, keyNoticesLayer } from "./executionNotices.ts";
+import {
+  keyNoticeBody,
+  keyNoticesLayer,
+  layer as executionNoticesLayer,
+} from "./executionNotices.ts";
+import { KinExecutionNotices } from "../approvals/ExecutionNotices.ts";
 import * as Hub from "./KinChatHub.ts";
 import * as RefreshHub from "./KinRefreshHub.ts";
 import * as Repository from "./KinChatRepository.ts";
@@ -102,6 +108,7 @@ const decodeKinMemberId = Schema.decodeSync(KinMemberId);
 const decodeThreadId = Schema.decodeSync(ThreadId);
 const decodeTask = Schema.decodeUnknownEffect(KinTaskCardState);
 const decodeSend = Schema.decodeUnknownEffect(KinMessagesSendInput);
+const decodePendingAction = Schema.decodeSync(KinPendingAction);
 const database = authorityLayer;
 const repositories = Layer.provideMerge(Repository.layer, database);
 const dependencies = Layer.provideMerge(Layer.merge(Hub.layer, RefreshHub.layer), repositories);
@@ -320,6 +327,124 @@ const seed = Effect.fn("test.seed")(function* (
   const agent = yield* identity.resolveAgent(caller);
   return { repo, service, identity, person, agent, chat };
 });
+
+it.effect(
+  "execution notices keep the owner's result direct and copy only a co-owner chat's own result",
+  () =>
+    Effect.gen(function* () {
+      const { repo, service, identity, person, chat } = yield* seed();
+      const sql = yield* SqlClient.SqlClient;
+      const notices = yield* KinExecutionNotices;
+      const { orgId } = person;
+      const meera = KinPersonId.make("meera");
+      yield* sql`INSERT INTO kin_people (org_id, person_id, handle, display_name, created_at, access)
+      VALUES (${orgId}, ${meera}, 'meera', 'Meera', ${timestamp}, 'co_owner')`;
+      const other = yield* service.createDirect({ ...person, personId: meera }, { orgId, agentId });
+      const group = yield* repo.createChat({
+        orgId,
+        chatId: KinChatId.make("dispatch"),
+        kind: "team_group",
+        title: "Dispatch",
+        teamId: null,
+        directKey: null,
+        lastMessageAt: null,
+        createdAt: timestamp,
+        archivedAt: null,
+      });
+      yield* repo.addMember({
+        orgId,
+        chatId: group.chatId,
+        memberId: KinMemberId.make("dispatch-rhea"),
+        principal: { _tag: "person", personId: person.personId },
+        role: "owner",
+        joinedAt: timestamp,
+        leftAt: null,
+        mutedUntil: null,
+      });
+      for (const [name, source, to, expected] of [
+        ["legacy", threadId, undefined, [chat.chatId]],
+        ["owner", ThreadId.make("kin:owner-chat:dispatch"), group.chatId, [chat.chatId]],
+        ["mixed", ThreadId.make("kin:mixed-wake:dispatch"), group.chatId, [chat.chatId]],
+        ["co-owner", ThreadId.make("kin:meera"), other.chatId, [chat.chatId, other.chatId]],
+      ] as const) {
+        if (to !== undefined)
+          yield* identity.registerAgentThread({ orgId, agentId, threadId: source, chatId: to });
+        const action = decodePendingAction({
+          id: `delete-${name}`,
+          orgId,
+          idempotencyKey: "a".repeat(64),
+          kind: "delete_branch",
+          target: {
+            _tag: "branch",
+            host: "github.com",
+            repo: "invented/dispatch",
+            ref: "finished",
+          },
+          resolved: { _tag: "branch", headSha: "a".repeat(40) },
+          targetDigest: "b".repeat(64),
+          nonce: "invented",
+          revision: 1,
+          reason: "Merged",
+          requestedBy: { agentId, threadId: source },
+          provenance: {
+            startedBy: { humanId: name === "co-owner" ? meera : person.personId },
+            startedByRole: "owner",
+            chain: [],
+            ceilingBelowOwner: false,
+          },
+          requiredApprovers: [{ role: "owner" }],
+          state: "succeeded",
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          expiresAt: timestamp,
+        });
+        yield* sql`INSERT INTO kin_pending_actions (action_id, org_id, idempotency_key,
+        kind, target_json, resolved_json, target_digest, nonce, revision, reason,
+        requested_by_agent_id, requested_by_thread_id, provenance_json, required_approvers_json,
+        state, created_at, updated_at, expires_at)
+        VALUES (${action.id}, ${orgId}, ${name}, ${action.kind}, '{}', '{}', 'fixture', 'nonce', 1,
+          'Merged', ${agentId}, ${source}, '{}', '[]', 'succeeded', 0, 0, 0)`;
+        yield* sql`INSERT INTO kin_grants (grant_id, org_id, action_id, revision, jti,
+        approver_human_id, key_thumbprint, compact, iat_s, exp_s, accepted_at)
+        VALUES (${name}, ${orgId}, ${action.id}, 1, ${name}, ${meera}, 'key', 'fixture', 0, 1, 0)`;
+        const finished = notices.finished({ action, outcome: "succeeded" });
+        yield* finished;
+        yield* finished;
+        const destinations = yield* sql<{ chat_id: KinChatId }>`SELECT chat_id FROM kin_messages
+        WHERE org_id = ${orgId} AND message_id IN (${`kin-exec:${action.id}`}, ${`kin-exec-asked:${action.id}`})
+        ORDER BY message_id DESC`;
+        assert.sameMembers(
+          destinations.map(({ chat_id }) => chat_id),
+          [...expected],
+          name,
+        );
+      }
+    }).pipe(Effect.provide(Layer.provideMerge(executionNoticesLayer, layer))),
+);
+
+it.effect("reopening a former reader's direct chat ends its old thread", () =>
+  Effect.gen(function* () {
+    const { repo, service, identity, person } = yield* seed();
+    const sql = yield* SqlClient.SqlClient;
+    const { orgId } = person;
+    const meera = KinPersonId.make("meera");
+    const viewer = { ...person, personId: meera };
+    yield* sql`INSERT INTO kin_people (org_id, person_id, handle, display_name, created_at, access)
+      VALUES (${orgId}, ${meera}, 'meera', 'Meera', ${timestamp}, 'co_owner')`;
+    const chat = yield* service.createDirect(viewer, { orgId, agentId });
+    const member = (yield* repo.listMembers(chat)).find((row) => row.principal._tag === "person")!;
+    yield* repo.leaveChat({ ...member, leftAt: timestamp });
+    const former = ThreadId.make("kin:meera-former");
+    yield* identity.registerAgentThread({ orgId, agentId, threadId: former, chatId: chat.chatId });
+    assert.strictEqual(
+      (yield* service.createDirect(viewer, { orgId, agentId })).chatId,
+      chat.chatId,
+    );
+    const [thread] = yield* sql<{ ended_at: string | null }>`SELECT ended_at FROM kin_agent_threads
+      WHERE org_id = ${orgId} AND thread_id = ${former}`;
+    assert.isString(thread?.ended_at);
+  }).pipe(Effect.provide(layer)),
+);
 
 const progressSettings = Effect.fnUntraced(function* (flipOnRead = false) {
   const settings = yield* Ref.make({
@@ -2065,7 +2190,7 @@ describe("KinChatService", () => {
       }).pipe(Effect.provide(layer)),
   );
 
-  it.effect("a thumbs-up wakes the agent only on a message it waits on", () =>
+  it.effect("a thumbs-up on a billing sender card wakes nothing", () =>
     Effect.gen(function* () {
       const { repo, service, person, agent, chat } = yield* seed(false, {
         owner: "Rhea",
@@ -2156,6 +2281,36 @@ describe("KinChatService", () => {
       });
       yield* react(latest.messageId, "❌");
 
+      yield* TestClock.adjust("30 seconds");
+      const [wake] = yield* sql<{ wakeupId: KinWakeupId }>`
+        SELECT wakeup_id AS "wakeupId" FROM kin_wakeups
+        WHERE org_id = ${agent.orgId} AND agent_id = ${agent.agentId} AND status = 'running'`;
+      const billing = yield* service.ask(
+        { ...agent, wakeupId: wake!.wakeupId, hostPosted: true },
+        {
+          chatId: chat.chatId,
+          clientMessageId: "kin-bill-sender:bills@inkspot.example",
+          question: "Read bills from bills@inkspot.example?",
+          options: [{ label: "Approve" }, { label: "Decline" }],
+          silent: true,
+        },
+      );
+      const billingReaction = yield* react(billing.messageId, "👍");
+      assert.deepInclude(
+        (yield* service.history(person, { chatId: chat.chatId, beforeSeq: 100, limit: 10 }))
+          .reactions ?? [],
+        billingReaction,
+      );
+      yield* TestClock.adjust("30 seconds");
+      const quoted = yield* service.send(agent, {
+        chatId: chat.chatId,
+        clientMessageId: "billing-sender-quoted",
+        body: "For Inkspot Cloud, the billing sender is bills@inkspot.example.",
+        intent: "answer",
+        replyTo: billing.messageId,
+      });
+      yield* react(quoted.messageId, "👎");
+
       yield* hub.publish({
         type: "message.posted",
         orgId: person.orgId,
@@ -2173,7 +2328,64 @@ describe("KinChatService", () => {
           { messageId: card.messageId, emoji: "👍" },
           { messageId: plain.messageId, emoji: "👎" },
           { messageId: latest.messageId, emoji: "❌" },
+          { messageId: quoted.messageId, emoji: "👎" },
         ],
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("a thumbs-down on the lead's own line Kin delivered later still wakes it", () =>
+    Effect.gen(function* () {
+      const { service, person, agent, chat } = yield* seed(false, {
+        owner: "Rhea",
+        agent: "Finance",
+      });
+      const sql = yield* SqlClient.SqlClient;
+      const hub = yield* Hub.KinChatHub;
+      const drained = yield* Deferred.make<void>();
+      const marker = KinMessageId.make("held-reaction-drained");
+      yield* Layer.build(
+        ChatWake.layer.pipe(
+          Layer.provide(
+            Layer.succeed(Hub.KinChatHub, {
+              ...hub,
+              subscribeAll: hub.subscribeAll.pipe(
+                Effect.map(
+                  Stream.tap((event) =>
+                    event.type === "message.posted" && event.message.messageId === marker
+                      ? Deferred.succeed(drained, undefined)
+                      : Effect.void,
+                  ),
+                ),
+              ),
+            }),
+          ),
+          Layer.provide(KinEventQueue.layer),
+        ),
+      );
+      yield* sql`UPDATE kin_leads SET thread_id = ${agent.threadId}
+        WHERE org_id = ${person.orgId} AND agent_id = ${agent.agentId}`;
+      const { message: held } = yield* service.notice({
+        orgId: person.orgId,
+        chatId: chat.chatId,
+        messageId: KinMessageId.make("kin-held:hold-1"),
+        audience: "chat",
+        body: "The Tidewater Freight invoice is ready to send.",
+        from: agent.agentId,
+      });
+      assert.strictEqual(held.author._tag, "agent");
+      yield* service.react(person, { messageId: held.messageId, emoji: "👎", on: true });
+      yield* hub.publish({
+        type: "message.posted",
+        orgId: person.orgId,
+        message: { ...held, messageId: marker, author: { _tag: "system" }, kind: "system" },
+      });
+      yield* Deferred.await(drained);
+      assert.deepStrictEqual(
+        yield* sql`SELECT json_extract(json, '$.messageId') AS "messageId"
+            FROM kin_events WHERE org_id = ${person.orgId} AND agent_id = ${agent.agentId}
+              AND tag = 'chat.reaction'`,
+        [{ messageId: held.messageId }],
       );
     }).pipe(Effect.provide(layer)),
   );

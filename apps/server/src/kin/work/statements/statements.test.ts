@@ -48,6 +48,7 @@ import * as KinFloor from "../../floor/KinFloor.ts";
 import { KinIdentity } from "../../chat/KinIdentity.ts";
 import * as ChatWake from "../../lead/ChatWake.ts";
 import * as KinEventQueue from "../../lead/KinEventQueue.ts";
+import { outsideStamp, stampKey } from "../../lead/OutsideContent.ts";
 import { kinHostDependencies } from "../../lead/layer.testkit.ts";
 import * as Kin from "../../layer.ts";
 import { sharedToolAllowed } from "../../lead/SharedTools.ts";
@@ -61,7 +62,7 @@ import * as OwnerStatements from "../ownerStatements.ts";
 import { defineList, PRESETS, presetDefinition } from "../registers.ts";
 import { makeKinWorkHandlers } from "../rpcHandlers.ts";
 import { readStatementFile } from "./statementFiles.ts";
-import { answerCurrencyCard } from "./statementReview.ts";
+import { answerCurrencyCard, recordedPayments } from "./statementReview.ts";
 import { type RowRead, threePageStatement } from "./statementPdf.testkit.ts";
 import { gatherFacts } from "../../gendocs/facts.ts";
 import { parseRecipe, sourceOf } from "../../gendocs/recipe.ts";
@@ -362,7 +363,7 @@ const bankRows = Effect.gen(function* () {
 
 describe("bank statements", () => {
   it.effect(
-    "reads a statement in the owner's turn, marks it sensitive and posts one review card",
+    "reads a statement in the owner's turn, marks it sensitive and outside-read and posts one review card",
     () =>
       Effect.gen(function* () {
         const keys = yield* seed;
@@ -384,6 +385,10 @@ describe("bank statements", () => {
         assert.lengthOf(
           yield* sql`SELECT 1 FROM kin_wakeup_sensitive_reads WHERE wakeup_id = 'wake-1'`,
           1,
+        );
+        assert.strictEqual(
+          stampKey((yield* outsideStamp({ orgId, wakeupId: "wake-1" })) ?? ""),
+          "bank-statement",
         );
         const { card, awaiting, type } = yield* reviewCardOf(result.statement);
         assert.strictEqual(type, "statement_review");
@@ -436,6 +441,17 @@ describe("bank statements", () => {
           `${keys.tds} (paid with ₹10,000.00 of tax withheld)`,
         );
         assert.notInclude(JSON.stringify([withoutLabel.matched, withoutLabel.choose]), "TDS");
+        yield* turn(2);
+        const nextTurn = { orgId, wakeupId: "wake-2" };
+        const empty = yield* LeadStatements.rows(scope, {
+          statement: result.statement,
+          offset: result.rows,
+        });
+        assert.isEmpty(empty.rows);
+        assert.isUndefined(yield* outsideStamp(nextTurn));
+        const nextPage = yield* LeadStatements.rows(scope, { statement: result.statement });
+        assert.isNotEmpty(nextPage.rows);
+        assert.strictEqual(stampKey((yield* outsideStamp(nextTurn)) ?? ""), "bank-statement");
         // Nothing is recorded by reading.
         assert.lengthOf(yield* bankRows, 0);
         assert.lengthOf(yield* sql`SELECT 1 FROM kin_record_payments`, 0);
@@ -645,6 +661,10 @@ describe("bank statements", () => {
         });
       // Before the statement it is the owner's word, and Kin can't see the bank.
       assert.deepStrictEqual(yield* seen(), [["person"], null]);
+      const unbacked = recordedPayments(orgId, "2026-10-01").pipe(
+        Effect.map((payments) => payments.map((payment) => payment.key)),
+      );
+      assert.include(yield* unbacked, keys.exact);
       yield* OwnerStatements.apply(people, yield* confirmAll(card));
       const payments = () =>
         sql<{ voided: number | null }>`SELECT voided_at AS voided FROM kin_record_payments p
@@ -653,10 +673,12 @@ describe("bank statements", () => {
       const through = (yield* seen())[1];
       assert.isString(through);
       assert.deepStrictEqual(yield* seen(), [["statement"], through]);
+      assert.notInclude(yield* unbacked, keys.exact);
       yield* OwnerStatements.undo(people, { orgId, statementId: result.statement });
       assert.deepStrictEqual(yield* payments(), [{ voided: null }]);
       // Undone, the line no longer backs it: it is the owner's word again.
       assert.deepStrictEqual(yield* seen(), [["person"], null]);
+      assert.include(yield* unbacked, keys.exact);
     }).pipe(Effect.provide(layer)),
   );
 

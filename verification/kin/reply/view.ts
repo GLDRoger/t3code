@@ -2,6 +2,11 @@ type Value = string | number | boolean | Value[] | { [key: string]: Value };
 type Vars = Record<string, Value>;
 
 const list = (value: Value | undefined): Value[] => (Array.isArray(value) ? value : []);
+const record = (value: Value | undefined): Vars =>
+  typeof value === "object" && !Array.isArray(value) ? value : {};
+const sessionOf = (vars: Vars) => record(vars["session"]);
+const requestOf = (session: Vars) => record(session["active"]);
+const chatOf = (request: Vars) => record(request["scope"])["chat"];
 const first = (vars: Vars, name: string) => list(vars[name])[0];
 
 export const title = "Your message to an agent, and what comes back";
@@ -38,6 +43,8 @@ export const rules: Record<string, string> = {
   LineClears: '"Working…" (the agent\'s line) always clears.',
   TriggerOnlySends:
     "In a turn a trigger started, only the agent's kin_send reaches the chat; text it writes without sending posts nothing.",
+  SessionOnlyToEntitled:
+    "A turn's request only reuses text its audience may see, never outside text, a hand-off answer or another chat's lines from an earlier wake, or a transcript from an aborted turn.",
   NudgeOnce:
     "A turn a trigger started that wrote text and sent nothing is asked once to send it or end with kin_skip, never twice.",
 };
@@ -119,6 +126,11 @@ export const variants = [
     what: "a join expires the asks waiting in the chat and posts no line (no `stoppedLines`)",
   },
   {
+    name: "join-drops-running-ask",
+    breaks: "EveryMessageAnswered",
+    what: "a join stops the running turn and expires its claimed ask without a failure line",
+  },
+  {
     name: "posts-mid-turn",
     breaks: "HeldToTheEnd",
     what: "reply text posts as the agent writes it, while its run still works (the code before this change)",
@@ -183,9 +195,97 @@ export const variants = [
     breaks: "LineClears",
     what: "the end of a turn no longer clears the agent's line",
   },
+  {
+    name: "carry-after-join",
+    breaks: "SessionOnlyToEntitled",
+    what: "a room continues its old session after a new reader joins",
+  },
+  {
+    name: "carry-after-demotion",
+    breaks: "SessionOnlyToEntitled",
+    what: "the audience fingerprint leaves out a co-owner's access level",
+  },
+  {
+    name: "join-continued-room",
+    breaks: "SessionOnlyToEntitled",
+    what: "a new member joins a continued room",
+  },
+  {
+    name: "role-demoted-mid-session",
+    breaks: "SessionOnlyToEntitled",
+    what: "a reader's role is demoted during a room session",
+  },
+  {
+    name: "visibility-widens",
+    breaks: "SessionOnlyToEntitled",
+    what: "the room's visibility widens but the old session is reused",
+  },
+  {
+    name: "carry-across-chats",
+    breaks: "SessionOnlyToEntitled",
+    what: "two rooms of the same lead share the same session key",
+  },
+  {
+    name: "carry-after-outside",
+    breaks: "SessionOnlyToEntitled",
+    what: "an earlier wake's outside-read mark does not prevent carry",
+  },
+  {
+    name: "carry-after-handoff",
+    breaks: "SessionOnlyToEntitled",
+    what: "a room continues the session a hand-off answer or another chat's lines started",
+  },
+  {
+    name: "carry-aborted",
+    breaks: "SessionOnlyToEntitled",
+    what: "an aborted turn is accepted as the source of a carried session",
+  },
+  {
+    name: "summary-other-chat",
+    breaks: "SessionOnlyToEntitled",
+    what: "a chat reads a different chat's summary",
+  },
+  {
+    name: "owner-cross-chat",
+    breaks: "SessionOnlyToEntitled",
+    what: "a private group request retains words from the owner's direct chat",
+  },
+  {
+    name: "owner-join-retains-private",
+    breaks: "SessionOnlyToEntitled",
+    what: "a new group reader gains the owner's previously private words",
+  },
+  {
+    name: "return-without-abort",
+    breaks: "SessionOnlyToEntitled",
+    what: "a returning member reads the reply to a carried private turn that the return did not stop",
+  },
+  {
+    name: "owner-reuse-mixed",
+    breaks: "SessionOnlyToEntitled",
+    what: "an ordinary group request retains foreign text from an earlier mixed wake",
+  },
+  {
+    name: "compact-marked",
+    breaks: "SessionOnlyToEntitled",
+    what: "a session that read outside text is compacted",
+  },
+  {
+    name: "resume-large-cold",
+    breaks: "SessionOnlyToEntitled",
+    what: "a large cold session is resumed",
+  },
 ];
 
 export const state = (vars: Vars) => {
+  const session = sessionOf(vars);
+  if (session["checking"] === true) {
+    const request = requestOf(session);
+    const chat = chatOf(request);
+    if (chat === "none") return "Waiting for the next wake";
+    const readers = list(record(request["scope"])["readers"]).join(", ");
+    return `Request for ${String(chat)} (${readers})${request["outside"] === true ? " with new outside text" : ""}`;
+  }
   const ev = first(vars, "ev");
   const told = Number(first(vars, "replies")) + Number(first(vars, "fails"));
   if (told > 1) return "Answered twice";
@@ -208,6 +308,28 @@ export const state = (vars: Vars) => {
 
 export const step = (action: string, from: Vars, to: Vars) => {
   switch (action) {
+    case "ClaimSession": {
+      const request = requestOf(sessionOf(to));
+      const chat = String(chatOf(request));
+      const transition = request["carried"] === true ? "continues the old session" : "starts fresh";
+      return request["kind"] === "mail"
+        ? `The mail check-in ${transition} in ${chat} and adds its own mail text`
+        : `The agent ${transition} in ${chat}`;
+    }
+    case "ReadOutside":
+      return "The running turn reads outside text";
+    case "CompleteSession":
+      return `The turn in ${String(chatOf(requestOf(sessionOf(from))))} completes with the text it saw and wrote`;
+    case "AbortSession":
+      return "The turn is aborted before it completes";
+    case "JoinSessionChat":
+      return `Ben joins ${String(sessionOf(to)["joinedChat"])}`;
+    case "ReturnSessionReader":
+      return "Ben is brought back and can read the private group again";
+    case "DemoteSessionReader":
+      return "Meera is made a member and loses owner-level access";
+    case "RestartSessions":
+      return "Kin restarts without the in-memory session snapshots";
     case "PersonSends":
       return first(from, "ev") === "none" ? "You send a message" : "You send another message";
     case "TriggerFires":
@@ -254,10 +376,12 @@ export const step = (action: string, from: Vars, to: Vars) => {
       return "The floor closes";
     case "SomeoneJoins":
       return "Someone joins the chat while the agent works";
-    case "JoinStops":
-      return from["wake"] === "running"
-        ? "Someone else joins; the agent's turn is stopped and the chat is told once"
-        : "Someone else joins; the chat is told once your waiting message won't be answered";
+    case "JoinStops": {
+      const stopped = from["wake"] === "running" ? "; the agent's turn is stopped" : "";
+      const notice =
+        Number(first(to, "fails")) > Number(first(from, "fails")) ? "; the chat is told once" : "";
+      return `Someone else joins${stopped}${notice}`;
+    }
     case "MadeMember":
       return "You are made a member while the agent works; its turn is stopped";
     case "ReplyHeldBack":
@@ -266,7 +390,9 @@ export const step = (action: string, from: Vars, to: Vars) => {
         : "Its reply is held back for the join; the chat is told once";
     case "RunCompletes":
       if (from["aborted"] === true)
-        return "The turn ends; a message it had not answered goes to a fresh turn";
+        return first(from, "ev") === "claimed" && first(to, "ev") === "queued"
+          ? "The turn ends; the unanswered message goes to a fresh turn"
+          : "The aborted turn ends; nothing more is said";
       if (from["noticed"] === true) return "The turn ends; nothing more is said";
       return Number(first(to, "fails")) > Number(first(from, "fails"))
         ? "The turn ends; asked once more, no reply: “didn't reply”"
@@ -277,7 +403,9 @@ export const step = (action: string, from: Vars, to: Vars) => {
             : "The turn ends";
     case "RunFails":
       if (from["aborted"] === true)
-        return "The turn fails; a message it had not answered goes to a fresh turn";
+        return first(from, "ev") === "claimed" && first(to, "ev") === "queued"
+          ? "The turn fails; the unanswered message goes to a fresh turn"
+          : "The aborted turn fails; nothing more is said";
       if (Number(first(to, "notes")) > Number(first(from, "notes")))
         return "The turn fails before what the reply promised: one line names it";
       if (first(to, "ev") === "done")

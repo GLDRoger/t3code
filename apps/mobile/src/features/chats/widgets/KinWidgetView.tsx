@@ -30,6 +30,7 @@ import { KinDocCard } from "./KinDocCard";
 import { KinHostTroubleCard } from "./KinHostTroubleCard";
 import { KinMailRuleCard } from "./KinMailRuleCard";
 import { KinMemoryChangesCard } from "./KinMemoryChangesCard";
+import { KinMoneyInCheckCard } from "./KinMoneyInCheckCard";
 import { KinSocialPackCard, KinSocialWeekCard } from "./KinSocialCards";
 import { KinStatementPasswordCard, KinStatementReviewCard } from "./KinStatementCards";
 import { KinTaskCard } from "./KinTaskCard";
@@ -78,6 +79,7 @@ export const KinWidgetView = memo(function KinWidgetView(props: {
     props.heldFor ?? null,
     ownerLevel,
     modelName,
+    props.viewerPersonId,
   );
   switch (view.kind) {
     case "task":
@@ -135,10 +137,12 @@ export const KinWidgetView = memo(function KinWidgetView(props: {
       return (
         <KinBillBatchCard
           bills={view.bills}
-          environmentId={String(props.environmentId)}
+          environmentId={props.environmentId}
           ownerLevel={access === null || kinOwnerLevel(access)}
         />
       );
+    case "money_in_check":
+      return <KinMoneyInCheckCard check={view.check} />;
     case "social_week":
       return <KinSocialWeekCard week={view.week} environmentId={props.environmentId} />;
     case "social_pack":

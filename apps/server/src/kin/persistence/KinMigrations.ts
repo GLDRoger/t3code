@@ -162,7 +162,12 @@ import BillSenders from "./migrations/K238_BillSenders.ts";
 import BillMail from "./migrations/K239_BillMail.ts";
 import RemovedRuleCards from "./migrations/K240_RemovedRuleCards.ts";
 import BillPreviewIds from "./migrations/K241_BillPreviewIds.ts";
-import ShadowLandings from "./migrations/K242_ShadowLandings.ts";
+import RemovedRuleLimits from "./migrations/K242_RemovedRuleLimits.ts";
+import BillCorrections from "./migrations/K243_BillCorrections.ts";
+import CarryClocks from "./migrations/K244_CarryClocks.ts";
+import CacheParts from "./migrations/K245_CacheParts.ts";
+import SessionSeen from "./migrations/K246_SessionSeen.ts";
+import ShadowLandings from "./migrations/K247_ShadowLandings.ts";
 
 import * as Effect from "effect/Effect";
 import * as Migrator from "effect/sql/Migrator";
@@ -406,7 +411,12 @@ const migrations = {
   "239_BillMail": BillMail,
   "240_RemovedRuleCards": RemovedRuleCards,
   "241_BillPreviewIds": BillPreviewIds,
-  "242_ShadowLandings": ShadowLandings,
+  "242_RemovedRuleLimits": RemovedRuleLimits,
+  "243_BillCorrections": BillCorrections,
+  "244_CarryClocks": CarryClocks,
+  "245_CacheParts": CacheParts,
+  "246_SessionSeen": SessionSeen,
+  "247_ShadowLandings": ShadowLandings,
 };
 const loader = Migrator.fromRecord(migrations);
 

@@ -3,7 +3,9 @@ import {
   KIN_BILL_BATCH_CARD,
   KinBillBatchCard,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+  formatKinMoney,
   formatKinWhen,
+  kinCurrency,
   kinWhenFormat,
   parseKinMoney,
   type KinAttachment,
@@ -20,9 +22,11 @@ import {
   type KinWidget,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
+import { AsyncResult } from "effect/reactivity";
 import * as Schema from "effect/Schema";
 
-import { kinCategoryLabel, kinMoneyText } from "./kinLists.ts";
+import { squashAtomCommandFailure, type AtomCommandResult } from "../state/runtime.ts";
+import { kinCategoryLabel, kinListSend, kinMoneyText } from "./kinLists.ts";
 
 /**
  * Bills added in bulk, as both apps show them: the words, what each bill offers by its state, the
@@ -98,8 +102,27 @@ export const KIN_BILLS = {
     dismiss: "Dismiss",
     byHand: "Enter by hand",
     readAgain: "Read again",
+    fix: "Fix and keep",
   },
-  needsDate: "Every other figure was read: enter the date by hand, or read it again.",
+  /** A bill not read cleanly, its read filled in for the person to finish and keep. */
+  fix: {
+    title: "Fix and keep",
+    hint: "What Kin read is filled in. Fill in what's missing, and it's kept as an expense.",
+    currency: "Currency",
+    needed: "Needed",
+    /** Each needed figure as the "Still needed" line names it. */
+    need: { vendor: "who was paid", date: "date", amount: "amount" },
+    keep: "Keep",
+    problem: {
+      vendor: "Enter who was paid.",
+      date: "Enter the date.",
+      amount: "Enter the amount.",
+      tax: "The tax isn't a valid amount.",
+    },
+  },
+  readUnreadAgain: (count: number) =>
+    count === 1 ? "Read the unread one again" : `Read the ${count} unread again`,
+  needsDate: "Every other figure was read: fix the date and keep it, or read it again.",
   open: (key: string) => `Open ${key}`,
   alreadyDropped: (name: string) => `${name} was added before, and its expense was dropped.`,
   keepAll: "Keep all that read cleanly",
@@ -123,6 +146,20 @@ export const KIN_BILLS = {
     detail: "Only the owner or a co-owner adds and keeps bills.",
   },
   more: "Show more",
+  /** The card in Finance's chat; its sentence, totals and needs are the host's own. */
+  card: {
+    keep: (count: number) =>
+      count === 1 ? "Keep 1 that read cleanly" : `Keep all ${count} that read cleanly`,
+    more: (count: number) =>
+      count === 1 ? "And 1 more in Review." : `And ${count} more in Review.`,
+    stale: "These bills changed since this card was drawn: look again.",
+  },
+  /** What Money's Add › Bills readies in the chat with the agent that reads bills. */
+  composer: "Bills to add",
+  /** A company with no live agent: no chat to add bills in. */
+  noReader: "There's no agent to add bills with yet.",
+  /** Beside a bill's figures when its currency was not printed and Kin took the company's. */
+  currencyAssumed: (currency: string) => `No currency printed: read as ${currency}`,
   /** The host's own words on the expense a mailed bill becomes. */
   fromMail: (address: string, date: string) =>
     `Read by Kin from a mail from ${address}, received ${date}.`,
@@ -165,6 +202,10 @@ export function kinBillFileRefusal(file: {
 export const kinBillIsPdf = (file: { readonly name: string; readonly mimeType: string }) =>
   file.mimeType.toLowerCase().startsWith("application/pdf") || extensionOf(file.name) === "pdf";
 
+/** Any file that is not a picture (a PDF, a mailed bill's text) shows as a file, never drawn. */
+export const kinBillAsFile = (file: { readonly name: string; readonly mimeType: string }) =>
+  kinBillIsPdf(file) || !file.mimeType.toLowerCase().startsWith("image/");
+
 // One bill on the review list
 
 export type KinBillAction =
@@ -176,6 +217,7 @@ export type KinBillAction =
   | "openDuplicate"
   | "byHand"
   | "readAgain"
+  | "fix"
   | "openExpense";
 
 export type KinBillTone = "muted" | "active" | "attention" | "done";
@@ -202,6 +244,8 @@ export interface KinBillRowView {
   readonly label: string;
   readonly tone: KinBillTone;
   readonly fields: ReadonlyArray<KinBillField>;
+  /** "No currency printed: read as INR" beside figures read in a currency Kin assumed. */
+  readonly currencyNote: string | null;
   readonly problem: string | null;
   readonly actions: ReadonlyArray<KinBillAction>;
   /** The expense made for it, which Keep, Edit, Drop and its link act on. */
@@ -276,11 +320,14 @@ function actionsOf(row: KinBillRow): ReadonlyArray<KinBillAction> {
       return row.duplicateOf === undefined
         ? ["addAnyway", "dismiss"]
         : ["addAnyway", "dismiss", "openDuplicate"];
-    case "unreadable":
+    case "unreadable": {
+      // Anything read is finished in place; a blank read is entered by hand.
+      const first = kinBillReadAny(row.read) ? "fix" : "byHand";
       // A clean read in question, or a photo Kin can't read, reads the same again.
       return row.readClean === true || row.wrongKind === true
-        ? ["byHand", "dismiss"]
-        : ["byHand", "readAgain", "dismiss"];
+        ? [first, "dismiss"]
+        : [first, "readAgain", "dismiss"];
+    }
     case "kept":
     case "dropped":
       return row.expense === undefined ? [] : ["openExpense"];
@@ -288,6 +335,11 @@ function actionsOf(row: KinBillRow): ReadonlyArray<KinBillAction> {
       return [];
   }
 }
+
+const kinBillReadAny = (read: KinBillRead) =>
+  [read.vendor, read.date, read.amount, read.tax, read.category, read.number].some(
+    (value) => blank(value) !== null,
+  );
 
 // The host's own words for a bill whose date alone was left blank, alone or before the agent's.
 const DATE_ONLY = /^Couldn't read: date(?:\.|$)/;
@@ -365,9 +417,13 @@ export function kinBillRowView(
   } = {},
 ): KinBillRowView {
   const label = kinBillStateLabel(row);
-  const fields =
-    kinBillExpenseFields(row, options.categoryLabel) ??
-    kinBillFields(row.read, options.categoryLabel);
+  const expenseFields = kinBillExpenseFields(row, options.categoryLabel);
+  const fields = expenseFields ?? kinBillFields(row.read, options.categoryLabel);
+  const currency = blank(row.read.currency);
+  const currencyNote =
+    expenseFields === null && row.read.currencyAssumed === true && currency !== null
+      ? KIN_BILLS.currencyAssumed(currency)
+      : null;
   const problem =
     row.state !== "unreadable" || row.problem === COULD_NOT_READ
       ? null
@@ -395,16 +451,16 @@ export function kinBillRowView(
     file: row.file,
     picture: row.preview ?? row.file,
     pdf: kinBillIsPdf(row.file),
-    asFile: kinBillIsPdf(row.file) || !row.file.mimeType.toLowerCase().startsWith("image/"),
+    asFile: kinBillAsFile(row.file),
     name:
       vendor !== null && amount !== null
         ? `${vendor}, ${amount}`
-        : options.position === undefined
-          ? row.file.name
-          : `Bill ${options.position}`,
+        : (row.name ??
+          (options.position === undefined ? row.file.name : `Bill ${options.position}`)),
     label,
     tone: TONE[row.state],
     fields,
+    currencyNote,
     problem,
     actions: actionsOf(row),
     expense: row.expense === undefined ? null : { key: row.expense.key, rev: row.expense.rev },
@@ -412,9 +468,10 @@ export function kinBillRowView(
     skipped: options.skipped?.get(row.sha256) ?? null,
     mailLine,
     accessibilityLabel: [
-      row.file.name,
+      kinBillName(row),
       label,
       ...read,
+      ...(currencyNote === null ? [] : [currencyNote]),
       ...(problem === null ? [] : [problem]),
       ...(mailLine === null ? [] : [mailLine.slice(0, -1)]),
     ].join(". "),
@@ -467,7 +524,11 @@ export function kinBillReviewCounts(
   return { ...states, date: Math.min(date, states.unreadable - (states.check ?? 0)) };
 }
 
-/** "12 bills: 5 to keep, 1 looks like a duplicate, 3 kept." The host writes no line for this. */
+/**
+ * "12 bills: 5 to keep, 1 looks like a duplicate, 3 kept." The host writes no line for this. Only
+ * bills whose read has landed are counted as bills: a photo still being read may yet be cut into
+ * several, so what is being read is said apart, and the count of bills never shrinks on its own.
+ */
 export function kinBillBatchSentence(counts: KinBillCounts, bills: number) {
   const check = counts.check ?? 0;
   const date = counts.date ?? 0;
@@ -481,13 +542,25 @@ export function kinBillBatchSentence(counts: KinBillCounts, bills: number) {
       : `${counts.unreadable - check - date} couldn't be read`,
     check === 0 ? null : `${check} ${check === 1 ? "needs" : "need"} a check`,
     date <= 0 ? null : date === 1 ? "1 needs its date" : `${date} need their date`,
-    counts.reading === 0 ? null : `${counts.reading} being read`,
     counts.kept === 0 ? null : `${counts.kept} kept`,
     counts.dropped === 0 ? null : `${counts.dropped} dropped`,
   ].filter((part) => part !== null);
-  const total = bills === 1 ? "1 bill" : `${bills} bills`;
-  return parts.length === 0 ? `${total}.` : `${total}: ${parts.join(", ")}.`;
+  const settled = Math.max(0, bills - counts.reading);
+  if (counts.reading > 0 && settled === 0) return `${counts.reading} being read.`;
+  const total = settled === 1 ? "1 bill" : `${settled} bills`;
+  const line =
+    parts.length === 0
+      ? `${total}.`
+      : `${total}${counts.reading > 0 ? " so far" : ""}: ${parts.join(", ")}.`;
+  return counts.reading === 0 ? line : `${line} ${counts.reading} more being read.`;
 }
+
+/** A bill's name in its batch, as the host's card says it ("Photo 3 · bill 2 of 3"), else its file's. */
+export const kinBillName = (row: Pick<KinBillRow, "name" | "file">) => row.name ?? row.file.name;
+
+/** The bills "Read the unread again" asks for: each one whose own Read again is offered. */
+export const kinBillsUnreadAgain = (views: ReadonlyArray<KinBillRowView>) =>
+  views.filter((view) => view.actions.includes("readAgain"));
 
 /** Keep all is offered while at least one bill was read cleanly and is still a suggestion. */
 export const kinBillsCanKeepAll = (counts: KinBillCounts) => counts.read > 0;
@@ -546,15 +619,33 @@ export interface KinBillBatchCardView {
   readonly reading: boolean;
   /** "12 of 50" while Kin reads; null once done, and while reading waits (`text` says so). */
   readonly progress: string | null;
+  /** One line per currency, categories as the host named and ordered them. */
+  readonly totals: ReadonlyArray<string>;
+  /** "Photo 3, bill 2: no date printed.", at most five. */
+  readonly needs: ReadonlyArray<string>;
+  readonly needsMore: string | null;
+  /** The clean set as the host drew it, sent back as is with Keep; null from an older host. */
+  readonly keepable: { readonly count: number; readonly revision: string } | null;
 }
 
 const decodeCard = Schema.decodeUnknownOption(KinBillBatchCard);
+
+/** A bare decimal the host added up, in its currency's own format; as sent when it won't read. */
+function kinBillCardAmount(amount: string, currency: string) {
+  const match = /^(-?)(\d+)(?:\.(\d+))?$/.exec(amount);
+  const { decimals } = kinCurrency(currency);
+  const fraction = match?.[3] ?? "";
+  if (match === null || fraction.length > decimals) return `${amount} ${currency}`;
+  const minor = BigInt(`${match[2]}${fraction.padEnd(decimals, "0")}`);
+  return formatKinMoney(match[1] === "-" ? -minor : minor, currency, { minus: "−" });
+}
 
 export function kinBillBatchCardView(widget: KinWidget): KinBillBatchCardView | null {
   if (widget.type !== KIN_BILL_BATCH_CARD) return null;
   const card = decodeCard(widget.state);
   if (Option.isNone(card)) return null;
-  const { text, status, done, total, batchId, pausedUntil } = card.value;
+  const { text, status, done, total, batchId, pausedUntil, totals, needs, needsMore, keepable } =
+    card.value;
   return {
     orgId: widget.orgId,
     batchId,
@@ -564,7 +655,88 @@ export function kinBillBatchCardView(widget: KinWidget): KinBillBatchCardView | 
       status === "reading" && pausedUntil === undefined
         ? `${Math.min(done, total)} of ${total}`
         : null,
+    totals: (totals ?? []).flatMap((group) =>
+      group.categories.length === 0
+        ? []
+        : [
+            group.categories
+              .map((one) => `${one.category} ${kinBillCardAmount(one.amount, group.currency)}`)
+              .join(" · "),
+          ],
+    ),
+    needs: (needs ?? []).map((one) => `${one.name}: ${one.reason}`),
+    needsMore: needsMore === undefined || needsMore === 0 ? null : KIN_BILLS.card.more(needsMore),
+    keepable:
+      keepable === undefined ? null : { count: keepable.count, revision: keepable.revision },
   };
+}
+
+/**
+ * The card's buttons for this viewer: Review for whoever reviews bills, Keep once reading is done
+ * and the host drew a clean set. The host decides again on the tap.
+ */
+export function kinBillCardButtons(
+  card: KinBillBatchCardView,
+  viewer: {
+    /** The owner or a co-owner; unknown counts as one, as Review always has. */
+    readonly ownerLevel: boolean;
+    /** This device may keep bills. */
+    readonly canKeep: boolean;
+  },
+) {
+  const count = card.keepable?.count ?? 0;
+  return {
+    keep:
+      viewer.ownerLevel && viewer.canKeep && !card.reading && count > 0
+        ? KIN_BILLS.card.keep(count)
+        : null,
+    review: viewer.ownerLevel,
+  };
+}
+
+const keepReadChanged = (cause: unknown) =>
+  typeof cause === "object" &&
+  cause !== null &&
+  "_tag" in cause &&
+  cause._tag === "KinBillsKeepReadChanged";
+
+/** One Keep tap from the card: kept, refused as stale by the host's tag, or failed in the usual words. */
+export async function kinBillCardKeep(input: {
+  readonly online: () => boolean;
+  readonly send: () => Promise<AtomCommandResult<unknown, unknown>>;
+}): Promise<
+  { readonly _tag: "kept" } | { readonly _tag: "stale" | "failed"; readonly text: string }
+> {
+  let stale = false;
+  const outcome = await kinListSend({
+    online: input.online,
+    send: async () => {
+      const result = await input.send();
+      // The tag is gone once the failure is put in words: read it first.
+      if (AsyncResult.isFailure(result)) stale = keepReadChanged(squashAtomCommandFailure(result));
+      return result;
+    },
+  });
+  if (outcome.ok) return { _tag: "kept" };
+  return stale
+    ? { _tag: "stale", text: KIN_BILLS.card.stale }
+    : { _tag: "failed", text: outcome.problem };
+}
+
+/**
+ * The agent bills are added with, as the host's `billReader` picks it: the live Finance agent,
+ * else the Chief of staff, else the first live agent.
+ */
+export function kinBillReader<Lead extends { readonly domain: string; readonly retired?: unknown }>(
+  leads: ReadonlyArray<Lead>,
+): Lead | null {
+  const live = leads.filter((lead) => lead.retired === undefined);
+  return (
+    live.find((lead) => lead.domain === "finance") ??
+    live.find((lead) => lead.domain === "chief-of-staff") ??
+    live[0] ??
+    null
+  );
 }
 
 // Adding: choose, upload each, then one add
@@ -863,11 +1035,117 @@ export function kinBillExpenseStart(
     (one) => one.toLowerCase() === read.category?.trim().toLowerCase(),
   );
   const amount = blank(read.amount);
+  const vendor = blank(read.vendor);
   return {
     receipt: row.file.attachmentId,
-    ...(blank(read.vendor) === null ? {} : { vendor: blank(read.vendor) ?? "" }),
+    ...(vendor === null ? {} : { title: vendor, vendor }),
     ...(blank(read.date) === null ? {} : { paidOn: blank(read.date) ?? "" }),
-    ...(amount !== null && read.currency === home ? { amount } : {}),
+    ...(amount === null ? {} : { amount, currency: read.currency ?? home }),
     ...(category === undefined ? {} : { category }),
   };
 }
+
+// Fix and keep: a bill not read cleanly, finished by the person
+
+export interface KinBillFixDraft {
+  readonly vendor: string;
+  /** `YYYY-MM-DD`, or empty. */
+  readonly date: string;
+  /** As typed: a code or symbol typed with it names its own currency. */
+  readonly amount: string;
+  readonly currency: string;
+  readonly tax: string;
+  /** One of the list's categories as stored, or empty. */
+  readonly category: string;
+  readonly number: string;
+}
+
+/** Every figure read in its place, a blank left empty; the currency read, else the company's. */
+export function kinBillFixStart(
+  row: Pick<KinBillRow, "read">,
+  home: string,
+  categories: ReadonlyArray<string>,
+): KinBillFixDraft {
+  const { read } = row;
+  return {
+    vendor: blank(read.vendor) ?? "",
+    date: blank(read.date) ?? "",
+    amount: blank(read.amount) ?? "",
+    currency: blank(read.currency) ?? home,
+    tax: blank(read.tax) ?? "",
+    category:
+      categories.find((one) => one.toLowerCase() === read.category?.trim().toLowerCase()) ?? "",
+    number: blank(read.number) ?? "",
+  };
+}
+
+const NEEDED = ["vendor", "date", "amount"] as const;
+
+/** The figures a kept bill must have that are still empty, to mark as needed. */
+export const kinBillFixNeeds = (draft: KinBillFixDraft) =>
+  NEEDED.filter((key) => draft[key].trim() === "");
+
+/** One line under the bill's picture naming what the reader left empty; null when nothing is. */
+export function kinBillFixStillNeeded(needs: ReadonlyArray<(typeof NEEDED)[number]>) {
+  const words = needs.map((key) => KIN_BILLS.fix.need[key]);
+  if (words.length === 0) return null;
+  const last = words.at(-1);
+  const list = words.length === 1 ? last : `${words.slice(0, -1).join(", ")} and ${last}`;
+  return `Still needed: ${list}.`;
+}
+
+/** The field the form opens on: the first one still needed, else none. */
+export const kinBillFixFirstNeed = (draft: KinBillFixDraft) => kinBillFixNeeds(draft)[0] ?? null;
+
+/** A field a refusal of the form is about, so it is shown beside that field. */
+export type KinBillFixField = (typeof NEEDED)[number] | "tax";
+
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+/** A figure as the host reads one off a bill: a plain number in its currency. */
+const plainFigure = (minor: number, currency: string) => {
+  const { decimals } = kinCurrency(currency);
+  if (decimals === 0) return String(minor);
+  const whole = String(minor).padStart(decimals + 1, "0");
+  return `${whole.slice(0, -decimals)}.${whole.slice(-decimals)}`;
+};
+
+/** The figures the host keeps the bill with, or the first one to fix. */
+export function kinBillFixInput(
+  draft: KinBillFixDraft,
+):
+  | { readonly ok: true; readonly entered: KinBillRead }
+  | { readonly ok: false; readonly field: KinBillFixField; readonly problem: string } {
+  const { problem } = KIN_BILLS.fix;
+  const refuse = (field: KinBillFixField) => ({
+    ok: false as const,
+    field,
+    problem: problem[field],
+  });
+  const vendor = draft.vendor.replace(/\s+/gu, " ").trim().slice(0, 200);
+  if (vendor === "") return refuse("vendor");
+  if (!DAY.test(draft.date.trim())) return refuse("date");
+  const amount = parseKinMoney(draft.amount, draft.currency);
+  if (!("money" in amount) || amount.money.minor <= 0) return refuse("amount");
+  const { currency } = amount.money;
+  const tax = draft.tax.trim() === "" ? null : parseKinMoney(draft.tax, currency);
+  if (tax !== null && (!("money" in tax) || tax.money.currency !== currency || tax.money.minor < 0))
+    return refuse("tax");
+  const number = blank(draft.number);
+  return {
+    ok: true,
+    entered: {
+      vendor,
+      date: draft.date.trim(),
+      amount: plainFigure(amount.money.minor, currency),
+      currency,
+      ...(tax === null || !("money" in tax) ? {} : { tax: plainFigure(tax.money.minor, currency) }),
+      ...(draft.category === "" ? {} : { category: draft.category }),
+      ...(number === null ? {} : { number: number.slice(0, 200) }),
+    },
+  };
+}
+
+/** The currencies a bill's form offers: the company's, and the one read off the bill. */
+export const kinBillCurrencies = (home: string, read?: string) =>
+  read === undefined || read === "" || read === home ? [home] : [home, read];

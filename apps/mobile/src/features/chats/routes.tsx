@@ -1,4 +1,5 @@
 import { KIN_WAITING_TITLE } from "@t3tools/client-runtime/kin/kinInboxModel";
+import { KIN_RULES_COPY } from "@t3tools/client-runtime/kin/kinRules";
 import { createNativeStackScreen } from "@react-navigation/native-stack";
 
 import { pageRoute, sheetRoute } from "../layout/route-options";
@@ -43,6 +44,7 @@ import { KinEntryEditScreen } from "./KinListEntryEdit";
 import { KinDatesScreen, KinListScreen } from "./KinListScreen";
 import { KinLeadScreen } from "./KinLeadScreen";
 import { KinMemoryScreen } from "./KinMemoryScreen";
+import { KinRulesScreen } from "./KinRulesScreen";
 import { KinRatesScreen } from "./KinMoneyEstimate";
 import { KinSubscriptionsScreen } from "./KinSubscriptions";
 import { KinMarketingListScreen } from "./KinMarketingListScreen";
@@ -56,7 +58,7 @@ import { KinCheckInFormScreen } from "./KinCheckIns";
 import { KinGoalFormScreen } from "./KinGoals";
 import { KinInviteScreen } from "./KinInviteScreen";
 import { KinReceiptApplyScreen, KinReceiptNewScreen } from "./KinInvoice";
-import { KinExpenseNewScreen, KinInvoiceNewScreen } from "./KinMoneyForms";
+import { KinBillFixScreen, KinExpenseNewScreen, KinInvoiceNewScreen } from "./KinMoneyForms";
 import { KinBillsAddScreen, KinBillsScreen } from "./KinBills";
 import { KinJoinScreen } from "./KinJoinScreen";
 import { KinBudgetScreen } from "./KinMoneyAnswers";
@@ -109,6 +111,11 @@ export const KIN_SCREENS = {
     linking: "kin/:environmentId/:orgId/memory",
     options: pageRoute({ title: "Memory" }),
   }),
+  KinRules: createNativeStackScreen({
+    screen: KinRulesScreen,
+    linking: "kin/:environmentId/:orgId/rules",
+    options: pageRoute({ title: KIN_RULES_COPY.title }),
+  }),
   KinWork: createNativeStackScreen({
     screen: KinWorkScreen,
     linking: "kin/:environmentId/:orgId/work",
@@ -148,6 +155,10 @@ export const KIN_SCREENS = {
   }),
   KinExpenseNew: createNativeStackScreen({
     screen: KinExpenseNewScreen,
+    options: sheetRoute({ detent: "full", android: "fullScreen" }),
+  }),
+  KinBillFix: createNativeStackScreen({
+    screen: KinBillFixScreen,
     options: sheetRoute({ detent: "full", android: "fullScreen" }),
   }),
   KinBillsAdd: createNativeStackScreen({

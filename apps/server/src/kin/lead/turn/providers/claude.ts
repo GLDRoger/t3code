@@ -3,6 +3,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 
 import * as ClaudeAdapterV2 from "../../../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { ServerSettingsService } from "../../../../serverSettings.ts";
@@ -12,6 +13,8 @@ import {
   sessionEnvironment,
   withConfinementHook,
 } from "../../../claudeConfinement.ts";
+import { cacheSessionsOf } from "../../../host/cacheSessions.ts";
+import { KinServer } from "../../../KinServer.ts";
 import { type KinSessionPlan, KinSessions } from "../session.ts";
 import * as SessionContext from "../sessionContext.ts";
 import type { KinProvider } from "./provider.ts";
@@ -100,29 +103,67 @@ const nativeTools = (plan: KinSessionPlan, search: boolean) => {
   }
 };
 
-const ownerContextHooks = (
+// Claude Code 2.1.330 spills long per-hook output to disk before joining SessionStart
+// contexts with a newline. Use existing line breaks, so the joined text is byte-identical.
+const instructionHookEntries = (text: string) => {
+  const entries: string[] = [];
+  let start = 0;
+  while (text.length - start > 4_000) {
+    const end = text.lastIndexOf("\n", start + 4_000);
+    if (end <= start) break; // A single over-limit line fails the rendered hook budget test.
+    entries.push(text.slice(start, end));
+    start = end + 1;
+  }
+  entries.push(text.slice(start));
+  return entries;
+};
+
+const sessionContextHooks = (
   hooks: NonNullable<Options["hooks"]>,
   prepared: () => ReturnType<SessionContext.KinSessionContext["Service"]["forThread"]>,
   take: () => string | undefined,
   logCompaction: (summaryLength: number) => Promise<void>,
+  leadingInstructions: string | undefined,
 ): NonNullable<Options["hooks"]> => {
   const append = (
     event: "SessionStart" | "UserPromptSubmit" | "PreCompact" | "PostCompact",
-    hook: HookCallback,
-  ): HookCallbackMatcher[] => [...(hooks[event] ?? []), { onFailure: "continue", hooks: [hook] }];
+    ...callbacks: ReadonlyArray<HookCallback>
+  ): HookCallbackMatcher[] => [
+    ...(hooks[event] ?? []),
+    { onFailure: "continue", hooks: [...callbacks] },
+  ];
+  const instructions =
+    leadingInstructions === undefined ? [] : instructionHookEntries(leadingInstructions);
+  const contextOutput = (additionalContext: string) => ({
+    hookSpecificOutput: { hookEventName: "SessionStart" as const, additionalContext },
+  });
   return {
     ...hooks,
-    SessionStart: append("SessionStart", async (input) => {
-      if (
-        input.hook_event_name !== "SessionStart" ||
-        (input.source !== "startup" && input.source !== "compact")
-      )
-        return {};
-      const standing = prepared()?.standing;
-      return standing
-        ? { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: standing } }
-        : {};
-    }),
+    SessionStart: append(
+      "SessionStart",
+      // Compaction and /clear both drop block 0, the only place these seats hold the rules.
+      ...instructions.map(
+        (entry): HookCallback =>
+          async (input) =>
+            input.hook_event_name === "SessionStart" &&
+            (input.source === "compact" || input.source === "clear")
+              ? contextOutput(entry)
+              : {},
+      ),
+      async (input) => {
+        if (
+          input.hook_event_name !== "SessionStart" ||
+          (input.source !== "startup" && input.source !== "compact")
+        )
+          return {};
+        const standing = prepared()?.standing;
+        return standing
+          ? contextOutput(
+              input.source === "compact" && instructions.length > 0 ? `\n${standing}` : standing,
+            )
+          : {};
+      },
+    ),
     UserPromptSubmit: append("UserPromptSubmit", async (input) => {
       if (input.hook_event_name !== "UserPromptSubmit") return {};
       const delta = take();
@@ -141,8 +182,8 @@ const ownerContextHooks = (
 
 /**
  * One Kin session on Claude: no settings file (memory might carry a `CLAUDE.md`, `.mcp.json` or
- * hooks; the user's settings carry plugins and env), only the owner's model credentials, Kin's
- * instructions as the whole system prompt, and a PreToolUse hook that asks the plan per call.
+ * hooks; the user's settings carry plugins and env), only the owner's model credentials, and a
+ * PreToolUse hook that asks the plan per call.
  */
 const apply = (
   options: Options,
@@ -153,6 +194,7 @@ const apply = (
     readonly environment: NodeJS.ProcessEnv;
     readonly context: SessionContext.KinSessionContext["Service"] | undefined;
     readonly logCompaction: (summaryLength: number) => Promise<void>;
+    readonly leadingInstructions: string | undefined;
   },
 ): Options => {
   // Narrow, never widen: a dream's `[]` stays `[]` whichever wrapper runs first.
@@ -163,6 +205,7 @@ const apply = (
   const tools = nativeTools(plan, loading.search === "true");
   const confined = plan.seat === "confined";
   const owner = plan.seat === "owner";
+  const conversational = owner || (confined && plan.abilities === "lookup");
   const hooks =
     session.hook === undefined ? undefined : withConfinementHook(options.hooks, session.hook);
   return {
@@ -170,7 +213,13 @@ const apply = (
     settingSources: [],
     ...(plan.instructions === undefined
       ? {}
-      : { systemPrompt: { type: "custom" as const, prompt: plan.instructions, snapshot: false } }),
+      : {
+          systemPrompt: {
+            type: "custom" as const,
+            // Empty custom text suppresses T3's default append without adding a Kin system block.
+            prompt: session.leadingInstructions === undefined ? plan.instructions.text : "",
+          },
+        }),
     ...(tools === undefined ? {} : { tools }),
     ...(confined
       ? {
@@ -199,12 +248,13 @@ const apply = (
       ? {}
       : {
           hooks:
-            plan.seat === "owner"
-              ? ownerContextHooks(
+            owner || session.leadingInstructions !== undefined
+              ? sessionContextHooks(
                   hooks,
-                  () => session.context?.forThread(plan.thread),
-                  () => session.context?.take(plan.thread),
+                  () => (owner ? session.context?.forThread(plan.thread) : undefined),
+                  () => (owner ? session.context?.take(plan.thread) : undefined),
                   session.logCompaction,
+                  session.leadingInstructions,
                 )
               : hooks,
         }),
@@ -236,7 +286,7 @@ const apply = (
           }),
       ENABLE_TOOL_SEARCH: loading.search,
       CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
-      ...(plan.seat === "owner" && environment.CLAUDE_CODE_PROMPT_CACHE_TTL === undefined
+      ...(conversational && environment.CLAUDE_CODE_PROMPT_CACHE_TTL === undefined
         ? { CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" }
         : {}),
       // Wait for Kin's tools before the first request; a different tool block misses the cache.
@@ -285,6 +335,11 @@ const decisionHook = (plan: KinSessionPlan): HookCallbackMatcher => ({
       if (kinTool && plan.seat !== "delegated") return {};
       const reason = await Effect.runPromise(plan.refusal);
       if (reason !== undefined) return refused(reason);
+      if (input.tool_name === "Read" && plan.fileRead !== undefined) {
+        const file = (input.tool_input as { file_path?: unknown } | undefined)?.file_path;
+        const marked = await Effect.runPromise(plan.fileRead(file));
+        return marked === undefined ? {} : refused(marked);
+      }
       if (!WEB_READS.has(input.tool_name)) return {};
       // What it reads is outside text: the turn is marked before the result reaches the model.
       const marked = await Effect.runPromise(plan.webRead(hostOf(input.tool_input)));
@@ -301,10 +356,12 @@ const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunn
       const sessions = yield* KinSessions;
       if (!sessions.enabled) return runner;
       const confiner = yield* makeConfiner();
+      const path = yield* Path.Path;
       const context = Option.getOrUndefined(
         yield* Effect.serviceOption(SessionContext.KinSessionContext),
       );
       const settings = yield* Effect.serviceOption(ServerSettingsService);
+      const cache = cacheSessionsOf(Option.getOrUndefined(yield* Effect.serviceOption(KinServer)));
       let reportedMissingContext = false;
       const runHook = Effect.runPromiseWith(yield* Effect.context<never>());
       return ClaudeAdapterV2.ClaudeAgentSdkQueryRunner.of({
@@ -337,23 +394,74 @@ const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunn
               yield* Effect.logError("Kin Claude owner seat is missing KinSessionContext");
             }
           }
-          return yield* runner.open({
-            ...input,
-            options: apply(input.options, plan, {
-              // The refresh already denies all tools; the normal policy hook could mark a wake-up.
-              hook: input.refresh ? undefined : decisionHook(plan),
-              auth: yield* confiner.ownerAuth(input.options.env),
-              environment,
-              context,
-              logCompaction: (summaryLength) =>
-                runHook(
-                  Effect.logDebug("kin.claude.compact_summary", {
-                    threadId: plan.thread,
-                    summaryLength,
-                  }),
-                ),
-            }),
+          const leadingInstructions =
+            plan.instructions?.placement === "leadingBlock" ? plan.instructions.text : undefined;
+          const options = apply(input.options, plan, {
+            // The refresh already denies all tools; the normal policy hook could mark a wake-up.
+            hook: input.refresh ? undefined : decisionHook(plan),
+            auth: yield* confiner.ownerAuth(input.options.env),
+            environment,
+            context,
+            leadingInstructions,
+            logCompaction: (summaryLength) =>
+              runHook(
+                Effect.logDebug("kin.claude.compact_summary", {
+                  threadId: plan.thread,
+                  summaryLength,
+                }),
+              ),
           });
+          if (
+            (plan.seat === "owner" || (plan.seat === "confined" && plan.abilities === "lookup")) &&
+            context !== undefined &&
+            !input.refresh
+          ) {
+            const home = options.env?.HOME ?? (yield* HostProcess.HomeDirectory);
+            const configured = options.env?.CLAUDE_CONFIG_DIR?.trim();
+            const root = configured
+              ? path.resolve(options.cwd ?? ".", configured)
+              : path.join(home, ".claude");
+            context.trackConfig(plan.thread, path.join(root, "projects"));
+          }
+          const ttl = options.env?.CLAUDE_CODE_PROMPT_CACHE_TTL;
+          const block =
+            leadingInstructions === undefined
+              ? undefined
+              : {
+                  type: "text" as const,
+                  text: leadingInstructions,
+                  cache_control: {
+                    type: "ephemeral" as const,
+                    ...(ttl === "5m" || ttl === "1h" ? { ttl } : {}),
+                  },
+                };
+          const query = yield* runner.open({
+            ...input,
+            options,
+            ...(block === undefined || input.refresh || options.resume !== undefined
+              ? {}
+              : { leadingCacheBlock: block }),
+          });
+          if (
+            cache === undefined ||
+            input.refresh ||
+            block === undefined ||
+            (plan.seat !== "owner" && plan.seat !== "confined") ||
+            Option.isNone(settings)
+          )
+            return query;
+          const host = yield* settings.value.getSettings.pipe(Effect.option);
+          if (Option.isNone(host)) return query;
+          return yield* cache.observeQuery(
+            {
+              options,
+              block,
+              threadId: plan.thread,
+              seat: plan.seat,
+            },
+            host.value,
+            query,
+          );
         }),
       });
     }),

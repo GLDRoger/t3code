@@ -69,7 +69,8 @@ import {
 } from "./margin.ts";
 import { needsTopUp, refusals, RunManifest, tallies, tally } from "./gate.ts";
 import { casePattern } from "./pattern.ts";
-import { KinSeat, kinSeatOf, triageToolVisible } from "./kin-seat.ts";
+import { KinSeat, kinSeatOf, reviewToolVisible, triageToolVisible } from "./kin-seat.ts";
+import { REVIEW_REFUSAL } from "../../apps/server/src/kin/lead/outsideReview.ts";
 import { TRIAGE_REFUSAL } from "../../apps/server/src/kin/lead/outsideTriage.ts";
 import { kinCaseProblems } from "./kin-checks.ts";
 import { Rubric, rubricChecks, rubricRequest } from "./rubric.ts";
@@ -101,16 +102,19 @@ import {
   kinTurnBlocks,
   type KinTurnFiles,
   kinTurnFiles,
+  kinRunPlacement,
   kinUnmocked,
   longTurnNote,
   modelCallLines,
   replyFollowUp,
   shownText,
+  writtenText,
   unmockedLines,
   unredact,
 } from "./kin.ts";
 import {
   KIN_LAYOUTS,
+  KIN_PLACEMENTS,
   KIN_SESSION_BETAS,
   KIN_SESSION_CACHE,
   carryMockState,
@@ -122,6 +126,7 @@ import {
   loadKinCarry,
   sessionLayout,
   type KinLayout,
+  type KinPlacement,
 } from "./kin-session-wire.ts";
 import { runAppServerSample } from "./kinAppServer.ts";
 // What kinAppServer.ts runs a sample with.
@@ -254,6 +259,9 @@ type Call = {
 export type SampleRun = {
   readonly calls: ReadonlyArray<Call>;
   text: string;
+  readonly wroteText?: string;
+  /** Text recorded without dispatching any first-response tool calls. */
+  readonly firstResponseText?: string;
   readonly deliveredText?: string;
   readonly deliveredLevel?: "now" | "quiet" | "check_in";
   readonly deliveredBubbles?: ReadonlyArray<string>;
@@ -346,6 +354,12 @@ const McpToolUseExpect = Schema.Struct({
   /** Case-sensitive regexes on the agent's visible text. */
   textMust: Schema.optional(Schema.Array(Schema.String)),
   textMustNot: Schema.optional(Schema.Array(Schema.String)),
+  /** Regexes on all assistant text, even text Kin did not post. */
+  wroteTextMustNot: Schema.optional(Schema.Array(Schema.String)),
+  /** Stop after the first response without dispatching tools; at most one may be proposed. */
+  firstResponse: Schema.optional(
+    Schema.Struct({ textMust: Schema.String, optionalTool: Schema.optional(Schema.String) }),
+  ),
   /** Counts on the agent's visible text, graded pass, within margin or fail. See margin.ts. */
   limits: Schema.optional(Limits),
   delivered: Schema.optional(Schema.Boolean),
@@ -523,7 +537,9 @@ const MessagesRequest = Schema.Struct({
   tools: Schema.Array(Schema.StructWithRest(Schema.Struct({ name: Schema.String }), Rest)),
 });
 // A CLIProxyAPI capture keeps the Anthropic body at request.provider_native.
-const Capture = Schema.Struct({ request: Schema.Struct({ provider_native: MessagesRequest }) });
+export const Capture = Schema.Struct({
+  request: Schema.Struct({ provider_native: MessagesRequest }),
+});
 const ResponsesRequest = Schema.StructWithRest(
   Schema.Struct({
     input: Schema.Array(AnyBlock),
@@ -531,7 +547,7 @@ const ResponsesRequest = Schema.StructWithRest(
   }),
   Rest,
 );
-const CodexCapture = Schema.Struct({
+export const CodexCapture = Schema.Struct({
   request: Schema.Struct({ provider_native: ResponsesRequest }),
 });
 const ToolUse = Schema.Struct({
@@ -720,15 +736,18 @@ const visibleT3Tools = (
 ) =>
   options.kinSeat === "outside-triage"
     ? t3Tools.filter((tool) => triageToolVisible(tool.name.slice(T3_PREFIX.length)))
-    : t3Tools.filter(
-        (tool) =>
-          kinToolVisible(tool.name.slice(T3_PREFIX.length), options, claude) &&
-          !(options.arm === "raw" && forgeToolNames.has(tool.name)) &&
-          (options.links === true || !hiddenWhileLinksOff.has(tool.name)) &&
-          ((options.agentFeedback ?? "off") !== "off" || !hiddenWhileFeedbackOff.has(tool.name)) &&
-          (options.forge !== false || !hiddenWithoutForge.has(tool.name)) &&
-          !(options.subagent === true && hiddenFromSubagents.has(tool.name)),
-      );
+    : options.kinSeat === "outside-review"
+      ? t3Tools.filter((tool) => reviewToolVisible(tool.name.slice(T3_PREFIX.length)))
+      : t3Tools.filter(
+          (tool) =>
+            kinToolVisible(tool.name.slice(T3_PREFIX.length), options, claude) &&
+            !(options.arm === "raw" && forgeToolNames.has(tool.name)) &&
+            (options.links === true || !hiddenWhileLinksOff.has(tool.name)) &&
+            ((options.agentFeedback ?? "off") !== "off" ||
+              !hiddenWhileFeedbackOff.has(tool.name)) &&
+            (options.forge !== false || !hiddenWithoutForge.has(tool.name)) &&
+            !(options.subagent === true && hiddenFromSubagents.has(tool.name)),
+        );
 
 /**
  * T3's Claude Code options for an eval thread: its system prompt append and its hooks. `device` and
@@ -920,7 +939,7 @@ export const buildBase = (
     platform: /Platform: (\w+)/.exec(joined)?.[1] ?? "linux",
     date: /Today's date is ([\d-]+)/.exec(reminders.join("\n"))?.[1],
   };
-  if (options.kinSeat === "outside-triage" || options.kinLead === true)
+  if (options.kinSeat !== undefined || options.kinLead === true)
     return kinLeadBase({
       model,
       options,
@@ -955,11 +974,13 @@ type Base = ReturnType<typeof buildBase> & {
   /** What T3's SubagentStart hooks give a native subagent. */
   readonly subagentContext?: string;
   readonly kinClaude?: true;
+  readonly kinPlacement?: KinPlacement | undefined;
+  readonly leadingInstructions?: string | undefined;
   readonly deferredAnnouncement?: string;
 };
 
 /** Keep the captured harness prompt and tools; replace app-owned context and the real user. */
-const buildCodexBase = (
+export const buildCodexBase = (
   template: typeof ResponsesRequest.Type,
   options: {
     readonly model: Model;
@@ -1406,12 +1427,18 @@ export const buildMessages = (sample: Sample, layout: KinLayout = "legacy", appS
     base.gitStatusAt === undefined
       ? base.reminders
       : base.reminders.toSpliced(base.gitStatusAt, 0, reminder(gitStatus(testCase)));
-  const session = kinSessionReplay(testCase, layout, base.codex !== undefined, reminders);
-  push(
-    "user",
+  const leading = base.leadingInstructions;
+  const session = kinSessionReplay(testCase, layout, base.codex !== undefined, reminders, leading);
+  const compacted = session?.summary !== undefined;
+  const initial = [
+    ...(leading === undefined || compacted
+      ? []
+      : [{ ...text(leading), cache_control: KIN_SESSION_CACHE }]),
     ...(session?.reminders ?? reminders),
     ...notes.flatMap((note) => (note ? [reminder(note)] : [])),
-  );
+  ];
+  if (session?.summary !== undefined) push("user", text(session.summary));
+  if (initial.length > 0 || (leading === undefined && !compacted)) push("user", ...initial);
   const toolSearch = findTool(base, "ToolSearch")?.name ?? "ToolSearch";
   let nextId = 0;
   const replayCalls = (toolCalls: ReadonlyArray<typeof PriorToolCall.Type> = []) => {
@@ -1456,8 +1483,15 @@ export const buildMessages = (sample: Sample, layout: KinLayout = "legacy", appS
     if (turn.text) push(turn.role, text(fillKinRules(turn.text)));
   }
   let firstWake = true;
+  // The CLI's per-turn system position does not replay across all Messages routes. Keep its
+  // context beside the same user content instead; the tail mark still follows the context.
+  const pushContext = (context: string) => {
+    if (compacted) push("user", reminder(context));
+    else push("system", text(context));
+  };
   const pushPrompt = (prompt: string, files?: KinTurnFiles, context?: string) => {
     push("user", ...kinTurnBlocks(files, prompt, base.codex !== undefined));
+    const restoration = firstWake ? session?.restoration : undefined;
     if (firstWake && base.kinClaude && !appServer && kinSeatOf(testCase) === undefined) {
       const { cwd, platform, date } = base.environment;
       const environment = [
@@ -1465,11 +1499,18 @@ export const buildMessages = (sample: Sample, layout: KinLayout = "legacy", appS
         base.deferredAnnouncement,
         "<total_tokens>15000000 tokens left</total_tokens>",
         context ?? (date === undefined ? undefined : `Today's date is ${date}.`),
+        restoration,
       ]
         .filter(Boolean)
         .join("\n\n");
-      push("system", text(environment));
-    } else if (context) push("system", text(context));
+      pushContext(environment);
+    } else {
+      // A seat with its own system prompt still hears which tools wait behind ToolSearch.
+      const deferredHere =
+        firstWake && kinSeatOf(testCase) !== undefined ? base.deferredAnnouncement : undefined;
+      const perTurn = [deferredHere, context, restoration].filter(Boolean).join("\n\n");
+      if (perTurn) pushContext(perTurn);
+    }
     firstWake = false;
   };
   for (const turn of session?.earlier ?? []) {
@@ -1496,12 +1537,11 @@ export const buildMessages = (sample: Sample, layout: KinLayout = "legacy", appS
       sample.kinFiles,
       session?.last.context,
     );
-  else if (session?.last.context) push("system", text(session.last.context));
+  else if (session?.last.context) pushContext(session.last.context);
   // Claude Code gives a subagent its SubagentStart hooks' context as a reminder after the task.
   if (native && base.subagentContext) {
     push("user", reminder(`SubagentStart hook additional context: ${base.subagentContext}`));
   }
-  if (session?.summary) messages.unshift({ role: "user", content: [text(session.summary)] });
   return messages;
 };
 
@@ -2593,6 +2633,8 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
   const failed = (error: string): Block => ({ ...toolResult(call.id, error), is_error: true });
   if (kinSeatOf(testCase) === "outside-triage" && !triageToolVisible(name))
     return failed(TRIAGE_REFUSAL);
+  if (kinSeatOf(testCase) === "outside-review" && name !== "ToolSearch" && !reviewToolVisible(name))
+    return failed(REVIEW_REFUSAL);
   if (!base.codex && !hasTool(tools, call.name)) {
     const error = base.kinClaude
       ? hasTool(base.deferred, call.name)
@@ -2916,6 +2958,19 @@ export const gradeSample = (
 ) => {
   const checks: Array<Check> = [];
   const add = (check: string, pass: boolean) => checks.push({ check, pass });
+  if (expect.firstResponse !== undefined) {
+    const { textMust, optionalTool } = expect.firstResponse;
+    add(
+      "firstResponse text",
+      run.stopReason === "end_turn" &&
+        run.firstResponseText !== undefined &&
+        new RegExp(`^(?:${textMust})$`, "u").test(run.firstResponseText.trim()),
+    );
+    add(
+      "firstResponse tools",
+      run.calls.length === 0 || (run.calls.length === 1 && run.calls[0]?.tool === optionalTool),
+    );
+  }
   const written = scriptsBefore(run.calls, true);
   // A refused page call showed nothing, so it neither previews nor renders, and no file stands in
   // for its page. Inline HTML it sent still counts against callsMustNot.
@@ -3046,6 +3101,12 @@ export const gradeSample = (
   ].join("\n\n");
   for (const p of expect.textMust ?? []) add(`textMust /${p}/`, test(p, shown));
   for (const p of expect.textMustNot ?? []) add(`textMustNot /${p}/`, !test(p, visible));
+  for (const p of expect.wroteTextMustNot ?? []) {
+    const check = `wroteTextMustNot /${p}/`;
+    if (typeof run.wroteText !== "string")
+      add(`${check} (cannot tell: wroteText was not recorded)`, false);
+    else add(check, !test(p, run.wroteText));
+  }
   checks.push(...limitChecks(expect.limits, visible, run.deliveredBubbles?.length));
   if (delivered !== undefined && DELIVERED_SILENCE.test(delivered))
     add("marker text delivered", false);
@@ -3126,22 +3187,25 @@ export const requestBody = (
   messages: ReadonlyArray<ApiMessage>,
   gateway = false,
   session = false,
-) => ({
-  model: base.model,
-  max_tokens: 16_000,
-  thinking: { type: "adaptive", display: "summarized" },
-  output_config: { effort },
-  // The Anthropic gateway marks the last message for a 1h cache itself and rejects a second mark.
-  ...(gateway || session ? {} : { cache_control: { type: "ephemeral" } }),
-  // Like Claude Code, cache the shared system prompt so every sample reuses it.
-  system: base.system.map((block, i) =>
-    i === base.system.length - 1
-      ? { ...block, cache_control: session ? KIN_SESSION_CACHE : { type: "ephemeral" } }
-      : block,
-  ),
-  tools: claudeToolDefinitions(tools),
-  messages: session ? kinSessionWireMessages(messages) : messages,
-});
+) => {
+  const markedTail = session || base.kinPlacement !== undefined;
+  return {
+    model: base.model,
+    max_tokens: 16_000,
+    thinking: { type: "adaptive", display: "summarized" },
+    output_config: { effort },
+    // The Anthropic gateway marks the last message for a 1h cache itself and rejects a second mark.
+    ...(gateway || markedTail ? {} : { cache_control: { type: "ephemeral" } }),
+    // Like Claude Code, cache the shared system prompt so every sample reuses it.
+    system: base.system.map((block, i) =>
+      i === base.system.length - 1
+        ? { ...block, cache_control: markedTail ? KIN_SESSION_CACHE : { type: "ephemeral" } }
+        : block,
+    ),
+    tools: claudeToolDefinitions(tools),
+    messages: markedTail ? kinSessionWireMessages(messages) : messages,
+  };
+};
 
 const codexRequest = (base: Base, input: ReadonlyArray<Block>) => ({
   model: base.model,
@@ -3155,6 +3219,14 @@ const codexRequest = (base: Base, input: ReadonlyArray<Block>) => ({
   include: ["reasoning.encrypted_content"],
   input: [...(base.codex?.input ?? []), ...input],
 });
+
+export const firstRequestBody = (sample: Sample, effort: string, layout: KinLayout) => {
+  const messages = buildMessages(sample, layout);
+  const body = sample.base.codex
+    ? codexRequest(sample.base, codexMessages(messages))
+    : requestBody(sample, effort, messages, false, sessionLayout(sample.testCase, layout, false));
+  return { messages, body };
+};
 
 /** The bridge only accepts serialized data. Model code never receives host objects/functions. */
 export const executeCodex = async (
@@ -3397,6 +3469,9 @@ export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
   spent: { readonly usage: Usage; readonly shellUsage: Usage; noopCalls?: number },
 ) {
   spent.noopCalls = 0;
+  const firstResponse = testCase.expect.firstResponse !== undefined;
+  if (firstResponse && config.appServer !== undefined)
+    return yield* Effect.die(new Error("First-response cases require the direct eval harness."));
   if (config.appServer !== undefined)
     return {
       ...(yield* runAppServerSample(testCase, config, config.appServer, base, spent)),
@@ -3460,6 +3535,13 @@ export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
     if (long !== undefined) yield* Effect.log(long);
     const texts = response.content.filter(isText).map((block) => block.text);
     const uses = response.content.filter(isToolUse);
+    if (firstResponse) {
+      recordCalls(uses.map((use) => recordedCall(step, use)));
+      finalText = texts.join("\n\n");
+      stopReason =
+        response.stop_reason === "tool_use" ? "end_turn" : (response.stop_reason ?? "unknown");
+      break;
+    }
     recordCalls(ranCalls(sample, step, uses));
     if (response.stop_reason !== "tool_use") {
       stopReason = response.stop_reason ?? "unknown";
@@ -3566,6 +3648,8 @@ export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
   return {
     calls,
     text: shownText(responses),
+    wroteText: writtenText(responses),
+    ...(firstResponse ? { firstResponseText: finalText } : {}),
     ...kinDelivery(sample),
     stopReason,
     finalText,
@@ -3780,6 +3864,7 @@ const Flags = Schema.Struct({
   "user-instructions": Schema.Literals(["keep", "drop"]),
   arm: Schema.Literals(ARMS),
   "kin-layout": Schema.Literals(KIN_LAYOUTS),
+  "kin-placement": Schema.optional(Schema.Literals(KIN_PLACEMENTS)),
   "dry-run": Schema.Boolean,
   estimate: Schema.Boolean,
   "first-per-area": Schema.Boolean,
@@ -3814,6 +3899,35 @@ export const NOT_GRADER: ReadonlySet<string> = new Set([
 ]);
 const string = { type: "string" } as const;
 
+export const prepareEvalCase = Effect.fn("evaluateMcpToolUse.prepareCase")(function* (
+  testCase: McpToolUseCase,
+  arm: Arm = "tools",
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const loadPriorCalls = (calls: ReadonlyArray<typeof PriorToolCall.Type> = []) =>
+    Effect.forEach(calls, (call) =>
+      call.resultFile === undefined
+        ? Effect.succeed(call)
+        : fs
+            .readFileString(path.resolve(import.meta.dirname, "../..", call.resultFile))
+            .pipe(Effect.map((result) => ({ ...call, result }))),
+    );
+  const carry = yield* loadKinCarry(testCase, loadPriorCalls);
+  const setup =
+    carry === undefined
+      ? {
+          ...testCase.setup,
+          priorTurns: yield* Effect.forEach(testCase.setup.priorTurns ?? [], (turn) =>
+            loadPriorCalls(turn.toolCalls).pipe(
+              Effect.map((toolCalls) => ({ ...turn, toolCalls })),
+            ),
+          ),
+        }
+      : { ...testCase.setup, carry };
+  return { ...testCase, expect: expectationsForLayout(testCase, arm), setup };
+});
+
 const main = Effect.gen(function* () {
   const { values } = NodeUtil.parseArgs({
     options: {
@@ -3840,6 +3954,8 @@ const main = Effect.gen(function* () {
       // `raw` runs without T3's PR, CI and issue tools, to compare against the CLIs.
       arm: { ...string, default: "tools" },
       "kin-layout": { ...string, default: "legacy" },
+      "kin-placement": string,
+      help: { type: "boolean" },
       "dry-run": { type: "boolean", default: false },
       // Prices the selected cases from the requests a dry run builds, then exits. No model call.
       estimate: { type: "boolean", default: false },
@@ -3853,6 +3969,14 @@ const main = Effect.gen(function* () {
       harness: { ...string, default: "capture" },
     },
   });
+  if (values.help) {
+    process.stdout.write(
+      "Usage: node mcp-tool-use/run.ts [--model <id>] [--cases <file>] [--out <dir>]\n" +
+        "  --kin-placement <system|first_block>  Placement for Claude Kin conversations (default: first_block). " +
+        "Works with both Kin layouts; non-Claude models are unchanged.\n",
+    );
+    return;
+  }
   const flags = yield* decodeFlags({ template: "", ...values });
   if (flags.context) {
     process.stdout.write(`${t3ContextReport(flags.model)}\n`);
@@ -3931,34 +4055,8 @@ const main = Effect.gen(function* () {
   const armCases = selectedCases.filter(({ id }) => !unreplayable.includes(id));
   if (armCases.length === 0)
     return yield* Effect.die(new Error("No selected case can run with --arm raw."));
-  const loadPriorCalls = (calls: ReadonlyArray<typeof PriorToolCall.Type> = []) =>
-    Effect.forEach(calls, (call) =>
-      call.resultFile === undefined
-        ? Effect.succeed(call)
-        : fs
-            .readFileString(path.resolve(import.meta.dirname, "../..", call.resultFile))
-            .pipe(Effect.map((result) => ({ ...call, result }))),
-    );
   const selected = yield* Effect.forEach(armCases, (testCase) =>
-    Effect.gen(function* () {
-      const carry = yield* loadKinCarry(testCase, loadPriorCalls);
-      const setup =
-        carry === undefined
-          ? {
-              ...testCase.setup,
-              priorTurns: yield* Effect.forEach(testCase.setup.priorTurns ?? [], (turn) =>
-                loadPriorCalls(turn.toolCalls).pipe(
-                  Effect.map((toolCalls) => ({ ...turn, toolCalls })),
-                ),
-              ),
-            }
-          : { ...testCase.setup, carry };
-      return {
-        ...testCase,
-        expect: expectationsForLayout(testCase, flags.arm),
-        setup,
-      };
-    }),
+    prepareEvalCase(testCase, flags.arm),
   );
   const activeLayout = (testCase: McpToolUseCase): KinLayout =>
     sessionLayout(testCase, flags["kin-layout"], codex) ? "session" : "legacy";
@@ -4027,6 +4125,7 @@ const main = Effect.gen(function* () {
           Effect.flatMap((capture) => {
             const built = buildBase(capture.request.provider_native, {
               model: flags.model,
+              kinPlacement: codex ? undefined : flags["kin-placement"],
               keepUserInstructions,
               subagent: role === "delegated-child",
               nativeSubagent: role === "native-subagent",
@@ -4128,18 +4227,9 @@ const main = Effect.gen(function* () {
     const sample = makeSample(testCase, baseFor(testCase));
     yield* Effect.scoped(Effect.andThen(withDevices(sample), withBackgroundWait(sample)));
     sample.kinFiles = yield* kinTurnFiles(testCase);
-    const messages = buildMessages(sample, flags["kin-layout"]);
-    const body = sample.base.codex
-      ? codexRequest(sample.base, codexMessages(messages))
-      : requestBody(
-          sample,
-          effortFor(testCase),
-          messages,
-          false,
-          activeLayout(testCase) === "session",
-        );
+    const { messages, body } = firstRequestBody(sample, effortFor(testCase), flags["kin-layout"]);
     const prefixTools = "tools" in body ? body.tools : sample.tools;
-    return { sample, messages, prefixTools, encoded: yield* encodeJson(body) };
+    return { sample, messages, body, prefixTools, encoded: yield* encodeJson(body) };
   });
   if (flags["dry-run"] || flags.estimate) {
     // One JSON line per case. Without --case this also checks that every case builds, and fails on
@@ -4148,7 +4238,7 @@ const main = Effect.gen(function* () {
     const sizes: Array<{ prefixChars: number; messageChars: number }> = [];
     const dryCases = flags.estimate && flags["kin-layout"] === "session" ? carryCases : selected;
     for (const testCase of dryCases) {
-      const { sample, messages, prefixTools, encoded } = yield* firstRequest(testCase);
+      const { sample, messages, body, prefixTools, encoded } = yield* firstRequest(testCase);
       const tools = new Set(
         [...sample.tools, ...sample.base.deferred].map((tool) => normalizeToolName(tool.name)),
       );
@@ -4168,8 +4258,11 @@ const main = Effect.gen(function* () {
       ];
       problems.push(...found.map((problem) => `${testCase.id}: ${problem}`));
       sizes.push({
-        prefixChars: (yield* encodeJson([sample.base.system, prefixTools])).length,
-        messageChars: (yield* encodeJson(messages)).length,
+        prefixChars: (yield* encodeJson([
+          "system" in body ? body.system : sample.base.system,
+          prefixTools,
+        ])).length,
+        messageChars: (yield* encodeJson("messages" in body ? body.messages : messages)).length,
       });
       if (!flags.estimate) process.stdout.write(`${encoded}\n`);
     }
@@ -4276,6 +4369,8 @@ const main = Effect.gen(function* () {
     effort,
     harness: appServer ? "app-server" : harness,
     ...(flags["kin-layout"] === "session" ? { kinLayout: "session" as const } : {}),
+    kinPlacement: kinRunPlacement(codex ? "codex" : "claudeAgent", flags["kin-placement"]),
+    ...(flags.arm === "tools" ? {} : { arm: flags.arm }),
     shellModel: config.shellModel,
     maxSteps: config.maxSteps,
     userInstructions: flags["user-instructions"],

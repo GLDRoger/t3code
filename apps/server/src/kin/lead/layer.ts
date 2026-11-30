@@ -8,7 +8,9 @@ import * as ScheduledTasks from "../triggers/scheduledTasks.ts";
 import * as KinSchedules from "../triggers/kinSchedules.ts";
 import * as Watchdogs from "../triggers/watchdogs.ts";
 import * as HostBackupCheck from "../host/backupCheck.ts";
+import * as CacheDaily from "../host/cacheDaily.ts";
 import * as RunningSpend from "../host/runningSpend.ts";
+import * as SessionUpkeep from "../host/sessionUpkeep.ts";
 import * as OfflineCatchUp from "../host/offlineCatchUp.ts";
 import * as GithubReaders from "../triggers/githubReaders.ts";
 import { KinDeferralGithubReader } from "../triggers/deferralGithub.ts";
@@ -123,6 +125,8 @@ const routineRuntime = Layer.mergeAll(
   Watchdogs.layer,
   HostBackupCheck.layer,
   RunningSpend.layer,
+  CacheDaily.jobLayer,
+  SessionUpkeep.layer,
   KinPulse.layer,
   ArrivalFeed.liveLayer,
   KinWatchRounds.layer,
@@ -205,7 +209,7 @@ const memorySync = Effect.fn("KinMemory.syncDue")(function* (
       ({ orgId }) =>
         memory.syncCheckout(orgId).pipe(
           Effect.catchCause((cause) =>
-            Effect.logWarning("Kin memory sync failed; the next wake-up re-checks", {
+            Effect.logWarning("Kin memory sync failed", {
               orgId,
               cause: Cause.pretty(cause),
             }),
@@ -293,6 +297,8 @@ const runner = Layer.effectDiscard(
         retire: writer.value.retire,
         restore: writer.value.restore,
         recordDecision: writer.value.recordDecision,
+        readRulesBook: writer.value.readRulesBook,
+        saveRulesBook: writer.value.saveRulesBook,
         items: (orgId) => memory.items(orgId),
         snapshot: (orgId) => memory.snapshotItems(orgId),
       });

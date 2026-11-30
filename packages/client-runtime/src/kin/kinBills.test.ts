@@ -1,5 +1,7 @@
 // @effect-diagnostics globalDate:off - Fixtures read a batch's day against a fixed now.
 import {
+  KinBillsKeepReadChanged,
+  KinChatError,
   parseKinMoney,
   type KinAttachment,
   type KinBillBatchSummary,
@@ -8,14 +10,26 @@ import {
   type KinRecordKey,
   type KinWidget,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   KIN_BILLS,
   kinBillBatchCardView,
   kinBillBatchSentence,
+  kinBillCardButtons,
+  kinBillCardKeep,
+  kinBillReader,
   kinBillExpenseStart,
   kinBillFileRefusal,
+  kinBillFixFirstNeed,
+  kinBillFixInput,
+  kinBillFixNeeds,
+  kinBillFixStart,
+  kinBillFixStillNeeded,
+  kinBillName,
+  kinBillsUnreadAgain,
   kinBillReviewCounts,
   kinBillRowView,
   kinBillRowViews,
@@ -118,6 +132,35 @@ describe("a bill on the review list", () => {
       }),
     );
     expect([kind.label, kind.actions]).toEqual(["Couldn't read this one", ["byHand", "dismiss"]]);
+    // Anything read at all is fixed in place, with what was read; by hand is for a blank read.
+    const partly: ReadonlyArray<[Partial<KinBillRow>, ReadonlyArray<string>]> = [
+      [
+        { problem: "Couldn't read: date", read: { vendor: "Harbor Cafe", amount: "1200" } },
+        ["fix", "readAgain", "dismiss"],
+      ],
+      [
+        { problem: "Finance: The photo is blurred.", read: { number: "HC-12" } },
+        ["fix", "readAgain", "dismiss"],
+      ],
+      [
+        {
+          problem: "The amount is far above the rest of Expenses: check it.",
+          readClean: true,
+          check: "amount",
+          read: { vendor: "Harbor Cafe", amount: "120000", currency: "INR", date: "2026-11-06" },
+        },
+        ["fix", "dismiss"],
+      ],
+      [
+        { problem: "Couldn't read: amount", read: { vendor: "  " } },
+        ["byHand", "readAgain", "dismiss"],
+      ],
+    ];
+    for (const [overrides, actions] of partly)
+      expect(
+        kinBillRowView(row({ state: "unreadable", expense: undefined, ...overrides })).actions,
+      ).toEqual(actions);
+    expect(KIN_BILLS.action.fix).toBe("Fix and keep");
     expect(kinBillRowView(row({ state: "unreadable", problem: "It is for 0" })).problem).toBe(
       "It is for 0",
     );
@@ -157,6 +200,16 @@ describe("a bill on the review list", () => {
     expect(money({ amount: "1200.50", currency: "PKR" })).toEqual(["1200.50 PKR", null]);
     expect(money({ amount: "€20", currency: "INR" })).toEqual(["€20 INR", null]);
     expect(money({ amount: "  " })).toEqual([null, null]);
+    // Kin took the company's currency where none was printed: said beside the figures.
+    expect(view.currencyNote).toBeNull();
+    expect(
+      kinBillRowView(row({ read: { amount: "800", currency: "INR", currencyAssumed: true } }))
+        .currencyNote,
+    ).toBe("No currency printed: read as INR");
+    expect(
+      kinBillRowView(row({ read: { amount: "12", currency: "AED", currencyAssumed: true } }))
+        .currencyNote,
+    ).toBe("No currency printed: read as AED");
   });
 
   it("shows a kept or dropped bill as its expense stands, and one still to keep as read", () => {
@@ -219,8 +272,8 @@ describe("a bill on the review list", () => {
     const view = kinBillRowView(row(dateOnly));
     expect([view.label, view.problem, view.actions]).toEqual([
       "Needs its date",
-      "Every other figure was read: enter the date by hand, or read it again.",
-      ["byHand", "readAgain", "dismiss"],
+      "Every other figure was read: fix the date and keep it, or read it again.",
+      ["fix", "readAgain", "dismiss"],
     ]);
     expect(view.accessibilityLabel).not.toContain("Couldn't read");
     // The reading agent's own words about it stay whole.
@@ -299,14 +352,27 @@ describe("telling bills on one review apart", () => {
       mail: { from: "billing@inkspot.example", receivedAt: "2026-11-27T08:00:00.000Z" },
     });
 
-  it("names each by vendor and amount once read, else by its number in the batch", () => {
-    const names = kinBillRowViews([
+  it("names each by vendor and amount once read, else as the host names it, else by its number", () => {
+    const views = kinBillRowViews([
       mailed(1, { vendor: "Inkspot Cloud", amount: "49", currency: "USD" }),
       mailed(2, { vendor: "Inkspot Cloud", amount: "120", currency: "USD" }),
       mailed(3, {}),
       mailed(4, { vendor: "Inkspot Cloud" }),
-    ]).map((view) => view.name);
-    expect(names).toEqual(["Inkspot Cloud, $49.00", "Inkspot Cloud, $120.00", "Bill 3", "Bill 4"]);
+      { ...mailed(5, {}), name: "Photo 3 · bill 2 of 3" },
+    ]);
+    expect(views.map((view) => view.name)).toEqual([
+      "Inkspot Cloud, $49.00",
+      "Inkspot Cloud, $120.00",
+      "Bill 3",
+      "Bill 4",
+      "Photo 3 · bill 2 of 3",
+    ]);
+    // Read aloud and on its receipt line by the host's name, else the file's.
+    expect(views.map((view) => kinBillName(view.row))).toEqual([
+      ...Array(4).fill("Mail from billing@inkspot.example, 27 Nov.txt"),
+      "Photo 3 · bill 2 of 3",
+    ]);
+    expect(views[4]!.accessibilityLabel.startsWith("Photo 3 · bill 2 of 3. ")).toBe(true);
   });
 
   it("adds the number when two read the same", () => {
@@ -708,6 +774,46 @@ describe("a batch", () => {
     });
   });
 
+  it("counts only bills whose read has landed, and says what is still being read apart", () => {
+    const counts = (states: Partial<KinBillBatchSummary["states"]>) => ({
+      reading: 0,
+      read: 0,
+      kept: 0,
+      dropped: 0,
+      duplicate: 0,
+      unreadable: 0,
+      ...states,
+    });
+    // From the first second: nothing read yet is no bill count at all.
+    expect(kinBillBatchSentence(counts({ reading: 17 }), 17)).toBe("17 being read.");
+    // A photo cut into pieces grows what is being read; the bills counted only ever grow.
+    expect(kinBillBatchSentence(counts({ reading: 35, unreadable: 1 }), 36)).toBe(
+      "1 bill so far: 1 couldn't be read. 35 more being read.",
+    );
+    expect(kinBillBatchSentence(counts({ reading: 4, read: 6, unreadable: 37 }), 47)).toBe(
+      "43 bills so far: 6 to keep, 37 couldn't be read. 4 more being read.",
+    );
+    expect(kinBillBatchSentence(counts({ read: 10, unreadable: 37 }), 47)).toBe(
+      "47 bills: 10 to keep, 37 couldn't be read.",
+    );
+  });
+
+  it("offers to read again every bill that reading again can change", () => {
+    const unread = (n: number, overrides: Partial<KinBillRow> = {}) =>
+      row({ sha256: SHA(n), state: "unreadable", expense: undefined, ...overrides });
+    const views = kinBillRowViews([
+      unread(1, { problem: "Finance: The photo is blurred." }),
+      unread(2, { problem: "Couldn't read: date", read: { vendor: "Harbor Cafe" } }),
+      unread(3, { problem: "The date is after today: check it.", readClean: true, check: "date" }),
+      unread(4, { problem: "Kin can't read this kind of photo.", wrongKind: true }),
+      row({ sha256: SHA(5) }),
+      row({ sha256: SHA(6), state: "reading", expense: undefined }),
+    ]);
+    expect(kinBillsUnreadAgain(views).map((view) => view.key)).toEqual([SHA(1), SHA(2)]);
+    expect(KIN_BILLS.readUnreadAgain(2)).toBe("Read the 2 unread again");
+    expect(KIN_BILLS.readUnreadAgain(1)).toBe("Read the unread one again");
+  });
+
   it("says how many Keep all kept, and why each other one wasn't", () => {
     expect(kinBillsKeptAll({ kept: ["EXP-1", "EXP-2"], skipped: [] }).said).toBe(
       "Kept 2 expenses.",
@@ -750,6 +856,11 @@ describe("a batch", () => {
       text: "Reading 12 bills: 4 done.",
       reading: true,
       progress: "4 of 12",
+      // An older host draws none of these: the card is its sentence and Review.
+      totals: [],
+      needs: [],
+      needsMore: null,
+      keepable: null,
     });
     expect(kinBillBatchCardView(card({ status: "done", done: 12 }))?.progress).toBeNull();
     // Held by the reader's daily limit: the host's sentence says so, and no count looks alive.
@@ -765,6 +876,142 @@ describe("a batch", () => {
   });
 });
 
+const KEEPABLE = { count: 41, revision: "0123456789abcdef01234567" };
+const doneCard = (state: Record<string, unknown> = {}) =>
+  ({
+    orgId: "org",
+    type: "bill_batch",
+    state: {
+      text: "48 bills from 17 photos: 41 read cleanly, 7 need you.",
+      batchId: "b-1",
+      status: "done",
+      total: 17,
+      done: 17,
+      counts: { read: 41, duplicate: 1, unreadable: 6, already: 0 },
+      addedBy: "p-rhea",
+      totals: [
+        {
+          currency: "INR",
+          categories: [
+            { category: "Meals", amount: "4320" },
+            { category: "Travel", amount: "1150.50" },
+            { category: "No category", amount: "300" },
+          ],
+        },
+        { currency: "USD", categories: [{ category: "Software", amount: "49.00" }] },
+      ],
+      needs: [
+        { name: "Photo 3, bill 2", reason: "no date printed." },
+        { name: "Photo 7, bill 1", reason: "two different totals." },
+      ],
+      needsMore: 2,
+      keepable: KEEPABLE,
+      ...state,
+    },
+  }) as unknown as KinWidget;
+
+describe("the bills card in chat", () => {
+  it("says the host's totals per currency, its needs by name, and what is left for Review", () => {
+    const view = kinBillBatchCardView(doneCard());
+    expect(view).toMatchObject({
+      text: "48 bills from 17 photos: 41 read cleanly, 7 need you.",
+      totals: ["Meals ₹4,320 · Travel ₹1,150.50 · No category ₹300", "Software $49"],
+      needs: ["Photo 3, bill 2: no date printed.", "Photo 7, bill 1: two different totals."],
+      needsMore: "And 2 more in Review.",
+      keepable: KEEPABLE,
+    });
+    expect(kinBillBatchCardView(doneCard({ needsMore: 1 }))?.needsMore).toBe(
+      "And 1 more in Review.",
+    );
+    expect(kinBillBatchCardView(doneCard({ needsMore: 0 }))?.needsMore).toBeNull();
+    // A refund leaves a category below zero; a figure that won't read stays as sent.
+    expect(
+      kinBillBatchCardView(
+        doneCard({
+          totals: [{ currency: "EUR", categories: [{ category: "Office", amount: "-12.5" }] }],
+        }),
+      )?.totals,
+    ).toEqual(["Office −€12.50"]);
+  });
+
+  it("offers Keep to the owners while it can, and Review to them always", () => {
+    const owner = { ownerLevel: true, canKeep: true };
+    const view = (state: Record<string, unknown> = {}) => kinBillBatchCardView(doneCard(state))!;
+    expect(kinBillCardButtons(view(), owner)).toEqual({
+      keep: "Keep all 41 that read cleanly",
+      review: true,
+    });
+    expect(kinBillCardButtons(view({ keepable: { ...KEEPABLE, count: 1 } }), owner).keep).toBe(
+      "Keep 1 that read cleanly",
+    );
+    // Nothing clean, still reading, or drawn by an older host: Review alone.
+    for (const state of [
+      { keepable: { ...KEEPABLE, count: 0 } },
+      { status: "reading" },
+      { keepable: undefined },
+    ])
+      expect(kinBillCardButtons(view(state), owner)).toEqual({ keep: null, review: true });
+    // A device that may not keep, and a teammate: no Keep; a teammate no Review either.
+    expect(kinBillCardButtons(view(), { ownerLevel: true, canKeep: false }).keep).toBeNull();
+    expect(kinBillCardButtons(view(), { ownerLevel: false, canKeep: true })).toEqual({
+      keep: null,
+      review: false,
+    });
+  });
+
+  it("says the card is stale by the host's tag, and any other failure in the usual words", async () => {
+    const failing = (error: unknown) => async () => AsyncResult.failure(Cause.fail(error)) as never;
+    expect(
+      await kinBillCardKeep({
+        online: () => true,
+        send: failing(new KinBillsKeepReadChanged({ message: "changed" })),
+      }),
+    ).toEqual({ _tag: "stale", text: KIN_BILLS.card.stale });
+    expect(KIN_BILLS.card.stale).toBe("These bills changed since this card was drawn: look again.");
+    // The words alone are not the tag.
+    expect(
+      await kinBillCardKeep({
+        online: () => true,
+        send: failing(
+          new KinChatError({
+            reason: "not_allowed",
+            message: "These bills changed since this card was drawn: look again.",
+          }),
+        ),
+      }),
+    ).toMatchObject({ _tag: "failed" });
+    expect(
+      await kinBillCardKeep({ online: () => false, send: failing(new Error("never sent")) }),
+    ).toMatchObject({ _tag: "failed", text: expect.stringMatching(/./) });
+    expect(
+      await kinBillCardKeep({
+        online: () => true,
+        send: async () => AsyncResult.success({ kept: [], skipped: [] }) as never,
+      }),
+    ).toEqual({ _tag: "kept" });
+  });
+});
+
+describe("where bills are added", () => {
+  it("goes to the agent that reads them, as the host picks it", () => {
+    const lead = (agentId: string, domain: string, retired?: string) => ({
+      agentId,
+      name: agentId,
+      domain,
+      ...(retired === undefined ? {} : { retired }),
+    });
+    const sales = lead("Harbor Sales", "growth");
+    const chief = lead("Chief of staff", "chief-of-staff");
+    const finance = lead("Books", "finance");
+    expect(kinBillReader([sales, chief, finance])).toBe(finance);
+    // No Finance: the Chief of staff, never an agent whose name only sounds like money.
+    expect(kinBillReader([lead("Money matters", "growth"), chief])).toBe(chief);
+    expect(kinBillReader([lead("Books", "finance", "2026-11-01"), sales, chief])).toBe(chief);
+    expect(kinBillReader([sales])).toBe(sales);
+    expect(kinBillReader([])).toBeNull();
+  });
+});
+
 describe("a bill typed by hand", () => {
   it("starts the form with its file and what was read, an amount only in the home currency", () => {
     const unread = row({
@@ -773,19 +1020,110 @@ describe("a bill typed by hand", () => {
     });
     expect(kinBillExpenseStart(unread, "INR", ["software", "travel"])).toEqual({
       receipt: "kin-chat-1",
+      title: "Sample Cloud",
       vendor: "Sample Cloud",
       paidOn: "2026-11-02",
+      // No currency read: the amount comes in, in the company's, for the person to change.
+      amount: "49.00",
+      currency: "INR",
       category: "software",
     });
     const home = row({ read: { amount: "2350.75", currency: "INR" } });
     const start = kinBillExpenseStart(home, "INR", []);
-    expect(start).toEqual({ receipt: "kin-chat-1", amount: "2350.75" });
-    // The form reads the plain number back in the company's currency.
-    expect(parseKinMoney(start.amount ?? "", "INR")).toEqual({
+    expect(start).toEqual({ receipt: "kin-chat-1", amount: "2350.75", currency: "INR" });
+    // The form reads the plain number back in the currency it starts with.
+    expect(parseKinMoney(start.amount ?? "", start.currency ?? "INR")).toEqual({
       money: { minor: 235075, currency: "INR" },
     });
+    // An amount in another currency comes in too, with its currency picked.
     expect(
       kinBillExpenseStart(row({ read: { amount: "1200.50", currency: "CAD" } }), "INR", []),
-    ).toEqual({ receipt: "kin-chat-1" });
+    ).toEqual({ receipt: "kin-chat-1", amount: "1200.50", currency: "CAD" });
+  });
+});
+
+describe("a bill not read cleanly, fixed and kept", () => {
+  const partly = row({
+    state: "unreadable",
+    expense: undefined,
+    problem: "Couldn't read: date",
+    read: {
+      vendor: "Harbor Cafe",
+      amount: "1200",
+      currency: "USD",
+      tax: "60",
+      category: "Meals",
+      number: "HC-12",
+    },
+  });
+
+  it("starts with every figure read, the missing ones marked as needed", () => {
+    const draft = kinBillFixStart(partly, "INR", ["meals", "travel"]);
+    expect(draft).toEqual({
+      vendor: "Harbor Cafe",
+      date: "",
+      amount: "1200",
+      currency: "USD",
+      tax: "60",
+      category: "meals",
+      number: "HC-12",
+    });
+    expect(kinBillFixNeeds(draft)).toEqual(["date"]);
+    // Nothing read for the currency: the company's own.
+    const blank = kinBillFixStart(row({ state: "unreadable", read: {} }), "INR", []);
+    expect([blank.currency, kinBillFixNeeds(blank)]).toEqual(["INR", ["vendor", "date", "amount"]]);
+  });
+
+  it("names what is still needed in one line, and opens on the first of it", () => {
+    const draft = kinBillFixStart(partly, "INR", []);
+    expect(
+      [[], ["date"], ["date", "amount"], ["vendor", "date", "amount"]].map((needs) =>
+        kinBillFixStillNeeded(needs as ReturnType<typeof kinBillFixNeeds>),
+      ),
+    ).toEqual([
+      null,
+      "Still needed: date.",
+      "Still needed: date and amount.",
+      "Still needed: who was paid, date and amount.",
+    ]);
+    expect(kinBillFixFirstNeed(draft)).toBe("date");
+    expect(kinBillFixFirstNeed({ ...draft, vendor: " ", amount: "" })).toBe("vendor");
+    expect(kinBillFixFirstNeed({ ...draft, date: "2026-11-06" })).toBeNull();
+  });
+
+  it("keeps only once every needed figure is in, each as plain figures in its currency", () => {
+    const draft = kinBillFixStart(partly, "INR", ["meals"]);
+    expect(kinBillFixInput(draft)).toEqual({
+      ok: false,
+      field: "date",
+      problem: "Enter the date.",
+    });
+    expect(kinBillFixInput({ ...draft, date: "2026-11-06", amount: "0" })).toEqual({
+      ok: false,
+      field: "amount",
+      problem: "Enter the amount.",
+    });
+    expect(kinBillFixInput({ ...draft, date: "2026-11-06", tax: "some" })).toEqual({
+      ok: false,
+      field: "tax",
+      problem: "The tax isn't a valid amount.",
+    });
+    expect(
+      kinBillFixInput({ ...draft, date: "2026-11-06", amount: "1,250.5", number: " ", tax: "" }),
+    ).toEqual({
+      ok: true,
+      entered: {
+        vendor: "Harbor Cafe",
+        date: "2026-11-06",
+        amount: "1250.50",
+        currency: "USD",
+        category: "meals",
+      },
+    });
+    // A code typed with the amount names its own currency.
+    expect(kinBillFixInput({ ...draft, date: "2026-11-06", amount: "JPY 1200" })).toMatchObject({
+      ok: true,
+      entered: { amount: "1200", currency: "JPY", tax: "60" },
+    });
   });
 });

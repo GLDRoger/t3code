@@ -253,10 +253,7 @@ export const turnAsker = Effect.fn("KinAudience.turnAsker")(function* (turn: Tur
   return askers.length === 1 ? (askers[0] ?? null) : null;
 });
 
-/**
- * Whether the lead's owner alone is behind the turn: then it runs on the lead's one owner thread.
- * A co-owner's owner-tier turn runs on its chat's own, so the owner's chats stay his.
- */
+/** Whether anyone besides the lead's owner reads or asks, including in the source chat. */
 export const ownerAlone = Effect.fn("KinAudience.ownerAlone")(function* (turn: Turn) {
   const behind = yield* peopleBehind(turn);
   if (behind === undefined) return false;
@@ -498,7 +495,8 @@ export const OTHERS_CHAT = "You read only chats everyone you are working for her
 export const AUDIENCE_MOVED =
   "Someone else joined this chat while you were working, so nothing was sent.";
 /** The one line a tool refused in a chat other people can read answers with. */
-export const SHARED_REFUSAL = "I can't do that in a chat other people can read.";
+export const SHARED_REFUSAL =
+  "Nothing was done or saved: other people read this chat, and this needs a chat only the owner and co-owners read.";
 /** Why a full session's hook refused a shell, edit, web or sub-agent call: the model reads it. */
 export const SESSION_REFUSAL = {
   shared:

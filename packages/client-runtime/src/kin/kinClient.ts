@@ -26,6 +26,7 @@ import {
   type KinDocsSubscribeInput,
   type KinBudgetGetInput,
   type KinHostInput,
+  type KinCacheDailyInput,
   type KinOrgGetInput,
   type KinGoalsInput,
   type KinNumbersDefinitionsInput,
@@ -37,6 +38,7 @@ import {
   type KinOpenSubscribeInput,
   type KinPulseSubscribeInput,
   type KinMemoryListInput,
+  type KinMemoryReadRulesInput,
   type KinPeopleListInput,
   type KinPeopleListDevicesInput,
   type KinAgentDefaultsInput,
@@ -88,6 +90,7 @@ import {
   refreshKinAccessMe,
   retryKinAccess,
 } from "./kinAccess.ts";
+import { previousKinDay } from "./kinCacheDaily.ts";
 import { KIN_DOCS_LABEL, kinDocsLiveStream } from "./kinDocsStream.ts";
 import { KIN_LIST_ACCEPT } from "./kinLists.ts";
 import { kinReachPairKey } from "./kinReach.ts";
@@ -311,6 +314,11 @@ export function makeKinClient<R, ER>(
     tag: "kin.memory.list",
   });
   const readMemory = kinGuardedRead(memoryRead);
+  const rulesRead = createKinRpcCommand(runtime, {
+    label: "kin:memory:rules:read",
+    tag: "kin.memory.readRules",
+  });
+  const readRules = kinGuardedRead(rulesRead);
   const budgetRead = createKinRpcCommand(runtime, {
     label: "kin:budget:read",
     tag: "kin.budget.get",
@@ -319,6 +327,11 @@ export function makeKinClient<R, ER>(
   const readHostStatus = kinGuardedRead(
     createKinRpcCommand(runtime, { label: "kin:host:status:read", tag: "kin.host.status" }),
   );
+  const cacheDaily = createKinRpcCommand(runtime, {
+    label: "kin:host:cache-daily",
+    tag: "kin.host.cacheDaily",
+  });
+  const readCacheDaily = kinGuardedRead(cacheDaily);
   const orgStateRead = createKinRpcCommand(runtime, {
     label: "kin:org:read",
     tag: "kin.org.get",
@@ -1141,7 +1154,7 @@ export function makeKinClient<R, ER>(
       tag: KIN_PEOPLE_WS_METHODS.peopleSetPlaces,
       concurrency: { mode: "singleFlight", key: ({ input }) => input.personId },
     }),
-    /** A person's own GitHub username, or a teammate's for the owner level; null clears it. */
+    /** A GitHub username, set by the owner level; null clears it, which anyone may do for their own. */
     personSetGithubLogin: createKinRpcCommand(runtime, {
       label: "kin:person:set-github-login",
       tag: KIN_PEOPLE_WS_METHODS.peopleSetGithubLogin,
@@ -1381,6 +1394,21 @@ export function makeKinClient<R, ER>(
       tag: "kin.memory.setTeamMemory",
       concurrency: { mode: "singleFlight", key: ({ input }) => input.orgId },
     }),
+    /** The standing rules every agent follows; the owner's alone, to read and to change. */
+    memoryRules: createKinQueryAtomFamily(runtime, {
+      label: "kin:memory:rules",
+      execute: Effect.fn("KinClient.memoryRules")(function* (input: KinMemoryReadRulesInput) {
+        return yield* readRules(input);
+      }),
+      staleTimeMs: 30_000,
+      refreshTrigger: kinRefreshOn("memory"),
+    }),
+    /** Saves over the revision the owner opened; its `permissionAtom` gates the page and its way in. */
+    memorySaveRules: createKinRpcCommand(runtime, {
+      label: "kin:memory:rules:save",
+      tag: "kin.memory.saveRules",
+      concurrency: { mode: "singleFlight", key: ({ input }) => input.orgId },
+    }),
     /** The owner's daily limit. The host announces no change to it, so a set re-reads it here. */
     /** What needs attention, handled ones included; read again whenever the host's facts move. */
     attention: createKinQueryAtomFamily(runtime, {
@@ -1530,6 +1558,19 @@ export function makeKinClient<R, ER>(
       }),
       staleTimeMs: 30_000,
       refreshTrigger: kinRefreshOn("budget"),
+    }),
+    /** Its `permissionAtom` is whether Usage shows Kin's cache line: the owner, with Usage's grant. */
+    cacheDaily,
+    /** The owner's day (today when omitted) and the complete day before it, for Usage's cache line. */
+    cacheDays: createEnvironmentQueryAtomFamily(runtime, {
+      label: "kin:host:cache-days",
+      execute: Effect.fn("KinClient.cacheDays")(function* (input: KinCacheDailyInput) {
+        const day = yield* readCacheDaily(input);
+        const before = yield* readCacheDaily({ localDate: previousKinDay(day.localDate) });
+        return { day, before };
+      }),
+      // Read again on each visit; the page's refresh reads it again too.
+      staleTimeMs: 0,
     }),
     budgetSet: createKinRpcCommand(runtime, {
       label: "kin:budget:set",
@@ -2169,6 +2210,11 @@ export function makeKinClient<R, ER>(
       tag: "kin.bills.addAnyway",
       concurrency: { mode: "singleFlight", key: ({ input }) => input.clientRequestId },
     }),
+    billsKeepEntered: createKinRpcCommand(runtime, {
+      label: "kin:bills:keep-entered",
+      tag: "kin.bills.keepEntered",
+      concurrency: { mode: "singleFlight", key: ({ input }) => input.clientRequestId },
+    }),
     billsDismiss: createKinRpcCommand(runtime, {
       label: "kin:bills:dismiss",
       tag: "kin.bills.dismiss",
@@ -2377,6 +2423,12 @@ export function makeKinClient<R, ER>(
   const refreshKinHost = (environmentId: EnvironmentId, orgId: KinOrgId) =>
     registry.refresh(kinClient.hostStatus({ environmentId, input: { orgId } }));
 
+  /** Usage's refresh: today's cache figure is still filling. A host that would refuse isn't asked. */
+  const refreshKinCacheDays = (environmentId: EnvironmentId) => {
+    if (registry.get(kinClient.cacheDaily.permissionAtom(environmentId)))
+      registry.refresh(kinClient.cacheDays({ environmentId, input: {} }));
+  };
+
   const retryAccess = (environmentId: EnvironmentId) =>
     retryKinAccess(runtime, registry, environmentId);
 
@@ -2388,6 +2440,7 @@ export function makeKinClient<R, ER>(
     refreshKinAgents,
     refreshKinBriefs,
     refreshKinHost,
+    refreshKinCacheDays,
     markKinHostKnown,
     retryKinWorkLive,
     retryAccess,

@@ -1,12 +1,32 @@
-import { PDF_PAGE_IMAGES } from "../lead/turn/pdfPageImages.ts";
-
-export const BILLS_PER_TURN = 5;
-export const BILL_MODEL_IMAGE_BYTES = Math.floor(PDF_PAGE_IMAGES.bytesPerTurn / BILLS_PER_TURN);
+export const CHAT_MODEL_IMAGE_BYTES = 1024 * 1024;
+export const BILL_MODEL_IMAGE_BYTES = 4 * 1024 * 1024;
 
 export type BillBox = readonly [x: number, y: number, width: number, height: number];
 
+export const BILL_GRID = 1000;
+const BILL_PAD = 20;
+export const validBillBox = ([x, y, w, h]: BillBox) =>
+  [x, y, w, h].every(Number.isInteger) &&
+  x >= 0 &&
+  y >= 0 &&
+  w >= 50 &&
+  h >= 50 &&
+  x + w <= BILL_GRID &&
+  y + h <= BILL_GRID;
+
+export const paddedBillBox = ([x, y, w, h]: BillBox): BillBox => {
+  const left = Math.max(0, x - BILL_PAD);
+  const top = Math.max(0, y - BILL_PAD);
+  return [
+    left,
+    top,
+    Math.min(BILL_GRID, x + w + BILL_PAD) - left,
+    Math.min(BILL_GRID, y + h + BILL_PAD) - top,
+  ];
+};
+
 export type BillPage = (
-  | { readonly kind: "photo" }
+  | { readonly kind: "photo"; readonly preview?: "chat" }
   | { readonly kind: "pdf"; readonly page: number }
 ) & { readonly boxes: ReadonlyArray<BillBox> };
 

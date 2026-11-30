@@ -84,6 +84,7 @@ import {
   type KinWidget,
   KinCardAsker,
   KIN_ASKER_ONLY_REFUSAL,
+  KIN_MONEY_IN_CHECK_CARD,
 } from "@t3tools/contracts";
 import {
   KIN_VISUAL_CARD_TYPE,
@@ -128,11 +129,13 @@ import {
 } from "../triggers/deferralGithub.ts";
 import { undoDeferral } from "../triggers/KinTriggerService.ts";
 import * as ScheduledTasks from "../widgets/scheduledTaskCard.ts";
+import { settleStandingReminder } from "../triggers/standingReminder.ts";
 import * as ReminderCard from "../widgets/reminderCard.ts";
 import * as SocialCards from "../social/cards.ts";
 import { answerChange } from "../work/companyProfile.ts";
 import { answerShellChange } from "../shell/changes.ts";
 import { KinRefreshHub, KinRefreshObserver, KinWorkRefresh } from "./KinRefreshHub.ts";
+import { replaceSystemNotice } from "./systemNotice.ts";
 import { docsForViewer } from "./privateDocs.ts";
 import { previewRow } from "./chatRowPreview.ts";
 import { withLinks } from "./messageLinks.ts";
@@ -153,7 +156,8 @@ import { hasTurnChanges } from "../lead/turnChanges.ts";
 import * as Repository from "./KinChatRepository.ts";
 import type { WriteAudience } from "./KinChatRepository.ts";
 import { KinAttachmentStore } from "./KinAttachmentStore.ts";
-import type { AgentIdentity, PersonIdentity } from "./KinIdentity.ts";
+import { KinIdentity, type AgentIdentity, type PersonIdentity } from "./KinIdentity.ts";
+import { finishPersonJoin, onPersonJoined } from "../lead/ChatSharing.ts";
 import { roomReadable } from "./memberAccess.ts";
 import * as Reactions from "./reactions.ts";
 import * as LeadAccess from "../lead/LeadAccess.ts";
@@ -293,6 +297,9 @@ export class KinChatService extends Context.Service<
       readonly chatId: KinChatId;
       readonly eventIds: ReadonlyArray<KinEventId>;
     }) => Effect.Effect<void, ServiceError>;
+    readonly replaceSystemNotice: (
+      input: Parameters<typeof replaceSystemNotice>[0],
+    ) => Effect.Effect<void, ServiceError>;
     readonly notice: (input: {
       readonly messageId: KinMessageId;
       readonly orgId: KinOrgId;
@@ -686,6 +693,7 @@ const decodeReact = Schema.decodeEffect(KinMessagesReactInput);
 const decodeChoice = Schema.decodeUnknownEffect(KinChoiceCardState);
 /** Cards a reaction may land on; every other type (approval, level, review, deferral) refuses. */
 const REACTABLE_WIDGETS = new Set(["choice", "task", "routine"]);
+const SERVER_POST_ID_PREFIX = "kin-server-post:";
 const decodeAsker = Schema.decodeUnknownOption(Schema.Struct({ askedBy: KinCardAsker }));
 /** Who asked for a shared chat's own reminder or routine, from its card (`KinCardAsker`). */
 const chatOwnAsker = (widget: KinWidget) => {
@@ -830,6 +838,7 @@ const make = Effect.gen(function* () {
   // Absent where no attachments directory exists; a send with files is then refused.
   const attachmentStore = yield* Effect.serviceOption(KinAttachmentStore);
   const stop = yield* Effect.serviceOption(KinStop);
+  const identities = yield* Effect.serviceOption(KinIdentity);
   // A deferral card's [Start now] hands its work to the lead's queue in the tap's transaction.
   const queue = yield* Effect.serviceOption(KinEventQueue);
   /** For a stream event; left out of a chat that was never cleared. */
@@ -1432,6 +1441,7 @@ const make = Effect.gen(function* () {
       readonly widgetId: KinWidgetId | null;
       readonly kind: "text" | "widget_action";
       readonly publish?: boolean;
+      readonly serverCard?: true;
       readonly placeReplyFigures?: true | "named" | undefined;
       readonly pictureRefs?: ReadonlyArray<Repository.PictureDoc> | undefined;
       readonly floorRunId?: string | null;
@@ -1452,7 +1462,10 @@ const make = Effect.gen(function* () {
       !(yield* callerReads(identity, member, input.replyTo))
     )
       return yield* notFound;
-    const messageId = yield* decodeMessageId(SecureRandom.uuidV4Unsafe()).pipe(Effect.orDie);
+    const id = SecureRandom.uuidV4Unsafe();
+    const messageId = yield* decodeMessageId(
+      input.serverCard === true ? `${SERVER_POST_ID_PREFIX}${id}` : id,
+    ).pipe(Effect.orDie);
     const message = yield* repo.insertMessage({
       orgId: identity.orgId,
       audience:
@@ -1739,6 +1752,16 @@ const make = Effect.gen(function* () {
           message: "Too late to undo: Kin already acted on this deferral.",
         });
       const at = yield* now;
+      if (card.onDue === "remind")
+        yield* settleStandingReminder(
+          { orgId: identity.orgId, widgetId: widget.widgetId, at },
+          "undone",
+        ).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.provideService(Repository.KinChatRepository, repo),
+          Effect.provideService(Hub.KinChatHub, hub),
+          Effect.mapError(dismissError),
+        );
       const closed = yield* repo.updateWidget({
         ...widget,
         // A tap's results are the card's own words, shown to whoever may tap it.
@@ -1798,7 +1821,9 @@ const make = Effect.gen(function* () {
       if (reminder !== null) {
         const state = yield* ReminderCard.applyReminderTap(widget, reminder, nowMs).pipe(
           Effect.provideService(SqlClient.SqlClient, sql),
-          Effect.mapError(cardTapError),
+          Effect.provideService(Repository.KinChatRepository, repo),
+          Effect.provideService(Hub.KinChatHub, hub),
+          Effect.mapError(dismissError),
         );
         applied = state === null ? null : { state, closed: false };
       } else if (scheduled !== null)
@@ -2760,6 +2785,7 @@ const make = Effect.gen(function* () {
       floorRunId: authorization.runId,
       clientId: { kind: "send", id: input.clientMessageId },
       publish: false,
+      ...(identity.hostPosted === true ? { serverCard: true } : {}),
       ...(mailRule ? { serverMailRule: true } : {}),
       ...(input.forChat === true ? { forChat: true } : {}),
       silent: input.silent,
@@ -3012,6 +3038,16 @@ const make = Effect.gen(function* () {
         yield* hub.publish({ type: "message.changed", orgId, message });
       }
     }, transaction),
+    replaceSystemNotice: Effect.fn("KinChatService.replaceSystemNotice")(
+      function* (input: Parameters<typeof replaceSystemNotice>[0]) {
+        yield* replaceSystemNotice(input);
+      },
+      Effect.provideService(SqlClient.SqlClient, sql),
+      Effect.provideService(Repository.KinChatRepository, repo),
+      Effect.provideService(Hub.KinChatHub, hub),
+      Effect.mapError(dismissError),
+      transaction,
+    ),
     notice: Effect.fn("KinChatService.notice")(function* (input) {
       yield* requireRecord(repo.getChat(input));
       if (input.waitingFor !== undefined)
@@ -3873,6 +3909,23 @@ const make = Effect.gen(function* () {
                 leftAt: null,
                 mutedUntil: null,
               });
+        if (mine.leftAt !== null) {
+          const join = yield* onPersonJoined({
+            orgId: chat.orgId,
+            chatId: chat.chatId,
+            personId: person.personId,
+          }).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+            Effect.mapError(toPersistenceSqlError("KinChatService.directRejoin")),
+          );
+          yield* finishPersonJoin(chat, join, {
+            repo,
+            hub,
+            ...(Option.isSome(identities) ? { identity: identities.value } : {}),
+            ...(Option.isSome(stop) ? { stop: stop.value } : {}),
+            ...(Option.isSome(presence) ? { presence: presence.value } : {}),
+          }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+        }
         yield* hub.publish({
           type: "member.updated",
           orgId: chat.orgId,
@@ -4429,6 +4482,7 @@ const make = Effect.gen(function* () {
         input.type === "chart" ||
         // Only kin_visual posts one, and its page is stored once.
         input.type === KIN_VISUAL_CARD_TYPE ||
+        input.type === KIN_MONEY_IN_CHECK_CARD ||
         (input.type === "task" && input.widgetId === undefined)
       )
         return yield* notAllowed;
@@ -4687,6 +4741,15 @@ const make = Effect.gen(function* () {
       const chat = yield* requireRecord(repo.getChat(member));
       const withSql = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
         effect.pipe(Effect.provideService(SqlClient.SqlClient, sql));
+      // A card Kin drew (no wake-up or floor run of the agent's own) answers no reaction; these
+      // two kinds keep the wake-up they were asked in. A line Kin delivers later is the agent's.
+      const serverCard =
+        widget !== null &&
+        (message.messageId.startsWith(SERVER_POST_ID_PREFIX) ||
+          (message.sourceWakeupId === undefined && message.floorRunId === null) ||
+          (widget.type === "choice" &&
+            (message.clientMessageId?.startsWith("kin-ask-for:") === true ||
+              message.clientMessageId?.startsWith("kin-unconfirmed:") === true)));
       // In the owner's direct chat, a yes/no on the lead's latest message (a yes only while
       // waiting) and a 👎 anywhere wake the lead once. A changed answer (a yes withdrawn, or yes
       // to no and back) on the message that last woke the lead wakes it again, past the cooldown,
@@ -4697,6 +4760,7 @@ const make = Effect.gen(function* () {
         chat.kind === "direct" &&
         (yield* ownerSide(identity, member)) &&
         message.author._tag === "agent" &&
+        !serverCard &&
         nowMs - Date.parse(message.createdAt) < SOFT_REPLY_WINDOW_MS;
       const personId = identity._tag === "person" ? identity.personId : null;
       const answer = Reactions.reactionAnswer(request.emoji);

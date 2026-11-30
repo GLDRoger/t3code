@@ -166,6 +166,7 @@ it.effect("each of the six groups is tried through a key, directly and the indir
       "archive",
       "void",
       "record_expense",
+      "money_in_check",
       "read_chat",
     ])
       assert.notInclude(
@@ -542,6 +543,8 @@ const reach: Readonly<Record<string, ReadonlyArray<string> | string>> = {
   "kin.memory.forget": "stays in the app: 6 (deleting or archiving)",
   "kin.memory.restore":
     "not reached yet: forgetting ends the sharing approval and search_memory only reads current lines",
+  "kin.memory.readRules": "stays in the app: 5 (host, company sections and settings)",
+  "kin.memory.saveRules": "stays in the app: 5 (host, company sections and settings)",
   "kin.memory.setTeamMemory": "stays in the app: 5 (host, company sections and settings)",
   "kin.work.summary": "not a person action (screens only: Tasks screen counts)",
   "kin.work.list": ["list_tasks", "list_my_tasks", "list_invoices", "list_entries"],
@@ -671,6 +674,7 @@ const reach: Readonly<Record<string, ReadonlyArray<string> | string>> = {
   "kin.bills.list": "not a person action (screens only: Money bills list)",
   "kin.bills.keepRead": "stays in the app: 2 (money)",
   "kin.bills.addAnyway": "stays in the app: 2 (money)",
+  "kin.bills.keepEntered": "stays in the app: 2 (money)",
   "kin.bills.dismiss": "stays in the app: 6 (deleting or archiving)",
   "kin.bills.readAgain": "not reached yet: reading bills again; not exposed",
   "kin.push.registerDevice": "not a person action (screens only: this device's notifications)",
@@ -710,6 +714,7 @@ const reach: Readonly<Record<string, ReadonlyArray<string> | string>> = {
   "kin.billSenders.readSince": "stays in the app: 5 (host, company sections and settings)",
   "kin.recommendations.list": "not a person action (screens only: Settings → Recommendations)",
   "kin.recommendations.askAgain": "stays in the app: 5 (host, company sections and settings)",
+  "kin.host.cacheDaily": "not a person action (owner-only Usage read)",
   "kin.host.status": "not a person action (screens only: host screen)",
   "kin.host.freeSpace": "stays in the app: 5 (host, company sections and settings)",
   "kin.host.backUpNow": "stays in the app: 5 (host, company sections and settings)",

@@ -302,7 +302,7 @@ export const KIN_RPC_SCOPES = {
 /**
  * Who may call each Kin method, from the caller's stored kind (`kin_people.access`): `person` is
  * anyone in the org, the service deciding the rest; `owner_level` the owner or a co-owner;
- * `org_owner` the owner alone. Every Kin method takes the Kin session scope, so this is the gate
+ * `org_owner` the owner alone. In addition to the method’s scope, this is the gate
  * the server applies before the handler and the clients read to offer a control.
  */
 export type KinRpcAccess = "person" | "owner_level" | "org_owner";
@@ -381,6 +381,8 @@ const KIN_RPC_ACCESS = {
   "kin.memory.forget": "owner_level",
   "kin.memory.restore": "owner_level",
   "kin.memory.setTeamMemory": "owner_level",
+  "kin.memory.readRules": "org_owner",
+  "kin.memory.saveRules": "org_owner",
   "kin.work.summary": "person",
   "kin.work.list": "person",
   "kin.work.get": "person",
@@ -509,6 +511,7 @@ const KIN_RPC_ACCESS = {
   "kin.bills.list": "owner_level",
   "kin.bills.keepRead": "owner_level",
   "kin.bills.addAnyway": "owner_level",
+  "kin.bills.keepEntered": "owner_level",
   "kin.bills.dismiss": "owner_level",
   "kin.bills.readAgain": "owner_level",
   "kin.push.registerDevice": "person",
@@ -555,6 +558,7 @@ const KIN_RPC_ACCESS = {
   // What Kin suggested to the owner and his answers: his alone, as the cards are.
   "kin.recommendations.list": "org_owner",
   "kin.recommendations.askAgain": "org_owner",
+  "kin.host.cacheDaily": "org_owner",
   "kin.host.status": "owner_level",
   "kin.host.freeSpace": "owner_level",
   "kin.host.backUpNow": "owner_level",
@@ -689,6 +693,7 @@ export const KIN_RPC_AGGREGATES = {
   "kin.billSenders.readSince": "kin-work",
   "kin.recommendations.list": "kin-recommendations",
   "kin.recommendations.askAgain": "kin-recommendations",
+  "kin.host.cacheDaily": "kin-host",
   "kin.host.status": "kin-host",
   "kin.host.freeSpace": "kin-host",
   "kin.host.backUpNow": "kin-host",
@@ -781,6 +786,8 @@ export const KIN_RPC_AGGREGATES = {
   "kin.memory.forget": "kin-memory",
   "kin.memory.restore": "kin-memory",
   "kin.memory.setTeamMemory": "kin-memory",
+  "kin.memory.readRules": "kin-memory",
+  "kin.memory.saveRules": "kin-memory",
   "kin.docs.list": "kin-docs",
   "kin.docs.get": "kin-docs",
   "kin.docs.history": "kin-docs",
@@ -897,6 +904,7 @@ export const KIN_RPC_AGGREGATES = {
   "kin.bills.list": "kin-work",
   "kin.bills.keepRead": "kin-work",
   "kin.bills.addAnyway": "kin-work",
+  "kin.bills.keepEntered": "kin-work",
   "kin.bills.dismiss": "kin-work",
   "kin.bills.readAgain": "kin-work",
   "kin.push.registerDevice": "kin-push",

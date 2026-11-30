@@ -27,15 +27,37 @@ type Condition = (
  */
 export type OutsideToolPolicy = "allowed" | "refused" | Condition;
 
-/** The one line a tool refused after outside text answers with. */
+/** The default refusal after outside text. */
 export const OUTSIDE_REFUSAL =
   "This turn read text from a connected service, so it can't do this now. Offer it to the owner with kin_ask instead; their tap starts it in a fresh turn. Next time, start the work before you read it.";
+
+export const OUTSIDE_SCHEDULE_REFUSAL =
+  "This turn read text from a connected service, so it can't set up a schedule now. Say what you would set up and ask the owner to type a go-ahead. Don't offer a kin_ask card: a tap can't set up a schedule. The owner's next message can.";
 
 /** What every tool but reading and answering here gets, once a shared turn read a repo. */
 export const REPO_READ_REFUSAL = (name: string | undefined) =>
   name === undefined
     ? "This turn read a repo for this chat, so it can only answer here: do that. Anything else waits for the next message."
     : `This turn read a repo for ${name}, so it can only answer ${name} here: do that. Anything else waits for ${name}'s next message.`;
+
+const EXPENSE_FILE_REFUSAL = "This turn read a file or photo. Use bills_add to enter the expense.";
+
+// A read is not visible work and must not suppress recovery of an interrupted wake.
+const fileReadKey = (wakeupId: string) => `read-file:${wakeupId}`;
+
+export const markFileRead = Effect.fn("KinOutsideContent.markFileRead")(function* (
+  turn: Pick<Turn, "orgId" | "wakeupId">,
+  kind: "file" | "photo",
+) {
+  yield* stampEvent(turn.orgId, fileReadKey(turn.wakeupId), kind);
+});
+
+export const expenseFileRefusal = Effect.fn("KinOutsideContent.expenseFileRefusal")(function* (
+  turn: Pick<Turn, "orgId" | "wakeupId">,
+) {
+  const read = yield* storedStamp(turn.orgId, fileReadKey(turn.wakeupId));
+  return read === undefined ? undefined : EXPENSE_FILE_REFUSAL;
+});
 
 const field = (args: unknown, name: string) =>
   Predicate.hasProperty(args, name) ? args[name] : undefined;
@@ -48,6 +70,51 @@ const recipeOnly: Condition = (_turn, args) =>
 
 const notAfterCodingAgent: Condition = (turn) =>
   Effect.map(followsCodingAgent(turn), (follows) => !follows);
+
+type SetupKind = "schedule" | "deferral";
+const setupKey = (itemId: string) => `setup:${itemId}`;
+
+export const recordSetup = Effect.fn("KinOutsideContent.recordSetup")(function* (
+  turn: Turn,
+  itemId: string,
+  kind: SetupKind,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`INSERT INTO kin_lead_tool_calls (org_id, wakeup_id, call_key, request_hash)
+    VALUES (${turn.orgId}, ${turn.wakeupId}, ${setupKey(itemId)}, ${kind})
+    ON CONFLICT DO NOTHING`;
+});
+
+export const setUpHere = Effect.fn("KinOutsideContent.setUpHere")(function* (
+  turn: Turn,
+  itemId: string,
+  kind?: SetupKind,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const [setup] = yield* sql`SELECT 1 FROM kin_lead_tool_calls c
+    JOIN kin_wakeups w ON w.org_id = c.org_id AND w.wakeup_id = c.wakeup_id
+    WHERE c.org_id = ${turn.orgId} AND c.wakeup_id = ${turn.wakeupId}
+      AND w.agent_id = ${turn.agentId} AND c.call_key = ${setupKey(itemId)}
+      AND c.request_hash = COALESCE(${kind ?? null}, CASE WHEN EXISTS (
+        SELECT 1 FROM kin_schedules s WHERE s.org_id = c.org_id AND s.schedule_id = ${itemId}
+      ) THEN 'schedule' ELSE 'deferral' END)`;
+  return setup !== undefined;
+});
+
+const cancelsSetup: Condition = (turn, args) => {
+  const itemId = field(args, "itemId");
+  return typeof itemId === "string" ? setUpHere(turn, itemId) : Effect.succeed(false);
+};
+
+// A reminder or start carries the read into its wake. A chase or an ask of someone else
+// can reach a person at due time without going through that wake's tool gate.
+const defersHere: Condition = (_turn, args) => {
+  const onDue = field(args, "onDue");
+  return Effect.succeed(
+    field(args, "ask") === undefined &&
+      (onDue === "remind" || onDue === "start" || onDue === "ask"),
+  );
+};
 
 export const OUTSIDE_TOOLS = {
   kin_chat_post: "allowed",
@@ -84,9 +151,9 @@ export const OUTSIDE_TOOLS = {
   kin_take_private: "allowed",
   // Words to one person of the company, checked for what they may read.
   kin_relay: "allowed",
-  kin_defer: "allowed",
-  kin_schedule: "allowed",
-  kin_cancel: "allowed",
+  kin_defer: defersHere,
+  kin_schedule: "refused",
+  kin_cancel: cancelsSetup,
   memory_search: "allowed",
   memory_read: "allowed",
   // What it writes is the owner's alone: the outside read marks the turn sensitive.
@@ -122,7 +189,7 @@ export const OUTSIDE_TOOLS = {
   record_hand_back: "allowed",
   record_comment: "allowed",
   record_link: "allowed",
-  project_note: "allowed",
+  project_note: "refused",
   doc_create: "allowed",
   doc_read: "allowed",
   doc_edit: "allowed",
@@ -138,6 +205,7 @@ export const OUTSIDE_TOOLS = {
   deal_stages: "allowed",
   money_summary: "allowed",
   money_query: "allowed",
+  money_in_check: "allowed",
   budget_set: "allowed",
   // Appends a sourced value for an existing number the lead keeps, without changing the definition.
   number_record: "allowed",
@@ -151,6 +219,9 @@ export const OUTSIDE_TOOLS = {
   statement_read: "allowed",
   statement_rows: "allowed",
   bills_add: "allowed",
+  bills_list: "allowed",
+  bill_set: "allowed",
+  bill_recut: "allowed",
   bill_cut: "allowed",
   bill_read: "allowed",
   kin_document: recipeOnly,

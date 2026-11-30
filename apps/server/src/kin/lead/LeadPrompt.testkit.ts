@@ -205,6 +205,7 @@ export const memory = Layer.succeed(
     items: () => Effect.die("Unused"),
     snapshotItems: () => Effect.die("Unused"),
     changedItems: () => Effect.die("Unused"),
+    standingChange: () => Effect.die("Unused"),
     readPromptSnapshot: (org, head) => {
       if (org !== orgId || !["head-one", "head-two", "carry-small", "carry-large"].includes(head))
         return Effect.fail(new Memory.MemoryError({ orgId: org, operation: "promptSnapshot" }));
@@ -226,6 +227,8 @@ export const memory = Layer.succeed(
     ensureCheckouts: () => Effect.die("Unused"),
     prepareWakeup: () => Effect.die("Unused"),
     readIndex: () => Effect.die("Unused"),
+    rememberPublished: () => Effect.die("Unused"),
+    readRulesBook: () => Effect.die("Unused"),
     readRules: () => Effect.die("Unused"),
     // A reminder asked for in fixture-room, which only some tests create.
     query: () =>

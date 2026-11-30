@@ -1,8 +1,11 @@
 import { useAtomValue } from "@effect/atom-react";
 import type {
+  EnvironmentId,
   KinAttachment,
   KinBillBatchSummary,
+  KinBillRead,
   KinBillRow,
+  KinBillSha256,
   KinBillsListResult,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -10,11 +13,14 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import { useRef, useState } from "react";
 
 import {
+  kinBillCardKeep,
+  kinBillReader,
   kinBillsAddingStart,
   kinBillsKeptAll,
   kinBillsOutcome,
   kinBillsSend,
   kinBillsStep,
+  type KinBillBatchCardView,
   type KinBillRowView,
   type KinBillsEvent,
 } from "../kinBills.ts";
@@ -171,6 +177,24 @@ export function makeKinBillsHooks<R, ER>(app: KinHookApp<R, ER>) {
           setProblem({ key: view.key, text: outcome.problem });
         }
       },
+      /** Every bill reading again can change, asked for together, each as its own Read again. */
+      readUnreadAgain: async (views: ReadonlyArray<KinBillRowView>) => {
+        if (busy !== null || views.length === 0) return;
+        setBusy("again");
+        setProblem(null);
+        const outcomes = await Promise.all(
+          views.map((view) =>
+            kinListSend({
+              online,
+              send: () => readAgain({ environmentId, input: { orgId, sha256: view.row.sha256 } }),
+            }),
+          ),
+        );
+        setBusy(null);
+        const [failed] = outcomes.flatMap((outcome) => (outcome.ok ? [] : [outcome.problem]));
+        if (failed !== undefined) setProblem({ key: "all", text: failed });
+        refresh();
+      },
       keepAll: async () => {
         if (busy !== null) return;
         setBusy("all");
@@ -192,6 +216,42 @@ export function makeKinBillsHooks<R, ER>(app: KinHookApp<R, ER>) {
         } else {
           setProblem({ key: "all", text: outcome.problem });
         }
+      },
+    };
+  }
+
+  /**
+   * Fix and keep: a bill not read cleanly kept with the person's own figures. Every list of bills
+   * reads again after, as after an add, since the editor may be a screen of its own.
+   */
+  function useKinBillFix(target: KinScreenTarget) {
+    const { environmentId, orgId } = target;
+    const keepEntered = useAtomCommand(kinClient.billsKeepEntered, { reportFailure: false });
+    const [requestId] = useState(newId);
+    const [busy, setBusy] = useState(false);
+    const [problem, setProblem] = useState<string | null>(null);
+    return {
+      busy,
+      problem,
+      save: async (sha256: KinBillSha256, entered: KinBillRead) => {
+        if (busy) return false;
+        setBusy(true);
+        setProblem(null);
+        const outcome = await kinListSend({
+          online: () => kinHostConnected(environmentId),
+          send: () =>
+            keepEntered({
+              environmentId,
+              input: { orgId, sha256, clientRequestId: requestId, entered },
+            }),
+        });
+        setBusy(false);
+        if (!outcome.ok) {
+          setProblem(outcome.problem);
+          return false;
+        }
+        registry.update(kinClient.billsAdded({ environmentId, input: { orgId } }), (n) => n + 1);
+        return true;
       },
     };
   }
@@ -251,5 +311,73 @@ export function makeKinBillsHooks<R, ER>(app: KinHookApp<R, ER>) {
     };
   }
 
-  return { useKinBillBatches, useKinBillBatch, useKinBillActions, useKinBillsAdd };
+  /**
+   * Keep from the card in chat: exactly the set the card holds (`expect`), one request per tap.
+   * A transport retry of the same snapshot reuses its id. Once the host says the set changed,
+   * Keep waits for the card's next drawing; the card itself says what was kept.
+   */
+  function useKinBillCardKeep(environmentId: EnvironmentId, card: KinBillBatchCardView) {
+    const allowed = useAtomValue(kinClient.billsKeepRead.permissionAtom(environmentId));
+    const keepRead = useAtomCommand(kinClient.billsKeepRead, { reportFailure: false });
+    const ids = useRef(new Map<string, string>());
+    const sending = useRef(false);
+    const [busy, setBusy] = useState(false);
+    const [said, setSaid] = useState<{
+      readonly revision: string;
+      readonly stale: boolean;
+      readonly text: string;
+    } | null>(null);
+    const expect = card.keepable;
+    // A word about an earlier drawing of the card is no longer true of this one.
+    const shown = said !== null && said.revision === expect?.revision ? said : null;
+    return {
+      allowed,
+      busy,
+      stale: shown?.stale === true,
+      problem: shown?.text ?? null,
+      keep: async () => {
+        if (expect === null || sending.current || shown?.stale === true) return;
+        sending.current = true;
+        setBusy(true);
+        setSaid(null);
+        const snapshot = `${card.batchId}:${expect.count}:${expect.revision}`;
+        const clientRequestId = ids.current.get(snapshot) ?? newId();
+        ids.current.set(snapshot, clientRequestId);
+        const outcome = await kinBillCardKeep({
+          online: () => kinHostConnected(environmentId),
+          send: () =>
+            keepRead({
+              environmentId,
+              input: { orgId: card.orgId, batchId: card.batchId, clientRequestId, expect },
+            }),
+        });
+        sending.current = false;
+        setBusy(false);
+        if (outcome._tag !== "failed") ids.current.delete(snapshot);
+        if (outcome._tag !== "kept")
+          setSaid({
+            revision: expect.revision,
+            stale: outcome._tag === "stale",
+            text: outcome.text,
+          });
+      },
+    };
+  }
+
+  /** The agent bills are added with, once the company's agents are read; null with none. */
+  function useKinBillReader({ environmentId, orgId }: KinScreenTarget) {
+    const result = useAtomValue(kinClient.leads({ environmentId, input: { orgId } }));
+    if (!AsyncResult.isSuccess(result)) return undefined;
+    return kinBillReader(result.value.leads);
+  }
+
+  return {
+    useKinBillBatches,
+    useKinBillBatch,
+    useKinBillActions,
+    useKinBillFix,
+    useKinBillsAdd,
+    useKinBillCardKeep,
+    useKinBillReader,
+  };
 }

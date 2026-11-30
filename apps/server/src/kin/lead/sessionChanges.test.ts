@@ -551,6 +551,10 @@ it.effect(
         client_read: "record changes and contacts",
         money_summary: "record changes (including payments)",
         money_query: "record changes (including payments)",
+        money_in_check: {
+          uncovered:
+            "alert coverage can change without a record change; each check reads a fresh snapshot and posts a new historical card",
+        },
         dates_query: "record changes; ends carry: zone",
         deal_stages: "ends carry: lists",
         pulse_read: "pulse facts",
@@ -581,6 +585,7 @@ it.effect(
         social_lookup: "outside read",
         bill_cut: "confined bills turn, never the owner carry seat",
         bill_read: "confined bills turn, never the owner carry seat",
+        bills_list: "outside read",
         statement_read: "ends carry: sensitive read",
         statement_rows: "ends carry: sensitive read",
         people_update: "write-only",
@@ -631,6 +636,8 @@ it.effect(
         doc_link: "write-only",
         doc_restore: "write-only",
         bills_add: "write-only",
+        bill_set: "write-only",
+        bill_recut: "write-only",
         kin_document: "write-only",
         kin_issue: "write-only",
         kin_receipt: "write-only",

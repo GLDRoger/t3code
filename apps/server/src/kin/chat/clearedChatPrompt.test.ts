@@ -42,6 +42,7 @@ const memory = Layer.succeed(
     historyGeneration: () => Effect.die("Unused"),
     items: () => Effect.die("Unused"),
     snapshotItems: () => Effect.die("Unused"),
+    standingChange: () => Effect.die("Unused"),
     readPromptSnapshot: () =>
       Effect.succeed({
         rules: "Invented rules",
@@ -53,6 +54,8 @@ const memory = Layer.succeed(
     ensureCheckouts: () => Effect.die("Unused"),
     prepareWakeup: () => Effect.die("Unused"),
     readIndex: () => Effect.die("Unused"),
+    rememberPublished: () => Effect.die("Unused"),
+    readRulesBook: () => Effect.die("Unused"),
     readRules: () => Effect.die("Unused"),
     query: () => Effect.succeed([]),
     readItem: () => Effect.die("Unused"),

@@ -22,6 +22,7 @@ import {
   kinTurnFiles,
   replyFollowUp,
   shownText,
+  writtenText,
 } from "./kin.ts";
 import {
   answerToolCall,
@@ -137,7 +138,7 @@ export const runAppServerSample = Effect.fn("evaluateMcpToolUse.runAppServerSamp
           // it keeps the session's web search and no sub-agents nobody here would answer.
           baseInstructions: outsideTriage
             ? TRIAGE_SEAT_INSTRUCTIONS
-            : kinInstructions(ownerSession ? "owner" : "confined", "codex"),
+            : kinInstructions(ownerSession ? "owner" : "confined", "codex").text,
           ...(outsideTriage ? { disableConfiguredMcpServers: true } : {}),
           config: ownerSession
             ? { ...FULL_SESSION_CONFIG, "agents.enabled": false }
@@ -231,6 +232,7 @@ export const runAppServerSample = Effect.fn("evaluateMcpToolUse.runAppServerSamp
   return {
     calls,
     text: shownText(sample.responses),
+    wroteText: writtenText(sample.responses),
     ...kinDelivery(sample),
     stopReason,
     finalText,

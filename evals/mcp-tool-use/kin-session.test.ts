@@ -13,9 +13,13 @@ import {
   renderSessionChanges,
   TURN_DIVIDER,
 } from "../../apps/server/src/kin/lead/LeadPrompt.ts";
-import { fillKinRules, kinLegacyHeaderPlace, kinSessionSplit } from "./kin.ts";
-import { buildBase, buildMessages, makeSample, McpToolUseCase } from "./run.ts";
-import { expectationsForLayout, kinSessionWireMessages } from "./kin-session-wire.ts";
+import { fillKinRules, kinInstructions, kinLegacyHeaderPlace, kinSessionSplit } from "./kin.ts";
+import { buildBase, buildMessages, makeSample, McpToolUseCase, requestBody } from "./run.ts";
+import {
+  expectationsForLayout,
+  KIN_SESSION_CACHE,
+  kinSessionWireMessages,
+} from "./kin-session-wire.ts";
 
 const decodeCase = Schema.decodeUnknownSync(Schema.fromJsonString(McpToolUseCase));
 const readCases = (name: string) =>
@@ -56,8 +60,8 @@ it("places every legacy wake-up block exactly once, splitting the server's tagge
   assert.deepEqual(failures, []);
 });
 
-const legacyRequestPin = "4ee12660015e9df413120e35e27480b79431e6173c5010a5dceac55e286a8a22";
-const sessionRequestPin = "27bd49f8f5483a01a27639f1da4d4eade43f9b38196ff27554e4addc3cec5feb";
+const legacyRequestPin = "38ba40b677aba4af2666cda45b2ebd7810a2637683466df7c1e10d10fff704f7";
+const sessionRequestPin = "55f2dd3b7df0379ab9a7bb3505304bdd218609ee935d06ac5a25c8a6dfab5655";
 const pinnedIds = [
   "kin-lead-rereads-github-hint",
   "kin-lead-uses-display-name",
@@ -108,6 +112,32 @@ it("pins the session requests of both carry seeds", () => {
   assert.equal(digest(requests), sessionRequestPin);
 });
 
+it("keeps the Codex app-server dry request identical under both placement flags", () => {
+  const requests = (placement: "first_block" | "system") =>
+    NodeChildProcess.execFileSync(
+      process.execPath,
+      [
+        "mcp-tool-use/run.ts",
+        "--dry-run",
+        "--no-step-limit",
+        "--harness",
+        "app-server",
+        "--model",
+        "gpt-6.1-sol",
+        "--cases",
+        "mcp-tool-use/cases/kin.ndjson",
+        "--case",
+        "kin-lead-hi-gets-one-line",
+        "--kin-placement",
+        placement,
+      ],
+      { cwd: new URL("..", import.meta.url) },
+    );
+  const system = requests("system");
+  assert.notEqual(system.byteLength, 0);
+  assert.deepEqual(requests("first_block"), system);
+});
+
 const header = 'Your reply goes to chat "direct-1", your direct chat with the owner.';
 const standing = "# Standing rules\n\nInvented rule: the dispatch log stays inside Tidewater.";
 const wake = (event: string) =>
@@ -135,7 +165,9 @@ const carryCase: McpToolUseCase = {
 };
 const txt = (text: string) => ({ type: "text", text });
 const date = txt("Today's date is 2026-11-26.");
-const caseBase = () => ({
+const instructionText = kinInstructions("owner", "claudeAgent").text;
+const markedInstructions = { ...txt(instructionText), cache_control: KIN_SESSION_CACHE };
+const caseBase = (kinPlacement?: "system" | "first_block") => ({
   ...buildBase(
     {
       system: [
@@ -152,6 +184,7 @@ const caseBase = () => ({
       kinAgent: true,
       kinLead: true,
       kinSession: true,
+      kinPlacement,
       keepUserInstructions: false,
     },
   ),
@@ -176,14 +209,59 @@ const context = (value: string) => txt(`UserPromptSubmit hook additional context
 const rendered = (layout: "legacy" | "session", testCase = carryCase) =>
   buildMessages(makeSample(testCase, caseBase()), layout);
 
+it("the system arm renders the instructions in system text and no leading block", () => {
+  const base = caseBase("system");
+  assert.deepEqual(base.system, [txt(instructionText)]);
+  assert.isUndefined("leadingInstructions" in base ? base.leadingInstructions : undefined);
+  assert.strictEqual(
+    buildMessages(makeSample(carryCase, base))[0]?.content[0]?.text,
+    carryCase.prompt,
+  );
+});
+
+it("the first-block arm renders the block first and leaves Kin system text empty", () => {
+  const base = caseBase("first_block");
+  assert.deepEqual(base.system, []);
+  assert.deepEqual(buildMessages(makeSample(carryCase, base))[0]?.content[0], markedInstructions);
+});
+
+it.each(["legacy", "session"] as const)(
+  "the two %s arms' requests differ only in where the instructions sit",
+  (layout) => {
+    const build = (placement: "system" | "first_block") => {
+      const sample = makeSample(carryCase, caseBase(placement));
+      return requestBody(
+        sample,
+        "medium",
+        buildMessages(sample, layout),
+        false,
+        layout === "session",
+      );
+    };
+    const { system, ...x } = build("system");
+    const { messages, system: empty, ...y } = build("first_block");
+    const [first, ...later] = messages;
+    assert.deepEqual(system, [markedInstructions]);
+    assert.deepEqual(empty, []);
+    const blocks = first?.content;
+    assert.isArray(blocks);
+    if (!Array.isArray(blocks)) return;
+    assert.lengthOf(blocks, 2);
+    assert.deepEqual(blocks[0], markedInstructions);
+    assert.deepEqual(x, {
+      ...y,
+      messages: [{ role: "user", content: blocks[1]?.text }, ...later],
+    });
+  },
+);
 it("replays only the last wake in legacy and the real earlier tool blocks in session", () => {
   assert.deepEqual(rendered("legacy"), [
-    { role: "user", content: [txt(carryCase.prompt)] },
+    { role: "user", content: [markedInstructions, txt(carryCase.prompt)] },
     harness(true),
   ]);
   const unchanged = context(`${CARRIED_TURN_NOTE}\n\n${header}`);
   assert.deepEqual(rendered("session"), [
-    { role: "user", content: [txt(earlier[0]!.prompt)] },
+    { role: "user", content: [markedInstructions, txt(earlier[0]!.prompt)] },
     harness(true),
     {
       role: "assistant",
@@ -313,6 +391,10 @@ const summary = "Rhea asked about invoices before compaction.";
 const summaryBlock = txt(
   `This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n${summary}`,
 );
+const compactReminder = (value: string) => txt(`<system-reminder>\n${value}\n</system-reminder>`);
+const compactHarness = compactReminder(
+  `${harness(true).content[0]!.text}\n\nSessionStart hook additional context: ${instructionText}`,
+);
 const compactAt = (compactedBefore: number) => ({
   ...carryCase,
   setup: {
@@ -321,19 +403,53 @@ const compactAt = (compactedBefore: number) => ({
   },
 });
 
+it("the eval replays the captured compaction shape as user content", () => {
+  const cases = readCases("kin-carry.ndjson").filter(({ id }) =>
+    id.startsWith("kin-carry-after-compaction-"),
+  );
+  assert.lengthOf(cases, 2);
+  for (const testCase of cases) {
+    const messages = rendered("session", testCase);
+    assert.notInclude(
+      messages.map(({ role }) => role),
+      "system",
+      testCase.id,
+    );
+    const withInstructions = messages.flatMap(({ role, content }) =>
+      content
+        .filter(({ text }) => typeof text === "string" && text.includes(instructionText))
+        .map((block) => ({ role, block })),
+    );
+    assert.lengthOf(withInstructions, 1, testCase.id);
+    assert.strictEqual(withInstructions[0]!.role, "user", testCase.id);
+    const restored = withInstructions[0]!.block;
+    assert.match(String(restored.text), /^<system-reminder>\n/);
+    assert.include(
+      String(restored.text),
+      `SessionStart hook additional context: ${instructionText}`,
+    );
+    assert.notProperty(restored, "cache_control", testCase.id);
+    assert.match(String(messages[0]?.content[0]?.text), /^This session is being continued/);
+    const tail = kinSessionWireMessages(messages).at(-1)?.content;
+    assert.isArray(tail);
+    if (Array.isArray(tail)) assert.deepEqual(tail.at(-1)?.cache_control, KIN_SESSION_CACHE);
+  }
+});
+
 it("starts again with a full wake after compaction and carries from that wake", () => {
   assert.deepEqual(rendered("session", compactAt(1)), [
-    { role: "user", content: [summaryBlock] },
-    { role: "user", content: [txt(earlier[1]!.prompt)] },
-    harness(true),
+    { role: "user", content: [summaryBlock, txt(earlier[1]!.prompt), compactHarness] },
     { role: "assistant", content: [txt("Yes, it includes INV-7.")] },
-    { role: "user", content: [txt("# Events\n\nAnd INV-9?")] },
-    { role: "system", content: [context(`${CARRIED_TURN_NOTE}\n\n${header}`)] },
+    {
+      role: "user",
+      content: [
+        txt("# Events\n\nAnd INV-9?"),
+        compactReminder(context(`${CARRIED_TURN_NOTE}\n\n${header}`).text),
+      ],
+    },
   ]);
   assert.deepEqual(rendered("session", compactAt(2)), [
-    { role: "user", content: [summaryBlock] },
-    { role: "user", content: [txt(carryCase.prompt)] },
-    harness(true),
+    { role: "user", content: [summaryBlock, txt(carryCase.prompt), compactHarness] },
   ]);
   assert.throws(
     () =>
@@ -356,12 +472,14 @@ it("puts the changes on the full wake when compaction cuts at the final turn", (
     setup: { ...fresh.setup, carry: { ...fresh.setup.carry, changes: changes! } },
   };
   assert.deepEqual(rendered("session", testCase), [
-    { role: "user", content: [summaryBlock] },
     {
       role: "user",
-      content: [txt(carryCase.prompt.replace("# Events", `${changes}\n\n# Events`))],
+      content: [
+        summaryBlock,
+        txt(carryCase.prompt.replace("# Events", `${changes}\n\n# Events`)),
+        compactHarness,
+      ],
     },
-    harness(true),
   ]);
 });
 

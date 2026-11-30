@@ -1,6 +1,6 @@
 import { pairSession } from "../auth/ProofKeySessions.testkit.ts";
 import { kinSecretsTest } from "../lead/layer.testkit.ts";
-import { assert, it } from "@effect/vitest";
+import { assert, it, vi } from "@effect/vitest";
 import {
   AuthSessionId,
   EnvironmentId,
@@ -2249,7 +2249,7 @@ it.effect.each([
     before: "a tool call",
     then: "completed",
     expected: [
-      "system:Ada didn't finish its reply: someone joined while it was working. What it had already done stays; ask again for the answer.",
+      "system:A reply was interrupted when someone joined. Work already done stays. Send it again for an answer.",
     ],
   },
   {
@@ -2257,7 +2257,7 @@ it.effect.each([
     before: "a tool call",
     then: "failed",
     expected: [
-      "system:Ada didn't finish its reply: someone joined while it was working. What it had already done stays; ask again for the answer.",
+      "system:A reply was interrupted when someone joined. Work already done stays. Send it again for an answer.",
     ],
   },
   {
@@ -2265,33 +2265,41 @@ it.effect.each([
     before: "a tool call",
     then: "restart",
     expected: [
-      "system:Ada didn't finish its reply: someone joined while it was working. What it had already done stays; ask again for the answer.",
+      "system:A reply was interrupted when someone joined. Work already done stays. Send it again for an answer.",
     ],
   },
   {
     access: "member",
     before: "a join already",
     then: "completed",
-    expected: ["system:Ada didn't reply: someone joined before it answered. Send it again."],
+    expected: ["system:What was sent just before someone joined went unanswered. Send it again."],
   },
   {
     access: "member",
     before: "a join already",
     then: "failed",
-    expected: ["system:Ada didn't reply: someone joined before it answered. Send it again."],
+    expected: ["system:What was sent just before someone joined went unanswered. Send it again."],
+  },
+  {
+    access: "member",
+    before: "a join during refusal",
+    then: "completed",
+    expected: [
+      "system:A reply was interrupted when someone joined. Work already done stays. Send it again for an answer.",
+    ],
   },
   // The join through Add says it, and the turn it aborted says nothing more.
   {
     access: "member",
     before: "a join through Add",
     then: "completed",
-    expected: ["system:Ada didn't reply: someone joined before it answered. Send it again."],
+    expected: ["system:What was sent just before someone joined went unanswered. Send it again."],
   },
   {
     access: "member",
     before: "a join through Add",
     then: "timed_out",
-    expected: ["system:Ada didn't reply: someone joined before it answered. Send it again."],
+    expected: ["system:What was sent just before someone joined went unanswered. Send it again."],
   },
 ] as const)(
   "an owner-only reply posts where everyone reading is owner-level, never silently held ($access, $before, $then)",
@@ -2304,19 +2312,30 @@ it.effect.each([
         });
       yield* sql`UPDATE kin_people SET access = ${access} WHERE person_id = 'mate'`;
       yield* sql`UPDATE kin_wakeups SET audience = 'owner_only' WHERE wakeup_id = ${wakeupId}`;
-      if (before === "a tool call")
+      if (before === "a tool call" || before === "a join during refusal")
         yield* sql`INSERT INTO kin_lead_tool_calls (org_id, wakeup_id, call_key, request_hash) VALUES (${owner.orgId}, ${wakeupId}, 'item:task-1', 'fixture-hash')`;
       if (before === "a join already")
         yield* sql`UPDATE kin_events SET json = json_set(json, '$._audienceMoved', 1) WHERE wakeup_id = ${wakeupId}`;
-      if (before === "a join through Add") {
+      const join = Effect.gen(function* () {
         yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at) VALUES ('pat', ${owner.orgId}, 'pat', 'Pat', '1970-01-01T00:00:00.000Z')`;
         yield* Context.get(services, KinGroups).addMember([owner], {
           chatId,
           principal: { _tag: "person", personId: KinPersonId.make("pat") },
         });
-      }
+      }).pipe(Effect.orDie);
       fake.items = [text("a", 1, "Draft INV-2 is ready: ₹40,000 + GST.", runId)];
-      yield* complete;
+      if (before === "a join during refusal") {
+        const didVisibleWork = KinEventQueue.didVisibleWork;
+        // The bridge has read the abort mark and has not yet opened the notice transaction.
+        using _join = vi
+          .spyOn(KinEventQueue, "didVisibleWork")
+          .mockImplementationOnce((wake) => didVisibleWork(wake).pipe(Effect.tap(() => join)));
+        yield* complete;
+        assert.isTrue(_join.mock.calls.length > 0);
+      } else {
+        if (before === "a join through Add") yield* join;
+        yield* complete;
+      }
       assert.deepStrictEqual(
         (yield* posted).map((row) => `${row.authorKind}:${row.body}`),
         [...expected],
@@ -2349,7 +2368,10 @@ it.effect.each([
           requeued
             ? { state: "queued", attempts: 0, wakeupId: null, moved: 1 }
             : {
-                state: before === "a join through Add" ? "expired" : "done",
+                state:
+                  before === "a join through Add" || before === "a join during refusal"
+                    ? "expired"
+                    : "done",
                 attempts: 0,
                 wakeupId,
                 moved: before === "a join already" ? 1 : null,
@@ -2587,6 +2609,63 @@ it.effect("keeps a run that couldn't sign in out of the chat, and says so once p
       yield* sql<{ silent: number }>`SELECT DISTINCT silent FROM kin_messages
         WHERE message_id LIKE 'kin-setup:%' OR message_id LIKE 'kin-retrying:%'`,
       [{ silent: 1 }],
+    );
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("settles only the failure notices whose request ran again", () =>
+  Effect.gen(function* () {
+    const { bridge, owner, wakeupId, posted, chatId, sql } = yield* setup({
+      ask: "Draft the Tidewater Freight quote.",
+      leadName: "Chief of staff",
+    });
+    const { orgId } = owner;
+    const lane = {
+      chatId,
+      mode: "reply" as const,
+      voice: "text" as const,
+      owed: true,
+      leadName: "Chief of staff",
+    };
+    yield* bridge.failed({ orgId, wakeupId, lane, outcome: "retrying", cause: "unknown" });
+    const original =
+      "Chief of staff couldn't start: something went wrong that Kin doesn't recognise.";
+    const snapshot = (yield* posted).map((row) => row.body);
+    assert.deepStrictEqual(snapshot, [`${original} Trying again in a moment.`]);
+    const unrelated = KinWakeupId.make("unrelated");
+    yield* sql`INSERT INTO kin_wakeups (org_id, wakeup_id, agent_id, model, started_at, status,
+      event_ids) VALUES (${orgId}, ${unrelated}, ${agentId}, 'test', 1, 'completed', '[]')`;
+    yield* bridge.end({ orgId, agentId, wakeupId: unrelated });
+    assert.deepStrictEqual(
+      (yield* posted).map((row) => row.body),
+      snapshot,
+    );
+    const later = KinWakeupId.make("long-wait");
+    const recovered = KinWakeupId.make("recovered");
+    yield* sql`UPDATE kin_wakeups SET status = 'failed' WHERE wakeup_id = ${wakeupId}`;
+    yield* sql`INSERT INTO kin_wakeups (org_id, wakeup_id, agent_id, model, started_at, status,
+      event_ids) SELECT org_id, ${later}, agent_id, model, started_at + 2, 'failed', event_ids
+      FROM kin_wakeups WHERE org_id = ${orgId} AND wakeup_id = ${wakeupId}`;
+    yield* bridge.failed({
+      orgId,
+      wakeupId: later,
+      lane,
+      outcome: "retrying_later",
+      cause: "unknown",
+    });
+    assert.deepStrictEqual(
+      (yield* posted).map((row) => row.body),
+      [...snapshot, `${original} Trying once more in about 15 minutes.`],
+    );
+    yield* sql`INSERT INTO kin_wakeups (org_id, wakeup_id, agent_id, model, started_at, status,
+      event_ids) SELECT org_id, ${recovered}, agent_id, model, started_at + 3, 'completed', event_ids
+      FROM kin_wakeups WHERE org_id = ${orgId} AND wakeup_id = ${wakeupId}`;
+    yield* sql`UPDATE kin_events SET state = 'done', attempts = 2, wakeup_id = ${recovered}
+      WHERE org_id = ${orgId} AND wakeup_id = ${wakeupId}`;
+    yield* bridge.end({ orgId, agentId, wakeupId: recovered });
+    assert.deepStrictEqual(
+      (yield* posted).map((row) => row.body),
+      [`${original} Tried again and it worked.`, `${original} Tried again and it worked.`],
     );
   }).pipe(Effect.provide(layer)),
 );
@@ -3846,6 +3925,26 @@ it.effect.each([
   }).pipe(Effect.provide(layer)),
 );
 
+it.effect("an update refused for a reason Kin didn't give reads the agent's own fallback", () =>
+  Effect.gen(function* () {
+    const { bridge, orgId, wakeupId, sql, posted } = yield* setupSend({
+      ask: "Is the loading slot booked?",
+    });
+    // Malformed event JSON makes the stop check fail with an error that carries no reason.
+    yield* sql`UPDATE kin_events SET state = 'done', json = '{' WHERE wakeup_id = ${wakeupId}`;
+    const before = yield* posted;
+    const refused = yield* Effect.flip(
+      bridge.update({ orgId, wakeupId, text: "Checking the loading slot." }),
+    );
+    assert.strictEqual(refused.reason, "withheld");
+    assert.strictEqual(
+      refused.message,
+      "Not shown, for a reason Kin didn't give; your message stays as it was posted. Don't try the same update again.",
+    );
+    assert.deepStrictEqual(yield* posted, before);
+  }).pipe(Effect.provide(layer)),
+);
+
 it.effect(
   "a progress update restarts the working timer when its old deadline falls during the post",
   () =>
@@ -4834,7 +4933,7 @@ it.effect("an unknown refusal shows Retry and logs the rejecting error once", ()
     yield* expectWithheldNotice(
       turn,
       "kin-no-reply",
-      "Finance's reply couldn't be posted: Kin couldn't save it. Send your message again.",
+      "Finance's reply couldn't be posted: Kin couldn't post it for a reason it didn't expect, and logged why. Ask again, and if this line comes back, tell whoever looks after Kin.",
     );
     assert.deepStrictEqual(
       logs.filter(

@@ -5,6 +5,7 @@ import {
   KIN_HOST_TROUBLE_CARD,
   KIN_MAIL_RULE_CARD_TYPE,
   KIN_MEMORY_CHANGES_CARD,
+  KIN_MONEY_IN_CHECK_CARD,
   KIN_SOCIAL_PACK_CARD,
   KIN_SOCIAL_WEEK_CARD,
   KIN_STATEMENT_PASSWORD_CARD,
@@ -17,6 +18,7 @@ import {
   type EnvironmentId,
   type KinMessage,
   type KinOrgId,
+  type KinPersonId,
   type KinRoutineSection,
   type KinWidget,
   kinWhenFormat,
@@ -32,6 +34,7 @@ import { kinDocCardView, type KinDocCardView } from "./kinDocs.ts";
 import { kinHostTroubleCardView } from "./kinHostCare.ts";
 import { kinLinkLabel, kinSafeWebUrl } from "./kinLinks.ts";
 import { kinMailRuleCardView } from "./kinMailRules.ts";
+import { kinMoneyInCheckView, type KinMoneyInCheckView } from "./kinMoneyInCheck.ts";
 import { kinSentences } from "./kinScreenState.ts";
 import { kinZoneLabel } from "./kinTimeZone.ts";
 import {
@@ -99,6 +102,7 @@ export type KinCardView =
   | { readonly kind: "statement_review"; readonly review: KinStatementReviewView }
   | { readonly kind: "statement_password"; readonly password: KinStatementPasswordView }
   | { readonly kind: "bill_batch"; readonly bills: KinBillBatchCardView }
+  | { readonly kind: "money_in_check"; readonly check: KinMoneyInCheckView }
   | { readonly kind: "social_week"; readonly week: KinSocialWeekView }
   | { readonly kind: "social_pack"; readonly pack: KinSocialPackView }
   /** Drawn with the reader's clock (`kinHostTroubleCardView`), so it carries the widget. */
@@ -314,6 +318,7 @@ export function kinReminderCardView(
   timeZone?: string,
   /** False for a teammate: only taps the host takes from them are offered. Unknown offers all. */
   ownerLevel?: boolean,
+  viewer: KinPersonId | null = null,
 ): KinDeferralCardView | null {
   const decoded = decodeReminder(widget.state);
   if (Option.isNone(decoded)) return null;
@@ -328,7 +333,7 @@ export function kinReminderCardView(
         : card.status === "snoozed" && card.snoozedUntil !== undefined
           ? [`Snoozed until ${formatKinDeferralTime(Date.parse(card.snoozedUntil), timeZone)}.`]
           : [`Due ${formatKinDeferralTime(Date.parse(card.dueAt), timeZone)}.`];
-  const asked = kinAskedByLine(card.askedBy);
+  const asked = kinAskedByLine(card.askedBy, viewer);
   if (asked !== null) lines.push(asked);
   return {
     widgetId: widget.widgetId,
@@ -534,6 +539,8 @@ export function kinCardView(
   /** Whether the viewer is owner-level; unknown offers every tap. */
   ownerLevel?: boolean,
   modelName: KinModelName = () => null,
+  /** The signed-in person, so a card they asked for doesn't tell them so. */
+  viewer: KinPersonId | null = null,
 ): KinCardView {
   const view = kinLiveCardView(
     widget,
@@ -541,6 +548,7 @@ export function kinCardView(
     isKnownEnvironment,
     ownerLevel,
     modelName,
+    viewer,
   );
   if (heldFor === null || view.kind !== "deferral" || !HELD_TYPES.has(widget?.type ?? ""))
     return view;
@@ -571,6 +579,7 @@ function kinLiveCardView(
   isKnownEnvironment: (environmentId: EnvironmentId) => boolean,
   ownerLevel: boolean | undefined,
   modelName: KinModelName,
+  viewer: KinPersonId | null,
 ): KinCardView {
   if (widget === undefined) return { kind: "missing" };
   if (widget.widgetClass !== "native") return unknown(widget);
@@ -585,11 +594,11 @@ function kinLiveCardView(
         : unknown(widget);
     }
     case "deferral": {
-      const deferral = kinDeferralCardView(widget, undefined, ownerLevel);
+      const deferral = kinDeferralCardView(widget, undefined, ownerLevel, viewer);
       return deferral === null ? unknown(widget) : { kind: "deferral", deferral };
     }
     case "reminder": {
-      const deferral = kinReminderCardView(widget, undefined, ownerLevel);
+      const deferral = kinReminderCardView(widget, undefined, ownerLevel, viewer);
       return deferral === null ? unknown(widget) : { kind: "deferral", deferral };
     }
     case "scheduled_task": {
@@ -639,6 +648,10 @@ function kinLiveCardView(
     case KIN_BILL_BATCH_CARD: {
       const bills = kinBillBatchCardView(widget);
       return bills === null ? unknown(widget) : { kind: "bill_batch", bills };
+    }
+    case KIN_MONEY_IN_CHECK_CARD: {
+      const check = kinMoneyInCheckView(widget);
+      return check === null ? unknown(widget) : { kind: "money_in_check", check };
     }
     case KIN_MEMORY_CHANGES_CARD: {
       const changes = kinMemoryChangesView(widget);
