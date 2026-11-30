@@ -1150,6 +1150,42 @@ describe("KinQueuedSends", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("a row that can't be read fails each request with a reason, never its words", () =>
+    Effect.gen(function* () {
+      const { owner, direct, running, add, queued, sql } = yield* seed;
+      yield* running(direct);
+      const clientMessageId = "typed-unreadable";
+      const row = queuedOf(yield* add(owner, direct, "Stored wrong", { clientMessageId }));
+      // Readable JSON that isn't a reference: a parse error would quote it.
+      yield* sql`UPDATE kin_queued_sends SET refs_json = '[{"_tag":"private invented words"}]'
+        WHERE queued_id = ${row.queuedId}`;
+      const target = { chatId: direct, queuedId: row.queuedId };
+      const failures = [
+        yield* queued.subscribe([owner], { chatId: direct }).pipe(Stream.runHead, Effect.flip),
+        yield* queued.edit([owner], { ...target, body: "Edited" }).pipe(Effect.flip),
+        yield* queued
+          .send([owner], { chatId: direct, queuedIds: [row.queuedId] })
+          .pipe(Effect.flip),
+        yield* add(owner, direct, "Stored wrong", { clientMessageId }).pipe(Effect.flip),
+      ];
+      // As the RPC handlers log a failed request (`rpcHandlers.ts`).
+      const lines: Array<string> = [];
+      const logged = Logger.layer(
+        [Logger.formatJson.pipe(Logger.map((line) => void lines.push(line)))],
+        { mergeWithExisting: false },
+      );
+      for (const failure of failures) {
+        assert.deepInclude(failure, { _tag: "PersistenceDecodeError", issue: "unreadable_row" });
+        yield* Effect.logWarning("Kin RPC failed.", failure).pipe(Effect.provide(logged));
+      }
+      assert.lengthOf(lines, 4);
+      for (const line of lines) {
+        assert.notInclude(line, "SchemaError");
+        assert.notInclude(line, "private invented words");
+      }
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("a message sent or removed keeps no words here, and no log names one", () =>
     Effect.gen(function* () {
       const { owner, direct, ask, claim, add, queue, queued, orgId, sql } = yield* seed;

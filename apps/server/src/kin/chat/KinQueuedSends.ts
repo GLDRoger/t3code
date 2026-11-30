@@ -35,7 +35,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
-import { toPersistenceDecodeError, toPersistenceSqlError } from "../../persistence/Errors.ts";
+import { PersistenceDecodeError, toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { wasPersonStopped } from "../lead/KinEventQueue.ts";
 import { wakeTargets } from "../lead/ChatWake.ts";
 import { talkedOverBy } from "../team/teamRoom.ts";
@@ -183,7 +183,10 @@ const make = Effect.gen(function* () {
   ) =>
     query(operation, statement).pipe(
       Effect.flatMap((found) =>
-        decodeRows(found).pipe(Effect.mapError(toPersistenceDecodeError(operation))),
+        decodeRows(found).pipe(
+          // A reason only, never the parse cause: that carries the row's words to the logs.
+          Effect.mapError(() => new PersistenceDecodeError({ operation, issue: "unreadable_row" })),
+        ),
       ),
     );
   const columns = sql.literal(`org_id AS "orgId", queued_id AS "queuedId", chat_id AS "chatId",
