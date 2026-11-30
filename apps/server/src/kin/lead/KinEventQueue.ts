@@ -312,8 +312,20 @@ export class KinEventQueue extends Context.Service<
       orgId: KinOrgId,
       wakeupId: KinWakeupId,
     ) => Effect.Effect<number, PersistenceSqlError | PersistenceDecodeError>;
+    /** `KinQueuedSends`: settles what waits behind each wake-up in the step that records its end. */
+    readonly attachWaiting: (settle: RunEnded) => Effect.Effect<void>;
   }
 >()("t3/kin/lead/KinEventQueue") {}
+
+/**
+ * What waits behind a wake-up, settled inside the transaction that records its end. `completed` is
+ * true only for a normal completion; every other ending holds.
+ */
+export type RunEnded = (wake: {
+  readonly orgId: KinOrgId;
+  readonly wakeupId: KinWakeupId;
+  readonly completed: boolean;
+}) => Effect.Effect<void, PersistenceSqlError | PersistenceDecodeError>;
 
 // Whether running wake-up `w` posted, carded or wrote anything; every subquery stays in its org.
 const DID_VISIBLE_WORK = `(
@@ -496,6 +508,9 @@ const make = Effect.gen(function* () {
   const hub = yield* Effect.serviceOption(KinChatHub);
   // A mail rule's run starting or ending shows in Settings; a caller's context has only the no-op.
   const refresh = yield* KinRefreshObserver;
+  let waiting: RunEnded | undefined;
+  const runEnded = (orgId: KinOrgId, wakeupId: KinWakeupId, completed: boolean) =>
+    waiting === undefined ? Effect.void : waiting({ orgId, wakeupId, completed });
   const settled = (orgId: KinOrgId, eventIds: ReadonlyArray<string>) =>
     settleReviews({ repo, hub }, orgId, eventIds).pipe(
       Effect.andThen(settleTriage({ repo, hub }, orgId, eventIds)),
@@ -1092,10 +1107,13 @@ const make = Effect.gen(function* () {
             input.orgId,
             rows.filter((row) => row.state !== "queued").map((row) => row.event_id),
           );
-          yield* sql`UPDATE kin_wakeups SET status = ${input.countAttempt ? "failed" : "released"}, ended_at = ${now}
+          const closed =
+            yield* sql`UPDATE kin_wakeups SET status = ${input.countAttempt ? "failed" : "released"}, ended_at = ${now}
           WHERE org_id = ${input.orgId} AND wakeup_id = ${input.wakeupId} AND status = 'running'
             AND NOT EXISTS (SELECT 1 FROM kin_events WHERE org_id = ${input.orgId}
-              AND wakeup_id = ${input.wakeupId} AND state = 'claimed')`;
+              AND wakeup_id = ${input.wakeupId} AND state = 'claimed')
+          RETURNING wakeup_id`;
+          if (closed.length > 0) yield* runEnded(input.orgId, input.wakeupId, false);
           return {
             released: rows.filter((row) => row.state !== "done").length,
             failedEventIds: rows
@@ -1134,6 +1152,7 @@ const make = Effect.gen(function* () {
             );
             yield* sql`UPDATE kin_events SET state = 'queued', wakeup_id = NULL, not_before = ${now}
               WHERE org_id = ${input.orgId} AND wakeup_id = ${input.wakeupId} AND state = 'claimed'`;
+            yield* runEnded(input.orgId, input.wakeupId, false);
             return none;
           }
           // Read before the row closes; every subquery stays inside this wake-up's org.
@@ -1149,6 +1168,8 @@ const make = Effect.gen(function* () {
           WHERE org_id = ${input.orgId} AND wakeup_id = ${input.wakeupId} AND status = 'running'
           RETURNING wakeup_id`;
           if (closed.length === 0) return none;
+          // The one moment a waiting message goes by itself: this run's normal end, in this step.
+          yield* runEnded(input.orgId, input.wakeupId, input.status === "completed");
           // A review someone asked for is told how it ended, in this same step.
           const settle = (ended: ReadonlyArray<{ readonly event_id: string }>) =>
             settled(
@@ -1253,6 +1274,7 @@ const make = Effect.gen(function* () {
         RETURNING wakeup_id
       `;
           if (unfinished.length === 0) return 0;
+          yield* runEnded(orgId, wakeupId, false);
           // A message whose reply already posted is done: it is never answered twice.
           yield* settled(
             orgId,
@@ -1415,6 +1437,11 @@ const make = Effect.gen(function* () {
     release,
     finish,
     requeueUnfinished,
+    attachWaiting: Effect.fn("KinEventQueue.attachWaiting")((settle: RunEnded) =>
+      Effect.sync(() => {
+        waiting = settle;
+      }),
+    ),
     changes,
     unwatched,
     expireAgent,

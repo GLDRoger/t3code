@@ -55,7 +55,6 @@ import { noticeState } from "./TaskWake.ts";
 import * as KinIdentity from "../chat/KinIdentity.ts";
 import { KinRefreshHub, KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { KinChatService } from "../chat/KinChatService.ts";
-import { KinQueuedSends } from "../chat/KinQueuedSends.ts";
 import * as HostBackup from "../hostBackup.ts";
 import { ServerConfig } from "../../config.ts";
 import { KinDevClock } from "../DevClock.ts";
@@ -295,7 +294,6 @@ const make = Effect.gen(function* () {
   const team = yield* Effect.serviceOption(KinTeam);
   const handoff = yield* Effect.serviceOption(KinHandoff);
   const deliveries = yield* Effect.serviceOption(LeadDelivery.KinLeadDelivery);
-  const queuedSends = yield* Effect.serviceOption(KinQueuedSends);
   const cardTapsOf = (orgId: KinOrgId, eventIds: ReadonlyArray<KinEventId>) =>
     trackedCardTapIds(orgId, eventIds).pipe(
       Effect.provideService(SqlClient.SqlClient, sql),
@@ -514,18 +512,6 @@ const make = Effect.gen(function* () {
           ),
         );
   const scope = yield* Effect.scope;
-  // A person's messages set to wait for a run go once it ends, beside the runner: a slow send
-  // never holds a lead or a recovery, and a failure never fails a run. Recovery is the backstop.
-  const deliverQueued = (orgId: KinOrgId) =>
-    Option.isNone(queuedSends)
-      ? Effect.void
-      : queuedSends.value.deliverDue(orgId).pipe(
-          Effect.catchCause(() =>
-            Effect.logWarning("Kin couldn't send waiting messages", { orgId, reason: "sweep" }),
-          ),
-          Effect.forkIn(scope),
-          Effect.asVoid,
-        );
   const spaceChecks = new Set<KinOrgId>();
   const config = yield* Effect.serviceOption(ServerConfig);
   const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
@@ -3039,7 +3025,6 @@ const make = Effect.gen(function* () {
           schedule: Schedule.spaced("5 seconds"),
         }),
         Effect.ensuring(logLatency(orgId, wakeupId)),
-        Effect.ensuring(deliverQueued(orgId)),
       );
     },
     (effect, orgId, agentId) =>
@@ -3193,9 +3178,6 @@ const make = Effect.gen(function* () {
         }
       } else
         yield* Effect.forEach(pending, recoverRow, { concurrency: "unbounded", discard: true });
-      // Also what waited for a run that ended just before a restart; forked recoveries end in a
-      // pass that comes back here.
-      yield* deliverQueued(orgId);
     },
     Effect.mapError((cause) =>
       isWakeupError(cause)

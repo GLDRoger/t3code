@@ -3,7 +3,7 @@
 import "../chat/KinChatService.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { KinChatError, KinOrgId, KinPersonId } from "@t3tools/contracts";
+import { KinChatError, KinOrgId, KinPersonId, KinWakeupId } from "@t3tools/contracts";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -19,7 +19,7 @@ import { KinLevelGate } from "../lead/LevelGate.ts";
 import * as KinRecords from "../work/KinRecords.ts";
 import * as Work from "../work/ownerWork.ts";
 import * as Touches from "../work/touches.ts";
-import { waitingCohorts } from "../chat/KinQueuedSends.ts";
+import { waitingBehind } from "../chat/KinQueuedSends.ts";
 import * as KinPersistence from "./KinPersistence.ts";
 import * as KinRetention from "./KinRetention.ts";
 
@@ -98,8 +98,8 @@ const HOT_QUERIES: ReadonlyArray<HotQuery> = [
     index: "idx_kin_records_register",
   },
   {
-    name: "The sweep of waiting messages",
-    run: waitingCohorts(orgId),
+    name: "What waits behind a run, as it ends",
+    run: waitingBehind(orgId, KinWakeupId.make("wakeup-1")),
     match: /state = 'waiting'/,
     alias: "kin_queued_sends",
     index: "kin_queued_sends_waiting",

@@ -1188,7 +1188,7 @@ export class KinChatError extends Schema.TaggedError<KinChatError>()("KinChatErr
     "conflict",
     // The org has no lead yet to copy models from, and the request named none.
     "no_models",
-    // Only a direct chat's message can wait for its agent (`kin.queued.add`): send it now instead.
+    // Only a direct chat's message can wait, while its agent works (`kin.queued.*`): send it now.
     "needs_send_now",
   ]),
   message: Schema.String,

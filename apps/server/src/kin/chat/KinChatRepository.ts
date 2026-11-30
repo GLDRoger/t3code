@@ -1521,15 +1521,6 @@ const make = Effect.gen(function* () {
     },
     Effect.mapError(toRepositoryError("KinChatRepository.unreadCount")),
   );
-  // In a join's transaction: a chat someone joins is no longer just its person and agent, so what
-  // waited there (`KinQueuedSends`) is held for its author to send or not.
-  const holdQueued = (input: {
-    readonly orgId: string;
-    readonly chatId: string;
-    readonly joinedAt: string;
-  }) =>
-    sql`UPDATE kin_queued_sends SET state = 'held', updated_at = ${Date.parse(input.joinedAt)}
-      WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId} AND state = 'waiting'`;
   return KinChatRepository.of({
     hasRunningWakeup,
     wakeupRunning,
@@ -2026,12 +2017,10 @@ const make = Effect.gen(function* () {
               yield* sql`UPDATE kin_chat_members SET left_at = NULL, joined_at = ${input.joinedAt}, role = ${input.role}
  WHERE org_id = ${input.orgId} AND member_id = ${input.memberId}`;
               yield* recordJoin(sql, input);
-              yield* holdQueued(input);
               return yield* requireRecord(memberOne(input));
             }
             yield* sql`INSERT INTO kin_chat_members (org_id, chat_id, member_id, role, joined_at, left_at, muted_until, principal_kind, person_id, agent_id) VALUES (${input.orgId}, ${input.chatId}, ${input.memberId}, ${input.role}, ${input.joinedAt}, ${input.leftAt}, ${input.mutedUntil}, ${input.principal._tag}, ${input.principal._tag === "person" ? input.principal.personId : null}, ${input.principal._tag === "agent" ? input.principal.agentId : null}) ON CONFLICT DO NOTHING RETURNING member_id`;
             yield* recordJoin(sql, input);
-            yield* holdQueued(input);
             return yield* requireRecord(memberOne(input));
           }),
         );
@@ -2799,6 +2788,11 @@ const make = Effect.gen(function* () {
           UPDATE kin_events SET state = 'expired'
           WHERE org_id = ${input.orgId} AND state IN ('queued', 'claimed') AND ${about}
           RETURNING agent_id AS "agentId"`;
+        // Nothing of a cleared conversation is left to send: what waited (`KinQueuedSends`) goes too.
+        yield* sql`UPDATE kin_queued_sends SET state = 'removed', body = '', refs_json = NULL,
+            reply_to = NULL, updated_at = ${input.clearedAtMs}
+          WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId}
+            AND state IN ('waiting', 'held')`;
         const open = yield* sql<{ id: string }>`SELECT waiting_id AS id FROM kin_waiting
           WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId} AND resolved_at IS NULL
           ORDER BY waiting_id`;

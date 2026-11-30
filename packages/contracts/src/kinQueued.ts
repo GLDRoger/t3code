@@ -15,10 +15,9 @@ import {
 } from "./kinChat.ts";
 
 /**
- * A person's message that waits until the agent working in their direct chat finishes. It is not
- * a chat message yet: only its author sees it, and the host sends it through `kin.messages.send`'s
- * path. Only a direct chat (one person, one agent) has them: any other chat refuses an add with
- * `KinChatError` `needs_send_now`, storing and posting nothing.
+ * A person's message waiting behind the agent's run in their direct chat; it goes by itself only
+ * when that run finishes normally, and only its author sees it. With no such run, or in any other
+ * chat, an add is refused with `KinChatError` `needs_send_now`, storing and posting nothing.
  */
 export const KinQueuedId = TrimmedNonEmptyString.pipe(Schema.brand("KinQueuedId"));
 export type KinQueuedId = typeof KinQueuedId.Type;
@@ -34,8 +33,9 @@ const KinQueuedBody = KinText.check(
 );
 
 /**
- * `agentId`: the chat's one agent, whom it waits for and goes to. `held`: a person stopped that
- * agent, or the chat is no longer just the two of them, so only its author's send moves it.
+ * `agentId`: the chat's one agent, whom it waits for and goes to. `held`: its run ended any way but
+ * a normal finish (a Stop, a timeout, a pause, a restart…) or the chat is no longer just the two
+ * of them, so only its author's send moves it.
  */
 export const KinQueuedMessage = Schema.Struct({
   queuedId: KinQueuedId,
@@ -65,7 +65,7 @@ export const KinQueuedAddInput = Schema.Struct({
   ),
 });
 export type KinQueuedAddInput = typeof KinQueuedAddInput.Type;
-/** `sent` when nothing it would go to is working in the chat: it went at once, as a send does. */
+/** `sent` only on a retry whose client id already posted: an add itself never posts. */
 export const KinQueuedAddResult = Schema.Union([
   Schema.TaggedStruct("queued", { queued: KinQueuedMessage }),
   Schema.TaggedStruct("sent", { message: KinMessage }),
@@ -85,7 +85,10 @@ export type KinQueuedRemoveInput = typeof KinQueuedRemoveInput.Type;
 export const KinQueuedRemoveResult = Schema.Struct({});
 export type KinQueuedRemoveResult = typeof KinQueuedRemoveResult.Type;
 
-/** Sends these now, in the order they were added; one already sent answers with its message. */
+/**
+ * Sends these now, in the order they were added; one already sent answers with its message. One
+ * still open in a chat no longer just its author and that agent refuses all with `needs_send_now`.
+ */
 export const KinQueuedSendInput = Schema.Struct({
   chatId: KinChatId,
   queuedIds: Schema.Array(KinQueuedId).check(

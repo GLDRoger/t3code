@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-/** A person's message waiting for the agent's run in their direct chat to end; nothing else reads it. */
+/** A person's message waiting for one run of the agent in their direct chat to end; nothing else reads it. */
 export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   yield* sql`CREATE TABLE IF NOT EXISTS kin_queued_sends (
@@ -15,7 +15,7 @@ export default Effect.gen(function* () {
     reply_to TEXT,
     refs_json TEXT,
     agent_id TEXT NOT NULL,
-    after_json TEXT NOT NULL,
+    wakeup_id TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('waiting', 'held', 'sent', 'removed')),
     message_id TEXT,
     created_at INTEGER NOT NULL,
@@ -23,9 +23,9 @@ export default Effect.gen(function* () {
     PRIMARY KEY (org_id, queued_id),
     UNIQUE (org_id, chat_id, member_id, client_message_id)
   )`;
-  // The sweep after each run: each author's waiting rows per chat, oldest first.
+  // A run's end, and a Stop of it: what waits behind that one run.
   yield* sql`CREATE INDEX IF NOT EXISTS kin_queued_sends_waiting
-    ON kin_queued_sends(org_id, chat_id, member_id, created_at) WHERE state = 'waiting'`;
+    ON kin_queued_sends(org_id, wakeup_id) WHERE state = 'waiting'`;
   // Retention: rows that are over, by when.
   yield* sql`CREATE INDEX IF NOT EXISTS kin_queued_sends_over ON kin_queued_sends(updated_at)
     WHERE state IN ('sent', 'removed')`;

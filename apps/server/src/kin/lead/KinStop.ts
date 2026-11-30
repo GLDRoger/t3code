@@ -339,9 +339,8 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * A person's Stop of an agent's turn holds every message set to wait for that agent in the
-   * turn's chats (`KinQueuedSends`), whether the run still goes, has just ended, or a trouble holds
-   * it. A plain column match, so no stored row can fail it. Runs in the caller's transaction.
+   * A person's Stop holds what waits behind that run (`KinQueuedSends`), in the caller's
+   * transaction, so "Stopped" is true as it is said. The run's own end would hold it too.
    */
   const holdWaiting = Effect.fn("KinStop.holdWaiting")(function* (
     orgId: KinOrgId,
@@ -350,14 +349,7 @@ const make = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     const held = yield* sql<{ orgId: string; chatId: string; memberId: string }>`
       UPDATE kin_queued_sends SET state = 'held', updated_at = ${now}
-      WHERE org_id = ${orgId} AND state = 'waiting'
-        AND agent_id = (SELECT agent_id FROM kin_wakeups
-          WHERE org_id = ${orgId} AND wakeup_id = ${wakeupId})
-        AND chat_id IN (SELECT json_extract(json, '$.chatId') FROM kin_events
-            WHERE org_id = ${orgId} AND wakeup_id = ${wakeupId}
-          UNION SELECT json_extract(json, '$.chatId') FROM kin_events
-            WHERE org_id = ${orgId} AND state = 'queued'
-              AND json_extract(json, '$._heldFrom') = ${wakeupId})
+      WHERE org_id = ${orgId} AND wakeup_id = ${wakeupId} AND state = 'waiting'
       RETURNING org_id AS "orgId", chat_id AS "chatId", member_id AS "memberId"`;
     const told = attached?.told;
     if (held.length > 0 && told !== undefined) yield* sql.afterCommit(told(held));
