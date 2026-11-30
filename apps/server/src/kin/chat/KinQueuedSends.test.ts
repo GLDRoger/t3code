@@ -784,6 +784,25 @@ describe("KinQueuedSends", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("a Stop in a newer run still holds a draft due from the previous run", () =>
+    Effect.gen(function* () {
+      const { owner, direct, running, add, queue, queued, orgId, said, waiting, sql } = yield* seed;
+      const first = yield* running(direct);
+      const body = "Wait for the first run";
+      const kept = queuedOf(yield* add(owner, direct, body));
+      yield* queue.finish({ orgId, wakeupId: first, status: "completed" });
+      const next = yield* running(direct);
+      yield* stopMark(sql, orgId, next);
+      yield* queue.finish({ orgId, wakeupId: next, status: "interrupted" });
+      yield* queued.deliverDue(orgId);
+      assert.strictEqual((yield* said(direct, body)).length, 0);
+      assert.deepStrictEqual(
+        (yield* waiting(owner, direct)).map((row) => [row.queuedId, row.state]),
+        [[kept.queuedId, "held"]],
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("a draft for an agent retired or taken out is held, never sent to another", () =>
     Effect.gen(function* () {
       const seeded = yield* seed;
