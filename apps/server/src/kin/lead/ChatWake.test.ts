@@ -132,8 +132,8 @@ const storeMessage = Effect.fn("test.storeMessage")(function* (row: KinMessage) 
 // until the bridge pulls it: catch-up and every earlier hub event are handled by then.
 const start = Effect.fn("test.start")(function* (discussed: ReadonlyArray<string> = []) {
   const attempts: Array<KinEvent> = [];
-  /** Each message the Team room was asked about, with the agents it was kept for, if any. */
-  const asked: Array<readonly [string, ReadonlyArray<string> | undefined]> = [];
+  /** Each message the Team room was asked about. */
+  const asked: Array<string> = [];
   const results: Array<{ readonly event: KinEvent; readonly duplicate: boolean }> = [];
   const pulled = yield* Queue.unbounded<string>();
   const queue = yield* KinEventQueue.KinEventQueue;
@@ -152,9 +152,9 @@ const start = Effect.fn("test.start")(function* (discussed: ReadonlyArray<string
           }),
           // The messages the Team room opened a discussion for: KinTeam's to decide and test.
           Layer.mock(KinTeam)({
-            personAsked: (message, kept) =>
+            personAsked: (message) =>
               Effect.sync(() => {
-                asked.push([message.messageId, kept]);
+                asked.push(message.messageId);
                 return discussed.includes(message.messageId);
               }),
           }),
@@ -576,7 +576,7 @@ describe("ChatWake", () => {
       }).pipe(Effect.provide(services)),
   );
 
-  it.effect("a sent waiting message's agents bind the Team room's routing and every wake-up", () =>
+  it.effect("a sent waiting message wakes only its one agent, never through the Team room", () =>
     Effect.gen(function* () {
       yield* seed("g", "team_group");
       const sql = yield* SqlClient.SqlClient;
@@ -588,18 +588,14 @@ describe("ChatWake", () => {
         VALUES ('growth', 'g', 'growth', 0, '{}', '[]', 'chat-g')`;
       // Kept for the lead alone when it waited; it names both leads once sent.
       yield* sql`INSERT INTO kin_queued_sends (org_id, queued_id, chat_id, member_id, person_id,
-          client_message_id, body, mentions_json, agent_ids_json, after_json, state, message_id,
-          created_at, updated_at)
-        VALUES ('g', 'kept-row', 'chat-g', 'owner-member-g', 'owner-g', 'kept-client', '', '[]',
-          '["lead-g"]', '[]', 'sent', 'kept', 0, 0)`;
+          client_message_id, body, agent_id, after_json, state, message_id, created_at, updated_at)
+        VALUES ('g', 'kept-row', 'chat-g', 'owner-member-g', 'owner-g', 'kept-client', '',
+          'lead-g', '[]', 'sent', 'kept', 0, 0)`;
       const { attempts, settle, asked } = yield* start();
       yield* post("g", "kept", { mentions: ["lead-member-g", "growth-member"] });
       yield* post("g", "plain", { seq: 2 });
       yield* settle;
-      assert.deepStrictEqual(asked, [
-        ["kept", ["lead-g"]],
-        ["plain", undefined],
-      ]);
+      assert.deepStrictEqual(asked, ["plain"]);
       assert.deepStrictEqual(keys(attempts), [
         "chat-message:kept:lead-g",
         "chat-message:plain:lead-g",

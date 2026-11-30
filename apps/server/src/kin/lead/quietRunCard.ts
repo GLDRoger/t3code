@@ -219,6 +219,7 @@ export const runQuiet = Effect.fn("KinQuietRun.run")(function* (tap: ActionTap, 
   const stop = yield* Effect.serviceOption(KinStop);
   if (Option.isNone(stop))
     return yield* new KinChatError({ reason: "unavailable", message: "Kin is unavailable." });
-  yield* sql.afterCommit(stop.value.stopAsked(orgId, KinWakeupId.make(plan.wakeupId), personId));
+  // Holds what waited for the agent in this tap's transaction, before the card says "Stopped".
+  yield* stop.value.stopAsked(orgId, KinWakeupId.make(plan.wakeupId), personId);
   return stopped;
 });

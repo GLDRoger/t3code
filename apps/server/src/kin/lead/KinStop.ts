@@ -80,6 +80,8 @@ export type KinStopFanOut = {
   ) => Effect.Effect<boolean, KinStopFanOutError>;
   /** Stops a wake-up aborted for its audience, dropping its draft; its runner requeues its events. */
   readonly abort?: (orgId: KinOrgId, wakeupId: KinWakeupId) => Effect.Effect<void>;
+  /** Tells authors whose waiting messages a Stop held that their list changed (`KinQueuedSends`). */
+  readonly told?: KinQueuedSends["Service"]["told"];
 };
 type StopError = KinChatError | PersistenceSqlError;
 
@@ -132,12 +134,15 @@ export class KinStop extends Context.Service<
       orgId: KinOrgId,
       wakeupIds: ReadonlyArray<KinWakeupId>,
     ) => Effect.Effect<void>;
-    /** Only after a committed, authorized Stop tap on a sealed quiet-run card. */
+    /**
+     * In an authorized Stop tap's transaction on a sealed quiet-run card: holds what waited for
+     * the agent there with it, then, once it commits, stops the run.
+     */
     readonly stopAsked: (
       orgId: KinOrgId,
       wakeupId: KinWakeupId,
       personId: KinPersonId,
-    ) => Effect.Effect<void>;
+    ) => Effect.Effect<void, PersistenceSqlError>;
     /** Owner only: the presence line's Stop on one wake-up. Its events are not retried. */
     readonly interrupt: (
       people: ReadonlyArray<PersonIdentity>,
@@ -331,6 +336,31 @@ const make = Effect.gen(function* () {
       editedAt: null,
     });
     yield* publish(orgId, [message]);
+  });
+
+  /**
+   * A person's Stop of an agent's turn holds every message set to wait for that agent in the
+   * turn's chats (`KinQueuedSends`), whether the run still goes, has just ended, or a trouble holds
+   * it. A plain column match, so no stored row can fail it. Runs in the caller's transaction.
+   */
+  const holdWaiting = Effect.fn("KinStop.holdWaiting")(function* (
+    orgId: KinOrgId,
+    wakeupId: KinWakeupId,
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    const held = yield* sql<{ orgId: string; chatId: string; memberId: string }>`
+      UPDATE kin_queued_sends SET state = 'held', updated_at = ${now}
+      WHERE org_id = ${orgId} AND state = 'waiting'
+        AND agent_id = (SELECT agent_id FROM kin_wakeups
+          WHERE org_id = ${orgId} AND wakeup_id = ${wakeupId})
+        AND chat_id IN (SELECT json_extract(json, '$.chatId') FROM kin_events
+            WHERE org_id = ${orgId} AND wakeup_id = ${wakeupId}
+          UNION SELECT json_extract(json, '$.chatId') FROM kin_events
+            WHERE org_id = ${orgId} AND state = 'queued'
+              AND json_extract(json, '$._heldFrom') = ${wakeupId})
+      RETURNING org_id AS "orgId", chat_id AS "chatId", member_id AS "memberId"`;
+    const told = attached?.told;
+    if (held.length > 0 && told !== undefined) yield* sql.afterCommit(told(held));
   });
 
   const fanOut = Effect.fn("KinStop.fanOut")(function* (orgId: KinOrgId, pausedAt: number) {
@@ -529,8 +559,12 @@ const make = Effect.gen(function* () {
         { discard: true },
       );
     }),
-    stopAsked: Effect.fn("KinStop.stopAsked")(
-      function* (orgId, wakeupId, personId) {
+    stopAsked: Effect.fn("KinStop.stopAsked")(function* (orgId, wakeupId, personId) {
+      // In the tap's transaction, so its "Stopped" never stands without the hold.
+      yield* holdWaiting(orgId, wakeupId).pipe(
+        Effect.mapError(toPersistenceSqlError("KinStop.stopAsked")),
+      );
+      const stopping = Effect.gen(function* () {
         const interrupt = attached?.interrupt;
         if (interrupt === undefined) return;
         const lane = yield* stoppedLane(orgId, wakeupId);
@@ -541,19 +575,20 @@ const make = Effect.gen(function* () {
                 Effect.catchCause((cause) => Effect.logWarning("Kin stop line failed", { cause })),
               );
         yield* interrupt(orgId, wakeupId, tell);
-      },
-      (effect, orgId, wakeupId) =>
-        effect.pipe(
-          Effect.catchCause((cause) =>
-            Effect.logWarning("Kin could not stop a quiet run", { orgId, wakeupId, cause }),
-          ),
-          Effect.forkIn(scope),
-          Effect.asVoid,
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Kin could not stop a quiet run", { orgId, wakeupId, cause }),
         ),
-    ),
+        Effect.forkIn(scope),
+        Effect.asVoid,
+      );
+      yield* sql.afterCommit(stopping);
+    }),
     interrupt: Effect.fn("KinStop.interrupt")(function* (people, input) {
       const person = yield* owner(people, input.orgId);
       if (attached?.interrupt === undefined) return yield* unavailable;
+      // Committed before anything is stopped or said, whatever state the run is in.
+      yield* sql.withTransaction(holdWaiting(input.orgId, input.wakeupId));
       // Read before the stop marks the wake-up's events done.
       const lane = yield* stoppedLane(input.orgId, input.wakeupId);
       const interrupted = yield* attached
@@ -643,39 +678,6 @@ const isMissingThread = (error: { readonly _tag: string; readonly cause?: unknow
   error.cause !== null &&
   (error.cause as { readonly _tag?: unknown })._tag === "ProjectionStoreThreadNotFoundError";
 
-/**
- * Stop's mark on what a running wake-up holds, made before the interrupt goes out: it closes
- * steering and reply delivery. In the same transaction every message a person set to wait for
- * that agent in that chat is held for its author, whichever run it waited behind, so no later
- * sweep, after a restart or not, sends it by itself. True when the wake-up held anything.
- */
-export const markPersonStopped = Effect.fn("KinStop.markPersonStopped")(function* (
-  sql: SqlClient.SqlClient,
-  queued: Option.Option<KinQueuedSends["Service"]>,
-  input: {
-    readonly orgId: KinOrgId;
-    readonly wakeupId: KinWakeupId;
-    /** A card's Stop: only a wake-up nothing else has aborted. */
-    readonly unabortedOnly: boolean;
-  },
-) {
-  const { orgId, wakeupId } = input;
-  return yield* sql.withTransaction(
-    Effect.gen(function* () {
-      const released = yield* sql`UPDATE kin_events
-        SET state = 'done', json = json_set(json, '$._personStopped', 1)
-        WHERE org_id = ${orgId} AND wakeup_id = ${wakeupId} AND state = 'claimed'
-          AND EXISTS (SELECT 1 FROM kin_wakeups w WHERE w.org_id = ${orgId}
-            AND w.wakeup_id = ${wakeupId} AND w.status = 'running'
-            AND (${input.unabortedOnly ? 1 : 0} = 0 OR w.aborted_at IS NULL))
-        RETURNING event_id`;
-      if (released.length > 0 && Option.isSome(queued))
-        yield* queued.value.holdLane({ orgId, wakeupId });
-      return released.length > 0;
-    }),
-  );
-});
-
 /** The lead runtime's fan-out: agent and dream runs and their delegated tasks, then routines. */
 export const makeFanOut = Effect.fn("KinStop.makeFanOut")(function* (
   routines: Option.Option<Routines.KinRoutines["Service"]>,
@@ -688,6 +690,7 @@ export const makeFanOut = Effect.fn("KinStop.makeFanOut")(function* (
   // Recovery keeps run ids across a restart, so a replay must not dedupe on a pre-crash receipt.
   const boot = (yield* Random.nextInt).toString(36);
   return {
+    ...(Option.isSome(queued) ? { told: queued.value.told } : {}),
     pause: Effect.fn("KinStop.fanOut.pause")(function* (orgId: KinOrgId, pausedAt: number) {
       const failed = (cause: unknown) => new KinStopFanOutError({ orgId, cause });
       // Routines and agent runs stop side by side.
@@ -764,12 +767,15 @@ export const makeFanOut = Effect.fn("KinStop.makeFanOut")(function* (
               (candidate) => ThreadManagement.isActiveRun(candidate) && belongsToWakeup(candidate),
             );
       if (run === undefined) return false;
-      const marked = yield* markPersonStopped(sql, queued, {
-        orgId,
-        wakeupId,
-        unabortedOnly: afterAskedInterrupt !== undefined,
-      }).pipe(Effect.mapError(failed));
-      if (!marked) return false;
+      // This mark closes steering and reply delivery before the provider sees the interrupt.
+      const released = yield* sql`UPDATE kin_events
+        SET state = 'done', json = json_set(json, '$._personStopped', 1)
+        WHERE org_id = ${orgId} AND wakeup_id = ${wakeupId} AND state = 'claimed'
+          AND EXISTS (SELECT 1 FROM kin_wakeups w WHERE w.org_id = ${orgId}
+            AND w.wakeup_id = ${wakeupId} AND w.status = 'running'
+            AND (${afterAskedInterrupt === undefined ? 0 : 1} = 0 OR w.aborted_at IS NULL))
+        RETURNING event_id`.pipe(Effect.mapError(failed));
+      if (released.length === 0) return false;
       const projectId = projection.thread.projectId;
       yield* threads
         .interruptThread({

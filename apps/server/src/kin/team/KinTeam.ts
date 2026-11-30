@@ -52,7 +52,7 @@ import { changesIn } from "../lead/undoSection.ts";
 import { discussionDecision } from "../memory/decisions.ts";
 import { KinMemoryChanges } from "../memory/MemoryChanges.ts";
 import { stakeholders } from "./stakes.ts";
-import { TEAM_ROOM_MUTED, TEAM_ROOM_TITLE, talkedOverBy, teamRoomOf } from "./teamRoom.ts";
+import { TEAM_ROOM_MUTED, TEAM_ROOM_TITLE, namedAgents, teamRoomOf } from "./teamRoom.ts";
 import * as Turns from "./turns.ts";
 import { keySentSql } from "../chat/keySent.ts";
 
@@ -215,14 +215,8 @@ export class KinTeam extends Context.Service<
       scope: McpInvocationScope,
       input: typeof TeamOpenInput.Type,
     ) => Effect.Effect<typeof TeamResult.Type, KinChatError>;
-    /**
-     * Whether a person's Team-room message has a discussion of its agents, opened now or before.
-     * `kept`: a sent waiting message's agents (`KinQueuedSends`); it opens one only for exactly them.
-     */
-    readonly personAsked: (
-      message: KinMessage,
-      kept?: ReadonlyArray<string>,
-    ) => Effect.Effect<boolean, KinChatError>;
+    /** Whether a person's Team-room message has a discussion of its agents, opened now or before. */
+    readonly personAsked: (message: KinMessage) => Effect.Effect<boolean, KinChatError>;
     readonly say: (
       scope: McpInvocationScope,
       input: typeof TeamSayInput.Type,
@@ -925,10 +919,7 @@ const make = Effect.gen(function* () {
    * message has its discussion, so no agent answers it as a plain reply. While another
    * discussion is open, it stays an ordinary message.
    */
-  const personAsked = Effect.fn("KinTeam.personAsked")(function* (
-    message: KinMessage,
-    kept?: ReadonlyArray<string>,
-  ) {
+  const personAsked = Effect.fn("KinTeam.personAsked")(function* (message: KinMessage) {
     const { orgId } = message;
     if (message.author._tag !== "human") return false;
     if ((yield* teamRoomOf(orgId).pipe(access)) !== message.chatId) return false;
@@ -948,25 +939,22 @@ const make = Effect.gen(function* () {
           stored.author._tag !== "human" ||
           stored.status !== "posted" ||
           stored.kind !== "text" ||
-          stored.origin !== undefined
+          stored.origin !== undefined ||
+          !(yield* ownerLevel(orgId, stored.author.personId).pipe(access))
         )
           return false;
         const all = yield* agents(orgId);
-        const talked = yield* talkedOverBy({
-          orgId,
-          chatId: message.chatId,
-          personId: stored.author.personId,
-          body: stored.body,
-          ownerPersonId: identity.owner.personId,
-        }).pipe(access);
-        const named = talked.flatMap((agentId) => all.filter((one) => one.agentId === agentId));
+        const members = new Set(
+          (yield* sql<{ agentId: string }>`SELECT agent_id AS "agentId" FROM kin_chat_members
+            WHERE org_id = ${orgId} AND chat_id = ${message.chatId} AND principal_kind = 'agent'
+              AND left_at IS NULL ORDER BY agent_id`).map((row) => row.agentId),
+        );
+        const named = namedAgents(
+          stored.body,
+          all.filter((agent) => members.has(agent.agentId)),
+        );
         const [first] = named;
         if (first === undefined || named.length < 2) return false;
-        if (
-          kept !== undefined &&
-          (kept.length !== talked.length || talked.some((agentId) => !kept.includes(agentId)))
-        )
-          return false;
         // Answered as an ordinary message once (another discussion was open): that stands.
         const [plain] = yield* sql`SELECT 1 FROM kin_events WHERE org_id = ${orgId}
           AND dedupe_key LIKE ${`chat-message:${message.messageId}:%`} LIMIT 1`;

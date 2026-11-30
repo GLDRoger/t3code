@@ -358,8 +358,8 @@ export const leaverChatOwn = Effect.fn("KinLeaver.chatOwn")(function* (input: {
   const hub = yield* KinChatHub;
   const at = DateTime.formatIso(DateTime.makeUnsafe(removedAt));
   // What they set to wait in any chat never goes: nobody else may see or send it.
-  yield* sql`UPDATE kin_queued_sends SET state = 'removed', body = '', mentions_json = '[]',
-      refs_json = NULL, reply_to = NULL, updated_at = ${removedAt}
+  yield* sql`UPDATE kin_queued_sends SET state = 'removed', body = '', refs_json = NULL,
+      reply_to = NULL, updated_at = ${removedAt}
     WHERE org_id = ${orgId} AND person_id = ${gone.personId} AND state IN ('waiting', 'held')`;
   const cards = yield* sql<{ widgetId: string }>`SELECT widget_id AS "widgetId" FROM kin_widgets
     WHERE org_id = ${orgId} AND closed_at IS NULL

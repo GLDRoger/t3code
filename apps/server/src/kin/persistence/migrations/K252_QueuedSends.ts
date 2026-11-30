@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-/** A person's message waiting for an agent's run in the chat to end; nothing else reads it. */
+/** A person's message waiting for the agent's run in their direct chat to end; nothing else reads it. */
 export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   yield* sql`CREATE TABLE IF NOT EXISTS kin_queued_sends (
@@ -12,10 +12,9 @@ export default Effect.gen(function* () {
     person_id TEXT NOT NULL,
     client_message_id TEXT NOT NULL,
     body TEXT NOT NULL,
-    mentions_json TEXT NOT NULL,
     reply_to TEXT,
     refs_json TEXT,
-    agent_ids_json TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
     after_json TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('waiting', 'held', 'sent', 'removed')),
     message_id TEXT,

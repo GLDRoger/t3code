@@ -14,9 +14,8 @@ const queued = {
   queuedId: "q-1",
   chatId: "chat-1",
   body: "After that, check the invented invoice.",
-  mentions: [],
   replyTo: null,
-  forAgentIds: ["agent-1"],
+  agentId: "agent-1",
   state: "waiting",
   createdAt: at,
 };

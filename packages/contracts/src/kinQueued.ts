@@ -9,15 +9,16 @@ import {
   KinAgentId,
   KinChatError,
   KinChatId,
-  KinMemberId,
   KinMessage,
   KinMessageId,
   KinMessageRefInput,
 } from "./kinChat.ts";
 
 /**
- * A person's message that waits until the agent working in the chat finishes. It is not a chat
- * message yet: only its author sees it, and the host sends it through `kin.messages.send`'s path.
+ * A person's message that waits until the agent working in their direct chat finishes. It is not
+ * a chat message yet: only its author sees it, and the host sends it through `kin.messages.send`'s
+ * path. Only a direct chat (one person, one agent) has them: any other chat refuses an add with
+ * `KinChatError` `needs_send_now`, storing and posting nothing.
  */
 export const KinQueuedId = TrimmedNonEmptyString.pipe(Schema.brand("KinQueuedId"));
 export type KinQueuedId = typeof KinQueuedId.Type;
@@ -32,14 +33,16 @@ const KinQueuedBody = KinText.check(
   Schema.isMaxLength(KIN_MESSAGE_BODY_MAX_LENGTH),
 );
 
-/** `held`: the run it waited for was stopped by a person, so only its author's send moves it. */
+/**
+ * `agentId`: the chat's one agent, whom it waits for and goes to. `held`: a person stopped that
+ * agent, or the chat is no longer just the two of them, so only its author's send moves it.
+ */
 export const KinQueuedMessage = Schema.Struct({
   queuedId: KinQueuedId,
   chatId: KinChatId,
   body: KinText.check(Schema.isMaxLength(KIN_MESSAGE_BODY_MAX_LENGTH)),
-  mentions: Schema.Array(KinMemberId),
   replyTo: Schema.NullOr(KinMessageId),
-  forAgentIds: Schema.Array(KinAgentId),
+  agentId: KinAgentId,
   state: Schema.Literals(["waiting", "held"]),
   createdAt: IsoDateTime,
 });
@@ -51,12 +54,11 @@ export type KinQueuedSubscribeInput = typeof KinQueuedSubscribeInput.Type;
 export const KinQueuedList = Schema.Struct({ queued: Schema.Array(KinQueuedMessage) });
 export type KinQueuedList = typeof KinQueuedList.Type;
 
-/** As `KinMessagesSendInput`, text only: a message with files always goes now. */
+/** As `KinMessagesSendInput`, words only: a message with files or mentions always goes now. */
 export const KinQueuedAddInput = Schema.Struct({
   chatId: KinChatId,
   clientMessageId: TrimmedNonEmptyString,
   body: KinQueuedBody,
-  mentions: Schema.optional(Schema.Array(KinMemberId)),
   replyTo: Schema.optional(KinMessageId),
   refs: Schema.optional(
     Schema.Array(KinMessageRefInput).check(Schema.isMaxLength(KIN_MESSAGE_REFS_CAP)),
@@ -70,12 +72,11 @@ export const KinQueuedAddResult = Schema.Union([
 ]);
 export type KinQueuedAddResult = typeof KinQueuedAddResult.Type;
 
-/** Absent `mentions` keeps the stored ones. */
+/** An edit changes the words, nothing else. */
 export const KinQueuedEditInput = Schema.Struct({
   chatId: KinChatId,
   queuedId: KinQueuedId,
   body: KinQueuedBody,
-  mentions: Schema.optional(Schema.Array(KinMemberId)),
 });
 export type KinQueuedEditInput = typeof KinQueuedEditInput.Type;
 

@@ -37,28 +37,27 @@ import * as SqlError from "effect/sql/SqlError";
 
 import { PersistenceDecodeError, toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { wasPersonStopped } from "../lead/KinEventQueue.ts";
-import { wakeTargets } from "../lead/ChatWake.ts";
-import { talkedOverBy } from "../team/teamRoom.ts";
 import { KinChatHub } from "./KinChatHub.ts";
-import { KinRefreshHub } from "./KinRefreshHub.ts";
-import { roomReadable } from "./memberAccess.ts";
 import { messageForViewer } from "./messageView.ts";
 import { memberReads } from "./sharing.ts";
 import { KinChatRepository, type RepositoryError } from "./KinChatRepository.ts";
 import { KinChatService } from "./KinChatService.ts";
-import { KinIdentity, type PersonIdentity } from "./KinIdentity.ts";
+import type { PersonIdentity } from "./KinIdentity.ts";
 
 /*
- * A person's messages that wait until the agents they are for finish their run in this chat. A row
- * is not a chat message: only its author sees it, and nothing else reads this table. Each one goes
- * through `KinChatService.send` as its author, with its own client id, so a retry finds the
- * message instead of sending it twice; from there today's queue, steer and floor take over.
+ * A person's messages that wait until the one agent of their direct chat ends its run there. Only
+ * its author sees one. It goes through `KinChatService.send` as its author with its own client
+ * id, so a retry finds the message instead of sending it twice.
  */
 
 const notFound = new KinChatError({ reason: "not_found", message: "Kin couldn't find that." });
 const full = new KinChatError({
   reason: "invalid_state",
   message: `Up to ${KIN_QUEUED_MAX} can wait. Send one now or remove one.`,
+});
+const needsSendNow = new KinChatError({
+  reason: "needs_send_now",
+  message: "Only a message in your direct chat with an agent can wait. Send this one now.",
 });
 const isKinChatError = Schema.is(KinChatError);
 
@@ -70,10 +69,9 @@ const Row = Schema.Struct({
   personId: KinPersonId,
   clientMessageId: Schema.String,
   body: Schema.String,
-  mentions: Schema.fromJsonString(Schema.Array(KinMemberId)),
   replyTo: Schema.NullOr(KinMessageId),
   refs: Schema.NullOr(Schema.fromJsonString(Schema.Array(KinMessageRefInput))),
-  forAgentIds: Schema.fromJsonString(Schema.Array(KinAgentId)),
+  agentId: KinAgentId,
   after: Schema.fromJsonString(Schema.Array(KinWakeupId)),
   state: Schema.Literals(["waiting", "held", "sent", "removed"]),
   messageId: Schema.NullOr(KinMessageId),
@@ -93,14 +91,11 @@ const shown = (row: Row & { readonly state: Open }): KinQueuedMessage => ({
   queuedId: row.queuedId,
   chatId: row.chatId,
   body: row.body,
-  mentions: row.mentions,
   replyTo: row.replyTo,
-  forAgentIds: row.forAgentIds,
+  agentId: row.agentId,
   state: row.state,
   createdAt: DateTime.formatIso(DateTime.makeUnsafe(row.createdAt)),
 });
-const sameIds = (a: ReadonlyArray<string>, b: ReadonlyArray<string>) =>
-  new Set(a).size === new Set(b).size && a.every((id) => b.includes(id));
 const isOpen = (row: Row): row is Row & { readonly state: Open } =>
   row.state === "waiting" || row.state === "held";
 
@@ -112,7 +107,7 @@ export class KinQueuedSends extends Context.Service<
       people: People,
       input: KinQueuedSubscribeInput,
     ) => Stream.Stream<KinQueuedList, RepositoryError>;
-    /** Waits behind the runs its agents have going in this chat; with none, it is sent now. */
+    /** Waits behind the run the chat's agent has going there; with none, it is sent now. */
     readonly add: (
       people: People,
       input: KinQueuedAddInput,
@@ -132,17 +127,12 @@ export class KinQueuedSends extends Context.Service<
     ) => Effect.Effect<KinQueuedSendResult, RepositoryError>;
     /**
      * Sends every waiting row whose runs have all ended, oldest first; a row behind a run a
-     * person stopped is held instead. Safe to run at any time, as often as wanted.
+     * person stopped, or in a chat no longer just its person and agent, is held instead. Safe to
+     * run at any time, as often as wanted.
      */
     readonly deliverDue: (orgId: KinOrgId) => Effect.Effect<void, RepositoryError>;
-    /**
-     * Run in the transaction of a person's Stop (`KinStop.markPersonStopped`): every waiting row
-     * for the stopped wake-up's agent in its chat is held, and its author told once it commits.
-     */
-    readonly holdLane: (input: {
-      readonly orgId: KinOrgId;
-      readonly wakeupId: KinWakeupId;
-    }) => Effect.Effect<void, RepositoryError>;
+    /** Tells these authors their list changed: a Stop held their rows (`KinStop`). */
+    readonly told: (rows: ReadonlyArray<Changed>) => Effect.Effect<void>;
   }
 >()("t3/kin/chat/KinQueuedSends") {}
 
@@ -161,9 +151,7 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const chat = yield* KinChatService;
   const repo = yield* KinChatRepository;
-  const identity = yield* KinIdentity;
   const hub = yield* KinChatHub;
-  const refresh = yield* Effect.serviceOption(KinRefreshHub);
   const changes = yield* PubSub.unbounded<Changed>();
   const transaction = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     sql
@@ -191,12 +179,11 @@ const make = Effect.gen(function* () {
     );
   const columns = sql.literal(`org_id AS "orgId", queued_id AS "queuedId", chat_id AS "chatId",
     member_id AS "memberId", person_id AS "personId", client_message_id AS "clientMessageId",
-    body, mentions_json AS mentions, reply_to AS "replyTo", refs_json AS refs,
-    agent_ids_json AS "forAgentIds", after_json AS after, state, message_id AS "messageId",
-    created_at AS "createdAt"`);
+    body, reply_to AS "replyTo", refs_json AS refs, agent_id AS "agentId", after_json AS after,
+    state, message_id AS "messageId", created_at AS "createdAt"`);
   // A row that is over keeps no words: sent, they live in the chat; removed, nowhere. What stays
   // is the receipt a replay answers with (client id, message id) and whom it went to.
-  const noWords = sql`body = '', mentions_json = '[]', refs_json = NULL, reply_to = NULL`;
+  const noWords = sql`body = '', refs_json = NULL, reply_to = NULL`;
   const told = (row: Changed) =>
     sql.afterCommit(
       PubSub.publish(changes, { orgId: row.orgId, chatId: row.chatId, memberId: row.memberId }),
@@ -209,7 +196,7 @@ const make = Effect.gen(function* () {
       : Effect.void,
   ).pipe(Effect.forkScoped);
 
-  /** Who of the session may use their own list here: an active member who may read the chat. */
+  /** Who of the session may use their own list here: an active member of the chat. */
   const authorOf = Effect.fn("KinQueuedSends.authorOf")(function* (
     people: People,
     chatId: KinChatId,
@@ -217,22 +204,35 @@ const make = Effect.gen(function* () {
     for (const person of people) {
       const [member] = yield* query(
         "KinQueuedSends.authorOf",
-        sql<{ memberId: string; teamId: string | null }>`SELECT m.member_id AS "memberId",
-            c.team_id AS "teamId" FROM kin_chat_members m
-          JOIN kin_chats c ON c.org_id = m.org_id AND c.chat_id = m.chat_id
-          WHERE m.org_id = ${person.orgId} AND m.chat_id = ${chatId}
-            AND m.principal_kind = 'person' AND m.person_id = ${person.personId}
-            AND m.left_at IS NULL
-          ORDER BY m.member_id LIMIT 1`,
+        sql<{ memberId: string }>`SELECT member_id AS "memberId" FROM kin_chat_members
+          WHERE org_id = ${person.orgId} AND chat_id = ${chatId} AND principal_kind = 'person'
+            AND person_id = ${person.personId} AND left_at IS NULL
+          ORDER BY member_id LIMIT 1`,
       );
-      // The chat's own read rule: a member row alone never lets a teammate read the Team room.
-      if (
-        member !== undefined &&
-        (yield* roomReadable(person, member).pipe(Effect.provideService(SqlClient.SqlClient, sql)))
-      )
-        return { person, memberId: KinMemberId.make(member.memberId) };
+      if (member !== undefined) return { person, memberId: KinMemberId.make(member.memberId) };
     }
     return yield* notFound;
+  });
+  /**
+   * The chat's one person and one agent, when it is a live direct chat of just those two: the
+   * only chat a message waits in. From the chat's kind and live members, never from the words.
+   */
+  const pairOf = Effect.fn("KinQueuedSends.pairOf")(function* (orgId: KinOrgId, chatId: KinChatId) {
+    const [pair] = yield* query(
+      "KinQueuedSends.pairOf",
+      sql<{ memberId: string; agentId: string }>`SELECT
+          MAX(CASE WHEN m.principal_kind = 'person' THEN m.member_id END) AS "memberId",
+          MAX(CASE WHEN m.principal_kind = 'agent' THEN m.agent_id END) AS "agentId"
+        FROM kin_chats c JOIN kin_chat_members m ON m.org_id = c.org_id
+          AND m.chat_id = c.chat_id AND m.left_at IS NULL
+        WHERE c.org_id = ${orgId} AND c.chat_id = ${chatId} AND c.kind = 'direct'
+          AND c.archived_at IS NULL
+        HAVING COUNT(*) = 2 AND SUM(m.principal_kind = 'person') = 1
+          AND SUM(m.principal_kind = 'agent') = 1`,
+    );
+    return pair === undefined
+      ? undefined
+      : { memberId: KinMemberId.make(pair.memberId), agentId: KinAgentId.make(pair.agentId) };
   });
   const own = Effect.fn("KinQueuedSends.own")(function* (
     author: Author,
@@ -261,79 +261,31 @@ const make = Effect.gen(function* () {
     return { queued: open.filter(isOpen).map(shown) };
   });
   /**
-   * Each agent's latest wake-up in this chat: the runs a message waits behind are the running
-   * ones. A Stop holds it, whether its run is still stopping or has ended: Stop's mark stays on
-   * the lane until the agent next runs here.
+   * The agent's latest wake-up in this chat: a message waits behind it while it runs. A Stop
+   * holds it, whether its run is still stopping or has ended: Stop's mark stays on the lane until
+   * the agent next runs here.
    */
   const laneOf = Effect.fn("KinQueuedSends.laneOf")(function* (
     orgId: KinOrgId,
     chatId: KinChatId,
-    agentIds: ReadonlyArray<string>,
+    agentId: KinAgentId,
   ) {
-    const after: Array<KinWakeupId> = [];
-    let stopped = false;
-    for (const agentId of agentIds) {
-      const [latest] = yield* query(
-        "KinQueuedSends.laneOf",
-        sql<{ wakeupId: string; running: number }>`SELECT w.wakeup_id AS "wakeupId",
-            w.status = 'running' AS running FROM kin_wakeups w
-          WHERE w.org_id = ${orgId} AND w.agent_id = ${agentId} AND w.retired_at IS NULL
-            AND EXISTS (SELECT 1 FROM kin_events e WHERE e.org_id = w.org_id
-              AND e.wakeup_id = w.wakeup_id AND json_extract(e.json, '$.chatId') = ${chatId})
-          ORDER BY w.started_at DESC, w.rowid DESC LIMIT 1`,
-      );
-      if (latest === undefined) continue;
-      const wakeupId = KinWakeupId.make(latest.wakeupId);
-      if (latest.running === 1) after.push(wakeupId);
-      if (
-        yield* wasPersonStopped({ orgId, wakeupId }).pipe(
-          Effect.provideService(SqlClient.SqlClient, sql),
-          Effect.mapError(toPersistenceSqlError("KinQueuedSends.laneStopped")),
-        )
-      )
-        stopped = true;
-    }
-    return { after, stopped };
-  });
-  /**
-   * Whom a person's message here goes to, as the chat routes it (`ChatWake`): the agents a Team-room
-   * message has talk it over, else the ones it mentions, else the chat's lead. Admission, every
-   * check before it goes and the wake-up it starts all use this one rule.
-   */
-  const targetsOf = Effect.fn("KinQueuedSends.targetsOf")(function* (
-    message: Pick<Row, "orgId" | "chatId" | "personId" | "body" | "mentions">,
-  ) {
-    const { orgId, chatId } = message;
-    const talked = yield* talkedOverBy({
-      orgId,
-      chatId,
-      personId: message.personId,
-      body: message.body,
-      ownerPersonId: identity.owner.personId,
-    }).pipe(
-      Effect.provideService(SqlClient.SqlClient, sql),
-      Effect.mapError(toPersistenceSqlError("KinQueuedSends.talkedOver")),
+    const [latest] = yield* query(
+      "KinQueuedSends.laneOf",
+      sql<{ wakeupId: string; running: number }>`SELECT w.wakeup_id AS "wakeupId",
+          w.status = 'running' AS running FROM kin_wakeups w
+        WHERE w.org_id = ${orgId} AND w.agent_id = ${agentId} AND w.retired_at IS NULL
+          AND EXISTS (SELECT 1 FROM kin_events e WHERE e.org_id = w.org_id
+            AND e.wakeup_id = w.wakeup_id AND json_extract(e.json, '$.chatId') = ${chatId})
+        ORDER BY w.started_at DESC, w.rowid DESC LIMIT 1`,
     );
-    if (talked.length > 0) return talked;
-    const targets = yield* wakeTargets(orgId, chatId, message.mentions).pipe(
+    if (latest === undefined) return { after: [], stopped: false };
+    const wakeupId = KinWakeupId.make(latest.wakeupId);
+    const stopped = yield* wasPersonStopped({ orgId, wakeupId }).pipe(
       Effect.provideService(SqlClient.SqlClient, sql),
+      Effect.mapError(toPersistenceSqlError("KinQueuedSends.laneStopped")),
     );
-    return targets.map((target) => KinAgentId.make(target.agentId));
-  });
-  /** Whether the chat would send it to exactly the agents it was kept for, all here, none paused. */
-  const stillFor = Effect.fn("KinQueuedSends.stillFor")(function* (
-    row: Pick<Row, "orgId" | "chatId" | "personId" | "body" | "mentions" | "forAgentIds">,
-  ) {
-    const targets = yield* targetsOf(row);
-    const paused =
-      row.forAgentIds.length === 0
-        ? []
-        : yield* query(
-            "KinQueuedSends.paused",
-            sql`SELECT 1 FROM kin_agents WHERE org_id = ${row.orgId}
-              AND agent_id IN ${sql.in(row.forAgentIds)} AND paused_at IS NOT NULL LIMIT 1`,
-          );
-    return paused.length === 0 && sameIds(targets, row.forAgentIds);
+    return { after: latest.running === 1 ? [wakeupId] : [], stopped };
   });
   const settle = Effect.fn("KinQueuedSends.settle")(function* (
     row: Row,
@@ -366,19 +318,16 @@ const make = Effect.gen(function* () {
             chatId: row.chatId,
             clientMessageId: row.clientMessageId,
             body: row.body,
-            mentions: row.mentions,
             ...(row.replyTo === null ? {} : { replyTo: row.replyTo }),
             ...(row.refs === null ? {} : { refs: row.refs }),
           },
         );
-        // Whom it goes to, kept with its receipt: the wake-up it starts reads them (`ChatWake`).
-        // For delivery they are the ones it waited for; Send now's are today's, as a send's are.
-        const forAgentIds = yield* targetsOf(row);
         const now = yield* Clock.currentTimeMillis;
+        // The row keeps its agent with the receipt: the wake-up it starts is for that one alone.
         const flipped = yield* query(
           "KinQueuedSends.markSent",
           sql`UPDATE kin_queued_sends SET state = 'sent', message_id = ${message.messageId},
-              agent_ids_json = ${encodeIds(forAgentIds)}, ${noWords}, updated_at = ${now}
+              ${noWords}, updated_at = ${now}
             WHERE org_id = ${row.orgId} AND queued_id = ${row.queuedId}
               AND state IN ('waiting', 'held')
             RETURNING 1`,
@@ -393,15 +342,17 @@ const make = Effect.gen(function* () {
   /** Whether a waiting row, as read now, still waits, is held for its author, or may go. */
   const judge = Effect.fn("KinQueuedSends.judge")(function* (row: Row) {
     const { orgId } = row;
-    const running =
+    const runs =
       row.after.length === 0
         ? []
         : yield* query(
-            "KinQueuedSends.stillRunning",
-            sql`SELECT 1 FROM kin_wakeups WHERE org_id = ${orgId}
-              AND wakeup_id IN ${sql.in(row.after)} AND status = 'running' LIMIT 1`,
+            "KinQueuedSends.runs",
+            sql<{ status: string }>`SELECT status FROM kin_wakeups WHERE org_id = ${orgId}
+              AND wakeup_id IN ${sql.in(row.after)}`,
           );
-    if (running.length > 0) return "wait" as const;
+    if (runs.some((run) => run.status === "running")) return "wait" as const;
+    // A run stopped, by a person's Stop or anything else: nothing goes by itself after it.
+    if (runs.some((run) => run.status === "interrupted")) return "held" as const;
     const stopped = yield* Effect.forEach(row.after, (wakeupId) =>
       wasPersonStopped({ orgId, wakeupId }).pipe(
         Effect.provideService(SqlClient.SqlClient, sql),
@@ -409,8 +360,15 @@ const make = Effect.gen(function* () {
       ),
     );
     if (stopped.some(Boolean)) return "held" as const;
-    // Only to whom it was kept for; else its author decides.
-    return (yield* stillFor(row)) ? ("send" as const) : ("held" as const);
+    // Still the two of them, the same agent, live and not paused; else its author decides.
+    const pair = yield* pairOf(orgId, row.chatId);
+    if (pair?.memberId !== row.memberId || pair.agentId !== row.agentId) return "held" as const;
+    const [ready] = yield* query(
+      "KinQueuedSends.agentReady",
+      sql`SELECT 1 FROM kin_agents WHERE org_id = ${orgId} AND agent_id = ${row.agentId}
+        AND retired_at IS NULL AND paused_at IS NULL`,
+    );
+    return ready === undefined ? ("held" as const) : ("send" as const);
   });
   /**
    * One author's waiting rows in one chat, read, judged and posted in order in one transaction, so
@@ -470,7 +428,7 @@ const make = Effect.gen(function* () {
   });
   /**
    * A message as its author may read it in this chat now, by the chat's own read rule and their
-   * history floor (one who left and rejoined no longer reads it): the reply to a replay or a lost race.
+   * history floor: the reply to a replay or a lost race.
    */
   const receipt = Effect.fn("KinQueuedSends.receipt")(function* (
     author: Author,
@@ -502,15 +460,7 @@ const make = Effect.gen(function* () {
             changed.orgId === author.person.orgId &&
             changed.chatId === input.chatId &&
             changed.memberId === author.memberId;
-          // A person's level moves what they may read (the Team room): each move asks again. Its
-          // first, at once, is the first read, so no move after it is missed.
-          const levels = Option.isNone(refresh)
-            ? Stream.make(undefined)
-            : refresh.value.changes(author.person.orgId).pipe(
-                Stream.map((revisions) => revisions.people),
-                Stream.changes,
-              );
-          // Every read asks the chat's read rule again; once it says no, the list clears and ends.
+          // Every read asks who may read it again; once its author has left, it clears and ends.
           const read = transaction(
             authorOf(people, input.chatId).pipe(
               Effect.flatMap((again) =>
@@ -524,8 +474,8 @@ const make = Effect.gen(function* () {
               ),
             ),
           );
-          return Stream.merge(
-            levels,
+          return Stream.concat(
+            Stream.make(undefined),
             Stream.fromEffectRepeat(PubSub.take(subscription)).pipe(Stream.filter(mine)),
           ).pipe(
             Stream.mapEffect(() => read),
@@ -534,7 +484,8 @@ const make = Effect.gen(function* () {
           );
         }),
       ),
-    // One transaction from who is asking to the insert: a leave that commits first is seen here.
+    // One transaction from who is asking to the insert: a leave or a join that commits first is
+    // seen here.
     add: Effect.fn("KinQueuedSends.add")(function* (people, input) {
       return yield* transaction(
         Effect.gen(function* () {
@@ -569,15 +520,11 @@ const make = Effect.gen(function* () {
               _tag: "sent" as const,
               message: yield* receipt(author, input.chatId, posted.value.messageId),
             };
-          const mentions = input.mentions ?? [];
-          const forAgentIds = yield* targetsOf({
-            orgId,
-            chatId: input.chatId,
-            personId: author.person.personId,
-            body: input.body,
-            mentions,
-          });
-          const { after, stopped } = yield* laneOf(orgId, input.chatId, forAgentIds);
+          // Only a direct chat's message waits, for its one agent: a group, the Team room or any
+          // chat with someone else in it goes through Send now, and nothing is kept here.
+          const pair = yield* pairOf(orgId, input.chatId);
+          if (pair === undefined || pair.memberId !== author.memberId) return yield* needsSendNow;
+          const { after, stopped } = yield* laneOf(orgId, input.chatId, pair.agentId);
           // Sent at once only into a lane truly idle: after a Stop, it waits for its author.
           if (after.length === 0 && !stopped)
             return {
@@ -586,7 +533,6 @@ const make = Effect.gen(function* () {
                 chatId: input.chatId,
                 clientMessageId: input.clientMessageId,
                 body: input.body,
-                mentions,
                 ...(input.replyTo === undefined ? {} : { replyTo: input.replyTo }),
                 ...(input.refs === undefined ? {} : { refs: input.refs }),
               }),
@@ -602,14 +548,13 @@ const make = Effect.gen(function* () {
           yield* query(
             "KinQueuedSends.insert",
             sql`INSERT INTO kin_queued_sends (org_id, queued_id, chat_id, member_id, person_id,
-                client_message_id, body, mentions_json, reply_to, refs_json, agent_ids_json,
-                after_json, state, message_id, created_at, updated_at)
+                client_message_id, body, reply_to, refs_json, agent_id, after_json, state,
+                message_id, created_at, updated_at)
               VALUES (${orgId}, ${KinQueuedId.make(SecureRandom.uuidV4Unsafe())}, ${input.chatId},
                 ${author.memberId}, ${author.person.personId}, ${input.clientMessageId},
-                ${input.body}, ${encodeIds(mentions)}, ${input.replyTo ?? null},
-                ${input.refs === undefined ? null : encodeRefs(input.refs)},
-                ${encodeIds(forAgentIds)}, ${encodeIds(after)}, ${stopped ? "held" : "waiting"},
-                NULL, ${now}, ${now})
+                ${input.body}, ${input.replyTo ?? null},
+                ${input.refs === undefined ? null : encodeRefs(input.refs)}, ${pair.agentId},
+                ${encodeIds(after)}, ${stopped ? "held" : "waiting"}, NULL, ${now}, ${now})
               ON CONFLICT (org_id, chat_id, member_id, client_message_id) DO NOTHING`,
           );
           yield* told({ orgId, chatId: input.chatId, memberId: author.memberId });
@@ -619,38 +564,24 @@ const make = Effect.gen(function* () {
         }),
       );
     }),
+    // The words change, nothing else: it is for the same agent and waits for the same run.
     edit: Effect.fn("KinQueuedSends.edit")(function* (people, input) {
       return yield* transaction(
         Effect.gen(function* () {
           const author = yield* authorOf(people, input.chatId);
-          const { orgId } = author.person;
           const [row] = yield* own(author, input.chatId, [input.queuedId]);
           if (row === undefined || !isOpen(row)) return yield* notFound;
-          const mentions = input.mentions ?? row.mentions;
-          // Whom it is for moves only when its author changes whom it names. Else it stays as
-          // kept, and is held once the chat would send it to anyone else.
-          const readdressed = !sameIds(mentions, row.mentions);
-          const forAgentIds = readdressed
-            ? yield* targetsOf({ ...row, body: input.body, mentions })
-            : row.forAgentIds;
-          const strayed = !readdressed && !(yield* stillFor({ ...row, body: input.body }));
-          // It still waits for what it waited for, and for any run its new agents have here.
-          const lane = yield* laneOf(orgId, input.chatId, forAgentIds);
-          const after = [...new Set([...row.after, ...lane.after])];
-          const state = lane.stopped || strayed ? "held" : row.state;
           const now = yield* Clock.currentTimeMillis;
           const changed = yield* query(
             "KinQueuedSends.edit",
-            sql`UPDATE kin_queued_sends SET body = ${input.body},
-                mentions_json = ${encodeIds(mentions)}, agent_ids_json = ${encodeIds(forAgentIds)},
-                after_json = ${encodeIds(after)}, state = ${state}, updated_at = ${now}
-              WHERE org_id = ${orgId} AND queued_id = ${row.queuedId}
+            sql`UPDATE kin_queued_sends SET body = ${input.body}, updated_at = ${now}
+              WHERE org_id = ${row.orgId} AND queued_id = ${row.queuedId}
                 AND state IN ('waiting', 'held')
               RETURNING 1`,
           );
           if (changed.length === 0) return yield* notFound;
           yield* told(row);
-          return shown({ ...row, body: input.body, mentions, forAgentIds, state });
+          return shown({ ...row, body: input.body });
         }),
       );
     }),
@@ -695,19 +626,8 @@ const make = Effect.gen(function* () {
         }),
       );
     }),
-    holdLane: Effect.fn("KinQueuedSends.holdLane")(function* ({ orgId, wakeupId }) {
-      const now = yield* Clock.currentTimeMillis;
-      const held = yield* query(
-        "KinQueuedSends.holdLane",
-        sql<Changed>`UPDATE kin_queued_sends SET state = 'held', updated_at = ${now}
-          WHERE org_id = ${orgId} AND state = 'waiting'
-            AND chat_id IN (SELECT json_extract(e.json, '$.chatId') FROM kin_events e
-              WHERE e.org_id = ${orgId} AND e.wakeup_id = ${wakeupId})
-            AND EXISTS (SELECT 1 FROM kin_wakeups w, json_each(agent_ids_json) j
-              WHERE w.org_id = ${orgId} AND w.wakeup_id = ${wakeupId} AND j.value = w.agent_id)
-          RETURNING org_id AS "orgId", chat_id AS "chatId", member_id AS "memberId"`,
-      );
-      for (const row of held) yield* told(row);
+    told: Effect.fn("KinQueuedSends.told")(function* (held) {
+      for (const row of held) yield* PubSub.publish(changes, row);
     }),
     deliverDue: Effect.fn("KinQueuedSends.deliverDue")(function* (orgId) {
       const cohorts = yield* waitingCohorts(orgId).pipe(
