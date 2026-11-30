@@ -1192,10 +1192,7 @@ const make = Effect.gen(function* () {
                     operation: "KinEventQueue.finish",
                     reason: Option.match(Cause.findErrorOption(cause), {
                       onNone: () => "defect",
-                      onSome: (error) =>
-                        typeof error === "object" && error !== null && "_tag" in error
-                          ? String(error._tag)
-                          : "failed",
+                      onSome: (error) => error._tag,
                     }),
                   }),
                 ),
