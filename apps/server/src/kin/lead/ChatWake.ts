@@ -78,6 +78,36 @@ export const wakeEvent = (
     ? { ...base, _tag: "chat.message" }
     : { ...base, _tag: "widget.action", actionId };
 };
+/**
+ * The leads a person's message in this chat goes to: the ones it mentions, else the chat's lead.
+ * The composer's waiting messages (`KinQueuedSends`) wait for the same agents.
+ */
+export const wakeTargets = Effect.fn("KinChatWake.wakeTargets")(
+  function* (orgId: KinOrgId, chatId: KinChatId, mentions: ReadonlyArray<string>) {
+    const sql = yield* SqlClient.SqlClient;
+    const leads = yield* sql<{
+      agentId: string;
+      memberId: string;
+      name: string;
+      ownerPersonId: string;
+      kind: string;
+    }>`
+      SELECT l.agent_id AS "agentId", m.member_id AS "memberId", l.name,
+        a.owner_person_id AS "ownerPersonId", c.kind FROM kin_leads l
+      JOIN kin_agents a ON a.org_id = l.org_id AND a.agent_id = l.agent_id AND a.retired_at IS NULL
+      JOIN kin_chats c ON c.org_id = l.org_id AND c.chat_id = ${chatId}
+        AND c.archived_at IS NULL
+      JOIN kin_chat_members m ON m.org_id = l.org_id AND m.chat_id = c.chat_id
+        AND m.principal_kind = 'agent' AND m.agent_id = l.agent_id AND m.left_at IS NULL
+      WHERE l.org_id = ${orgId}
+      ORDER BY ${speakerOrder(sql)}`;
+    const mentioned = leads.filter((lead) =>
+      mentions.some((memberId) => memberId === lead.memberId),
+    );
+    return mentioned.length > 0 ? mentioned : leads.slice(0, 1);
+  },
+  Effect.mapError(toPersistenceSqlError("KinChatWake.leads")),
+);
 // Matches the resume expiry: older unanswered messages are not worth a wake-up after downtime.
 const CATCH_UP_WINDOW = { hours: 24 } as const;
 const CATCH_UP_LIMIT_PER_ORG = 200;
@@ -358,28 +388,9 @@ const make = Effect.gen(function* () {
         if (factTap !== undefined)
           return yield* wakeFactCard(message, deliveries.value, factTap, actionId.value);
       }
-      const leads = yield* sql<{
-        agentId: string;
-        memberId: string;
-        name: string;
-        ownerPersonId: string;
-        kind: string;
-      }>`
-        SELECT l.agent_id AS "agentId", m.member_id AS "memberId", l.name,
-          a.owner_person_id AS "ownerPersonId", c.kind FROM kin_leads l
-        JOIN kin_agents a ON a.org_id = l.org_id AND a.agent_id = l.agent_id AND a.retired_at IS NULL
-        JOIN kin_chats c ON c.org_id = l.org_id AND c.chat_id = ${message.chatId}
-          AND c.archived_at IS NULL
-        JOIN kin_chat_members m ON m.org_id = l.org_id AND m.chat_id = c.chat_id
-          AND m.principal_kind = 'agent' AND m.agent_id = l.agent_id AND m.left_at IS NULL
-        WHERE l.org_id = ${message.orgId}
-        ORDER BY ${speakerOrder(sql)}`.pipe(
-        Effect.mapError(toPersistenceSqlError("KinChatWake.leads")),
+      const targets = yield* wakeTargets(message.orgId, message.chatId, message.mentions).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
       );
-      const mentioned = leads.filter((lead) =>
-        message.mentions.some((memberId) => memberId === lead.memberId),
-      );
-      const targets = mentioned.length > 0 ? mentioned : leads.slice(0, 1);
       if (targets.length === 0) return yield* retiredNotice(message);
       for (const target of targets) {
         const agentId = KinAgentId.make(target.agentId);

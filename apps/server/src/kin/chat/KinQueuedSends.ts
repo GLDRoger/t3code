@@ -1,0 +1,502 @@
+import {
+  KIN_QUEUED_MAX,
+  KinAgentId,
+  KinChatError,
+  KinChatId,
+  KinMemberId,
+  KinMessageId,
+  KinMessageRefInput,
+  KinOrgId,
+  KinPersonId,
+  KinQueuedId,
+  KinWakeupId,
+  type KinMessage,
+  type KinQueuedAddInput,
+  type KinQueuedAddResult,
+  type KinQueuedEditInput,
+  type KinQueuedList,
+  type KinQueuedMessage,
+  type KinQueuedRemoveInput,
+  type KinQueuedRemoveResult,
+  type KinQueuedSendInput,
+  type KinQueuedSendResult,
+  type KinQueuedSubscribeInput,
+} from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlError from "effect/sql/SqlError";
+
+import { toPersistenceDecodeError, toPersistenceSqlError } from "../../persistence/Errors.ts";
+import { wasPersonStopped } from "../lead/KinEventQueue.ts";
+import { wakeTargets } from "../lead/ChatWake.ts";
+import { KinChatRepository, type RepositoryError } from "./KinChatRepository.ts";
+import { KinChatService } from "./KinChatService.ts";
+import type { PersonIdentity } from "./KinIdentity.ts";
+
+/*
+ * A person's messages that wait until the agents they are for finish their run in this chat. A row
+ * is not a chat message: only its author sees it, and nothing else reads this table. Each one goes
+ * through `KinChatService.send` as its author, with its own client id, so a retry finds the
+ * message instead of sending it twice; from there today's queue, steer and floor take over.
+ */
+
+const notFound = new KinChatError({ reason: "not_found", message: "Kin couldn't find that." });
+const full = new KinChatError({
+  reason: "invalid_state",
+  message: `Up to ${KIN_QUEUED_MAX} can wait. Send one now or remove one.`,
+});
+const isKinChatError = Schema.is(KinChatError);
+
+const Row = Schema.Struct({
+  orgId: KinOrgId,
+  queuedId: KinQueuedId,
+  chatId: KinChatId,
+  memberId: KinMemberId,
+  personId: KinPersonId,
+  clientMessageId: Schema.String,
+  body: Schema.String,
+  mentions: Schema.fromJsonString(Schema.Array(KinMemberId)),
+  replyTo: Schema.NullOr(KinMessageId),
+  refs: Schema.NullOr(Schema.fromJsonString(Schema.Array(KinMessageRefInput))),
+  forAgentIds: Schema.fromJsonString(Schema.Array(KinAgentId)),
+  after: Schema.fromJsonString(Schema.Array(KinWakeupId)),
+  state: Schema.Literals(["waiting", "held", "sent", "removed"]),
+  messageId: Schema.NullOr(KinMessageId),
+  createdAt: Schema.Number,
+});
+type Row = typeof Row.Type;
+const decodeRows = Schema.decodeUnknownEffect(Schema.Array(Row));
+const encodeIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
+const encodeRefs = Schema.encodeSync(Schema.fromJsonString(Schema.Array(KinMessageRefInput)));
+
+type Open = "waiting" | "held";
+type People = ReadonlyArray<PersonIdentity>;
+type Author = { readonly person: PersonIdentity; readonly memberId: KinMemberId };
+type Changed = { readonly orgId: string; readonly chatId: string; readonly memberId: string };
+
+const shown = (row: Row & { readonly state: Open }): KinQueuedMessage => ({
+  queuedId: row.queuedId,
+  chatId: row.chatId,
+  body: row.body,
+  mentions: row.mentions,
+  replyTo: row.replyTo,
+  forAgentIds: row.forAgentIds,
+  state: row.state,
+  createdAt: DateTime.formatIso(DateTime.makeUnsafe(row.createdAt)),
+});
+const isOpen = (row: Row): row is Row & { readonly state: Open } =>
+  row.state === "waiting" || row.state === "held";
+
+export class KinQueuedSends extends Context.Service<
+  KinQueuedSends,
+  {
+    /** The caller's own open rows in the chat, oldest first, now and after each change. */
+    readonly subscribe: (
+      people: People,
+      input: KinQueuedSubscribeInput,
+    ) => Stream.Stream<KinQueuedList, RepositoryError>;
+    /** Waits behind the runs its agents have going in this chat; with none, it is sent now. */
+    readonly add: (
+      people: People,
+      input: KinQueuedAddInput,
+    ) => Effect.Effect<KinQueuedAddResult, RepositoryError>;
+    readonly edit: (
+      people: People,
+      input: KinQueuedEditInput,
+    ) => Effect.Effect<KinQueuedMessage, RepositoryError>;
+    readonly remove: (
+      people: People,
+      input: KinQueuedRemoveInput,
+    ) => Effect.Effect<KinQueuedRemoveResult, RepositoryError>;
+    /** The author's Send now, for waiting or held rows alike. */
+    readonly send: (
+      people: People,
+      input: KinQueuedSendInput,
+    ) => Effect.Effect<KinQueuedSendResult, RepositoryError>;
+    /**
+     * Sends every waiting row whose runs have all ended, oldest first; a row behind a run a
+     * person stopped is held instead. Safe to run at any time, as often as wanted.
+     */
+    readonly deliverDue: (orgId: KinOrgId) => Effect.Effect<void, RepositoryError>;
+  }
+>()("t3/kin/chat/KinQueuedSends") {}
+
+const make = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const chat = yield* KinChatService;
+  const repo = yield* KinChatRepository;
+  const changes = yield* PubSub.unbounded<Changed>();
+  const transaction = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    sql
+      .withTransaction(effect)
+      .pipe(
+        Effect.mapError((cause) =>
+          SqlError.isSqlError(cause)
+            ? toPersistenceSqlError("KinQueuedSends.transaction")(cause)
+            : cause,
+        ),
+      );
+  const query = <A>(operation: string, statement: Effect.Effect<A, SqlError.SqlError>) =>
+    statement.pipe(Effect.mapError(toPersistenceSqlError(operation)));
+  const rows = (
+    operation: string,
+    statement: Effect.Effect<ReadonlyArray<unknown>, SqlError.SqlError>,
+  ) =>
+    query(operation, statement).pipe(
+      Effect.flatMap((found) =>
+        decodeRows(found).pipe(Effect.mapError(toPersistenceDecodeError(operation))),
+      ),
+    );
+  const columns = sql.literal(`org_id AS "orgId", queued_id AS "queuedId", chat_id AS "chatId",
+    member_id AS "memberId", person_id AS "personId", client_message_id AS "clientMessageId",
+    body, mentions_json AS mentions, reply_to AS "replyTo", refs_json AS refs,
+    agent_ids_json AS "forAgentIds", after_json AS after, state, message_id AS "messageId",
+    created_at AS "createdAt"`);
+  const told = (row: Pick<Row, "orgId" | "chatId" | "memberId">) =>
+    sql.afterCommit(
+      PubSub.publish(changes, { orgId: row.orgId, chatId: row.chatId, memberId: row.memberId }),
+    );
+
+  const authorOf = Effect.fn("KinQueuedSends.authorOf")(function* (
+    people: People,
+    chatId: KinChatId,
+  ) {
+    for (const person of people) {
+      const [member] = yield* query(
+        "KinQueuedSends.authorOf",
+        sql<{ memberId: string }>`SELECT member_id AS "memberId" FROM kin_chat_members
+          WHERE org_id = ${person.orgId} AND chat_id = ${chatId} AND principal_kind = 'person'
+            AND person_id = ${person.personId} AND left_at IS NULL
+          ORDER BY member_id LIMIT 1`,
+      );
+      if (member !== undefined) return { person, memberId: KinMemberId.make(member.memberId) };
+    }
+    return yield* notFound;
+  });
+  const own = Effect.fn("KinQueuedSends.own")(function* (
+    author: Author,
+    chatId: KinChatId,
+    queuedIds: ReadonlyArray<KinQueuedId>,
+  ) {
+    return yield* rows(
+      "KinQueuedSends.own",
+      sql`SELECT ${columns} FROM kin_queued_sends
+        WHERE org_id = ${author.person.orgId} AND chat_id = ${chatId}
+          AND member_id = ${author.memberId} AND queued_id IN ${sql.in(queuedIds)}
+        ORDER BY created_at, rowid`,
+    );
+  });
+  const listOwn = Effect.fn("KinQueuedSends.listOwn")(function* (
+    author: Author,
+    chatId: KinChatId,
+  ) {
+    const open = yield* rows(
+      "KinQueuedSends.listOwn",
+      sql`SELECT ${columns} FROM kin_queued_sends
+        WHERE org_id = ${author.person.orgId} AND chat_id = ${chatId}
+          AND member_id = ${author.memberId} AND state IN ('waiting', 'held')
+        ORDER BY created_at, rowid`,
+    );
+    return { queued: open.filter(isOpen).map(shown) };
+  });
+  /** The runs a message for these agents waits behind: theirs that hold a turn in this chat now. */
+  const runningHere = Effect.fn("KinQueuedSends.runningHere")(function* (
+    orgId: KinOrgId,
+    chatId: KinChatId,
+    agentIds: ReadonlyArray<string>,
+  ) {
+    if (agentIds.length === 0) return [];
+    const found = yield* query(
+      "KinQueuedSends.runningHere",
+      sql<{ wakeupId: string }>`SELECT w.wakeup_id AS "wakeupId" FROM kin_wakeups w
+        WHERE w.org_id = ${orgId} AND w.status = 'running' AND w.agent_id IN ${sql.in(agentIds)}
+          AND EXISTS (SELECT 1 FROM kin_events e WHERE e.org_id = w.org_id
+            AND e.wakeup_id = w.wakeup_id AND e.state = 'claimed'
+            AND json_extract(e.json, '$.chatId') = ${chatId})
+        ORDER BY w.wakeup_id`,
+    );
+    return found.map((row) => KinWakeupId.make(row.wakeupId));
+  });
+  const targetsOf = Effect.fn("KinQueuedSends.targetsOf")(function* (
+    orgId: KinOrgId,
+    chatId: KinChatId,
+    mentions: ReadonlyArray<string>,
+  ) {
+    const targets = yield* wakeTargets(orgId, chatId, mentions).pipe(
+      Effect.provideService(SqlClient.SqlClient, sql),
+    );
+    return targets.map((target) => KinAgentId.make(target.agentId));
+  });
+  /** Sends the row as its author in the transaction that marks it sent; a lost race sends nothing. */
+  const sendRow = Effect.fn("KinQueuedSends.sendRow")(function* (
+    row: Row,
+    from: ReadonlyArray<Open>,
+  ) {
+    return yield* transaction(
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
+        const flipped = yield* query(
+          "KinQueuedSends.markSent",
+          sql`UPDATE kin_queued_sends SET state = 'sent', updated_at = ${now}
+            WHERE org_id = ${row.orgId} AND queued_id = ${row.queuedId}
+              AND state IN ${sql.in(from)}
+            RETURNING 1`,
+        );
+        if (flipped.length === 0) return Option.none<KinMessage>();
+        const message = yield* chat.send(
+          { _tag: "person", orgId: row.orgId, personId: row.personId },
+          {
+            chatId: row.chatId,
+            clientMessageId: row.clientMessageId,
+            body: row.body,
+            mentions: row.mentions,
+            ...(row.replyTo === null ? {} : { replyTo: row.replyTo }),
+            ...(row.refs === null ? {} : { refs: row.refs }),
+          },
+        );
+        yield* query(
+          "KinQueuedSends.markMessage",
+          sql`UPDATE kin_queued_sends SET message_id = ${message.messageId}
+            WHERE org_id = ${row.orgId} AND queued_id = ${row.queuedId}`,
+        );
+        yield* told(row);
+        return Option.some(message);
+      }),
+    );
+  });
+  const settle = Effect.fn("KinQueuedSends.settle")(function* (
+    row: Row,
+    state: "held" | "removed",
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    yield* transaction(
+      Effect.gen(function* () {
+        const moved = yield* query(
+          "KinQueuedSends.settle",
+          sql`UPDATE kin_queued_sends SET state = ${state}, updated_at = ${now}
+            WHERE org_id = ${row.orgId} AND queued_id = ${row.queuedId} AND state = 'waiting'
+            RETURNING 1`,
+        );
+        if (moved.length > 0) yield* told(row);
+      }),
+    );
+  });
+  const sentMessage = Effect.fn("KinQueuedSends.sentMessage")(function* (row: Row) {
+    if (row.messageId === null) return yield* notFound;
+    const message = yield* repo.getMessage({ orgId: row.orgId, messageId: row.messageId });
+    return Option.isSome(message) ? message.value : yield* notFound;
+  });
+
+  return KinQueuedSends.of({
+    subscribe: (people, input) =>
+      Stream.unwrap(
+        Effect.gen(function* () {
+          const author = yield* authorOf(people, input.chatId);
+          // Subscribed before the first read, so no change between the two is missed.
+          const subscription = yield* PubSub.subscribe(changes);
+          const mine = (changed: Changed) =>
+            changed.orgId === author.person.orgId &&
+            changed.chatId === input.chatId &&
+            changed.memberId === author.memberId;
+          return Stream.concat(
+            Stream.make(undefined),
+            Stream.fromEffectRepeat(PubSub.take(subscription)).pipe(Stream.filter(mine)),
+          ).pipe(Stream.mapEffect(() => listOwn(author, input.chatId)));
+        }),
+      ),
+    add: Effect.fn("KinQueuedSends.add")(function* (people, input) {
+      const author = yield* authorOf(people, input.chatId);
+      const { orgId } = author.person;
+      yield* chat.mayPost(author.person, input.chatId);
+      const byClient = rows(
+        "KinQueuedSends.byClient",
+        sql`SELECT ${columns} FROM kin_queued_sends
+          WHERE org_id = ${orgId} AND chat_id = ${input.chatId}
+            AND member_id = ${author.memberId} AND client_message_id = ${input.clientMessageId}`,
+      );
+      const replay = Effect.fn("KinQueuedSends.replay")(function* (row: Row) {
+        if (isOpen(row)) return { _tag: "queued" as const, queued: shown(row) };
+        if (row.state === "removed") return yield* notFound;
+        return { _tag: "sent" as const, message: yield* sentMessage(row) };
+      });
+      const [stored] = yield* byClient;
+      if (stored !== undefined) return yield* replay(stored);
+      const posted = yield* repo.findClientMessage({
+        orgId,
+        chatId: input.chatId,
+        memberId: author.memberId,
+        kind: "send",
+        clientId: input.clientMessageId,
+      });
+      if (Option.isSome(posted)) return { _tag: "sent" as const, message: posted.value };
+      const mentions = input.mentions ?? [];
+      const forAgentIds = yield* targetsOf(orgId, input.chatId, mentions);
+      const after = yield* runningHere(orgId, input.chatId, forAgentIds);
+      if (after.length === 0)
+        return {
+          _tag: "sent" as const,
+          message: yield* chat.send(author.person, {
+            chatId: input.chatId,
+            clientMessageId: input.clientMessageId,
+            body: input.body,
+            mentions,
+            ...(input.replyTo === undefined ? {} : { replyTo: input.replyTo }),
+            ...(input.refs === undefined ? {} : { refs: input.refs }),
+          }),
+        };
+      const queuedId = KinQueuedId.make(SecureRandom.uuidV4Unsafe());
+      yield* transaction(
+        Effect.gen(function* () {
+          const [open] = yield* query(
+            "KinQueuedSends.count",
+            sql<{ count: number }>`SELECT COUNT(*) AS count FROM kin_queued_sends
+              WHERE org_id = ${orgId} AND chat_id = ${input.chatId}
+                AND member_id = ${author.memberId} AND state IN ('waiting', 'held')`,
+          );
+          if ((open?.count ?? 0) >= KIN_QUEUED_MAX) return yield* full;
+          const now = yield* Clock.currentTimeMillis;
+          yield* query(
+            "KinQueuedSends.insert",
+            sql`INSERT INTO kin_queued_sends (org_id, queued_id, chat_id, member_id, person_id,
+                client_message_id, body, mentions_json, reply_to, refs_json, agent_ids_json,
+                after_json, state, message_id, created_at, updated_at)
+              VALUES (${orgId}, ${queuedId}, ${input.chatId}, ${author.memberId},
+                ${author.person.personId}, ${input.clientMessageId}, ${input.body},
+                ${encodeIds(mentions)}, ${input.replyTo ?? null},
+                ${input.refs === undefined ? null : encodeRefs(input.refs)},
+                ${encodeIds(forAgentIds)}, ${encodeIds(after)}, 'waiting', NULL, ${now}, ${now})
+              ON CONFLICT (org_id, chat_id, member_id, client_message_id) DO NOTHING`,
+          );
+          yield* told({ orgId, chatId: input.chatId, memberId: author.memberId });
+        }),
+      );
+      // A twin add that won the insert answers for both.
+      const [row] = yield* byClient;
+      return row === undefined ? yield* notFound : yield* replay(row);
+    }),
+    edit: Effect.fn("KinQueuedSends.edit")(function* (people, input) {
+      const author = yield* authorOf(people, input.chatId);
+      const { orgId } = author.person;
+      return yield* transaction(
+        Effect.gen(function* () {
+          const [row] = yield* own(author, input.chatId, [input.queuedId]);
+          if (row === undefined || !isOpen(row)) return yield* notFound;
+          const mentions = input.mentions ?? row.mentions;
+          const forAgentIds = yield* targetsOf(orgId, input.chatId, mentions);
+          // It still waits for what it waited for, and for any run its new agents have here.
+          const added = yield* runningHere(orgId, input.chatId, forAgentIds);
+          const after = [...new Set([...row.after, ...added])];
+          const now = yield* Clock.currentTimeMillis;
+          const changed = yield* query(
+            "KinQueuedSends.edit",
+            sql`UPDATE kin_queued_sends SET body = ${input.body},
+                mentions_json = ${encodeIds(mentions)}, agent_ids_json = ${encodeIds(forAgentIds)},
+                after_json = ${encodeIds(after)}, updated_at = ${now}
+              WHERE org_id = ${orgId} AND queued_id = ${row.queuedId}
+                AND state IN ('waiting', 'held')
+              RETURNING 1`,
+          );
+          if (changed.length === 0) return yield* notFound;
+          yield* told(row);
+          return shown({ ...row, body: input.body, mentions, forAgentIds });
+        }),
+      );
+    }),
+    remove: Effect.fn("KinQueuedSends.remove")(function* (people, input) {
+      const author = yield* authorOf(people, input.chatId);
+      const now = yield* Clock.currentTimeMillis;
+      return yield* transaction(
+        Effect.gen(function* () {
+          const removed = yield* query(
+            "KinQueuedSends.remove",
+            sql`UPDATE kin_queued_sends SET state = 'removed', updated_at = ${now}
+              WHERE org_id = ${author.person.orgId} AND queued_id = ${input.queuedId}
+                AND chat_id = ${input.chatId} AND member_id = ${author.memberId}
+                AND state IN ('waiting', 'held')
+              RETURNING 1`,
+          );
+          if (removed.length === 0) return yield* notFound;
+          yield* told({
+            orgId: author.person.orgId,
+            chatId: input.chatId,
+            memberId: author.memberId,
+          });
+          return {};
+        }),
+      );
+    }),
+    send: Effect.fn("KinQueuedSends.send")(function* (people, input) {
+      const author = yield* authorOf(people, input.chatId);
+      const found = yield* own(author, input.chatId, [...new Set(input.queuedIds)]);
+      if (found.length !== new Set(input.queuedIds).size) return yield* notFound;
+      if (found.some((row) => row.state === "removed")) return yield* notFound;
+      const messages: Array<KinMessage> = [];
+      for (const row of found) {
+        const sent = yield* sendRow(row, ["waiting", "held"]);
+        // Delivery took it first: its message is the answer.
+        messages.push(Option.isSome(sent) ? sent.value : yield* sentMessage(row));
+      }
+      return { messages };
+    }),
+    deliverDue: Effect.fn("KinQueuedSends.deliverDue")(function* (orgId) {
+      const waiting = yield* rows(
+        "KinQueuedSends.waiting",
+        sql`SELECT ${columns} FROM kin_queued_sends
+          WHERE org_id = ${orgId} AND state = 'waiting'
+          ORDER BY created_at, rowid`,
+      );
+      for (const row of waiting) {
+        const running =
+          row.after.length === 0
+            ? []
+            : yield* query(
+                "KinQueuedSends.stillRunning",
+                sql`SELECT 1 FROM kin_wakeups WHERE org_id = ${orgId}
+            AND wakeup_id IN ${sql.in(row.after)} AND status = 'running' LIMIT 1`,
+              );
+        if (running.length > 0) continue;
+        const [member] = yield* query(
+          "KinQueuedSends.stillMember",
+          sql`SELECT 1 FROM kin_chat_members WHERE org_id = ${orgId} AND chat_id = ${row.chatId}
+            AND member_id = ${row.memberId} AND left_at IS NULL`,
+        );
+        // Its author left the chat: nobody is left to see or send it.
+        if (member === undefined) {
+          yield* settle(row, "removed");
+          continue;
+        }
+        const stopped = yield* Effect.forEach(row.after, (wakeupId) =>
+          wasPersonStopped({ orgId, wakeupId }).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+            Effect.mapError(toPersistenceSqlError("KinQueuedSends.wasPersonStopped")),
+          ),
+        );
+        if (stopped.some(Boolean)) {
+          yield* settle(row, "held");
+          continue;
+        }
+        yield* sendRow(row, ["waiting"]).pipe(
+          // Refused now (the chat changed under it): it stays with its author to send or remove.
+          Effect.catchIf(isKinChatError, (error) =>
+            Effect.logWarning("Kin couldn't send a waiting message; it is held", {
+              orgId,
+              queuedId: row.queuedId,
+              reason: error.reason,
+            }).pipe(Effect.andThen(settle(row, "held"))),
+          ),
+        );
+      }
+    }),
+  });
+});
+
+export const layer = Layer.effect(KinQueuedSends, make);
