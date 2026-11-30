@@ -514,6 +514,30 @@ describe("KinQueuedSends", () => {
       );
     }).pipe(Effect.provide(layer)),
   );
+
+  it.effect("removal cancels a draft even if the author is re-admitted before the run ends", () =>
+    Effect.gen(function* () {
+      const { owner, priya, group, running, add, end, groups, said } = yield* seed;
+      const run = yield* running(group);
+      queuedOf(yield* add(priya, group, "Never revive these words"));
+      const { members } = yield* groups.members([owner], { chatId: group });
+      const member = members.find(
+        (row) => row.principal._tag === "person" && row.principal.personId === priya.personId,
+      )!;
+      yield* groups.removeMember([owner], { chatId: group, memberId: member.memberId });
+      const rejoined = yield* groups.addMember([owner], {
+        chatId: group,
+        principal: { _tag: "person", personId: priya.personId },
+      });
+      assert.strictEqual(rejoined.memberId, member.memberId);
+      yield* end(run);
+      assert.strictEqual(
+        (yield* said(group, "Never revive these words")).length,
+        0,
+        "a draft from a previous membership must never be posted",
+      );
+    }).pipe(Effect.provide(layer)),
+  );
 });
 
 describe("WakeupRunner", () => {
