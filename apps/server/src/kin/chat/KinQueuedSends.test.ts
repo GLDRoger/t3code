@@ -883,6 +883,37 @@ describe("KinQueuedSends", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("changing a draft's words never changes whom it is for", () =>
+    Effect.gen(function* () {
+      const seeded = yield* seed;
+      const { owner, group, ada, ben, running, add, end, groups, queued, agentMember } = seeded;
+      const { said, waiting } = seeded;
+      yield* groups.addMember([owner], {
+        chatId: group,
+        principal: { _tag: "agent", agentId: ben },
+      });
+      const run = yield* running(group);
+      const kept = queuedOf(yield* add(owner, group, "For the lead I saw"));
+      yield* groups.setLead([owner], { chatId: group, agentId: ben });
+      // Only the words change, with or without its (unchanged) mentions: still Ada's, and held.
+      const target = { chatId: group, queuedId: kept.queuedId };
+      const reworded = yield* queued.edit([owner], { ...target, body: "Reworded for Ada" });
+      assert.deepStrictEqual([reworded.forAgentIds, reworded.state], [[ada], "held"]);
+      const same = yield* queued.edit([owner], { ...target, body: "Reworded", mentions: [] });
+      assert.deepStrictEqual([same.forAgentIds, same.state], [[ada], "held"]);
+      yield* end(run);
+      assert.deepStrictEqual(yield* said(group, "Reworded"), []);
+      assert.deepStrictEqual(
+        (yield* waiting(owner, group)).map((one) => [one.forAgentIds, one.state]),
+        [[[ada], "held"]],
+      );
+      // Naming someone is the author changing whom it is for: that is recomputed.
+      const bens = yield* agentMember(group, ben);
+      const named = yield* queued.edit([owner], { ...target, body: "For Ben", mentions: [bens] });
+      assert.deepStrictEqual(named.forAgentIds, [ben]);
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("a draft for a paused agent is held, not left as a message nobody answers", () =>
     Effect.gen(function* () {
       const { owner, direct, ada, running, add, end, sql, said, waiting } = yield* seed;

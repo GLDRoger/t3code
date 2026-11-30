@@ -97,6 +97,8 @@ const shown = (row: Row & { readonly state: Open }): KinQueuedMessage => ({
   state: row.state,
   createdAt: DateTime.formatIso(DateTime.makeUnsafe(row.createdAt)),
 });
+const sameIds = (a: ReadonlyArray<string>, b: ReadonlyArray<string>) =>
+  new Set(a).size === new Set(b).size && a.every((id) => b.includes(id));
 const isOpen = (row: Row): row is Row & { readonly state: Open } =>
   row.state === "waiting" || row.state === "held";
 
@@ -297,6 +299,21 @@ const make = Effect.gen(function* () {
     );
     return targets.map((target) => KinAgentId.make(target.agentId));
   });
+  /** Whether the chat would send it to exactly the agents it was kept for, all here, none paused. */
+  const stillFor = Effect.fn("KinQueuedSends.stillFor")(function* (
+    row: Pick<Row, "orgId" | "chatId" | "mentions" | "forAgentIds">,
+  ) {
+    const targets = yield* targetsOf(row.orgId, row.chatId, row.mentions);
+    const paused =
+      row.forAgentIds.length === 0
+        ? []
+        : yield* query(
+            "KinQueuedSends.paused",
+            sql`SELECT 1 FROM kin_agents WHERE org_id = ${row.orgId}
+              AND agent_id IN ${sql.in(row.forAgentIds)} AND paused_at IS NOT NULL LIMIT 1`,
+          );
+    return paused.length === 0 && sameIds(targets, row.forAgentIds);
+  });
   const settle = Effect.fn("KinQueuedSends.settle")(function* (
     row: Row,
     state: "held" | "removed",
@@ -371,21 +388,8 @@ const make = Effect.gen(function* () {
       ),
     );
     if (stopped.some(Boolean)) return "held" as const;
-    // Only to whom it was kept for, all still here and none paused; else its author decides.
-    const targets = yield* targetsOf(orgId, row.chatId, row.mentions);
-    const paused =
-      row.forAgentIds.length === 0
-        ? []
-        : yield* query(
-            "KinQueuedSends.paused",
-            sql`SELECT 1 FROM kin_agents WHERE org_id = ${orgId}
-              AND agent_id IN ${sql.in(row.forAgentIds)} AND paused_at IS NOT NULL LIMIT 1`,
-          );
-    return paused.length > 0 ||
-      targets.length !== row.forAgentIds.length ||
-      targets.some((agentId) => !row.forAgentIds.includes(agentId))
-      ? ("held" as const)
-      : ("send" as const);
+    // Only to whom it was kept for; else its author decides.
+    return (yield* stillFor(row)) ? ("send" as const) : ("held" as const);
   });
   /**
    * One author's waiting rows in one chat, read, judged and posted in order in one transaction, so
@@ -593,11 +597,17 @@ const make = Effect.gen(function* () {
           const [row] = yield* own(author, input.chatId, [input.queuedId]);
           if (row === undefined || !isOpen(row)) return yield* notFound;
           const mentions = input.mentions ?? row.mentions;
-          const forAgentIds = yield* targetsOf(orgId, input.chatId, mentions);
+          // Whom it is for moves only when its author changes whom it names. Else it stays as
+          // kept, and is held once the chat would send it to anyone else.
+          const readdressed = !sameIds(mentions, row.mentions);
+          const forAgentIds = readdressed
+            ? yield* targetsOf(orgId, input.chatId, mentions)
+            : row.forAgentIds;
+          const strayed = !readdressed && !(yield* stillFor(row));
           // It still waits for what it waited for, and for any run its new agents have here.
           const lane = yield* laneOf(orgId, input.chatId, forAgentIds);
           const after = [...new Set([...row.after, ...lane.after])];
-          const state = lane.stopped ? "held" : row.state;
+          const state = lane.stopped || strayed ? "held" : row.state;
           const now = yield* Clock.currentTimeMillis;
           const changed = yield* query(
             "KinQueuedSends.edit",
