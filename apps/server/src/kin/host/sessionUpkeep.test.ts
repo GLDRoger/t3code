@@ -101,7 +101,8 @@ const recordTurn = Effect.fn("UpkeepTest.recordTurn")(function* (
 
 const usage = { read: 31_000, written: 100, input: 4, output: 1, cost: 0.008 };
 const miss = { read: 16_000, written: 19_000, input: 4, output: 1, cost: 0.16 };
-const longGapHistory = [10, ...Array<number>(15).fill(65), ...Array<number>(5).fill(60 * 60)];
+const rareHistory = [10, ...Array<number>(20).fill(16 * 60)];
+const bimodalHistory = [10, ...Array<number>(15).fill(65), ...Array<number>(5).fill(60 * 60)];
 
 const recordPing = Effect.fn("UpkeepTest.recordPing")(function* (
   id: string,
@@ -211,15 +212,9 @@ it.effect("maintenance extends the request clock but does not reset the idle gap
 
 it.effect.each([
   ["regular returns", "owner", model, [10, ...Array<number>(20).fill(65)], true],
-  ["rare returns", "owner", model, longGapHistory, false],
-  ["a different seat does not supply the demand", "confined", model, longGapHistory, true],
-  [
-    "a different model does not supply the demand",
-    "owner",
-    "claude-sonnet-5-5",
-    longGapHistory,
-    true,
-  ],
+  ["rare returns", "owner", model, rareHistory, false],
+  ["a different seat does not supply the demand", "confined", model, rareHistory, true],
+  ["a different model does not supply the demand", "owner", "claude-sonnet-5-5", rareHistory, true],
 ] as const)(
   "a new fingerprint follows the seat and model history: %s",
   ([, seat, historyModel, gaps, due]) =>
@@ -239,7 +234,7 @@ it.effect.each([
 
 it.effect("pools gap history across agents of one company, seat and model", () =>
   Effect.gen(function* () {
-    yield* seed(longGapHistory);
+    yield* seed(rareHistory);
     const sql = yield* SqlClient.SqlClient;
     const at = "1970-01-01T00:00:00.000Z";
     const arjun = KinAgentId.make("arjun");
@@ -582,8 +577,16 @@ it.effect(
 
 it.effect("with history, stops in a gap whose expected remainder costs more than one rewrite", () =>
   Effect.gen(function* () {
-    yield* seed(longGapHistory);
+    yield* seed(rareHistory);
     assert.deepEqual(yield* run(), []);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("with history, pings when the next window usually ends the gap despite a long tail", () =>
+  Effect.gen(function* () {
+    // Three of four gaps end in the next window; a few weekends make pinging to the end too dear.
+    yield* seed(bimodalHistory);
+    assert.deepEqual(yield* run(), [part.fingerprint]);
   }).pipe(Effect.provide(layer)),
 );
 
@@ -934,10 +937,14 @@ it.effect(
   () =>
     Effect.gen(function* () {
       yield* seed([]);
-      for (let ping = 0; ping < 5; ping++) {
+      // One opening of 31,000 rewrites for 62,000 units; a 3,309-unit ping fits 18 times.
+      for (let ping = 0; ping < 18; ping++) {
         assert.deepEqual(yield* run(), [part.fingerprint], `ping ${ping + 1}`);
         yield* TestClock.adjust("50 minutes");
       }
+      assert.deepEqual(yield* run(), [], "the nineteenth would cost more than one rewrite");
+      yield* TestClock.adjust("1 day");
+      assert.deepEqual(yield* run(), []);
     }).pipe(Effect.provide(layer)),
 );
 

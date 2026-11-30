@@ -75,13 +75,14 @@ const estimate = Effect.fn("KinSessionUpkeep.estimate")(function* (part: Candida
     WHERE p.org_id = ${part.orgId} AND p.seat = ${part.seat} AND p.model = ${part.model}
       AND w.kind = 'turn' AND w.cache_request_started_at BETWEEN ${cutoff} AND ${now}
       AND w.last_request_at IS NOT NULL`;
-  const [demand] = yield* sql<{ atRisk: number; remaining: number }>`
+  const [demand] = yield* sql<{ atRisk: number; ended: number; remaining: number }>`
     WITH turns AS (${turns}), requests AS (
       SELECT started, MAX(last) OVER (
         ORDER BY started, wakeup_id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
       ) AS preceding FROM turns
     )
     SELECT COUNT(CASE WHEN started - preceding >= ${idle} THEN 1 END) AS "atRisk",
+      COUNT(CASE WHEN started - preceding BETWEEN ${idle} AND ${idle + PING_AT} THEN 1 END) AS ended,
       COALESCE(SUM(CASE WHEN started - preceding >= ${idle} THEN
         CAST(started - preceding - ${idle} + ${PING_AT} - 1 AS INTEGER) / CAST(${PING_AT} AS INTEGER)
       END), 0) AS remaining
@@ -179,7 +180,8 @@ const estimate = Effect.fn("KinSessionUpkeep.estimate")(function* (part: Candida
   if (ping > rewrite) return undefined;
   if (demand.atRisk >= 20) {
     const expectedPings = demand.remaining / demand.atRisk;
-    return ping * expectedPings <= rewrite
+    // Pinging to the end is one bound; one more window can still pay when most gaps end in it.
+    return ping * expectedPings <= rewrite || ping * demand.atRisk <= rewrite * demand.ended
       ? { mode: "history" as const, expectedPings, coldRead }
       : undefined;
   }
