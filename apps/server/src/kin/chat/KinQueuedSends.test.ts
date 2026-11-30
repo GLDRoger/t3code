@@ -6,6 +6,7 @@ import {
   KinMessageId,
   KinPersonId,
   KinWakeupId,
+  type KinQueuedId,
   ThreadId,
   type KinEvent,
   type KinMessage,
@@ -603,45 +604,37 @@ describe("KinQueuedSends", () => {
 
   it.effect("an edit committed before a message's turn is what goes, never a stale copy", () =>
     Effect.gen(function* () {
-      const { owner, priya, group, direct, running, add, queue, queued, orgId, said } = yield* seed;
+      const { owner, priya, group, running, add, queue, queued, orgId, said } = yield* seed;
       const run = yield* running(group);
       queuedOf(yield* add(owner, group, "The owner's, first"));
       const later = queuedOf(yield* add(priya, group, "Priya's, as first typed"));
+      const one = queuedOf(yield* add(owner, group, "Sent now, one"));
+      const two = queuedOf(yield* add(owner, group, "Sent now, two as typed"));
       const edits: Array<Exit.Exit<unknown, unknown>> = [];
-      afterPosted = (message) =>
-        message.body === "The owner's, first"
-          ? queued
-              .edit([priya], { chatId: group, queuedId: later.queuedId, body: "Priya's, edited" })
-              .pipe(
+      const editOn =
+        (body: string, who: Identity.PersonIdentity, queuedId: KinQueuedId, to: string) =>
+        (message: KinMessage) =>
+          message.body === body
+            ? queued.edit([who], { chatId: group, queuedId, body: to }).pipe(
                 Effect.exit,
                 Effect.map((exit) => void edits.push(exit)),
               )
-          : Effect.void;
+            : Effect.void;
+      // Send now reads what it sends in its own transaction.
+      afterPosted = editOn("Sent now, one", owner, two.queuedId, "Two, edited");
+      yield* queued.send([owner], { chatId: group, queuedIds: [one.queuedId, two.queuedId] });
+      const twoEdited = Exit.isSuccess(edits[0]!);
+      assert.strictEqual((yield* said(group, "Two, edited")).length, twoEdited ? 1 : 0);
+      assert.strictEqual((yield* said(group, "Sent now, two as typed")).length, twoEdited ? 0 : 1);
+      // So does delivery, for each message it sends.
+      edits.length = 0;
+      afterPosted = editOn("The owner's, first", priya, later.queuedId, "Priya's, edited");
       yield* queue.finish({ orgId, wakeupId: run, status: "completed" });
       yield* queued.deliverDue(orgId);
       assert.strictEqual(edits.length, 1);
       const edited = Exit.isSuccess(edits[0]!);
       assert.strictEqual((yield* said(group, "Priya's, edited")).length, edited ? 1 : 0);
       assert.strictEqual((yield* said(group, "Priya's, as first typed")).length, edited ? 0 : 1);
-      // Send now reads what it sends in its own transaction too.
-      const second = yield* running(direct);
-      const one = queuedOf(yield* add(owner, direct, "Sent now, one"));
-      const two = queuedOf(yield* add(owner, direct, "Sent now, two as typed"));
-      edits.length = 0;
-      afterPosted = (message) =>
-        message.body === "Sent now, one"
-          ? queued
-              .edit([owner], { chatId: direct, queuedId: two.queuedId, body: "Two, edited" })
-              .pipe(
-                Effect.exit,
-                Effect.map((exit) => void edits.push(exit)),
-              )
-          : Effect.void;
-      yield* queued.send([owner], { chatId: direct, queuedIds: [one.queuedId, two.queuedId] });
-      const twoEdited = Exit.isSuccess(edits[0]!);
-      assert.strictEqual((yield* said(direct, "Two, edited")).length, twoEdited ? 1 : 0);
-      assert.strictEqual((yield* said(direct, "Sent now, two as typed")).length, twoEdited ? 0 : 1);
-      yield* queue.finish({ orgId, wakeupId: second, status: "completed" });
     }).pipe(Effect.ensuring(Effect.sync(() => (afterPosted = undefined))), Effect.provide(layer)),
   );
 
@@ -698,6 +691,58 @@ describe("KinQueuedSends", () => {
         (yield* waiting(owner, direct)).map((one) => one.queuedId),
         [fine.queuedId, refused.queuedId],
       );
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("after a Stop nothing sends by itself: an add from another device is held", () =>
+    Effect.gen(function* () {
+      const { owner, group, running, add, queue, queued, orgId, sql, said, waiting } = yield* seed;
+      const run = yield* running(group);
+      // Stop has marked the run, and its interrupt is still on the way.
+      yield* stopMark(sql, orgId, run);
+      const stopping = yield* add(owner, group, "Typed on the phone while it stopped");
+      assert.strictEqual(stopping._tag, "queued");
+      yield* queue.finish({ orgId, wakeupId: run, status: "interrupted" });
+      yield* queued.deliverDue(orgId);
+      // The run is over, and Stop's mark still holds the lane.
+      const stopped = yield* add(owner, group, "Typed after it stopped");
+      assert.strictEqual(stopped._tag, "queued");
+      assert.deepStrictEqual(
+        (yield* waiting(owner, group)).map((one) => [one.body, one.state]),
+        [
+          ["Typed on the phone while it stopped", "held"],
+          ["Typed after it stopped", "held"],
+        ],
+      );
+      assert.deepStrictEqual(yield* said(group, "Typed on the phone while it stopped"), []);
+      assert.deepStrictEqual(yield* said(group, "Typed after it stopped"), []);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("an add already on its way when Stop lands is held", () =>
+    Effect.gen(function* () {
+      const { owner, group, running, add, orgId, sql, said, waiting } = yield* seed;
+      const run = yield* running(group);
+      const marked = yield* Deferred.make<void>();
+      const go = yield* Deferred.make<void>();
+      const stop = yield* sql
+        .withTransaction(
+          stopMark(sql, orgId, run).pipe(
+            Effect.andThen(Deferred.succeed(marked, undefined)),
+            Effect.andThen(Deferred.await(go)),
+          ),
+        )
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(marked);
+      const adding = yield* add(owner, group, "On its way as Stop landed").pipe(Effect.forkChild);
+      yield* Deferred.succeed(go, undefined);
+      yield* Fiber.join(stop);
+      assert.strictEqual((yield* Fiber.join(adding))._tag, "queued");
+      assert.deepStrictEqual(
+        (yield* waiting(owner, group)).map((one) => one.state),
+        ["held"],
+      );
+      assert.deepStrictEqual(yield* said(group, "On its way as Stop landed"), []);
     }).pipe(Effect.provide(layer)),
   );
 });

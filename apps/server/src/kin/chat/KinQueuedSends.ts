@@ -217,23 +217,40 @@ const make = Effect.gen(function* () {
     );
     return { queued: open.filter(isOpen).map(shown) };
   });
-  /** The runs a message for these agents waits behind: theirs that hold a turn in this chat now. */
-  const runningHere = Effect.fn("KinQueuedSends.runningHere")(function* (
+  /**
+   * Each agent's latest wake-up in this chat: the runs a message waits behind are the running
+   * ones. A Stop holds it, whether its run is still stopping or has ended: Stop's mark stays on
+   * the lane until the agent next runs here.
+   */
+  const laneOf = Effect.fn("KinQueuedSends.laneOf")(function* (
     orgId: KinOrgId,
     chatId: KinChatId,
     agentIds: ReadonlyArray<string>,
   ) {
-    if (agentIds.length === 0) return [];
-    const found = yield* query(
-      "KinQueuedSends.runningHere",
-      sql<{ wakeupId: string }>`SELECT w.wakeup_id AS "wakeupId" FROM kin_wakeups w
-        WHERE w.org_id = ${orgId} AND w.status = 'running' AND w.agent_id IN ${sql.in(agentIds)}
-          AND EXISTS (SELECT 1 FROM kin_events e WHERE e.org_id = w.org_id
-            AND e.wakeup_id = w.wakeup_id AND e.state = 'claimed'
-            AND json_extract(e.json, '$.chatId') = ${chatId})
-        ORDER BY w.wakeup_id`,
-    );
-    return found.map((row) => KinWakeupId.make(row.wakeupId));
+    const after: Array<KinWakeupId> = [];
+    let stopped = false;
+    for (const agentId of agentIds) {
+      const [latest] = yield* query(
+        "KinQueuedSends.laneOf",
+        sql<{ wakeupId: string; running: number }>`SELECT w.wakeup_id AS "wakeupId",
+            w.status = 'running' AS running FROM kin_wakeups w
+          WHERE w.org_id = ${orgId} AND w.agent_id = ${agentId} AND w.retired_at IS NULL
+            AND EXISTS (SELECT 1 FROM kin_events e WHERE e.org_id = w.org_id
+              AND e.wakeup_id = w.wakeup_id AND json_extract(e.json, '$.chatId') = ${chatId})
+          ORDER BY w.started_at DESC, w.rowid DESC LIMIT 1`,
+      );
+      if (latest === undefined) continue;
+      const wakeupId = KinWakeupId.make(latest.wakeupId);
+      if (latest.running === 1) after.push(wakeupId);
+      if (
+        yield* wasPersonStopped({ orgId, wakeupId }).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError(toPersistenceSqlError("KinQueuedSends.laneStopped")),
+        )
+      )
+        stopped = true;
+    }
+    return { after, stopped };
   });
   const targetsOf = Effect.fn("KinQueuedSends.targetsOf")(function* (
     orgId: KinOrgId,
@@ -402,8 +419,9 @@ const make = Effect.gen(function* () {
           if (Option.isSome(posted)) return { _tag: "sent" as const, message: posted.value };
           const mentions = input.mentions ?? [];
           const forAgentIds = yield* targetsOf(orgId, input.chatId, mentions);
-          const after = yield* runningHere(orgId, input.chatId, forAgentIds);
-          if (after.length === 0)
+          const { after, stopped } = yield* laneOf(orgId, input.chatId, forAgentIds);
+          // Sent at once only into a lane truly idle: after a Stop, it waits for its author.
+          if (after.length === 0 && !stopped)
             return {
               _tag: "sent" as const,
               message: yield* chat.send(author.person, {
@@ -432,7 +450,8 @@ const make = Effect.gen(function* () {
                 ${author.memberId}, ${author.person.personId}, ${input.clientMessageId},
                 ${input.body}, ${encodeIds(mentions)}, ${input.replyTo ?? null},
                 ${input.refs === undefined ? null : encodeRefs(input.refs)},
-                ${encodeIds(forAgentIds)}, ${encodeIds(after)}, 'waiting', NULL, ${now}, ${now})
+                ${encodeIds(forAgentIds)}, ${encodeIds(after)}, ${stopped ? "held" : "waiting"},
+                NULL, ${now}, ${now})
               ON CONFLICT (org_id, chat_id, member_id, client_message_id) DO NOTHING`,
           );
           yield* told({ orgId, chatId: input.chatId, memberId: author.memberId });
@@ -452,21 +471,22 @@ const make = Effect.gen(function* () {
           const mentions = input.mentions ?? row.mentions;
           const forAgentIds = yield* targetsOf(orgId, input.chatId, mentions);
           // It still waits for what it waited for, and for any run its new agents have here.
-          const added = yield* runningHere(orgId, input.chatId, forAgentIds);
-          const after = [...new Set([...row.after, ...added])];
+          const lane = yield* laneOf(orgId, input.chatId, forAgentIds);
+          const after = [...new Set([...row.after, ...lane.after])];
+          const state = lane.stopped ? "held" : row.state;
           const now = yield* Clock.currentTimeMillis;
           const changed = yield* query(
             "KinQueuedSends.edit",
             sql`UPDATE kin_queued_sends SET body = ${input.body},
                 mentions_json = ${encodeIds(mentions)}, agent_ids_json = ${encodeIds(forAgentIds)},
-                after_json = ${encodeIds(after)}, updated_at = ${now}
+                after_json = ${encodeIds(after)}, state = ${state}, updated_at = ${now}
               WHERE org_id = ${orgId} AND queued_id = ${row.queuedId}
                 AND state IN ('waiting', 'held')
               RETURNING 1`,
           );
           if (changed.length === 0) return yield* notFound;
           yield* told(row);
-          return shown({ ...row, body: input.body, mentions, forAgentIds });
+          return shown({ ...row, body: input.body, mentions, forAgentIds, state });
         }),
       );
     }),
