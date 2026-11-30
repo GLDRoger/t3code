@@ -111,6 +111,9 @@ let onInterrupt: Effect.Effect<void> | undefined;
 const FULL = "Up to 5 can wait. Send one now or remove one.";
 // The fields Stop reads of a run; nothing else of it is used here.
 const liveRun = { id: RunId.make("live-run") } as unknown as OrchestrationV2Run;
+/** The runner's word that a wake-up's provider turn finished normally (its wait path). */
+const turnDone = (wakeupId: KinWakeupId) =>
+  KinEventQueue.ProviderTurnFinished.of(wakeupId, { ...liveRun, status: "completed" })!;
 /** A lead's thread with a run always live, as far as Stop goes. */
 const liveThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
   getThreadProjection: () => Effect.succeed({ ...projection(Runner.orgId), runs: [liveRun] }),
@@ -264,7 +267,12 @@ const seed = Effect.gen(function* () {
     wakeupId: KinWakeupId,
     status: "completed" | "timed_out" | "interrupted" = "completed",
   ) {
-    yield* queue.finish({ orgId, wakeupId, status });
+    yield* queue.finish({
+      orgId,
+      wakeupId,
+      status,
+      ...(status === "completed" ? { turn: turnDone(wakeupId) } : {}),
+    });
     yield* settle;
   });
   /** The owner's Stop on a wake-up, from its presence line. */
@@ -311,8 +319,16 @@ const seed = Effect.gen(function* () {
     sql<{ messageId: string }>`SELECT message_id AS "messageId" FROM kin_messages
       WHERE chat_id = ${chatId} AND body = ${body} ORDER BY seq`;
   /** Each row's state, read without decoding it. */
-  const states = sql<{ state: string }>`SELECT state FROM kin_queued_sends
+  const stored = sql<{ state: string }>`SELECT state FROM kin_queued_sends
     ORDER BY created_at, rowid`;
+  /** Each row's state as this process reads it (`stateNow`): every row here is its own. */
+  const states = Effect.gen(function* () {
+    const [mine] = yield* sql<{ boot: string }>`SELECT boot_id AS boot FROM kin_queued_sends
+      ORDER BY created_at, rowid LIMIT 1`;
+    if (mine === undefined) return [];
+    return yield* sql<{ state: string }>`SELECT ${Queued.stateNow(sql, mine.boot)} AS state
+      FROM kin_queued_sends q ORDER BY q.created_at, q.rowid`;
+  });
   return {
     sql,
     repo,
@@ -342,6 +358,7 @@ const seed = Effect.gen(function* () {
     watch,
     said,
     states,
+    stored,
   };
 });
 
@@ -381,15 +398,15 @@ describe("KinQueuedSends", () => {
         const inside = yield* sql
           .withTransaction(
             queue
-              .finish({ orgId, wakeupId: run, status: "completed" })
+              .finish({ orgId, wakeupId: run, status: "completed", turn: turnDone(run) })
               .pipe(Effect.andThen(seen), Effect.flatMap(Effect.fail)),
           )
           .pipe(Effect.flip);
         const posted = bodies.map((body) => ({ body }));
         assert.deepStrictEqual(inside, { status: [{ status: "completed" }], posted });
         assert.deepStrictEqual(yield* seen, { status: [{ status: "running" }], posted: [] });
-        yield* queue.finish({ orgId, wakeupId: run, status: "completed" });
-        yield* queue.finish({ orgId, wakeupId: run, status: "completed" });
+        yield* queue.finish({ orgId, wakeupId: run, status: "completed", turn: turnDone(run) });
+        yield* queue.finish({ orgId, wakeupId: run, status: "completed", turn: turnDone(run) });
         assert.deepStrictEqual((yield* seen).posted, posted);
         assert.deepStrictEqual(yield* states, [{ state: "sent" }, { state: "sent" }]);
       }).pipe(Effect.provide(layer)),
@@ -406,6 +423,11 @@ describe("KinQueuedSends", () => {
       wake: { readonly orgId: KinOrgId; readonly wakeupId: KinWakeupId },
     ) => Effect.Effect<unknown, Error>;
   }> = [
+    {
+      name: "closes completed with no provider turn",
+      status: "completed",
+      end: (q, _, w) => q.finish({ ...w, status: "completed" }),
+    },
     { name: "fails", status: "failed", end: (q, _, w) => q.finish({ ...w, status: "failed" }) },
     {
       name: "fails into a trouble hold",
@@ -432,7 +454,7 @@ describe("KinQueuedSends", () => {
       status: "released",
       end: (q, sql, w) =>
         sql`UPDATE kin_wakeups SET aborted_at = 1 WHERE wakeup_id = ${w.wakeupId}`.pipe(
-          Effect.andThen(q.finish({ ...w, status: "completed" })),
+          Effect.andThen(q.finish({ ...w, status: "completed", turn: turnDone(w.wakeupId) })),
         ),
     },
     {
@@ -501,7 +523,7 @@ describe("KinQueuedSends", () => {
       // finds the provider run still going and lets it finish normally.
       yield* Effect.gen(function* () {
         yield* Queued.KinQueuedSends;
-        yield* queue.finish({ orgId, wakeupId: run, status: "completed" });
+        yield* queue.finish({ orgId, wakeupId: run, status: "completed", turn: turnDone(run) });
         yield* settle;
       }).pipe(Effect.provide(Layer.fresh(Queued.layer)));
       assert.deepStrictEqual(yield* said(direct, body), []);
@@ -538,8 +560,8 @@ describe("KinQueuedSends", () => {
       const row = queuedOf(yield* add(owner, direct, "Only once", { clientMessageId }));
       yield* Effect.all(
         [
-          queue.finish({ orgId, wakeupId: run, status: "completed" }),
-          queue.finish({ orgId, wakeupId: run, status: "completed" }),
+          queue.finish({ orgId, wakeupId: run, status: "completed", turn: turnDone(run) }),
+          queue.finish({ orgId, wakeupId: run, status: "completed", turn: turnDone(run) }),
         ],
         { concurrency: "unbounded" },
       );
@@ -581,7 +603,7 @@ describe("KinQueuedSends", () => {
       const [removal] = yield* Effect.all(
         [
           queued.remove([owner], { chatId: direct, queuedId: raced.queuedId }).pipe(Effect.exit),
-          queue.finish({ orgId, wakeupId: second, status: "completed" }),
+          queue.finish({ orgId, wakeupId: second, status: "completed", turn: turnDone(second) }),
         ],
         { concurrency: "unbounded" },
       );
@@ -884,8 +906,13 @@ describe("KinQueuedSends", () => {
       // So does a run's end, for the chat it sends in.
       edits.length = 0;
       afterPosted = editOn("Ada's, first", bens, later.queuedId, "Ben's, edited");
-      yield* queue.finish({ orgId, wakeupId: run, status: "completed" });
-      yield* queue.finish({ orgId, wakeupId: bensRun, status: "completed" });
+      yield* queue.finish({ orgId, wakeupId: run, status: "completed", turn: turnDone(run) });
+      yield* queue.finish({
+        orgId,
+        wakeupId: bensRun,
+        status: "completed",
+        turn: turnDone(bensRun),
+      });
       assert.strictEqual(edits.length, 1);
       const edited = Exit.isSuccess(edits[0]!);
       assert.strictEqual((yield* said(bens, "Ben's, edited")).length, edited ? 1 : 0);
@@ -1029,7 +1056,7 @@ describe("KinQueuedSends", () => {
       assert.deepStrictEqual(yield* states, [{ state: "held" }]);
       yield* Deferred.await(reached);
       // The run then completes normally: what it held stays held.
-      yield* queue.finish({ orgId, wakeupId: run, status: "completed" });
+      yield* queue.finish({ orgId, wakeupId: run, status: "completed", turn: turnDone(run) });
       yield* Deferred.succeed(go, undefined);
       assert.isFalse(yield* Deferred.await(stopped));
       assert.deepStrictEqual(yield* said(direct, body), []);
@@ -1063,7 +1090,7 @@ describe("KinQueuedSends", () => {
 
   it.effect("a draft for an agent retired or taken out is held, never sent", () =>
     Effect.gen(function* () {
-      const { owner, direct, ada, running, add, end, repo, memberOf, orgId, sql, said } =
+      const { owner, direct, ada, running, add, end, repo, memberOf, orgId, sql, said, states } =
         yield* seed;
       const run = yield* running(direct);
       queuedOf(yield* add(owner, direct, "For Ada, then she retired"));
@@ -1077,10 +1104,7 @@ describe("KinQueuedSends", () => {
       yield* repo.leaveChat({ orgId, chatId: direct, memberId: seat, leftAt: at });
       yield* end(next);
       assert.deepStrictEqual(yield* said(direct, "For Ada, then she left"), []);
-      assert.deepStrictEqual(yield* sql`SELECT state FROM kin_queued_sends ORDER BY created_at`, [
-        { state: "held" },
-        { state: "held" },
-      ]);
+      assert.deepStrictEqual(yield* states, [{ state: "held" }, { state: "held" }]);
     }).pipe(Effect.provide(layer)),
   );
 
@@ -1214,7 +1238,7 @@ describe("KinQueuedSends", () => {
       );
       const lines: Array<string> = [];
       yield* queue
-        .finish({ orgId, wakeupId: run, status: "completed" })
+        .finish({ orgId, wakeupId: run, status: "completed", turn: turnDone(run) })
         .pipe(
           Effect.provide(
             Logger.layer(
@@ -1271,7 +1295,7 @@ describe("KinQueuedSends", () => {
         assert.isTrue((yield* stop.pause([owner], { orgId })).paused);
         // No hook of the pause's own: the run's end reads the pause and holds.
         const atPause = yield* states;
-        yield* queue.finish({ orgId, wakeupId: run, status: "completed" });
+        yield* queue.finish({ orgId, wakeupId: run, status: "completed", turn: turnDone(run) });
         const afterEnd = yield* states;
         yield* stop.resume([owner], { orgId });
         assert.deepStrictEqual(
@@ -1351,19 +1375,22 @@ describe("KinQueuedSends", () => {
 
   it.effect("Q121 probe: a queue-only write error must not roll back a normal run end", () =>
     Effect.gen(function* () {
-      const { owner, direct, running, add, queue, orgId, sql, said, states } = yield* seed;
+      const { owner, direct, running, add, queue, orgId, sql, said, states, stored } = yield* seed;
       const run = yield* running(direct);
       const body = "Fixture draft with unavailable queue writes";
       queuedOf(yield* add(owner, direct, body));
       yield* sql`CREATE TEMP TRIGGER fail_waiting_write BEFORE UPDATE OF state ON kin_queued_sends
         WHEN NEW.state IN ('sent', 'held') BEGIN SELECT RAISE(ABORT, 'queue_state_unavailable'); END`;
-      const end = yield* Effect.exit(queue.finish({ orgId, wakeupId: run, status: "completed" }));
+      const end = yield* Effect.exit(
+        queue.finish({ orgId, wakeupId: run, status: "completed", turn: turnDone(run) }),
+      );
       assert.deepStrictEqual(
         {
           end: end._tag,
           wake: yield* sql`SELECT status FROM kin_wakeups WHERE wakeup_id = ${run}`,
           events: yield* sql`SELECT state FROM kin_events WHERE wakeup_id = ${run}`,
-          rows: yield* states,
+          rows: yield* stored,
+          shown: yield* states,
           posts: (yield* said(direct, body)).length,
         },
         {
@@ -1371,6 +1398,7 @@ describe("KinQueuedSends", () => {
           wake: [{ status: "completed" }],
           events: [{ state: "done" }],
           rows: [{ state: "waiting" }],
+          shown: [{ state: "held" }],
           posts: 0,
         },
       );
@@ -1393,7 +1421,7 @@ describe("KinQueuedSends", () => {
           yield* Queued.KinQueuedSends;
           yield* sql`DROP TRIGGER no_startup_write`;
           // Its recovery adopts the provider run still going, which then finishes normally.
-          yield* queue.finish({ orgId, wakeupId: run, status: "completed" });
+          yield* queue.finish({ orgId, wakeupId: run, status: "completed", turn: turnDone(run) });
           yield* settle;
         }).pipe(Effect.provide(Layer.fresh(Queued.layer)));
         assert.deepStrictEqual(
@@ -1487,9 +1515,10 @@ describe("WakeupRunner", () => {
         const sql = yield* SqlClient.SqlClient;
         const queue = yield* KinEventQueue.KinEventQueue;
         const asked: Array<string> = [];
-        yield* queue.attachWaiting((run) =>
-          Effect.sync(() => void (run.completed && asked.push(run.wakeupId))),
-        );
+        yield* queue.attachWaiting({
+          send: (run) => Effect.sync(() => void asked.push(run.wakeupId)),
+          ended: () => Effect.void,
+        });
         // Bills to read for the direct chat, none still to read: the turn filters them away.
         yield* queue.enqueue(
           decodeEvent({
@@ -1511,19 +1540,23 @@ describe("WakeupRunner", () => {
           FROM kin_wakeups WHERE status = 'running'`;
         // Admitted while it prepares: behind a running wake-up with an event in the chat.
         yield* sql`INSERT INTO kin_queued_sends (org_id, queued_id, chat_id, member_id, person_id,
-            client_message_id, body, agent_id, wakeup_id, state, created_at, updated_at)
+            client_message_id, body, agent_id, wakeup_id, boot_id, state, created_at, updated_at)
           VALUES ('org', 'q-gone', 'direct', 'direct-owner', 'owner', 'c-gone',
-            'Behind a turn that never starts', 'lead', ${running!.wakeupId}, 'waiting', 0, 0)`;
+            'Behind a turn that never starts', 'lead', ${running!.wakeupId}, 'boot', 'waiting', 0, 0)`;
+        const now = sql<{ state: string }>`SELECT ${Queued.stateNow(sql, "boot")} AS state
+          FROM kin_queued_sends q`;
+        assert.deepStrictEqual(yield* now, [{ state: "waiting" }]);
         yield* Deferred.succeed(gate, undefined);
         yield* Fiber.join(turn);
         assert.deepStrictEqual(
           {
             wake: yield* sql`SELECT status FROM kin_wakeups WHERE wakeup_id = ${running!.wakeupId}`,
             asked,
+            row: yield* now,
             posts:
               yield* sql`SELECT 1 FROM kin_messages WHERE body = 'Behind a turn that never starts'`,
           },
-          { wake: [{ status: "completed" }], asked: [], posts: [] },
+          { wake: [{ status: "completed" }], asked: [], row: [{ state: "held" }], posts: [] },
         );
         // A provider turn that finishes normally is the one ending that asks.
         yield* Runner.wake("asked", "owner-chat");

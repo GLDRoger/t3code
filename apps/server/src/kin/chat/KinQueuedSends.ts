@@ -37,7 +37,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
 import { PersistenceDecodeError, toPersistenceSqlError } from "../../persistence/Errors.ts";
-import { KinEventQueue, type RunEnded } from "../lead/KinEventQueue.ts";
+import { KinEventQueue, type WaitingBehind } from "../lead/KinEventQueue.ts";
 import { KinChatHub } from "./KinChatHub.ts";
 import { messageForViewer } from "./messageView.ts";
 import { memberReads } from "./sharing.ts";
@@ -46,10 +46,10 @@ import { KinChatService } from "./KinChatService.ts";
 import type { PersonIdentity } from "./KinIdentity.ts";
 
 /*
- * A person's messages that wait behind one run of the one agent of their direct chat. They go by
- * themselves only as that run ends normally, in the step that records its end (`runEnded`); every
- * other ending holds them for their author. Only its author sees one. It goes through
- * `KinChatService.send` as its author with its own client id, so a retry finds the message.
+ * A person's messages that wait behind one run of the one agent of their direct chat. One goes by
+ * itself only when that run's provider turn finished normally (`send`); otherwise it is held for
+ * its author (`stateNow`). Only its author sees one. It goes through `KinChatService.send` as its
+ * author with its own client id, so a retry finds the message.
  */
 
 const notFound = new KinChatError({ reason: "not_found", message: "Kin couldn't find that." });
@@ -131,20 +131,34 @@ export class KinQueuedSends extends Context.Service<
   }
 >()("t3/kin/chat/KinQueuedSends") {}
 
-const COLUMNS = `org_id AS "orgId", queued_id AS "queuedId", chat_id AS "chatId",
-  member_id AS "memberId", person_id AS "personId", client_message_id AS "clientMessageId",
-  body, reply_to AS "replyTo", refs_json AS refs, agent_id AS "agentId", wakeup_id AS "wakeupId",
-  state, message_id AS "messageId", created_at AS "createdAt"`;
+/**
+ * What row `q` IS now, the one rule every read of its state follows: `waiting` only while stored
+ * so, its run is still going, and this process (`boot`) admitted it; any other stored `waiting` is
+ * `held`. So no ending, restart or failed write ever has to hold a row to keep it from going.
+ */
+export const stateNow = (sql: SqlClient.SqlClient, boot: string) =>
+  sql`CASE WHEN q.state <> 'waiting' THEN q.state
+    WHEN q.boot_id = ${boot} AND EXISTS (SELECT 1 FROM kin_wakeups w WHERE w.org_id = q.org_id
+      AND w.wakeup_id = q.wakeup_id AND w.status = 'running') THEN 'waiting'
+    ELSE 'held' END`;
+const columnsOf = (sql: SqlClient.SqlClient, boot: string) =>
+  sql`q.org_id AS "orgId", q.queued_id AS "queuedId", q.chat_id AS "chatId",
+    q.member_id AS "memberId", q.person_id AS "personId", q.client_message_id AS "clientMessageId",
+    q.body, q.reply_to AS "replyTo", q.refs_json AS refs, q.agent_id AS "agentId",
+    q.wakeup_id AS "wakeupId", ${stateNow(sql, boot)} AS state, q.message_id AS "messageId",
+    q.created_at AS "createdAt"`;
 
-/** What waits behind one run, oldest first: read as that run ends. */
+/** What is waiting behind one run now, oldest first: what its normal end may send. */
 export const waitingBehind = Effect.fn("KinQueuedSends.waitingBehind")(function* (
   orgId: KinOrgId,
   wakeupId: KinWakeupId,
+  boot: string,
 ) {
   const sql = yield* SqlClient.SqlClient;
-  return yield* sql`SELECT ${sql.literal(COLUMNS)} FROM kin_queued_sends
-    WHERE org_id = ${orgId} AND wakeup_id = ${wakeupId} AND state = 'waiting'
-    ORDER BY created_at, rowid`;
+  return yield* sql`SELECT ${columnsOf(sql, boot)} FROM kin_queued_sends q
+    WHERE q.org_id = ${orgId} AND q.wakeup_id = ${wakeupId} AND q.state = 'waiting'
+      AND ${stateNow(sql, boot)} = 'waiting'
+    ORDER BY q.created_at, q.rowid`;
 });
 
 const make = Effect.gen(function* () {
@@ -154,6 +168,8 @@ const make = Effect.gen(function* () {
   const hub = yield* KinChatHub;
   const queue = yield* Effect.serviceOption(KinEventQueue);
   const changes = yield* PubSub.unbounded<Changed>();
+  // This process's own: never stored anywhere but on the rows it admits (`stateNow`).
+  const boot = SecureRandom.uuidV4Unsafe();
   const transaction = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     sql
       .withTransaction(effect)
@@ -178,7 +194,7 @@ const make = Effect.gen(function* () {
         ),
       ),
     );
-  const columns = sql.literal(COLUMNS);
+  const columns = columnsOf(sql, boot);
   // A row that is over keeps no words: sent, they live in the chat; removed, nowhere. What stays
   // is the receipt a replay answers with (client id, message id) and whom it went to.
   const noWords = sql`body = '', refs_json = NULL, reply_to = NULL`;
@@ -250,10 +266,10 @@ const make = Effect.gen(function* () {
   ) {
     return yield* rows(
       "KinQueuedSends.own",
-      sql`SELECT ${columns} FROM kin_queued_sends
-        WHERE org_id = ${author.person.orgId} AND chat_id = ${chatId}
-          AND member_id = ${author.memberId} AND queued_id IN ${sql.in(queuedIds)}
-        ORDER BY created_at, rowid`,
+      sql`SELECT ${columns} FROM kin_queued_sends q
+        WHERE q.org_id = ${author.person.orgId} AND q.chat_id = ${chatId}
+          AND q.member_id = ${author.memberId} AND q.queued_id IN ${sql.in(queuedIds)}
+        ORDER BY q.created_at, q.rowid`,
     );
   });
   const listOwn = Effect.fn("KinQueuedSends.listOwn")(function* (
@@ -262,10 +278,10 @@ const make = Effect.gen(function* () {
   ) {
     const open = yield* rows(
       "KinQueuedSends.listOwn",
-      sql`SELECT ${columns} FROM kin_queued_sends
-        WHERE org_id = ${author.person.orgId} AND chat_id = ${chatId}
-          AND member_id = ${author.memberId} AND state IN ('waiting', 'held')
-        ORDER BY created_at, rowid`,
+      sql`SELECT ${columns} FROM kin_queued_sends q
+        WHERE q.org_id = ${author.person.orgId} AND q.chat_id = ${chatId}
+          AND q.member_id = ${author.memberId} AND q.state IN ('waiting', 'held')
+        ORDER BY q.created_at, q.rowid`,
     );
     return { queued: open.filter(isOpen).map(shown) };
   });
@@ -333,56 +349,52 @@ const make = Effect.gen(function* () {
     return ready !== undefined;
   });
   /**
-   * The only automatic sender, in the transaction that records run `wakeupId`'s end
-   * (`KinEventQueue`). After a normal completion what waited behind it goes in order while each
-   * may go; the rest, and everything behind any other ending, is held. Nothing here fails the end.
+   * The only automatic sender: `KinEventQueue.finish` calls it once a wake-up's provider turn
+   * finished normally, before that end commits, in a savepoint of its own whose failure is only
+   * logged. What is waiting behind the run goes in order while each may go; what is left stays
+   * stored `waiting` behind a run that has ended, which `stateNow` reads as held.
    */
-  const runEnded: RunEnded = Effect.fn("KinQueuedSends.runEnded")(function* (run) {
-    const { orgId, wakeupId } = run;
-    let refused: string | undefined;
-    if (run.completed) {
-      const behind = yield* rows(
-        "KinQueuedSends.waitingBehind",
-        waitingBehind(orgId, wakeupId).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
-      ).pipe(
-        Effect.catchTags({
-          PersistenceDecodeError: (error) => {
-            refused = error.issue;
-            return Effect.succeed([]);
-          },
-        }),
-      );
-      for (const row of behind) {
-        if (!(yield* mayGo(row))) break;
-        // Its own savepoint: a refusal or failure leaves it, and those behind it, to be held.
-        const sent = yield* post(row).pipe(
-          Effect.as(true),
-          Effect.catchCause((cause) =>
-            Effect.sync(() => {
-              const error = Cause.findErrorOption(cause);
-              refused =
-                Option.isSome(error) && isKinChatError(error.value) ? error.value.reason : "failed";
-              return false;
+  const send: WaitingBehind["send"] = Effect.fn("KinQueuedSends.send")(function* ({
+    orgId,
+    wakeupId,
+  }) {
+    const behind = yield* rows(
+      "KinQueuedSends.waitingBehind",
+      waitingBehind(orgId, wakeupId, boot).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+    );
+    for (const row of behind) {
+      if (!(yield* mayGo(row))) return;
+      // Its own savepoint: one refused leaves it, and those behind it, held.
+      const refused = yield* post(row).pipe(
+        Effect.as(undefined),
+        Effect.catchCause((cause) =>
+          Effect.succeed(
+            Option.match(Cause.findErrorOption(cause), {
+              onNone: () => "defect",
+              onSome: (error) => (isKinChatError(error) ? error.reason : error._tag),
             }),
           ),
-        );
-        if (!sent) break;
-      }
+        ),
+      );
+      if (refused !== undefined)
+        // A reason only: a log never tells that any one person's message exists.
+        return yield* Effect.logInfo("Kin held waiting messages a run's end couldn't send", {
+          operation: "KinQueuedSends.send",
+          reason: refused,
+        });
     }
-    const held = yield* query(
-      "KinQueuedSends.holdBehind",
-      sql<Changed>`UPDATE kin_queued_sends SET state = 'held', updated_at = ${yield* Clock.currentTimeMillis}
-        WHERE org_id = ${orgId} AND wakeup_id = ${wakeupId} AND state = 'waiting'
-        RETURNING org_id AS "orgId", chat_id AS "chatId", member_id AS "memberId"`,
-    );
-    for (const row of held) yield* told(row);
-    // A reason only: a log never tells that any one person's message exists.
-    if (refused !== undefined)
-      yield* Effect.logInfo("Kin held waiting messages a run's end couldn't send", {
-        orgId,
-        reason: refused,
-      });
   });
+  /** After a run's end commits: what waited behind it now reads held, so its authors are told. */
+  const ended: WaitingBehind["ended"] = ({ orgId, wakeupId }) =>
+    sql<Changed>`SELECT DISTINCT org_id AS "orgId", chat_id AS "chatId", member_id AS "memberId"
+      FROM kin_queued_sends WHERE org_id = ${orgId} AND wakeup_id = ${wakeupId}
+        AND state = 'waiting'`.pipe(
+      Effect.flatMap((authors) => PubSub.publishAll(changes, authors)),
+      Effect.catchCause(() =>
+        Effect.logWarning("Kin couldn't refresh waiting lists", { reason: "ended" }),
+      ),
+      Effect.asVoid,
+    );
   /**
    * A message as its author may read it in this chat now, by the chat's own read rule and their
    * history floor: the reply to a replay or a lost race.
@@ -406,18 +418,7 @@ const make = Effect.gen(function* () {
     });
   });
 
-  // A new host process has no run of its own going, so after a restart nothing that waited goes
-  // by itself, however the runs it waited behind are recovered.
-  yield* query(
-    "KinQueuedSends.startup",
-    sql`UPDATE kin_queued_sends SET state = 'held', updated_at = ${yield* Clock.currentTimeMillis}
-      WHERE state = 'waiting'`,
-  ).pipe(
-    Effect.catchCause(() =>
-      Effect.logWarning("Kin couldn't hold waiting messages", { reason: "startup" }),
-    ),
-  );
-  if (Option.isSome(queue)) yield* queue.value.attachWaiting(runEnded);
+  if (Option.isSome(queue)) yield* queue.value.attachWaiting({ send, ended });
 
   return KinQueuedSends.of({
     subscribe: (people, input) =>
@@ -464,9 +465,10 @@ const make = Effect.gen(function* () {
           yield* chat.mayPost(author.person, input.chatId);
           const byClient = rows(
             "KinQueuedSends.byClient",
-            sql`SELECT ${columns} FROM kin_queued_sends
-              WHERE org_id = ${orgId} AND chat_id = ${input.chatId}
-                AND member_id = ${author.memberId} AND client_message_id = ${input.clientMessageId}`,
+            sql`SELECT ${columns} FROM kin_queued_sends q
+              WHERE q.org_id = ${orgId} AND q.chat_id = ${input.chatId}
+                AND q.member_id = ${author.memberId}
+                AND q.client_message_id = ${input.clientMessageId}`,
           );
           const replay = Effect.fn("KinQueuedSends.replay")(function* (row: Row) {
             if (isOpen(row)) return { _tag: "queued" as const, queued: shown(row) };
@@ -508,13 +510,13 @@ const make = Effect.gen(function* () {
           yield* query(
             "KinQueuedSends.insert",
             sql`INSERT INTO kin_queued_sends (org_id, queued_id, chat_id, member_id, person_id,
-                client_message_id, body, reply_to, refs_json, agent_id, wakeup_id, state,
-                message_id, created_at, updated_at)
+                client_message_id, body, reply_to, refs_json, agent_id, wakeup_id, boot_id,
+                state, message_id, created_at, updated_at)
               VALUES (${orgId}, ${KinQueuedId.make(SecureRandom.uuidV4Unsafe())}, ${input.chatId},
                 ${author.memberId}, ${author.person.personId}, ${input.clientMessageId},
                 ${input.body}, ${input.replyTo ?? null},
                 ${input.refs === undefined ? null : encodeRefs(input.refs)}, ${pair.agentId},
-                ${wakeupId}, 'waiting', NULL, ${now}, ${now})
+                ${wakeupId}, ${boot}, 'waiting', NULL, ${now}, ${now})
               ON CONFLICT (org_id, chat_id, member_id, client_message_id) DO NOTHING`,
           );
           yield* told({ orgId, chatId: input.chatId, memberId: author.memberId });

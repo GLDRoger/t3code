@@ -9,8 +9,10 @@ import {
   KinPersonId,
   KinWakeupId,
   NonNegativeInt,
+  type OrchestrationV2Run,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -274,7 +276,7 @@ export class KinEventQueue extends Context.Service<
      * counts requeued events, `retryInMs` the longest wait before one runs again, and
      * `failedEventIds` those that used their last try. `heldEventIds` are those `holdUntil` kept.
      */
-    readonly finish: (input: typeof FinishInput.Type) => Effect.Effect<
+    readonly finish: (input: Finishing) => Effect.Effect<
       {
         readonly failedEventIds: ReadonlyArray<KinEventId>;
         readonly heldEventIds?: ReadonlyArray<KinEventId>;
@@ -312,20 +314,31 @@ export class KinEventQueue extends Context.Service<
       orgId: KinOrgId,
       wakeupId: KinWakeupId,
     ) => Effect.Effect<number, PersistenceSqlError | PersistenceDecodeError>;
-    /** `KinQueuedSends`: settles what waits behind each wake-up in the step that records its end. */
-    readonly attachWaiting: (settle: RunEnded) => Effect.Effect<void>;
+    /** `KinQueuedSends`: what waits behind a wake-up, sent only at its provider turn's normal end. */
+    readonly attachWaiting: (waiting: WaitingBehind) => Effect.Effect<void>;
   }
 >()("t3/kin/lead/KinEventQueue") {}
 
-/**
- * What waits behind a wake-up, settled inside the transaction that records its end. `completed` is
- * true only for a normal completion; every other ending holds.
- */
-export type RunEnded = (wake: {
-  readonly orgId: KinOrgId;
+type Wake = { readonly orgId: KinOrgId; readonly wakeupId: KinWakeupId };
+/** `KinQueuedSends`'s part in a wake-up's end. */
+export type WaitingBehind = {
+  /** Posts what may go behind a wake-up whose provider turn finished normally, before it closes. */
+  readonly send: (wake: Wake) => Effect.Effect<void, PersistenceSqlError | PersistenceDecodeError>;
+  /** Once a wake-up's end commits: tells whose list now reads it held. Writes nothing. */
+  readonly ended: (wake: Wake) => Effect.Effect<void>;
+};
+/** The runner's word that a wake-up's provider turn finished normally: nothing else sends. */
+export class ProviderTurnFinished {
   readonly wakeupId: KinWakeupId;
-  readonly completed: boolean;
-}) => Effect.Effect<void, PersistenceSqlError | PersistenceDecodeError>;
+  private constructor(wakeupId: KinWakeupId) {
+    this.wakeupId = wakeupId;
+  }
+  /** Only from the provider run that answered the wake-up, as it ended `completed`. */
+  static of(wakeupId: KinWakeupId, run: OrchestrationV2Run) {
+    return run.status === "completed" ? new ProviderTurnFinished(wakeupId) : undefined;
+  }
+}
+type Finishing = typeof FinishInput.Type & { readonly turn?: ProviderTurnFinished };
 
 // Whether running wake-up `w` posted, carded or wrote anything; every subquery stays in its org.
 const DID_VISIBLE_WORK = `(
@@ -508,9 +521,9 @@ const make = Effect.gen(function* () {
   const hub = yield* Effect.serviceOption(KinChatHub);
   // A mail rule's run starting or ending shows in Settings; a caller's context has only the no-op.
   const refresh = yield* KinRefreshObserver;
-  let waiting: RunEnded | undefined;
-  const runEnded = (orgId: KinOrgId, wakeupId: KinWakeupId, completed: boolean) =>
-    waiting === undefined ? Effect.void : waiting({ orgId, wakeupId, completed });
+  let waiting: WaitingBehind | undefined;
+  const tellEnded = (orgId: KinOrgId, wakeupId: KinWakeupId) =>
+    waiting === undefined ? Effect.void : sql.afterCommit(waiting.ended({ orgId, wakeupId }));
   const settled = (orgId: KinOrgId, eventIds: ReadonlyArray<string>) =>
     settleReviews({ repo, hub }, orgId, eventIds).pipe(
       Effect.andThen(settleTriage({ repo, hub }, orgId, eventIds)),
@@ -1113,7 +1126,7 @@ const make = Effect.gen(function* () {
             AND NOT EXISTS (SELECT 1 FROM kin_events WHERE org_id = ${input.orgId}
               AND wakeup_id = ${input.wakeupId} AND state = 'claimed')
           RETURNING wakeup_id`;
-          if (closed.length > 0) yield* runEnded(input.orgId, input.wakeupId, false);
+          if (closed.length > 0) yield* tellEnded(input.orgId, input.wakeupId);
           return {
             released: rows.filter((row) => row.state !== "done").length,
             failedEventIds: rows
@@ -1131,7 +1144,7 @@ const make = Effect.gen(function* () {
   );
 
   const finish = Effect.fn("KinEventQueue.finish")(
-    function* (input: typeof FinishInput.Type) {
+    function* (input: Finishing) {
       yield* decodeFinishInput(input);
       const result = yield* sql.withTransaction(
         Effect.gen(function* () {
@@ -1152,7 +1165,7 @@ const make = Effect.gen(function* () {
             );
             yield* sql`UPDATE kin_events SET state = 'queued', wakeup_id = NULL, not_before = ${now}
               WHERE org_id = ${input.orgId} AND wakeup_id = ${input.wakeupId} AND state = 'claimed'`;
-            yield* runEnded(input.orgId, input.wakeupId, false);
+            yield* tellEnded(input.orgId, input.wakeupId);
             return none;
           }
           // Read before the row closes; every subquery stays inside this wake-up's org.
@@ -1163,13 +1176,36 @@ const make = Effect.gen(function* () {
             WHERE w.org_id = ${input.orgId} AND w.wakeup_id = ${input.wakeupId} AND w.status = 'running'
               AND ${sql.literal(DID_VISIBLE_WORK)}
             ORDER BY w.wakeup_id LIMIT 1`;
+          // The one moment a waiting message goes by itself: the runner proved this wake-up's
+          // provider turn finished normally, and it is still running. Its own savepoint: any
+          // failure there is undone and logged, and this end commits as it would without it.
+          if (
+            waiting !== undefined &&
+            input.status === "completed" &&
+            input.turn?.wakeupId === input.wakeupId
+          )
+            yield* sql
+              .withTransaction(waiting.send({ orgId: input.orgId, wakeupId: input.wakeupId }))
+              .pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("Kin couldn't send waiting messages", {
+                    operation: "KinEventQueue.finish",
+                    reason: Option.match(Cause.findErrorOption(cause), {
+                      onNone: () => "defect",
+                      onSome: (error) =>
+                        typeof error === "object" && error !== null && "_tag" in error
+                          ? String(error._tag)
+                          : "failed",
+                    }),
+                  }),
+                ),
+              );
           const closed =
             yield* sql`UPDATE kin_wakeups SET status = ${input.status}, ended_at = ${now}
           WHERE org_id = ${input.orgId} AND wakeup_id = ${input.wakeupId} AND status = 'running'
           RETURNING wakeup_id`;
           if (closed.length === 0) return none;
-          // The one moment a waiting message goes by itself: this run's normal end, in this step.
-          yield* runEnded(input.orgId, input.wakeupId, input.status === "completed");
+          yield* tellEnded(input.orgId, input.wakeupId);
           // A review someone asked for is told how it ended, in this same step.
           const settle = (ended: ReadonlyArray<{ readonly event_id: string }>) =>
             settled(
@@ -1274,7 +1310,7 @@ const make = Effect.gen(function* () {
         RETURNING wakeup_id
       `;
           if (unfinished.length === 0) return 0;
-          yield* runEnded(orgId, wakeupId, false);
+          yield* tellEnded(orgId, wakeupId);
           // A message whose reply already posted is done: it is never answered twice.
           yield* settled(
             orgId,
@@ -1437,9 +1473,9 @@ const make = Effect.gen(function* () {
     release,
     finish,
     requeueUnfinished,
-    attachWaiting: Effect.fn("KinEventQueue.attachWaiting")((settle: RunEnded) =>
+    attachWaiting: Effect.fn("KinEventQueue.attachWaiting")((attached: WaitingBehind) =>
       Effect.sync(() => {
-        waiting = settle;
+        waiting = attached;
       }),
     ),
     changes,

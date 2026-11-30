@@ -99,9 +99,9 @@ const HOT_QUERIES: ReadonlyArray<HotQuery> = [
   },
   {
     name: "What waits behind a run, as it ends",
-    run: waitingBehind(orgId, KinWakeupId.make("wakeup-1")),
+    run: waitingBehind(orgId, KinWakeupId.make("wakeup-1"), "boot-1"),
     match: /state = 'waiting'/,
-    alias: "kin_queued_sends",
+    alias: "q",
     index: "kin_queued_sends_waiting",
   },
   {

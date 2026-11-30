@@ -320,6 +320,7 @@ const make = Effect.gen(function* () {
     setup: SetupFailure | null = null,
     failure: unknown = null,
     forced = false,
+    turn?: KinEventQueue.ProviderTurnFinished,
   ) {
     // Read first: finishing returns retried events to the queue, which drops their lane.
     const lane =
@@ -355,6 +356,7 @@ const make = Effect.gen(function* () {
       status,
       ...(holdUntil === undefined ? {} : { holdUntil }),
       ...(forced ? { final: true } : {}),
+      ...(turn === undefined ? {} : { turn }),
     });
     // Its bills left unanswered are told as unread once the turn is over for good.
     if (Option.isSome(chatRepository) && Option.isSome(chatHub) && Option.isSome(billFiles))
@@ -1590,7 +1592,19 @@ const make = Effect.gen(function* () {
             countAttempt: false,
             notBefore: (yield* Clock.currentTimeMillis) + PAUSE_POLL_INTERVAL_MS,
           });
-        else yield* finishWakeup(row, status, setup, failure, forced);
+        // Only here does a wake-up's end carry its provider turn's normal finish: what waited for
+        // it may go (`KinQueuedSends`).
+        else
+          yield* finishWakeup(
+            row,
+            status,
+            setup,
+            failure,
+            forced,
+            status === "completed" && result.run !== null
+              ? KinEventQueue.ProviderTurnFinished.of(row.wakeupId, result.run)
+              : undefined,
+          );
       }).pipe(
         Effect.onExit((exit) =>
           result.timedOut && Exit.isFailure(exit)

@@ -588,9 +588,10 @@ describe("ChatWake", () => {
         VALUES ('growth', 'g', 'growth', 0, '{}', '[]', 'chat-g')`;
       // Kept for the lead alone when it waited; it names both leads once sent.
       yield* sql`INSERT INTO kin_queued_sends (org_id, queued_id, chat_id, member_id, person_id,
-          client_message_id, body, agent_id, wakeup_id, state, message_id, created_at, updated_at)
+          client_message_id, body, agent_id, wakeup_id, boot_id, state, message_id, created_at,
+          updated_at)
         VALUES ('g', 'kept-row', 'chat-g', 'owner-member-g', 'owner-g', 'kept-client', '',
-          'lead-g', 'run-g', 'sent', 'kept', 0, 0)`;
+          'lead-g', 'run-g', 'boot-g', 'sent', 'kept', 0, 0)`;
       const { attempts, settle, asked } = yield* start();
       yield* post("g", "kept", { mentions: ["lead-member-g", "growth-member"] });
       yield* post("g", "plain", { seq: 2 });
