@@ -38,13 +38,14 @@ import * as SqlError from "effect/sql/SqlError";
 import { toPersistenceDecodeError, toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { wasPersonStopped } from "../lead/KinEventQueue.ts";
 import { wakeTargets } from "../lead/ChatWake.ts";
+import { talkedOverBy } from "../team/teamRoom.ts";
 import { KinChatHub } from "./KinChatHub.ts";
 import { KinRefreshHub } from "./KinRefreshHub.ts";
 import { roomReadable } from "./memberAccess.ts";
 import { messageForViewer } from "./messageView.ts";
 import { KinChatRepository, type RepositoryError } from "./KinChatRepository.ts";
 import { KinChatService } from "./KinChatService.ts";
-import type { PersonIdentity } from "./KinIdentity.ts";
+import { KinIdentity, type PersonIdentity } from "./KinIdentity.ts";
 
 /*
  * A person's messages that wait until the agents they are for finish their run in this chat. A row
@@ -159,6 +160,7 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const chat = yield* KinChatService;
   const repo = yield* KinChatRepository;
+  const identity = yield* KinIdentity;
   const hub = yield* KinChatHub;
   const refresh = yield* Effect.serviceOption(KinRefreshHub);
   const changes = yield* PubSub.unbounded<Changed>();
@@ -289,21 +291,36 @@ const make = Effect.gen(function* () {
     }
     return { after, stopped };
   });
+  /**
+   * Whom a person's message here goes to, as the chat routes it (`ChatWake`): the agents a Team-room
+   * message has talk it over, else the ones it mentions, else the chat's lead. Admission, every
+   * check before it goes and the wake-up it starts all use this one rule.
+   */
   const targetsOf = Effect.fn("KinQueuedSends.targetsOf")(function* (
-    orgId: KinOrgId,
-    chatId: KinChatId,
-    mentions: ReadonlyArray<string>,
+    message: Pick<Row, "orgId" | "chatId" | "personId" | "body" | "mentions">,
   ) {
-    const targets = yield* wakeTargets(orgId, chatId, mentions).pipe(
+    const { orgId, chatId } = message;
+    const talked = yield* talkedOverBy({
+      orgId,
+      chatId,
+      personId: message.personId,
+      body: message.body,
+      ownerPersonId: identity.owner.personId,
+    }).pipe(
+      Effect.provideService(SqlClient.SqlClient, sql),
+      Effect.mapError(toPersistenceSqlError("KinQueuedSends.talkedOver")),
+    );
+    if (talked.length > 0) return talked;
+    const targets = yield* wakeTargets(orgId, chatId, message.mentions).pipe(
       Effect.provideService(SqlClient.SqlClient, sql),
     );
     return targets.map((target) => KinAgentId.make(target.agentId));
   });
   /** Whether the chat would send it to exactly the agents it was kept for, all here, none paused. */
   const stillFor = Effect.fn("KinQueuedSends.stillFor")(function* (
-    row: Pick<Row, "orgId" | "chatId" | "mentions" | "forAgentIds">,
+    row: Pick<Row, "orgId" | "chatId" | "personId" | "body" | "mentions" | "forAgentIds">,
   ) {
-    const targets = yield* targetsOf(row.orgId, row.chatId, row.mentions);
+    const targets = yield* targetsOf(row);
     const paused =
       row.forAgentIds.length === 0
         ? []
@@ -352,7 +369,7 @@ const make = Effect.gen(function* () {
         );
         // Whom it goes to, kept with its receipt: the wake-up it starts reads them (`ChatWake`).
         // For delivery they are the ones it waited for; Send now's are today's, as a send's are.
-        const forAgentIds = yield* targetsOf(row.orgId, row.chatId, row.mentions);
+        const forAgentIds = yield* targetsOf(row);
         const now = yield* Clock.currentTimeMillis;
         const flipped = yield* query(
           "KinQueuedSends.markSent",
@@ -546,7 +563,13 @@ const make = Effect.gen(function* () {
               }),
             };
           const mentions = input.mentions ?? [];
-          const forAgentIds = yield* targetsOf(orgId, input.chatId, mentions);
+          const forAgentIds = yield* targetsOf({
+            orgId,
+            chatId: input.chatId,
+            personId: author.person.personId,
+            body: input.body,
+            mentions,
+          });
           const { after, stopped } = yield* laneOf(orgId, input.chatId, forAgentIds);
           // Sent at once only into a lane truly idle: after a Stop, it waits for its author.
           if (after.length === 0 && !stopped)
@@ -601,9 +624,9 @@ const make = Effect.gen(function* () {
           // kept, and is held once the chat would send it to anyone else.
           const readdressed = !sameIds(mentions, row.mentions);
           const forAgentIds = readdressed
-            ? yield* targetsOf(orgId, input.chatId, mentions)
+            ? yield* targetsOf({ ...row, body: input.body, mentions })
             : row.forAgentIds;
-          const strayed = !readdressed && !(yield* stillFor(row));
+          const strayed = !readdressed && !(yield* stillFor({ ...row, body: input.body }));
           // It still waits for what it waited for, and for any run its new agents have here.
           const lane = yield* laneOf(orgId, input.chatId, forAgentIds);
           const after = [...new Set([...row.after, ...lane.after])];

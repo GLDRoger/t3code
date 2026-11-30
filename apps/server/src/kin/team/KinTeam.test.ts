@@ -704,6 +704,27 @@ it.effect("a person naming two agents in the Team room gets their discussion, op
   ),
 );
 
+// A message the owner set to wait in the composer was kept for Finance alone; once sent, naming
+// Finance and the Chief of staff, it never opens a discussion of both. Kept for both, it does.
+it.effect("a sent waiting message opens a discussion only of the agents it was kept for", () =>
+  Effect.andThen(
+    TestClock.setTime(Date.UTC(2026, 10, 16, 6)),
+    Effect.gen(function* () {
+      const { sql, chats, owner, orgId } = yield* ambermill;
+      const team = yield* Team.KinTeam;
+      const room = (yield* team.ensureRoom(orgId)).chatId;
+      const ask = yield* chats.send(owner, {
+        chatId: room,
+        body: "Finance and Chief of staff: agree on what to chase this week.",
+        clientMessageId: "kept",
+      });
+      assert.isFalse(yield* team.personAsked(ask, ["finance"]));
+      assert.deepStrictEqual(yield* sql`SELECT discussion_id FROM kin_discussions`, []);
+      assert.isTrue(yield* team.personAsked(ask, ["chief", "finance"]));
+    }).pipe(Effect.provide(layer)),
+  ),
+);
+
 /** Marks the turn event `holder` holds as run by `wakeupId`, as claiming it would. */
 const passedTurn = Effect.fn("test.passedTurn")(function* (
   sql: SqlClient.SqlClient,

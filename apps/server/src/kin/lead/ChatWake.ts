@@ -375,10 +375,16 @@ const make = Effect.gen(function* () {
       if (message.kind !== "text" && message.kind !== "widget_action") return;
       // Kin's copy of a person's words (`kin_hand_off`) is woken once by the hand-off itself.
       if (message.origin !== undefined) return;
+      // A message that waited in the composer goes only to the agents it was kept for, by any route.
+      const [kept] = yield* sql<{ agentIds: string }>`SELECT agent_ids_json AS "agentIds"
+        FROM kin_queued_sends WHERE org_id = ${message.orgId} AND message_id = ${message.messageId}`.pipe(
+        Effect.mapError(toPersistenceSqlError("KinChatWake.queuedFor")),
+      );
+      const pinned = kept === undefined ? undefined : yield* decodeAgentIds(kept.agentIds);
       // Agents it names in the Team room talk it over: the discussion's turns answer it.
       if (
         Option.isSome(team) &&
-        (yield* team.value.personAsked(message).pipe(Effect.orElseSucceed(() => false)))
+        (yield* team.value.personAsked(message, pinned).pipe(Effect.orElseSucceed(() => false)))
       )
         return;
       const tap =
@@ -398,12 +404,6 @@ const make = Effect.gen(function* () {
         if (factTap !== undefined)
           return yield* wakeFactCard(message, deliveries.value, factTap, actionId.value);
       }
-      // A message that waited in the composer goes to the agents it was sent for.
-      const [kept] = yield* sql<{ agentIds: string }>`SELECT agent_ids_json AS "agentIds"
-        FROM kin_queued_sends WHERE org_id = ${message.orgId} AND message_id = ${message.messageId}`.pipe(
-        Effect.mapError(toPersistenceSqlError("KinChatWake.queuedFor")),
-      );
-      const pinned = kept === undefined ? undefined : yield* decodeAgentIds(kept.agentIds);
       const targets = yield* wakeTargets(
         message.orgId,
         message.chatId,

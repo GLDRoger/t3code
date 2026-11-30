@@ -914,6 +914,34 @@ describe("KinQueuedSends", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("a waiting Team-room message is kept for the agents the room would talk it over", () =>
+    Effect.gen(function* () {
+      const { owner, group, ada, ben, running, add, end, groups, queued, sql, said } = yield* seed;
+      yield* groups.addMember([owner], {
+        chatId: group,
+        principal: { _tag: "agent", agentId: ben },
+      });
+      yield* sql`UPDATE kin_chats SET kind = 'team_group', team_id = ${KIN_TEAM_ROOM_TEAM_ID}
+        WHERE chat_id = ${group}`;
+      const run = yield* running(group);
+      // Naming both leads in the room makes it theirs to talk over, as sending it now would.
+      const talk = queuedOf(yield* add(owner, group, "Ada and Ben: settle the invented date"));
+      assert.deepStrictEqual(talk.forAgentIds, [ada, ben]);
+      // Kept for Ada alone, then reworded to name both: held, never a discussion it wasn't.
+      const alone = queuedOf(yield* add(owner, group, "Ada, check the invented list"));
+      assert.deepStrictEqual(alone.forAgentIds, [ada]);
+      const reworded = yield* queued.edit([owner], {
+        chatId: group,
+        queuedId: alone.queuedId,
+        body: "Ada and Ben, check the invented list",
+      });
+      assert.deepStrictEqual([reworded.forAgentIds, reworded.state], [[ada], "held"]);
+      yield* end(run);
+      assert.lengthOf(yield* said(group, "Ada and Ben: settle the invented date"), 1);
+      assert.deepStrictEqual(yield* said(group, "Ada and Ben, check the invented list"), []);
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("a draft for a paused agent is held, not left as a message nobody answers", () =>
     Effect.gen(function* () {
       const { owner, direct, ada, running, add, end, sql, said, waiting } = yield* seed;
