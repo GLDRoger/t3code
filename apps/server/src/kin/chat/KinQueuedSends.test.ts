@@ -8,11 +8,13 @@ import {
   KinWakeupId,
   ThreadId,
   type KinEvent,
+  type KinMessage,
   type KinQueuedAddInput,
   type KinQueuedAddResult,
 } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -39,6 +41,32 @@ import * as Queued from "./KinQueuedSends.ts";
 import { environment } from "./TaskCard.testkit.ts";
 
 const at = "1970-01-01T00:00:00.000Z";
+/** Run once each posted message's transaction commits, in the poster's fiber: a race made exact. */
+let afterPosted: ((message: KinMessage) => Effect.Effect<void>) | undefined;
+const hookedHub = Layer.effect(
+  Hub.KinChatHub,
+  Effect.gen(function* () {
+    const hub = yield* Hub.KinChatHub;
+    const sql = yield* SqlClient.SqlClient;
+    return Hub.KinChatHub.of({
+      ...hub,
+      publish: (event) =>
+        hub
+          .publish(event)
+          .pipe(
+            Effect.andThen(
+              sql.afterCommit(
+                Effect.suspend(() =>
+                  event.type === "message.posted" && afterPosted !== undefined
+                    ? afterPosted(event.message)
+                    : Effect.void,
+                ),
+              ),
+            ),
+          ),
+    });
+  }),
+).pipe(Layer.provide(Hub.layer));
 const chatLayer = Layer.mergeAll(Groups.layer, Service.layer, KinEventQueue.layer).pipe(
   Layer.provideMerge(
     Identity.KinIdentity.layer.pipe(
@@ -52,7 +80,7 @@ const chatLayer = Layer.mergeAll(Groups.layer, Service.layer, KinEventQueue.laye
     ),
   ),
   Layer.provideMerge(Presence.layer),
-  Layer.provideMerge(Hub.layer),
+  Layer.provideMerge(hookedHub),
   Layer.provideMerge(Repository.layer),
   Layer.provideMerge(Layer.provideMerge(KinPersistence.layer, Sqlite.layerMemory)),
   Layer.provideMerge(environment),
@@ -569,6 +597,106 @@ describe("KinQueuedSends", () => {
       assert.deepStrictEqual(
         Array.from(lists, (list) => list.queued.map((one) => one.state)),
         [["held"], []],
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("an edit committed before a message's turn is what goes, never a stale copy", () =>
+    Effect.gen(function* () {
+      const { owner, priya, group, direct, running, add, queue, queued, orgId, said } = yield* seed;
+      const run = yield* running(group);
+      queuedOf(yield* add(owner, group, "The owner's, first"));
+      const later = queuedOf(yield* add(priya, group, "Priya's, as first typed"));
+      const edits: Array<Exit.Exit<unknown, unknown>> = [];
+      afterPosted = (message) =>
+        message.body === "The owner's, first"
+          ? queued
+              .edit([priya], { chatId: group, queuedId: later.queuedId, body: "Priya's, edited" })
+              .pipe(
+                Effect.exit,
+                Effect.map((exit) => void edits.push(exit)),
+              )
+          : Effect.void;
+      yield* queue.finish({ orgId, wakeupId: run, status: "completed" });
+      yield* queued.deliverDue(orgId);
+      assert.strictEqual(edits.length, 1);
+      const edited = Exit.isSuccess(edits[0]!);
+      assert.strictEqual((yield* said(group, "Priya's, edited")).length, edited ? 1 : 0);
+      assert.strictEqual((yield* said(group, "Priya's, as first typed")).length, edited ? 0 : 1);
+      // Send now reads what it sends in its own transaction too.
+      const second = yield* running(direct);
+      const one = queuedOf(yield* add(owner, direct, "Sent now, one"));
+      const two = queuedOf(yield* add(owner, direct, "Sent now, two as typed"));
+      edits.length = 0;
+      afterPosted = (message) =>
+        message.body === "Sent now, one"
+          ? queued
+              .edit([owner], { chatId: direct, queuedId: two.queuedId, body: "Two, edited" })
+              .pipe(
+                Effect.exit,
+                Effect.map((exit) => void edits.push(exit)),
+              )
+          : Effect.void;
+      yield* queued.send([owner], { chatId: direct, queuedIds: [one.queuedId, two.queuedId] });
+      const twoEdited = Exit.isSuccess(edits[0]!);
+      assert.strictEqual((yield* said(direct, "Two, edited")).length, twoEdited ? 1 : 0);
+      assert.strictEqual((yield* said(direct, "Sent now, two as typed")).length, twoEdited ? 0 : 1);
+      yield* queue.finish({ orgId, wakeupId: second, status: "completed" });
+    }).pipe(Effect.ensuring(Effect.sync(() => (afterPosted = undefined))), Effect.provide(layer)),
+  );
+
+  it.effect("a Send now that delivery beats answers with the message delivery posted", () =>
+    Effect.gen(function* () {
+      const { owner, direct, running, add, queue, queued, orgId, said } = yield* seed;
+      const run = yield* running(direct);
+      const first = queuedOf(yield* add(owner, direct, "Mine, sent now"));
+      const raced = queuedOf(yield* add(owner, direct, "Raced by delivery"));
+      yield* queue.finish({ orgId, wakeupId: run, status: "completed" });
+      // Delivery runs the moment the first of them commits.
+      afterPosted = (message) =>
+        message.body === "Mine, sent now"
+          ? queued.deliverDue(orgId).pipe(Effect.orDie)
+          : Effect.void;
+      const { messages } = yield* queued.send([owner], {
+        chatId: direct,
+        queuedIds: [first.queuedId, raced.queuedId],
+      });
+      const [mine] = yield* said(direct, "Mine, sent now");
+      const [delivered, ...twice] = yield* said(direct, "Raced by delivery");
+      assert.deepStrictEqual(twice, []);
+      assert.deepStrictEqual(
+        messages.map((message) => message.messageId),
+        [mine?.messageId, delivered?.messageId],
+      );
+      // And once delivery has it, the same answer again.
+      const again = yield* queued.send([owner], { chatId: direct, queuedIds: [raced.queuedId] });
+      assert.deepStrictEqual(
+        again.messages.map((message) => message.messageId),
+        [delivered?.messageId],
+      );
+    }).pipe(Effect.ensuring(Effect.sync(() => (afterPosted = undefined))), Effect.provide(layer)),
+  );
+
+  it.effect("sending several at once sends all of them or none", () =>
+    Effect.gen(function* () {
+      const { owner, direct, running, add, queued, said, waiting } = yield* seed;
+      yield* running(direct);
+      const fine = queuedOf(yield* add(owner, direct, "Would go"));
+      const refused = queuedOf(
+        yield* add(owner, direct, "Answers a message that isn't there", {
+          replyTo: KinMessageId.make("no-such-message"),
+        }),
+      );
+      assert.strictEqual(
+        yield* reason(
+          queued.send([owner], { chatId: direct, queuedIds: [fine.queuedId, refused.queuedId] }),
+        ),
+        "not_found",
+      );
+      assert.deepStrictEqual(yield* said(direct, "Would go"), []);
+      assert.deepStrictEqual(
+        (yield* waiting(owner, direct)).map((one) => one.queuedId),
+        [fine.queuedId, refused.queuedId],
       );
     }).pipe(Effect.provide(layer)),
   );
