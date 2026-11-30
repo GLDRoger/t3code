@@ -3570,7 +3570,7 @@ it.effect("a retry after a landing the remote took decides nothing until it can 
   ),
 );
 
-it.effect("a commit that only copies a landing's message marks nothing", () =>
+it.effect("a commit that only copies a landing's message doesn't count as a landing", () =>
   landingFixture(({ bare }) =>
     Effect.gen(function* () {
       const writer = yield* Writer.MemoryWriter;
