@@ -922,6 +922,58 @@ describe("KinQueuedSends", () => {
         );
       }).pipe(Effect.provide(layer)),
   );
+
+  it.effect("a person's waiting messages go in the order typed, and are taken in that order", () =>
+    Effect.gen(function* () {
+      const { owner, direct, running, add, end, claim, sql } = yield* seed;
+      const first = yield* running(direct);
+      const bodies = [
+        "Ordered one",
+        "Ordered two",
+        "Ordered three",
+        "Ordered four",
+        "Ordered five",
+      ];
+      for (const body of bodies) queuedOf(yield* add(owner, direct, body));
+      yield* end(first);
+      const sent = yield* sql<{ messageId: string; body: string }>`SELECT message_id AS "messageId",
+          body FROM kin_messages WHERE chat_id = ${direct} AND body LIKE 'Ordered %' ORDER BY seq`;
+      assert.deepStrictEqual(
+        sent.map((row) => row.body),
+        bodies,
+      );
+      // Posted in one step, at one time: the turn reads them as the chat shows them.
+      const next = yield* claim();
+      assert.deepStrictEqual(
+        eventMessages(next.events),
+        sent.map((row) => row.messageId),
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("none overtakes one held: behind a refused message the rest are held too", () =>
+    Effect.gen(function* () {
+      const { owner, direct, running, add, end, said, waiting } = yield* seed;
+      const first = yield* running(direct);
+      queuedOf(yield* add(owner, direct, "Goes first"));
+      queuedOf(
+        yield* add(owner, direct, "Refused, its reply is gone", {
+          replyTo: KinMessageId.make("no-such-message"),
+        }),
+      );
+      queuedOf(yield* add(owner, direct, "Typed after it"));
+      yield* end(first);
+      assert.strictEqual((yield* said(direct, "Goes first")).length, 1);
+      assert.deepStrictEqual(yield* said(direct, "Typed after it"), []);
+      assert.deepStrictEqual(
+        (yield* waiting(owner, direct)).map((one) => [one.body, one.state]),
+        [
+          ["Refused, its reply is gone", "held"],
+          ["Typed after it", "held"],
+        ],
+      );
+    }).pipe(Effect.provide(layer)),
+  );
 });
 
 describe("WakeupRunner", () => {

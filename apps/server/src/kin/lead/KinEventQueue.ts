@@ -368,6 +368,13 @@ export const requeueForAudience = Effect.fn("KinEventQueue.requeueForAudience")(
   );
 });
 
+/**
+ * Where a person's message sits in its chat: messages that share a time (several sent at once,
+ * as `KinQueuedSends` sends a person's waiting ones) are taken in the order the chat shows them.
+ */
+const chatSeq = (table: string) =>
+  `(SELECT m.seq FROM kin_messages m WHERE m.org_id = ${table}.org_id
+    AND m.message_id = json_extract(${table}.json, '$.messageId'))`;
 const personStopExists = (
   sql: SqlClient.SqlClient,
   wake: { readonly orgId: KinOrgId; readonly wakeupId: KinWakeupId },
@@ -876,16 +883,18 @@ const make = Effect.gen(function* () {
                         received_at: number;
                         queued_at: number;
                         event_id: string;
+                        seq: number | null;
                       }>`
                 WITH eligible AS (
-                  SELECT e.event_id, e.priority, e.received_at, e.lane,
+                  SELECT e.event_id, e.priority, e.received_at, e.lane, ${sql.literal(chatSeq("e"))} AS seq,
                     ${retryAlone} AS solo, ${sql.literal(CHECK_IN_PAGE)} AS page,
                     e.tag IN ('chat.message', 'widget.action', 'chat.reaction') AS asked,
                     MAX(e.queued_at, e.released_at) AS due
                   FROM (${dueEvents(input, now, true)}) e
                   WHERE e.due_at <= ${now}
                 ), first AS (
-                  SELECT event_id, lane, solo FROM eligible ORDER BY priority, received_at, event_id LIMIT 1
+                  SELECT event_id, lane, solo FROM eligible
+                  ORDER BY priority, received_at, seq, event_id LIMIT 1
                 ), selected AS (
                   SELECT e.* FROM eligible e JOIN first f
                     ON CASE WHEN f.solo THEN e.event_id = f.event_id ELSE e.lane = f.lane AND NOT e.solo END
@@ -900,16 +909,18 @@ const make = Effect.gen(function* () {
                 WHERE org_id = ${input.orgId} AND event_id IN (
                   SELECT event_id FROM selected o
                   WHERE CASE WHEN (SELECT alone FROM brief) THEN o.asked = 0 ELSE o.page IS NOT 1 END
-                  ORDER BY priority, received_at, event_id
+                  ORDER BY priority, received_at, seq, event_id
                   LIMIT (SELECT CASE WHEN lane LIKE 'prepare:%' THEN ${PREPARES_PER_TURN} ELSE 50 END
                     FROM first)
-                ) RETURNING json, priority, received_at, queued_at, event_id`;
+                ) RETURNING json, priority, received_at, queued_at, event_id,
+                  ${sql.literal(chatSeq("kin_events"))} AS seq`;
                       if (rows.length === 0) return yield* new NoClaimableEvents({});
                       const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
                       const ordered = rows.toSorted(
                         (a, b) =>
                           compare(a.priority, b.priority) ||
                           a.received_at - b.received_at ||
+                          (a.seq ?? 0) - (b.seq ?? 0) ||
                           compare(a.event_id, b.event_id),
                       );
                       const events = yield* Effect.forEach(ordered, (row) =>
@@ -969,6 +980,7 @@ const make = Effect.gen(function* () {
             priority: "P0" | "P1" | "P2" | "P3";
             received_at: number;
             event_id: string;
+            seq: number | null;
           }>`
           WITH wakeup AS (
             SELECT w.org_id, w.agent_id, w.wakeup_id FROM kin_wakeups w
@@ -1007,11 +1019,14 @@ const make = Effect.gen(function* () {
               AND (e.not_before IS NULL OR e.not_before <= ${now})
               AND (${authorOf} = (SELECT person_id FROM owner)
                 OR (${authorOf} IS NOT NULL AND EXISTS (SELECT 1 FROM others_asked)))
-            ORDER BY e.priority, e.received_at, e.event_id LIMIT 50
-          ) RETURNING json, priority, received_at, event_id`;
+            ORDER BY e.priority, e.received_at, ${sql.literal(chatSeq("e"))}, e.event_id LIMIT 50
+          ) RETURNING json, priority, received_at, event_id, ${sql.literal(chatSeq("kin_events"))} AS seq`;
           if (rows.length === 0) return [];
           const ordered = rows.toSorted(
-            (a, b) => a.received_at - b.received_at || (a.event_id < b.event_id ? -1 : 1),
+            (a, b) =>
+              a.received_at - b.received_at ||
+              (a.seq ?? 0) - (b.seq ?? 0) ||
+              (a.event_id < b.event_id ? -1 : 1),
           );
           const events = yield* Effect.forEach(ordered, (row) =>
             decodeEvent(row.json).pipe(

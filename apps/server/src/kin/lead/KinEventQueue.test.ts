@@ -1566,8 +1566,9 @@ describe("KinEventQueue", () => {
           origin: { agentId: KinAgentId.make("lead-a"), chatId: KinChatId.make("chat-lead-a") },
         });
         yield* queue.enqueue(yield* event("unstored", "chat.message"));
-        // The turn already runs at the teammate's level: neither message lowers it.
-        assert.deepStrictEqual(ids(yield* queue.steer(turn)), ["owner-adds", "teammate-again"]);
+        // The turn already runs at the teammate's level: neither message lowers it. Received at
+        // the same moment, they join in the order the chat shows them.
+        assert.deepStrictEqual(ids(yield* queue.steer(turn)), ["teammate-again", "owner-adds"]);
         yield* sql`UPDATE kin_wakeups SET aborted_at = 1 WHERE wakeup_id = 'shared'`;
         yield* queue.enqueue(yield* says("after-join", "person-lead-a"));
         assert.deepStrictEqual(yield* queue.steer(turn), []);
