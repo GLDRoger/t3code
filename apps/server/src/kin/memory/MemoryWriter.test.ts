@@ -3269,6 +3269,72 @@ it.effect("pull-request mode with a memory repo off GitHub lands on the local de
   ),
 );
 
+it.effect(
+  "an interrupted landing in pull-request mode leaves the default branch as recorded and lands next time",
+  () =>
+    landingFixture(
+      ({ notices }) =>
+        Effect.gen(function* () {
+          const writer = yield* Writer.MemoryWriter;
+          const memory = yield* Memory.Memory;
+          yield* writer.stage(orgId, "wake0", personNote("alex", "Alex leads design"));
+          yield* wokeBeforeCutOver(writer, "wake0");
+          const before = yield* memory.anchor(orgId, "main");
+          const count = notices.length;
+          // The transaction that records the new head and the mark fails.
+          yield* marksFail(true);
+          yield* writer.landShadows(orgId);
+          yield* marksFail(false);
+          assert.strictEqual(yield* memory.anchor(orgId, "main"), before);
+          assert.strictEqual(yield* localMain, before);
+          assert.deepStrictEqual(yield* landedMarks, []);
+
+          // The next sync: quotes are swept on every branch first, then the landing retries.
+          yield* writer.stripQuotes(orgId);
+          yield* writer.landShadows(orgId);
+          const landed = yield* memory.anchor(orgId, "main");
+          assert.notStrictEqual(landed, before);
+          assert.strictEqual(yield* localMain, landed);
+          assert.deepStrictEqual(yield* landedMarks, [agentId]);
+          assert.deepStrictEqual(notices.slice(count), []);
+        }),
+      { offGitHubPullRequests: true },
+    ),
+);
+
+it.effect(
+  "a pull-request landing whose local ref can't move is still recorded for the lander",
+  () =>
+    landingFixture(
+      () =>
+        Effect.gen(function* () {
+          const writer = yield* Writer.MemoryWriter;
+          const memory = yield* Memory.Memory;
+          const fs = yield* FileSystem.FileSystem;
+          yield* writer.stage(orgId, "wake0", personNote("alex", "Alex leads design"));
+          yield* wokeBeforeCutOver(writer, "wake0");
+          const before = yield* memory.anchor(orgId, "main");
+          const { writer: checkout } = yield* memory.ensureCheckouts(orgId);
+          const lock = `${checkout}/.git/refs/heads/main.lock`;
+          yield* fs.writeFileString(lock, "");
+          yield* writer.landShadows(orgId);
+          yield* fs.remove(lock);
+          // The anchor, which the lander lands from, holds the landing and its mark.
+          const landed = yield* memory.anchor(orgId, "main");
+          assert.notStrictEqual(landed, before);
+          assert.deepStrictEqual(yield* landedMarks, [agentId]);
+          assert.strictEqual(yield* localMain, before);
+
+          // The next write's `branchHead` brings the local ref up to the anchor.
+          yield* writer.stripQuotes(orgId);
+          assert.strictEqual(yield* localMain, landed);
+          yield* writer.landShadows(orgId);
+          assert.strictEqual(yield* memory.anchor(orgId, "main"), landed);
+        }),
+      { offGitHubPullRequests: true },
+    ),
+);
+
 // A shadow note citing the owner's message `m1` in their chat with the lead.
 const cited = (id: string, title: string, extra: Record<string, unknown> = {}) =>
   fixtureItem({
@@ -3282,6 +3348,35 @@ const cited = (id: string, title: string, extra: Record<string, unknown> = {}) =
     source: "kin:chat:owner-chat:message:m1",
     ...extra,
   });
+
+it.effect("a shadow note in a folder its kind doesn't belong in stays behind as unreadable", () =>
+  landingFixture(({ bare }) =>
+    Effect.gen(function* () {
+      const writer = yield* Writer.MemoryWriter;
+      yield* said("m1", "2026-10-30T00:00:00.000Z");
+      yield* writer.stage(orgId, "wake0", personNote("alex", "Alex leads design"));
+      yield* wokeBeforeCutOver(writer, "wake0");
+      // Its source is traced, so only where it's filed keeps it off the default branch.
+      yield* commitDirectly(
+        bare,
+        Memory.shadowBranch(agentId),
+        { add: { "claims/x.md": cited("x", "X, filed as a claim") } },
+        preCutOver,
+      );
+
+      yield* writer.landShadows(orgId);
+      const tree = (yield* bare(["ls-tree", "-r", "--name-only", "main"])).split("\n");
+      assert.include(tree, "people/alex.md");
+      assert.notInclude(tree, "claims/x.md");
+      assert.deepStrictEqual(
+        (yield* toldOwner).map((row) => row.body),
+        [
+          "Some of Lead's earlier notes weren't added to Memory:\n- claims/x.md: It couldn't be read.",
+        ],
+      );
+    }),
+  ),
+);
 
 it.effect("a shadow note whose id only a held-back note would free stays behind too", () =>
   landingFixture(({ bare, setLevel }) =>

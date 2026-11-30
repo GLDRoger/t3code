@@ -937,9 +937,25 @@ const make = Effect.gen(function* () {
     const commit = yield* writeCommit(orgId, writer, head, headFiles, changes, input.message);
     if (input.pushing !== undefined) yield* input.pushing(commit);
     if (onMain && mainWrites === "pull_request") {
-      yield* git(orgId, writer, ["update-ref", `refs/heads/${branch}`, commit, head]);
-      yield* record(commit);
-      yield* lander.signal(orgId);
+      // The anchor is the default branch's record here (`branchHead` and the lander read it), so it
+      // moves first, with any landing mark; a local ref that then fails to follow catches up at
+      // the next `branchHead`, and the lander hears of it either way.
+      yield* record(commit).pipe(
+        Effect.andThen(
+          git(orgId, writer, ["update-ref", `refs/heads/${branch}`, commit, head]).pipe(
+            Effect.catch((error) =>
+              Effect.logWarning(
+                "The default branch's ref will follow its anchor at the next write",
+                {
+                  orgId,
+                  errorTag: error._tag,
+                },
+              ),
+            ),
+          ),
+        ),
+        Effect.ensuring(lander.signal(orgId)),
+      );
     } else {
       // Push first, so a rejected push leaves the local branch where it was.
       yield* git(orgId, writer, [
@@ -2230,9 +2246,13 @@ const make = Effect.gen(function* () {
               else files.set(path, withoutQuote(bytes.toString("utf8")));
             }
             const items = new Map<string, MemoryItemFrontMatter>();
+            // A landed file is committed as a regular file.
+            const claims = new Map<string, string>();
             for (const [path, text] of files) {
               const item = yield* parsedAt(path, text);
-              if (Option.isNone(item)) held.push({ path, why: "unreadable" });
+              // Memory's reader skips a note it gives no id, one in the wrong folder say.
+              const id = yield* admittedId(orgId, path, "100644", Buffer.from(text));
+              if (Option.isNone(item) || id === undefined) held.push({ path, why: "unreadable" });
               else if (
                 (yield* scanner.scan({ orgId, files: [{ path, content: Buffer.from(text) }] }))
                   .length > 0
@@ -2242,6 +2262,7 @@ const make = Effect.gen(function* () {
                 held.push({ path, why: "unverified" });
               else {
                 items.set(path, item.value);
+                claims.set(path, id);
                 continue;
               }
               files.delete(path);
@@ -2256,12 +2277,6 @@ const make = Effect.gen(function* () {
               const id =
                 bytes === undefined ? undefined : yield* admittedId(orgId, relative, mode, bytes);
               if (id !== undefined) reserved.set(relative, id);
-            }
-            // A landed file is committed as a regular file.
-            const claims = new Map<string, string>();
-            for (const [path, text] of files) {
-              const id = yield* admittedId(orgId, path, "100644", Buffer.from(text));
-              if (id !== undefined) claims.set(path, id);
             }
             for (;;) {
               const count = new Map<string, number>();
@@ -2280,12 +2295,7 @@ const make = Effect.gen(function* () {
             }
             return { headFiles, files, items, held };
           });
-          // The landing's state is written before its commit can reach the remote, so a retry
-          // after a push whose mark failed checks for that exact commit; the default branch is
-          // fetched first, and nothing is decided when it can't be.
-          const onRemoteMain = Effect.fn("MemoryWriter.landShadows.onRemoteMain")(function* (
-            commit: string,
-          ) {
+          const remoteMain = Effect.gen(function* () {
             const advertised = yield* git(orgId, writer, [
               "ls-remote",
               "--",
@@ -2304,9 +2314,18 @@ const make = Effect.gen(function* () {
                 reason: "Invalid remote advertisement",
               });
             yield* git(orgId, writer, ["fetch", "--", repo.repoUrl, sha]);
+            return sha;
+          });
+          // The landing's state is written before its commit can reach the default branch's record,
+          // so a retry after a mark that failed checks for that exact commit there. Pull-request
+          // mode's record is the anchor, which moves with the mark. A direct push's is the remote,
+          // fetched first; nothing is decided when it can't be.
+          const onMain = Effect.fn("MemoryWriter.landShadows.onMain")(function* (commit: string) {
+            const tip =
+              mainWrites === "pull_request" ? yield* memory.anchor(orgId, main) : yield* remoteMain;
             // A wrong "no" (the commit gone from this checkout, say) only plans again, and that
-            // push can't replace a default branch that holds the commit.
-            return yield* git(orgId, writer, ["merge-base", "--is-ancestor", commit, sha]).pipe(
+            // landing can't remove what a default branch holding the commit has.
+            return yield* git(orgId, writer, ["merge-base", "--is-ancestor", commit, tip]).pipe(
               Effect.as(true),
               Effect.catchTags({ MemoryError: () => Effect.succeed(false) }),
             );
@@ -2374,7 +2393,7 @@ const make = Effect.gen(function* () {
                     });
               // Retired notes of a landing the remote took end their sharing as
               // `reconcileSharing` sweeps the default branch.
-              if (pushed !== null && saved !== null && (yield* onRemoteMain(pushed))) {
+              if (pushed !== null && saved !== null && (yield* onMain(pushed))) {
                 const shown = yield* decodeHeld(saved).pipe(
                   Effect.mapError(
                     (cause) => new MemoryError({ orgId, operation: "landShadows", cause }),
