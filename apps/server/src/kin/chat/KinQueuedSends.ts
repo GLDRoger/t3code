@@ -39,6 +39,9 @@ import { toPersistenceDecodeError, toPersistenceSqlError } from "../../persisten
 import { wasPersonStopped } from "../lead/KinEventQueue.ts";
 import { wakeTargets } from "../lead/ChatWake.ts";
 import { KinChatHub } from "./KinChatHub.ts";
+import { KinRefreshHub } from "./KinRefreshHub.ts";
+import { roomReadable } from "./memberAccess.ts";
+import { messageForViewer } from "./messageView.ts";
 import { KinChatRepository, type RepositoryError } from "./KinChatRepository.ts";
 import { KinChatService } from "./KinChatService.ts";
 import type { PersonIdentity } from "./KinIdentity.ts";
@@ -136,6 +139,7 @@ const make = Effect.gen(function* () {
   const chat = yield* KinChatService;
   const repo = yield* KinChatRepository;
   const hub = yield* KinChatHub;
+  const refresh = yield* Effect.serviceOption(KinRefreshHub);
   const changes = yield* PubSub.unbounded<Changed>();
   const transaction = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     sql
@@ -175,6 +179,7 @@ const make = Effect.gen(function* () {
       : Effect.void,
   ).pipe(Effect.forkScoped);
 
+  /** Who of the session may use their own list here: an active member who may read the chat. */
   const authorOf = Effect.fn("KinQueuedSends.authorOf")(function* (
     people: People,
     chatId: KinChatId,
@@ -182,12 +187,20 @@ const make = Effect.gen(function* () {
     for (const person of people) {
       const [member] = yield* query(
         "KinQueuedSends.authorOf",
-        sql<{ memberId: string }>`SELECT member_id AS "memberId" FROM kin_chat_members
-          WHERE org_id = ${person.orgId} AND chat_id = ${chatId} AND principal_kind = 'person'
-            AND person_id = ${person.personId} AND left_at IS NULL
-          ORDER BY member_id LIMIT 1`,
+        sql<{ memberId: string; teamId: string | null }>`SELECT m.member_id AS "memberId",
+            c.team_id AS "teamId" FROM kin_chat_members m
+          JOIN kin_chats c ON c.org_id = m.org_id AND c.chat_id = m.chat_id
+          WHERE m.org_id = ${person.orgId} AND m.chat_id = ${chatId}
+            AND m.principal_kind = 'person' AND m.person_id = ${person.personId}
+            AND m.left_at IS NULL
+          ORDER BY m.member_id LIMIT 1`,
       );
-      if (member !== undefined) return { person, memberId: KinMemberId.make(member.memberId) };
+      // The chat's own read rule: a member row alone never lets a teammate read the Team room.
+      if (
+        member !== undefined &&
+        (yield* roomReadable(person, member).pipe(Effect.provideService(SqlClient.SqlClient, sql)))
+      )
+        return { person, memberId: KinMemberId.make(member.memberId) };
     }
     return yield* notFound;
   });
@@ -385,10 +398,21 @@ const make = Effect.gen(function* () {
       }),
     );
   });
-  const sentMessage = Effect.fn("KinQueuedSends.sentMessage")(function* (row: Row) {
-    if (row.messageId === null) return yield* notFound;
-    const message = yield* repo.getMessage({ orgId: row.orgId, messageId: row.messageId });
-    return Option.isSome(message) ? message.value : yield* notFound;
+  /** A message as its author reads it in this chat: the reply to a replay or a lost race. */
+  const receipt = Effect.fn("KinQueuedSends.receipt")(function* (
+    author: Author,
+    chatId: KinChatId,
+    messageId: KinMessageId | null,
+  ) {
+    const message =
+      messageId === null
+        ? Option.none()
+        : yield* repo.getMessage({ orgId: author.person.orgId, messageId });
+    if (Option.isNone(message) || message.value.chatId !== chatId) return yield* notFound;
+    return messageForViewer(message.value, {
+      _tag: "person",
+      personId: author.person.personId,
+    });
   });
 
   return KinQueuedSends.of({
@@ -402,10 +426,36 @@ const make = Effect.gen(function* () {
             changed.orgId === author.person.orgId &&
             changed.chatId === input.chatId &&
             changed.memberId === author.memberId;
-          return Stream.concat(
-            Stream.make(undefined),
+          // A person's level moves what they may read (the Team room): each move asks again. Its
+          // first, at once, is the first read, so no move after it is missed.
+          const levels = Option.isNone(refresh)
+            ? Stream.make(undefined)
+            : refresh.value.changes(author.person.orgId).pipe(
+                Stream.map((revisions) => revisions.people),
+                Stream.changes,
+              );
+          // Every read asks the chat's read rule again; once it says no, the list clears and ends.
+          const read = transaction(
+            authorOf(people, input.chatId).pipe(
+              Effect.flatMap((again) =>
+                again.memberId === author.memberId
+                  ? listOwn(again, input.chatId).pipe(Effect.map(Option.some))
+                  : Effect.succeed(Option.none<KinQueuedList>()),
+              ),
+              Effect.catchIf(
+                (error) => error === notFound,
+                () => Effect.succeed(Option.none<KinQueuedList>()),
+              ),
+            ),
+          );
+          return Stream.merge(
+            levels,
             Stream.fromEffectRepeat(PubSub.take(subscription)).pipe(Stream.filter(mine)),
-          ).pipe(Stream.mapEffect(() => listOwn(author, input.chatId)));
+          ).pipe(
+            Stream.mapEffect(() => read),
+            Stream.takeUntil(Option.isNone),
+            Stream.map(Option.getOrElse((): KinQueuedList => ({ queued: [] }))),
+          );
         }),
       ),
     // One transaction from who is asking to the insert: a leave that commits first is seen here.
@@ -424,7 +474,10 @@ const make = Effect.gen(function* () {
           const replay = Effect.fn("KinQueuedSends.replay")(function* (row: Row) {
             if (isOpen(row)) return { _tag: "queued" as const, queued: shown(row) };
             if (row.state === "removed") return yield* notFound;
-            return { _tag: "sent" as const, message: yield* sentMessage(row) };
+            return {
+              _tag: "sent" as const,
+              message: yield* receipt(author, row.chatId, row.messageId),
+            };
           });
           const [stored] = yield* byClient;
           if (stored !== undefined) return yield* replay(stored);
@@ -435,7 +488,14 @@ const make = Effect.gen(function* () {
             kind: "send",
             clientId: input.clientMessageId,
           });
-          if (Option.isSome(posted)) return { _tag: "sent" as const, message: posted.value };
+          if (Option.isSome(posted))
+            return {
+              _tag: "sent" as const,
+              message: messageForViewer(posted.value, {
+                _tag: "person",
+                personId: author.person.personId,
+              }),
+            };
           const mentions = input.mentions ?? [];
           const forAgentIds = yield* targetsOf(orgId, input.chatId, mentions);
           const { after, stopped } = yield* laneOf(orgId, input.chatId, forAgentIds);
@@ -481,10 +541,10 @@ const make = Effect.gen(function* () {
       );
     }),
     edit: Effect.fn("KinQueuedSends.edit")(function* (people, input) {
-      const author = yield* authorOf(people, input.chatId);
-      const { orgId } = author.person;
       return yield* transaction(
         Effect.gen(function* () {
+          const author = yield* authorOf(people, input.chatId);
+          const { orgId } = author.person;
           const [row] = yield* own(author, input.chatId, [input.queuedId]);
           if (row === undefined || !isOpen(row)) return yield* notFound;
           const mentions = input.mentions ?? row.mentions;
@@ -510,10 +570,10 @@ const make = Effect.gen(function* () {
       );
     }),
     remove: Effect.fn("KinQueuedSends.remove")(function* (people, input) {
-      const author = yield* authorOf(people, input.chatId);
       const now = yield* Clock.currentTimeMillis;
       return yield* transaction(
         Effect.gen(function* () {
+          const author = yield* authorOf(people, input.chatId);
           const removed = yield* query(
             "KinQueuedSends.remove",
             sql`UPDATE kin_queued_sends SET state = 'removed', updated_at = ${now}
@@ -543,7 +603,9 @@ const make = Effect.gen(function* () {
             return yield* notFound;
           const messages: Array<KinMessage> = [];
           for (const row of found)
-            messages.push(isOpen(row) ? yield* post(row) : yield* sentMessage(row));
+            messages.push(
+              isOpen(row) ? yield* post(row) : yield* receipt(author, row.chatId, row.messageId),
+            );
           return { messages };
         }),
       );

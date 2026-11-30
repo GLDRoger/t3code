@@ -1,5 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 import {
+  KIN_TEAM_ROOM_TEAM_ID,
   KinAgentId,
   KinChatId,
   KinMemberId,
@@ -39,6 +40,8 @@ import * as Service from "./KinChatService.ts";
 import * as Groups from "./KinGroups.ts";
 import * as Identity from "./KinIdentity.ts";
 import * as Queued from "./KinQueuedSends.ts";
+import * as RefreshHub from "./KinRefreshHub.ts";
+import { KinRefreshObserver as RefreshObserver } from "./KinRefreshHub.ts";
 import { environment } from "./TaskCard.testkit.ts";
 
 const at = "1970-01-01T00:00:00.000Z";
@@ -82,6 +85,7 @@ const chatLayer = Layer.mergeAll(Groups.layer, Service.layer, KinEventQueue.laye
   ),
   Layer.provideMerge(Presence.layer),
   Layer.provideMerge(hookedHub),
+  Layer.provideMerge(RefreshHub.layer),
   Layer.provideMerge(Repository.layer),
   Layer.provideMerge(Layer.provideMerge(KinPersistence.layer, Sqlite.layerMemory)),
   Layer.provideMerge(environment),
@@ -865,6 +869,58 @@ describe("KinQueuedSends", () => {
         [{ agentId: ada }],
       );
     }).pipe(Effect.ensuring(Effect.sync(() => (wakeGate = undefined))), Effect.provide(layer)),
+  );
+
+  it.effect(
+    "a co-owner moved out of the Team room loses their list, its edits and its replays",
+    () =>
+      Effect.gen(function* () {
+        const { priya, group, running, add, queued, sql, orgId } = yield* seed;
+        yield* sql`UPDATE kin_people SET access = 'co_owner' WHERE person_id = ${priya.personId}`;
+        yield* sql`UPDATE kin_chats SET team_id = ${KIN_TEAM_ROOM_TEAM_ID} WHERE chat_id = ${group}`;
+        yield* running(group);
+        const kept = queuedOf(yield* add(priya, group, "Kept while a co-owner"));
+        const sent = queuedOf(
+          yield* add(priya, group, "Sent while a co-owner", { clientMessageId: "typed-sent" }),
+        );
+        yield* queued.send([priya], { chatId: group, queuedIds: [sent.queuedId] });
+        const first = yield* Deferred.make<void>();
+        const live = yield* queued.subscribe([priya], { chatId: group }).pipe(
+          Stream.tap(() => Deferred.succeed(first, undefined)),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* Deferred.await(first);
+        // Made a member again: their row in the room stays, and the room's read rule says no.
+        yield* sql`UPDATE kin_people SET access = 'member' WHERE person_id = ${priya.personId}`;
+        yield* (yield* RefreshObserver).touch(orgId, "people");
+        const target = { chatId: group, queuedId: kept.queuedId };
+        assert.strictEqual(
+          yield* reason(queued.edit([priya], { ...target, body: "x" })),
+          "not_found",
+        );
+        assert.strictEqual(yield* reason(queued.remove([priya], target)), "not_found");
+        assert.strictEqual(
+          yield* reason(queued.send([priya], { chatId: group, queuedIds: [sent.queuedId] })),
+          "not_found",
+        );
+        assert.strictEqual(
+          yield* reason(
+            queued.add([priya], { chatId: group, body: "again", clientMessageId: "typed-sent" }),
+          ),
+          "not_found",
+        );
+        assert.strictEqual(
+          yield* reason(queued.subscribe([priya], { chatId: group }).pipe(Stream.runHead)),
+          "not_found",
+        );
+        // The list already open clears and ends.
+        yield* TestClock.adjust("1 second");
+        assert.deepStrictEqual(
+          Array.from(yield* Fiber.join(live), (list) => list.queued.map((one) => one.body)),
+          [["Kept while a co-owner"], []],
+        );
+      }).pipe(Effect.provide(layer)),
   );
 });
 
