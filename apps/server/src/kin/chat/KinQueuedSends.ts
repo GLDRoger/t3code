@@ -167,6 +167,9 @@ const make = Effect.gen(function* () {
     body, mentions_json AS mentions, reply_to AS "replyTo", refs_json AS refs,
     agent_ids_json AS "forAgentIds", after_json AS after, state, message_id AS "messageId",
     created_at AS "createdAt"`);
+  // A row that is over keeps no words: sent, they live in the chat; removed, nowhere. What stays
+  // is the receipt a replay answers with (client id, message id) and whom it went to.
+  const noWords = sql`body = '', mentions_json = '[]', refs_json = NULL, reply_to = NULL`;
   const told = (row: Pick<Row, "orgId" | "chatId" | "memberId">) =>
     sql.afterCommit(
       PubSub.publish(changes, { orgId: row.orgId, chatId: row.chatId, memberId: row.memberId }),
@@ -282,10 +285,7 @@ const make = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     yield* transaction(
       Effect.gen(function* () {
-        const words =
-          state === "removed"
-            ? sql`, body = '', mentions_json = '[]', refs_json = NULL, reply_to = NULL`
-            : sql``;
+        const words = state === "removed" ? sql`, ${noWords}` : sql``;
         const moved = yield* query(
           "KinQueuedSends.settle",
           sql`UPDATE kin_queued_sends SET state = ${state}, updated_at = ${now}${words}
@@ -321,7 +321,7 @@ const make = Effect.gen(function* () {
         const flipped = yield* query(
           "KinQueuedSends.markSent",
           sql`UPDATE kin_queued_sends SET state = 'sent', message_id = ${message.messageId},
-              agent_ids_json = ${encodeIds(forAgentIds)}, updated_at = ${now}
+              agent_ids_json = ${encodeIds(forAgentIds)}, ${noWords}, updated_at = ${now}
             WHERE org_id = ${row.orgId} AND queued_id = ${row.queuedId}
               AND state IN ('waiting', 'held')
             RETURNING 1`,
@@ -378,6 +378,8 @@ const make = Effect.gen(function* () {
     chatId: KinChatId,
     memberId: KinMemberId,
   ) {
+    /** Why a row was refused now, if it was: counted by the sweep, never named row by row. */
+    let refused: string | undefined;
     yield* transaction(
       Effect.gen(function* () {
         const cohort = yield* rows(
@@ -406,11 +408,10 @@ const make = Effect.gen(function* () {
                   Effect.as(true),
                   // Refused now (the chat changed under it): it stays with its author.
                   Effect.catchIf(isKinChatError, (error) =>
-                    Effect.logWarning("Kin couldn't send a waiting message; it is held", {
-                      orgId,
-                      queuedId: row.queuedId,
-                      reason: error.reason,
-                    }).pipe(Effect.as(false)),
+                    Effect.sync(() => {
+                      refused = error.reason;
+                      return false;
+                    }),
                   ),
                 )
               : false;
@@ -421,6 +422,7 @@ const make = Effect.gen(function* () {
         }
       }),
     );
+    return refused;
   });
   /** A message as its author reads it in this chat: the reply to a replay or a lost race. */
   const receipt = Effect.fn("KinQueuedSends.receipt")(function* (
@@ -463,7 +465,7 @@ const make = Effect.gen(function* () {
             authorOf(people, input.chatId).pipe(
               Effect.flatMap((again) =>
                 again.memberId === author.memberId
-                  ? listOwn(again, input.chatId).pipe(Effect.map(Option.some))
+                  ? listOwn(again, input.chatId).pipe(Effect.asSome)
                   : Effect.succeed(Option.none<KinQueuedList>()),
               ),
               Effect.catchIf(
@@ -600,7 +602,7 @@ const make = Effect.gen(function* () {
           const author = yield* authorOf(people, input.chatId);
           const removed = yield* query(
             "KinQueuedSends.remove",
-            sql`UPDATE kin_queued_sends SET state = 'removed', updated_at = ${now}
+            sql`UPDATE kin_queued_sends SET state = 'removed', ${noWords}, updated_at = ${now}
               WHERE org_id = ${author.person.orgId} AND queued_id = ${input.queuedId}
                 AND chat_id = ${input.chatId} AND member_id = ${author.memberId}
                 AND state IN ('waiting', 'held')
@@ -644,18 +646,31 @@ const make = Effect.gen(function* () {
       );
       // Each on its own: one that fails leaves the rest to go, and the next sweep tries it again.
       let failed = 0;
-      for (const cohort of cohorts)
-        yield* deliverCohort(
+      const refused: Record<string, number> = {};
+      for (const cohort of cohorts) {
+        const reason = yield* deliverCohort(
           orgId,
           KinChatId.make(cohort.chatId),
           KinMemberId.make(cohort.memberId),
-        ).pipe(Effect.catchCause(() => Effect.sync(() => void (failed += 1))));
+        ).pipe(
+          Effect.catchCause(() =>
+            Effect.sync(() => {
+              failed += 1;
+              return undefined;
+            }),
+          ),
+        );
+        if (reason !== undefined) refused[reason] = (refused[reason] ?? 0) + 1;
+      }
+      // Counts and reasons only: a log never tells that any one person's message exists.
       if (failed > 0)
         yield* Effect.logWarning("Kin couldn't send some waiting messages", {
           orgId,
           failed,
           reason: "cohort_failed",
         });
+      if (Object.keys(refused).length > 0)
+        yield* Effect.logInfo("Kin held waiting messages the chat refused", { orgId, refused });
     }),
   });
 });

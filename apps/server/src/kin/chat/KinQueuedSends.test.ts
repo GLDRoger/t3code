@@ -19,6 +19,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -988,6 +989,65 @@ describe("KinQueuedSends", () => {
       yield* queue.finish({ orgId, wakeupId: run, status: "completed" });
       yield* queued.deliverDue(orgId).pipe(Effect.ignore);
       assert.strictEqual((yield* said(group, "Priya's goes anyway")).length, 1);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("a message sent or removed keeps no words here, and no log names one", () =>
+    Effect.gen(function* () {
+      const { owner, direct, ask, claim, add, queue, queued, orgId, sql } = yield* seed;
+      const question = yield* ask(direct, "An invented question");
+      const run = (yield* claim()).wakeupId;
+      const sent = queuedOf(
+        yield* add(owner, direct, "Sent, its words kept only in the chat", {
+          replyTo: question.messageId,
+        }),
+      );
+      const removed = queuedOf(yield* add(owner, direct, "Removed, its words gone"));
+      yield* queued.remove([owner], { chatId: direct, queuedId: removed.queuedId });
+      const refused = queuedOf(
+        yield* add(owner, direct, "Refused at delivery", {
+          replyTo: KinMessageId.make("no-such-message"),
+        }),
+      );
+      yield* queue.finish({ orgId, wakeupId: run, status: "completed" });
+      const lines: Array<string> = [];
+      yield* queued
+        .deliverDue(orgId)
+        .pipe(
+          Effect.provide(
+            Logger.layer(
+              [Logger.make((options) => void lines.push(JSON.stringify(options.message)))],
+              { mergeWithExisting: false },
+            ),
+          ),
+        );
+      assert.deepStrictEqual(
+        yield* sql`SELECT queued_id AS "queuedId", state, body, mentions_json AS mentions,
+            refs_json AS refs, reply_to AS "replyTo", message_id IS NOT NULL AS receipt
+          FROM kin_queued_sends WHERE state IN ('sent', 'removed') ORDER BY created_at, rowid`,
+        [
+          {
+            queuedId: sent.queuedId,
+            state: "sent",
+            body: "",
+            mentions: "[]",
+            refs: null,
+            replyTo: null,
+            receipt: 1,
+          },
+          {
+            queuedId: removed.queuedId,
+            state: "removed",
+            body: "",
+            mentions: "[]",
+            refs: null,
+            replyTo: null,
+            receipt: 0,
+          },
+        ],
+      );
+      assert.isTrue(lines.length > 0);
+      assert.isFalse(lines.some((line) => line.includes(refused.queuedId)));
     }).pipe(Effect.provide(layer)),
   );
 });
