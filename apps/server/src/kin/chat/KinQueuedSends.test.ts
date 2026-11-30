@@ -1195,6 +1195,74 @@ describe("KinQueuedSends", () => {
       assert.isFalse(lines.some((line) => line.includes(refused.queuedId)));
     }).pipe(Effect.provide(layer)),
   );
+  it.effect("review probe: company pause holds a due row before the sweep", () =>
+    Effect.gen(function* () {
+      const { owner, direct, running, add, stop, queue, queued, orgId, said, states } = yield* seed;
+      // Pause commits normally, without requiring a real provider in this fixture.
+      yield* stop.attach({
+        pause: () => Effect.void,
+        resume: () => Effect.void,
+        told: queued.told,
+      });
+      const run = yield* running(direct);
+      const body = "Fixture draft behind a finished run";
+      queuedOf(yield* add(owner, direct, body));
+      yield* queue.finish({ orgId, wakeupId: run, status: "completed" });
+      assert.isTrue((yield* stop.pause([owner], { orgId })).paused);
+      const atPause = yield* states;
+      yield* queued.deliverDue(orgId);
+      yield* Effect.all([states, said(direct, body)]).pipe(
+        Effect.map(([afterSweep, posted]) =>
+          assert.deepStrictEqual(
+            { atPause, afterSweep, posts: posted.length },
+            { atPause: [{ state: "held" }], afterSweep: [{ state: "held" }], posts: 0 },
+          ),
+        ),
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("review probe: Stop racing a silent timeout still holds its draft", () =>
+    Effect.gen(function* () {
+      const { owner, direct, running, add, queue, queued, orgId, stopNow, said, states } =
+        yield* seed;
+      const run = yield* running(direct);
+      const body = "Fixture draft racing Stop and timeout";
+      queuedOf(yield* add(owner, direct, body));
+      // Timeout commits first, but its asynchronous queue sweep has not run.
+      yield* queue.finish({ orgId, wakeupId: run, status: "timed_out" });
+      yield* stopNow(run);
+      yield* queued.deliverDue(orgId);
+      assert.deepStrictEqual(
+        { states: yield* states, posts: (yield* said(direct, body)).length },
+        { states: [{ state: "held" }], posts: 0 },
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("review probe: clear chat does not post the unsent draft afterward", () =>
+    Effect.gen(function* () {
+      const { owner, direct, running, add, chats, queue, queued, orgId, said } = yield* seed;
+      const run = yield* running(direct);
+      const body = "Fixture draft before clearing the chat";
+      queuedOf(yield* add(owner, direct, body));
+      yield* chats.clear([owner], { chatId: direct });
+      yield* queue.finish({ orgId, wakeupId: run, status: "interrupted" });
+      yield* queued.deliverDue(orgId);
+      assert.strictEqual((yield* said(direct, body)).length, 0);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("review probe: taking the agent out holds the waiting row in that transaction", () =>
+    Effect.gen(function* () {
+      const { ada, owner, direct, running, add, repo, orgId, memberOf, states } = yield* seed;
+      yield* running(direct);
+      queuedOf(yield* add(owner, direct, "Fixture draft before the agent leaves"));
+      const seat = yield* memberOf(direct, ada);
+      yield* repo.leaveChat({ orgId, chatId: direct, memberId: seat, leftAt: at });
+      assert.deepStrictEqual(yield* states, [{ state: "held" }]);
+    }).pipe(Effect.provide(layer)),
+  );
 });
 
 describe("kin.queued requests", () => {
