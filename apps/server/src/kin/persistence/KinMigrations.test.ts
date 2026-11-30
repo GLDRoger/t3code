@@ -162,6 +162,7 @@ const tableNames = [
   "kin_push_rings",
   "kin_push_sent",
   "kin_questions",
+  "kin_queued_sends",
   "kin_reach_limits",
   "kin_reaction_wakes",
   "kin_reactions",
