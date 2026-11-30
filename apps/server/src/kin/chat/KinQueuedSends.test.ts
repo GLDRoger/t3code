@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   KIN_TEAM_ROOM_TEAM_ID,
   KinAgentId,
+  KinChatError,
   KinChatId,
   KinMemberId,
   KinMessageId,
@@ -31,6 +32,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import { provideDeterministicTestRuntime } from "../../orchestration-v2/testkit/DeterministicRuntime.ts";
+import { PersistenceSqlError } from "../../persistence/Errors.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as ChatWake from "../lead/ChatWake.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
@@ -50,6 +52,7 @@ import * as Groups from "./KinGroups.ts";
 import * as Identity from "./KinIdentity.ts";
 import * as Queued from "./KinQueuedSends.ts";
 import * as RefreshHub from "./KinRefreshHub.ts";
+import { queuedRequest, queuedSubscription } from "./rpcHandlers.ts";
 import { environment } from "./TaskCard.testkit.ts";
 
 const at = "1970-01-01T00:00:00.000Z";
@@ -1191,6 +1194,64 @@ describe("KinQueuedSends", () => {
       assert.isTrue(lines.length > 0);
       assert.isFalse(lines.some((line) => line.includes(refused.queuedId)));
     }).pipe(Effect.provide(layer)),
+  );
+});
+
+describe("kin.queued requests", () => {
+  it.effect("a failed request logs its operation and a reason code, and nothing else", () =>
+    Effect.gen(function* () {
+      const lines: Array<string> = [];
+      const logged = Logger.layer(
+        [Logger.formatJson.pipe(Logger.map((line) => void lines.push(line)))],
+        { mergeWithExisting: false },
+      );
+      const words = "private invented words by priya";
+      const database = new PersistenceSqlError({
+        operation: "KinQueuedSends.cohort",
+        detail: words,
+        cause: new Error(words),
+      });
+      const refusal = new KinChatError({ reason: "needs_send_now", message: "Send it now." });
+      const request = queuedRequest("kin.queued.add");
+      const subscription = queuedSubscription("kin.queued.subscribe");
+      const failures = yield* Effect.all([
+        request(Effect.fail(database)).pipe(Effect.flip),
+        request(Effect.die(new Error(words))).pipe(Effect.flip),
+        subscription(Stream.fail(database)).pipe(Stream.runDrain, Effect.flip),
+        subscription(Stream.die(new Error(words))).pipe(Stream.runDrain, Effect.flip),
+        // A person's own refusal is theirs, as it was: not logged, not changed.
+        request(Effect.fail(refusal)).pipe(Effect.flip),
+      ]).pipe(Effect.provide(logged));
+      assert.deepStrictEqual(
+        failures.map((failure) => failure.reason),
+        ["unavailable", "unavailable", "unavailable", "unavailable", "needs_send_now"],
+      );
+      assert.deepStrictEqual(
+        lines.map((line) => {
+          const { message } = JSON.parse(line) as { message: [string, unknown] };
+          return message;
+        }),
+        [
+          [
+            "Kin waiting-message request failed.",
+            { operation: "kin.queued.add", reason: "database" },
+          ],
+          [
+            "Kin waiting-message request failed.",
+            { operation: "kin.queued.add", reason: "defect" },
+          ],
+          [
+            "Kin waiting-message request failed.",
+            { operation: "kin.queued.subscribe", reason: "database" },
+          ],
+          [
+            "Kin waiting-message request failed.",
+            { operation: "kin.queued.subscribe", reason: "defect" },
+          ],
+        ],
+      );
+      for (const line of lines) assert.notInclude(line, "priya");
+    }),
   );
 });
 

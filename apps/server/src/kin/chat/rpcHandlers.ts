@@ -9,6 +9,7 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import type { AuthenticatedSession } from "../../auth/EnvironmentAuth.ts";
+import { PersistenceDecodeError, PersistenceSqlError } from "../../persistence/Errors.ts";
 import { KinServer } from "../KinServer.ts";
 import { KinBudget } from "../lead/KinBudget.ts";
 import * as LeadProvision from "../lead/KinLeadProvision.ts";
@@ -56,6 +57,46 @@ const logInfra = (error: unknown) =>
   isKinChatError(error) ? Effect.void : Effect.logWarning("Kin RPC failed.", error);
 const defect = (cause: unknown) =>
   Effect.logWarning("Kin RPC defect.", cause).pipe(Effect.andThen(Effect.fail(unavailable)));
+/**
+ * A waiting-message request's failure (`kin.queued.*`) is logged as its operation and a reason
+ * code, never the error itself: its cause can carry a stored row's words or its author. A person's
+ * own refusal (`KinChatError`) is theirs to read and isn't logged.
+ */
+const isSqlFailure = Schema.is(PersistenceSqlError);
+const isUnreadableRow = Schema.is(PersistenceDecodeError);
+const queuedFailed = (operation: string, error: unknown) =>
+  isKinChatError(error)
+    ? Effect.void
+    : Effect.logWarning("Kin waiting-message request failed.", {
+        operation,
+        reason: isSqlFailure(error)
+          ? "database"
+          : isUnreadableRow(error)
+            ? "unreadable_row"
+            : "unexpected",
+      });
+const queuedDefect = (operation: string) =>
+  Effect.logWarning("Kin waiting-message request failed.", { operation, reason: "defect" }).pipe(
+    Effect.andThen(Effect.fail(unavailable)),
+  );
+/** The one boundary every `kin.queued.*` request goes through. */
+export const queuedRequest =
+  (operation: string) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    effect.pipe(
+      Effect.tapError((error) => queuedFailed(operation, error)),
+      Effect.mapError(mapError),
+      Effect.catchDefect(() => queuedDefect(operation)),
+    );
+/** The same boundary for the list's subscription. */
+export const queuedSubscription =
+  (operation: string) =>
+  <A, E, R>(stream: Stream.Stream<A, E, R>) =>
+    stream.pipe(
+      Stream.tapError((error) => queuedFailed(operation, error)),
+      Stream.mapError(mapError),
+      Stream.catchDefect(() => Stream.fromEffect(queuedDefect(operation))),
+    );
 
 export const makeKinChatHandlers = Effect.fn("makeKinChatHandlers")(function* (
   session: AuthenticatedSession,
@@ -133,6 +174,7 @@ export const makeKinChatHandlers = Effect.fn("makeKinChatHandlers")(function* (
     );
   // The composer's waiting messages: who the session is, then the one service call.
   const queued = <A, E>(
+    operation: string,
     run: (
       queued: KinQueuedSends["Service"],
       people: ReadonlyArray<PersonIdentity>,
@@ -142,9 +184,7 @@ export const makeKinChatHandlers = Effect.fn("makeKinChatHandlers")(function* (
       Effect.flatMap(({ identity, queued }) =>
         identity.resolve(session).pipe(Effect.flatMap((people) => run(queued, people))),
       ),
-      Effect.tapError(logInfra),
-      Effect.mapError(mapError),
-      Effect.catchDefect(defect),
+      queuedRequest(operation),
     );
   const viewer = Effect.gen(function* () {
     const { identity, chat } = yield* services;
@@ -371,15 +411,15 @@ export const makeKinChatHandlers = Effect.fn("makeKinChatHandlers")(function* (
             identity.resolve(session).pipe(Effect.map((people) => queued.subscribe(people, input))),
           ),
         ),
-      ).pipe(
-        Stream.tapError(logInfra),
-        Stream.mapError(mapError),
-        Stream.catchDefect((cause) => Stream.fromEffect(defect(cause))),
-      ),
-    "kin.queued.add": (input) => queued((service, people) => service.add(people, input)),
-    "kin.queued.edit": (input) => queued((service, people) => service.edit(people, input)),
-    "kin.queued.remove": (input) => queued((service, people) => service.remove(people, input)),
-    "kin.queued.send": (input) => queued((service, people) => service.send(people, input)),
+      ).pipe(queuedSubscription("kin.queued.subscribe")),
+    "kin.queued.add": (input) =>
+      queued("kin.queued.add", (service, people) => service.add(people, input)),
+    "kin.queued.edit": (input) =>
+      queued("kin.queued.edit", (service, people) => service.edit(people, input)),
+    "kin.queued.remove": (input) =>
+      queued("kin.queued.remove", (service, people) => service.remove(people, input)),
+    "kin.queued.send": (input) =>
+      queued("kin.queued.send", (service, people) => service.send(people, input)),
     "kin.messages.markRead": (input) =>
       viewer.pipe(
         Effect.flatMap(({ chat, people }) => chat.markRead(people, input)),
