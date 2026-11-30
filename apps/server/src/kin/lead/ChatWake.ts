@@ -44,6 +44,9 @@ import type { CardTapAnswer } from "./cardTapDeliveries.ts";
 import { SKIP_KEEP_DAYS } from "../host/offlineSkips.ts";
 
 const decodeChoice = Schema.decodeUnknownOption(KinChoiceCardState);
+const decodeAgentIds = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Array(Schema.String)),
+);
 const decodeTap = Schema.decodeUnknownEffect(
   Schema.fromJsonString(
     Schema.Struct({ actionId: TrimmedNonEmptyString, handled: Schema.optional(Schema.Boolean) }),
@@ -80,10 +83,16 @@ export const wakeEvent = (
 };
 /**
  * The leads a person's message in this chat goes to: the ones it mentions, else the chat's lead.
- * The composer's waiting messages (`KinQueuedSends`) wait for the same agents.
+ * The composer's waiting messages (`KinQueuedSends`) wait for the same agents, and once sent go
+ * to those of `pinned`, the ones they were kept for, still here: never another in their place.
  */
 export const wakeTargets = Effect.fn("KinChatWake.wakeTargets")(
-  function* (orgId: KinOrgId, chatId: KinChatId, mentions: ReadonlyArray<string>) {
+  function* (
+    orgId: KinOrgId,
+    chatId: KinChatId,
+    mentions: ReadonlyArray<string>,
+    pinned?: ReadonlyArray<string>,
+  ) {
     const sql = yield* SqlClient.SqlClient;
     const leads = yield* sql<{
       agentId: string;
@@ -101,6 +110,7 @@ export const wakeTargets = Effect.fn("KinChatWake.wakeTargets")(
         AND m.principal_kind = 'agent' AND m.agent_id = l.agent_id AND m.left_at IS NULL
       WHERE l.org_id = ${orgId}
       ORDER BY ${speakerOrder(sql)}`;
+    if (pinned !== undefined) return leads.filter((lead) => pinned.includes(lead.agentId));
     const mentioned = leads.filter((lead) =>
       mentions.some((memberId) => memberId === lead.memberId),
     );
@@ -388,9 +398,18 @@ const make = Effect.gen(function* () {
         if (factTap !== undefined)
           return yield* wakeFactCard(message, deliveries.value, factTap, actionId.value);
       }
-      const targets = yield* wakeTargets(message.orgId, message.chatId, message.mentions).pipe(
-        Effect.provideService(SqlClient.SqlClient, sql),
+      // A message that waited in the composer goes to the agents it was sent for.
+      const [kept] = yield* sql<{ agentIds: string }>`SELECT agent_ids_json AS "agentIds"
+        FROM kin_queued_sends WHERE org_id = ${message.orgId} AND message_id = ${message.messageId}`.pipe(
+        Effect.mapError(toPersistenceSqlError("KinChatWake.queuedFor")),
       );
+      const pinned = kept === undefined ? undefined : yield* decodeAgentIds(kept.agentIds);
+      const targets = yield* wakeTargets(
+        message.orgId,
+        message.chatId,
+        message.mentions,
+        pinned,
+      ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
       if (targets.length === 0) return yield* retiredNotice(message);
       for (const target of targets) {
         const agentId = KinAgentId.make(target.agentId);

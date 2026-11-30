@@ -301,11 +301,14 @@ const make = Effect.gen(function* () {
             ...(row.refs === null ? {} : { refs: row.refs }),
           },
         );
+        // Whom it goes to, kept with its receipt: the wake-up it starts reads them (`ChatWake`).
+        // For delivery they are the ones it waited for; Send now's are today's, as a send's are.
+        const forAgentIds = yield* targetsOf(row.orgId, row.chatId, row.mentions);
         const now = yield* Clock.currentTimeMillis;
         const flipped = yield* query(
           "KinQueuedSends.markSent",
           sql`UPDATE kin_queued_sends SET state = 'sent', message_id = ${message.messageId},
-              updated_at = ${now}
+              agent_ids_json = ${encodeIds(forAgentIds)}, updated_at = ${now}
             WHERE org_id = ${row.orgId} AND queued_id = ${row.queuedId}
               AND state IN ('waiting', 'held')
             RETURNING 1`,
@@ -353,6 +356,22 @@ const make = Effect.gen(function* () {
           ),
         );
         if (stopped.some(Boolean)) return yield* settle(row, "held");
+        // Only to whom it was kept for, all still here and none paused; else its author decides.
+        const targets = yield* targetsOf(orgId, row.chatId, row.mentions);
+        const paused =
+          row.forAgentIds.length === 0
+            ? []
+            : yield* query(
+                "KinQueuedSends.paused",
+                sql`SELECT 1 FROM kin_agents WHERE org_id = ${orgId}
+                  AND agent_id IN ${sql.in(row.forAgentIds)} AND paused_at IS NOT NULL LIMIT 1`,
+              );
+        if (
+          paused.length > 0 ||
+          targets.length !== row.forAgentIds.length ||
+          targets.some((agentId) => !row.forAgentIds.includes(agentId))
+        )
+          return yield* settle(row, "held");
         yield* post(row).pipe(
           // Refused now (the chat changed under it): it stays with its author to send or remove.
           Effect.catchIf(isKinChatError, (error) =>

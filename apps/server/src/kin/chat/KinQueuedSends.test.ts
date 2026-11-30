@@ -87,6 +87,8 @@ const chatLayer = Layer.mergeAll(Groups.layer, Service.layer, KinEventQueue.laye
   Layer.provideMerge(environment),
 );
 const layer = Queued.layer.pipe(Layer.provideMerge(chatLayer));
+/** While set, the wake listener takes no posted message until it opens. */
+let wakeGate: Deferred.Deferred<void> | undefined;
 const FULL = "Up to 5 can wait. Send one now or remove one.";
 
 /** The owner, Ada (a lead with her direct chat), Priya, and a group of all three. */
@@ -114,6 +116,20 @@ const seed = Effect.gen(function* () {
   const direct = (yield* chats.createDirect(owner, { orgId, agentId: ada })).chatId;
   yield* sql`INSERT INTO kin_leads (agent_id, org_id, name, level_since, models_json, worker_projects_json, owner_chat_id)
     VALUES (${ada}, ${orgId}, 'Ada', 0, '{}', '[]', ${direct})`;
+  // Ben, a second lead, in no chat but his own until a test adds him.
+  const ben = KinAgentId.make("ben");
+  yield* repo.insertAgent({
+    orgId,
+    agentId: ben,
+    ownerPersonId: owner.personId,
+    displayName: "Ben",
+    role: "lead",
+    createdAt: at,
+  });
+  yield* identity.registerAgentThread({ orgId, agentId: ben, threadId: ThreadId.make("ben-t") });
+  const bens = (yield* chats.createDirect(owner, { orgId, agentId: ben })).chatId;
+  yield* sql`INSERT INTO kin_leads (agent_id, org_id, name, level_since, models_json, worker_projects_json, owner_chat_id)
+    VALUES (${ben}, ${orgId}, 'Ben', 0, '{}', '[]', ${bens})`;
   const priyaId = KinPersonId.make("priya");
   yield* repo.insertPerson({
     orgId,
@@ -139,11 +155,20 @@ const seed = Effect.gen(function* () {
         Layer.succeed(Hub.KinChatHub, {
           ...hub,
           subscribeAll: hub.subscribeAll.pipe(
-            Effect.map(
-              Stream.tap((event) =>
-                event.type === "message.posted"
-                  ? Queue.offer(seen, event.message.messageId)
-                  : Effect.void,
+            Effect.map((events) =>
+              events.pipe(
+                Stream.tap((event) =>
+                  Effect.suspend(() =>
+                    event.type === "message.posted" && wakeGate !== undefined
+                      ? Deferred.await(wakeGate)
+                      : Effect.void,
+                  ),
+                ),
+                Stream.tap((event) =>
+                  event.type === "message.posted"
+                    ? Queue.offer(seen, event.message.messageId)
+                    : Effect.void,
+                ),
               ),
             ),
           ),
@@ -217,6 +242,12 @@ const seed = Effect.gen(function* () {
     const first = yield* queued.subscribe([who], { chatId }).pipe(Stream.runHead);
     return Option.getOrThrow(first).queued;
   });
+  /** An agent's member id in the chat, for mentions and removal. */
+  const agentMember = Effect.fn("test.agentMember")(function* (chatId: KinChatId, agentId: string) {
+    const [row] = yield* sql<{ memberId: string }>`SELECT member_id AS "memberId"
+      FROM kin_chat_members WHERE chat_id = ${chatId} AND agent_id = ${agentId} AND left_at IS NULL`;
+    return KinMemberId.make(row!.memberId);
+  });
   /** Messages in the chat with this body: what a person would read there. */
   const said = (chatId: KinChatId, body: string) =>
     sql<{ messageId: string }>`SELECT message_id AS "messageId" FROM kin_messages
@@ -230,6 +261,8 @@ const seed = Effect.gen(function* () {
     owner,
     orgId,
     ada,
+    ben,
+    agentMember,
     priya,
     direct,
     group,
@@ -744,6 +777,94 @@ describe("KinQueuedSends", () => {
       );
       assert.deepStrictEqual(yield* said(group, "On its way as Stop landed"), []);
     }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("a draft for an agent retired or taken out is held, never sent to another", () =>
+    Effect.gen(function* () {
+      const seeded = yield* seed;
+      const { owner, group, ben, ada, running, add, end, groups, agentMember, sql, said } = seeded;
+      const { waiting } = seeded;
+      yield* groups.addMember([owner], {
+        chatId: group,
+        principal: { _tag: "agent", agentId: ben },
+      });
+      const run = yield* running(group);
+      const adas = yield* agentMember(group, ada);
+      queuedOf(yield* add(owner, group, "For Ada alone", { mentions: [adas] }));
+      queuedOf(yield* add(owner, group, "For Ada, then she left", { mentions: [adas] }));
+      yield* sql`UPDATE kin_agents SET retired_at = 1 WHERE agent_id = ${ada}`;
+      yield* end(run);
+      assert.deepStrictEqual(yield* said(group, "For Ada alone"), []);
+      yield* sql`UPDATE kin_agents SET retired_at = NULL WHERE agent_id = ${ada}`;
+      yield* groups.removeMember([owner], { chatId: group, memberId: adas });
+      yield* end(run);
+      assert.deepStrictEqual(yield* said(group, "For Ada, then she left"), []);
+      assert.deepStrictEqual(
+        (yield* waiting(owner, group)).map((one) => one.state),
+        ["held", "held"],
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("a draft kept for the chat's lead is held once another leads it", () =>
+    Effect.gen(function* () {
+      const { owner, group, ben, running, add, end, groups, said, waiting } = yield* seed;
+      yield* groups.addMember([owner], {
+        chatId: group,
+        principal: { _tag: "agent", agentId: ben },
+      });
+      const run = yield* running(group);
+      queuedOf(yield* add(owner, group, "For whoever led when I typed"));
+      yield* groups.setLead([owner], { chatId: group, agentId: ben });
+      yield* end(run);
+      assert.deepStrictEqual(yield* said(group, "For whoever led when I typed"), []);
+      assert.deepStrictEqual(
+        (yield* waiting(owner, group)).map((one) => one.state),
+        ["held"],
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("a draft for a paused agent is held, not left as a message nobody answers", () =>
+    Effect.gen(function* () {
+      const { owner, direct, ada, running, add, end, sql, said, waiting } = yield* seed;
+      const run = yield* running(direct);
+      queuedOf(yield* add(owner, direct, "While Ada is paused"));
+      yield* sql`UPDATE kin_agents SET paused_at = 1 WHERE agent_id = ${ada}`;
+      yield* end(run);
+      assert.deepStrictEqual(yield* said(direct, "While Ada is paused"), []);
+      assert.deepStrictEqual(
+        (yield* waiting(owner, direct)).map((one) => one.state),
+        ["held"],
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("the wake-up a sent draft starts is for the agent it was kept for", () =>
+    Effect.gen(function* () {
+      const { owner, group, ben, ada, running, add, queue, queued, groups, orgId, sql, settle } =
+        yield* seed;
+      yield* groups.addMember([owner], {
+        chatId: group,
+        principal: { _tag: "agent", agentId: ben },
+      });
+      const run = yield* running(group);
+      queuedOf(yield* add(owner, group, "For the lead I saw"));
+      // The lead changes after the message commits and before its wake-up is made.
+      wakeGate = yield* Deferred.make<void>();
+      yield* queue.finish({ orgId, wakeupId: run, status: "completed" });
+      yield* queued.deliverDue(orgId);
+      yield* groups.setLead([owner], { chatId: group, agentId: ben });
+      yield* Deferred.succeed(wakeGate, undefined);
+      wakeGate = undefined;
+      yield* settle;
+      assert.deepStrictEqual(
+        yield* sql`SELECT e.agent_id AS "agentId" FROM kin_events e JOIN kin_messages m
+          ON m.message_id = json_extract(e.json, '$.messageId')
+          WHERE m.body = 'For the lead I saw'`,
+        [{ agentId: ada }],
+      );
+    }).pipe(Effect.ensuring(Effect.sync(() => (wakeGate = undefined))), Effect.provide(layer)),
   );
 });
 

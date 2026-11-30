@@ -26,4 +26,7 @@ export default Effect.gen(function* () {
   )`;
   yield* sql`CREATE INDEX IF NOT EXISTS kin_queued_sends_open ON kin_queued_sends(org_id, state)
     WHERE state IN ('waiting', 'held')`;
+  // Every person's message is looked up here as it wakes a lead (`ChatWake`).
+  yield* sql`CREATE INDEX IF NOT EXISTS kin_queued_sends_message ON kin_queued_sends(org_id, message_id)
+    WHERE message_id IS NOT NULL`;
 });
