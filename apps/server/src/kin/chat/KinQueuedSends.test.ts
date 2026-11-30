@@ -1036,6 +1036,52 @@ describe("KinQueuedSends", () => {
       }).pipe(Effect.provide(layer)),
   );
 
+  it.effect(
+    "a receipt answers as the chat's history does after its author leaves and rejoins",
+    () =>
+      Effect.gen(function* () {
+        const { owner, priya, group, running, add, queued, groups, chats, said } = yield* seed;
+        const atOnce = "typed-at-once";
+        assert.strictEqual(
+          (yield* add(priya, group, "Sent at once", { clientMessageId: atOnce }))._tag,
+          "sent",
+        );
+        yield* running(group);
+        const waited = "typed-to-wait";
+        const row = queuedOf(
+          yield* add(priya, group, "Sent after waiting", { clientMessageId: waited }),
+        );
+        const ids = { chatId: group, queuedIds: [row.queuedId] };
+        yield* queued.send([priya], ids);
+        // A member still: the receipt is the message.
+        assert.lengthOf((yield* queued.send([priya], ids)).messages, 1);
+        const { members } = yield* groups.members([owner], { chatId: group });
+        const member = members.find(
+          (one) => one.principal._tag === "person" && one.principal.personId === priya.personId,
+        )!;
+        yield* groups.removeMember([owner], { chatId: group, memberId: member.memberId });
+        yield* groups.addMember([owner], {
+          chatId: group,
+          principal: { _tag: "person", personId: priya.personId },
+        });
+        // Back, with the same member id, from a later place: the chat's own resend finds nothing.
+        const resend = { chatId: group, clientMessageId: waited, body: "Sent after waiting" };
+        assert.strictEqual(yield* reason(chats.send(priya, resend)), "not_found");
+        // Nor does any replay here.
+        assert.strictEqual(yield* reason(queued.send([priya], ids)), "not_found");
+        assert.strictEqual(
+          yield* reason(add(priya, group, "Sent after waiting", { clientMessageId: waited })),
+          "not_found",
+        );
+        assert.strictEqual(
+          yield* reason(add(priya, group, "Sent at once", { clientMessageId: atOnce })),
+          "not_found",
+        );
+        assert.lengthOf(yield* said(group, "Sent after waiting"), 1);
+        assert.lengthOf(yield* said(group, "Sent at once"), 1);
+      }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("a person's waiting messages go in the order typed, and are taken in that order", () =>
     Effect.gen(function* () {
       const { owner, direct, running, add, end, claim, sql } = yield* seed;

@@ -43,6 +43,7 @@ import { KinChatHub } from "./KinChatHub.ts";
 import { KinRefreshHub } from "./KinRefreshHub.ts";
 import { roomReadable } from "./memberAccess.ts";
 import { messageForViewer } from "./messageView.ts";
+import { memberReads } from "./sharing.ts";
 import { KinChatRepository, type RepositoryError } from "./KinChatRepository.ts";
 import { KinChatService } from "./KinChatService.ts";
 import { KinIdentity, type PersonIdentity } from "./KinIdentity.ts";
@@ -464,17 +465,23 @@ const make = Effect.gen(function* () {
     );
     return refused;
   });
-  /** A message as its author reads it in this chat: the reply to a replay or a lost race. */
+  /**
+   * A message as its author may read it in this chat now, by the chat's own read rule and their
+   * history floor (one who left and rejoined no longer reads it): the reply to a replay or a lost race.
+   */
   const receipt = Effect.fn("KinQueuedSends.receipt")(function* (
     author: Author,
     chatId: KinChatId,
     messageId: KinMessageId | null,
   ) {
-    const message =
-      messageId === null
-        ? Option.none()
-        : yield* repo.getMessage({ orgId: author.person.orgId, messageId });
+    if (messageId === null) return yield* notFound;
+    const { orgId } = author.person;
+    const message = yield* repo.getMessage({ orgId, messageId });
     if (Option.isNone(message) || message.value.chatId !== chatId) return yield* notFound;
+    const reads = yield* memberReads(sql, { orgId, memberId: author.memberId, messageId }).pipe(
+      Effect.mapError(toPersistenceSqlError("KinQueuedSends.receiptReadable")),
+    );
+    if (!reads) return yield* notFound;
     return messageForViewer(message.value, {
       _tag: "person",
       personId: author.person.personId,
@@ -557,10 +564,7 @@ const make = Effect.gen(function* () {
           if (Option.isSome(posted))
             return {
               _tag: "sent" as const,
-              message: messageForViewer(posted.value, {
-                _tag: "person",
-                personId: author.person.personId,
-              }),
+              message: yield* receipt(author, input.chatId, posted.value.messageId),
             };
           const mentions = input.mentions ?? [];
           const forAgentIds = yield* targetsOf({
