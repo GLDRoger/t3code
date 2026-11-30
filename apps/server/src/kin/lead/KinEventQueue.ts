@@ -369,12 +369,31 @@ export const requeueForAudience = Effect.fn("KinEventQueue.requeueForAudience")(
 });
 
 /**
- * Where a person's message sits in its chat: messages that share a time (several sent at once,
- * as `KinQueuedSends` sends a person's waiting ones) are taken in the order the chat shows them.
+ * A message's queue cohort and its place in its chat: one author's waiting messages in one chat
+ * that `KinQueuedSends` sent, or null for any other event. Only within one cohort does the
+ * chat's order count (`inCohortOrder`); lanes and every other event keep priority, time and id.
  */
-const chatSeq = (table: string) =>
-  `(SELECT m.seq FROM kin_messages m WHERE m.org_id = ${table}.org_id
-    AND m.message_id = json_extract(${table}.json, '$.messageId'))`;
+const queuedSent = (table: string, value: string) =>
+  `(SELECT ${value} FROM kin_queued_sends q JOIN kin_messages m ON m.org_id = q.org_id
+    AND m.message_id = q.message_id WHERE q.org_id = ${table}.org_id
+    AND q.message_id = json_extract(${table}.json, '$.messageId'))`;
+const cohortOf = (table: string) =>
+  `${queuedSent(table, "q.chat_id || ':' || q.member_id")} AS cohort, ${queuedSent(table, "m.seq")} AS seq`;
+/** Events already in their order, with each cohort's messages put in chat order in its places. */
+const inCohortOrder = <A extends { readonly cohort: string | null; readonly seq: number | null }>(
+  rows: ReadonlyArray<A>,
+) => {
+  const places = new Map<string, Array<number>>();
+  rows.forEach((row, index) => {
+    if (row.cohort !== null) places.set(row.cohort, [...(places.get(row.cohort) ?? []), index]);
+  });
+  const ordered = [...rows];
+  for (const indexes of places.values()) {
+    const members = indexes.map((index) => rows[index]!).toSorted((a, b) => a.seq! - b.seq!);
+    indexes.forEach((index, at) => (ordered[index] = members[at]!));
+  }
+  return ordered;
+};
 const personStopExists = (
   sql: SqlClient.SqlClient,
   wake: { readonly orgId: KinOrgId; readonly wakeupId: KinWakeupId },
@@ -883,18 +902,18 @@ const make = Effect.gen(function* () {
                         received_at: number;
                         queued_at: number;
                         event_id: string;
+                        cohort: string | null;
                         seq: number | null;
                       }>`
                 WITH eligible AS (
-                  SELECT e.event_id, e.priority, e.received_at, e.lane, ${sql.literal(chatSeq("e"))} AS seq,
+                  SELECT e.event_id, e.priority, e.received_at, e.lane,
                     ${retryAlone} AS solo, ${sql.literal(CHECK_IN_PAGE)} AS page,
                     e.tag IN ('chat.message', 'widget.action', 'chat.reaction') AS asked,
                     MAX(e.queued_at, e.released_at) AS due
                   FROM (${dueEvents(input, now, true)}) e
                   WHERE e.due_at <= ${now}
                 ), first AS (
-                  SELECT event_id, lane, solo FROM eligible
-                  ORDER BY priority, received_at, seq, event_id LIMIT 1
+                  SELECT event_id, lane, solo FROM eligible ORDER BY priority, received_at, event_id LIMIT 1
                 ), selected AS (
                   SELECT e.* FROM eligible e JOIN first f
                     ON CASE WHEN f.solo THEN e.event_id = f.event_id ELSE e.lane = f.lane AND NOT e.solo END
@@ -909,19 +928,20 @@ const make = Effect.gen(function* () {
                 WHERE org_id = ${input.orgId} AND event_id IN (
                   SELECT event_id FROM selected o
                   WHERE CASE WHEN (SELECT alone FROM brief) THEN o.asked = 0 ELSE o.page IS NOT 1 END
-                  ORDER BY priority, received_at, seq, event_id
+                  ORDER BY priority, received_at, event_id
                   LIMIT (SELECT CASE WHEN lane LIKE 'prepare:%' THEN ${PREPARES_PER_TURN} ELSE 50 END
                     FROM first)
                 ) RETURNING json, priority, received_at, queued_at, event_id,
-                  ${sql.literal(chatSeq("kin_events"))} AS seq`;
+                  ${sql.literal(cohortOf("kin_events"))}`;
                       if (rows.length === 0) return yield* new NoClaimableEvents({});
                       const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
-                      const ordered = rows.toSorted(
-                        (a, b) =>
-                          compare(a.priority, b.priority) ||
-                          a.received_at - b.received_at ||
-                          (a.seq ?? 0) - (b.seq ?? 0) ||
-                          compare(a.event_id, b.event_id),
+                      const ordered = inCohortOrder(
+                        rows.toSorted(
+                          (a, b) =>
+                            compare(a.priority, b.priority) ||
+                            a.received_at - b.received_at ||
+                            compare(a.event_id, b.event_id),
+                        ),
                       );
                       const events = yield* Effect.forEach(ordered, (row) =>
                         decodeEvent(row.json).pipe(
@@ -980,6 +1000,7 @@ const make = Effect.gen(function* () {
             priority: "P0" | "P1" | "P2" | "P3";
             received_at: number;
             event_id: string;
+            cohort: string | null;
             seq: number | null;
           }>`
           WITH wakeup AS (
@@ -1019,14 +1040,13 @@ const make = Effect.gen(function* () {
               AND (e.not_before IS NULL OR e.not_before <= ${now})
               AND (${authorOf} = (SELECT person_id FROM owner)
                 OR (${authorOf} IS NOT NULL AND EXISTS (SELECT 1 FROM others_asked)))
-            ORDER BY e.priority, e.received_at, ${sql.literal(chatSeq("e"))}, e.event_id LIMIT 50
-          ) RETURNING json, priority, received_at, event_id, ${sql.literal(chatSeq("kin_events"))} AS seq`;
+            ORDER BY e.priority, e.received_at, e.event_id LIMIT 50
+          ) RETURNING json, priority, received_at, event_id, ${sql.literal(cohortOf("kin_events"))}`;
           if (rows.length === 0) return [];
-          const ordered = rows.toSorted(
-            (a, b) =>
-              a.received_at - b.received_at ||
-              (a.seq ?? 0) - (b.seq ?? 0) ||
-              (a.event_id < b.event_id ? -1 : 1),
+          const ordered = inCohortOrder(
+            rows.toSorted(
+              (a, b) => a.received_at - b.received_at || (a.event_id < b.event_id ? -1 : 1),
+            ),
           );
           const events = yield* Effect.forEach(ordered, (row) =>
             decodeEvent(row.json).pipe(

@@ -1528,6 +1528,32 @@ describe("KinEventQueue", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("orders lanes and ordinary messages by priority, time and id, never by chat", () =>
+    Effect.gen(function* () {
+      yield* seed();
+      const queue = yield* KinEventQueue.KinEventQueue;
+      const sql = yield* SqlClient.SqlClient;
+      for (const chatId of ["chat-other", "chat-third"])
+        yield* sql`INSERT INTO kin_chats (chat_id, org_id, kind, last_seq, created_at)
+          VALUES (${chatId}, 'a', 'team_group', 0, '2026-11-07T00:00:00.000Z')`;
+      const message = (id: string, chatId: string) =>
+        stored(id, chatId).pipe(
+          Effect.andThen(event(id, "chat.message")),
+          Effect.map((base) => ({ ...base, chatId: KinChatId.make(chatId) })),
+        );
+      // The first id sits later in its chat than the other lane's message does in its own.
+      for (const id of ["earlier", "said", "before"]) yield* stored(id, "chat-other");
+      yield* queue.enqueue(yield* message("a-first-id", "chat-other"));
+      yield* queue.enqueue(yield* message("b-second-id", "chat-third"));
+      yield* TestClock.adjust("2 seconds");
+      const claimed = yield* Effect.scoped(queue.claim(input("mixed")));
+      assert.deepStrictEqual(
+        claimed.map((entry) => entry.eventId),
+        ["a-first-id"],
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect(
     "steers a teammate only into a turn a teammate asked, and nothing into an aborted one",
     () =>
@@ -1566,9 +1592,8 @@ describe("KinEventQueue", () => {
           origin: { agentId: KinAgentId.make("lead-a"), chatId: KinChatId.make("chat-lead-a") },
         });
         yield* queue.enqueue(yield* event("unstored", "chat.message"));
-        // The turn already runs at the teammate's level: neither message lowers it. Received at
-        // the same moment, they join in the order the chat shows them.
-        assert.deepStrictEqual(ids(yield* queue.steer(turn)), ["teammate-again", "owner-adds"]);
+        // The turn already runs at the teammate's level: neither message lowers it.
+        assert.deepStrictEqual(ids(yield* queue.steer(turn)), ["owner-adds", "teammate-again"]);
         yield* sql`UPDATE kin_wakeups SET aborted_at = 1 WHERE wakeup_id = 'shared'`;
         yield* queue.enqueue(yield* says("after-join", "person-lead-a"));
         assert.deepStrictEqual(yield* queue.steer(turn), []);
