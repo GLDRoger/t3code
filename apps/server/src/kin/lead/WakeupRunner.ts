@@ -296,17 +296,6 @@ const make = Effect.gen(function* () {
   const handoff = yield* Effect.serviceOption(KinHandoff);
   const deliveries = yield* Effect.serviceOption(LeadDelivery.KinLeadDelivery);
   const queuedSends = yield* Effect.serviceOption(KinQueuedSends);
-  // A person's messages set to wait for a run go once it ends; a failure here never fails a run.
-  const deliverQueued = (orgId: KinOrgId) =>
-    Option.isNone(queuedSends)
-      ? Effect.void
-      : queuedSends.value
-          .deliverDue(orgId)
-          .pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Kin couldn't send waiting messages", { orgId, cause }),
-            ),
-          );
   const cardTapsOf = (orgId: KinOrgId, eventIds: ReadonlyArray<KinEventId>) =>
     trackedCardTapIds(orgId, eventIds).pipe(
       Effect.provideService(SqlClient.SqlClient, sql),
@@ -525,6 +514,18 @@ const make = Effect.gen(function* () {
           ),
         );
   const scope = yield* Effect.scope;
+  // A person's messages set to wait for a run go once it ends, beside the runner: a slow send
+  // never holds a lead or a recovery, and a failure never fails a run. Recovery is the backstop.
+  const deliverQueued = (orgId: KinOrgId) =>
+    Option.isNone(queuedSends)
+      ? Effect.void
+      : queuedSends.value.deliverDue(orgId).pipe(
+          Effect.catchCause(() =>
+            Effect.logWarning("Kin couldn't send waiting messages", { orgId, reason: "sweep" }),
+          ),
+          Effect.forkIn(scope),
+          Effect.asVoid,
+        );
   const spaceChecks = new Set<KinOrgId>();
   const config = yield* Effect.serviceOption(ServerConfig);
   const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);

@@ -642,12 +642,20 @@ const make = Effect.gen(function* () {
           WHERE org_id = ${orgId} AND state = 'waiting'
           GROUP BY chat_id, member_id ORDER BY MIN(created_at), chat_id, member_id`,
       );
+      // Each on its own: one that fails leaves the rest to go, and the next sweep tries it again.
+      let failed = 0;
       for (const cohort of cohorts)
         yield* deliverCohort(
           orgId,
           KinChatId.make(cohort.chatId),
           KinMemberId.make(cohort.memberId),
-        );
+        ).pipe(Effect.catchCause(() => Effect.sync(() => void (failed += 1))));
+      if (failed > 0)
+        yield* Effect.logWarning("Kin couldn't send some waiting messages", {
+          orgId,
+          failed,
+          reason: "cohort_failed",
+        });
     }),
   });
 });

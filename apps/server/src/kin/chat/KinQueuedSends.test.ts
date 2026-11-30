@@ -974,28 +974,51 @@ describe("KinQueuedSends", () => {
       );
     }).pipe(Effect.provide(layer)),
   );
+
+  it.effect("one author's messages that fail to go never stop another's", () =>
+    Effect.gen(function* () {
+      const { owner, priya, group, running, add, queue, queued, orgId, sql, said } = yield* seed;
+      const run = yield* running(group);
+      const broken = queuedOf(yield* add(owner, group, "Stored wrong"));
+      // Typed later, so it is swept after the one that fails.
+      yield* TestClock.adjust("1 second");
+      queuedOf(yield* add(priya, group, "Priya's goes anyway"));
+      yield* sql`UPDATE kin_queued_sends SET mentions_json = 'not a list'
+        WHERE queued_id = ${broken.queuedId}`;
+      yield* queue.finish({ orgId, wakeupId: run, status: "completed" });
+      yield* queued.deliverDue(orgId).pipe(Effect.ignore);
+      assert.strictEqual((yield* said(group, "Priya's goes anyway")).length, 1);
+    }).pipe(Effect.provide(layer)),
+  );
 });
 
 describe("WakeupRunner", () => {
-  it.effect("sends what waited once a wake-up ends or recovery runs, and never fails a run", () =>
+  it.effect("sends what waited beside a wake-up's end and recovery, never holding either", () =>
     Effect.gen(function* () {
       const asked: Array<string> = [];
+      const started = yield* Queue.unbounded<void>();
+      const release = yield* Deferred.make<void>();
+      // A sweep that is slow, then fails: neither a run nor recovery waits for it or fails by it.
       const recorded = Layer.mock(Queued.KinQueuedSends)({
         deliverDue: (orgId) =>
-          Effect.sync(() => {
-            asked.push(orgId);
-          }).pipe(Effect.andThen(Effect.die("an invented failure"))),
+          Effect.sync(() => void asked.push(orgId)).pipe(
+            Effect.andThen(Queue.offer(started, undefined)),
+            Effect.andThen(Deferred.await(release)),
+            Effect.andThen(Effect.die("an invented failure")),
+          ),
       });
       yield* Effect.gen(function* () {
         yield* Runner.seed;
         yield* Runner.wake("queued-run", "owner-chat");
-        assert.deepStrictEqual(asked, [Runner.orgId]);
         const sql = yield* SqlClient.SqlClient;
         assert.deepStrictEqual(yield* sql`SELECT status FROM kin_wakeups`, [
           { status: "completed" },
         ]);
+        yield* Queue.take(started);
         yield* (yield* WakeupRunner.WakeupRunner).recover;
+        yield* Queue.take(started);
         assert.deepStrictEqual(asked, [Runner.orgId, Runner.orgId]);
+        yield* Deferred.succeed(release, undefined);
       }).pipe(Effect.provide(Runner.harnessWith({}, recorded)));
     }).pipe(provideDeterministicTestRuntime),
   );
