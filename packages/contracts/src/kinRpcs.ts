@@ -61,6 +61,7 @@ import {
   type KinPersonAccess,
 } from "./kinChat.ts";
 import { KinPushRpcs, KIN_PUSH_RPC_SCOPES } from "./kinPush.ts";
+import { KinQueuedRpcs } from "./kinQueued.ts";
 import { KinPeopleRpcs, KIN_PEOPLE_RPC_SCOPES } from "./kinPeople.ts";
 import { KinTasksKeyRpcs, KIN_TASKS_KEY_RPC_SCOPES } from "./kinTasksKey.ts";
 import { KinVisualRpcs, KIN_VISUAL_RPC_SCOPES } from "./kinVisual.ts";
@@ -195,6 +196,7 @@ const KinTimeZoneRpcs = [
 ] as const;
 export const KinChatAndBudgetRpcs = [
   ...KinChatRpcs,
+  ...KinQueuedRpcs,
   ...KinGroupRpcs,
   ...KinBudgetRpcs,
   ...KinOrgRpcs,
@@ -297,6 +299,12 @@ export const KIN_RPC_SCOPES = {
   "kin.groups.setCompany": AuthKinChatScope,
   "kin.triggers.getTimeZone": AuthKinChatScope,
   "kin.triggers.setTimeZone": AuthKinChatScope,
+  // A person's own waiting messages in a chat they may post in; the service checks each call.
+  "kin.queued.subscribe": AuthKinChatScope,
+  "kin.queued.add": AuthKinChatScope,
+  "kin.queued.edit": AuthKinChatScope,
+  "kin.queued.remove": AuthKinChatScope,
+  "kin.queued.send": AuthKinChatScope,
 } as const;
 
 /**
@@ -325,6 +333,12 @@ const KIN_RPC_ACCESS = {
   "kin.messages.markRead": "person",
   "kin.widgets.act": "person",
   "kin.messages.react": "person",
+  // Only the author's own rows; another person's id answers not found.
+  "kin.queued.subscribe": "person",
+  "kin.queued.add": "person",
+  "kin.queued.edit": "person",
+  "kin.queued.remove": "person",
+  "kin.queued.send": "person",
   "kin.groups.create": "owner_level",
   "kin.groups.setCompany": "owner_level",
   "kin.groups.addMember": "owner_level",
@@ -765,6 +779,11 @@ export const KIN_RPC_AGGREGATES = {
   "kin.messages.markRead": "kin-chat",
   "kin.widgets.act": "kin-chat",
   "kin.messages.react": "kin-chat",
+  "kin.queued.subscribe": "kin-chat",
+  "kin.queued.add": "kin-chat",
+  "kin.queued.edit": "kin-chat",
+  "kin.queued.remove": "kin-chat",
+  "kin.queued.send": "kin-chat",
   "kin.approvals.list": "kin-approvals",
   "kin.approvals.get": "kin-approvals",
   "kin.approvals.challenge": "kin-approvals",
