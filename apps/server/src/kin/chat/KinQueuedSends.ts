@@ -131,6 +131,14 @@ export class KinQueuedSends extends Context.Service<
      * person stopped is held instead. Safe to run at any time, as often as wanted.
      */
     readonly deliverDue: (orgId: KinOrgId) => Effect.Effect<void, RepositoryError>;
+    /**
+     * Run in the transaction of a person's Stop (`KinStop.markPersonStopped`): every waiting row
+     * for the stopped wake-up's agent in its chat is held, and its author told once it commits.
+     */
+    readonly holdLane: (input: {
+      readonly orgId: KinOrgId;
+      readonly wakeupId: KinWakeupId;
+    }) => Effect.Effect<void, RepositoryError>;
   }
 >()("t3/kin/chat/KinQueuedSends") {}
 
@@ -181,7 +189,7 @@ const make = Effect.gen(function* () {
   // A row that is over keeps no words: sent, they live in the chat; removed, nowhere. What stays
   // is the receipt a replay answers with (client id, message id) and whom it went to.
   const noWords = sql`body = '', mentions_json = '[]', refs_json = NULL, reply_to = NULL`;
-  const told = (row: Pick<Row, "orgId" | "chatId" | "memberId">) =>
+  const told = (row: Changed) =>
     sql.afterCommit(
       PubSub.publish(changes, { orgId: row.orgId, chatId: row.chatId, memberId: row.memberId }),
     );
@@ -646,6 +654,20 @@ const make = Effect.gen(function* () {
           return { messages };
         }),
       );
+    }),
+    holdLane: Effect.fn("KinQueuedSends.holdLane")(function* ({ orgId, wakeupId }) {
+      const now = yield* Clock.currentTimeMillis;
+      const held = yield* query(
+        "KinQueuedSends.holdLane",
+        sql<Changed>`UPDATE kin_queued_sends SET state = 'held', updated_at = ${now}
+          WHERE org_id = ${orgId} AND state = 'waiting'
+            AND chat_id IN (SELECT json_extract(e.json, '$.chatId') FROM kin_events e
+              WHERE e.org_id = ${orgId} AND e.wakeup_id = ${wakeupId})
+            AND EXISTS (SELECT 1 FROM kin_wakeups w, json_each(agent_ids_json) j
+              WHERE w.org_id = ${orgId} AND w.wakeup_id = ${wakeupId} AND j.value = w.agent_id)
+          RETURNING org_id AS "orgId", chat_id AS "chatId", member_id AS "memberId"`,
+      );
+      for (const row of held) yield* told(row);
     }),
     deliverDue: Effect.fn("KinQueuedSends.deliverDue")(function* (orgId) {
       const cohorts = yield* waitingCohorts(orgId).pipe(

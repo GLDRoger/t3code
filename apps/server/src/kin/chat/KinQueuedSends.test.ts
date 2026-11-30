@@ -5,6 +5,7 @@ import {
   KinChatId,
   KinMemberId,
   KinMessageId,
+  type KinOrgId,
   KinPersonId,
   KinWakeupId,
   type KinQueuedId,
@@ -30,6 +31,7 @@ import { provideDeterministicTestRuntime } from "../../orchestration-v2/testkit/
 import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as ChatWake from "../lead/ChatWake.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
+import * as KinStop from "../lead/KinStop.ts";
 import * as WakeupRunner from "../lead/WakeupRunner.ts";
 import * as Runner from "../lead/WakeupRunner.testkit.ts";
 import { leaverChatOwn } from "../people/leaver.ts";
@@ -292,9 +294,15 @@ const reason = <A, E extends { readonly _tag: string }, R>(effect: Effect.Effect
     Effect.map((error) => ("reason" in error ? error.reason : error._tag)),
   );
 /** KinStop's own mark on what a run it stops held, made before the interrupt goes out. */
-const stopMark = (sql: SqlClient.SqlClient, orgId: string, wakeupId: KinWakeupId) =>
-  sql`UPDATE kin_events SET state = 'done', json = json_set(json, '$._personStopped', 1)
-    WHERE org_id = ${orgId} AND wakeup_id = ${wakeupId} AND state = 'claimed'`;
+const stopMark = (sql: SqlClient.SqlClient, orgId: KinOrgId, wakeupId: KinWakeupId) =>
+  Effect.gen(function* () {
+    const queued = yield* Queued.KinQueuedSends;
+    return yield* KinStop.markPersonStopped(sql, Option.some(queued), {
+      orgId,
+      wakeupId,
+      unabortedOnly: false,
+    });
+  });
 const eventMessages = (events: ReadonlyArray<KinEvent>) =>
   events.flatMap((event) => (event._tag === "chat.message" ? [event.messageId] : []));
 
@@ -801,6 +809,32 @@ describe("KinQueuedSends", () => {
         [[kept.queuedId, "held"]],
       );
     }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "a Stop holds what waited when the host restarts between a run's end and its sweep",
+    () =>
+      Effect.gen(function* () {
+        const { owner, direct, running, add, queue, orgId, said, waiting, sql } = yield* seed;
+        const first = yield* running(direct);
+        const body = "Wait across a restart";
+        const kept = queuedOf(yield* add(owner, direct, body));
+        // The first run ends, and the host stops before its sweep runs.
+        yield* queue.finish({ orgId, wakeupId: first, status: "completed" });
+        yield* Effect.gen(function* () {
+          const restarted = yield* Queued.KinQueuedSends;
+          // The next run in this chat is stopped before recovery's sweep gets to the message.
+          const next = yield* running(direct);
+          yield* stopMark(sql, orgId, next);
+          yield* queue.finish({ orgId, wakeupId: next, status: "interrupted" });
+          yield* restarted.deliverDue(orgId);
+        }).pipe(Effect.provide(Layer.fresh(Queued.layer)));
+        assert.strictEqual((yield* said(direct, body)).length, 0);
+        assert.deepStrictEqual(
+          (yield* waiting(owner, direct)).map((row) => [row.queuedId, row.state]),
+          [[kept.queuedId, "held"]],
+        );
+      }).pipe(Effect.provide(layer)),
   );
 
   it.effect("a draft for an agent retired or taken out is held, never sent to another", () =>

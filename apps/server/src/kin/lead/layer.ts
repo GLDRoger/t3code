@@ -80,6 +80,7 @@ import * as KinLeadRegistry from "./KinLeadRegistry.ts";
 import { KinLeadPrompt } from "./LeadPrompt.ts";
 import { KinTurnContent } from "./turn/content.ts";
 import * as WakeupRunner from "./WakeupRunner.ts";
+import { KinQueuedSends } from "../chat/KinQueuedSends.ts";
 import * as ReplyBridge from "../reply/KinReplyBridge.ts";
 import * as RoutineContent from "./RoutineContent.ts";
 import * as LeadDelivery from "./LeadDelivery.ts";
@@ -316,7 +317,10 @@ const runner = Layer.effectDiscard(
         Effect.catchCause((cause) => Effect.logError("Kin dreams unavailable", { cause })),
       );
       const routines = Context.getOption(context, Routines.KinRoutines);
-      yield* stop.attach({ ...(yield* KinStop.makeFanOut(routines)), abort: runner.abort });
+      yield* stop.attach({
+        ...(yield* KinStop.makeFanOut(routines, yield* Effect.serviceOption(KinQueuedSends))),
+        abort: runner.abort,
+      });
       if (Option.isSome(routines) && Option.isSome(ownerTimeZone))
         yield* ownerTimeZone.value.attach(routines.value);
       yield* runner.start.pipe(Effect.provideContext(context));
