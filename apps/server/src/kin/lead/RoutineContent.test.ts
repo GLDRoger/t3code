@@ -1277,6 +1277,7 @@ it.effect.each([
             factKeys: [],
             checkIn: {
               scheduleId: "checkin-evening",
+              brings: "day_done",
               title: "Evening summary",
               what: "Evening summary.",
               slot: monday,

@@ -33,6 +33,7 @@ import { linkRuleWake, settleRuleWakes } from "../arrivals/ruleRunStore.ts";
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { KinChatRepository, latestOwnTextAtSql } from "../chat/KinChatRepository.ts";
+import { CHECK_IN_BRIEF_SQL } from "../pulse/checkInPage.ts";
 import { MINUTE_MS } from "../durations.ts";
 import { ownerLevelSql } from "../people/KinAccess.ts";
 import { fillAskedChats, settleReviews, settleTriage } from "../github/askedFor.ts";
@@ -127,8 +128,7 @@ const LANE_OF = `CASE WHEN e.tag = 'bills.read' THEN 'bills:' || e.event_id
  * Event `e` is a scheduled brief, whose turn ends as Kin's page (`KinReplyBridge`): it
  * never shares a turn with someone's message, so its reply is the page and nothing else.
  */
-const CHECK_IN_PAGE = `(e.tag = 'pulse'
-  AND json_extract(e.json, '$.checkIn.scheduleId') IN ('checkin-morning', 'checkin-weekly', 'checkin-evening'))`;
+const CHECK_IN_PAGE = `(e.tag = 'pulse' AND ${CHECK_IN_BRIEF_SQL})`;
 
 /** Who asked by event `e`: its stored message (a tap's own tap row) or the server's reaction. */
 const STORED_AUTHOR = `LEFT JOIN kin_messages m ON m.org_id = e.org_id

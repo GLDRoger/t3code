@@ -4,6 +4,8 @@ import {
   KinAgentId,
   KinChatId,
   KinChatError,
+  type KinCheckInBrings,
+  type KinCheckInWhenQuiet,
   KinLead,
   type KinMemoryItemId,
   KinPersonId,
@@ -88,7 +90,22 @@ const OwnerTime = Schema.fromJsonString(Schema.Struct({ ...Every.fields, host: E
 export const decodeOwnerTime = Schema.decodeUnknownOption(OwnerTime);
 const encodeOwnerTime = Schema.encodeEffect(OwnerTime);
 
-export interface KinSchedule {
+export interface CheckInShape {
+  readonly brings: KinCheckInBrings;
+  readonly weekNumbers: boolean;
+  readonly whenQuiet: KinCheckInWhenQuiet;
+  readonly covers: KinMemoryItemId | null;
+}
+
+export const DEFAULT_CHECK_IN_SHAPE: CheckInShape = {
+  brings: "news",
+  weekNumbers: false,
+  whenQuiet: "skip",
+  covers: null,
+};
+
+export interface KinSchedule extends Omit<CheckInShape, "weekNumbers"> {
+  readonly weekNumbers: 0 | 1;
   readonly taskId: ScheduledTaskId;
   readonly orgId: KinOrgId;
   readonly scheduleId: KinMemoryItemId;
@@ -116,7 +133,7 @@ const COLUMNS = `task_id AS "taskId", org_id AS "orgId", schedule_id AS "schedul
   audience, content_sha256 AS "contentSha256", inbox_thread_id AS "inboxThreadId",
   asked_sha256 AS "askedSha256", pending_enabled AS "pendingEnabled", run_now_at AS "runNowAt",
   deleted_at AS "deletedAt", loose_at AS "looseAt", check_in AS "checkIn",
-  owner_time_json AS "ownerTime"`;
+  owner_time_json AS "ownerTime", brings, week_numbers AS "weekNumbers", when_quiet AS "whenQuiet", covers`;
 
 export const readSchedule = (sql: SqlClient.SqlClient, orgId: KinOrgId, scheduleId: string) =>
   sql<KinSchedule>`SELECT ${sql.literal(COLUMNS)} FROM kin_schedules
@@ -127,6 +144,22 @@ export const readScheduleByTask = (sql: SqlClient.SqlClient, taskId: string) =>
 export const listSchedules = (sql: SqlClient.SqlClient, orgId: KinOrgId) =>
   sql<KinSchedule>`SELECT ${sql.literal(COLUMNS)} FROM kin_schedules
     WHERE org_id = ${orgId} ORDER BY task_id`;
+
+export const readCoverer = (sql: SqlClient.SqlClient, row: KinSchedule) =>
+  sql<KinSchedule>`SELECT ${sql.literal(COLUMNS)} FROM kin_schedules
+    WHERE org_id = ${row.orgId} AND agent_id = ${row.agentId} AND covers = ${row.scheduleId}
+      AND check_in = 1 AND deleted_at IS NULL LIMIT 1`.pipe(Effect.map((rows) => rows[0]));
+
+export const removeSchedule = (
+  sql: SqlClient.SqlClient,
+  orgId: KinOrgId,
+  scheduleId: KinMemoryItemId | string,
+  now: number,
+) =>
+  sql`UPDATE kin_schedules SET covers = NULL,
+      deleted_at = CASE WHEN schedule_id = ${scheduleId} THEN COALESCE(deleted_at, ${now}) ELSE deleted_at END,
+      updated_at = ${now}
+    WHERE org_id = ${orgId} AND (schedule_id = ${scheduleId} OR covers = ${scheduleId})`;
 
 export interface NativeTask {
   readonly title: string;
@@ -210,13 +243,16 @@ const decodeModel = Schema.decodeUnknownEffect(Schema.fromJsonString(KinLead.fie
 const decodeUpsert = Schema.decodeUnknownEffect(ScheduledTaskUpsertInput);
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 
-export interface SaveInput {
+export interface SaveInput extends Partial<CheckInShape> {
   readonly orgId: KinOrgId;
   readonly agentId: KinAgentId;
   readonly scheduleId: KinMemoryItemId;
   /** True changes an existing schedule in place: same native task, same card. */
   readonly existing: boolean;
+  readonly expectedAgentId?: KinAgentId | undefined;
   readonly startPaused?: boolean | undefined;
+  /** Chat moves to another lane by creating a new row and retiring this one. */
+  readonly replaces?: KinMemoryItemId | undefined;
   readonly chatId: KinChatId;
   /** 'shared': set for the chat it was asked in, so it runs there (`sharedChatOf`). */
   readonly audience?: "shared" | undefined;
@@ -307,67 +343,116 @@ const make = Effect.gen(function* () {
     const inbox = yield* inboxThread(input.orgId, input.agentId, projectId, model).pipe(
       Effect.catch(failed("The schedule could not be saved.")),
     );
-    const existing = input.existing ? yield* readNativeTask(sql, taskId) : undefined;
-    // Unbound, plan mode and approval-required: if the sink were ever bypassed, a run is harmless.
-    const upsert = yield* decodeUpsert({
-      ...(existing === undefined
-        ? { commandId: commandIdOf(input.orgId, input.scheduleId) }
-        : { id: taskId, requireExisting: true }),
-      title: input.title,
-      prompt: input.prompt,
-      // A change keeps a pause set in the Scheduled tasks screen.
-      enabled:
-        existing === undefined
-          ? !input.startPaused
-          : input.resume === true || existing.enabled === 1,
-      schedule: {
-        type: "fixed_time",
-        timeOfDay: input.around === true ? windowStart(input.every.at) : input.every.at,
-        weekdays: input.every.days,
-      },
-      projectId,
-      threadId: null,
-      threadMode: "new_thread",
-      workspaceStrategy: { type: "root" },
-      modelSelection: model,
-      runtimeMode: "approval-required",
-      interactionMode: "plan",
-      createdBy: "system",
-      creationSource: "server",
-    }).pipe(Effect.catch(failed("The schedule could not be saved.")));
-    const hash = yield* promptSha256(input.prompt);
-    const keep = input.keepWording === true && existing !== undefined ? 1 : 0;
-    yield* tasks.upsert(upsert).pipe(Effect.catch(failed("The schedule could not be saved.")));
-    // After the task: a crash between leaves a task with no row, which the sink refuses.
-    yield* sql`INSERT INTO kin_schedules (task_id, org_id, schedule_id, agent_id, chat_id,
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const prior = yield* readSchedule(sql, input.orgId, input.scheduleId);
+        if (input.existing && (prior === undefined || prior.deletedAt !== null))
+          return yield* invalid("That schedule is gone.");
+        if (input.expectedAgentId !== undefined && prior?.agentId !== input.expectedAgentId)
+          return yield* invalid("The schedule changed. Read it again before saving.");
+        const replaced =
+          input.replaces === undefined
+            ? undefined
+            : yield* readSchedule(sql, input.orgId, input.replaces);
+        const moved = prior !== undefined && prior.agentId !== input.agentId;
+        if (replaced !== undefined && replaced.agentId !== input.agentId)
+          return yield* invalid("The schedule changed. Read it again before saving.");
+        const transferring = replaced?.agentId === input.agentId && replaced.deletedAt === null;
+        const covers =
+          moved || input.checkIn !== true
+            ? null
+            : input.covers !== undefined
+              ? input.covers
+              : transferring && replaced.checkIn === 1
+                ? replaced.covers
+                : prior?.covers;
+        if (covers != null && (input.covers !== undefined || transferring)) {
+          const target = yield* readSchedule(sql, input.orgId, covers);
+          const [conflict] = yield* sql`SELECT 1 FROM kin_schedules
+        WHERE org_id = ${input.orgId} AND check_in = 1 AND deleted_at IS NULL
+          AND (covers = ${input.scheduleId} OR (covers = ${covers}
+            AND schedule_id != ${input.scheduleId} AND schedule_id != ${replaced?.scheduleId ?? ""}))
+        LIMIT 1`;
+          if (
+            covers === input.scheduleId ||
+            covers === replaced?.scheduleId ||
+            target === undefined ||
+            target.deletedAt !== null ||
+            target.checkIn !== 1 ||
+            target.agentId !== input.agentId ||
+            target.covers !== null ||
+            conflict !== undefined ||
+            (yield* readNativeTask(sql, target.taskId)) === undefined
+          )
+            return yield* invalid("A check-in can cover one other check-in of the same agent.");
+        }
+        const existing = input.existing ? yield* readNativeTask(sql, taskId) : undefined;
+        // Unbound, plan mode and approval-required: if the sink were ever bypassed, a run is harmless.
+        const upsert = yield* decodeUpsert({
+          ...(existing === undefined
+            ? { commandId: commandIdOf(input.orgId, input.scheduleId) }
+            : { id: taskId, requireExisting: true }),
+          title: input.title,
+          prompt: input.prompt,
+          // A change keeps a pause set in the Scheduled tasks screen.
+          enabled:
+            existing === undefined
+              ? !input.startPaused
+              : input.resume === true || existing.enabled === 1,
+          schedule: {
+            type: "fixed_time",
+            timeOfDay: input.around === true ? windowStart(input.every.at) : input.every.at,
+            weekdays: input.every.days,
+          },
+          projectId,
+          threadId: null,
+          threadMode: "new_thread",
+          workspaceStrategy: { type: "root" },
+          modelSelection: model,
+          runtimeMode: "approval-required",
+          interactionMode: "plan",
+          createdBy: "system",
+          creationSource: "server",
+        }).pipe(Effect.catch(failed("The schedule could not be saved.")));
+        const hash = yield* promptSha256(input.prompt);
+        const keep = input.keepWording === true && existing !== undefined ? 1 : 0;
+        yield* tasks.upsert(upsert).pipe(Effect.catch(failed("The schedule could not be saved.")));
+        yield* sql`INSERT INTO kin_schedules (task_id, org_id, schedule_id, agent_id, chat_id,
         source_event, said_by, audience, content_sha256, inbox_thread_id, created_at, updated_at,
-        loose_at, check_in, owner_time_json)
+        loose_at, check_in, owner_time_json, brings, week_numbers, when_quiet, covers)
       VALUES (${taskId}, ${input.orgId}, ${input.scheduleId}, ${input.agentId}, ${input.chatId},
         ${input.sourceEvent}, ${input.saidBy}, ${input.audience ?? "owner_only"}, ${hash}, ${inbox}, ${input.now},
         ${input.now}, ${input.around === true ? input.every.at : null},
         ${input.checkIn === true ? 1 : 0},
-        ${input.ownerTime === undefined ? null : yield* encodeOwnerTime({ ...input.ownerTime, host: input.every })})
+        ${input.ownerTime === undefined ? null : yield* encodeOwnerTime({ ...input.ownerTime, host: input.every })},
+        ${input.brings ?? (transferring ? replaced.brings : DEFAULT_CHECK_IN_SHAPE.brings)},
+        ${input.weekNumbers === undefined ? (transferring ? replaced.weekNumbers : 0) : Number(input.weekNumbers)},
+        ${input.whenQuiet ?? (transferring ? replaced.whenQuiet : DEFAULT_CHECK_IN_SHAPE.whenQuiet)}, ${covers ?? null})
       ON CONFLICT (task_id) DO UPDATE SET agent_id = excluded.agent_id, chat_id = excluded.chat_id,
         pending_enabled = CASE WHEN ${input.resume === true ? 1 : 0} THEN NULL
           ELSE pending_enabled END,
         loose_at = excluded.loose_at, check_in = excluded.check_in,
         owner_time_json = excluded.owner_time_json,
+        brings = COALESCE(${input.brings ?? null}, brings),
+        week_numbers = COALESCE(${input.weekNumbers === undefined ? null : Number(input.weekNumbers)}, week_numbers),
+        when_quiet = COALESCE(${input.whenQuiet ?? null}, when_quiet),
+        covers = excluded.covers,
         source_event = excluded.source_event, said_by = excluded.said_by,
         audience = excluded.audience,
         content_sha256 = CASE WHEN ${keep} THEN content_sha256 ELSE excluded.content_sha256 END,
         inbox_thread_id = excluded.inbox_thread_id,
         asked_sha256 = CASE WHEN ${keep} THEN asked_sha256 ELSE NULL END,
-        updated_at = excluded.updated_at`.pipe(
-      Effect.catch((cause) =>
-        existing !== undefined
-          ? failed("The schedule could not be saved.")(cause)
-          : tasks
-              .delete({ id: taskId })
-              .pipe(
-                Effect.ignore,
-                Effect.andThen(failed("The schedule could not be saved.")(cause)),
-              ),
-      ),
+        updated_at = excluded.updated_at`.pipe(Effect.mapError(sqlError));
+        if (transferring) {
+          yield* sql`UPDATE kin_schedules SET covers = ${input.checkIn === true ? input.scheduleId : null}
+        WHERE org_id = ${input.orgId} AND covers = ${replaced.scheduleId}`;
+          yield* sql`UPDATE kin_schedules SET deleted_at = ${input.now}, covers = NULL, updated_at = ${input.now}
+        WHERE task_id = ${replaced.taskId}`;
+        }
+        if (moved || (prior?.checkIn === 1 && input.checkIn !== true))
+          yield* sql`UPDATE kin_schedules SET covers = NULL
+        WHERE org_id = ${input.orgId} AND covers = ${input.scheduleId}`;
+      }),
     );
   }, Effect.mapError(asChatError));
 
@@ -376,8 +461,7 @@ const make = Effect.gen(function* () {
     yield* tasks.delete({ id: taskId }).pipe(Effect.catch(failed("It could not be cancelled.")));
     const now = yield* Clock.currentTimeMillis;
     // A tombstone until the next tick closes the card and removes it.
-    yield* sql`UPDATE kin_schedules SET deleted_at = COALESCE(deleted_at, ${now}),
-      updated_at = ${now} WHERE task_id = ${taskId}`.pipe(Effect.mapError(sqlError));
+    yield* removeSchedule(sql, orgId, scheduleId, now).pipe(Effect.mapError(sqlError));
   }, Effect.mapError(asChatError));
 
   const applyTaps = Effect.fn("KinSchedules.applyTaps")(function* (orgId: KinOrgId) {

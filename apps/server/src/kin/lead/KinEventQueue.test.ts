@@ -152,7 +152,8 @@ const holdCheckIn = Effect.fn("test.holdCheckIn")(function* (page: {
 }) {
   const queue = yield* KinEventQueue.KinEventQueue;
   const sql = yield* SqlClient.SqlClient;
-  const scheduleId = page.dayEndsAt === undefined ? "checkin-morning" : "checkin-evening";
+  const scheduleId = "checkin-hold";
+  const brings = page.dayEndsAt === undefined ? "day_ahead" : "day_done";
   const pulse = {
     _tag: "pulse",
     orgId: "a",
@@ -166,7 +167,7 @@ const holdCheckIn = Effect.fn("test.holdCheckIn")(function* (page: {
       eventId: "checkin",
       dedupeKey: `checkin:${scheduleId}:2026-11-01`,
       factKeys: [],
-      checkIn: { scheduleId, title: "Check-in", what: "Look.", slot: "s" },
+      checkIn: { scheduleId, title: "Check-in", what: "Look.", slot: "s", brings },
     }),
     {
       notBefore: page.due,
@@ -673,12 +674,12 @@ describe("KinEventQueue", () => {
   );
 
   it.effect.each([
-    { scheduleId: "checkin-morning", pause: false },
-    { scheduleId: "checkin-evening", pause: false },
-    { scheduleId: "checkin-morning", pause: true },
+    { scheduleId: "checkin-dispatch", brings: "day_ahead", pause: false },
+    { scheduleId: "checkin-close", brings: "day_done", pause: false },
+    { scheduleId: "checkin-stock", figures: true, pause: true },
   ])(
     "the $scheduleId page is a turn of its own in a quiet chat (pause enabled: $pause)",
-    ({ scheduleId, pause }) =>
+    ({ scheduleId, brings, figures, pause }) =>
       Effect.gen(function* () {
         yield* seed();
         const queue = yield* KinEventQueue.KinEventQueue;
@@ -697,7 +698,14 @@ describe("KinEventQueue", () => {
             dedupeKey: `checkin:${scheduleId}:2026-11-09`,
             provenance: { _tag: "system" },
             factKeys: [],
-            checkIn: { scheduleId, title: "Check-in", what: "Look.", slot: "s" },
+            checkIn: {
+              scheduleId,
+              title: "Check-in",
+              what: "Look.",
+              slot: "s",
+              ...(brings === undefined ? {} : { brings }),
+              ...(figures === undefined ? {} : { figures }),
+            },
           }),
           pause ? { checkInPause: { until: 60 * 60_000 } } : undefined,
         );
@@ -754,6 +762,7 @@ describe("KinEventQueue", () => {
               factKeys: [],
               checkIn: {
                 scheduleId: "checkin-evening",
+                brings: "day_done",
                 title: "Evening",
                 what: "Sum up.",
                 slot: "s",
@@ -812,6 +821,7 @@ describe("KinEventQueue", () => {
       const dayEndsAt = Date.UTC(2026, 10, 2, 5) - 1;
       const due = evening ? Date.UTC(2026, 10, 2, 4, 55) : 15 * MINUTE;
       const scheduleId = evening ? "checkin-evening" : "checkin-morning";
+      const brings = evening ? "day_done" : "day_ahead";
       yield* TestClock.setTime(due - 10 * MINUTE);
       const talk = Effect.fn("test.talk")(function* (id: string) {
         yield* stored(id, "chat-lead-a");
@@ -836,7 +846,7 @@ describe("KinEventQueue", () => {
           eventId: "checkin",
           dedupeKey: `checkin:${scheduleId}:2026-11-01`,
           factKeys: [],
-          checkIn: { scheduleId, title: "Check-in", what: "Look.", slot: "s" },
+          checkIn: { scheduleId, title: "Check-in", what: "Look.", slot: "s", brings },
         }),
         {
           notBefore: due,
@@ -1234,7 +1244,13 @@ describe("KinEventQueue", () => {
             dedupeKey: "checkin:checkin-morning:2026-11-09",
             provenance: { _tag: "system" },
             factKeys: [],
-            checkIn: { scheduleId: "checkin-morning", title: "Morning", what: "Look.", slot: "s" },
+            checkIn: {
+              scheduleId: "checkin-morning",
+              title: "Morning",
+              what: "Look.",
+              slot: "s",
+              brings: "day_ahead",
+            },
           }),
           { checkInPause: { until: 60 * MINUTE } },
         );

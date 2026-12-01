@@ -265,9 +265,9 @@ const kinBannerTitle = (
  * The check-in of the turn that wrote message `m`, by its own wake-up or the author's turn it was
  * written in, so a banner sent after that turn ended still names it.
  */
-const CHECK_IN_OF_MESSAGE = `(SELECT json_extract(e.json, '$.checkIn.scheduleId') FROM kin_events e
+const CHECK_IN_OF_MESSAGE = `(SELECT COALESCE(json_extract(e.json, '$.checkIn.title'), '') FROM kin_events e
   WHERE e.org_id = m.org_id AND e.tag = 'pulse'
-    AND json_extract(e.json, '$.checkIn.scheduleId') IS NOT NULL
+    AND json_extract(e.json, '$.checkIn') IS NOT NULL
     AND e.wakeup_id = COALESCE(m.source_wakeup_id, (SELECT k.wakeup_id FROM kin_wakeups k
       WHERE k.org_id = m.org_id AND k.agent_id = m.author_agent_id
         AND strftime('%Y-%m-%dT%H:%M:%fZ', k.started_at / 1000.0, 'unixepoch') <= m.created_at
@@ -278,19 +278,13 @@ const CHECK_IN_OF_MESSAGE = `(SELECT json_extract(e.json, '$.checkIn.scheduleId'
 
 /** What a brief is called on its banner: its check-in's name, else its hour's. */
 const kinBriefKind = (checkIn: string | null, greeting: string) =>
-  checkIn === "checkin-weekly"
-    ? "Weekly brief"
-    : checkIn === "checkin-morning"
+  checkIn !== null
+    ? checkIn.trim() || "Check-in"
+    : greeting === "Good morning"
       ? "Morning brief"
-      : checkIn === "checkin-evening"
-        ? "Evening summary"
-        : checkIn !== null
-          ? "Check-in"
-          : greeting === "Good morning"
-            ? "Morning brief"
-            : greeting === "Good afternoon"
-              ? "Check-in"
-              : "Evening summary";
+      : greeting === "Good afternoon"
+        ? "Check-in"
+        : "Evening summary";
 
 /** What a card is called on its banner: what it asks of the reader. */
 const kinCardKind = (

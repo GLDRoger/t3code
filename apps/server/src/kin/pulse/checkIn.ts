@@ -27,6 +27,8 @@ import {
   readNativeTask,
   readSchedule,
   timeOnDayOf,
+  type CheckInShape,
+  type KinSchedule,
 } from "../triggers/kinSchedules.ts";
 import { dayIn } from "../work/money.ts";
 import { endOfDay, ownerZone, startOfDay } from "../work/recordRows.ts";
@@ -60,26 +62,18 @@ const decodeLines = Schema.decodeUnknownOption(
 );
 const OUTSIDE_CAP = 60;
 
-const MORNING = "checkin-morning";
-const WEEKLY = "checkin-weekly";
-const EVENING = "checkin-evening";
 const CONVERSATION_HOLD_CAP_MS = 60 * MINUTE_MS;
 const WEEKDAYS = [1, 2, 3, 4, 5];
 const decodeHours = Schema.decodeUnknownOption(Schema.fromJsonString(KinWorkHours));
 
-/**
- * Whether the weekly brief is set to come on the company's day `day`, near `at`. Its days are the
- * host's, so its slot on the host day before or after may be the one that lands on `day`.
- */
-const weeklyDue = Effect.fn("KinPulse.weeklyDue")(function* (
-  orgId: KinOrgId,
+/** The coverer's host slot may be on either side of the company's day boundary. */
+const coverDue = Effect.fn("KinPulse.coverDue")(function* (
+  row: KinSchedule,
   day: string,
   at: number,
   zones: { readonly host: string; readonly company: string },
 ) {
   const sql = yield* SqlClient.SqlClient;
-  const row = yield* readSchedule(sql, orgId, WEEKLY);
-  if (row === undefined || row.deletedAt !== null || row.checkIn !== 1) return false;
   const task = yield* readNativeTask(sql, row.taskId);
   if (task === undefined || (row.pendingEnabled ?? task.enabled) !== 1) return false;
   const every = everyOf(task, row.looseAt);
@@ -93,47 +87,50 @@ const weeklyDue = Effect.fn("KinPulse.weeklyDue")(function* (
   });
 });
 
-/** A pulse event of this check-in on the company's day `day`, as the fold reads one. */
-const briefOn = (sql: SqlClient.SqlClient, orgId: KinOrgId, scheduleId: string, day: string) =>
-  sql`SELECT 1 FROM kin_events WHERE org_id = ${orgId} AND tag = 'pulse'
+const briefOn = (
+  sql: SqlClient.SqlClient,
+  lane: { readonly orgId: KinOrgId; readonly agentId: KinAgentId },
+  scheduleId: KinMemoryItemId,
+  day: string,
+  covers?: KinMemoryItemId,
+  slot?: string,
+) =>
+  sql<{ title: string }>`SELECT json_extract(json, '$.checkIn.title') AS title FROM kin_events
+    WHERE org_id = ${lane.orgId} AND agent_id = ${lane.agentId} AND tag = 'pulse'
     AND json_extract(json, '$.checkIn.scheduleId') = ${scheduleId} AND state != 'failed'
-    AND json_extract(json, '$.checkIn.day') = ${day}
-    AND (${scheduleId} = ${WEEKLY} OR json_extract(json, '$.checkIn.figures') = 1)
+    AND (json_extract(json, '$.checkIn.day') = ${day}
+      OR (json_extract(json, '$.checkIn.day') IS NULL
+        AND dedupe_key = ${slot === undefined ? null : `checkin:${scheduleId}:${slot}`}))
+    AND (${covers ?? null} IS NULL OR json_extract(json, '$.checkIn.covers') = ${covers ?? null})
     ORDER BY event_id LIMIT 1`;
 
-/**
- * Which brief covers this morning or weekly brief today in the company's zone: set for today, its
- * slot passed, it sent nothing of its own and the other one came (the fold in `queueCheckIn`).
- */
+/** Its slot passed and the other check-in came instead, in the company's zone. */
 export const coveredToday = Effect.fn("KinPulse.coveredToday")(function* (input: {
-  readonly orgId: KinOrgId;
-  readonly scheduleId: string;
-  /** Its days on the company's clock. */
+  readonly row: KinSchedule;
+  readonly peer: KinSchedule;
   readonly days: ReadonlyArray<number>;
   readonly on: boolean;
   readonly nextRunAt: string | null;
   readonly zone: string;
   readonly now: number;
 }) {
-  const { orgId, zone, now } = input;
-  if (!input.on || (input.scheduleId !== MORNING && input.scheduleId !== WEEKLY)) return undefined;
+  const { row, peer, zone, now } = input;
+  if (!input.on) return undefined;
   const day = dayIn(now, zone);
   const weekDay = DateTime.toParts(DateTime.makeZonedUnsafe(now, { timeZone: zone })).weekDay;
   const next = input.nextRunAt === null ? Number.NaN : Date.parse(input.nextRunAt);
   if (!input.days.includes(weekDay) || !(next > now) || dayIn(next, zone) <= day) return undefined;
   const sql = yield* SqlClient.SqlClient;
-  // Its own event: with or without figures, a brief it sent today.
-  const [own] = yield* sql`SELECT 1 FROM kin_events WHERE org_id = ${orgId} AND tag = 'pulse'
-    AND json_extract(json, '$.checkIn.scheduleId') = ${input.scheduleId} AND state != 'failed'
-    AND json_extract(json, '$.checkIn.day') = ${day} ORDER BY event_id LIMIT 1`;
+  const [own] = yield* briefOn(sql, row, row.scheduleId, day);
   if (own !== undefined) return undefined;
-  const other = input.scheduleId === MORNING ? WEEKLY : MORNING;
-  const [first] = yield* briefOn(sql, orgId, other, day);
-  return first === undefined
-    ? undefined
-    : other === WEEKLY
-      ? ("weekly" as const)
-      : ("morning" as const);
+  const [first] = yield* briefOn(
+    sql,
+    row,
+    peer.scheduleId,
+    day,
+    row.covers === peer.scheduleId ? row.scheduleId : undefined,
+  );
+  return first === undefined ? undefined : { scheduleId: peer.scheduleId, title: first.title };
 });
 
 const hasDueToday = Effect.fn("KinPulse.checkInDueToday")(function* (
@@ -165,6 +162,8 @@ export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
   readonly orgId: KinOrgId;
   readonly agentId: KinAgentId;
   readonly scheduleId: KinMemoryItemId;
+  readonly shape: CheckInShape;
+  readonly coverer?: KinSchedule | undefined;
   readonly title: string;
   readonly what: string;
   /** When the native task's run started: the window's start when on time, or a catch-up. */
@@ -180,7 +179,7 @@ export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
   readonly sumUp?: boolean;
 }) {
   const queue = yield* KinEventQueue.KinEventQueue;
-  const { orgId, at } = input;
+  const { orgId, at, shape, coverer } = input;
   // Only open facts: one in hand or set aside is not news, and comes back as news when it ends.
   const read = yield* KinPulse.read({ orgId, at, viewer: { _tag: "owner" }, limit: 200 });
   const facts = read.facts;
@@ -200,15 +199,16 @@ export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
         )
       : undefined;
   const day = input.manualId === undefined ? dayIn(minute ?? at, company) : undefined;
-  const page = day !== undefined && (input.scheduleId === MORNING || input.scheduleId === WEEKLY);
-  if (page) {
-    const other = input.scheduleId === MORNING ? WEEKLY : MORNING;
-    const [first] = yield* sql`SELECT 1 FROM kin_events WHERE org_id = ${orgId} AND tag = 'pulse'
-      AND json_extract(json, '$.checkIn.scheduleId') = ${other} AND state != 'failed'
-      AND (json_extract(json, '$.checkIn.day') = ${day}
-        OR (json_extract(json, '$.checkIn.day') IS NULL AND dedupe_key = ${`checkin:${other}:${slot}`}))
-      AND (${other} = ${WEEKLY} OR json_extract(json, '$.checkIn.figures') = 1)
-      ORDER BY event_id LIMIT 1`;
+  const other = coverer?.scheduleId ?? shape.covers;
+  if (day !== undefined && other !== null) {
+    const [first] = yield* briefOn(
+      sql,
+      input,
+      other,
+      day,
+      coverer === undefined ? input.scheduleId : undefined,
+      slot,
+    );
     if (first !== undefined) return { _tag: "folded", into: other } as const;
   }
   // The same slot fired again, as after a restart: its stored event and minute stand.
@@ -298,7 +298,7 @@ export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
   );
   // An imported deal's facts wait for the next morning's page: an import is not news by itself.
   const imported =
-    input.scheduleId === MORNING || input.manualId !== undefined
+    shape.brings === "day_ahead" || input.manualId !== undefined
       ? new Set<string>()
       : yield* importedSince(orgId, fresh, startOfDay(dayIn(at, company), company));
   const tell = fresh.filter(
@@ -310,20 +310,19 @@ export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
     tell.length === 0 &&
     sent.length === 0 &&
     left.length === 0 &&
-    input.scheduleId !== WEEKLY &&
+    shape.whenQuiet !== "send" &&
     (yield* openDeclines(declines)).length === 0
   ) {
     const weekDay = DateTime.toParts(
       DateTime.makeZonedUnsafe(minute ?? at, { timeZone: company }),
     ).weekDay;
-    const workingMorning =
-      input.scheduleId === MORNING &&
+    const workingDay =
+      shape.whenQuiet === "skip_days_off" &&
       (Option.getOrUndefined(decodeHours(agent.hours))?.days ?? WEEKDAYS).includes(weekDay);
-    const manualBrief =
-      day === undefined && (input.scheduleId === MORNING || input.scheduleId === EVENING);
-    if (!workingMorning && !manualBrief) {
+    const manualBrief = day === undefined && shape.brings !== "news";
+    if (!workingDay && !manualBrief) {
       const due =
-        day !== undefined && (input.scheduleId === MORNING || input.scheduleId === EVENING)
+        day !== undefined && shape.brings !== "news"
           ? yield* hasDueToday(orgId, day, company)
           : false;
       if (!due && input.sumUp !== true) return { _tag: "nothing_new" } as const;
@@ -337,17 +336,19 @@ export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
   const notBefore = quietUntil ?? minute;
   // The evening summary sums up its own day; held past it, it isn't sent.
   if (
-    input.scheduleId === EVENING &&
+    shape.brings === "day_done" &&
     day !== undefined &&
     notBefore !== undefined &&
     dayIn(notBefore, company) !== day
   )
     return { _tag: "past_its_day" } as const;
-  const figures =
-    input.scheduleId === WEEKLY ||
-    (input.scheduleId === MORNING &&
-      day !== undefined &&
-      (yield* weeklyDue(orgId, day, minute ?? at, { host: input.zone, company })));
+  const covers =
+    coverer !== undefined &&
+    day !== undefined &&
+    (yield* coverDue(coverer, day, minute ?? at, { host: input.zone, company }))
+      ? coverer
+      : undefined;
+  const figures = shape.weekNumbers || covers?.weekNumbers === 1;
   const queued = yield* sql.withTransaction(
     queue
       .enqueue(
@@ -365,6 +366,8 @@ export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
             title: input.title.slice(0, 200),
             what: input.what.slice(0, 2000),
             slot: slot.slice(0, 200),
+            brings: shape.brings,
+            ...(covers === undefined ? {} : { covers: covers.scheduleId }),
             ...(figures ? { figures: true } : {}),
             ...(day === undefined ? {} : { day }),
           },
@@ -379,7 +382,7 @@ export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
                 // From when it first comes due: its minute, or the end of the quiet hours it waits out.
                 checkInPause: {
                   until: (notBefore ?? at) + CONVERSATION_HOLD_CAP_MS,
-                  ...(input.scheduleId === EVENING ? { dayEndsAt: endOfDay(day, company) } : {}),
+                  ...(shape.brings === "day_done" ? { dayEndsAt: endOfDay(day, company) } : {}),
                 },
               }),
         },

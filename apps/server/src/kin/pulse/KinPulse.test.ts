@@ -3640,7 +3640,9 @@ describe("KinPulse", () => {
             title: "Check-in",
             what: "Look over the week.",
             slot: "2026-11-16",
-            ...(scheduleId === "checkin-morning-figures" ? { figures: true } : {}),
+            ...(scheduleId === "checkin-morning-figures" || scheduleId === "checkin-weekly"
+              ? { figures: true }
+              : {}),
           },
         });
       assert.isTrue(wantsWeekly([checkIn("checkin-weekly")]));

@@ -4277,11 +4277,16 @@ const ROUTING_FIELDS = new Set([
   "arrivalId",
 ]);
 /** An event without the routing fields the server already acted on. */
-const eventFacts = (event: KinEvent) => ({
-  event: event.eventId,
-  type: event._tag,
-  ...Object.fromEntries(Object.entries(event).filter(([field]) => !ROUTING_FIELDS.has(field))),
-});
+const eventFacts = (event: KinEvent) => {
+  const facts = Object.fromEntries(
+    Object.entries(event).filter(([field]) => !ROUTING_FIELDS.has(field)),
+  );
+  if (event._tag === "pulse" && event.checkIn !== undefined) {
+    const { brings: _brings, covers: _covers, ...checkIn } = event.checkIn;
+    facts.checkIn = checkIn;
+  }
+  return { event: event.eventId, type: event._tag, ...facts };
+};
 
 /** `PROMPT_HEADINGS.unread`'s body: the rule, then each message, newest first. */
 const unreadLines = (

@@ -3,7 +3,7 @@ import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { expect } from "vite-plus/test";
 
-import { isPersonTag, startedBy, TRIGGER_TAGS, voiceFor } from "./turnVoice.ts";
+import { isPersonTag, startedBy, TRIGGER_TAGS, triggerWords, voiceFor } from "./turnVoice.ts";
 
 it.effect("decides every Kin event tag exactly once", () =>
   Effect.sync(() => {
@@ -25,5 +25,17 @@ it.effect.each([
     expect(voiceFor({ tags, sendOnly: DEFAULT_SERVER_SETTINGS.kinTriggerSendOnly })).toBe(
       started === "person" ? "text" : "send",
     );
+  }),
+);
+
+it.effect.each([
+  { title: "Morning check-in", words: "the morning check-in" },
+  { title: "Stock\ncheck", words: "the stock check" },
+  { title: "Check-in", words: "a check-in" },
+  { title: "", words: "a check-in" },
+])("names the check-in that started the turn: $title", ({ title, words }) =>
+  Effect.sync(() => {
+    const checkIn = { scheduleId: "checkin-stock", title };
+    expect(triggerWords([{ _tag: "pulse", checkIn }])).toBe(words);
   }),
 );

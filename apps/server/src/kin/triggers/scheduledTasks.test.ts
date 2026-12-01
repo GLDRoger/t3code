@@ -905,6 +905,15 @@ const legacyCheckIn = Effect.fn("test.legacyCheckIn")(function* (
     every: onHostClock(at, days, "Asia/Kolkata", KinSchedules.hostTimeZone(), now),
     around: true,
     checkIn: true,
+    ...(kind === "morning" ? ({ brings: "day_ahead", whenQuiet: "skip_days_off" } as const) : {}),
+    ...(kind === "evening" ? ({ brings: "day_done" } as const) : {}),
+    ...(kind === "weekly"
+      ? ({
+          weekNumbers: true,
+          whenQuiet: "send",
+          covers: KinMemoryItemId.make("checkin-morning"),
+        } as const)
+      : {}),
     now,
   });
 });
@@ -1001,6 +1010,73 @@ it.effect(
       assert.equal(notTheirs._tag, "KinChatError");
       assert.isFalse(yield* weeklyPipelineOf(orgId));
     }).pipe(Effect.provide(Layer.merge(layer, identity)));
+  },
+);
+
+it.effect(
+  "a covered card names the check-in that came instead; a retired agent pauses once",
+  () => {
+    const { layer, workers } = harness();
+    return Effect.gen(function* () {
+      yield* nativeSetup();
+      const sql = yield* SqlClient.SqlClient;
+      const drain = (yield* ScheduledTasks.KinScheduledTasks).drain(orgId);
+      yield* drain;
+      yield* sql`UPDATE kin_schedules SET check_in = 1, when_quiet = 'send'
+      WHERE org_id = ${orgId} AND schedule_id = ${scheduleId}`;
+      const schedules = yield* KinSchedules.KinSchedules;
+      const coverer = KinMemoryItemId.make("checkin-stock");
+      const start = yield* Clock.currentTimeMillis;
+      yield* schedules.save({
+        orgId,
+        agentId: KinAgentId.make("lead-a"),
+        chatId: KinChatId.make("chat-a"),
+        scheduleId: coverer,
+        existing: false,
+        checkIn: true,
+        sourceEvent: "set-event",
+        saidBy: owner.personId,
+        title: "Stock check",
+        prompt: "Check stock.",
+        whenQuiet: "send",
+        every: { at: "08:00", days: [1, 2, 3, 4, 5] },
+        covers: scheduleId,
+        now: start,
+      });
+      const nativeCoverer = KinSchedules.scheduleTaskId(orgId, coverer);
+      const first = (yield* KinSchedules.readNativeTask(sql, nativeCoverer))!;
+      const later = (yield* KinSchedules.readNativeTask(sql, taskId))!;
+      yield* TestClock.setTime(Date.parse(first.nextRunAt!));
+      yield* workers.get("scheduled-tasks")!;
+      yield* drain;
+      yield* TestClock.setTime(Date.parse(later.nextRunAt!));
+      yield* workers.get("scheduled-tasks")!;
+      yield* drain;
+      assert.include((yield* nativeCard()).state.lastRun, {
+        status: "skipped",
+        note: "Covered today by Stock check.",
+      });
+      const next = (yield* KinSchedules.readNativeTask(sql, taskId))!;
+      yield* sql`UPDATE kin_agents SET retired_at = '2026-11-10T00:00:00.000Z'
+      WHERE org_id = ${orgId} AND agent_id = 'lead-a'`;
+      yield* TestClock.setTime(Date.parse(next.nextRunAt!));
+      yield* workers.get("scheduled-tasks")!;
+      yield* drain;
+      assert.include((yield* nativeCard()).state.lastRun, {
+        status: "skipped",
+        note: "there is no agent to run it.",
+      });
+      assert.strictEqual(
+        (yield* KinSchedules.readSchedule(sql, orgId, scheduleId))?.pendingEnabled,
+        0,
+      );
+      yield* drain;
+      assert.strictEqual((yield* KinSchedules.readNativeTask(sql, taskId))?.enabled, 0);
+      assert.strictEqual(
+        (yield* KinSchedules.readSchedule(sql, orgId, scheduleId))?.pendingEnabled,
+        null,
+      );
+    }).pipe(Effect.provide(layer));
   },
 );
 
@@ -1198,13 +1274,59 @@ it.effect(
       }
       yield* drain;
       assert.deepStrictEqual((yield* CheckIns.briefs(people, orgId)).briefs, [
-        { kind: "morning", at: "09:30", days: [0, 1, 2, 3, 4, 5, 6], around: true, on: true },
-        { kind: "afternoon", at: "15:30", days: weekdays, around: true, on: true },
-        { kind: "evening", at: "18:30", days: weekdays, around: true, on: true },
+        {
+          kind: "morning",
+          scheduleId: KinMemoryItemId.make("checkin-morning"),
+          title: "Morning check-in",
+          at: "09:30",
+          days: [0, 1, 2, 3, 4, 5, 6],
+          around: true,
+          on: true,
+        },
+        {
+          kind: "afternoon",
+          scheduleId: KinMemoryItemId.make("checkin-afternoon"),
+          title: "Afternoon check-in",
+          at: "15:30",
+          days: weekdays,
+          around: true,
+          on: true,
+        },
+        {
+          kind: "evening",
+          scheduleId: KinMemoryItemId.make("checkin-evening"),
+          title: "Evening summary",
+          at: "18:30",
+          days: weekdays,
+          around: true,
+          on: true,
+        },
       ]);
 
+      const summary = KinMemoryItemId.make("checkin-dispatch-close");
+      const former = KinMemoryItemId.make("checkin-evening");
+      const schedulesForSummary = yield* KinSchedules.KinSchedules;
+      const oldSummary = (yield* KinSchedules.readSchedule(sql, orgId, former))!;
+      const oldTask = (yield* KinSchedules.readNativeTask(sql, oldSummary.taskId))!;
+      yield* schedulesForSummary.save({
+        orgId,
+        agentId: oldSummary.agentId,
+        chatId: oldSummary.chatId,
+        scheduleId: summary,
+        replaces: former,
+        existing: false,
+        checkIn: true,
+        sourceEvent: oldSummary.sourceEvent,
+        saidBy: oldSummary.saidBy,
+        title: oldTask.title,
+        prompt: oldTask.prompt,
+        around: true,
+        every: KinSchedules.everyOf(oldTask, oldSummary.looseAt)!,
+        now: yield* Clock.currentTimeMillis,
+      });
+      yield* drain;
       const summaries = sql<{ key: string }>`SELECT dedupe_key AS key FROM kin_events
-        WHERE org_id = ${orgId} AND tag = 'pulse' AND dedupe_key LIKE 'checkin:checkin-evening:%'
+        WHERE org_id = ${orgId} AND tag = 'pulse' AND dedupe_key LIKE ${`checkin:${summary}:%`}
         ORDER BY queued_at`;
       yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, built_in, created_at)
         VALUES (${orgId}, 'work', 'Work', 'W', 1, 0) ON CONFLICT DO NOTHING`;

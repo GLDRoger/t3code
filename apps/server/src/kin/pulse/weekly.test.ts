@@ -1,6 +1,8 @@
+import { KinEvent } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import { weeklyFigures } from "./weekly.ts";
+import { isEveningCheckIn, isMorningCheckIn, wantsWeekly, weeklyFigures } from "./weekly.ts";
 import {
   coOwnerChat,
   measureLayer,
@@ -11,6 +13,8 @@ import {
   seedCompany,
   seedMeasuredWeek,
 } from "./weekMeasure.testkit.ts";
+
+const decodeEvent = Schema.decodeUnknownSync(KinEvent);
 
 it.effect("shows the measure to owners and co-owners only, and only for a nonempty week", () =>
   Effect.gen(function* () {
@@ -30,4 +34,35 @@ it.effect("shows the measure to owners and co-owners only, and only for a nonemp
     assert.include(yield* figures(coOwnerChat), expected);
     assert.notInclude(yield* figures(memberChat), "How Kin did:");
   }).pipe(Effect.provide(measureLayer)),
+);
+
+it.effect.each([
+  { shape: { brings: "day_ahead" }, morning: true, evening: false, weekly: false },
+  { shape: { brings: "day_done" }, morning: false, evening: true, weekly: false },
+  { shape: { figures: true }, morning: false, evening: false, weekly: true },
+])(
+  "uses the check-in event's choices for its brief sections",
+  ({ shape, morning, evening, weekly }) =>
+    Effect.sync(() => {
+      const event = decodeEvent({
+        _tag: "pulse",
+        eventId: "pulse-stock",
+        orgId,
+        agentId: "lead",
+        receivedAt: "2026-11-09T09:00:00.000Z",
+        dedupeKey: null,
+        provenance: { _tag: "system" },
+        factKeys: [],
+        checkIn: {
+          scheduleId: "checkin-stock",
+          title: "Stock check",
+          what: "",
+          slot: "",
+          ...shape,
+        },
+      });
+      assert.strictEqual(isMorningCheckIn(event), morning);
+      assert.strictEqual(isEveningCheckIn(event), evening);
+      assert.strictEqual(wantsWeekly([event]), weekly);
+    }),
 );

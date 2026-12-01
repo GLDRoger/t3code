@@ -15,6 +15,7 @@ const EVERY_DAY = [0, 1, 2, 3, 4, 5, 6];
 const CHECK_IN_SEEDS = [
   {
     slug: "morning",
+    shape: { brings: "day_ahead", weekNumbers: false, whenQuiet: "skip_days_off", covers: null },
     title: "Morning check-in",
     at: "09:30",
     days: EVERY_DAY,
@@ -22,6 +23,7 @@ const CHECK_IN_SEEDS = [
   },
   {
     slug: "afternoon",
+    shape: { brings: "news", weekNumbers: false, whenQuiet: "skip", covers: null },
     title: "Afternoon check-in",
     at: "15:30",
     days: WEEKDAYS,
@@ -29,6 +31,12 @@ const CHECK_IN_SEEDS = [
   },
   {
     slug: "weekly",
+    shape: {
+      brings: "news",
+      weekNumbers: true,
+      whenQuiet: "send",
+      covers: KinMemoryItemId.make("checkin-morning"),
+    },
     title: "Weekly brief",
     at: "09:00",
     days: [1],
@@ -36,16 +44,13 @@ const CHECK_IN_SEEDS = [
   },
   {
     slug: "evening",
+    shape: { brings: "day_done", weekNumbers: false, whenQuiet: "skip", covers: null },
     title: "Evening summary",
     at: "18:30",
     days: WEEKDAYS,
     what: "Evening summary: tell the owner what got done today, what moved and what is still open and carries to tomorrow.",
   },
 ] as const;
-
-/** The seeded check-ins a person sets in Settings as their briefs, by `checkin-<slug>`. */
-export const BRIEF_SLUGS = ["morning", "afternoon", "evening"] as const;
-export type BriefSlug = (typeof BRIEF_SLUGS)[number];
 
 const offsetMinutes = (zone: string, at: number) =>
   DateTime.zonedOffset(DateTime.makeZonedUnsafe(at, { timeZone: zone })) / 60_000;
@@ -147,6 +152,7 @@ export const followOwnerZone = Effect.fn("KinPulse.followOwnerZone")(function* (
       agentId: row.agentId,
       scheduleId: row.scheduleId,
       existing: true,
+      expectedAgentId: row.agentId,
       chatId: row.chatId,
       sourceEvent: row.sourceEvent,
       saidBy: row.saidBy,
@@ -176,6 +182,7 @@ export const followOwnerZone = Effect.fn("KinPulse.followOwnerZone")(function* (
       agentId: row.agentId,
       scheduleId: row.scheduleId,
       existing: true,
+      expectedAgentId: row.agentId,
       chatId: row.chatId,
       sourceEvent: row.sourceEvent,
       saidBy: row.saidBy,
@@ -213,6 +220,14 @@ export const seedCheckIns = Effect.fn("KinPulse.seedCheckIns")(function* (
   for (const seed of CHECK_IN_SEEDS) {
     const scheduleId = KinMemoryItemId.make(`checkin-${seed.slug}`);
     if ((yield* KinSchedules.readSchedule(sql, orgId, scheduleId)) !== undefined) continue;
+    const target =
+      seed.shape.covers === null
+        ? undefined
+        : yield* KinSchedules.readSchedule(sql, orgId, seed.shape.covers);
+    const covers =
+      target?.agentId === chief.agentId && target.deletedAt === null && target.checkIn === 1
+        ? target.scheduleId
+        : null;
     yield* schedules.save({
       orgId,
       agentId: KinAgentId.make(chief.agentId),
@@ -227,6 +242,8 @@ export const seedCheckIns = Effect.fn("KinPulse.seedCheckIns")(function* (
       every: onHostClock(seed.at, seed.days, zone, KinSchedules.hostTimeZone(), now),
       around: true,
       checkIn: true,
+      ...seed.shape,
+      covers,
       now,
     });
   }

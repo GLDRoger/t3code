@@ -222,11 +222,25 @@ const source = (lines: ReadonlyArray<KinPulseOutsideLine>): OutsideSource => ({
 });
 const nothingOutside: OutsideRead = { lines: [], seen: [] };
 
+const shapeOf = (scheduleId: string): KinSchedules.CheckInShape => ({
+  ...KinSchedules.DEFAULT_CHECK_IN_SHAPE,
+  ...(scheduleId === "checkin-morning" ? { brings: "day_ahead", whenQuiet: "skip_days_off" } : {}),
+  ...(scheduleId === "checkin-evening" ? { brings: "day_done" } : {}),
+  ...(scheduleId === "checkin-weekly"
+    ? {
+        weekNumbers: true,
+        whenQuiet: "send",
+        covers: KinMemoryItemId.make("checkin-morning"),
+      }
+    : {}),
+});
+
 const checkIn = (dueAt: number, outside: OutsideRead = nothingOutside, at = dueAt) =>
   queueCheckIn({
     orgId,
     agentId: chief,
     scheduleId: afternoon,
+    shape: shapeOf(afternoon),
     title: "Afternoon check-in",
     what: "Afternoon check-in.",
     dueAt,
@@ -493,6 +507,120 @@ const scheduleRow = Effect.fn("test.scheduleRow")(function* (row: {
 });
 
 describe("pulse check-ins", () => {
+  it.effect("chooses whether to send and what to bring without using the schedule id", () =>
+    Effect.gen(function* () {
+      yield* seed;
+      const run = (
+        scheduleId: string,
+        at: number,
+        shape: {
+          brings: "news" | "day_ahead" | "day_done";
+          weekNumbers: boolean;
+          whenQuiet: "skip" | "skip_days_off" | "send";
+          covers: null;
+        },
+        manualId?: string,
+      ) =>
+        queueCheckIn({
+          orgId,
+          agentId: chief,
+          scheduleId: KinMemoryItemId.make(scheduleId),
+          title: "Stock check",
+          what: "Check stock.",
+          dueAt: at,
+          looseAt: null,
+          zone: "UTC",
+          at,
+          outside: nothingOutside,
+          shape,
+          manualId,
+        });
+      const news = { brings: "news", whenQuiet: "skip", weekNumbers: false, covers: null } as const;
+      const ahead = { ...news, brings: "day_ahead", whenQuiet: "skip_days_off" } as const;
+      const monday = MONDAY + 9 * HOUR;
+      const saturday = monday + 5 * DAY;
+      assert.strictEqual((yield* run("checkin-test-a", monday, ahead))._tag, "queued");
+      assert.strictEqual((yield* run("checkin-test-a", saturday, ahead))._tag, "nothing_new");
+      assert.strictEqual((yield* run("checkin-weekly", monday, news))._tag, "nothing_new");
+      assert.strictEqual(
+        (yield* run("checkin-test-b", monday, { ...news, whenQuiet: "send" }))._tag,
+        "queued",
+      );
+      assert.strictEqual((yield* run("checkin-test-a", saturday, ahead, "manual"))._tag, "queued");
+      yield* record({
+        key: "W-9",
+        list: "work",
+        title: "Stock delivery",
+        dueAt: saturday + HOUR,
+        state: "doing",
+      });
+      assert.strictEqual((yield* run("checkin-test-a", saturday, ahead))._tag, "queued");
+      yield* companyClock("UTC", '{"from":"22:00","to":"08:00"}');
+      const done = { ...news, brings: "day_done", whenQuiet: "send" } as const;
+      assert.strictEqual(
+        (yield* run("checkin-test-done", MONDAY + 23 * HOUR, done))._tag,
+        "past_its_day",
+      );
+      assert.strictEqual(
+        (yield* run("checkin-test-done", MONDAY + 19 * HOUR, done))._tag,
+        "queued",
+      );
+      const sql = yield* SqlClient.SqlClient;
+      assert.deepStrictEqual(
+        yield* sql`SELECT json_extract(json, '$._checkInPause.dayEndsAt') AS at FROM kin_events
+        WHERE dedupe_key = 'checkin:checkin-test-done:2026-11-16'`,
+        [{ at: MONDAY + DAY - 1 }],
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("two custom check-ins fold in either order and only on their linked day", () =>
+    Effect.gen(function* () {
+      yield* seed;
+      yield* scheduleRow({ slug: "stocks", at: "09:30", days: [1] });
+      yield* scheduleRow({ slug: "dispatch", at: "09:00", days: [1] });
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE kin_schedules SET week_numbers = 1, covers = 'checkin-stocks'
+        WHERE schedule_id = 'checkin-dispatch'`;
+      const run = Effect.fn("test.runLinked")(function* (id: string, at: number) {
+        const row = (yield* KinSchedules.readSchedule(sql, orgId, id))!;
+        return yield* queueCheckIn({
+          orgId,
+          agentId: chief,
+          scheduleId: row.scheduleId,
+          shape: { ...row, whenQuiet: "send", weekNumbers: row.weekNumbers === 1 },
+          coverer: yield* KinSchedules.readCoverer(sql, row),
+          title: id,
+          what: "Check in.",
+          dueAt: at,
+          looseAt: null,
+          zone: "UTC",
+          at,
+          outside: nothingOutside,
+        });
+      });
+      const monday = MONDAY + 9 * HOUR;
+      const next = monday + 7 * DAY;
+      assert.strictEqual((yield* run("checkin-stocks", monday - HOUR))._tag, "queued");
+      assert.include(decodeEventJson((yield* pulseEvents)[0]!.json), { _tag: "pulse" });
+      assert.include(JSON.parse((yield* pulseEvents)[0]!.json).checkIn, {
+        covers: "checkin-dispatch",
+        figures: true,
+      });
+      assert.deepStrictEqual(yield* run("checkin-dispatch", monday), {
+        _tag: "folded",
+        into: KinMemoryItemId.make("checkin-stocks"),
+      });
+      assert.strictEqual((yield* run("checkin-dispatch", next))._tag, "queued");
+      assert.deepStrictEqual(yield* run("checkin-stocks", next + HOUR), {
+        _tag: "folded",
+        into: KinMemoryItemId.make("checkin-dispatch"),
+      });
+      assert.strictEqual((yield* run("checkin-stocks", next + DAY))._tag, "queued");
+      assert.notProperty(JSON.parse((yield* pulseEvents).at(-1)!.json).checkIn, "covers");
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("a loose slot queues once at its own minute, and another day at another", () =>
     Effect.gen(function* () {
       yield* seed;
@@ -634,6 +762,7 @@ describe("pulse check-ins", () => {
             orgId,
             agentId: chief,
             scheduleId: KinMemoryItemId.make("checkin-evening"),
+            shape: shapeOf("checkin-evening"),
             title: "Evening check-in",
             what: "Sum up today.",
             dueAt: opens,
@@ -871,6 +1000,7 @@ describe("pulse check-ins", () => {
         orgId,
         agentId: chief,
         scheduleId: afternoon,
+        shape: shapeOf(afternoon),
         title: "Afternoon check-in",
         what: "Afternoon check-in.",
         dueAt: SLOT + DAY,
@@ -909,12 +1039,18 @@ describe("pulse check-ins", () => {
       yield* seed;
       const sql = yield* SqlClient.SqlClient;
       yield* record({ key: "W-1", list: "work", title: "Invented site copy", dueAt: MONDAY - DAY });
+      yield* scheduleRow({ slug: "morning", at: "09:30", days: [0, 1, 2, 3, 4, 5, 6] });
       yield* scheduleRow({ slug: "weekly", at: "09:00", days: [1] });
-      const run = (scheduleId: string, at: number) =>
-        queueCheckIn({
+      yield* sql`UPDATE kin_schedules SET week_numbers = 1, covers = 'checkin-morning'
+        WHERE schedule_id = 'checkin-weekly'`;
+      const run = Effect.fn("test.runBrief")(function* (scheduleId: string, at: number) {
+        const row = (yield* KinSchedules.readSchedule(sql, orgId, scheduleId))!;
+        return yield* queueCheckIn({
           orgId,
           agentId: chief,
-          scheduleId: KinMemoryItemId.make(scheduleId),
+          scheduleId: row.scheduleId,
+          shape: shapeOf(scheduleId),
+          coverer: yield* KinSchedules.readCoverer(sql, row),
           title: scheduleId,
           what: "Check-in.",
           dueAt: at,
@@ -923,6 +1059,7 @@ describe("pulse check-ins", () => {
           at,
           outside: nothingOutside,
         });
+      });
       const figures = Effect.map(pulseEvents, (events) =>
         events
           .map((event) => [event.key, JSON.parse(event.json).checkIn.figures ?? false])
@@ -933,24 +1070,27 @@ describe("pulse check-ins", () => {
       yield* record({ key: "W-2", list: "work", title: "Invented flyer", dueAt: MONDAY + HOUR });
       assert.deepStrictEqual(yield* run("checkin-morning", MONDAY + 9 * HOUR + 30 * MINUTE), {
         _tag: "folded",
-        into: "checkin-weekly",
+        into: KinMemoryItemId.make("checkin-weekly"),
       });
       // Settings says why: from the skipped slot until the company's day ends, and not before.
-      const covered = (
+      const covered = Effect.fn("test.covered")(function* (
         scheduleId: string,
         days: ReadonlyArray<number>,
         now: number,
         next: number,
-      ) =>
-        coveredToday({
-          orgId,
-          scheduleId,
+      ) {
+        const other = scheduleId === "checkin-morning" ? "checkin-weekly" : "checkin-morning";
+        const covered = yield* coveredToday({
+          row: (yield* KinSchedules.readSchedule(sql, orgId, scheduleId))!,
+          peer: (yield* KinSchedules.readSchedule(sql, orgId, other))!,
           days,
           on: true,
           nextRunAt: DateTime.formatIso(DateTime.makeUnsafe(next)),
           zone: "UTC",
           now,
         });
+        return covered?.scheduleId.slice("checkin-".length);
+      });
       const everyDay = [0, 1, 2, 3, 4, 5, 6];
       const morningAt = MONDAY + 9 * HOUR + 30 * MINUTE;
       assert.isUndefined(yield* covered("checkin-morning", everyDay, morningAt - HOUR, morningAt));
@@ -978,7 +1118,7 @@ describe("pulse check-ins", () => {
       assert.strictEqual((yield* run("checkin-morning", next + 8 * HOUR))._tag, "queued");
       assert.deepStrictEqual(yield* run("checkin-weekly", next + 9 * HOUR), {
         _tag: "folded",
-        into: "checkin-morning",
+        into: KinMemoryItemId.make("checkin-morning"),
       });
       assert.strictEqual(
         yield* covered("checkin-weekly", [1], next + 9 * HOUR + MINUTE, next + 7 * DAY + 9 * HOUR),
@@ -1006,7 +1146,7 @@ describe("pulse check-ins", () => {
       assert.strictEqual((yield* run("checkin-morning", tokyo - 2 * HOUR))._tag, "queued");
       assert.deepStrictEqual(yield* run("checkin-weekly", tokyo + 15 * MINUTE), {
         _tag: "folded",
-        into: "checkin-morning",
+        into: KinMemoryItemId.make("checkin-morning"),
       });
       assert.deepStrictEqual((yield* figures).at(-1), ["checkin:checkin-morning:2026-12-13", true]);
     }).pipe(Effect.provide(layer)),
@@ -1022,6 +1162,7 @@ describe("pulse check-ins", () => {
             orgId,
             agentId: chief,
             scheduleId: KinMemoryItemId.make(scheduleId),
+            shape: shapeOf(scheduleId),
             title: scheduleId,
             what: "Check-in.",
             dueAt: at,
@@ -1117,6 +1258,7 @@ describe("pulse check-ins", () => {
           orgId,
           agentId: chief,
           scheduleId: KinMemoryItemId.make(scheduleId),
+          shape: shapeOf(scheduleId),
           title: scheduleId,
           what: "Check-in.",
           dueAt: at,
@@ -1149,6 +1291,7 @@ describe("pulse check-ins", () => {
           orgId,
           agentId: chief,
           scheduleId: KinMemoryItemId.make(scheduleId),
+          shape: shapeOf(scheduleId),
           title: scheduleId,
           what: "Check-in.",
           dueAt: night,
@@ -1175,6 +1318,7 @@ describe("pulse check-ins", () => {
           orgId,
           agentId: chief,
           scheduleId: KinMemoryItemId.make("checkin-morning"),
+          shape: shapeOf("checkin-morning"),
           title: "Morning brief",
           what: "Check-in.",
           dueAt: MONDAY + day * DAY + 9 * HOUR,
@@ -1389,6 +1533,7 @@ describe("pulse check-ins", () => {
           orgId,
           agentId: chief,
           scheduleId: KinMemoryItemId.make("checkin-morning"),
+          shape: shapeOf("checkin-morning"),
           title: "Morning brief",
           what: "Check-in.",
           dueAt: MONDAY + day * DAY + 9 * HOUR,

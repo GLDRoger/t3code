@@ -1089,7 +1089,12 @@ it.effect("a stranger's pull request's review: nothing the model writes reaches 
 const checkInEvent =
   (
     scheduleId: string,
-    more: { readonly figures?: true; readonly day?: string; readonly factKeys?: string[] } = {},
+    more: {
+      readonly figures?: true;
+      readonly day?: string;
+      readonly brings?: "day_ahead" | "day_done";
+      readonly factKeys?: string[];
+    } = {},
   ) =>
   () =>
     Effect.succeed((base: WakeupEventBase): KinEvent => ({
@@ -1102,7 +1107,14 @@ const checkInEvent =
         title: "Check-in",
         what: "Look.",
         slot: "s",
-        ...(more.figures === undefined ? {} : { figures: more.figures }),
+        ...(more.figures === true || scheduleId === "checkin-weekly" ? { figures: true } : {}),
+        ...(more.brings !== undefined
+          ? { brings: more.brings }
+          : scheduleId === "checkin-morning"
+            ? { brings: "day_ahead" }
+            : scheduleId === "checkin-evening"
+              ? { brings: "day_done" }
+              : {}),
         ...(more.day === undefined ? {} : { day: more.day }),
       },
     }));
@@ -1113,6 +1125,7 @@ it.effect.each<{
   readonly scheduleId: string;
   readonly written: ReadonlyArray<string>;
   readonly stored: ReadonlyArray<string>;
+  readonly brings?: "day_ahead" | "day_done";
   readonly skip?: true;
   /** Posted with a tool before the turn's reply. */
   readonly posted?: string;
@@ -1128,7 +1141,8 @@ it.effect.each<{
 }>([
   {
     name: "plain prose",
-    scheduleId: "checkin-morning",
+    scheduleId: "checkin-dispatch",
+    brings: "day_ahead",
     written: ["One client has gone quiet. A reminder is drafted.", "Nothing else today."],
     stored: [
       `${ReplyBridge.QUIET_PAGE}\n\n## Today\n\nOne client has gone quiet. A reminder is drafted.\n\nNothing else today.`,
@@ -1313,6 +1327,7 @@ it.effect.each<{
       chats,
     } = yield* setup({
       event: checkInEvent(row.scheduleId, {
+        ...(row.brings === undefined ? {} : { brings: row.brings }),
         ...(row.day === undefined ? {} : { day: row.day }),
         ...(row.failed === undefined ? {} : { factKeys: ["invoice:INV-7:overdue"] }),
       }),
@@ -1402,7 +1417,7 @@ it.effect.each<{
     );
     // As the clients draw it: the first a page under the greeting, never a bubble; all after it
     // ordinary messages under it.
-    if (row.scheduleId === "checkin-morning")
+    if (row.brings === "day_ahead" || row.scheduleId === "checkin-morning")
       assert.deepStrictEqual(
         rows.map((one) => kinIsBrief(one.body, one.form)),
         rows.map((_, index) => index === 0),

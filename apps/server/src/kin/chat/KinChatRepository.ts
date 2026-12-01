@@ -1,4 +1,5 @@
 import { STORED_UPDATE_PREFIX } from "../reply/turnVoice.ts";
+import { CHECK_IN_PAGE_SQL } from "../pulse/checkInPage.ts";
 import { ACTIVE_RUN_STATUSES } from "../../orchestration-v2/ThreadManagementService.ts";
 import type { McpThreadCaller } from "../../mcp/McpInvocationContext.ts";
 import { wakeupOfRuns } from "./wakeupRuns.ts";
@@ -1189,7 +1190,7 @@ const make = Effect.gen(function* () {
     },
     Effect.mapError(toRepositoryError("KinChatRepository.wakeupRunning")),
   );
-  // A check-in or routine's own turn reads as a brief. The morning and weekly brief's turn has one
+  // A check-in or routine's own turn reads as a brief. The day ahead or week's numbers get one
   // page ("page"): the first text it stores in its owner's chat; all else it stores is ordinary.
   const briefForm = Effect.fn("KinChatRepository.briefForm")(function* (input: {
     orgId: KinOrgId;
@@ -1208,7 +1209,7 @@ const make = Effect.gen(function* () {
     )
       return null;
     const [brief] = yield* sql<{ page: number; lane: number }>`SELECT
-        json_extract(e.json, '$.checkIn.scheduleId') IN ('checkin-morning', 'checkin-weekly') AS page,
+        ${sql.literal(CHECK_IN_PAGE_SQL)} AS page,
         EXISTS (SELECT 1 FROM kin_leads l WHERE l.org_id = e.org_id AND l.agent_id = e.agent_id
           AND l.owner_chat_id = ${input.chatId}) AS lane
       FROM kin_events e WHERE e.org_id = ${input.orgId} AND e.wakeup_id = ${input.wakeupId}

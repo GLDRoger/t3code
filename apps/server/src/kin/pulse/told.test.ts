@@ -1,4 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
+import { DEFAULT_CHECK_IN_SHAPE } from "../triggers/kinSchedules.ts";
 import {
   KinAgentId,
   KinChatId,
@@ -112,6 +113,7 @@ it.effect.each([
     }
     const queue = (at: number) =>
       queueCheckIn({
+        shape: DEFAULT_CHECK_IN_SHAPE,
         orgId,
         agentId,
         scheduleId: KinMemoryItemId.make("checkin-afternoon"),
@@ -173,6 +175,7 @@ it.effect.each([
       // Another of the owner's agents is not given it.
       yield* addLead(orgId, "lead-other", "finance", "2026-11-07T00:00:00.000Z");
       yield* queueCheckIn({
+        shape: DEFAULT_CHECK_IN_SHAPE,
         orgId,
         agentId: KinAgentId.make("lead-other"),
         scheduleId: KinMemoryItemId.make("checkin-other"),

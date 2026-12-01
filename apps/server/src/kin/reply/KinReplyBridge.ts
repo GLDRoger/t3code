@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import { CHECK_IN_BRIEF_SQL, CHECK_IN_PAGE_SQL } from "../pulse/checkInPage.ts";
 import {
   CommandId,
   KIN_DOC_CARD,
@@ -717,7 +718,7 @@ const make = Effect.gen(function* () {
       const [row] = yield* sql<{ day: string | null }>`SELECT
           json_extract(json, '$.checkIn.day') AS day FROM kin_events
         WHERE org_id = ${wake.orgId} AND wakeup_id = ${wake.wakeupId} AND tag = 'pulse'
-          AND json_extract(json, '$.checkIn.scheduleId') = 'checkin-evening'
+          AND json_extract(json, '$.checkIn.brings') = 'day_done'
         ORDER BY event_id LIMIT 1`;
       if (row?.day == null) return false;
       const zone = yield* ownerZone(wake.orgId).pipe(
@@ -842,14 +843,13 @@ const make = Effect.gen(function* () {
         AND agent_id = ${wake.agentId} AND chat_id = ${wake.lane.chatId} AND message_id IS NULL LIMIT 1`;
     return rows.length > 0;
   });
-  // The seeded brief this wake-up runs alone (`pulse/checkInSeeds.ts`), not a turn someone asked.
-  const briefIn = (wake: Wake, scheduleIds: ReadonlyArray<string>) =>
-    sql<{ eventId: string; figures: number | null }>`SELECT e.event_id AS "eventId", CASE
-        WHEN json_extract(e.json, '$.checkIn.scheduleId') = 'checkin-weekly' THEN 1
-        ELSE json_extract(e.json, '$.checkIn.figures') END AS figures
+  // A check-in's own turn gets the brief form, not a turn someone asked.
+  const briefIn = (wake: Wake, form: "page" | "brief") =>
+    sql<{ eventId: string; figures: number | null }>`SELECT e.event_id AS "eventId",
+      json_extract(e.json, '$.checkIn.figures') AS figures
       FROM kin_events e WHERE e.org_id = ${wake.orgId}
       AND e.wakeup_id = ${wake.wakeupId} AND e.tag = 'pulse'
-      AND json_extract(e.json, '$.checkIn.scheduleId') IN ${sql.in(scheduleIds)}
+      AND ${sql.literal(form === "page" ? CHECK_IN_PAGE_SQL : CHECK_IN_BRIEF_SQL)}
       AND NOT EXISTS (SELECT 1 FROM kin_events m WHERE m.org_id = e.org_id
         AND m.wakeup_id = e.wakeup_id AND m.tag = 'chat.message')
       ORDER BY e.event_id LIMIT 1`.pipe(Effect.map((rows) => rows[0]));
@@ -861,10 +861,7 @@ const make = Effect.gen(function* () {
     text: string,
   ) {
     if (wake.replied || kinIsPage(text)) return text;
-    if (
-      (yield* briefIn(wake, ["checkin-evening", "checkin-morning", "checkin-weekly"])) === undefined
-    )
-      return text;
+    if ((yield* briefIn(wake, "brief")) === undefined) return text;
     return `## Today\n\n${text}`;
   });
   // The turn's page: the first text it stored in its chat, by tool or reply (`briefForm`).
@@ -921,7 +918,7 @@ const make = Effect.gen(function* () {
   const settlePage = Effect.fn("KinReplyBridge.settlePage")(
     function* (wake: Wake, finished: boolean) {
       if (!finished || wake.withheld !== null) return;
-      const brief = yield* briefIn(wake, ["checkin-morning", "checkin-weekly"]);
+      const brief = yield* briefIn(wake, "page");
       if (brief === undefined) return;
       let slot = yield* pageOf(wake);
       const waiting = slot !== undefined && hasNeedsYou(slot.body) ? [] : yield* waitingOn(wake);
@@ -1068,7 +1065,7 @@ const make = Effect.gen(function* () {
       body.length > KIN_MESSAGE_BODY_MAX_LENGTH - MORNING_HEADROOM &&
       !wake.replied &&
       !hasNeedsYou(body) &&
-      (yield* briefIn(wake, ["checkin-morning", "checkin-weekly"])) !== undefined &&
+      (yield* briefIn(wake, "page")) !== undefined &&
       (yield* pageOf(wake)) === undefined
     ) {
       const waiting = yield* waitingOn(wake);

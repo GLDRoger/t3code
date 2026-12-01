@@ -4,6 +4,7 @@ import {
   KinChatId,
   KinMemoryItemId,
   type KinBriefSaveInput,
+  type KinBriefKind,
   type KinCheckInActInput,
   type KinCheckInSaveInput,
   type KinOrgId,
@@ -20,7 +21,7 @@ import { setWeeklyPipeline, weeklyPipelineOf } from "../work/dealStages.ts";
 import { theOwner, viewerOf } from "../work/ownerWork.ts";
 import { ownerZone } from "../work/recordRows.ts";
 import { coveredToday } from "./checkIn.ts";
-import { BRIEF_SLUGS, onHostClock } from "./checkInSeeds.ts";
+import { onHostClock } from "./checkInSeeds.ts";
 import { morningJson, morningOf, pageReaders } from "./personMorning.ts";
 
 /**
@@ -28,7 +29,6 @@ import { morningJson, morningOf, pageReaders } from "./personMorning.ts";
  * the schedules' next pass applies, as a card's are; a new time or a new check-in saves the task now.
  */
 
-const WEEKLY = "checkin-weekly";
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 const unread = <A, R>(self: Effect.Effect<A, KinChatError | SqlError.SqlError, R>) =>
   Effect.mapError(self, (error) =>
@@ -45,44 +45,88 @@ const leadsOf = (sql: SqlClient.SqlClient, orgId: KinOrgId) =>
       AND a.role = 'lead' AND a.retired_at IS NULL
     WHERE l.org_id = ${orgId} ORDER BY a.created_at, l.agent_id`;
 
+const peersOf = (rows: ReadonlyArray<KinSchedules.KinSchedule>) => {
+  const live = rows.filter((row) => row.checkIn === 1 && row.deletedAt === null);
+  return {
+    live,
+    byId: new Map(live.map((row) => [row.scheduleId, row])),
+    byCovered: new Map(
+      live.flatMap((row) => (row.covers === null ? [] : [[row.covers, row] as const])),
+    ),
+  };
+};
+
+const coverage = Effect.fn("KinCheckIns.coverage")(function* (
+  row: KinSchedules.KinSchedule,
+  peers: ReturnType<typeof peersOf>,
+  clock: Omit<Parameters<typeof coveredToday>[0], "row" | "peer">,
+) {
+  const coverer = peers.byCovered.get(row.scheduleId);
+  const peer = row.covers === null ? coverer : peers.byId.get(row.covers);
+  if (peer === undefined || peer.agentId !== row.agentId) return {};
+  const sql = yield* SqlClient.SqlClient;
+  const task =
+    coverer === undefined ? undefined : yield* KinSchedules.readNativeTask(sql, coverer.taskId);
+  const covered = yield* coveredToday({ row, peer, ...clock });
+  const legacy =
+    covered === undefined
+      ? undefined
+      : peer.weekNumbers === 1
+        ? ("weekly" as const)
+        : row.covers === peer.scheduleId && peer.brings === "day_ahead"
+          ? ("morning" as const)
+          : undefined;
+  return {
+    ...(task === undefined || coverer === undefined
+      ? {}
+      : {
+          coveredBy: { scheduleId: coverer.scheduleId, title: task.title },
+        }),
+    ...(covered === undefined ? {} : { coveredTodayBy: covered.title }),
+    ...(legacy === undefined ? {} : { coveredToday: legacy }),
+  };
+});
+
 const read = Effect.fn("KinCheckIns.read")(function* (orgId: KinOrgId) {
   const sql = yield* SqlClient.SqlClient;
   const zone = yield* ownerZone(orgId);
   const now = yield* Clock.currentTimeMillis;
   const host = KinSchedules.hostTimeZone();
   const leads = yield* leadsOf(sql, orgId);
-  const rows = yield* KinSchedules.listSchedules(sql, orgId);
+  const peers = peersOf(yield* KinSchedules.listSchedules(sql, orgId));
   const pipeline = yield* weeklyPipelineOf(orgId);
   const checkIns = [];
-  for (const row of rows) {
-    if (row.checkIn !== 1 || row.deletedAt !== null) continue;
+  for (const row of peers.live) {
     const task = yield* KinSchedules.readNativeTask(sql, row.taskId);
     const every = task === undefined ? undefined : KinSchedules.everyOf(task, row.looseAt);
     if (task === undefined || every === undefined) continue;
     const own = onHostClock(every.at, every.days, host, zone, now);
     const on = (row.pendingEnabled ?? task.enabled) === 1;
-    const covered = yield* coveredToday({
-      orgId,
-      scheduleId: row.scheduleId,
-      days: own.days,
-      on,
-      nextRunAt: task.nextRunAt,
-      zone,
-      now,
-    });
+    const lead = leads.find((lead) => lead.agentId === row.agentId);
     checkIns.push({
       scheduleId: row.scheduleId,
       title: task.title,
       what: task.prompt,
       agentId: row.agentId,
-      agentName: leads.find((lead) => lead.agentId === row.agentId)?.name ?? "A retired agent",
+      agentName: lead?.name ?? "A retired agent",
+      agentGone: lead === undefined,
       at: own.at,
       days: own.days,
       around: KinSchedules.isAround(task, row.looseAt),
       on,
       runNowPending: row.runNowAt !== null,
-      ...(covered === undefined ? {} : { coveredToday: covered }),
-      ...(row.scheduleId === WEEKLY ? { numbers: pipeline ? ["pipeline" as const] : [] } : {}),
+      brings: row.brings,
+      weekNumbers: row.weekNumbers === 1,
+      whenQuiet: row.whenQuiet,
+      ...(row.covers === null ? {} : { covers: row.covers }),
+      ...(yield* coverage(row, peers, {
+        days: own.days,
+        on,
+        nextRunAt: task.nextRunAt,
+        zone,
+        now,
+      })),
+      ...(row.weekNumbers === 1 ? { numbers: pipeline ? ["pipeline" as const] : [] } : {}),
     });
   }
   return {
@@ -117,8 +161,6 @@ export const save = Effect.fn("KinCheckIns.save")(function* (
   if (input.scheduleId !== undefined) {
     if (existing === undefined || existing.deletedAt !== null || existing.checkIn !== 1)
       return yield* invalid("That check-in is gone. Reopen Settings to see the current list.");
-    if (existing.agentId !== input.agentId)
-      return yield* invalid("A check-in keeps its agent. Add a new one for a different agent.");
   }
   const lead = (yield* leadsOf(sql, input.orgId)).find((row) => row.agentId === input.agentId);
   if (lead === undefined) return yield* invalid("That agent isn't working here any more.");
@@ -129,7 +171,8 @@ export const save = Effect.fn("KinCheckIns.save")(function* (
       existing?.scheduleId ??
       KinMemoryItemId.make(`checkin-${now.toString(36)}-${person.personId}`),
     existing: existing !== undefined,
-    chatId: existing?.chatId ?? KinChatId.make(lead.chatId),
+    expectedAgentId: existing?.agentId,
+    chatId: existing?.agentId === input.agentId ? existing.chatId : KinChatId.make(lead.chatId),
     // Not the seed's: it keeps the owner's time it was set at (`followOwnerZone`).
     sourceEvent: `kin-settings:check-ins:${input.orgId}`,
     saidBy: person.personId,
@@ -140,6 +183,10 @@ export const save = Effect.fn("KinCheckIns.save")(function* (
     // Seeded ones run somewhere around their time; a new one too, so they don't all land at once.
     around: existing === undefined || existing.looseAt !== null,
     checkIn: true,
+    ...(input.brings === undefined ? {} : { brings: input.brings }),
+    ...(input.weekNumbers === undefined ? {} : { weekNumbers: input.weekNumbers }),
+    ...(input.whenQuiet === undefined ? {} : { whenQuiet: input.whenQuiet }),
+    ...(input.covers === undefined ? {} : { covers: input.covers }),
     now,
   });
   return yield* read(input.orgId);
@@ -152,30 +199,39 @@ export const act = Effect.fn("KinCheckIns.act")(function* (
   yield* theOwner(people, input.orgId);
   const sql = yield* SqlClient.SqlClient;
   const now = yield* Clock.currentTimeMillis;
-  const row = yield* KinSchedules.readSchedule(sql, input.orgId, input.scheduleId);
-  if (row === undefined || row.deletedAt !== null || row.checkIn !== 1)
-    return yield* invalid("That check-in is gone. Reopen Settings to see the current list.");
-  const where = sql`task_id = ${row.taskId} AND deleted_at IS NULL`;
-  switch (input.action) {
-    case "run_now":
-      yield* sql`UPDATE kin_schedules SET run_now_at = ${now}, updated_at = ${now}
+  yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const row = yield* KinSchedules.readSchedule(sql, input.orgId, input.scheduleId);
+      if (row === undefined || row.deletedAt !== null || row.checkIn !== 1)
+        return yield* invalid("That check-in is gone. Reopen Settings to see the current list.");
+      const where = sql`task_id = ${row.taskId} AND deleted_at IS NULL`;
+      switch (input.action) {
+        case "run_now":
+          yield* sql`UPDATE kin_schedules SET run_now_at = ${now}, updated_at = ${now}
         WHERE ${where} AND run_now_at IS NULL`;
-      break;
-    case "turn_off":
-    case "turn_on":
-      yield* sql`UPDATE kin_schedules SET pending_enabled = ${input.action === "turn_on" ? 1 : 0},
+          break;
+        case "turn_off":
+        case "turn_on":
+          if (
+            input.action === "turn_on" &&
+            !(yield* leadsOf(sql, input.orgId)).some((lead) => lead.agentId === row.agentId)
+          )
+            return yield* invalid("Its agent was removed. Pick another agent first.");
+          yield* sql`UPDATE kin_schedules SET pending_enabled = ${input.action === "turn_on" ? 1 : 0},
         updated_at = ${now} WHERE ${where}`;
-      break;
-    case "remove":
-      yield* sql`UPDATE kin_schedules SET deleted_at = ${now}, updated_at = ${now} WHERE ${where}`;
-      break;
-    case "numbers_on":
-    case "numbers_off":
-      if (row.scheduleId !== WEEKLY)
-        return yield* invalid("Only the weekly brief adds the pipeline to its numbers.");
-      yield* setWeeklyPipeline(input.orgId, input.action === "numbers_on", now);
-      break;
-  }
+          break;
+        case "remove":
+          yield* KinSchedules.removeSchedule(sql, input.orgId, row.scheduleId, now);
+          break;
+        case "numbers_on":
+        case "numbers_off":
+          if (row.weekNumbers !== 1)
+            return yield* invalid("Only a check-in that adds the week's numbers has the pipeline.");
+          yield* setWeeklyPipeline(input.orgId, input.action === "numbers_on", now);
+          break;
+      }
+    }),
+  );
   return yield* read(input.orgId);
 }, unread);
 
@@ -191,7 +247,7 @@ const pageOf = Effect.fn("KinBriefs.page")(function* (orgId: KinOrgId, personId:
 });
 
 /**
- * The seeded check-ins this person receives, as their briefs: those whose agent posts to them.
+ * The check-ins this person receives, as their briefs: those whose agent posts to them.
  * The same rows the chat moves (`kin_schedule` with replaces) and Check-ins lists. Whoever gets
  * none of those may get Kin's own morning page instead (`pageReaders`), listed as its morning one.
  */
@@ -200,38 +256,46 @@ const briefsOf = Effect.fn("KinBriefs.read")(function* (orgId: KinOrgId, personI
   const zone = yield* ownerZone(orgId);
   const now = yield* Clock.currentTimeMillis;
   const host = KinSchedules.hostTimeZone();
+  const peers = peersOf(yield* KinSchedules.listSchedules(sql, orgId));
+  const agents = new Set(
+    (yield* sql<{ id: string }>`SELECT agent_id AS id FROM kin_agents
+    WHERE org_id = ${orgId} AND owner_person_id = ${personId} AND retired_at IS NULL`).map(
+      ({ id }) => id,
+    ),
+  );
   const briefs = [];
-  for (const kind of BRIEF_SLUGS) {
-    const row = yield* KinSchedules.readSchedule(sql, orgId, `checkin-${kind}`);
-    if (row === undefined || row.deletedAt !== null || row.checkIn !== 1) continue;
-    const [agent] = yield* sql<{ owner: string }>`SELECT owner_person_id AS owner FROM kin_agents
-      WHERE org_id = ${orgId} AND agent_id = ${row.agentId} AND retired_at IS NULL`;
-    if (agent?.owner !== personId) continue;
+  for (const row of peers.live) {
+    if (row.weekNumbers === 1 || !agents.has(row.agentId)) continue;
+    const kind: KinBriefKind =
+      row.brings === "day_ahead" ? "morning" : row.brings === "day_done" ? "evening" : "afternoon";
     const task = yield* KinSchedules.readNativeTask(sql, row.taskId);
     const every = task === undefined ? undefined : KinSchedules.everyOf(task, row.looseAt);
     if (task === undefined || every === undefined) continue;
     const own = onHostClock(every.at, every.days, host, zone, now);
     const on = (row.pendingEnabled ?? task.enabled) === 1;
+    const { coveredToday: legacy } = yield* coverage(row, peers, {
+      days: own.days,
+      on,
+      nextRunAt: task.nextRunAt,
+      zone,
+      now,
+    });
     briefs.push({
       kind,
       at: own.at,
       days: own.days,
       around: KinSchedules.isAround(task, row.looseAt),
       on,
-      coveredToday: yield* coveredToday({
-        orgId,
-        scheduleId: row.scheduleId,
-        days: own.days,
-        on,
-        nextRunAt: task.nextRunAt,
-        zone,
-        now,
-      }),
+      coveredToday: legacy,
       row,
       task,
     });
   }
-  return { zone, briefs };
+  const order = { morning: 0, afternoon: 1, evening: 2 };
+  return {
+    zone,
+    briefs: briefs.toSorted((a, b) => order[a.kind] - order[b.kind] || a.at.localeCompare(b.at)),
+  };
 });
 const shown = Effect.fn("KinBriefs.shown")(function* (orgId: KinOrgId, personId: string) {
   const read = yield* briefsOf(orgId, personId);
@@ -239,8 +303,10 @@ const shown = Effect.fn("KinBriefs.shown")(function* (orgId: KinOrgId, personId:
   if (page !== undefined) return { zone: page.zone, briefs: [page.brief] };
   return {
     zone: read.zone,
-    briefs: read.briefs.map(({ kind, at, days, around, on, coveredToday }) => ({
+    briefs: read.briefs.map(({ kind, at, days, around, on, coveredToday, row, task }) => ({
       kind,
+      scheduleId: row.scheduleId,
+      title: task.title,
       at,
       days,
       around,
@@ -270,10 +336,16 @@ export const saveBrief = Effect.fn("KinBriefs.save")(function* (
   const { person } = yield* viewerOf(people, input.orgId);
   const own = (yield* briefsOf(input.orgId, person.personId)).briefs;
   const page =
-    own.length === 0 && input.kind === "morning"
+    input.scheduleId === undefined && own.length === 0 && input.kind === "morning"
       ? yield* pageOf(input.orgId, person.personId)
       : undefined;
-  const brief = page?.brief ?? own.find((one) => one.kind === input.kind);
+  const brief =
+    page?.brief ??
+    own.find((one) =>
+      input.scheduleId === undefined
+        ? one.kind === input.kind
+        : one.row.scheduleId === input.scheduleId,
+    );
   if (brief === undefined)
     return yield* new KinChatError({
       reason: "not_allowed",
@@ -302,6 +374,7 @@ export const saveBrief = Effect.fn("KinBriefs.save")(function* (
       agentId: row.agentId,
       scheduleId: row.scheduleId,
       existing: true,
+      expectedAgentId: row.agentId,
       chatId: row.chatId,
       // Not the seed's: it keeps the owner's time it was set at (`followOwnerZone`).
       sourceEvent: `kin-settings:briefs:${input.orgId}`,
@@ -317,8 +390,15 @@ export const saveBrief = Effect.fn("KinBriefs.save")(function* (
       now,
     });
   }
-  if (on !== brief.on)
-    yield* sql`UPDATE kin_schedules SET pending_enabled = ${on ? 1 : 0}, updated_at = ${now}
-      WHERE task_id = ${row.taskId} AND deleted_at IS NULL`;
+  if (on !== brief.on) {
+    const [updated] =
+      yield* sql`UPDATE kin_schedules SET pending_enabled = ${on ? 1 : 0}, updated_at = ${now}
+      WHERE task_id = ${row.taskId} AND deleted_at IS NULL AND check_in = 1 AND week_numbers = 0
+        AND agent_id = ${row.agentId} AND EXISTS (SELECT 1 FROM kin_agents a
+          WHERE a.org_id = kin_schedules.org_id AND a.agent_id = kin_schedules.agent_id
+            AND a.owner_person_id = ${person.personId} AND a.retired_at IS NULL)
+      RETURNING task_id`;
+    if (updated === undefined) return yield* invalid("That brief isn't yours to change.");
+  }
   return yield* shown(input.orgId, person.personId);
 }, unread);

@@ -1,5 +1,9 @@
-import { it } from "@effect/vitest";
+import { assert, it, layer } from "@effect/vitest";
 import * as Arbitrary from "effect/Arbitrary";
+import { KinAgentId, KinMemoryItemId, KinOrgId } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
@@ -12,7 +16,10 @@ import {
   type NativeTask,
 } from "../triggers/kinSchedules.ts";
 import { freeAt, heldAt, holdRule } from "../triggers/quietHours.ts";
-import { looseOffsetMs } from "./checkIn.ts";
+import * as Sqlite from "../../persistence/Sqlite.ts";
+import * as KinEventQueue from "../lead/KinEventQueue.ts";
+import * as KinPersistence from "../persistence/KinPersistence.ts";
+import { looseOffsetMs, queueCheckIn } from "./checkIn.ts";
 
 const MINUTE = 60_000;
 const task: NativeTask = {
@@ -121,3 +128,86 @@ it.prop(
     return heldAt(rule, free) === undefined;
   },
 );
+
+const queueLayer = KinEventQueue.layer.pipe(
+  Layer.provideMerge(KinPersistence.layer),
+  Layer.provideMerge(Sqlite.layerMemory),
+);
+
+layer(queueLayer)("check-in choices", (it) => {
+  it.effect.prop(
+    "renaming an exact check-in does not change what queues",
+    [
+      Arbitrary.schema(Schema.Literals(["news", "day_ahead", "day_done"])),
+      Arbitrary.schema(Schema.Literals(["skip", "skip_days_off", "send"])),
+      Arbitrary.schema(Schema.Boolean),
+      Arbitrary.schema(Schema.Boolean),
+      int(0, 6),
+      int(0, 0xffff),
+    ],
+    ([brings, whenQuiet, weekNumbers, linked, day, suffix]) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const orgId = KinOrgId.make("exact-check");
+        const agentId = KinAgentId.make("lead");
+        const stamp = "2026-11-09T00:00:00.000Z";
+        const at = Date.parse(stamp) + day * 86_400_000 + 9 * 60 * MINUTE;
+        yield* sql`INSERT INTO kin_orgs VALUES (${orgId}, 'Tidewater Freight', ${stamp})`;
+        yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at)
+          VALUES ('rhea', ${orgId}, 'rhea', 'Rhea', ${stamp})`;
+        yield* sql`INSERT INTO kin_agents (agent_id, org_id, display_name, role, owner_person_id, created_at)
+          VALUES (${agentId}, ${orgId}, 'Dispatch', 'lead', 'rhea', ${stamp})`;
+        yield* sql`INSERT INTO kin_chats (org_id, chat_id, kind, direct_key, last_seq, created_at)
+          VALUES (${orgId}, 'direct', 'direct', 'rhea:lead', 0, ${stamp})`;
+        yield* sql`INSERT INTO kin_leads (org_id, agent_id, name, level_since, models_json, worker_projects_json, owner_chat_id)
+          VALUES (${orgId}, ${agentId}, 'Dispatch', 0, '{}', '[]', 'direct')`;
+        yield* sql`INSERT INTO kin_trigger_settings VALUES (${orgId}, 'UTC', '08:30', '18:30',
+          '03:00', 0, 1, '09:00', '[]')`;
+        const run = Effect.fn("test.renamedExactCheckIn")(function* (id: string, target: string) {
+          const scheduleId = KinMemoryItemId.make(id);
+          const covers = linked ? KinMemoryItemId.make(target) : null;
+          const body = {
+            orgId,
+            agentId,
+            title: "Stock check",
+            what: "Look at stock.",
+            looseAt: null,
+            zone: "UTC",
+            outside: { lines: [], seen: [] },
+          };
+          const first = linked
+            ? yield* queueCheckIn({
+                ...body,
+                scheduleId: KinMemoryItemId.make(target),
+                at,
+                dueAt: at,
+                shape: { brings: "news", whenQuiet: "send", weekNumbers: false, covers: null },
+              })
+            : undefined;
+          const second = yield* queueCheckIn({
+            ...body,
+            scheduleId,
+            at: at + MINUTE,
+            dueAt: at + MINUTE,
+            shape: { brings, weekNumbers, whenQuiet, covers },
+          });
+          const events = yield* sql<{
+            body: string;
+          }>`SELECT json_remove(json, '$.eventId', '$.dedupeKey',
+            '$.checkIn.scheduleId', '$.checkIn.covers') AS body FROM kin_events
+            WHERE org_id = ${orgId} ORDER BY received_at`;
+          yield* sql`DELETE FROM kin_events WHERE org_id = ${orgId}`;
+          return { first, second, events };
+        });
+        const a = yield* run("checkin-weekly", `checkin-left-${suffix}`);
+        const b = yield* run(`checkin-right-${suffix}`, `checkin-second-${suffix}`);
+        assert.deepStrictEqual(a, b);
+        yield* sql`DELETE FROM kin_trigger_settings WHERE org_id = ${orgId}`;
+        yield* sql`DELETE FROM kin_leads WHERE org_id = ${orgId}`;
+        yield* sql`DELETE FROM kin_chats WHERE org_id = ${orgId}`;
+        yield* sql`DELETE FROM kin_agents WHERE org_id = ${orgId}`;
+        yield* sql`DELETE FROM kin_people WHERE org_id = ${orgId}`;
+        yield* sql`DELETE FROM kin_orgs WHERE org_id = ${orgId}`;
+      }),
+  );
+});

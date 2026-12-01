@@ -107,7 +107,13 @@ const checkIn = (scheduleId: string) =>
       eventId: `pulse-${scheduleId}`,
       dedupeKey: null,
       factKeys: [],
-      checkIn: { scheduleId, title: "Check-in", what: "Look.", slot: "s" },
+      checkIn: {
+        scheduleId,
+        title: "Check-in",
+        what: "Look.",
+        slot: "s",
+        ...(scheduleId === "checkin-morning" ? { brings: "day_ahead" } : {}),
+      },
     });
   });
 

@@ -169,6 +169,46 @@ const seed = Effect.gen(function* () {
 });
 
 describe("KinChatRepository", () => {
+  it.effect.each([
+    { shape: { brings: "day_ahead" }, form: undefined },
+    { shape: { figures: true }, form: undefined },
+    { shape: { brings: "day_done" }, form: "brief" },
+  ])("reserves the first page of a shaped check-in for the lead's own chat", ({ shape, form }) =>
+    Effect.gen(function* () {
+      const repo = yield* seed;
+      const sql = yield* SqlClient.SqlClient;
+      const wakeupId = KinWakeupId.make("page-turn");
+      yield* repo.createChat({
+        ...chat,
+        chatId: KinChatId.make("another-chat"),
+        directKey: "other:lead",
+      });
+      yield* sql`INSERT INTO kin_leads
+        (agent_id, org_id, name, level_since, models_json, worker_projects_json, owner_chat_id)
+        VALUES (${agentId}, ${orgId}, 'Lead', 0, '{}', '[]', 'another-chat')`;
+      yield* sql`INSERT INTO kin_wakeups (org_id, agent_id, wakeup_id, thread_id, model, started_at, status, event_ids)
+        VALUES (${orgId}, ${agentId}, ${wakeupId}, ${threadId}, 'test', 0, 'running', '["checkin"]')`;
+      yield* sql`INSERT INTO kin_events
+        (org_id, event_id, agent_id, tag, priority, json, state, wakeup_id, received_at, queued_at)
+        VALUES (${orgId}, 'checkin', ${agentId}, 'pulse', 'P2',
+          ${JSON.stringify({ checkIn: { scheduleId: "checkin-stock", ...shape } })},
+          'claimed', ${wakeupId}, 0, 0)`;
+      const posted = yield* repo.insertMessage({
+        ...message("page", {
+          author: {
+            _tag: "agent",
+            agentId,
+            memberId: agentMemberId,
+            ownerPersonId: personId,
+            threadId,
+          },
+        }),
+        audience: "owner",
+        wakeupId,
+      });
+      assert.strictEqual(posted.form, form);
+    }).pipe(Effect.provide(layer)),
+  );
   it.effect.each(["current", "foreign"] as const)(
     "places only the turn's own figures (%s), named first and the rest at its end",
     (lane) =>

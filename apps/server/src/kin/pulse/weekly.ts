@@ -31,25 +31,19 @@ import { ownerLevelSql } from "../people/KinAccess.ts";
 import { lastCompleteWeek, weekMeasure } from "./weekMeasure.ts";
 
 export const WEEKLY_RULE =
-  "This is the weekly brief, the owner's one post this morning. Kin writes the week's figures into the page as its own section: goals, money, overdue invoices, open quotes, renewals, cold and quiet clients, projects behind, meetings, and how many of its promises were late or missed, which you don't see: never say nothing slipped. Below is the rest of the week, for your judgement: how projects moved, last week's meetings, who is overloaded or free, and what falls due next week. In a few short lines: what matters most this week and why, and each decision as what you did or will do and how to stop it. A meeting that already happened is not coming up; a follow-up you set is not a meeting. An overdue invoice's fact says what mail went and what waits on a Confirm, as recorded now: never call something sent a draft.";
-/** The seeded weekly check-in's schedule (`checkin-<slug>`), which arrives as a pulse event. */
-const WEEKLY_CHECK_IN = "checkin-weekly";
-/** A page the week's figures go on: the weekly brief, or the morning one on its day. */
+  "This is the weekly brief, the owner's one post today. Kin writes the week's figures into the page as its own section: goals, money, overdue invoices, open quotes, renewals, cold and quiet clients, projects behind, meetings, and how many of its promises were late or missed, which you don't see: never say nothing slipped. Below is the rest of the week, for your judgement: how projects moved, last week's meetings, who is overloaded or free, and what falls due next week. In a few short lines: what matters most this week and why, and each decision as what you did or will do and how to stop it. A meeting that already happened is not coming up; a follow-up you set is not a meeting. An overdue invoice's fact says what mail went and what waits on a Confirm, as recorded now: never call something sent a draft.";
 export const wantsWeekly = (events: ReadonlyArray<KinEvent>) =>
   events.some(
     (event) =>
       (event._tag === "routine" && event.weekly === true) ||
-      (event._tag === "pulse" &&
-        (event.checkIn?.scheduleId === WEEKLY_CHECK_IN || event.checkIn?.figures === true)),
+      (event._tag === "pulse" && event.checkIn?.figures === true),
   );
-/** The seeded morning check-in, which carries what the retired morning brief did. */
-const MORNING_CHECK_IN = "checkin-morning";
+
 export const isMorningCheckIn = (event: KinEvent) =>
-  event._tag === "pulse" && event.checkIn?.scheduleId === MORNING_CHECK_IN;
-/** The seeded evening check-in, which carries what the retired evening summary did. */
-const EVENING_CHECK_IN = "checkin-evening";
+  event._tag === "pulse" && event.checkIn?.brings === "day_ahead";
+
 export const isEveningCheckIn = (event: KinEvent) =>
-  event._tag === "pulse" && event.checkIn?.scheduleId === EVENING_CHECK_IN;
+  event._tag === "pulse" && event.checkIn?.brings === "day_done";
 const FREE_HORIZON_MS = 3 * DAY_MS;
 const LATE_OVERLOAD = 3;
 const CAP = 20;

@@ -3234,6 +3234,7 @@ it.effect.each([
                 factKeys: [],
                 checkIn: {
                   scheduleId: turn === "weekly" ? "checkin-weekly" : "checkin-afternoon",
+                  ...(turn === "weekly" ? { figures: true } : {}),
                   title: "Dispatch check-in",
                   what: "Check dispatch.",
                   slot: "s",
@@ -3867,14 +3868,15 @@ it.effect("a check-in's live state reaches only a turn its owner-level owner alo
 // Owner, 19 Nov: the morning brief comes every morning, a quiet one too, and so do the evening
 // summary and the weekly brief; only another check-in may end silent.
 it.effect.each([
-  ["checkin-morning", false],
-  ["checkin-evening", false],
-  ["checkin-weekly", false],
-  ["checkin-afternoon", true],
-] as const)("a brief's turn is never told to stay silent (%s)", ([scheduleId, mayBeSilent]) =>
+  ["Check the day", { brings: "day_ahead" }, false],
+  ["Close dispatch", { brings: "day_done" }, false],
+  ["Weekly brief", { figures: true }, false],
+  ["", {}, true],
+] as const)("a brief's turn is never told to stay silent (%s)", ([title, shape, mayBeSilent]) =>
   Effect.gen(function* () {
     yield* leadWithOwner;
     const prompt = yield* KinLeadPrompt;
+    const scheduleId = "checkin-custom";
     const event = decodeEvent({
       _tag: "pulse",
       orgId,
@@ -3884,7 +3886,7 @@ it.effect.each([
       provenance: { _tag: "system" },
       dedupeKey: null,
       factKeys: [],
-      checkIn: { scheduleId, title: "Check-in", what: "Look.", slot: "s" },
+      checkIn: { scheduleId, title, what: "Look.", slot: "s", covers: "another-checkin", ...shape },
     });
     yield* stored(scheduleId, [event]);
     const built = yield* prompt.build({
@@ -3894,8 +3896,10 @@ it.effect.each([
       events: [event],
     });
     expect(built).toContain(
-      `This turn was started by ${scheduleId === "checkin-afternoon" ? "a check-in" : `the ${scheduleId.slice("checkin-".length)} check-in`}, not by a person.`,
+      `This turn was started by ${title === "" ? "a check-in" : `the ${title[0]!.toLowerCase()}${title.slice(1)}`}, not by a person.`,
     );
+    expect(built).not.toContain('"brings"');
+    expect(built).not.toContain('"covers"');
     expect(built.includes("With nothing anyone needs, end with kin_skip.")).toBe(mayBeSilent);
   }).pipe(Effect.provide(layer)),
 );

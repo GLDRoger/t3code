@@ -447,7 +447,7 @@ const make = Effect.gen(function* () {
     const sumUp =
       outside !== undefined &&
       !manual &&
-      schedule.scheduleId === "checkin-evening" &&
+      schedule.brings === "day_done" &&
       lead !== undefined &&
       (Option.isNone(routineContent) ||
         (yield* routineContent.value
@@ -461,6 +461,7 @@ const make = Effect.gen(function* () {
         // since the slot fired: drop the fire.
         if (
           row === undefined ||
+          row.agentId !== schedule.agentId ||
           task === undefined ||
           hash === undefined ||
           row.deletedAt !== null ||
@@ -504,6 +505,12 @@ const make = Effect.gen(function* () {
           else yield* notice(orgId, chatId, fire.fireId, `Skipped "${title}": ${why}`, now);
           yield* consume;
         });
+        const pauseGone = Effect.fn("KinScheduledTasks.pauseGone")(function* () {
+          yield* sql`UPDATE kin_schedules SET pending_enabled = 0, updated_at = ${now}
+            WHERE task_id = ${row.taskId}`;
+          yield* skip("there is no agent to run it.");
+        });
+        if (row.checkIn === 1 && lead === undefined) return yield* pauseGone();
         if (paused) return yield* skip("Kin is paused.");
         if (lead === undefined) return yield* skip("there is no agent to run it.");
         if (!admitted) return yield* skip("today's budget is used up.");
@@ -513,6 +520,8 @@ const make = Effect.gen(function* () {
               orgId,
               agentId: lead.agentId,
               scheduleId: itemId,
+              shape: { ...row, weekNumbers: row.weekNumbers === 1 },
+              coverer: yield* KinSchedules.readCoverer(sql, row),
               title,
               what: task.prompt,
               dueAt: Date.parse(fire.dueAt),
@@ -522,10 +531,18 @@ const make = Effect.gen(function* () {
               zone: KinSchedules.hostTimeZone(),
               at: now,
               outside,
-              sumUp,
+              sumUp: row.brings === "day_done" && sumUp,
             }),
           );
+          if (result._tag === "no_agent") return yield* pauseGone();
           checkedIn = true;
+          const covering =
+            result._tag === "folded"
+              ? yield* KinSchedules.readNativeTask(
+                  sql,
+                  KinSchedules.scheduleTaskId(orgId, result.into),
+                )
+              : undefined;
           yield* settleCard(
             result._tag === "nothing_new" ||
               result._tag === "folded" ||
@@ -535,9 +552,7 @@ const make = Effect.gen(function* () {
                   status: "skipped",
                   note:
                     result._tag === "folded"
-                      ? result.into === "checkin-weekly"
-                        ? "The weekly brief covers it today."
-                        : "The morning brief covers it today."
+                      ? `Covered today by ${covering?.title || "another check-in"}.`
                       : result._tag === "past_its_day"
                         ? "Its day is over by then, so it isn't sent."
                         : "Nothing untold since the last check-in.",
@@ -683,7 +698,12 @@ const make = Effect.gen(function* () {
       if (task === undefined) {
         yield* sql.withTransaction(
           Effect.gen(function* () {
-            yield* sql`DELETE FROM kin_schedules WHERE task_id = ${row.taskId}`;
+            const [removed] = yield* sql`DELETE FROM kin_schedules WHERE task_id = ${row.taskId}
+              AND (deleted_at IS NOT NULL OR NOT EXISTS (
+                SELECT 1 FROM scheduled_tasks WHERE task_id = ${row.taskId}))
+              RETURNING task_id`;
+            if (removed === undefined) return;
+            yield* KinSchedules.removeSchedule(sql, orgId, row.scheduleId, now);
             if (card !== undefined)
               yield* write({
                 orgId,

@@ -66,13 +66,16 @@ type StartedBy = {
         readonly undone?: true | undefined;
       }
     | undefined;
-  readonly checkIn?: { readonly scheduleId: string } | undefined;
+  readonly checkIn?: { readonly title: string } | undefined;
   readonly reason?: string | undefined;
 };
-const CHECK_IN_WORDS: Record<string, string> = {
-  "checkin-morning": "the morning check-in",
-  "checkin-evening": "the evening check-in",
-  "checkin-weekly": "the weekly check-in",
+const checkInWords = (title: string) => {
+  const name = title
+    .replace(/[\r\n]+/g, " ")
+    .trim()
+    .slice(0, 80);
+  const lower = name.charAt(0).toLowerCase() + name.slice(1);
+  return lower === "" || lower === "check-in" ? "a check-in" : `the ${lower}`;
 };
 const DUE_WORDS: Record<string, string> = {
   reminder: "a reminder coming due",
@@ -110,7 +113,7 @@ const startedWords = (event: StartedBy): string | undefined => {
     case "pulse":
       return event.checkIn === undefined
         ? "something Kin noticed in its records"
-        : (CHECK_IN_WORDS[event.checkIn.scheduleId] ?? "a check-in");
+        : checkInWords(event.checkIn.title);
     case "record.changed":
       return event.reason === "assigned" ? "work given to you" : "a change to work you hold";
     case "task.finished":

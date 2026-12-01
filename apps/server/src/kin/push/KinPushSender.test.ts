@@ -866,7 +866,13 @@ describe("KinPushSender", () => {
         VALUES ('lead_fin', 'org_01', 'Finance', 0, '[]', '[]', 'chat_dm')`;
       const iso = (at: number) => DateTime.formatIso(DateTime.makeUnsafe(at));
       /** A turn that ran at `at` and ended a minute later, and the message it wrote. */
-      const turn = (id: string, at: number, scheduleId: string | null, form: "brief" | null) =>
+      const turn = (
+        id: string,
+        at: number,
+        scheduleId: string | null,
+        form: "brief" | null,
+        name = "",
+      ) =>
         Effect.gen(function* () {
           yield* sql`INSERT INTO kin_wakeups (wakeup_id, org_id, agent_id, model, started_at,
               ended_at, status, event_ids)
@@ -875,7 +881,7 @@ describe("KinPushSender", () => {
           yield* sql`INSERT INTO kin_events (event_id, org_id, agent_id, tag, priority, json,
               received_at, queued_at, state, wakeup_id)
             VALUES (${`ev_${id}`}, 'org_01', 'lead_fin', 'pulse', 'P2',
-              ${JSON.stringify(scheduleId === null ? { factKeys: [] } : { checkIn: { scheduleId, title: "Payroll check", what: "", slot: "" } })},
+              ${JSON.stringify(scheduleId === null ? { factKeys: [] } : { checkIn: { scheduleId, title: name, what: "", slot: "" } })},
               ${at}, ${at}, 'done', ${id})`;
           const messageId = yield* postMessage(sql, dm, "posted", {
             chatId: "chat_dm",
@@ -894,21 +900,22 @@ describe("KinPushSender", () => {
       // From 18:00 in New York, where an hour alone would call any brief the evening summary;
       // each Run now 40 minutes after the last, past the half hour's one ring.
       const evening = Date.parse("2026-11-09T23:00:00Z");
-      for (const [index, [scheduleId, named]] of [
-        ["checkin-weekly", "Finance · Weekly brief"],
-        ["checkin-morning", "Finance · Morning brief"],
-        ["checkin-afternoon", "Finance · Check-in"],
-        ["checkin-evening", "Finance · Evening summary"],
-        ["sched_payroll", "Finance · Check-in"],
+      for (const [index, [scheduleId, name, named]] of [
+        ["checkin-weekly", "Weekly brief", "Finance · Weekly brief"],
+        ["checkin-morning", "Morning check-in", "Finance · Morning check-in"],
+        ["checkin-afternoon", "Afternoon check-in", "Finance · Afternoon check-in"],
+        ["checkin-evening", "Evening summary", "Finance · Evening summary"],
+        ["sched_stock", "Stock check", "Finance · Stock check"],
+        ["sched_empty", "", "Finance · Check-in"],
       ].entries()) {
         const at = evening + index * 40 * 60_000;
-        const brief = yield* turn(`wk_${scheduleId}`, at, scheduleId ?? null, "brief");
+        const brief = yield* turn(`wk_${scheduleId}`, at, scheduleId ?? null, "brief", name);
         yield* TestClock.setTime(at + 5 * 60_000);
         assert.strictEqual(yield* title(brief), named, `Run now of ${scheduleId}`);
       }
       // Monday's weekly brief at its 09:00, sent once its turn is over.
       const monday = Date.parse("2026-11-16T14:00:00Z");
-      const weekly = yield* turn("wk_monday", monday, "checkin-weekly", "brief");
+      const weekly = yield* turn("wk_monday", monday, "checkin-weekly", "brief", "Weekly brief");
       yield* TestClock.setTime(monday + 10 * 60_000);
       assert.strictEqual(yield* title(weekly), "Finance · Weekly brief");
       // A brief that carries a card names its check-in too.
