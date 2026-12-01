@@ -41,6 +41,12 @@ interface ObservedList {
   readonly sha: string;
 }
 
+type ServedList = ObservedList & {
+  readonly upFrontSha: string;
+  readonly authHash: string;
+  expiresAt: number;
+};
+
 interface Observation {
   readonly startedAt: number;
   readonly usage: CacheUsage | undefined;
@@ -83,9 +89,6 @@ interface WarmSession extends ObservedList {
 
 const configHash = (settings: ServerSettings) => hash(JSON.stringify(settings.providerInstances));
 
-const slot = ({ orgId, agentId, seat }: Pick<CachePart, "orgId" | "agentId" | "seat">) =>
-  JSON.stringify([orgId, agentId, seat]);
-
 const measure = (message: SDKMessage) => {
   if (
     message.type !== "stream_event" ||
@@ -104,8 +107,8 @@ const measure = (message: SDKMessage) => {
 
 const make = () => {
   const prepared = new Map<ThreadId, Prepared>();
-  const lists = new Map<ThreadId, ObservedList & { authHash: string; expiresAt: number }>();
-  const sessions = new Map<string, WarmSession>();
+  const lists = new Map<ThreadId, ServedList>();
+  const sessions = new Map<ThreadId, WarmSession>();
   const leases = new Map<string, Lease>();
 
   const prune = (now: number) => {
@@ -214,13 +217,14 @@ const make = () => {
         ),
       } satisfies ClaudeAgentSdkQuerySession;
     }),
-    observeList: (scope: McpThreadInvocationScope, auth: string, sha: string) =>
+    observeList: (scope: McpThreadInvocationScope, auth: string, sha: string, upFrontSha: string) =>
       Clock.currentTimeMillis.pipe(
         Effect.map((now) => {
           prune(now);
           lists.set(scope.thread.threadId, {
             scope,
             sha,
+            upFrontSha,
             authHash: hash(auth),
             expiresAt: now + CACHE_LIFETIME_MS,
           });
@@ -254,6 +258,8 @@ const make = () => {
       const [lead] = yield* sql<{ modelsJson: string }>`SELECT models_json AS "modelsJson"
         FROM kin_leads WHERE org_id = ${row.orgId} AND agent_id = ${row.agentId}`;
       if (lead === undefined) return;
+      // Only what precedes Kin's block on the wire, so one company's agents on a seat and model
+      // share the part, its gap history and its keep-warm chain.
       const part = {
         orgId: row.orgId,
         agentId: row.agentId,
@@ -261,9 +267,9 @@ const make = () => {
         model: entry.model,
         fingerprint: hashJson([
           row.orgId,
-          row.agentId,
           entry.seat,
-          roster.sha,
+          roster.upFrontSha,
+          entry.options.tools ?? null,
           instructionVersion,
           entry.model,
           "leadingBlock",
@@ -277,7 +283,7 @@ const make = () => {
         ...(observation.usage === undefined ? {} : { freshUsage: observation.usage }),
       });
       if (!entry.replayable) return;
-      sessions.set(slot(part), {
+      sessions.set(row.threadId, {
         part,
         scope: roster.scope,
         sha: roster.sha,
@@ -297,16 +303,32 @@ const make = () => {
         ? storedRoster(list.scope, mcp.url, list.sha)
         : undefined;
     },
-    current: (part: CachePart, modelsJson: string, settings: ServerSettings) => {
-      const current = sessions.get(slot(part));
+    /**
+     * The template of the part's last agent (`kin_cache_parts.agent_id`), its latest turn's; with
+     * `threadId`, that thread's own, which compaction resumes.
+     */
+    current: (
+      part: CachePart,
+      modelsJson: string,
+      settings: ServerSettings,
+      threadId?: ThreadId,
+    ) => {
+      let current: WarmSession | undefined;
+      for (const [thread, session] of sessions)
+        if (
+          session.part.fingerprint === part.fingerprint &&
+          (threadId === undefined ? session.part.agentId === part.agentId : thread === threadId) &&
+          (current === undefined || session.expiresAt > current.expiresAt)
+        )
+          current = session;
       return current?.modelsJson === modelsJson && current.configHash === configHash(settings)
         ? current
         : undefined;
     },
     keep: (session: WarmSession, at: number) => {
-      const key = slot(session.part);
-      if (sessions.get(key) === session)
-        sessions.set(key, { ...session, expiresAt: at + CACHE_LIFETIME_MS });
+      for (const [thread, kept] of sessions)
+        if (kept === session)
+          sessions.set(thread, { ...session, expiresAt: at + CACHE_LIFETIME_MS });
     },
     lease: (session: ObservedList) =>
       Effect.acquireRelease(

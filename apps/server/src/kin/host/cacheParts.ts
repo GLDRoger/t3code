@@ -42,7 +42,7 @@ export const recordUse = Effect.fn("KinCacheParts.recordUse")(function* (
     Effect.gen(function* () {
       if (turn.maintenance) {
         yield* sql`UPDATE kin_cache_parts SET last_request_at = MAX(last_request_at, ${turn.lastRequestAt})
-          WHERE fingerprint = ${part.fingerprint} AND org_id = ${part.orgId} AND agent_id = ${part.agentId}`;
+          WHERE fingerprint = ${part.fingerprint} AND org_id = ${part.orgId}`;
         return;
       }
       const usage = turn.freshUsage === undefined ? null : yield* encodeUsage(turn.freshUsage);
@@ -56,6 +56,7 @@ export const recordUse = Effect.fn("KinCacheParts.recordUse")(function* (
         last_request_at, last_turn_at) VALUES (${part.fingerprint}, ${part.orgId}, ${part.seat},
         ${part.agentId}, ${part.model}, ${turn.lastRequestAt}, ${turn.lastRequestAt})
         ON CONFLICT(fingerprint) DO UPDATE SET
+          agent_id = excluded.agent_id,
           last_request_at = MAX(last_request_at, excluded.last_request_at),
           last_turn_at = MAX(last_turn_at, excluded.last_turn_at)`;
     }),

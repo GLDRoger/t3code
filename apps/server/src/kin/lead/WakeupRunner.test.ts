@@ -3660,6 +3660,7 @@ describe("WakeupRunner", () => {
 
   it.effect.each([
     "worked",
+    "part last used by another agent",
     "owner group",
     "owner group digest changed",
     "other chat",
@@ -3691,15 +3692,23 @@ describe("WakeupRunner", () => {
       yield* wake("tidewater-work", chat);
       const [first, last] = yield* carryRows;
       const fingerprint = "fixed-part";
-      yield* sql`INSERT INTO kin_cache_parts VALUES (${fingerprint}, ${orgId}, ${room ? "confined" : "owner"}, ${agentId},
-        ${selection.model}, ${last!.lastRequestAt}, ${last!.lastRequestAt})`;
+      const otherLead = scenario === "part last used by another agent";
+      if (otherLead) {
+        yield* sql`INSERT INTO kin_agents (agent_id, org_id, display_name, role, owner_person_id, created_at)
+          VALUES ('finance-lead', ${orgId}, 'Finance', 'lead', 'owner', '2026-11-26')`;
+        yield* sql`INSERT INTO kin_leads (agent_id, org_id, name, level_since, models_json, worker_projects_json, owner_chat_id, domain)
+          VALUES ('finance-lead', ${orgId}, 'Finance', 0, '{}', '[]', 'other-direct', 'finance')`;
+      }
+      // With one part per company, seat and model, the row names the last agent that used it.
+      yield* sql`INSERT INTO kin_cache_parts VALUES (${fingerprint}, ${orgId}, ${room ? "confined" : "owner"},
+        ${otherLead ? "finance-lead" : agentId}, ${selection.model}, ${last!.lastRequestAt}, ${last!.lastRequestAt})`;
       yield* sql`UPDATE kin_wakeups SET cache_measurement = '{"read":30000,"written":3000}'
         WHERE wakeup_id = ${first!.wakeupId}`;
       yield* sql`UPDATE kin_wakeups SET context_tokens = 46_000, cache_part = ${fingerprint}
         WHERE wakeup_id = ${last!.wakeupId}`;
       if (scenario === "standing changed while idle") standingPart = "Owner permission is gone.";
       if (scenario === "marked") yield* markOutside({ orgId, wakeupId: first!.wakeupId }, "file");
-      if (scenario === "worked" || group)
+      if (scenario === "worked" || otherLead || group)
         yield* sensitiveShown({ orgId, wakeupId: first!.wakeupId });
       if (scenario === "org paused")
         yield* sql`INSERT INTO kin_org_state (org_id,paused,paused_at,paused_by)
@@ -3745,6 +3754,7 @@ describe("WakeupRunner", () => {
         WHERE json_extract(carry_json, '$.action') = 'compaction'`;
       if (
         scenario !== "worked" &&
+        scenario !== "part last used by another agent" &&
         scenario !== "other chat" &&
         scenario !== "failed" &&
         scenario !== "owner group"
@@ -3760,6 +3770,12 @@ describe("WakeupRunner", () => {
       assert.lengthOf(
         yield* sql`SELECT * FROM kin_budget_charges WHERE wakeup_id LIKE 'kin-compaction:%'`,
         1,
+      );
+      // The compaction's request holds the shared part out of the ping window, whoever used it.
+      assert.deepStrictEqual(
+        yield* sql`SELECT agent_id, last_request_at > ${last!.lastRequestAt} AS refreshed
+          FROM kin_cache_parts WHERE fingerprint = ${fingerprint}`,
+        [{ agent_id: otherLead ? "finance-lead" : agentId, refreshed: 1 }],
       );
       if (scenario === "failed") {
         assert.deepStrictEqual(

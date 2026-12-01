@@ -320,6 +320,34 @@ it.effect("every seat's options match Kin byte for byte", () =>
       );
       expect(Buffer.from(hash).toString("hex")).toMatchSnapshot(seat);
     }
+    // Two owner-seat leads of one company, one finance-homed: the same bytes before Kin's block.
+    yield* sql`INSERT INTO kin_agents (agent_id, org_id, display_name, role, owner_person_id, created_at)
+      VALUES ('finance', ${orgId}, 'Finance', 'lead', ${`${orgId}:owner`}, '2026-11-30'),
+        ('engineering', ${orgId}, 'Engineering', 'lead', ${`${orgId}:owner`}, '2026-11-30')`;
+    yield* sql`INSERT INTO kin_leads (agent_id, org_id, name, level_since, models_json, worker_projects_json, owner_chat_id, domain)
+      VALUES ('finance', ${orgId}, 'Finance', 0, '{}', '[]', ${`${orgId}:owner-chat`}, 'finance'),
+        ('engineering', ${orgId}, 'Engineering', 0, '{}', '[]', ${`${orgId}:owner-chat`}, 'engineering')`;
+    const opening = Effect.fn("test.opening")(function* (agent: string) {
+      const thread = ThreadId.make(`kin:owner-chat:${agent}`);
+      yield* sql`INSERT INTO kin_agent_threads (thread_id, org_id, agent_id, chat_id, started_at)
+        VALUES (${thread}, ${orgId}, ${agent}, ${orgId + ":owner-chat"}, '2026-11-30')`;
+      const { options, leadingCacheBlock } = yield* captureClaudeOptions({
+        thread,
+        cwd: memory,
+        model: "claude-sonnet-4-6",
+        environment: {
+          PATH: "/usr/bin",
+          HOME: "/home/kin",
+          CLAUDE_CONFIG_DIR: `${stateDir}/claude`,
+        },
+      }).pipe(Effect.provideService(KinServer, kin));
+      return { tools: options.tools, systemPrompt: options.systemPrompt, leadingCacheBlock };
+    });
+    const finance = yield* opening("finance");
+    const engineering = yield* opening("engineering");
+    assert.deepStrictEqual(finance, engineering);
+    assert.deepStrictEqual(finance.tools, [...OWNER_SEAT_NATIVE_TOOLS, "ToolSearch"]);
+    assert.isDefined(finance.leadingCacheBlock);
   }).pipe(
     Effect.provide(
       ServerConfig.layerTest(process.cwd(), { prefix: "kin-claude-options-" }).pipe(

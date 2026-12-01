@@ -42,7 +42,7 @@ const registration = McpHttpServer.toolkitRegistration(KinChatToolkit, handlers,
 const fromJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 const toJson = Schema.encodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 
-const toolList = Effect.fn("KinMcp.toolList")(function* (
+export const toolList = Effect.fn("KinMcp.toolList")(function* (
   request: HttpServerRequest.HttpServerRequest,
   response: HttpServerResponse.HttpServerResponse,
 ) {
@@ -60,8 +60,19 @@ const toolList = Effect.fn("KinMcp.toolList")(function* (
   const encoded = toJson(result);
   if (Option.isNone(encoded)) return;
   const served = encoded.value;
+  // Claude Code sends only these schemas before Kin's block; deferred names travel after it.
+  const upFront = toJson(
+    result.tools.filter(
+      (tool) =>
+        Predicate.hasProperty(tool, "_meta") &&
+        Predicate.hasProperty(tool._meta, "anthropic/alwaysLoad") &&
+        tool._meta["anthropic/alwaysLoad"] === true,
+    ),
+  );
+  if (Option.isNone(upFront)) return;
   return {
     toolListSha256: NodeCrypto.createHash("sha256").update(served).digest("hex"),
+    upFrontSha256: NodeCrypto.createHash("sha256").update(upFront.value).digest("hex"),
     toolListBytes: new TextEncoder().encode(served).length,
     tools: result.tools.length,
   };
@@ -203,7 +214,12 @@ const auth = HttpRouter.middleware<{ provides: KinBearerScope | KinServer | KinI
           ),
         );
         if (list !== undefined && cache !== undefined)
-          yield* cache.observeList(scope, `Bearer ${token}`, list.toolListSha256);
+          yield* cache.observeList(
+            scope,
+            `Bearer ${token}`,
+            list.toolListSha256,
+            list.upFrontSha256,
+          );
       }
       return response;
     }) satisfies Auth;

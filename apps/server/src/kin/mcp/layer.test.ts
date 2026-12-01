@@ -50,6 +50,7 @@ import {
 } from "@t3tools/contracts";
 import { McpServer, Tool, Toolkit } from "effect/ai";
 import { KinAgentSessions } from "./KinAgentSessions.ts";
+import { toolList } from "./layer.ts";
 import * as KinIssuedTokens from "./KinIssuedTokens.ts";
 import { REMOTE_REFUSAL, TASK_LIMIT_REFUSAL, WORKER_REFUSAL } from "./KinToolGate.ts";
 import { OUTSIDE_REFUSAL, OUTSIDE_TOOLS } from "../lead/OutsideContent.ts";
@@ -1486,6 +1487,14 @@ it.effect.each([true, false])(
             seat.upFront,
             engineering.upFront.filter((name) => !homed.includes(name)),
           );
+        // No always-loaded tool is homed, so seats of one company share their cache part.
+        for (const seat of Object.values(beside)) {
+          assert.deepStrictEqual(
+            { upFront: seat.upFront, bytes: seat.upFrontBytes },
+            { upFront: engineering.upFront, bytes: engineering.upFrontBytes },
+          );
+          assert.notDeepEqual(seat.names, engineering.names);
+        }
         assert.includeMembers((yield* seatList("support")).names, homed);
         assert.includeMembers((yield* seatList("chief-of-staff")).names, homed);
         yield* sql`UPDATE kin_agents SET retired_at = '1970-01-02T00:00:00.000Z'
@@ -2874,4 +2883,47 @@ it.effect("measures the combined agent tool list separately from ordinary thread
       ),
     ),
   ),
+);
+
+it.effect("records the up-front list's hash beside the full list's", () =>
+  Effect.gen(function* () {
+    const tool = (name: string, meta: Record<string, unknown>) => ({
+      name,
+      description: `Invented ${name}`,
+      inputSchema: { type: "object" },
+      _meta: meta,
+    });
+    const served = Effect.fn("test.served")(function* (
+      upFront: ReadonlyArray<string>,
+      deferred: ReadonlyArray<string>,
+    ) {
+      const tools = [
+        ...upFront.map((name) => tool(name, { "anthropic/alwaysLoad": true })),
+        ...deferred.map((name) => tool(name, { "anthropic/searchHint": name })),
+      ];
+      const request = HttpServerRequest.fromWeb(
+        new Request("http://127.0.0.1/kin/mcp", {
+          method: "POST",
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        }),
+      );
+      const response = HttpServerResponse.uint8Array(
+        new TextEncoder().encode(
+          `data: ${JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools } })}`,
+        ),
+      );
+      const list = yield* toolList(request, response);
+      assert.isDefined(list);
+      return list!;
+    });
+    const engineering = yield* served(
+      ["kin_ask", "record_get"],
+      ["delegate_task", "t3_thread_read"],
+    );
+    const finance = yield* served(["kin_ask", "record_get"], ["money_summary", "statement_read"]);
+    assert.strictEqual(engineering.upFrontSha256, finance.upFrontSha256);
+    assert.notStrictEqual(engineering.toolListSha256, finance.toolListSha256);
+    const otherUpFront = yield* served(["kin_ask"], ["delegate_task", "t3_thread_read"]);
+    assert.notStrictEqual(otherUpFront.upFrontSha256, engineering.upFrontSha256);
+  }),
 );

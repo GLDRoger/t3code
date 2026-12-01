@@ -80,7 +80,7 @@ export const check = Effect.fn("KinSessionCompaction.check")(function* (input: C
       w.last_request_at AS "lastRequestAt", w.context_tokens AS "contextTokens"
     FROM kin_session_seen s
     JOIN kin_wakeups w ON w.org_id = s.org_id AND w.wakeup_id = s.wakeup_id AND w.kind = 'turn'
-    JOIN kin_cache_parts p ON p.fingerprint = w.cache_part AND p.org_id = s.org_id AND p.agent_id = s.agent_id
+    JOIN kin_cache_parts p ON p.fingerprint = w.cache_part AND p.org_id = s.org_id
     JOIN kin_leads l ON l.org_id = s.org_id AND l.agent_id = s.agent_id
     WHERE substr(s.thread_id, 1, ${OWNER_CHAT_THREAD_PREFIX.length}) = ${OWNER_CHAT_THREAD_PREFIX}
       AND s.compaction_started_at IS NULL AND p.seat = 'owner'  AND w.status = 'completed'
@@ -296,7 +296,7 @@ export const tick = Effect.fn("KinSessionCompaction.tick")(
       request: Effect.fn("KinSessionCompaction.send")(
         function* (candidate, prior, stillDue) {
           const host = yield* settings;
-          const session = cache.current(candidate, candidate.modelsJson, host);
+          const session = cache.current(candidate, candidate.modelsJson, host, candidate.threadId);
           if (
             session?.part.fingerprint !== candidate.fingerprint ||
             session.scope.thread.threadId !== candidate.threadId

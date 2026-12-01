@@ -764,6 +764,7 @@ it.effect("the registered job gates ticks, orders work and rechecks settings aft
       },
       "Bearer invented-fixture",
       "fixture-roster",
+      "fixture-up-front",
     );
     const at = yield* Clock.currentTimeMillis;
     const sql = yield* SqlClient.SqlClient;
