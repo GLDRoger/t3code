@@ -17,6 +17,7 @@ import {
   KinRecordKey,
   ProviderInstanceId,
   ThreadId,
+  type KinPartyPage,
 } from "@t3tools/contracts";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Deferred from "effect/Deferred";
@@ -45,6 +46,9 @@ import { CodingAgentCall } from "./keyCall.ts";
 import * as LeadClients from "./leadClients.ts";
 import * as ShellMcp from "../shell/mcp.ts";
 import * as NumbersWatch from "../numbers/watch.ts";
+import { moneyPropose } from "./moneyPropose.ts";
+import { KinChatService } from "../chat/KinChatService.ts";
+import { KinAsks } from "../questions/KinAsks.ts";
 import * as LeadMoney from "./leadMoney.ts";
 import * as LeadWork from "./leadWork.ts";
 import { handlers as workHandlers } from "./mcp/handlers.ts";
@@ -127,6 +131,7 @@ const identity = Layer.mock(KinIdentity)({
 const gate = Layer.mock(KinLevelGate)({
   ask: () => Effect.fail(new KinChatError({ reason: "unavailable", message: "No chat here." })),
   askTo: () => Effect.fail(new KinChatError({ reason: "unavailable", message: "No chat here." })),
+  amend: () => Effect.fail(new KinChatError({ reason: "unavailable", message: "No chat here." })),
 });
 const layer = Layer.mergeAll(
   KinRecords.layer,
@@ -1120,6 +1125,9 @@ it.effect("the client page shows both directions, its contacts, projects and one
       page.projects.map((project) => [project.key, project.health, project.open]),
       [["P-1", "on_track", 1]],
     );
+    // Everything fit, so nothing says there is more.
+    assert.notProperty(page, "contactsTotal");
+    assert.notProperty(page, "projectsTotal");
     // The history is the change log of the client and everything pointing at it, newest first.
     yield* OwnerWork.update([owner], { orgId, key: "W-2", rev: 1, state: "done" });
     const first = yield* Clients.history([owner], { orgId, key: "C-1", limit: 3 });
@@ -1160,6 +1168,88 @@ it.effect("the client page shows both directions, its contacts, projects and one
       (yield* OwnerWork.list([owner], { orgId, project: "P-1" })).records.map((r) => r.key),
       ["W-6"],
     );
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "a client page past its cap says how many contacts and projects there are, of what its reader sees",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* seed;
+      yield* setup("ask-event");
+      yield* sql`UPDATE kin_people SET sees_clients = 1 WHERE person_id = ${mateId}`;
+      const acme = (yield* Clients.party([owner], { orgId, key: "C-1" })).party;
+      yield* Clients.updateParty([owner], {
+        orgId,
+        key: "C-1",
+        rev: acme.rev,
+        owner: { _tag: "person", personId: mateId },
+      });
+      // The seed's two contacts and one project, then past the page's 100 of each; the private
+      // ones only the owner counts.
+      for (let n = 0; n < 103; n += 1)
+        yield* Clients.createContact([owner], {
+          orgId,
+          party: "C-1",
+          name: `Invented contact ${n}`,
+          sensitive: n >= 101,
+          clientRequestId: `contact-${n}`,
+        });
+      // Theirs to lead, but for two the owner keeps.
+      for (let n = 0; n < 103; n += 1)
+        yield* Clients.createProject([owner], {
+          orgId,
+          name: `Invented project ${n}`,
+          party: "C-1",
+          ...(n >= 101 ? {} : { owner: { _tag: "person", personId: mateId } }),
+          clientRequestId: `project-${n}`,
+        });
+      const owners = yield* Clients.party([owner], { orgId, key: "C-1" });
+      assert.lengthOf(owners.contacts, 100);
+      assert.lengthOf(owners.projects, 100);
+      assert.include(owners, { contactsTotal: 105, projectsTotal: 104 });
+      const mates = yield* Clients.party([mate], { orgId, key: "C-1" });
+      assert.lengthOf(mates.contacts, 100);
+      assert.lengthOf(mates.projects, 100);
+      assert.include(mates, { contactsTotal: 103, projectsTotal: 101 });
+      // "All 105 contacts" opens the one client's list, closed ones too, counted the same way.
+      const list = (who: typeof owner) => Marketing.contactList([who], { orgId, party: "C-1" });
+      assert.include(yield* list(owner), { total: 105, title: "Invented Acme" });
+      assert.lengthOf((yield* list(owner)).contacts, 105);
+      assert.include(yield* list(mate), { total: 103 });
+      // Without Clients, the names they see themselves, counted the same way.
+      yield* sql`UPDATE kin_people SET sees_clients = 0 WHERE person_id = ${mateId}`;
+      const named = yield* Clients.party([mate], { orgId, key: "C-1" });
+      assert.lengthOf(named.contacts, 100);
+      assert.include(named, { contactsTotal: 103, projectsTotal: 101 });
+      assert.include(yield* list(mate), { total: 103 });
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect("a client page past its last few contacts says how many its reader's log holds", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* seed;
+    yield* setup("ask-event");
+    yield* sql`UPDATE kin_people SET sees_clients = 1 WHERE person_id = ${mateId}`;
+    const before: KinPartyPage = yield* Clients.party([owner], { orgId, key: "C-1" });
+    const already = before.touchesTotal ?? (before.touches ?? []).length;
+    for (let n = 0; n < 7; n += 1)
+      yield* Clients.logTouch([owner], {
+        orgId,
+        party: "C-1",
+        kind: "call",
+        note: `Invented call ${n}`,
+        clientRequestId: `count-call-${n}`,
+      });
+    const page: KinPartyPage = yield* Clients.party([owner], { orgId, key: "C-1" });
+    assert.lengthOf(page.touches ?? [], 5);
+    assert.strictEqual(page.touchesTotal, already + 7);
+    // A teammate who logs with them counts the same logged calls.
+    const mates: KinPartyPage = yield* Clients.party([mate], { orgId, key: "C-1" });
+    assert.isAtLeast(mates.touchesTotal ?? 0, 7);
+    assert.isAtMost(mates.touchesTotal ?? 0, already + 7);
   }).pipe(Effect.provide(layer)),
 );
 
@@ -1281,6 +1371,42 @@ it.effect("project health moves on read as entries go late or wait, with no turn
       yield* Clients.updateProject([owner], { orgId, key: project.key, rev: 2, state: "open" }),
       { state: "open" },
     );
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("a project page past 50 waiting tasks still counts every one its reader sees", () =>
+  Effect.gen(function* () {
+    yield* seed;
+    const project = yield* Clients.createProject([owner], {
+      orgId,
+      name: "Invented harbour rollout",
+      members: [mate],
+      clientRequestId: "rollout",
+    });
+    // Fifty-three waiting, two of them private to the owner.
+    for (let n = 0; n < 53; n += 1) {
+      const row = yield* OwnerWork.create([owner], {
+        orgId,
+        project: project.key,
+        title: `Invented waiting step ${n}`,
+        clientRequestId: `waiting-${n}`,
+      });
+      yield* OwnerWork.update([owner], {
+        orgId,
+        key: row.key,
+        rev: row.rev,
+        state: "waiting",
+        waitingOn: owner,
+        ...(n >= 51 ? { sensitive: true } : {}),
+      });
+    }
+    const owners = yield* Clients.project([owner], { orgId, key: project.key });
+    const mates = yield* Clients.project([mate], { orgId, key: project.key });
+    // The list stops at 50; its count, read under the same rule, says how many wait in all.
+    assert.lengthOf(owners.blocked, 50);
+    assert.strictEqual(owners.counts.waiting, 53);
+    assert.lengthOf(mates.blocked, 50);
+    assert.strictEqual(mates.counts.waiting, 51);
   }).pipe(Effect.provide(layer)),
 );
 
@@ -1632,6 +1758,56 @@ it.effect("an overdue invoice or a long silence with the client puts a project a
     const returning = yield* health(again.key);
     assert.include(returning, { health: "on_track" });
     assert.isUndefined(returning.healthBecause.noContact);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("a client row carries its overdue money and oldest overdue days", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* seed;
+    yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, built_in,
+        created_at, definition_json)
+      VALUES (${orgId}, 'invoices', 'Invoices', 'INV', 0, 0, ${JSON.stringify(presetDefinition("invoices", "INR"))})`;
+    const client = yield* Clients.createParty([owner], {
+      orgId,
+      name: "Invented Larkspur",
+      clientRequestId: "larkspur",
+    });
+    const invoice = (title: string, amount: string, due: string) => ({
+      list: "invoices" as const,
+      title,
+      client: client.key,
+      amount,
+      state: "waiting" as const,
+      due,
+    });
+    const made = yield* LeadWork.create(scope, {
+      sourceEventId: "ask-event",
+      records: [
+        invoice("Invented Larkspur deposit", "30000", "1970-01-03"),
+        invoice("Invented Larkspur second part", "20000", "1970-01-06"),
+        invoice("Invented Larkspur final", "50000", "1970-01-30"),
+      ],
+    });
+    yield* issuedByLead(...made.records.map((one) => one.key));
+    const rowOf = Effect.map(Clients.parties([owner], { orgId }), (directory) =>
+      directory.parties.find((row) => row.key === client.key),
+    );
+    // Nothing is due yet: owed, with no overdue money or days.
+    const early = yield* rowOf;
+    assert.deepStrictEqual(early?.owed, [{ currency: "INR", minor: 10_000_000 }]);
+    assert.isUndefined(early?.owedOverdue);
+    assert.isUndefined(early?.oldestOverdueDays);
+    // Ten days on, the first two are overdue, the deposit the longest: due the 3rd, 8 days.
+    yield* TestClock.adjust(10 * DAY);
+    const late = yield* rowOf;
+    assert.deepStrictEqual(late?.owed, [{ currency: "INR", minor: 10_000_000 }]);
+    assert.deepStrictEqual(late?.owedOverdue, [{ currency: "INR", minor: 5_000_000 }]);
+    assert.strictEqual(late?.oldestOverdueDays, 8);
+    // The client's page reads the same row.
+    const page = (yield* Clients.party([owner], { orgId, key: client.key })).party;
+    assert.deepStrictEqual(page.owedOverdue, late?.owedOverdue);
+    assert.strictEqual(page.oldestOverdueDays, 8);
   }).pipe(Effect.provide(layer)),
 );
 
@@ -2320,6 +2496,13 @@ it.effect("every Work tool whose result shows the lead a sensitive entry marks i
       VALUES (${orgId}, 'watch', 'goals', 'G-1', 'DAU', 'agent', ${lead}, 'system',
         'invented-watch', '{"measure":"manual","source":"Invented report"}', 0, 0)`;
     const calls = {
+      money_propose: [
+        moneyPropose(scope, { kind: "record_payment", target: "BNK-1" }).pipe(
+          Effect.flip,
+          Effect.provide(Layer.merge(Layer.mock(KinChatService)({}), Layer.mock(KinAsks)({}))),
+        ),
+        false,
+      ],
       records_query: [LeadWork.query(scope, { keys: ["W-2"] }), true],
       record_get: [LeadWork.get(scope, { key: "W-2" }), true],
       // Setting up a client that exists returns it, and shows it, sensitive.
@@ -3687,7 +3870,16 @@ it.effect(
           answer(Clients.history([person], { orgId, key: "C-1" })),
           answer(Clients.projects([person], { orgId, party: "C-1" })),
           ...["quotes", "invoices", "receipts"].map((list) =>
-            answer(OwnerWork.list([person], { orgId, list, party: "C-1", totalsBy: "none" })),
+            answer(
+              OwnerWork.list([person], {
+                orgId,
+                list,
+                party: "C-1",
+                totalsBy: "none",
+                stateCounts: true,
+                partyTotals: true,
+              }),
+            ),
           ),
           answer(OwnerMoney.money([person], { orgId, upcomingRows: false, party: "C-1" })),
           answer(OwnerDocs.list([person], { orgId, party: "C-1" })),
@@ -3706,8 +3898,30 @@ it.effect(
         ...keys,
       ]);
       // Money off: none of it, whichever of its projects they lead, Clients on or off.
-      for (const id of ["onLead", "offLead", "mate"])
+      for (const id of ["onLead", "offLead", "mate"]) {
         assert.deepStrictEqual(money(yield* pageReads(who(id))), [], id);
+        // Nor a count per tab or a client's owed line: a teammate without Money gets nothing.
+        const page = yield* OwnerWork.list([who(id)], {
+          orgId,
+          list: "invoices",
+          party: "C-1",
+          stateCounts: true,
+          partyTotals: true,
+        });
+        assert.deepStrictEqual(
+          [page.stateCounts, page.parties, page.total],
+          [undefined, undefined, 0],
+        );
+      }
+      // With Money on, a teammate counts the tabs over what they see, and gets no client lines.
+      const both = yield* OwnerWork.list([who("both")], {
+        orgId,
+        list: "invoices",
+        party: "C-1",
+        stateCounts: true,
+        partyTotals: true,
+      });
+      assert.deepStrictEqual([both.stateCounts?.all, both.parties], [both.total, undefined]);
       // The name-only page still carries the client and the project its lead sees.
       const named = yield* Clients.party([who("offLead")], { orgId, key: "C-1" });
       assert.deepStrictEqual(
@@ -3760,6 +3974,19 @@ it.effect(
         list: "invoices",
         party: "C-1",
         totalsBy: "none",
+        stateCounts: true,
+        partyTotals: true,
+      });
+      // Each tab's count is what that tab lists; the client's owed is Money's own line for it.
+      assert.deepStrictEqual(invoices.stateCounts, {
+        all: 4,
+        states: [
+          { state: "open", count: 1 },
+          { state: "waiting", count: 2 },
+          { state: "done", count: 0 },
+          { state: "dropped", count: 1 },
+        ],
+        late: invoices.records.filter((row) => row.late).length,
       });
       assert.sameMembers(
         invoices.records.map((row) => row.state),
@@ -3804,6 +4031,13 @@ it.effect(
       assert.strictEqual(header?.invoices, owing.length);
       assert.lengthOf(header?.owed ?? [], 2);
       assert.sameDeepMembers([...header!.owed], sum(owing.map((row) => row.balance)));
+      // The list's own client line says what Money's line for the client says.
+      assert.deepInclude(invoices.parties?.[0], {
+        party: { key: "C-1", title: "Invented Acme" },
+        count: 3,
+      });
+      assert.sameDeepMembers([...invoices.parties![0]!.owed], [...header!.owed]);
+      assert.sameDeepMembers([...invoices.parties![0]!.overdue], [...header!.overdue]);
       assert.sameDeepMembers(
         [...header!.overdue],
         sum(owing.filter((row) => row.late).map((row) => row.balance)),

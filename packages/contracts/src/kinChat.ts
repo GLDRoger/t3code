@@ -84,6 +84,36 @@ export const KinMessageRef = Schema.TaggedStruct("doc", {
 export type KinMessageRef = typeof KinMessageRef.Type;
 export const KIN_MESSAGE_REFS_CAP = 5;
 
+/** A file or folder in Files, such as `F-12`: the one handle anything that points at it keeps. */
+export const KinFileId = Schema.String.check(Schema.isPattern(/^F-[1-9]\d{0,9}$/));
+export type KinFileId = typeof KinFileId.Type;
+/** What a message holds for a file it mentions: only the id, never its name, place or bytes. */
+export const KinMessageFileRef = Schema.Struct({ id: KinFileId });
+export type KinMessageFileRef = typeof KinMessageFileRef.Type;
+export const KIN_MESSAGE_FILE_REFS_CAP = 8;
+/**
+ * A mentioned file as this reader may see it, worked out by the host at read time: its current
+ * name and place, in Trash, deleted for good, or locked (no name, no place, no size).
+ */
+export const KinMessageFileChip = Schema.Union([
+  Schema.TaggedStruct("open", {
+    id: KinFileId,
+    name: KinTrimmedText,
+    /** Its folders from the top, joined with " › "; empty at the top. */
+    path: KinText,
+    kind: Schema.Literals(["folder", "file"]),
+  }),
+  Schema.TaggedStruct("trashed", {
+    id: KinFileId,
+    name: KinTrimmedText,
+    daysLeft: NonNegativeInt,
+    restorable: Schema.Boolean,
+  }),
+  Schema.TaggedStruct("gone", { id: KinFileId }),
+  Schema.TaggedStruct("locked", { id: KinFileId }),
+]);
+export type KinMessageFileChip = typeof KinMessageFileChip.Type;
+
 /** The sheet an entry opens in. */
 const KinRecordLinkKind = Schema.Literals(["task", "client", "project", "doc", "entry"]);
 /** Where a name in a message goes: a chat, a teammate's profile, an entry by its key, or Settings. */
@@ -324,6 +354,18 @@ export const KinTurnChanges = Schema.Struct({
 });
 export type KinTurnChanges = typeof KinTurnChanges.Type;
 
+export const KinAskId = KinTrimmedText.check(Schema.isMaxLength(80));
+export type KinAskId = typeof KinAskId.Type;
+/**
+ * How an ask ended, on its line in the asking chat: never the answer. `at` is when, or for
+ * `expired` the day it waited until.
+ */
+export const KinAskRefEnded = Schema.Struct({
+  ending: Schema.Literals(["answered", "withdrawn", "replaced", "expired", "moot"]),
+  at: IsoDateTime,
+});
+export type KinAskRefEnded = typeof KinAskRefEnded.Type;
+
 export const KinMessage = Schema.Struct({
   orgId: KinOrgId,
   chatId: KinChatId,
@@ -343,6 +385,10 @@ export const KinMessage = Schema.Struct({
   refs: Schema.optional(Schema.Array(KinMessageRef)),
   // What this reader may open from the text; absent when it names nothing they can.
   links: Schema.optional(Schema.Array(KinMessageLink)),
+  // Files the sender mentioned, by id only; absent on a message that mentions none.
+  fileRefs: Schema.optional(Schema.Array(KinMessageFileRef)),
+  // Each of `fileRefs` as this reader may see it, worked out by the host; absent with none.
+  files: Schema.optional(Schema.Array(KinMessageFileChip)),
   embeds: Schema.optional(
     Schema.Array(KinEmbed).check(Schema.isMaxLength(KIN_MESSAGE_FIGURES_MAX)),
   ),
@@ -352,6 +398,22 @@ export const KinMessage = Schema.Struct({
   progress: Schema.optional(Schema.Literal(true)),
   // A plain kin_ask card in its own turn's chat, not the Team room or a confirmation.
   ordinaryTurnAsk: Schema.optional(Schema.Boolean),
+  /** A pointer for the asked person; the group's message contains no private card content. */
+  askRef: Schema.optionalKey(
+    Schema.Union([
+      Schema.Struct({
+        askId: KinAskId,
+        personId: KinPersonId,
+        ownerLevel: Schema.Literal(true),
+        ended: Schema.optionalKey(KinAskRefEnded),
+      }),
+      Schema.Struct({
+        askId: KinAskId,
+        personId: KinPersonId,
+        ended: Schema.optionalKey(KinAskRefEnded),
+      }),
+    ]),
+  ),
   intent: Schema.NullOr(KinAgentIntent),
   mentions: Schema.Array(KinMemberId),
   replyTo: Schema.NullOr(KinMessageId),
@@ -550,6 +612,16 @@ export type KinSendCard = typeof KinSendCard.Type;
 export const KinChoiceCardState = Schema.Struct({
   question: KinTrimmedText.check(Schema.isMaxLength(240)),
   detail: Schema.NullOr(KinText.check(Schema.isMaxLength(2000))),
+  /** Decode separately with decodeKinAskBlocks; keep question, detail and options for older clients. */
+  blocks: Schema.optionalKey(Schema.Unknown),
+  /** The ask this card represents; absent on legacy cards. */
+  askId: Schema.optionalKey(KinAskId),
+  addressedTo: Schema.optionalKey(
+    Schema.Union([
+      Schema.Struct({ kind: Schema.Literal("person"), personId: KinPersonId }),
+      Schema.Struct({ kind: Schema.Literal("owner_level") }),
+    ]),
+  ),
   /**
    * Asked for someone else: who asks, and through which agent, as the card's first line, above
    * the question. `detail` opens with the same line for older clients.
@@ -573,6 +645,7 @@ export const KinChoiceCardState = Schema.Struct({
     Schema.Struct({ recordId: KinTrimmedText, key: KinRefKey, version: PositiveInt }),
   ),
   // An agent's kin_ask offers at most four; Kin's own cards, such as a statement's currency, up to eight.
+  /** For one-button asks, include that button plus the ask's other option or "Reply in words". */
   options: Schema.Array(KinChoiceOption).check(Schema.isMinLength(2), Schema.isMaxLength(8)),
   /** A picture of what is asked about, such as a new logo: a file in this card's chat. */
   image: Schema.optionalKey(
@@ -597,6 +670,13 @@ export const KinChoiceCardState = Schema.Struct({
       ),
     }),
   ),
+  /**
+   * On an ask answered outside the chat it was asked from: who is told of the answer, by name
+   * (that chat, or its agent when the chat is someone's own). Never the answer itself.
+   */
+  toldTo: Schema.optionalKey(KinTrimmedText.check(Schema.isMaxLength(200))),
+  /** An ask answered in words: the person's own words, as the host took them. */
+  answerWords: Schema.optionalKey(KinText.check(Schema.isMaxLength(2000))),
   /** Who settled the card, by name at the time; set by the host beside `answer`. */
   decidedBy: Schema.optionalKey(
     Schema.Struct({
@@ -827,6 +907,9 @@ export const KinWaitingItem = Schema.Struct({
   question: Schema.optional(Schema.NullOr(KinTrimmedText)),
   /** Set while an agent's question on that card is open; absent from servers without it. */
   ask: Schema.optional(KinWaitingAsk),
+  /** One-ask rows still use the "question" reason. */
+  askId: Schema.optional(KinAskId),
+  status: Schema.optional(KinTrimmedText.check(Schema.isMaxLength(200))),
   /** The agent and source wake-up, only for an ordinary question card raised in its own turn. */
   ordinaryTurnAsk: Schema.optional(KinActiveWakeup),
   /** What the waiting card is, when more than a question: a mail ready to send, a draft sent up. */
@@ -1109,14 +1192,21 @@ export const KinMessagesSendInput = Schema.Struct({
   refs: Schema.optional(
     Schema.Array(KinMessageRefInput).check(Schema.isMaxLength(KIN_MESSAGE_REFS_CAP)),
   ),
+  /** Files the message mentions, by id; the host checks the sender may open each. */
+  fileRefs: Schema.optional(
+    Schema.Array(KinMessageFileRef).check(Schema.isMaxLength(KIN_MESSAGE_FILE_REFS_CAP)),
+  ),
 }).check(
   Schema.makeFilter(
     (input: {
       readonly body: string;
       readonly attachments?: ReadonlyArray<unknown> | undefined;
+      readonly fileRefs?: ReadonlyArray<unknown> | undefined;
     }) =>
-      isBlankBody(input.body) && (input.attachments?.length ?? 0) === 0
-        ? "a message needs text or an attachment"
+      isBlankBody(input.body) &&
+      (input.attachments?.length ?? 0) === 0 &&
+      (input.fileRefs?.length ?? 0) === 0
+        ? "a message needs text, an attachment or a file"
         : undefined,
   ),
 );
@@ -1285,11 +1375,19 @@ export const KIN_CHAT_WS_METHODS = {
   chatUnpin: "kin.chat.unpin",
   messagesSend: "kin.messages.send",
   messagesMarkRead: "kin.messages.markRead",
+  asksGet: "kin.asks.get",
   widgetsAct: "kin.widgets.act",
   messagesReact: "kin.messages.react",
 } as const;
 
+export const KinAsksGetRpc = Rpc.make(KIN_CHAT_WS_METHODS.asksGet, {
+  payload: Schema.Struct({ askId: KinAskId }),
+  success: Schema.Struct({ askId: KinAskId, chatId: KinChatId, widget: KinWidget }),
+  error: Schema.Union([KinChatError, EnvironmentAuthorizationError]),
+});
+
 export const KinChatRpcs = [
+  KinAsksGetRpc,
   Rpc.make(KIN_CHAT_WS_METHODS.orgsList, {
     payload: KinOrgsListInput,
     success: KinOrgsListResult,
@@ -1409,6 +1507,7 @@ export const KIN_CHAT_RPC_SCOPES = {
   [KIN_CHAT_WS_METHODS.chatUnpin]: AuthKinChatScope,
   [KIN_CHAT_WS_METHODS.messagesSend]: AuthKinChatScope,
   [KIN_CHAT_WS_METHODS.messagesMarkRead]: AuthKinChatScope,
+  [KIN_CHAT_WS_METHODS.asksGet]: AuthKinChatScope,
   [KIN_CHAT_WS_METHODS.widgetsAct]: AuthKinChatScope,
   [KIN_CHAT_WS_METHODS.messagesReact]: AuthKinChatScope,
 } as const satisfies Record<

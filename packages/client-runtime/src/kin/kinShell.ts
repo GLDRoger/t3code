@@ -202,7 +202,6 @@ const LIST_SECTIONS = new Map<string, KinSectionId>([
   ["expenses", "money"],
   ["receipts", "money"],
   ["dates", "money"],
-  ["bank_transactions", "money"],
   ["subscriptions", "money"],
   ["invoices", "invoices"],
   ["quotes", "invoices"],
@@ -226,21 +225,33 @@ const KEY_SECTIONS = new Map<string, KinSectionId>([
   ["QT", "invoices"],
 ]);
 
+type KinListOf = { readonly list: string; readonly bankRegister?: true | undefined };
+
+/** Whether a list is the company's bank register: Kin's own, or the one the host marks as it. */
+export const kinIsBankRegister = (def: KinListOf) =>
+  def.list === "bank_transactions" || def.bankRegister === true;
+
 /**
  * The section a built-in list or a record belongs to, as the host's section tables say; null for
  * one that belongs to none (tasks, goals, docs, a list an agent set up).
  */
-export function kinSectionOf(of: { readonly list: string } | { readonly key: string }) {
+export function kinSectionOf(of: KinListOf | { readonly key: string }) {
   const id =
     "list" in of
-      ? LIST_SECTIONS.get(of.list)
+      ? kinIsBankRegister(of)
+        ? "money"
+        : LIST_SECTIONS.get(of.list)
       : KEY_SECTIONS.get(/^([A-Z][A-Z0-9]{0,7})-\d+$/.exec(of.key.trim().toUpperCase())?.[1] ?? "");
   return id ?? null;
 }
 
+/** A list's section, opened by a link: by its definition once the page has it, else by its id. */
+export const kinListSectionOf = (list: string, defs: ReadonlyArray<KinListOf>) =>
+  kinSectionOf(defs.find((def) => def.list === list) ?? { list });
+
 /** Whether a list shows while its section is off: a list that belongs to none always does. */
-export function kinSectionListed(shell: KinShell | null | undefined, list: string) {
-  const id = kinSectionOf({ list });
+export function kinSectionListed(shell: KinShell | null | undefined, list: string | KinListOf) {
+  const id = kinSectionOf(typeof list === "string" ? { list } : list);
   return id === null || kinSectionOn(shell, id);
 }
 
@@ -431,7 +442,7 @@ export function kinPlaceDockSwitch(
  */
 export function kinListCanBeSection(def: {
   readonly list: string;
-  readonly name: string;
+  readonly bankRegister?: true | undefined;
   readonly builtIn: boolean;
   readonly archivedAt: string | null;
   readonly payments?: true | undefined;
@@ -440,9 +451,8 @@ export function kinListCanBeSection(def: {
     !def.builtIn &&
     def.archivedAt === null &&
     def.payments !== true &&
-    kinSectionOf({ list: def.list }) === null &&
-    !KINS_OWN_LISTS.has(def.list) &&
-    def.name.trim().toLowerCase() !== "bank transactions"
+    kinSectionOf(def) === null &&
+    !KINS_OWN_LISTS.has(def.list)
   );
 }
 
@@ -453,8 +463,8 @@ export const KIN_LIST_SECTIONS = {
   title: "Your lists as sections",
   detail:
     "A list shown as a section has a place of its own in the sidebar, for everyone who can see the list.",
-  dock: "In the phone's dock",
-  dockFull: "The dock holds five places. Take one out of the dock first.",
+  dock: "Show in the phone's tab bar",
+  dockFull: "The phone's tab bar holds five places. Take one out first.",
   remove: "Remove from sidebar",
   /** The phone has no sidebar: the same move, said as the place it adds. */
   removeOnPhone: "Stop showing as a section",
@@ -466,13 +476,16 @@ export const KIN_LIST_SECTIONS = {
 
 /** The dock switch on Money, Clients and Docs in Settings › Sections, for the web and the phone. */
 export const KIN_PLACE_DOCK = {
-  label: "In the phone's dock",
   full: KIN_LIST_SECTIONS.dockFull,
 } as const;
 
+/** The dock switch's name, in the company's name for the place: "Show Clients in the phone's tab bar". */
+export const kinPlaceDockLabel = (shell: KinShell | null | undefined, id: KinDockPlace) =>
+  `Show ${kinSectionName(shell, id)} in the phone's tab bar`;
+
 /** What the dock switch says: where the place is found while it is out, in the company's name. */
 export const kinPlaceDockDetail = (shell: KinShell | null | undefined, id: KinDockPlace) =>
-  `Out of the dock, ${kinSectionName(shell, id)} stays on and opens from Chats.`;
+  `Off: open ${kinSectionName(shell, id)} from Chats.`;
 
 /** What `kin.shell.set` takes to switch one section: every section as held, that one changed. */
 export const kinShellSwitched = (shell: KinShell, id: KinSectionId, on: boolean) =>
@@ -482,11 +495,9 @@ export const kinShellSwitched = (shell: KinShell, id: KinSectionId, on: boolean)
 export interface KinSectionSwitchWords {
   /** The switch's own title where it sits alone on the section's page. */
   readonly title: string;
-  /** What turning it off does, in one sentence. */
+  /** What the section shows while it is on, in one short line. */
   readonly detail: string;
   readonly kept: string;
-  /** Said only where an installed phone app is older than the switch and keeps the place. */
-  readonly olderPhones: string;
   /** Above the section's other settings while it is off. */
   readonly inactive: string;
   /** On a record of the section opened by its link while it is off. */
@@ -505,7 +516,6 @@ const sectionWords = (
   title: KIN_NAMES[id],
   detail,
   kept: KEPT,
-  olderPhones: `Teammates on an older version of the phone app keep seeing ${KIN_NAMES[id]} until they update.`,
   inactive: `${KIN_NAMES[id]} is off, so these settings aren't used until you turn it back on.`,
   off: `${KIN_NAMES[id]} is turned off for this company.`,
   offOwner: `You can turn it on in ${IN_SECTIONS}.`,
@@ -515,15 +525,13 @@ const sectionWords = (
 export const KIN_SECTION_SWITCHES: Readonly<Record<KinSwitchableSection, KinSectionSwitchWords>> = {
   clients: sectionWords(
     "clients",
-    "Turning this off hides Clients and Projects for everyone in the company: their places, the client and project pickers, and Kin's client and project nudges. Deals go with them.",
+    "Shows Clients and Projects to everyone, with their pickers and Kin's nudges. Deals need it.",
   ),
   deals: {
-    title: "We run deals",
+    title: "Deals",
     detail:
-      "Turning this off hides Deals for everyone in the company: the Deals tab, deals on client and project pages, deals in search, and Kin's deal nudges.",
+      "Shows the Deals tab, deals on client and project pages and in search, and Kin's deal nudges.",
     kept: KEPT,
-    olderPhones:
-      "Teammates on an older version of the phone app keep seeing Deals until they update.",
     inactive: "Deals is off, so these settings aren't used until you turn it back on.",
     off: "Deals is turned off for this company.",
     offOwner: "You can turn it on in Settings › Deals.",
@@ -531,11 +539,11 @@ export const KIN_SECTION_SWITCHES: Readonly<Record<KinSwitchableSection, KinSect
   },
   money: sectionWords(
     "money",
-    "Turning this off hides Money for everyone in the company: its place, money on client and project pages, and Kin's money nudges and morning money lines. Bank alerts are still recorded, without notices, and Kin reads no bills from mail. Invoices and quotes go with it.",
+    "Shows Money to everyone, with invoices and quotes. While off, bank alerts are still recorded and no bills are read from mail.",
   ),
   invoices: sectionWords(
     "invoices",
-    "Turning this off hides invoices and quotes for everyone in the company: making them, their lists in Money, invoices on client pages, and Kin's overdue-invoice nudges.",
+    "Shows invoices and quotes to everyone, with Kin's overdue-invoice nudges.",
   ),
 };
 
@@ -543,25 +551,26 @@ export const KIN_SECTION_SWITCHES: Readonly<Record<KinSwitchableSection, KinSect
 export const KIN_SECTIONS_PAGE = {
   title: "Sections",
   intro:
-    "The parts of Kin your company uses. A section you turn off leaves everyone's sidebar, phone, search and forms; nothing is deleted, and you can turn it back on at any time. Chats, Tasks and Docs are always on.",
-  olderPhones:
-    "Teammates on an older version of the phone app keep seeing a section that is off, with its client and project pickers, until they update.",
+    "The parts of Kin your company uses. Turning one off hides it for everyone; nothing is deleted. Chats, Tasks and Docs are always on.",
   olderHost: "This computer's Kin is older than sections. Update it to choose them.",
   onlyOwner: {
     title: "Sections aren't open to you",
     detail: "The owner or a co-owner chooses the sections this company uses.",
   },
   rename: {
-    title: "Call it…",
-    detail:
-      "What your company calls the people Kin lists under Clients, such as Patients or Donors. Kin uses it on every screen.",
-    name: "Name",
+    title: "What you call clients",
+    detail: "Such as Patients or Donors. Kin uses it on every screen.",
+    name: "Plural",
     namePlaceholder: "Patients",
-    noun: "One of them",
+    noun: "Singular",
     nounPlaceholder: "patient",
     save: "Save name",
     backToKins: "Use Kin's name",
-    needsNoun: "Say what one of them is called too, such as patient.",
+    rename: "Rename",
+    /** The phone's one row for the name, which opens the form. */
+    nameRow: "Name",
+    cancel: "Cancel",
+    needsNoun: "Add the singular too, such as patient.",
     tooLong: "A name can be at most 40 characters.",
     oneLine: "A name is one line of plain text.",
   },

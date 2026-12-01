@@ -21,7 +21,13 @@ import {
   kinCreditNoteView,
   kinInvoiceActions,
   kinInvoiceDraftNote,
+  kinInvoiceDue,
+  kinInvoiceHead,
+  kinInvoiceHistoryFold,
+  kinInvoicePaymentsFold,
   kinInvoiceTitle,
+  kinPaymentSaveLabel,
+  kinPaymentStart,
   kinInvoiceMissingClient,
   kinInvoiceView,
   kinIssuedAmountQuestion,
@@ -283,7 +289,7 @@ describe("kinInvoiceView", () => {
     expect([view.void, view.balance]).toEqual([true, null]);
   });
 
-  it("shows a draft nothing came in on owing nothing, and a draft with a payment as it stands", () => {
+  it("shows a draft owing nothing, with any money that came in on it", () => {
     const full = { minor: 10_000_000, currency: "INR" };
     const figures = (patch: Partial<KinRecordDetail>) => {
       const view = kinInvoiceView(invoice({ state: "open", ...patch }), invoices, now);
@@ -295,7 +301,7 @@ describe("kinInvoiceView", () => {
       null,
       null,
     ]);
-    expect(figures({})).toEqual(["₹1,00,000.00", "₹60,000.00", "₹40,000.00"]);
+    expect(figures({})).toEqual(["₹1,00,000.00", null, "₹40,000.00"]);
   });
 
   it("shows credit offer, credited figure, split/applied/credit-note payment rows and credit note action", () => {
@@ -711,5 +717,82 @@ describe("kinListSend refusals", () => {
     ["limit", "kin_work over cap", "That didn't go through. Check the details."],
   ] as const)("shows %s (%s) in plain words", async (reason, message, shown) => {
     expect(await refused(reason, message)).toMatchObject({ ok: false, problem: shown });
+  });
+});
+
+describe("an invoice's own page", () => {
+  it("is named by what it is for, with its number and client in one quiet line", () => {
+    const view = kinInvoiceView(invoice({}), invoices, now);
+    expect(kinInvoiceHead(view, "Orbit Dental Care")).toEqual({
+      title: "Website build",
+      quiet: "QST/2026-27/008 · Orbit Dental Care",
+    });
+    const draft = kinInvoiceView(
+      invoice({ title: "Website build", fields: {}, state: "open" }),
+      invoices,
+      now,
+    );
+    expect(kinInvoiceHead(draft, null)).toEqual({ title: "Website build", quiet: null });
+  });
+
+  it("leads an issued invoice with what is still due, as the host sent it", () => {
+    const item = invoice({ received: { minor: 4_000_000, currency: "INR" } });
+    expect(kinInvoiceDue(item, kinInvoiceView(item, invoices, now))).toEqual({
+      figure: "₹60,000.00",
+      line: "₹40,000.00 received of ₹1,00,000.00",
+    });
+    const untouched = invoice({ balance: { minor: 10_000_000, currency: "INR" } });
+    expect(kinInvoiceDue(untouched, kinInvoiceView(untouched, invoices, now))).toEqual({
+      figure: "₹1,00,000.00",
+      line: null,
+    });
+    const settled = invoice({ balance: { minor: 0, currency: "INR" }, state: "done" });
+    expect(kinInvoiceDue(settled, kinInvoiceView(settled, invoices, now))).toBeNull();
+    const draft = invoice({ title: "Website build", fields: {}, state: "open" });
+    expect(kinInvoiceDue(draft, kinInvoiceView(draft, invoices, now))).toBeNull();
+  });
+
+  // The card and Money home owe nothing on a Draft or a Paid invoice, whatever its balance; what
+  // came in still shows, and nothing at all is no ₹0.00 row.
+  it.each([
+    ["a numbered Draft with money received", "open", 3_000_000, "₹30,000.00"],
+    ["a Paid invoice with no payment recorded", "done", 0, null],
+  ] as const)("shows nothing due on %s", (_, state, minor, shown) => {
+    const item = invoice({ state, received: { minor, currency: "INR" } });
+    const view = kinInvoiceView(item, invoices, now);
+    expect([kinInvoiceDue(item, view), view.balance, view.received]).toEqual([null, null, shown]);
+  });
+
+  it("shows the newest three payments, then folds the rest into one counted row", () => {
+    const eight = ["p8", "p7", "p6", "p5", "p4", "p3", "p2", "p1"];
+    expect(kinInvoicePaymentsFold(eight, false)).toEqual({
+      shown: ["p8", "p7", "p6"],
+      earlier: "Earlier payments · 5",
+      hide: null,
+    });
+    expect(kinInvoicePaymentsFold(eight, true)).toEqual({
+      shown: eight,
+      earlier: null,
+      hide: "Hide earlier payments",
+    });
+    expect(kinInvoiceHistoryFold(eight, false).earlier).toBe("Earlier · 5");
+    expect(kinInvoicePaymentsFold(["p2", "p1"], false)).toEqual({
+      shown: ["p2", "p1"],
+      earlier: null,
+      hide: null,
+    });
+  });
+
+  it("starts Record payment at the balance and names the amount on its button", () => {
+    const left = { minor: 2_720_000, currency: "INR" };
+    const start = kinPaymentStart(left, "2026-11-30");
+    expect(start).toEqual({ amount: "27200", paidOn: "2026-11-30", note: "", tds: "" });
+    expect(kinPaymentSaveLabel(start, left)).toBe("Record ₹27,200.00 received");
+    expect(kinPaymentSaveLabel({ ...start, amount: "20000" }, left)).toBe(
+      "Record ₹20,000.00 received",
+    );
+    // Nothing readable, or more than is owed: the button says what it does, with no amount.
+    expect(kinPaymentSaveLabel({ ...start, amount: "" }, left)).toBe("Record payment");
+    expect(kinPaymentSaveLabel({ ...start, amount: "90000" }, left)).toBe("Record payment");
   });
 });

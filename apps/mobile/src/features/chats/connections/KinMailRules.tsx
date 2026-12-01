@@ -18,6 +18,8 @@ import {
   kinMailRulesRead,
   type KinMailRuleLead,
   type KinMailRuleLineView,
+  kinMailRuleList,
+  KIN_MAIL_RULE_LIST as LIST,
 } from "@t3tools/client-runtime/kin/kinMailRules";
 import type {
   EnvironmentId,
@@ -35,6 +37,7 @@ import { View } from "react-native";
 import { AppBar } from "../../../components/ui/AppBar";
 import { AppText as Text } from "../../../components/ui/AppText";
 import * as Dialog from "../../../components/ui/Dialog";
+import { EmptyState } from "../../../components/ui/EmptyState";
 import { ErrorBanner } from "../../../components/ui/ErrorBanner";
 import { ListActionRow } from "../../../components/ui/ListActionRow";
 import { ListChoiceRow } from "../../../components/ui/ListChoiceRow";
@@ -47,7 +50,7 @@ import { useNowMinuteMs } from "../../../lib/clock";
 import { uuidv4 } from "../../../lib/uuid";
 import { useAtomCommand } from "../../../state/use-atom-command";
 import { SettingsRow } from "../../settings/components/SettingsRow";
-import { KinWorkLoading } from "../components/KinWorkPieces";
+import { KinFoldSection, KinWorkLoading } from "../components/KinWorkPieces";
 import { kinClient, retryKinAccess } from "../state/kinClient";
 import { kinHostConnected } from "../state/useKinHost";
 import { kinMailRulePhoneLines, kinPhoneBreakable } from "./kinMailRuleText";
@@ -124,6 +127,8 @@ function RuleRows(props: {
   readonly rules: ReadonlyArray<KinMailRule>;
   readonly leads: ReadonlyArray<KinMailRuleLead>;
   readonly removed?: boolean;
+  /** Every mailbox's rules in one list say whose each is. */
+  readonly mailboxName?: (connectionId: string) => string;
 }) {
   const navigation = useNavigation();
   const now = useNowMinuteMs();
@@ -135,7 +140,11 @@ function RuleRows(props: {
           <ListRow
             key={rule.ruleId}
             label={breakable(row.title)}
-            description={kinMailRulePhoneLines(row)}
+            description={
+              props.mailboxName === undefined
+                ? kinMailRulePhoneLines(row)
+                : `${props.mailboxName(rule.connectionId)}\n${kinMailRulePhoneLines(row)}`
+            }
             {...(row.state.tone === "ok" ? {} : { detail: row.state.label })}
             onPress={() =>
               navigation.navigate("KinMailRule", {
@@ -180,6 +189,7 @@ export function KinMailRulesSection(props: Target & { readonly connectionId: str
         )}
         {listed ? (
           <ListActionRow
+            tone="accent"
             label={showRemoved ? COPY.removedHide : COPY.removedShow}
             onPress={() => setShowRemoved((shown) => !shown)}
           />
@@ -247,22 +257,42 @@ function AllRules(props: { readonly target: Target }) {
     const found = connections?.connections.find((one) => one.connectionId === connectionId);
     return found === undefined ? COPY.goneMailbox : (found.accountLabel ?? found.label);
   };
-  const mailboxes =
-    block._tag === "ready"
-      ? [...new Set(block.rules.map((rule) => rule.connectionId))].map((connectionId) => ({
-          connectionId,
-          name: mailboxName(connectionId),
-          rules: block.rules.filter((rule) => rule.connectionId === connectionId),
-        }))
-      : [];
+  const [query, setQuery] = useState("");
+  const [pausedOpen, setPausedOpen] = useState(false);
+  const total = block._tag === "ready" ? block.rules.length : 0;
+  const list =
+    block._tag === "ready" ? kinMailRuleList(block.rules, { query, leads, mailboxName }) : null;
+  const searching = query.trim() !== "";
+  const group = (title: string, rules: ReadonlyArray<KinMailRule>) =>
+    rules.length === 0 ? null : (
+      <ListSection title={`${title} · ${rules.length}`}>
+        <RuleRows target={target} rules={rules} leads={leads} mailboxName={mailboxName} />
+      </ListSection>
+    );
   return (
     <View collapsable={false} className="flex-1 bg-screen">
-      <AppBar title={COPY.allTitle} onBack={() => navigation.goBack()} />
+      <AppBar
+        title={COPY.allTitle}
+        onBack={() => navigation.goBack()}
+        {...(total < LIST.searchFrom
+          ? {}
+          : {
+              search: {
+                value: query,
+                onChangeText: setQuery,
+                placeholder: LIST.search,
+                closeAccessibilityLabel: "Close search",
+                clearAccessibilityLabel: "Clear search",
+              },
+            })}
+      />
       <ScreenContent surface="screen">
         <ScreenScrollView
           className="flex-1"
           contentInsetAdjustmentBehavior="automatic"
-          contentContainerStyle={{ padding: 16, paddingBottom: 32, gap: 20 }}
+          keyboardDismissMode="on-drag"
+          // The search field floats over the foot of the list.
+          contentContainerStyle={{ padding: 16, paddingBottom: 96, gap: 20 }}
         >
           <Text textRole="footnote" className="px-2 text-foreground-muted">
             {COPY.allDescription}
@@ -286,18 +316,35 @@ function AllRules(props: { readonly target: Target }) {
                 }}
               />
             </ListSection>
-          ) : block._tag === "empty" ? (
-            <ListSection footer={COPY.empty}>
-              <View className="bg-grouped-card">
-                <ListRowLayout label={COPY.emptyTitle} />
-              </View>
-            </ListSection>
+          ) : block._tag === "empty" || list === null ? (
+            <EmptyState variant="plain" title={COPY.emptyTitle} detail={COPY.empty} />
           ) : (
-            mailboxes.map((mailbox) => (
-              <ListSection key={mailbox.connectionId} title={breakable(mailbox.name)}>
-                <RuleRows target={target} rules={mailbox.rules} leads={leads} />
-              </ListSection>
-            ))
+            <>
+              {group(LIST.waiting, list.waiting)}
+              {group(LIST.on, list.on)}
+              {list.paused.length === 0 ? null : (
+                <KinFoldSection
+                  title={`${LIST.paused} · ${list.paused.length}`}
+                  summary={null}
+                  open={pausedOpen || (searching && list.on.length + list.waiting.length === 0)}
+                  onOpenChange={setPausedOpen}
+                >
+                  <RuleRows
+                    target={target}
+                    rules={list.paused}
+                    leads={leads}
+                    mailboxName={mailboxName}
+                  />
+                </KinFoldSection>
+              )}
+              <Text textRole="footnote" className="px-4 text-foreground-muted">
+                {searching
+                  ? list.shown === 0
+                    ? LIST.noMatch(query.trim())
+                    : LIST.matched(list.shown, total)
+                  : LIST.end(total)}
+              </Text>
+            </>
           )}
         </ScreenScrollView>
       </ScreenContent>
@@ -601,6 +648,7 @@ function RulePage(props: {
           }
         >
           <ListActionRow
+            tone="accent"
             label={ran._tag === "busy" ? COPY.running : COPY.runNow}
             loading={ran._tag === "busy"}
             onPress={() => void runNow()}
@@ -629,6 +677,7 @@ function RulePage(props: {
             )
           ) : null}
           <ListActionRow
+            tone="accent"
             label={preview._tag === "busy" ? COPY.previewing : COPY.preview}
             loading={preview._tag === "busy"}
             onPress={() => void runPreview()}
@@ -655,6 +704,7 @@ function RulePage(props: {
               <LineRows rows={shownRuns} />
               {shownRuns.length < runs.length ? (
                 <ListActionRow
+                  tone="accent"
                   label={COPY.historyShowAll(runs.length)}
                   onPress={() => setAllRuns(true)}
                 />
@@ -684,6 +734,7 @@ function RulePage(props: {
         <ListSection title={COPY.actionsTitle}>
           {actions.pause ? (
             <ListActionRow
+              tone="accent"
               label={COPY.pause}
               description={COPY.pauseRow}
               loading={busy === "pause"}
@@ -693,6 +744,7 @@ function RulePage(props: {
           ) : null}
           {actions.resume ? (
             <ListActionRow
+              tone="accent"
               label={COPY.resume}
               description={COPY.resumeRow}
               loading={busy === "resume"}

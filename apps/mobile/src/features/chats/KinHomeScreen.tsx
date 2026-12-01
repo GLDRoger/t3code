@@ -22,9 +22,10 @@ import {
   type KinDockTab,
 } from "@t3tools/client-runtime/kin/kinJoin";
 import { KinListId, type SessionGrantInput } from "@t3tools/contracts";
+import { KIN_APP_COPY } from "@t3tools/client-runtime/kin/kinAppCopy";
 import { AsyncResult, Atom } from "effect/reactivity";
 import * as Schema from "effect/Schema";
-import { useEffect, useState } from "react";
+import { Activity, useEffect, useState } from "react";
 import { View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -32,6 +33,7 @@ import { AppBar } from "../../components/ui/AppBar";
 import type { AppBarAction } from "../../components/ui/AppBar.types";
 import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
+import { Notice } from "../../components/ui/Notice";
 import { ScreenContent } from "../../components/ui/ScreenContent";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { environmentCatalog } from "../../connection/catalog";
@@ -40,6 +42,7 @@ import { NativeStackScreenOptions } from "../../native/StackHeader";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentSession } from "../../state/session";
 import { KinChatsList } from "./KinChatsScreen";
+import { kinMountedTabs } from "./kinHomeTabs";
 import { KinListTab } from "./KinListScreen";
 import { KinDock, kinDockClearance, type KinDockProps } from "./components/KinDock";
 import { useKinTasksNeedsYou } from "./state/useKinAttention";
@@ -62,7 +65,11 @@ const noSessionAtom = Atom.make(null);
  * Kin as the whole app: Chats, then each place of Work as a tab of the dock the coding workspace
  * uses, with Settings a button on Chats. A teammate, who can't read Work, gets Chats alone.
  */
-export function KinHomeScreen() {
+export function KinHomeScreen(props: {
+  /** The host predates the phone app requirement: one line says so, and nothing is held. */
+  readonly hostOlder?: boolean;
+}) {
+  const hostOlder = props.hostOlder === true;
   const host = useKinHost();
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
   const session = useAtomValue(
@@ -83,9 +90,11 @@ export function KinHomeScreen() {
     session !== null &&
     kinDockTabs(session, true, { money: false, clients: false, docs: false }).length === 1;
   if (workTarget === null || chatsOnly) {
-    return <KinHomeTabs tabs={["chats"]} known={chatsOnly} workTarget={null} />;
+    return (
+      <KinHomeTabs tabs={["chats"]} known={chatsOnly} workTarget={null} hostOlder={hostOlder} />
+    );
   }
-  return <KinHomeWithWork session={session} workTarget={workTarget} />;
+  return <KinHomeWithWork session={session} workTarget={workTarget} hostOlder={hostOlder} />;
 }
 
 /**
@@ -95,6 +104,7 @@ export function KinHomeScreen() {
 function KinHomeWithWork(props: {
   readonly session: SessionGrantInput | null;
   readonly workTarget: KinWorkTarget;
+  readonly hostOlder: boolean;
 }) {
   const { environmentId } = props.workTarget;
   const places = useAtomValue(kinPlacesAtom(props.workTarget));
@@ -134,7 +144,13 @@ function KinHomeWithWork(props: {
     ...(kinSectionRenamed(shell) ? [["clients", kinSectionName(shell, "clients")]] : []),
   ]);
   return (
-    <KinHomeTabs tabs={tabs} titles={titles} known={dock.known} workTarget={props.workTarget} />
+    <KinHomeTabs
+      tabs={tabs}
+      titles={titles}
+      known={dock.known}
+      workTarget={props.workTarget}
+      hostOlder={props.hostOlder}
+    />
   );
 }
 
@@ -148,6 +164,7 @@ function KinHomeTabs(props: {
   /** The host has said which places these are; a cached or not-yet-known dock moves nobody. */
   readonly known: boolean;
   readonly workTarget: KinWorkTarget | null;
+  readonly hostOlder: boolean;
 }) {
   const navigation = useNavigation();
   const { tabs, workTarget } = props;
@@ -160,22 +177,58 @@ function KinHomeTabs(props: {
     tabs,
     known: props.known,
   });
-  const list = kinListOfSection(tab);
+  // A tab stays mounted once visited, paused while hidden, so it comes back where it was left.
+  const [mounted, setMounted] = useState<ReadonlyArray<KinDockTab>>(() => [tab]);
+  const nextMounted = kinMountedTabs(mounted, tab, tabs);
+  if (nextMounted !== mounted) setMounted(nextMounted);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the host took the open place away: let it go, so switching it back on doesn't reopen it
   useEffect(() => {
     if (leave) {
-      appAtomRegistry.set(kinHomeTabAtom, { ...appAtomRegistry.get(kinHomeTabAtom), tab: "chats" });
+      appAtomRegistry.set(kinHomeTabAtom, { tab: "chats" });
     }
   }, [leave]);
   const docked = tabs.length > 1;
   const bottomClearance = docked ? kinDockClearance(insets.bottom) : 0;
+  const [hostOlderDismissed, setHostOlderDismissed] = useState(false);
   const unread = useKinUnreadBadge();
-  const select = (next: KinDockTab) =>
-    appAtomRegistry.set(kinHomeTabAtom, { ...appAtomRegistry.get(kinHomeTabAtom), tab: next });
+  const select = (next: KinDockTab) => appAtomRegistry.set(kinHomeTabAtom, { tab: next });
   const settings: AppBarAction = {
     accessibilityLabel: "Settings",
     icon: "gearshape",
     onPress: () => navigation.navigate("SettingsKin"),
+  };
+  const renderTab = (id: KinDockTab) => {
+    const list = kinListOfSection(id);
+    if (list !== null && isListId(list) && workTarget !== null) {
+      return <KinListTab {...workTarget} list={list} />;
+    }
+    if (id !== "chats" && !kinIsListSection(id) && workTarget !== null) {
+      return (
+        <KinPlace
+          {...workTarget}
+          place={{ place: id, projects: false }}
+          party={null}
+          project={null}
+        />
+      );
+    }
+    return accessEnded ? (
+      <KinHomeMessage title="Kin" bottomClearance={bottomClearance} actions={[settings]}>
+        <EmptyState
+          variant="plain"
+          title={ACCESS_ENDED.title}
+          detail={ACCESS_ENDED.detail}
+          actionLabel={ACCESS_ENDED.action}
+          onAction={() => navigation.navigate("KinJoin")}
+        />
+      </KinHomeMessage>
+    ) : (
+      <KinChatsList
+        bottomClearance={bottomClearance}
+        actions={[settings]}
+        {...(teammate ? { empty: KIN_TEAMMATE_WELCOME } : {})}
+      />
+    );
   };
   return (
     <View collapsable={false} className="flex-1 bg-screen">
@@ -190,35 +243,26 @@ function KinHomeTabs(props: {
         }}
       />
       <KinTabContext value={docked ? { bottomClearance } : null}>
-        {list !== null && isListId(list) && workTarget !== null ? (
-          <KinListTab key={tab} {...workTarget} list={list} />
-        ) : tab !== "chats" && !kinIsListSection(tab) && workTarget !== null ? (
-          <KinPlace
-            // Asked again to narrow Tasks, it starts again from what it was asked.
-            key={`${tab}:${held.opened}`}
-            {...workTarget}
-            place={{ place: tab, projects: false }}
-            party={tab === "tasks" ? (held.tasks?.party ?? null) : null}
-            project={tab === "tasks" ? (held.tasks?.project ?? null) : null}
-          />
-        ) : accessEnded ? (
-          <KinHomeMessage title="Kin" bottomClearance={bottomClearance} actions={[settings]}>
-            <EmptyState
-              variant="plain"
-              title={ACCESS_ENDED.title}
-              detail={ACCESS_ENDED.detail}
-              actionLabel={ACCESS_ENDED.action}
-              onAction={() => navigation.navigate("KinJoin")}
-            />
-          </KinHomeMessage>
-        ) : (
-          <KinChatsList
-            bottomClearance={bottomClearance}
-            actions={[settings]}
-            {...(teammate ? { empty: KIN_TEAMMATE_WELCOME } : {})}
-          />
-        )}
+        {nextMounted.map((id) => (
+          <Activity key={id} mode={id === tab ? "visible" : "hidden"}>
+            <View className="flex-1">{renderTab(id)}</View>
+          </Activity>
+        ))}
       </KinTabContext>
+      {props.hostOlder && !hostOlderDismissed ? (
+        <View
+          pointerEvents="box-none"
+          className="absolute inset-x-4"
+          style={{ bottom: (docked ? bottomClearance : insets.bottom) + 12 }}
+        >
+          <Notice
+            floating
+            icon="info.circle"
+            message={KIN_APP_COPY.hostOlder}
+            onDismiss={() => setHostOlderDismissed(true)}
+          />
+        </View>
+      ) : null}
       {!docked ? null : workTarget === null ? (
         <KinDock
           tabs={tabs}

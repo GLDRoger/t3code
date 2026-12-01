@@ -26,6 +26,7 @@ import {
   type KinOrgId,
   type KinPersonAccess,
 } from "@t3tools/contracts";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
 
@@ -33,12 +34,15 @@ import { squashAtomCommandFailure, type AtomCommandResult } from "../state/runti
 import { formatKinTime } from "./kinScreenState.ts";
 import { KIN_SERVICE_SLOW, KIN_SERVICE_UNREACHED, kinFailureText } from "./kinAnswers.ts";
 import { kinCount } from "./kinCount.ts";
-import { kinSettingDiffers, kinSettingSetAll, kinSettingSpread } from "./kinSettingsSpread.ts";
+import { kinSettingSetAll, kinSettingSpread } from "./kinSettingsSpread.ts";
 
 /**
  * The owner's Connections screens: plain-word states for connections and their tools, the Add
  * form's check, and the add and remove flows. Web and mobile only draw what this returns.
  */
+/** How a pasted key or secret is kept, said the same way under every key field. */
+export const KIN_KEY_KEPT = "Kin stores it and never shows it again.";
+
 export const KIN_CONNECTIONS_COPY = {
   describedChanged: "What the service says it does changed too.",
   inputsChanged: "What it takes changed too.",
@@ -56,13 +60,15 @@ export const KIN_CONNECTIONS_COPY = {
   onlyOwner: "Only the owner manages connections.",
   addTitle: "Add a connection",
   serviceLabel: "Service",
+  chooseService: "Choose a service",
   nameLabel: "Name",
+  nameOptional: "Name (optional)",
   namePlaceholder: "Shown to you and your agents",
   urlLabel: "Server address",
   urlPlaceholder: "https://mcp.example.com/mcp",
   keyLabel: "Key",
   keyPlaceholder: "Paste the key",
-  keyHint: "Kin keeps it and never shows it again.",
+  keyHint: KIN_KEY_KEPT,
   keyOptional: "Leave empty if the server needs no key.",
   connect: "Connect",
   connecting: "Connecting…",
@@ -83,7 +89,7 @@ export const KIN_CONNECTIONS_COPY = {
   orgPlaceholder: "Optional, for example my-company",
   secretUrlLabel: "Server address",
   secretUrlPlaceholder: "https://…zohomcp.com/mcp/…",
-  secretUrlHint: "This address works like a password. Kin keeps it and never shows it again.",
+  secretUrlHint: `This address works like a password. ${KIN_KEY_KEPT}`,
   redirectLabel: "Return address",
   copy: "Copy",
   copied: "Copied",
@@ -125,6 +131,7 @@ export const KIN_CONNECTIONS_COPY = {
   instructionsChanged: "The service changed its notes to agents.",
   callsTitle: "Recent use",
   noCalls: "No agent has used this yet.",
+  earlierCalls: "Earlier",
   openWeb: "Can reach the open web",
   reachTitle: "Reaches only this service",
   reachRow: "Only reads this service",
@@ -135,7 +142,8 @@ export const KIN_CONNECTIONS_COPY = {
   resume: "Resume",
   pausedDetail: "Paused. Agents can't use it until you resume it.",
   rename: "Rename",
-  renameTitle: "Rename connection",
+  renameTitle: (mail: boolean) => (mail ? "Name in Kin" : "Rename service"),
+  renameHint: "Shown in Kin instead of the address. The address doesn't change.",
   replaceKey: "Replace key",
   replaceKeyTitle: "Replace the key",
   replaceKeyDetail: "Kin checks the new key right away. The old one is forgotten.",
@@ -769,8 +777,8 @@ export const kinConnectionChange = async <A>(sent: Sent<A>, doing: string) => {
 };
 
 /**
- * Mail and calendar, said once: three decisions over every mail account's tools. Each writes
- * through the same per-tool modes; sending and calendar changes are only ever Off or Ask me.
+ * Mail and calendar on one account's page: three decisions over its tools. Each writes through
+ * the same per-tool modes; sending and calendar changes are only ever Off or Ask me.
  */
 export type KinMailPermission = "read" | "send" | "calendar";
 
@@ -811,13 +819,15 @@ export const kinIsMailConnection = (connection: Pick<KinConnection, "kind" | "pr
   (connection.preset === "google" || connection.preset === "microsoft");
 
 export const KIN_MAIL_COPY = {
-  section: "Mail and calendar",
+  section: "Company mail and calendar",
   providerAccounts: (preset: "google" | "microsoft") =>
     preset === "google" ? "Google accounts" : "Microsoft accounts",
   open: "Open",
-  sectionDetail: "For every account. Sending and calendar changes always wait for you.",
+  sectionDetail: "For every company account. Sending and calendar changes always wait for you.",
+  /** Under a choice one account's tools don't share. */
+  differsByTool: "Set differently for each tool below. Pick one to set them all.",
   accountDetail: "Sending and calendar changes always wait for you.",
-  add: "Add account",
+  add: "Add company account",
   addTitle: (provider: string) => `Add a ${provider} account`,
   empty: "Add a Google or Microsoft account and your agents can read mail and your calendar.",
   loadFailed: "Couldn't load your accounts.",
@@ -834,21 +844,19 @@ export const KIN_MAIL_COPY = {
   signInDetail: "Renew it if the service asks you to.",
   accountSection: (mail: boolean) => (mail ? "Account" : "Service"),
   keyDetail: "Kept out of sight. Replace it when the service gives you a new one.",
-  keyHint: "Kin checks it right away and never shows it again.",
+  keyHint: `Kin checks it right away. ${KIN_KEY_KEPT}`,
   hide: "Hide",
   show: "Show",
   turnOn: (count: number) => `Turn on (${count})`,
   refreshDetail: "Ask the service for its current list.",
   check: "Check",
   callsFailed: "Couldn't load recent use.",
-  signInLapsed: "Its sign-in stopped working, so agents can't use it.",
+  signInLapsed: "This account's sign-in stopped working, so agents can't use it.",
   removeAccount: "Remove this account",
   removeService: "Remove this service",
   nameNeeded: "Give it a name.",
   keyNeeded: "Paste the new key.",
   tooLong: "That's too long.",
-  saveName: "Save name",
-  saveNote: "Save note",
   before: "Before",
   now: "Now",
   noDescription: "No description.",
@@ -918,29 +926,6 @@ export function kinMailAccountValue(
 ): KinMailAccountValue | null {
   const spread = kinSettingSpread(groupTools(tools, permission).map((tool) => tool.mode));
   return spread.kind === "none" ? null : spread.kind === "same" ? spread.value : "mixed";
-}
-
-/**
- * The row said once over every account: the value every account has (null shows Mixed), and
- * whether one account's own page says it differs. Hidden (`null`) with no account to say it for.
- */
-export function kinMailPermission(
-  accounts: ReadonlyArray<ReadonlyArray<KinConnectionTool>>,
-  permission: KinMailPermission,
-) {
-  const values = accounts.flatMap((tools) => {
-    const value = kinMailAccountValue(tools, permission);
-    return value === null ? [] : [value];
-  });
-  const spread = kinSettingSpread(values);
-  if (spread.kind === "none") return null;
-  return {
-    value: spread.kind === "same" && spread.value !== "mixed" ? spread.value : null,
-    differs: (tools: ReadonlyArray<KinConnectionTool>) => {
-      const own = kinMailAccountValue(tools, permission);
-      return own !== null && kinSettingDiffers(own, spread);
-    },
-  };
 }
 
 /**
@@ -1014,13 +999,15 @@ export function kinUseRow(
  */
 export const KIN_MY_MAILBOX_COPY = {
   title: "Your mailboxes",
-  none: "Connect your own Google or Microsoft mail, and Kin drafts your follow-ups from it. Nothing goes until you tap Confirm, and only you see what is in it.",
+  none: "Connect your own Google or Microsoft mail, and Kin drafts your follow-ups from it. Nothing is sent until you tap Confirm, and only you see what is in it.",
   connected: (address: string) =>
     `Connected as ${address}. Kin drafts your follow-ups from it; only you confirm what goes.`,
   needsSignIn: (address: string) =>
     `${address} needs signing in again before Kin can draft or send from it.`,
   several: "Kin drafts your follow-ups from these; only you confirm what goes from each.",
   connect: (label: string) => `Connect ${label}`,
+  /** On the web the row already names the provider. */
+  connectShort: "Connect",
   connectAnother: "Connect another mailbox",
   notReady: (label: string, options?: { readonly connectionsInSettings?: boolean }) =>
     `${label} isn't set up for this company yet. The owner sets it up once ${
@@ -1036,7 +1023,7 @@ export const KIN_MY_MAILBOX_COPY = {
     "Which address each person connected. Kin never shows you what is in it or sends from it for you.",
   teammateNeedsSignIn: "Needs signing in again",
   /** Whose a connected mailbox is, said beside it. */
-  companys: "The company's",
+  companys: "Company account",
   yours: "Yours",
   makeMine: "Make this my own mailbox",
   /** Said to a co-owner where the owner has the move (`kinTakesMailbox`). */
@@ -1080,4 +1067,133 @@ export const kinMyMailboxLine = (view: KinMyMailbox) => {
   return mailbox.state === "needs_sign_in"
     ? { _tag: "signIn" as const, text: KIN_MY_MAILBOX_COPY.needsSignIn(address) }
     : { _tag: "connected" as const, text: KIN_MY_MAILBOX_COPY.connected(address) };
+};
+
+/** Settings → Connections, top to bottom: what needs a sign-in, whose mail, what agents do with it. */
+export const KIN_CONNECTIONS_LIST = {
+  attention: "Needs attention",
+  stopped: (address: string) => `${address} stopped signing in`,
+  stoppedDetail: "Agents can't use this company mail until you sign in again.",
+  stoppedSeveral: (count: number) => `${count} company mail accounts stopped signing in`,
+  stoppedSeveralDetail: "Agents can't use them until you sign in again. Open each one below.",
+  ownMail: "Your own mail",
+  companyMail: "Company mail",
+  companyMailDetail:
+    "Every agent can use these. Sending and calendar changes always wait for you to confirm.",
+  addCompanyMail: "Add company mail",
+  /** Company mailboxes shown before "Show N more": about a screen's worth. */
+  companyMailShown: 8,
+  moreMail: (count: number) => `Show ${count} more ${count === 1 ? "mailbox" : "mailboxes"}`,
+  fewerMail: "Show fewer",
+  needsSignIn: "needs sign-in",
+  mailWork: "What agents do with company mail",
+  mailRulesDetail: "What agents do when certain mail arrives",
+  bankDetail: "Alerts become bank transactions",
+  billsDetail: "Bills become suggested expenses",
+  waiting: (count: number) => `${count} waiting`,
+  otherConnections: "Other connections",
+  notConnected: "Not connected",
+  connected: "Connected",
+  githubDetail: "Code and pull requests",
+  socialDetail: "Posts agents draft for you",
+  picturesDetail: "Pictures agents make for you",
+  stale: (time: string) => `Kin's computer hasn't answered since ${time}`,
+  staleDetail:
+    "This is the last list it sent. Nothing here is lost; changes wait until it answers.",
+} as const;
+
+/** Company mail accounts whose sign-in stopped: said first on Connections, and kept in their group. */
+export const kinMailNeedingSignIn = (connections: ReadonlyArray<KinConnection>) =>
+  connections.filter(
+    (connection) =>
+      kinIsMailConnection(connection) && !connection.paused && connection.state === "needs_sign_in",
+  );
+
+/** Every company mail account in one group: what needs you first, then by address. */
+export function kinCompanyMail(connections: ReadonlyArray<KinConnection>) {
+  const rank = (connection: KinConnection) => {
+    const tone = kinConnectionStatus(connection).tone;
+    return tone === "error" || tone === "attention" ? 0 : 1;
+  };
+  const address = (connection: KinConnection) => connection.accountLabel ?? connection.label;
+  return connections
+    .filter(kinIsMailConnection)
+    .sort((a, b) => rank(a) - rank(b) || address(a).localeCompare(address(b)));
+}
+
+/** A company mail account's line: its provider, then what is wrong, if anything. */
+export function kinCompanyMailLine(connection: KinConnection): {
+  readonly text: string;
+  readonly problem: boolean;
+} {
+  const provider = kinConnectionProvider(connection);
+  const status = kinConnectionStatus(connection);
+  if (connection.state === "needs_sign_in" && !connection.paused)
+    return { text: `${provider} · ${KIN_CONNECTIONS_LIST.needsSignIn}`, problem: true };
+  return status.tone === "ok"
+    ? { text: provider, problem: false }
+    : { text: `${provider} · ${status.label.toLowerCase()}`, problem: status.tone === "error" };
+}
+
+/**
+ * Services the Add a service menu offers: the key services not connected yet, and the custom
+ * server last, which can be added any number of times. Mail has its own add, so it isn't here.
+ */
+export function kinServicesToAdd(
+  services: ReadonlyArray<KinConnectionService>,
+  connections: ReadonlyArray<Pick<KinConnection, "preset">>,
+): ReadonlyArray<KinConnectionService> {
+  const held = new Set(connections.flatMap((one) => (one.preset === null ? [] : [one.preset])));
+  return [
+    ...kinAddableServices(
+      services.filter(
+        (service) =>
+          service.service !== "google" &&
+          service.service !== "microsoft" &&
+          (service.service === "custom" || !held.has(service.service)),
+      ),
+    ),
+  ].sort((a, b) => Number(a.service === "custom") - Number(b.service === "custom"));
+}
+
+/** How many entries in a loaded list wait for someone's answer; null while it isn't loaded. */
+export const kinWaitingCount = <A>(
+  rows: ReadonlyArray<A> | null,
+  waiting: (row: A) => boolean,
+): number | null => (rows === null ? null : rows.filter(waiting).length);
+
+/** When a read last answered: now for a fresh one, the kept answer's time after a failed re-read. */
+export const kinHeldSince = (result: AsyncResult.AsyncResult<unknown, unknown>): number | null =>
+  AsyncResult.isSuccess(result)
+    ? result.timestamp
+    : AsyncResult.isFailure(result)
+      ? (Option.getOrNull(result.previousSuccess)?.timestamp ?? null)
+      : null;
+
+/** A mail account's own page: its name in Kin, a stopped sign-in, and signing in again. */
+export const KIN_ACCOUNT_PAGE = {
+  nameTitle: "Name in Kin",
+  addName: "Add a name",
+  stoppedTitle: "Sign-in stopped working",
+  stoppedDetail:
+    "Agents can't read or send from this account until you sign in again. Its settings and rules stay as they are.",
+  pausedUntil: "Paused until you sign in again.",
+  againTitle: (address: string) => `Sign in to ${address} again?`,
+  againDetail: (rules: number | null) =>
+    rules === null || rules === 0
+      ? "Its settings stay as they are."
+      : `Its settings and ${rules === 1 ? "1 rule" : `${rules} rules`} stay as they are.`,
+  againAction: (provider: string) => `Continue to ${provider}`,
+} as const;
+
+/** The name a person gave an account, or null when it only repeats the address or provider. */
+export const kinAccountName = (
+  connection: Pick<KinConnection, "label" | "accountLabel" | "preset" | "urlHost">,
+): string | null => {
+  const label = connection.label.trim();
+  return label === "" ||
+    label === (connection.accountLabel ?? "") ||
+    label === kinConnectionProvider(connection)
+    ? null
+    : label;
 };

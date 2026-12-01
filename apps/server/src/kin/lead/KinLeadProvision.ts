@@ -775,6 +775,10 @@ export const retire = Effect.fn("KinLeadProvision.retire")(function* (input: {
       if (changed.length === 0)
         return yield* refuse("conflict", `Agent ${lead.agentId} changed while retiring.`);
       yield* leadsChanged(lead.orgId);
+      yield* chats.mootAsks({
+        orgId: lead.orgId,
+        reason: { kind: "agent_retired", agentId: lead.agentId },
+      });
       const stopped = yield* Retirement.retire(
         { orgId: lead.orgId, agentId: lead.agentId, retiredAt, now: DateTime.toEpochMillis(now) },
         chats,
@@ -1360,9 +1364,7 @@ export const layer = Layer.mergeAll(
 /** Settings name each provider instance's driver; the CLI reads this host's file. */
 export const settingsLayer = serverSettingsLayer;
 
-/** The CLI adds `KinRetiredActions` from the approvals module, as the server's layer does. */
 export type Requirements =
   | Layer.Success<typeof layer>
-  | Retirement.KinRetiredActions
   | SqlClient.SqlClient
   | ServerSettingsService;

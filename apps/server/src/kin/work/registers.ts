@@ -13,6 +13,7 @@ import {
   type KinRecord,
   type KinRecordDetail,
   KinRecordState,
+  KinWidgetId,
   isCalendarDay,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -360,7 +361,7 @@ const isPreset = (id: string): id is PresetId => (PRESET_IDS as ReadonlyArray<st
 export const isInvoiceDraft = (list: string, state: KinRecordState) =>
   list === "invoices" && state === "open";
 /** Whether an entry in `state` owes its balance: not closed, and not an Invoices draft. */
-export const owesIn = (def: ListDef, state: KinRecordState) =>
+export const owesIn = (def: Pick<ListDef, "id">, state: KinRecordState) =>
   state !== "done" && state !== "dropped" && !isInvoiceDraft(def.id, state);
 /**
  * Where a new entry with no state asked for starts: an invoice is Issued once it has a number or
@@ -388,6 +389,21 @@ export const startState = (
 /** The state an entry paid over time returns to while something is still unpaid on it. */
 export const owedState = (def: ListDef) =>
   (["waiting", "open", "doing"] as const).find((state) => def.states.includes(state));
+
+/**
+ * The state an entry with payments settles to when its amount becomes `amountMinor`: Paid when
+ * that is exactly what was paid, owed again when it was Paid and something is now unpaid.
+ * Undefined when no payment stands to settle it. The one rule for the write and the card.
+ */
+export const settledState = <S extends string>(
+  def: ListDef,
+  entry: { readonly state: S; readonly paid: number },
+  amountMinor: number,
+) => {
+  if (entry.paid <= 0 || entry.state === "dropped") return undefined;
+  if (amountMinor - entry.paid === 0) return def.states.includes("done") ? "done" : entry.state;
+  return entry.state === "done" ? (owedState(def) ?? entry.state) : entry.state;
+};
 
 type RegisterRow = {
   readonly id: string;
@@ -500,8 +516,24 @@ export const unknownList = (id: string) =>
     message: `There is no list ${id.slice(0, 40)}. A new list is proposed with list_define first.`,
   });
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
-export const teamListRefusal = (id: string, name: string, sensitive?: boolean) =>
-  TEAM_LIST_RESERVED.includes(id) || name.trim().toLowerCase() === "bank transactions"
+/**
+ * Whether `id` is the company's bank register: Kin's own id, or the list Kin marked as the bank
+ * when it made or adopted it (`ensureBankList`). A name is just a name.
+ */
+export const isBankRegister = Effect.fn("KinRegisters.isBankRegister")(function* (
+  orgId: KinOrgId,
+  id: string,
+) {
+  if (id === "bank_transactions") return true;
+  const sql = yield* SqlClient.SqlClient;
+  const [row] = yield* sql<{ one: number }>`SELECT 1 AS one FROM kin_registers
+    WHERE org_id = ${orgId} AND register_id = ${id} AND bank_register = 1`;
+  return row !== undefined;
+});
+
+/** `bank` is whether the list is the bank register (`isBankRegister`): never a team list. */
+export const teamListRefusal = (id: string, bank: boolean, sensitive?: boolean) =>
+  TEAM_LIST_RESERVED.includes(id) || bank
     ? invalid("A built-in list can't be opened to the team.")
     : sensitive === true
       ? invalid("A sensitive list can't be opened to the team. Unmark it as sensitive first.")
@@ -745,6 +777,7 @@ export const toDefinition = (
   def: ListDef,
   open: number,
   accept?: ReadonlyArray<string>,
+  bank = false,
 ): KinListDefinition => {
   const numbering = numberingOf(def);
   return {
@@ -769,6 +802,7 @@ export const toDefinition = (
     ...(def.check !== undefined && accept?.includes("check") ? { check: def.check } : {}),
     sensitive: def.sensitive,
     ...(def.team === undefined ? {} : { team: def.team, teamSince: def.teamSince ?? null }),
+    ...(bank ? { bankRegister: true as const } : {}),
     amount: def.amount,
     currency: def.currency,
     ...shownLabels(def.categoryLabels),
@@ -1152,7 +1186,7 @@ export const proposalFor = Effect.fn("KinRegisters.proposalFor")(function* (
   if (!Array.isArray(fields)) return yield* fields;
   if (input.list !== undefined) {
     if (input.team === true) {
-      const reserved = teamListRefusal(input.list, input.list);
+      const reserved = teamListRefusal(input.list, false);
       if (reserved !== undefined) return yield* reserved;
     }
     const def = yield* listDef(orgId, input.list);
@@ -1160,7 +1194,7 @@ export const proposalFor = Effect.fn("KinRegisters.proposalFor")(function* (
     if (def.builtIn !== null)
       return yield* invalid(`${def.name} is built in; its fields are fixed.`);
     if (input.team === true) {
-      const refused = teamListRefusal(def.id, def.name, def.sensitive);
+      const refused = teamListRefusal(def.id, yield* isBankRegister(orgId, def.id), def.sensitive);
       if (refused !== undefined) return yield* refused;
     }
     // A field named again with new choices adds those choices to it.
@@ -1187,7 +1221,11 @@ export const proposalFor = Effect.fn("KinRegisters.proposalFor")(function* (
     ];
     if (
       input.section === true &&
-      listSectionRefused({ ...def, payments: def.payments === true ? 1 : null })
+      listSectionRefused({
+        id: def.id,
+        payments: def.payments === true ? 1 : null,
+        bankRegister: (yield* isBankRegister(orgId, def.id)) ? 1 : 0,
+      })
     )
       return yield* invalid(
         `${def.name} has its place in Kin already, so it can't be a section of its own.`,
@@ -1215,7 +1253,7 @@ export const proposalFor = Effect.fn("KinRegisters.proposalFor")(function* (
   if (named === undefined)
     return yield* invalid("Name the list, start from a template, or say which list to add to.");
   if (input.team === true) {
-    const reserved = teamListRefusal(named, input.name ?? named);
+    const reserved = teamListRefusal(named, false);
     if (reserved !== undefined) return yield* reserved;
   }
   const { pending, ...money } = yield* companyMoneyState(orgId);
@@ -1286,7 +1324,7 @@ export const proposalFor = Effect.fn("KinRegisters.proposalFor")(function* (
     definition,
   };
   const refused =
-    (definition.team === true ? teamListRefusal(named, name, definition.sensitive) : undefined) ??
+    (definition.team === true ? teamListRefusal(named, false, definition.sensitive) : undefined) ??
     checkDraft(draft);
   if (refused !== undefined) return yield* refused;
   if ((yield* listDef(orgId, draft.id)) !== undefined)
@@ -1313,24 +1351,30 @@ export const propose = Effect.fn("KinRegisters.propose")(function* (input: {
   const [chat] = yield* sql<{ seq: number }>`SELECT last_seq AS seq FROM kin_chats
     WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId}`;
   if (chat === undefined) return yield* invalid("This turn has no chat to propose a list in.");
-  // The same list asked again in this chat, from a later turn such as the owner's tap on it, is
-  // that question still: one card. So is that list proposed again in one turn, however worded.
-  // Only a no an owner or co-owner gave closes it.
+  // An exact retry keeps its card, including the turn prompted by a tap on it.
   const [open] = yield* sql<{ proposalId: string; widgetId: string | null }>`
     SELECT p.proposal_id AS "proposalId", p.widget_id AS "widgetId"
-    FROM kin_list_proposals p
+    FROM kin_list_proposals p LEFT JOIN kin_widgets w
+      ON w.org_id = p.org_id AND w.widget_id = p.widget_id
     WHERE p.org_id = ${input.orgId} AND p.agent_id = ${input.agentId}
       AND p.chat_id = ${input.chatId} AND p.defined_at IS NULL
-      AND (p.definition_json = ${json} OR (p.wakeup_id = ${input.wakeupId}
-        AND p.register_id = ${input.proposal.id}
-        AND p.extends_existing = ${input.proposal._tag === "extend" ? 1 : 0}))
-    ORDER BY p.proposed_at DESC, p.proposal_id LIMIT 1`;
+      AND p.definition_json = ${json}
+      AND COALESCE(json_extract(w.state_json, '$.outcome.text'), '') <> ${LIST_REPLACED}
+    ORDER BY p.rowid DESC LIMIT 1`;
   if (
     open !== undefined &&
     (open.widgetId === null || (yield* cardAnswer(input.orgId, open.widgetId)) !== "no")
   )
     return open.proposalId;
-  const proposalId = proposalIdFor(input.orgId, input.agentId, input.wakeupId, json);
+  const [last] = yield* sql<{ id: string }>`SELECT proposal_id AS id FROM kin_list_proposals
+    WHERE org_id = ${input.orgId} AND agent_id = ${input.agentId} AND wakeup_id = ${input.wakeupId}
+      AND definition_json = ${json} ORDER BY rowid DESC LIMIT 1`;
+  const proposalId = proposalIdFor(
+    input.orgId,
+    input.agentId,
+    input.wakeupId,
+    last === undefined ? json : `${last.id}:${json}`,
+  );
   yield* sql`INSERT INTO kin_list_proposals (org_id, proposal_id, agent_id, chat_id, wakeup_id,
       register_id, extends_existing, definition_json, chat_seq, proposed_at)
     VALUES (${input.orgId}, ${proposalId}, ${input.agentId}, ${input.chatId}, ${input.wakeupId},
@@ -1358,9 +1402,44 @@ export const attachCard = Effect.fn("KinRegisters.attachCard")(function* (input:
   readonly widgetId: string;
 }) {
   const sql = yield* SqlClient.SqlClient;
-  yield* sql`UPDATE kin_list_proposals SET widget_id = ${input.widgetId}
-    WHERE org_id = ${input.orgId} AND proposal_id = ${input.proposalId} AND widget_id IS NULL`;
+  const [bound] = yield* sql<{ registerId: string; rowId: number; chatId: string }>`
+    UPDATE kin_list_proposals SET widget_id = ${input.widgetId}
+    WHERE org_id = ${input.orgId} AND proposal_id = ${input.proposalId} AND widget_id IS NULL
+    RETURNING register_id AS "registerId", rowid AS "rowId", chat_id AS "chatId"`;
+  if (bound === undefined) return;
+  // Only where the newer card shows: elsewhere "replaced" would point at a card nobody there sees.
+  const siblings = yield* sql<{ widgetId: string; rowId: number }>`
+    SELECT w.widget_id AS "widgetId", p.rowid AS "rowId"
+    FROM kin_list_proposals p JOIN kin_widgets w ON w.org_id = p.org_id AND w.widget_id = p.widget_id
+    WHERE p.org_id = ${input.orgId} AND p.register_id = ${bound.registerId}
+      AND p.chat_id = ${bound.chatId} AND p.defined_at IS NULL AND w.closed_at IS NULL AND p.rowid <> ${bound.rowId}
+      AND json_extract(w.state_json, '$.answer') IS NULL
+    ORDER BY p.rowid DESC`;
+  if (siblings.length === 0) return;
+  // Chat already imports the list answer sink.
+  const { KinChatService } = yield* Effect.promise(() => import("../chat/KinChatService.ts"));
+  const chat = yield* Effect.serviceOption(KinChatService);
+  if (Option.isNone(chat)) return yield* Effect.die("A list proposal card needs the chat service");
+  const older =
+    siblings[0]!.rowId > bound.rowId ? [input.widgetId] : siblings.map((row) => row.widgetId);
+  for (const widgetId of older)
+    yield* chat.value
+      .closeReplaced({
+        orgId: input.orgId,
+        widgetId: KinWidgetId.make(widgetId),
+        outcome: { title: "List proposal replaced", text: LIST_REPLACED, alone: true },
+      })
+      .pipe(Effect.orDie);
 });
+
+const LIST_REPLACED = "Replaced by a newer card.";
+const wasReplaced = (sql: SqlClient.SqlClient, orgId: KinOrgId, widgetId: string | null) =>
+  widgetId === null
+    ? Effect.succeed(false)
+    : sql`SELECT 1 FROM kin_widgets WHERE org_id = ${orgId} AND widget_id = ${widgetId}
+        AND closed_at IS NOT NULL AND json_extract(state_json, '$.outcome.text') = ${LIST_REPLACED}`.pipe(
+        Effect.map((rows) => rows.length > 0),
+      );
 
 /** The currency a list made now keeps; while the country isn't chosen, the company's once it is. */
 export const listCurrency = Effect.fn("KinRegisters.listCurrency")(function* (orgId: KinOrgId) {
@@ -1390,7 +1469,7 @@ export const defineList = Effect.fn("KinRegisters.defineList")(function* (
       },
     };
     const refused =
-      (made.team === true ? teamListRefusal(draft.id, draft.name, made.sensitive) : undefined) ??
+      (made.team === true ? teamListRefusal(draft.id, false, made.sensitive) : undefined) ??
       checkDraft(draft);
     if (refused !== undefined) return yield* refused;
     const taken = yield* sql<{ id: string; prefix: string }>`SELECT register_id AS id,
@@ -1412,7 +1491,7 @@ export const defineList = Effect.fn("KinRegisters.defineList")(function* (
     const def = yield* listDef(orgId, proposal.id);
     if (def === undefined || def.builtIn !== null) return yield* unknownList(proposal.id);
     if (proposal.team === true) {
-      const refused = teamListRefusal(def.id, def.name, def.sensitive);
+      const refused = teamListRefusal(def.id, yield* isBankRegister(orgId, def.id), def.sensitive);
       if (refused !== undefined) return yield* refused;
     }
     const next = extended({ ...def, ...teamListChange(def, proposal.team, now) }, proposal);
@@ -1460,6 +1539,8 @@ export const carryOut = Effect.fn("KinRegisters.carryOut")(function* (input: {
       message: `No proposal ${input.proposalId.slice(0, 40)} of yours. Propose the list first.`,
     });
   if (row.definedAt !== null) return { id: row.registerId, created: false };
+  if (yield* wasReplaced(sql, input.orgId, row.widgetId))
+    return yield* new KinChatError({ reason: "not_allowed", message: LIST_REPLACED });
   const tapped = row.widgetId === null ? undefined : yield* cardAnswer(input.orgId, row.widgetId);
   if (tapped === "no")
     return yield* new KinChatError({
@@ -1502,8 +1583,9 @@ export const carryOut = Effect.fn("KinRegisters.carryOut")(function* (input: {
   const section =
     sectionOfRegister({
       id: proposal.id,
-      name: register?.name ?? null,
       payments: payments === true ? 1 : null,
+      bankRegister:
+        proposal._tag !== "new" && (yield* isBankRegister(input.orgId, proposal.id)) ? 1 : 0,
     }) ?? sectionOfList(proposal.id);
   if (section !== null) {
     const shell = yield* KinShell.get(input.orgId);
@@ -1568,12 +1650,17 @@ export const defineProposed = Effect.fn("KinRegisters.defineProposed")(function*
   readonly by: string;
 }) {
   const sql = yield* SqlClient.SqlClient;
-  const [row] = yield* sql<{ json: string; definedAt: number | null }>`SELECT
-      definition_json AS json, defined_at AS "definedAt" FROM kin_list_proposals
+  const [row] = yield* sql<{
+    json: string;
+    definedAt: number | null;
+    widgetId: string | null;
+  }>`SELECT
+      definition_json AS json, defined_at AS "definedAt", widget_id AS "widgetId" FROM kin_list_proposals
     WHERE org_id = ${input.orgId} AND proposal_id = ${input.proposalId}
       AND agent_id = ${input.agentId}`;
   if (row === undefined || row.json !== input.definition) return "the proposal changed";
   if (row.definedAt !== null) return "the list was already made";
+  if (yield* wasReplaced(sql, input.orgId, row.widgetId)) return LIST_REPLACED;
   const proposal = yield* proposalToCreate(input.orgId, row.json);
   if (typeof proposal === "string") return proposal;
   yield* defineList(input.orgId, proposal, input.now, input.by);

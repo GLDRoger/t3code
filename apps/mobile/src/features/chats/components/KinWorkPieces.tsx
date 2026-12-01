@@ -32,6 +32,7 @@ import {
 import { useNavigation, usePreventRemove } from "@react-navigation/native";
 import type { EnvironmentId, KinOrgId, KinRecordKey } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
+import * as Haptics from "expo-haptics";
 import { type ComponentRef, createContext, use, useEffect, useRef, useState } from "react";
 import { Dimensions, Keyboard, Platform, Pressable, TextInput, View } from "react-native";
 import { KeyboardStickyView } from "react-native-keyboard-controller";
@@ -138,7 +139,15 @@ export function useKinWorkLiftWhileTyping(
 export function KinWorkFrame(
   props: Pick<
     Bar,
-    "title" | "onBack" | "guardBack" | "onClose" | "confirm" | "actions" | "menus" | "refresh"
+    | "title"
+    | "onBack"
+    | "guardBack"
+    | "onClose"
+    | "confirm"
+    | "actions"
+    | "menus"
+    | "refresh"
+    | "search"
   > & {
     /** A form: taps reach its buttons while the keyboard is up. */
     readonly form?: boolean;
@@ -254,6 +263,12 @@ export function KinWorkPrivateMark(props: { readonly label?: string }) {
 
 const TICK_LABEL = { done: KIN_WORK_COPY.done, reopen: KIN_WORK_COPY.reopen } as const;
 
+function kinTick(onAct: (action: KinWorkAction) => void, tick: keyof typeof TICK_LABEL) {
+  // Best effort: devices without a haptics engine reject.
+  Haptics.selectionAsync().catch(() => undefined);
+  onAct({ type: "state", state: tick === "done" ? "done" : "open" });
+}
+
 /** An urgent task's mark: a flag, as on web. */
 export const KIN_URGENT_SYMBOL: AppSymbolName = "flag.fill";
 
@@ -288,7 +303,7 @@ export function KinWorkTaskRow(props: {
             accessibilityRole="button"
             accessibilityLabel={`${TICK_LABEL[tick]}: ${row.title}`}
             disabled={props.saving}
-            onPress={() => onAct({ type: "state", state: tick === "done" ? "done" : "open" })}
+            onPress={() => kinTick(onAct, tick)}
             className="h-12 w-12 items-center justify-center pl-2 active:opacity-60"
           >
             <KinWorkStateSymbol state={row.state} />
@@ -455,8 +470,8 @@ export function KinTaskRow(props: {
             accessibilityRole="button"
             accessibilityLabel={`${TICK_LABEL[tick]}: ${row.title}`}
             disabled={props.saving}
-            onPress={() => onAct({ type: "state", state: tick === "done" ? "done" : "open" })}
-            className="w-12 items-center pt-3 pb-2 active:opacity-60"
+            onPress={() => kinTick(onAct, tick)}
+            className="min-h-11 w-12 items-center pt-3 pb-2 active:opacity-60"
           >
             {symbol}
           </Pressable>
@@ -950,6 +965,19 @@ export function KinWorkStaleNotice(props: {
     props.readAt ?? null,
   );
   if (notice === null) return null;
+  // Kin not answering reads warm, so it never looks like being offline.
+  if (notice.tone === "unanswered")
+    return (
+      <View
+        accessibilityLiveRegion="polite"
+        className="flex-row items-center gap-3 rounded-2xl border border-warning-border bg-warning px-3.5 py-3"
+      >
+        <Text textRole="footnote" className="min-w-0 flex-1 font-t3-medium text-warning-foreground">
+          {notice.message}
+        </Text>
+        <Button tone="secondary" size="compact" label={KIN_RETRY} onPress={props.onRetry} />
+      </View>
+    );
   return (
     <Notice
       message={notice.message}

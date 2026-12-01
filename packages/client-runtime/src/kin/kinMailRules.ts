@@ -74,14 +74,14 @@ export const KIN_MAIL_RULE_METHODS = {
 
 export const KIN_MAIL_RULES = {
   title: "Rules",
-  description: "When mail like this arrives here, a lead does what its rule says.",
+  description: "Rules tell an agent what to do when certain mail arrives here.",
   loading: "Loading mail rules",
   loadFailed: "Couldn't load mail rules.",
   emptyTitle: "No rules yet",
-  empty: "A lead proposes a rule when you ask for one in chat, and a tap on its card turns it on.",
+  empty: "Ask an agent in chat for one. It turns on when you tap its card.",
   /** The phone's list of every mailbox's rules, and its row in Settings. */
   allTitle: "Mail rules",
-  allDescription: "What leads do when mail like this arrives in a company mailbox.",
+  allDescription: "What your agents do when certain mail arrives in a company mailbox.",
   open: "Open rule",
   pause: "Pause",
   resume: "Resume",
@@ -90,7 +90,7 @@ export const KIN_MAIL_RULES = {
   resumeFailed: "Couldn't resume it.",
   removeFailed: "Couldn't remove it.",
   removeTitle: "Remove this mail rule?",
-  removeDetail: "It won't run again. To have it back, ask a lead in chat to set it up again.",
+  removeDetail: "It won't run again. To have it back, ask an agent in chat to set it up again.",
   removeConfirm: "Remove rule",
   resumeTitle: "Resume this mail rule?",
   resumeDetail: (lead: string) =>
@@ -378,6 +378,59 @@ export function kinMailRuleRowView(
         }`,
     // Under the Removed group the date says it; a second "Removed" beside it says nothing.
     state: removed ? { ...state, tone: "ok" } : state,
+  };
+}
+
+/** Every company mailbox's rules as one list: what waits for you, what runs, what is paused. */
+export const KIN_MAIL_RULE_LIST = {
+  waiting: "Waiting for you",
+  on: "Turned on",
+  paused: "Paused",
+  hide: "Hide",
+  search: "Search rules",
+  /** A search box only once the list is long enough to need one. */
+  searchFrom: 10,
+  noMatch: (query: string) => `No rule matches “${query}”.`,
+  end: (count: number) =>
+    count === 1 ? "1 rule. That's everything." : `${count} rules. That's everything.`,
+  matched: (shown: number, count: number) => `${shown} of ${count} rules match.`,
+} as const;
+
+/**
+ * The list split three ways, keeping only rules with every typed word in what they match, what
+ * they ask, their lead or their mailbox. A rule changed outside Kin stays in its state's group.
+ */
+export function kinMailRuleList(
+  rules: ReadonlyArray<KinMailRule>,
+  options: {
+    readonly query: string;
+    readonly leads: ReadonlyArray<KinMailRuleLead>;
+    readonly mailboxName: (connectionId: string) => string;
+  },
+): {
+  readonly waiting: ReadonlyArray<KinMailRule>;
+  readonly on: ReadonlyArray<KinMailRule>;
+  readonly paused: ReadonlyArray<KinMailRule>;
+  readonly shown: number;
+} {
+  const words = options.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const kept = rules.filter((rule) => {
+    if (words.length === 0) return true;
+    const text = [
+      kinMailRuleMatchLine(rule.match),
+      rule.what,
+      leadName(options.leads, rule.agentId),
+      options.mailboxName(rule.connectionId),
+    ]
+      .join(" ")
+      .toLowerCase();
+    return words.every((word) => text.includes(word));
+  });
+  return {
+    waiting: kept.filter((rule) => rule.state === "proposed"),
+    on: kept.filter((rule) => rule.state === "on"),
+    paused: kept.filter((rule) => rule.state === "paused"),
+    shown: kept.filter((rule) => rule.state !== "removed").length,
   };
 }
 

@@ -1,3 +1,4 @@
+import { kinReplyButtons } from "@t3tools/client-runtime/kin/kinReplyButtons";
 import type { KinCardGroupRow } from "@t3tools/client-runtime/kin/kinCardGroups";
 import {
   KIN_LAND_MARK_MS,
@@ -100,7 +101,9 @@ import { askForKinNotifications } from "./notifications/installKinNotifications"
 import { kinStackWithoutChat } from "./state/kinChatStack";
 import { resetRootStack } from "../../lib/root-stack-reset";
 import { KinMessageSheet } from "./components/KinMessageSheet";
+import { useKinOpenTarget } from "./components/KinMessagePage";
 import { KinTurnReceiptSheet } from "./components/KinTurnReceiptSheet";
+import type { KinFace } from "./components/KinAgentFace";
 import { KinChatTitle } from "./components/KinChatTitle";
 import {
   KinOfflineState,
@@ -109,11 +112,7 @@ import {
   useKinStandIn,
 } from "./components/KinScreenState";
 import { KinIntro } from "./components/KinIntro";
-import {
-  KinPresenceLines,
-  useKinPresenceNow,
-  type KinStopState,
-} from "./components/KinPresenceLine";
+import { KinPresenceLines, useKinPresenceNow } from "./components/KinPresenceLine";
 import {
   KinDayLine,
   KinDraftBubble,
@@ -168,19 +167,33 @@ import {
   kinPresenceLine,
   kinPresenceNeedsClock,
   kinLatestReadableSeq,
+  kinWorkingLines,
+  type KinLabelHoldSnapshot,
+  type KinStopState,
 } from "@t3tools/client-runtime/kin/kinLive";
+import { useKinLabelHold } from "@t3tools/client-runtime/kin/react/kinFaceHooks";
+import { kinNowMs } from "@t3tools/client-runtime/kin/kinNow";
 import {
   kinAgentAvatar,
   type KinAvatarView,
   kinStaleNotice,
 } from "@t3tools/client-runtime/kin/kinScreenState";
 import {
+  kinAgentFaceState,
+  kinFaceTurn,
+  kinLastTurnFailed,
+  kinLiveFaces,
+} from "@t3tools/client-runtime/kin/kinFaces";
+import {
   kinHeldCardAgent,
   kinRetiredChatLine,
   kinRetiredEmptyChat,
   kinRetiredGroupLine,
 } from "@t3tools/client-runtime/kin/kinAgentRetire";
-import { kinChatReadOnlyLine } from "@t3tools/client-runtime/kin/kinLeadPresentation";
+import {
+  KIN_NOTICES_ONLY_LINE,
+  kinChatReadOnlyLine,
+} from "@t3tools/client-runtime/kin/kinLeadPresentation";
 import { useKinAgentRetire } from "./state/useKinAgentRetire";
 import { useKinHostAt } from "./state/useKinHost";
 import { useKinReconnect } from "./state/useKinReconnect";
@@ -212,6 +225,11 @@ import {
   FloatingWorkingControl,
 } from "../threads/floating-working-control";
 import { KinWorkingSheet, useKinWorkingStop } from "./components/KinWorkingSheet";
+import { KinWaitingSheet } from "./components/KinWaitingSheet";
+import { kinWaiting } from "./state/kinWaiting";
+import { kinWaitingWatcher } from "./state/kinWaitingWatcher";
+import { kinWaitingChat, type KinWaitingChat } from "@t3tools/client-runtime/kin/kinWaiting";
+import { useKinWaiting } from "@t3tools/client-runtime/kin/react/kinWaitingHooks";
 import { KinChatPinsStrip, useKinChatPins } from "./components/KinChatPins";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { runKinCommand } from "@t3tools/client-runtime/kin/kinRunCommand";
@@ -472,6 +490,7 @@ function KinLiveChat(props: {
                 })
         }
         direct={summary?.kind === "direct"}
+        waitingChat={kinWaitingChat(summary)}
         ownsLead={ownedAgentId !== null}
         lead={
           environmentId === null || summary === undefined
@@ -505,11 +524,13 @@ function KinLiveChat(props: {
         readOnly={
           !screen.readOnly
             ? null
-            : kinChatReadOnlyLine(
-                pairWith === null
-                  ? { kind: "agent", name: screen.agentName }
-                  : { kind: "person", name: pairProfile?.displayName ?? null },
-              )
+            : screen.noticesOnly
+              ? KIN_NOTICES_ONLY_LINE
+              : kinChatReadOnlyLine(
+                  pairWith === null
+                    ? { kind: "agent", name: screen.agentName }
+                    : { kind: "person", name: pairProfile?.displayName ?? null },
+                )
         }
         onRetry={retry}
         canInterrupt={canInterrupt}
@@ -621,6 +642,7 @@ const KIN_BAR_MAX_FONT_SCALE = 1.5;
 function KinChatAppBar(props: {
   readonly title: string;
   readonly avatar: KinAvatarView;
+  readonly face: KinFace | undefined;
   readonly presence: KinPresence | undefined;
   readonly tasks: string | null;
   readonly onBack: () => void;
@@ -631,9 +653,15 @@ function KinChatAppBar(props: {
   const subtitle = ios ? null : (kinPresenceLine(props.presence, now)?.subtitle ?? props.tasks);
   // The native bar sets fixed font sizes, so it follows Dynamic Type only through these.
   const scale = useNativeFontScale(KIN_BAR_MAX_FONT_SCALE);
-  const { title, avatar, tasks, details } = props;
+  const { title, avatar, face, tasks, details } = props;
   const renderTitle = () => (
-    <KinChatHeaderTitle title={title} avatar={avatar} detail={tasks} details={details} />
+    <KinChatHeaderTitle
+      title={title}
+      avatar={avatar}
+      face={face}
+      detail={tasks}
+      details={details}
+    />
   );
   return (
     <>
@@ -645,6 +673,7 @@ function KinChatAppBar(props: {
           <KinChatTitle
             title={title}
             avatar={avatar}
+            face={face}
             detail={null}
             onPress={details?.open}
             accessibilityHint={details?.hint}
@@ -653,7 +682,16 @@ function KinChatAppBar(props: {
       />
       {/* Always set, so going back to the default size resets the bar. */}
       <NativeStackScreenOptions
-        optionsVersion={[title, avatar.seed, avatar.kind, tasks, details?.hint]}
+        optionsVersion={[
+          title,
+          avatar.seed,
+          avatar.kind,
+          tasks,
+          details?.hint,
+          face?.state,
+          face?.live,
+          face?.quietSince,
+        ]}
         options={{
           headerTitleStyle: { fontSize: KIN_BAR_TITLE_SIZE * scale, fontWeight: "800" },
           headerSubtitleStyle: { fontSize: KIN_BAR_SUBTITLE_SIZE * scale },
@@ -670,6 +708,7 @@ type KinChatDetails = { readonly open: () => void; readonly hint: string };
 function KinChatHeaderTitle(props: {
   readonly title: string;
   readonly avatar: KinAvatarView;
+  readonly face: KinFace | undefined;
   readonly detail: string | null;
   readonly details: KinChatDetails | null;
 }) {
@@ -679,6 +718,7 @@ function KinChatHeaderTitle(props: {
     <KinChatTitle
       title={props.title}
       avatar={props.avatar}
+      face={props.face}
       detail={props.detail}
       maxWidth={maxWidth}
       onPress={props.details?.open}
@@ -717,6 +757,8 @@ function KinChatPage(props: {
   /** The chat's members from the inbox, for reactions; empty until it loads. */
   readonly members?: ReadonlyArray<KinChatMember>;
   readonly direct?: boolean;
+  /** A direct chat's agent, which messages can wait on; null until the chat is known. */
+  readonly waitingChat?: KinWaitingChat;
   /** The viewer owns this direct chat's lead, so a first run shows the intro. */
   readonly ownsLead?: boolean;
   /** This direct chat's lead, for its details and the owner's intro; null otherwise. */
@@ -769,13 +811,34 @@ function KinChatPage(props: {
                   }),
               };
   const topInset = useContentTopInset();
+  const pageFocused = useIsFocused();
   const { state } = props;
   const tasks = state._tag === "ready" ? kinChatStatusLine(state.chat.value.widgets) : null;
+  const avatar = props.avatar ?? { kind: "agent", seed: `chat:${props.chatId}` };
+  const messages = state._tag === "ready" ? state.chat.value.messages : null;
+  const presenceAll = livePresenceAll(state);
+  const held = useKinLabelHold(presenceAll);
+  // The face reads only the line's words, which no clock changes.
+  const faceNow = useKinPresenceNow(false);
+  const headerRow = kinWorkingLines(presenceAll, faceNow, noStop, held).find(
+    (row) => kinAgentAvatar(row.presence.agentId).seed === avatar.seed,
+  );
+  // A direct chat's agent: alive in the bar while the chat is on screen.
+  const headerFace: KinFace | undefined =
+    avatar.kind !== "agent" || props.direct !== true || messages === null
+      ? undefined
+      : {
+          state: kinAgentFaceState(headerRow, kinLastTurnFailed(messages)),
+          landing: { turn: headerRow === undefined ? null : kinFaceTurn(headerRow), messages },
+          live: pageFocused && kinLiveFaces({ direct: true, lines: [] }).header,
+          quietSince: messages.at(-1)?.createdAt ?? null,
+        };
   return (
     <View collapsable={false} className="flex-1 bg-screen">
       <KinChatAppBar
         title={props.title}
-        avatar={props.avatar ?? { kind: "agent", seed: `chat:${props.chatId}` }}
+        avatar={avatar}
+        face={headerFace}
         presence={livePresence(state)}
         tasks={tasks ?? props.pair?.privacy ?? null}
         onBack={() => navigation.goBack()}
@@ -803,11 +866,13 @@ function KinChatPage(props: {
             unread={props.unread}
             teamRoomId={props.teamRoomId ?? null}
             markRead={props.markRead}
-            presence={livePresenceAll(state)}
+            presence={presenceAll}
+            held={held}
             mayStop={props.mayStop ?? noStop}
             stopLead={props.stopLead ?? null}
             members={props.members ?? []}
             direct={props.direct ?? false}
+            waitingChat={props.waitingChat ?? null}
             ownsLead={props.ownsLead ?? false}
             about={props.about ?? null}
             readOnly={props.readOnly ?? null}
@@ -981,10 +1046,13 @@ function KinChatFeed(props: {
   readonly teamRoomId: KinChatId | null;
   readonly markRead: MarkRead | null;
   readonly presence: ReadonlyArray<KinPresence>;
+  /** The chat's label hold, shared with the bar's face. */
+  readonly held: KinLabelHoldSnapshot;
   readonly mayStop: (agentId: string) => boolean;
   readonly stopLead: StopLead | null;
   readonly members: ReadonlyArray<KinChatMember>;
   readonly direct: boolean;
+  readonly waitingChat: KinWaitingChat;
   readonly ownsLead: boolean;
   readonly about: string | null;
   readonly readOnly: string | null;
@@ -1119,6 +1187,7 @@ function KinChatFeed(props: {
     retired: props.retired !== null,
     readOnly: props.readOnly !== null,
     newLine,
+    buttonsInMenu: true,
   });
   const { streamed, messages, widgets, pending, feedRows, rows, landIndex, openRow, earlierPage } =
     feed;
@@ -1147,13 +1216,35 @@ function KinChatFeed(props: {
   };
   // Per wake-up, so a new run starts with a fresh Stop and one agent's Stop never shows on another.
   const [stops, setStops] = useState<ReadonlyMap<string, KinStopState>>(new Map());
+  // This person's last send here, from the composer or a tapped prompt: the composer's Stop waits on it.
+  const [sentAt, setSentAt] = useState<number | null>(null);
+  const markSent = () => setSentAt(kinNowMs());
   const { stopLead } = props;
+  const waiting = useKinWaiting(kinWaiting, kinWaitingWatcher, {
+    key:
+      props.viewer.personId === null
+        ? null
+        : {
+            environmentId: props.environmentId,
+            personId: props.viewer.personId,
+            chatId: props.chatId,
+          },
+    chat: props.waitingChat,
+    live: props.connected && props.chat.live,
+    presence: props.presence,
+    messages: props.chat.value.messages,
+  });
+  const [waitingOpen, setWaitingOpen] = useState(false);
+  // The sheet opens from the pill and closes with its last row.
+  if (waitingOpen && waiting.rows.length === 0) setWaitingOpen(false);
   const setStopState = (wakeupId: string, state: KinStopState) =>
     setStops((current) => new Map(current).set(wakeupId, state));
   const onStop =
     stopLead === null
       ? null
       : (wakeupId: string) => {
+          // What waits behind it is held before the Stop goes anywhere.
+          waiting.stopped(wakeupId);
           if (stops.get(wakeupId) === "stopping") return;
           setStopState(wakeupId, "stopping");
           // Stopping holds until the wake-up's presence clears.
@@ -1394,7 +1485,7 @@ function KinChatFeed(props: {
         })
       : [];
   const workingLabel = kinWorkingPillLabel(workingItems);
-  const workingStop = useKinWorkingStop(props.environmentId, props.orgId);
+  const workingStop = useKinWorkingStop(props.environmentId, props.orgId, waiting.stopped);
   const pillStop = kinWorkingPillStop(workingItems, props.canInterrupt);
   const [workingOpen, setWorkingOpen] = useState(false);
   // The sheet opens from the pill and closes with it.
@@ -1447,7 +1538,8 @@ function KinChatFeed(props: {
                 },
         };
   const showScrollToEnd = !followsEnd && rows.length > 0;
-  const floatingShown = workingStatus !== null || showScrollToEnd;
+  const pillShown = workingStatus !== null || waiting.rows.length > 0;
+  const floatingShown = pillShown || showScrollToEnd;
 
   const toggleRun = (runId: string) => {
     setExpandedRuns((current) => {
@@ -1466,6 +1558,7 @@ function KinChatFeed(props: {
   const sendSample = (body: string) => {
     if (sendingSample.current) return;
     sendingSample.current = true;
+    markSent();
     void kinOutbox
       .enqueue({
         environmentId: props.environmentId,
@@ -1565,8 +1658,6 @@ function KinChatFeed(props: {
           <KinReplyFooter
             standalone
             message={item.message}
-            buttons={item.buttons}
-            environmentId={props.environmentId}
             onOpenReceipt={() => setReceiptFor(item.message.messageId)}
           />
         );
@@ -1580,6 +1671,12 @@ function KinChatFeed(props: {
           <KinSystemLine
             row={item}
             onLinkPress={onLinkPress}
+            onOpenAgents={() =>
+              navigation.navigate("KinAgents", {
+                environmentId: props.environmentId,
+                orgId: props.orgId,
+              })
+            }
             onRetry={retry === null || pending.length > 0 ? null : () => sendSample(retry)}
             onOpen={(open) => {
               const target = { environmentId: props.environmentId, orgId: props.orgId };
@@ -1695,10 +1792,25 @@ function KinChatFeed(props: {
         connected={props.connected}
         bottomInset={composerInset}
         onSend={jumpToEnd}
+        onSending={markSent}
+        sentAt={sentAt}
         onFocusChange={onComposerFocus}
         editorRef={editorRef}
         ref={composerRef}
         mentionable={props.mentionable}
+        waiting={waiting.offered ? waiting : null}
+        stop={
+          // Offline a Stop can't reach the host, and the working state may be stale.
+          onStop === null || !props.connected
+            ? null
+            : {
+                presence: props.presence,
+                mayStop: props.mayStop,
+                stops,
+                agentNames: props.viewer.agentNames,
+                onStop,
+              }
+        }
       />
     );
 
@@ -1788,7 +1900,7 @@ function KinChatFeed(props: {
               ? retiredEmpty.detail
               : props.agentName === null && !props.direct
                 ? KIN_CHAT_COPY.empty
-                : (props.about ?? "It reads every message here.")
+                : (props.about ?? KIN_CHAT_COPY.emptyDirect)
           }
         />
       )}
@@ -1917,17 +2029,18 @@ function KinChatFeed(props: {
           // The pill floats over the feed's end: the line keeps clear of it while it shows.
           <View
             style={{
-              paddingBottom: workingStatus === null ? 0 : FLOATING_WORKING_CONTROL_COVERAGE,
+              paddingBottom: pillShown ? FLOATING_WORKING_CONTROL_COVERAGE : 0,
             }}
           >
             <KinPresenceLines
               presence={props.presence}
+              held={props.held}
+              direct={props.direct}
+              messages={props.chat.value.messages}
               visible={focused && followsEnd}
               showName={!props.direct}
-              mayStop={props.mayStop}
               agentNames={props.viewer.agentNames}
               stops={stops}
-              onStop={onStop}
             />
           </View>
         }
@@ -1948,8 +2061,9 @@ function KinChatFeed(props: {
             onScrollToEnd={jumpToEnd}
             agents={null}
             onOpenAgents={openWorking}
-            queuedCount={0}
-            onOpenQueue={openWorking}
+            queuedCount={waiting.rows.length}
+            queueLabel={waiting.count}
+            onOpenQueue={() => setWaitingOpen(true)}
           />
           {unseen > 0 ? (
             // Out of the overlay's measured height, so the pill never moves the feed.
@@ -1989,6 +2103,16 @@ function KinChatFeed(props: {
           stop={workingStop}
           onOpen={openWorkingItem}
           onClose={() => setWorkingOpen(false)}
+        />
+      ) : null}
+      {waitingOpen ? (
+        <KinWaitingSheet
+          waiting={waiting}
+          onEdit={(body) => {
+            setWaitingOpen(false);
+            composerRef.current?.fill(body);
+          }}
+          onClose={() => setWaitingOpen(false)}
         />
       ) : null}
       {actionsMessage === null ? null : (
@@ -2033,6 +2157,7 @@ function KinFeedMessageActions(props: {
 }) {
   const react = useAtomCommand(kinClient.react, "react");
   const { message, widget } = props;
+  const openTarget = useKinOpenTarget(props.environmentId, message.orgId);
   const chips = kinReactionChips(
     props.reactions,
     message.messageId,
@@ -2058,6 +2183,8 @@ function KinFeedMessageActions(props: {
               })
           : null
       }
+      opens={kinReplyButtons(message)}
+      onOpen={openTarget}
       onClose={props.onClose}
     />
   );

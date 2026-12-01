@@ -108,7 +108,7 @@ import {
 import { bankAnswer } from "../../apps/server/src/kin/work/statements/bankKnown.ts";
 import { cashAnswer, outlookAnswer } from "../../apps/server/src/kin/work/moneyAnswers.ts";
 import { partnersAnswer } from "../../apps/server/src/kin/work/partnersOwed.ts";
-import { waitingLine } from "../../apps/server/src/kin/work/unconfirmedFacts.ts";
+import { unconfirmedOnCard } from "../../apps/server/src/kin/work/unconfirmedFacts.ts";
 import { budgetsAnswer } from "../../apps/server/src/kin/work/budgets.ts";
 import { cardLines, type Snapshot } from "../../apps/server/src/kin/gendocs/receiptProposals.ts";
 import { RECEIPT_PROPOSED_NEXT } from "../../apps/server/src/kin/gendocs/leadDocuments.ts";
@@ -143,6 +143,7 @@ import { billTurnText } from "../../apps/server/src/kin/work/billTurn.ts";
 import { addAnswer } from "../../apps/server/src/kin/work/leadBills.ts";
 import { PRESETS } from "../../apps/server/src/kin/work/registers.ts";
 import { KinWorkToolkit } from "../../apps/server/src/kin/work/mcp/tools.ts";
+import { KinPlaceToolkit } from "../../apps/server/src/kin/featureMap/placeTool.ts";
 import { KinDocsToolkit } from "../../apps/server/src/kin/work/mcp/docTools.ts";
 import { KinDocumentToolkit } from "../../apps/server/src/kin/gendocs/mcp.ts";
 import { KinPictureToolkit } from "../../apps/server/src/kin/pictures/mcp.ts";
@@ -304,6 +305,7 @@ export const KIN_TOOLKITS = [
   KinChatToolkit,
   KinLeadToolkit,
   KinWorkToolkit,
+  KinPlaceToolkit,
   KinStatementToolkit,
   KinBillToolkit,
   KinDocsToolkit,
@@ -339,6 +341,7 @@ const CHAT = names(KinChatToolkit);
 const LEAD = names(
   KinLeadToolkit,
   KinWorkToolkit,
+  KinPlaceToolkit,
   KinStatementToolkit,
   KinBillToolkit,
   KinDocsToolkit,
@@ -353,6 +356,7 @@ const ANY_KIN = names(
   KinChatToolkit,
   KinLeadToolkit,
   KinWorkToolkit,
+  KinPlaceToolkit,
   KinDocsToolkit,
   KinDocumentToolkit,
   KinPictureToolkit,
@@ -581,6 +585,8 @@ const safeJson = (value: string): unknown => {
 };
 
 const OWNER_DAY = /Owner time: (\d{4}-\d{2}-\d{2})/;
+// The server passes no month unless the card corrects a recorded payment; none of these do.
+const NOT_A_CORRECTION = "";
 /** The owner's day of a Kin case: its turn's Owner time line, else the latest earlier one. */
 export const kinOwnerDay = ({ prompt, setup }: McpToolUseCase) =>
   [
@@ -1553,11 +1559,15 @@ const MOCK_RENDERERS: Record<string, (input: never) => unknown> = {
       status: "proposed",
       key: input.invoice.key,
       proposal: input.proposal,
-      shown: cardLines(snapshot, {
-        received,
-        version: 2,
-        ...(input.noBankEvidence === true ? { noBankEvidence: true } : {}),
-      }),
+      shown: cardLines(
+        snapshot,
+        {
+          received,
+          version: 2,
+          ...(input.noBankEvidence === true ? { noBankEvidence: true } : {}),
+        },
+        NOT_A_CORRECTION,
+      ),
       next: paymentProposedNext(input.noBankEvidence === true),
       sensitive: true,
     };
@@ -1583,6 +1593,7 @@ const MOCK_RENDERERS: Record<string, (input: never) => unknown> = {
         recorded: [],
       },
       { key: input.entry, against: input.invoice.key, version: 2 },
+      NOT_A_CORRECTION,
     ),
     next: RECEIPT_PROPOSED_NEXT,
     sensitive: true,
@@ -1634,7 +1645,7 @@ const MOCK_RENDERERS: Record<string, (input: never) => unknown> = {
       status: "proposed",
       key: input.invoice.key,
       proposal: input.proposal,
-      shown: cardLines(snapshot, request),
+      shown: cardLines(snapshot, request, NOT_A_CORRECTION),
       next: TAKE_BACK_PROPOSED_NEXT,
       sensitive: true,
     };
@@ -1894,8 +1905,8 @@ const MOCK_RENDERERS: Record<string, (input: never) => unknown> = {
     },
   }),
   // record_create or record_update's line for a client's printed detail kept unconfirmed.
-  unconfirmed: (input: { client: string; what: string; name: string; carded: boolean }) =>
-    waitingLine(input.client, input.what, input.name, input.carded),
+  unconfirmed: (input: { key: string; client: string; what: string; name: string }) =>
+    unconfirmedOnCard(input.key, input.client, input.what, input.name),
   overpaymentCase,
   bankAnswer: (input: { through: string | null }) =>
     bankAnswer({ through: input.through, accounts: [] }),
@@ -1904,6 +1915,7 @@ const MOCK_RENDERERS: Record<string, (input: never) => unknown> = {
       known: false,
       notOfRecord: [],
       alertAccounts: [],
+      bankFigures: [],
       timeZone: input.timeZone,
     } as never),
   docRead: docReadAnswer,
@@ -2133,6 +2145,7 @@ const MOCK_RENDERERS: Record<string, (input: never) => unknown> = {
       known: input.accounts.length > 0,
       notOfRecord: [],
       alertAccounts: [],
+      bankFigures: [],
       ...input,
       accounts: input.accounts.map((one) => ({
         kind: "account",

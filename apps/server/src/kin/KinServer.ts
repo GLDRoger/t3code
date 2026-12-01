@@ -1,4 +1,5 @@
 import type { KinMailRules } from "./arrivals/KinMailRules.ts";
+import type { KinAsks } from "./questions/KinAsks.ts";
 import type * as Layer from "effect/Layer";
 import type { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import * as Context from "effect/Context";
@@ -15,9 +16,6 @@ import type { KinBudget } from "./lead/KinBudget.ts";
 import type { KinChatRepository } from "./chat/KinChatRepository.ts";
 import type * as SqlClient from "effect/sql/SqlClient";
 import type { KinEventQueue } from "./lead/KinEventQueue.ts";
-import type { ApproverKeys } from "./approvals/ApproverKeys.ts";
-import type { GrantVerifier } from "./approvals/GrantVerifier.ts";
-import type { KinRetiredActions } from "./lead/Retirement.ts";
 import type { KinStop } from "./lead/KinStop.ts";
 import type { KinLevelGate } from "./lead/LevelGate.ts";
 import type { KinLevelControl } from "./levels/LevelControl.ts";
@@ -46,15 +44,18 @@ import type { KinHostCare } from "./host/KinHostCare.ts";
 import type { KinRefusedModels } from "./lead/refusedModels.ts";
 
 import type { KinShell } from "./shell/KinShell.ts";
+import type { KinFiles } from "./files/KinFiles.ts";
 
 import type { KinNumbers } from "./numbers/KinNumbers.ts";
 
 import type { KinFollowUpItems } from "./watches/followUps.ts";
 
 export type Services =
+  | KinAsks
   | KinFollowUpItems
   | KinNumbers
   | KinShell
+  | KinFiles
   | KinIdentity
   | KinDevClock
   | KinChatService
@@ -74,9 +75,6 @@ export type Services =
   | KinLevelControl
   | KinMemoryChanges
   | MemoryRecoveryHooks
-  | ApproverKeys
-  | GrantVerifier
-  | KinRetiredActions
   | KinPushDevices
   | KinDesktopNotices
   | KinPushPresence

@@ -167,7 +167,13 @@ import BillCorrections from "./migrations/K243_BillCorrections.ts";
 import CarryClocks from "./migrations/K244_CarryClocks.ts";
 import CacheParts from "./migrations/K245_CacheParts.ts";
 import SessionSeen from "./migrations/K246_SessionSeen.ts";
-import ShadowLandings from "./migrations/K247_ShadowLandings.ts";
+import ClientBuilds from "./migrations/K247_ClientBuilds.ts";
+import ReferenceRates from "./migrations/K248_ReferenceRates.ts";
+import ClientBuildLevel from "./migrations/K249_ClientBuildLevel.ts";
+import Asks from "./migrations/K250_Asks.ts";
+import BankRegister from "./migrations/K251_BankRegister.ts";
+import Files from "./migrations/K252_Files.ts";
+import ShadowLandings from "./migrations/K253_ShadowLandings.ts";
 
 import * as Effect from "effect/Effect";
 import * as Migrator from "effect/sql/Migrator";
@@ -416,7 +422,13 @@ const migrations = {
   "244_CarryClocks": CarryClocks,
   "245_CacheParts": CacheParts,
   "246_SessionSeen": SessionSeen,
-  "247_ShadowLandings": ShadowLandings,
+  "247_ClientBuilds": ClientBuilds,
+  "248_ReferenceRates": ReferenceRates,
+  "249_ClientBuildLevel": ClientBuildLevel,
+  "250_Asks": Asks,
+  "251_BankRegister": BankRegister,
+  "252_Files": Files,
+  "253_ShadowLandings": ShadowLandings,
 };
 const loader = Migrator.fromRecord(migrations);
 

@@ -8,6 +8,7 @@ import {
   type KinChatId,
   type KinAgentId,
   type KinChatSummary,
+  type KinPersonId,
   type KinWaitingItem,
   type KinWaitingReason,
   kinWhenFormat,
@@ -18,6 +19,7 @@ import type { AsyncResult } from "effect/reactivity";
 
 import type { SupervisorConnectionState } from "../connection/model.ts";
 import { kinRetiredAgentIds } from "./kinAgentRetire.ts";
+import { KIN_RETRY } from "./kinAnswers.ts";
 import type { KinSynced } from "./kinStreams.ts";
 import { kinHostLink, type KinHost, type KinRouteHost } from "./kinHost.ts";
 import { kinMessageGistMarkdown } from "./kinMessagePage.ts";
@@ -97,6 +99,18 @@ export function kinInboxScreenState(
   if (isAuthorizationError(Cause.squash(inbox.cause))) return { _tag: "unauthorized" };
   return { _tag: "error", message: causeMessage(inbox.cause), retry: "inbox" };
 }
+
+/** How long a load spins before it says it's taking long and offers to try again. */
+export const KIN_SLOW_LOAD_MS = 10_000;
+
+export const KIN_SLOW_LOAD_COPY = {
+  line: "This is taking longer than usual.",
+  retry: KIN_RETRY,
+} as const;
+
+/** A load that began at `startedAtMs`, as it stands at `nowMs`. */
+export const kinLoadPhase = (startedAtMs: number, nowMs: number): "loading" | "slow" =>
+  nowMs - startedAtMs >= KIN_SLOW_LOAD_MS ? "slow" : "loading";
 
 type KinReadyScreenState = Extract<KinInboxScreenState, { readonly _tag: "ready" }>;
 
@@ -229,6 +243,17 @@ export function kinDirectory(host: KinHost | KinRouteHost): KinDirectory {
   };
 }
 
+/**
+ * The viewer's own person in a company, as the host knows them; null before it says. A co-owner's
+ * owner-level ask waits on the owner's row, but she answers it as herself.
+ */
+export function kinMeIn(host: KinHost | KinRouteHost, orgId: string): KinPersonId | null {
+  if (host._tag !== "host") return null;
+  const { probe } = host;
+  if (probe._tag !== "ready" && probe._tag !== "noIdentity") return null;
+  return probe.orgs.me.find((me) => me.orgId === orgId)?.personId ?? null;
+}
+
 export interface KinChatRowView {
   readonly chatId: KinChatId;
   /** Null while a direct chat's agent isn't named yet: draw a placeholder, never a stand-in name. */
@@ -244,12 +269,15 @@ export interface KinChatRowView {
 }
 
 /**
- * A blobatar is drawn from `seed`, an id rather than a name, so a rename keeps the face and web
- * and mobile draw the same one.
+ * An agent or group is a blobatar drawn from `seed`, an id rather than a name, so a rename keeps
+ * the face and web and mobile draw the same one. A person is their chosen picture, else their
+ * initials on a colour from `seed`; both are looked up by `seed` in the org's profiles.
  */
 export interface KinAvatarView {
   readonly kind: "agent" | "person" | "group";
   readonly seed: string;
+  /** A person's name as this row knows it, for their initials where no profile names them yet. */
+  readonly name?: string;
 }
 
 /** An agent's avatar, the same wherever it shows: a chat row, the chat's title, its status line. */
@@ -264,12 +292,15 @@ export function kinAvatarView(
   counterpart: KinChatSummary["members"][number] | null,
 ): KinAvatarView {
   const principal = counterpart?.principal;
-  if (kinIsPeopleChat(chat) && principal?._tag === "person")
-    return { kind: "person", seed: `person:${principal.personId}` };
+  const person = (personId: string): KinAvatarView => ({
+    kind: "person",
+    seed: `person:${personId}`,
+  });
+  if (kinIsPeopleChat(chat) && principal?._tag === "person") return person(principal.personId);
   if (chat.kind === "team_group" || chat.kind === "project_group") {
     return { kind: "group", seed: `chat:${chat.chatId}` };
   }
-  if (principal?._tag === "person") return { kind: "person", seed: `person:${principal.personId}` };
+  if (principal?._tag === "person") return person(principal.personId);
   if (principal?._tag === "agent") return kinAgentAvatar(principal.agentId);
   return { kind: "agent", seed: `chat:${chat.chatId}` };
 }
@@ -585,6 +616,8 @@ export interface KinWaitingRowView {
   readonly excerpt: string | null;
   /** "Waits for Rhea Rao" on what waits on someone else: shown read-only, never answered here. */
   readonly waitsFor: string | null;
+  /** Whether the row's chat is one the viewer is in; an owner-level ask a co-owner answers isn't. */
+  readonly opensChat: boolean;
   readonly createdAt: string;
 }
 
@@ -609,6 +642,7 @@ export function kinWaitingRowView(
     asking: kinWaitingAskHeld(item, chat?.activeWakeups) ? "Asking now…" : null,
     excerpt: item.excerpt ?? null,
     waitsFor: item.waitsFor === undefined ? null : KIN_WAITS_FOR_COPY.row(item.waitsFor.name),
+    opensChat: chat !== undefined,
     createdAt: item.createdAt,
   };
 }

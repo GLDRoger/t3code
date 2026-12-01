@@ -35,6 +35,7 @@ import { KinLevelRpcs, KIN_LEVEL_RPC_SCOPES } from "./kinLevels.ts";
 import { KinMemoryRpcs, KIN_MEMORY_RPC_SCOPES } from "./kinMemory.ts";
 import { KinWorkRpcs, KIN_WORK_RPC_SCOPES } from "./kinWork.ts";
 import { KinDocsRpcs, KIN_DOCS_RPC_SCOPES } from "./kinDocs.ts";
+import { KinFilesRpcs, KIN_FILES_RPC_SCOPES } from "./kinFiles.ts";
 import { KinDealRpcs, KIN_DEAL_RPC_SCOPES } from "./kinDeals.ts";
 import { KinImportRpcs, KIN_IMPORT_RPC_SCOPES } from "./kinImport.ts";
 import { KinNumbersRpcs, KIN_NUMBERS_RPC_SCOPES } from "./kinNumbers.ts";
@@ -51,6 +52,7 @@ import { KinHostRpcs, KIN_HOST_RPC_SCOPES } from "./kinHostCare.ts";
 import { KinWatchRpcs, KIN_WATCH_RPC_SCOPES } from "./kinWatches.ts";
 import { KinBillRpcs, KIN_BILL_RPC_SCOPES } from "./kinBills.ts";
 import { KinBillSenderRpcs } from "./kinBillSenders.ts";
+import { KinAppRpcs, KIN_APP_RPC_SCOPES } from "./kinApp.ts";
 import {
   KinChatError,
   KinChatRpcs,
@@ -211,6 +213,7 @@ export const KinRpcs = [
   ...KinDealRpcs,
   ...KinImportRpcs,
   ...KinDocsRpcs,
+  ...KinFilesRpcs,
   ...KinFinanceRpcs,
   ...KinNumbersRpcs,
   ...KinMoneyAnswerRpcs,
@@ -233,6 +236,7 @@ export const KinRpcs = [
   ...KinHostRpcs,
   ...KinWatchRpcs,
   ...KinBillRpcs,
+  ...KinAppRpcs,
 ] as const;
 export const KIN_RPC_SCOPES = {
   ...KIN_CHAT_RPC_SCOPES,
@@ -244,6 +248,7 @@ export const KIN_RPC_SCOPES = {
   ...KIN_DEAL_RPC_SCOPES,
   ...KIN_IMPORT_RPC_SCOPES,
   ...KIN_DOCS_RPC_SCOPES,
+  ...KIN_FILES_RPC_SCOPES,
   ...KIN_FINANCE_RPC_SCOPES,
   ...KIN_NUMBERS_RPC_SCOPES,
   ...KIN_MONEY_ANSWER_RPC_SCOPES,
@@ -297,13 +302,14 @@ export const KIN_RPC_SCOPES = {
   "kin.groups.setCompany": AuthKinChatScope,
   "kin.triggers.getTimeZone": AuthKinChatScope,
   "kin.triggers.setTimeZone": AuthKinChatScope,
+  ...KIN_APP_RPC_SCOPES,
 } as const;
 
 /**
  * Who may call each Kin method, from the caller's stored kind (`kin_people.access`): `person` is
  * anyone in the org, the service deciding the rest; `owner_level` the owner or a co-owner;
- * `org_owner` the owner alone. In addition to the method’s scope, this is the gate
- * the server applies before the handler and the clients read to offer a control.
+ * `org_owner` the owner alone, for changes to owners or co-owners. The server applies this
+ * gate in addition to the method's scope; clients read it to offer a control.
  */
 export type KinRpcAccess = "person" | "owner_level" | "org_owner";
 const KIN_RPC_ACCESS = {
@@ -323,6 +329,7 @@ const KIN_RPC_ACCESS = {
   "kin.chat.unpin": "person",
   "kin.messages.send": "person",
   "kin.messages.markRead": "person",
+  "kin.asks.get": "person",
   "kin.widgets.act": "person",
   "kin.messages.react": "person",
   "kin.groups.create": "owner_level",
@@ -381,8 +388,8 @@ const KIN_RPC_ACCESS = {
   "kin.memory.forget": "owner_level",
   "kin.memory.restore": "owner_level",
   "kin.memory.setTeamMemory": "owner_level",
-  "kin.memory.readRules": "org_owner",
-  "kin.memory.saveRules": "org_owner",
+  "kin.memory.readRules": "owner_level",
+  "kin.memory.saveRules": "owner_level",
   "kin.work.summary": "person",
   "kin.work.list": "person",
   "kin.work.get": "person",
@@ -467,6 +474,28 @@ const KIN_RPC_ACCESS = {
   "kin.docs.sendUp": "person",
   // Whoever may change the doc by hand: the service decides from stored rows.
   "kin.docs.delete": "person",
+  // Files: a person reaches what their folders' audiences give them, and `KinFiles` decides each
+  // item from stored rows; what they may not see reads as not found.
+  "kin.files.list": "person",
+  "kin.files.get": "person",
+  "kin.files.search": "person",
+  "kin.files.makeFolder": "person",
+  "kin.files.upload": "person",
+  "kin.files.move": "person",
+  "kin.files.copy": "person",
+  "kin.files.rename": "person",
+  "kin.files.trash": "person",
+  "kin.files.restore": "person",
+  "kin.files.undo": "person",
+  "kin.files.activity": "person",
+  "kin.files.subscribe": "person",
+  "kin.files.chips": "person",
+  "kin.files.reach": "person",
+  // Deleting for good and who may open a folder or a file: the owner level's own tap.
+  "kin.files.emptyTrash": "owner_level",
+  "kin.files.setAudience": "owner_level",
+  "kin.files.label": "owner_level",
+  "kin.files.check": "owner_level",
   "kin.work.lists": "person",
   "kin.work.updateList": "owner_level",
   "kin.work.dates": "person",
@@ -485,7 +514,7 @@ const KIN_RPC_ACCESS = {
   "kin.work.voidPayment": "owner_level",
   "kin.work.files": "owner_level",
   "kin.work.companyProfile": "owner_level",
-  "kin.work.exportLink": "org_owner",
+  "kin.work.exportLink": "owner_level",
   "kin.work.setCompanyProfile": "owner_level",
   "kin.work.answerCountryCard": "owner_level",
   "kin.shell.set": "owner_level",
@@ -556,9 +585,9 @@ const KIN_RPC_ACCESS = {
   "kin.billSenders.add": "owner_level",
   "kin.billSenders.readSince": "owner_level",
   // What Kin suggested to the owner and his answers: his alone, as the cards are.
-  "kin.recommendations.list": "org_owner",
-  "kin.recommendations.askAgain": "org_owner",
-  "kin.host.cacheDaily": "org_owner",
+  "kin.recommendations.list": "owner_level",
+  "kin.recommendations.askAgain": "owner_level",
+  "kin.host.cacheDaily": "owner_level",
   "kin.host.status": "owner_level",
   "kin.host.freeSpace": "owner_level",
   "kin.host.backUpNow": "owner_level",
@@ -586,7 +615,7 @@ const KIN_RPC_ACCESS = {
   "kin.briefs.save": "person",
   "kin.people.setOwnerName": "org_owner",
   // The host CLI's own writes, from the owner's session.
-  "kin.refreshes.announce": "org_owner",
+  "kin.refreshes.announce": "owner_level",
   // Everyone reads profiles; the service decides whose a person may edit.
   "kin.people.profiles": "person",
   "kin.people.updateProfile": "person",
@@ -645,6 +674,9 @@ const KIN_RPC_ACCESS = {
   "kin.social.link": "owner_level",
   "kin.pictures.get": "owner_level",
   "kin.pictures.set": "owner_level",
+  // Never refused for an old phone: it is how the phone learns it must update.
+  "kin.app.requirement": "person",
+  "kin.app.builds": "owner_level",
 } as const satisfies Record<(typeof KinRpcs)[number]["_tag"], KinRpcAccess>;
 export const kinRpcAccess = (method: string): KinRpcAccess | undefined =>
   (KIN_RPC_ACCESS as Record<string, KinRpcAccess>)[method];
@@ -763,6 +795,7 @@ export const KIN_RPC_AGGREGATES = {
   "kin.chat.unpin": "kin-chat",
   "kin.messages.send": "kin-chat",
   "kin.messages.markRead": "kin-chat",
+  "kin.asks.get": "kin-chat",
   "kin.widgets.act": "kin-chat",
   "kin.messages.react": "kin-chat",
   "kin.approvals.list": "kin-approvals",
@@ -808,6 +841,25 @@ export const KIN_RPC_AGGREGATES = {
   "kin.docs.readers": "kin-docs",
   "kin.docs.sendUp": "kin-docs",
   "kin.docs.delete": "kin-docs",
+  "kin.files.list": "kin-files",
+  "kin.files.get": "kin-files",
+  "kin.files.search": "kin-files",
+  "kin.files.makeFolder": "kin-files",
+  "kin.files.upload": "kin-files",
+  "kin.files.move": "kin-files",
+  "kin.files.copy": "kin-files",
+  "kin.files.rename": "kin-files",
+  "kin.files.trash": "kin-files",
+  "kin.files.restore": "kin-files",
+  "kin.files.emptyTrash": "kin-files",
+  "kin.files.setAudience": "kin-files",
+  "kin.files.label": "kin-files",
+  "kin.files.undo": "kin-files",
+  "kin.files.activity": "kin-files",
+  "kin.files.subscribe": "kin-files",
+  "kin.files.chips": "kin-files",
+  "kin.files.reach": "kin-files",
+  "kin.files.check": "kin-files",
   "kin.work.summary": "kin-work",
   "kin.work.list": "kin-work",
   "kin.work.get": "kin-work",
@@ -969,4 +1021,6 @@ export const KIN_RPC_AGGREGATES = {
   "kin.social.link": "kin-connections",
   "kin.pictures.get": "kin-connections",
   "kin.pictures.set": "kin-connections",
+  "kin.app.requirement": "kin-app",
+  "kin.app.builds": "kin-app",
 } as const;

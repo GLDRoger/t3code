@@ -24,6 +24,7 @@ import * as Schema from "effect/Schema";
 import { kinEstimate, kinRateDay, type KinRates } from "./kinCurrency.ts";
 import {
   afterLabel,
+  KIN_LIST_DEFAULT_FILTER,
   kinBankKnownText,
   kinCategoryLabel,
   kinMoneyText,
@@ -32,6 +33,8 @@ import {
   kinSuggestionText,
   kinTotalsLines,
 } from "./kinLists.ts";
+import type { KinListOpen } from "./kinMoney.ts";
+import { kinQuoteLeft } from "./kinMoneyLists.ts";
 import { kinSectionOn } from "./kinShell.ts";
 import { formatKinTime } from "./kinScreenState.ts";
 import { kinWorkDueLabel, type KinWorkRef } from "./kinWork.ts";
@@ -41,7 +44,7 @@ import { kinWorkDueLabel, type KinWorkRef } from "./kinWork.ts";
  * host's own, one per currency; this only words them, and adds a foreign one's "about ₹x".
  */
 
-export const KIN_CASH = {
+const KIN_CASH = {
   title: "Cash in the bank",
   loadFailed: "Couldn't load cash",
   none: "No confirmed bank statement yet. Send one in a chat and confirm it on its card.",
@@ -432,6 +435,21 @@ export interface KinOutlookView {
 /** The expenses and totals a partner row showed; the host changes exactly those or nothing. */
 export type KinPartnerSeen = NonNullable<KinMatchPartnerInput["seen"]>;
 
+/**
+ * Where the outlook's "N more" leads: owed invoices, or unpaid expenses, as Money counts them.
+ * Going out can also hold another list's entries; Expenses is where most of them live.
+ */
+export const KIN_OUTLOOK_MORE: Record<"incoming" | "outgoing", KinListOpen> = {
+  incoming: {
+    list: "invoices",
+    filter: { ...KIN_LIST_DEFAULT_FILTER, kept: true, show: "waiting" },
+  },
+  outgoing: {
+    list: "expenses",
+    filter: { ...KIN_LIST_DEFAULT_FILTER, kept: true, show: "notClosed" },
+  },
+};
+
 /** Runway in a line: the host's months when it has them, else plainly why not. */
 export function kinRunwayText(one: KinRunway): string {
   if (one.runwayTenths !== null) return KIN_OUTLOOK.runwayMonths(one.runwayTenths, one.currency);
@@ -744,9 +762,11 @@ export function kinQuoteRow(record: KinRecord, rates: KinRates | null, now: Date
         ? null
         : state === "expired"
           ? KIN_QUOTES.expiredOn(until)
-          : state === "sent" || state === "draft"
-            ? KIN_QUOTES.validUntil(until)
-            : null,
+          : state === "sent"
+            ? kinQuoteLeft(record.dueAt!, now, null)
+            : state === "draft"
+              ? KIN_QUOTES.validUntil(until)
+              : null,
   };
 }
 

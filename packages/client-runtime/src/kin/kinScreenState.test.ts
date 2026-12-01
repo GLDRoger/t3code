@@ -14,9 +14,12 @@ import {
   kinChatRowView,
   kinChatTitle,
   kinDirectory,
+  kinMeIn,
   kinInboxNotice,
   kinInboxScreenState,
+  kinLoadPhase,
   kinOwnedLeadAgentId,
+  KIN_SLOW_LOAD_MS,
   kinPreviewText,
   kinTableWiderThan,
   kinReconnectStep,
@@ -152,6 +155,12 @@ describe("kinInboxScreenState", () => {
     expect(
       kinInboxScreenState(host({ _tag: "error", message: "timeout", transient: true }), null),
     ).toEqual({ _tag: "error", message: "Couldn't reach Kin.", retry: "orgs" });
+  });
+
+  it("a load says it's taking long after ten seconds", () => {
+    expect(kinLoadPhase(0, 9_999)).toBe("loading");
+    expect(kinLoadPhase(0, KIN_SLOW_LOAD_MS)).toBe("slow");
+    expect(kinLoadPhase(5_000, 15_000)).toBe("slow");
   });
 });
 
@@ -566,6 +575,7 @@ describe("kinWaitingRowView", () => {
       asking: null,
       excerpt: null,
       waitsFor: null,
+      opensChat: true,
       createdAt: "2026-11-08T09:30:00.000Z",
     });
   });
@@ -601,6 +611,19 @@ describe("kinWaitingRowView", () => {
       "Only Rhea Rao can answer this. You can look at it here.",
     ]);
     expect(kinWaitsForDetail(item("m-2"))).toEqual([]);
+  });
+
+  it("a co-owner's owner-level row answers as her and opens no chat she can't read", () => {
+    const owners = { ...(item(null, "chat-rhea") as object), askId: "ASK-14" } as never;
+    expect(kinWaitingRowView(owners, chats, agentNames).opensChat).toBe(false);
+    expect(kinWaitingRowView(item("m-2"), chats, agentNames).opensChat).toBe(true);
+    const coOwner = host({
+      _tag: "ready",
+      orgs: { orgs: [], me: [{ orgId: "org", personId: "meera" }] } as never,
+    });
+    expect(kinMeIn(coOwner, "org")).toBe("meera");
+    expect(kinMeIn(coOwner, "elsewhere")).toBeNull();
+    expect(kinMeIn(connecting(), "org")).toBeNull();
   });
 
   it("has no text when the inbox doesn't carry the message", () => {

@@ -241,6 +241,9 @@ function Host(props: {
                 style={{ width: `${Math.round(space.used * 100)}%` }}
               />
             </View>
+            {space.level === "ok" ? null : (
+              <Text className="text-sm text-foreground-muted">{KIN_HOST_COPY.lowDetail}</Text>
+            )}
             {space.parts.map((part) => (
               <View key={part.name} className="flex-row justify-between gap-4">
                 <Text className="text-sm text-foreground-muted">{part.name}</Text>
@@ -299,7 +302,7 @@ function Host(props: {
       <ListSection title={KIN_HOST_COPY.agents}>
         <Line
           title={view.running}
-          detail={view.failing.length === 0 ? KIN_HOST_COPY.nothingFailing : null}
+          detail={view.waiting ?? (view.failing.length === 0 ? KIN_HOST_COPY.nothingFailing : null)}
         />
         {view.canRetry || again.tap.line !== null ? (
           <View className="gap-3 px-4 py-3">

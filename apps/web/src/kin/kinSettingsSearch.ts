@@ -1,6 +1,5 @@
 import type { KinSettingsPage } from "@t3tools/client-runtime/kin/kinNavigation";
 
-import { KIN_APPROVER_PHONES_TITLE } from "@t3tools/client-runtime/kin/kinApprovalPresentation";
 import { KIN_BANK_SENDERS } from "@t3tools/client-runtime/kin/kinBankSenders";
 import { KIN_BILL_SENDERS } from "@t3tools/client-runtime/kin/kinBillSenders";
 import { KIN_CHATS_SETTLE } from "@t3tools/client-runtime/kin/kinChatListRows";
@@ -12,7 +11,6 @@ import {
   Building2Icon,
   CalendarCheckIcon,
   CircleUserIcon,
-  FingerprintIcon,
   LayoutListIcon,
   PlugIcon,
   TrendingUpIcon,
@@ -26,7 +24,6 @@ import type {
 
 /** Kin's own pages in the app's Settings; while a host runs Kin, each opens Kin's Settings. */
 export type KinSettingsPath =
-  | "/settings/approvals"
   | "/settings/company"
   | "/settings/check-ins"
   | "/settings/deals"
@@ -35,7 +32,6 @@ export type KinSettingsPath =
   | "/settings/kin-profile";
 
 export const KIN_SETTINGS_SECTION_LABELS: Readonly<Record<KinSettingsPath, string>> = {
-  "/settings/approvals": msg("Approvals"),
   "/settings/company": msg("Company details"),
   "/settings/check-ins": msg("Check-ins"),
   "/settings/deals": msg("Deals"),
@@ -47,7 +43,6 @@ export const KIN_SETTINGS_SECTION_LABELS: Readonly<Record<KinSettingsPath, strin
 export const KIN_SETTINGS_SECTION_ICONS: Readonly<
   Record<KinSettingsPath, ComponentType<{ className?: string }>>
 > = {
-  "/settings/approvals": FingerprintIcon,
   "/settings/company": Building2Icon,
   "/settings/check-ins": CalendarCheckIcon,
   "/settings/deals": TrendingUpIcon,
@@ -59,7 +54,6 @@ export const KIN_SETTINGS_SECTION_ICONS: Readonly<
 export const KIN_SETTINGS_CATEGORY_SCOPES: Readonly<
   Record<KinSettingsPath, SettingsSearchScope | null>
 > = {
-  "/settings/approvals": null,
   "/settings/company": null,
   "/settings/check-ins": null,
   "/settings/deals": null,
@@ -107,15 +101,6 @@ export const KIN_PROFILE_SETTINGS_SEARCH_ITEMS = [
 /** Kin's settings as the app's settings search finds them. */
 export const KIN_SETTINGS_SEARCH_ITEMS = [
   {
-    id: "approval-phones",
-    kinOnly: true,
-    title: KIN_APPROVER_PHONES_TITLE,
-    to: "/settings/approvals",
-    searchTerms: [
-      "kin approvals approve phone face id set up remove key device lost new recent changes",
-    ],
-  },
-  {
     id: "company-details",
     kinOnly: true,
     title: "Company details",
@@ -126,14 +111,14 @@ export const KIN_SETTINGS_SEARCH_ITEMS = [
     id: "kin-bank-senders",
     kinOnly: true,
     title: KIN_BANK_SENDERS.title,
-    to: "/settings/company",
+    to: "/settings/kin-connections",
     searchTerms: ["kin bank alert address sender email mail transactions account"],
   },
   {
     id: "kin-bill-senders",
     kinOnly: true,
     title: KIN_BILL_SENDERS.title,
-    to: "/settings/company",
+    to: "/settings/kin-connections",
     searchTerms: ["kin billing sender bills email mail address subscription expenses approve"],
   },
   {
@@ -241,6 +226,7 @@ export const KIN_SETTINGS_SEARCH_ITEMS = [
 const KIN_SETTING_ELSEWHERE: Readonly<Record<string, KinSettingsPage>> = {
   "kin-agents": "agents",
   "kin-clear-updates": "agents",
+  "kin-stop": "agents",
   "kin-who-can-message": "team",
   "thread-notifications": "notifications",
   "kin-settle-read-chats": "notifications",

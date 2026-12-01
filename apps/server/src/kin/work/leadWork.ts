@@ -2905,7 +2905,7 @@ const runGet = Effect.fnUntraced(function* (lead: Lead, input: typeof GetInput.T
   ]);
   // A client's tax details are the owner level's, so only their turns read what waits on them.
   const unconfirmed =
-    list === "clients" && team === undefined ? yield* unconfirmedLines(lead.orgId, row) : [];
+    list === "clients" && team === undefined ? yield* unconfirmedLines(lead, row) : [];
   const notBank =
     team === undefined &&
     moneyOn &&
@@ -3494,25 +3494,33 @@ const createRow = Effect.fnUntraced(function* (
   };
 });
 export const suggestedBillResult = (key: string) =>
-  `${key} waits as a suggested bill to pay; it counts in To pay once the owner records it. Ask once with kin_ask, an option with action record_bill on ${key}.`;
+  `${key} waits as a suggested bill to pay; it counts in To pay once the owner records it. Put it to the owners once with money_propose, kind record_bill, target ${key}.`;
 
 const DEAL_FIELDS = ["stage", "source", "lostReason", "concerns"];
-const dealFields = (fields: FieldInputs | undefined) => {
+const dealFields = Effect.fn("KinWorkTools.dealFields")(function* (
+  fields: FieldInputs | undefined,
+) {
   const given = fields ?? {};
   const extra = Object.keys(given).filter((key) => !DEAL_FIELDS.includes(key));
-  if (extra.length > 0) return Effect.fail(invalid(`A deal has no ${extra.join(", ")}.`));
+  if (extra.length > 0) return yield* invalid(`A deal has no ${extra.join(", ")}.`);
   const text = (key: string) => {
     const value = given[key];
-    return typeof value === "string" ? value : value === null ? null : undefined;
+    return typeof value === "string" || typeof value === "number"
+      ? String(value)
+      : value === null
+        ? null
+        : undefined;
   };
-  return Effect.succeed({
+  const { concerns } = given;
+  return {
     stage: text("stage"),
     source: text("source"),
     lostReason: text("lostReason"),
     // A list as given: one concern alone may come as text.
-    concerns: typeof given.concerns === "string" ? [given.concerns] : given.concerns,
-  });
-};
+    concerns:
+      typeof concerns === "string" || typeof concerns === "number" ? [String(concerns)] : concerns,
+  };
+});
 /** A deal's value as the agent wrote it: in the currency named, else the deal's own, else home. */
 const dealValue = (
   def: ListDef,
@@ -4225,7 +4233,7 @@ const explainedHonestly = Effect.fn("KinWorkTools.explainedHonestly")(function* 
       AND t.register_id IN ('invoices', 'expenses') LIMIT 1`;
   if (linked === undefined)
     return yield* invalid(
-      `${before.key} stays unexplained: no invoice payment or expense records its money yet. Record that first (payment_record, or an expense with record_create), or ask the owner to confirm it on the statement's card; a transfer, bank charges or interest may be marked so with its category. Don't say it is explained.`,
+      `${before.key} stays unexplained: no invoice payment or expense records its money yet. A client's payment: payment_record. A cost: record_create the expense, then money_propose record_bill on it and mark_bill_paid on ${before.key}; each is a tap by the owner or a co-owner. Or the owner or a co-owner confirms it on the statement's card; a transfer, bank charges or interest may be marked so with its category. Don't say it is explained.`,
     );
 });
 /** `record_update`'s answer when the notes it gave would have replaced a person's. */

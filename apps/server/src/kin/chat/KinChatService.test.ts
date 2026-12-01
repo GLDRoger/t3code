@@ -32,8 +32,6 @@ import {
   EnvironmentId,
   KinAgentId,
   KinChatId,
-  KinPendingAction,
-  KinKeyThumbprint,
   KinMemberId,
   type KinChatListEvent,
   type KinChatStreamEvent,
@@ -59,6 +57,7 @@ import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as FileSystem from "effect/FileSystem";
 import * as Ref from "effect/Ref";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Exit from "effect/Exit";
@@ -75,30 +74,20 @@ import * as Tracer from "effect/Tracer";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import type { AuthenticatedSession } from "../../auth/EnvironmentAuth.ts";
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
-import { KinKeyNotices } from "../approvals/ExecutionNotices.ts";
-import {
-  keyNoticeBody,
-  keyNoticesLayer,
-  layer as executionNoticesLayer,
-} from "./executionNotices.ts";
-import { KinExecutionNotices } from "../approvals/ExecutionNotices.ts";
+import { ownerPrivateChat } from "./ownerPrivateChat.ts";
 import * as Hub from "./KinChatHub.ts";
 import * as RefreshHub from "./KinRefreshHub.ts";
 import * as Repository from "./KinChatRepository.ts";
 import * as Identity from "./KinIdentity.ts";
 import * as Service from "./KinChatService.ts";
+import { withLinks } from "./messageLinks.ts";
 import * as VisualHosts from "./KinVisualHosts.ts";
 import * as Presence from "../reply/KinPresence.ts";
 import * as ChatWake from "../lead/ChatWake.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
 import * as LevelGate from "../lead/LevelGate.ts";
 import * as Reach from "../lead/Reach.ts";
-import {
-  attachChangeCard,
-  proposeChange,
-  readProfile,
-  textLocale,
-} from "../work/companyProfile.ts";
+import { attachChangeCard, proposeChange, readProfile } from "../work/companyProfile.ts";
 
 const decodeKinOrgId = Schema.decodeSync(KinOrgId);
 const decodeKinPersonId = Schema.decodeSync(KinPersonId);
@@ -108,7 +97,6 @@ const decodeKinMemberId = Schema.decodeSync(KinMemberId);
 const decodeThreadId = Schema.decodeSync(ThreadId);
 const decodeTask = Schema.decodeUnknownEffect(KinTaskCardState);
 const decodeSend = Schema.decodeUnknownEffect(KinMessagesSendInput);
-const decodePendingAction = Schema.decodeSync(KinPendingAction);
 const database = authorityLayer;
 const repositories = Layer.provideMerge(Repository.layer, database);
 const dependencies = Layer.provideMerge(Layer.merge(Hub.layer, RefreshHub.layer), repositories);
@@ -181,6 +169,10 @@ const pendingStatsMeet = Layer.effect(
           : fileSystem.stat(path),
     };
   }),
+);
+// Files lands dark; a host that turned it on takes a person's file mentions.
+const filesOnLayer = attachmentLayer.pipe(
+  Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_FILES_ENABLED: true }))),
 );
 const racingAttachmentLayer = Layer.provideMerge(
   Service.layer,
@@ -327,100 +319,6 @@ const seed = Effect.fn("test.seed")(function* (
   const agent = yield* identity.resolveAgent(caller);
   return { repo, service, identity, person, agent, chat };
 });
-
-it.effect(
-  "execution notices keep the owner's result direct and copy only a co-owner chat's own result",
-  () =>
-    Effect.gen(function* () {
-      const { repo, service, identity, person, chat } = yield* seed();
-      const sql = yield* SqlClient.SqlClient;
-      const notices = yield* KinExecutionNotices;
-      const { orgId } = person;
-      const meera = KinPersonId.make("meera");
-      yield* sql`INSERT INTO kin_people (org_id, person_id, handle, display_name, created_at, access)
-      VALUES (${orgId}, ${meera}, 'meera', 'Meera', ${timestamp}, 'co_owner')`;
-      const other = yield* service.createDirect({ ...person, personId: meera }, { orgId, agentId });
-      const group = yield* repo.createChat({
-        orgId,
-        chatId: KinChatId.make("dispatch"),
-        kind: "team_group",
-        title: "Dispatch",
-        teamId: null,
-        directKey: null,
-        lastMessageAt: null,
-        createdAt: timestamp,
-        archivedAt: null,
-      });
-      yield* repo.addMember({
-        orgId,
-        chatId: group.chatId,
-        memberId: KinMemberId.make("dispatch-rhea"),
-        principal: { _tag: "person", personId: person.personId },
-        role: "owner",
-        joinedAt: timestamp,
-        leftAt: null,
-        mutedUntil: null,
-      });
-      for (const [name, source, to, expected] of [
-        ["legacy", threadId, undefined, [chat.chatId]],
-        ["owner", ThreadId.make("kin:owner-chat:dispatch"), group.chatId, [chat.chatId]],
-        ["mixed", ThreadId.make("kin:mixed-wake:dispatch"), group.chatId, [chat.chatId]],
-        ["co-owner", ThreadId.make("kin:meera"), other.chatId, [chat.chatId, other.chatId]],
-      ] as const) {
-        if (to !== undefined)
-          yield* identity.registerAgentThread({ orgId, agentId, threadId: source, chatId: to });
-        const action = decodePendingAction({
-          id: `delete-${name}`,
-          orgId,
-          idempotencyKey: "a".repeat(64),
-          kind: "delete_branch",
-          target: {
-            _tag: "branch",
-            host: "github.com",
-            repo: "invented/dispatch",
-            ref: "finished",
-          },
-          resolved: { _tag: "branch", headSha: "a".repeat(40) },
-          targetDigest: "b".repeat(64),
-          nonce: "invented",
-          revision: 1,
-          reason: "Merged",
-          requestedBy: { agentId, threadId: source },
-          provenance: {
-            startedBy: { humanId: name === "co-owner" ? meera : person.personId },
-            startedByRole: "owner",
-            chain: [],
-            ceilingBelowOwner: false,
-          },
-          requiredApprovers: [{ role: "owner" }],
-          state: "succeeded",
-          createdAt: timestamp,
-          updatedAt: timestamp,
-          expiresAt: timestamp,
-        });
-        yield* sql`INSERT INTO kin_pending_actions (action_id, org_id, idempotency_key,
-        kind, target_json, resolved_json, target_digest, nonce, revision, reason,
-        requested_by_agent_id, requested_by_thread_id, provenance_json, required_approvers_json,
-        state, created_at, updated_at, expires_at)
-        VALUES (${action.id}, ${orgId}, ${name}, ${action.kind}, '{}', '{}', 'fixture', 'nonce', 1,
-          'Merged', ${agentId}, ${source}, '{}', '[]', 'succeeded', 0, 0, 0)`;
-        yield* sql`INSERT INTO kin_grants (grant_id, org_id, action_id, revision, jti,
-        approver_human_id, key_thumbprint, compact, iat_s, exp_s, accepted_at)
-        VALUES (${name}, ${orgId}, ${action.id}, 1, ${name}, ${meera}, 'key', 'fixture', 0, 1, 0)`;
-        const finished = notices.finished({ action, outcome: "succeeded" });
-        yield* finished;
-        yield* finished;
-        const destinations = yield* sql<{ chat_id: KinChatId }>`SELECT chat_id FROM kin_messages
-        WHERE org_id = ${orgId} AND message_id IN (${`kin-exec:${action.id}`}, ${`kin-exec-asked:${action.id}`})
-        ORDER BY message_id DESC`;
-        assert.sameMembers(
-          destinations.map(({ chat_id }) => chat_id),
-          [...expected],
-          name,
-        );
-      }
-    }).pipe(Effect.provide(Layer.provideMerge(executionNoticesLayer, layer))),
-);
 
 it.effect("reopening a former reader's direct chat ends its old thread", () =>
   Effect.gen(function* () {
@@ -902,6 +800,28 @@ describe("KinChatService", () => {
             'read', ${billPhotoPreviewId(file)})`;
       assert.strictEqual(yield* read(session, membersFile), "served");
       assert.strictEqual(yield* read(memberSession, ownersFile), "refused");
+      // A file in Files never opens by a shared asset link, not even for the owner: its bytes go
+      // only through Files' own route, to the requester's own session (`files/http.test.ts`).
+      yield* sql`UPDATE kin_people SET sees_docs = 1 WHERE person_id = ${memberId}`;
+      yield* sql`INSERT INTO kin_files (org_id, file_id, serial, kind, parent_id, name, name_key,
+          disk_name, disk_key, audience, sha256, created_at, changed_at, changed_by_kind)
+        VALUES (${person.orgId}, 'F-1', 1, 'folder', NULL, '', '', '', '', 'team', NULL, 0, 0, 'system'),
+          (${person.orgId}, 'F-2', 2, 'folder', 'F-1', 'Money', 'money', 'Money', 'money', 'owners', NULL, 0, 0, 'system'),
+          (${person.orgId}, 'F-3', 3, 'file', 'F-1', 'Brief.txt', 'brief.txt', 'Brief.txt', 'brief.txt', NULL, 'team-sha', 0, 0, 'system'),
+          (${person.orgId}, 'F-4', 4, 'file', 'F-2', 'Pay.txt', 'pay.txt', 'Pay.txt', 'pay.txt', NULL, 'money-sha', 0, 0, 'system')`;
+      const teamCopy = "kin-chat-33333333-3333-4333-8333-333333333333-txt";
+      const moneyCopy = "kin-chat-44444444-4444-4444-8444-444444444444-txt";
+      yield* sql`INSERT INTO kin_file_copies (org_id, sha256, attachment_id, bytes, made_at)
+        VALUES (${person.orgId}, 'team-sha', ${teamCopy}, 1, 0),
+          (${person.orgId}, 'money-sha', ${moneyCopy}, 1, 0)`;
+      assert.deepStrictEqual(
+        [
+          yield* read(memberSession, teamCopy),
+          yield* read(memberSession, moneyCopy),
+          yield* read(session, moneyCopy),
+        ],
+        ["refused", "refused", "refused"],
+      );
       const preview = billPhotoPreviewId(ownersFile)!;
       assert.strictEqual(yield* read(session, preview), "served");
       yield* sql`WITH RECURSIVE history(n) AS (
@@ -1065,6 +985,105 @@ describe("KinChatService", () => {
       assert.strictEqual(yield* read(memberSession, after), "served");
       assert.strictEqual(yield* read(session, before), "served");
     }).pipe(Effect.provide(attachmentLayer)),
+  );
+
+  it.effect("a mention keeps the file's id alone, and each reader sees the file as they may", () =>
+    Effect.gen(function* () {
+      const { repo, service, identity, person, chat } = yield* seed();
+      const sql = yield* SqlClient.SqlClient;
+      const memberId = KinPersonId.make("zoya");
+      yield* repo.insertPerson({
+        orgId: person.orgId,
+        personId: memberId,
+        handle: "zoya",
+        displayName: "Zoya",
+        githubLogin: null,
+        createdAt: timestamp,
+      });
+      yield* sql`UPDATE kin_people SET sees_docs = 1 WHERE person_id = ${memberId}`;
+      const memberSession = {
+        ...session,
+        sessionId: AuthSessionId.make("member-session"),
+        scopes: [AuthKinChatScope],
+      };
+      yield* sql`INSERT INTO kin_session_bindings (session_id, org_id, person_id, bound_at)
+        VALUES (${memberSession.sessionId}, ${person.orgId}, ${memberId}, 0)`;
+      const members = yield* identity.resolve(memberSession);
+      yield* sql`INSERT INTO kin_files (org_id, file_id, serial, kind, parent_id, name, name_key,
+          disk_name, disk_key, audience, created_at, changed_at, changed_by_kind)
+        VALUES (${person.orgId}, 'F-1', 1, 'folder', NULL, '', '', '', '', 'team', 0, 0, 'system'),
+          (${person.orgId}, 'F-2', 2, 'folder', 'F-1', 'Company', 'company', 'Company', 'company', 'team', 0, 0, 'system'),
+          (${person.orgId}, 'F-3', 3, 'folder', 'F-1', 'Money', 'money', 'Money', 'money', 'owners', 0, 0, 'system'),
+          (${person.orgId}, 'F-4', 4, 'file', 'F-2', 'Brief.md', 'brief.md', 'Brief.md', 'brief.md', NULL, 0, 0, 'system'),
+          (${person.orgId}, 'F-5', 5, 'file', 'F-3', 'Q1 layoffs.md', 'q1 layoffs.md', 'Q1 layoffs.md', 'q1 layoffs.md', NULL, 0, 0, 'system')`;
+      const sent = yield* service.send(person, {
+        chatId: chat.chatId,
+        clientMessageId: "files",
+        body: "",
+        fileRefs: [{ id: "F-4" }, { id: "F-5" }],
+        uploader: TEST_UPLOAD_OWNER,
+      });
+      // Stored as ids only: no name, no place, no bytes.
+      assert.deepStrictEqual(
+        yield* sql`SELECT file_refs_json AS refs FROM kin_messages WHERE message_id = ${sent.messageId}`,
+        [{ refs: '[{"id":"F-4"},{"id":"F-5"}]' }],
+      );
+      const drawn = (reader: KinPersonId) =>
+        withLinks(person.orgId, { _tag: "person", personId: reader }, [sent]).pipe(
+          Effect.map((messages) => messages[0]!.files),
+        );
+      assert.deepStrictEqual(yield* drawn(person.personId), [
+        { _tag: "open", id: "F-4", name: "Brief.md", path: "Company", kind: "file" },
+        { _tag: "open", id: "F-5", name: "Q1 layoffs.md", path: "Money", kind: "file" },
+      ]);
+      assert.deepStrictEqual(yield* drawn(memberId), [
+        { _tag: "open", id: "F-4", name: "Brief.md", path: "Company", kind: "file" },
+        { _tag: "locked", id: "F-5" },
+      ]);
+      // A move shows live in every chip; an agent reads the ids, resolved later with its own reach.
+      yield* sql`UPDATE kin_files SET parent_id = 'F-3' WHERE file_id = 'F-4'`;
+      assert.deepStrictEqual((yield* drawn(memberId))?.[0], { _tag: "locked", id: "F-4" });
+      const forAgent = yield* withLinks(
+        person.orgId,
+        { _tag: "agent", agentId: KinAgentId.make("lead") },
+        [sent],
+      );
+      assert.deepStrictEqual(
+        [forAgent[0]!.fileRefs, forAgent[0]!.files],
+        [[{ id: "F-4" }, { id: "F-5" }], undefined],
+      );
+      // Nobody mentions a file they can't open; it reads the same as one that isn't there.
+      const ownAgent = KinAgentId.make("zoya-lead");
+      yield* repo.insertAgent({
+        orgId: person.orgId,
+        agentId: ownAgent,
+        ownerPersonId: memberId,
+        displayName: "Zoya lead",
+        role: "lead",
+        createdAt: timestamp,
+      });
+      const own = yield* service.createDirect(members, { orgId: person.orgId, agentId: ownAgent });
+      for (const id of ["F-5", "F-999"])
+        assert.deepStrictEqual(
+          yield* service
+            .send(members, {
+              chatId: own.chatId,
+              clientMessageId: `mention-${id}`,
+              body: "Look",
+              fileRefs: [{ id }],
+              uploader: TEST_UPLOAD_OWNER,
+            })
+            .pipe(
+              Effect.flip,
+              Effect.map((error) => [
+                error._tag,
+                "reason" in error ? error.reason : undefined,
+                error.message,
+              ]),
+            ),
+          ["KinChatError", "not_found", "Kin couldn't find one of those files."],
+        );
+    }).pipe(Effect.provide(filesOnLayer)),
   );
 
   it.effect("a lead reads another person's direct chat only on a turn that person woke", () =>
@@ -4053,76 +4072,21 @@ describe("KinChatService", () => {
       }).pipe(Effect.provide(layer)),
   );
 
-  it.effect(
-    "every key change owes the owner a push, and only a chat the owner alone reads gets the notice",
-    () =>
-      Effect.gen(function* () {
-        const { person } = yield* seed(true);
-        const sql = yield* SqlClient.SqlClient;
-        yield* sql`INSERT INTO kin_trigger_settings (org_id, time_zone, morning_brief,
-            evening_summary, dream, full_rebuild_weekday, owner_check_weekday, owner_check,
-            quiet_hours_json)
-          VALUES (${person.orgId}, 'UTC', '09:00', '18:00', '02:00', 0, 1, '09:00', '{}')`;
-        const notices = yield* KinKeyNotices;
-        const first = KinKeyThumbprint.make("NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs");
-        const second = KinKeyThumbprint.make("aZ3kLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9X");
-        const change = (thumbprint: KinKeyThumbprint, kind: "added" | "removed", at: number) => ({
-          orgId: person.orgId,
-          ownerPersonId: person.personId,
-          thumbprint,
-          deviceLabel: "Owner's phone",
-          platform: "ios",
-          change: kind,
-          at,
-          lastKey: kind === "removed",
-        });
-        const owed = sql<{ thumbprint: string; change: string; body: string; messageId: unknown }>`
-          SELECT thumbprint, change, body, message_id AS "messageId" FROM kin_key_pushes
-          WHERE org_id = ${person.orgId} AND sent_at IS NULL ORDER BY owed_at, change`;
-        const notified = sql<{ chatId: string; body: string }>`SELECT chat_id AS "chatId", body
-          FROM kin_messages WHERE message_id LIKE 'kin-key-%' ORDER BY seq`;
-
-        // The push is owed in the change's transaction, so a rolled back change owes nothing.
-        yield* sql
-          .withTransaction(
-            notices.changed(change(first, "added", 1)).pipe(Effect.andThen(Effect.fail("undo"))),
-          )
-          .pipe(Effect.ignore);
-        assert.deepStrictEqual(yield* owed, []);
-        yield* sql.withTransaction(notices.changed(change(first, "added", 1)));
-        // With every chat shared, nobody else may read it: the change commits, owing its push.
-        yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
-          VALUES ('teammate', ${person.orgId}, 'teammate', 'Teammate', '2026-01-01T00:00:00.000Z', 'member')`;
-        yield* sql`INSERT INTO kin_chat_members (member_id, org_id, chat_id, principal_kind,
-            person_id, role, joined_at, left_at)
-          SELECT 'left-' || chat_id, org_id, chat_id, 'person', 'teammate', 'member',
-            '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
-          FROM kin_chats WHERE org_id = ${person.orgId}`;
-        yield* sql`UPDATE kin_chats SET shared_at = 1 WHERE org_id = ${person.orgId}`;
-        yield* sql.withTransaction(notices.changed(change(second, "removed", 2)));
-        // An identical retry owes nothing more.
-        yield* sql.withTransaction(notices.changed(change(first, "added", 1)));
-        // The org never set a home currency, so it writes India's clock.
-        const clock = { zone: "UTC", locale: yield* textLocale(person.orgId) };
-        assert.deepStrictEqual(yield* owed, [
-          {
-            thumbprint: first,
-            change: "added",
-            body: keyNoticeBody(change(first, "added", 1), clock),
-            messageId: `kin-key-added:${first}`,
-          },
-          {
-            thumbprint: second,
-            change: "removed",
-            body: keyNoticeBody(change(second, "removed", 2), clock),
-            messageId: null,
-          },
-        ]);
-        assert.deepStrictEqual(
-          (yield* notified).map((message) => message.body),
-          [keyNoticeBody(change(first, "added", 1), clock)],
-        );
-      }).pipe(Effect.provide(Layer.provideMerge(keyNoticesLayer, layer))),
+  it.effect("chooses only an owner-private chat for host notices", () =>
+    Effect.gen(function* () {
+      const { person, chat } = yield* seed(true);
+      const sql = yield* SqlClient.SqlClient;
+      assert.strictEqual(yield* ownerPrivateChat(sql, person.orgId, person.personId), chat.chatId);
+      yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+        VALUES ('zoya', ${person.orgId}, 'zoya', 'Zoya', '2026-01-01T00:00:00.000Z', 'member')`;
+      yield* sql`INSERT INTO kin_chat_members (member_id, org_id, chat_id, principal_kind,
+          person_id, role, joined_at, left_at)
+        SELECT 'former-' || chat_id, org_id, chat_id, 'person', 'zoya', 'member',
+          '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+        FROM kin_chats WHERE org_id = ${person.orgId}`;
+      yield* sql`UPDATE kin_chats SET shared_at = 1 WHERE org_id = ${person.orgId}`;
+      assert.isUndefined(yield* ownerPrivateChat(sql, person.orgId, person.personId));
+    }).pipe(Effect.provide(layer)),
   );
   it.effect(
     "shows a doc labelled sensitive since as private to teammates and to shared turns",
@@ -4628,3 +4592,27 @@ describe("KinChatService", () => {
       }).pipe(Effect.scoped, Effect.provide(layer)),
   );
 });
+
+it.effect("a reply in the chat does not settle a one-ask waiting row", () =>
+  Effect.gen(function* () {
+    const { person, service, repo, agent, chat } = yield* seed();
+    const card = yield* service.ask(agent, {
+      chatId: chat.chatId,
+      clientMessageId: "ask-reply-fence",
+      question: "Which day works?",
+      options: [{ label: "Monday" }, { label: "Tuesday" }],
+    });
+    const sql = yield* SqlClient.SqlClient;
+    const askId = "ASK-1";
+    yield* sql`UPDATE kin_widgets SET state_json = json_set(state_json, '$.askId', ${askId})
+      WHERE org_id = ${person.orgId} AND widget_id = ${card.widgetId}`;
+    yield* TestClock.adjust("2 days");
+    yield* service.send(person, {
+      chatId: chat.chatId,
+      clientMessageId: "reply-to-ask",
+      body: "Tuesday would work.",
+    });
+    const waiting = yield* repo.listOpenWaiting(person);
+    assert.isTrue(waiting.some((row) => row.widgetId === card.widgetId));
+  }).pipe(Effect.provide(layer)),
+);

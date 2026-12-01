@@ -3,6 +3,8 @@ import {
   kinWorkHeldPage,
   type EnvironmentId,
   type KinOrgId,
+  type KinPersonId,
+  type KinWorkPrincipal,
   type KinPartiesInput,
   type KinPartiesResult,
   type KinProjectsInput,
@@ -15,7 +17,8 @@ import {
   type KinWorkRowMove,
   type KinWorkRows,
 } from "@t3tools/contracts";
-import { AsyncResult } from "effect/reactivity";
+import * as Option from "effect/Option";
+import { AsyncResult, type Atom, type AtomRegistry } from "effect/reactivity";
 
 import { squashAtomCommandFailure, type AtomCommandResult } from "../state/runtime.ts";
 import {
@@ -26,6 +29,11 @@ import {
   kinWorkRefsMatching,
   kinWorkRefused,
   kinWorkSameFilter,
+  kinWorkAvatar,
+  kinWorkPrincipalKey,
+  kinWorkSamePrincipal,
+  KIN_WORK_ASSIGN,
+  type KinWorkAssignee,
   type KinWorkFilter,
   type KinWorkRef,
 } from "./kinWork.ts";
@@ -108,20 +116,32 @@ export interface KinPage<Row> {
   readonly seq: number;
 }
 
+/** Reads from the top one owner's action may make on its own when the list moves under it. */
+const KIN_LIST_RESTARTS = 2;
+
 /**
  * A list's reads: one filter at a time, a page at a time, read again when the host's change
  * number passes the one the rows were read at. Only one read runs at once; a change that
  * arrives meanwhile is remembered and costs a single read afterwards, however many arrived.
  * Tasks, clients and projects are each one of these.
  */
-export function createKinPagedList<Filter extends { readonly text: string }, Row>(options: {
+export function createKinPagedList<
+  Filter extends { readonly text: string },
+  Row,
+  Page extends KinPage<Row> = KinPage<Row>,
+>(options: {
   readonly initial: Filter;
   readonly sameFilter: (a: Filter, b: Filter) => boolean;
   /** Reads one page of `filter`, from `cursor` when given. */
   readonly read: (
     filter: Filter,
     page: { readonly limit: number; readonly cursor?: string },
-  ) => Promise<AtomCommandResult<KinPage<Row>, unknown>>;
+  ) => Promise<AtomCommandResult<Page, unknown>>;
+  /**
+   * A page the list took, told in the same step its rows are shown, so what came beside it is
+   * never newer or older than they are; null when the host refused a read, as the rows go too.
+   */
+  readonly took?: (filter: Filter, cursor: string | undefined, page: Page | null) => void;
   /** What makes two rows the same one. */
   readonly idOf: (row: Row) => string;
   readonly onChange: (state: KinPagedListState<Filter, Row>) => void;
@@ -140,10 +160,10 @@ export function createKinPagedList<Filter extends { readonly text: string }, Row
   } | null;
 }) {
   type State = KinPagedListState<Filter, Row>;
-  const append = (held: ReadonlyArray<Row>, page: ReadonlyArray<Row>) => {
-    // A row that moved up between two page reads would otherwise show twice.
+  // A next page repeating a held row means the list moved between the reads: start again.
+  const repeats = (held: ReadonlyArray<Row>, page: ReadonlyArray<Row>) => {
     const seen = new Set(held.map(options.idOf));
-    return [...held, ...page.filter((row) => !seen.has(options.idOf(row)))];
+    return page.some((row) => seen.has(options.idOf(row)));
   };
   const sameFilter = options.sameFilter;
   const now = options.now ?? kinNowMs;
@@ -167,6 +187,14 @@ export function createKinPagedList<Filter extends { readonly text: string }, Row
     options.onChange(state);
   };
 
+  /** Nothing held stands: a refusal means the rows are no longer theirs, nor their figures. */
+  const refused = (filter: Filter, from: string | undefined, failed: unknown) => {
+    if (kinWorkDenied(failed)) options.took?.(filter, from, null);
+    shownFor = null;
+    cursor = null;
+    set({ ...emptyState<Filter, Row>(state.filter), loading: false, failed });
+  };
+
   const afterRead = () => {
     running = false;
     const seen = announced;
@@ -176,34 +204,44 @@ export function createKinPagedList<Filter extends { readonly text: string }, Row
     if (seen !== null) changed(seen, force);
   };
 
-  /** Reads from the top: one page, or as many as it takes to cover the rows already shown. */
-  const load = async (want: number) => {
+  /**
+   * Reads from the top: one page, or as many as it takes to cover the rows already shown.
+   * `restarts` counts the reads from the top this caller's action already made on its own.
+   */
+  const load = async (want: number, restarts = 0) => {
     const mine = ++generation;
     running = true;
     const { filter } = state;
-    let records: ReadonlyArray<Row> = [];
+    const records: Array<Row> = [];
     let next: string | null = null;
     let seq: number | null = null;
     let total = 0;
+    // What came beside each page, told only once its rows are the ones shown.
+    const pages: Array<readonly [string | undefined, Page]> = [];
     do {
+      const from = next ?? undefined;
       const result = await options.read(filter, {
         limit: KIN_WORK_PAGE,
-        ...(next === null ? {} : { cursor: next }),
+        ...(from === undefined ? {} : { cursor: from }),
       });
       if (mine !== generation) return;
       if (!AsyncResult.isSuccess(result)) {
         const failed = squashAtomCommandFailure(result);
         // Rows read for other words can't stand in for these, so only the same filter's stay up,
-        // and only through a failure that may pass: a refusal means they are no longer theirs.
+        // with what came beside them, and only through a failure that may pass.
         if (shownFor !== null && sameFilter(shownFor, state.filter) && !kinWorkDenied(failed))
-          set({ refreshing: false, stale: true });
-        else {
-          shownFor = null;
-          set({ ...emptyState<Filter, Row>(state.filter), loading: false, failed });
-        }
+          set({ refreshing: false, loadingMore: false, stale: true });
+        else refused(filter, from, failed);
         return afterRead();
       }
-      records = append(records, result.value.rows);
+      if (repeats(records, result.value.rows)) {
+        if (restarts < KIN_LIST_RESTARTS) return load(want, restarts + 1);
+        // Still moving after both restarts: what is shown stays, said to be behind, for a retry.
+        set({ refreshing: false, loadingMore: false, stale: true });
+        return afterRead();
+      }
+      pages.push([from, result.value]);
+      records.push(...result.value.rows);
       next = result.value.nextCursor;
       total = result.value.total;
       // The first page's number: a change during the later pages reads everything again.
@@ -212,6 +250,7 @@ export function createKinPagedList<Filter extends { readonly text: string }, Row
     cursor = next;
     drifted = false;
     shownFor = state.filter;
+    for (const [from, page] of pages) options.took?.(filter, from, page);
     set({
       records,
       total,
@@ -228,10 +267,10 @@ export function createKinPagedList<Filter extends { readonly text: string }, Row
     afterRead();
   };
 
-  const reread = () => {
-    if (state.seq !== null) set({ refreshing: true });
-    else set({ loading: true, failed: null });
-    void load(Math.max(state.records.length, KIN_WORK_PAGE));
+  const reread = (restarts = 0) => {
+    if (state.seq !== null) set({ refreshing: true, loadingMore: false });
+    else set({ loading: true, failed: null, loadingMore: false });
+    void load(Math.max(state.records.length, KIN_WORK_PAGE), restarts);
   };
 
   /** The host announced change number `seq`; `force` reads again whatever the number. */
@@ -306,17 +345,27 @@ export function createKinPagedList<Filter extends { readonly text: string }, Row
       const mine = ++generation;
       running = true;
       set({ loadingMore: true, moreFailed: false });
+      const from = cursor;
       const result = await options.read(state.filter, { limit: KIN_WORK_PAGE, cursor });
       if (mine !== generation) return;
+      if (AsyncResult.isSuccess(result) && repeats(state.records, result.value.rows)) {
+        running = false;
+        return reread(1);
+      }
       if (AsyncResult.isSuccess(result)) {
+        options.took?.(state.filter, from, result.value);
         cursor = result.value.nextCursor;
         set({
-          records: append(state.records, result.value.rows),
+          records: [...state.records, ...result.value.rows],
           total: result.value.total,
           more: cursor !== null,
           loadingMore: false,
         });
-      } else set({ loadingMore: false, moreFailed: true });
+      } else {
+        const failed = squashAtomCommandFailure(result);
+        if (kinWorkDenied(failed)) refused(state.filter, from, failed);
+        else set({ loadingMore: false, moreFailed: true });
+      }
       afterRead();
     },
     /** Reads again now: the retry after a failure, and pull to refresh. */
@@ -416,9 +465,19 @@ export function createKinListEntries<Filter extends { readonly text: string }>(o
   readonly schedule: (run: () => void, ms: number) => () => void;
   /** The entries the host sent whole lately (`KinWorkLive.rows`); null from an older host. */
   readonly rows: () => KinWorkRows | null;
+  /** A page the list took, with what came beside it; null when the host refused the read. */
+  readonly took?: (
+    input: Pick<KinWorkListInput, "cursor">,
+    filter: Filter,
+    value: Omit<KinWorkListResult, "rows"> | null,
+  ) => void;
 }) {
   const follow = kinWorkPageFollower(options.rows);
-  const list = createKinPagedList<Filter, KinRecord>({
+  const list = createKinPagedList<
+    Filter,
+    KinRecord,
+    Omit<KinWorkListResult, "rows"> & KinPage<KinRecord>
+  >({
     initial: options.initial,
     sameFilter: options.sameFilter,
     idOf: (record) => record.recordId,
@@ -435,6 +494,8 @@ export function createKinListEntries<Filter extends { readonly text: string }>(o
         }),
       ),
     catchUp: (state) => follow.catchUp(state.records),
+    took: (filter, cursor, page) =>
+      options.took?.(cursor === undefined ? {} : { cursor }, filter, page),
   });
   return {
     ...list,
@@ -650,10 +711,10 @@ export function createKinWorkFollowedRead(options: {
 }
 
 /** A host's answer as a page, whatever it calls its rows. */
-export function mapPage<A, Row>(
+export function mapPage<A, Row, Page extends KinPage<Row> = KinPage<Row>>(
   result: AtomCommandResult<A, unknown>,
-  page: (value: A) => KinPage<Row>,
-): AtomCommandResult<KinPage<Row>, unknown> {
+  page: (value: A) => Page,
+): AtomCommandResult<Page, unknown> {
   return AsyncResult.isSuccess(result)
     ? AsyncResult.success(page(result.value))
     : AsyncResult.failure(result.cause);
@@ -860,5 +921,167 @@ export function kinPickerSearchView(input: {
         : search.found?.more === true
           ? KIN_PICKER_COPY.narrow
           : null,
+  };
+}
+
+/** The one picker for choosing a person or an agent: Give this to, With, a project's people and lead. */
+export const KIN_PEOPLE_PICKER = {
+  search: "Search people and agents",
+  suggested: "Suggested",
+  agents: "Agents",
+  people: "People",
+  everyone: (count: number) => `Everyone else · ${count.toLocaleString()}`,
+  hasIt: "Has it",
+  onIt: "On it",
+  you: "You",
+  onProject: (project: string) => `On ${project}`,
+  /** What an agent given the work does, said once per agent row. */
+  agentStarts: "Starts now and works with your access",
+  someoneElse: "Someone else…",
+  nothing: (words: string) => `No one named “${words}”`,
+} as const;
+
+/** A row of the picker: who, and the one quiet line under their name. */
+export type KinPeoplePickerRow = KinWorkAssignee & { readonly line: string | null };
+
+/**
+ * The picker's groups over the people and agents today's menu offers (`choices`): Suggested
+ * (who has it now, you, then `suggest` in order), Agents with what each does when given the work,
+ * then everyone else A to Z. Typing narrows every group by name; nothing is asked of the host.
+ */
+export function kinPeoplePicker(input: {
+  readonly choices: {
+    readonly leads: ReadonlyArray<KinWorkAssignee>;
+    readonly people: ReadonlyArray<KinWorkAssignee>;
+  };
+  readonly me: KinPersonId | null;
+  /** Others to suggest after the holder and you, with why: a project's people. */
+  readonly suggest?: ReadonlyArray<{ readonly who: KinWorkPrincipal; readonly line: string }>;
+  /** Under each agent; null where the pick doesn't hand it work (With). */
+  readonly agentLine: string | null;
+  /** What `current` reads under the row: "Has it", or "On it" for a project's lead. */
+  readonly currentLine?: string;
+  readonly query: string;
+}): {
+  readonly suggested: ReadonlyArray<KinPeoplePickerRow>;
+  readonly agents: ReadonlyArray<KinPeoplePickerRow>;
+  readonly everyone: ReadonlyArray<KinPeoplePickerRow>;
+  /** "Everyone else · 28", or "People" with nobody suggested. */
+  readonly everyoneTitle: string;
+  /** "No one named …" once typing matches nobody. */
+  readonly empty: string | null;
+} {
+  const all = [...input.choices.leads, ...input.choices.people];
+  const isMe = (row: KinWorkAssignee) =>
+    row.principal._tag === "person" && row.principal.personId === input.me;
+  const lineOf = (row: KinWorkAssignee, why: string | null): string | null =>
+    row.current
+      ? (input.currentLine ?? KIN_PEOPLE_PICKER.hasIt)
+      : row.invited
+        ? KIN_WORK_ASSIGN.invited
+        : why;
+  const suggested: Array<KinPeoplePickerRow> = [];
+  const take = (row: KinWorkAssignee | undefined, why: string | null) => {
+    if (row === undefined || suggested.some((one) => one.key === row.key)) return;
+    suggested.push({ ...row, line: lineOf(row, why) });
+  };
+  for (const row of all) if (row.current) take(row, null);
+  take(all.find(isMe), null);
+  for (const one of input.suggest ?? [])
+    take(
+      all.find((row) => kinWorkSamePrincipal(row.principal, one.who)),
+      one.line,
+    );
+  const rest = (rows: ReadonlyArray<KinWorkAssignee>) =>
+    rows.filter((row) => !suggested.some((one) => one.key === row.key));
+  const agents = rest(input.choices.leads).map((row) => ({
+    ...row,
+    line: lineOf(row, input.agentLine),
+  }));
+  const everyone = rest(input.choices.people)
+    .map((row) => ({ ...row, line: lineOf(row, null) }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const words = input.query.trim();
+  const typed = words
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((word) => word !== "");
+  // As the client and project pickers match: every word typed is somewhere in the name.
+  const matching = (rows: ReadonlyArray<KinPeoplePickerRow>) =>
+    rows.filter((row) => typed.every((word) => row.name.toLowerCase().includes(word)));
+  const shown = {
+    suggested: matching(suggested),
+    agents: matching(agents),
+    everyone: matching(everyone),
+  };
+  const none = shown.suggested.length + shown.agents.length + shown.everyone.length === 0;
+  return {
+    ...shown,
+    everyoneTitle:
+      shown.suggested.length === 0
+        ? KIN_PEOPLE_PICKER.people
+        : KIN_PEOPLE_PICKER.everyone(shown.everyone.length),
+    empty: words !== "" && none ? KIN_PEOPLE_PICKER.nothing(words) : null,
+  };
+}
+
+/**
+ * What a read already answered and the registry still keeps, without reading: null when nothing
+ * mounted it or its cache has gone, so opening a picker never sends a request.
+ */
+export function kinHeldAnswer<A>(
+  registry: AtomRegistry.AtomRegistry,
+  atom: Atom.Atom<AsyncResult.AsyncResult<A, unknown>>,
+): A | null {
+  const held = registry.getNodes().get(atom)?.valueOption() ?? Option.none();
+  return Option.getOrNull(
+    Option.flatMap(held, (result) =>
+      AsyncResult.value(result as AsyncResult.AsyncResult<A, unknown>),
+    ),
+  );
+}
+
+/** A held project's lead and people, as the picker's Suggested says them. */
+export const kinProjectSuggest = (
+  project: {
+    readonly name: string;
+    readonly owner: KinWorkPrincipal;
+    readonly members?: ReadonlyArray<KinWorkPrincipal> | undefined;
+  } | null,
+) =>
+  project === null
+    ? []
+    : [project.owner, ...(project.members ?? [])].map((who) => ({
+        who,
+        line: KIN_PEOPLE_PICKER.onProject(project.name),
+      }));
+
+/** New task's few likely picks before "Someone else…": the picker's own order, first `count`. */
+export const kinPeoplePickerLikely = (
+  picker: Pick<ReturnType<typeof kinPeoplePicker>, "suggested" | "agents" | "everyone">,
+  count: number,
+): ReadonlyArray<KinPeoplePickerRow> =>
+  [...picker.suggested, ...picker.agents, ...picker.everyone]
+    .filter((row) => row.invited !== true)
+    .slice(0, count);
+
+/** Plain choices (a project's people or lead) as the picker's rows, `current` marked. */
+export function kinPeoplePickerChoices(
+  rows: ReadonlyArray<{ readonly who: KinWorkPrincipal; readonly name: string }>,
+  current: KinWorkPrincipal | null = null,
+): {
+  readonly leads: ReadonlyArray<KinWorkAssignee>;
+  readonly people: ReadonlyArray<KinWorkAssignee>;
+} {
+  const view = (row: (typeof rows)[number]): KinWorkAssignee => ({
+    key: kinWorkPrincipalKey(row.who),
+    principal: row.who,
+    name: row.name,
+    avatar: kinWorkAvatar(row.who),
+    current: kinWorkSamePrincipal(row.who, current),
+  });
+  return {
+    leads: rows.filter((row) => row.who._tag === "agent").map(view),
+    people: rows.filter((row) => row.who._tag === "person").map(view),
   };
 }

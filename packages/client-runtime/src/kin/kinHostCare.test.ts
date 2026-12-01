@@ -130,6 +130,34 @@ describe("kinHostTroubleCardView", () => {
     ).toEqual(["open_connection", "retry"]);
   });
 
+  it("opens the named connection, as Sign in again only for a stopped mailbox", () => {
+    const base = { cause: "connection", count: 0, openedAt: "2026-11-22T09:00:00.000Z" };
+    const mailbox = { connectionId: "conn-dispatch", name: "Dispatch" };
+    expect(
+      kinHostTroubleCardView(
+        trouble({
+          ...base,
+          agents: [],
+          connection: { ...mailbox, since: "2026-11-22T08:30:00.000Z", more: 1 },
+          closed: null,
+        }),
+        at,
+      ),
+    ).toMatchObject({
+      connectionId: "conn-dispatch",
+      actions: [{ action: "open_connection", label: "Sign in again" }],
+    });
+    expect(
+      kinHostTroubleCardView(
+        trouble({ ...base, agents: [chief], connection: mailbox, closed: null }),
+        at,
+      ),
+    ).toMatchObject({
+      connectionId: "conn-dispatch",
+      actions: [{ action: "open_connection", label: "Open connection" }],
+    });
+  });
+
   it("says where a signed-out account is signed in again, and names that account", () => {
     const signin = {
       cause: "signin",
@@ -165,6 +193,21 @@ describe("kinHostPageView", () => {
     });
     expect(healthy).toMatchObject({ canFreeSpace: true, canRetry: false, failing: [] });
     expect(healthy.backup?.canBackUp).toBe(true);
+    // Standalone times say the day in any zone: the same instant is today, a day before yesterday.
+    const day = kinHostPageView(
+      status({
+        backup: {
+          configured: true,
+          lastGoodAt: "2026-11-22T10:00:00.000Z",
+          lastTriedAt: null,
+          failed: null,
+        },
+        startedAt: "2026-11-21T10:00:00.000Z",
+      }),
+      NOW,
+    );
+    expect(day.backup?.title).toMatch(/^Last good backup: Today, /);
+    expect(day.restarted).toMatch(/^Yesterday, /);
 
     const out = status({
       space: { freeBytes: 0, totalBytes: 200 * GB, level: "out", usage: null },

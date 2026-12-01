@@ -1,3 +1,5 @@
+import { kinTasksNarrowedTo } from "@t3tools/client-runtime/kin/kinTasksList";
+import { kinDocsUnderOf } from "@t3tools/client-runtime/kin/kinDocs";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import {
   KIN_WORK_DEFAULT_FILTER,
@@ -8,6 +10,7 @@ import {
   kinWorkOffline,
   kinWorkOnlyOwner,
   type KinWorkRef,
+  type KinWorkViewId,
 } from "@t3tools/client-runtime/kin/kinWork";
 import { KIN_CLIENTS_OLDER_HOST } from "@t3tools/client-runtime/kin/kinWorkClients";
 import {
@@ -22,11 +25,8 @@ import type { KinWorkLive } from "@t3tools/client-runtime/kin/kinWorkStream";
 import { EnvironmentId, KinOrgId, KinPersonId } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { Atom } from "effect/reactivity";
-import { useState } from "react";
 import { View } from "react-native";
 
-import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppBar } from "../../components/ui/AppBar";
 import type { AppSymbolName } from "../../components/ui/AppSymbol";
 import { EmptyState } from "../../components/ui/EmptyState";
@@ -34,12 +34,12 @@ import { ScreenContent } from "../../components/ui/ScreenContent";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { KinDocsList } from "./KinDocsList";
-import { KinDocsMap } from "./KinDocsMap";
 import { KinTasksList } from "./KinTasksList";
 import { KinClientsList } from "./KinWorkLists";
 import { KinMoneyArea } from "./KinWorkMoney";
 import { KinListBanner } from "./components/KinListBanner";
 import { KinLoadFailed } from "./components/KinLoadFailed";
+import { KinLoading } from "./components/KinScreenState";
 import { KinMissingLink } from "./components/KinWorkPieces";
 import { useKinTab, kinTabFoot } from "./components/KinTab";
 import { useKinIsOwnerLevel, useKinViewerScope } from "./state/kinChatOnly";
@@ -54,7 +54,7 @@ import {
   type KinWorkTarget,
 } from "./state/useKinWork";
 import { useKinClientCounts, useKinDocsRecent } from "./state/useKinWorkHome";
-import { kinWorkRefParam, type KinWorkParams } from "./state/kinWorkParams";
+import { kinWorkRefParam, kinWorkViewParam, type KinWorkParams } from "./state/kinWorkParams";
 import { useKinSectionNamed, useKinSectionOn, useKinShell } from "./state/useKinShell";
 import {
   kinSectionNamed,
@@ -241,6 +241,7 @@ export function KinWorkScreen({ route }: StaticScreenProps<KinWorkParams>) {
       party={kinWorkRefParam(route.params.party, route.params.partyName)}
       project={kinWorkRefParam(route.params.project, route.params.projectName)}
       person={Option.getOrNull(decodePerson(route.params.person))}
+      view={kinWorkViewParam(route.params.view)}
     />
   );
 }
@@ -277,6 +278,8 @@ export function KinPlace(
     readonly project: KinWorkRef | null;
     /** Narrows Tasks to what this person holds. */
     readonly person?: KinPersonId | null;
+    /** Tasks' view to start on. */
+    readonly view?: KinWorkViewId | undefined;
   },
 ) {
   const target = { environmentId: props.environmentId, orgId: props.orgId };
@@ -290,6 +293,10 @@ export function KinPlace(
   const ownerLevel = useKinIsOwnerLevel(props.environmentId);
   const clientsOn = kinSectionOn(shell, "clients");
   const title = kinSectionNamed(shell, KIN_WORK_HOME.places[place.place]);
+  const retry = () => {
+    retryKinAccess(target.environmentId);
+    appAtomRegistry.refresh(kinWorkLiveAtom(target));
+  };
   // The company turned this place's section off: it says so, for everyone.
   const sectionOff =
     place.place === "clients" || place.place === "money"
@@ -311,22 +318,36 @@ export function KinPlace(
         </KinWorkMessage>
       );
     }
-    if (place.place === "docs")
-      return <KinDocsPlace key={`${target.environmentId}:${target.orgId}`} {...shared} />;
-    if (place.place === "clients") return <KinClientsList {...shared} projects={place.projects} />;
+    if (place.place === "docs") {
+      const under = kinDocsUnderOf(props.party, props.project);
+      return (
+        <KinDocsList
+          key={`${target.environmentId}:${target.orgId}:${JSON.stringify(under)}`}
+          {...shared}
+          {...(under === null ? {} : { initialShow: { _tag: "under", under } })}
+        />
+      );
+    }
+    if (place.place === "clients")
+      return <KinClientsList {...shared} projects={place.projects} party={props.party} />;
     if (place.place === "money") return <KinMoneyArea {...shared} />;
     return (
       <KinTasksList
         {...shared}
         title={title}
         choices={hostClients && clientsOn ? choices : null}
-        initial={{
-          ...KIN_WORK_DEFAULT_FILTER,
-          party: props.party,
-          project: props.project,
-          ...(props.person == null ? {} : { owner: { _tag: "person", personId: props.person } }),
-          groupBy: "me",
-        }}
+        initial={
+          props.party !== null || props.project !== null
+            ? kinTasksNarrowedTo(props, props.view)
+            : {
+                ...KIN_WORK_DEFAULT_FILTER,
+                ...(props.person == null
+                  ? {}
+                  : { owner: { _tag: "person", personId: props.person } }),
+                ...(props.view === undefined ? {} : { view: props.view }),
+                groupBy: "me",
+              }
+        }
       />
     );
   }
@@ -337,48 +358,10 @@ export function KinPlace(
       ) : state._tag === "offline" ? (
         <EmptyState variant="plain" {...kinWorkOffline(place.place)} />
       ) : state._tag === "failed" ? (
-        <KinLoadFailed
-          title={KIN_WORK_LOAD_FAILED}
-          cause={null}
-          onRetry={() => {
-            retryKinAccess(target.environmentId);
-            appAtomRegistry.refresh(kinWorkLiveAtom(target));
-          }}
-        />
+        <KinLoadFailed title={KIN_WORK_LOAD_FAILED} cause={null} onRetry={retry} />
       ) : (
-        <View
-          className="items-center py-12"
-          accessible
-          accessibilityRole="progressbar"
-          accessibilityLabel={`Loading ${title}`}
-        >
-          <AppActivityIndicator />
-        </View>
+        <KinLoading label={`Loading ${title}`} onRetry={retry} />
       )}
     </KinWorkMessage>
-  );
-}
-
-/** Which of Docs' two views each company's Docs shows, kept while the app runs. */
-const kinDocsViewAtom = Atom.family((_company: string) =>
-  Atom.make<"list" | "map">("list").pipe(Atom.keepAlive),
-);
-
-/** Docs, as the list or as the map of what's being worked on; the bar switches between them. */
-function KinDocsPlace(props: React.ComponentProps<typeof KinDocsList>) {
-  const held = kinDocsViewAtom(`${props.environmentId}:${props.orgId}`);
-  const [view, setView] = useState(() => appAtomRegistry.get(held));
-  const choose = (next: "list" | "map") => {
-    appAtomRegistry.set(held, next);
-    setView(next);
-  };
-  return view === "map" ? (
-    <KinDocsMap
-      environmentId={props.environmentId}
-      orgId={props.orgId}
-      onList={() => choose("list")}
-    />
-  ) : (
-    <KinDocsList {...props} onMap={() => choose("map")} />
   );
 }

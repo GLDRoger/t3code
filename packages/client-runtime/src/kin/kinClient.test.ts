@@ -1,7 +1,6 @@
 import {
   AuthKinChatScope,
   EnvironmentId,
-  KIN_APPROVAL_WS_METHODS,
   KinChatError,
   KinOrgId,
   KinRecordKey,
@@ -34,7 +33,6 @@ import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type * as RpcSession from "../rpc/session.ts";
-import { environmentSessionGenerationAtom } from "../state/runtime.ts";
 import { makeKinClient, type KinClientPlatform } from "./kinClient.ts";
 import { createKinOwnerTimeZoneSync } from "./kinTimeZone.ts";
 
@@ -184,33 +182,6 @@ describe("makeKinClient", () => {
     ),
   );
 
-  it.effect("reads the phones that can approve again once after a reconnect", () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const { kinClient, registry, runtime, count, reconnect } = yield* setup({
-          [KIN_APPROVAL_WS_METHODS.listKeys]: () => Effect.succeed({ keys: [], events: [] }),
-        });
-        // Kin's refresh triggers already follow the session by the time Settings opens.
-        const generation = environmentSessionGenerationAtom(runtime, env);
-        yield* AtomRegistry.mount(registry, generation);
-        yield* AtomRegistry.toStream(registry, generation).pipe(
-          Stream.filter((value) => value === 1),
-          Stream.runHead,
-        );
-        const keys = kinClient.approverKeys({ environmentId: env, input: { orgId: org } });
-        yield* settled(registry, keys);
-        expect(count(KIN_APPROVAL_WS_METHODS.listKeys)).toBe(1);
-        yield* reconnect;
-        yield* AtomRegistry.toStream(registry, generation).pipe(
-          Stream.filter((value) => value === 2),
-          Stream.runHead,
-        );
-        yield* settled(registry, keys);
-        expect(count(KIN_APPROVAL_WS_METHODS.listKeys)).toBe(2);
-      }),
-    ),
-  );
-
   it.effect("reads the agents' In hand lines again when a task in Work changes", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -278,6 +249,30 @@ describe("makeKinClient", () => {
         );
         yield* settled(registry, kinClient.orgs({ environmentId: env, input: {} }));
         expect(saved).toEqual([directory]);
+      }),
+    ),
+  );
+
+  it.effect("reads a private ask once for its line; one the host won't give stays a line", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const ask = { askId: "ask-14", chatId: "zoya-finance", widget: { widgetId: "w-14" } };
+        const { kinClient, registry, count } = yield* setup({
+          "kin.asks.get": (input: { readonly askId: string }) =>
+            input.askId === "ask-14"
+              ? Effect.succeed(ask)
+              : Effect.fail(new KinChatError({ reason: "not_found", message: "Not found." })),
+        } as Answers);
+        // Any signed-in person may ask; the host decides whose ask it gives.
+        yield* AtomRegistry.mount(registry, kinClient.asksGet.permissionAtom(env));
+        expect(registry.get(kinClient.asksGet.permissionAtom(env))).toBe(true);
+        const line = (askId: string) => kinClient.askCard({ environmentId: env, input: { askId } });
+        expect(yield* settled(registry, line("ask-14"))).toEqual(
+          Exit.succeed({ kind: "card", ask }),
+        );
+        yield* settled(registry, line("ask-14"));
+        expect(count("kin.asks.get")).toBe(1);
+        expect(yield* settled(registry, line("ask-15"))).toEqual(Exit.succeed({ kind: "line" }));
       }),
     ),
   );

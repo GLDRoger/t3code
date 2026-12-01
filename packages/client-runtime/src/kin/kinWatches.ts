@@ -15,7 +15,8 @@ import {
   type KinWatchWhy,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
-import { Atom } from "effect/reactivity";
+import * as Option from "effect/Option";
+import { AsyncResult, Atom } from "effect/reactivity";
 
 import type * as EnvironmentRegistry from "../connection/registry.ts";
 import { createKinQueryAtomFamily, createKinRpcCommand } from "./kinAccess.ts";
@@ -135,7 +136,7 @@ export function kinWatchLine(
 }
 
 export const KIN_WATCH_LOG_TITLE = "What Kin checked";
-export const KIN_WATCH_LOG_INTRO = "Kin looks at open loops every 45 minutes, day and night.";
+export const KIN_WATCH_LOG_INTRO = "Kin checks unfinished work every 45 minutes, day and night.";
 
 /** The line's buttons, the log's paging, and what a failed tap or read says. */
 export const KIN_WATCH_COPY = {
@@ -148,7 +149,11 @@ export const KIN_WATCH_COPY = {
     again: "Couldn't start watching again.",
   },
   earlier: "Earlier",
+  /** Under the last earlier day the host has. */
+  noEarlier: "Nothing earlier.",
   unreadable: "Couldn't load what Kin checked.",
+  /** Over a list kept from an earlier answer, while Kin's computer doesn't answer. */
+  noAnswer: (time: string) => `Kin's computer didn't answer. This list is from ${time}.`,
 } as const;
 
 /** Whether a log row was a look that waited on the Daily limit, and from when. */
@@ -162,17 +167,18 @@ export function kinWatchLimitFrom(rows: ReadonlyArray<KinWatchLogRow>): number |
   return from;
 }
 
-const KIN_WATCH_WHY_LABELS: Readonly<Record<KinWatchWhy, string>> = {
+// A routine check is the default, so only the other two reasons are said.
+const KIN_WATCH_WHY_LABELS: Readonly<Record<KinWatchWhy, string | null>> = {
   asked: "You asked",
-  again: "Worth another look",
-  routine: "Routine round",
+  again: "Second look",
+  routine: null,
 };
 
 const KIN_WATCH_DID_LABELS: Readonly<Record<KinWatchDid, string>> = {
-  problem: "Spotted a problem",
-  closed: "Closed a loop",
-  checked_work: "Checked work",
-  prepared: "Prepared for a decision",
+  problem: "Found a problem",
+  closed: "Done",
+  checked_work: "Checked the work",
+  prepared: "Got ready for a decision",
   nothing_new: "Nothing new",
 };
 
@@ -190,22 +196,97 @@ export function kinWatchLogDay(day: string, now: number, words: KinWatchWords = 
 }
 
 /**
- * Each row of one day of the log, newest first, as it reads: a look is "time · why it ran · what it
- * did · what it was about: what it found" (a "Nothing new" look stops at what it was about); a fold of
- * nothing-new looks is "time · 9 more looks, nothing new" ("9 looks" on a day with nothing else).
+ * An earlier day folded to one counted row: "2 things Kin did · 30 checks, nothing new". `quiet`
+ * when Kin did nothing that day, so the row reads grey.
  */
-export function kinWatchLogRows(
+export function kinWatchLogDaySummary(rows: ReadonlyArray<KinWatchLogRow>): {
+  readonly line: string;
+  readonly quiet: boolean;
+} {
+  let did = 0;
+  let nothing = 0;
+  for (const row of rows)
+    if (row._tag === "folded") nothing += row.folded.count;
+    else if (row.look.did === "nothing_new") nothing += 1;
+    else did += 1;
+  const parts = [
+    did === 0 ? null : did === 1 ? "1 thing Kin did" : `${did} things Kin did`,
+    nothing === 0
+      ? null
+      : nothing === 1
+        ? "1 check, nothing new"
+        : `${nothing} checks, nothing new`,
+  ].filter((part) => part !== null);
+  return { line: parts.length === 0 ? "Nothing checked" : parts.join(" · "), quiet: did === 0 };
+}
+
+const keptLogs = new Map<string, { readonly log: KinWatchesLogResult; readonly at: number }>();
+
+/**
+ * A day's log as this device last had it: the host's answer, else the last one kept, so a computer
+ * that stops answering leaves the list up. `since` is when a kept list is from, once a read
+ * failed; null while the list is live or a read is still going.
+ */
+export function kinWatchLogHeld(
+  key: string,
+  result: AsyncResult.AsyncResult<KinWatchesLogResult, unknown>,
+): { readonly log: KinWatchesLogResult; readonly since: number | null } | null {
+  if (AsyncResult.isSuccess(result)) {
+    if (keptLogs.get(key)?.log !== result.value)
+      keptLogs.set(key, { log: result.value, at: result.timestamp });
+    return { log: result.value, since: null };
+  }
+  const earlier = AsyncResult.isFailure(result) ? Option.getOrNull(result.previousSuccess) : null;
+  const kept =
+    earlier === null ? (keptLogs.get(key) ?? null) : { log: earlier.value, at: earlier.timestamp };
+  if (kept === null) return null;
+  return { log: kept.log, since: AsyncResult.isFailure(result) ? kept.at : null };
+}
+
+/** One row of the log as it reads: what was checked, then when, what Kin did and what it found. */
+export interface KinWatchLogLine {
+  readonly row: KinWatchLogRow;
+  readonly title: string;
+  readonly detail: string;
+}
+
+/**
+ * One day of the log, newest first. A look reads "what it was about", then "time · what it did:
+ * what it found"; a fold of nothing-new looks reads "9 more checks, nothing new" ("9 checks" on a
+ * day with nothing else). A look that says exactly what the one above it said is dropped.
+ */
+export function kinWatchLogLines(
   rows: ReadonlyArray<KinWatchLogRow>,
   words: KinWatchWords = {},
-): ReadonlyArray<string> {
+): ReadonlyArray<KinWatchLogLine> {
   const zone = zoneOf(words);
   const time = (iso: string) => formatKinWhen(ms(iso), "time", { zone, locale: words.locale });
   const more = rows.some((row) => row._tag === "look") ? " more" : "";
-  return rows.map((row) =>
-    row._tag === "look"
-      ? `${time(row.look.at)} · ${KIN_WATCH_WHY_LABELS[row.look.why]} · ${KIN_WATCH_DID_LABELS[row.look.did]} · ${row.look.about}${row.look.did === "nothing_new" ? "" : `: ${row.look.line}`}`
-      : `${time(row.folded.at)} · ${row.folded.count}${more} looks, nothing new`,
-  );
+  const lines: Array<KinWatchLogLine> = [];
+  for (const row of rows) {
+    if (row._tag === "folded") {
+      lines.push({
+        row,
+        title: `${row.folded.count}${more} checks, nothing new`,
+        detail: time(row.folded.at),
+      });
+      continue;
+    }
+    const { look } = row;
+    const why = KIN_WATCH_WHY_LABELS[look.why];
+    const found = look.did === "nothing_new" ? "" : `: ${look.line}`;
+    const line: KinWatchLogLine = {
+      row,
+      title: look.about,
+      detail: [time(look.at), `${KIN_WATCH_DID_LABELS[look.did]}${found}`, why]
+        .filter((part) => part !== null)
+        .join(" · "),
+    };
+    const above = lines.at(-1);
+    if (above?.title === line.title && above.detail === line.detail) continue;
+    lines.push(line);
+  }
+  return lines;
 }
 
 /** The log's line where the Daily limit stopped the checks that need a model. */

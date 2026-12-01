@@ -14,8 +14,10 @@ import { Linking, View } from "react-native";
 
 import * as Dialog from "../../../components/ui/Dialog";
 import { ErrorBanner } from "../../../components/ui/ErrorBanner";
+import { AppText as Text } from "../../../components/ui/AppText";
 import { ListActionRow } from "../../../components/ui/ListActionRow";
-import { ListRow } from "../../../components/ui/ListRow";
+import { ListChoiceRow } from "../../../components/ui/ListChoiceRow";
+import { ListRowLayout } from "../../../components/ui/ListRowLayout";
 import { ListSection } from "../../../components/ui/ListSection";
 import { Notice } from "../../../components/ui/Notice";
 import { SecretTextInput } from "../../../components/ui/SecretTextInput";
@@ -90,23 +92,26 @@ export function KinPicturesSection(props: { readonly target: KinConnectionsTarge
       {problem === null ? null : <ErrorBanner message={problem} />}
       {rows.connected ? (
         <ListSection title={COPY.title} footer={COPY.intro}>
-          <ListRow
-            icon="photo"
-            label={rows.keyLine ?? ""}
-            description={rows.usage}
-            onPress={() => undefined}
-          />
-          <ListActionRow label={COPY.disconnect} tone="danger" onPress={confirmDisconnect} />
+          <ListRowLayout icon="photo" label={rows.keyLine ?? ""} description={rows.usage} />
+          <View className="border-t border-border-subtle">
+            <ListActionRow label={COPY.disconnect} tone="danger" onPress={confirmDisconnect} />
+          </View>
         </ListSection>
       ) : (
-        <ListSection title={COPY.title} footer={COPY.connectDetail(rows.service)}>
-          <ListRow
-            icon="photo"
-            label={COPY.connectTitle}
-            description={COPY.intro}
-            onPress={() => undefined}
+        <ListSection title={COPY.title} footer={COPY.intro}>
+          {/* Where a key comes from, in the order it's done; the paste field is the third step. */}
+          <ListActionRow
+            tone="accent"
+            label={`1. ${COPY.steps(rows.service)[0]}`}
+            onPress={() => void Linking.openURL(rows.keyUrl)}
           />
-          <View className="px-4 py-3">
+          <View className="border-t border-border-subtle">
+            <ListRowLayout label={`2. ${COPY.steps(rows.service)[1]}`} />
+          </View>
+          <View className="gap-2 border-t border-border-subtle px-4 py-3">
+            <Text textRole="body" className="text-foreground">
+              {`3. ${COPY.steps(rows.service)[2]}`}
+            </Text>
             <SecretTextInput
               accessibilityLabel={COPY.keyLabel}
               placeholder={COPY.keyPlaceholder}
@@ -116,25 +121,24 @@ export function KinPicturesSection(props: { readonly target: KinConnectionsTarge
               onSubmitEditing={(typed) => connect(typed)}
             />
           </View>
-          <ListActionRow
-            label={busy ? COPY.connecting : COPY.connect}
-            loading={busy}
-            disabled={busy || key.trim() === ""}
-            onPress={() => connect()}
-          />
-          <ListActionRow
-            label={COPY.openService(rows.service)}
-            onPress={() => void Linking.openURL(rows.keyUrl)}
-          />
+          <View className="border-t border-border-subtle">
+            <ListActionRow
+              tone="accent"
+              label={busy ? COPY.connecting : COPY.connect}
+              loading={busy}
+              disabled={busy || key.trim() === ""}
+              onPress={() => connect()}
+            />
+          </View>
         </ListSection>
       )}
       <ListSection title={COPY.limitLabel}>
-        {kinPicturesChoices(selected).map((choice) => (
-          <ListRow
+        {kinPicturesChoices(selected).map((choice, index) => (
+          <ListChoiceRow
             key={choice.value ?? "none"}
-            icon={choice.selected ? "checkmark.circle.fill" : "circle"}
             label={choice.label}
             selected={choice.selected}
+            separated={index > 0}
             disabled={busy}
             onPress={() => {
               if (!choice.selected) choose(choice.value);

@@ -115,8 +115,11 @@ import {
   encodeRepeat,
   type FieldChange,
   type Principal,
+  invoiceDayColumns,
   invoiceDue,
+  overdueInvoice,
   isClosed,
+  issuedInvoice,
   isSuggestion,
   keptEntry,
   stillSuggestion,
@@ -153,6 +156,7 @@ import {
   listDef,
   owedState,
   isInvoiceDraft,
+  settledState,
   owesIn,
   startState,
   stateLabel,
@@ -274,8 +278,16 @@ export const isHelperRefusal = (error: unknown) => error instanceof KinHelperRef
 export const helperRefusal = (holder: string, key: string) =>
   `${holder} holds ${key}: put it to them as a comment or a card.`;
 
-/** What closes the open things about an entry that closed, in its move's transaction. */
-export type Closing = (subject: ClosedSubject) => Effect.Effect<void, { readonly _tag: string }>;
+type Closing = {
+  readonly subject: (subject: ClosedSubject) => Effect.Effect<void, { readonly _tag: string }>;
+  readonly mootAsks?: (subject: ClosedSubject) => Effect.Effect<void, { readonly _tag: string }>;
+  readonly savedFacts: (
+    orgId: KinOrgId,
+    recordId: string,
+    fields: ReadonlyArray<FieldChange>,
+  ) => Effect.Effect<void, { readonly _tag: string }>;
+};
+
 /** Whose words a write's text is: the person writing, else the human a lead wrote it for. */
 const textBy = (writer: Writer) =>
   writer.actor._tag === "person" ? writer.actor.personId : (writer.askedBy ?? null);
@@ -491,7 +503,13 @@ export type QueryInput = {
   // oxlint-disable-next-line t3code/kin-viewer-scoped-reads -- the owner-level primitive; person reads and writes reach it through ownerWork/leadWork, which set it.
   readonly view?: ReadonlyArray<KinPersonId>;
   /** Server-only, never from a client: soonest due first, whatever the state. */
-  readonly order?: "dueFirst";
+  readonly order?: "dueFirst" | "newest";
+  /**
+   * Server-only, for Money's own invoice list: rows carry each invoice's due and paid day, and an
+   * invoice falls due by its client's terms too (`terms`, for the owner level, who reads them) or
+   * by its own due date only (`stored`). Without it a row's late is its due date's alone.
+   */
+  readonly invoiceDue?: "terms" | "stored";
   /** Server-only, never from a client: nothing a coding-agent key may not reach, before the limit. */
   readonly withoutSensitive?: boolean;
 };
@@ -756,6 +774,14 @@ const recordsMoney = (
 ) =>
   (amount !== undefined && amount !== null) ||
   Object.values(fields ?? {}).some((value) => value !== null && isMoney(value));
+const ISSUED_TAX_STAYS =
+  "An issued invoice's tax stays as it was issued: a person changes it on the invoice in Money. Nothing changed.";
+const sameTax = (a: FieldValue | null | undefined, b: FieldValue | null | undefined) =>
+  a != null && b != null && isMoney(a) && isMoney(b)
+    ? a.minor === b.minor && a.currency === b.currency
+    : JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+const INVOICE_AMOUNT_ON_A_CARD =
+  "An issued invoice's amount changes on a card: money_propose invoice_amount.";
 const NUMBERS_ARE_ISSUED =
   "Kin gives this list's entries their numbers when they are issued, so nothing else sets one. Issue the entry instead; an invoice numbered elsewhere keeps that number in its notes.";
 /** A receipt's payment, invoice and number are Kin's own (`gendocs/receipts.ts` writes them). */
@@ -961,6 +987,8 @@ export class KinRecords extends Context.Service<
       by?: TotalsBy,
       /** Count entries with no amount too, as a list without amounts needs. */
       everyEntry?: boolean,
+      /** Every group, not the 50 a reply carries: for a caller that caps them itself. */
+      everyGroup?: boolean,
     ) => Effect.Effect<Totals, KinChatError>;
     readonly query: (
       orgId: KinOrgId,
@@ -1001,7 +1029,7 @@ export class KinRecords extends Context.Service<
       projectHistory?: ProjectHistory,
     ) => Effect.Effect<
       Effect.Success<ReturnType<typeof toDetail>> &
-        Pick<KinRecordDetail, "askedBy" | "comments" | "olderComments">,
+        Pick<KinRecordDetail, "askedBy" | "comments" | "olderComments" | "olderCommentCount">,
       KinChatError
     >;
     readonly seq: (orgId: KinOrgId) => Effect.Effect<number, KinChatError>;
@@ -1030,7 +1058,7 @@ export class KinRecords extends Context.Service<
       orgId: KinOrgId,
       recordIds?: ReadonlyArray<string>,
     ) => Effect.Effect<void, KinChatError>;
-    /** Kin's layer attaches `closeSubject`, which sits above chat, for as long as its scope. */
+    /** The card reconciler sits above chat; Kin attaches it for the server scope. */
     readonly attachClosing: (closing: Closing) => Effect.Effect<void, never, Scope.Scope>;
     /**
      * In the caller's transaction: these people's level or places changed, so what they may see
@@ -1170,8 +1198,8 @@ const make = Effect.gen(function* () {
       closed?.to != null &&
       closed.to !== closed.from &&
       (CLOSED as ReadonlyArray<string>).includes(closed.to)
-    )
-      yield* closing({
+    ) {
+      const subject = {
         orgId,
         recordId: row.recordId,
         key: row.key,
@@ -1179,7 +1207,17 @@ const make = Effect.gen(function* () {
         state: closed.to,
         sparing: writer.answering ?? [],
         now,
-      });
+      };
+      yield* closing.subject(subject);
+      if (closing.mootAsks !== undefined) yield* closing.mootAsks(subject);
+    }
+    if (
+      closing !== undefined &&
+      stored?.registerId === "clients" &&
+      writer.actor._tag === "person" &&
+      kind === "updated"
+    )
+      yield* closing.savedFacts(orgId, row.recordId, fields);
     const holders =
       kind === "created" || fields.some((one) => one.field === "owner" || one.field === "project");
     const shifted = fields.find((one) => one.field === "project");
@@ -2843,8 +2881,7 @@ const make = Effect.gen(function* () {
               message: `${row.key} has ${received} received, so its amount can't be less. ${byOwner ? "Take a payment back first" : "Void a payment with payment_record first"}, then change the amount.`,
             });
         }
-        // Paid or owed follows the balance whenever the amount moves; a state saying otherwise is
-        // refused, while Draft and Void stay the caller's to set.
+        // An explicit Paid or owed state cannot contradict the new balance.
         const balanced = amountChanged && row.paid > 0;
         const owed = balanced ? patch.amount!.minor - row.paid : 0;
         const owing = owedState(def);
@@ -2859,16 +2896,7 @@ const make = Effect.gen(function* () {
                 ? `${row.key} would still have ${formatMoney({ minor: owed, currency: amount!.currency })} owed, so it can't be ${stateLabel(def, "done")}. Leave the state out: recording the rest ${byOwner ? "as a payment" : "with payment_record"} marks it ${stateLabel(def, "done")}.`
                 : `${row.key} would be fully paid at this amount, so it can't be ${stateLabel(def, patch.state ?? "waiting")}. Leave the state out.`,
           });
-        const settled =
-          balanced && patch.state === undefined && row.state !== "dropped"
-            ? owed === 0
-              ? def.states.includes("done")
-                ? "done"
-                : row.state
-              : row.state === "done"
-                ? (owing ?? row.state)
-                : row.state
-            : undefined;
+        const settled = balanced ? settledState(def, row, patch.amount!.minor) : undefined;
         const wanted = patch.state ?? settled ?? row.state;
         if (list === "credit_notes" && writer.creditNote !== true) {
           if (wanted !== row.state)
@@ -2896,7 +2924,7 @@ const make = Effect.gen(function* () {
         if (agentExpense && row.state !== wanted) {
           if (wanted === "done")
             return yield* invalid(
-              `Only the owner or a co-owner marks a bill paid, by a tap. Nothing changed. If a bank debit paid it, offer kin_ask with action mark_bill_paid on that debit's key; else say the owner or a co-owner marks it paid on ${row.key}'s page in Money.`,
+              `Only the owner or a co-owner marks a bill paid, by a tap. Nothing changed. If a bank debit paid it, put it to them with money_propose mark_bill_paid on that debit's key; else say the owner or a co-owner marks it paid on ${row.key}'s page in Money.`,
             );
           if (wanted === "open" && !isSuggestion(row))
             return yield* invalid(
@@ -2920,14 +2948,16 @@ const make = Effect.gen(function* () {
             reason: "not_allowed",
             message: settles ? KIN_OWN_REFUSAL.payment : KIN_OWN_REFUSAL.number,
           });
-        // In an agent's turn money is marked received only by the owner's tap on a payment card:
-        // no Paid with money still owed, and no void or restore that makes payments count or not.
+        // With active payments, an agent can reopen Paid only to the state its amount edit implies.
+        const overridesPaid =
+          row.state === "done" && patch.state !== undefined && patch.state !== settled;
+        const voidingOrRestoring = wanted === "dropped" || row.state === "dropped";
         if (
           writer.actor._tag === "agent" &&
           row.takesPayments === 1 &&
           !isSuggestion(row) &&
           wanted !== row.state &&
-          (wanted === "dropped" || row.state === "dropped" || wanted === "done")
+          (voidingOrRestoring || wanted === "done" || overridesPaid)
         ) {
           const total = patch.amount ?? amount;
           const owedNow = total === null ? 0 : total.minor - row.paid;
@@ -2947,14 +2977,39 @@ const make = Effect.gen(function* () {
               ),
             });
           if (
-            (wanted === "dropped" || row.state === "dropped") &&
+            (voidingOrRestoring || overridesPaid) &&
             (yield* sql`SELECT 1 FROM kin_record_payments WHERE org_id = ${orgId}
               AND record_id = ${row.recordId} AND voided_at IS NULL LIMIT 1`).length > 0
           )
             return yield* notAllowed(
-              `Nothing was changed: ${row.key} has payments recorded on it, so the owner voids or restores it on the invoice in Money.`,
+              voidingOrRestoring
+                ? `Nothing was changed: ${row.key} has payments recorded on it, so the owner voids or restores it on the invoice in Money.`
+                : `Nothing was changed: ${row.key} is Paid and its payments still count. To reopen it, take the payment back with payment_record void; the owner's tap on that card reopens it.`,
             );
         }
+        // An issued invoice's amount, first or changed, is an owner's tap (`money.invoice_amount`).
+        // A draft's stays free, as does what the issuing write itself sets (`also` numbers it).
+        if (
+          writer.actor._tag === "agent" &&
+          list === "invoices" &&
+          amountChanged &&
+          !also.some((change) => change.field === "number") &&
+          (yield* issuedInvoice(orgId, row).pipe(provideSql))
+        )
+          return yield* invalid(INVOICE_AMOUNT_ON_A_CARD);
+        // Its tax too, which no card carries: a person changes it on the invoice in Money.
+        const storedTax = parseFields(row.fieldsJson).tax;
+        const givenTax = patch.fields?.tax;
+        if (
+          writer.actor._tag === "agent" &&
+          list === "invoices" &&
+          patch.fields !== undefined &&
+          Object.hasOwn(patch.fields, "tax") &&
+          !sameTax(storedTax, givenTax) &&
+          !also.some((change) => change.field === "number") &&
+          (yield* issuedInvoice(orgId, row).pipe(provideSql))
+        )
+          return yield* invalid(ISSUED_TAX_STAYS);
         // An agent never issues or settles an invoice by its state: Issue gives it its number.
         const unissued =
           writer.actor._tag === "agent" &&
@@ -2980,13 +3035,16 @@ const make = Effect.gen(function* () {
                 ORDER BY asked_at, question_id LIMIT 1`
             : [];
         const state = unissued ? row.state : carded !== undefined ? "waiting" : wanted;
-        // Only who may keep one keeps a suggestion, and only an owner-level person takes it back;
-        // anyone else's `confirmed` changes nothing, so an agent's slip ack stays only that.
+        // Only who may keep one keeps a suggestion, and only an owner-level person takes it back.
         const keeping =
           patch.confirmed === true &&
           isSuggestion(row) &&
           (!agentExpense || state === "dropped") &&
           (yield* mayKeep(orgId, writer));
+        if (agentExpense && patch.confirmed === true && isSuggestion(row) && !keeping)
+          return yield* invalid(
+            "Nothing was changed: an agent doesn't keep a suggested expense. The owner or a co-owner keeps it in Money → Bills added → Keep.",
+          );
         const unkeeping =
           patch.confirmed === false &&
           !isSuggestion(row) &&
@@ -4017,6 +4075,7 @@ const make = Effect.gen(function* () {
     input: QueryInput,
     by?: TotalsBy,
     everyEntry?: boolean,
+    everyGroup?: boolean,
   ) {
     return yield* failed(
       Effect.gen(function* () {
@@ -4178,7 +4237,11 @@ const make = Effect.gen(function* () {
             : groups.toSorted(
                 (a, b) => b.count - a.count || ((a.group ?? "") < (b.group ?? "") ? -1 : 1),
               );
-        return { ...total, counted, groups: ordered.slice(0, 50) } satisfies Totals;
+        return {
+          ...total,
+          counted,
+          groups: everyGroup === true ? ordered : ordered.slice(0, 50),
+        } satisfies Totals;
       }).pipe(
         Effect.catchDefect((defect) =>
           defect instanceof RangeError
@@ -4208,8 +4271,12 @@ const make = Effect.gen(function* () {
       where.push(sql`r.state IN ${sql.in(input.states)}`);
     else if (input.open === true) where.push(sql`r.state NOT IN ('done', 'dropped')`);
     else if (input.open === false) where.push(sql`r.state IN ('done', 'dropped')`);
-    // As a figure: an invoice falls due by its terms too, as Overdue counts it (`invoiceDue`).
-    if (input.late === true && input.kept === true && input.list === "invoices")
+    // Money's lists: late as Overdue counts it (issued, kept, owed, past a due the reader may know),
+    // and not late exactly the rest. Elsewhere late is the stored deadline its rows carry.
+    if (input.late !== undefined && input.list === "invoices" && input.invoiceDue !== undefined) {
+      const overdue = overdueInvoice(sql, now, input.invoiceDue === "terms");
+      where.push(input.late ? overdue : sql`NOT COALESCE(${overdue}, 0)`);
+    } else if (input.late === true && input.kept === true && input.list === "invoices")
       where.push(sql`${invoiceDue(sql)} < ${now} AND r.state NOT IN ('done', 'dropped')`);
     else if (input.late === true)
       where.push(sql`r.due_at < ${now} AND r.state NOT IN ('done', 'dropped')`);
@@ -4272,18 +4339,24 @@ const make = Effect.gen(function* () {
         const order =
           input.order === "dueFirst"
             ? sql`r.due_at IS NULL, r.due_at, r.created_at, r.key`
-            : list === "work"
-              ? sql`CASE r.state WHEN 'doing' THEN 0 WHEN 'waiting' THEN 1 WHEN 'open' THEN 2
+            : input.order === "newest" && !isBuiltIn(list)
+              ? sql`${moneyDay(sql)} DESC, r.created_at DESC, r.key DESC`
+              : list === "work"
+                ? sql`CASE r.state WHEN 'doing' THEN 0 WHEN 'waiting' THEN 1 WHEN 'open' THEN 2
                 ELSE 3 END, r.due_at IS NULL, r.due_at, r.created_at, r.key`
-              : isBuiltIn(list)
-                ? sql`r.state IN ('done', 'dropped'), lower(r.title), r.key`
-                : sql`r.state IN ('done', 'dropped'), r.due_at IS NULL, r.due_at,
+                : isBuiltIn(list)
+                  ? sql`r.state IN ('done', 'dropped'), lower(r.title), r.key`
+                  : sql`r.state IN ('done', 'dropped'), r.due_at IS NULL, r.due_at,
                   ${moneyDay(sql)} DESC, r.created_at DESC, r.key`;
         const viewer = queryViewer(input);
-        const extra =
+        const seen =
           viewer === undefined || TEAM_LIST_RESERVED.includes(list)
             ? sql``
             : sql`, ${listMoneySeenBy(sql, viewer)} AS "listMoneyVisible"`;
+        const extra =
+          input.invoiceDue === undefined
+            ? seen
+            : sql`${seen}${invoiceDayColumns(sql, input.invoiceDue === "terms")}`;
         const rows = yield* sql<RecordRow>`${selectRecords(sql, extra)} WHERE ${filter}
           ORDER BY ${order}
           LIMIT ${limit} OFFSET ${Math.max(input.offset ?? 0, 0)}`;
@@ -4406,6 +4479,7 @@ const make = Effect.gen(function* () {
             ...(record?.askedBy == null ? {} : { askedBy: KinPersonId.make(record.askedBy) }),
             comments: page.comments,
             olderComments: page.older,
+            ...(page.olderCount === 0 ? {} : { olderCommentCount: page.olderCount }),
           };
         }).pipe(provideSql),
       );

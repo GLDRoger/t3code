@@ -2,21 +2,21 @@
   "mcpToolListJsonBytes": 64826,
   "kinToolListJsonBytes": 3103,
   "kinInstructionsBytes": {
-    "owner": 47631,
-    "confined": 47579
+    "owner": 33376,
+    "confined": 33324
   },
-  "kinSharedInstructionsHash": "409f649886d7bfe5fa2522bafd3f6454806133b4c387c015675bb2e120b508e5",
+  "kinSharedInstructionsHash": "3d1a882d0a792ff86e93240857bff3f69253677890246643d0dbe57d886c083a",
   "kinLeadToolListJsonBytes": {
-    "engineering": 147276,
-    "engineeringBesideFinanceAndSales": 128278,
-    "finance": 126454,
-    "shared": 75373,
-    "social": 129183,
-    "socialBesideFinanceAndSales": 110185,
-    "support": 126454
+    "engineering": 146195,
+    "engineeringBesideFinanceAndSales": 126257,
+    "finance": 125373,
+    "shared": 71954,
+    "social": 128102,
+    "socialBesideFinanceAndSales": 108164,
+    "support": 125373
   },
   "kinLeadOwnerNativeTools": ["Bash", "Read", "Edit", "Write", "WebSearch"],
-  "kinLeadAlwaysLoadedToolBytes": 32029,
+  "kinLeadAlwaysLoadedToolBytes": 28323,
   "kinLeadToolBytes": {
     "agent_update": {
       "desc": 91,
@@ -39,7 +39,7 @@
       "schema": 587
     },
     "bill_set": {
-      "desc": 454,
+      "desc": 628,
       "schema": 1074
     },
     "bills_add": {
@@ -111,16 +111,8 @@
       "schema": 422
     },
     "kin_ask": {
-      "desc": 2702,
-      "schema": 769
-    },
-    "kin_ask_close": {
-      "desc": 244,
-      "schema": 182
-    },
-    "kin_ask_person": {
-      "desc": 819,
-      "schema": 825
+      "desc": 721,
+      "schema": 757
     },
     "kin_cancel": {
       "desc": 297,
@@ -143,7 +135,7 @@
       "schema": 46
     },
     "kin_connection_call": {
-      "desc": 812,
+      "desc": 1040,
       "schema": 178
     },
     "kin_connection_note": {
@@ -199,7 +191,7 @@
       "schema": 294
     },
     "kin_issue": {
-      "desc": 945,
+      "desc": 1227,
       "schema": 405
     },
     "kin_journal": {
@@ -213,6 +205,10 @@
     "kin_picture": {
       "desc": 3458,
       "schema": 344
+    },
+    "kin_place": {
+      "desc": 195,
+      "schema": 79
     },
     "kin_react": {
       "desc": 317,
@@ -231,11 +227,11 @@
       "schema": 199
     },
     "kin_relay": {
-      "desc": 882,
+      "desc": 875,
       "schema": 291
     },
     "kin_schedule": {
-      "desc": 520,
+      "desc": 745,
       "schema": 907
     },
     "kin_send": {
@@ -291,15 +287,19 @@
       "schema": 117
     },
     "money_in_check": {
-      "desc": 624,
+      "desc": 734,
       "schema": 280
+    },
+    "money_propose": {
+      "desc": 753,
+      "schema": 292
     },
     "money_query": {
       "desc": 938,
       "schema": 571
     },
     "money_summary": {
-      "desc": 430,
+      "desc": 416,
       "schema": 46
     },
     "number_record": {
@@ -315,7 +315,7 @@
       "schema": 1059
     },
     "payment_record": {
-      "desc": 940,
+      "desc": 1252,
       "schema": 858
     },
     "people_read": {
@@ -399,7 +399,7 @@
       "schema": 105
     },
     "statement_read": {
-      "desc": 1009,
+      "desc": 1365,
       "schema": 1956
     },
     "statement_rows": {
@@ -426,11 +426,11 @@
   "kinLeadPromptBytes": {
     "ownerReply": 1588,
     "setUp": 3175,
-    "checkIn": 3181,
-    "pulse": 3221,
-    "scheduled": 3469,
-    "reminder": 3640,
-    "groupReply": 3113,
-    "teamRoom": 2751
+    "checkIn": 3168,
+    "pulse": 3208,
+    "scheduled": 3456,
+    "reminder": 3627,
+    "groupReply": 3100,
+    "teamRoom": 2745
   }
 }

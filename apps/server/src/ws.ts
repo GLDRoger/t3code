@@ -1,5 +1,12 @@
-import { decodeKinAfterAccess, makeKinHandlers } from "./kin/rpcHandlers.ts";
+import { decodeKinAfterAccess, makeKinHandlers, servedGroup } from "./kin/rpcHandlers.ts";
+import { filesSwitch } from "./kin/files/switch.ts";
 import { authorizeAttachmentReadOnHost } from "./kin/chat/attachmentAccess.ts";
+import {
+  gateKinFile,
+  loadAppRequirement,
+  recordClientBuild,
+  type KinAppConnection,
+} from "./kin/appRequirement.ts";
 import { GitCommandError, OrchestrationDispatchCommandError } from "@t3tools/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- A synchronous digest inside the pure provider mapping.
 import * as NodeCrypto from "node:crypto";
@@ -110,6 +117,7 @@ import {
   type PullRequestRef,
   WS_METHODS,
   WsRpcGroup,
+  parseKinAppLevel,
 } from "@t3tools/contracts";
 import {
   HttpRouter,
@@ -905,6 +913,15 @@ function readClientAnalyticsProps(request: HttpServerRequest.HttpServerRequest) 
   };
 }
 
+// Kept out of the analytics props: only the Kin app gate and its record read it.
+function readClientKinLevel(request: HttpServerRequest.HttpServerRequest): number | undefined {
+  const raw = Option.match(requestUrl(request), {
+    onNone: () => "",
+    onSome: (url) => url.searchParams.get("clientKinLevel") ?? "",
+  });
+  return parseKinAppLevel(raw) ?? undefined;
+}
+
 /**
  * Owners a connecting client reports: its hashed T3 Connect account and its
  * hashed device id. Only hashes are accepted, so a raw id never reaches analytics.
@@ -1484,6 +1501,7 @@ export const layerWsRpc = (
   serverBrowser: ServerBrowser.ServerBrowser["Service"],
   reportProfiles: ServerBrowser.ProfileReporter,
   settingsClient: { readonly secretReferences: boolean },
+  kinApp?: KinAppConnection,
 ) =>
   Layer.effectContext(
     Effect.gen(function* () {
@@ -2042,7 +2060,7 @@ export const layerWsRpc = (
       });
 
       const handlers = ServerWsRpcGroup.of({
-        ...(yield* makeKinHandlers(currentSession, usage)),
+        ...(yield* makeKinHandlers(currentSession, usage, kinApp)),
         [WS_METHODS.issuesList]: (input) => issues.list(input),
         [WS_METHODS.issuesDetail]: (input) => issues.detail(input),
         [WS_METHODS.issuesComments]: (input) => issues.comments(input),
@@ -3192,6 +3210,7 @@ export const layerWsRpc = (
           /* Request instrumentation already owns the span; keep this helper in that context. */
           Effect.fnUntraced(function* (input) {
             const path = yield* Path.Path;
+            yield* gateKinFile(kinApp, input.resource);
             if (input.resource._tag === "attachment")
               yield* authorizeAttachmentReadOnHost(currentSession, input.resource);
             if (
@@ -3805,6 +3824,9 @@ export const layer = Layer.unwrap(
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const sql = yield* SqlClient.SqlClient;
+    // Release configuration: changing it takes a restart, which reconnects every socket.
+    const kinAppRequirement = yield* loadAppRequirement();
+    const servedWsRpcGroup = servedGroup(ServerWsRpcGroup, yield* filesSwitch);
     return HttpRouter.add(
       "GET",
       "/ws",
@@ -3842,11 +3864,16 @@ export const layer = Layer.unwrap(
           ];
         }
         const clientAnalyticsProps = readClientAnalyticsProps(request);
+        const kinLevel = readClientKinLevel(request);
+        yield* recordClientBuild(session, {
+          ...clientAnalyticsProps,
+          ...(kinLevel === undefined ? {} : { kinLevel }),
+        });
         yield* analytics.recordOwners(readClientOwners(request), "client");
         const reportProfiles = yield* serverBrowser.profileReporter;
         const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
           const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
-          yield* RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
+          yield* RpcServer.make(servedWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
             Effect.provideService(RpcServer.Protocol, withOutputWindow(protocol)),
             Effect.provide(
               Layer.merge(
@@ -3879,6 +3906,16 @@ export const layer = Layer.unwrap(
               serverBrowser,
               reportProfiles,
               readSettingsClient(url.value),
+              {
+                client: {
+                  ...(clientAnalyticsProps.surface === undefined
+                    ? {}
+                    : { surface: clientAnalyticsProps.surface }),
+                  ...(clientAnalyticsProps.os === undefined ? {} : { os: clientAnalyticsProps.os }),
+                  ...(kinLevel === undefined ? {} : { kinLevel }),
+                },
+                requirement: kinAppRequirement,
+              },
             ).pipe(
               Layer.provideMerge(RpcSerialization.layerJson),
               // Handler-context reporters see only request defects, not server-wide defects.

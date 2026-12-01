@@ -1,12 +1,11 @@
 import {
   KIN_PULSE_LATER_SENSES,
-  KIN_APPROVAL_WS_METHODS,
   KIN_CHAT_WS_METHODS,
   KIN_PEOPLE_WS_METHODS,
   type EnvironmentId,
-  type KinApprovalsOrgInput,
   type KinBillsListInput,
   type KinChatHistoryInput,
+  type KinAskId,
   type KinChatId,
   type KinDesktopNotice,
   type KinDesktopNoticesInput,
@@ -27,11 +26,10 @@ import {
   type KinBudgetGetInput,
   type KinHostInput,
   type KinCacheDailyInput,
+  type KinAppRequirementInput,
+  type KinAppBuildsInput,
   type KinOrgGetInput,
   type KinGoalsInput,
-  type KinNumbersDefinitionsInput,
-  type KinNumbersListInput,
-  type KinNumbersValuesInput,
   type KinBriefsInput,
   type KinCheckInsInput,
   type KinPulseListInput,
@@ -69,6 +67,7 @@ import {
   type KinImportRunsInput,
   type KinWorkGetInput,
   type KinWorkSubscribeInput,
+  type KinWorkListInput,
 } from "@t3tools/contracts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -90,6 +89,7 @@ import {
   refreshKinAccessMe,
   retryKinAccess,
 } from "./kinAccess.ts";
+import { readKinAskInPlace } from "./kinAskBlocks.ts";
 import { previousKinDay } from "./kinCacheDaily.ts";
 import { KIN_DOCS_LABEL, kinDocsLiveStream } from "./kinDocsStream.ts";
 import { KIN_LIST_ACCEPT } from "./kinLists.ts";
@@ -186,12 +186,6 @@ export function makeKinClient<R, ER>(
     label: "kin:history:read",
     tag: KIN_CHAT_WS_METHODS.chatHistory,
   });
-
-  const approverKeysRead = createKinRpcCommand(runtime, {
-    label: "kin:approver-keys:read",
-    tag: KIN_APPROVAL_WS_METHODS.listKeys,
-  });
-  const readApproverKeys = kinGuardedRead(approverKeysRead);
 
   const leadsRead = createKinRpcCommand(runtime, {
     label: "kin:leads:read",
@@ -298,6 +292,11 @@ export function makeKinClient<R, ER>(
     tag: KIN_PEOPLE_WS_METHODS.peopleProfiles,
   });
   const readProfiles = kinGuardedRead(profilesRead);
+  const asksGet = createKinRpcCommand(runtime, {
+    label: "kin:asks:get",
+    tag: KIN_CHAT_WS_METHODS.asksGet,
+  });
+  const readAsk = kinGuardedRead(asksGet);
   const tasksKeysRead = createKinRpcCommand(runtime, {
     label: "kin:tasks-keys:read",
     tag: "kin.tasksKeys.list",
@@ -327,6 +326,12 @@ export function makeKinClient<R, ER>(
   const readHostStatus = kinGuardedRead(
     createKinRpcCommand(runtime, { label: "kin:host:status:read", tag: "kin.host.status" }),
   );
+  const readAppRequirement = kinGuardedRead(
+    createKinRpcCommand(runtime, { label: "kin:app:requirement:read", tag: "kin.app.requirement" }),
+  );
+  const readAppBuilds = kinGuardedRead(
+    createKinRpcCommand(runtime, { label: "kin:app:builds:read", tag: "kin.app.builds" }),
+  );
   const cacheDaily = createKinRpcCommand(runtime, {
     label: "kin:host:cache-daily",
     tag: "kin.host.cacheDaily",
@@ -347,19 +352,6 @@ export function makeKinClient<R, ER>(
     tag: "kin.goals.list",
   });
   const readGoals = kinGuardedRead(goalsRead);
-  const numbersRead = createKinRpcCommand(runtime, {
-    label: "kin:numbers:read",
-    tag: "kin.numbers.list",
-  });
-  const readNumbers = kinGuardedRead(numbersRead);
-  const readNumberValues = kinGuardedRead(
-    createKinRpcCommand(runtime, { label: "kin:numbers:values:read", tag: "kin.numbers.values" }),
-  );
-  const numberDefinitionsRead = createKinRpcCommand(runtime, {
-    label: "kin:numbers:definitions:read",
-    tag: "kin.numbers.definitions",
-  });
-  const readNumberDefinitions = kinGuardedRead(numberDefinitionsRead);
   const checkInsRead = createKinRpcCommand(runtime, {
     label: "kin:checkIns:read",
     tag: "kin.checkIns.list",
@@ -536,6 +528,27 @@ export function makeKinClient<R, ER>(
     readonly input: { readonly orgId: KinOrgId };
   }) => billsAddedFamily(`${target.environmentId}:${target.input.orgId}`);
 
+  // Expenses move as bills are read and kept; the screen follows the batch's card for the rest.
+  const billsMoved = kinWorkRefreshOn(["expenses"], (target) =>
+    Atom.make(
+      (get) => `${get(billsAdded(target))}:${get(kinRefreshOn("moneyStatements")(target))}`,
+    ),
+  );
+  const billsChangesFamily = Atom.family((key: string) => {
+    const [environmentId, orgId] = JSON.parse(key) as [EnvironmentId, KinOrgId];
+    const moved = billsMoved({ environmentId, input: { orgId } });
+    let last: string | undefined;
+    let count = 0;
+    return Atom.make((get) => {
+      const now = get(moved);
+      if (now !== last) {
+        last = now;
+        count += 1;
+      }
+      return count;
+    });
+  });
+
   const workFilesRead = createKinRpcCommand(runtime, {
     label: "kin:work:files:read",
     tag: "kin.work.files",
@@ -676,21 +689,6 @@ export function makeKinClient<R, ER>(
       refreshTrigger: createKinDirectoryTrigger(runtime),
     }),
     leads,
-    /** The org's keys that can approve, and recent changes; a phone finds its own by thumbprint. */
-    approverKeys: createEnvironmentQueryAtomFamily(runtime, {
-      label: "kin:approver-keys",
-      execute: Effect.fn("KinClient.approverKeys")(function* (input: KinApprovalsOrgInput) {
-        return yield* readApproverKeys(input);
-      }),
-      staleTimeMs: 10_000,
-      // Not kept across sessions: a reconnect reads it again once, by itself.
-    }),
-    approverKeysRead,
-    approverKeyRevoke: createKinRpcCommand(runtime, {
-      label: "kin:approver-key:revoke",
-      tag: KIN_APPROVAL_WS_METHODS.revokeKey,
-      concurrency: { mode: "singleFlight", key: ({ input }) => input.thumbprint },
-    }),
     leadCreate: createKinRpcCommand(runtime, {
       label: "kin:lead:create",
       tag: "kin.lead.create",
@@ -1297,6 +1295,21 @@ export function makeKinClient<R, ER>(
       label: "kin:mark-read",
       tag: KIN_CHAT_WS_METHODS.messagesMarkRead,
     }),
+    asksGet,
+    /**
+     * A private ask drawn in place of its group line, read by id for the asked person once per
+     * mounted line; an ask the host won't give this reader is a line.
+     */
+    askCard: createKinQueryAtomFamily(runtime, {
+      label: "kin:ask-card",
+      // `ended` is the line's status: once it changes, the card is read again, no new stream.
+      execute: Effect.fn("KinClient.askCard")(function* (input: {
+        readonly askId: KinAskId;
+        readonly ended?: string;
+      }) {
+        return yield* readKinAskInPlace(readAsk({ askId: input.askId }));
+      }),
+    }),
     widgetAction: createKinRpcCommand(runtime, {
       label: "kin:widget-action",
       tag: KIN_CHAT_WS_METHODS.widgetsAct,
@@ -1462,59 +1475,6 @@ export function makeKinClient<R, ER>(
       staleTimeMs: 30_000,
       refreshTrigger: kinWorkRefreshOn("any", kinRefreshOn("pulse")),
     }),
-    /**
-     * Watched numbers with their latest values. Values move `numbers`; a number's set-up is a goals
-     * entry, so Work's changes to it move it too; a section switched off hides computed ones.
-     */
-    numbers: createKinQueryAtomFamily(runtime, {
-      label: "kin:numbers",
-      execute: Effect.fn("KinClient.numbers")(function* (input: KinNumbersListInput) {
-        return yield* readNumbers(input);
-      }),
-      staleTimeMs: 30_000,
-      refreshTrigger: (target: {
-        readonly environmentId: EnvironmentId;
-        readonly input: KinNumbersListInput;
-      }) => {
-        const work = kinWorkRefreshOn(["goals"])(target);
-        const values = kinRefreshOn("numbers")(target);
-        const shell = kinRefreshOn("shell")(target);
-        return Atom.make((get) => `${get(work)}|${get(values)}|${get(shell)}`);
-      },
-    }),
-    /** Its `permissionAtom` is whether this viewer may read Numbers at all. */
-    numbersRead,
-    /** One number's recorded values between two days, for its page. */
-    numberValues: createKinQueryAtomFamily(runtime, {
-      label: "kin:numbers:values",
-      execute: Effect.fn("KinClient.numberValues")(function* (input: KinNumbersValuesInput) {
-        return yield* readNumberValues(input);
-      }),
-      staleTimeMs: 30_000,
-      refreshTrigger: kinRefreshOn("numbers"),
-    }),
-    /** How each number is set up, archived ones too: the owner level's form and Restore. */
-    numberDefinitions: createKinQueryAtomFamily(runtime, {
-      label: "kin:numbers:definitions",
-      execute: Effect.fn("KinClient.numberDefinitions")(function* (
-        input: KinNumbersDefinitionsInput,
-      ) {
-        return yield* readNumberDefinitions(input);
-      }),
-      staleTimeMs: 30_000,
-      refreshTrigger: kinWorkRefreshOn(["goals"]),
-    }),
-    numberRecord: createKinRpcCommand(runtime, {
-      label: "kin:numbers:record",
-      tag: "kin.numbers.record",
-      concurrency: { mode: "singleFlight", key: ({ input }) => input.clientRequestId },
-    }),
-    /** Its `permissionAtom` is whether this viewer may watch, change and archive numbers. */
-    numberSave: createKinRpcCommand(runtime, {
-      label: "kin:numbers:save",
-      tag: "kin.numbers.save",
-      concurrency: { mode: "singleFlight", key: ({ input }) => input.key ?? input.clientRequestId },
-    }),
     goalSave: createKinRpcCommand(runtime, {
       label: "kin:goals:save",
       tag: "kin.goals.save",
@@ -1635,6 +1595,15 @@ export function makeKinClient<R, ER>(
       }) {
         const page = yield* readWorkList({ ...input, open: true, byMove: true, limit: 1 });
         return page.counts ?? null;
+      }),
+      refreshTrigger: kinWorkRefreshOn(["work"]),
+    }),
+    /** A project page's first few open tasks, soonest due, and how many are open in all. */
+    workProjectTasks: createKinQueryAtomFamily(runtime, {
+      label: "kin:work:project-tasks",
+      execute: Effect.fn("KinClient.workProjectTasks")(function* (input: KinWorkListInput) {
+        const page = yield* readWorkList(input);
+        return { records: page.records, total: page.total };
       }),
       refreshTrigger: kinWorkRefreshOn(["work"]),
     }),
@@ -2188,13 +2157,11 @@ export function makeKinClient<R, ER>(
         return yield* readBills(input);
       }),
       staleTimeMs: 30_000,
-      // Expenses move as bills are read and kept; the screen follows the batch's card for the rest.
-      refreshTrigger: kinWorkRefreshOn(["expenses"], (target) =>
-        Atom.make(
-          (get) => `${get(billsAdded(target))}:${get(kinRefreshOn("moneyStatements")(target))}`,
-        ),
-      ),
+      refreshTrigger: billsMoved,
     }),
+    /** Rises each time bills may have moved: what the batches list reads again on. */
+    billsChanges: (target: { readonly environmentId: EnvironmentId; readonly orgId: KinOrgId }) =>
+      billsChangesFamily(JSON.stringify([target.environmentId, target.orgId])),
     billsAdd: createKinRpcCommand(runtime, {
       label: "kin:bills:add",
       tag: "kin.bills.add",
@@ -2404,6 +2371,21 @@ export function makeKinClient<R, ER>(
       label: "kin:docs:file",
       tag: "kin.docs.file",
       concurrency: { mode: "singleFlight", key: ({ input }) => `${input.orgId}:${input.key}` },
+    }),
+    /** The host's minimum phone app level; read on each connection, as a restart changes it. */
+    appRequirement: createEnvironmentQueryAtomFamily(runtime, {
+      label: "kin:app:requirement",
+      execute: Effect.fn("KinClient.appRequirement")(function* (input: KinAppRequirementInput) {
+        return yield* readAppRequirement(input);
+      }),
+    }),
+    /** Settings: the phone apps in use and which are below the minimum. Owners and co-owners. */
+    appBuilds: createKinQueryAtomFamily(runtime, {
+      label: "kin:app:builds",
+      execute: Effect.fn("KinClient.appBuilds")(function* (input: KinAppBuildsInput) {
+        return yield* readAppBuilds(input);
+      }),
+      staleTimeMs: 15_000,
     }),
   };
 

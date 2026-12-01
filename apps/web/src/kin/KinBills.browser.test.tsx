@@ -22,6 +22,9 @@ const state = vi.hoisted(() => ({
   uploaded: vi.fn<(file: File) => void>(),
   rows: [] as Array<unknown>,
   batch: null as unknown,
+  /** No batch at all yet, and whether this reader may scan. */
+  none: false,
+  canScan: false,
   act: null as unknown as (...args: Array<unknown>) => unknown,
   keepAll: null as unknown as (...args: Array<unknown>) => unknown,
   readUnreadAgain: null as unknown as (...args: Array<unknown>) => unknown,
@@ -49,8 +52,17 @@ vi.mock(import("../assets/assetUrls"), async (original) => ({
 vi.mock(import("./useKinBills"), () => ({
   useKinBillBatches: (() => ({
     allowed: true,
-    state: { _tag: "ready", value: { batches: [state.batch], bills: [] }, stale: false },
+    state: {
+      _tag: "ready",
+      value: { batches: state.none ? [] : [state.batch], bills: [] },
+      stale: false,
+    },
     refresh: () => {},
+  })) as never,
+  useKinBillBatchesList: (() => ({
+    allowed: true,
+    state: { records: [state.batch], more: false, loading: false, failed: null },
+    list: { loadMore: async () => {}, refresh: () => {} },
   })) as never,
   useKinBillBatch: (() => ({
     state: { _tag: "ready", value: { batches: [], bills: state.rows }, stale: false },
@@ -68,6 +80,8 @@ vi.mock(import("./useKinBills"), () => ({
     readUnreadAgain: state.readUnreadAgain,
   })) as never,
   useKinBillFix: (() => ({ busy: false, problem: null, save: state.fix })) as never,
+  useKinBillReader: (() => null) as never,
+  useKinCanScanBills: (() => state.canScan) as never,
   // The dialog's own steps, as the shared hook keeps them; nothing is sent.
   useKinBillsAdd: ((
     _target: unknown,
@@ -102,7 +116,7 @@ vi.mock(import("./useKinMoney"), async (importOriginal) => ({
 
 import "~/index.css";
 import { render } from "../../test/render";
-import { KinAddBillsDialog, KinBillsPage } from "./KinBills";
+import { KinAddBillsDialog, KinBillsAddedLink, KinBillsPage } from "./KinBills";
 
 // Invented company, people and payees only.
 const target = { environmentId: EnvironmentId.make("env-1"), orgId: KinOrgId.make("ambermill") };
@@ -157,6 +171,8 @@ function setup() {
   state.keepAll = vi.fn();
   state.readUnreadAgain = vi.fn();
   state.fix = vi.fn(async () => true);
+  state.none = false;
+  state.canScan = false;
   return {
     act: state.act,
     keepAll: state.keepAll,
@@ -165,22 +181,57 @@ function setup() {
   };
 }
 
-describe("bills added in bulk", () => {
-  it("uploads the original phone photo while chat still caps the same file", async () => {
-    state.uploaded.mockClear();
-    const canvas = new OffscreenCanvas(4032, 3024);
-    canvas.getContext("2d")!.fillRect(0, 0, canvas.width, canvas.height);
-    const original = new File([await canvas.convertToBlob({ type: "image/jpeg" })], "page.jpg", {
+async function makeBillPhoto(width: number, height: number, name: string, bytes = 0) {
+  const canvas = new OffscreenCanvas(width, height);
+  try {
+    canvas.getContext("2d")!.fillRect(0, 0, width, height);
+    const jpeg = await canvas.convertToBlob({ type: "image/jpeg" });
+    return new File([jpeg, new Uint8Array(Math.max(0, bytes - jpeg.size))], name, {
       type: "image/jpeg",
     });
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+function waitForBillUpload(name: string) {
+  const uploaded = Promise.withResolvers<File>();
+  state.uploaded.mockReset().mockImplementation((file) => {
+    if (file.name === name) uploaded.resolve(file);
+  });
+  return uploaded.promise;
+}
+
+describe("bills added in bulk", () => {
+  it("offers Scanned bills on Expenses before the first batch, only to who may scan", async () => {
+    setup();
+    state.none = true;
+    state.canScan = true;
+    const onOpen = vi.fn();
+    await using view = await render(<KinBillsAddedLink {...target} onOpen={onOpen} />);
+    await userEvent.click(page.getByRole("button", { name: /Scanned bills/ }));
+    await expect.element(page.getByText("No bills scanned yet")).toBeVisible();
+    expect(onOpen).toHaveBeenCalledWith(null);
+    state.canScan = false;
+    await view.rerender(<KinBillsAddedLink {...target} onOpen={onOpen} />);
+    await expect
+      .element(page.getByRole("button", { name: /Scanned bills/ }))
+      .not.toBeInTheDocument();
+  });
+
+  it("uploads the original phone photo while chat still caps the same file", async () => {
+    const original = await makeBillPhoto(4032, 3024, "page.jpg");
+    const uploaded = waitForBillUpload(original.name);
     await using screen = await render(
       <KinAddBillsDialog {...target} onReview={() => {}} onOpenKey={() => {}} onClose={() => {}} />,
     );
     await userEvent.upload(screen.getByLabelText("Photos or PDFs of bills"), original);
-    await userEvent.click(screen.getByRole("button", { name: "Add 1 bill" }));
-    await vi.waitFor(() => expect(state.uploaded).toHaveBeenCalledOnce());
-    expect(state.uploaded.mock.calls[0]![0].size).toBe(original.size);
-    expect(new Uint8Array(await state.uploaded.mock.calls[0]![0].arrayBuffer())).toEqual(
+    await userEvent.click(screen.getByRole("button", { name: "Scan 1 bill" }));
+    const sent = await uploaded;
+    expect(state.uploaded).toHaveBeenCalledOnce();
+    expect(sent.size).toBe(original.size);
+    expect(new Uint8Array(await sent.arrayBuffer())).toEqual(
       new Uint8Array(await original.arrayBuffer()),
     );
     const { prepareImageForAttachment } = await import("../lib/imageCompression");
@@ -202,16 +253,9 @@ describe("bills added in bulk", () => {
     },
   ])(
     "fits a bill over the $limit ceiling without applying the chat edge",
-    async ({ width, height, trailingBytes, expected }) => {
-      state.uploaded.mockClear();
-      const canvas = new OffscreenCanvas(width, height);
-      canvas.getContext("2d")!.fillRect(0, 0, width, height);
-      const jpeg = await canvas.convertToBlob({ type: "image/jpeg" });
-      const original = new File(
-        [jpeg, new Uint8Array(Math.max(0, trailingBytes - jpeg.size))],
-        "large-bill.jpg",
-        { type: "image/jpeg" },
-      );
+    async ({ limit, width, height, trailingBytes, expected }) => {
+      const original = await makeBillPhoto(width, height, `large-bill-${limit}.jpg`, trailingBytes);
+      const uploaded = waitForBillUpload(original.name);
       await using screen = await render(
         <KinAddBillsDialog
           {...target}
@@ -221,9 +265,9 @@ describe("bills added in bulk", () => {
         />,
       );
       await userEvent.upload(screen.getByLabelText("Photos or PDFs of bills"), original);
-      await userEvent.click(screen.getByRole("button", { name: "Add 1 bill" }));
-      await vi.waitFor(() => expect(state.uploaded).toHaveBeenCalledOnce());
-      const sent = state.uploaded.mock.calls[0]![0];
+      await userEvent.click(screen.getByRole("button", { name: "Scan 1 bill" }));
+      const sent = await uploaded;
+      expect(state.uploaded).toHaveBeenCalledOnce();
       expect(sent.size).toBeLessThanOrEqual(10 * 1024 * 1024);
       const bitmap = await createImageBitmap(sent);
       try {
@@ -247,7 +291,7 @@ describe("bills added in bulk", () => {
     await expect.element(chosen.getByText("sample-cloud.jpg")).toBeVisible();
     await expect.element(chosen.getByText("tidewater.pdf")).toBeVisible();
     await expect.element(chosen.getByText("Only photos and PDFs are read as bills.")).toBeVisible();
-    await expect.element(screen.getByRole("button", { name: "Add 2 bills" })).toBeEnabled();
+    await expect.element(screen.getByRole("button", { name: "Scan 2 bills" })).toBeEnabled();
     await userEvent.click(screen.getByRole("button", { name: "Remove notes.txt" }));
     await expect.element(chosen.getByText("notes.txt")).not.toBeInTheDocument();
   });

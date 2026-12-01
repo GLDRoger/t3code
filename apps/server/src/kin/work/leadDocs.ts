@@ -30,6 +30,8 @@ import { KinIdentity } from "../chat/KinIdentity.ts";
 import { mayActAsOwner } from "../people/KinAccess.ts";
 import {
   type Redraft,
+  OUTSIDE_REDRAFT_NOTE,
+  outsideAsk,
   redo,
   redoOf,
   redoRaised,
@@ -70,6 +72,7 @@ import {
   DRAFT_OWN_CHAT_ONLY,
   KIN_OWNER_LEVEL,
   PICTURE_DOC_ORIGIN,
+  TEAM_REFUSED,
   viewSees,
   viewerOfPeople,
 } from "./teamView.ts";
@@ -569,13 +572,17 @@ const runStartOfferings = Effect.fnUntraced(function* (lead: Lead, input: typeof
 
 /** What a refused doc for a teammate's own ask tells the agent to do instead: draft it for the owner. */
 const draftUpLine = (owner: string, asker: string) =>
-  `Nothing was written. Draft it for ${owner} instead: put the draft in kin_ask_person to ${owner} as its detail, with draft naming its kind and the client or deal key, keeping a price or term ${asker} gave, named as theirs, and leaving blank any other only ${owner} decides; Kin adds the buttons Approve and Changes first. Then tell ${asker} in one line that it is with ${owner} to approve.`;
+  `Nothing was written. Draft it for ${owner} instead: send it up with kin_ask to ${owner}, the draft as its detail and draft naming its kind and the client or deal key, keeping a price or term ${asker} gave, named as theirs, and leaving blank any other only ${owner} decides; Kin adds the buttons Approve and Changes first. Then tell ${asker} in one line that it is with ${owner} to approve.`;
 
 /**
  * A doc refused for the one teammate behind the turn, asked in their own direct chat with this
  * agent, names the way on: the draft goes to the owner on a card, which only such a turn may post.
  */
-const draftUp = Effect.fn("KinDocTools.draftUp")(function* (lead: Lead, refused: KinChatError) {
+const draftUp = Effect.fn("KinDocTools.draftUp")(function* (
+  lead: Lead,
+  refused: KinChatError,
+  companyDraft: boolean,
+) {
   // Sent up, it would be refused for the same reason (`askPerson`'s `draftSource`).
   if (refused.message === DRAFT_OWN_CHAT_ONLY.message) return refused;
   const behind = yield* turnPeople(lead);
@@ -591,9 +598,13 @@ const draftUp = Effect.fn("KinDocTools.draftUp")(function* (lead: Lead, refused:
       AND c.archived_at IS NULL AND c.direct_key = ${directKey(asker, lead.agentId)}
     ORDER BY c.chat_id`;
   if (names === undefined) return refused;
+  const owner = names.owner?.trim() || "the owner";
   return new KinChatError({
     reason: refused.reason,
-    message: `${refused.message} ${draftUpLine(names.owner?.trim() || "the owner", names.asker)}`,
+    message:
+      companyDraft && refused === TEAM_REFUSED
+        ? `Nothing was written: a company doc is the owner's. Make it the client's or deal's doc instead (leave out company), with draft; its card has Send to ${owner} for the person in this chat to tap.`
+        : `${refused.message} ${draftUpLine(owner, names.asker)}`,
   });
 });
 
@@ -608,7 +619,7 @@ export const draftNote = (
 ) =>
   [
     placed
-      ? `This draft is its own card in the chat, with Copy text${draft.sendTo === undefined ? "" : ` and Send to ${draft.sendTo.name}`}: don't repeat it or name ${key}; say in one line what it is${draft.sendTo === undefined ? "; nothing on the card sends it to anyone, so don't say anyone will send or approve it" : `; ${draft.sendTo.name} hasn't seen it, and it reaches ${draft.sendTo.name} only when the person in this chat presses Send to ${draft.sendTo.name}: that tap is the whole way up, so don't also put it to ${draft.sendTo.name} with kin_ask_person or kin_ask, and don't mention the card's length`}.`
+      ? `This draft is its own card in the chat, with Copy text${draft.sendTo === undefined ? "" : ` and Send to ${draft.sendTo.name}`}: don't repeat it or name ${key}; say in one line what it is${draft.sendTo === undefined ? "; nothing on the card sends it to anyone, so don't say anyone will send or approve it" : `; ${draft.sendTo.name} hasn't seen it, and it reaches ${draft.sendTo.name} only when the person in this chat presses Send to ${draft.sendTo.name}: that tap is the whole way up, so don't also put it to ${draft.sendTo.name} with kin_ask, and don't mention the card's length`}.`
       : `Filed as ${key}, but its card couldn't be shown here: give the draft in your reply.`,
     ...(draft.noAccount === undefined
       ? []
@@ -673,7 +684,7 @@ const raiseRedraft = (redrafting: Redrafting, text: string, written?: Docs.Writt
           version: written.version.version,
           text: written.version.body,
         },
-  ).pipe(Effect.map((asked) => redoRaised(redrafting.of, asked.state)));
+  ).pipe(Effect.map((asked) => redoRaised(redrafting.of, asked.off)));
 
 /** A redraft the ask refused: what the turn is told, and it is filed as any doc. */
 const refusedBy = (of: Redraft) => (error: KinChatError) =>
@@ -740,7 +751,7 @@ const runCreate = Effect.fnUntraced(function* (lead: Lead, input: typeof CreateI
           lead,
           { kind: input.draft.kind, partyId: partyId ?? null },
           input.draft.kind === "post" ? input.draft.on : undefined,
-        );
+        ).pipe(Effect.catchTags({ KinOutsideRedraft: () => Effect.fail(outsideAsk) }));
   const back =
     redrafting === undefined
       ? undefined
@@ -781,7 +792,21 @@ const runCreate = Effect.fnUntraced(function* (lead: Lead, input: typeof CreateI
     Effect.catchIf(
       (error): error is KinChatError =>
         isChatError(error) && error.reason === "not_allowed" && headStart === undefined,
-      (error) => Effect.flatMap(draftUp(lead, error), Effect.fail),
+      (error) =>
+        Effect.flatMap(
+          draftUp(
+            lead,
+            error,
+            input.company === true &&
+              input.draft !== undefined &&
+              input.sensitive !== true &&
+              input.kind !== "playbook" &&
+              input.kind !== "policy" &&
+              partyId == null &&
+              projectId == null,
+          ),
+          Effect.fail,
+        ),
     ),
   );
   // Its links go in with it, so a refused link leaves no doc behind.
@@ -929,8 +954,18 @@ const putBackOrShow = Effect.fnUntraced(function* (
 ) {
   const redrafting =
     written.created && !sensitiveOf(written.row)
-      ? yield* redraftOf(lead, { docKey: written.row.key }, undefined, written.row)
+      ? yield* redraftOf(lead, { docKey: written.row.key }, undefined, written.row).pipe(
+          // In a turn that read outside text the edit stands; the card waits for her tap.
+          Effect.catchTags({
+            KinOutsideRedraft: () =>
+              Effect.succeed({ _tag: "outside" as const, note: OUTSIDE_REDRAFT_NOTE }),
+          }),
+        )
       : undefined;
+  if (redrafting !== undefined && "_tag" in redrafting) {
+    yield* shown(lead, written, card);
+    return { ...writeResult(written, written.created), note: redrafting.note };
+  }
   const back =
     redrafting === undefined
       ? undefined

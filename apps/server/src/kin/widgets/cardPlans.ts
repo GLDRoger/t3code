@@ -1,3 +1,4 @@
+import type { KinChoiceOutcome } from "@t3tools/contracts";
 import {
   type KinChatId,
   KinMessageId,
@@ -14,7 +15,55 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-/** The fixed actions a `kin_ask` option may run (`cardActions.ts`), and what each names. */
+export const ASK_RUNS = {
+  done: "task.done",
+  drop: "task.drop",
+  create_list: "list.create",
+} as const;
+
+export const MONEY_ACTIONS = {
+  record_payment: "money.record_payment",
+  apply_credit: "money.apply_credit",
+  record_bill: "money.record_bill",
+  mark_repaid: "money.mark_repaid",
+  mark_bill_paid: "money.mark_bill_paid",
+  correct_payment: "money.correct_payment",
+  invoice_amount: "money.invoice_amount",
+} as const;
+
+/**
+ * The action catalogue's name index (`actionCatalogue.ts`): every name a button may carry, and the
+ * one plan kind it runs. The catalogue holds exactly these names; nothing else can be tapped.
+ */
+export const ASK_ACTIONS = {
+  [ASK_RUNS.done]: "done",
+  [ASK_RUNS.drop]: "drop",
+  [ASK_RUNS.create_list]: "create_list",
+  [MONEY_ACTIONS.record_payment]: "record_payment",
+  [MONEY_ACTIONS.apply_credit]: "apply_credit",
+  [MONEY_ACTIONS.record_bill]: "record_bill",
+  [MONEY_ACTIONS.mark_repaid]: "mark_repaid",
+  "money.undo_repaid": "undo_repaid",
+  [MONEY_ACTIONS.mark_bill_paid]: "mark_bill_paid",
+  [MONEY_ACTIONS.correct_payment]: "correct_payment",
+  [MONEY_ACTIONS.invoice_amount]: "invoice_amount",
+} as const;
+export type ActionName = keyof typeof ASK_ACTIONS;
+
+export const isCompanyAskPlan = (plan: CardPlan) => Object.hasOwn(MONEY_ACTIONS, plan.kind);
+
+const stalePlan = Symbol("staleCardPlan");
+const staleFact = Symbol("staleCardFact");
+/** A stale outcome; `retell` is the Pulse fact to tell again, re-armed even where the tap rolls back. */
+export const markStalePlan = (outcome: KinChoiceOutcome, retell?: string) => ({
+  ...outcome,
+  [stalePlan]: true,
+  ...(retell === undefined ? {} : { [staleFact]: retell }),
+});
+export const isStalePlan = (outcome: KinChoiceOutcome) => stalePlan in outcome;
+export const staleRetell = (outcome: KinChoiceOutcome): string | undefined =>
+  staleFact in outcome ? (outcome as { readonly [staleFact]: string })[staleFact] : undefined;
+
 const CARD_ACTIONS = [
   "done",
   "drop",
@@ -29,12 +78,7 @@ const CARD_ACTIONS = [
 ] as const;
 export const CardActionInput = Schema.Struct({
   kind: Schema.Literals(CARD_ACTIONS),
-  target: KinTrimmedText.check(Schema.isMaxLength(200)).annotate({
-    description:
-      "done, drop: a task key such as W-4. start: a due deferral's id. create_list: a list_define proposal id for a new list. take_default: the id of an open question of yours. record_payment: a Bank transactions credit's key (BNK-1) when Kin ranks one invoice first for it, else the credit's key, a space and the key or number of an invoice Kin ranks first for it (BNK-1 INV-1). mark_repaid: a Bank transactions debit's key (BNK-4) that Kin reads as paying a partner back. record_payment may name more invoices of that client after the first (BNK-4 INV-12 INV-14); when Kin can't tell which invoice a credit pays, the first may be any of them. apply_credit: a client's credit and that client's invoice (RCT-3 INV-14). record_bill: the key of an Expenses entry you suggested as a bill to pay (EXP-7). mark_bill_paid: a Bank transactions debit's key (BNK-4) that Kin matches to one bill to pay.",
-  }),
-}).annotate({
-  description: "What Kin itself does when this option is tapped; Kin writes its button.",
+  target: KinTrimmedText.check(Schema.isMaxLength(200)),
 });
 export type CardActionInput = typeof CardActionInput.Type;
 
@@ -84,6 +128,12 @@ const ListPlan = Schema.Struct({
  * pair when drawn: the credit at its revision, the invoice at what it owed then (`seen`), and what
  * the card said from the records: the invoice's printed number, its client and what stays owed.
  */
+/** An invoice as a payment card showed it: its revision, its client and its printed number. */
+const InvoiceSeal = Schema.Struct({
+  rev: Schema.Number,
+  clientId: Schema.NullOr(Schema.String),
+  number: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
 const PaymentTerms = Schema.Struct({
   kind: Schema.Literal("record_payment"),
   recordId: Schema.String,
@@ -104,6 +154,8 @@ const PaymentTerms = Schema.Struct({
         rev: Schema.optionalKey(Schema.Number),
         amountMinor: Schema.Number,
         owedAfterMinor: Schema.Number,
+        /** This invoice as drawn, as `invoiceAt` is for the ranked one. */
+        at: Schema.optionalKey(InvoiceSeal),
       }),
     ),
   ),
@@ -122,6 +174,8 @@ const PaymentTerms = Schema.Struct({
   /** What the invoice still owes once this is recorded: zero settles it. */
   owedAfterMinor: Schema.Number,
   invoiceRev: Schema.optionalKey(Schema.Number),
+  /** The ranked invoice as drawn: its revision, client and number, all read again at the tap. */
+  invoiceAt: Schema.optionalKey(InvoiceSeal),
 });
 export type PaymentTerms = typeof PaymentTerms.Type;
 const PaymentPlan = Schema.Struct({ ...PaymentTerms.fields, draw: CardDraw });
@@ -171,7 +225,7 @@ const RepaidUndoRecord = Schema.Struct({
   rev: Schema.Number,
   change: Schema.Number,
 });
-const RepaidUndoPlan = Schema.Struct({
+export const RepaidUndoPlan = Schema.Struct({
   kind: Schema.Literal("undo_repaid"),
   personId: KinPersonId,
   bank: Schema.Struct({
@@ -234,6 +288,55 @@ const BillPaidPlan = Schema.Struct({
   draw: CardDraw,
 });
 export type BillPaidPlan = typeof BillPaidPlan.Type;
+/**
+ * A recorded payment corrected on one card: release one's receipt proposal (`receiptProposals.ts`)
+ * holds the request and the figures the card showed; the tap runs that proposal's correction.
+ */
+const CorrectFigure = Schema.Struct({
+  minor: Schema.Number,
+  currency: Schema.String,
+  paidOn: Schema.String,
+  key: Schema.String,
+});
+const CorrectPlan = Schema.Struct({
+  kind: Schema.Literal("correct_payment"),
+  proposalId: Schema.String,
+  key: Schema.String,
+  paymentId: Schema.String,
+  /**
+   * The old payment from Kin's records and its replacement, as the card states them. A card
+   * drawn before it stated them has neither, and its tap closes it unrun.
+   */
+  was: Schema.optionalKey(CorrectFigure),
+  now: Schema.optionalKey(CorrectFigure),
+  draw: CardDraw,
+});
+export type CorrectPlan = typeof CorrectPlan.Type;
+/**
+ * An issued invoice's amount changed from `from` to `to`, as the card showed it: the invoice at its
+ * revision, with what was paid on it then. Its number and history stay as they are.
+ */
+const InvoiceAmountPlan = Schema.Struct({
+  kind: Schema.Literal("invoice_amount"),
+  recordId: Schema.String,
+  key: Schema.String,
+  number: Schema.String,
+  rev: Schema.Number,
+  /** Null when the issued invoice had no amount yet. */
+  from: Schema.NullOr(KinMoney),
+  to: KinMoney,
+  paidMinor: Schema.Number,
+  /** Of `paidMinor`, the money received, without credit notes or TDS; absent on older cards. */
+  receivedMinor: Schema.optionalKey(Schema.Number),
+  payments: Schema.Number,
+  /** Its tax as drawn, which the change leaves as it is; null for none. */
+  tax: Schema.optionalKey(Schema.NullOr(KinMoney)),
+  /** Its state as drawn, and the state the write leaves it in (`settledState`). */
+  state: Schema.optionalKey(KinRecordState),
+  after: Schema.optionalKey(KinRecordState),
+  draw: CardDraw,
+});
+export type InvoiceAmountPlan = typeof InvoiceAmountPlan.Type;
 const RunPlan = Schema.Union([
   RecordPlan,
   StartPlan,
@@ -495,6 +598,8 @@ export const CardPlan = Schema.Union([
   BillPlan,
   BillPaidPlan,
   QuietPlan,
+  CorrectPlan,
+  InvoiceAmountPlan,
 ]);
 export type CardPlan = typeof CardPlan.Type;
 export type FactCardPlan = WaitedPlan | StallPlan | DuePlan | NoticePlan | InvoiceChoicePlan;

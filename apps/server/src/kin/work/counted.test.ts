@@ -22,6 +22,8 @@ const OWN_READS: Readonly<Record<string, number>> = {
   "gendocs/facts.ts": 2,
   // A receipt's payment; the receipts list a screen shows, void ones marked.
   "gendocs/receipts.ts": 2,
+  // The one payment named by ID for an owner card, including if it was already taken back.
+  "work/leadMoney.ts": 1,
   // A receipt already made for this advance, and the same payment already on one invoice: one
   // entry's own amounts matched, nothing summed.
   "gendocs/receiptProposals.ts": 2,
@@ -39,6 +41,10 @@ const OWN_READS: Readonly<Record<string, number>> = {
   "work/exportBundle.ts": 2,
   // Duplicate and paired-entry candidates, including the two sign filters for undated refunds.
   "work/leadWork.ts": 4,
+  // A payment's received-amount columns, used only in queries that apply the rule; the bank
+  // list's recent lines, shown one by one; the two spent lists, which apply the rule through
+  // `spentWhere`. Nothing is summed without it.
+  "work/moneyAnswers.ts": 4,
   // The expenses one bill may already be, by its own amount; the expenses a batch's bills became,
   // each shown on its own row as it stands. Nothing summed.
   "work/bills.ts": 2,

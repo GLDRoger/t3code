@@ -1,3 +1,4 @@
+export * from "./kinAsk.ts";
 export * from "./kinChat.ts";
 export * from "./kinChart.ts";
 export * from "./kinPage.ts";
@@ -16,6 +17,7 @@ export * from "./kinDeals.ts";
 export * from "./kinImport.ts";
 export * from "./kinDocs.ts";
 export * from "./kinDocRows.ts";
+export * from "./kinFiles.ts";
 export * from "./kinMoney.ts";
 export * from "./kinCurrency.ts";
 export * from "./kinWhen.ts";
@@ -34,6 +36,7 @@ export * from "./kinMoneyAnswers.ts";
 export * from "./kinStatements.ts";
 export * from "./kinBills.ts";
 export * from "./kinBillSenders.ts";
+export * from "./kinApp.ts";
 export * from "./kinPush.ts";
 
 export * from "./kinRpcs.ts";
