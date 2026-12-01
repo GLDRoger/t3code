@@ -4,7 +4,7 @@ import * as Schema from "effect/Schema";
 import { AuthKinChatScope, EnvironmentAuthorizationError } from "./auth.ts";
 import { NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { KinAgentId, KinChatError, KinOrgId, KinPersonId } from "./kinChat.ts";
-import { CanonicalUtcTimestamp, KinMemoryItemId } from "./kinLead.ts";
+import { CanonicalUtcTimestamp, KinCheckInBrings, KinMemoryItemId } from "./kinLead.ts";
 import { KinCurrency, KinDay, KinMoney } from "./kinMoney.ts";
 import { KinRecordId, KinRecordKey } from "./kinWork.ts";
 
@@ -435,7 +435,11 @@ const KinWeekdays = Schema.Array(
 export const KinCoveringBrief = Schema.Literals(["morning", "weekly"]);
 export type KinCoveringBrief = typeof KinCoveringBrief.Type;
 
-/** The pipeline's three lines on Monday's page. */
+export { KinCheckInBrings } from "./kinLead.ts";
+export const KinCheckInWhenQuiet = Schema.Literals(["skip", "skip_days_off", "send"]);
+export type KinCheckInWhenQuiet = typeof KinCheckInWhenQuiet.Type;
+
+/** The pipeline's three lines on a page with the week's numbers. */
 export const KinCheckInNumbers = Schema.Literals(["pipeline"]);
 export type KinCheckInNumbers = typeof KinCheckInNumbers.Type;
 
@@ -453,12 +457,16 @@ export const KinCheckIn = Schema.Struct({
   on: Schema.Boolean,
   /** A Run now that hasn't started yet. */
   runNowPending: Schema.Boolean,
-  /** Not sent today, the company's day, because this brief came instead. */
+  brings: Schema.optional(KinCheckInBrings),
+  weekNumbers: Schema.optional(Schema.Boolean),
+  whenQuiet: Schema.optional(KinCheckInWhenQuiet),
+  covers: Schema.optional(KinMemoryItemId),
+  coveredBy: Schema.optional(Schema.Struct({ scheduleId: KinMemoryItemId, title: Schema.String })),
+  coveredTodayBy: Schema.optional(Schema.String),
+  agentGone: Schema.optional(Schema.Boolean),
+  /** The old client's label, only when it describes the check-in that came instead. */
   coveredToday: Schema.optional(KinCoveringBrief),
-  /**
-   * Kin's own counts added to its page; only the weekly brief has it, empty when none is on.
-   * Absent from older hosts and on every other check-in.
-   */
+  /** Kin's own counts added to its page; empty when none is on. */
   numbers: Schema.optional(Schema.Array(KinCheckInNumbers)),
 });
 export type KinCheckIn = typeof KinCheckIn.Type;
@@ -483,13 +491,17 @@ export const KinCheckInSaveInput = Schema.Struct({
   what: TrimmedNonEmptyString.check(Schema.isMaxLength(2000)),
   at: KinClockTime,
   days: KinWeekdays,
+  brings: Schema.optional(KinCheckInBrings),
+  weekNumbers: Schema.optional(Schema.Boolean),
+  whenQuiet: Schema.optional(KinCheckInWhenQuiet),
+  covers: Schema.optional(Schema.NullOr(KinMemoryItemId)),
 });
 export type KinCheckInSaveInput = typeof KinCheckInSaveInput.Type;
 
 export const KinCheckInActInput = Schema.Struct({
   orgId: KinOrgId,
   scheduleId: KinMemoryItemId,
-  /** `numbers_on` and `numbers_off` are the weekly brief's pipeline lines. */
+  /** `numbers_on` and `numbers_off` toggle the pipeline on pages with the week's numbers. */
   action: Schema.Literals([
     "run_now",
     "turn_off",
@@ -501,13 +513,15 @@ export const KinCheckInActInput = Schema.Struct({
 });
 export type KinCheckInActInput = typeof KinCheckInActInput.Type;
 
-// Briefs: the seeded check-ins a person receives, as they set them for themselves in Settings.
+// Briefs: the check-ins a person receives, as they set them for themselves in Settings.
 
 export const KinBriefKind = Schema.Literals(["morning", "afternoon", "evening"]);
 export type KinBriefKind = typeof KinBriefKind.Type;
 
 export const KinBrief = Schema.Struct({
   kind: KinBriefKind,
+  scheduleId: Schema.optional(KinMemoryItemId),
+  title: Schema.optional(Schema.String),
   at: KinClockTime,
   days: KinWeekdays,
   /** Fires somewhere around `at`, not on the minute. */
@@ -534,6 +548,7 @@ export type KinBriefsResult = typeof KinBriefsResult.Type;
 export const KinBriefSaveInput = Schema.Struct({
   orgId: KinOrgId,
   kind: KinBriefKind,
+  scheduleId: Schema.optional(KinMemoryItemId),
   at: KinClockTime,
   days: KinWeekdays,
   on: Schema.Boolean,

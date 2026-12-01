@@ -1,5 +1,8 @@
 import { latestOwnTextAtSql } from "../chat/KinChatRepository.ts";
 import K001ChatCore from "./migrations/K001_ChatCore.ts";
+import K002Lead from "./migrations/K002_Lead.ts";
+import K057Schedules from "./migrations/K057_Schedules.ts";
+import K138CheckIns from "./migrations/K138_PulseCheckIns.ts";
 import K031LeadDeliveries from "./migrations/K031_LeadDeliveries.ts";
 import K021PushDevices from "./migrations/K021_PushDevices.ts";
 import PeopleInvitesMigration from "./migrations/K038_PeopleInvites.ts";
@@ -2206,9 +2209,12 @@ describe("Kin migrations", () => {
         const sql = yield* SqlClient.SqlClient;
         // K237 rebuilds lead deliveries, so its tables are here too.
         yield* K001ChatCore;
+        yield* K002Lead;
         yield* K031LeadDeliveries;
+        yield* K057Schedules;
+        yield* K138CheckIns;
         yield* BillReadsMigration;
-        yield* sql`CREATE TABLE kin_wakeups (last_request_at INTEGER)`;
+        yield* sql`ALTER TABLE kin_wakeups ADD COLUMN last_request_at INTEGER`;
         yield* sql`CREATE TABLE kin_sql_migrations (migration_id INTEGER PRIMARY KEY,
         name TEXT NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)`;
         // The removed-rule migrations read mail rules, absent in this cut-down database.
@@ -3045,12 +3051,102 @@ describe("Kin migrations", () => {
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
+  it.effect("K253 upgrades existing check-ins and their pulse events once", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const columns = yield* sql<{
+        name: string;
+      }>`SELECT name FROM pragma_table_info('kin_schedules')`;
+      for (const name of ["brings", "week_numbers", "when_quiet", "covers"])
+        if (columns.some((column) => column.name === name))
+          yield* sql`ALTER TABLE kin_schedules DROP COLUMN ${sql(name)}`;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id = 253`;
+      for (const org of ["tidewater", "juniper", "drift"]) {
+        yield* sql`INSERT INTO kin_orgs VALUES (${org}, ${org}, 1)`;
+        for (const [id, checkIn, deleted] of [
+          ["checkin-morning", 1, org === "juniper" ? 1 : null],
+          ["checkin-weekly", 1, null],
+          ["checkin-evening", org === "drift" ? 0 : 1, null],
+          ["checkin-afternoon", 1, null],
+          ["sch-chat", 1, null],
+          ["checkin-time-rhea", 1, null],
+          ["sch-other", 0, null],
+        ] as const)
+          yield* sql`INSERT INTO kin_schedules
+          (task_id, org_id, schedule_id, agent_id, chat_id, source_event, said_by, audience,
+            content_sha256, inbox_thread_id, created_at, updated_at, check_in, deleted_at)
+          VALUES (${org + id}, ${org}, ${id},
+          ${org === "drift" && id === "checkin-morning" ? "other-agent" : "lead"}, 'direct', 'event', 'rhea',
+            'owner_only', 'hash', 'inbox', 0, 0, ${checkIn}, ${deleted})`;
+      }
+      yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at)
+        VALUES ('rhea', 'tidewater', 'rhea', 'Rhea', ${timestamp})`;
+      yield* sql`INSERT INTO kin_agents (agent_id, org_id, display_name, role, owner_person_id, created_at)
+        VALUES ('lead', 'tidewater', 'Dispatch', 'lead', 'rhea', ${timestamp})`;
+      yield* sql`INSERT INTO kin_chats (org_id, chat_id, kind, direct_key, last_seq, created_at)
+        VALUES ('tidewater', 'direct', 'direct', 'rhea:lead', 0, ${timestamp})`;
+      yield* sql`INSERT INTO kin_leads (org_id, agent_id, name, level_since, models_json, worker_projects_json, owner_chat_id)
+        VALUES ('tidewater', 'lead', 'Dispatch', 0, '{}', '[]', 'direct')`;
+      for (const [event, id, figures] of [
+        ["plain", "checkin-morning", false],
+        ["fold", "checkin-morning", true],
+        ["evening", "checkin-evening", false],
+        ["custom", "sch-chat", false],
+      ] as const) {
+        yield* sql`INSERT INTO kin_events
+          (org_id, event_id, agent_id, tag, priority, received_at, queued_at, json, state)
+          VALUES ('tidewater', ${event}, 'lead', 'pulse', 'P2', 0, 0,
+            ${JSON.stringify({ checkIn: { scheduleId: id, ...(figures ? { figures: true } : {}) } })}, 'queued')`;
+      }
+      assert.deepStrictEqual(yield* runKinMigrations(), [[253, "CheckInShape"]]);
+      const schedules = sql`SELECT org_id, schedule_id, brings, week_numbers, when_quiet, covers
+        FROM kin_schedules ORDER BY org_id, schedule_id`;
+      const events = sql`SELECT event_id, json_extract(json, '$.checkIn.brings') AS brings,
+        json_extract(json, '$.checkIn.covers') AS covers FROM kin_events ORDER BY event_id`;
+      const expected = [
+        ["checkin-afternoon", "news", 0, "skip"],
+        ["checkin-evening", "day_done", 0, "skip"],
+        ["checkin-morning", "day_ahead", 0, "skip_days_off"],
+        ["checkin-time-rhea", "news", 0, "skip"],
+        ["checkin-weekly", "news", 1, "send"],
+        ["sch-chat", "news", 0, "skip"],
+        ["sch-other", "news", 0, "skip"],
+      ] as const;
+      const before = yield* schedules;
+      assert.deepStrictEqual(
+        before,
+        ["drift", "juniper", "tidewater"].flatMap((org_id) =>
+          expected.map(([schedule_id, brings, week_numbers, when_quiet]) => ({
+            org_id,
+            schedule_id,
+            brings: org_id === "drift" && schedule_id === "checkin-evening" ? "news" : brings,
+            week_numbers,
+            when_quiet,
+            covers:
+              org_id === "tidewater" && schedule_id === "checkin-weekly" ? "checkin-morning" : null,
+          })),
+        ),
+      );
+      const oldEvents = yield* events;
+      assert.deepStrictEqual(oldEvents, [
+        { event_id: "custom", brings: null, covers: null },
+        { event_id: "evening", brings: "day_done", covers: null },
+        { event_id: "fold", brings: "day_ahead", covers: "checkin-weekly" },
+        { event_id: "plain", brings: "day_ahead", covers: null },
+      ]);
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id = 253`;
+      assert.deepStrictEqual(yield* runKinMigrations(), [[253, "CheckInShape"]]);
+      assert.deepStrictEqual(yield* schedules, before);
+      assert.deepStrictEqual(yield* events, oldEvents);
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("K250 upgrades a K249-shaped database and preserves a promised default", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* sql`DROP TABLE kin_asks`;
       yield* sql`ALTER TABLE kin_messages DROP COLUMN ask_ref_json`;
-      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id = 250`;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 250`;
       yield* sql`INSERT INTO kin_orgs (org_id, name, created_at) VALUES ('tidewater', 'Tidewater Freight', 1)`;
       yield* sql`INSERT INTO kin_questions
         (org_id, question_id, agent_id, person_id, chat_id, kind, question, default_label, safe,
@@ -3059,15 +3155,15 @@ describe("Kin migrations", () => {
           'File it', 1, 1, 2, 2, 'open')`;
       const legacy = sql`SELECT * FROM kin_questions`;
       const before = yield* legacy;
-      assert.deepStrictEqual(yield* runKinMigrations(), [[250, "Asks"]]);
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(250));
       assert.deepStrictEqual(yield* legacy, before);
       assert.isEmpty(yield* sql`SELECT 1 FROM kin_asks`);
       assert.lengthOf(
         yield* sql`SELECT 1 FROM pragma_table_info('kin_messages') WHERE name = 'ask_ref_json'`,
         1,
       );
-      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id = 250`;
-      assert.deepStrictEqual(yield* runKinMigrations(), [[250, "Asks"]]);
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 250`;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(250));
       assert.deepStrictEqual(yield* legacy, before);
     }).pipe(Effect.provide(layer)),
   );

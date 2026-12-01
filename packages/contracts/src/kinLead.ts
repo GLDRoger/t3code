@@ -40,6 +40,9 @@ export const KinEventId = TrimmedNonEmptyString.pipe(Schema.brand("KinEventId"))
 export type KinEventId = typeof KinEventId.Type;
 export const KinWorkerId = TrimmedNonEmptyString.pipe(Schema.brand("KinWorkerId"));
 export type KinWorkerId = typeof KinWorkerId.Type;
+export const KinCheckInBrings = Schema.Literals(["news", "day_ahead", "day_done"]);
+export type KinCheckInBrings = typeof KinCheckInBrings.Type;
+
 export const KinMemoryItemId = TrimmedNonEmptyString.pipe(Schema.brand("KinMemoryItemId"));
 export type KinMemoryItemId = typeof KinMemoryItemId.Type;
 
@@ -991,7 +994,8 @@ export const KinEvent = Schema.Union([
         // The schedule's instruction, the owner's words: what this check-in is for.
         what: Schema.String.check(Schema.isMaxLength(2000)),
         slot: Schema.String.check(Schema.isMaxLength(200)),
-        // The week's figures go on this page: the weekly brief, or the morning one on its day.
+        brings: Schema.optional(KinCheckInBrings),
+        covers: Schema.optional(KinMemoryItemId),
         figures: Schema.optional(Schema.Literal(true)),
         // A scheduled brief's day in the company's zone ("2026-11-19"); `slot` is the host's.
         day: Schema.optional(Schema.String.check(Schema.isMaxLength(10))),
