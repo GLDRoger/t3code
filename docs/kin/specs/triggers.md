@@ -86,7 +86,7 @@ The exported schemas and types are defined in [`kinTriggers.ts`](../../../packag
 
 Each fire has a stable `fireId`: `${triggerId}:${dueAtMs}` for time triggers. `lateByMs` is zero on time; more than 10 minutes late shows "This was due at 9:00". Repository strings are `owner/name`. The watch builds `KinGithubEvent` with `deliveryId` `poll:<key>`, the key that says which trigger it handled.
 
-Defaults: brief 08:30 daily, summary 18:30 Mon–Fri, dream 03:00 daily, full rebuild on Sunday (it replaces that night's dream), owner check Monday 09:00, quiet hours 21:00–08:00. Morning brief and dream days are fixed to daily, and evening summary days are fixed to Mon–Fri; their settings change only the time.
+Check-ins keep the owner's time and days. Only the daily 09:30 Morning check-in starts on. The weekly brief can cover it when both are due if the owner leaves that link in place. The owner can add or remove check-ins on the web, desktop app, or phone, and can ask in chat to pause or resume one. Dream defaults to 03:00 daily, with a full rebuild on Sunday in place of that night's dream.
 
 **Tables (new, Kin migrations):** `kin_triggers` (primary key `(org_id, trigger_id)`), `kin_trigger_fires` (primary key `(org_id, fire_id)`, 30-day retention), `kin_trigger_inbox` (primary key `(org_id, fire_id)`), `kin_webhook_sources`, `kin_trigger_settings`, `kin_deferral_runs`, `kin_ping_ledger`, `kin_dream_runs`, `kin_prepared_briefs`. Every row has `org_id NOT NULL`. TRIG-2 creates the trigger, fire, inbox, source, settings and ping tables; the deferral and dream tasks own their remaining tables.
 

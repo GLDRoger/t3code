@@ -1403,6 +1403,68 @@ it.live(
             'Summarise the open PRs', 1, '{"type":"fixed_time","timeOfDay":"08:00"}', 'project',
             '{}', '{}', 'approval-required', 'plan', 'system', 'server', '2026-11-08T00:00:00.000Z',
             '2026-11-08T00:00:00.000Z', 'never', 0)`;
+        for (const pause of [true, false]) {
+          const pauseRequest = { itemId: scheduled.itemId, sourceEventId: "fixture-event", pause };
+          yield* service.cancel(scope, pauseRequest);
+          assert.deepStrictEqual(
+            yield* sql`SELECT pending_enabled AS enabled, deleted_at AS deleted
+            FROM kin_schedules WHERE org_id = ${orgId} AND schedule_id = ${scheduled.itemId}`,
+            [{ enabled: pause ? 0 : 1, deleted: null }],
+          );
+        }
+        const pauseRefusal =
+          "Only the owner's own message can set up a scheduled task. Ask the owner to say what to run and when.";
+        const pauseInput = {
+          itemId: scheduled.itemId,
+          sourceEventId: "fixture-event",
+          pause: true,
+        };
+        yield* markOutside(outsideTurn, "invented-mail", [mail]);
+        assert.strictEqual(
+          (yield* service.cancel(scope, pauseInput).pipe(Effect.flip)).message,
+          pauseRefusal,
+        );
+        yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = 'fixture-wakeup'`;
+        yield* keySent(`${KEY_SENT_STORED}session:request`);
+        assert.strictEqual(
+          (yield* service.cancel(scope, pauseInput).pipe(Effect.flip)).message,
+          pauseRefusal,
+        );
+        yield* keySent(sent!.clientId);
+        assert.strictEqual(
+          (yield* service
+            .cancel(scope, { ...pauseInput, sourceEventId: "routine-event" })
+            .pipe(Effect.flip)).message,
+          pauseRefusal,
+        );
+        for (const tap of [
+          { _tag: "widget.action", actionId: "tap" },
+          { _tag: "chat.reaction", emoji: "👍" },
+        ]) {
+          yield* sql`UPDATE kin_messages SET kind = ${tap._tag === "widget.action" ? "widget_action" : "text"}
+            WHERE org_id = ${orgId} AND message_id = ${fixtureMessage}`;
+          yield* sql`UPDATE kin_events SET tag = ${tap._tag}, json = ${JSON.stringify({ ...event, ...tap })}
+            WHERE org_id = ${orgId} AND event_id = 'fixture-event'`;
+          assert.strictEqual(
+            (yield* service.cancel(scope, pauseInput).pipe(Effect.flip)).message,
+            pauseRefusal,
+          );
+        }
+        yield* sql`UPDATE kin_events SET tag = 'chat.message', json = ${JSON.stringify(event)}
+          WHERE org_id = ${orgId} AND event_id = 'fixture-event'`;
+        yield* sql`UPDATE kin_schedules SET agent_id = 'another-agent' WHERE org_id = ${orgId}
+          AND schedule_id = ${scheduled.itemId}`;
+        const { pause: _pause, ...cancelInput } = pauseInput;
+        assert.strictEqual(
+          (yield* service.cancel(scope, pauseInput).pipe(Effect.flip)).message,
+          (yield* service.cancel(scope, cancelInput).pipe(Effect.flip)).message,
+        );
+        yield* sql`UPDATE kin_schedules SET agent_id = ${agentId} WHERE org_id = ${orgId}
+          AND schedule_id = ${scheduled.itemId}`;
+        assert.strictEqual(
+          (yield* KinSchedules.readSchedule(sql, orgId, scheduled.itemId))?.pendingEnabled,
+          1,
+        );
         // kin_cancel removes a native schedule through the same owner-only gate, by the title its
         // task had before the cancel removed it.
         const scheduleCancelled = {
@@ -1802,6 +1864,12 @@ it.live(
         yield* sql`UPDATE kin_events SET wakeup_id = 'team-wakeup' WHERE wakeup_id = 'cancel-wakeup'`;
         yield* sql`UPDATE kin_events SET state = 'claimed', wakeup_id = 'team-wakeup' WHERE event_id = 'member-event'`;
         yield* sql`UPDATE kin_chat_members SET left_at = NULL WHERE member_id = 'fixture-member-membership'`;
+        assert.strictEqual(
+          (yield* service
+            .cancel(scope, { ...pauseInput, sourceEventId: "member-event" })
+            .pipe(Effect.flip)).message,
+          pauseRefusal,
+        );
         // The owner kept one back in the turn above; what he said the team could know in chat,
         // and the routine's suggestion, wait for his yes in Memory.
         assert.deepStrictEqual(yield* claims, [

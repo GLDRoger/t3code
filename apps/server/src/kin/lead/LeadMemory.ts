@@ -203,6 +203,9 @@ export const DeferInput = Schema.Struct({
   sourceEventId: TurnEvent,
   replaces: Schema.optional(KinMemoryItemId),
 });
+const SCHEDULE_OWNER_REFUSAL =
+  "Only the owner's own message can set up a scheduled task. Ask the owner to say what to run and when.";
+
 export const ScheduleInput = Schema.Struct({
   itemId: Schema.optional(itemId),
   what: TrimmedNonEmptyString.check(Schema.isMaxLength(8000)),
@@ -225,6 +228,9 @@ export const ScheduleInput = Schema.Struct({
 export const CancelInput = Schema.Struct({
   itemId: KinMemoryItemId,
   sourceEventId: TurnEvent,
+  pause: Schema.optional(Schema.Boolean).annotate({
+    description: "true pauses a recurring task instead of ending it; false resumes it.",
+  }),
 });
 export const LabelInput = Schema.Struct({
   itemIds: Schema.Array(KinMemoryItemId).check(Schema.isMinLength(1), Schema.isMaxLength(50)),
@@ -257,7 +263,7 @@ export const DeferResult = Schema.Struct({
  */
 export const CancelResult = Schema.Struct({
   itemId: KinMemoryItemId,
-  outcome: Schema.Literals(["stopped", "not_armed", "handed_off"]),
+  outcome: Schema.Literals(["stopped", "not_armed", "handed_off", "paused", "resumed"]),
   handedOff: Schema.optional(Schema.Literals(["start", "ask", "ping", "reminder"])),
   title: Schema.optional(Schema.String),
   due: Schema.optional(Schema.String),
@@ -436,7 +442,7 @@ export class LeadMemory extends Context.Service<
       scope: McpInvocationScope,
       input: typeof ScheduleInput.Type,
     ) => Effect.Effect<typeof ItemResult.Type, KinChatError>;
-    /** Cancels an open deferral or scheduled task this lead set up; it stops firing at once. */
+    /** Stops a deferral or stops, pauses or resumes a recurring task. */
     readonly cancel: (
       scope: McpInvocationScope,
       input: typeof CancelInput.Type,
@@ -846,6 +852,32 @@ const make = Effect.gen(function* () {
     const [row] =
       yield* sql`SELECT 1 FROM kin_events WHERE org_id = ${ctx.orgId} AND agent_id = ${ctx.agentId} AND wakeup_id = ${ctx.wakeupId} AND event_id = ${eventId}`;
     if (!row) return yield* missing();
+  });
+  const scheduleByOwner = Effect.fn("LeadMemory.scheduleByOwner")(function* (
+    ctx: Effect.Success<ReturnType<typeof resolve>>,
+    sourceEventId: string,
+    chatId: KinChatId | undefined,
+  ) {
+    yield* checkSource(ctx, sourceEventId);
+    const source = (yield* writerAuthority.resolve(ctx.orgId, ctx.wakeupId)).sources.get(
+      sourceEventId,
+    );
+    const [event] = yield* sql<{ json: string }>`SELECT json FROM kin_events
+            WHERE org_id = ${ctx.orgId} AND wakeup_id = ${ctx.wakeupId}
+              AND event_id = ${sourceEventId} ORDER BY event_id`;
+    const decoded = event === undefined ? undefined : yield* decodeEvent(event.json);
+    if (!source || decoded === undefined) return yield* missing();
+    if (source.trust !== "owner" || decoded._tag !== "chat.message")
+      return yield* invalid(SCHEDULE_OWNER_REFUSAL);
+    const [message] = yield* sql`SELECT 1 FROM kin_messages
+            WHERE org_id = ${ctx.orgId} AND message_id = ${decoded.messageId}
+              AND chat_id = ${decoded.chatId} ORDER BY message_id`;
+    const [chat] =
+      yield* sql`SELECT 1 FROM kin_chats WHERE org_id = ${ctx.orgId} AND chat_id = ${chatId ?? decoded.chatId}`;
+    if (!chat || !message) return yield* missing();
+    const owner = yield* ownerSaid(ctx, sourceEventId);
+    if (owner === undefined) return yield* invalid(SCHEDULE_OWNER_REFUSAL);
+    return owner;
   });
   const reused = (key: string) =>
     invalid(
@@ -1838,32 +1870,7 @@ const make = Effect.gen(function* () {
             );
           if (input.itemId !== undefined && isFeedSchedule(input.itemId))
             return yield* invalid("That id is a feed's. Leave itemId out and Kin picks one.");
-          yield* checkSource(ctx, input.sourceEventId);
-          const source = (yield* writerAuthority.resolve(ctx.orgId, ctx.wakeupId)).sources.get(
-            input.sourceEventId,
-          );
-          // Mirrors kin_defer's provenance, and narrows it: a scheduled run may start work, so
-          // only the owner's own message sets one up, never a tap, reaction, event or member.
-          const [event] = yield* sql<{ json: string }>`SELECT json FROM kin_events
-            WHERE org_id = ${ctx.orgId} AND wakeup_id = ${ctx.wakeupId}
-              AND event_id = ${input.sourceEventId} ORDER BY event_id`;
-          const decoded = event === undefined ? undefined : yield* decodeEvent(event.json);
-          if (!source || decoded === undefined) return yield* missing();
-          if (source.trust !== "owner" || decoded._tag !== "chat.message")
-            return yield* invalid(
-              "Only the owner's own message can set up a scheduled task. Ask the owner to say what to run and when.",
-            );
-          const [message] = yield* sql`SELECT 1 FROM kin_messages
-            WHERE org_id = ${ctx.orgId} AND message_id = ${decoded.messageId}
-              AND chat_id = ${decoded.chatId} ORDER BY message_id`;
-          const [chat] =
-            yield* sql`SELECT 1 FROM kin_chats WHERE org_id = ${ctx.orgId} AND chat_id = ${chatId}`;
-          if (!chat || !message) return yield* missing();
-          const owner = yield* ownerSaid(ctx, input.sourceEventId);
-          if (owner === undefined)
-            return yield* invalid(
-              "Only the owner's own message can set up a scheduled task. Ask the owner to say what to run and when.",
-            );
+          const owner = yield* scheduleByOwner(ctx, input.sourceEventId, chatId);
           const id =
             input.itemId ??
             KinMemoryItemId.make(
@@ -1886,6 +1893,7 @@ const make = Effect.gen(function* () {
                   agentId: ctx.agentId,
                   scheduleId,
                   existing,
+                  expectedAgentId: existing ? ctx.agentId : undefined,
                   chatId,
                   ...(forChat ? { audience: "shared" as const } : {}),
                   sourceEvent: input.sourceEventId,
@@ -1896,6 +1904,7 @@ const make = Effect.gen(function* () {
                   ownerTime: { at: input.at, days },
                   around: input.around ?? (kept !== undefined && kept.looseAt !== null),
                   checkIn: input.checkIn ?? kept?.checkIn === 1,
+                  ...(!existing && kept !== undefined ? { replaces: kept.scheduleId } : {}),
                   now,
                 }),
               ),
@@ -1963,6 +1972,36 @@ const make = Effect.gen(function* () {
         ctx.agentId,
         Effect.gen(function* () {
           const { ctx } = yield* turn(scope);
+          if (input.pause !== undefined) {
+            const pause = input.pause;
+            return yield* sql.withTransaction(
+              Effect.gen(function* () {
+                if (!(yield* outsideToolAllowed(ctx, "kin_schedule", input).pipe(provideSql)))
+                  return yield* invalid(SCHEDULE_OWNER_REFUSAL);
+                const row = yield* KinSchedules.readSchedule(sql, ctx.orgId, input.itemId);
+                yield* scheduleByOwner(ctx, input.sourceEventId, row?.chatId);
+                if (row === undefined)
+                  return yield* invalid("Only recurring tasks can be paused or resumed.");
+                yield* ownSchedule(ctx, row, input.sourceEventId);
+                const task = yield* KinSchedules.readNativeTask(sql, row.taskId);
+                if (task === undefined) return yield* invalid("That schedule is gone.");
+                if (!pause) {
+                  const [live] = yield* sql`SELECT 1 FROM kin_agents
+                  WHERE org_id = ${ctx.orgId} AND agent_id = ${ctx.agentId} AND retired_at IS NULL`;
+                  if (live === undefined)
+                    return yield* invalid("Its agent was removed. Pick another agent first.");
+                }
+                const now = yield* Clock.currentTimeMillis;
+                yield* sql`UPDATE kin_schedules SET pending_enabled = ${pause ? 0 : 1},
+                updated_at = ${now} WHERE task_id = ${row.taskId} AND deleted_at IS NULL`;
+                return {
+                  itemId: input.itemId,
+                  title: task.title,
+                  outcome: pause ? ("paused" as const) : ("resumed" as const),
+                };
+              }),
+            );
+          }
           yield* checkCancel(ctx, input.itemId);
           const schedule = yield* KinSchedules.readSchedule(sql, ctx.orgId, input.itemId);
           if (schedule === undefined) {
