@@ -6,7 +6,7 @@
 
 Kin is a company assistant you talk to in chats. An owner and their team message a few AI agents, one for each part of the business, such as engineering, finance or growth, the way they would message a colleague. The agents keep track of the company's work, money, mail and promises, follow up when something goes quiet, and prepare the next step for a person to confirm.
 
-It is for people running a small company who want to run it from their phone. It is early software that you host yourself and run from source.
+It is for company owners who want to run their company from their phone. It is early software that you host yourself and run from source.
 
 Kin is built on [T3 Code](https://github.com/pingdotgg/t3code#readme), the open-source app for running coding agents, and is a separate project, not affiliated with or endorsed by T3 Code.
 
