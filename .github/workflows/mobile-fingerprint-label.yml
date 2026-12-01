@@ -1,6 +1,6 @@
 name: Mobile Fingerprint Label
 
-# Trusted half of mobile-fingerprint-check.yml. That workflow runs PR code
+# Trusted half of CI's mobile fingerprint check. That job runs PR code
 # (fork PRs included) with a read-only token and records which platforms'
 # fingerprints changed. This one runs from main with a write token and syncs
 # the "📱 Native Change" label. It never checks out or runs PR code.
@@ -10,7 +10,7 @@ name: Mobile Fingerprint Label
 
 on:
   workflow_run:
-    workflows: [Mobile Fingerprint Check]
+    workflows: [CI]
     types: [completed]
 
 permissions:
@@ -19,13 +19,12 @@ permissions:
 jobs:
   label:
     name: Sync native change label
-    # A cancelled run was superseded by a newer push, whose run labels instead.
+    # An artifact can be valid even if an unrelated CI job failed.
     if: >-
-      !startsWith(github.event.workflow_run.head_branch, 'kin/worker/') && (
       github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.conclusion == 'success'
-      )
-    runs-on: ubuntu-24.04
+      github.event.workflow_run.display_title == 'Full checks' &&
+      contains(fromJSON('["success","failure"]'), github.event.workflow_run.conclusion)
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions:
       actions: read
