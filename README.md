@@ -1,110 +1,62 @@
 <p align="center">
-  <a href="https://t3.codes">
-    <img src="./assets/prod/t3-black-web-icon-192x192.png" width="80" height="80" alt="T3 Code logo" />
-  </a>
+  <img src="./branding/assets/assets/prod/t3-black-web-icon-192x192.png" width="80" height="80" alt="Kin's icon: a roof over one ember" />
 </p>
 
-<h1 align="center">T3 Code</h1>
+<h1 align="center">Kin</h1>
 
-> **This fork is building Kin**, AI team leads in chat, on the [`kin`](https://github.com/GLDRoger/t3code/tree/kin) branch. Start with the [handover brief](docs/kin/KT.md).
+Kin is a company assistant you talk to in chats. An owner and their team message a few AI agents, one for each part of the business, such as engineering, finance or growth, the way they would message a colleague. The agents keep track of the company's work, money, mail and promises, follow up when something goes quiet, and prepare the next step for a person to confirm.
 
-<p align="center">The open-source control plane for coding agents.</p>
+It is for people running a small company who want to run it from their phone. It is early software that you host yourself and run from source.
 
-<p align="center">
-  <a href="https://t3.codes/download"><strong>Download</strong></a> ·
-  <a href="https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824">iOS</a> ·
-  <a href="https://play.google.com/store/apps/details?id=com.t3tools.t3code">Android</a> ·
-  <a href="https://app.t3.codes">Web</a> ·
-  <a href="./docs/README.md">Docs</a> ·
-  <a href="https://discord.gg/jn4EGJjrvv">Discord</a>
-</p>
+Kin is built on [T3 Code](https://github.com/pingdotgg/t3code#readme), the open-source app for running coding agents, and is a separate project, not affiliated with or endorsed by T3 Code.
 
-<p align="center">
-  <a href="https://t3.codes">
-    <img src="./.github/readme/hero.webp" width="100%" alt="T3 Code on desktop with a finished Claude thread, next to the phone app asking to approve a command from Codex" />
-  </a>
-</p>
+## What it does today
 
-T3 Code runs the coding agents on your machine and gives them one fast interface. Start a thread at your desk, then approve the next step from your phone.
+- **Chats.** Direct messages with an agent or a person, and group chats where several people and agents talk together. Kin runs in a browser, in a desktop app, and in a phone app.
+- **Waiting on you.** One list of what needs you: an agent's question, with the default it will take and when, mail ready to send, a draft to approve.
+- **Work.** Tasks, projects and milestones, clients and contacts, deals by stage, and docs with their versions.
+- **Money.** Invoices, quotes and receipts as PDFs, bills read from photos or PDFs, bank statements matched row by row, budgets, and what is owed or overdue.
+- **Mail and social posts.** An agent drafts mail, or a week of posts, and nothing goes out until a person confirms it on a card.
+- **Memory and follow-up.** Agents remember the company's rules, decisions and commitments as Markdown files in a private git repository, and each change shows on a card with Undo. They come back to something at a set time and check in on a schedule, such as each morning.
+- **Code.** An agent hands coding work to T3 Code threads running Claude Code or Codex, and follows GitHub reviews and issues. Kin never merges code; a person merges it in GitHub.
+- **Limits.** An owner sets a daily spending limit and can stop every agent at once.
 
-It works with Claude Code, Codex, Cursor, OpenCode, Grok Build, Antigravity, Kiro, Pi, Muse Code, fx, and any [ACP](./docs/user/providers-acp.md) agent. If an agent is set up on your computer, T3 Code can control it.
+## Where it stands
 
-## What you get
+- Early, and changing every day.
+- Self-hosted: one Kin server per company, on a machine you own. The reference setup is an always-on Linux machine.
+- No published releases, installers, or App Store or Google Play listings. Run it from source.
+- Agents run on Claude through Claude Code, signed in to your own plan. Every agent reply is a real model turn and costs money.
 
-- **Your subscriptions.** T3 Code does not resell tokens. It drives the agents you are already signed in to.
-- **Every agent in one place.** Change models in the middle of a thread. Let Claude hand a task to Codex.
-- **Desktop, web, and phone.** One server, and every client shows the same threads. There are apps for iOS and Android.
-- **Remote ready.** Run agents on any machine. Connect over your local network, Tailscale, or [T3 Connect](./docs/user/remote-access.md).
-- **Git built in.** Each thread can work in its own worktree. Review the diff, then commit, push, and open a pull request with one button.
-- **Fast.** Performance is a feature here. We measure it, and we treat a dropped frame as a bug.
-- **Open.** MIT licensed. If you don't like something, fork it.
+## Run it
 
-## Install
+You need [Vite+](https://viteplus.dev/guide/) (`vp`) and [Claude Code](https://claude.com/product/claude-code), signed in. From a checkout of the `kin` branch:
 
-### Desktop app
-
-[Download T3 Code](https://t3.codes/download) for macOS, Windows, or Linux. You can also use a package manager:
-
-| Platform       | Command                                                              |
-| -------------- | -------------------------------------------------------------------- |
-| macOS          | `brew install --cask t3-code`                                        |
-| Windows        | `winget install T3Tools.T3Code` or `scoop install extras/t3code`     |
-| Arch Linux     | `yay -S t3code-bin`                                                  |
-| Nix            | `nix profile add github:NixOS/nixpkgs/nixos-unstable#t3code`         |
-| Debian, Ubuntu | `.deb` from [Releases](https://github.com/pingdotgg/t3code/releases) |
-
-### Command line
-
-This installs the `t3` command. Run `t3` to start the server and open the web app.
-
-```bash
-curl -fsSL https://t3.codes/install.sh | sh
+```sh
+vp i
+KIN_ENABLED=true T3CODE_DEV_SEED=0 vp run dev --home-dir .t3
 ```
 
-On Windows, in PowerShell:
+Open the pairing URL the dev server prints. Then, from another shell, create the first agent, picking a Claude model:
 
-```powershell
-irm https://t3.codes/install.ps1 | iex
+```sh
+KIN_ENABLED=true node apps/server/src/bin.ts kin lead create --base-dir .t3 \
+  --person kin-default-owner --name "Tech lead" \
+  --model claudeAgent:<model>
 ```
 
-To try it once without an install, run `npx t3@latest`.
+[Running Kin locally](docs/kin/KT.md#running-kin-locally) covers memory, test mail accounts and a model-free way to try it. [The Kin host](ops/kin/host/README.md) covers installing Kin on an always-on Linux machine, with updates and backups.
 
-### Phone
+## The repository
 
-Get the app from the [App Store](https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824) or [Google Play](https://play.google.com/store/apps/details?id=com.t3tools.t3code). Then follow [remote access](./docs/user/remote-access.md) to connect it to your computer.
+Kin lives on the `kin` branch. `main` mirrors T3 Code and is never committed to.
 
-### Sign in to an agent
+- [docs/kin/KT.md](docs/kin/KT.md) is the handover brief: what exists, where it lives and how to run it. Start there.
+- [docs/kin/VISION.md](docs/kin/VISION.md) is the end goal, [DESIGN.md](docs/kin/DESIGN.md) the design, [PLAN.md](docs/kin/PLAN.md) the roadmap, and [specs/](docs/kin/specs/) each area as built.
+- Kin's code is in its own files: [apps/server/src/kin/](apps/server/src/kin/) for the server, [apps/web/src/kin/](apps/web/src/kin/) for web and desktop, [apps/mobile/src/features/chats/](apps/mobile/src/features/chats/) for the phone, and `packages/contracts/src/kin*.ts` and [packages/client-runtime/src/kin/](packages/client-runtime/src/kin/) for what they share.
+- The source keeps T3 Code's names so merges from T3 Code stay clean. [scripts/kin-brand.ts](scripts/kin-brand.ts) applies Kin's name, icons and app identities at build time, on a copy. [KIN.md](KIN.md) has the branch, branding and sync rules.
+- [docs/kin/RULES.md](docs/kin/RULES.md) lists the mistakes the checks refuse.
 
-T3 Code needs one agent that is installed and signed in. For example, install [Claude Code](https://claude.com/product/claude-code) and run `claude auth login`, or install [Codex CLI](https://developers.openai.com/codex/cli) and run `codex login`.
+## Licence
 
-[Provider setup](./docs/user/install.md#providers) has the steps for each agent. [Install T3 Code](./docs/user/install.md) covers nightly builds, AppImage, WSL, and NixOS.
-
-## "Wait, what are you selling me?"
-
-Nothing. We built T3 Code because we wanted the best possible development experience with agents. We were inspired by existing solutions like the Codex desktop app, Conductor, Claude Desktop and Cursor Glass, but none met our bar.
-
-We wanted something performant, remote-ready, and truly open. If we ever go the wrong direction, we want you to have everything you need to fork and build the tool that you want.
-
-## Documentation
-
-- [Install and first run](./docs/user/install.md)
-- [Remote access from a phone or another machine](./docs/user/remote-access.md)
-- [Permission modes](./docs/user/permission-modes.md)
-- [Source control](./docs/user/source-control.md)
-- [Connect outside agents over MCP](./docs/user/outside-agents.md)
-- [FAQ](./docs/user/faq.md)
-
-[All docs](./docs/README.md) has the full list.
-
-## Contributing
-
-We have limited review capacity. Small, focused fixes are the most likely to be merged. Features need an approved discussion first.
-
-- Read [CONTRIBUTING.md](./CONTRIBUTING.md) before you report a bug or open a pull request.
-- Put feature requests in [Ideas](https://github.com/pingdotgg/t3code/discussions/categories/ideas).
-- Build from source with the [development runbook](./docs/operations/00_development.md#first-checkout). The [architecture overview](./docs/internals/01_architecture.md) explains how it works.
-- Get help in [Discord](https://discord.gg/jn4EGJjrvv).
-
-## License
-
-[MIT](./LICENSE)
+MIT, as in [LICENSE](LICENSE), which keeps T3 Tools Inc.'s copyright notice from T3 Code.
