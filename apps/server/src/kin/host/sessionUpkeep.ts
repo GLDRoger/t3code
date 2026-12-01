@@ -23,8 +23,6 @@ import { CACHE_LIFETIME_MS, KinCacheSessions } from "./cacheSessions.ts";
 const EVERY_MS = 5 * MINUTE_MS;
 const PING_AT = 50 * MINUTE_MS;
 const LOOKBACK = 14 * DAY_MS;
-// At about 1/12 of a cold Opus turn per hit, three windows cover ordinary pauses for about $0.075.
-const STARTUP_WINDOWS = 3;
 
 const UsageJson = Schema.fromJsonString(PingUsage);
 const encodeUsage = Schema.encodeEffect(UsageJson);
@@ -38,7 +36,8 @@ interface Candidate extends CachePart {
 
 interface Due extends Candidate {
   readonly idleMinutes: number;
-  readonly share: number | null;
+  readonly mode: "history" | "default";
+  readonly expectedPings: number;
   readonly coldRead: number;
 }
 
@@ -72,23 +71,23 @@ const estimate = Effect.fn("KinSessionUpkeep.estimate")(function* (part: Candida
     SELECT w.cache_part AS fingerprint, w.wakeup_id, w.cache_request_started_at AS started,
       w.last_request_at AS last, w.cache_measurement AS usage
     FROM kin_cache_parts p JOIN kin_wakeups w
-      ON w.cache_part = p.fingerprint AND w.org_id = p.org_id AND w.agent_id = p.agent_id
-    WHERE p.org_id = ${part.orgId} AND p.agent_id = ${part.agentId} AND p.seat = ${part.seat}
+      ON w.cache_part = p.fingerprint AND w.org_id = p.org_id
+    WHERE p.org_id = ${part.orgId} AND p.seat = ${part.seat} AND p.model = ${part.model}
       AND w.kind = 'turn' AND w.cache_request_started_at BETWEEN ${cutoff} AND ${now}
       AND w.last_request_at IS NOT NULL`;
-  const [demand] = yield* sql<{ atRisk: number; ended: number }>`
+  const [demand] = yield* sql<{ atRisk: number; ended: number; remaining: number }>`
     WITH turns AS (${turns}), requests AS (
       SELECT started, MAX(last) OVER (
         ORDER BY started, wakeup_id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
       ) AS preceding FROM turns
     )
     SELECT COUNT(CASE WHEN started - preceding >= ${idle} THEN 1 END) AS "atRisk",
-      COUNT(CASE WHEN started - preceding BETWEEN ${idle} AND ${idle + PING_AT} THEN 1 END) AS ended
+      COUNT(CASE WHEN started - preceding BETWEEN ${idle} AND ${idle + PING_AT} THEN 1 END) AS ended,
+      COALESCE(SUM(CASE WHEN started - preceding >= ${idle} THEN
+        CAST(started - preceding - ${idle} + ${PING_AT} - 1 AS INTEGER) / CAST(${PING_AT} AS INTEGER)
+      END), 0) AS remaining
     FROM requests WHERE started > preceding`;
   if (demand === undefined) return undefined;
-  const share = demand.atRisk < 20 ? null : demand.ended / demand.atRisk;
-  // Leave room for the scheduler's jitter; another upkeep action cannot extend these windows.
-  if (share === null && idle >= STARTUP_WINDOWS * CACHE_LIFETIME_MS) return undefined;
   const [paired] = yield* sql<{
     warmRead: number;
     warmCost: number;
@@ -127,6 +126,10 @@ const estimate = Effect.fn("KinSessionUpkeep.estimate")(function* (part: Candida
         };
   if (prices === undefined || prices.rewrite <= 0) return undefined;
   const { rewrite, warmCost, coldRead } = prices;
+  const pingsOnPart = sql`FROM kin_wakeups WHERE cache_part = ${part.fingerprint} AND kind = 'upkeep'`;
+  const recentPings = sql`${pingsOnPart}
+      AND COALESCE(json_extract(carry_json, '$.action'), 'ping') = 'ping'
+      AND cache_request_started_at BETWEEN ${cutoff} AND ${now}`;
   const [measured] = yield* sql<{
     tokens: string | null;
     endedAt: number;
@@ -135,15 +138,10 @@ const estimate = Effect.fn("KinSessionUpkeep.estimate")(function* (part: Candida
     status: "failed" | "completed";
   }>`SELECT tokens_json AS tokens, ended_at AS "endedAt", cache_request_started_at AS "requestAt",
       wakeup_id AS "wakeupId", status
-    FROM kin_wakeups WHERE cache_part = ${part.fingerprint} AND kind = 'upkeep'
-      AND COALESCE(json_extract(carry_json, '$.action'), 'ping') = 'ping'
-      AND status IN ('completed', 'failed') AND cache_request_started_at BETWEEN ${cutoff} AND ${now}
+    ${recentPings} AND status IN ('completed', 'failed')
     ORDER BY cache_request_started_at DESC, wakeup_id DESC LIMIT 1`;
   const sample = Option.getOrUndefined(decodeUsage(measured?.tokens));
-  let price =
-    sample !== undefined && (sample.cost !== null || measured?.status === "completed")
-      ? costUnits(sample)
-      : undefined;
+  let priced = sample !== undefined && (sample.cost !== null || measured?.status === "completed");
   // One opening counts its first message as prefix, so a full miss can cost under `rewrite`.
   const missed = (usage: typeof PingUsage.Type) =>
     costUnits(usage) > rewrite || usage.read <= coldRead;
@@ -160,14 +158,38 @@ const estimate = Effect.fn("KinSessionUpkeep.estimate")(function* (part: Candida
         ? Option.getOrUndefined(decodeUsage(previous.tokens))
         : undefined;
     if (prior !== undefined && missed(prior)) return undefined;
-    price = undefined;
+    priced = false;
   }
   // A lone miss or unpriced failure waits for a newer turn before using the warm-opening estimate.
-  if (price === undefined && measured !== undefined && measured.endedAt >= part.lastTurnAt)
-    return undefined;
-  const ping = price ?? warmCost + 5;
-  return ping <= rewrite && (share === null || share >= ping / rewrite)
-    ? { share, coldRead }
+  if (!priced && measured !== undefined && measured.endedAt >= part.lastTurnAt) return undefined;
+  let ping = warmCost + 5;
+  if (priced) {
+    const recent = yield* sql<{ tokens: string | null }>`SELECT tokens_json AS tokens
+      ${recentPings} AND status = 'completed'
+      ORDER BY cache_request_started_at DESC, wakeup_id DESC LIMIT 3`;
+    let cheapest: number | undefined;
+    for (const { tokens } of recent) {
+      const usage = Option.getOrUndefined(decodeUsage(tokens));
+      if (usage !== undefined) {
+        const cost = costUnits(usage);
+        cheapest = cheapest === undefined ? cost : Math.min(cheapest, cost);
+      }
+    }
+    ping = cheapest ?? ping;
+  }
+  if (ping > rewrite) return undefined;
+  if (demand.atRisk >= 20) {
+    const expectedPings = demand.remaining / demand.atRisk;
+    // Pinging to the end is one bound; one more window can still pay when most gaps end in it.
+    return ping * expectedPings <= rewrite || ping * demand.atRisk <= rewrite * demand.ended
+      ? { mode: "history" as const, expectedPings, coldRead }
+      : undefined;
+  }
+  const [count] = yield* sql<{ pings: number }>`SELECT COUNT(*) AS pings
+    ${pingsOnPart} AND cache_request_started_at > ${part.lastTurnAt}`;
+  const expectedPings = (count?.pings ?? 0) + 1;
+  return ping * expectedPings <= rewrite
+    ? { mode: "default" as const, expectedPings, coldRead }
     : undefined;
 });
 
@@ -224,7 +246,8 @@ export const check = Effect.fn("KinSessionUpkeep.check")(function* (input: {
         action: "skipped",
         fingerprint,
         idleMinutes,
-        share: result.share,
+        mode: result.mode,
+        expectedPings: result.expectedPings,
       });
       continue;
     }
@@ -271,7 +294,8 @@ export const check = Effect.fn("KinSessionUpkeep.check")(function* (input: {
       action: sent.status === "failed" ? "failed" : warmed ? "ping" : "miss",
       fingerprint,
       idleMinutes,
-      share: result.share,
+      mode: result.mode,
+      expectedPings: result.expectedPings,
       tokensRead: sent.usage?.read ?? null,
       tokensWritten: sent.usage?.written ?? null,
       cost: sent.usage?.cost ?? null,
