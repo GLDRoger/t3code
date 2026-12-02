@@ -385,6 +385,8 @@ export function KinComposerAttachmentStrip(props: {
   readonly environmentId: EnvironmentId;
   readonly draftKey: string;
   readonly state: KinComposerAttachmentState;
+  /** Off where the strip sits in a card's own padding. */
+  readonly inset?: boolean;
 }) {
   const { environmentId, state } = props;
   const { resolvedTheme } = useTheme();
@@ -393,7 +395,7 @@ export function KinComposerAttachmentStrip(props: {
 
   if (state.count === 0) return null;
   return (
-    <div className="px-3 pt-3">
+    <div className={props.inset === false ? undefined : "px-3 pt-3"}>
       {state.images.length + state.preparing.length > 0 ? (
         <ComposerAttachmentMediaRow
           images={state.images}

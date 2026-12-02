@@ -1,27 +1,63 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   KIN_ASK_FOR_COPY,
+  kinAskDraftHeld,
+  kinAskDraftHold,
+  kinAskStep,
+  kinAskSubmit,
   type KinAskAddressee,
   type KinAskButtonView,
+  type KinAskDrafts,
   type KinAskFilled,
   type KinAskInputView,
+  type KinAskQuestionDraft,
   type KinAskShowView,
+  type KinAskView,
   type KinAskViewer,
 } from "@t3tools/client-runtime/kin/kinAskBlocks";
-import type { EnvironmentId, KinOrgId, KinPersonId } from "@t3tools/contracts";
+import {
+  KIN_CHOICE_DISMISS_COPY,
+  kinAskHistoryQuestion,
+} from "@t3tools/client-runtime/kin/kinChoicePresentation";
+import {
+  isPendingUserInputOptionSelected,
+  resolvePendingUserInputAnswer,
+  setPendingUserInputCustomAnswer,
+  togglePendingUserInputOptionSelection,
+} from "@t3tools/client-runtime/state/pending-user-input";
+import type {
+  EnvironmentId,
+  KinAskQuestionBlock,
+  KinAskSubmit,
+  KinOrgId,
+  KinPersonId,
+} from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import * as Option from "effect/Option";
-import { FileTextIcon, PaperclipIcon } from "lucide-react";
-import { Fragment, useId, useRef, useState } from "react";
+import { CheckIcon, FileTextIcon, PaperclipIcon } from "lucide-react";
+import { Fragment, useId, useRef, useState, type ReactNode } from "react";
+import { useShallow } from "zustand/react/shallow";
 
 import { useAssetUrls } from "../assets/assetUrls";
-import { Button } from "../components/ui/button";
+import { ComposerAttachInput } from "../components/chat/ComposerAttachmentStrip";
+import { QuestionAnswerHistory } from "../components/chat/QuestionAnswerHistory";
+import { QuestionOptions } from "../components/chat/QuestionOptions";
+import { useOptionDigitKeys } from "../components/chat/useOptionDigitKeys";
+import { Badge } from "../components/ui/badge";
+import { Button, InlineButton } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
 import { Textarea } from "../components/ui/textarea";
-import { startAttachmentUpload, useAttachmentUploadStore } from "../lib/attachmentUploadQueue";
-import { randomUUID } from "../lib/utils";
+import { useComposerDraftStore } from "../composerDraftStore";
+import {
+  releaseDraftAttachment,
+  startAttachmentUpload,
+  useAttachmentUploadStore,
+} from "../lib/attachmentUploadQueue";
+import { cn, randomUUID } from "../lib/utils";
 import { kinClient } from "./kinClient";
+import { KinComposerAttachmentStrip, useKinComposerAttachments } from "./KinComposerAttachments";
+import { kinAttachmentTarget } from "./kinDraft";
 import { useKinOwnerLevelKnown } from "./useKinOwnerLevel";
 
 const KIN_ASK_WEB_COPY = {
@@ -404,5 +440,463 @@ export function KinAskButtons(props: {
         ))}
       </div>
     </div>
+  );
+}
+
+const KIN_ASK_RICH_COPY = {
+  preview: "Preview",
+  hidePreview: "Hide preview",
+  more: (count: number) => `${count} more`,
+  none: "None of these",
+  optional: "Optional",
+  of: (position: number, total: number) => `${position} of ${total}`,
+  next: "Next",
+  back: "Back",
+  change: "Change",
+  changeName: (question: string) => `Change your answer to ${question}`,
+  somethingElse: "Something else",
+  reason: "Why this one?",
+  addFiles: "Add files",
+  tooManyFiles: "Too many files.",
+  sendPicked: (count: number) => `Send ${count} picked`,
+  sendNone: "Send: none of these",
+  unsent: "Your answers weren't sent.",
+} as const;
+
+export const KIN_ASK_UNSENT = KIN_ASK_RICH_COPY.unsent;
+
+type KinAskBlocksView = Extract<KinAskView, { kind: "blocks" }>;
+
+export const kinAskQuestions = (view: KinAskBlocksView) =>
+  view.ask.flatMap((input) => (input.kind === "question" ? [input.question] : []));
+
+/** Where one question's files wait before Send: a composer draft of their own. */
+const kinAskFilesKey = (cardId: string, questionId: string) => `ask:${cardId}:${questionId}`;
+
+/**
+ * Empties the files waiting on a card's questions. Files that never went are released; after a
+ * send the answer owns them, so they are only let go of here.
+ */
+export function clearKinAskFiles(
+  cardId: string,
+  questionIds: ReadonlyArray<string>,
+  release: boolean,
+): void {
+  const store = useComposerDraftStore.getState();
+  for (const questionId of questionIds) {
+    const target = kinAttachmentTarget(kinAskFilesKey(cardId, questionId));
+    const draft = store.getComposerDraft(target);
+    if (draft === null) continue;
+    if (release)
+      for (const attachment of [...draft.images, ...draft.files])
+        releaseDraftAttachment(attachment);
+    store.clearComposerContent(target);
+  }
+}
+
+/** How many files wait on a card's questions. */
+export function kinAskFileCount(cardId: string, questionIds: ReadonlyArray<string>): number {
+  const store = useComposerDraftStore.getState();
+  return questionIds.reduce((count, questionId) => {
+    const draft = store.getComposerDraft(kinAttachmentTarget(kinAskFilesKey(cardId, questionId)));
+    return count + (draft === null ? 0 : draft.images.length + draft.files.length);
+  }, 0);
+}
+
+/** Each question's uploaded file ids, and whether any is still on its way. */
+function useKinAskFiles(cardId: string, questions: ReadonlyArray<KinAskQuestionBlock>) {
+  const drafts = useComposerDraftStore(
+    useShallow((state) =>
+      questions.map((question) =>
+        state.getComposerDraft(kinAttachmentTarget(kinAskFilesKey(cardId, question.id))),
+      ),
+    ),
+  );
+  const uploads = useAttachmentUploadStore((state) => state.uploadsByImageId);
+  return new Map(
+    questions.map((question, index) => {
+      const draft = drafts[index];
+      const held = draft == null ? [] : [...draft.images, ...draft.files];
+      const files = held.flatMap((attachment) => {
+        const upload = uploads[attachment.id];
+        const id =
+          upload?.status === "ready"
+            ? upload.attachmentId
+            : attachment.type === "file"
+              ? attachment.uploadedAttachmentId
+              : undefined;
+        return id === undefined ? [] : [id];
+      });
+      return [question.id, { files, uploading: files.length < held.length }] as const;
+    }),
+  );
+}
+
+/**
+ * A card that asks questions: one at a time, the answered ones folded above with Change, then
+ * one Send for every answer. Picks, words, reasons and the step are held across a re-read.
+ */
+export function KinAskQuestionCard(props: {
+  readonly view: KinAskBlocksView;
+  readonly title: string;
+  /** What the card shows under its title. */
+  readonly show: ReactNode;
+  readonly cardId: string;
+  readonly draftKey: string;
+  readonly environmentId: EnvironmentId;
+  readonly pending: string | null;
+  readonly notice: ReactNode;
+  readonly onDismiss: (() => void) | null;
+  readonly onSubmit: (button: KinAskButtonView, submit: KinAskSubmit) => void;
+}) {
+  const { view, pending } = props;
+  const questions = kinAskQuestions(view);
+  const [drafts, setDrafts] = useState<KinAskDrafts>(() => kinAskDraftHeld(props.draftKey) ?? {});
+  const change = (next: KinAskDrafts) => {
+    setDrafts(next);
+    kinAskDraftHold(props.draftKey, next);
+  };
+  const files = useKinAskFiles(props.cardId, questions);
+  const full: KinAskDrafts = {
+    ...drafts,
+    questions: Object.fromEntries(
+      questions.map((question) => [
+        question.id,
+        { ...drafts.questions?.[question.id], ...files.get(question.id) },
+      ]),
+    ),
+  };
+  const step = kinAskStep(view, full);
+  const scope = useRef<HTMLDivElement>(null);
+  const reasonId = useId();
+  const busy = pending !== null || !view.mayTap;
+  const current = step?.current;
+  const draft = current === undefined ? undefined : drafts.questions?.[current.id];
+  const setDraft = (patch: KinAskQuestionDraft) => {
+    if (current === undefined) return;
+    change({ ...drafts, questions: { ...drafts.questions, [current.id]: { ...draft, ...patch } } });
+  };
+  const pick = (optionValue: string) => {
+    if (current === undefined || busy) return;
+    setDraft({
+      answer: togglePendingUserInputOptionSelection(current, draft?.answer, optionValue),
+    });
+  };
+  const answer =
+    current === undefined ? null : resolvePendingUserInputAnswer(current, draft?.answer);
+  const offersNone = current?.multiSelect === true && !current.required;
+  const pickNone = () => {
+    if (!busy) setDraft({ answer: {} });
+  };
+  useOptionDigitKeys({
+    enabled: current !== undefined && current.options.length > 0 && !busy,
+    optionCount: current?.options.length ?? 0,
+    onSelect: (index) => {
+      const option = current?.options[index];
+      if (option !== undefined) pick(option.value);
+    },
+    onZero: offersNone ? pickNone : undefined,
+    scope,
+  });
+  if (step === null || current === undefined) return null;
+
+  const submitButton = view.buttons.find((button) => button.does === "submit") ?? null;
+  const check =
+    step.action === "send" && submitButton !== null
+      ? kinAskSubmit(view, submitButton.id, {}, full)
+      : null;
+  const problem =
+    step.action === "next" ? step.problem : check?.ok === false ? check.problem : null;
+  const mainLabel =
+    step.action === "next"
+      ? KIN_ASK_RICH_COPY.next
+      : step.total === 1 && current.multiSelect && Array.isArray(answer)
+        ? answer.length === 0
+          ? KIN_ASK_RICH_COPY.sendNone
+          : KIN_ASK_RICH_COPY.sendPicked(answer.length)
+        : (submitButton?.label ?? KIN_ASK_RICH_COPY.next);
+  const mainDisabled =
+    busy ||
+    (step.action === "next"
+      ? step.problem !== null
+      : submitButton === null || !submitButton.mayTap || check?.ok !== true);
+  const main = () => {
+    if (mainDisabled) return;
+    if (step.action === "next") change({ ...drafts, step: step.index + 1 });
+    else if (submitButton !== null && check?.ok === true)
+      props.onSubmit(submitButton, check.submit);
+  };
+  const askedApart = step.total > 1 || current.question !== props.title;
+  // A several-pick card's None row already says it may be left empty.
+  const optional =
+    current.required || offersNone ? null : (
+      <Badge variant="outline">{KIN_ASK_RICH_COPY.optional}</Badge>
+    );
+
+  return (
+    <div ref={scope} className="flex flex-col gap-2">
+      <div className="flex items-start gap-3">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+          <p className="font-medium text-foreground">{props.title}</p>
+          {askedApart ? null : optional}
+        </div>
+        {step.total > 1 ? (
+          <p className="shrink-0 pt-0.5 text-xs text-muted-foreground tabular-nums">
+            {KIN_ASK_RICH_COPY.of(step.position, step.total)}
+          </p>
+        ) : null}
+      </div>
+      {props.show}
+      {step.folds.slice(0, step.index).map((fold, index) => {
+        const question = questions[index]!;
+        return (
+          <div
+            key={fold.questionId}
+            className="flex items-baseline gap-2 border-b border-border pb-1.5 text-xs"
+          >
+            <span className="min-w-0 shrink text-muted-foreground">{question.question}</span>
+            <span className="min-w-0 flex-1 truncate font-medium text-foreground">{fold.text}</span>
+            <InlineButton
+              aria-label={KIN_ASK_RICH_COPY.changeName(question.question)}
+              disabled={busy}
+              onClick={() => change({ ...drafts, step: index })}
+            >
+              {KIN_ASK_RICH_COPY.change}
+            </InlineButton>
+          </div>
+        );
+      })}
+      {askedApart ? (
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <p className="text-foreground">{current.question}</p>
+          {optional}
+        </div>
+      ) : null}
+      {current.options.length === 0 ? null : (
+        <div className="-ms-2 sm:-ms-1.5">
+          <QuestionOptions
+            key={current.id}
+            question={current}
+            selected={current.options.map((option) =>
+              isPendingUserInputOptionSelected(current, draft?.answer, option.value),
+            )}
+            disabled={busy}
+            textAlign="text-start"
+            cwd={undefined}
+            onSelect={pick}
+            foldPreviews={{ show: KIN_ASK_RICH_COPY.preview, hide: KIN_ASK_RICH_COPY.hidePreview }}
+            foldRows={current.multiSelect ? { after: 4, more: KIN_ASK_RICH_COPY.more } : undefined}
+            noneRow={
+              offersNone
+                ? {
+                    label: KIN_ASK_RICH_COPY.none,
+                    selected: Array.isArray(answer) && answer.length === 0,
+                    onSelect: pickNone,
+                  }
+                : undefined
+            }
+          />
+        </div>
+      )}
+      {current.allowCustomAnswer ? (
+        <Textarea
+          key={`${current.id}:words`}
+          aria-label={
+            current.options.length === 0 ? current.question : KIN_ASK_RICH_COPY.somethingElse
+          }
+          placeholder={current.options.length === 0 ? undefined : KIN_ASK_RICH_COPY.somethingElse}
+          value={draft?.answer?.customAnswer ?? ""}
+          disabled={busy}
+          onChange={(event) =>
+            setDraft({
+              answer: setPendingUserInputCustomAnswer(
+                current,
+                draft?.answer,
+                event.currentTarget.value,
+              ),
+            })
+          }
+        />
+      ) : null}
+      {step.needsReason ? (
+        <div className="flex flex-col gap-1">
+          <Label htmlFor={reasonId}>{KIN_ASK_RICH_COPY.reason}</Label>
+          <Textarea
+            id={reasonId}
+            value={draft?.reason ?? ""}
+            disabled={busy}
+            onChange={(event) => setDraft({ reason: event.currentTarget.value })}
+          />
+        </div>
+      ) : null}
+      {current.files === undefined ? null : (
+        <KinAskQuestionFiles
+          key={current.id}
+          filesKey={kinAskFilesKey(props.cardId, current.id)}
+          cap={current.files}
+          environmentId={props.environmentId}
+          disabled={busy}
+        />
+      )}
+      {props.notice}
+      {problem === null || problem.kind === "required-question" ? null : (
+        <p role="status" className="text-xs text-muted-foreground">
+          {problem.message}
+        </p>
+      )}
+      {/* Narrow: the status and Dismiss on one line, then the main button and Back full width. */}
+      <div className="flex flex-col gap-1.5 pt-1 sm:flex-row sm:items-center sm:gap-2">
+        <div className="flex items-center gap-2 sm:contents">
+          <p className="min-w-0 flex-1 text-xs text-muted-foreground">{view.status}</p>
+          {props.onDismiss === null ? null : (
+            <Button
+              variant="ghost-muted"
+              size="xs"
+              aria-label={KIN_CHOICE_DISMISS_COPY.dismissName}
+              disabled={pending !== null}
+              onClick={props.onDismiss}
+            >
+              {KIN_CHOICE_DISMISS_COPY.dismiss}
+            </Button>
+          )}
+        </div>
+        <div className="flex flex-col sm:order-2">
+          <Button
+            size="sm"
+            aria-busy={submitButton !== null && pending === submitButton.id}
+            disabled={mainDisabled}
+            onClick={main}
+          >
+            {mainLabel}
+          </Button>
+        </div>
+        {step.index === 0 ? null : (
+          <div className="flex flex-col sm:order-1">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={busy}
+              onClick={() => change({ ...drafts, step: step.index - 1 })}
+            >
+              {KIN_ASK_RICH_COPY.back}
+            </Button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** One question's files: the composer's strip, Add files, and its cap. */
+function KinAskQuestionFiles(props: {
+  readonly filesKey: string;
+  readonly cap: number;
+  readonly environmentId: EnvironmentId;
+  readonly disabled: boolean;
+}) {
+  const state = useKinComposerAttachments({
+    environmentId: props.environmentId,
+    draftKey: props.filesKey,
+  });
+  const picker = useRef<HTMLInputElement>(null);
+  const [overCap, setOverCap] = useState(false);
+  const room = Math.max(0, props.cap - state.count);
+  const add = (chosen: File[]) => {
+    setOverCap(chosen.length > room);
+    return state.add(chosen.slice(0, room));
+  };
+  const refusal = overCap && room === 0 ? KIN_ASK_RICH_COPY.tooManyFiles : state.refusal;
+  return (
+    <div className="flex flex-col gap-1.5">
+      <KinComposerAttachmentStrip
+        environmentId={props.environmentId}
+        draftKey={props.filesKey}
+        state={state}
+        inset={false}
+      />
+      <div className="flex flex-wrap items-center gap-2">
+        <ComposerAttachInput ref={picker} addComposerAttachments={add} focusComposer={noop} />
+        {room === 0 || !state.canAttach ? null : (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={props.disabled}
+            onClick={() => picker.current?.click()}
+          >
+            <PaperclipIcon />
+            {KIN_ASK_RICH_COPY.addFiles}
+          </Button>
+        )}
+        {refusal === null ? null : (
+          <p role="alert" className="text-xs text-destructive-foreground">
+            {refusal}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+const noop = () => {};
+
+/**
+ * An answered rich ask as one quiet line: who answered, what, and the answers in short. A press
+ * folds open every question with its answer and files, in place.
+ */
+export function KinAskAnsweredLine(props: {
+  readonly view: KinAskBlocksView;
+  readonly title: string;
+  /** "You answered: Taxi, Hotel · Yes · 2 files", from `kinAskEnded`. */
+  readonly outcome: string;
+  readonly environmentId: EnvironmentId;
+}) {
+  const [open, setOpen] = useState(false);
+  const { reply } = props.view;
+  const split = props.outcome.match(/^(.*? answered)(?:: (.*)|\.)$/);
+  const line =
+    split === null ? (
+      props.outcome
+    ) : (
+      <>
+        {split[1]} <span className="font-medium text-foreground">{props.title}</span>
+        {split[2] === undefined ? "." : `: ${split[2]}`}
+      </>
+    );
+  const body = (
+    <>
+      <CheckIcon aria-hidden className="mt-0.5 size-3.5 shrink-0 text-success-foreground" />
+      <span className="min-w-0 flex-1 truncate">{line}</span>
+    </>
+  );
+  const row =
+    "flex w-full items-start gap-2 rounded-md px-1 py-1 text-start text-xs text-muted-foreground";
+  return (
+    <section aria-label={`${props.title}. ${props.outcome}`}>
+      {reply === undefined ? (
+        <p className={row}>{body}</p>
+      ) : (
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen((was) => !was)}
+          className={cn(
+            row,
+            "outline-none hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+            open && "bg-muted/40",
+          )}
+        >
+          {body}
+        </button>
+      )}
+      {open && reply !== undefined ? (
+        <div className="pb-1">
+          <QuestionAnswerHistory
+            environmentId={props.environmentId}
+            answer={reply}
+            questions={kinAskQuestions(props.view).map(kinAskHistoryQuestion)}
+          />
+        </div>
+      ) : null}
+    </section>
   );
 }

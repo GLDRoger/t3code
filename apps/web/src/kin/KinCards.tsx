@@ -70,7 +70,12 @@ import {
   type KinSendEditing,
 } from "@t3tools/client-runtime/kin/kinChoicePresentation";
 import {
+  kinAskDraftEnded,
+  kinAskDraftHeld,
+  kinAskDraftKey,
+  kinAskDraftUnsent,
   kinAskEnded,
+  kinAskSubmitTapInput,
   kinAskTapInput,
   kinAskWidgetView,
   type KinAskButtonView,
@@ -118,6 +123,7 @@ import {
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   type EnvironmentId,
+  type KinAskSubmit,
   type KinPersonId,
   KinRecordKey,
   type KinSendTry,
@@ -152,10 +158,16 @@ import { useAssetUrls } from "../assets/assetUrls";
 import { AttachmentImage } from "../components/media/AttachmentImage";
 import { environmentCatalog } from "../connection/catalog";
 import {
+  clearKinAskFiles,
+  KIN_ASK_UNSENT,
+  KinAskAnsweredLine,
   KinAskButtons,
   KinAskFor,
+  kinAskFileCount,
   KinAskInputs,
+  KinAskQuestionCard,
   KinAskShows,
+  kinAskQuestions,
   useKinAskViewer,
 } from "./KinAskBlocks";
 import { KinConfirm } from "./KinConfirm";
@@ -758,6 +770,35 @@ function KinChoiceCard(props: {
   const [ticked, setTicked] = useState<KinSendTry | null>(null);
   const status = visibleKinCardStatus(lastStatus, choice.revision);
   const phase = kinChoicePhase(choice, nowMs);
+  // A card that asks questions holds its answers until they go or the ask ends.
+  const questionIds = blocks === null ? [] : kinAskQuestions(blocks).map((question) => question.id);
+  const rich = questionIds.length > 0;
+  const askDraftKey = kinAskDraftKey(
+    environmentId,
+    choice.orgId,
+    props.viewerPersonId,
+    choice.widgetId,
+  );
+  const askOver = rich && phase !== "open";
+  const questionList = questionIds.join("\n");
+  // What was left unsent is read once, as the ask ends, before the effect below lets go of it.
+  const [askEnd, setAskEnd] = useState<{ readonly key: string; readonly unsent: boolean } | null>(
+    null,
+  );
+  if (askOver && askEnd?.key !== askDraftKey)
+    setAskEnd({
+      key: askDraftKey,
+      unsent:
+        kinAskDraftUnsent(kinAskDraftHeld(askDraftKey)) ||
+        kinAskFileCount(choice.widgetId, questionIds) > 0,
+    });
+  const unsent = askOver && askEnd?.key === askDraftKey && askEnd.unsent;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- an ended ask lets go of its held answers and unsent uploads, which live outside React.
+  useEffect(() => {
+    if (!askOver) return;
+    kinAskDraftEnded(askDraftKey);
+    clearKinAskFiles(choice.widgetId, questionList.split("\n"), true);
+  }, [askOver, askDraftKey, choice.widgetId, questionList]);
   const sentOption =
     status?.holding === true
       ? choice.options.find((option) => option.id === lastStatus?.optionId)
@@ -843,6 +884,8 @@ function KinChoiceCard(props: {
   const tapAsk = async (
     view: Extract<KinAskView, { kind: "blocks" }>,
     button: KinAskButtonView,
+    /** A question card's answers, already checked. */
+    submit?: KinAskSubmit,
   ) => {
     if (button.does !== "submit") {
       await press(button.id);
@@ -854,13 +897,15 @@ function KinChoiceCard(props: {
     const outcome = await createKinCardActions<KinChoiceCardView, string>({
       newId: randomUUID,
       toInput: (card, buttonId, id) =>
-        kinAskTapInput(
-          card,
-          view,
-          view.buttons.find((one) => one.id === buttonId) ?? button,
-          filled,
-          id,
-        ),
+        submit !== undefined
+          ? kinAskSubmitTapInput(card, submit, id)
+          : kinAskTapInput(
+              card,
+              view,
+              view.buttons.find((one) => one.id === buttonId) ?? button,
+              filled,
+              id,
+            ),
       failureNotice: kinChoiceFailureNotice,
       post: async (input) => {
         const result = await post({ environmentId, input });
@@ -874,6 +919,10 @@ function KinChoiceCard(props: {
     });
     if (outcome.status === "ignored") return;
     setPending(null);
+    if (submit !== undefined && outcome.status !== "failed") {
+      kinAskDraftEnded(askDraftKey);
+      clearKinAskFiles(choice.widgetId, questionIds, false);
+    }
     setLastStatus(
       outcome.status === "failed"
         ? {
@@ -937,6 +986,29 @@ function KinChoiceCard(props: {
           closedLine: kinChoiceClosedLine(choice, props.viewerPersonId, new Date(nowMs)),
         })
       : null;
+  if (
+    ended !== null &&
+    blocks !== null &&
+    rich &&
+    answered !== null &&
+    blocks.answerWords === null &&
+    choice.outcome?.refused !== true
+  )
+    return (
+      <div className="flex flex-col gap-1">
+        <KinAskAnsweredLine
+          view={blocks}
+          title={ended.question}
+          // Until the host's answer arrives, the tap's own line names a button, not the answers.
+          outcome={blocks.reply === undefined ? "You answered." : ended.outcome}
+          environmentId={environmentId}
+        />
+        {props.ask?.told == null ? null : (
+          <p className="px-1 text-xs text-muted-foreground">{props.ask.told}</p>
+        )}
+        {undoBlock}
+      </div>
+    );
   if (ended !== null)
     return (
       <CardFrame label={kinSentences([ended.question, ended.outcome])}>
@@ -952,6 +1024,9 @@ function KinChoiceCard(props: {
             />
           )}
         </div>
+        {unsent && phase === "expired" ? (
+          <p className="text-xs text-muted-foreground">{KIN_ASK_UNSENT}</p>
+        ) : null}
         {props.ask?.told == null ? null : (
           <p className="text-xs text-muted-foreground">{props.ask.told}</p>
         )}
@@ -981,6 +1056,43 @@ function KinChoiceCard(props: {
         </div>
         <CardNotice notice={status?.notice} />
       </section>
+    );
+
+  if (
+    rich &&
+    blocks !== null &&
+    phase === "open" &&
+    answered === null &&
+    canAct &&
+    status?.behind !== true
+  )
+    return (
+      <CardFrame label={kinChoiceAccessibilityLabel(choice, null, edited)}>
+        <KinAskFor
+          addressedTo={blocks.addressedTo}
+          environmentId={environmentId}
+          orgId={choice.orgId}
+          viewerPersonId={props.viewerPersonId}
+        />
+        {choice.askedBy === null ? null : (
+          <p className="text-xs text-muted-foreground">{choice.askedBy}</p>
+        )}
+        <KinAskQuestionCard
+          view={blocks}
+          title={choice.question}
+          show={<KinAskShows show={blocks.show} environmentId={environmentId} />}
+          cardId={choice.widgetId}
+          draftKey={askDraftKey}
+          environmentId={environmentId}
+          pending={pending}
+          notice={<CardNotice notice={status?.notice} />}
+          onDismiss={dismissible ? () => void dismiss() : null}
+          onSubmit={(button, submit) => void tapAsk(blocks, button, submit)}
+        />
+        {props.ask?.told == null ? null : (
+          <p className="text-xs text-muted-foreground">{props.ask.told}</p>
+        )}
+      </CardFrame>
     );
 
   return (

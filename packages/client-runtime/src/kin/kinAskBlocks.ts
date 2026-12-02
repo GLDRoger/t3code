@@ -420,19 +420,21 @@ export function kinAskDraftHold(key: string, drafts: KinAskDrafts): void {
   heldDrafts.set(key, { ...drafts, questions });
 }
 
+/** Whether held answers carry anything the person chose, typed or uploaded. */
+export const kinAskDraftUnsent = (drafts: KinAskDrafts | undefined) =>
+  Object.values(drafts?.questions ?? {}).some((draft) =>
+    Boolean(
+      draft?.answer?.selectedOptionValues?.length ||
+      draft?.answer?.customAnswer?.trim() ||
+      draft?.reason?.trim() ||
+      draft?.files?.length,
+    ),
+  );
+
 export function kinAskDraftEnded(key: string): { readonly unsent: boolean } {
   const drafts = heldDrafts.get(key);
   heldDrafts.delete(key);
-  return {
-    unsent: Object.values(drafts?.questions ?? {}).some((draft) =>
-      Boolean(
-        draft?.answer?.selectedOptionValues?.length ||
-        draft?.answer?.customAnswer?.trim() ||
-        draft?.reason?.trim() ||
-        draft?.files?.length,
-      ),
-    ),
-  };
+  return { unsent: kinAskDraftUnsent(drafts) };
 }
 
 const draftFor = (drafts: KinAskDrafts, question: KinAskQuestionBlock) =>
