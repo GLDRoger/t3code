@@ -111,6 +111,7 @@ import {
   teamVisible,
 } from "./teamView.ts";
 import { WEEK_MS } from "../durations.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 
 /**
  * What people's clients read and do in Work. The owner reads and does everything; a teammate
@@ -119,7 +120,7 @@ import { WEEK_MS } from "../durations.ts";
 
 export const ownerOnly = new KinChatError({
   reason: "not_allowed",
-  message: "Only the owner or a co-owner can do that in Work.",
+  message: REFUSAL_WORDS.ownerOnlyWork,
 });
 
 const notTheirProject = new KinChatError({

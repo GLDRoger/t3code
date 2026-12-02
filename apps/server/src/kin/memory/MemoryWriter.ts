@@ -68,6 +68,7 @@ import { retireLabels } from "./sensitivity.ts";
 import * as MemoryLander from "./MemoryLander.ts";
 import { MemoryPullRequests } from "./MemoryPullRequests.ts";
 import { asPersonWaits } from "../triggers/deferralGithub.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import {
   memoryWriteFailure,
   observeMemoryWrite,
@@ -1024,7 +1025,7 @@ const make = Effect.gen(function* () {
       change.label !== "share"
     )
       return yield* new MemoryWriteRejected({
-        reason: "Only the owner lets the team know an item",
+        reason: REFUSAL_WORDS.shareItem,
       });
     const superseded =
       change.supersedes === undefined

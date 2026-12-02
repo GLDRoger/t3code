@@ -13,6 +13,7 @@ import type { ApplyPlan, CardDraw, PaymentPlan, PaymentTerms } from "../../widge
 import { KinRecords, type Writer } from "../KinRecords.ts";
 import { formatMoney } from "../money.ts";
 import { backed, receiptsList, setAgainst } from "../../gendocs/receipts.ts";
+import { REFUSAL_WORDS } from "../../refusalWords.ts";
 import { invoiceCandidates } from "./statementReview.ts";
 import {
   byKey,
@@ -42,7 +43,6 @@ import {
  */
 
 const refuse = (message: string) => new KinChatError({ reason: "invalid_state", message });
-export const PAYMENT_TAP_REFUSAL = "Only the owner or a co-owner confirms money received.";
 export const paymentChanged = (bankKey: string, invoiceKey?: string): KinChoiceOutcome => ({
   title: "Nothing was done",
   text: `${invoiceKey === undefined ? bankKey : `${bankKey} or ${invoiceKey}`} changed since this was offered, so nothing was done.`,
@@ -451,7 +451,7 @@ export const recordPayment = Effect.fn("KinCreditPayment.record")(
     if (plan.splits !== undefined) {
       const client = plan.client;
       if (typeof client !== "object" || client === null || writer.actor._tag !== "person")
-        return yield* refuse(PAYMENT_TAP_REFUSAL);
+        return yield* refuse(REFUSAL_WORDS.confirmPayment);
       const invoices = yield* invoiceCandidates(orgId, undefined);
       if (
         plan.splits.some(
@@ -553,7 +553,7 @@ export const recordPayment = Effect.fn("KinCreditPayment.record")(
       label: plan.key,
     });
     if (choice?.kind === "same") {
-      if (writer.actor._tag !== "person") return yield* refuse(PAYMENT_TAP_REFUSAL);
+      if (writer.actor._tag !== "person") return yield* refuse(REFUSAL_WORDS.confirmPayment);
       yield* resolveInvoiceChoice(
         orgId,
         match.credit,

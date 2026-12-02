@@ -220,6 +220,7 @@ import { KinGitHubLogin } from "./GitHubLogin.ts";
 import { textLocale } from "../work/companyProfile.ts";
 import { ownerZone } from "../work/recordRows.ts";
 import { iso } from "../dayText.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 
 export const SHARED_CONNECTIONS =
   "I don't use the company's connected services in chats with other people.";
@@ -357,7 +358,7 @@ const readAccount = (row: ConnectionRow) => ({
 const fail = (reason: KinChatError["reason"], message: string) =>
   new KinChatError({ reason, message });
 const notFound = fail("not_found", "Avalon Flow couldn't find that connection.");
-const notOwner = fail("not_allowed", "Only the owner or a co-owner manages connections.");
+const notOwner = fail("not_allowed", REFUSAL_WORDS.manageConnections);
 const isChatError = Schema.is(KinChatError);
 const isGatewayError = Schema.is(KinGatewayError);
 const unavailable = fail("unavailable", "Avalon Flow is unavailable.");
@@ -4994,7 +4995,7 @@ const make = Effect.gen(function* () {
         if (widget === undefined)
           return yield* fail("not_found", "Avalon Flow couldn't find that card.");
         if (widget.revision !== input.revision)
-          return yield* cardChanged("This card changed or was answered. Look at it again.");
+          return yield* cardChanged(REFUSAL_WORDS.cardChanged);
         // What the Confirm below refuses, refused before any card moves. An ask's card waits on
         // the owners, which the Confirm itself checks.
         if (
@@ -5231,7 +5232,7 @@ const make = Effect.gen(function* () {
         if (widget === undefined)
           return yield* fail("not_found", "Avalon Flow couldn't find that card.");
         if (widget.revision !== input.revision)
-          return yield* cardChanged("This card changed or was answered. Look at it again.");
+          return yield* cardChanged(REFUSAL_WORDS.cardChanged);
         // An ask's card waits on the owners: whoever may Confirm it may change its words.
         const asked = yield* askOnCard(input.orgId, input.widgetId);
         if (
@@ -5565,9 +5566,7 @@ const make = Effect.gen(function* () {
             : yield* confirmRefusal(orgId, mailbox, row.decidedBy, prepared).pipe(provideSql);
         if (refused !== null)
           return yield* stop(
-            mailbox?.personId != null
-              ? OWN_CONFIRM_ONLY
-              : "Only the owner or a co-owner confirms what Avalon Flow sends, so nothing was sent.",
+            mailbox?.personId != null ? OWN_CONFIRM_ONLY : REFUSAL_WORDS.confirmSend,
             false,
           );
         if (

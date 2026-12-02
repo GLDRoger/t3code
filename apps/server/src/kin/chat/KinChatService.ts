@@ -172,6 +172,7 @@ import * as Reach from "../lead/Reach.ts";
 import { ownerLevel, ownerLevelSql, ownsAgent } from "../people/KinAccess.ts";
 import { HELD_ID } from "../triggers/heldDelivery.ts";
 import { holdFor, relayWakeup } from "../triggers/quietHold.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { arrivalNoteId, isDismissedArrival } from "./arrivalNotes.ts";
 import { keySentSql } from "./keySent.ts";
 import { memberReads, visibleToPeople } from "./sharing.ts";
@@ -1809,7 +1810,7 @@ const make = Effect.gen(function* () {
     if (widget.revision !== request.revision)
       return yield* new KinChatError({
         reason: "widget_changed",
-        message: "This card changed or was answered. Look at it again.",
+        message: REFUSAL_WORDS.cardChanged,
       });
     if (widget.closedAt !== null) {
       if (choice !== null)
@@ -2061,7 +2062,7 @@ const make = Effect.gen(function* () {
     if (widget.revision !== request.revision)
       return yield* new KinChatError({
         reason: "widget_changed",
-        message: "This card changed or was answered. Look at it again.",
+        message: REFUSAL_WORDS.cardChanged,
       });
     const sealed = yield* CardPlans.planFor({
       orgId: identity.orgId,
@@ -2470,7 +2471,7 @@ const make = Effect.gen(function* () {
     if (widget.revision !== request.revision)
       return yield* new KinChatError({
         reason: "widget_changed",
-        message: "This card changed or was answered. Look at it again.",
+        message: REFUSAL_WORDS.cardChanged,
       });
     if (card.send !== undefined) return yield* notAllowed;
     if (onDismiss === undefined)
@@ -4487,7 +4488,7 @@ const make = Effect.gen(function* () {
       )
         return yield* new KinChatError({
           reason: "widget_changed",
-          message: "This card changed or was answered. Look at it again.",
+          message: REFUSAL_WORDS.cardChanged,
         });
       const widget = yield* repo.updateWidget({
         ...existing,
@@ -4733,7 +4734,7 @@ const make = Effect.gen(function* () {
       )
         return yield* new KinChatError({
           reason: "widget_changed",
-          message: "This card changed or was answered. Look at it again.",
+          message: REFUSAL_WORDS.cardChanged,
         });
       const widget = yield* repo.updateWidget({
         ...existing,

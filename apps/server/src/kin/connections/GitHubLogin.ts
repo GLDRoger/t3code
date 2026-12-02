@@ -31,6 +31,7 @@ import { ServerSettingsService } from "../../serverSettings.ts";
 import { KinIdentity, type PersonIdentity } from "../chat/KinIdentity.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { ownerLevel } from "../people/KinAccess.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { KinGhTool } from "./ghTool.ts";
 
 /**
@@ -59,7 +60,7 @@ type People = ReadonlyArray<PersonIdentity>;
 const fail = (reason: KinChatError["reason"], message: string) =>
   new KinChatError({ reason, message });
 const notFound = fail("not_found", "Avalon Flow couldn't find that connection.");
-const notOwner = fail("not_allowed", "Only the owner or a co-owner manages connections.");
+const notOwner = fail("not_allowed", REFUSAL_WORDS.manageConnections);
 const isChatError = Schema.is(KinChatError);
 
 /** The code and page in gh's sign-in output, in either way gh words it. */

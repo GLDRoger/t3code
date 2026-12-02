@@ -38,6 +38,7 @@ import {
   wordsOf,
 } from "./recordRows.ts";
 import { keySentSql } from "../chat/keySent.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 
 /** Lists a project's lead writes in, inside that project; quotes and invoices only as drafts. */
 const LEAD_LISTS = ["work", "milestones", "docs", "quotes", "invoices"] as const;
@@ -1005,7 +1006,7 @@ const REPEAT_REFUSED = new KinChatError({
 });
 const noLongerTeam = new KinChatError({
   reason: "not_allowed",
-  message: "Only the owner or a co-owner can do that in Work.",
+  message: REFUSAL_WORDS.ownerOnlyWork,
 });
 
 /** What a teammate's write may never touch: labels, sharing, money, list detail, clients, projects. */

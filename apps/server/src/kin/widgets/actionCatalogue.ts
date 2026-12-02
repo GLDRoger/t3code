@@ -76,7 +76,6 @@ import {
   drawApply,
   drawPayment,
   invoicesHold,
-  PAYMENT_TAP_REFUSAL,
   paymentChanged,
   paymentLabel,
   paymentLine,
@@ -104,6 +103,7 @@ import {
   undoRepaid,
   undoRepaidLine,
 } from "../work/statements/repaidCard.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import {
   ASK_ACTIONS,
   type ActionName,
@@ -619,7 +619,7 @@ const recordPaymentEntry = define({
     return { plan, ...paymentShown(plan) };
   }),
   check: Effect.fn("KinActionCatalogue.checkPayment")(function* (plan: PaymentPlan, ctx: TapCtx) {
-    if (!ctx.owner) return yield* notAllowed(PAYMENT_TAP_REFUSAL);
+    if (!ctx.owner) return yield* notAllowed(REFUSAL_WORDS.confirmPayment);
     yield* refuseOff(ctx.tap.orgId, "invoices");
     yield* refuseOff(ctx.tap.orgId, "bank_transactions");
     yield* holds(
@@ -1229,7 +1229,7 @@ const correctPaymentEntry = define({
     };
   }),
   check: Effect.fn("KinActionCatalogue.checkCorrect")(function* (plan: CorrectPlan, ctx: TapCtx) {
-    if (!ctx.owner) return yield* notAllowed(PAYMENT_TAP_REFUSAL);
+    if (!ctx.owner) return yield* notAllowed(REFUSAL_WORDS.confirmPayment);
     yield* refuseSectionOff(ctx.tap.orgId, "money");
     yield* refuseOff(ctx.tap.orgId, "invoices");
     const held = yield* drawsHold(ctx.tap.orgId, ctx.draws);
@@ -1515,8 +1515,6 @@ const MailInput = Schema.Struct({ connectionAskId: Schema.String });
 /** The sent-mail tick a Confirm on a mail that may have gone needs (`send.mayHaveGone`). */
 const MailTap = Schema.Struct({ checkedSent: Schema.optionalKey(KinSendTry) });
 const isMailTap = Schema.is(MailTap);
-const MAIL_REFUSAL =
-  "Only the owner or a co-owner confirms what Avalon Flow sends, so nothing was sent.";
 /** The connection's Confirm imports much of Kin, so it is read at the call: at load, a cycle. */
 const connectionsNow = Effect.promise(() => import("../connections/ConnectionsService.ts")).pipe(
   Effect.flatMap((module) => Effect.serviceOption(module.KinConnections)),
@@ -1557,7 +1555,7 @@ const mailEntry = <K extends MailPlan["kind"]>(name: "mail.send" | "mail.cancel"
       return { plan, ...mailShown(plan) };
     }),
     check: Effect.fn("KinActionCatalogue.checkMail")(function* (plan: MailPlan, ctx: TapCtx) {
-      if (!ctx.owner) return yield* notAllowed(MAIL_REFUSAL);
+      if (!ctx.owner) return yield* notAllowed(REFUSAL_WORDS.confirmSend);
       const sql = yield* SqlClient.SqlClient;
       const [row] = yield* sql<{ state: string; reason: string | null }>`SELECT state, reason
         FROM kin_connection_asks

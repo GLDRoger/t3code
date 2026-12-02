@@ -66,6 +66,7 @@ import { dismissedArrivalSql } from "./arrivalNotes.ts";
 import { keySentSql } from "./keySent.ts";
 import { chatShared, readableBy, readableFrom, recordJoin } from "./sharing.ts";
 import { accessSql } from "../people/KinAccess.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 import * as SqlSchema from "effect/sql/SqlSchema";
@@ -2740,7 +2741,7 @@ const make = Effect.gen(function* () {
             if (Option.isNone(updated))
               return yield* new KinChatError({
                 reason: "widget_changed",
-                message: "This card changed or was answered. Look at it again.",
+                message: REFUSAL_WORDS.cardChanged,
               });
             return updated.value;
           }),

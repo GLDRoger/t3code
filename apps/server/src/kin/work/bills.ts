@@ -78,6 +78,7 @@ import { PDF_PAGE_IMAGES } from "../lead/turn/pdfPageImages.ts";
 import { ownerLevelSql } from "../people/KinAccess.ts";
 import { directChatWith } from "../triggers/deferralOrigin.ts";
 import { personNamed } from "../people/personNamed.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { cutBillPage } from "./billCutter.ts";
 import { billPhotoForModel, isBillPdf as isPdf } from "./billPhotoForModel.ts";
 import {
@@ -113,7 +114,6 @@ const UNCLEAR_CURRENCY = "Couldn't read: currency.";
 const PAYER_WORDS_REQUIRED = "The message must say who paid or who is to be repaid.";
 const COULD_NOT_READ = "Avalon Flow could not read this one";
 const LEGACY_UNSHOWN_PHOTO = "Kin can't read this kind of photo: add it as a JPEG or PNG.";
-const UNSHOWN_PHOTO = "Avalon Flow can't read this kind of photo: add it as a JPEG or PNG.";
 /** A clean read whose amount or date is the owner's to check: reading it again reads the same. */
 const CHECK_IT = {
   farAbove: "The amount is far above the rest of Expenses: check it.",
@@ -640,7 +640,7 @@ const queueWaiting = Effect.fn("KinBills.queueWaiting")(function* (
       !shownAsPicture({ type: row.fileType, mimeType: row.mimeType }),
   );
   if (unshown.length > 0)
-    yield* sql`UPDATE kin_bill_reads SET state = 'unreadable', problem = ${UNSHOWN_PHOTO},
+    yield* sql`UPDATE kin_bill_reads SET state = 'unreadable', problem = ${REFUSAL_WORDS.unsupportedPhoto},
         read_at = ${now}
       WHERE org_id = ${orgId} AND sha256 IN ${sql.in(unshown.map((row) => row.sha256))}
         AND state = 'waiting'`;
@@ -893,8 +893,8 @@ const needReason = (row: Row, records: ReadonlyMap<string, RecordBrief>) => {
     case "It is for 0":
       return "the amount is zero: no expense.";
     case LEGACY_UNSHOWN_PHOTO:
-    case UNSHOWN_PHOTO:
-      return UNSHOWN_PHOTO;
+    case REFUSAL_WORDS.unsupportedPhoto:
+      return REFUSAL_WORDS.unsupportedPhoto;
   }
   // Recognize only the exact reader example; no word from the reader goes onto the card.
   if (row.problem !== null && /^[^:]+: two different totals[.!]?$/iu.test(row.problem))
@@ -2321,7 +2321,8 @@ export const recutForChat = Effect.fn("KinBills.recutForChat")(function* (
         kept.length + dismissed.length === leaves.length
       )
         return yield* invalid("Name the dismissed bill to cut it again.");
-      if (!photoNeedsPreparation(rowAttachment(photo))) return yield* invalid(UNSHOWN_PHOTO);
+      if (!photoNeedsPreparation(rowAttachment(photo)))
+        return yield* invalid(REFUSAL_WORDS.unsupportedPhoto);
       if (!oneLine(speaker.body).includes(oneLine(input.words)))
         return yield* invalid("Use the person's own words about how to cut the photo.");
 
@@ -3311,7 +3312,7 @@ const rowView = Effect.fn("KinBills.rowView")(function* (
       : { problem: row.problem === UNCLEAR_CURRENCY ? "The currency isn't clear." : row.problem }),
     ...(row.state === "unreadable" ? checkOf(row.problem, onlyCurrencyUnclear(row)) : {}),
     ...(row.state === "unreadable" &&
-    (row.problem === UNSHOWN_PHOTO || row.problem === LEGACY_UNSHOWN_PHOTO)
+    (row.problem === REFUSAL_WORDS.unsupportedPhoto || row.problem === LEGACY_UNSHOWN_PHOTO)
       ? { wrongKind: true }
       : {}),
     ...(record === undefined ? {} : { expense: expenseView(record, zone) }),

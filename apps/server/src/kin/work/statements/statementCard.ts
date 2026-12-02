@@ -11,6 +11,7 @@ import {
   kinWhenFormat,
 } from "@t3tools/contracts";
 
+import { REFUSAL_WORDS } from "../../refusalWords.ts";
 import { formatMoney } from "../money.ts";
 import type { KnownRow } from "./bankList.ts";
 import type { AlertCheck } from "./bankAlerts.ts";
@@ -369,7 +370,7 @@ export const changeSelection = (
     case "action": {
       if (match?.group !== "unmatched") return "That row isn't one Avalon Flow left unmatched.";
       if (change.action === "expense" && review.statement.rows[change.row]?.direction !== "debit")
-        return "Only money out can be recorded as an expense.";
+        return REFUSAL_WORDS.expenseOnly;
       return {
         ...next,
         actions: [

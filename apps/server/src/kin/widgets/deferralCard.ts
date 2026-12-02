@@ -45,6 +45,7 @@ export type DeferralCommitted = Option.Option<{
 import type { GithubLinkState } from "../triggers/deferralGithub.ts";
 import { pauseTriggers } from "../triggers/KinTriggerStore.ts";
 import { iso } from "../dayText.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 
 const decodeCard = Schema.decodeUnknownEffect(KinDeferralCard);
 const encodeSchedule = Schema.encodeEffect(Schema.fromJsonString(KinTriggerSchedule));
@@ -55,7 +56,7 @@ const encodeSnapshot = Schema.encodeEffect(SnapshotJson);
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 const changed = new KinChatError({
   reason: "widget_changed",
-  message: "This card changed or was answered. Look at it again.",
+  message: REFUSAL_WORDS.cardChanged,
 });
 
 const isDeferralAction = (actionId: string): actionId is KinDeferralCardAction =>

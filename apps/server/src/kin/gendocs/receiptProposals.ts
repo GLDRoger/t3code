@@ -27,6 +27,7 @@ import { billedParty } from "../work/billTo.ts";
 import { parseFields } from "../work/lists.ts";
 import { rateMoney } from "../work/statements/invoiceCredits.ts";
 import { endOfDay, issuedNumber, ownerZone } from "../work/recordRows.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { recordReceipt, standing } from "./receipts.ts";
 
 const Received = Schema.Struct({
@@ -759,7 +760,7 @@ export const answerReceiptCard = Effect.fn("KinReceipts.answerCard")(function* (
     WHERE p.org_id = ${input.orgId} AND p.widget_id = ${input.widgetId}`;
   if (row === undefined) return undefined;
   if (!(yield* ownerLevel(input.orgId, KinPersonId.make(input.personId))))
-    return yield* refused("Only the owner or a co-owner confirms money received.");
+    return yield* refused(REFUSAL_WORDS.confirmPayment);
   if (input.via === "reaction")
     return yield* refused("Tap Confirm or Cancel on the card to answer a receipt.");
   if (row.state !== "open")
