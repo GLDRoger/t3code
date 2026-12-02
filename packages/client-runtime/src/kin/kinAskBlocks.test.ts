@@ -1,21 +1,41 @@
 import {
   KinChatError,
   type KinChoiceCardState,
+  type KinAskQuestionBlock,
   type KinPersonId,
   type KinWidget,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
 import {
+  isPendingUserInputOptionSelected,
+  setPendingUserInputCustomAnswer,
+  togglePendingUserInputOptionSelection,
+} from "../state/pendingUserInput.ts";
+import {
+  kinChoiceAccessibilityLabel,
+  kinChoiceAnswered,
+  kinChoiceCardView,
+} from "./kinChoicePresentation.ts";
+import {
+  kinAskDraftHeld,
+  kinAskDraftHold,
+  kinAskDraftKey,
   kinAskEnded,
   kinAskInPlace,
   kinAskRefStatus,
+  kinAskStep,
+  kinAskSubmit,
+  kinAskSubmitTapInput,
   kinAskTapInput,
   kinAskView,
   kinAskWidgetView,
   makeKinAskCards,
   type KinAskCard,
+  type KinAskQuestionDraft,
+  type KinAskSubmitProblem,
   type KinAsksGetResult,
   type KinAskView,
   type KinAskViewer,
@@ -267,7 +287,7 @@ describe("kinAskView", () => {
       undefined,
       { v: 1, show: "not a list", ask: [], buttons: [] },
       { ...payment, buttons: [] },
-      { ...payment, v: 2 },
+      { ...payment, v: 3 },
       "blocks",
     ]) {
       expect(kinAskView(card(blocks), rhea, to("rhea")).kind).toBe("legacy");
@@ -403,4 +423,274 @@ describe("an ask line in a group chat", () => {
         expect(kinAskWidgetView(toOwnerLevel, zoya)?.mayTap).toBe(false);
       }),
   );
+});
+
+const travel = {
+  type: "question",
+  id: "travel",
+  question: "Which expenses were for work?",
+  options: [
+    { label: "Taxi", value: "c1" },
+    { label: "Hotel", value: "c2" },
+  ],
+  files: 2,
+  fallback: "Which expenses were for work?",
+} satisfies KinAskQuestionBlock;
+
+const rich = (ask: ReadonlyArray<KinAskQuestionBlock>) => ({
+  v: 2,
+  show: [],
+  ask,
+  buttons: [{ id: "send", label: "Send answers", does: "submit" }],
+});
+const richView = (...questions: ReadonlyArray<KinAskQuestionBlock>) =>
+  blocksOf(kinAskView(card(rich(questions)), rhea, toOwners));
+
+describe("question block drafts", () => {
+  const choose = (question: KinAskQuestionBlock, ...options: ReadonlyArray<string>) => {
+    let answer = {};
+    for (const option of options)
+      answer = togglePendingUserInputOptionSelection(question, answer, option);
+    return answer;
+  };
+  const several = { ...travel, multiSelect: true };
+  const note = { ...travel, id: "note", question: "Anything else?", options: [] };
+  const optional = { ...travel, id: "optional", required: false };
+
+  it("submits one pick, several picks, or none using the shared option draft", () => {
+    const single = choose(travel, "c1", "c2");
+    expect(isPendingUserInputOptionSelected(travel, single, "c1")).toBe(false);
+    expect(isPendingUserInputOptionSelected(travel, single, "c2")).toBe(true);
+    expect(
+      kinAskSubmit(richView(travel), "send", {}, { questions: { travel: { answer: single } } }),
+    ).toEqual({
+      ok: true,
+      submit: { button: "send", answers: { travel: "c2" } },
+    });
+    const picked = choose(several, "c1", "c2");
+    expect(
+      kinAskSubmit(richView(several), "send", {}, { questions: { travel: { answer: picked } } }),
+    ).toEqual({
+      ok: true,
+      submit: { button: "send", answers: { travel: ["c1", "c2"] } },
+    });
+    const none = choose(several, "c1", "c1");
+    expect(
+      kinAskSubmit(richView(several), "send", {}, { questions: { travel: { answer: none } } }),
+    ).toEqual({
+      ok: true,
+      submit: { button: "send", answers: { travel: [] } },
+    });
+  });
+
+  it("omits an untouched optional single choice and an explicitly skipped optional multi-choice", () => {
+    const multi = { ...optional, id: "multi", multiSelect: true };
+    expect(
+      kinAskSubmit(
+        richView(optional, multi),
+        "send",
+        {},
+        {
+          questions: { multi: { skipped: true, answer: choose(multi, "c1"), files: ["att_1"] } },
+        },
+      ),
+    ).toEqual({ ok: true, submit: { button: "send", answers: {} } });
+  });
+
+  const reasonChoice = {
+    ...travel,
+    options: [{ label: "Taxi", value: "c1", reason: true }],
+  } satisfies KinAskQuestionBlock;
+  it.each([
+    ["required-question", travel, {}],
+    ["reason-required", reasonChoice, { answer: choose(reasonChoice, "c1"), reason: "  " }],
+    ["files-uploading", travel, { answer: choose(travel, "c1"), uploading: true }],
+    [
+      "too-many-files",
+      travel,
+      { answer: choose(travel, "c1"), files: ["att_1", "att_2", "att_3"] },
+    ],
+  ] satisfies ReadonlyArray<
+    readonly [KinAskSubmitProblem["kind"], KinAskQuestionBlock, KinAskQuestionDraft]
+  >)("blocks Send with %s", (kind, question, draft) => {
+    expect(
+      kinAskSubmit(richView(question), "send", {}, { questions: { travel: draft } }),
+    ).toMatchObject({
+      ok: false,
+      problem: { kind, questionId: "travel", message: expect.any(String) },
+    });
+  });
+
+  it("posts custom words with a trimmed reason and uploaded file ids", () => {
+    const answer = setPendingUserInputCustomAnswer(note, undefined, "  Taxi was for both of us. ");
+    const result = kinAskSubmit(
+      richView(reasonChoice, note),
+      "send",
+      {},
+      {
+        questions: {
+          travel: { answer: choose(reasonChoice, "c1"), reason: " Paid together. " },
+          note: { answer, files: ["att_1"] },
+        },
+      },
+    );
+    if (!result.ok) throw new Error(result.problem.message);
+    const target = { widgetId: "widget-14" as KinWidget["widgetId"], revision: 2 };
+    expect(kinAskSubmitTapInput(target, result.submit, "tap-1")).toEqual({
+      ...target,
+      actionId: "submit",
+      clientActionId: "tap-1",
+      value: {
+        button: "send",
+        answers: { travel: "c1", note: "Taxi was for both of us." },
+        reasons: { travel: "Paid together." },
+        files: { note: ["att_1"] },
+      },
+    });
+  });
+
+  it("accepts files without text where upstream allows a custom answer", () => {
+    expect(
+      kinAskSubmit(
+        richView(note),
+        "send",
+        {},
+        {
+          questions: { note: { files: ["att_1"] } },
+        },
+      ),
+    ).toEqual({
+      ok: true,
+      submit: { button: "send", answers: { note: "" }, files: { note: ["att_1"] } },
+    });
+  });
+
+  it("steps through three questions, showing prior answers on one line", () => {
+    const view = richView(several, note, optional);
+    expect(kinAskStep(view, {})).toMatchObject({
+      position: 1,
+      total: 3,
+      action: "next",
+      current: { id: "travel" },
+    });
+    const questions = { travel: { answer: choose(several, "c1", "c2") } };
+    expect(kinAskStep(view, { step: 1, questions })).toMatchObject({
+      position: 2,
+      total: 3,
+      action: "next",
+      current: { id: "note" },
+      problem: { kind: "required-question" },
+      folds: [
+        { questionId: "travel", text: "Taxi, Hotel" },
+        { questionId: "note", text: null },
+        { questionId: "optional", text: null },
+      ],
+    });
+    expect(
+      kinAskStep(view, {
+        step: 2,
+        questions: {
+          ...questions,
+          note: { answer: setPendingUserInputCustomAnswer(note, undefined, "Shared\nride") },
+        },
+      }),
+    ).toMatchObject({
+      position: 3,
+      total: 3,
+      action: "send",
+      current: { id: "optional" },
+      problem: null,
+      folds: [
+        { questionId: "travel", text: "Taxi, Hotel" },
+        { questionId: "note", text: "Shared ride" },
+        { questionId: "optional", text: null },
+      ],
+    });
+  });
+
+  it("retains a draft per viewer and ask until explicitly cleared", () => {
+    const key = kinAskDraftKey("local", "org-1", rhea.personId, "ask-14");
+    const drafts = { step: 1, questions: { travel: { answer: choose(several, "c1") } } };
+    kinAskDraftHold(key, drafts);
+    try {
+      expect(kinAskDraftHeld(key)).toEqual(drafts);
+      expect(
+        kinAskDraftHeld(kinAskDraftKey("local", "org-1", zoya.personId, "ask-14")),
+      ).toBeUndefined();
+      expect(
+        kinAskDraftHeld(kinAskDraftKey("remote", "org-1", rhea.personId, "ask-14")),
+      ).toBeUndefined();
+      expect(
+        kinAskDraftHeld(kinAskDraftKey("local", "org-2", rhea.personId, "ask-14")),
+      ).toBeUndefined();
+    } finally {
+      kinAskDraftHold(key, null);
+    }
+    expect(kinAskDraftHeld(key)).toBeUndefined();
+  });
+
+  it("uses upstream answer text for a mixed reply on the quiet line and in accessibility", () => {
+    const state = card(
+      {
+        ...rich([several, note]),
+        reply: {
+          requestId: "ask-14",
+          answers: { travel: ["c1", "c2"], note: "Paid\n together" },
+          attachmentsByQuestionId: {
+            travel: [
+              {
+                id: "att_1",
+                type: "file",
+                name: "taxi.jpg",
+                mimeType: "image/jpeg",
+                sizeBytes: 32,
+              },
+              {
+                id: "att_2",
+                type: "file",
+                name: "hotel.pdf",
+                mimeType: "application/pdf",
+                sizeBytes: 32,
+              },
+            ],
+          },
+        },
+      },
+      {
+        answer: {
+          optionId: "send",
+          via: "tap",
+          emoji: null,
+          personId: rhea.personId!,
+          answeredAt: "2026-12-02T00:00:00Z" as NonNullable<
+            KinChoiceCardState["answer"]
+          >["answeredAt"],
+        },
+        decidedBy: { personId: rhea.personId!, name: "Rhea" },
+      },
+    );
+    const settled = {
+      answer: { label: "Send answers", personId: rhea.personId! },
+      outcome: null,
+      closedLine: "Closed",
+    };
+    const preview = "Taxi, Hotel · Paid together · 2 files";
+    expect(
+      kinAskEnded(blocksOf(kinAskView(state, rhea, toOwners)), rhea.personId, settled).outcome,
+    ).toBe(`You answered: ${preview}`);
+    const choice = kinChoiceCardView(
+      {
+        widgetId: "widget-14",
+        revision: 2,
+        awaiting: [],
+        closedAt: "2026-12-02T00:00:00Z",
+        updatedAt: "2026-12-02T00:00:00Z",
+        state,
+      } as unknown as KinWidget,
+      DateTime.toDateUtc(DateTime.makeUnsafe("2026-12-02T00:00:00Z")),
+    );
+    if (choice === null) throw new Error("expected a choice card");
+    expect(kinChoiceAnswered(choice, rhea.personId, null)).toEqual({ text: preview });
+    expect(kinChoiceAccessibilityLabel(choice, null)).toContain(preview);
+  });
 });

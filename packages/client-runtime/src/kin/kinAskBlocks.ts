@@ -4,8 +4,10 @@ import {
   KIN_ASK_BLOCKS_VERSION,
   KIN_ASK_SUBMIT_ACTION,
   kinOwnerLevel,
+  type ChatAttachmentId,
   type KinAskBlock,
   type KinAskButton,
+  type KinAskQuestionBlock,
   type KinAskSubmit,
   type KinAsksGetRpc,
   type KinChatError,
@@ -15,10 +17,24 @@ import {
   type KinPersonId,
   type KinWidget,
   type KinWidgetsActInput,
+  type UserInputAttachmentAnswerPayload,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
-import { kinChoiceActInput, kinChoiceCardState } from "./kinChoicePresentation.ts";
+import {
+  buildPendingUserInputAnswers,
+  resolvePendingUserInputAnswer,
+  type PendingUserInputDraftAnswer,
+  type PendingUserInputQuestion,
+} from "../state/pendingUserInput.ts";
+import { getQuestionAnswerText } from "../work-log/userInput.ts";
+import {
+  kinAskFileCountText,
+  kinAskHistoryQuestion,
+  kinAskReplyPreview,
+  kinChoiceActInput,
+  kinChoiceCardState,
+} from "./kinChoicePresentation.ts";
 
 /** Who looks at the card, as the session knows them; the host decides at the tap. */
 export interface KinAskViewer {
@@ -69,6 +85,7 @@ export type KinAskInputView =
     }
   | { readonly kind: "words"; readonly id: string; readonly label: string }
   | { readonly kind: "attach"; readonly id: string; readonly label: string }
+  | { readonly kind: "question"; readonly question: KinAskQuestionBlock }
   | { readonly kind: "fallback"; readonly text: string };
 
 export interface KinAskButtonView {
@@ -108,6 +125,7 @@ export type KinAskView =
       readonly question: string;
       /** An answer in words: the person's own, as the host took them. */
       readonly answerWords: string | null;
+      readonly reply?: UserInputAttachmentAnswerPayload;
     })
   /** Draw the card's question, detail and options as before (`kinChoiceCardView`). */
   | (KinAskWho & { readonly kind: "legacy" });
@@ -154,6 +172,7 @@ const showView = (block: KinAskBlock): KinAskShowView => {
 
 const inputView = (block: KinAskBlock): KinAskInputView => {
   if (!("id" in block)) return { kind: "fallback", text: block.fallback };
+  if (block.type === "question") return { kind: "question", question: block };
   if (block.type === "value") {
     return {
       kind: "value",
@@ -262,6 +281,7 @@ export function kinAskView(
     status: blocks.status?.text ?? null,
     question: oneLine(state.question),
     answerWords: state.answerWords?.trim() || null,
+    ...(blocks.reply === undefined ? {} : { reply: blocks.reply }),
   };
 }
 
@@ -289,6 +309,13 @@ export function kinAskEnded(
   const by =
     view.answeredBy ?? (settled.answer === null ? null : { ...settled.answer, name: null });
   const who = by === null ? null : by.personId === viewerPersonId ? "You" : (by.name ?? "Someone");
+  const preview = kinAskReplyPreview(view.reply, questionsOf(view.ask));
+  if (preview !== null && who !== null && settled.outcome?.refused !== true) {
+    return {
+      question: view.question,
+      outcome: preview === "" ? `${who} answered.` : `${who} answered: ${preview}`,
+    };
+  }
   const outcome =
     view.answerWords !== null && who !== null
       ? `${who} replied: “${view.answerWords}”`
@@ -320,7 +347,7 @@ export function kinAskWidgetView(widget: KinWidget, viewer: KinAskViewer): KinAs
 export type KinAskFilled = Readonly<Record<string, string>>;
 
 /** What a fill card's submit sends: typed values, else the host's suggestion for untouched ones. */
-function kinAskSubmit(
+function fillSubmit(
   ask: ReadonlyArray<KinAskInputView>,
   buttonId: string,
   filled: KinAskFilled,
@@ -329,7 +356,7 @@ function kinAskSubmit(
   let words: string | undefined;
   let attachmentId: string | undefined;
   for (const input of ask) {
-    if (input.kind === "fallback") continue;
+    if (input.kind === "fallback" || input.kind === "question") continue;
     const typed = filled[input.id];
     if (input.kind === "value") {
       const value = typed ?? input.suggestion;
@@ -347,6 +374,200 @@ function kinAskSubmit(
   };
 }
 
+type BlocksView = Extract<KinAskView, { kind: "blocks" }>;
+
+const questionsOf = (ask: BlocksView["ask"]) =>
+  ask.flatMap((input) =>
+    input.kind === "question" ? [input.question] : [],
+  ) satisfies ReadonlyArray<
+    PendingUserInputQuestion & Pick<KinAskQuestionBlock, keyof PendingUserInputQuestion>
+  >;
+
+export interface KinAskQuestionDraft {
+  readonly answer?: PendingUserInputDraftAnswer;
+  readonly skipped?: true;
+  readonly reason?: string;
+  readonly files?: ReadonlyArray<ChatAttachmentId>;
+  readonly uploading?: boolean;
+}
+
+export interface KinAskDrafts {
+  readonly step?: number;
+  readonly questions?: Readonly<Record<string, KinAskQuestionDraft | undefined>>;
+}
+
+const heldDrafts = new Map<string, KinAskDrafts>();
+export const kinAskDraftKey = (
+  environmentId: string,
+  orgId: string,
+  personId: KinPersonId | null,
+  askId: string,
+) => `${environmentId}\u0000${orgId}\u0000${personId ?? ""}\u0000${askId}`;
+
+export const kinAskDraftHeld = (key: string) => heldDrafts.get(key);
+export function kinAskDraftHold(key: string, drafts: KinAskDrafts | null): void {
+  if (drafts === null) heldDrafts.delete(key);
+  else heldDrafts.set(key, drafts);
+}
+
+const draftFor = (drafts: KinAskDrafts, question: KinAskQuestionBlock) =>
+  drafts.questions !== undefined && Object.hasOwn(drafts.questions, question.id)
+    ? drafts.questions[question.id]
+    : undefined;
+const skips = (question: KinAskQuestionBlock, draft: KinAskQuestionDraft | undefined) =>
+  question.required === false && draft?.skipped === true;
+
+const upstreamDraft = (draft: KinAskQuestionDraft | undefined): PendingUserInputDraftAnswer => ({
+  ...draft?.answer,
+  attachmentCount: draft?.files?.length ?? 0,
+  attachmentsBlocked: draft?.uploading === true,
+});
+
+const KIN_ASK_QUESTION_COPY = {
+  "required-question": "Answer this question before sending.",
+  "reason-required": "Give a reason for your choice.",
+  "files-uploading": "Wait for the files to finish uploading.",
+  "too-many-files": "Too many files.",
+  none: "None of these",
+  skipped: "Skipped",
+} as const;
+
+export interface KinAskSubmitProblem {
+  readonly kind: "required-question" | "reason-required" | "files-uploading" | "too-many-files";
+  readonly questionId: string;
+  readonly message: string;
+}
+
+function needsReason(question: KinAskQuestionBlock, answer: string | ReadonlyArray<string> | null) {
+  return question.options.some(
+    (option) =>
+      option.reason === true &&
+      (typeof answer === "string" ? answer === option.value : answer?.includes(option.value)),
+  );
+}
+
+function questionProblem(
+  question: KinAskQuestionBlock,
+  draft: KinAskQuestionDraft | undefined,
+): KinAskSubmitProblem | null {
+  const problem = (kind: KinAskSubmitProblem["kind"]) => ({
+    kind,
+    questionId: question.id,
+    message: KIN_ASK_QUESTION_COPY[kind],
+  });
+  if (draft?.uploading) return problem("files-uploading");
+  if (skips(question, draft)) return null;
+  if ((draft?.files?.length ?? 0) > (question.files ?? 0)) return problem("too-many-files");
+  const answer = resolvePendingUserInputAnswer(question, upstreamDraft(draft));
+  if (answer === null && question.required !== false) return problem("required-question");
+  if (needsReason(question, answer) && !draft?.reason?.trim()) return problem("reason-required");
+  return null;
+}
+
+export type KinAskSubmitResult =
+  | { readonly ok: true; readonly submit: KinAskSubmit }
+  | { readonly ok: false; readonly problem: KinAskSubmitProblem };
+
+export function kinAskSubmit(
+  view: BlocksView,
+  buttonId: string,
+  filled: KinAskFilled,
+  drafts: KinAskDrafts = {},
+): KinAskSubmitResult {
+  const submit = fillSubmit(view.ask, buttonId, filled);
+  const questions = questionsOf(view.ask);
+  if (questions.length === 0) return { ok: true, submit };
+
+  for (const question of questions) {
+    const problem = questionProblem(question, draftFor(drafts, question));
+    if (problem !== null) return { ok: false, problem };
+  }
+  const active = questions.filter((question) => !skips(question, draftFor(drafts, question)));
+  const answers = buildPendingUserInputAnswers(
+    active,
+    Object.fromEntries(
+      active.map((question) => [question.id, upstreamDraft(draftFor(drafts, question))]),
+    ),
+  );
+  if (answers === null) {
+    throw new Error("Upstream rejected ask drafts that passed question validation.");
+  }
+  const reasons = Object.fromEntries(
+    active.flatMap((question) => {
+      const reason = draftFor(drafts, question)?.reason?.trim();
+      return reason && needsReason(question, answers[question.id] ?? null)
+        ? [[question.id, reason]]
+        : [];
+    }),
+  );
+  const files = Object.fromEntries(
+    active.flatMap((question) => {
+      const files = draftFor(drafts, question)?.files;
+      return files?.length ? [[question.id, files]] : [];
+    }),
+  );
+
+  return {
+    ok: true,
+    submit: {
+      ...submit,
+      answers,
+      ...(Object.keys(reasons).length > 0 ? { reasons } : {}),
+      ...(Object.keys(files).length > 0 ? { files } : {}),
+    },
+  };
+}
+
+export function kinAskStep(view: BlocksView, drafts: KinAskDrafts) {
+  const questions = questionsOf(view.ask);
+  const total = questions.length;
+  const index = Math.max(0, Math.min(drafts.step ?? 0, total - 1));
+  const current = questions[index];
+  if (current === undefined) return null;
+  return {
+    current,
+    index,
+    position: index + 1,
+    total,
+    action: index + 1 < total ? ("next" as const) : ("send" as const),
+    problem: questionProblem(current, draftFor(drafts, current)),
+    needsReason:
+      !skips(current, draftFor(drafts, current)) &&
+      needsReason(
+        current,
+        resolvePendingUserInputAnswer(current, upstreamDraft(draftFor(drafts, current))),
+      ),
+    folds: questions.map((question) => {
+      const draft = draftFor(drafts, question);
+      const answer = resolvePendingUserInputAnswer(question, upstreamDraft(draft));
+      const fileCount = draft?.files?.length ?? 0;
+      const text = skips(question, draft)
+        ? KIN_ASK_QUESTION_COPY.skipped
+        : Array.isArray(answer) && answer.length === 0
+          ? KIN_ASK_QUESTION_COPY.none
+          : oneLine(getQuestionAnswerText(answer, kinAskHistoryQuestion(question)));
+      return {
+        questionId: question.id,
+        text: text || (fileCount === 0 ? null : kinAskFileCountText(fileCount)),
+      };
+    }),
+  };
+}
+
+export function kinAskSubmitTapInput(
+  target: { readonly widgetId: KinWidget["widgetId"]; readonly revision: number },
+  submit: KinAskSubmit,
+  clientActionId: string,
+): KinWidgetsActInput {
+  return {
+    widgetId: target.widgetId,
+    revision: target.revision,
+    actionId: KIN_ASK_SUBMIT_ACTION,
+    value: submit,
+    clientActionId,
+  };
+}
+
 /**
  * What a tap sends: an answer or an action is the card's `choose` with the button's id (the host
  * maps an action to its sealed plan); a submit sends what the ask blocks hold.
@@ -359,13 +580,7 @@ export function kinAskTapInput(
   clientActionId: string,
 ): KinWidgetsActInput {
   if (button.does !== "submit") return kinChoiceActInput(target, button.id, clientActionId);
-  return {
-    widgetId: target.widgetId,
-    revision: target.revision,
-    actionId: KIN_ASK_SUBMIT_ACTION,
-    value: kinAskSubmit(view.ask, button.id, filled),
-    clientActionId,
-  };
+  return kinAskSubmitTapInput(target, fillSubmit(view.ask, button.id, filled), clientActionId);
 }
 
 /** Where a group chat's ask line stands: the line for everyone, the card for the asked person. */

@@ -4,7 +4,10 @@ import * as Schema from "effect/Schema";
 import { KinText, KinTrimmedText, PositiveInt } from "./baseSchemas.ts";
 import { ChatAttachmentId } from "./chatAttachment.ts";
 
-export const KIN_ASK_BLOCKS_VERSION = 1;
+import { OrchestrationV2UserInputQuestion } from "./orchestrationV2.ts";
+import { UserInputAttachmentAnswerPayload } from "./providerPolicy.ts";
+
+export const KIN_ASK_BLOCKS_VERSION = 2;
 
 const fallback = KinText.check(Schema.isMaxLength(600));
 const id = KinTrimmedText.check(Schema.isMaxLength(40));
@@ -43,6 +46,28 @@ const showBlocks = [
   }),
 ] as const;
 
+const upstreamQuestion = OrchestrationV2UserInputQuestion.fields;
+const KinAskOption = Schema.Struct({
+  ...upstreamQuestion.options.value.fields,
+  label,
+  value: id,
+  description: Schema.optionalKey(KinText.check(Schema.isMaxLength(160))),
+  preview: Schema.optionalKey(KinText.check(Schema.isMaxLength(1500))),
+  reason: Schema.optionalKey(Schema.Literal(true)),
+});
+
+export const KinAskQuestionBlock = Schema.Struct({
+  ...upstreamQuestion,
+  type: Schema.Literal("question"),
+  id,
+  header: Schema.optionalKey(upstreamQuestion.header),
+  question: KinTrimmedText.check(Schema.isMaxLength(240)),
+  options: Schema.Array(KinAskOption).check(Schema.isMaxLength(6)),
+  files: Schema.optionalKey(PositiveInt.check(Schema.isLessThanOrEqualTo(5))),
+  fallback,
+});
+export type KinAskQuestionBlock = typeof KinAskQuestionBlock.Type;
+
 const askBlocks = [
   Schema.Struct({
     type: Schema.Literal("value"),
@@ -52,6 +77,7 @@ const askBlocks = [
   }),
   Schema.Struct({ type: Schema.Literal("words"), ...inputFields }),
   Schema.Struct({ type: Schema.Literal("attach"), ...inputFields }),
+  KinAskQuestionBlock,
 ] as const;
 
 const showTypes = new Set<string>(showBlocks.map((block) => block.fields.type.literal));
@@ -96,6 +122,9 @@ export const KinAskBlocks = Schema.Struct({
     Schema.makeFilter((blocks) => blocks.every((block) => !showTypes.has(block.type)), {
       expected: "input blocks or unknown blocks",
     }),
+    Schema.makeFilter((blocks) => blocks.filter((block) => block.type === "question").length <= 3, {
+      expected: "at most three questions",
+    }),
   ),
   buttons: Schema.Array(KinAskButton).check(
     Schema.isMinLength(1),
@@ -105,6 +134,7 @@ export const KinAskBlocks = Schema.Struct({
     }),
   ),
   status: Schema.optionalKey(KinAskStatus),
+  reply: Schema.optionalKey(UserInputAttachmentAnswerPayload),
 });
 export type KinAskBlocks = typeof KinAskBlocks.Type;
 
@@ -115,6 +145,11 @@ export const KinAskSubmit = Schema.Struct({
   values: Schema.optionalKey(Schema.Record(id, fieldValue)),
   words: Schema.optionalKey(longText),
   attachmentId: Schema.optionalKey(ChatAttachmentId),
+  answers: Schema.optionalKey(Schema.Record(id, Schema.Union([KinText, Schema.Array(id)]))),
+  reasons: Schema.optionalKey(Schema.Record(id, KinText.check(Schema.isMaxLength(500)))),
+  files: Schema.optionalKey(
+    Schema.Record(id, Schema.Array(ChatAttachmentId).check(Schema.isMaxLength(5))),
+  ),
 });
 export type KinAskSubmit = typeof KinAskSubmit.Type;
 

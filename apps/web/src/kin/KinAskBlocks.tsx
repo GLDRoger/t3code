@@ -216,7 +216,7 @@ export function KinAskInputs(props: {
   return (
     <div className="flex flex-col gap-2 pt-1">
       {ask.map((input) =>
-        input.kind === "fallback" ? (
+        input.kind === "question" ? null : input.kind === "fallback" ? (
           <p key={`fallback:${input.text}`} className="text-xs text-muted-foreground">
             {input.text}
           </p>

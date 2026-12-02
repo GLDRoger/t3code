@@ -225,6 +225,7 @@ export function KinAskInputs(props: {
   return (
     <View className="gap-2">
       {props.ask.map((input) => {
+        if (input.kind === "question") return null;
         if (input.kind === "fallback")
           return (
             <Text

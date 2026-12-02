@@ -1,12 +1,15 @@
 // @effect-diagnostics globalDate:off globalTimers:off - Pure view helpers format a mail thread's date, and a held press waits on the device's timer, outside an Effect runtime.
 import { kinNow } from "./kinNow.ts";
 import {
+  decodeKinAskBlocks,
+  KIN_ASK_BLOCKS_VERSION,
   KIN_CHOICE_CARD_ACTION,
   KIN_CHOICE_DISMISS_ACTION,
   KIN_CHOICE_UNDISMISS_ACTION,
   KIN_CHOICE_UNDO_ACTION,
   KinChatError,
   type EnvironmentId,
+  type KinAskQuestionBlock,
   type KinConnectionSaveEdited,
   type KinConnectionSaveEditedInput,
   type KinConnectionSendEdited,
@@ -20,6 +23,7 @@ import {
   type KinSendTry,
   type KinWidget,
   type KinWidgetsActInput,
+  type UserInputAttachmentAnswerPayload,
   formatKinWhen,
   kinApproveOpeningNote,
   kinChoiceActionNote,
@@ -29,6 +33,7 @@ import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
 
 import { squashAtomCommandFailure, type AtomCommandResult } from "../state/runtime.ts";
+import { getQuestionAnswerPreview, getQuestionAnswerText } from "../work-log/userInput.ts";
 import { kinPersonWords } from "./kinAnswers.ts";
 import { kinConnectionChange } from "./kinConnections.ts";
 import {
@@ -67,6 +72,7 @@ export interface KinChoiceCardView {
     readonly label: string;
     readonly personId: KinPersonId;
   } | null;
+  readonly answerPreview?: string;
   /** What the answer did, in the owner's words, on a card Kin asked itself. */
   readonly outcome: {
     readonly title: string;
@@ -446,6 +452,31 @@ const sentTitle = (send: KinSendCard) =>
 // The lead writes these, so they are shown as plain text on one line.
 const line = (text: string) => text.replace(/\s+/g, " ").trim();
 
+export const kinAskHistoryQuestion = (question: KinAskQuestionBlock) => ({
+  id: question.id,
+  options: question.options.map((option) => ({ ...option, description: option.description ?? "" })),
+});
+
+export const kinAskFileCountText = (count: number) => (count === 1 ? "1 file" : `${count} files`);
+
+export function kinAskReplyPreview(
+  reply: UserInputAttachmentAnswerPayload | undefined,
+  questions: ReadonlyArray<KinAskQuestionBlock>,
+): string | null {
+  if (reply === undefined || questions.length === 0) return null;
+  const { requestId, answers, attachmentsByQuestionId } = reply;
+  const history = questions.map(kinAskHistoryQuestion);
+  const preview = getQuestionAnswerPreview(
+    { requestId, answers, attachmentsByQuestionId },
+    history,
+  );
+  const fileCount = Object.values(attachmentsByQuestionId).flat().length;
+  const hasWords =
+    fileCount > 0 &&
+    history.some((question) => getQuestionAnswerText(answers[question.id], question));
+  return hasWords ? `${preview} · ${kinAskFileCountText(fileCount)}` : preview;
+}
+
 export function kinChoiceCardView(
   widget: KinWidget,
   now: Date = kinNow(),
@@ -453,6 +484,18 @@ export function kinChoiceCardView(
   const state = decode(widget.state);
   if (Option.isNone(state)) return null;
   const card = state.value;
+  const ask =
+    card.answer === null || card.blocks === undefined ? null : decodeKinAskBlocks(card.blocks);
+  const answerPreview =
+    ask?.reply === undefined || ask.v > KIN_ASK_BLOCKS_VERSION
+      ? null
+      : kinAskReplyPreview(
+          ask.reply,
+          ask.ask.filter(
+            (block): block is KinAskQuestionBlock =>
+              block.type === "question" && "options" in block,
+          ),
+        );
   const options = card.options.map((option) => ({
     id: option.optionId,
     label: line(option.label),
@@ -550,6 +593,7 @@ export function kinChoiceCardView(
             label: chosen?.label ?? card.answer.optionId,
             personId: card.answer.personId,
           },
+    ...(answerPreview === null ? {} : { answerPreview }),
     awaiting: widget.awaiting,
     dismissed:
       card.dismissed === undefined || card.answer !== null
@@ -721,7 +765,9 @@ export function kinChoiceAnswered(
     view.outcome !== null
       ? view.outcome.text
       : view.answer !== null
-        ? kinChoiceOutcomeSentence(view.answer.label, view.answer.personId === viewerPersonId)
+        ? view.answerPreview === undefined
+          ? kinChoiceOutcomeSentence(view.answer.label, view.answer.personId === viewerPersonId)
+          : view.answerPreview || "Answered"
         : tappedLabel !== null
           ? kinChoiceOutcomeSentence(tappedLabel, true)
           : null;
@@ -841,6 +887,9 @@ export function kinChoiceAccessibilityLabel(
     view.askedBy,
     view.question,
     view.detail,
+    ...(view.answerPreview === undefined || view.answerPreview === status
+      ? []
+      : [view.answerPreview || "Answered"]),
     status,
   ]);
 }
