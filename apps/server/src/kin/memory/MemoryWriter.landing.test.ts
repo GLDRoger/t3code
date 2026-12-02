@@ -256,28 +256,36 @@ const commitDirectly = (
           },
         })
         .pipe(Effect.map((r) => r.stdout.trim()));
-    const before = yield* git(["rev-parse", `refs/heads/${branch}`]);
-    yield* git(["read-tree", before]);
-    for (const path of change.remove ?? []) yield* git(["update-index", "--force-remove", path]);
-    for (const [path, content] of Object.entries(change.add ?? {})) {
-      const blob = `${checkout}/.git/test-direct-blob`;
-      yield* fs.writeFileString(blob, content);
-      const sha = yield* git(["hash-object", "-w", "--", blob]);
-      yield* git(["update-index", "--add", "--cacheinfo", `100644,${sha},${path}`]);
-    }
-    const commit = yield* git([
-      "commit-tree",
-      yield* git(["write-tree"]),
-      ...(change.orphan === true
-        ? []
-        : (change.parents ?? [before]).flatMap((parent) => ["-p", parent])),
-      "-m",
-      change.message ?? "direct",
-    ]);
-    const remote = yield* bare(["rev-parse", "--absolute-git-dir"]);
-    yield* git(["push", "--", remote, `+${commit}:refs/heads/${branch}`]);
-    yield* git(["update-ref", `refs/heads/${branch}`, commit, before]);
-    yield* memory.record(orgId, branch, before, commit);
+    // Under the landing lock, as the lander's background publish and sync run, so neither pushes
+    // or moves this branch mid-commit.
+    yield* memory.withLandingLock(
+      orgId,
+      Effect.gen(function* () {
+        const before = yield* git(["rev-parse", `refs/heads/${branch}`]);
+        yield* git(["read-tree", before]);
+        for (const path of change.remove ?? [])
+          yield* git(["update-index", "--force-remove", path]);
+        for (const [path, content] of Object.entries(change.add ?? {})) {
+          const blob = `${checkout}/.git/test-direct-blob`;
+          yield* fs.writeFileString(blob, content);
+          const sha = yield* git(["hash-object", "-w", "--", blob]);
+          yield* git(["update-index", "--add", "--cacheinfo", `100644,${sha},${path}`]);
+        }
+        const commit = yield* git([
+          "commit-tree",
+          yield* git(["write-tree"]),
+          ...(change.orphan === true
+            ? []
+            : (change.parents ?? [before]).flatMap((parent) => ["-p", parent])),
+          "-m",
+          change.message ?? "direct",
+        ]);
+        const remote = yield* bare(["rev-parse", "--absolute-git-dir"]);
+        yield* git(["push", "--", remote, `+${commit}:refs/heads/${branch}`]);
+        yield* git(["update-ref", `refs/heads/${branch}`, commit, before]);
+        yield* memory.record(orgId, branch, before, commit);
+      }),
+    );
   });
 const preCutOver = "2026-11-01T00:00:00Z";
 // The owner's message in their chat with the lead, as stored when it was said.
