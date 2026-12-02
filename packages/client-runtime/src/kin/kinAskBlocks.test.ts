@@ -20,6 +20,7 @@ import {
   kinChoiceCardView,
 } from "./kinChoicePresentation.ts";
 import {
+  kinAskDraftEnded,
   kinAskDraftHeld,
   kinAskDraftHold,
   kinAskDraftKey,
@@ -433,6 +434,8 @@ const travel = {
     { label: "Taxi", value: "c1" },
     { label: "Hotel", value: "c2" },
   ],
+  required: true,
+  allowCustomAnswer: true,
   files: 2,
   fallback: "Which expenses were for work?",
 } satisfies KinAskQuestionBlock;
@@ -453,7 +456,7 @@ describe("question block drafts", () => {
       answer = togglePendingUserInputOptionSelection(question, answer, option);
     return answer;
   };
-  const several = { ...travel, multiSelect: true };
+  const several = { ...travel, multiSelect: true, required: false };
   const note = { ...travel, id: "note", question: "Anything else?", options: [] };
   const optional = { ...travel, id: "optional", required: false };
 
@@ -483,18 +486,12 @@ describe("question block drafts", () => {
     });
   });
 
-  it("omits an untouched optional single choice and an explicitly skipped optional multi-choice", () => {
+  it("omits an untouched optional single choice but sends none for an untouched optional multi-select", () => {
     const multi = { ...optional, id: "multi", multiSelect: true };
-    expect(
-      kinAskSubmit(
-        richView(optional, multi),
-        "send",
-        {},
-        {
-          questions: { multi: { skipped: true, answer: choose(multi, "c1"), files: ["att_1"] } },
-        },
-      ),
-    ).toEqual({ ok: true, submit: { button: "send", answers: {} } });
+    expect(kinAskSubmit(richView(optional, multi), "send", {})).toEqual({
+      ok: true,
+      submit: { button: "send", answers: { multi: [] } },
+    });
   });
 
   const reasonChoice = {
@@ -503,7 +500,13 @@ describe("question block drafts", () => {
   } satisfies KinAskQuestionBlock;
   it.each([
     ["required-question", travel, {}],
+    ["required-question", { ...several, required: true }, {}],
     ["reason-required", reasonChoice, { answer: choose(reasonChoice, "c1"), reason: "  " }],
+    [
+      "reason-required",
+      reasonChoice,
+      { answer: setPendingUserInputCustomAnswer(reasonChoice, undefined, "c1") },
+    ],
     ["files-uploading", travel, { answer: choose(travel, "c1"), uploading: true }],
     [
       "too-many-files",
@@ -529,8 +532,11 @@ describe("question block drafts", () => {
       {},
       {
         questions: {
-          travel: { answer: choose(reasonChoice, "c1"), reason: " Paid together. " },
-          note: { answer, files: ["att_1"] },
+          travel: {
+            answer: setPendingUserInputCustomAnswer(reasonChoice, undefined, " c1 "),
+            reason: " Paid together. ",
+          },
+          note: { answer, files: ["att_1"], reason: "Not solicited" },
         },
       },
     );
@@ -574,6 +580,14 @@ describe("question block drafts", () => {
       current: { id: "travel" },
     });
     const questions = { travel: { answer: choose(several, "c1", "c2") } };
+    expect(
+      kinAskSubmit(
+        view,
+        "send",
+        {},
+        { questions: { ...questions, optional: { uploading: true } } },
+      ),
+    ).toMatchObject({ ok: false, problem: { kind: "required-question", questionId: "note" } });
     expect(kinAskStep(view, { step: 1, questions })).toMatchObject({
       position: 2,
       total: 3,
@@ -583,7 +597,7 @@ describe("question block drafts", () => {
       folds: [
         { questionId: "travel", text: "Taxi, Hotel" },
         { questionId: "note", text: null },
-        { questionId: "optional", text: null },
+        { questionId: "optional", text: "Skipped" },
       ],
     });
     expect(
@@ -603,30 +617,67 @@ describe("question block drafts", () => {
       folds: [
         { questionId: "travel", text: "Taxi, Hotel" },
         { questionId: "note", text: "Shared ride" },
-        { questionId: "optional", text: null },
+        { questionId: "optional", text: "Skipped" },
       ],
     });
   });
 
-  it("retains a draft per viewer and ask until explicitly cleared", () => {
-    const key = kinAskDraftKey("local", "org-1", rhea.personId, "ask-14");
-    const drafts = { step: 1, questions: { travel: { answer: choose(several, "c1") } } };
-    kinAskDraftHold(key, drafts);
-    try {
-      expect(kinAskDraftHeld(key)).toEqual(drafts);
-      expect(
-        kinAskDraftHeld(kinAskDraftKey("local", "org-1", zoya.personId, "ask-14")),
-      ).toBeUndefined();
-      expect(
-        kinAskDraftHeld(kinAskDraftKey("remote", "org-1", rhea.personId, "ask-14")),
-      ).toBeUndefined();
-      expect(
-        kinAskDraftHeld(kinAskDraftKey("local", "org-2", rhea.personId, "ask-14")),
-      ).toBeUndefined();
-    } finally {
-      kinAskDraftHold(key, null);
-    }
-    expect(kinAskDraftHeld(key)).toBeUndefined();
+  it.each([
+    ["a selection", { answer: { selectedOptionValues: ["c1"] } }, true],
+    ["custom text", { answer: { customAnswer: "Paid together" } }, true],
+    ["a reason", { reason: "Paid together" }, true],
+    ["an uploaded file", { files: ["att_1"] }, true],
+    [
+      "only an upload in progress or blank words",
+      { answer: { customAnswer: " " }, reason: " " },
+      false,
+    ],
+  ] satisfies ReadonlyArray<readonly [string, KinAskQuestionDraft, boolean]>)(
+    "ends retained drafts holding %s without preserving upload state",
+    (_name, draft, unsent) => {
+      const key = kinAskDraftKey("local", "org-1", rhea.personId, "ask-14");
+      kinAskDraftHold(key, {
+        step: 1,
+        questions: {
+          travel: {
+            ...draft,
+            uploading: true,
+            ...("answer" in draft
+              ? { answer: { ...draft.answer, attachmentCount: 1, attachmentsBlocked: true } }
+              : {}),
+          },
+        },
+      });
+      try {
+        expect(kinAskDraftHeld(key)).toEqual({ step: 1, questions: { travel: draft } });
+      } finally {
+        expect(kinAskDraftEnded(key)).toEqual({ unsent });
+      }
+      expect(kinAskDraftHeld(key)).toBeUndefined();
+      expect(kinAskDraftEnded(key)).toEqual({ unsent: false });
+    },
+  );
+
+  it.each([
+    ["all questions skipped", {}, "You answered."],
+    ["none selected", { travel: [] }, "You answered."],
+  ])("doesn't repeat the title in the quiet line with %s", (_name, answers, expected) => {
+    const state = card({
+      ...rich([several, optional]),
+      reply: {
+        requestId: "ask-14",
+        questionTextById: { travel: several.question, optional: optional.question },
+        answers,
+        attachmentsByQuestionId: {},
+      },
+    });
+    expect(
+      kinAskEnded(blocksOf(kinAskView(state, rhea, toOwners)), rhea.personId, {
+        answer: { label: "Send answers", personId: rhea.personId! },
+        outcome: null,
+        closedLine: "Closed",
+      }).outcome,
+    ).toBe(expected);
   });
 
   it("uses upstream answer text for a mixed reply on the quiet line and in accessibility", () => {

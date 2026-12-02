@@ -1,4 +1,8 @@
-import { KIN_ASK_BLOCKS_VERSION, type KinAskBlocks, KinTrimmedText } from "@t3tools/contracts";
+import {
+  KIN_ASK_PLAIN_BLOCKS_VERSION,
+  type KinAskBlocks,
+  KinTrimmedText,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -136,7 +140,7 @@ export const proposeMoney = (
             ? prepared.line
             : undefined;
       const blocks: KinAskBlocks = {
-        v: KIN_ASK_BLOCKS_VERSION,
+        v: KIN_ASK_PLAIN_BLOCKS_VERSION,
         show: [
           ...(prepared.show ?? []),
           ...(hasLongFacts

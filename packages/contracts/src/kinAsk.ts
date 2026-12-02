@@ -3,10 +3,10 @@ import * as Schema from "effect/Schema";
 
 import { KinText, KinTrimmedText, PositiveInt } from "./baseSchemas.ts";
 import { ChatAttachmentId } from "./chatAttachment.ts";
-
 import { OrchestrationV2UserInputQuestion } from "./orchestrationV2.ts";
 import { UserInputAttachmentAnswerPayload } from "./providerPolicy.ts";
 
+export const KIN_ASK_PLAIN_BLOCKS_VERSION = 1;
 export const KIN_ASK_BLOCKS_VERSION = 2;
 
 const fallback = KinText.check(Schema.isMaxLength(600));
@@ -15,6 +15,10 @@ const label = KinTrimmedText.check(Schema.isMaxLength(80));
 const fieldValue = KinText.check(Schema.isMaxLength(200));
 const longText = KinText.check(Schema.isMaxLength(2000));
 const inputFields = { id, label, fallback };
+const uniqueIds = Schema.makeFilter<ReadonlyArray<string>>(
+  (ids) => new Set(ids).size === ids.length,
+  { expected: "unique ids" },
+);
 
 const showBlocks = [
   Schema.Struct({
@@ -60,9 +64,20 @@ export const KinAskQuestionBlock = Schema.Struct({
   ...upstreamQuestion,
   type: Schema.Literal("question"),
   id,
-  header: Schema.optionalKey(upstreamQuestion.header),
+  header: Schema.optionalKey(upstreamQuestion.header.check(Schema.isMaxLength(60))),
   question: KinTrimmedText.check(Schema.isMaxLength(240)),
-  options: Schema.Array(KinAskOption).check(Schema.isMaxLength(6)),
+  options: Schema.Array(KinAskOption).check(
+    Schema.isMaxLength(6),
+    Schema.makeFilter(
+      (options) => new Set(options.map((option) => option.value)).size === options.length,
+      {
+        expected: "unique option values",
+      },
+    ),
+  ),
+  required: Schema.Boolean,
+  allowCustomAnswer: Schema.Boolean,
+  initialAnswer: Schema.optionalKey(Schema.Never),
   files: Schema.optionalKey(PositiveInt.check(Schema.isLessThanOrEqualTo(5))),
   fallback,
 });
@@ -116,14 +131,28 @@ export type KinAskStatus = typeof KinAskStatus.Type;
 
 export const KinAskBlocks = Schema.Struct({
   v: PositiveInt,
-  show: Schema.Array(KinAskBlock).check(Schema.isMaxLength(12)),
+  show: Schema.Array(KinAskBlock).check(
+    Schema.isMaxLength(12),
+    Schema.makeFilter((blocks) => blocks.every((block) => block.type !== "question"), {
+      expected: "question blocks in ask, not show",
+    }),
+  ),
   ask: Schema.Array(KinAskBlock).check(
     Schema.isMaxLength(4),
     Schema.makeFilter((blocks) => blocks.every((block) => !showTypes.has(block.type)), {
       expected: "input blocks or unknown blocks",
     }),
-    Schema.makeFilter((blocks) => blocks.filter((block) => block.type === "question").length <= 3, {
-      expected: "at most three questions",
+    Schema.makeFilter((blocks) => {
+      const ids = blocks.flatMap((block) =>
+        block.type === "question" && "id" in block ? [block.id] : [],
+      );
+      if (ids.length === 0) return true;
+      if (ids.length > 3) return "at most three questions";
+      if (new Set(ids).size !== ids.length) return "unique question ids";
+      return (
+        blocks.every((block) => !("id" in block) || block.type === "question") ||
+        "question blocks cannot be mixed with plain inputs"
+      );
     }),
   ),
   buttons: Schema.Array(KinAskButton).check(
@@ -135,7 +164,14 @@ export const KinAskBlocks = Schema.Struct({
   ),
   status: Schema.optionalKey(KinAskStatus),
   reply: Schema.optionalKey(UserInputAttachmentAnswerPayload),
-});
+}).check(
+  Schema.makeFilter(
+    (blocks) => blocks.v >= 2 || blocks.ask.every((block) => block.type !== "question"),
+    {
+      expected: "question blocks need version 2",
+    },
+  ),
+);
 export type KinAskBlocks = typeof KinAskBlocks.Type;
 
 export const KIN_ASK_SUBMIT_ACTION = "submit";
@@ -145,10 +181,22 @@ export const KinAskSubmit = Schema.Struct({
   values: Schema.optionalKey(Schema.Record(id, fieldValue)),
   words: Schema.optionalKey(longText),
   attachmentId: Schema.optionalKey(ChatAttachmentId),
-  answers: Schema.optionalKey(Schema.Record(id, Schema.Union([KinText, Schema.Array(id)]))),
-  reasons: Schema.optionalKey(Schema.Record(id, KinText.check(Schema.isMaxLength(500)))),
+  answers: Schema.optionalKey(
+    Schema.Record(
+      id,
+      Schema.Union([longText, Schema.Array(id).check(Schema.isMaxLength(6), uniqueIds)]),
+    ).check(Schema.isMaxProperties(3)),
+  ),
+  reasons: Schema.optionalKey(
+    Schema.Record(id, KinTrimmedText.check(Schema.isMaxLength(500))).check(
+      Schema.isMaxProperties(3),
+    ),
+  ),
   files: Schema.optionalKey(
-    Schema.Record(id, Schema.Array(ChatAttachmentId).check(Schema.isMaxLength(5))),
+    Schema.Record(
+      id,
+      Schema.Array(ChatAttachmentId).check(Schema.isMinLength(1), Schema.isMaxLength(5), uniqueIds),
+    ).check(Schema.isMaxProperties(3)),
   ),
 });
 export type KinAskSubmit = typeof KinAskSubmit.Type;

@@ -1,5 +1,5 @@
 import {
-  KIN_ASK_BLOCKS_VERSION,
+  KIN_ASK_PLAIN_BLOCKS_VERSION,
   KinChatError,
   KinWakeupId,
   type KinAskButton,
@@ -441,7 +441,7 @@ export const askQuestion = Effect.fn("KinAskTool.ask")(function* (
     };
   });
   const blocks: KinAskBlocks = {
-    v: KIN_ASK_BLOCKS_VERSION,
+    v: KIN_ASK_PLAIN_BLOCKS_VERSION,
     show: input.detail?.trim()
       ? [{ type: "text", text: input.detail, fallback: input.detail.slice(0, 600) }]
       : [],

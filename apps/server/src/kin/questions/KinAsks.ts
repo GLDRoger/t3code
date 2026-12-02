@@ -1,5 +1,5 @@
 import {
-  KIN_ASK_BLOCKS_VERSION,
+  KIN_ASK_PLAIN_BLOCKS_VERSION,
   KIN_CHOICE_DISMISS_ACTION,
   KinAskBlocks,
   type KinAskId,
@@ -586,7 +586,7 @@ const make = Effect.gen(function* () {
       untilAnswered: true,
     });
     const blocks = yield* decodeBlocks({
-      v: KIN_ASK_BLOCKS_VERSION,
+      v: KIN_ASK_PLAIN_BLOCKS_VERSION,
       show: card.blocks?.show ?? [],
       ask: card.blocks?.ask ?? [],
       // Default and explicit buttons alike state the sealed action a tap runs, before the tap.

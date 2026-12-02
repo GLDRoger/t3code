@@ -385,7 +385,6 @@ const questionsOf = (ask: BlocksView["ask"]) =>
 
 export interface KinAskQuestionDraft {
   readonly answer?: PendingUserInputDraftAnswer;
-  readonly skipped?: true;
   readonly reason?: string;
   readonly files?: ReadonlyArray<ChatAttachmentId>;
   readonly uploading?: boolean;
@@ -405,18 +404,41 @@ export const kinAskDraftKey = (
 ) => `${environmentId}\u0000${orgId}\u0000${personId ?? ""}\u0000${askId}`;
 
 export const kinAskDraftHeld = (key: string) => heldDrafts.get(key);
-export function kinAskDraftHold(key: string, drafts: KinAskDrafts | null): void {
-  if (drafts === null) heldDrafts.delete(key);
-  else heldDrafts.set(key, drafts);
+export function kinAskDraftHold(key: string, drafts: KinAskDrafts): void {
+  const questions = Object.fromEntries(
+    Object.entries(drafts.questions ?? {}).flatMap(([id, draft]) => {
+      if (draft === undefined) return [];
+      const { uploading: _uploading, answer, ...saved } = draft;
+      const {
+        attachmentCount: _attachmentCount,
+        attachmentsBlocked: _attachmentsBlocked,
+        ...answerText
+      } = answer ?? {};
+      return [[id, { ...saved, ...(answer === undefined ? {} : { answer: answerText }) }]];
+    }),
+  );
+  heldDrafts.set(key, { ...drafts, questions });
+}
+
+export function kinAskDraftEnded(key: string): { readonly unsent: boolean } {
+  const drafts = heldDrafts.get(key);
+  heldDrafts.delete(key);
+  return {
+    unsent: Object.values(drafts?.questions ?? {}).some((draft) =>
+      Boolean(
+        draft?.answer?.selectedOptionValues?.length ||
+        draft?.answer?.customAnswer?.trim() ||
+        draft?.reason?.trim() ||
+        draft?.files?.length,
+      ),
+    ),
+  };
 }
 
 const draftFor = (drafts: KinAskDrafts, question: KinAskQuestionBlock) =>
   drafts.questions !== undefined && Object.hasOwn(drafts.questions, question.id)
     ? drafts.questions[question.id]
     : undefined;
-const skips = (question: KinAskQuestionBlock, draft: KinAskQuestionDraft | undefined) =>
-  question.required === false && draft?.skipped === true;
-
 const upstreamDraft = (draft: KinAskQuestionDraft | undefined): PendingUserInputDraftAnswer => ({
   ...draft?.answer,
   attachmentCount: draft?.files?.length ?? 0,
@@ -446,21 +468,23 @@ function needsReason(question: KinAskQuestionBlock, answer: string | ReadonlyArr
   );
 }
 
+const submitProblem = (question: KinAskQuestionBlock, kind: KinAskSubmitProblem["kind"]) => ({
+  kind,
+  questionId: question.id,
+  message: KIN_ASK_QUESTION_COPY[kind],
+});
+
 function questionProblem(
   question: KinAskQuestionBlock,
   draft: KinAskQuestionDraft | undefined,
 ): KinAskSubmitProblem | null {
-  const problem = (kind: KinAskSubmitProblem["kind"]) => ({
-    kind,
-    questionId: question.id,
-    message: KIN_ASK_QUESTION_COPY[kind],
-  });
-  if (draft?.uploading) return problem("files-uploading");
-  if (skips(question, draft)) return null;
-  if ((draft?.files?.length ?? 0) > (question.files ?? 0)) return problem("too-many-files");
+  if (draft?.uploading) return submitProblem(question, "files-uploading");
+  if ((draft?.files?.length ?? 0) > (question.files ?? 0))
+    return submitProblem(question, "too-many-files");
   const answer = resolvePendingUserInputAnswer(question, upstreamDraft(draft));
-  if (answer === null && question.required !== false) return problem("required-question");
-  if (needsReason(question, answer) && !draft?.reason?.trim()) return problem("reason-required");
+  if (answer === null && question.required) return submitProblem(question, "required-question");
+  if (needsReason(question, answer) && !draft?.reason?.trim())
+    return submitProblem(question, "reason-required");
   return null;
 }
 
@@ -476,24 +500,28 @@ export function kinAskSubmit(
 ): KinAskSubmitResult {
   const submit = fillSubmit(view.ask, buttonId, filled);
   const questions = questionsOf(view.ask);
-  if (questions.length === 0) return { ok: true, submit };
+  const first = questions[0];
+  if (first === undefined) return { ok: true, submit };
 
   for (const question of questions) {
     const problem = questionProblem(question, draftFor(drafts, question));
     if (problem !== null) return { ok: false, problem };
   }
-  const active = questions.filter((question) => !skips(question, draftFor(drafts, question)));
   const answers = buildPendingUserInputAnswers(
-    active,
+    questions,
     Object.fromEntries(
-      active.map((question) => [question.id, upstreamDraft(draftFor(drafts, question))]),
+      questions.map((question) => [question.id, upstreamDraft(draftFor(drafts, question))]),
     ),
   );
   if (answers === null) {
-    throw new Error("Upstream rejected ask drafts that passed question validation.");
+    const unanswered = questions.find(
+      (question) =>
+        resolvePendingUserInputAnswer(question, upstreamDraft(draftFor(drafts, question))) === null,
+    );
+    return { ok: false, problem: submitProblem(unanswered ?? first, "required-question") };
   }
   const reasons = Object.fromEntries(
-    active.flatMap((question) => {
+    questions.flatMap((question) => {
       const reason = draftFor(drafts, question)?.reason?.trim();
       return reason && needsReason(question, answers[question.id] ?? null)
         ? [[question.id, reason]]
@@ -501,7 +529,7 @@ export function kinAskSubmit(
     }),
   );
   const files = Object.fromEntries(
-    active.flatMap((question) => {
+    questions.flatMap((question) => {
       const files = draftFor(drafts, question)?.files;
       return files?.length ? [[question.id, files]] : [];
     }),
@@ -531,24 +559,27 @@ export function kinAskStep(view: BlocksView, drafts: KinAskDrafts) {
     total,
     action: index + 1 < total ? ("next" as const) : ("send" as const),
     problem: questionProblem(current, draftFor(drafts, current)),
-    needsReason:
-      !skips(current, draftFor(drafts, current)) &&
-      needsReason(
-        current,
-        resolvePendingUserInputAnswer(current, upstreamDraft(draftFor(drafts, current))),
-      ),
+    needsReason: needsReason(
+      current,
+      resolvePendingUserInputAnswer(current, upstreamDraft(draftFor(drafts, current))),
+    ),
     folds: questions.map((question) => {
       const draft = draftFor(drafts, question);
       const answer = resolvePendingUserInputAnswer(question, upstreamDraft(draft));
       const fileCount = draft?.files?.length ?? 0;
-      const text = skips(question, draft)
-        ? KIN_ASK_QUESTION_COPY.skipped
-        : Array.isArray(answer) && answer.length === 0
+      const text =
+        Array.isArray(answer) && answer.length === 0
           ? KIN_ASK_QUESTION_COPY.none
           : oneLine(getQuestionAnswerText(answer, kinAskHistoryQuestion(question)));
       return {
         questionId: question.id,
-        text: text || (fileCount === 0 ? null : kinAskFileCountText(fileCount)),
+        text:
+          text ||
+          (fileCount > 0
+            ? kinAskFileCountText(fileCount)
+            : answer === null && !question.required && !draft?.uploading
+              ? KIN_ASK_QUESTION_COPY.skipped
+              : null),
       };
     }),
   };
