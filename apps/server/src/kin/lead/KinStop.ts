@@ -49,6 +49,7 @@ import { laneFor } from "../reply/replyLane.ts";
 import * as Queue from "./KinEventQueue.ts";
 import { hashedEventId } from "./eventIds.ts";
 import { isOrgOwner, isOrgPaused, STOP_REASON } from "./orgState.ts";
+import { iso } from "../dayText.ts";
 
 /** A claim that races a pause returns its events for this long, so a paused org does not spin. */
 export const PAUSE_POLL_INTERVAL_MS = 5_000;
@@ -108,7 +109,6 @@ const mapError = (cause: unknown): StopError =>
       : invalid;
 const decodeState = Schema.decodeUnknownEffect(KinOrgState);
 const decodeEvent = Schema.decodeUnknownEffect(KinEvent);
-const iso = (millis: number) => DateTime.formatIso(DateTime.makeUnsafe(millis));
 
 export class KinStop extends Context.Service<
   KinStop,

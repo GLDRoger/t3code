@@ -25,7 +25,6 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
-import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -53,6 +52,7 @@ import { personHoldNow } from "../triggers/quietHold.ts";
 import { textLocale } from "../work/companyProfile.ts";
 import { ownerZone } from "../work/recordRows.ts";
 import { offlineCatchUpWords, type OfflineCounts } from "./offlineWords.ts";
+import { iso } from "../dayText.ts";
 
 /** How long a held turn waits before it tries again by itself, by cause. */
 export const HOLD_MS: Readonly<Partial<Record<KinTroubleCause, number>>> = {
@@ -71,7 +71,6 @@ const LOW_CLEAN_EVERY_MS = 10 * 60_000;
 const LOW_PERCENT = 20;
 const OUT_BYTES = 64 * 1024 * 1024;
 
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const decodeCardValue = Schema.decodeUnknownOption(KinHostTroubleCard);
 const decodeRunCard = Schema.decodeUnknownOption(KinScheduledTaskCard);
 const encodeRunCard = Schema.encodeSync(KinScheduledTaskCard);

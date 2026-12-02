@@ -98,6 +98,8 @@ import { endOfDay, ownerZone, workFailure } from "./recordRows.ts";
 import { listDef, PRESETS, presetList } from "./registers.ts";
 import { FUNDED_BY, NO_ROOM_FOR_FUNDING, REIMBURSEMENT } from "./reimbursement.ts";
 import { notAVendor } from "./vendorName.ts";
+import { iso } from "../dayText.ts";
+import { DAY_MS } from "../durations.ts";
 
 /**
  * Bills in bulk. Kin keeps one row per file's bytes from the moment it is added; the reading
@@ -139,7 +141,6 @@ const retryConflict = new KinChatError({
 
 const sha256 = (bytes: Uint8Array | string) =>
   NodeCrypto.createHash("sha256").update(bytes).digest("hex");
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const billWidgetId = (batchId: string) => KinWidgetId.make(`bills:${batchId}`);
 const batchIdFor = (key: string) => `b-${sha256(key).slice(0, 24)}`;
 
@@ -2007,8 +2008,7 @@ const saysDay = (body: string, day: string, today: string) => {
     ["tomorrow", 1],
   ].some(
     ([word, offset]) =>
-      says(body, String(word)) &&
-      iso(Date.parse(today) + Number(offset) * 86_400_000).startsWith(day),
+      says(body, String(word)) && iso(Date.parse(today) + Number(offset) * DAY_MS).startsWith(day),
   );
 };
 
@@ -2558,7 +2558,7 @@ const sameExpense = Effect.fn("KinBills.sameExpense")(function* (
         AND (r.origin_key = 'bill:' || b.sha256 OR r.origin_key GLOB 'bill:' || b.sha256 || ':*')
     WHERE r.org_id = ${orgId} AND r.register_id = 'expenses' AND r.state != 'dropped'
       AND r.amount_minor = ${money.minor} AND r.currency = ${money.currency}
-      AND (r.date_at BETWEEN ${at - 2 * 86_400_000} AND ${at + 2 * 86_400_000}
+      AND (r.date_at BETWEEN ${at - 2 * DAY_MS} AND ${at + 2 * DAY_MS}
         OR b.printed = ${day})
       AND r.origin_key != ${`bill:${hash}`} AND r.origin_key NOT GLOB ${`bill:${hash}:*`}
     ORDER BY r.created_at, r.record_id`;

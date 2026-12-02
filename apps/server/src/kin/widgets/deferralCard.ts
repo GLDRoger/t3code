@@ -12,7 +12,6 @@ import {
   type KinWidget,
   kinDeferralWidgetId,
 } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -45,6 +44,7 @@ export type DeferralCommitted = Option.Option<{
 }>;
 import type { GithubLinkState } from "../triggers/deferralGithub.ts";
 import { pauseTriggers } from "../triggers/KinTriggerStore.ts";
+import { iso } from "../dayText.ts";
 
 const decodeCard = Schema.decodeUnknownEffect(KinDeferralCard);
 const encodeSchedule = Schema.encodeEffect(Schema.fromJsonString(KinTriggerSchedule));
@@ -52,7 +52,6 @@ const encodeSchedule = Schema.encodeEffect(Schema.fromJsonString(KinTriggerSched
 const SnapshotJson = Schema.fromJsonString(Schema.suspend(() => DeferralSnapshot));
 const decodeSnapshot = Schema.decodeUnknownEffect(SnapshotJson);
 const encodeSnapshot = Schema.encodeEffect(SnapshotJson);
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 const changed = new KinChatError({
   reason: "widget_changed",

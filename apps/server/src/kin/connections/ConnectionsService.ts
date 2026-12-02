@@ -219,6 +219,7 @@ import { readCallArguments } from "./callArguments.ts";
 import { KinGitHubLogin } from "./GitHubLogin.ts";
 import { textLocale } from "../work/companyProfile.ts";
 import { ownerZone } from "../work/recordRows.ts";
+import { iso } from "../dayText.ts";
 
 export const SHARED_CONNECTIONS =
   "I don't use the company's connected services in chats with other people.";
@@ -529,7 +530,6 @@ const CALENDAR_RETRY_FLOOR_MS = 5_000;
 const CALENDAR_READ_LIMIT = 12;
 const CALENDAR_READ_INTERVAL_MS = 60_000;
 const CALENDAR_FAILURE_TTL_MS = 15_000;
-const calendarIso = (at: number) => DateTime.formatIso(DateTime.makeUnsafe(at));
 
 const overlapsCalendarWindow = (event: MailAgendaEvent, from: number, to: number) => {
   const start = Date.parse(event.start);
@@ -2188,8 +2188,8 @@ const make = Effect.gen(function* () {
     const end = Date.parse(askedTo);
     const span = end - start;
     if (span <= 0 || span > 125 * DAY_MS) return yield* invalidCalendarWindow;
-    const from = calendarIso(Math.floor(start / DAY_MS) * DAY_MS);
-    const to = calendarIso(Math.ceil(end / DAY_MS) * DAY_MS);
+    const from = iso(Math.floor(start / DAY_MS) * DAY_MS);
+    const to = iso(Math.ceil(end / DAY_MS) * DAY_MS);
 
     const visible = yield* calendarSources(orgId, personId);
     const reads = yield* Effect.forEach(

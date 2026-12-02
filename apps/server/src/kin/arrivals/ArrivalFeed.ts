@@ -2,7 +2,6 @@ import { KinOrgId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -48,6 +47,7 @@ import {
   flushRuleMail,
   matchingRules,
 } from "./ruleWake.ts";
+import { iso } from "../dayText.ts";
 
 /** Each mailbox is read once a minute; a host with no public address can't be told sooner. */
 const FEED_EVERY_MS = MINUTE_MS;
@@ -88,8 +88,6 @@ export class KinArrivalFeed extends Context.Service<
     ) => Effect.Effect<FeedRead, KinArrivalFeedError>;
   }
 >()("t3/kin/arrivals/ArrivalFeed/KinArrivalFeed") {}
-
-const isoOf = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 const make = Effect.gen(function* () {
   const connections = yield* KinConnections;
@@ -341,7 +339,7 @@ const make = Effect.gen(function* () {
                 orgId,
                 connectionId,
                 found.gap,
-                `Avalon Flow couldn't see mail between ${isoOf(found.gap.from)} and ${isoOf(found.gap.to)}`,
+                `Avalon Flow couldn't see mail between ${iso(found.gap.from)} and ${iso(found.gap.to)}`,
               );
             yield* connections.changesSeen(orgId, connectionId, found.cursor);
           }

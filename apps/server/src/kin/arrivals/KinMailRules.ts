@@ -18,7 +18,6 @@ import {
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -55,6 +54,7 @@ import {
   prepareMailRule,
   DEFAULT_MAIL_RULE_CAP,
 } from "./ruleDraft.ts";
+import { iso } from "../dayText.ts";
 
 const PREVIEW_HEADERS = 200;
 const RUN_HEADERS = 50;
@@ -87,7 +87,6 @@ const decodeRefs = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Json)
 const isChatError = Schema.is(KinChatError);
 const isCreate = Schema.is(KinMailRuleCreateInput);
 const decodeCard = Schema.decodeUnknownEffect(KinMailRuleCardState);
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 type People = ReadonlyArray<PersonIdentity>;
 type Method<Input, Result> = (people: People, input: Input) => Effect.Effect<Result, KinChatError>;

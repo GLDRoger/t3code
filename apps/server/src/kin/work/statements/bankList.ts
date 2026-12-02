@@ -18,6 +18,7 @@ import {
   type StoredDefinition,
 } from "../registers.ts";
 import type { Statement, StatementRow } from "./statementTable.ts";
+import { DAY_MS } from "../../durations.ts";
 
 /**
  * Bank transactions: every statement row Kin has saved, one entry each, in a list Kin makes
@@ -345,8 +346,8 @@ export const knownRows = Effect.fn("KinBankList.known")(function* (
   }
   const days = statement.rows.map((row) => row.date).toSorted();
   // A day either side, since an import may have stored a day in another zone.
-  const from = Date.parse(`${days[0]}T00:00:00Z`) - 2 * 86_400_000;
-  const to = Date.parse(`${days.at(-1)}T00:00:00Z`) + 2 * 86_400_000;
+  const from = Date.parse(`${days[0]}T00:00:00Z`) - 2 * DAY_MS;
+  const to = Date.parse(`${days.at(-1)}T00:00:00Z`) + 2 * DAY_MS;
   const others = yield* sql<{
     recordId: string;
     key: string;

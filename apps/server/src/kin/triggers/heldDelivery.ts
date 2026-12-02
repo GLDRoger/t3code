@@ -7,7 +7,6 @@ import {
   type KinPersonId,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -29,6 +28,7 @@ import {
   relayWakeup,
   sameAsk,
 } from "./quietHold.ts";
+import { iso } from "../dayText.ts";
 
 /** A delivered held line's message id is this before its first hold's id. */
 export const HELD_ID = "kin-held:";
@@ -249,7 +249,6 @@ const urgentSince = Effect.fn("KinQuiet.urgentSince")(function* (
   const wakeupId = relayWakeup(held.kind);
   if (wakeupId === undefined || held.agentId === null) return false;
   const sql = yield* SqlClient.SqlClient;
-  const iso = (at: number) => DateTime.formatIso(DateTime.makeUnsafe(at));
   const sent = yield* sql<{ key: string; at: string }>`SELECT
       COALESCE(substr(client_message_id, 6), message_id) AS key, created_at AS at
     FROM kin_messages WHERE org_id = ${orgId} AND chat_id = ${held.chatId}

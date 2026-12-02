@@ -23,7 +23,6 @@ import {
   type KinWorkPrincipal,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -35,6 +34,7 @@ import { PreparedJson, shownMail } from "../connections/Sending.ts";
 import { ownerLevel } from "../people/KinAccess.ts";
 import { CODING_AGENT_NAME } from "./recordRows.ts";
 import { teamVisible } from "./teamView.ts";
+import { iso } from "../dayText.ts";
 
 /** Who writes a comment: a person from their own screen, or an agent in a turn for `askedBy`. */
 export type CommentAuthor =
@@ -68,7 +68,6 @@ const FilesJson = Schema.fromJsonString(Schema.Array(KinAttachment));
 const decodeFiles = Schema.decodeUnknownOption(FilesJson);
 const encodeFiles = Schema.encodeEffect(FilesJson);
 const decodePrepared = Schema.decodeUnknownOption(PreparedJson);
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const hash = (parts: ReadonlyArray<string>) =>
   NodeCrypto.createHash("sha256").update(parts.join("\n")).digest("hex");
 const principalOf = (kind: "person" | "agent", id: string): KinWorkPrincipal =>

@@ -5,7 +5,6 @@ import {
   type KinChatId,
   type KinOrgId,
 } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -22,11 +21,11 @@ import { ownerZone } from "../work/recordRows.ts";
 import * as KinPulse from "./KinPulse.ts";
 import { nudgeDeclined } from "./declines.ts";
 import { DAY_MS } from "./thresholds.ts";
+import { iso } from "../dayText.ts";
 
 /** An unanswered nudge holds off the next for this long; after it, Kin may try once more. */
 const NUDGE_BACK_OFF_MS = 7 * DAY_MS;
 const refuse = (message: string) => new KinChatError({ reason: "not_allowed", message });
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 /**
  * Whether a person is inside their working hours at `at`, in their own time zone (else the

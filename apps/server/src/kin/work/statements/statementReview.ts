@@ -16,7 +16,6 @@ import {
 } from "@t3tools/contracts";
 import { readOnly } from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -64,6 +63,8 @@ import {
   STATEMENT_REVIEW_TEXT,
 } from "./statementCard.ts";
 import type { Statement } from "./statementTable.ts";
+import { iso } from "../../dayText.ts";
+import { DAY_MS } from "../../durations.ts";
 
 /**
  * A statement Kin was sent: read once per file, its rows matched against the open invoices and
@@ -73,7 +74,6 @@ import type { Statement } from "./statementTable.ts";
 
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 export const statementIdFor = (orgId: string, attachmentId: string) =>
   `st_${hash(`${orgId.length}:${orgId}${attachmentId}`).slice(0, 20)}`;
@@ -423,11 +423,11 @@ const candidates = Effect.fn("KinStatements.candidates")(function* (
     FROM kin_records r
     WHERE r.org_id = ${orgId} AND r.register_id = 'expenses' AND r.state IN ('open', 'done')
       AND r.amount_minor IS NOT NULL AND ${keptEntry(sql)}
-      AND COALESCE(r.date_at, r.due_at, r.created_at) >= ${Date.parse(`${earliest}T00:00:00Z`) - 60 * 86_400_000}
+      AND COALESCE(r.date_at, r.due_at, r.created_at) >= ${Date.parse(`${earliest}T00:00:00Z`) - 60 * DAY_MS}
     ORDER BY r.key`;
   const payments = yield* recordedPayments(
     orgId,
-    dayIn(Date.parse(`${earliest}T00:00:00Z`) - 15 * 86_400_000, "UTC"),
+    dayIn(Date.parse(`${earliest}T00:00:00Z`) - 15 * DAY_MS, "UTC"),
   );
   const vendors = yield* sql<{ vendor: string | null; category: string | null }>`
     SELECT json_extract(fields_json, '$.vendor') AS vendor, category FROM kin_records

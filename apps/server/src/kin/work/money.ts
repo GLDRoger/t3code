@@ -132,6 +132,8 @@ export const dayIn = (ms: number, zone: string) =>
 /** An instant as `zone`'s own clock reads it, with its offset: `2026-12-05T00:16:00.000+14:00`. */
 export const timeIn = (ms: number, zone: string) =>
   DateTime.formatIsoOffset(DateTime.makeZonedUnsafe(ms, { timeZone: zone }));
+export const dayOrTime = (at: string, allDay: boolean, zone: string) =>
+  allDay ? dayIn(Date.parse(at), zone) : timeIn(Date.parse(at), zone);
 /** `Mon 23 Nov 2026`: the day an instant falls on in `zone`, beside a due's machine value. */
 export const dayWords = (ms: number, zone: string) =>
   formatKinWhen(ms, "dayYear", { zone, locale: KIN_TEXT_LOCALE }).replace(/,/g, "");

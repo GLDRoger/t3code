@@ -74,6 +74,7 @@ import {
   claimChecksOffer,
 } from "./headChecks.ts";
 import { HOUR_MS, MINUTE_MS } from "../durations.ts";
+import { iso } from "../dayText.ts";
 
 /**
  * Watches GitHub with the owner's own login: notifications and his own events, both conditional, so
@@ -348,7 +349,6 @@ export const FAILED = new Set([
   "action_required",
   "startup_failure",
 ]);
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const parsed = (text: string) => {
   const at = Date.parse(text);
   return Number.isFinite(at) ? at : 0;

@@ -15,7 +15,6 @@ import {
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -34,6 +33,7 @@ import { KinPresence, syncQueued } from "../reply/KinPresence.ts";
 import { sendClientMessageId } from "../reply/turnVoice.ts";
 import { cardTapFailureId, decodeCardTapAnswer } from "./cardTapDeliveries.ts";
 import { directChatWith } from "../triggers/deferralOrigin.ts";
+import { iso } from "../dayText.ts";
 
 export type DeliveryKind = "reminder" | "routine" | "scheduled_task" | "card_tap";
 export const CARD_TAP_DEADLINE_MS = 60 * 60_000;
@@ -100,7 +100,6 @@ export const DELIVERY_DEADLINE_MS: Record<DeliveryKind, number> = {
 };
 const EXCERPT_MAX = 200;
 const NOTHING_TO_REPORT = "nothing to report.";
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeScheduledCard = Schema.decodeUnknownEffect(KinScheduledTaskCard);

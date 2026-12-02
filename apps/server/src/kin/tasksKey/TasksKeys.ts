@@ -13,7 +13,6 @@ import {
   type KinTasksKeysRevokeInput,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
-import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -27,6 +26,7 @@ import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { isOwnerHimself, ownerLevel } from "../people/KinAccess.ts";
 import { workFailure } from "../work/recordRows.ts";
 import { isTasksKey, TasksKeyAudience } from "./audience.ts";
+import { iso } from "../dayText.ts";
 
 /** The subject every coding-agent key is issued under; the endpoint accepts no other. */
 export const KIN_TASKS_KEY_SUBJECT = "kin-coding-agent";
@@ -63,7 +63,6 @@ type KeyRow = {
   readonly expiresAt: number;
   readonly lastUsedAt: number | null;
 };
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const toKey = (row: KeyRow, canRevoke: boolean): KinTasksKey => ({
   sessionId: AuthSessionId.make(row.sessionId),
   personId: KinPersonId.make(row.personId),

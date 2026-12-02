@@ -53,6 +53,7 @@ import { isBuiltIn } from "./registers.ts";
 import { bankKnown } from "./statements/bankKnown.ts";
 import { DAY_MS } from "../durations.ts";
 import { entryAfterReading } from "../lead/OutsideContent.ts";
+import { iso } from "../dayText.ts";
 
 /** The plain rows behind `KinRecords`: reads and the shapes they decode into. No writes here. */
 
@@ -155,7 +156,7 @@ export const workFailure = <A, E extends { readonly _tag: string }, R>(
     ),
     Effect.mapError((error) => (isChatError(error) ? error : unavailable)),
   );
-export const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+export { iso } from "../dayText.ts";
 export const isClosed = (state: KinRecordState) => state === "done" || state === "dropped";
 export const principal = (kind: string | null, id: string | null): Principal | null =>
   id === null

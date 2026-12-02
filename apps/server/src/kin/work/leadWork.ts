@@ -121,13 +121,13 @@ import {
 import {
   addUp,
   dayIn,
+  dayOrTime,
   dayWords,
   farAbove,
   formatMoney,
   issuedAfterDue,
   largestIn,
   parseAmount,
-  timeIn,
 } from "./money.ts";
 import { latestComments, projectNoteOf } from "./recordComments.ts";
 import {
@@ -1430,8 +1430,6 @@ const shownFields = (
   }
   return Object.keys(shown).length === 0 ? {} : { fields: shown };
 };
-const dayOrTime = (at: string, allDay: boolean, zone: string) =>
-  allDay ? dayIn(Date.parse(at), zone) : timeIn(Date.parse(at), zone);
 const shownRepeatRule = (rule: KinRepeatRule) =>
   rule.every === "days" ? `every ${rule.days} days` : `every ${rule.every}`;
 

@@ -63,6 +63,7 @@ import {
   grantNow,
   limitNow,
 } from "./rules.ts";
+import { iso } from "../dayText.ts";
 
 /*
  * Kin's suggestions to the owner: the rules (`rules.ts`) over its own rows, at most one card a
@@ -298,8 +299,6 @@ export const tick = Effect.fn("KinRecommend.tick")(function* (orgId: KinOrgId, a
     }),
   );
 });
-
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 /** One Settings row: what Kin noticed, what came of it, and its one button. */
 const rowOf = Effect.fn("KinRecommend.rowOf")(function* (ctx: RuleContext, row: StoredRow) {

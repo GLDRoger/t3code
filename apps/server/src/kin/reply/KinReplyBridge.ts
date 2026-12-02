@@ -139,6 +139,7 @@ import { dayIn } from "../work/money.ts";
 import { ownerZone } from "../work/recordRows.ts";
 import { flagTextQuestion } from "../questions/openQuestions.ts";
 import { tellDraftMade } from "../questions/sentUpDraft.ts";
+import { iso } from "../dayText.ts";
 
 export { rescueMessageId };
 /** No turn-item or provider-turn update for this long shows the owner a stall and Stop. */
@@ -590,7 +591,6 @@ const make = Effect.gen(function* () {
     { readonly orgId: KinOrgId; readonly agentId: KinAgentId; readonly chatId: KinChatId }
   >();
 
-  const iso = (millis: number) => DateTime.formatIso(DateTime.makeUnsafe(millis));
   const stamp = Effect.fn("KinReplyBridge.stamp")(
     function* (wake: Wake, column: "first_token_at" | "posted_at") {
       if (wake.stamped.has(column)) return;

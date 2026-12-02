@@ -8,7 +8,6 @@ import {
   KinPersonId,
   type KinOrgId,
 } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -31,6 +30,7 @@ import {
   viewerOfPeople,
   type KinViewer,
 } from "../work/teamView.ts";
+import { iso } from "../dayText.ts";
 
 /** How long a person has had an agent's messages unread before Kin may wake it to look again. */
 export const REVIEW_UNREAD_MS = 2 * 60 * 60_000;
@@ -46,7 +46,6 @@ const joined = (parts: ReadonlyArray<string>) =>
   parts.length <= 1
     ? (parts[0] ?? "")
     : `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 const decodeContinuations = Schema.decodeEffect(
   Schema.fromJsonString(Schema.Array(Schema.Struct({ id: Schema.String, body: Schema.String }))),
