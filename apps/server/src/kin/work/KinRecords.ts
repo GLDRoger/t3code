@@ -40,6 +40,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { isSqlError } from "effect/sql/SqlError";
 
 import { KinRefreshObserver, KinWorkRefresh } from "../chat/KinRefreshHub.ts";
+import { shortHash } from "../shortHash.ts";
 import type { ClosedSubject } from "../open/closeSubject.ts";
 import { hashedEventId } from "../lead/eventIds.ts";
 import { KinEventQueue } from "../lead/KinEventQueue.ts";
@@ -628,9 +629,7 @@ const conflict = (key: string, rev: number) =>
 export const requestHashOf = ({ clientRequestId: _, ...request }: { clientRequestId: string }) =>
   NodeCrypto.createHash("sha256").update(stableStringify(request)).digest("hex");
 const recordIdFor = (orgId: string, originKey: string) =>
-  KinRecordId.make(
-    `rec_${NodeCrypto.createHash("sha256").update(`${orgId.length}:${orgId}${originKey}`).digest("hex").slice(0, 24)}`,
-  );
+  KinRecordId.make(`rec_${shortHash(`${orgId.length}:${orgId}${originKey}`, 24)}`);
 const shown = (value: string | number | boolean | null | undefined) =>
   value === null || value === undefined ? null : String(value);
 const shownPrincipal = (who: KinWorkPrincipal | null | undefined) =>
@@ -804,7 +803,7 @@ export const clientsPinned = (sql: SqlClient.SqlClient, orgId: KinOrgId) =>
   );
 
 export const paymentIdFor = (orgId: string, originKey: string) =>
-  `pay_${NodeCrypto.createHash("sha256").update(`${orgId.length}:${orgId}${originKey}`).digest("hex").slice(0, 20)}`;
+  `pay_${shortHash(`${orgId.length}:${orgId}${originKey}`, 20)}`;
 
 /** What a write may set on a list: its states, kinds, fields, and an amount, date or repeat. */
 const dealsOnly = new KinChatError({

@@ -13,8 +13,6 @@ import {
   type KinWidgetId,
   type KinOrgId,
 } from "@t3tools/contracts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -25,6 +23,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { isSqlError } from "effect/sql/SqlError";
 import { textLocale } from "../work/companyProfile.ts";
+import { shortHash } from "../shortHash.ts";
 import { ownerZone, recordName } from "../work/recordRows.ts";
 
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
@@ -946,9 +945,7 @@ const make = Effect.gen(function* () {
       orgId: ctx.orgId,
       chatId: direct.chatId,
       audience: "chat",
-      messageId: KinMessageId.make(
-        `kin-private-${NodeCrypto.createHash("sha256").update(key).digest("hex").slice(0, 32)}`,
-      ),
+      messageId: KinMessageId.make(`kin-private-${shortHash(key, 32)}`),
       body: `From ${ask.room}. ${target.name} answers you here.`,
     });
     yield* chat.send(asker, {
@@ -991,7 +988,7 @@ const make = Effect.gen(function* () {
       JOIN kin_agents a ON a.org_id = l.org_id AND a.agent_id = l.agent_id
       WHERE l.org_id = ${ctx.orgId} AND l.agent_id = ${ctx.agentId} ORDER BY l.agent_id`;
     if (self === undefined) return yield* missing();
-    const hash = NodeCrypto.createHash("sha256").update(to.personId).digest("hex").slice(0, 16);
+    const hash = shortHash(to.personId, 16);
     const next =
       input.checkIn === true ? yield* nextCheckIn(ctx.orgId, ctx.agentId).pipe(access) : undefined;
     if (input.checkIn === true && to.personId !== self.owner)
@@ -1427,7 +1424,7 @@ const make = Effect.gen(function* () {
       );
     const target = yield* targetOf(ctx, all, input.to);
     const key = `handoff:fact:${ctx.wakeupId}:${fact.key}`;
-    const id = NodeCrypto.createHash("sha256").update(key).digest("hex").slice(0, 32);
+    const id = shortHash(key, 32);
     const messageId = KinMessageId.make(`kin-handoff:${id}`);
     const claimed = yield* sql`INSERT INTO kin_handoffs
         (org_id, message_id, from_agent_id, to_agent_id, event_id, created_at, to_chat_id, wants_answer)
@@ -1568,7 +1565,7 @@ const make = Effect.gen(function* () {
         const onIt = yield* putOnThisTurn(ctx, target);
         if (onIt !== undefined) return onIt;
         const dedupeKey = `handoff:${event.messageId}`;
-        const id = NodeCrypto.createHash("sha256").update(dedupeKey).digest("hex").slice(0, 32);
+        const id = shortHash(dedupeKey, 32);
         // The lead's own words, then the owner's whole, quoted, so neither passes for the other.
         const note = input.request.replace(/\s+/g, " ");
         const quoted = `The owner wrote: "${asked.body}"`;
@@ -1719,7 +1716,7 @@ const make = Effect.gen(function* () {
             const where = yield* cardElsewhere(input, handoff);
             // Keyed by the answer, not the hand-off: one reply to several hand-offs is one relay.
             const key = `handoff-back:${reply.messageId}:${asker.ownerChatId}`;
-            const id = NodeCrypto.createHash("sha256").update(key).digest("hex").slice(0, 32);
+            const id = shortHash(key, 32);
             // An answer written after its turn read outside text goes back marked, like a hand-off.
             const read = yield* outsideStamp(input).pipe(
               Effect.provideService(SqlClient.SqlClient, sql),
@@ -1818,10 +1815,7 @@ const make = Effect.gen(function* () {
           ).pipe(Effect.provideService(SqlClient.SqlClient, sql)))
         )
           continue;
-        const id = NodeCrypto.createHash("sha256")
-          .update(`${eventId}:${personId}`)
-          .digest("hex")
-          .slice(0, 32);
+        const id = shortHash(`${eventId}:${personId}`, 32);
         yield* chat.notice({
           orgId: input.orgId,
           chatId: direct.chatId,

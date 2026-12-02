@@ -1,10 +1,9 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous row hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import { kinBankDirection, type KinOrgId, type KinRecordState } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { KinRefreshObserver } from "../../chat/KinRefreshHub.ts";
+import { shortHash } from "../../shortHash.ts";
 import { mentionsMoney } from "../../memory/sensitivity.ts";
 import { type FieldValue, parseFields } from "../lists.ts";
 import { homeCurrency } from "../companyProfile.ts";
@@ -256,7 +255,7 @@ export const rowFingerprints = (
     const base = [account, row.date, row.amountMinor, row.direction, said].join("|");
     const position = seen.get(base) ?? 0;
     seen.set(base, position + 1);
-    return NodeCrypto.createHash("sha256").update(`${base}|${position}`).digest("hex").slice(0, 32);
+    return shortHash(`${base}|${position}`, 32);
   });
 };
 export const originKeyOf = (fingerprint: string) => `bank:${fingerprint}`;

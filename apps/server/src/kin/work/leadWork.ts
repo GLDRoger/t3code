@@ -1,7 +1,6 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous retry-key hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as CreditNotes from "../gendocs/creditNotes.ts";
+import { shortHash } from "../shortHash.ts";
 import {
   KinAgentId,
   KinChatError,
@@ -2403,8 +2402,7 @@ const asField =
       }),
     );
 
-export const retryKey = (value: string) =>
-  NodeCrypto.createHash("sha256").update(value).digest("hex").slice(0, 32);
+export const retryKey = (value: string) => shortHash(value, 32);
 const titleKey = (title: string) => title.trim().replace(/\s+/g, " ").toLowerCase();
 
 const runQuery = Effect.fnUntraced(function* (lead: Lead, input: typeof QueryInput.Type) {

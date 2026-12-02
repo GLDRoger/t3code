@@ -2,10 +2,9 @@ import type { KinOrgId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import { liveConnections, sendAsOf } from "../connections/ConnectionRows.ts";
+import { shortHash } from "../shortHash.ts";
 import { mailProviderOf } from "../connections/mailProviders.ts";
 import { DAY_MS, HOUR_MS, MINUTE_MS } from "../durations.ts";
 import type { ArrivalClass, ArrivalContact, ArrivalRows } from "./classify.ts";
@@ -19,15 +18,13 @@ const KEEP_MS = 30 * DAY_MS;
 const PARKED_RETRY_MS = [MINUTE_MS, 5 * MINUTE_MS, 30 * MINUTE_MS, 2 * HOUR_MS, DAY_MS];
 const PARKED_PER_READ = 20;
 
-const hash = (...parts: ReadonlyArray<string>) =>
-  NodeCrypto.createHash("sha256").update(parts.join("\0")).digest("hex").slice(0, 32);
 export const arrivalIdOf = (orgId: KinOrgId, connectionId: string, messageId: string) =>
-  `arr_${hash(orgId, connectionId, messageId)}`;
+  `arr_${shortHash([orgId, connectionId, messageId].join("\0"), 32)}`;
 /** The same message in any mailbox of the org: its Message-ID with the sender it claims. */
 export const mailKeyOf = (orgId: KinOrgId, from: string, internetId: string | null) =>
   internetId === null || internetId.trim() === ""
     ? null
-    : hash(orgId, from.toLowerCase(), internetId.trim());
+    : shortHash([orgId, from.toLowerCase(), internetId.trim()].join("\0"), 32);
 
 /** Kin's rows that classify decides on, read in the feed's transaction. */
 export const rowsFor = Effect.fn("KinArrivalStore.rows")(function* (
@@ -252,7 +249,7 @@ export const gap = Effect.fn("KinArrivalStore.gap")(function* (
   const sql = yield* SqlClient.SqlClient;
   yield* sql`INSERT INTO kin_arrivals (org_id, arrival_id, connection_id, message_id, noticed_at,
       received_at, class, state, outcome, reason, settled_at)
-    VALUES (${orgId}, ${`gap_${hash(orgId, connectionId, String(window.from))}`}, ${connectionId},
+    VALUES (${orgId}, ${`gap_${shortHash([orgId, connectionId, String(window.from)].join("\0"), 32)}`}, ${connectionId},
       ${`gap:${window.from}`}, ${window.to}, ${window.from}, 'gap', 'settled', 'nothing',
       ${reason.slice(0, 200)}, ${window.to})
     ON CONFLICT DO NOTHING`;

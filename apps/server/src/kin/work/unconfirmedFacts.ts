@@ -12,10 +12,9 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous retry-key hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import { KinChatService } from "../chat/KinChatService.ts";
+import { shortHash } from "../shortHash.ts";
 import { keySentSql } from "../chat/keySent.ts";
 import { effectiveAudience, turnChat } from "../lead/Audience.ts";
 import { KinLevelGate } from "../lead/LevelGate.ts";
@@ -332,8 +331,7 @@ const sameItem = (a: UnconfirmedItem, b: Pick<UnconfirmedItem, "field" | "value"
   a.field === b.field && same(a.value, b.value);
 const itemsKey = (items: ReadonlyArray<UnconfirmedItem>) =>
   stableStringify(items.map(({ at: _at, ...one }) => one));
-const hashed = (text: string) =>
-  `${UNCONFIRMED_CHANGE}${NodeCrypto.createHash("sha256").update(text).digest("hex").slice(0, 32)}`;
+const hashed = (text: string) => `${UNCONFIRMED_CHANGE}${shortHash(text, 32)}`;
 
 /** Whether a card is still open and waits on the person who confirms now. */
 const awaits = Effect.fn("KinUnconfirmed.awaits")(function* (

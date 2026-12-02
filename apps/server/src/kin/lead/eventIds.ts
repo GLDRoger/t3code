@@ -1,5 +1,3 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import { KinEventId, TrimmedNonEmptyString } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -7,12 +5,11 @@ import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
 
 import { AcceptedUnadvertisedArguments } from "../../mcp/advertisedJsonSchema.ts";
+import { shortHash } from "../shortHash.ts";
 
 /** The memory writer accepts only `[a-zA-Z0-9_-]` in event ids, so a readable key is hashed. */
 export const hashedEventId = (prefix: string, key: string) =>
-  KinEventId.make(
-    `${prefix}-${NodeCrypto.createHash("sha256").update(key).digest("hex").slice(0, 32)}`,
-  );
+  KinEventId.make(`${prefix}-${shortHash(key, 32)}`);
 
 /** What a tool's left-out source event decodes to where no Kin turn could fill it: refused. */
 const UNFILLED_EVENT = "unfilled";

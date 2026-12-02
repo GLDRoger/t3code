@@ -1,5 +1,3 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- the synchronous digest uses bytes already read.
-import * as NodeCrypto from "node:crypto";
 import {
   EnvironmentId,
   KIN_MESSAGE_LINKS_CAP,
@@ -24,6 +22,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { chips as fileChips } from "../files/visibility.ts";
+import { shortHash } from "../shortHash.ts";
 import { turnChanges } from "../lead/turnChanges.ts";
 import { accessSql, ownerLevel } from "../people/KinAccess.ts";
 import {
@@ -217,10 +216,7 @@ export const linkAccessStamp = Effect.fn("KinMessageLinks.accessStamp")(function
         )
       ) END
     ) AS grants FROM reader`;
-  return NodeCrypto.createHash("sha256")
-    .update(row?.grants ?? "null")
-    .digest("hex")
-    .slice(0, 16);
+  return shortHash(row?.grants ?? "null", 16);
 });
 
 /** What this viewer may open, read once for a batch of messages. */

@@ -1,4 +1,5 @@
 import { KEY_SENT } from "../chat/keySent.ts";
+import { shortHash } from "../shortHash.ts";
 import {
   KIN_DOC_CARD,
   KinChatError,
@@ -34,8 +35,6 @@ import {
   type KinSearchInput,
   kinSlimDocRow,
 } from "@t3tools/contracts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous retry key; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
@@ -636,7 +635,7 @@ export const editSection = Effect.fn("KinDocs.editSection")(
           input.clientRequestId.startsWith(KEY_SENT)
             ? input.clientRequestId.split(":").slice(0, 2).join(":") + ":"
             : ""
-        }${NodeCrypto.createHash("sha256").update(asked).digest("hex").slice(0, 32)}`,
+        }${shortHash(asked, 32)}`,
       },
     );
     // The version this request wrote, a replay's included, in the view they read now.

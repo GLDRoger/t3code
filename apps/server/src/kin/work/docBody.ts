@@ -1,8 +1,8 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous section hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import { KinChatError, type KinDocOperation, type KinDocSection } from "@t3tools/contracts";
 import { diffLines, FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
 import * as Schema from "effect/Schema";
+
+import { shortHash } from "../shortHash.ts";
 
 /**
  * A doc's markdown as sections, and the operations agents edit it with. Pure: storage, authority
@@ -43,9 +43,6 @@ export const normalize = (body: string) => {
   const text = body.replace(/\r\n?/g, "\n").replace(/\s+$/, "");
   return text === "" ? "" : `${text}\n`;
 };
-
-const hashOf = (text: string) =>
-  NodeCrypto.createHash("sha256").update(text).digest("hex").slice(0, 12);
 
 export const slug = (title: string, empty = "section") =>
   title
@@ -93,7 +90,7 @@ export const sectionsOf = (body: string): ReadonlyArray<Section> => {
     title,
     level,
     chars: text.length,
-    hash: hashOf(text),
+    hash: shortHash(text, 12),
     text,
   });
   return [

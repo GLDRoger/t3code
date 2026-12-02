@@ -17,8 +17,6 @@ import {
   type KinOrgId,
   type KinPrincipal,
 } from "@t3tools/contracts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -31,6 +29,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { isSqlError } from "effect/sql/SqlError";
 
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
+import { shortHash } from "../shortHash.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
@@ -204,8 +203,6 @@ const guarded =
       ),
     );
 const fold = (value: string) => value.trim().toLowerCase();
-const hash = (value: string) =>
-  NodeCrypto.createHash("sha256").update(value).digest("hex").slice(0, 32);
 const oneLine = (value: string) => value.replace(/\s+/g, " ").trim();
 
 /**
@@ -440,7 +437,7 @@ const make = Effect.gen(function* () {
     const message = yield* latest(orgId, row);
     if (message === undefined) return null;
     const dedupeKey = `team:${row.discussionId}:${message.seq}:${turn.agentId}:${turn.kind}`;
-    const eventId = KinEventId.make(`team-${hash(dedupeKey)}`);
+    const eventId = KinEventId.make(`team-${shortHash(dedupeKey, 32)}`);
     yield* queue
       .enqueue({
         _tag: "chat.message",
@@ -612,7 +609,7 @@ const make = Effect.gen(function* () {
       orgId,
       chatId: row.askChatId,
       audience: "owner",
-      messageId: KinMessageId.make(`kin-team-back:${hash(`${orgId}:${discussionId}`)}`),
+      messageId: KinMessageId.make(`kin-team-back:${shortHash(`${orgId}:${discussionId}`, 32)}`),
       body: [
         oneLine(said),
         ...(changed.size > 0 ? [`Done: ${[...changed.values()].slice(0, 6).join("; ")}`] : []),
@@ -894,7 +891,9 @@ const make = Effect.gen(function* () {
             orgId: ctx.orgId,
             chatId: receiver.ownerChatId,
             audience: "owner",
-            messageId: KinMessageId.make(`kin-team-sent:${hash(`${ctx.orgId}:${discussionId}`)}`),
+            messageId: KinMessageId.make(
+              `kin-team-sent:${shortHash(`${ctx.orgId}:${discussionId}`, 32)}`,
+            ),
             body: `${oneLine(input.question)}\n${message.body}`,
             relay: { kind: "sent_by", agentId: ctx.agentId },
             discussionId,
@@ -907,7 +906,7 @@ const make = Effect.gen(function* () {
             chatId: self.ownerChatId,
             audience: "owner",
             messageId: KinMessageId.make(
-              `kin-team-started:${hash(`${ctx.orgId}:${discussionId}`)}`,
+              `kin-team-started:${shortHash(`${ctx.orgId}:${discussionId}`, 32)}`,
             ),
             body: `Started a Team room discussion: ${oneLine(input.topic)}`,
             discussionId,

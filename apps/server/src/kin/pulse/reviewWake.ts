@@ -1,5 +1,3 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous event-id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import {
   KinAgentId,
   KinChatId,
@@ -13,6 +11,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { isContinuation } from "../chat/KinChatRepository.ts";
+import { shortHash } from "../shortHash.ts";
 import { amendable, someoneThere } from "../chat/ownMessages.ts";
 import { keysIn, numbersIn } from "../chat/messageLinks.ts";
 import { historyFloor } from "../chat/sharing.ts";
@@ -40,8 +39,6 @@ const TITLE_MIN = 12;
 const REVIEW_BEFORE_DAY_MS = 30 * 60_000;
 
 const decodeEvent = Schema.decodeUnknownEffect(KinEvent);
-const shortHash = (text: string) =>
-  NodeCrypto.createHash("sha256").update(text).digest("hex").slice(0, 24);
 const joined = (parts: ReadonlyArray<string>) =>
   parts.length <= 1
     ? (parts[0] ?? "")
@@ -388,7 +385,7 @@ export const reviewWakes = Effect.fn("KinPulse.reviewWakes")(function* (ctx: {
         yield* decodeEvent({
           _tag: "pulse",
           orgId,
-          eventId: KinEventId.make(`pulse-${shortHash(`${orgId}\0${dedupeKey}`)}`),
+          eventId: KinEventId.make(`pulse-${shortHash(`${orgId}\0${dedupeKey}`, 24)}`),
           agentId,
           receivedAt: iso(at),
           dedupeKey,

@@ -48,6 +48,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { isSqlError } from "effect/sql/SqlError";
 
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
+import { shortHash } from "../shortHash.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
@@ -2619,10 +2620,7 @@ const make = Effect.gen(function* () {
             const issueHash =
               triage === undefined
                 ? undefined
-                : NodeCrypto.createHash("sha256")
-                    .update(`${orgId}|${triage.repo.toLowerCase()}#${triage.number}`)
-                    .digest("hex")
-                    .slice(0, 16);
+                : shortHash(`${orgId}|${triage.repo.toLowerCase()}#${triage.number}`, 16);
             const confined =
               issueHash !== undefined
                 ? `${TRIAGE_THREAD_PREFIX}${issueHash}:`

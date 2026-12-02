@@ -33,6 +33,7 @@ import type * as Statement from "effect/sql/Statement";
 import * as Stream from "effect/Stream";
 
 import type { PendingUploadOwner } from "../../assets/AttachmentUpload.ts";
+import { shortHash } from "../shortHash.ts";
 import {
   createAttachmentId,
   parseAttachmentFileExtension,
@@ -224,11 +225,10 @@ export function build(
   store: Option.Option<KinAttachmentStore["Service"]>,
   lock: Semaphore.Semaphore,
 ) {
-  const hashOf = (orgId: string) =>
-    NodeCrypto.createHash("sha256").update(orgId).digest("hex").slice(0, 24);
-  const rootDir = (orgId: KinOrgId) => NodePath.join(roots.stateDir, "kin", "files", hashOf(orgId));
+  const rootDir = (orgId: KinOrgId) =>
+    NodePath.join(roots.stateDir, "kin", "files", shortHash(orgId, 24));
   const trashDir = (orgId: KinOrgId) =>
-    NodePath.join(roots.stateDir, "kin", "files-trash", hashOf(orgId));
+    NodePath.join(roots.stateDir, "kin", "files-trash", shortHash(orgId, 24));
   const hubs = new Map<string, PubSub.PubSub<void>>();
   const hubOf = Effect.fn("KinFiles.hub")(function* (orgId: KinOrgId) {
     const held = hubs.get(orgId);
@@ -336,7 +336,7 @@ export function build(
     const base = [
       "kin",
       place.kind === "files" ? "files" : place.kind === "trash" ? "files-trash" : "files-staging",
-      hashOf(place.orgId),
+      shortHash(place.orgId, 24),
     ];
     for (const part of base) {
       at = NodePath.join(at, part);

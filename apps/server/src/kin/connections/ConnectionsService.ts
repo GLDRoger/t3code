@@ -1,5 +1,6 @@
 import { McpSchema } from "effect/ai";
 import { pauseMailRulesFor } from "../arrivals/ruleLifecycle.ts";
+import { shortHash } from "../shortHash.ts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- random ids for rows and secret names.
 import * as NodeCrypto from "node:crypto";
 import {
@@ -4276,8 +4277,7 @@ const make = Effect.gen(function* () {
     const action =
       prepared._tag === "event" ? encodePrepared({ ...prepared, current: null }) : payload;
     const key = [turn.orgId, turn.agentId, turn.wakeupId, row.connectionId, tool.name, action];
-    const idOf = (parts: ReadonlyArray<string>) =>
-      `ask_${NodeCrypto.createHash("sha256").update(parts.join("\n")).digest("hex").slice(0, 24)}`;
+    const idOf = (parts: ReadonlyArray<string>) => `ask_${shortHash(parts.join("\n"), 24)}`;
     // After outside text the same action is its own marked ask, and an open unmarked twin goes.
     const twinId = idOf(key);
     const persisted = (id: string) =>
@@ -4964,10 +4964,7 @@ const make = Effect.gen(function* () {
           return yield* fail("invalid_state", "Only a mail's words can be changed on its card.");
         const edited = editedMail(prepared, input);
         if (typeof edited === "string") return yield* fail("invalid_state", edited);
-        const askId = `ask_${NodeCrypto.createHash("sha256")
-          .update([input.orgId, row.askId, "edited", encodePrepared(edited)].join("\n"))
-          .digest("hex")
-          .slice(0, 24)}`;
+        const askId = `ask_${shortHash([input.orgId, row.askId, "edited", encodePrepared(edited)].join("\n"), 24)}`;
         const editedAs = toJson({ editedAs: askId });
         // A retry of a press that went through answers as it did.
         if (
@@ -5372,10 +5369,7 @@ const make = Effect.gen(function* () {
     const moved = connection !== undefined && !signedInAsShown(stale.row, connection);
     const prepared = { ...stale.prepared, attachments, ...(moved ? { from: null } : {}) };
     const payload = encodePrepared(prepared);
-    const askId = `ask_${NodeCrypto.createHash("sha256")
-      .update([orgId, stale.row.askId, payload].join("\n"))
-      .digest("hex")
-      .slice(0, 24)}`;
+    const askId = `ask_${shortHash([orgId, stale.row.askId, payload].join("\n"), 24)}`;
     // The try this card comes back from: the stale ask when it was tried, else the one it came from.
     const [from] = yield* sql<{ state: string; result: string | null }>`SELECT state,
         result_json AS result

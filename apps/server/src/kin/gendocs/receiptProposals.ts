@@ -1,6 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off -- a proposal's id is a hash of what it asks.
-import * as NodeCrypto from "node:crypto";
-
 import {
   KinChatError,
   KinDay,
@@ -20,6 +17,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as KinShell from "../shell/KinShell.ts";
+import { shortHash } from "../shortHash.ts";
 import { ownerLevel } from "../people/KinAccess.ts";
 import { KinRecords, type Writer } from "../work/KinRecords.ts";
 import { dayIn, formatMoney } from "../work/money.ts";
@@ -591,12 +589,7 @@ export const proposeReceipt = Effect.fn("KinReceipts.propose")(function* (input:
     input.request.correct === undefined
       ? snapshot
       : "";
-  const proposalId = `rp_${NodeCrypto.createHash("sha256")
-    .update(
-      `${input.orgId.length}:${input.orgId}${input.agentId}:${input.wakeupId}:${stableStringify(identity)}:${figures}`,
-    )
-    .digest("hex")
-    .slice(0, 16)}`;
+  const proposalId = `rp_${shortHash(`${input.orgId.length}:${input.orgId}${input.agentId}:${input.wakeupId}:${stableStringify(identity)}:${figures}`, 16)}`;
   yield* sql`INSERT INTO kin_receipt_proposals (org_id, proposal_id, agent_id, wakeup_id, chat_id,
       request_json, snapshot_json, proposed_at)
     VALUES (${input.orgId}, ${proposalId}, ${input.agentId}, ${input.wakeupId}, ${input.chatId},

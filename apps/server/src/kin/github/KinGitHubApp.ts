@@ -20,6 +20,7 @@ import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import type { HttpMethod } from "effect/http/HttpMethod";
 
 import { ServerConfig } from "../../config.ts";
+import { shortHash } from "../shortHash.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { KinServer } from "../KinServer.ts";
@@ -329,7 +330,7 @@ export const parseOwnerUse = (line: string) => {
   const at = Number(seconds) * 1000;
   if (!Number.isFinite(at) || at <= 0 || pid === "") return undefined;
   return {
-    useId: NodeCrypto.createHash("sha256").update(line).digest("hex").slice(0, 32),
+    useId: shortHash(line, 32),
     at,
     agent: agent.trim() === "" ? null : agent.trim().slice(0, 120),
     repo: /^[\w.-]+\/[\w.-]+$/.test(repo) ? repo : null,

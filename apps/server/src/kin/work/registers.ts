@@ -1,7 +1,6 @@
 import * as KinShell from "../shell/KinShell.ts";
+import { shortHash } from "../shortHash.ts";
 import { listSectionRefused, sectionOfList, sectionOfRegister } from "../shell/sections.ts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import {
   KinChatError,
   KinCurrency,
@@ -1335,7 +1334,7 @@ export const proposalFor = Effect.fn("KinRegisters.proposalFor")(function* (
 });
 
 const proposalIdFor = (orgId: string, agentId: string, wakeupId: string, json: string) =>
-  `lp_${NodeCrypto.createHash("sha256").update(`${orgId.length}:${orgId}${agentId}:${wakeupId}:${json}`).digest("hex").slice(0, 16)}`;
+  `lp_${shortHash(`${orgId.length}:${orgId}${agentId}:${wakeupId}:${json}`, 16)}`;
 
 /** Records a lead's proposal in the chat its turn answers. The same one twice is one proposal. */
 export const propose = Effect.fn("KinRegisters.propose")(function* (input: {
