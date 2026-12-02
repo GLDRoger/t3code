@@ -63,7 +63,12 @@ import {
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from "react-native";
-import { KeyboardStickyView, useKeyboardState } from "react-native-keyboard-controller";
+import {
+  KeyboardController,
+  KeyboardEvents,
+  KeyboardStickyView,
+  useKeyboardState,
+} from "react-native-keyboard-controller";
 import Animated, { useSharedValue } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -122,6 +127,7 @@ import {
   KinSystemLine,
   KinRelayBubble,
 } from "./components/KinMessageBubble";
+import { KinChatRevealContext, type KinChatReveal } from "./components/KinChatReveal";
 import {
   kinChatGoneCopy,
   initialKinPaging,
@@ -300,6 +306,9 @@ const decodeChatId = Schema.decodeUnknownOption(KinChatId);
 const screenNow = (input: Omit<Parameters<typeof kinChatScreen>[0], "nowMs">) =>
   kinChatScreen({ ...input, nowMs: Date.now() });
 const decodeEnvironmentId = Schema.decodeUnknownOption(EnvironmentId);
+
+/** Room left between a revealed line and what covers the chat. */
+const KIN_REVEAL_GAP = 12;
 
 function KinLiveChat(props: {
   readonly environmentId: EnvironmentId;
@@ -1407,6 +1416,35 @@ function KinChatFeed(props: {
     const { contentLength, scrollLength } = list.getState();
     void list.scrollToOffset({ offset: contentLength - scrollLength, animated });
   };
+  const windowHeight = useWindowDimensions().height;
+  // A card keeps a line or a field in view: above the composer and keyboard, or a half sheet.
+  const scrollAbove = (bottom: number, coverTop: number) => {
+    const list = listRef.current;
+    const by = bottom + KIN_REVEAL_GAP - coverTop;
+    if (list === null || by <= 0) return () => {};
+    const from = list.getState().scroll;
+    void list.scrollToOffset({ offset: from + by, animated: !reduceMotion });
+    return () => void list.scrollToOffset({ offset: from, animated: !reduceMotion });
+  };
+  const reveal: KinChatReveal = {
+    underSheet: (bottom) => scrollAbove(bottom, windowHeight / 2),
+    aboveKeyboard: (target) => {
+      const measure = () =>
+        target.measureInWindow((_x, y, _width, height) =>
+          scrollAbove(
+            y + height,
+            windowHeight -
+              composerHeight -
+              Math.max(0, KeyboardController.state().height - keyboardOffset),
+          ),
+        );
+      if (KeyboardController.isVisible()) return void measure();
+      const shown = KeyboardEvents.addListener("keyboardDidShow", () => {
+        shown.remove();
+        measure();
+      });
+    },
+  };
   const checkEnd = () => {
     const isAtEnd = listRef.current?.getState().isAtEnd ?? true;
     // The list skips its own re-pin while its opening scroll runs; following, pin it ourselves.
@@ -1934,117 +1972,119 @@ function KinChatFeed(props: {
           <KinChatPinsStrip pins={pins} />
         </View>
       )}
-      {/* oxlint-disable-next-line t3code/require-registered-list-scroll -- KinFeedScrollView is passed through the iOS-only spread below, as in the thread feed. */}
-      <KeyboardAwareLegendList
-        ref={listRef}
-        style={{ flex: 1 }}
-        // RN 0.81+ drops inset-area touches (facebook/react-native#54123).
-        applyWorkaroundForContentInsetHitTestBug
-        {...(Platform.OS === "ios" ? { ScrollViewComponent: KinFeedScrollView } : {})}
-        // Manual insets, as in the thread feed: LegendList can't see the ones UIKit adds.
-        contentInsetAdjustmentBehavior="never"
-        automaticallyAdjustsScrollIndicatorInsets={Platform.OS === "ios"}
-        scrollIndicatorInsets={{ top: barOverlap, bottom: 0 }}
-        {...(barOverlap > 0 ? { contentInset: { top: barOverlap } } : {})}
-        // The presence footer is the feed's last 32 pt, reserved even when empty.
-        contentContainerStyle={{
-          paddingTop: 8,
-          paddingBottom: 4,
-          ...(emptyMinHeight === null ? {} : { minHeight: emptyMinHeight }),
-        }}
-        onLayout={(event) => setListHeight(event.nativeEvent.layout.height)}
-        data={rows}
-        keyExtractor={(row) => row.key}
-        // A draft recycles into the agent bubble its message will take.
-        // A recycled WebView would load another row's page, so frames get a type of their own.
-        getItemType={(row) =>
-          row.type === "message"
-            ? row.own
-              ? "own"
-              : row.message.embeds?.some((embed) => embed._tag === "visual") === true
-                ? "page-visual"
-                : "other"
-            : row.type === "draft"
-              ? "other"
-              : row.type
-        }
-        renderItem={({ item, index }: { readonly item: KinChatRow; readonly index: number }) =>
-          marked && index === landIndex ? (
-            <View className="bg-primary/10">{renderItem({ item })}</View>
-          ) : (
-            renderItem({ item })
-          )
-        }
-        // Both reach rows only through renderItem, which the list doesn't watch.
-        extraData={[
-          marked,
-          streamed.widgets,
-          streamed.reactions,
-          canReact,
-          markdownStyle,
-          ownMarkdownStyle,
-          updateMarkdownStyle,
-        ]}
-        estimatedItemSize={72}
-        drawDistance={500}
-        contentInsetEndAdjustment={contentInsetEndAdjustment}
-        keyboardOffset={keyboardOffset}
-        keyboardLiftBehavior="whenAtEnd"
-        scrollToOverflowEnabled
-        alignItemsAtEnd
-        initialScrollAtEnd
-        maintainScrollAtEnd={
-          followsEnd
-            ? { animated: false, on: { dataChange: true, itemLayout: true, layout: true } }
-            : false
-        }
-        maintainVisibleContentPosition={followsEnd ? false : { data: true, size: true }}
-        onScroll={onScroll}
-        onScrollToTop={() => {
-          leftEndByHand();
-          checkEnd();
-        }}
-        viewabilityConfigCallbackPairs={seenPairs}
-        onScrollBeginDrag={() => {
-          dragging.current = true;
-          transition({ type: "drag-begin" });
-        }}
-        onScrollEndDrag={() => {
-          dragging.current = false;
-          checkEnd();
-        }}
-        onMomentumScrollBegin={() => {
-          dragging.current = true;
-        }}
-        onMomentumScrollEnd={() => {
-          dragging.current = false;
-          checkEnd();
-        }}
-        scrollEventThrottle={32}
-        keyboardDismissMode="interactive"
-        keyboardShouldPersistTaps="handled"
-        ListHeaderComponent={header}
-        ListEmptyComponent={empty}
-        ListFooterComponent={
-          // The pill floats over the feed's end: the line keeps clear of it while it shows.
-          <View
-            style={{
-              paddingBottom: pillShown ? FLOATING_WORKING_CONTROL_COVERAGE : 0,
-            }}
-          >
-            <KinPresenceLines
-              presence={props.presence}
-              held={props.held}
-              direct={props.direct}
-              messages={props.chat.value.messages}
-              visible={focused && followsEnd}
-              showName={!props.direct}
-              agentNames={props.viewer.agentNames}
-              stops={stops}
-            />
-          </View>
-        }
-      />
+      <KinChatRevealContext value={reveal}>
+        {/* oxlint-disable-next-line t3code/require-registered-list-scroll -- KinFeedScrollView is passed through the iOS-only spread below, as in the thread feed. */}
+        <KeyboardAwareLegendList
+          ref={listRef}
+          style={{ flex: 1 }}
+          // RN 0.81+ drops inset-area touches (facebook/react-native#54123).
+          applyWorkaroundForContentInsetHitTestBug
+          {...(Platform.OS === "ios" ? { ScrollViewComponent: KinFeedScrollView } : {})}
+          // Manual insets, as in the thread feed: LegendList can't see the ones UIKit adds.
+          contentInsetAdjustmentBehavior="never"
+          automaticallyAdjustsScrollIndicatorInsets={Platform.OS === "ios"}
+          scrollIndicatorInsets={{ top: barOverlap, bottom: 0 }}
+          {...(barOverlap > 0 ? { contentInset: { top: barOverlap } } : {})}
+          // The presence footer is the feed's last 32 pt, reserved even when empty.
+          contentContainerStyle={{
+            paddingTop: 8,
+            paddingBottom: 4,
+            ...(emptyMinHeight === null ? {} : { minHeight: emptyMinHeight }),
+          }}
+          onLayout={(event) => setListHeight(event.nativeEvent.layout.height)}
+          data={rows}
+          keyExtractor={(row) => row.key}
+          // A draft recycles into the agent bubble its message will take.
+          // A recycled WebView would load another row's page, so frames get a type of their own.
+          getItemType={(row) =>
+            row.type === "message"
+              ? row.own
+                ? "own"
+                : row.message.embeds?.some((embed) => embed._tag === "visual") === true
+                  ? "page-visual"
+                  : "other"
+              : row.type === "draft"
+                ? "other"
+                : row.type
+          }
+          renderItem={({ item, index }: { readonly item: KinChatRow; readonly index: number }) =>
+            marked && index === landIndex ? (
+              <View className="bg-primary/10">{renderItem({ item })}</View>
+            ) : (
+              renderItem({ item })
+            )
+          }
+          // Both reach rows only through renderItem, which the list doesn't watch.
+          extraData={[
+            marked,
+            streamed.widgets,
+            streamed.reactions,
+            canReact,
+            markdownStyle,
+            ownMarkdownStyle,
+            updateMarkdownStyle,
+          ]}
+          estimatedItemSize={72}
+          drawDistance={500}
+          contentInsetEndAdjustment={contentInsetEndAdjustment}
+          keyboardOffset={keyboardOffset}
+          keyboardLiftBehavior="whenAtEnd"
+          scrollToOverflowEnabled
+          alignItemsAtEnd
+          initialScrollAtEnd
+          maintainScrollAtEnd={
+            followsEnd
+              ? { animated: false, on: { dataChange: true, itemLayout: true, layout: true } }
+              : false
+          }
+          maintainVisibleContentPosition={followsEnd ? false : { data: true, size: true }}
+          onScroll={onScroll}
+          onScrollToTop={() => {
+            leftEndByHand();
+            checkEnd();
+          }}
+          viewabilityConfigCallbackPairs={seenPairs}
+          onScrollBeginDrag={() => {
+            dragging.current = true;
+            transition({ type: "drag-begin" });
+          }}
+          onScrollEndDrag={() => {
+            dragging.current = false;
+            checkEnd();
+          }}
+          onMomentumScrollBegin={() => {
+            dragging.current = true;
+          }}
+          onMomentumScrollEnd={() => {
+            dragging.current = false;
+            checkEnd();
+          }}
+          scrollEventThrottle={32}
+          keyboardDismissMode="interactive"
+          keyboardShouldPersistTaps="handled"
+          ListHeaderComponent={header}
+          ListEmptyComponent={empty}
+          ListFooterComponent={
+            // The pill floats over the feed's end: the line keeps clear of it while it shows.
+            <View
+              style={{
+                paddingBottom: pillShown ? FLOATING_WORKING_CONTROL_COVERAGE : 0,
+              }}
+            >
+              <KinPresenceLines
+                presence={props.presence}
+                held={props.held}
+                direct={props.direct}
+                messages={props.chat.value.messages}
+                visible={focused && followsEnd}
+                showName={!props.direct}
+                agentNames={props.viewer.agentNames}
+                stops={stops}
+              />
+            </View>
+          }
+        />
+      </KinChatRevealContext>
       <KeyboardStickyView
         enabled={!keyboardSuspect}
         pointerEvents="box-none"

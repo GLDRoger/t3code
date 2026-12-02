@@ -3,10 +3,22 @@ import { KIN_CARD_COPY } from "@t3tools/client-runtime/kin/kinCardPresentation";
 import { kinBodyMarkdown } from "@t3tools/client-runtime/kin/kinChatFeed";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigation } from "@react-navigation/native";
-import type { EnvironmentId, KinPersonId, KinSendTry } from "@t3tools/contracts";
+import {
+  KIN_CHOICE_DISMISS_ACTION,
+  type EnvironmentId,
+  type KinAskSubmit,
+  type KinPersonId,
+  type KinSendTry,
+} from "@t3tools/contracts";
 import { Image as ExpoImage } from "expo-image";
 import {
+  KIN_ASK_RICH_COPY,
+  kinAskDraftEnded,
+  kinAskDraftHeld,
+  kinAskDraftKey,
+  kinAskDraftUnsent,
   kinAskEnded,
+  kinAskSubmitTapInput,
   kinAskTapInput,
   type KinAskButtonView,
   type KinAskFilled,
@@ -92,6 +104,13 @@ import {
   KinAskShows,
   uploadKinAskFiles,
 } from "./KinAskBlocks";
+import {
+  clearKinAskQuestionFiles,
+  KinAskAnsweredLine,
+  KinAskQuestionCard,
+  kinAskQuestionFileCount,
+  kinAskQuestions,
+} from "./KinAskQuestionCard";
 
 // A mid grey: a white logo and a black one both stand out on it, in light and dark themes.
 const IMAGE_GROUND = "#8c8c8c";
@@ -603,6 +622,41 @@ export const KinChoiceCard = memo(function KinChoiceCard(props: {
   const [ticked, setTicked] = useState<KinSendTry | null>(null);
   const status = visibleKinCardStatus(lastStatus, choice.revision);
   const phase = kinChoicePhase(choice, nowMs);
+  // A card that asks questions holds its answers until they go or the ask ends.
+  const questionIds = blocks === null ? [] : kinAskQuestions(blocks).map((question) => question.id);
+  const rich = questionIds.length > 0;
+  const askDraftKey = kinAskDraftKey(
+    environmentId,
+    choice.orgId,
+    props.viewerPersonId,
+    choice.widgetId,
+  );
+  const askOver = rich && phase !== "open";
+  const questionList = questionIds.join("\n");
+  // What was left unsent is read once, as the ask ends, before the effect below lets go of it.
+  const [askEnd, setAskEnd] = useState<{ readonly key: string; readonly unsent: boolean } | null>(
+    null,
+  );
+  if (askOver && askEnd?.key !== askDraftKey)
+    setAskEnd({
+      key: askDraftKey,
+      unsent:
+        kinAskDraftUnsent(kinAskDraftHeld(askDraftKey)) ||
+        kinAskQuestionFileCount(environmentId, choice.orgId, choice.widgetId, questionIds) > 0,
+    });
+  const unsent = askOver && askEnd?.key === askDraftKey && askEnd.unsent;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- an ended ask lets go of its held answers and unsent uploads, which live outside React.
+  useEffect(() => {
+    if (!askOver) return;
+    kinAskDraftEnded(askDraftKey);
+    clearKinAskQuestionFiles(
+      environmentId,
+      choice.orgId,
+      choice.widgetId,
+      questionList.split("\n"),
+      true,
+    );
+  }, [askOver, askDraftKey, environmentId, choice.orgId, choice.widgetId, questionList]);
   // Until the answered card arrives, the tapped option already reads as chosen.
   const sentOption =
     status?.holding === true
@@ -708,6 +762,8 @@ export const KinChoiceCard = memo(function KinChoiceCard(props: {
   const tapAsk = async (
     view: Extract<KinAskView, { kind: "blocks" }>,
     button: KinAskButtonView,
+    /** A question card's answers, already checked; its files are already uploaded. */
+    submit?: KinAskSubmit,
   ) => {
     if (button.does !== "submit") {
       await press(button.id);
@@ -719,7 +775,8 @@ export const KinChoiceCard = memo(function KinChoiceCard(props: {
     const where = { ask: view.ask, environmentId, orgId: choice.orgId, widgetId: choice.widgetId };
     setPending(button.id);
     setLastStatus(null);
-    const files = await uploadKinAskFiles(where);
+    const files =
+      submit === undefined ? await uploadKinAskFiles(where) : { ok: true as const, filled: {} };
     if (!files.ok) {
       setPending(null);
       setLastStatus({
@@ -733,13 +790,15 @@ export const KinChoiceCard = memo(function KinChoiceCard(props: {
     const outcome = await createKinCardActions<KinChoiceCardView, string>({
       newId: uuidv4,
       toInput: (card, buttonId, id) =>
-        kinAskTapInput(
-          card,
-          view,
-          view.buttons.find((one) => one.id === buttonId) ?? button,
-          { ...filled, ...files.filled },
-          id,
-        ),
+        submit !== undefined
+          ? kinAskSubmitTapInput(card, submit, id)
+          : kinAskTapInput(
+              card,
+              view,
+              view.buttons.find((one) => one.id === buttonId) ?? button,
+              { ...filled, ...files.filled },
+              id,
+            ),
       failureNotice: kinChoiceFailureNotice,
       post: async (input) => {
         const result = await post({ environmentId, input });
@@ -761,7 +820,13 @@ export const KinChoiceCard = memo(function KinChoiceCard(props: {
           }
         : { revision, optionId: button.id, notice: null, holding: true },
     );
-    if (outcome.status !== "failed") clearKinAskFiles(where);
+    if (outcome.status !== "failed") {
+      if (submit === undefined) clearKinAskFiles(where);
+      else {
+        kinAskDraftEnded(askDraftKey);
+        clearKinAskQuestionFiles(environmentId, choice.orgId, choice.widgetId, questionIds, false);
+      }
+    }
     props.onTapped?.();
   };
 
@@ -848,6 +913,31 @@ export const KinChoiceCard = memo(function KinChoiceCard(props: {
           closedLine: kinChoiceClosedLine(choice, props.viewerPersonId, new Date(nowMs)),
         })
       : null;
+  if (
+    ended !== null &&
+    blocks !== null &&
+    rich &&
+    answered !== null &&
+    blocks.answerWords === null &&
+    choice.outcome?.refused !== true
+  )
+    return (
+      <View className="gap-1">
+        <KinAskAnsweredLine
+          view={blocks}
+          title={ended.question}
+          // Until the host's answer arrives, the tap's own line names a button, not the answers.
+          outcome={blocks.reply === undefined ? "You answered." : ended.outcome}
+          environmentId={environmentId}
+        />
+        {props.ask?.told == null ? null : (
+          <Text textRole="footnote" className="px-1 text-foreground-muted">
+            {props.ask.told}
+          </Text>
+        )}
+        {undoBlock}
+      </View>
+    );
   if (ended !== null)
     return (
       <View className="gap-1.5 rounded-[20px] border border-border bg-card-alt p-4">
@@ -856,6 +946,11 @@ export const KinChoiceCard = memo(function KinChoiceCard(props: {
         <Text textRole="footnote" className="text-foreground-secondary">
           {ended.outcome}
         </Text>
+        {unsent && phase === "expired" ? (
+          <Text textRole="footnote" className="text-foreground-muted">
+            {KIN_ASK_RICH_COPY.unsent}
+          </Text>
+        ) : null}
         {props.ask?.told == null ? null : (
           <Text textRole="footnote" className="text-foreground-muted">
             {props.ask.told}
@@ -902,6 +997,53 @@ export const KinChoiceCard = memo(function KinChoiceCard(props: {
           ) : null}
         </View>
         {notice}
+      </View>
+    );
+
+  if (
+    rich &&
+    blocks !== null &&
+    phase === "open" &&
+    answered === null &&
+    canAct &&
+    status?.behind !== true
+  )
+    return (
+      <View className="rounded-[20px] border border-border bg-card-alt p-4">
+        <KinAskQuestionCard
+          view={blocks}
+          title={choice.question}
+          header={
+            <View className="gap-1">
+              <KinAskFor
+                addressedTo={blocks.addressedTo}
+                environmentId={environmentId}
+                orgId={choice.orgId}
+                viewerPersonId={props.viewerPersonId}
+              />
+              {choice.askedBy === null ? null : (
+                <Text textRole="footnote" className="text-foreground-secondary">
+                  {choice.askedBy}
+                </Text>
+              )}
+            </View>
+          }
+          show={blocks.show.length === 0 ? null : <KinAskShows show={blocks.show} />}
+          widgetId={choice.widgetId}
+          orgId={choice.orgId}
+          draftKey={askDraftKey}
+          environmentId={environmentId}
+          pending={pending}
+          notice={notice}
+          onDismiss={dismissible ? () => void dismiss() : null}
+          dismissing={pending === KIN_CHOICE_DISMISS_ACTION}
+          onSubmit={(button, submit) => void tapAsk(blocks, button, submit)}
+        />
+        {props.ask?.told == null ? null : (
+          <Text textRole="footnote" className="pt-2 text-foreground-muted">
+            {props.ask.told}
+          </Text>
+        )}
       </View>
     );
 

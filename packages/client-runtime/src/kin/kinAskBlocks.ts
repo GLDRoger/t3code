@@ -456,6 +456,28 @@ const KIN_ASK_QUESTION_COPY = {
   skipped: "Skipped",
 } as const;
 
+/** What a question card says around its answers, in the same words on web and phone. */
+export const KIN_ASK_RICH_COPY = {
+  preview: "Preview",
+  hidePreview: "Hide preview",
+  more: (count: number) => `${count} more`,
+  none: KIN_ASK_QUESTION_COPY.none,
+  optional: "Optional",
+  of: (position: number, total: number) => `${position} of ${total}`,
+  next: "Next",
+  back: "Back",
+  change: "Change",
+  changeName: (question: string) => `Change your answer to ${question}`,
+  somethingElse: "Something else",
+  reason: "Why this one?",
+  addFiles: "Add files",
+  tooManyFiles: KIN_ASK_QUESTION_COPY["too-many-files"],
+  sendPicked: (count: number) => `Send ${count} picked`,
+  sendNone: "Send: none of these",
+  unsent: "Your answers weren't sent.",
+  answeredHint: "Shows every answer",
+} as const;
+
 export interface KinAskSubmitProblem {
   readonly kind: "required-question" | "reason-required" | "files-uploading" | "too-many-files";
   readonly questionId: string;

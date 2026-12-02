@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   KIN_ASK_FOR_COPY,
+  KIN_ASK_RICH_COPY,
   kinAskDraftHeld,
   kinAskDraftHold,
   kinAskStep,
@@ -442,26 +443,6 @@ export function KinAskButtons(props: {
     </div>
   );
 }
-
-const KIN_ASK_RICH_COPY = {
-  preview: "Preview",
-  hidePreview: "Hide preview",
-  more: (count: number) => `${count} more`,
-  none: "None of these",
-  optional: "Optional",
-  of: (position: number, total: number) => `${position} of ${total}`,
-  next: "Next",
-  back: "Back",
-  change: "Change",
-  changeName: (question: string) => `Change your answer to ${question}`,
-  somethingElse: "Something else",
-  reason: "Why this one?",
-  addFiles: "Add files",
-  tooManyFiles: "Too many files.",
-  sendPicked: (count: number) => `Send ${count} picked`,
-  sendNone: "Send: none of these",
-  unsent: "Your answers weren't sent.",
-} as const;
 
 export const KIN_ASK_UNSENT = KIN_ASK_RICH_COPY.unsent;
 

@@ -1,12 +1,9 @@
 import { Button } from "../../components/ui/Button";
 import { QuestionAttachments } from "./QuestionAttachments";
+import { proseDirectionStyle, QuestionOptionRow } from "./QuestionOptionRow";
 import type { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
 import type { ThreadUserInputQuestion } from "@t3tools/client-runtime/state/thread-requests";
-import {
-  markdownProseDirection,
-  textDirection,
-  type TextDirection,
-} from "@t3tools/shared/textDirection";
+import { markdownProseDirection, type TextDirection } from "@t3tools/shared/textDirection";
 import { useNavigation } from "@react-navigation/native";
 import { Plural, T, useGT, Var, plural, part } from "gt-react-native";
 import { useRef } from "react";
@@ -21,7 +18,6 @@ import Animated, {
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { ControlPill } from "../../components/ui/ControlPill";
-import { cn } from "../../lib/cn";
 import { resolveMarkdownLinkPresentation } from "../../lib/markdownLinks";
 import { SelectableMarkdownText } from "../../native/SelectableMarkdownText";
 import { useOpenPullRequest } from "../../native/useOpenPullRequest";
@@ -67,14 +63,6 @@ export interface PendingUserInputCardProps {
   ) => void;
   readonly onSubmit: () => Promise<unknown>;
   readonly onDismiss: () => Promise<unknown>;
-}
-
-function proseDirectionStyle(text: string, setDirection: TextDirection | undefined) {
-  const direction = textDirection(text);
-  return {
-    ...(direction ? { direction, writingDirection: direction } : null),
-    textAlign: (direction === "rtl") === (setDirection === "rtl") ? "left" : "right",
-  } as const;
 }
 
 function QuestionText(props: {
@@ -304,49 +292,24 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
               <View className="gap-2">
                 {question.options.map((option) => {
                   const optionValue = option.value ?? option.label.trim();
-                  const selected = isPendingUserInputOptionSelected(question, draft, optionValue);
-                  const description =
-                    option.description !== option.label ? option.description : undefined;
                   return (
-                    <View key={optionValue} className="gap-1.5">
-                      <Pressable
-                        accessibilityRole={question.multiSelect ? "checkbox" : "radio"}
-                        accessibilityState={{ checked: selected, disabled: responseDisabled }}
-                        disabled={responseDisabled}
-                        className={cn(
-                          "min-h-12 w-full rounded-2xl border px-3.5 py-3",
-                          selected ? "border-primary bg-primary/10" : "border-border bg-input",
-                        )}
-                        onPress={() =>
-                          props.onSelectOption(
-                            props.pendingUserInput.requestId,
-                            question,
-                            optionValue,
-                          )
-                        }
-                      >
-                        <View className="min-w-0 flex-1 gap-0.5">
-                          <Text
-                            className={cn(
-                              "font-t3-bold text-sm",
-                              selected ? "text-foreground" : "text-foreground-secondary",
-                            )}
-                            style={proseDirectionStyle(option.label, setDirection)}
-                          >
-                            {option.label}
-                          </Text>
-                          {description ? (
-                            <Text
-                              className="font-sans text-sm leading-5 text-foreground-muted"
-                              style={proseDirectionStyle(description, setDirection)}
-                            >
-                              {description}
-                            </Text>
-                          ) : null}
-                        </View>
-                      </Pressable>
-                      {option.preview ? (
-                        <View className="px-3.5">
+                    <QuestionOptionRow
+                      key={optionValue}
+                      multiSelect={question.multiSelect === true}
+                      label={option.label}
+                      description={option.description}
+                      selected={isPendingUserInputOptionSelected(question, draft, optionValue)}
+                      disabled={responseDisabled}
+                      setDirection={setDirection}
+                      onPress={() =>
+                        props.onSelectOption(
+                          props.pendingUserInput.requestId,
+                          question,
+                          optionValue,
+                        )
+                      }
+                      preview={
+                        option.preview ? (
                           <QuestionText
                             markdown={option.preview}
                             environmentId={props.environmentId}
@@ -355,9 +318,9 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
                             setDirection={setDirection}
                             preserveSoftBreaks
                           />
-                        </View>
-                      ) : null}
-                    </View>
+                        ) : null
+                      }
+                    />
                   );
                 })}
               </View>
