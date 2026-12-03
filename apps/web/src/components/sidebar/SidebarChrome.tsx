@@ -2,7 +2,7 @@ import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } fr
 import type { ReactNode } from "react";
 import { T, useGT } from "gt-react";
 import { memo } from "react";
-import { Link, useLocation, useNavigate, useRouter } from "@tanstack/react-router";
+import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 
 import { useAtomValue } from "@effect/atom-react";
 import { useEnvironmentIdentificationMode } from "../../hooks/useSettings";
@@ -33,9 +33,6 @@ import {
   useSidebarMobile,
 } from "../ui/sidebar";
 import { readPullRequestListPreferences } from "../pullRequest/pullRequestListPreferences";
-import { kinListAt, kinListShownAt } from "../../kin/kinListSwitch";
-import { openKinSettings } from "../../kin/kinSettingsAddress";
-import { isChatOnlySession } from "../../environments/primary";
 import { useKinBrandProduct } from "../../kin/useKinListSwitch";
 import { readIssueListPreferences } from "../issue/issueListPreferences";
 import { IssueGlyph } from "../issue/issuePresentation";
@@ -245,20 +242,19 @@ function SidebarUtilityItem({
   );
 }
 
-const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
+const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
+  openSettings,
+}: {
+  openSettings: (() => void) | undefined;
+}) {
   const navigate = useNavigate();
   const navigateToMainApp = useNavigateToMainApp();
   const gt = useGT();
   const { isMobile, setOpenMobile } = useSidebarMobile();
-  const router = useRouter();
-  // Kin is a list of its own, not a utility page, so it keeps the everyday footer.
+  // A list with its own Settings is a main list, not a utility page: it keeps the everyday footer.
+  const noCoding = openSettings !== undefined;
   const isOnUtilityPage = useLocation({
-    select: (location) =>
-      isSidebarUtilityPage(location.pathname) && kinListAt(location.pathname) !== "kin",
-  });
-  // Over Kin (and the app's settings opened from it) the corner holds only Kin's Settings.
-  const overKin = useLocation({
-    select: (location) => kinListShownAt(location.pathname) === "kin",
+    select: (location) => !noCoding && isSidebarUtilityPage(location.pathname),
   });
   const pullRequestsSupported = usePullRequestsSupported();
   const issuesSupported = useIssuesSupported();
@@ -280,7 +276,7 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
   };
   const handleSettingsClick = () => {
     closeMobileSidebar();
-    if (overKin) openKinSettings(router.history);
+    if (openSettings) openSettings();
     else void navigate({ to: "/settings" });
   };
 
@@ -314,22 +310,21 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
             label={gt`Settings`}
             onClick={handleSettingsClick}
           />
-          {/* Pull requests, issues and usage are about coding threads, which Kin doesn't offer. */}
-          {pullRequestsSupported && !overKin ? (
+          {pullRequestsSupported && !noCoding ? (
             <SidebarUtilityItem
               icon={<PullRequestGlyph.pullRequest />}
               label={gt`Pull requests`}
               onClick={handlePullRequestsClick}
             />
           ) : null}
-          {issuesSupported && !overKin ? (
+          {issuesSupported && !noCoding ? (
             <SidebarUtilityItem
               icon={<IssueGlyph.issue />}
               label={gt({ context: "sidebar link to the list of issues" })`Issues`}
               onClick={handleIssuesClick}
             />
           ) : null}
-          {overKin ? null : (
+          {noCoding ? null : (
             <SidebarUtilityItem
               icon={<ChartNoAxesColumnIcon />}
               label={gt`Usage`}
@@ -339,27 +334,29 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
         </>
       )}
       <SidebarThreadUndoNotice />
-      {/* Provider updates are for coding threads; over Kin they stay under This computer. */}
-      <SidebarUpdatePill appOnly={overKin} />
+      <SidebarUpdatePill appOnly={noCoding} />
     </SidebarMenu>
   );
 });
 
-export const SidebarChromeFooter = memo(function SidebarChromeFooter() {
-  // A teammate's session runs no providers and doesn't update the server.
-  const chatOnly = isChatOnlySession();
-  const overKin = useLocation({
-    select: (location) => kinListShownAt(location.pathname) === "kin",
-  });
+export const SidebarChromeFooter = memo(function SidebarChromeFooter({
+  openSettings,
+  hostWarnings = true,
+}: {
+  /** For a list without coding threads: its own Settings, no pull requests, issues or usage. */
+  openSettings?: () => void;
+  /** False for a session that runs nothing on this host and doesn't update it. */
+  hostWarnings?: boolean;
+}) {
   return (
     <SidebarFooter>
       {/* Half the footer's gap: the icon buttons below already have space above their icons. */}
       <div className="-mb-1 flex flex-col gap-2 empty:hidden">
-        {chatOnly ? null : <SidebarHostPressureWarning />}
-        {chatOnly || overKin ? null : <SidebarProviderUpdatePill />}
-        {chatOnly ? null : <SidebarUpdateArchitectureWarning />}
+        {hostWarnings ? <SidebarHostPressureWarning /> : null}
+        {hostWarnings && !openSettings ? <SidebarProviderUpdatePill /> : null}
+        {hostWarnings ? <SidebarUpdateArchitectureWarning /> : null}
       </div>
-      <SidebarUtilityMenu />
+      <SidebarUtilityMenu openSettings={openSettings} />
     </SidebarFooter>
   );
 });

@@ -189,5 +189,8 @@
   "699e785bd8e7ccee": "이메일 주소 복사",
   "7b82ecc522028dbb": "이미지 복사",
   "a99041bf11de0677": "데스크톱 구성",
-  "4188ef53a7b02ef1": "이미지"
+  "4188ef53a7b02ef1": "이미지",
+  "e3c238346b7042ce": "There is more than one link here. Paste just the join link.",
+  "867c7cce0a0da6e1": "That doesn't look like a join link. Paste the whole link your team sent you.",
+  "68e6cd40ceef9501": "이 링크는 http://로 시작하므로 안전하게 로그인할 수 없습니다. 링크를 보낸 사람에게 https://로 시작하는 링크를 요청하세요."
 }

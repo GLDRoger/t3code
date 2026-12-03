@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import {
   KIN_TEAM_COPY,
   KIN_INVITE_PHONE_NOTE,
+  KIN_INVITE_PUBLIC_HTTP_NOTE,
   kinInviteLinkCopy,
   kinShareLink,
   type KinMadeInvite,
@@ -9,6 +10,7 @@ import {
 } from "@t3tools/client-runtime/kin/kinTeam";
 import type { EnvironmentId } from "@t3tools/contracts";
 import * as Option from "effect/Option";
+import { useMessages } from "gt-react-native";
 import { useState } from "react";
 import { Share, View } from "react-native";
 
@@ -29,6 +31,7 @@ export function KinInviteLink(props: {
   readonly environmentId: EnvironmentId;
 }) {
   const { invite } = props;
+  const m = useMessages();
   const connection = Option.getOrNull(
     useAtomValue(environmentSession.preparedConnectionValueAtom(props.environmentId)),
   );
@@ -52,7 +55,14 @@ export function KinInviteLink(props: {
           {copy.detail}
         </Text>
       </View>
-      <ListSection footer={KIN_INVITE_PHONE_NOTE}>
+      {note === null ? null : (
+        <Text textRole="footnote" className="px-4 text-warning-foreground">
+          {m(note)}
+        </Text>
+      )}
+      <ListSection
+        footer={note === KIN_INVITE_PUBLIC_HTTP_NOTE ? undefined : KIN_INVITE_PHONE_NOTE}
+      >
         <View className="px-4 py-3">
           <Text
             textRole="body"
@@ -64,11 +74,6 @@ export function KinInviteLink(props: {
           </Text>
         </View>
       </ListSection>
-      {note === null ? null : (
-        <Text textRole="footnote" className="px-4 text-warning-foreground">
-          {note}
-        </Text>
-      )}
       <View className="gap-3">
         <Button
           tone="primary"

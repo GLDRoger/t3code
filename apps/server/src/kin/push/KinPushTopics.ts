@@ -1,5 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off -- synchronous SHA-256 for collapse ids.
-
 import {
   KIN_PUSH_KEPT_MS,
   KinChatId,

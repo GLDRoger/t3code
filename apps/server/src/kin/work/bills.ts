@@ -44,10 +44,10 @@ import {
   parseKinMoney,
 } from "@t3tools/contracts";
 import {
-  BILL_PHOTO_MAX_PIXELS,
   IMAGE_DIMENSIONS_HEADER_BYTES,
   readImageDimensions,
 } from "@t3tools/shared/imageDimensions";
+import { BILL_PHOTO_MAX_PIXELS } from "@t3tools/shared/kinBillPhotoSize";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

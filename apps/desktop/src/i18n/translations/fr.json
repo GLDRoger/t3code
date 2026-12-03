@@ -194,5 +194,8 @@
   "699e785bd8e7ccee": "Copier l’adresse e-mail",
   "7b82ecc522028dbb": "Copier l’image",
   "a99041bf11de0677": "Configuration du bureau",
-  "4188ef53a7b02ef1": "Images"
+  "4188ef53a7b02ef1": "Images",
+  "e3c238346b7042ce": "There is more than one link here. Paste just the join link.",
+  "867c7cce0a0da6e1": "That doesn't look like a join link. Paste the whole link your team sent you.",
+  "68e6cd40ceef9501": "Ce lien commence par http:// et ne permet pas de se connecter en toute sécurité. Demandez à la personne qui vous l’a envoyé un lien qui commence par https://."
 }

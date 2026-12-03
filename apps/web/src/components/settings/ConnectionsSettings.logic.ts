@@ -1,3 +1,5 @@
+import { inspectKinJoinLink } from "@t3tools/shared/kinJoinLink";
+import { kinJoinReadProblem } from "@t3tools/client-runtime/kin/kinJoin";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import * as DateTime from "effect/DateTime";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
@@ -243,7 +245,7 @@ export function parsePairingUrlFields(
   input: string,
 ): { readonly host: string; readonly pairingCode: string } | null {
   const trimmed = input.trim();
-  if (!trimmed) return null;
+  if (!trimmed || inspectKinJoinLink(trimmed)._tag !== "NotALink") return null;
 
   try {
     const urlLikeInput =
@@ -274,17 +276,25 @@ export function parseRemotePairingFields(
   input: {
     readonly host: string;
     readonly pairingCode: string;
+    readonly allowKinJoin?: boolean;
   },
   resolve: MessageResolver = m,
-): {
-  readonly host: string;
-  readonly pairingCode: string;
-} {
+):
+  | { readonly host: string; readonly pairingCode: string }
+  | { readonly pairingUrl: string; readonly newEnvironmentOnly: true } {
+  const pairingCode = input.pairingCode.trim();
+  const join = inspectKinJoinLink(input.host);
+  if (join._tag === "Link") {
+    if (input.allowKinJoin !== true) {
+      throw new Error(resolve(msg("Open your team's join link in your browser instead.")));
+    }
+    return { pairingUrl: join.url, newEnvironmentOnly: true };
+  }
+  if (join._tag !== "NotALink") throw new Error(resolve(kinJoinReadProblem(join._tag)));
   const parsedPairingUrl = parsePairingUrlFields(input.host);
   if (parsedPairingUrl) return parsedPairingUrl;
 
   const host = input.host.trim();
-  const pairingCode = input.pairingCode.trim();
   if (!host) {
     throw new Error(resolve(msg("Enter a backend host.")));
   }

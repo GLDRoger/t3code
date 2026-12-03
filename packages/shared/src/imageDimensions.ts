@@ -9,8 +9,6 @@ export interface ImageDimensions {
  */
 export const IMAGE_ATTACHMENT_MAX_EDGE = 2000;
 
-export const BILL_PHOTO_MAX_PIXELS = 50_000_000;
-
 /** Allows several 64 KiB JPEG metadata segments before the dimensions header. */
 export const IMAGE_DIMENSIONS_HEADER_BYTES = 256 * 1024;
 

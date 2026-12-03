@@ -23,6 +23,7 @@ import type {
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
 import { CheckIcon, CopyIcon, PlusIcon } from "lucide-react";
+import { useMessages } from "gt-react";
 import { useState } from "react";
 
 import { Alert, AlertDescription } from "../components/ui/alert";
@@ -282,6 +283,7 @@ function KinLinkDeviceDialog(props: {
   readonly onClose: () => void;
 }) {
   const { made } = props;
+  const m = useMessages();
   const connection = Option.getOrNull(usePreparedConnection(props.environmentId));
   const publicUrl = useKinPublicUrl(props.environmentId);
   const left = kinDeviceLinkLeft(made.expiresAt, useNowMinuteMs());
@@ -349,7 +351,7 @@ function KinLinkDeviceDialog(props: {
               </div>
               {shared === null || shared.note === null ? null : (
                 <Alert variant="warning">
-                  <AlertDescription>{shared.note}</AlertDescription>
+                  <AlertDescription>{m(shared.note)}</AlertDescription>
                 </Alert>
               )}
             </div>

@@ -9,6 +9,7 @@ import {
   type KinWorkPrincipal,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -277,6 +278,30 @@ const plan = Effect.fn("KinDocMaker.plan")(function* (request: MakeRequest, reci
   } satisfies Plan;
 });
 
+export const WriteTransactionRenderKind = Context.Reference<"issued-entry" | "receipt" | undefined>(
+  "KinDocMaker.WriteTransactionRenderKind",
+  { defaultValue: () => undefined },
+);
+
+const timeRender = Effect.fn("KinDocMaker.timeRender")(function* <A, E, R>(
+  render: Effect.Effect<A, E, R>,
+) {
+  const documentKind = yield* WriteTransactionRenderKind;
+  if (documentKind === undefined) return yield* render;
+  const started = yield* Clock.monotonicTimeNanos;
+  return yield* render.pipe(
+    Effect.onExit(() =>
+      Clock.monotonicTimeNanos.pipe(
+        Effect.flatMap((ended) =>
+          Effect.logInfo("Kin document render in write transaction").pipe(
+            Effect.annotateLogs({ documentKind, elapsedMs: Number(ended - started) / 1_000_000 }),
+          ),
+        ),
+      ),
+    ),
+  );
+});
+
 export const makeDocument = Effect.fn("KinDocMaker.make")(function* (request: MakeRequest) {
   const sql = yield* SqlClient.SqlClient;
   const workspace = yield* KinWorkspace;
@@ -334,16 +359,18 @@ export const makeDocument = Effect.fn("KinDocMaker.make")(function* (request: Ma
   const first = yield* plan(request, recipe);
   const now = yield* Clock.currentTimeMillis;
   const day = dayIn(now, yield* ownerZone(request.orgId));
-  const rendered = yield* renderer.render({
-    orgId: request.orgId,
-    recipe,
-    commit: recipe.commit,
-    inputs: first.inputs,
-    day,
-    logo: first.logo,
-    tax: first.tax,
-    bankInputs: first.bankInputs,
-  });
+  const rendered = yield* timeRender(
+    renderer.render({
+      orgId: request.orgId,
+      recipe,
+      commit: recipe.commit,
+      inputs: first.inputs,
+      day,
+      logo: first.logo,
+      tax: first.tax,
+      bankInputs: first.bankInputs,
+    }),
+  );
   if (rendered._tag === "failed")
     return yield* invalid(
       `${NOTHING} The ${recipe.name} recipe didn't render because ${rendered.reason}`,

@@ -223,6 +223,7 @@ export const undoRecipe = Effect.fn("KinRecipeLabels.undo")(function* (
   return admit === undefined
     ? yield* workspace.undoRecipe(orgId, name, by, verify).pipe(Effect.tap(labelUndo))
     : yield* workspace.undoRecipe(orgId, name, by, verify, (write) =>
+        // Rolling back SQL cannot undo the published Git change.
         sql
           .withTransaction(admit.pipe(Effect.andThen(write), Effect.tap(labelUndo)))
           .pipe(workFailure),

@@ -1,7 +1,10 @@
 name: CI
 
 on:
+  # Not `labeled` or `edited`: any label or description edit would restart CI and cancel the
+  # run in flight. A new label or title is read on the next push, or on close and reopen.
   pull_request:
+  workflow_dispatch:
   push:
     branches:
       - main
@@ -14,6 +17,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # The affected-package rules below are for fast PRs. Full CI also requires
+  # the native job, even when no native sources changed.
   # Skips jobs a pull request cannot affect: a web change does not run the
   # server shards, a server change does not run the mobile tests, and the macOS
   # lint (~6.7x a Linux minute) runs only for native mobile sources.
@@ -25,15 +30,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
+      tier: ${{ steps.detect.outputs.tier }}
       typecheck: ${{ steps.detect.outputs.typecheck }}
       build: ${{ steps.detect.outputs.build }}
       desktop_launch: ${{ steps.detect.outputs.desktop_launch }}
       test: ${{ steps.detect.outputs.test }}
       test_packages: ${{ steps.detect.outputs.test_packages }}
-      test_mobile: >-
-        ${{ steps.detect.outputs.test != 'false' &&
-          (steps.detect.outputs.test_packages == '' ||
-            contains(format(' {0} ', steps.detect.outputs.test_packages), ' @t3tools/mobile ')) }}
+      test_mobile: ${{ steps.detect.outputs.test_mobile }}
       test_web: ${{ steps.detect.outputs.test_web }}
       test_server: ${{ steps.detect.outputs.test_server }}
       rust: ${{ steps.detect.outputs.rust }}
@@ -129,7 +132,7 @@ jobs:
       id-token: write
     name: Build and Typecheck
     needs: changes
-    if: ${{ (!cancelled() && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false')) }}
+    if: ${{ !cancelled() && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -289,8 +292,8 @@ jobs:
       id-token: write
     name: Test
     needs: changes
-    if: ${{ (!cancelled() && needs.changes.outputs.test != 'false') }}
-    runs-on: ubuntu-24.04
+    if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     # The other packages alone reached 9m28s including setup in PR #1121.
     timeout-minutes: 15
     env:
@@ -347,10 +350,16 @@ jobs:
         run: vp run --filter @t3tools/desktop ensure:electron
 
       - name: Test preview artifact validation
+        if: needs.changes.outputs.tier == 'full'
         run: python3 -B .github/scripts/stage-preview-bundle.test.py
 
       - name: Test release checks
+        if: needs.changes.outputs.tier == 'full'
         run: node --test .github/scripts/check-nightly-release.test.cjs .github/scripts/vercel-deployment-output.test.cjs .github/scripts/mobile-preview-comment.test.cjs .github/scripts/mobile-ios-preview-record.test.cjs .github/scripts/test-delta.test.cjs .github/scripts/workflow-credentials.test.cjs
+
+      - name: Test CI selection
+        if: needs.changes.outputs.tier == 'full'
+        run: node --test .github/scripts/ci-changes.test.cjs
 
       - name: Finish installing browser secret helper build libraries
         if: env.TEST_DESKTOP == 'true'
@@ -426,7 +435,7 @@ jobs:
       id-token: write
     name: Test Web ${{ matrix.shard }}
     needs: changes
-    if: ${{ (!cancelled() && needs.changes.outputs.test_web != 'false') }}
+    if: ${{ !cancelled() && needs.changes.outputs.test_web != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -511,20 +520,21 @@ jobs:
 
   # Each server test file runs in its own Vitest process. The shards
   # split files by recorded duration (apps/server/src/testUtils/weightedShardSequencer.ts).
-  # The shards are the longest jobs, so they gate themselves instead of waiting
-  # ~15s for `changes`: a shard the change cannot affect stops after checkout.
+  # `changes` keeps the whole matrix off runners when its inputs are unaffected.
   test_server:
     permissions:
       contents: read
       id-token: write
     name: Test Server ${{ matrix.shard }}
+    needs: changes
+    if: needs.changes.outputs.test_server != 'false'
     runs-on: ubuntu-24.04
     # Allow extra time for cold caches and slow cache reads.
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       # Depth 2 brings the base commit the change is diffed against.
       - name: Checkout
@@ -537,9 +547,11 @@ jobs:
             !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
           sparse-checkout-cone-mode: false
 
-      - name: Detect affected jobs
+      - name: Forward the server test gate
         id: changes
-        uses: ./.github/actions/ci-changes
+        env:
+          TEST_SERVER: ${{ needs.changes.outputs.test_server }}
+        run: echo "test_server=$TEST_SERVER" >> "$GITHUB_OUTPUT"
 
       - name: Setup Vite+
         if: steps.changes.outputs.test_server != 'false'
@@ -594,13 +606,14 @@ jobs:
           T3CODE_TRANSFER_BUDGET_REPORT_PATH: ${{ runner.temp }}/t3code-transfer-budget.md
           T3CODE_TRANSFER_BUDGET_RESULT_PATH: ${{ runner.temp }}/thread-transfer-result.json
           T3CODE_TRANSFER_BUDGET_SCENARIOS_PATH: ${{ runner.temp }}/thread-transfer-scenarios.json
-        # One file per vCPU overlaps Vitest startup. File tracing injects sparse mappings
+        # Two files at a time: at four, a free 4 vCPU runner ran the heavy property tests six times
+        # slower than an idle machine and past their limit. File tracing injects sparse mappings
         # into child processes; the statement tests need the real reader's address-space budget.
         run: |
           echo "Disk before tests:"
           df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
           trap 'echo "Disk after tests:"; df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"' EXIT
-          vp run test:cached -- --shard ${{ matrix.shard }}/${{ strategy.job-total }} --concurrency 4 \
+          vp run test:cached -- --shard ${{ matrix.shard }}/${{ strategy.job-total }} --concurrency 2 \
             --uncached apps/server/src/kin/work/statements/statementRead.test.ts \
             --uncached apps/server/src/kin/work/statements/statements.test.ts \
             --uncached apps/server/integration/transferBudgetV2.integration.test.ts \
@@ -719,7 +732,7 @@ jobs:
       id-token: write
     name: Release Smoke
     needs: changes
-    if: ${{ (!cancelled() && needs.changes.outputs.release_smoke != 'false') }}
+    if: ${{ !cancelled() && needs.changes.outputs.release_smoke != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -773,10 +786,12 @@ jobs:
           # not needed. Gates are keyed by job name, except merged Build and the
           # macOS lint.
           echo "$RESULTS" | jq -e '.changes.outputs as $gates
+            | select(.changes.result == "success" and ($gates.tier == "fast" or $gates.tier == "full"))
             | {build: ["build", "typecheck", "desktop_launch"], mobile_native_static_analysis: ["mobile_native"]} as $renamed
             | all(to_entries[];
                 .value.result == "success"
                 or (.value.result == "skipped"
+                  and $gates.tier == "fast"
                   and (($renamed[.key] // [.key]) | all(.[]; $gates[.] == "false"))))' > /dev/null
 
       # thread-transfer-report.yml reads this artifact after CI, so a run whose
