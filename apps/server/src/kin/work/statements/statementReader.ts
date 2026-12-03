@@ -32,6 +32,7 @@ export type ReaderLimits = {
   readonly residentMb: number;
   /** Off only in tests, to prove the parent's own bound holds without the reader's stream check. */
   readonly precheck?: boolean;
+  readonly diagnosticAddressSpaceKib?: number;
 };
 // Measured on invented statements: a 300-page, 9,000-row PDF and a 20,000-row CSV each read in
 // under a second, under 300 MB resident. The caps leave room for real banks' PDFs, with their
@@ -284,7 +285,9 @@ export const runReader = Effect.fn("KinStatements.runReader")(
         : limitedCommand(scoped.command, scoped.args, {
             cpuSeconds: CPU_SECONDS,
             addressSpaceKiB:
-              scoped.unit === undefined && platform === "linux" ? ADDRESS_SPACE_KIB : undefined,
+              scoped.unit === undefined && platform === "linux"
+                ? (limits.diagnosticAddressSpaceKib ?? ADDRESS_SPACE_KIB)
+                : undefined,
           });
     const finished = yield* Effect.callback<Ended>((resume, signal) => {
       const child = NodeChildProcess.spawn(command.command, [...command.args], {

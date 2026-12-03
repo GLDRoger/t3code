@@ -594,34 +594,25 @@ jobs:
           touch apps/server/.kin-statement-ci-diagnostic
           node apps/server/src/kin/work/statements/statementScopeDiagnostic.mts
 
+      - name: Compare virtual caps with task tracing
+        if: steps.changes.outputs.test_server != 'false' && (matrix.shard == 8 || matrix.shard == 'statement-reader-8cpu')
+        env:
+          VP_REMOTE_CACHE: "off"
+        run: |
+          cp package.json "$RUNNER_TEMP/statement-package.json"
+          trap 'cp "$RUNNER_TEMP/statement-package.json" package.json' EXIT
+          node --input-type=module -e '
+            import { readFileSync, writeFileSync } from "node:fs";
+            const manifest = JSON.parse(readFileSync("package.json", "utf8"));
+            manifest.scripts["statement:diagnose"] = "node apps/server/src/kin/work/statements/statementScopeDiagnostic.mts --traced";
+            writeFileSync("package.json", JSON.stringify(manifest));
+          '
+          vp run --cache statement:diagnose
+
       - name: Test the two statement files at 8 vCPUs without task tracing
         if: steps.changes.outputs.test_server != 'false' && matrix.shard == 'statement-reader-8cpu'
         working-directory: apps/server
-        env:
-          KIN_CI_STATEMENT_DIAGNOSTIC: "1"
         run: vp test run src/kin/work/statements/statementRead.test.ts src/kin/work/statements/statements.test.ts
-
-      - name: Test the same files at 8 vCPUs with task tracing
-        if: ${{ !cancelled() && steps.changes.outputs.test_server != 'false' && matrix.shard == 'statement-reader-8cpu' }}
-        env:
-          VP_REMOTE_CACHE: "off"
-        run: |
-          vp run test:cached -- --concurrency 4 \
-            apps/server/src/kin/work/statements/statementRead.test.ts \
-            apps/server/src/kin/work/statements/statements.test.ts
-
-      - name: Test with a smaller tracer address reservation
-        if: ${{ !cancelled() && steps.changes.outputs.test_server != 'false' && matrix.shard == 'statement-reader-8cpu' }}
-        env:
-          VP_REMOTE_CACHE: "off"
-          # Vite+ 1.8.0's fspy reserves 4 GiB per tracked process. Change only
-          # that diagnostic input, not the reader's limits or the test fixture.
-          VP_RUN_INTERNAL_FSPY_SHM_CAPACITY: "1073741824"
-          VITE_CACHE_PATH: ${{ runner.temp }}/small-tracer-cache
-        run: |
-          vp run test:cached -- --concurrency 4 \
-            apps/server/src/kin/work/statements/statementRead.test.ts \
-            apps/server/src/kin/work/statements/statements.test.ts
 
       # Each server test file runs in its own Vitest process, and a fresh install starts
       # Vitest's content-keyed module cache empty, so every file re-transformed its imports.
@@ -647,6 +638,8 @@ jobs:
           df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
           trap 'echo "Disk after tests:"; df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"' EXIT
           vp run test:cached -- --shard ${{ matrix.shard }}/8 --concurrency 4 \
+            --uncached apps/server/src/kin/work/statements/statementRead.test.ts \
+            --uncached apps/server/src/kin/work/statements/statements.test.ts \
             --uncached apps/server/integration/transferBudgetV2.integration.test.ts \
             --verify-hits 1 apps/server
 
