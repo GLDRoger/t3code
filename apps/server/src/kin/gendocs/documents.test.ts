@@ -527,7 +527,7 @@ it.effect.each([
           action === "issue" ? "issued-entry" : "receipt",
         );
         assert.isNumber(renderLogs[0]!.elapsedMs);
-      }
+      } else assert.lengthOf(renderLogs, 0);
       assert.strictEqual(outcome._tag, "Failure");
       if (outcome._tag === "Failure") assert.strictEqual(outcome.failure, OwnerWork.ownerOnly);
       assert.deepStrictEqual(yield* jobs, before);
