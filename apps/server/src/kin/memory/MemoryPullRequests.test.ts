@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Digest the recorded Git inputs from invented fixtures.
+import * as NodeCrypto from "node:crypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { KinAgentId, KinChatId, KinMemoryItemId, KinOrgId } from "@t3tools/contracts";
@@ -30,6 +32,48 @@ const orgId = KinOrgId.make("fixture-org");
 const agentId = KinAgentId.make("fixture-lead");
 const repo = "GLDRoger/kin-memory-fixture";
 const gitLayer = Vcs.layer.pipe(Layer.provide(NodeServices.layer));
+const gitDates = {
+  GIT_AUTHOR_DATE: "2026-11-08T00:00:00Z",
+  GIT_COMMITTER_DATE: "2026-11-08T00:00:00Z",
+};
+
+function indexCommitTrace(
+  calls: ReadonlyArray<Vcs.VcsProcessInput>,
+  message: string,
+  root: string,
+  includeParentTree = false,
+) {
+  const end = calls.findIndex(
+    (input) => input.args.includes("commit-tree") && input.stdin === message,
+  );
+  const index = calls[end]?.env?.GIT_INDEX_FILE;
+  expect(index).toMatch(/\/index$/);
+  const start = calls.findIndex(
+    (input) => input.args.includes("read-tree") && input.env?.GIT_INDEX_FILE === index,
+  );
+  expect(start).toBeGreaterThanOrEqual(includeParentTree ? 1 : 0);
+  const temporary = index!.slice(0, -"/index".length);
+  const gitDirs = new Map<string, string>();
+  const normalize = (value: string) =>
+    value.replaceAll(root, "<fixture>").replaceAll(temporary, "<index-directory>");
+  const inputs = calls.slice(start - Number(includeParentTree), end + 1).map((input) => ({
+    ...input,
+    cwd: normalize(input.cwd),
+    args: input.args.map((arg) => {
+      if (!arg.startsWith("--git-dir=")) return normalize(arg);
+      if (!gitDirs.has(arg)) gitDirs.set(arg, `--git-dir=<git-directory-${gitDirs.size}>`);
+      return gitDirs.get(arg);
+    }),
+    env: Object.entries(input.env ?? {}).map(([key, value]) => [
+      key,
+      value === undefined ? { unset: true } : normalize(value),
+    ]),
+  }));
+  return {
+    calls: inputs.length,
+    sha256: NodeCrypto.createHash("sha256").update(JSON.stringify(inputs)).digest("hex"),
+  };
+}
 
 interface RecordedRequest {
   readonly method: string;
@@ -142,9 +186,17 @@ it.effect.each(scenarios)("memory writes through PRs: %s", (scenario) =>
     const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
     const source = `${root}/seed`;
     const remote = `${root}/remote.git`;
+    const recordIndex = scenario === "guard-rails-upgrade" || scenario === "review-leftovers";
+    const indexCalls: Vcs.VcsProcessInput[] = [];
     const git = (cwd: string, args: ReadonlyArray<string>) =>
       vcs
-        .run({ operation: "test.memoryPullRequests", command: "git", cwd, args })
+        .run({
+          operation: "test.memoryPullRequests",
+          command: "git",
+          cwd,
+          args,
+          ...(recordIndex && args.includes("commit") ? { env: gitDates } : {}),
+        })
         .pipe(Effect.map((result) => result.stdout.trim()));
     const bare = (...args: ReadonlyArray<string>) => git(root, [`--git-dir=${remote}`, ...args]);
     const identity = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"];
@@ -271,7 +323,12 @@ it.effect.each(scenarios)("memory writes through PRs: %s", (scenario) =>
             yield* Deferred.await(attemptReleased);
             return yield* Effect.die("fixture: the disk is full");
           }
-          return yield* vcs.run(input);
+          if (recordIndex && input.operation === "Memory.gitHardened") indexCalls.push(input);
+          return yield* vcs.run(
+            recordIndex && input.args.includes("commit-tree")
+              ? { ...input, env: { ...input.env, ...gitDates } }
+              : input,
+          );
         }),
       }),
     );
@@ -805,9 +862,29 @@ it.effect.each(scenarios)("memory writes through PRs: %s", (scenario) =>
         expect(toldOwner()).toEqual([
           `Approve one change to the memory repo's rules on GitHub: https://github.com/${repo}/pull/${number}. It lets Avalon Flow save every kind of memory there on its own; until then some of it stays on this server only. Avalon Flow merges it itself once you approve.`,
         ]);
+        expect(
+          indexCommitTrace(
+            indexCalls,
+            "kin: bring the memory repo's guard rails up to date\n",
+            root,
+            true,
+          ),
+        ).toMatchInlineSnapshot(`
+          {
+            "calls": 11,
+            "sha256": "cc67aee1059fe1b4291b2df5d706cbe1558858ac87a4e9ab02063b3ed6bd6fb0",
+          }
+        `);
         const head = yield* branchHead(upgrade.branch);
         // GitHub's old rules refuse a decision; Kin holds it and asks the owner nothing more.
         yield* writer.recordDecision(orgId, decision("decision-0001"));
+        expect(indexCommitTrace(indexCalls, "kin: decision decision-0001\n", root))
+          .toMatchInlineSnapshot(`
+          {
+            "calls": 16,
+            "sha256": "94149d18456f356aef3c7af4aae52f224e85cf33fb0e71a2a1d57651abec0ccb",
+          }
+        `);
         expect(yield* landing).toMatchObject({
           _tag: "stuck",
           reason: expect.stringContaining("Waiting on code owner review"),
@@ -852,7 +929,7 @@ it.effect.each(scenarios)("memory writes through PRs: %s", (scenario) =>
                   command: "git",
                   cwd,
                   args: [...identity, ...args],
-                  env: { GIT_INDEX_FILE: index },
+                  env: { GIT_INDEX_FILE: index, ...gitDates },
                   ...(stdin === undefined ? {} : { stdin }),
                 })
                 .pipe(Effect.map((result) => result.stdout.trim()));
@@ -1418,6 +1495,14 @@ it.effect.each(scenarios)("memory writes through PRs: %s", (scenario) =>
         const memory = yield* Memory.Memory;
         expect(yield* landing).toMatchObject({ _tag: "merged" });
         yield* settled;
+        expect(
+          indexCommitTrace(indexCalls, "kin: keep memory changes that waited for review\n", root),
+        ).toMatchInlineSnapshot(`
+          {
+            "calls": 6,
+            "sha256": "f332197259ff78a09324274eb8fa06ed4f628589fe895c373b9c498fbba1894f",
+          }
+        `);
         const writer = `${root}/state/memory`;
         expect(yield* git(writer, ["for-each-ref", "refs/kin/review/"])).toBe("");
         for (const id of ["dec-left", "person-left"])
