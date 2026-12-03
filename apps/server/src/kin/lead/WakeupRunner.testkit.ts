@@ -340,11 +340,15 @@ type HarnessOptions = {
   readonly prepareContent?: KinTurnContent["Service"]["prepare"];
 };
 
-export function harness(options: HarnessOptions = {}) {
-  return harnessWith(options, Layer.empty);
+export function harness(options: HarnessOptions = {}, fixtureDatabase?: Database) {
+  return harnessWith(options, Layer.empty, fixtureDatabase);
 }
 
-export function harnessWith<A, E, R>(options: HarnessOptions, extra: Layer.Layer<A, E, R>) {
+export function harnessWith<A, E, R>(
+  options: HarnessOptions,
+  extra: Layer.Layer<A, E, R>,
+  fixtureDatabase?: Database,
+) {
   // Only the runner's own reads count: T3's launch reads the thread it just created.
   const counted = Layer.effect(
     ThreadManagement.ThreadManagementService,
@@ -367,21 +371,21 @@ export function harnessWith<A, E, R>(options: HarnessOptions, extra: Layer.Layer
   return WakeupRunner.layer.pipe(
     Layer.provide(counted),
     Layer.provideMerge(extra),
-    Layer.provideMerge(orchestrationHarness(options)),
+    Layer.provideMerge(orchestrationHarness(options, fixtureDatabase)),
   );
 }
 
 /** The fake-provider orchestration stack without the wake-up runner. */
-export function orchestrationHarness(options: HarnessOptions = {}) {
-  const { stack, kin, database } = parts(options);
+export function orchestrationHarness(options: HarnessOptions = {}, fixtureDatabase?: Database) {
+  const database = options.database ?? fixtureDatabase ?? defaultDatabase;
+  const { stack, kin } = parts(options, database);
   return Layer.mergeAll(kin, stack).pipe(
     Layer.provideMerge(database),
     Layer.provide(NodeCrypto.layer),
   );
 }
 
-function parts(options: HarnessOptions) {
-  const database: Database = options.database ?? defaultDatabase;
+function parts(options: HarnessOptions, database: Database) {
   let nativeOrdinal = 0;
   const claude = options.claude ?? true;
   const driver = ProviderDriverKind.make(claude ? "claudeAgent" : "codex");

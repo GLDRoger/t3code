@@ -38,6 +38,7 @@ import * as TriggerScheduler from "./KinTriggerScheduler.ts";
 import * as TriggerService from "./KinTriggerService.ts";
 import * as Retirement from "../lead/Retirement.ts";
 import { dayIn } from "../work/money.ts";
+import { withFixtureClock } from "../fixtureClock.testkit.ts";
 import { addLead, fixture, item, orgId, seed } from "./routines.testkit.ts";
 import * as ScheduledTasks from "./scheduledTasks.ts";
 import * as KinSchedules from "./kinSchedules.ts";
@@ -102,6 +103,7 @@ const harness = (
       }),
     ),
     Layer.provideMerge(services),
+    withFixtureClock(start),
   );
   return { recorded, workers, kinTicks, layer };
 };
