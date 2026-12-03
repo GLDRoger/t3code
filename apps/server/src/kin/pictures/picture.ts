@@ -46,6 +46,7 @@ import { KinPictures } from "./KinPictures.ts";
 import { KinPictureRenderer, type PictureBrand, type PictureFile } from "./renderer.ts";
 import { KinPictureSize, pictureOutput } from "./sizes.ts";
 import { keySentSql } from "../chat/keySent.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 
 /**
  * What `kin_picture` takes: `html` to draw a page or `prompt` to generate from words, never both.
@@ -69,7 +70,6 @@ export const PictureResult = Schema.Struct({
 });
 
 const TOOL = "kin_picture";
-const PAUSED = "Avalon Flow is paused by the owner, so nothing new is made until they resume it.";
 /** A prompt leaves Kin: after outside text, only a person's own ask sends one. */
 export const UNASKED_AFTER_OUTSIDE =
   "This turn read text from a connected service and no one asked for this picture in their own message, so nothing was generated or counted. Design it with html instead.";
@@ -270,7 +270,7 @@ export const makePicture = leadTool("KinPictures.make", (lead: Lead, input: Pict
       return yield* invalid(COUNT_RANGE);
     yield* admitted(lead, TOOL, input);
     if (yield* isOrgPaused(lead.orgId))
-      return yield* new KinChatError({ reason: "not_allowed", message: PAUSED });
+      return yield* new KinChatError({ reason: "not_allowed", message: REFUSAL_WORDS.paused });
     if ((input.html === undefined) === (input.prompt === undefined))
       return yield* invalid(
         "Give html to draw the picture or prompt to generate it, one of the two, so nothing was made.",

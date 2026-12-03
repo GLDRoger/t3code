@@ -32,6 +32,7 @@ export const setDefaultRecipe = Effect.fn("KinRecipeDefaults.set")(function* (
   orgId: KinOrgId,
   name: string,
   personId: KinPersonId,
+  admit: Effect.Effect<void, KinChatError, SqlClient.SqlClient>,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const recipe = (yield* (yield* KinWorkspace).recipes(orgId)).find((one) => one.name === name);
@@ -43,10 +44,11 @@ export const setDefaultRecipe = Effect.fn("KinRecipeDefaults.set")(function* (
       message: `The ${name} recipe isn't made for a list's entries, so it can't be a list's default.`,
     });
   const now = yield* Clock.currentTimeMillis;
-  yield* sql`INSERT INTO kin_recipe_defaults (org_id, list, recipe, set_by_person_id, set_at)
+  const save = sql`INSERT INTO kin_recipe_defaults (org_id, list, recipe, set_by_person_id, set_at)
     VALUES (${orgId}, ${recipe.list}, ${name}, ${personId}, ${now})
     ON CONFLICT (org_id, list) DO UPDATE SET recipe = excluded.recipe,
       set_by_person_id = excluded.set_by_person_id, set_at = excluded.set_at`;
+  yield* sql.withTransaction(admit.pipe(Effect.andThen(save)));
   yield* (yield* KinRefreshObserver).touch(orgId, "recipes");
   return { list: recipe.list, recipe: name };
 });

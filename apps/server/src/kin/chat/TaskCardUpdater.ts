@@ -6,8 +6,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
-import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
+import { reconnect } from "../followDomainEvents.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import { OrchestratorV2 } from "../../orchestration-v2/Orchestrator.ts";
 import * as TaskCard from "../widgets/taskCard.ts";
@@ -114,17 +114,10 @@ const start = Effect.gen(function* () {
     const worker = workers.get(threadId);
     if (worker !== undefined) yield* Queue.offer(worker.queue, undefined);
   });
-  yield* Stream.unwrap(
-    Effect.gen(function* () {
-      for (const worker of workers.values()) yield* Queue.offer(worker.queue, undefined);
-      return orchestrator.streamDomainEvents;
-    }),
-  ).pipe(
-    Stream.runForEach((event) => onEvent(event.threadId)),
-    Effect.tapCause(() => Effect.logWarning("Kin task card event stream failed; reconnecting.")),
-    Effect.retry(Schedule.min([Schedule.exponential("1 second"), Schedule.spaced("30 seconds")])),
-    Effect.forkIn(scope),
-  );
+  yield* Effect.gen(function* () {
+    for (const worker of workers.values()) yield* Queue.offer(worker.queue, undefined);
+    yield* Stream.runForEach(orchestrator.streamDomainEvents, (event) => onEvent(event.threadId));
+  }).pipe(reconnect("task card event"), Effect.forkIn(scope));
   yield* Stream.fromEffectRepeat(PubSub.take(changes)).pipe(
     Stream.runForEach(() =>
       Effect.forEach(new Set([...workers.keys(), ...index.threadIds()]), reconcile, {

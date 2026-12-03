@@ -1,5 +1,4 @@
 // @effect-diagnostics nodeBuiltinImport:off -- synchronous SHA-256 for collapse ids.
-import * as NodeCrypto from "node:crypto";
 
 import {
   KIN_PUSH_KEPT_MS,
@@ -20,6 +19,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
+import { shortHash } from "../shortHash.ts";
 import { withLinks } from "../chat/messageLinks.ts";
 import { memberReads } from "../chat/sharing.ts";
 import { factsStand } from "../pulse/factState.ts";
@@ -34,10 +34,7 @@ export const noticeTopic = (messageId: KinMessageId) => `f:${messageId}` as KinP
 export const troubleTopic = (cause: string) => `t:${cause}` as KinPushTopic;
 /** Task news held through quiet hours, released as one banner: one per release. */
 export const bundleTopic = (holdIds: ReadonlyArray<string>) =>
-  `b:${NodeCrypto.createHash("sha256")
-    .update([...holdIds].toSorted().join("\u0000"))
-    .digest("hex")
-    .slice(0, 32)}` as KinPushTopic;
+  `b:${shortHash([...holdIds].toSorted().join("\u0000"), 32)}` as KinPushTopic;
 export const uniqueTopic = (id: string) => `u:${id}` as KinPushTopic;
 
 /**
@@ -46,10 +43,7 @@ export const uniqueTopic = (id: string) => `u:${id}` as KinPushTopic;
  * within APNs' 64, and apart from the per-message ids older builds are sent.
  */
 export const kinTopicCollapseId = (environmentId: string, orgId: KinOrgId, topic: KinPushTopic) =>
-  `kin:t:${NodeCrypto.createHash("sha256")
-    .update(`${environmentId}\u0000${orgId}\u0000${topic}`)
-    .digest("hex")
-    .slice(0, 32)}`;
+  `kin:t:${shortHash(`${environmentId}\u0000${orgId}\u0000${topic}`, 32)}`;
 
 export type KinPushSentRow = {
   readonly personId: KinPersonId;

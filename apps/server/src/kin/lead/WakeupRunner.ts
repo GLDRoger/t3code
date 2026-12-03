@@ -47,7 +47,9 @@ import type * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import { isSqlError } from "effect/sql/SqlError";
 
+import { reconnect } from "../followDomainEvents.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
+import { shortHash } from "../shortHash.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
@@ -570,10 +572,6 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const launch = yield* ThreadLaunchService.ThreadLaunchService;
   const threads = yield* ThreadManagementService.ThreadManagementService;
-  /** What on a lead's thread can free it or change what it is owed: a run update, a turn's end. */
-  const isLeadActivity = (event: Stream.Success<typeof threads.streamDomainEvents>) =>
-    event.type === "run.updated" ||
-    (event.type === "provider-turn.updated" && event.payload.completedAt !== null);
   // One subscription to T3's events serves every wait below; each would otherwise open its own.
   const runActivity = yield* PubSub.unbounded<string>();
   /** When the provider last worked on each waited-on wake-up's thread, by the event's own time. */
@@ -585,13 +583,13 @@ const make = Effect.gen(function* () {
       const at = lastWork.has(event.threadId) ? activityAt(event) : undefined;
       if (at !== undefined)
         lastWork.set(event.threadId, Math.max(at, lastWork.get(event.threadId) ?? at));
-      return isLeadActivity(event) ? PubSub.publish(runActivity, event.threadId) : Effect.void;
+      return event.type === "run.updated" ||
+        (event.type === "provider-turn.updated" && event.payload.completedAt !== null)
+        ? PubSub.publish(runActivity, event.threadId)
+        : Effect.void;
     }),
-    Effect.catchCause((cause) =>
-      Effect.logError("Kin run activity watch failed", { cause }).pipe(
-        Effect.andThen(Effect.sleep("1 second")),
-      ),
-    ),
+    Effect.sandbox,
+    reconnect("run activity", Schedule.spaced("1 second")),
     Effect.forever,
     Effect.forkScoped,
   );
@@ -2619,10 +2617,7 @@ const make = Effect.gen(function* () {
             const issueHash =
               triage === undefined
                 ? undefined
-                : NodeCrypto.createHash("sha256")
-                    .update(`${orgId}|${triage.repo.toLowerCase()}#${triage.number}`)
-                    .digest("hex")
-                    .slice(0, 16);
+                : shortHash(`${orgId}|${triage.repo.toLowerCase()}#${triage.number}`, 16);
             const confined =
               issueHash !== undefined
                 ? `${TRIAGE_THREAD_PREFIX}${issueHash}:`

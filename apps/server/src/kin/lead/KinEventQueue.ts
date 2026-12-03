@@ -39,6 +39,7 @@ import { fillAskedChats, settleReviews, settleTriage } from "../github/askedFor.
 import { PREPARE_EVENT_SQL, PREPARES_PER_TURN } from "../pulse/prepareSenses.ts";
 import * as Reach from "./Reach.ts";
 import { passiveAsk } from "./passiveAsk.ts";
+import { iso } from "../dayText.ts";
 
 const EventJson = Schema.fromJsonString(KinEvent);
 const encodeEvent = Schema.encodeEffect(EventJson);
@@ -719,7 +720,6 @@ const make = Effect.gen(function* () {
     const original = sql`COALESCE(e.not_before, e.queued_at)`;
     const until = sql`json_extract(e.json, '$._checkInPause.until')`;
     const dayEnd = sql`COALESCE(json_extract(e.json, '$._checkInPause.dayEndsAt'), ${Number.MAX_SAFE_INTEGER})`;
-    const iso = (time: number) => DateTime.formatIso(DateTime.makeUnsafe(time));
     const quietAt = (since: string | Statement.Fragment) => {
       const last = latestOwnTextAtSql(
         sql,

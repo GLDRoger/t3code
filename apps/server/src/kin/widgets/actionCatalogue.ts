@@ -1,3 +1,4 @@
+import { quoteLine } from "../text.ts";
 import * as KinShell from "../shell/KinShell.ts";
 import { listSectionRefused, type SectionId, sectionOfList } from "../shell/sections.ts";
 import {
@@ -76,7 +77,6 @@ import {
   drawApply,
   drawPayment,
   invoicesHold,
-  PAYMENT_TAP_REFUSAL,
   paymentChanged,
   paymentLabel,
   paymentLine,
@@ -104,6 +104,7 @@ import {
   undoRepaid,
   undoRepaidLine,
 } from "../work/statements/repaidCard.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import {
   ASK_ACTIONS,
   type ActionName,
@@ -138,10 +139,6 @@ export const refuse = (message: string) => new KinChatError({ reason: "invalid_s
 const notFound = (what: string) =>
   new KinChatError({ reason: "not_found", message: `No ${what}. Name one from this turn.` });
 export const notAllowed = (message: string) => new KinChatError({ reason: "not_allowed", message });
-export const quoted = (text: string, max = 80) => {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return `“${flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`}”`;
-};
 
 /**
  * A record the plan was drawn on changed since: the tap closes the card with what wasn't done, or
@@ -427,8 +424,8 @@ const taskShown = (plan: PlanOf<"done" | "drop">) => ({
         : `Drop ${plan.key}`,
   line:
     plan.kind === "done"
-      ? `Mark ${plan.key} ${quoted(plan.title)} done`
-      : `Drop ${plan.key} ${quoted(plan.title)}`,
+      ? `Mark ${plan.key} ${quoteLine(plan.title)} done`
+      : `Drop ${plan.key} ${quoteLine(plan.title)}`,
 });
 
 const taskEntry = (name: "task.done" | "task.drop", kind: "done" | "drop") =>
@@ -520,15 +517,15 @@ const taskEntry = (name: "task.done" | "task.drop", kind: "done" | "drop") =>
         plan.rev,
       );
       return plan.kind === "done"
-        ? { title: "Done", text: `Marked ${row.key} ${quoted(row.title)} done.` }
-        : { title: "Dropped", text: `Dropped ${row.key} ${quoted(row.title)}.` };
+        ? { title: "Done", text: `Marked ${row.key} ${quoteLine(row.title)} done.` }
+        : { title: "Dropped", text: `Dropped ${row.key} ${quoteLine(row.title)}.` };
     }),
   });
 const TASKS = { done: taskEntry("task.done", "done"), drop: taskEntry("task.drop", "drop") };
 
 const listShown = (plan: PlanOf<"create_list">) => ({
   button: "Create the list",
-  line: `Create the list ${quoted(plan.name, 60)}`,
+  line: `Create the list ${quoteLine(plan.name, 60)}`,
 });
 
 const listCreate = define({
@@ -619,7 +616,7 @@ const recordPaymentEntry = define({
     return { plan, ...paymentShown(plan) };
   }),
   check: Effect.fn("KinActionCatalogue.checkPayment")(function* (plan: PaymentPlan, ctx: TapCtx) {
-    if (!ctx.owner) return yield* notAllowed(PAYMENT_TAP_REFUSAL);
+    if (!ctx.owner) return yield* notAllowed(REFUSAL_WORDS.confirmPayment);
     yield* refuseOff(ctx.tap.orgId, "invoices");
     yield* refuseOff(ctx.tap.orgId, "bank_transactions");
     yield* holds(
@@ -1229,7 +1226,7 @@ const correctPaymentEntry = define({
     };
   }),
   check: Effect.fn("KinActionCatalogue.checkCorrect")(function* (plan: CorrectPlan, ctx: TapCtx) {
-    if (!ctx.owner) return yield* notAllowed(PAYMENT_TAP_REFUSAL);
+    if (!ctx.owner) return yield* notAllowed(REFUSAL_WORDS.confirmPayment);
     yield* refuseSectionOff(ctx.tap.orgId, "money");
     yield* refuseOff(ctx.tap.orgId, "invoices");
     const held = yield* drawsHold(ctx.tap.orgId, ctx.draws);
@@ -1515,8 +1512,6 @@ const MailInput = Schema.Struct({ connectionAskId: Schema.String });
 /** The sent-mail tick a Confirm on a mail that may have gone needs (`send.mayHaveGone`). */
 const MailTap = Schema.Struct({ checkedSent: Schema.optionalKey(KinSendTry) });
 const isMailTap = Schema.is(MailTap);
-const MAIL_REFUSAL =
-  "Only the owner or a co-owner confirms what Avalon Flow sends, so nothing was sent.";
 /** The connection's Confirm imports much of Kin, so it is read at the call: at load, a cycle. */
 const connectionsNow = Effect.promise(() => import("../connections/ConnectionsService.ts")).pipe(
   Effect.flatMap((module) => Effect.serviceOption(module.KinConnections)),
@@ -1557,7 +1552,7 @@ const mailEntry = <K extends MailPlan["kind"]>(name: "mail.send" | "mail.cancel"
       return { plan, ...mailShown(plan) };
     }),
     check: Effect.fn("KinActionCatalogue.checkMail")(function* (plan: MailPlan, ctx: TapCtx) {
-      if (!ctx.owner) return yield* notAllowed(MAIL_REFUSAL);
+      if (!ctx.owner) return yield* notAllowed(REFUSAL_WORDS.confirmSend);
       const sql = yield* SqlClient.SqlClient;
       const [row] = yield* sql<{ state: string; reason: string | null }>`SELECT state, reason
         FROM kin_connection_asks

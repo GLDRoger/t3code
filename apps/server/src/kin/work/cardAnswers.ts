@@ -10,7 +10,6 @@ import {
 import { answerNumbersChange } from "../numbers/answer.ts";
 import { shellDecision } from "../shell/changes.ts";
 import * as Clock from "effect/Clock";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -37,6 +36,7 @@ import * as CardActions from "../widgets/cardActions.ts";
 import { isFactCard, isQuiet } from "../widgets/cardPlans.ts";
 import { KinRecords } from "./KinRecords.ts";
 import { answerUnconfirmed } from "./unconfirmedFacts.ts";
+import { iso } from "../dayText.ts";
 
 /**
  * The owner's answer on a choice card Kin asked for itself, run in the tap's transaction. Work
@@ -374,7 +374,6 @@ const saveDecision = Effect.fn("KinCardAnswers.saveDecision")(function* (
 });
 
 const isChatError = Schema.is(KinChatError);
-const at = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 /** A send card's outcome line, and the same mail on a fresh card when it came back. */
 const showOutcome = Effect.fn("KinCardAnswers.outcome")(function* (
@@ -388,7 +387,7 @@ const showOutcome = Effect.fn("KinCardAnswers.outcome")(function* (
   const chat = yield* KinChatService;
   const connections = yield* KinConnections;
   const card = { orgId, widgetId: KinWidgetId.make(widgetId) };
-  const outcome = { state, reason, at: at(yield* Clock.currentTimeMillis) };
+  const outcome = { state, reason, at: iso(yield* Clock.currentTimeMillis) };
   // A chat that turned shared since the Confirm refuses the owner-only write: the status still
   // lands, without its reason, and the mail is not drawn there again.
   const told = yield* chat.setSendOutcome({ ...card, outcome }).pipe(

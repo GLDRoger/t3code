@@ -9,7 +9,6 @@ import {
   type KinChoiceCardState,
   type KinReaction,
 } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -17,6 +16,7 @@ import * as SqlSchema from "effect/sql/SqlSchema";
 
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { readableBy } from "./sharing.ts";
+import { iso } from "../dayText.ts";
 
 /** A first owner reaction wakes the lead at most this often per chat; a changed answer skips it. */
 const KIN_REACTION_COOLDOWN_MS = 30_000;
@@ -25,7 +25,6 @@ export const KIN_REACTION_WAKES_PER_MESSAGE = 3;
 /** The backlog carries a chat's newest live reactions, at most this many. */
 const BACKLOG_REACTIONS = 1_000;
 
-const iso = (millis: number) => DateTime.formatIso(DateTime.makeUnsafe(millis));
 const Row = Schema.Struct({
   orgId: KinOrgId,
   chatId: KinChatId,

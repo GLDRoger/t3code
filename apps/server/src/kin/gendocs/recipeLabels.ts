@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { readProfile } from "../work/companyProfile.ts";
+import { workFailure } from "../work/recordRows.ts";
 import { logoFile, logoPath } from "./brand.ts";
 import { computeData } from "./compute.ts";
 import { checkedSample, declaredFigures, issuable, type Recipe, type Value } from "./recipe.ts";
@@ -12,6 +13,7 @@ import {
   type ChangedBy,
   KinWorkspace,
   type RecipeChange,
+  type RecipeUndo,
   type Revision,
   type StoredRecipe,
   type VerifyChange,
@@ -115,15 +117,19 @@ export const verifySample =
  * Where `main` was before Kin's first change that labels as it commits, recorded before that
  * change commits: every later commit gets its row once it is visible, unless a crash came between.
  */
-export const recordBaseline = Effect.fn("KinRecipeLabels.baseline")(function* (orgId: KinOrgId) {
+export const recordBaseline = Effect.fn("KinRecipeLabels.baseline")(function* (
+  orgId: KinOrgId,
+  admit?: Effect.Effect<void, KinChatError, SqlClient.SqlClient>,
+) {
   const sql = yield* SqlClient.SqlClient;
   const [known] = yield* sql`SELECT 1 AS known FROM kin_recipe_label_baselines
     WHERE org_id = ${orgId}`;
   if (known !== undefined) return;
   const head = yield* (yield* KinWorkspace).head(orgId);
   const now = yield* Clock.currentTimeMillis;
-  yield* sql`INSERT INTO kin_recipe_label_baselines (org_id, commit_sha, recorded_at)
+  const save = sql`INSERT INTO kin_recipe_label_baselines (org_id, commit_sha, recorded_at)
     VALUES (${orgId}, ${head}, ${now}) ON CONFLICT (org_id) DO NOTHING`;
+  yield* admit === undefined ? save : sql.withTransaction(admit.pipe(Effect.andThen(save)));
 });
 
 /**
@@ -196,23 +202,31 @@ export const undoRecipe = Effect.fn("KinRecipeLabels.undo")(function* (
   orgId: KinOrgId,
   name: string,
   by: ChangedBy,
+  admit?: Effect.Effect<void, KinChatError, SqlClient.SqlClient>,
 ) {
   const renderer = yield* KinDocRenderer;
-  yield* recordBaseline(orgId);
-  const undone = yield* (yield* KinWorkspace).undoRecipe(
-    orgId,
-    name,
-    by,
-    verifySample(renderer, orgId, yield* sampleLogo(orgId)),
-  );
-  if (undone._tag === "undone")
-    yield* label(
-      orgId,
-      name,
-      [undone.commit],
-      undone.restored !== null && (yield* revisionLabelled(orgId, name, undone.restored)),
-    );
-  return undone;
+  const sql = yield* SqlClient.SqlClient;
+  yield* recordBaseline(orgId, admit);
+  const workspace = yield* KinWorkspace;
+  const verify = verifySample(renderer, orgId, yield* sampleLogo(orgId));
+  const labelUndo = Effect.fn("KinRecipeLabels.labelUndo")(function* (
+    undone: RecipeUndo | undefined,
+  ) {
+    if (undone?._tag === "undone")
+      yield* label(
+        orgId,
+        name,
+        [undone.commit],
+        undone.restored !== null && (yield* revisionLabelled(orgId, name, undone.restored)),
+      );
+  });
+  return admit === undefined
+    ? yield* workspace.undoRecipe(orgId, name, by, verify).pipe(Effect.tap(labelUndo))
+    : yield* workspace.undoRecipe(orgId, name, by, verify, (write) =>
+        sql
+          .withTransaction(admit.pipe(Effect.andThen(write), Effect.tap(labelUndo)))
+          .pipe(workFailure),
+      );
 });
 
 /** The owner raises or clears a recipe's label as they saw it; later changes start from that. */
@@ -222,6 +236,7 @@ export const setLabel = Effect.fn("KinRecipeLabels.set")(function* (
   personId: KinPersonId,
   seen: string,
   sensitive: boolean,
+  admit: Effect.Effect<void, KinChatError, SqlClient.SqlClient>,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const recipe = (yield* (yield* KinWorkspace).recipes(orgId)).find((one) => one.name === name);
@@ -234,11 +249,12 @@ export const setLabel = Effect.fn("KinRecipeLabels.set")(function* (
     });
   const now = yield* Clock.currentTimeMillis;
   const cleared = sensitive ? null : personId;
-  yield* sql`INSERT INTO kin_recipe_labels (org_id, recipe, commit_sha, sensitive,
+  const save = sql`INSERT INTO kin_recipe_labels (org_id, recipe, commit_sha, sensitive,
       cleared_by_person_id, labelled_at)
     VALUES (${orgId}, ${name}, ${recipe.commit}, ${sensitive ? 1 : 0}, ${cleared}, ${now})
     ON CONFLICT (org_id, recipe, commit_sha) DO UPDATE SET sensitive = excluded.sensitive,
       cleared_by_person_id = excluded.cleared_by_person_id, labelled_at = excluded.labelled_at`;
+  yield* sql.withTransaction(admit.pipe(Effect.andThen(save)));
   yield* (yield* KinRefreshObserver).touch(orgId, "recipes");
   return { recipe: name, commit: recipe.commit };
 });

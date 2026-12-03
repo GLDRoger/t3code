@@ -1,6 +1,7 @@
 // Loaded first: the chat and trigger modules import each other.
 import "../chat/KinChatService.ts";
 import { assert, it } from "@effect/vitest";
+import { demoteBeforeSave } from "./ownerWork.testkit.ts";
 import {
   EnvironmentId,
   KinAgentId,
@@ -529,6 +530,34 @@ it.effect.each([
     assert.isDefined(latest.sinceLooked);
     check(latest.sinceLooked!);
   }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each(["restore", "label", "file", "start What we sell"] as const)(
+  "refuses a co-owner demoted before Docs can %s",
+  (save) =>
+    Effect.gen(function* () {
+      yield* seed;
+      const sql = yield* SqlClient.SqlClient;
+      const people = [{ ...owner, personId: mateId }];
+      yield* sql`UPDATE kin_people SET access = 'co_owner' WHERE org_id = ${orgId} AND person_id = ${mateId}`;
+      const {
+        row: { key, rev },
+      } = yield* newDoc();
+      const write = {
+        restore: OwnerDocs.restore(people, { orgId, key, version: 1, latest: 1 }),
+        label: OwnerDocs.label(people, { orgId, key, sensitive: true }),
+        file: OwnerDocs.file(people, { orgId, key, rev, company: true }),
+        "start What we sell": OwnerDocs.startWhatWeSell(people, { orgId }),
+      }[save];
+      using _beforeSave = demoteBeforeSave(sql, orgId, mateId);
+      const outcome = yield* Effect.result<
+        unknown,
+        Effect.Error<typeof write>,
+        Effect.Services<typeof write>
+      >(write);
+      assert.strictEqual(outcome._tag, "Failure");
+      if (outcome._tag === "Failure") assert.strictEqual(outcome.failure, Work.ownerOnly);
+    }).pipe(Effect.provide(layer)),
 );
 
 it.effect("a restore is a new version that brings the old text back, and is undoable", () =>

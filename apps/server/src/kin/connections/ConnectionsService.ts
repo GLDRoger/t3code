@@ -1,5 +1,6 @@
 import { McpSchema } from "effect/ai";
 import { pauseMailRulesFor } from "../arrivals/ruleLifecycle.ts";
+import { shortHash } from "../shortHash.ts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- random ids for rows and secret names.
 import * as NodeCrypto from "node:crypto";
 import {
@@ -219,6 +220,8 @@ import { readCallArguments } from "./callArguments.ts";
 import { KinGitHubLogin } from "./GitHubLogin.ts";
 import { textLocale } from "../work/companyProfile.ts";
 import { ownerZone } from "../work/recordRows.ts";
+import { iso } from "../dayText.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 
 export const SHARED_CONNECTIONS =
   "I don't use the company's connected services in chats with other people.";
@@ -356,7 +359,7 @@ const readAccount = (row: ConnectionRow) => ({
 const fail = (reason: KinChatError["reason"], message: string) =>
   new KinChatError({ reason, message });
 const notFound = fail("not_found", "Avalon Flow couldn't find that connection.");
-const notOwner = fail("not_allowed", "Only the owner or a co-owner manages connections.");
+const notOwner = fail("not_allowed", REFUSAL_WORDS.manageConnections);
 const isChatError = Schema.is(KinChatError);
 const isGatewayError = Schema.is(KinGatewayError);
 const unavailable = fail("unavailable", "Avalon Flow is unavailable.");
@@ -529,7 +532,6 @@ const CALENDAR_RETRY_FLOOR_MS = 5_000;
 const CALENDAR_READ_LIMIT = 12;
 const CALENDAR_READ_INTERVAL_MS = 60_000;
 const CALENDAR_FAILURE_TTL_MS = 15_000;
-const calendarIso = (at: number) => DateTime.formatIso(DateTime.makeUnsafe(at));
 
 const overlapsCalendarWindow = (event: MailAgendaEvent, from: number, to: number) => {
   const start = Date.parse(event.start);
@@ -2188,8 +2190,8 @@ const make = Effect.gen(function* () {
     const end = Date.parse(askedTo);
     const span = end - start;
     if (span <= 0 || span > 125 * DAY_MS) return yield* invalidCalendarWindow;
-    const from = calendarIso(Math.floor(start / DAY_MS) * DAY_MS);
-    const to = calendarIso(Math.ceil(end / DAY_MS) * DAY_MS);
+    const from = iso(Math.floor(start / DAY_MS) * DAY_MS);
+    const to = iso(Math.ceil(end / DAY_MS) * DAY_MS);
 
     const visible = yield* calendarSources(orgId, personId);
     const reads = yield* Effect.forEach(
@@ -4275,8 +4277,7 @@ const make = Effect.gen(function* () {
     const action =
       prepared._tag === "event" ? encodePrepared({ ...prepared, current: null }) : payload;
     const key = [turn.orgId, turn.agentId, turn.wakeupId, row.connectionId, tool.name, action];
-    const idOf = (parts: ReadonlyArray<string>) =>
-      `ask_${NodeCrypto.createHash("sha256").update(parts.join("\n")).digest("hex").slice(0, 24)}`;
+    const idOf = (parts: ReadonlyArray<string>) => `ask_${shortHash(parts.join("\n"), 24)}`;
     // After outside text the same action is its own marked ask, and an open unmarked twin goes.
     const twinId = idOf(key);
     const persisted = (id: string) =>
@@ -4963,10 +4964,7 @@ const make = Effect.gen(function* () {
           return yield* fail("invalid_state", "Only a mail's words can be changed on its card.");
         const edited = editedMail(prepared, input);
         if (typeof edited === "string") return yield* fail("invalid_state", edited);
-        const askId = `ask_${NodeCrypto.createHash("sha256")
-          .update([input.orgId, row.askId, "edited", encodePrepared(edited)].join("\n"))
-          .digest("hex")
-          .slice(0, 24)}`;
+        const askId = `ask_${shortHash([input.orgId, row.askId, "edited", encodePrepared(edited)].join("\n"), 24)}`;
         const editedAs = toJson({ editedAs: askId });
         // A retry of a press that went through answers as it did.
         if (
@@ -4994,7 +4992,7 @@ const make = Effect.gen(function* () {
         if (widget === undefined)
           return yield* fail("not_found", "Avalon Flow couldn't find that card.");
         if (widget.revision !== input.revision)
-          return yield* cardChanged("This card changed or was answered. Look at it again.");
+          return yield* cardChanged(REFUSAL_WORDS.cardChanged);
         // What the Confirm below refuses, refused before any card moves. An ask's card waits on
         // the owners, which the Confirm itself checks.
         if (
@@ -5231,7 +5229,7 @@ const make = Effect.gen(function* () {
         if (widget === undefined)
           return yield* fail("not_found", "Avalon Flow couldn't find that card.");
         if (widget.revision !== input.revision)
-          return yield* cardChanged("This card changed or was answered. Look at it again.");
+          return yield* cardChanged(REFUSAL_WORDS.cardChanged);
         // An ask's card waits on the owners: whoever may Confirm it may change its words.
         const asked = yield* askOnCard(input.orgId, input.widgetId);
         if (
@@ -5371,10 +5369,7 @@ const make = Effect.gen(function* () {
     const moved = connection !== undefined && !signedInAsShown(stale.row, connection);
     const prepared = { ...stale.prepared, attachments, ...(moved ? { from: null } : {}) };
     const payload = encodePrepared(prepared);
-    const askId = `ask_${NodeCrypto.createHash("sha256")
-      .update([orgId, stale.row.askId, payload].join("\n"))
-      .digest("hex")
-      .slice(0, 24)}`;
+    const askId = `ask_${shortHash([orgId, stale.row.askId, payload].join("\n"), 24)}`;
     // The try this card comes back from: the stale ask when it was tried, else the one it came from.
     const [from] = yield* sql<{ state: string; result: string | null }>`SELECT state,
         result_json AS result
@@ -5565,9 +5560,7 @@ const make = Effect.gen(function* () {
             : yield* confirmRefusal(orgId, mailbox, row.decidedBy, prepared).pipe(provideSql);
         if (refused !== null)
           return yield* stop(
-            mailbox?.personId != null
-              ? OWN_CONFIRM_ONLY
-              : "Only the owner or a co-owner confirms what Avalon Flow sends, so nothing was sent.",
+            mailbox?.personId != null ? OWN_CONFIRM_ONLY : REFUSAL_WORDS.confirmSend,
             false,
           );
         if (

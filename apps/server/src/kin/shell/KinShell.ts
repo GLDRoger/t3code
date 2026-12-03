@@ -16,6 +16,7 @@ import { SqlError, UnknownError } from "effect/sql/SqlError";
 
 import { KinRefreshObserver, KinWorkRefresh } from "../chat/KinRefreshHub.ts";
 import { accessSql } from "../people/KinAccess.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { listSectionRefused, type SectionId } from "./sections.ts";
 
 const BUILT_INS = [
@@ -355,7 +356,7 @@ export const set = Effect.fn("KinShell.set")(function* (
         if (allowed === undefined)
           return yield* new KinChatError({
             reason: "not_allowed",
-            message: "Only the owner or a co-owner can do that.",
+            message: REFUSAL_WORDS.ownerOnly,
           });
         const [stored] = yield* sql<{
           rev: number;

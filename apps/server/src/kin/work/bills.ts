@@ -60,6 +60,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { oneLine } from "../text.ts";
 import type { PendingUploadOwner } from "../../assets/AttachmentUpload.ts";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import * as ServerConfig from "../../config.ts";
@@ -67,7 +68,7 @@ import { KinAttachmentStore } from "../chat/KinAttachmentStore.ts";
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
-import type { PersonIdentity } from "../chat/KinIdentity.ts";
+import { KinIdentity, type PersonIdentity } from "../chat/KinIdentity.ts";
 import { keySentSql } from "../chat/keySent.ts";
 import { markOutside } from "../lead/OutsideContent.ts";
 import { billsOnly } from "../lead/billsOnly.ts";
@@ -75,11 +76,13 @@ import { hashedEventId } from "../lead/eventIds.ts";
 import { KinEventQueue } from "../lead/KinEventQueue.ts";
 import { shownAsPicture } from "../lead/turn/content.ts";
 import { PDF_PAGE_IMAGES } from "../lead/turn/pdfPageImages.ts";
-import { ownerLevelSql } from "../people/KinAccess.ts";
+import { ownerLevelSql, requireOwnerLevel } from "../people/KinAccess.ts";
 import { directChatWith } from "../triggers/deferralOrigin.ts";
 import { personNamed } from "../people/personNamed.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { cutBillPage } from "./billCutter.ts";
-import { billPhotoForModel, isBillPdf as isPdf } from "./billPhotoForModel.ts";
+import { isPdf, mimeOf } from "../files/declaredType.ts";
+import { billPhotoForModel } from "./billPhotoForModel.ts";
 import {
   BILL_GRID,
   MAX_BILL_BOXES,
@@ -93,11 +96,13 @@ import { billReader } from "./billReader.ts";
 import { KinRecords, type Writer } from "./KinRecords.ts";
 import { currencyDigits, dayIn, farAbove, largestIn } from "./money.ts";
 import { fold } from "./nameMatch.ts";
-import { confirm, theOwner } from "./ownerWork.ts";
+import { asViewer, confirm, ownerOnly, theOwner } from "./ownerWork.ts";
 import { endOfDay, ownerZone, workFailure } from "./recordRows.ts";
 import { listDef, PRESETS, presetList } from "./registers.ts";
 import { FUNDED_BY, NO_ROOM_FOR_FUNDING, REIMBURSEMENT } from "./reimbursement.ts";
 import { notAVendor } from "./vendorName.ts";
+import { iso } from "../dayText.ts";
+import { DAY_MS } from "../durations.ts";
 
 /**
  * Bills in bulk. Kin keeps one row per file's bytes from the moment it is added; the reading
@@ -111,7 +116,6 @@ const UNCLEAR_CURRENCY = "Couldn't read: currency.";
 const PAYER_WORDS_REQUIRED = "The message must say who paid or who is to be repaid.";
 const COULD_NOT_READ = "Avalon Flow could not read this one";
 const LEGACY_UNSHOWN_PHOTO = "Kin can't read this kind of photo: add it as a JPEG or PNG.";
-const UNSHOWN_PHOTO = "Avalon Flow can't read this kind of photo: add it as a JPEG or PNG.";
 /** A clean read whose amount or date is the owner's to check: reading it again reads the same. */
 const CHECK_IT = {
   farAbove: "The amount is far above the rest of Expenses: check it.",
@@ -139,12 +143,9 @@ const retryConflict = new KinChatError({
 
 const sha256 = (bytes: Uint8Array | string) =>
   NodeCrypto.createHash("sha256").update(bytes).digest("hex");
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const billWidgetId = (batchId: string) => KinWidgetId.make(`bills:${batchId}`);
 const batchIdFor = (key: string) => `b-${sha256(key).slice(0, 24)}`;
 
-const mimeOf = (file: Pick<ChatAttachment, "mimeType">) =>
-  file.mimeType.toLowerCase().split(";", 1)[0]?.trim() ?? "";
 const isText = (file: Pick<ChatAttachment, "mimeType">) => mimeOf(file) === "text/plain";
 /** A bill is a photo or a PDF; anything else is refused on its own. */
 const isBillFile = (file: Pick<ChatAttachment, "type" | "mimeType" | "name">) =>
@@ -639,7 +640,7 @@ const queueWaiting = Effect.fn("KinBills.queueWaiting")(function* (
       !shownAsPicture({ type: row.fileType, mimeType: row.mimeType }),
   );
   if (unshown.length > 0)
-    yield* sql`UPDATE kin_bill_reads SET state = 'unreadable', problem = ${UNSHOWN_PHOTO},
+    yield* sql`UPDATE kin_bill_reads SET state = 'unreadable', problem = ${REFUSAL_WORDS.unsupportedPhoto},
         read_at = ${now}
       WHERE org_id = ${orgId} AND sha256 IN ${sql.in(unshown.map((row) => row.sha256))}
         AND state = 'waiting'`;
@@ -892,8 +893,8 @@ const needReason = (row: Row, records: ReadonlyMap<string, RecordBrief>) => {
     case "It is for 0":
       return "the amount is zero: no expense.";
     case LEGACY_UNSHOWN_PHOTO:
-    case UNSHOWN_PHOTO:
-      return UNSHOWN_PHOTO;
+    case REFUSAL_WORDS.unsupportedPhoto:
+      return REFUSAL_WORDS.unsupportedPhoto;
   }
   // Recognize only the exact reader example; no word from the reader goes onto the card.
   if (row.problem !== null && /^[^:]+: two different totals[.!]?$/iu.test(row.problem))
@@ -1603,49 +1604,38 @@ export const add = Effect.fn("KinBills.add")(function* (
     wanted.length === 0 || Option.isNone(store)
       ? undefined
       : yield* store.value.claim(wanted, uploader);
-  const sql = yield* SqlClient.SqlClient;
   const batchId = batchIdFor(`${input.orgId}:${person.personId}:${input.clientRequestId}`);
   const prepared = yield* prepareFiles(claimed?.attachments ?? [], wanted).pipe(
     Effect.onError(() =>
       claimed === undefined || Option.isNone(store) ? Effect.void : store.value.release(claimed),
     ),
   );
-  const { result, created } = yield* sql
-    .withTransaction(
-      Effect.gen(function* () {
-        const again = yield* storedAnswer(
-          input.orgId,
-          person.personId,
-          "add",
-          input.clientRequestId,
-          inputHash,
-        );
-        if (again !== undefined) return { result: yield* decodeAdded(again), created: false };
-        const made = yield* startBatch({
-          orgId: input.orgId,
-          batchId,
-          agentId: reader.agentId,
-          cardChatId: chatId,
-          addedBy: person.personId,
-          prepared: { accepted: prepared.accepted, refused: [...refused, ...prepared.refused] },
-          source: { _tag: "card" },
-        });
-        yield* keepAnswer(
-          input.orgId,
-          person.personId,
-          "add",
-          input.clientRequestId,
-          inputHash,
-          made,
-        );
-        return { result: made, created: true };
-      }),
-    )
-    .pipe(
-      Effect.onError(() =>
-        claimed === undefined || Option.isNone(store) ? Effect.void : store.value.release(claimed),
-      ),
+  const save = Effect.gen(function* () {
+    const again = yield* storedAnswer(
+      input.orgId,
+      person.personId,
+      "add",
+      input.clientRequestId,
+      inputHash,
     );
+    if (again !== undefined) return { result: yield* decodeAdded(again), created: false };
+    const made = yield* startBatch({
+      orgId: input.orgId,
+      batchId,
+      agentId: reader.agentId,
+      cardChatId: chatId,
+      addedBy: person.personId,
+      prepared: { accepted: prepared.accepted, refused: [...refused, ...prepared.refused] },
+      source: { _tag: "card" },
+    });
+    yield* keepAnswer(input.orgId, person.personId, "add", input.clientRequestId, inputHash, made);
+    return { result: made, created: true };
+  });
+  const { result, created } = yield* asViewer(person, save).pipe(
+    Effect.onError(() =>
+      claimed === undefined || Option.isNone(store) ? Effect.void : store.value.release(claimed),
+    ),
+  );
   if (claimed !== undefined && Option.isSome(store)) {
     // Files whose bytes were already a bill, or twice in this add, are on no message: they go.
     const kept = new Set(created ? result.added.map((file) => file.sha256) : []);
@@ -1974,7 +1964,6 @@ const refusedRead = (row: Row) =>
 const fieldLabel = (field: keyof KinBillSaid) =>
   field === "paidBy" ? "paid by" : field === "vendor" ? "payee" : field;
 
-const oneLine = (text: string) => text.replace(/\s+/gu, " ").trim();
 const says = (body: string, value: string) =>
   fold(value) !== "" && ` ${fold(body)} `.includes(` ${fold(value)} `);
 
@@ -2007,8 +1996,7 @@ const saysDay = (body: string, day: string, today: string) => {
     ["tomorrow", 1],
   ].some(
     ([word, offset]) =>
-      says(body, String(word)) &&
-      iso(Date.parse(today) + Number(offset) * 86_400_000).startsWith(day),
+      says(body, String(word)) && iso(Date.parse(today) + Number(offset) * DAY_MS).startsWith(day),
   );
 };
 
@@ -2321,7 +2309,8 @@ export const recutForChat = Effect.fn("KinBills.recutForChat")(function* (
         kept.length + dismissed.length === leaves.length
       )
         return yield* invalid("Name the dismissed bill to cut it again.");
-      if (!photoNeedsPreparation(rowAttachment(photo))) return yield* invalid(UNSHOWN_PHOTO);
+      if (!photoNeedsPreparation(rowAttachment(photo)))
+        return yield* invalid(REFUSAL_WORDS.unsupportedPhoto);
       if (!oneLine(speaker.body).includes(oneLine(input.words)))
         return yield* invalid("Use the person's own words about how to cut the photo.");
 
@@ -2558,7 +2547,7 @@ const sameExpense = Effect.fn("KinBills.sameExpense")(function* (
         AND (r.origin_key = 'bill:' || b.sha256 OR r.origin_key GLOB 'bill:' || b.sha256 || ':*')
     WHERE r.org_id = ${orgId} AND r.register_id = 'expenses' AND r.state != 'dropped'
       AND r.amount_minor = ${money.minor} AND r.currency = ${money.currency}
-      AND (r.date_at BETWEEN ${at - 2 * 86_400_000} AND ${at + 2 * 86_400_000}
+      AND (r.date_at BETWEEN ${at - 2 * DAY_MS} AND ${at + 2 * DAY_MS}
         OR b.printed = ${day})
       AND r.origin_key != ${`bill:${hash}`} AND r.origin_key NOT GLOB ${`bill:${hash}:*`}
     ORDER BY r.created_at, r.record_id`;
@@ -3311,7 +3300,7 @@ const rowView = Effect.fn("KinBills.rowView")(function* (
       : { problem: row.problem === UNCLEAR_CURRENCY ? "The currency isn't clear." : row.problem }),
     ...(row.state === "unreadable" ? checkOf(row.problem, onlyCurrencyUnclear(row)) : {}),
     ...(row.state === "unreadable" &&
-    (row.problem === UNSHOWN_PHOTO || row.problem === LEGACY_UNSHOWN_PHOTO)
+    (row.problem === REFUSAL_WORDS.unsupportedPhoto || row.problem === LEGACY_UNSHOWN_PHOTO)
       ? { wrongKind: true }
       : {}),
     ...(record === undefined ? {} : { expense: expenseView(record, zone) }),
@@ -3437,17 +3426,11 @@ export const keepRead = Effect.fn("KinBills.keepRead")(
       input.expect === undefined
         ? input.batchId
         : sha256(yield* encodeStored([input.batchId, input.expect.count, input.expect.revision]));
-    const stored = yield* storedAnswer(
-      input.orgId,
-      person.personId,
-      "keepRead",
-      input.clientRequestId,
-      inputHash,
-    );
-    if (stored !== undefined) return yield* decodeKept(stored);
     const sql = yield* SqlClient.SqlClient;
     return yield* sql.withTransaction(
       Effect.gen(function* () {
+        const { owner } = yield* KinIdentity;
+        yield* requireOwnerLevel(input.orgId, person.personId, owner, ownerOnly);
         const again = yield* storedAnswer(
           input.orgId,
           person.personId,
@@ -3591,10 +3574,12 @@ export const addAnyway = Effect.fn("KinBills.addAnyway")(function* (
   input: KinBillsAddAnywayInput,
 ) {
   const { orgId, clientRequestId, sha256: hash } = input;
-  const { personId } = yield* theOwner(people, orgId);
+  const person = yield* theOwner(people, orgId);
+  const { personId } = person;
   const inputHash = sha256(`addAnyway:${hash}`);
   const sql = yield* SqlClient.SqlClient;
-  return yield* sql.withTransaction(
+  return yield* asViewer(
+    person,
     Effect.gen(function* () {
       const stored = yield* storedAnswer(
         orgId,
@@ -3648,7 +3633,8 @@ export const keepEntered = Effect.fn("KinBills.keepEntered")(function* (
   input: KinBillsKeepEnteredInput,
 ) {
   const { orgId, clientRequestId, sha256: hash } = input;
-  const { personId } = yield* theOwner(people, orgId);
+  const person = yield* theOwner(people, orgId);
+  const { personId } = person;
   const figures = enteredFigures(withCurrency(input.entered, yield* homeCurrency(orgId)));
   const normalized =
     typeof figures === "string"
@@ -3663,7 +3649,8 @@ export const keepEntered = Effect.fn("KinBills.keepEntered")(function* (
         ];
   const inputHash = sha256(yield* encodeStored(["keepEntered", hash, normalized]));
   const sql = yield* SqlClient.SqlClient;
-  return yield* sql.withTransaction(
+  return yield* asViewer(
+    person,
     Effect.gen(function* () {
       // Both modes use one receipt namespace; older Add anyway answers used just the bill hash.
       const stored = yield* storedAnswer(orgId, personId, "addAnyway", clientRequestId, inputHash);
@@ -3714,9 +3701,10 @@ export const dismiss = Effect.fn("KinBills.dismiss")(function* (
   people: ReadonlyArray<PersonIdentity>,
   input: KinBillsDismissInput,
 ) {
-  yield* theOwner(people, input.orgId);
+  const person = yield* theOwner(people, input.orgId);
   const sql = yield* SqlClient.SqlClient;
-  return yield* sql.withTransaction(
+  return yield* asViewer(
+    person,
     Effect.gen(function* () {
       const row = yield* billRow(input.orgId, input.sha256);
       if (row === undefined) return yield* notFound;
@@ -3747,7 +3735,7 @@ export const readAgain = Effect.fn("KinBills.readAgain")(function* (
   people: ReadonlyArray<PersonIdentity>,
   input: KinBillsReadAgainInput,
 ) {
-  yield* theOwner(people, input.orgId);
+  const person = yield* theOwner(people, input.orgId);
   if ((input.sha256 === undefined) === (input.batchId === undefined))
     return yield* invalid("Name one bill or one batch.");
   const sql = yield* SqlClient.SqlClient;
@@ -3764,7 +3752,8 @@ export const readAgain = Effect.fn("KinBills.readAgain")(function* (
     candidates.filter((row) => legacyCurrencyRead(row) === undefined).map(rowAttachment),
   );
   const readsByAttachment = new Map(candidates.map((row) => [row.attachmentId, row.reads]));
-  return yield* sql.withTransaction(
+  return yield* asViewer(
+    person,
     Effect.gen(function* () {
       const rows = yield* selected;
       if (rows.length === 0) return yield* notFound;

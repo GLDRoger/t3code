@@ -22,6 +22,7 @@ import {
   isSuggestion,
   keptEntry,
   notedReceiptNumbers,
+  isOwnerOnly,
   ownerZone,
   type RecordRow,
   stillSuggestion,
@@ -718,33 +719,44 @@ export const receiptDocument = Effect.fn("KinReceipts.document")(function* (inpu
 });
 
 /** The receipt and its PDF; a retry makes nothing more. */
-export const makeReceipt = Effect.fn("KinReceipts.make")(function* (
-  input: ReceiptAsk & {
-    readonly requester: Requester;
-    readonly admit: Effect.Effect<void, KinChatError, SqlClient.SqlClient>;
+export const makeReceipt = Effect.fn("KinReceipts.make")(
+  function* (
+    input: ReceiptAsk & {
+      readonly requester: Requester;
+      readonly admit: Effect.Effect<void, KinChatError, SqlClient.SqlClient>;
+    },
+  ) {
+    const numbered = yield* recordReceipt(input);
+    const problems = numbered.problem === undefined ? [] : [numbered.problem];
+    const made = yield* receiptDocument({
+      orgId: input.orgId,
+      key: numbered.key,
+      number: numbered.number,
+      requester: input.requester,
+      admit: input.admit,
+    }).pipe(
+      Effect.catchTags({
+        KinChatError: (error) =>
+          isOwnerOnly(error)
+            ? Effect.fail(error)
+            : Effect.sync(() => problems.push(error.message)).pipe(Effect.as(undefined)),
+      }),
+    );
+    return {
+      key: numbered.key,
+      number: numbered.number,
+      made,
+      problems,
+      receipt: (yield* listReceipts(input.orgId, { key: numbered.key }))[0],
+    };
   },
-) {
-  const numbered = yield* recordReceipt(input);
-  const problems = numbered.problem === undefined ? [] : [numbered.problem];
-  const made = yield* receiptDocument({
-    orgId: input.orgId,
-    key: numbered.key,
-    number: numbered.number,
-    requester: input.requester,
-    admit: input.admit,
-  }).pipe(
-    Effect.catchIf(isChatError, (error) =>
-      Effect.sync(() => problems.push(error.message)).pipe(Effect.as(undefined)),
-    ),
-  );
-  return {
-    key: numbered.key,
-    number: numbered.number,
-    made,
-    problems,
-    receipt: (yield* listReceipts(input.orgId, { key: numbered.key }))[0],
-  };
-});
+  (effect, input) =>
+    input.requester._tag === "agent"
+      ? effect
+      : Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          sql.withTransaction(input.admit.pipe(Effect.andThen(effect))),
+        ),
+);
 
 type ReceiptRow = {
   readonly key: string;

@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import type { KinOrgId, KinAgentId, MemoryTrust } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -1564,10 +1565,7 @@ const make = Effect.gen(function* () {
         ...(item.what === undefined
           ? {}
           : {
-              what:
-                item.what.length <= SEARCH_WHAT_CHARS
-                  ? item.what
-                  : `${item.what.slice(0, SEARCH_WHAT_CHARS - 1)}…`,
+              what: cutText(item.what, SEARCH_WHAT_CHARS),
             }),
         status: item.status,
         due: item.due,

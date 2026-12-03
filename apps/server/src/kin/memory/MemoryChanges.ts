@@ -44,6 +44,7 @@ import type * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
+import { cutText, oneLine } from "../text.ts";
 import type { AuthenticatedSession } from "../../auth/EnvironmentAuth.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
@@ -212,10 +213,8 @@ const isKinChatError = Schema.is(KinChatError);
 const PREVIEW_MAX = 200;
 type Provenance = NonNullable<KinMemoryListItem["provenance"]>;
 /** The item's own one-line account, else the start of what it says. */
-const previewOf = ({ head, body }: MemoryItem) => {
-  const text = (head.what ?? body).replace(/\s+/g, " ").trim();
-  return text.length > PREVIEW_MAX ? `${text.slice(0, PREVIEW_MAX - 1).trimEnd()}…` : text;
-};
+const previewOf = ({ head, body }: MemoryItem) =>
+  cutText(oneLine(head.what ?? body), PREVIEW_MAX, { trimEnd: true });
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -693,16 +692,13 @@ const make = Effect.gen(function* () {
           const text = `${item.head.title}\n${item.head.what ?? ""}\n${item.body}`;
           const lower = text.toLowerCase();
           if (!words.every((word) => lower.includes(word))) return [];
-          const body = (item.head.what ?? item.body).replace(/\s+/g, " ").trim();
+          const body = oneLine(item.head.what ?? item.body);
           const recordedAt = Date.parse(item.head.recorded_at);
           return [
             {
               itemId: item.head.id,
               title: item.head.title,
-              snippet:
-                body.length > SEARCH_SNIPPET
-                  ? `${body.slice(0, SEARCH_SNIPPET - 1).trimEnd()}…`
-                  : body,
+              snippet: cutText(body, SEARCH_SNIPPET, { trimEnd: true }),
               sensitive: item.head.sensitive !== false,
               recordedAt: Number.isFinite(recordedAt) ? recordedAt : 0,
               saidBy: item.head.said_by,

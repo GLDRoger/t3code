@@ -23,18 +23,19 @@ import {
   type KinWorkPrincipal,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { cutLine } from "../text.ts";
 import { markedKey } from "./keyCall.ts";
 import { proposalWaits } from "../connections/ConnectionRows.ts";
 import { PreparedJson, shownMail } from "../connections/Sending.ts";
 import { ownerLevel } from "../people/KinAccess.ts";
 import { CODING_AGENT_NAME } from "./recordRows.ts";
 import { teamVisible } from "./teamView.ts";
+import { iso } from "../dayText.ts";
 
 /** Who writes a comment: a person from their own screen, or an agent in a turn for `askedBy`. */
 export type CommentAuthor =
@@ -68,7 +69,6 @@ const FilesJson = Schema.fromJsonString(Schema.Array(KinAttachment));
 const decodeFiles = Schema.decodeUnknownOption(FilesJson);
 const encodeFiles = Schema.encodeEffect(FilesJson);
 const decodePrepared = Schema.decodeUnknownOption(PreparedJson);
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const hash = (parts: ReadonlyArray<string>) =>
   NodeCrypto.createHash("sha256").update(parts.join("\n")).digest("hex");
 const principalOf = (kind: "person" | "agent", id: string): KinWorkPrincipal =>
@@ -77,10 +77,6 @@ const principalOf = (kind: "person" | "agent", id: string): KinWorkPrincipal =>
     : { _tag: "person", personId: KinPersonId.make(id) };
 const authorId = (author: CommentAuthor) =>
   author._tag === "agent" ? author.agentId : author.personId;
-const oneLine = (text: string, max: number) => {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
-};
 const notFound = (key: string) =>
   new KinChatError({ reason: "not_found", message: `No entry ${key.slice(0, 40)} in Work.` });
 
@@ -522,7 +518,7 @@ export const waitingCards = Effect.fn("KinRecordComments.waitingCards")(function
     chatId: KinChatId.make(row.chatId),
     messageId: KinMessageId.make(row.messageId),
     widgetId: KinWidgetId.make(row.widgetId),
-    preview: oneLine(preview, 200),
+    preview: cutLine(preview, 200),
     files,
     at: iso(row.at),
     revision: row.revision,

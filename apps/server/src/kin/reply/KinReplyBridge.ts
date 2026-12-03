@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   CommandId,
@@ -46,13 +47,13 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { KIN_VISUAL_CARD_TYPE } from "@t3tools/shared/kinVisual";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 
+import { reconnect } from "../followDomainEvents.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
@@ -139,6 +140,7 @@ import { dayIn } from "../work/money.ts";
 import { ownerZone } from "../work/recordRows.ts";
 import { flagTextQuestion } from "../questions/openQuestions.ts";
 import { tellDraftMade } from "../questions/sentUpDraft.ts";
+import { iso } from "../dayText.ts";
 
 export { rescueMessageId };
 /** No turn-item or provider-turn update for this long shows the owner a stall and Stop. */
@@ -161,7 +163,7 @@ const needsYouSection = (lines: ReadonlyArray<string>, before: number, room: num
   if (lines.length === 0) return quietPage(before);
   let section = NEEDS_YOU_HEADING;
   for (const [index, text] of lines.entries()) {
-    const line = text.length <= LINE_MAX ? text : `${text.slice(0, LINE_MAX - 1).trimEnd()}…`;
+    const line = cutText(text, LINE_MAX, { trimEnd: true });
     const next = `${section}\n- ${line}`;
     if (next.length <= room) section = next;
     else if (index === 0) section = next.slice(0, Math.max(room, NEEDS_YOU_HEADING.length + 4));
@@ -590,7 +592,6 @@ const make = Effect.gen(function* () {
     { readonly orgId: KinOrgId; readonly agentId: KinAgentId; readonly chatId: KinChatId }
   >();
 
-  const iso = (millis: number) => DateTime.formatIso(DateTime.makeUnsafe(millis));
   const stamp = Effect.fn("KinReplyBridge.stamp")(
     function* (wake: Wake, column: "first_token_at" | "posted_at") {
       if (wake.stamped.has(column)) return;
@@ -2765,8 +2766,7 @@ const make = Effect.gen(function* () {
 
   yield* threads.streamDomainEvents.pipe(
     Stream.runForEach(onEvent),
-    Effect.tapCause(() => Effect.logWarning("Kin reply bridge stream failed; reconnecting.")),
-    Effect.retry(Schedule.min([Schedule.exponential("1 second"), Schedule.spaced("30 seconds")])),
+    reconnect("reply bridge"),
     Effect.forkIn(scope),
   );
 

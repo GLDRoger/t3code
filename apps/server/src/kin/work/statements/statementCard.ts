@@ -11,6 +11,8 @@ import {
   kinWhenFormat,
 } from "@t3tools/contracts";
 
+import { oneLine } from "../../text.ts";
+import { REFUSAL_WORDS } from "../../refusalWords.ts";
 import { formatMoney } from "../money.ts";
 import type { KnownRow } from "./bankList.ts";
 import type { AlertCheck } from "./bankAlerts.ts";
@@ -45,7 +47,7 @@ export type Review = {
 
 const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
 const clamp = (text: string, max: number) => {
-  const chars = Array.from(text.replace(/\s+/g, " ").trim());
+  const chars = Array.from(oneLine(text));
   return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : chars.join("");
 };
 const SHORT = kinWhenFormat("dateYear", { zone: "UTC", locale: KIN_TEXT_LOCALE });
@@ -369,7 +371,7 @@ export const changeSelection = (
     case "action": {
       if (match?.group !== "unmatched") return "That row isn't one Avalon Flow left unmatched.";
       if (change.action === "expense" && review.statement.rows[change.row]?.direction !== "debit")
-        return "Only money out can be recorded as an expense.";
+        return REFUSAL_WORDS.expenseOnly;
       return {
         ...next,
         actions: [
