@@ -245,16 +245,8 @@ export function useKinComposerAttachments(input: {
     ...(photoMaxEdge === undefined ? {} : { imageMaxEdge: photoMaxEdge }),
     promptRef: NO_PROMPT,
     // Read at use: the intake looks again after it has awaited a file.
-    composerImagesRef: {
-      get current() {
-        return [...(draftNow()?.images ?? [])];
-      },
-    },
-    composerFilesRef: {
-      get current() {
-        return [...(draftNow()?.files ?? [])];
-      },
-    },
+    composerImagesRef: readAtUse(() => [...(draftNow()?.images ?? [])]),
+    composerFilesRef: readAtUse(() => [...(draftNow()?.files ?? [])]),
     composerEditorRef: NO_EDITOR,
     isRevertingCheckpointRef: NOT_REVERTING,
     setThreadError: (_thread, message) => setError(message),
@@ -485,6 +477,12 @@ const NO_PROMPT = { current: "" };
 const NO_EDITOR = { current: null };
 const NOT_REVERTING = { current: false };
 const noop = () => {};
+/** A ref whose value is read each time it is used. Outside the hook: the React Compiler has no getters. */
+const readAtUse = <T,>(read: () => T) => ({
+  get current() {
+    return read();
+  },
+});
 const noCopy = () => Promise.resolve();
 
 /** T3's paperclip with its own hidden file input, for a Kin composer. */
