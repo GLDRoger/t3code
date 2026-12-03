@@ -2,10 +2,10 @@ import type { ChatAttachment, ChatImageAttachment } from "@t3tools/contracts";
 import {
   IMAGE_ATTACHMENT_MAX_EDGE,
   IMAGE_DIMENSIONS_HEADER_BYTES,
-  BILL_PHOTO_MAX_PIXELS,
   readImageDimensions,
   readJpegOrientation,
 } from "@t3tools/shared/imageDimensions";
+import { BILL_PHOTO_MAX_PIXELS } from "@t3tools/shared/kinBillPhotoSize";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";

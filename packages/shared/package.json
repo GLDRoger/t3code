@@ -179,6 +179,10 @@
       "types": "./src/htmlRender.ts",
       "import": "./src/htmlRender.ts"
     },
+    "./kinBillPhotoSize": {
+      "types": "./src/kinBillPhotoSize.ts",
+      "import": "./src/kinBillPhotoSize.ts"
+    },
     "./kinVisual": {
       "types": "./src/kinVisual.ts",
       "import": "./src/kinVisual.ts"
