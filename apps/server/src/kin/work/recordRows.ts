@@ -38,6 +38,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { keySentSql } from "../chat/keySent.ts";
 import { ownerLevelPeople, ownerLevelSql } from "../people/KinAccess.ts";
 import { billedParty, billingClientFromProject } from "./billTo.ts";
@@ -135,6 +136,11 @@ export type RecordRow = {
   /** A paid invoice's last payment day, not voided nor a credit; Money's list only. */
   readonly paidOn?: string | null;
 };
+
+export const ownerOnly = new KinChatError({
+  reason: "not_allowed",
+  message: REFUSAL_WORDS.ownerOnlyWork,
+});
 
 export const unavailable = new KinChatError({
   reason: "unavailable",

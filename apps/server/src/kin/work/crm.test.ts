@@ -4047,6 +4047,25 @@ it.effect(
     }).pipe(Effect.provide(layer)),
 );
 
+it.effect("Work refuses a bare owner identity from another org", () =>
+  Effect.gen(function* () {
+    yield* seed;
+    const foreignOrg = KinOrgId.make("other-org");
+    const sql = yield* SqlClient.SqlClient;
+    const personId = KinPersonId.make("foreign-co");
+    yield* sql`INSERT INTO kin_orgs (org_id, name, created_at)
+      VALUES (${foreignOrg}, 'Invented other org', ${at})`;
+    yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+      VALUES (${personId}, ${foreignOrg}, 'foreign-co', 'Foreign co', ${at}, 'co_owner')`;
+    const result = yield* OwnerWork.asViewer(
+      { _tag: "person", orgId: foreignOrg, personId },
+      Effect.succeed("saved"),
+    ).pipe(Effect.result);
+    assert.strictEqual(result._tag, "Failure");
+    if (result._tag === "Failure") assert.strictEqual(result.failure, OwnerWork.ownerOnly);
+  }).pipe(Effect.provide(layer)),
+);
+
 it.effect("Work refuses a save after a co-owner becomes a member", () =>
   Effect.gen(function* () {
     yield* seed;

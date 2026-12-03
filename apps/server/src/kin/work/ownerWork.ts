@@ -78,6 +78,7 @@ import {
   keyWithheld,
   iso,
   notFound,
+  ownerOnly,
   ownerZone,
   principal,
   principalId,
@@ -111,17 +112,13 @@ import {
   teamVisible,
 } from "./teamView.ts";
 import { WEEK_MS } from "../durations.ts";
-import { REFUSAL_WORDS } from "../refusalWords.ts";
 
 /**
  * What people's clients read and do in Work. The owner reads and does everything; a teammate
  * reads the tasks `teamView.ts` gives them and changes their own, and nothing else here.
  */
 
-export const ownerOnly = new KinChatError({
-  reason: "not_allowed",
-  message: REFUSAL_WORDS.ownerOnlyWork,
-});
+export { ownerOnly } from "./recordRows.ts";
 
 const notTheirProject = new KinChatError({
   reason: "not_allowed",
@@ -169,6 +166,14 @@ export const placeRefusals = Effect.fn("KinWork.placeRefusals")(function* (
 });
 export const writerOf = (viewer: Viewer): Writer =>
   viewer.teammate ? { ...ownerWriter(viewer.person), teammate: true } : ownerWriter(viewer.person);
+export const ownerAtSave = Effect.fn("KinWork.ownerAtSave")(function* (
+  person: PersonIdentity,
+  owner: PersonIdentity,
+) {
+  if (person.orgId !== owner.orgId) return yield* ownerOnly;
+  yield* requireOwnerLevel(person.orgId, person.personId, owner, ownerOnly).pipe(workFailure);
+});
+
 /** The write and its answer run in one transaction; an owner-level caller is asked again inside it. */
 export const asViewer = Effect.fn("KinWork.asViewer")(function* <A, R>(
   viewer: Viewer | PersonIdentity,
@@ -179,9 +184,7 @@ export const asViewer = Effect.fn("KinWork.asViewer")(function* <A, R>(
   const guard =
     "teammate" in viewer && viewer.teammate
       ? Effect.void
-      : Effect.flatMap(KinIdentity, ({ owner }) =>
-          requireOwnerLevel(person.orgId, person.personId, owner, ownerOnly),
-        );
+      : Effect.flatMap(KinIdentity, ({ owner }) => ownerAtSave(person, owner));
   return yield* guard.pipe(Effect.andThen(write), sql.withTransaction, workFailure);
 });
 
