@@ -8,11 +8,11 @@ import {
 } from "@t3tools/contracts";
 import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
 import { windowLimitsModel } from "../../provider/claudeUsageLimits.ts";
+import { DAY_MS, MINUTE_MS } from "../durations.ts";
 import { shortHash } from "../shortHash.ts";
 
-const MINUTE = 60_000;
 // Usage within a window only rises, and unattended readings refresh only at startup or during turns.
-const MAX_AGE = 24 * 60 * MINUTE;
+const MAX_AGE = DAY_MS;
 
 export type PlanRoute = Pick<ModelSelection, "instanceId" | "model">;
 
@@ -88,8 +88,8 @@ export const providerPlanReading = (
       return [];
     const resetsAt = Date.parse(window.resetsAt ?? "");
     if (!Number.isFinite(resetsAt) || resetsAt <= now || !Number.isFinite(usedPercent)) return [];
-    const resetMinute = Math.round(resetsAt / MINUTE);
-    return [{ kind, usedPercent, resetsAt: resetMinute * MINUTE, resetMinute }];
+    const resetMinute = Math.round(resetsAt / MINUTE_MS);
+    return [{ kind, usedPercent, resetsAt: resetMinute * MINUTE_MS, resetMinute }];
   });
 
   return {
