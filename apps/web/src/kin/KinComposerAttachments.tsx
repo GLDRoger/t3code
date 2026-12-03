@@ -207,17 +207,20 @@ export function useKinComposerAttachments(input: {
       target,
       waiting.map(({ id, name, file }) => ({ id, name, file, hidden: false })),
     );
-    void fitPhotos(waiting).then((fitted) => {
-      // A tile removed meanwhile stays removed.
-      const kept = removePreparingComposerImages(target, new Set(waiting.map(({ id }) => id)));
-      if (fitted === null) setError(KIN_PHOTO_FIT.tooLarge);
-      const stored = new Set(storeImages((fitted ?? []).filter(({ id }) => kept.has(id))));
-      const shown = new Set(
-        (fitted ?? []).flatMap((image) => (stored.has(image.id) ? [image.previewUrl] : [])),
-      );
-      for (const image of [...waiting, ...(fitted ?? [])])
-        if (!shown.has(image.previewUrl)) URL.revokeObjectURL(image.previewUrl);
-    });
+    void fitPhotos(waiting)
+      // A photo that can't be read or encoded is refused like a batch that can't fit.
+      .catch(() => null)
+      .then((fitted) => {
+        // A tile removed meanwhile stays removed.
+        const kept = removePreparingComposerImages(target, new Set(waiting.map(({ id }) => id)));
+        if (fitted === null) setError(KIN_PHOTO_FIT.tooLarge);
+        const stored = new Set(storeImages((fitted ?? []).filter(({ id }) => kept.has(id))));
+        const shown = new Set(
+          (fitted ?? []).flatMap((image) => (stored.has(image.id) ? [image.previewUrl] : [])),
+        );
+        for (const image of [...waiting, ...(fitted ?? [])])
+          if (!shown.has(image.previewUrl)) URL.revokeObjectURL(image.previewUrl);
+      });
     return [];
   };
 
@@ -241,8 +244,17 @@ export function useKinComposerAttachments(input: {
     fileStagingLimit: stagingLimit,
     ...(photoMaxEdge === undefined ? {} : { imageMaxEdge: photoMaxEdge }),
     promptRef: NO_PROMPT,
-    composerImagesRef: { current: [...draft.images] },
-    composerFilesRef: { current: [...draft.files] },
+    // Read at use: the intake looks again after it has awaited a file.
+    composerImagesRef: {
+      get current() {
+        return [...(draftNow()?.images ?? [])];
+      },
+    },
+    composerFilesRef: {
+      get current() {
+        return [...(draftNow()?.files ?? [])];
+      },
+    },
     composerEditorRef: NO_EDITOR,
     isRevertingCheckpointRef: NOT_REVERTING,
     setThreadError: (_thread, message) => setError(message),
