@@ -7,14 +7,14 @@ import * as FileSystem from "effect/FileSystem";
 import type * as PlatformError from "effect/PlatformError";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import { upstreamCache } from "./cacheDeployment.ts";
 
 const Writers = Schema.fromJsonString(Schema.Record(Schema.String, Schema.String));
 const decodeWriters = Schema.decodeEffect(Writers);
 const encodeWriters = Schema.encodeEffect(Writers);
 
-const stateDirectory = Config.String("HOME").pipe(
-  Effect.map((home) => `${home}/.config/t3-task-cache`),
-);
+export const stateDirectory = (registry: string) =>
+  Config.String("HOME").pipe(Effect.map((home) => `${home}/.config/${registry}`));
 
 const Credential = Schema.fromJsonString(
   Schema.Struct({ endpoint: Schema.String, name: Schema.String, token: Schema.String }),
@@ -46,11 +46,11 @@ export class WriterRegistry extends Context.Service<
   }
 >()("@t3tools/task-cache/WriterRegistry") {}
 
-const make = Effect.gen(function* () {
+const make = Effect.fn("TaskCache.writerRegistry")(function* (registry: string) {
   const fs = yield* FileSystem.FileSystem;
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
-  const state = yield* stateDirectory;
+  const state = yield* stateDirectory(registry);
   const readWriters = Effect.fn("TaskCache.readWriters")(function* () {
     return yield* decodeWriters(yield* fs.readFileString(`${state}/writers.json`));
   });
@@ -124,7 +124,8 @@ const make = Effect.gen(function* () {
   return WriterRegistry.of({ read: readWriters, update: updateWriter });
 });
 
-export const layer = Layer.effect(WriterRegistry, make);
+export const layerFor = (registry: string) => Layer.effect(WriterRegistry, make(registry));
+export const layer = layerFor(upstreamCache.registry);
 
 const hex = (bytes: Uint8Array) =>
   Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");

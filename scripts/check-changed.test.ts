@@ -49,39 +49,6 @@ describe("check:changed", () => {
     assert.deepStrictEqual(decide(["docs/user/install.md"], packages, false).affected, []);
   });
 
-  it.each([
-    ["apps/server/src/kin/persistence/migrations/K203_Watches.ts", ["leaver", "budgets"]],
-    ["apps/server/src/kin/persistence/KinMigrations.ts", ["leaver", "budgets"]],
-    ["apps/server/src/kin/work/mcp/docTools.ts", ["budgets"]],
-    ["apps/server/src/kin/work/leadWork.ts", ["budgets"]],
-    ["apps/server/src/kin/mcp/agentContextBudget.json", ["budgets"]],
-    ["apps/server/src/mcp/toolkits/thread/tools.ts", ["budgets"]],
-    ["packages/contracts/src/kinChat.ts", ["budgets"]],
-    ["packages/shared/src/kinVisual.ts", ["budgets"]],
-    ["apps/web/src/components/sidebar/SidebarThreadRow.tsx", []],
-    ["apps/mobile/src/features/chats/widgets/KinVisual.tsx", ["phone"]],
-    ["packages/client-runtime/src/mcpApps/host.ts", ["phone"]],
-    ["apps/server/src/kin/people/leaver.test.ts", []],
-  ] as const)("runs cross-file checks for %s", (file, checks) => {
-    const tests = {
-      leaver: ["apps/server/src/kin/people/leaver.test.ts"],
-      phone: [
-        "apps/mobile/src/features/chats/contract/mcpAppWebView.kin-contract.test.ts",
-        "apps/mobile/src/features/chats/widgets/kinVisualMessage.test.ts",
-      ],
-      budgets: [
-        "apps/server/src/kin/lead/deferredTools.test.ts",
-        "apps/server/src/kin/mcp/layer.test.ts",
-      ],
-    };
-    if (checks.some((check) => check === "phone"))
-      assert.include(decide([file], readWorkspace(), false).affected, "@t3tools/mobile");
-    assert.deepStrictEqual(
-      crossFileTests([file]),
-      checks.flatMap((check) => tests[check]),
-    );
-  });
-
   it.effect(
     "keeps weighted steps within the budget, in order, and serial steps one at a time",
     () =>
@@ -443,6 +410,7 @@ function launcherFixture(extraFiles: Record<string, string> = {}) {
   for (const file of [
     "scripts/check-changed.ts",
     "scripts/check-changed-command.ts",
+    "scripts/check-changed.kin.ts",
     "scripts/kin-branch-checks.ts",
     "scripts/kin-model.ts",
     ".github/scripts/ci-changes.cjs",

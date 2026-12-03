@@ -145,7 +145,7 @@ import {
   type KinLeadPromptInput,
 } from "./LeadPrompt.ts";
 import * as KinPersistence from "../persistence/KinPersistence.ts";
-import * as Sqlite from "../../persistence/Sqlite.ts";
+import { makeMigratedSqliteLayer } from "../persistence/migratedSqlite.testkit.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadLaunch from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
@@ -155,9 +155,9 @@ import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as EffectWorker from "../../orchestration-v2/EffectWorker.ts";
 import { provideDeterministicTestRuntime } from "../../orchestration-v2/testkit/DeterministicRuntime.ts";
 import {
-  harness,
-  harnessWith,
-  orchestrationHarness,
+  harness as makeHarness,
+  harnessWith as makeHarnessWith,
+  orchestrationHarness as makeOrchestrationHarness,
   laneMessage,
   ownerSays,
   run,
@@ -175,6 +175,15 @@ import {
 import { ProviderAdapterSteerRunError } from "@t3tools/provider-core/server/ProviderAdapter";
 import { ProviderDriverKind, ProviderThreadId } from "@t3tools/contracts";
 
+const sqlite = makeMigratedSqliteLayer();
+const database = KinPersistence.layer.pipe(Layer.provideMerge(sqlite));
+const harness = (options?: Parameters<typeof makeHarness>[0]) => makeHarness(options, database);
+const harnessWith = <A, E, R>(
+  options: Parameters<typeof makeHarnessWith>[0],
+  extra: Layer.Layer<A, E, R>,
+) => makeHarnessWith(options, extra, database);
+const orchestrationHarness = (options?: Parameters<typeof makeOrchestrationHarness>[0]) =>
+  makeOrchestrationHarness(options, database);
 const decodeEvent = Schema.decodeSync(KinEvent);
 const backgroundSelection = { ...selection, model: "invented-background" };
 const blockedBackgroundSelection = {
@@ -3086,7 +3095,6 @@ describe("WakeupRunner", () => {
     ["a wake that starts with outside mail continues a clean session", "mail"],
     ["an approved draft's own wake starts fresh for marked", "draft"],
   ] as const)("%s", ([, source]) => {
-    const database = KinPersistence.layer.pipe(Layer.provideMerge(Sqlite.layerMemory));
     return Effect.gen(function* () {
       let show = false;
       let firstCall: string | undefined;
@@ -10240,13 +10248,6 @@ describe("WakeupRunner", () => {
         KinLead.containStartup(Layer.effectDiscard(Effect.die("Avalon Flow layer defect"))),
       );
       assert.isTrue(Context.get(yield* Layer.build(defect), Core).ready);
-    }).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          McpSessionRegistryTestkit.layer,
-          KinPersistence.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
-        ),
-      ),
-    );
+    }).pipe(Effect.provide(Layer.mergeAll(McpSessionRegistryTestkit.layer, database)));
   });
 });

@@ -5,11 +5,19 @@ import { retain } from "alchemy/RemovalPolicy";
 import * as Effect from "effect/Effect";
 import * as NodeURL from "node:url";
 
+import { avalonCache, cacheDeployment } from "./cacheDeployment.ts";
+
+export const deployment = Alchemy.Stack.pipe(
+  Effect.map(({ name }) => cacheDeployment(name === avalonCache.stack)),
+);
+const adoptExisting = deployment.pipe(Effect.map(({ adopt }) => adopt));
+
 const protocol = new URL("../vendor/vite-plus-remote-cache-cloudflare/", import.meta.url);
 
 export const cacheName = Effect.gen(function* () {
   const { stage } = yield* Alchemy.Stack;
-  return stage === "prod" ? "t3-task-cache" : `t3-task-cache-${stage}`;
+  const { name } = yield* deployment;
+  return stage === "prod" ? name : `${name}-${stage}`;
 });
 
 export const Index = cacheName.pipe(
@@ -17,7 +25,7 @@ export const Index = cacheName.pipe(
     Cloudflare.D1.Database("Index", {
       name,
       migrations: NodeURL.fileURLToPath(new URL("migrations", protocol)),
-    }).pipe(adopt(true), retain()),
+    }).pipe(adopt(adoptExisting), retain()),
   ),
 );
 
@@ -32,7 +40,7 @@ export const Artifacts = cacheName.pipe(
           abortMultipartUploadsTransition: { condition: { type: "Age", maxAge: 86400 } },
         },
       ],
-    }).pipe(adopt(true), retain()),
+    }).pipe(adopt(adoptExisting), retain()),
   ),
 );
 

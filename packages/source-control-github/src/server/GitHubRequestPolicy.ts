@@ -142,7 +142,7 @@ function rateLimitAttributes(
   return attributes;
 }
 
-function retryAtFrom(
+export function retryAtFrom(
   headers: Readonly<Record<string, string | undefined>>,
   now: number,
 ): number | undefined {
