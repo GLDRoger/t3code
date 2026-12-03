@@ -22433,5 +22433,6 @@
   ],
   "c406c37af4f11a8f": "Ce lien sera refusé parce qu’il commence par http://. Ouvrez Avalon Flow à une adresse qui commence par https://, puis créez le lien à cette adresse.",
   "e56184b482c4f5d6": "Collez le lien d’invitation de votre équipe dans le champ Hôte et laissez le code d’appairage vide.",
-  "08596bbe4247c667": "Impossible d’ouvrir ce lien d’invitation"
+  "08596bbe4247c667": "Impossible d’ouvrir ce lien d’invitation",
+  "3ba70ed9c790993c": "Ce lien est incomplet ou a été modifié. Ouvrez le lien complet envoyé par votre équipe, ou demandez-lui un nouveau lien."
 }

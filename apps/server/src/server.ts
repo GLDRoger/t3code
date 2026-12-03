@@ -1,9 +1,3 @@
-import * as KinPeopleHttp from "./kin/people/http.ts";
-import * as KinExportHttp from "./kin/work/exportHttp.ts";
-import * as KinFilesHttp from "./kin/files/http.ts";
-import * as KinVisualFonts from "./kin/visualFonts.ts";
-import * as KinGitHubAppSetupHttp from "./kin/github/appSetupHttp.ts";
-import * as KinGitHubHookHttp from "./kin/github/hookHttp.ts";
 import * as ProofKeySessions from "./kin/auth/ProofKeySessions.ts";
 import * as Kin from "./kin/layer.ts";
 import * as ReferenceRates from "./kin/work/referenceRates.ts";
@@ -929,15 +923,6 @@ const layerCommandReadiness = HttpRouter.middleware(
   { global: true },
 );
 
-const layerBankAlertReaderMiddleware = HttpRouter.middleware<{
-  provides: BankAlertReader.BankAlertReader;
-}>()(
-  Effect.gen(function* () {
-    const reader = yield* BankAlertReader.BankAlertReader;
-    return (effect) => Effect.provideService(effect, BankAlertReader.BankAlertReader, reader);
-  }),
-).layer;
-
 const layerMakeRoutes = Layer.mergeAll(
   Layer.mergeAll(
     HttpApiBuilder.layer(EnvironmentHttpApi).pipe(
@@ -957,24 +942,15 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerHttp.layerOtlpTracesProxyRoute,
     ServerHttp.layerDesktopReadinessProofRoute,
     ServerHttp.layerAssetRoute,
-    ServerHttp.layerKinVisualLibraryRoute,
-    KinVisualFonts.layer,
     ServerHttp.layerAttachmentUploadRoute,
     GuestHttp.layer,
-    KinPeopleHttp.layer,
-    KinExportHttp.layer,
-    KinFilesHttp.layer,
-    KinGitHubAppSetupHttp.layer,
-    KinGitHubHookHttp.layer,
+    Kin.layerRoutes,
     LinkThreadHttp.layer,
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,
     ServerHttp.layerStaticAndDevRoute,
-    Ws.layer.pipe(
-      Layer.provide(layerBankAlertReaderMiddleware),
-      Layer.provide(BankAlertReader.layer),
-    ),
+    Ws.layer.pipe(HttpRouter.provideRequest(BankAlertReader.layer)),
     speechStreamRouteLayer,
   ),
   Kin.mcpLayer(McpHttpServer.layer).pipe(
