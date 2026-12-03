@@ -1,5 +1,6 @@
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
 
 /**
@@ -90,4 +91,28 @@ export const coalesced = <D, A, E, R, E2, R2>(
     ),
     Stream.flattenIterable,
   );
+};
+
+export const settledSignals = <Key>(wait: Duration.Input) => {
+  const hubs = new Map<Key, PubSub.PubSub<void>>();
+  return {
+    subscribe: Effect.fn("SettledSignals.subscribe")(function* (key: Key) {
+      const created = hubs.get(key) ?? (yield* PubSub.sliding<void>(1));
+      const hub = hubs.get(key) ?? created;
+      hubs.set(key, hub);
+      const subscription = yield* PubSub.subscribe(hub);
+      return PubSub.take(subscription).pipe(
+        Effect.andThen(Effect.sleep(wait)),
+        Effect.andThen(PubSub.takeUpTo(subscription, 1)),
+      );
+    }),
+    publish: (key: Key) =>
+      Effect.suspend(() => {
+        const hub = hubs.get(key);
+        return hub === undefined ? Effect.void : PubSub.publish(hub, undefined).pipe(Effect.asVoid);
+      }),
+    shutdown: Effect.suspend(() =>
+      Effect.forEach(hubs.values(), PubSub.shutdown, { discard: true }),
+    ),
+  };
 };
