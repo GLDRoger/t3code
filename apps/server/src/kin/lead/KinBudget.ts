@@ -17,6 +17,7 @@ import {
   KIN_TEXT_LOCALE,
   canonicalTimeZone,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -562,7 +563,10 @@ const make = Effect.gen(function* () {
         }),
       );
     },
-    Effect.catchCause(() => Effect.logWarning("Kin could not post a provider plan warning")),
+    Effect.catchCauseIf(
+      (cause) => !Cause.hasInterruptsOnly(cause),
+      () => Effect.logWarning("Kin could not post a provider plan warning"),
+    ),
   );
   const measure = Effect.fn("KinBudget.measure")(function* (
     usage: ReadonlyArray<Usage>,

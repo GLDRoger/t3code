@@ -14,9 +14,12 @@ import {
   type ServerProviderUsageLimits,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Ref from "effect/Ref";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
@@ -926,6 +929,26 @@ describe("KinBudget provider plan notices", () => {
         [{ wakeup_id: "warning-defect", units: 55.5 }],
       );
       assert.isEmpty(yield* notices);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("propagates an interrupted plan warning without logging a failed post", () =>
+    Effect.gen(function* () {
+      const { charge } = yield* planSetup;
+      const cause = Cause.interrupt();
+      const registry = Layer.mock(ProviderRegistry)({ getProviders: Effect.failCause(cause) });
+      const warnings: string[] = [];
+      const logger = Logger.layer([
+        Logger.make(({ logLevel, message }) => {
+          if (logLevel === "Warn") warnings.push(String(message));
+        }),
+      ]);
+      const exit = yield* charge("warning-interrupt").pipe(
+        Effect.provide(Layer.mergeAll(registry, logger)),
+        Effect.exit,
+      );
+      assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause));
+      assert.isEmpty(warnings);
     }).pipe(Effect.provide(layer)),
   );
 
