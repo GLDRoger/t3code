@@ -125,11 +125,17 @@ export function useKinComposerAttachments(input: {
         drafts.clearPersistedAttachments(target);
         return;
       }
+      keepUnsavedImageMarkers(target);
       const serialized = await serializeComposerImages(
         images,
         drafts.getComposerDraft(target)?.persistedAttachments ?? [],
       );
-      if (!cancelled) void drafts.syncPersistedAttachments(target, serialized);
+      if (cancelled) return;
+      await drafts.syncPersistedAttachments(target, serialized);
+      // Storage refused a photo: save again at once, so a marker is kept while the page is open.
+      const after = drafts.getComposerDraft(target);
+      if (!cancelled && after !== null && after.nonPersistedImageIds.length > 0)
+        await drafts.syncPersistedAttachments(target, after.persistedAttachments);
     })();
     return () => {
       cancelled = true;
@@ -148,6 +154,8 @@ export function useKinComposerAttachments(input: {
       .filter(
         (one) =>
           !except.has(one.id) &&
+          // A photo to attach again has no bytes to send.
+          !(one.type === "file" && composerFileNeedsReattach(one)) &&
           (one.type === "image" || isProviderSendTurnSupportedImageMimeType(one.mimeType)),
       )
       .reduce((sum, one) => sum + one.sizeBytes, 0);
@@ -416,6 +424,9 @@ export function KinComposerAttachmentStrip(props: {
   const { resolvedTheme } = useTheme();
   const [previewFileId, setPreviewFileId] = useState<string | null>(null);
   const previewFile = state.files.find((file) => file.id === previewFileId);
+  // Picking a photo again adds a new tile and leaves its row, so that row only offers removal.
+  const lostPhotos = state.files.filter(isLostPhoto);
+  const files = state.files.filter((file) => !isLostPhoto(file));
 
   if (state.count === 0) return null;
   return (
@@ -447,9 +458,24 @@ export function KinComposerAttachmentStrip(props: {
           onRemoveFile={state.removeFile}
         />
       ) : null}
-      {state.files.length > 0 ? (
+      {lostPhotos.length > 0 ? (
         <ComposerAttachmentFileList
-          files={state.files}
+          files={lostPhotos}
+          resolvedTheme={resolvedTheme}
+          supportsAttachmentUploads
+          maxFileAttachmentBytes={state.maxFileBytes}
+          // No staging limit: the row reads "Remove to send" instead of "Attach again".
+          fileStagingLimit={null}
+          environmentId={environmentId}
+          attachmentDraftTarget={state.target}
+          canOperateThread={state.canAttach}
+          onPreviewFile={setPreviewFileId}
+          onRemoveFile={state.removeFile}
+        />
+      ) : null}
+      {files.length > 0 ? (
+        <ComposerAttachmentFileList
+          files={files}
           resolvedTheme={resolvedTheme}
           supportsAttachmentUploads
           maxFileAttachmentBytes={state.maxFileBytes}
@@ -470,6 +496,28 @@ export function KinComposerAttachmentStrip(props: {
       )}
     </div>
   );
+}
+
+/** A photo storage refused: picking it again goes in as a new photo, never into this row. */
+function isLostPhoto(file: ComposerFileAttachment): boolean {
+  return (
+    composerFileNeedsReattach(file) &&
+    classifyComposerAttachmentFile({ name: file.name, type: file.mimeType }) === "image"
+  );
+}
+
+/** Asks the draft store to keep this draft's unsaved images as markers to attach again. */
+function keepUnsavedImageMarkers(target: string) {
+  useComposerDraftStore.setState((state) => {
+    const draft = state.draftsByThreadKey[target];
+    if (draft === undefined || draft.keepUnsavedImageMarkers === true) return state;
+    return {
+      draftsByThreadKey: {
+        ...state.draftsByThreadKey,
+        [target]: { ...draft, keepUnsavedImageMarkers: true },
+      },
+    };
+  });
 }
 
 const NONE: ReadonlyArray<never> = [];

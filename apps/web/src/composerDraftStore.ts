@@ -470,6 +470,8 @@ export interface ComposerThreadDraftState {
   files: ComposerFileAttachment[];
   nonPersistedImageIds: string[];
   persistedAttachments: PersistedComposerImageAttachment[];
+  /** Set by a composer that wants images storage refused saved as files to attach again. */
+  keepUnsavedImageMarkers?: boolean;
   terminalContexts: TerminalContextDraft[];
   previewAnnotations: PreviewAnnotationPayload[];
   reviewComments: ReviewCommentContext[];
@@ -945,6 +947,7 @@ function composerDraftContent({
   modelSelectionExplicit: _modelSelectionExplicit,
   runtimeMode: _runtimeMode,
   interactionMode: _interactionMode,
+  keepUnsavedImageMarkers: _keepUnsavedImageMarkers,
   ...content
 }: ComposerThreadDraftState) {
   return content;
@@ -2436,6 +2439,7 @@ export function partializeComposerDraftStoreState(
     if (
       draft.prompt.length === 0 &&
       draft.persistedAttachments.length === 0 &&
+      (draft.images.length === 0 || draft.keepUnsavedImageMarkers !== true) &&
       draft.files.length === 0 &&
       draft.terminalContexts.length === 0 &&
       draft.previewAnnotations.length === 0 &&
@@ -2516,6 +2520,19 @@ export function partializeComposerDraftStoreState(
       ...(draft.runtimeMode ? { runtimeMode: draft.runtimeMode } : {}),
       ...(draft.interactionMode ? { interactionMode: draft.interactionMode } : {}),
     };
+    // An image whose data URL storage refused comes back as a file to attach again.
+    const keptImageIds = new Set(draft.persistedAttachments.map(({ id }) => id));
+    const droppedImages = draft.images.filter(({ id }) => !keptImageIds.has(id));
+    if (draft.keepUnsavedImageMarkers === true && droppedImages.length > 0)
+      persistedDraft.files = [
+        ...(persistedDraft.files ?? []),
+        ...droppedImages.map(({ id, name, mimeType, sizeBytes }) => ({
+          id,
+          name,
+          mimeType,
+          sizeBytes,
+        })),
+      ];
     persistedDraftsByThreadKey[threadKey] = persistedDraft;
   }
   const persistedDraftThreadsByThreadKey: DeepMutable<
@@ -2650,11 +2667,13 @@ function verifyPersistedAttachments(
   ) => void,
 ): void {
   let persistedIdSet = new Set<string>();
+  let refusedOver: PersistedComposerThreadDraftState | undefined;
   try {
     composerDebouncedStorage.flush();
     persistedIdSet = new Set(readPersistedAttachmentIdsFromStorage(threadKey));
   } catch {
     persistedIdSet = new Set();
+    refusedOver = readStoredComposerDraftState()?.draftsByThreadKey[threadKey];
   }
   set((state) => {
     const current = state.draftsByThreadKey[threadKey];
@@ -2662,6 +2681,14 @@ function verifyPersistedAttachments(
       return state;
     }
     const imageIdSet = new Set(current.images.map((image) => image.id));
+    // Images the refused write left saved unchanged stay, unless only they were tried: then markers.
+    const stillSaved = (
+      current.keepUnsavedImageMarkers === true ? (refusedOver?.attachments ?? []) : []
+    ).filter((old) =>
+      current.persistedAttachments.some((now) => now.id === old.id && now.dataUrl === old.dataUrl),
+    );
+    if (stillSaved.length < current.persistedAttachments.length)
+      for (const { id } of stillSaved) persistedIdSet.add(id);
     const persistedAttachments = current.persistedAttachments.filter(
       (attachment) => imageIdSet.has(attachment.id) && persistedIdSet.has(attachment.id),
     );

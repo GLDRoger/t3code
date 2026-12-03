@@ -1,12 +1,18 @@
 import { KIN_BILLS } from "@t3tools/client-runtime/kin/kinBills";
-import { EnvironmentId, PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@t3tools/contracts";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { EnvironmentId, PROVIDER_SEND_TURN_MAX_ATTACHMENTS, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render } from "../../test/render";
 import { ExpandedImageDialogHost } from "../components/chat/ExpandedImageDialog";
-import { COMPOSER_DRAFT_STORAGE_KEY, useComposerDraftStore } from "../composerDraftStore";
+import {
+  COMPOSER_DRAFT_STORAGE_KEY,
+  composerFileNeedsReattach,
+  partializeComposerDraftStoreState,
+  useComposerDraftStore,
+} from "../composerDraftStore";
 import { AppAtomRegistryProvider } from "../rpc/atomRegistry";
 import {
   KinAttachButton,
@@ -32,6 +38,23 @@ vi.mock(import("../lib/attachmentUploadQueue"), async (importOriginal) => ({
   releaseAttachmentUpload: (id: string) => {
     uploads.released.push(id);
   },
+  awaitAttachmentUploads: async () => {},
+  // Every started upload is ready under its own id; a byte-less marker would be sent as one.
+  getUploadedAttachments: ((input: {
+    readonly images: ReadonlyArray<{
+      id: string;
+      name: string;
+      mimeType: string;
+      sizeBytes: number;
+    }>;
+  }) =>
+    input.images.map(({ id, name, mimeType, sizeBytes }) => ({
+      type: "file",
+      id: `uploaded-${id}`,
+      name,
+      mimeType,
+      sizeBytes,
+    }))) as never,
 }));
 vi.mock(import("~/state/entities"), async (importOriginal) => ({
   ...(await importOriginal()),
@@ -70,8 +93,21 @@ async function picture(name: string, color: string): Promise<File> {
   canvas.height = 120;
   const context = canvas.getContext("2d");
   if (context === null) throw new Error("no canvas");
-  context.fillStyle = color;
-  context.fillRect(0, 0, 160, 120);
+  if (color === "noise") {
+    // Pixels a PNG can't squeeze, so its data URL is far larger than a plain picture's.
+    const pixels = context.createImageData(160, 120);
+    let seed = 7;
+    for (let index = 0; index < pixels.data.length; index++) {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      pixels.data[index] = index % 4 === 3 ? 255 : seed & 255;
+    }
+    context.putImageData(pixels, 0, 0);
+  } else {
+    context.fillStyle = color;
+    context.fillRect(0, 0, 160, 120);
+  }
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
   if (blob === null) throw new Error("no picture");
   return new File([blob], name, { type: "image/png" });
@@ -79,10 +115,13 @@ async function picture(name: string, color: string): Promise<File> {
 
 function Composer(props: {
   readonly draftKey: string;
-  readonly attach: (add: (files: File[]) => Promise<boolean>) => void;
+  readonly attach: (
+    add: (files: File[]) => Promise<boolean>,
+    state: ReturnType<typeof useKinComposerAttachments>,
+  ) => void;
 }) {
   const files = useKinComposerAttachments({ environmentId, draftKey: props.draftKey });
-  props.attach(files.add);
+  props.attach(files.add, files);
   return (
     <>
       <KinComposerAttachmentStrip
@@ -296,4 +335,198 @@ describe("a draft with files, read back after a reload", () => {
       setup(draftKey);
     }
   });
+
+  type Hook = ReturnType<typeof useKinComposerAttachments>;
+  /** The browser's storage, holding at most `room.chars` characters of drafts at a time. */
+  const limitDraftStorage = (room: { chars: number }) => {
+    const keep = Storage.prototype.setItem;
+    return vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      if (key === COMPOSER_DRAFT_STORAGE_KEY && value.length > room.chars)
+        throw new DOMException("full", "QuotaExceededError");
+      keep.call(this, key, value);
+    });
+  };
+  const savedDraft = (draftKey: string) => {
+    const text = localStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY);
+    const draft = text === null ? undefined : JSON.parse(text).state.draftsByThreadKey[draftKey];
+    return {
+      prompt: draft?.prompt,
+      photos: (draft?.attachments ?? []).map((photo: { name: string }) => photo.name),
+      markers: (draft?.files ?? []).map((file: { name: string }) => file.name),
+    };
+  };
+
+  it("leaves a T3 thread's draft as T3 saves it: a refused photo keeps no marker", async () => {
+    const yard = scopeThreadRef(environmentId, ThreadId.make("t3-yard-thread"));
+    const alone = scopeThreadRef(environmentId, ThreadId.make("t3-photo-only-thread"));
+    const store = useComposerDraftStore.getState();
+    const photo = await picture("tidewater-yard.png", "#2a7");
+    const image = (id: string) => ({
+      type: "image" as const,
+      id,
+      name: photo.name,
+      mimeType: photo.type,
+      sizeBytes: photo.size,
+      previewUrl: URL.createObjectURL(photo),
+      file: photo,
+    });
+    try {
+      store.setPrompt(yard, "yard photos");
+      store.addImage(yard, image("t3-unsaved"));
+      store.addImage(alone, image("t3-alone"));
+      const saved = partializeComposerDraftStoreState(useComposerDraftStore.getState());
+      expect(saved.draftsByThreadKey[scopedThreadKey(yard)]).toEqual({
+        prompt: "yard photos",
+        attachments: [],
+      });
+      expect(saved.draftsByThreadKey[scopedThreadKey(alone)]).toBeUndefined();
+    } finally {
+      store.clearComposerContent(yard);
+      store.clearComposerContent(alone);
+    }
+  });
+
+  it("with a photo the browser had no room to keep, Send waits until its row is removed, even after it is picked again", async () => {
+    const draftKey = "restored-photo";
+    setup(draftKey);
+    const target = kinAttachmentTarget(draftKey);
+    const room = { chars: 20_000 };
+    using _storage = limitDraftStorage(room);
+    let hook: Hook | undefined;
+    await using screen = await render(
+      <AppAtomRegistryProvider>
+        <Composer draftKey={draftKey} attach={(_add, state) => (hook = state)} />
+      </AppAtomRegistryProvider>,
+      { router: false }, // the strip renders no links
+    );
+    try {
+      useComposerDraftStore.getState().setPrompt(target, "Tidewater yard photos from today");
+      const photo = await picture("tidewater-yard.png", "noise");
+      expect(await hook?.add([photo])).toBe(true);
+      await expect
+        .element(page.getByLabelText("Draft attachment may not persist"))
+        .toBeInTheDocument();
+      await vi.waitFor(() =>
+        expect(savedDraft(target)).toEqual({
+          prompt: "Tidewater yard photos from today",
+          photos: [],
+          markers: ["tidewater-yard.png"],
+        }),
+      );
+
+      await useComposerDraftStore.persist.rehydrate();
+      expect(appAtomRegistry.get(kinDraftAtom(draftKey))).toBe("Tidewater yard photos from today");
+      await vi.waitFor(() =>
+        expect(hook?.files.map((file) => [file.name, composerFileNeedsReattach(file)])).toEqual([
+          ["tidewater-yard.png", true],
+        ]),
+      );
+      expect(hook?.images).toEqual([]);
+      const blocked = "Attach the marked files again, or remove them to send.";
+      expect(hook?.blockReason).toBe(blocked);
+      // Picking it again never clears this row, so the row asks only to be removed.
+      await expect.element(screen.getByText("Remove to send")).toBeVisible();
+      await expect.element(screen.getByText("Attach again")).not.toBeInTheDocument();
+
+      uploads.started.length = 0;
+      expect(await hook?.add([photo])).toBe(true);
+      await vi.waitFor(() =>
+        expect(hook?.images.map((image) => image.name)).toEqual(["tidewater-yard.png"]),
+      );
+      expect(hook?.files.map((file) => file.name)).toEqual(["tidewater-yard.png"]);
+      expect(hook?.blockReason).toBe(blocked);
+
+      // The new tile's × has the same name; this one sits in the row that says to remove it.
+      const row = screen.getByText("Remove to send").element().parentElement;
+      const removeRow = row?.querySelector('button[aria-label="Remove tidewater-yard.png"]');
+      if (!(removeRow instanceof HTMLElement)) throw new Error("no remove on the row");
+      await userEvent.click(removeRow);
+      await vi.waitFor(() => expect(hook?.blockReason).toBeNull());
+      expect(hook?.files).toEqual([]);
+      const images = hook?.images ?? [];
+      expect(uploads.started.map((upload) => upload.id)).toEqual(images.map((image) => image.id));
+      const sent = await hook?.settle();
+      expect(sent?._tag === "ready" ? [sent.images, sent.attachments.length] : sent).toEqual([
+        [images[0]?.file],
+        1,
+      ]);
+      expect(appAtomRegistry.get(kinDraftAtom(draftKey))).toBe("Tidewater yard photos from today");
+    } finally {
+      await useComposerDraftStore.persist.clearStorage();
+      setup(draftKey);
+    }
+  });
+
+  it("a photo with a file's name never clears that file's row", async () => {
+    const draftKey = "restored-tiff";
+    setup(draftKey);
+    const target = kinAttachmentTarget(draftKey);
+    const tiff = {
+      type: "file" as const,
+      id: "file-same-tiff",
+      name: "same.tiff",
+      mimeType: "image/tiff",
+      sizeBytes: 4,
+      file: null,
+    };
+    useComposerDraftStore.getState().addFiles(target, [tiff], { appendReference: false });
+    let hook: Hook | undefined;
+    await using screen = await render(
+      <AppAtomRegistryProvider>
+        <Composer draftKey={draftKey} attach={(_add, state) => (hook = state)} />
+      </AppAtomRegistryProvider>,
+      { router: false }, // the strip renders no links
+    );
+    try {
+      // A TIFF goes as a file, so picking that file again does replace its row.
+      await expect.element(screen.getByText("Attach again")).toBeVisible();
+      expect(await hook?.add([await picture("same.tiff", "#a72")])).toBe(true);
+      await vi.waitFor(() =>
+        expect(hook?.images.map((image) => image.name)).toEqual(["same.tiff"]),
+      );
+      expect(hook?.files.map((file) => file.id)).toEqual([tiff.id]);
+      expect(hook?.blockReason).toBe("Attach the marked files again, or remove them to send.");
+    } finally {
+      setup(draftKey);
+    }
+  });
+
+  it.each([
+    ["room for the marker", 1_000, { photos: ["dock.png"], markers: ["tidewater-yard.png"] }],
+    ["no room left", 0, { photos: [], markers: ["dock.png", "tidewater-yard.png"] }],
+  ])(
+    "with %s, a photo saved before stays known when a later one is refused",
+    async (_name, headroom, expected) => {
+      const draftKey = `restored-mixed-${headroom}`;
+      setup(draftKey);
+      const target = kinAttachmentTarget(draftKey);
+      const room = { chars: Infinity };
+      using _storage = limitDraftStorage(room);
+      let hook: Hook | undefined;
+      await using _screen = await render(
+        <AppAtomRegistryProvider>
+          <Composer draftKey={draftKey} attach={(_add, state) => (hook = state)} />
+        </AppAtomRegistryProvider>,
+        { router: false }, // the strip renders no links
+      );
+      try {
+        useComposerDraftStore.getState().setPrompt(target, "Dock and yard");
+        expect(await hook?.add([await picture("dock.png", "#27a")])).toBe(true);
+        await vi.waitFor(() => expect(savedDraft(target).photos).toEqual(["dock.png"]));
+        room.chars = (localStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY)?.length ?? 0) + headroom;
+
+        expect(await hook?.add([await picture("tidewater-yard.png", "noise")])).toBe(true);
+        await vi.waitFor(() =>
+          expect(savedDraft(target)).toEqual({ prompt: "Dock and yard", ...expected }),
+        );
+      } finally {
+        await useComposerDraftStore.persist.clearStorage();
+        setup(draftKey);
+      }
+    },
+  );
 });
