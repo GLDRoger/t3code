@@ -6,7 +6,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { type ApiAnswer, ghApiLayer, KinGitHubApi } from "../github/GitHubWatch.ts";
+import { ghApiLayer, isGitHubRateLimited, KinGitHubApi } from "../github/GitHubWatch.ts";
 import {
   type GithubLinkState,
   KinDeferralGithubError,
@@ -112,6 +112,9 @@ const Pull = Schema.Struct({
 });
 const Item = Schema.Union([Issue, Pull]);
 type Item = typeof Item.Type;
+const GraphQlErrors = Schema.Array(
+  Schema.Struct({ type: Schema.optional(Schema.String), message: Schema.optional(Schema.Unknown) }),
+);
 const GraphQlAnswer = Schema.Struct({
   data: Schema.optional(
     Schema.NullOr(
@@ -120,7 +123,7 @@ const GraphQlAnswer = Schema.Struct({
       }),
     ),
   ),
-  errors: Schema.optional(Schema.Array(Schema.Struct({ type: Schema.optional(Schema.String) }))),
+  errors: Schema.optional(GraphQlErrors),
 });
 const decodeAnswer = Schema.decodeUnknownOption(GraphQlAnswer);
 
@@ -172,7 +175,7 @@ const RoutineAnswer = Schema.Struct({
       }),
     ),
   ),
-  errors: Schema.optional(Schema.Array(Schema.Struct({ type: Schema.optional(Schema.String) }))),
+  errors: Schema.optional(GraphQlErrors),
 });
 const decodeRoutineAnswer = Schema.decodeUnknownOption(RoutineAnswer);
 const isRepoSlug = Schema.is(RepoSlug);
@@ -204,16 +207,6 @@ function reviewRequestsOf(pull: typeof Pull.Type): GithubItemState["reviewReques
   });
 }
 
-const isRateLimit = (
-  answer: ApiAnswer,
-  errors: ReadonlyArray<{ readonly type?: string | undefined }>,
-) =>
-  answer.status === 429 ||
-  (answer.status === 403 &&
-    (answer.headers["x-ratelimit-remaining"] === "0" ||
-      answer.headers["retry-after"] !== undefined)) ||
-  errors.some((error) => error.type === "RATE_LIMITED");
-
 const make = Effect.gen(function* () {
   const api = yield* KinGitHubApi;
   const sql = yield* SqlClient.SqlClient;
@@ -240,7 +233,7 @@ const make = Effect.gen(function* () {
       const answer = yield* graphql(repo, itemsQuery(wanted.slice(start, start + ITEMS_PER_QUERY)));
       const body = decodeAnswer(answer.body);
       const errors = Option.isSome(body) ? (body.value.errors ?? []) : [];
-      if (isRateLimit(answer, errors)) {
+      if (isGitHubRateLimited(answer, errors)) {
         yield* Effect.logWarning("Kin GitHub read rate-limited; skipping the repo for now", {
           repo,
         });
@@ -325,7 +318,7 @@ const make = Effect.gen(function* () {
     const answer = yield* graphql(repo, ROUTINE_QUERY);
     const body = decodeRoutineAnswer(answer.body);
     const errors = Option.isSome(body) ? (body.value.errors ?? []) : [];
-    if (isRateLimit(answer, errors))
+    if (isGitHubRateLimited(answer, errors))
       return yield* new KinGithubReadFailed({ repo, reason: "rate_limited" });
     const repository = Option.isSome(body) ? body.value.data?.repository : undefined;
     if (answer.status !== 200 || repository == null || errors.length > 0)
