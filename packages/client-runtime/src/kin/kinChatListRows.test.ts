@@ -68,6 +68,7 @@ function row(
         lastMessage === null
           ? null
           : {
+              messageId: `${chatId}-last`,
               author: { _tag: "agent", agentId: "lead" },
               status: "posted",
               kind: "text",
@@ -83,8 +84,8 @@ function row(
   } as never;
 }
 
-const list = (rows: ReadonlyArray<KinInboxRow>) =>
-  kinChatListRows({ rows } as unknown as KinInboxView, directory);
+const list = (rows: ReadonlyArray<KinInboxRow>, waiting: KinInboxView["waiting"] = []) =>
+  kinChatListRows({ rows, waiting } as unknown as KinInboxView, directory);
 
 describe("kinChatListRows", () => {
   it("keeps the inbox order but ends with chats nobody has written in", () => {
@@ -217,6 +218,20 @@ describe("kinChatListRows", () => {
     ],
   ])("previews %s", (_name, lastMessage, author, preview) => {
     expect(list([row("chat", lastMessage)])[0]).toMatchObject({ author, preview });
+  });
+
+  it("previews the no-agent notice only while it still waits on the viewer", () => {
+    const messageId = "kin-no-lead:org:since:0";
+    const notices = [
+      row("notices", {
+        messageId,
+        author: { _tag: "system" },
+        kind: "system",
+        body: "No agent is running\n\nNobody is watching for you right now.",
+      }),
+    ];
+    expect(list(notices, [{ messageId }] as never)[0]?.preview).toMatch(/^No agent is running/);
+    expect(list(notices)[0]?.preview).toBe("Agents are working.");
   });
 
   it("names the author in a group, where more than one lead can write", () => {

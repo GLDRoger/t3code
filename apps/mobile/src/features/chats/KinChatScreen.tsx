@@ -42,6 +42,7 @@ import {
   type KinReactionEmoji,
   type KinWidget,
   type KinPresence,
+  type KinWaitingItem,
   type KinWakeupId,
   KinOrgId,
   kinWhenFormat,
@@ -492,6 +493,7 @@ function KinLiveChat(props: {
         }
         direct={summary?.kind === "direct"}
         waitingChat={kinWaitingChat(summary)}
+        waiting={inbox?._tag === "Success" ? inbox.value.value.waiting : null}
         ownsLead={ownedAgentId !== null}
         lead={
           environmentId === null || summary === undefined
@@ -760,6 +762,8 @@ function KinChatPage(props: {
   readonly direct?: boolean;
   /** A direct chat's agent, which messages can wait on; null until the chat is known. */
   readonly waitingChat?: KinWaitingChat;
+  /** The viewer's open waiting items from the inbox; null until it is read. */
+  readonly waiting?: ReadonlyArray<KinWaitingItem> | null;
   /** The viewer owns this direct chat's lead, so a first run shows the intro. */
   readonly ownsLead?: boolean;
   /** This direct chat's lead, for its details and the owner's intro; null otherwise. */
@@ -874,6 +878,7 @@ function KinChatPage(props: {
             members={props.members ?? []}
             direct={props.direct ?? false}
             waitingChat={props.waitingChat ?? null}
+            waiting={props.waiting ?? null}
             ownsLead={props.ownsLead ?? false}
             about={props.about ?? null}
             readOnly={props.readOnly ?? null}
@@ -1041,6 +1046,7 @@ function KinChatFeed(props: {
   readonly members: ReadonlyArray<KinChatMember>;
   readonly direct: boolean;
   readonly waitingChat: KinWaitingChat;
+  readonly waiting: ReadonlyArray<KinWaitingItem> | null;
   readonly ownsLead: boolean;
   readonly about: string | null;
   readonly readOnly: string | null;
@@ -1178,6 +1184,7 @@ function KinChatFeed(props: {
     readOnly: props.readOnly !== null,
     newLine,
     buttonsInMenu: true,
+    waiting: props.waiting,
   });
   const { streamed, messages, widgets, pending, feedRows, rows, landIndex, openRow, earlierPage } =
     feed;

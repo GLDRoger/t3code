@@ -1481,6 +1481,14 @@ describe("KinLeadProvision", () => {
         assert.deepStrictEqual(yield* noAgent, [{ open: 1 }]);
         yield* pause(false);
         assert.deepStrictEqual(yield* noAgent, [{ open: 0 }]);
+        // Adding an agent while none is awake closes the new episode's notice at once too.
+        yield* TestClock.adjust("1 minute");
+        for (const { agentId } of live)
+          yield* Provision.setPaused({ by: owner, orgId: tech.orgId, agentId, paused: true });
+        const opened = noAgent.pipe(Effect.map((rows) => rows.map((row) => row.open).toSorted()));
+        assert.deepStrictEqual(yield* opened, [0, 1]);
+        yield* Provision.create({ ...unnamed, name: "Finance", domain: "finance" });
+        assert.deepStrictEqual(yield* opened, [0, 0]);
       }).pipe(Effect.provide(paired)),
   );
   it.effect("shows an agent's page and keeps an edited character's old version", () =>

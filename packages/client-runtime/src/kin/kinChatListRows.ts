@@ -14,6 +14,7 @@ import { msg } from "gt-i18n";
 
 import { KIN_RETIRED_LABEL, kinRetiredDirectAgentId } from "./kinAgentRetire.ts";
 import { kinAttachmentSummary } from "./kinAttachments.ts";
+import { kinNoAgentNoticeOver } from "./kinChatFeed.ts";
 import type { KinInboxView } from "./kinInboxModel.ts";
 import { kinMessageableAgents, type KinNewChatAgent } from "./kinPeopleChat.ts";
 import {
@@ -22,6 +23,7 @@ import {
   type KinChatRowView,
   type KinDirectory,
 } from "./kinScreenState.ts";
+import { KIN_STOP } from "./kinStop.ts";
 
 export interface KinChatListRow {
   readonly chat: KinChatSummary;
@@ -56,9 +58,14 @@ const CARD_PREVIEWS: ReadonlyArray<readonly [prefix: string, preview: string]> =
   ["scheduled:", "Scheduled task"],
 ];
 
-function previewOf(chat: KinChatSummary, view: KinChatRowView): string {
+function previewOf(
+  chat: KinChatSummary,
+  view: KinChatRowView,
+  waiting: KinInboxView["waiting"],
+): string {
   const last = chat.lastMessage;
   if (last === null) return "No messages yet";
+  if (kinNoAgentNoticeOver(last, waiting)) return KIN_STOP.running;
   if (last.withdrawn !== undefined) return "Withdrew a message";
   if (last.status === "deleted") return view.preview;
   if (last.body.trim() === "" && last.widgetId !== null) {
@@ -103,7 +110,7 @@ export function kinChatListRows(
       view,
       author: view.author === "You" || row.chat.kind !== "direct" ? view.author : null,
       // Nobody is there to say hello to.
-      preview: retired && fresh ? KIN_RETIRED_LABEL : previewOf(row.chat, view),
+      preview: retired && fresh ? KIN_RETIRED_LABEL : previewOf(row.chat, view, inbox.waiting),
       needsYou: row.fold === "needsYou",
       working: row.chat.working === true,
       fresh,

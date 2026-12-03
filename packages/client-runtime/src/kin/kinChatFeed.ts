@@ -12,6 +12,7 @@ import {
   type KinOrgsListResult,
   type KinPersonId,
   type KinRecordKey,
+  type KinWaitingItem,
   type KinWidget,
   kinIsBrief,
   kinThreadLinksAsWords,
@@ -408,6 +409,17 @@ const noticeHeading = (body: string) => {
 };
 // `hostBackup.ts` posts it while no agent is awake.
 const NO_AGENT_NOTICE = "kin-no-lead:";
+/**
+ * A no-agent notice the host has closed because an agent is awake again, so its present tense
+ * is false. `waiting` is the viewer's open items from the inbox; null while unread keeps it.
+ */
+export const kinNoAgentNoticeOver = (
+  message: Pick<KinMessage, "messageId">,
+  waiting: ReadonlyArray<Pick<KinWaitingItem, "messageId">> | null,
+) =>
+  message.messageId.startsWith(NO_AGENT_NOTICE) &&
+  waiting !== null &&
+  !waiting.some((item) => item.messageId === message.messageId);
 
 // The host's notices for a reply that never came (KinReplyBridge); their ids carry the wake-up.
 const FAILED_NOTICES = ["kin-no-reply:", "kin-partway:", "kin-failed:"];
