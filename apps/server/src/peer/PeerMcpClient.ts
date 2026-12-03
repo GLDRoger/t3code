@@ -152,30 +152,19 @@ const tooLarge = new OrchestratorMcpFailure({
   message: "The linked environment's answer was too large.",
 });
 
-/** Reads a body as it streams in and cancels it once it passes `maxBytes`. */
-const boundedText = (response: HttpClientResponse.HttpClientResponse, maxBytes: number) =>
+const boundedBody = (response: HttpClientResponse.HttpClientResponse, maxBytes: number) =>
   response.stream.pipe(
-    Stream.runFoldEffect(
-      () => ({ parts: [] as Array<Uint8Array>, size: 0 }),
-      (read, chunk) => {
-        read.size += chunk.byteLength;
-        if (read.size > maxBytes) return Effect.fail(tooLarge);
-        read.parts.push(chunk);
-        return Effect.succeed(read);
+    Stream.mapAccumEffect(
+      () => 0,
+      (size, chunk) => {
+        const next = size + chunk.byteLength;
+        return next > maxBytes ? Effect.fail(tooLarge) : Effect.succeed([next, [chunk]]);
       },
     ),
-    Effect.map(({ parts }) => {
-      const decoder = new TextDecoder();
-      return (
-        parts.map((part) => decoder.decode(part, { stream: true })).join("") + decoder.decode()
-      );
-    }),
   );
 
-/** What Kin reads of a body it doesn't use, then cancels it: a session's opening answers. */
-const DISCARDED_BYTES = 64 * 1024;
 const discard = (response: HttpClientResponse.HttpClientResponse) =>
-  boundedText(response, DISCARDED_BYTES).pipe(Effect.ignore);
+  boundedBody(response, 64 * 1024).pipe(Stream.runDrain, Effect.ignore);
 
 /** The body of an MCP response: JSON, or a single server-sent event carrying JSON. */
 const responseJson = (contentType: string | undefined, text: string) =>
@@ -356,7 +345,10 @@ const make = Effect.gen(function* () {
       const body = yield* decodeToolCallResponse(
         responseJson(
           response.headers["content-type"],
-          yield* boundedText(response, input.maxResponseBytes ?? MAX_RESPONSE_BYTES),
+          yield* boundedBody(response, input.maxResponseBytes ?? MAX_RESPONSE_BYTES).pipe(
+            Stream.decodeText(),
+            Stream.mkString,
+          ),
         ),
       ).pipe(
         Effect.mapError(

@@ -88,6 +88,10 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("Kin's managed polic
         );
         assert.equal(ManagedPolicy.deniedBy(policy, "telemetry"), "Avalon Flow");
         assert.deepEqual(policy.summary?.limits, KIN_HOST_POLICY.limits);
+        assert.equal(
+          (yield* ManagedPolicy.loadedPolicy(policy))?.source,
+          "Avalon Flow's built-in policy",
+        );
       }),
   );
 
@@ -108,6 +112,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("Kin's managed polic
           connect: false,
         },
       });
+      assert.equal((yield* ManagedPolicy.loadedPolicy(policy))?.source, policy.path);
       assert.include(policy.settings.applyLocks(DEFAULT_SERVER_SETTINGS), {
         linkedEnvironmentsEnabled: false,
         guestSharingEnabled: false,
@@ -119,6 +124,17 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("Kin's managed polic
         updates: { mode: "off", allowNightly: false },
         connect: false,
       });
+    }),
+  );
+
+  it.effect("rejects invalid installed settings even when the floor would replace them", () =>
+    Effect.gen(function* () {
+      const failure = yield* policyUnder(true, {
+        schemaVersion: 1,
+        organization: "Example",
+        settings: { linkedEnvironmentsEnabled: { value: "invalid", locked: true } },
+      }).pipe(Effect.flip);
+      assert.equal(failure._tag, "ManagedPolicyFileError");
     }),
   );
 
