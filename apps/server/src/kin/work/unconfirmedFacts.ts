@@ -761,7 +761,7 @@ export const closeSavedFacts = Effect.fn("KinUnconfirmed.closeSavedFacts")(funct
       widgetId: KinWidgetId.make(row.widgetId),
       outcome: {
         title: changed ? "Changed by hand" : "Already saved",
-        text: cutText(text, 600),
+        text: cutText(text, 600, { trimEnd: true }),
         alone: true,
       },
     });
