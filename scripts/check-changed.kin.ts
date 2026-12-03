@@ -56,8 +56,6 @@ export const kinChangedChecks = Effect.fn("checkChanged.kinChecks")(function* (
   root: string,
   ref: string,
   files: ReadonlyArray<string>,
-  code: RegExp,
-  test: RegExp,
   command: (name: string, args: ReadonlyArray<string>) => Step<never>,
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -98,7 +96,6 @@ export const kinChangedChecks = Effect.fn("checkChanged.kinChecks")(function* (
       `  kin model ${reconfirm.join(", ")}: covered code changed, the model didn't; re-confirm it against the change (verification/kin/<name>/README.md)`,
     );
   return {
-    tests: kinTests(files, code, test),
     steps: [...kinBranch, ...kinModels],
     notes,
     cacheable: skipped.length === 0,
