@@ -6,6 +6,7 @@ import {
   type KinChatSummary,
   type KinLeadsListResult,
   type KinMessage,
+  type KinWaitingItem,
 } from "@t3tools/contracts";
 
 import {
@@ -18,6 +19,7 @@ import { kinFeedMessages } from "./kinCardPresentation.ts";
 import {
   buildKinFeedRows,
   kinEarlierPage,
+  kinNoAgentNoticeOver,
   kinUnseenCount,
   latestKinSeq,
   mergeKinFeed,
@@ -228,6 +230,8 @@ type KinChatFeedInput = {
   readonly newLine?: KinNewLineHold | null;
   /** The client offers a reply's buttons in its message menu, not under the reply. */
   readonly buttonsInMenu?: boolean;
+  /** The viewer's open waiting items from the inbox; absent or null until it is read. */
+  readonly waiting?: ReadonlyArray<Pick<KinWaitingItem, "messageId">> | null;
 };
 
 const NEW_LINE_KEY = "new-line";
@@ -293,8 +297,11 @@ export function kinChatFeedRows(input: KinChatFeedInput) {
   const { acked, pending, echoed } = splitKinOutbox(input.outbox, streamed.messages);
   const { messages } = mergeKinFeed(streamed, { ...emptyKinChat, messages: acked });
   const held = kinHeldAskCards(messages, live.presence);
-  const visibleMessages =
-    held === null ? messages : messages.filter((message) => !held.ids.has(message.messageId));
+  const waiting = input.waiting ?? null;
+  const visibleMessages = messages.filter(
+    (message) =>
+      held?.ids.has(message.messageId) !== true && !kinNoAgentNoticeOver(message, waiting),
+  );
   const widgets = new Map(streamed.widgets.map((widget) => [widget.widgetId, widget]));
   const feedRows = buildKinFeedRows(
     kinFeedMessages(visibleMessages, widgets),
