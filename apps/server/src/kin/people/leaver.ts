@@ -26,7 +26,7 @@ import { CHIEF_OF_STAFF_DOMAIN, liveLead } from "../lead/orgLeads.ts";
 import { noticeHolder } from "../pulse/holderNotice.ts";
 import type { LeaverPlan } from "../widgets/cardPlans.ts";
 import { handOverLeaver, LEAVER_OWNERS_ONLY, type LeaverHeld, leaverHeld } from "../work/deals.ts";
-import { accessSql, ownerLevel } from "./KinAccess.ts";
+import { isOwnerLevelSql, ownerLevel } from "./KinAccess.ts";
 import { scheduleState } from "../triggers/scheduleLive.ts";
 
 /*
@@ -98,7 +98,7 @@ export const leaverCards = Effect.fn("KinLeaver.cards")(function* (input: {
   const receivers = yield* sql<{ personId: string; name: string }>`SELECT p.person_id AS
       "personId", p.display_name AS name FROM kin_people p
     WHERE p.org_id = ${orgId} AND p.removed_at IS NULL AND p.person_id != ${gone.personId}
-      AND (${sql.literal(accessSql("p"))} IN ('owner', 'co_owner') OR p.sees_clients = 1)
+      AND (${sql.literal(isOwnerLevelSql("p"))} OR p.sees_clients = 1)
     ORDER BY (SELECT COUNT(*) FROM kin_records r WHERE r.org_id = p.org_id
         AND r.owner_kind = 'person' AND r.owner_id = p.person_id AND r.state = 'open'
         AND r.register_id IN ('clients', 'deals')) DESC, p.display_name, p.person_id`;
