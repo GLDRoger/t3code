@@ -6,7 +6,7 @@ import {
   KinChatError,
   KinFilesRpcs,
   KinRpcs,
-  type WsRpcGroup,
+  WsRpcGroup,
   kinOwnerLevel,
   authScopeRequiredResponse,
   kinAccessAllows,
@@ -163,8 +163,8 @@ export const servedGroup = <R extends Rpc.Any>(
     ? wire
     : (wire.omit(...(FILES_METHODS as ReadonlySet<never>)) as unknown as RpcGroup.RpcGroup<R>);
 
-const kinWireGroup = decodeKinAfterAccess(group).middleware(RpcInstrumentation);
-export const servedKinRpcGroup = Effect.map(filesSwitch, (on) => servedGroup(kinWireGroup, on));
+const wsWireGroup = decodeKinAfterAccess(WsRpcGroup).middleware(RpcInstrumentation);
+export const servedWsRpcGroup = Effect.map(filesSwitch, (on) => servedGroup(wsWireGroup, on));
 
 export const makeKinHandlers = Effect.fn("makeKinHandlers")(function* (
   session: AuthenticatedSession,

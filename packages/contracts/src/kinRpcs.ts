@@ -240,8 +240,10 @@ export const KinRpcs = [
   ...KinAppRpcs,
 ] as const;
 
-export const KIN_STREAM_METHODS = KinRpcs.filter((rpc) =>
-  RpcSchema.isStreamSchema(rpc.successSchema),
+// Phone presence expires unless the client acknowledges each heartbeat.
+const ACK_PACED_STREAMS: ReadonlySet<string> = new Set(["kin.push.watch"]);
+export const KIN_STREAM_METHODS = KinRpcs.filter(
+  (rpc) => RpcSchema.isStreamSchema(rpc.successSchema) && !ACK_PACED_STREAMS.has(rpc._tag),
 ).map((rpc) => rpc._tag);
 export const KIN_RPC_SCOPES = {
   ...KIN_CHAT_RPC_SCOPES,

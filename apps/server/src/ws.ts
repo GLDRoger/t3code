@@ -1,4 +1,4 @@
-import { makeKinHandlerContext, servedKinRpcGroup, withoutKinRpcs } from "./kin/rpcHandlers.ts";
+import { makeKinHandlerContext, servedWsRpcGroup, withoutKinRpcs } from "./kin/rpcHandlers.ts";
 import { guardWorkflowDefinitions } from "./kin/workflowDefinitions.ts";
 import { authorizeAttachmentReadOnHost } from "./kin/chat/attachmentAccess.ts";
 import { gateKinFile, loadKinAppConnection, type KinAppConnection } from "./kin/appRequirement.ts";
@@ -4042,7 +4042,7 @@ export const layer = Layer.unwrap(
     const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
     const sql = yield* SqlClient.SqlClient;
     const connectKinApp = yield* loadKinAppConnection;
-    const servedWsRpcGroup = (yield* servedKinRpcGroup).merge(ServerWsRpcGroup);
+    const rpcGroup = yield* servedWsRpcGroup;
     return HttpRouter.add(
       "GET",
       "/ws",
@@ -4085,7 +4085,7 @@ export const layer = Layer.unwrap(
         const reportProfiles = yield* serverBrowser.profileReporter;
         const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
           const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
-          yield* RpcServer.make(servedWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
+          yield* RpcServer.make(rpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
             Effect.provideService(RpcServer.Protocol, withOutputWindow(protocol)),
             Effect.provide(
               Layer.merge(
