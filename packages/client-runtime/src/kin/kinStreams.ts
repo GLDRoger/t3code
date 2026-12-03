@@ -1,6 +1,6 @@
 // @effect-diagnostics globalDate:off - Cache records stamp their save time as ISO text.
 import { EnvironmentSupervisor } from "../connection/index.ts";
-import { subscribe, subscribeDynamic } from "../rpc/index.ts";
+import { subscribe, subscribeDynamic, subscriptionRetryDelay } from "../rpc/index.ts";
 import { persistQuery } from "../state/queryPersistence.ts";
 import { queryPersistenceKey } from "../state/runtime.ts";
 import {
@@ -93,12 +93,7 @@ const isKinRefusal = (
 ): error is KinChatError & { readonly reason: KinChatClosedReason } =>
   isKinChatError(error) && error.reason !== "unavailable";
 
-const KIN_RETRY_BASE_DELAY = Duration.seconds(1);
-const KIN_RETRY_MAX_DELAY = Duration.seconds(30);
-
-/** The wait before retry `attempt`, counting from 0: 1 s, doubling to 30 s. */
-const kinRetryDelay = (attempt: number) =>
-  Duration.min(Duration.times(KIN_RETRY_BASE_DELAY, 2 ** attempt), KIN_RETRY_MAX_DELAY);
+const kinRetryDelay = (attempt: number) => subscriptionRetryDelay("1 second", attempt);
 
 /** Waits for the next connected session after the current one. */
 const nextSession = EnvironmentSupervisor.EnvironmentSupervisor.pipe(

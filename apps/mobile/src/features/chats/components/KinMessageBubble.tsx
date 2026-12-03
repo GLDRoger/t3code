@@ -869,7 +869,7 @@ export function KinRelayBubble(props: {
         >
           <AgentMessageFoldHeader
             environmentId={props.environmentId}
-            label={label}
+            senderTitle={label}
             summary={row.summary}
             expanded={expanded}
             onToggle={() => setExpanded((value) => !value)}
