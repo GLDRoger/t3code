@@ -864,9 +864,8 @@ const make = Effect.gen(function* () {
           now < previous.endedAt + DREAM_RETRY_AFTER_MS
         )
           continue;
-        const paused =
-          yield* sql`SELECT 1 FROM kin_org_state WHERE org_id = ${orgId} AND paused = 1 ORDER BY org_id`;
-        if (paused.length > 0) continue;
+        if (yield* isOrgPaused(orgId).pipe(Effect.provideService(SqlClient.SqlClient, sql)))
+          continue;
         if (!DREAM_RUNS_ON_A_SPENT_BUDGET && !(yield* budget.admit(orgId, "P4")).allowed) continue;
         const outcome = yield* run(orgId, { full, ownerDate });
         if (outcome._tag === "busy" || outcome._tag === "failed") continue;
