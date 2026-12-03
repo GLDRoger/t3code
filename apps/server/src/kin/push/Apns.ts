@@ -18,6 +18,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { signJwt } from "../signJwt.ts";
+import { isRetryablePushServerError, retryPushOnce } from "./retryPushOnce.ts";
 
 const ORIGINS: Record<KinApsEnvironment, string> = {
   development: "https://api.sandbox.push.apple.com",
@@ -180,8 +181,6 @@ const unconfigured = (reason: string) =>
   );
 
 const unreachable: KinApnsResult = { status: 0, reason: "transport" };
-// No answer, or APNs' own trouble: worth one more try on a new connection.
-const RETRY_STATUSES = new Set([0, 500, 503]);
 // An idle HTTP/2 connection can be dead without erroring, so one unused this long is replaced.
 const SESSION_IDLE_MS = 5 * 60 * 1000;
 
@@ -253,13 +252,12 @@ export const makeApnsTransport = Effect.fn("KinApns.makeTransport")(function* (
         ),
       ),
     );
-    if (result.status === 500 || result.status === 503) yield* discard(push.environment, session);
+    if (isRetryablePushServerError(result.status)) yield* discard(push.environment, session);
     return result;
   });
 
   return KinApnsTransport.of({
     status: "ready",
-    // At most one retry per push. A 429 isn't retried: the sender logs it and drops the push.
     send: Effect.fn("KinApnsTransport.send")(function* (push: KinApnsPush) {
       const body = yield* encodeJson(push.payload).pipe(Effect.option);
       if (Option.isNone(body)) {
@@ -267,26 +265,27 @@ export const makeApnsTransport = Effect.fn("KinApns.makeTransport")(function* (
         return { status: 0, reason: "payload" };
       }
       const token = yield* providerToken;
-      const result = yield* attempt(push, body.value, token.value);
-      if (RETRY_STATUSES.has(result.status)) return yield* attempt(push, body.value, token.value);
-      if (result.reason === "ExpiredProviderToken") {
-        // A concurrent send already renewed it; reuse that instead of signing another.
-        if (jwt !== undefined && jwt.at > token.at)
-          return yield* attempt(push, body.value, jwt.value);
-        const now = yield* Clock.currentTimeMillis;
-        // APNs throttles provider tokens renewed more often than every 20 minutes.
-        if (now - token.at < JWT_MIN_RENEW_MS) {
-          yield* Effect.logWarning("APNs called a fresh Kin provider token expired.");
-          return result;
-        }
-        jwt = { value: apnsProviderToken(credentials, now), at: now };
-        return yield* attempt(push, body.value, jwt.value);
-      }
-      if (result.reason === "InvalidProviderToken")
-        yield* Effect.logError(
-          "APNs refused the Kin provider token: check KIN_APNS_KEY_ID, KIN_APNS_TEAM_ID and the key.",
-        );
-      return result;
+      const send = (bearer: string) => attempt(push, body.value, bearer);
+      return yield* retryPushOnce(
+        send(token.value),
+        Effect.fnUntraced(function* (result: KinApnsResult) {
+          if (result.reason === "InvalidProviderToken")
+            yield* Effect.logError(
+              "APNs refused the Kin provider token: check KIN_APNS_KEY_ID, KIN_APNS_TEAM_ID and the key.",
+            );
+          if (result.reason !== "ExpiredProviderToken") return result;
+          // A concurrent send already renewed it; reuse that instead of signing another.
+          if (jwt !== undefined && jwt.at > token.at) return yield* send(jwt.value);
+          const now = yield* Clock.currentTimeMillis;
+          // APNs throttles provider tokens renewed more often than every 20 minutes.
+          if (now - token.at < JWT_MIN_RENEW_MS) {
+            yield* Effect.logWarning("APNs called a fresh Kin provider token expired.");
+            return result;
+          }
+          jwt = { value: apnsProviderToken(credentials, now), at: now };
+          return yield* send(jwt.value);
+        }),
+      );
     }),
   });
 });

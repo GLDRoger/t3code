@@ -229,6 +229,10 @@ it.effect(
         },
         { status: 503, body: { error: { status: "UNAVAILABLE" } } },
         { status: 503, body: { error: { status: "UNAVAILABLE" } } },
+        { status: 500, body: {} },
+        { status: 401, body: { error: { status: "UNAUTHENTICATED" } } },
+        { status: 401, body: { error: { status: "UNAUTHENTICATED" } } },
+        { status: 500, body: { error: { status: "INTERNAL" } } },
       ];
       const google = fakeGoogle((url) =>
         url === FCM_TOKEN_URL
@@ -242,6 +246,13 @@ it.effect(
       assert.deepStrictEqual(yield* fcm.send(push), { status: 404, reason: "UNREGISTERED" });
       assert.deepStrictEqual(yield* fcm.send(push), { status: 503, reason: "UNAVAILABLE" });
       assert.strictEqual(google.requests.filter((one) => one.url !== FCM_TOKEN_URL).length, 3);
+
+      // A second attempt is final, even if its response would trigger the other retry path.
+      assert.deepStrictEqual(yield* fcm.send(push), { status: 401, reason: "UNAUTHENTICATED" });
+      assert.strictEqual(google.requests.filter((one) => one.url === FCM_TOKEN_URL).length, 1);
+      assert.deepStrictEqual(yield* fcm.send(push), { status: 500, reason: "INTERNAL" });
+      assert.strictEqual(google.requests.filter((one) => one.url === FCM_TOKEN_URL).length, 2);
+      assert.strictEqual(google.requests.filter((one) => one.url !== FCM_TOKEN_URL).length, 7);
 
       // A service account Google refuses sends nothing and asks Google again next time.
       const refused = fakeGoogle(() => ({ status: 400, body: { error: "invalid_grant" } }));

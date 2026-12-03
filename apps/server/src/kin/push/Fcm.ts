@@ -14,6 +14,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import { signJwt } from "../signJwt.ts";
+import { retryPushOnce } from "./retryPushOnce.ts";
 
 export const FCM_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const FCM_ORIGIN = "https://fcm.googleapis.com";
@@ -103,8 +104,6 @@ const fcmReason = (body: unknown) => {
 };
 
 const unreachable: KinFcmResult = { status: 0, reason: "transport" };
-// No answer, or Google's own trouble: worth one more try.
-const RETRY_STATUSES = new Set([0, 500, 503]);
 
 export const makeFcmTransport = Effect.fn("KinFcm.makeTransport")(function* (
   credentials: KinFcmCredentials,
@@ -195,18 +194,18 @@ export const makeFcmTransport = Effect.fn("KinFcm.makeTransport")(function* (
 
   return KinFcmTransport.of({
     status: "ready",
-    // At most one retry per push, and one renewal of a token Google stopped taking.
     send: Effect.fn("KinFcmTransport.send")(function* (push: KinFcmPush) {
       const token = yield* accessToken;
       if (token === undefined) return { status: 0, reason: "auth" };
-      const result = yield* attempt(push, token);
-      if (RETRY_STATUSES.has(result.status)) return yield* attempt(push, token);
-      if (result.status === 401) {
-        if (access?.value === token) access = undefined;
-        const renewed = yield* accessToken;
-        if (renewed !== undefined) return yield* attempt(push, renewed);
-      }
-      return result;
+      return yield* retryPushOnce(
+        attempt(push, token),
+        Effect.fnUntraced(function* (result: KinFcmResult) {
+          if (result.status !== 401) return result;
+          if (access?.value === token) access = undefined;
+          const renewed = yield* accessToken;
+          return renewed === undefined ? result : yield* attempt(push, renewed);
+        }),
+      );
     }),
   });
 });
