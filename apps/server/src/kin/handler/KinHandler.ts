@@ -8,7 +8,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { PersistenceDecodeError } from "../../persistence/Errors.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
-import { MINUTE_MS } from "../durations.ts";
+import { triggerBackoffMs } from "../durations.ts";
 import * as MemoryCache from "../memory/MemoryCache.ts";
 import { fireOpen, listPendingHandlerRows } from "../triggers/KinTriggerInbox.ts";
 import { makeReminder } from "./kinds/reminder.ts";
@@ -40,8 +40,6 @@ const isPermanent = (error: unknown) => {
   }
   return false;
 };
-const RETRY_FIRST_MS = MINUTE_MS;
-const RETRY_MAX_MS = 15 * MINUTE_MS;
 
 type FireError = { readonly _tag: string };
 type Act = Effect.Effect<typeof Outcome.Type | undefined, FireError>;
@@ -157,7 +155,7 @@ const make = Effect.gen(function* () {
                   kind.checkAgainAt?.(fire) ?? Infinity,
                 );
                 const retryAt = Math.min(
-                  now + Math.min(RETRY_MAX_MS, RETRY_FIRST_MS * 2 ** (attempts - 1)),
+                  now + triggerBackoffMs(attempts),
                   deadline > now ? deadline : Infinity,
                 );
                 const outcome = terminal
