@@ -13,7 +13,7 @@ import {
   type KinWidgetId,
   type KinOrgId,
 } from "@t3tools/contracts";
-import { typedName as fold } from "../work/nameMatch.ts";
+import { typedName } from "../work/nameMatch.ts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -254,9 +254,9 @@ export const agentsNamed = <T extends { readonly name: string; readonly domain: 
   agents: ReadonlyArray<T>,
   to: string,
 ) => {
-  const wanted = fold(to);
-  const byName = agents.filter((entry) => fold(entry.name) === wanted);
-  return byName.length > 0 ? byName : agents.filter((entry) => fold(entry.domain) === wanted);
+  const wanted = typedName(to);
+  const byName = agents.filter((entry) => typedName(entry.name) === wanted);
+  return byName.length > 0 ? byName : agents.filter((entry) => typedName(entry.domain) === wanted);
 };
 const ONE_HOP =
   "This was already passed on to you by another agent, so it stops with you. Answer it, or say in one line what you can't do.";
@@ -740,7 +740,7 @@ const make = Effect.gen(function* () {
     const note = input.request.trim().replace(/\s+/g, " ");
     if (
       note !== "" &&
-      fold(note) !== fold(ask.message.body.replace(/\s+/g, " ")) &&
+      typedName(note) !== typedName(ask.message.body.replace(/\s+/g, " ")) &&
       (yield* unreadableBy(ctx.orgId, ask.personId, note).pipe(access)) === undefined
     ) {
       const direct = yield* chat.createDirect(
@@ -819,10 +819,10 @@ const make = Effect.gen(function* () {
     agents: ReadonlyArray<T>,
     to: string,
   ) => {
-    const wanted = fold(to);
-    const byName = agents.filter((entry) => fold(entry.name) === wanted);
+    const wanted = typedName(to);
+    const byName = agents.filter((entry) => typedName(entry.name) === wanted);
     const matches =
-      byName.length > 0 ? byName : agents.filter((entry) => fold(entry.domain) === wanted);
+      byName.length > 0 ? byName : agents.filter((entry) => typedName(entry.domain) === wanted);
     if (matches.length === 1) return Effect.succeed(matches[0]!);
     return Effect.fail(
       new KinChatError({
@@ -1352,10 +1352,10 @@ const make = Effect.gen(function* () {
     const others = all.filter((entry) => entry.agentId !== ctx.agentId);
     if (others.length === 0)
       return yield* refuse("There is no other agent to pass this to. Answer it yourself.");
-    const wanted = fold(to);
-    const byName = others.filter((entry) => fold(entry.name) === wanted);
+    const wanted = typedName(to);
+    const byName = others.filter((entry) => typedName(entry.name) === wanted);
     const matches =
-      byName.length > 0 ? byName : others.filter((entry) => fold(entry.domain) === wanted);
+      byName.length > 0 ? byName : others.filter((entry) => typedName(entry.domain) === wanted);
     const [target] = matches;
     if (matches.length !== 1 || target === undefined)
       return yield* new KinChatError({
@@ -1569,7 +1569,7 @@ const make = Effect.gen(function* () {
         // The lead's own words, then the owner's whole, quoted, so neither passes for the other.
         const note = input.request.replace(/\s+/g, " ");
         const quoted = `The owner wrote: "${asked.body}"`;
-        const adds = fold(note) === fold(asked.body) ? [] : [note];
+        const adds = typedName(note) === typedName(asked.body) ? [] : [note];
         const body = [...adds, quoted].join("\n");
         // The other lead is shown no more than this of a message; Kin won't pass on part of one.
         if (body.length > messageBodyLimit)

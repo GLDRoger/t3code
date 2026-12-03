@@ -38,7 +38,7 @@ import {
   KIN_LEFT_FIELD,
   KIN_RECORD_CHANGES_CAP,
 } from "@t3tools/contracts";
-import { titleKey as fold } from "./nameMatch.ts";
+import { titleKey } from "./nameMatch.ts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -1831,7 +1831,7 @@ export const setQuietDays = Effect.fn("KinDeals.setQuietDays")(function* (
 
 const encodeStages = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(KinDealStageSchema)));
 const slug = (name: string) =>
-  fold(name)
+  titleKey(name)
     .normalize("NFKD")
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
@@ -1862,9 +1862,9 @@ export const setStages = Effect.fn("KinDeals.setStages")(function* (
         });
       const names = new Set<string>();
       for (const stage of input.stages) {
-        if (names.has(fold(stage.name)))
+        if (names.has(titleKey(stage.name)))
           return yield* invalid(`Two stages are called ${stage.name.trim()}.`);
-        names.add(fold(stage.name));
+        names.add(titleKey(stage.name));
       }
       const taken = new Set(current.stages.map((stage) => stage.id));
       const next: Array<KinDealStage> = [];

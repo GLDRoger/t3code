@@ -17,7 +17,7 @@ import {
   type KinOrgId,
   type KinPrincipal,
 } from "@t3tools/contracts";
-import { typedName as fold } from "../work/nameMatch.ts";
+import { typedName } from "../work/nameMatch.ts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -635,9 +635,11 @@ const make = Effect.gen(function* () {
     all.find((agent) => agent.agentId === agentId)?.name ?? null;
 
   const pick = (all: ReadonlyArray<Agent>, wanted: string) => {
-    const byName = all.filter((agent) => fold(agent.name) === fold(wanted));
+    const byName = all.filter((agent) => typedName(agent.name) === typedName(wanted));
     const matches =
-      byName.length > 0 ? byName : all.filter((agent) => fold(agent.domain) === fold(wanted));
+      byName.length > 0
+        ? byName
+        : all.filter((agent) => typedName(agent.domain) === typedName(wanted));
     if (matches.length === 1) return Effect.succeed(matches[0]!);
     return Effect.fail(
       new KinChatError({
@@ -840,7 +842,7 @@ const make = Effect.gen(function* () {
         const { row, again } = yield* create({
           orgId: ctx.orgId,
           roomId: room.chatId,
-          key: `${ctx.wakeupId}:${fold(input.topic)}`,
+          key: `${ctx.wakeupId}:${typedName(input.topic)}`,
           topic: input.topic,
           question: input.question,
           opener: self,
