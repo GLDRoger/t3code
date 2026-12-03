@@ -1,3 +1,4 @@
+import { oneLine } from "../text.ts";
 import * as KinShell from "../shell/KinShell.ts";
 import { registerSectionColumns, sectionOfList, sectionOfRegister } from "../shell/sections.ts";
 import {
@@ -128,10 +129,7 @@ const around = (text: string, words: ReadonlyArray<string>) => {
   // Only a doc's kind may have matched: then the text from its start.
   const at = found.length === 0 ? 0 : Math.min(...found);
   const start = Math.max(0, lower.lastIndexOf(" ", Math.max(0, at - 60)) + 1);
-  const shown = text
-    .slice(start, start + 160)
-    .replace(/\s+/g, " ")
-    .trim();
+  const shown = oneLine(text.slice(start, start + 160));
   return `${start > 0 ? "…" : ""}${shown}${start + 160 < text.length ? "…" : ""}`;
 };
 

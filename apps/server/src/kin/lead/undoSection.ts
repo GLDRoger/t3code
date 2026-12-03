@@ -2,6 +2,7 @@ import type { KinAgentId, KinChatId, KinOrgId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { cutText } from "../text.ts";
 import { parseChanges } from "../work/recordRows.ts";
 import { leadNamer, toolNameOfText } from "../work/toolNames.ts";
 
@@ -21,9 +22,7 @@ const VALUE = 60;
 const WHO_FIELDS = new Set(["owner", "waitingOn", "assignedBy"]);
 
 const shown = (value: string | null) =>
-  value === null
-    ? "empty"
-    : JSON.stringify(value.length > VALUE ? `${value.slice(0, VALUE - 1)}…` : value);
+  value === null ? "empty" : JSON.stringify(cutText(value, VALUE));
 
 /** Changes made in Team-room turns: the wake-ups a discussion woke, by its event keys. */
 const inDiscussion = (sql: SqlClient.SqlClient, orgId: KinOrgId, discussionId: string) =>

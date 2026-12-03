@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   CommandId,
@@ -162,7 +163,7 @@ const needsYouSection = (lines: ReadonlyArray<string>, before: number, room: num
   if (lines.length === 0) return quietPage(before);
   let section = NEEDS_YOU_HEADING;
   for (const [index, text] of lines.entries()) {
-    const line = text.length <= LINE_MAX ? text : `${text.slice(0, LINE_MAX - 1).trimEnd()}…`;
+    const line = cutText(text, LINE_MAX, { trimEnd: true });
     const next = `${section}\n- ${line}`;
     if (next.length <= room) section = next;
     else if (index === 0) section = next.slice(0, Math.max(room, NEEDS_YOU_HEADING.length + 4));

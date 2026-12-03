@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { cutLine } from "../text.ts";
 import { characterForTurn, characters, colleagueLine } from "./characters.ts";
 import { validZone } from "../triggers/quietHold.ts";
 import { stillAway, storedWorkHours, workingAt } from "../triggers/quietHours.ts";
@@ -23,11 +24,6 @@ const ACCESS_WORDS: Record<string, string> = {
 };
 const PEOPLE_CAP = 25;
 const LISTED_CAP = 6;
-
-const clip = (text: string, limit: number) => {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= limit ? flat : `${flat.slice(0, limit - 1)}…`;
-};
 
 /** Memory items the seat lists: open, valid decisions carrying one of these links. */
 const linked = (
@@ -101,7 +97,7 @@ const companyDay = (stamp: string, zone: string) => {
 };
 /** The lead's own positions, each with the company's day it took it. */
 export const positionsLine = (positions: ReadonlyArray<MemoryItemHead>, zone: string) =>
-  `- Your positions: ${positions.map((item) => `${JSON.stringify(clip(item.title, 100))} (${companyDay(item.recorded_at, zone)})`).join("; ")}.`;
+  `- Your positions: ${positions.map((item) => `${JSON.stringify(cutLine(item.title, 100))} (${companyDay(item.recorded_at, zone)})`).join("; ")}.`;
 
 export const buildSeat = Effect.fn("KinLeadPrompt.seat")(function* (input: {
   readonly orgId: KinOrgId;
@@ -177,7 +173,7 @@ export const buildSeat = Effect.fn("KinLeadPrompt.seat")(function* (input: {
     const hours = storedWorkHours(person.workHours);
     const held = load?.("person", person.id);
     const leads = led.filter((row) => row.id === person.id).map((row) => row.title);
-    const name = `- ${JSON.stringify(clip(person.name, 80))}: `;
+    const name = `- ${JSON.stringify(cutLine(person.name, 80))}: `;
     const access = [
       ACCESS_WORDS[person.access ?? "member"] ?? "member",
       ...(tags._tag === "Some" ? tags.value : []),
@@ -195,7 +191,7 @@ export const buildSeat = Effect.fn("KinLeadPrompt.seat")(function* (input: {
         ? undefined
         : `${held.open} open${held.late > 0 ? `, ${held.late} late` : ""}${held.overloaded ? ", overloaded" : ""}`;
     const task = focus.has(person.id)
-      ? `on ${JSON.stringify(clip(focus.get(person.id) ?? "", 60))}`
+      ? `on ${JSON.stringify(cutLine(focus.get(person.id) ?? "", 60))}`
       : undefined;
     return renderLine(
       [
@@ -212,7 +208,7 @@ export const buildSeat = Effect.fn("KinLeadPrompt.seat")(function* (input: {
         task === undefined ? undefined : live("; ", task),
         person.talk.trim() === ""
           ? undefined
-          : standing(`; talk: ${JSON.stringify(clip(person.talk, 120))}`),
+          : standing(`; talk: ${JSON.stringify(cutLine(person.talk, 120))}`),
       ],
       name,
     );
@@ -234,7 +230,7 @@ export const buildSeat = Effect.fn("KinLeadPrompt.seat")(function* (input: {
       seat.push(
         renderLine([
           standing(
-            `- Standing permissions from the owner: ${permissions.map((item) => JSON.stringify(clip(item.title, 100))).join("; ")}.`,
+            `- Standing permissions from the owner: ${permissions.map((item) => JSON.stringify(cutLine(item.title, 100))).join("; ")}.`,
           ),
         ]),
       );

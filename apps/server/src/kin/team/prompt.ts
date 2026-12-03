@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { cutText } from "../text.ts";
 import { namedAgents } from "./teamRoom.ts";
 import { TEAM_MAX_MESSAGES, TEAM_MAX_NAMED, type TurnKind } from "./turns.ts";
 
@@ -105,11 +106,11 @@ export const teamTurnFacts = Effect.fn("KinTeam.turnFacts")(function* (
     messagesLeft: Math.max(0, TEAM_MAX_MESSAGES - row.messages),
     so_far: said.map(
       (message) =>
-        `${message.name ?? "An agent"}${message.intent === null ? "" : ` (${message.intent})`}: ${
-          message.body.length > TRANSCRIPT_BODY
-            ? `${message.body.slice(0, TRANSCRIPT_BODY)}…`
-            : message.body
-        }`,
+        `${message.name ?? "An agent"}${message.intent === null ? "" : ` (${message.intent})`}: ${cutText(
+          message.body,
+          TRANSCRIPT_BODY,
+          { mark: () => "…" },
+        )}`,
     ),
   };
 });

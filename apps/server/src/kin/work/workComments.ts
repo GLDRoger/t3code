@@ -18,6 +18,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { cutLine } from "../text.ts";
 import type { PendingUploadOwner } from "../../assets/AttachmentUpload.ts";
 import { KinAttachmentStore } from "../chat/KinAttachmentStore.ts";
 import { OUTSIDE_REFUSAL, outsideToolAllowed } from "../lead/OutsideContent.ts";
@@ -55,10 +56,6 @@ import { isClosed, isSuggestion, notFound, workFailure } from "./recordRows.ts";
 import { viewVisible } from "./teamView.ts";
 
 const NOTICE_WORDS = 280;
-const oneLine = (text: string, max: number) => {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
-};
 
 /**
  * A person says something on an entry they see, with files they just uploaded. When an agent
@@ -157,7 +154,7 @@ const commentNotices = Effect.fn("KinWorkComments.notices")(function* (
         : alsoOnPeople(row)),
     ].filter((one): one is string => one !== null && one !== author),
   );
-  const why = oneLine(body, NOTICE_WORDS);
+  const why = cutLine(body, NOTICE_WORDS);
   const notices: Array<AssignNotice> = [];
   for (const reader of readers) {
     const personId = KinPersonId.make(reader);

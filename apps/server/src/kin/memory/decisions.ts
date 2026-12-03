@@ -10,6 +10,7 @@ import {
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { oneLine } from "../text.ts";
 import { STILL_OPEN } from "../questions/openQuestions.ts";
 import { shortHash } from "../shortHash.ts";
 import type { KinDecision } from "./MemoryWriter.ts";
@@ -22,7 +23,6 @@ import type { KinDecision } from "./MemoryWriter.ts";
 
 const TITLE_MAX = 240;
 const decodeChoice = Schema.decodeUnknownOption(KinChoiceCardState);
-const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
 const idOf = (orgId: KinOrgId, what: string) =>
   KinMemoryItemId.make(`decision-${shortHash(`${orgId}\u0000${what}`, 16)}`);
 const chatSource = (chatId: KinChatId, messageId: KinMessageId) =>

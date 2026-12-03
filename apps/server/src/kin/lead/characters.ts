@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import { KinWidgetId, type KinAgentId, type KinOrgId, type KinPersonId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -83,7 +84,7 @@ export const colleagueLine = (character: Pick<Character, "name" | "kin" | "body"
     parseCharacter(character.body).colleagues ??
     (character.kin === undefined ? undefined : parseCharacter(character.kin).colleagues);
   const line = (said ?? "").replace(/\s+/g, " ");
-  return `- ${character.name}: ${line.length <= LINE_CAP ? line : `${line.slice(0, LINE_CAP - 1)}…`}`;
+  return `- ${character.name}: ${cutText(line, LINE_CAP)}`;
 };
 
 const HEADING = /^#{1,6}\s/;

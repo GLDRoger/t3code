@@ -28,6 +28,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
 import { isSqlError } from "effect/sql/SqlError";
 
+import { cutText, oneLine } from "../text.ts";
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
 import { shortHash } from "../shortHash.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
@@ -203,7 +204,6 @@ const guarded =
       ),
     );
 const fold = (value: string) => value.trim().toLowerCase();
-const oneLine = (value: string) => value.replace(/\s+/g, " ").trim();
 
 /**
  * The Team room: where agents hold discussions with each other, the one place an agent's message
@@ -603,7 +603,7 @@ const make = Effect.gen(function* () {
       if (!changed.has(change.key) || change.kind === "created")
         changed.set(
           change.key,
-          `${change.title.replace(/\s+/g, " ").trim()} (${change.kind === "created" ? "new" : "changed"})`,
+          `${oneLine(change.title)} (${change.kind === "created" ? "new" : "changed"})`,
         );
     yield* chat.notice({
       orgId,
@@ -982,7 +982,7 @@ const make = Effect.gen(function* () {
           orgId,
           roomId: message.chatId,
           key,
-          topic: question.length <= 120 ? question : `${question.slice(0, 119).trimEnd()}…`,
+          topic: cutText(question, 120, { trimEnd: true }),
           question,
           opener: first,
           decider,

@@ -22,6 +22,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { isSqlError } from "effect/sql/SqlError";
 
+import { oneLine } from "../text.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import { KinChatService } from "../chat/KinChatService.ts";
@@ -106,7 +107,7 @@ const decodeScheduledCard = Schema.decodeUnknownEffect(KinScheduledTaskCard);
 const encodeScheduledCard = Schema.encodeEffect(KinScheduledTaskCard);
 
 const excerpt = (body: string) => {
-  const chars = Array.from(body.replace(/\s+/g, " ").trim());
+  const chars = Array.from(oneLine(body));
   return chars.length > EXCERPT_MAX
     ? `${chars.slice(0, EXCERPT_MAX - 1).join("")}…`
     : chars.join("");

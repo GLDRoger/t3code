@@ -1,3 +1,4 @@
+import { quoteLine } from "../text.ts";
 import * as KinShell from "../shell/KinShell.ts";
 import { listSectionRefused, type SectionId, sectionOfList } from "../shell/sections.ts";
 import {
@@ -138,10 +139,6 @@ export const refuse = (message: string) => new KinChatError({ reason: "invalid_s
 const notFound = (what: string) =>
   new KinChatError({ reason: "not_found", message: `No ${what}. Name one from this turn.` });
 export const notAllowed = (message: string) => new KinChatError({ reason: "not_allowed", message });
-export const quoted = (text: string, max = 80) => {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return `“${flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`}”`;
-};
 
 /**
  * A record the plan was drawn on changed since: the tap closes the card with what wasn't done, or
@@ -427,8 +424,8 @@ const taskShown = (plan: PlanOf<"done" | "drop">) => ({
         : `Drop ${plan.key}`,
   line:
     plan.kind === "done"
-      ? `Mark ${plan.key} ${quoted(plan.title)} done`
-      : `Drop ${plan.key} ${quoted(plan.title)}`,
+      ? `Mark ${plan.key} ${quoteLine(plan.title)} done`
+      : `Drop ${plan.key} ${quoteLine(plan.title)}`,
 });
 
 const taskEntry = (name: "task.done" | "task.drop", kind: "done" | "drop") =>
@@ -520,15 +517,15 @@ const taskEntry = (name: "task.done" | "task.drop", kind: "done" | "drop") =>
         plan.rev,
       );
       return plan.kind === "done"
-        ? { title: "Done", text: `Marked ${row.key} ${quoted(row.title)} done.` }
-        : { title: "Dropped", text: `Dropped ${row.key} ${quoted(row.title)}.` };
+        ? { title: "Done", text: `Marked ${row.key} ${quoteLine(row.title)} done.` }
+        : { title: "Dropped", text: `Dropped ${row.key} ${quoteLine(row.title)}.` };
     }),
   });
 const TASKS = { done: taskEntry("task.done", "done"), drop: taskEntry("task.drop", "drop") };
 
 const listShown = (plan: PlanOf<"create_list">) => ({
   button: "Create the list",
-  line: `Create the list ${quoted(plan.name, 60)}`,
+  line: `Create the list ${quoteLine(plan.name, 60)}`,
 });
 
 const listCreate = define({
