@@ -19,7 +19,7 @@ import {
   kinOwnerLevel,
   kinWhenFormat,
 } from "@t3tools/contracts";
-import { KIN_INVITE_LINK_PATH } from "@t3tools/shared/remote";
+import { KIN_INVITE_LINK_PATH } from "@t3tools/shared/kinJoinLink";
 import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
 

@@ -6,7 +6,8 @@ const PAIRING_TOKEN_PARAM = "token";
 const HOSTED_PAIRING_HOST_PARAM = "host";
 const HOSTED_PAIRING_LABEL_PARAM = "label";
 const PAIRING_APP_LINK_PARAM = "pairingUrl";
-const APP_LINK_PROTOCOL = /^t3code(?:-[a-z]+)?:$/;
+export const isAppLinkProtocol = (protocol: string): boolean =>
+  /^t3code(?:-[a-z]+)?:$/.test(protocol);
 const SUPPORTED_REMOTE_BACKEND_PROTOCOLS = new Set(["http:", "https:", "ws:", "wss:"]);
 
 export const readHashParams = (url: URL): URLSearchParams =>
@@ -107,42 +108,22 @@ const normalizeRemoteBaseUrl = (
   return url;
 };
 
-const toHttpBaseUrl = (url: URL): string => {
-  const next = new URL(url.toString());
-  if (next.protocol === "ws:") {
-    next.protocol = "http:";
-  } else if (next.protocol === "wss:") {
-    next.protocol = "https:";
-  }
-  next.pathname = "/";
-  next.search = "";
-  next.hash = "";
-  return next.toString();
-};
-
-const toWsBaseUrl = (url: URL): string => {
-  const next = new URL(url.toString());
-  if (next.protocol === "http:") {
-    next.protocol = "ws:";
-  } else if (next.protocol === "https:") {
-    next.protocol = "wss:";
-  }
-  next.pathname = "/";
-  next.search = "";
-  next.hash = "";
-  return next.toString();
-};
-
 export interface ResolvedRemotePairingTarget {
   readonly credential: string;
   readonly httpBaseUrl: string;
   readonly wsBaseUrl: string;
-  /** The credential is a Kin teammate's invite, redeemed for a chat-only session. */
-  readonly kinInvite?: true;
 }
 
-/** The page a Kin teammate's invite link names; its fragment is the single-use secret. */
-export const KIN_INVITE_LINK_PATH = "/kin/invite";
+export const remotePairingTarget = (url: URL, credential: string): ResolvedRemotePairingTarget => {
+  const base = new URL(url);
+  base.pathname = "/";
+  base.search = "";
+  base.hash = "";
+  base.protocol = base.protocol.replace(/^ws/, "http");
+  const httpBaseUrl = base.toString();
+  base.protocol = base.protocol.replace(/^http/, "ws");
+  return { credential, httpBaseUrl, wsBaseUrl: base.toString() };
+};
 
 export interface HostedPairingRequest {
   readonly host: string;
@@ -202,47 +183,12 @@ export const buildPairingAppLink = (pairingUrl: string): string =>
 export const readPairingAppLink = (value: string): string | null => {
   const url = parseUrl(value);
   if (!url) return null;
-  if (!APP_LINK_PROTOCOL.test(url.protocol) || url.host !== "pair") return null;
+  if (!isAppLinkProtocol(url.protocol) || url.host !== "pair") return null;
   if (url.pathname !== "" && url.pathname !== "/") return null;
   return url.searchParams.get(PAIRING_APP_LINK_PARAM)?.trim() || null;
 };
 
-const KIN_JOIN_APP_LINK_PARAM = "link";
-
-const kinInviteSecret = (url: URL): string =>
-  url.pathname === KIN_INVITE_LINK_PATH && getPairingTokenFromUrl(url) === null
-    ? url.hash.slice(1).trim()
-    : "";
-
-/**
- * Wraps a join link in the `<scheme>://kin/join` link a phone's browser hands to the app. The
- * host names the scheme: the web build it serves is shared with apps that register other ones.
- */
-export const buildKinJoinAppLink = (scheme: string, joinLink: string): string =>
-  `${scheme}://kin/join?${new URLSearchParams([[KIN_JOIN_APP_LINK_PARAM, joinLink]])}`;
-
-/**
- * The teammate's join link in pasted text, a scanned code or an app link, or null when there is
- * none. People paste whole messages, so the link may sit among other words.
- */
-export const readKinJoinLink = (text: string): string | null => {
-  for (const word of text.split(/\s+/)) {
-    const candidate = word.replace(/^[<("']+|[>)"',.;]+$/g, "");
-    if (!URL.canParse(candidate)) continue;
-    const url = new URL(candidate);
-    if (APP_LINK_PROTOCOL.test(url.protocol)) {
-      const wrapped = url.searchParams.get(KIN_JOIN_APP_LINK_PARAM);
-      const inner =
-        url.host === "kin" && url.pathname === "/join" && wrapped ? readKinJoinLink(wrapped) : null;
-      if (inner !== null) return inner;
-      continue;
-    }
-    if ((url.protocol === "https:" || url.protocol === "http:") && kinInviteSecret(url) !== "") {
-      return url.toString();
-    }
-  }
-  return null;
-};
+export { KIN_INVITE_LINK_PATH, readKinJoinLink } from "./kinJoinLink.ts";
 
 export const resolveRemotePairingTarget = (input: {
   readonly pairingUrl?: string;
@@ -268,32 +214,14 @@ export const resolveRemotePairingTarget = (input: {
         hostedPairingRequest.host,
         "hosted-pairing-host",
       );
-      return {
-        credential: hostedPairingRequest.token,
-        httpBaseUrl: toHttpBaseUrl(hostedBackendUrl),
-        wsBaseUrl: toWsBaseUrl(hostedBackendUrl),
-      };
+      return remotePairingTarget(hostedBackendUrl, hostedPairingRequest.token);
     }
 
     const credential = getPairingTokenFromUrl(url) ?? "";
-    const inviteSecret = kinInviteSecret(url);
-    if (inviteSecret) {
-      const origin = new URL(url.origin);
-      return {
-        credential: decodeURIComponent(inviteSecret),
-        httpBaseUrl: toHttpBaseUrl(origin),
-        wsBaseUrl: toWsBaseUrl(origin),
-        kinInvite: true,
-      };
-    }
     if (!credential) {
       throw new RemotePairingTokenMissingError({ host: url.host });
     }
-    return {
-      credential,
-      httpBaseUrl: toHttpBaseUrl(url),
-      wsBaseUrl: toWsBaseUrl(url),
-    };
+    return remotePairingTarget(url, credential);
   }
 
   const host = input.host?.trim() ?? "";
@@ -306,9 +234,5 @@ export const resolveRemotePairingTarget = (input: {
     throw new RemotePairingCodeMissingError({ host: normalizedHost.host });
   }
 
-  return {
-    credential: pairingCode,
-    httpBaseUrl: toHttpBaseUrl(normalizedHost),
-    wsBaseUrl: toWsBaseUrl(normalizedHost),
-  };
+  return remotePairingTarget(normalizedHost, pairingCode);
 };

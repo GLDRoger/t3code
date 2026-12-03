@@ -1,6 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
 
-import { buildKinJoinAppLink, buildPairingAppLink } from "@t3tools/shared/remote";
+import { buildKinJoinAppLink } from "@t3tools/shared/kinJoinLink";
+import { buildPairingAppLink } from "@t3tools/shared/remote";
 
 import {
   isKinOsLink,

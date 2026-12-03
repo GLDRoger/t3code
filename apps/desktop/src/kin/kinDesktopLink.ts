@@ -1,8 +1,10 @@
 import {
-  getPairingTokenFromUrl,
   KIN_INVITE_LINK_PATH,
-  readHashParams,
-} from "@t3tools/shared/remote";
+  kinJoinWrapperParam,
+  kinLinkCandidates,
+  readKinInviteSecret,
+} from "@t3tools/shared/kinJoinLink";
+import { readHashParams } from "@t3tools/shared/remote";
 
 import { isAppScheme } from "./appPage.ts";
 
@@ -34,8 +36,7 @@ function readTarget(raw: string): KinDesktopLink {
   if (url.username !== "" || url.password !== "") return NOT_A_LINK;
   let target: URL;
   if (url.pathname === KIN_INVITE_LINK_PATH) {
-    if (url.search !== "" || url.hash.slice(1).trim() === "") return NOT_A_LINK;
-    if (getPairingTokenFromUrl(url) !== null) return NOT_A_LINK;
+    if (url.search !== "" || !readKinInviteSecret(url)) return NOT_A_LINK;
     target = url;
   } else if (url.pathname === PAIR_PATH) {
     const query = url.searchParams;
@@ -60,11 +61,8 @@ function readTarget(raw: string): KinDesktopLink {
 /** The one link inside the app's own `kin://kin/join?link=…` or `kin://pair?pairingUrl=…`. */
 function readWrapped(url: URL): KinDesktopLink {
   const param =
-    url.host === "kin" && url.pathname === "/join"
-      ? "link"
-      : url.host === "pair" && (url.pathname === "" || url.pathname === "/")
-        ? "pairingUrl"
-        : null;
+    kinJoinWrapperParam(url) ??
+    (url.host === "pair" && (url.pathname === "" || url.pathname === "/") ? "pairingUrl" : null);
   if (param === null || url.username !== "" || url.password !== "" || url.hash !== "") {
     return NOT_A_LINK;
   }
@@ -77,10 +75,7 @@ function readWrapped(url: URL): KinDesktopLink {
 export function isKinOsLink(value: string): boolean {
   if (!URL.canParse(value)) return false;
   const url = new URL(value);
-  return (
-    isAppScheme(url.protocol) &&
-    ((url.host === "kin" && url.pathname === "/join") || url.host === "pair")
-  );
+  return isAppScheme(url.protocol) && (kinJoinWrapperParam(url) !== null || url.host === "pair");
 }
 
 /**
@@ -99,8 +94,7 @@ export function readKinOsLink(value: string): KinDesktopLink {
  */
 export function readKinDesktopLink(text: string): KinDesktopLink {
   const found = new Map<string, KinDesktopLink>();
-  for (const word of text.split(/\s+/)) {
-    const candidate = word.replace(/^[<("']+|[>)"',.;]+$/g, "");
+  for (const candidate of kinLinkCandidates(text)) {
     if (!URL.canParse(candidate)) continue;
     const url = new URL(candidate);
     const read = isAppScheme(url.protocol) ? readWrapped(url) : readTarget(candidate);

@@ -12,7 +12,6 @@ import * as Schema from "effect/Schema";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as HttpClient from "effect/http/HttpClient";
 
-import { acceptRemoteKinInvite } from "../authorization/remote.ts";
 import {
   bootstrapRemoteBearerSession,
   exchangeRemoteDpopAccessToken,
@@ -36,11 +35,8 @@ import {
   SshConnectionRegistration,
 } from "./catalog.ts";
 import * as ConnectionCredentialStore from "./credentialStore.ts";
-import {
-  mapKinInviteError,
-  mapRemoteDpopEnvironmentError,
-  mapRemoteEnvironmentError,
-} from "./errors.ts";
+import { mapRemoteDpopEnvironmentError, mapRemoteEnvironmentError } from "./errors.ts";
+import { resolveKinInviteRegistration } from "../kin/kinInviteOnboarding.ts";
 import {
   BearerConnectionTarget,
   ConnectionBlockedError,
@@ -54,6 +50,7 @@ import { connectionRoutes, routeEntry, sshTargetKey } from "./routes.ts";
 
 export interface PairingConnectionInput {
   readonly pairingUrl?: string;
+  readonly newEnvironmentOnly?: true;
   readonly host?: string;
   readonly pairingCode?: string;
   readonly expectedEnvironmentId?: EnvironmentId;
@@ -100,7 +97,9 @@ export class ConnectionOnboarding extends Context.Service<
 const resolvePairingTarget = Effect.fn("clientRuntime.connection.onboarding.resolvePairingTarget")(
   function* (input: PairingConnectionInput) {
     return yield* Effect.try({
-      try: () => resolveRemotePairingTarget(input),
+      try: () =>
+        resolveKinInviteRegistration(input.pairingUrl) ??
+        Object.assign(resolveRemotePairingTarget(input), { redeemBearer: undefined }),
       catch: (cause) =>
         new ConnectionBlockedError({
           reason: "configuration",
@@ -156,8 +155,14 @@ export const preparePairingRegistration = Effect.fn(
     }),
   };
   // The registry checks again under its lease; this early check keeps a refused code unspent.
+  const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+  if (
+    input.newEnvironmentOnly &&
+    (yield* SubscriptionRef.get(registry.entries)).has(descriptor.environmentId)
+  ) {
+    return yield* EnvironmentRegistry.environmentAlreadySavedError();
+  }
   if (input.expectedEnvironmentId === undefined) {
-    const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
     yield* registry.assertKnownAddress({ ...route, profile: Option.some(route.profile) });
   }
   const compatibilityError = orchestrationProtocolCompatibilityError(descriptor);
@@ -165,16 +170,10 @@ export const preparePairingRegistration = Effect.fn(
   if (compatibilityError !== null && compatibilityError.serverUpdateRequired !== true) {
     return yield* compatibilityError;
   }
-  // A teammate's invite is redeemed for a chat-only session; a pairing code for a full one.
-  if (target.kinInvite) {
-    const invite = yield* acceptRemoteKinInvite({
-      httpBaseUrl: target.httpBaseUrl,
-      secret: target.credential,
-      ...(presentation.metadata.label ? { label: presentation.metadata.label } : {}),
-    }).pipe(Effect.mapError(mapKinInviteError));
+  if (target.redeemBearer !== undefined) {
     return new BearerConnectionRegistration({
       ...route,
-      credential: new BearerConnectionCredential({ token: invite.accessToken }),
+      credential: yield* target.redeemBearer(presentation.metadata.label),
     });
   }
   // A key-bound session renews itself, but only on a host that can renew it. The proof is made
@@ -231,7 +230,12 @@ const registerPairingConnection = Effect.fn(
   const registration = yield* preparePairingRegistration(input);
   const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
   const knownAddressOnly = input.expectedEnvironmentId === undefined;
-  if (!(yield* registry.register(registration, { knownAddressOnly }))) {
+  if (
+    !(yield* registry.register(registration, {
+      knownAddressOnly,
+      newEnvironmentOnly: input.newEnvironmentOnly === true,
+    }))
+  ) {
     return registration.target.environmentId;
   }
   yield* registry.setCompatibility(registration.target.environmentId, null);

@@ -1,3 +1,4 @@
+import { readKinJoinLink } from "@t3tools/shared/kinJoinLink";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import * as DateTime from "effect/DateTime";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
@@ -276,15 +277,16 @@ export function parseRemotePairingFields(
     readonly pairingCode: string;
   },
   resolve: MessageResolver = m,
-): {
-  readonly host: string;
-  readonly pairingCode: string;
-} {
+):
+  | { readonly host: string; readonly pairingCode: string }
+  | { readonly pairingUrl: string; readonly newEnvironmentOnly: true } {
+  const pairingCode = input.pairingCode.trim();
+  const pairingUrl = pairingCode === "" ? readKinJoinLink(input.host) : null;
+  if (pairingUrl !== null) return { pairingUrl, newEnvironmentOnly: true };
   const parsedPairingUrl = parsePairingUrlFields(input.host);
   if (parsedPairingUrl) return parsedPairingUrl;
 
   const host = input.host.trim();
-  const pairingCode = input.pairingCode.trim();
   if (!host) {
     throw new Error(resolve(msg("Enter a backend host.")));
   }

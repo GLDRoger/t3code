@@ -95,6 +95,14 @@ export class PlatformEnvironmentRemovalError extends Schema.TaggedError<Platform
   }
 }
 
+export const environmentAlreadySavedError = () =>
+  new ConnectionBlockedError({
+    reason: "configuration",
+    ...translatableDetail(
+      msg("This environment is already saved. The existing connection was not replaced."),
+    ),
+  });
+
 export class EnvironmentRegistry extends Context.Service<
   EnvironmentRegistry,
   {
@@ -113,6 +121,7 @@ export class EnvironmentRegistry extends Context.Service<
       registration: ConnectionRegistration,
       options?: {
         readonly knownAddressOnly?: boolean;
+        readonly newEnvironmentOnly?: boolean;
         readonly useRegistrationLabel?: boolean;
         readonly sshTunnelClaim?: string;
       },
@@ -580,6 +589,7 @@ export const make = Effect.gen(function* () {
     registration: ConnectionRegistration,
     options?: {
       readonly knownAddressOnly?: boolean;
+      readonly newEnvironmentOnly?: boolean;
       readonly useRegistrationLabel?: boolean;
       readonly sshTunnelClaim?: string;
     },
@@ -597,6 +607,9 @@ export const make = Effect.gen(function* () {
           yield* assertKnownAddress(incoming);
         }
         const previous = (yield* SubscriptionRef.get(entries)).get(environmentId);
+        if (previous !== undefined && options?.newEnvironmentOnly) {
+          return yield* environmentAlreadySavedError();
+        }
         let entry = registered;
         if (previous !== undefined) {
           // Keep the saved label (a local rename) unless T3 Connect, which owns relay labels, sent it.

@@ -1,4 +1,5 @@
-import { readHostedPairingRequest, readKinJoinLink } from "@t3tools/shared/remote";
+import { readKinJoinLink } from "@t3tools/shared/kinJoinLink";
+import { readHostedPairingRequest } from "@t3tools/shared/remote";
 import * as Schema from "effect/Schema";
 import { msg } from "gt-react-native";
 
