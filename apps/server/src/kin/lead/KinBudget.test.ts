@@ -879,6 +879,22 @@ describe("KinBudget provider plan notices", () => {
       }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("keeps a successful charge when the plan warning dies", () =>
+    Effect.gen(function* () {
+      const { charge, notices } = yield* planSetup;
+      const brokenRegistry = Layer.mock(ProviderRegistry)({
+        getProviders: Effect.die("fixture warning defect"),
+      });
+      yield* charge("warning-defect").pipe(Effect.provide(brokenRegistry));
+      const sql = yield* SqlClient.SqlClient;
+      assert.deepStrictEqual(
+        yield* sql`SELECT wakeup_id, units FROM kin_budget_charges WHERE org_id = ${orgId}`,
+        [{ wakeup_id: "warning-defect", units: 55.5 }],
+      );
+      assert.isEmpty(yield* notices);
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect(
     "skips unusable readings and unrelated scopes, but warns on an applicable monthly reading",
     () =>

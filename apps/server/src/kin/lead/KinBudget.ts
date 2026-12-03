@@ -556,7 +556,7 @@ const make = Effect.gen(function* () {
         }),
       );
     },
-    Effect.catch(() => Effect.logWarning("Kin could not post a provider plan warning")),
+    Effect.catchCause(() => Effect.logWarning("Kin could not post a provider plan warning")),
   );
   const measure = Effect.fn("KinBudget.measure")(function* (
     usage: ReadonlyArray<Usage>,
