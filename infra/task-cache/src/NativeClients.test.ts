@@ -8,7 +8,7 @@ const auth = (name: string) => ({
   authorization: `Basic ${btoa(`${name}:fixture-token-012345678901234567890123456789`)}`,
 });
 const key = `ios/development/${"a".repeat(40)}`;
-const base = `https://cache.example${NativeClients.routePrefix}${key}`;
+const base = `https://cache.example${NativeClients.nativeRoutePrefix("t3code")}${key}`;
 
 function memoryBucket() {
   const objects = new Map<string, { bytes: ArrayBuffer; customMetadata: Record<string, string> }>();

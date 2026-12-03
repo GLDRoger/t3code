@@ -2,7 +2,6 @@ import { KinOrgId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -20,7 +19,7 @@ import { KinConnections, MAIL_FEED_WINDOW } from "../connections/ConnectionsServ
 import { type MailArrival, receivedAmong } from "../connections/MailProvider.ts";
 import { normalizeAddress } from "../connections/MailSignals.ts";
 import { MAIL_PRESETS } from "../connections/mailProviders.ts";
-import { DAY_MS, MINUTE_MS } from "../durations.ts";
+import { cappedBackoffMs, DAY_MS, MINUTE_MS } from "../durations.ts";
 import { KinHostCare } from "../host/KinHostCare.ts";
 import { KinEventQueue } from "../lead/KinEventQueue.ts";
 import { mailLine } from "../pulse/outside.ts";
@@ -48,6 +47,7 @@ import {
   flushRuleMail,
   matchingRules,
 } from "./ruleWake.ts";
+import { iso } from "../dayText.ts";
 
 /** Each mailbox is read once a minute; a host with no public address can't be told sooner. */
 const FEED_EVERY_MS = MINUTE_MS;
@@ -88,8 +88,6 @@ export class KinArrivalFeed extends Context.Service<
     ) => Effect.Effect<FeedRead, KinArrivalFeedError>;
   }
 >()("t3/kin/arrivals/ArrivalFeed/KinArrivalFeed") {}
-
-const isoOf = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 const make = Effect.gen(function* () {
   const connections = yield* KinConnections;
@@ -341,7 +339,7 @@ const make = Effect.gen(function* () {
                 orgId,
                 connectionId,
                 found.gap,
-                `Avalon Flow couldn't see mail between ${isoOf(found.gap.from)} and ${isoOf(found.gap.to)}`,
+                `Avalon Flow couldn't see mail between ${iso(found.gap.from)} and ${iso(found.gap.to)}`,
               );
             yield* connections.changesSeen(orgId, connectionId, found.cursor);
           }
@@ -478,7 +476,7 @@ const runtimeLayer = Layer.effectDiscard(
           const stoppedSince =
             next?.stoppedSince ?? (now - since >= BACK_OFF_MAX_MS ? since : undefined);
           due.set(key, {
-            at: now + Math.min(BACK_OFF_MAX_MS, FEED_EVERY_MS * 2 ** failures),
+            at: now + cappedBackoffMs(FEED_EVERY_MS, failures, BACK_OFF_MAX_MS),
             failures,
             ...(stoppedSince === undefined ? {} : { stoppedSince }),
           });

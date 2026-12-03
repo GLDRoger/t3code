@@ -1,10 +1,9 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous row hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import { kinBankDirection, type KinOrgId, type KinRecordState } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { KinRefreshObserver } from "../../chat/KinRefreshHub.ts";
+import { shortHash } from "../../shortHash.ts";
 import { mentionsMoney } from "../../memory/sensitivity.ts";
 import { type FieldValue, parseFields } from "../lists.ts";
 import { homeCurrency } from "../companyProfile.ts";
@@ -18,6 +17,7 @@ import {
   type StoredDefinition,
 } from "../registers.ts";
 import type { Statement, StatementRow } from "./statementTable.ts";
+import { DAY_MS } from "../../durations.ts";
 
 /**
  * Bank transactions: every statement row Kin has saved, one entry each, in a list Kin makes
@@ -255,7 +255,7 @@ export const rowFingerprints = (
     const base = [account, row.date, row.amountMinor, row.direction, said].join("|");
     const position = seen.get(base) ?? 0;
     seen.set(base, position + 1);
-    return NodeCrypto.createHash("sha256").update(`${base}|${position}`).digest("hex").slice(0, 32);
+    return shortHash(`${base}|${position}`, 32);
   });
 };
 export const originKeyOf = (fingerprint: string) => `bank:${fingerprint}`;
@@ -345,8 +345,8 @@ export const knownRows = Effect.fn("KinBankList.known")(function* (
   }
   const days = statement.rows.map((row) => row.date).toSorted();
   // A day either side, since an import may have stored a day in another zone.
-  const from = Date.parse(`${days[0]}T00:00:00Z`) - 2 * 86_400_000;
-  const to = Date.parse(`${days.at(-1)}T00:00:00Z`) + 2 * 86_400_000;
+  const from = Date.parse(`${days[0]}T00:00:00Z`) - 2 * DAY_MS;
+  const to = Date.parse(`${days.at(-1)}T00:00:00Z`) + 2 * DAY_MS;
   const others = yield* sql<{
     recordId: string;
     key: string;

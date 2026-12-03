@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import {
   KinAgentId,
   KinChatError,
@@ -12,10 +13,9 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous retry-key hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import { KinChatService } from "../chat/KinChatService.ts";
+import { shortHash } from "../shortHash.ts";
 import { keySentSql } from "../chat/keySent.ts";
 import { effectiveAudience, turnChat } from "../lead/Audience.ts";
 import { KinLevelGate } from "../lead/LevelGate.ts";
@@ -276,9 +276,7 @@ const SHOWN_MAX = 600;
 const shown = (value: string | null) =>
   value === null
     ? "none"
-    : value.length <= SHOWN_MAX
-      ? value
-      : `${value.slice(0, SHOWN_MAX)}… (${value.length - SHOWN_MAX} more characters)`;
+    : cutText(value, SHOWN_MAX, { mark: (omitted) => `… (${omitted} more characters)` });
 
 /** Who confirms: the client's holder when they are owner-level, else the company's owner. */
 const confirmer = Effect.fn("KinUnconfirmed.confirmer")(function* (
@@ -332,8 +330,7 @@ const sameItem = (a: UnconfirmedItem, b: Pick<UnconfirmedItem, "field" | "value"
   a.field === b.field && same(a.value, b.value);
 const itemsKey = (items: ReadonlyArray<UnconfirmedItem>) =>
   stableStringify(items.map(({ at: _at, ...one }) => one));
-const hashed = (text: string) =>
-  `${UNCONFIRMED_CHANGE}${NodeCrypto.createHash("sha256").update(text).digest("hex").slice(0, 32)}`;
+const hashed = (text: string) => `${UNCONFIRMED_CHANGE}${shortHash(text, 32)}`;
 
 /** Whether a card is still open and waits on the person who confirms now. */
 const awaits = Effect.fn("KinUnconfirmed.awaits")(function* (
@@ -409,7 +406,9 @@ const reviseBatch = Effect.fn("KinUnconfirmed.reviseBatch")(function* (
   const card = factsCard(yield* cardSubjects(orgId, remaining), label);
   const room = DETAIL_MAX - card.detail.length - 2;
   const detail =
-    settled === undefined || room < 1 ? card.detail : `${card.detail}\n\n${fitText(settled, room)}`;
+    settled === undefined || room < 1
+      ? card.detail
+      : `${card.detail}\n\n${cutText(settled, room, { trimEnd: true })}`;
   yield* chat.reviseChoice({
     orgId,
     widgetId: KinWidgetId.make(widgetId),
@@ -702,9 +701,6 @@ const cardDetail = (
     "Invoices and quotes print it only after you tap Use it.",
   ].join("\n\n");
 
-const fitText = (text: string, room: number) =>
-  text.length <= room ? text : `${text.slice(0, room - 1).trimEnd()}…`;
-
 type FactSettlement = {
   readonly field: PrintedField;
   readonly value: string | null;
@@ -765,7 +761,7 @@ export const closeSavedFacts = Effect.fn("KinUnconfirmed.closeSavedFacts")(funct
       widgetId: KinWidgetId.make(row.widgetId),
       outcome: {
         title: changed ? "Changed by hand" : "Already saved",
-        text: fitText(text, 600),
+        text: cutText(text, 600, { trimEnd: true }),
         alone: true,
       },
     });

@@ -41,10 +41,6 @@ export const billPhotoPreviewPath = (
     : resolveAttachmentRelativePath({ attachmentsDir, relativePath: `${id}.jpg` });
 };
 
-export const isBillPdf = ({ mimeType, name }: Pick<ChatAttachment, "mimeType" | "name">) =>
-  mimeType.toLowerCase().split(";", 1)[0]?.trim() === "application/pdf" ||
-  name.split(".").at(-1)?.toLowerCase() === "pdf";
-
 export const billPhotoForModel = Effect.fn("KinBills.photoForModel")(
   function* (
     attachmentsDir: string,

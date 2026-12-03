@@ -26,12 +26,9 @@ import {
 import type { KinRecords } from "../work/KinRecords.ts";
 import { insertComment, requestHashOf } from "../work/recordComments.ts";
 import { creditMatch, INVOICE_CHOICE_RESOLVED } from "../work/statements/invoiceCredits.ts";
-import {
-  PAYMENT_TAP_REFUSAL,
-  paymentChanged,
-  recordPayment,
-} from "../work/statements/creditPayment.ts";
+import { paymentChanged, recordPayment } from "../work/statements/creditPayment.ts";
 import { viewSees } from "../work/teamView.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { DID_NOTHING, milestoneProposal } from "./factCards.ts";
 import { noticeHolder } from "./holderNotice.ts";
 import * as KinPulse from "./KinPulse.ts";
@@ -373,7 +370,10 @@ const runInvoiceChoice = Effect.fn("KinFactCards.runInvoiceChoice")(function* (
 ) {
   const { orgId, personId, widget } = tap;
   if (!(yield* ownerLevel(orgId, personId)))
-    return yield* new KinChatError({ reason: "not_allowed", message: PAYMENT_TAP_REFUSAL });
+    return yield* new KinChatError({
+      reason: "not_allowed",
+      message: REFUSAL_WORDS.confirmPayment,
+    });
   const shell = yield* KinShell.get(orgId);
   const off = (["money", "invoices"] as const).find(
     (section) => !KinShell.sectionOn(shell, section),

@@ -13,10 +13,9 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import { outsideRead } from "../lead/OutsideContent.ts";
+import { shortHash } from "../shortHash.ts";
 import { ownerLevelSql } from "../people/KinAccess.ts";
 import { dayIn } from "../work/money.ts";
 import type { ToolNamer } from "../work/toolNames.ts";
@@ -239,10 +238,7 @@ export const wordOf = Effect.fn("KinHolds.wordOf")(function* (input: WordTurn) {
 });
 
 export const holdId = (parts: ReadonlyArray<string | number | null>) =>
-  `hold-${NodeCrypto.createHash("sha256")
-    .update(parts.map((part) => String(part ?? "")).join("\0"))
-    .digest("hex")
-    .slice(0, 24)}`;
+  `hold-${shortHash(parts.map((part) => String(part ?? "")).join("\0"), 24)}`;
 
 /**
  * Sets `recordKey` aside for the company (`forPersonId` null) or one teammate, replacing the live

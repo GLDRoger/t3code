@@ -97,7 +97,7 @@ import * as KinRecords from "./KinRecords.ts";
 import { outlook } from "./moneyAnswers.ts";
 import { moneySummary } from "./moneyViews.ts";
 import { newExpense } from "./ownerMoneyAnswers.ts";
-import { confirm, decline, list as workList, update } from "./ownerWork.ts";
+import { confirm, decline, list as workList, ownerOnly, update } from "./ownerWork.ts";
 import { partnersOwed } from "./partnersOwed.ts";
 import { defineList, PRESETS, presetDefinition } from "./registers.ts";
 import { endOfDay } from "./recordRows.ts";
@@ -370,6 +370,56 @@ const beforeBillTransaction = <A, E, R>(
     });
     return yield* effect.pipe(Effect.provideService(SqlClient.SqlClient, gated));
   });
+
+it.effect.each([
+  "add",
+  "add anyway",
+  "keep entered",
+  "keep read",
+  "dismiss",
+  "read again",
+] as const)("refuses a co-owner demoted before Bills can %s", (save) =>
+  Effect.gen(function* () {
+    const { batchId, second } = yield* billPair(save !== "keep read");
+    const sql = yield* SqlClient.SqlClient;
+    const entered = { ...enteredBill, tax: "2.50", number: "HC-13" };
+    if (save === "add anyway" || save === "keep entered")
+      yield* Bills.keepRead(as(rhea), { orgId, batchId, clientRequestId: "keep-clean" });
+    if (save === "add anyway") yield* keepEntered(second.sha256, entered);
+    const before = yield* billRows;
+    const file = save === "add" ? yield* upload("first.png", "harbor") : undefined;
+    const write = {
+      add: Bills.add(
+        as(meera),
+        { orgId, attachments: file === undefined ? [] : [file], clientRequestId: "new" },
+        TEST_UPLOAD_OWNER,
+      ),
+      "add anyway": Bills.addAnyway(as(meera), {
+        orgId,
+        sha256: second.sha256,
+        clientRequestId: "accept",
+      }),
+      "keep entered": keepEntered(second.sha256, entered),
+      "keep read": Bills.keepRead(as(meera), { orgId, batchId, clientRequestId: "keep-empty" }),
+      dismiss: Bills.dismiss(as(meera), { orgId, sha256: second.sha256 }),
+      "read again": Bills.readAgain(as(meera), { orgId, sha256: second.sha256 }),
+    }[save];
+    const reached = yield* Deferred.make<void>();
+    const resume = yield* Deferred.make<void>();
+    const fiber = yield* beforeBillTransaction(
+      Effect.result<unknown, Effect.Error<typeof write>, Effect.Services<typeof write>>(write),
+      reached,
+      resume,
+    ).pipe(Effect.forkChild);
+    yield* Deferred.await(reached);
+    yield* sql`UPDATE kin_people SET access = 'member' WHERE org_id = ${orgId} AND person_id = ${meera}`;
+    yield* Deferred.succeed(resume, undefined);
+    const outcome = yield* Fiber.join(fiber);
+    assert.strictEqual(outcome._tag, "Failure");
+    if (outcome._tag === "Failure") assert.strictEqual(outcome.failure, ownerOnly);
+    assert.deepStrictEqual(yield* billRows, before);
+  }).pipe(Effect.provide(layer)),
+);
 
 const threeBoxes: ReadonlyArray<BillBox> = [
   [25, 50, 280, 900],

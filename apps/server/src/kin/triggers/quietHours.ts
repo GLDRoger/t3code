@@ -89,6 +89,9 @@ const nextOnDays = (after: number, zone: string, time: string, days: ReadonlyArr
   return undefined;
 };
 
+export const quietEndAfter = (hours: KinQuietHours, zone: string, at: number) =>
+  nextOnDays(at, zone, hours.to, [0, 1, 2, 3, 4, 5, 6]);
+
 /** When the hours next start, strictly after `after`, on their clock. */
 export const hoursStartAfter = (hours: KinWorkHours, zone: string, after: number) =>
   nextOnDays(after, zone, hours.start, hours.days);

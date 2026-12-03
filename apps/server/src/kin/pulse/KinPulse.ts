@@ -21,10 +21,9 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import * as Scheduler from "../../scheduling/Scheduler.ts";
+import { shortHash } from "../shortHash.ts";
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
 import { KinChatService } from "../chat/KinChatService.ts";
@@ -536,9 +535,6 @@ export const read = Effect.fn("KinPulse.read")(function* (input: {
   };
 });
 
-const shortHash = (text: string) =>
-  NodeCrypto.createHash("sha256").update(text).digest("hex").slice(0, 32);
-
 /** What each org's last tick sensed, hashed: the server's own memory, gone on restart. */
 const lastSensed = new Map<KinOrgId, string>();
 const lastFacts = new Map<
@@ -684,7 +680,7 @@ const tellHolders = Effect.fn("KinPulse.tellHolders")(function* (
       return taken.length === 0 ? [] : [{ to, facts: taken }];
     });
     const dedupeKey = `holders:${agentId}:${at}`;
-    const eventId = KinEventId.make(`pulse-${shortHash(`${orgId}\0${dedupeKey}`)}`);
+    const eventId = KinEventId.make(`pulse-${shortHash(`${orgId}\0${dedupeKey}`, 32)}`);
     const queued = yield* queue
       .enqueue(
         yield* decodeEvent({
@@ -919,7 +915,10 @@ export const tick = Effect.fn("KinPulse.tick")(function* (orgId: KinOrgId, at: n
           handledOf(stored.get(fact.key), at, fact) !== null ||
           asideOf(fact, holds, { _tag: "owner" }) !== undefined,
       );
-      const sensedNow = shortHash(`${sensedText}\0${handled.map((fact) => fact.key).join("\n")}`);
+      const sensedNow = shortHash(
+        `${sensedText}\0${handled.map((fact) => fact.key).join("\n")}`,
+        32,
+      );
       const onDeals = yield* promisesOnDeals(orgId, shell);
       const muted = facts.filter((fact) => quiet(fact, shell, onDeals));
       if (muted.length > 0) yield* markQuiet(ctx, muted);
@@ -982,7 +981,7 @@ export const tick = Effect.fn("KinPulse.tick")(function* (orgId: KinOrgId, at: n
         const headStart = PREPARES.has(fact.sense);
         if (headStart && (yield* headStartsToday(fact.actor.agentId)) >= HEAD_STARTS_PER_DAY)
           continue;
-        const eventId = KinEventId.make(`pulse-${shortHash(`${orgId}\0${fact.key}\0${at}`)}`);
+        const eventId = KinEventId.make(`pulse-${shortHash(`${orgId}\0${fact.key}\0${at}`, 32)}`);
         const enqueued = yield* queue
           .enqueue(
             yield* decodeEvent({

@@ -1,11 +1,10 @@
 import type { KinAgentId, KinOrgId, KinPersonId } from "@t3tools/contracts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { accessSql } from "../people/KinAccess.ts";
+import { shortHash } from "../shortHash.ts";
 import { teamAgent } from "./LeadAccess.ts";
 
 // Approvals reach this through KinLevels, so it must not reach the chat service.
@@ -207,10 +206,7 @@ export const setLimit = Effect.fn("KinReach.setLimit")(function* (input: {
   const [count] = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM kin_reach_limits
     WHERE org_id = ${orgId} AND one_kind = ${one.kind} AND one_id = ${one.id}
       AND other_kind = ${other.kind} AND other_id = ${other.id}`;
-  const limitId = `reach-${NodeCrypto.createHash("sha256")
-    .update(`${orgId}:${one.kind}:${one.id}:${other.kind}:${other.id}`)
-    .digest("hex")
-    .slice(0, 24)}-${(count?.n ?? 0) + 1}`;
+  const limitId = `reach-${shortHash(`${orgId}:${one.kind}:${one.id}:${other.kind}:${other.id}`, 24)}-${(count?.n ?? 0) + 1}`;
   const set = yield* sql`INSERT INTO kin_reach_limits (limit_id, org_id, one_kind, one_id,
       other_kind, other_id, set_by_person_id, set_at)
     VALUES (${limitId}, ${orgId}, ${one.kind}, ${one.id}, ${other.kind}, ${other.id},

@@ -1,5 +1,3 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous retry-key hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import {
   type KinAgentId,
   KinChatId,
@@ -12,6 +10,7 @@ import {
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import { CodingAgentCall } from "./keyCall.ts";
+import { shortHash } from "../shortHash.ts";
 import * as Effect from "effect/Effect";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Option from "effect/Option";
@@ -633,10 +632,7 @@ export const tellHolding = Effect.fn("KinAssignNotices.tell")(function* (
     // call posts nothing more, and a task given to them again in that turn still posts.
     const revisions = theirs.map((notice) => `${notice.row.recordId}@${notice.row.rev}`).join(",");
     const messageId = KinMessageId.make(
-      `kin-assign-${NodeCrypto.createHash("sha256")
-        .update(`${turn.wakeupId}:${person}:${revisions}:${body}`)
-        .digest("hex")
-        .slice(0, 32)}`,
+      `kin-assign-${shortHash(`${turn.wakeupId}:${person}:${revisions}:${body}`, 32)}`,
     );
     if (Option.isSome(yield* repo.value.getMessage({ orgId: turn.orgId, messageId }))) {
       told.add(person);

@@ -1,6 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off -- a proposal's id is a hash of what it asks.
-import * as NodeCrypto from "node:crypto";
-
 import {
   KinChatError,
   KinDay,
@@ -20,6 +17,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as KinShell from "../shell/KinShell.ts";
+import { shortHash } from "../shortHash.ts";
 import { ownerLevel } from "../people/KinAccess.ts";
 import { KinRecords, type Writer } from "../work/KinRecords.ts";
 import { dayIn, formatMoney } from "../work/money.ts";
@@ -27,6 +25,7 @@ import { billedParty } from "../work/billTo.ts";
 import { parseFields } from "../work/lists.ts";
 import { rateMoney } from "../work/statements/invoiceCredits.ts";
 import { endOfDay, issuedNumber, ownerZone } from "../work/recordRows.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { recordReceipt, standing } from "./receipts.ts";
 
 const Received = Schema.Struct({
@@ -590,12 +589,7 @@ export const proposeReceipt = Effect.fn("KinReceipts.propose")(function* (input:
     input.request.correct === undefined
       ? snapshot
       : "";
-  const proposalId = `rp_${NodeCrypto.createHash("sha256")
-    .update(
-      `${input.orgId.length}:${input.orgId}${input.agentId}:${input.wakeupId}:${stableStringify(identity)}:${figures}`,
-    )
-    .digest("hex")
-    .slice(0, 16)}`;
+  const proposalId = `rp_${shortHash(`${input.orgId.length}:${input.orgId}${input.agentId}:${input.wakeupId}:${stableStringify(identity)}:${figures}`, 16)}`;
   yield* sql`INSERT INTO kin_receipt_proposals (org_id, proposal_id, agent_id, wakeup_id, chat_id,
       request_json, snapshot_json, proposed_at)
     VALUES (${input.orgId}, ${proposalId}, ${input.agentId}, ${input.wakeupId}, ${input.chatId},
@@ -759,7 +753,7 @@ export const answerReceiptCard = Effect.fn("KinReceipts.answerCard")(function* (
     WHERE p.org_id = ${input.orgId} AND p.widget_id = ${input.widgetId}`;
   if (row === undefined) return undefined;
   if (!(yield* ownerLevel(input.orgId, KinPersonId.make(input.personId))))
-    return yield* refused("Only the owner or a co-owner confirms money received.");
+    return yield* refused(REFUSAL_WORDS.confirmPayment);
   if (input.via === "reaction")
     return yield* refused("Tap Confirm or Cancel on the card to answer a receipt.");
   if (row.state !== "open")

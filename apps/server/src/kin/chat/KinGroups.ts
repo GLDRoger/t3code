@@ -37,6 +37,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
+import { cutText, oneLine } from "../text.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import {
   finishPersonJoin,
@@ -138,11 +139,6 @@ const invalid = (message: string) => new KinChatError({ reason: "invalid_state",
 const CHAT_EVENT_TAGS = ["chat.message", "widget.action", "chat.reaction"] as const;
 const COMPANY_OFF = `${KIN_COMPANY_CHAT_TEAM_ID}:off`;
 const COMPANY_TITLE = "Company chat";
-
-const openingWords = (body: string) => {
-  const line = body.replace(/\s+/g, " ").trim();
-  return line.length <= 80 ? line : `${line.slice(0, 79).trimEnd()}…`;
-};
 
 /** The company chat while it is on, and who answers there by default. */
 export const companyChatOf = Effect.fn("KinGroups.companyChatOf")(function* (orgId: KinOrgId) {
@@ -640,7 +636,7 @@ const make = Effect.gen(function* () {
           chatId: row.toChatId !== null && row.inTarget === 1 ? KinChatId.make(row.toChatId) : null,
           wakeupId: row.wakeupId === null ? null : KinWakeupId.make(row.wakeupId),
           state: row.wakeupId === null ? ("queued" as const) : ("running" as const),
-          asked: openingWords(row.body),
+          asked: cutText(oneLine(row.body), 80, { trimEnd: true }),
           since: DateTime.formatIso(DateTime.makeUnsafe(row.since)),
         })),
       };

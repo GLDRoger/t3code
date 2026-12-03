@@ -1,3 +1,5 @@
+import { REFUSAL_WORDS } from "../refusalWords.ts";
+
 export const CHAT_MODEL_IMAGE_BYTES = 1024 * 1024;
 export const BILL_MODEL_IMAGE_BYTES = 4 * 1024 * 1024;
 
@@ -35,7 +37,7 @@ export type BillPageInput = BillPage & { readonly bytes: Uint8Array };
 const problems = {
   box: "Avalon Flow couldn't cut this page",
   damaged: "Avalon Flow couldn't cut this page",
-  heic: "Avalon Flow can't read this kind of photo: add it as a JPEG or PNG.",
+  heic: REFUSAL_WORDS.unsupportedPhoto,
   photo_pixels: "This photo is too large to cut: take it under 50 megapixels.",
   pdf_pages: "Too many pages to read as bills: split the PDF.",
   time: "Avalon Flow couldn't cut this page",

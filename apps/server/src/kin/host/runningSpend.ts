@@ -1,4 +1,5 @@
 import {
+  formatKinBudgetUnits,
   KinBudgetLimits,
   KinOrgId,
   RunAttemptId,
@@ -33,13 +34,6 @@ export type ReadUsage = (input: {
   readonly rootRunId: RunId | null;
 }) => Effect.Effect<ReadonlyArray<Usage>, never, SqlClient.SqlClient>;
 
-/** As the Budgets screen writes units: "520k", "1.2M". */
-const unitsText = (n: number) =>
-  n >= 1_000_000
-    ? `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`
-    : n >= 1_000
-      ? `${Math.round(n / 1_000)}k`
-      : `${Math.round(n)}`;
 const unitsValue = (text: string) =>
   Number.parseFloat(text) * (text.endsWith("M") ? 1_000_000 : text.endsWith("k") ? 1_000 : 1);
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
@@ -152,7 +146,7 @@ const checkOrg = Effect.fn("KinRunningSpend.checkOrg")(function* (
         ? []
         : yield* read({ threadId: turn.threadId, rootRunId: turn.rootRunId });
     const units = unitsOf(usage);
-    const shown = unitsText(units);
+    const shown = formatKinBudgetUnits(units);
     const turnPrefix = `${prefix}${turn.key}:`;
     const [earlier] =
       units < yardstick * STEPS[0].share

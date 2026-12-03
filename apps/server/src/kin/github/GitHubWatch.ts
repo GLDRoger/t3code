@@ -11,6 +11,10 @@ import {
   type KinPersonId,
   type KinWakeupId,
 } from "@t3tools/contracts";
+import {
+  isRateLimited,
+  retryAtFrom,
+} from "@t3tools/source-control-github/server/GitHubRequestPolicy";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -74,6 +78,7 @@ import {
   claimChecksOffer,
 } from "./headChecks.ts";
 import { HOUR_MS, MINUTE_MS } from "../durations.ts";
+import { iso } from "../dayText.ts";
 
 /**
  * Watches GitHub with the owner's own login: notifications and his own events, both conditional, so
@@ -348,7 +353,6 @@ export const FAILED = new Set([
   "action_required",
   "startup_failure",
 ]);
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const parsed = (text: string) => {
   const at = Date.parse(text);
   return Number.isFinite(at) ? at : 0;
@@ -367,23 +371,19 @@ interface Thread {
   activeAt?: number;
 }
 
-/**
- * GitHub refusing Kin's requests for now (403 or 429, its rate limits), and when it said it takes
- * them again, from its `retry-after` or `x-ratelimit-reset`; undefined for any other answer.
- */
-export const refusedFor = (answer: ApiAnswer, now: number) => {
-  if (answer.status !== 403 && answer.status !== 429) return undefined;
-  const after = Number(answer.headers["retry-after"]);
-  const reset = Number(answer.headers["x-ratelimit-reset"]);
-  return {
-    until:
-      Number.isFinite(after) && after > 0
-        ? now + after * 1000
-        : Number.isFinite(reset) && reset > 0
-          ? reset * 1000
-          : undefined,
-  };
-};
+export const isGitHubRateLimited = (
+  { status, headers, text }: ApiAnswer,
+  errors?: Parameters<typeof isRateLimited>[0]["graphqlErrors"],
+) =>
+  isRateLimited({
+    status,
+    headers,
+    body: text,
+    ...(errors?.length ? { graphqlErrors: errors } : {}),
+  });
+
+export const refusedFor = (answer: ApiAnswer, now: number) =>
+  isGitHubRateLimited(answer) ? { until: retryAtFrom(answer.headers, now) } : undefined;
 
 /** Reads one issue or PR and what is new on it since `since`; `refused` when GitHub refused it. */
 export const readThread = Effect.fn("KinGitHubWatch.snapshot")(function* (

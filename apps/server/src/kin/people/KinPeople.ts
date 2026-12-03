@@ -59,6 +59,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type { AuthenticatedSession } from "../../auth/EnvironmentAuth.ts";
 import { SessionStore } from "../../auth/SessionStore.ts";
 import { sessionUploadOwner } from "../../assets/AttachmentUpload.ts";
+import { iso } from "../dayText.ts";
 import { KinAttachmentStore } from "../chat/KinAttachmentStore.ts";
 import { KinChatService } from "../chat/KinChatService.ts";
 import { KinGroups } from "../chat/KinGroups.ts";
@@ -814,7 +815,7 @@ export const make = Effect.gen(function* () {
                 status: "posted",
                 sentBy: null,
                 clientMessageId: null,
-                createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
+                createdAt: iso(now),
                 editedAt: null,
                 silent: true,
               })

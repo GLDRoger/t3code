@@ -25,6 +25,8 @@ export const layer = Worker.make(
     })),
   ),
   Effect.gen(function* () {
+    const { project } = yield* Resources.deployment;
+    const nativePath = NativeClients.nativeRoutePrefix(project);
     const savings = yield* Cloudflare.D1.QueryDatabase(yield* Resources.Savings);
     const database = yield* Cloudflare.D1.QueryDatabase(yield* Resources.Index);
     const artifacts = yield* Cloudflare.R2.ReadWriteBucket(yield* Resources.Artifacts);
@@ -41,6 +43,7 @@ export const layer = Worker.make(
     });
     const bindings = Effect.gen(function* () {
       return Cache.Bindings.of({
+        project,
         INDEX: yield* database.raw,
         ARTIFACTS: (yield* artifacts.raw) as unknown as ProtocolBindings["ARTIFACTS"],
         GC_BATCH_SIZE: String(Cleanup.batchSize),
@@ -56,6 +59,7 @@ export const layer = Worker.make(
           NativeClients.Bindings,
           Effect.gen(function* () {
             return NativeClients.Bindings.of({
+              project,
               CLIENTS: yield* nativeClients.raw,
               developerKeys: Redacted.value(developerKeys),
               readerKeys: Redacted.value(readerKeys),
@@ -90,7 +94,7 @@ export const layer = Worker.make(
     return {
       fetch: Effect.gen(function* () {
         const request = yield* Cloudflare.Workers.Request;
-        if (new URL(request.url).pathname.startsWith(NativeClients.routePrefix)) {
+        if (new URL(request.url).pathname.startsWith(nativePath)) {
           const native = yield* NativeClients.NativeClients.pipe(Effect.provide(nativeRuntime));
           return HttpServerResponse.fromWeb(yield* native.handle(request));
         }
@@ -106,9 +110,12 @@ export const layer = Worker.make(
       Cloudflare.Workers.RateLimitBinding,
       Cloudflare.Workers.CronEventSourceLive,
       Layer.unwrap(
-        Effect.map(Observability, ({ traces, token }) =>
-          Axiom.Telemetry({ serviceName: "t3-task-cache", traces, token }),
-        ),
+        Effect.gen(function* () {
+          const deployment = yield* Resources.deployment;
+          if (!deployment.tracing) return Layer.empty;
+          const { traces, token } = yield* Observability;
+          return Axiom.Telemetry({ serviceName: deployment.name, traces, token });
+        }),
       ),
     ]),
   ),

@@ -26,6 +26,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
 import * as NodeCrypto from "node:crypto";
 
+import { cutLine, quoteLine } from "../text.ts";
 import type { KinChatService } from "../chat/KinChatService.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
 import { effectiveAudience, turnAsker, turnChat } from "../lead/Audience.ts";
@@ -139,10 +140,6 @@ const encodeOptions = Schema.encodeEffect(OptionsJson);
 const decodeEvent = Schema.decodeUnknownEffect(KinEvent);
 const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
-const oneLine = (text: string, max: number) => {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
-};
 const refuse = (message: string) => new KinChatError({ reason: "invalid_state", message });
 
 const COLUMNS = `q.question_id AS "questionId", q.agent_id AS "agentId",
@@ -359,7 +356,7 @@ export const planAsk = Effect.fn("KinQuestions.planAsk")(function* (input: {
     agentId: input.agentId,
     personId,
     chatId: input.chatId,
-    question: oneLine(input.question, 240),
+    question: cutLine(input.question, 240),
     defaultLabel: label,
     safe,
     untaken,
@@ -442,7 +439,7 @@ export const recordTextQuestion = Effect.fn("KinQuestions.recordText")(function*
   yield* sql`INSERT INTO kin_questions (question_id, org_id, agent_id, person_id, chat_id, kind,
       question, default_label, safe, asked_at, due_at, act_at, state, message_id)
     VALUES (${questionId}, ${input.orgId}, ${input.agentId}, ${personId}, ${input.chatId}, 'text',
-      ${oneLine(input.question, 240)}, NULL, 0, ${input.now}, ${dueAt}, ${dueAt}, 'open',
+      ${cutLine(input.question, 240)}, NULL, 0, ${input.now}, ${dueAt}, ${dueAt}, 'open',
       ${input.messageId ?? null})
     ON CONFLICT (question_id) DO NOTHING`;
   return questionId;
@@ -879,7 +876,7 @@ const sendBack = Effect.fn("KinQuestions.sendBack")(function* (
       chatId: forChatId,
       messageId: KinMessageId.make(`kin-asked-back:${row.questionId}`),
       audience: "chat",
-      body: oneLine(body, 600),
+      body: cutLine(body, 600),
     })
     .pipe(
       Effect.catch((cause) =>
@@ -1163,7 +1160,7 @@ const offerUndo = Effect.fn("KinQuestions.offerUndo")(function* (
       hostPosted: true,
     },
     {
-      question: oneLine(
+      question: cutLine(
         `I took ${answer === null ? "your answer" : `“${answer}”`} from what you wrote, on “${row.question}”.`,
         240,
       ),
@@ -1247,7 +1244,7 @@ export const closeQuestion = Effect.fn("KinQuestions.close")(function* (
       return yield* refuse(notTheirWords(who));
     // The answer is the person's own message, never the asker's words for it, except a redraft's
     // Changes first, which is her tap's status, stored as the tap's.
-    answer = input.redraft === true ? CHANGES_FIRST : oneLine(theirs.body, 200);
+    answer = input.redraft === true ? CHANGES_FIRST : cutLine(theirs.body, 200);
   }
   const neverPosted =
     input.outcome === "withdrawn" &&
@@ -1418,7 +1415,7 @@ export const runAnswered = Effect.fn("KinQuestions.runAnswered")(function* (
   yield* tellAnswerUndone(orgId, row, plan.closedAt, tap.now);
   return {
     title: "Undone",
-    text: oneLine(
+    text: cutLine(
       `“${row.question}” is open again, and ${row.agentName} waits for your answer. What was already done from the first answer stands.`,
       600,
     ),
@@ -1461,7 +1458,7 @@ const withdraw = Effect.fn("KinQuestions.withdraw")(function* (
           chatId: row.forChatId,
           messageId: KinMessageId.make(`kin-asked-closed:${row.questionId}:${closedAt}`),
           audience: "chat",
-          body: oneLine(
+          body: cutLine(
             `“${row.question}” was closed before ${yield* personName(orgId, row.personId)} answered.`,
             600,
           ),
@@ -2022,7 +2019,7 @@ const raise = Effect.fn("KinQuestions.raise")(function* (
           row.agentName,
         );
   const asked = {
-    question: oneLine(`${STILL_OPEN}${row.question}`, 240),
+    question: cutLine(`${STILL_OPEN}${row.question}`, 240),
     // A sent-up draft is raised from its stored payload, Approve still its one of kind yes.
     detail:
       row.draft !== null
@@ -2094,7 +2091,7 @@ const raise = Effect.fn("KinQuestions.raise")(function* (
         chatId: row.forChatId,
         messageId: KinMessageId.make(`kin-asked-again:${row.questionId}`),
         audience: "chat",
-        body: oneLine(
+        body: cutLine(
           `${who} hasn't answered “${row.question}” by its day; Avalon Flow asked ${who} once more.`,
           600,
         ),
@@ -2118,8 +2115,6 @@ const lapsedEventId = (orgId: string, questionId: string) =>
 /** "Mon 16 Nov", on `zone`'s clock. */
 const dayOf = (at: number, zone: string) =>
   formatKinWhen(at, "day", { zone, locale: KIN_TEXT_LOCALE }).replace(/,/g, "");
-const shortQuote = (text: string) => `“${oneLine(text, 80)}”`;
-
 /** What a lapsed question's card says to a client that doesn't read `lapsed`. */
 const lapsedCardText = (who: string, day: string) => `Lapsed on ${day}: ${who} didn't answer.`;
 
@@ -2134,7 +2129,7 @@ const lapsedNotice = (input: {
   readonly unsigned: boolean;
 }) => {
   const what =
-    input.question === null ? "a question asked for this chat" : shortQuote(input.question);
+    input.question === null ? "a question asked for this chat" : quoteLine(input.question);
   return input.unsigned
     ? `${input.who} isn't signed in to Avalon Flow, so ${what}, asked on ${input.asked}, lapsed without an answer.`
     : `${input.who} didn't answer ${what}, asked on ${input.asked}. It has lapsed.`;
@@ -2173,7 +2168,7 @@ const lapseAsked = Effect.fn("KinQuestions.lapseAsked")(function* (
     yield* deps.chat.closeReplaced({
       orgId,
       widgetId: KinWidgetId.make(widgetId),
-      question: oneLine(row.question, 240),
+      question: cutLine(row.question, 240),
       outcome: {
         title: "Lapsed",
         text: lapsedCardText(who, dayOf(now, clock.zone)),

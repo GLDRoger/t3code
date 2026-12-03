@@ -1,7 +1,7 @@
 import * as KinShell from "../shell/KinShell.ts";
+import { typedName } from "./nameMatch.ts";
+import { shortHash } from "../shortHash.ts";
 import { listSectionRefused, sectionOfList, sectionOfRegister } from "../shell/sections.ts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import {
   KinChatError,
   KinCurrency,
@@ -1079,7 +1079,7 @@ const fieldKey = (fields: ReadonlyArray<FieldDef>, named: string) =>
   fields.find(
     (one) =>
       one.key === named ||
-      one.label.toLowerCase() === named.trim().toLowerCase() ||
+      one.label.toLowerCase() === typedName(named) ||
       one.key === keyFor(named),
   )?.key ?? named.trim();
 
@@ -1097,7 +1097,7 @@ export const remindTarget = (
   labels: { readonly dateLabel?: string | undefined; readonly dueLabel?: string | undefined },
   named: string,
 ) => {
-  const word = named.trim().toLowerCase();
+  const word = typedName(named);
   const field = fieldKey(fields, named);
   if (fields.some((one) => one.key === field)) return field;
   if (word === OWN_DATE || word === labels.dateLabel?.trim().toLowerCase()) return OWN_DATE;
@@ -1335,7 +1335,7 @@ export const proposalFor = Effect.fn("KinRegisters.proposalFor")(function* (
 });
 
 const proposalIdFor = (orgId: string, agentId: string, wakeupId: string, json: string) =>
-  `lp_${NodeCrypto.createHash("sha256").update(`${orgId.length}:${orgId}${agentId}:${wakeupId}:${json}`).digest("hex").slice(0, 16)}`;
+  `lp_${shortHash(`${orgId.length}:${orgId}${agentId}:${wakeupId}:${json}`, 16)}`;
 
 /** Records a lead's proposal in the chat its turn answers. The same one twice is one proposal. */
 export const propose = Effect.fn("KinRegisters.propose")(function* (input: {
@@ -1744,6 +1744,7 @@ export const presetList = Effect.fn("KinRegisters.presetList")(function* (
   orgId: KinOrgId,
   id: PresetId,
   now: number,
+  admit: Effect.Effect<void, KinChatError, SqlClient.SqlClient> = Effect.void,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const existing = yield* listDef(orgId, id);
@@ -1751,6 +1752,7 @@ export const presetList = Effect.fn("KinRegisters.presetList")(function* (
   // One transaction, so a country saved meanwhile either rewrites this list or comes after it.
   return yield* sql.withTransaction(
     Effect.gen(function* () {
+      yield* admit;
       const proposal = yield* proposalFor(orgId, { template: id });
       yield* defineList(orgId, proposal, now).pipe(
         // Two first quotes at once: the other made it, which is the same list.

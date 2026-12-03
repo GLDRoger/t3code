@@ -35,6 +35,7 @@ import { recipeLabelled, undoRecipe as undoLabelled } from "./recipeLabels.ts";
 import { REFERENCE_CAPS } from "./references.ts";
 import { KinWorkspace } from "./workspace.ts";
 import { TurnEvent } from "../lead/eventIds.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 
 /**
  * `kin_recipes`, `kin_issue`, `kin_recipe_undo`, `kin_receipt`, and `kin_document`: a recipe's
@@ -282,10 +283,7 @@ export const stillAdmitted = (lead: Lead, tool: string, args: unknown) =>
 export const make = leadTool("KinDocuments.make", (lead, input: DocumentInput) =>
   Effect.gen(function* () {
     yield* admitted(lead, "kin_document", input);
-    if (yield* isOrgPaused(lead.orgId))
-      return yield* denied(
-        "Avalon Flow is paused by the owner, so nothing new is made until they resume it.",
-      );
+    if (yield* isOrgPaused(lead.orgId)) return yield* denied(REFUSAL_WORDS.paused);
     const requester = yield* requesterOf(lead, input.sourceEventId);
     const quoted = input.from === undefined ? undefined : yield* fromQuote(lead, input, requester);
     const entry = quoted?.entry ?? input.entry;
@@ -555,10 +553,7 @@ const RECEIPT_NO_CARD_NEXT =
 export const receipt = leadTool("KinDocuments.receipt", (lead, input: typeof ReceiptInput.Type) =>
   Effect.gen(function* () {
     yield* admitted(lead, "kin_receipt", input);
-    if (yield* isOrgPaused(lead.orgId))
-      return yield* denied(
-        "Avalon Flow is paused by the owner, so nothing new is made until they resume it.",
-      );
+    if (yield* isOrgPaused(lead.orgId)) return yield* denied(REFUSAL_WORDS.paused);
     const requester = yield* requesterOf(lead, input.sourceEventId);
     let request: ReceiptRequest;
     if (input.proposal !== undefined)

@@ -18,6 +18,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { nextScheduledRunAt } from "../../scheduledTasks/Schedule.ts";
 import { type KinSchedule, listScheduleStates, readSchedule } from "../triggers/kinSchedules.ts";
 import { pauseTriggers } from "../triggers/KinTriggerStore.ts";
+import { iso } from "../dayText.ts";
 
 export const scheduledTaskTriggerId = (itemId: string) => KinTriggerId.make(`schedule:${itemId}`);
 
@@ -48,7 +49,6 @@ export const readScheduledTask = (sql: SqlClient.SqlClient, orgId: KinOrgId, ite
   );
 
 const decodeCard = Schema.decodeUnknownEffect(KinScheduledTaskCard);
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 
 const isScheduledTaskAction = (actionId: string): actionId is KinScheduledTaskCardAction =>

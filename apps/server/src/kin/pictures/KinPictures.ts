@@ -28,6 +28,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { KinChatService } from "../chat/KinChatService.ts";
+import { shortHash } from "../shortHash.ts";
 import { KinIdentity, type PersonIdentity } from "../chat/KinIdentity.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { KinConnectionSecrets } from "../connections/ConnectionSecrets.ts";
@@ -408,7 +409,7 @@ const make = Effect.fn("KinPictures.make")(function* (vendor: KinImageVendor) {
       const countId =
         request.retryKey === undefined
           ? `pic_${NodeCrypto.randomBytes(10).toString("hex")}`
-          : `pic_${NodeCrypto.createHash("sha256").update(request.retryKey).digest("hex").slice(0, 20)}`;
+          : `pic_${shortHash(request.retryKey, 20)}`;
       const [earlier] = yield* sql<{
         agentId: string;
         personId: string | null;

@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import {
   KIN_CHOICE_CARD_ACTION,
   KIN_CHOICE_CARD_TTL_MS,
@@ -156,12 +157,7 @@ export const choiceCardState = (input: AskInput): KinChoiceCardState => {
   const note = kinChoiceActionNote(options);
   const own = input.detail === undefined || input.detail.trim() === "" ? null : input.detail;
   const room = detailRoom(options);
-  const detail =
-    note === ""
-      ? own
-      : own === null
-        ? note
-        : `${own.length <= room ? own : `${own.slice(0, room - 1)}…`}\n\n${note}`;
+  const detail = note === "" ? own : own === null ? note : `${cutText(own, room)}\n\n${note}`;
   return {
     question: input.question,
     detail,

@@ -1,19 +1,15 @@
 import type { KinOrgId } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { DAY_MS } from "../../durations.ts";
 import { dayIn } from "../money.ts";
 import { endOfDay, startOfDay } from "../recordRows.ts";
 import { confirmedCoverage, shortDay, type BankCoverage } from "./bankKnown.ts";
 import { last4 } from "./bankList.ts";
 import { companyAlertMailbox, list, liveHeldMail } from "./bankSenderRows.ts";
+import { daysBetween } from "../../dayText.ts";
 
-const epoch = (day: string) => Date.parse(`${day}T00:00:00Z`);
-export const checkDay = (day: string, offset: number) =>
-  DateTime.formatIsoDate(DateTime.makeUnsafe(epoch(day) + offset * DAY_MS));
-export const dayGap = (from: string, to: string) => (epoch(to) - epoch(from)) / DAY_MS;
+export { addDays as checkDay, daysBetween as dayGap } from "../../dayText.ts";
 export const niceRange = (from: string, through: string) =>
   `${shortDay(from)} to ${shortDay(through)}`;
 
@@ -36,7 +32,7 @@ const mergeSpans = (spans: ReadonlyArray<BankCoverage>) => {
     (a, b) => a.from.localeCompare(b.from) || a.through.localeCompare(b.through),
   )) {
     const previous = runs.at(-1);
-    if (previous === undefined || dayGap(previous.through, span.from) > 1) runs.push(span);
+    if (previous === undefined || daysBetween(previous.through, span.from) > 1) runs.push(span);
     else if (span.through > previous.through)
       runs[runs.length - 1] = { ...previous, through: span.through };
   }

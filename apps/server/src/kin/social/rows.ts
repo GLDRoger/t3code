@@ -16,6 +16,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { withArticle } from "../article.ts";
+import { shortHash } from "../shortHash.ts";
 import type { TextClock } from "../work/companyProfile.ts";
 
 /** What each platform takes, checked before a post reaches a card. Conservative on purpose. */
@@ -329,16 +330,14 @@ export const newId = (prefix: string) => `${prefix}${NodeCrypto.randomBytes(10).
 export const digestOf = (
   posts: ReadonlyArray<Pick<PostRow, "postId" | "accountId" | "caption" | "mediaJson" | "atMs">>,
 ) =>
-  NodeCrypto.createHash("sha256")
-    .update(
-      JSON.stringify(
-        [...posts]
-          .sort((a, b) => (a.postId < b.postId ? -1 : 1))
-          .map((post) => [post.postId, post.accountId, post.caption, post.mediaJson, post.atMs]),
-      ),
-    )
-    .digest("hex")
-    .slice(0, 32);
+  shortHash(
+    JSON.stringify(
+      [...posts]
+        .sort((a, b) => (a.postId < b.postId ? -1 : 1))
+        .map((post) => [post.postId, post.accountId, post.caption, post.mediaJson, post.atMs]),
+    ),
+    32,
+  );
 
 /** The same for every attempt at one confirmed post; a new Confirm is a new key. */
 export const idempotencyKey = (post: Pick<PostRow, "postId" | "digest">) =>

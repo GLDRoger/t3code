@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import { STORED_UPDATE_PREFIX } from "../reply/turnVoice.ts";
 import { filesSwitch } from "../files/switch.ts";
 import { ACTIVE_RUN_STATUSES } from "../../orchestration-v2/ThreadManagementService.ts";
@@ -66,6 +67,7 @@ import { dismissedArrivalSql } from "./arrivalNotes.ts";
 import { keySentSql } from "./keySent.ts";
 import { chatShared, readableBy, readableFrom, recordJoin } from "./sharing.ts";
 import { accessSql } from "../people/KinAccess.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 import * as SqlSchema from "effect/sql/SqlSchema";
@@ -540,7 +542,7 @@ const excerptOf = (about: {
     .slice(0, EXCERPT_LINES)
     .join("\n");
   if (lines === "") return undefined;
-  return lines.length <= EXCERPT_CHARS ? lines : `${lines.slice(0, EXCERPT_CHARS - 1).trimEnd()}…`;
+  return cutText(lines, EXCERPT_CHARS, { trimEnd: true });
 };
 const withoutNoQuestion = ({
   question,
@@ -2740,7 +2742,7 @@ const make = Effect.gen(function* () {
             if (Option.isNone(updated))
               return yield* new KinChatError({
                 reason: "widget_changed",
-                message: "This card changed or was answered. Look at it again.",
+                message: REFUSAL_WORDS.cardChanged,
               });
             return updated.value;
           }),

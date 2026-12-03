@@ -11,6 +11,18 @@ import { claude } from "./claude.ts";
 
 const Runner = ClaudeAdapterV2.ClaudeAgentSdkQueryRunner;
 
+export const captureLeadingBlock = (
+  input: ClaudeAdapterV2.ClaudeAgentSdkQueryOpenInput | undefined,
+) => {
+  const map = input?.makePromptMapper?.();
+  if (map === undefined) return undefined;
+  const { content } = map(
+    ClaudeAdapterV2.makeClaudeUserMessage({ text: "Fixture prompt." }),
+  ).message;
+  const first = typeof content === "string" ? undefined : content[0];
+  return first?.type === "text" ? first : undefined;
+};
+
 export const captureClaudeOptions = (
   { thread, cwd, model, environment }: Parameters<ProviderFake["open"]>[0],
   toolLookup = true,
@@ -52,11 +64,12 @@ export const captureClaudeOptions = (
               method: "initialize",
               cause: { _tag: "ClaudeQueryStartupExitError", cause: "Session ID already in use" },
             });
+          const map = input.makePromptMapper?.();
           const dead = Effect.die("unused SDK method");
           return {
             offer: (message, queued) =>
               Effect.sync(() => {
-                offered.push(message);
+                offered.push(map === undefined ? message : map(message));
                 queued?.();
               }),
             messages: Stream.empty,
@@ -102,7 +115,7 @@ export const captureClaudeOptions = (
     return {
       original,
       options: input.options,
-      leadingCacheBlock: input.leadingCacheBlock,
+      leadingCacheBlock: captureLeadingBlock(input),
       opened,
       offered,
     };

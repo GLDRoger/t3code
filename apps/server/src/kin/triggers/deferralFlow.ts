@@ -20,6 +20,8 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { isSqlError } from "effect/sql/SqlError";
 
+import { triggerBackoffMs } from "../durations.ts";
+import { GIVE_UP_MS } from "../handler/stale.ts";
 import { PersistenceDecodeError, toPersistenceSqlError } from "../../persistence/Errors.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as Chat from "../chat/KinChatService.ts";
@@ -101,9 +103,6 @@ const isPermanent = (error: unknown) => {
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const START_LATE_MS = 30 * 60_000;
 const SWEEP_EVERY_MS = 60_000;
-const RETRY_FIRST_MS = 60_000;
-const RETRY_MAX_MS = 15 * 60_000;
-const GIVE_UP_MS = 24 * 60 * 60 * 1000;
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -492,7 +491,7 @@ const make = Effect.gen(function* () {
                     },
                   );
                   if (!consume) {
-                    const delay = Math.min(RETRY_MAX_MS, RETRY_FIRST_MS * 2 ** (failures - 1));
+                    const delay = triggerBackoffMs(failures);
                     orgRetries.set(fire.fireId, { notBefore: now + delay, failures });
                     return;
                   }

@@ -1,7 +1,6 @@
 import type { MailAuthResults } from "../../connections/MailProvider.ts";
+import { shortHash } from "../../shortHash.ts";
 import { normalizeAddress } from "../../connections/MailSignals.ts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import { type KinOrgId, KinPersonId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -105,15 +104,13 @@ export interface AlertTally {
   readonly rejected: number;
 }
 
-const hash = (text: string) =>
-  NodeCrypto.createHash("sha256").update(text).digest("hex").slice(0, 32);
-
 /** One mail in one mailbox: by its `Message-ID`, else by where and when it arrived. */
 const alertIdOf = (connectionId: string, threadId: string, message: AlertMessage) =>
-  hash(
+  shortHash(
     message.messageId === null
       ? `${connectionId}\0${threadId}\0${message.date ?? ""}\0${message.subject}`
       : `${connectionId}\0${message.messageId}`,
+    32,
   );
 
 /** A reversal quotes its debit's reference, so the way the money moved is part of the key. */

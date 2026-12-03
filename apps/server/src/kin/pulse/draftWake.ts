@@ -1,5 +1,3 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous event-id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import {
   formatKinWhen,
   isKinSalesDomain,
@@ -21,6 +19,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 
 import { KinChatService } from "../chat/KinChatService.ts";
+import { shortHash } from "../shortHash.ts";
 import { personConnections, proposalWaits } from "../connections/ConnectionRows.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
 import { CHIEF_OF_STAFF_DOMAIN, liveLead } from "../lead/orgLeads.ts";
@@ -75,8 +74,6 @@ const senseOf = (factKey: string) => factKey.split(":")[0] ?? "";
 /** A mail sent for an entry this recently is its follow-up still: no other is drafted. */
 const SENT_WITHIN_MS = 3 * DAY_MS;
 const decodeEvent = Schema.decodeUnknownEffect(KinEvent);
-const shortHash = (text: string) =>
-  NodeCrypto.createHash("sha256").update(text).digest("hex").slice(0, 24);
 
 /** A follow-up to a client is drafted as mail or call notes; any other task, as a doc. */
 type DraftPath = "mail" | "doc";
@@ -573,7 +570,7 @@ export const draftWakes = Effect.fn("KinPulse.draftWakes")(function* (input: {
       if (drafter === undefined) continue;
       const { agentId, chatId } = drafter;
       const dedupeKey = `${draftParty(personId)}:${taskSlot(recordId)}:${day}:${agentId}`;
-      const eventId = KinEventId.make(`pulse-${shortHash(`${orgId}\0${dedupeKey}\0${at}`)}`);
+      const eventId = KinEventId.make(`pulse-${shortHash(`${orgId}\0${dedupeKey}\0${at}`, 24)}`);
       // The day's window is charged only for a wake that is queued: counted and taken at once.
       if (!(yield* reserve(orgId, personId, recordId, day, eventId, at))) {
         if (yield* windowFull(orgId, personId, day)) break;

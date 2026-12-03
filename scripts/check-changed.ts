@@ -41,8 +41,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 import { vitePlusCommand } from "./check-changed-command.ts";
-import { MIGRATIONS, SHIPPING_BRANCH, kinBranchChecks } from "./kin-branch-checks.ts";
-import { modelsFor, modelsToReconfirm, splitSkippedModels } from "./kin-model.ts";
+import { kinChangedChecks } from "./check-changed.kin.ts";
 
 const GiB = 1024 ** 3;
 
@@ -193,8 +192,8 @@ export const comparisonBase = Effect.fn("checkChanged.comparisonBase")(function*
   const candidates = Option.isSome(explicitRef)
     ? [{ ref: explicitRef.value, rev: explicitRef.value }]
     : (yield* gitLines(root, ["remote"])).map((name) => ({
-        ref: name + "/" + SHIPPING_BRANCH,
-        rev: "refs/remotes/" + name + "/" + SHIPPING_BRANCH,
+        ref: name + "/main",
+        rev: "refs/remotes/" + name + "/main",
       }));
   let closest: { ref: string; base: string; ahead: number } | undefined;
   for (const { ref, rev } of candidates) {
@@ -217,8 +216,6 @@ export const comparisonBase = Effect.fn("checkChanged.comparisonBase")(function*
 
 // CI's lint and knip also read Astro components' frontmatter.
 const CODE = /\.(?:[cm]?[jt]sx?|astro)$/;
-const KIN_WIRE =
-  /^(apps\/server\/src\/kin\/|packages\/contracts\/src\/kin|packages\/client-runtime\/src\/kin\/)/;
 const TEST = /\.test\.[cm]?[jt]sx?$/;
 const TEST_HELPER = /\.(?:testkit|fixture)\.ts$|(?:^|\/)(?:test|testing|__fixtures__)\//;
 // CI runs the .github/scripts tests with `node --test`; vitest passes a failing node:test file.
@@ -247,35 +244,10 @@ const override = Effect.fn("checkChanged.override")(function* (
   return value;
 });
 
-const KIN_MIGRATIONS = /^apps\/server\/src\/kin\/persistence\/(migrations\/|KinMigrations\.ts$)/;
-const AGENT_TOOL_INPUTS =
-  /^(apps\/server\/src\/(kin\/|mcp\/|peer\/RemoteDelegation\.ts$)|packages\/(contracts|shared)\/src\/)/;
-
-export const crossFileTests = (files: ReadonlyArray<string>) => {
-  const tests: string[] = [];
-  if (files.includes("docs/user/t3-connect-troubleshooting.md"))
-    tests.push("apps/server/src/cloud/ConnectReachability.test.ts");
-  if (files.some((file) => /^(apps\/mobile|packages\/client-runtime)\/src\//.test(file)))
-    tests.push(
-      "apps/mobile/src/features/chats/contract/mcpAppWebView.kin-contract.test.ts",
-      "apps/mobile/src/features/chats/widgets/kinVisualMessage.test.ts",
-    );
-  if (files.some((file) => KIN_MIGRATIONS.test(file)))
-    tests.push("apps/server/src/kin/people/leaver.test.ts");
-  // The wire list also uses shared schemas and the T3 tools that Kin exposes.
-  if (
-    files.some(
-      (file) =>
-        file === "apps/server/src/kin/mcp/agentContextBudget.json" ||
-        (AGENT_TOOL_INPUTS.test(file) && CODE.test(file) && !TEST.test(file)),
-    )
-  )
-    tests.push(
-      "apps/server/src/kin/lead/deferredTools.test.ts",
-      "apps/server/src/kin/mcp/layer.test.ts",
-    );
-  return tests;
-};
+export const crossFileTests = (files: ReadonlyArray<string>) =>
+  files.includes("docs/user/t3-connect-troubleshooting.md")
+    ? ["apps/server/src/cloud/ConnectReachability.test.ts"]
+    : [];
 
 const testHelperImporters = Effect.fn("checkChanged.testHelperImporters")(function* (
   root: string,
@@ -387,7 +359,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   const inputKey = Effect.gen(function* () {
     const hash = NodeCrypto.createHash("sha256");
     // CI changes test behavior (vite.config.ts rejects .only under CI).
-    // The ref's tip too: Kin's branch checks read what landed there since the merge base.
+    // The ref's tip too: branch checks read what landed there since the merge base.
     hash.update(`${process.version}\0${base}\0${tip}\0${ci}\0`);
     hash.update(
       yield* git(root, [
@@ -436,6 +408,31 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   const packages = readWorkspace();
   const { affected, outputs } = decide(files, packages, false);
 
+  // Output is piped, so keep the colors a terminal would get.
+  const env = process.stdout.isTTY ? { FORCE_COLOR: "1" } : {};
+  const vp = (args: ReadonlyArray<string>, cwd = root) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const [command, commandArgs] = vitePlusCommand(args, platform);
+        const handle = yield* spawner.spawn(
+          ChildProcess.make(command, commandArgs, {
+            cwd,
+            env,
+            extendEnv: true,
+            forceKillAfter: "5 seconds",
+          }),
+        );
+        const [output, exitCode] = yield* Effect.all(
+          [Stream.mkString(Stream.decodeText(handle.all)), handle.exitCode],
+          { concurrency: 2 },
+        );
+        return { ok: exitCode === 0, output };
+      }),
+    ).pipe(Effect.catch((error) => Effect.succeed({ ok: false, output: error.message })));
+
+  const command = (name: string, args: ReadonlyArray<string>) => ({ name, run: vp(args) });
+  const extra = yield* kinChangedChecks(root, ref, files, CODE, TEST, command);
+
   // Changed test files, and the test files beside a changed source file
   // (foo.ts -> foo.test.ts, foo.browser.test.tsx). Vitest's import-graph
   // `related` reaches most of a package: one leaf server file pulled in 252 of
@@ -454,26 +451,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   for (const test of crossFileTests(files)) tests.add(test);
   // It reads files other than the ones beside it, so no changed file selects it.
   if (affected.includes("t3")) tests.add("apps/server/src/provider/AgentContextBudget.test.ts");
-  // Kin's wire budget reads the whole read path, so any Kin server, contract or client file moves it.
-  if (files.some((file) => KIN_WIRE.test(file)))
-    tests.add("apps/server/src/kin/wireBudget.test.ts");
-  // Each reads all of Kin (amount queries; routes, screens and agent tools), so nothing beside selects it.
-  if (files.some((file) => KIN_WIRE.test(file) || /^apps\/(web|mobile)\/src\/.*kin/i.test(file))) {
-    tests.add("apps/server/src/kin/work/counted.test.ts");
-    tests.add("apps/server/src/kin/featureMap/featureMap.test.ts");
-  }
-  // It checks every Kin case's mocks and headings against Kin's tools and prompt, so either moves it.
-  if (
-    files.some(
-      (file) => KIN_WIRE.test(file) || /^evals\/mcp-tool-use\/cases\/kin[^/]*\.ndjson$/.test(file),
-    )
-  )
-    tests.add("evals/mcp-tool-use/kin-checks.test.ts");
-  // It checks REVIEWED_RUNNER against the runner's files, so any of them moves it.
-  if (files.some((file) => /^evals\/mcp-tool-use\/[^/]+\.(ts|txt)$/.test(file) && !TEST.test(file)))
-    tests.add("evals/mcp-tool-use/changed/surface.test.ts");
-  // `modelsFor`, which says which Kin model a change checks, is tested there.
-  if (files.includes("scripts/kin-model.ts")) tests.add("scripts/check-changed.test.ts");
+  for (const test of extra.tests) tests.add(test);
   const { vitestTests, nodeTests } = splitTests(tests);
 
   // React Compiler coverage compiles every client source file, so run only the
@@ -530,28 +508,6 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
       path.basename(file) === "package.json",
   );
 
-  // Output is piped, so keep the colors a terminal would get.
-  const env = process.stdout.isTTY ? { FORCE_COLOR: "1" } : {};
-  const vp = (args: ReadonlyArray<string>, cwd = root) =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const [command, commandArgs] = vitePlusCommand(args, platform);
-        const handle = yield* spawner.spawn(
-          ChildProcess.make(command, commandArgs, {
-            cwd,
-            env,
-            extendEnv: true,
-            forceKillAfter: "5 seconds",
-          }),
-        );
-        const [output, exitCode] = yield* Effect.all(
-          [Stream.mkString(Stream.decodeText(handle.all)), handle.exitCode],
-          { concurrency: 2 },
-        );
-        return { ok: exitCode === 0, output };
-      }),
-    ).pipe(Effect.catch((error) => Effect.succeed({ ok: false, output: error.message })));
-
   // Resolve without the lockfile in a temp copy to preserve the working tree and lockfile.
   // Copy mobile modules too: they are file: dependencies, not workspace packages.
   // Cached registry metadata limits this to patches stranded by local changes, not registry drift.
@@ -597,42 +553,10 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   ].filter((dir) => files.some((file) => file.startsWith(`${dir}/`)));
   const filters = (names: ReadonlyArray<string>) => names.flatMap((name) => ["--filter", name]);
   const typecheckWorkers = Math.min(concurrency, affected.length);
-  const command = (name: string, args: ReadonlyArray<string>) => ({ name, run: vp(args) });
   const compilerFiles = compilerApps.reduce((count, app) => count + app.names.length, 0);
 
-  // Kin's merge-survival, migration-number, instructions-version, shared-copy, branding and
-  // People-change checks.
-  const kinBranch = (yield* fs.exists(inRoot(MIGRATIONS)))
-    ? [
-        {
-          name: "kin branch",
-          run: kinBranchChecks(root, ref, 14).pipe(
-            Effect.map(({ problems, notes }) => ({
-              ok: problems.length === 0,
-              output: [...notes, ...problems].join("\n"),
-            })),
-            Effect.provideService(FileSystem.FileSystem, fs),
-            Effect.provideService(Path.Path, path),
-            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-            Effect.catch((message) => Effect.succeed({ ok: false, output: String(message) })),
-          ),
-        },
-      ]
-    : [];
-
-  // Kin's TLA+ models, each only when a file it stands for changed; skipped without Java.
-  // CHECK_CHANGED_SKIP_MODELS names models a local run leaves to the end of a stack; CI never sets it.
-  const { run: modelsToRun, skipped } = splitSkippedModels(
-    modelsFor(files),
-    Option.getOrElse(yield* Config.option(Config.String("CHECK_CHANGED_SKIP_MODELS")), () => ""),
-  );
-  const kinModels = modelsToRun.map((name) =>
-    command(`kin model ${name}`, ["exec", "node", "scripts/kin-model.ts", name, "--if-java"]),
-  );
-
-  const steps: Array<Step<never>> = [
-    ...kinBranch,
-    ...kinModels,
+  const steps = [
+    ...extra.steps,
     ...(runPatchCheck ? [{ name: "unused patches", run: checkPatches }] : []),
     ...(present.length > 0
       ? [command("format", ["fmt", "--check", "--no-error-on-unmatched-pattern", ...present])]
@@ -724,15 +648,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   if (ciOnly.length > 0) summary.push(`  CI also runs: ${ciOnly.join(", ")}`);
   if (!runPatchCheck) summary.push("  unused patch check skipped: no dependency files changed");
   if (!runKnip) summary.push("  knip skipped: no code or manifest changed");
-  if (skipped.length > 0)
-    summary.push(
-      `  kin model ${skipped.join(", ")}: NOT RUN (CHECK_CHANGED_SKIP_MODELS); run it before the stack lands its last change`,
-    );
-  const reconfirm = modelsToReconfirm(files);
-  if (reconfirm.length > 0)
-    summary.push(
-      `  kin model ${reconfirm.join(", ")}: covered code changed, the model didn't; re-confirm it against the change (verification/kin/<name>/README.md)`,
-    );
+  summary.push(...extra.notes);
   yield* Console.log(`\n${summary.join("\n")}`);
 
   if (results.some((result) => result.outcome !== "pass")) return false;
@@ -740,7 +656,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     yield* Console.log("  pass not cached: files changed during the run");
     return true;
   }
-  if (skipped.length > 0) {
+  if (!extra.cacheable) {
     yield* Console.log("  pass not cached: a model was skipped");
     return true;
   }
