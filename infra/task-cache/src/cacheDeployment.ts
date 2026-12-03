@@ -8,6 +8,7 @@ export const upstreamCache = {
   stateStore: undefined,
   registry: "t3-task-cache",
   adopt: true,
+  pullRequestsWrite: true,
   tracing: true,
 } as const;
 
@@ -21,6 +22,8 @@ export const avalonCache = {
   stateStore: "avalon-flow-cache-state",
   registry: "avalon-flow-task-cache",
   adopt: false,
+  // Matches the scope row: only pushes to main may write.
+  pullRequestsWrite: false,
   tracing: false,
 } as const;
 
@@ -66,7 +69,9 @@ export function ciCacheMode(env: NodeJS.ProcessEnv, endpoint: unknown) {
   if (env.GITHUB_EVENT_NAME === "pull_request") {
     if (env.T3_TASK_CACHE_HEAD_REPOSITORY?.toLowerCase() !== deployment.repository.toLowerCase())
       return;
-    return env.GITHUB_BASE_REF === deployment.branch ? "read-write" : "read";
+    return deployment.pullRequestsWrite && env.GITHUB_BASE_REF === deployment.branch
+      ? "read-write"
+      : "read";
   }
   return env.GITHUB_EVENT_NAME === "push" && env.GITHUB_REF === `refs/heads/${deployment.branch}`
     ? "read-write"
