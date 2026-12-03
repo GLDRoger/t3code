@@ -944,7 +944,21 @@ describe("KinBudget provider plan notices", () => {
           ],
           [
             "stale",
-            { ...planSnapshot, usageLimits: { ...planReading, checkedAt: "2026-12-04T11:29:59Z" } },
+            {
+              ...planSnapshot,
+              usageLimits: { ...planReading, checkedAt: "2026-12-04T11:29:59.999Z" },
+            },
+          ],
+          [
+            "stale-fingerprint",
+            {
+              ...planSnapshot,
+              usageLimits: {
+                ...planReading,
+                checkedAt: "2026-12-04T11:29:59.999Z",
+                credentialFingerprint: "fixture-credential-fingerprint",
+              },
+            },
           ],
           [
             "identity",
@@ -1007,6 +1021,7 @@ describe("KinBudget provider plan notices", () => {
           ...planSnapshot,
           usageLimits: {
             ...planReading,
+            checkedAt: "2026-12-04T11:30:00.000Z",
             windows: [
               { ...window, kind: "monthly", usedPercent: 88.7, modelIds: [planRoute.model] },
             ],
