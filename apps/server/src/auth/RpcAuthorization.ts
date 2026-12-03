@@ -1,6 +1,5 @@
 import {
   CLIENT_GUARDED_RPC_SCOPES,
-  AuthKinChatScope,
   sessionGrantsScope,
   type DeviceListInput,
   clientRpcRequiredScopes,
@@ -40,7 +39,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Layer from "effect/Layer";
 import type * as RpcGroup from "effect/rpc/RpcGroup";
-import { chatOnlyMayCall, isChatOnly } from "./chatOnlyConfig.ts";
+import { chatOnlyRpcDecision } from "./chatOnlyConfig.ts";
 import { isProviderSignOutPrompt } from "../orchestration-v2/CommandPolicy.ts";
 
 type WsRpcMethod = RpcGroup.Rpcs<typeof WsRpcGroup>["_tag"];
@@ -378,11 +377,9 @@ export const authorizeRpc = (
   payload: unknown,
 ) => {
   const coarse = requiredScopeForRpcMethod(method);
-  if (scopes.every((scope) => scope === AuthKinChatScope) && coarse !== AuthKinChatScope) {
-    return isChatOnly(scopes) && chatOnlyMayCall(method, payload)
-      ? Effect.void
-      : Effect.fail(rpcAuthorizationError(coarse));
-  }
+  const decision = chatOnlyRpcDecision(scopes, coarse, method, payload);
+  if (decision !== undefined)
+    return decision ? Effect.void : Effect.fail(rpcAuthorizationError(coarse));
   const missing = requiredScopesForRpcCall(method, payload).find(
     (scope) => !sessionGrantsScope({ authenticated: true, permissions: scopes }, scope),
   );
