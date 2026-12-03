@@ -2529,7 +2529,7 @@
   "c8bb98458a26ec17": "Connect to a server that runs Avalon Flow to see your chats.",
   "867c7cce0a0da6e1": "That doesn't look like a join link. Paste the whole link your team sent you.",
   "e3c238346b7042ce": "There is more than one link here. Paste just the join link.",
-  "05e4a0aac1adedca": "Ask your team for a join link that starts with https://.",
+  "68e6cd40ceef9501": "이 링크는 http://로 시작하므로 안전하게 로그인할 수 없습니다. 링크를 보낸 사람에게 https://로 시작하는 링크를 요청하세요.",
   "d6e5cb9a66442905": "This environment is already saved. The existing connection was not replaced.",
   "800bba8f31876b6c": "Open the join link in a different browser instead.",
   "143c82fd7fe6a788": "Remove it in Settings → Environments to join with this link.",
@@ -12066,5 +12066,6 @@
   "0ee67c40e79362f8": "작업 폴더를 찾을 수 없음",
   "2df76011417604dd": "이 대화는 빈 폴더에서 계속됩니다. 대화 기록은 여기에 남습니다.",
   "9ed416604a3e6a5f": "대화 기록은 유지됩니다. 파일은 현재 폴더에 남습니다.",
-  "6837963e9a802a65": "현재 폴더"
+  "6837963e9a802a65": "현재 폴더",
+  "c406c37af4f11a8f": "이 링크는 http://로 시작하므로 거부됩니다. https://로 시작하는 주소에서 Avalon Flow를 열고 링크를 만드세요."
 }

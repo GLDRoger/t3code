@@ -2464,7 +2464,7 @@
   "c8bb98458a26ec17": "Connect to a server that runs Avalon Flow to see your chats.",
   "867c7cce0a0da6e1": "That doesn't look like a join link. Paste the whole link your team sent you.",
   "e3c238346b7042ce": "There is more than one link here. Paste just the join link.",
-  "05e4a0aac1adedca": "Ask your team for a join link that starts with https://.",
+  "68e6cd40ceef9501": "此链接以 http:// 开头，无法安全登录。请让发送者提供一个以 https:// 开头的链接。",
   "d6e5cb9a66442905": "This environment is already saved. The existing connection was not replaced.",
   "800bba8f31876b6c": "Open the join link in a different browser instead.",
   "143c82fd7fe6a788": "Remove it in Settings → Environments to join with this link.",
@@ -20838,5 +20838,8 @@
         "v": "v"
       }
     }
-  ]
+  ],
+  "c406c37af4f11a8f": "此链接以 http:// 开头，将被拒绝。请用以 https:// 开头的地址打开 Avalon Flow，再创建链接。",
+  "e56184b482c4f5d6": "将团队的邀请链接粘贴到「主机」字段中，配对码留空。",
+  "08596bbe4247c667": "无法打开此邀请链接"
 }

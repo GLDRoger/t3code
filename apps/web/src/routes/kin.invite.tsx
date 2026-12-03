@@ -1,14 +1,19 @@
 import { KIN_JOIN_DEVICE_LIMIT_TITLE } from "@t3tools/client-runtime/kin/kinInviteOnboarding";
-import { kinJoinOffersApp } from "@t3tools/client-runtime/kin/kinJoin";
+import { kinJoinOffersApp, kinJoinReadProblem } from "@t3tools/client-runtime/kin/kinJoin";
 import {
   KIN_INVITE_APP_ROUTE,
   KIN_INVITE_BROWSER_ACCEPT_ROUTE,
   KinInviteAppResult,
 } from "@t3tools/contracts";
-import { buildKinJoinAppLink, resolveKinInviteTarget } from "@t3tools/shared/kinJoinLink";
+import {
+  buildKinJoinAppLink,
+  inspectKinJoinLink,
+  resolveKinInviteTarget,
+} from "@t3tools/shared/kinJoinLink";
 import { createFileRoute } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { T, useMessages } from "gt-react";
 import { useState } from "react";
 
 import { Button } from "../components/ui/button";
@@ -56,7 +61,7 @@ async function hostAppScheme(): Promise<string | null> {
   }
 }
 
-type InviteStep = "choose" | "accepted" | "spent" | "limit";
+type InviteStep = "choose" | "accepted" | "spent" | "limit" | "insecure";
 
 export const Route = createFileRoute("/kin/invite")({
   beforeLoad: async (): Promise<{
@@ -64,7 +69,10 @@ export const Route = createFileRoute("/kin/invite")({
     readonly appScheme: string | null;
   }> => {
     const link = window.location.href;
-    if (resolveKinInviteTarget(link) === null) return { step: "spent", appScheme: null };
+    const read = inspectKinJoinLink(link, { exact: true });
+    if (read._tag !== "Link") {
+      return { step: read._tag === "Insecure" ? "insecure" : "spent", appScheme: null };
+    }
     // The phone app may be installed, and opening the link here would spend it before it got there.
     if (kinJoinOffersApp(navigator.userAgent)) {
       return { step: "choose", appScheme: await hostAppScheme() };
@@ -76,6 +84,7 @@ export const Route = createFileRoute("/kin/invite")({
 
 function KinInviteView() {
   const context = Route.useRouteContext();
+  const m = useMessages();
   const [step, setStep] = useState(context.step);
   const [joining, setJoining] = useState(false);
   const [triedApp, setTriedApp] = useState(false);
@@ -87,6 +96,11 @@ function KinInviteView() {
         <StandalonePageHeader
           title={KIN_JOIN_DEVICE_LIMIT_TITLE}
           description="Remove one you no longer use in Your devices, then make a new link for this one."
+        />
+      ) : step === "insecure" ? (
+        <StandalonePageHeader
+          title={<T>Can't open this join link</T>}
+          description={m(kinJoinReadProblem("Insecure"))}
         />
       ) : step === "spent" ? (
         <StandalonePageHeader

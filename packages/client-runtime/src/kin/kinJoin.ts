@@ -70,7 +70,9 @@ const KIN_JOIN_NO_LINK = msg(
   "That doesn't look like a join link. Paste the whole link your team sent you.",
 );
 const KIN_JOIN_AMBIGUOUS = msg("There is more than one link here. Paste just the join link.");
-const KIN_JOIN_INSECURE = msg("Ask your team for a join link that starts with https://.");
+const KIN_JOIN_INSECURE = msg(
+  "That link starts with http://, so it isn't safe to sign in with. Ask whoever sent it for a link that starts with https://.",
+);
 
 export function kinJoinReadProblem(tag: Exclude<KinJoinLinkRead["_tag"], "Link">): string {
   if (tag === "Ambiguous") return KIN_JOIN_AMBIGUOUS;

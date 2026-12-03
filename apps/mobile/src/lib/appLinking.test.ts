@@ -1,5 +1,5 @@
 import * as NodeModule from "node:module";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import type { NavigationState } from "@react-navigation/native";
 import {
@@ -25,6 +25,7 @@ describe("shouldHandleAppLink", () => {
     "t3code-dev://threads/env-1/thread-1/files/packages/expo-development-client.ts",
     "t3code://pair?pairingUrl=x",
     "t3code://kin/join?link=https%3A%2F%2Fteam.example%2Fkin%2Finvite%23s1",
+    "t3code-dev://kin/join?link=http%3A%2F%2Flocalhost%3A3773%2Fkin%2Finvite%23s1",
     "t3code-dev://settings/usage?tab=limits",
     "https://app.t3.codes/threads/env/thread?prompt=Fix%20expo-development-client%20and%20t3code://expo-sharing",
   ])("handles path-bearing URL %s", (url) => {
@@ -45,7 +46,16 @@ describe("shouldHandleAppLink", () => {
     "https://app.t3.codes/kin/join?link=https%3A%2F%2Fteam.example%2Fkin%2Finvite%23s1",
     "t3code:///kin/join?link=https%3A%2F%2Fteam.example%2Fkin%2Finvite%23s1",
   ])("does not hand an unexpected join wrapper to navigation: %s", (url) => {
-    expect(shouldHandleAppLink(url, true)).toBe(false);
+    const onJoinRefused = vi.fn();
+    expect(shouldHandleAppLink(url, true, onJoinRefused)).toBe(false);
+    expect(onJoinRefused).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports a public HTTP join refusal without letting navigation unwrap it", () => {
+    const onJoinRefused = vi.fn();
+    const url = "t3code-dev://kin/join?link=http%3A%2F%2Fteam.example%2Fkin%2Finvite%23s1";
+    expect(shouldHandleAppLink(url, true, onJoinRefused)).toBe(false);
+    expect(onJoinRefused).toHaveBeenCalledExactlyOnceWith("Insecure");
   });
 });
 

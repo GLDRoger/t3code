@@ -2464,7 +2464,7 @@
   "c8bb98458a26ec17": "Connect to a server that runs Avalon Flow to see your chats.",
   "867c7cce0a0da6e1": "That doesn't look like a join link. Paste the whole link your team sent you.",
   "e3c238346b7042ce": "There is more than one link here. Paste just the join link.",
-  "05e4a0aac1adedca": "Ask your team for a join link that starts with https://.",
+  "68e6cd40ceef9501": "此链接以 http:// 开头，无法安全登录。请让发送者提供一个以 https:// 开头的链接。",
   "d6e5cb9a66442905": "This environment is already saved. The existing connection was not replaced.",
   "800bba8f31876b6c": "Open the join link in a different browser instead.",
   "143c82fd7fe6a788": "Remove it in Settings → Environments to join with this link.",
@@ -11778,5 +11778,6 @@
   "0ee67c40e79362f8": "找不到工作区文件夹",
   "2df76011417604dd": "此对话将在空文件夹中继续，对话记录会保留在这里。",
   "9ed416604a3e6a5f": "对话记录会随对话保留，文件仍留在原文件夹中。",
-  "6837963e9a802a65": "当前文件夹"
+  "6837963e9a802a65": "当前文件夹",
+  "c406c37af4f11a8f": "此链接以 http:// 开头，将被拒绝。请用以 https:// 开头的地址打开 Avalon Flow，再创建链接。"
 }

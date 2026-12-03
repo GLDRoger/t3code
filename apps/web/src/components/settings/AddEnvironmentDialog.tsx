@@ -475,6 +475,11 @@ export function AddEnvironmentDialog({
         <span className="mt-1 block text-2xs text-muted-foreground">
           <T>Paste a full pairing URL here to fill both fields automatically.</T>
         </span>
+        {routeTarget === null && kinWebAcceptsPastedJoinLinks() ? (
+          <span className="mt-1 block text-2xs text-muted-foreground">
+            <T>Paste your team's join link into Host and leave the pairing code blank.</T>
+          </span>
+        ) : null}
       </div>
     </div>
   );
