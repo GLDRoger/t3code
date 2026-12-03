@@ -43,6 +43,9 @@ const updateWriter = Effect.fn("TaskCache.manageWriter")(function* (
           "cloudflare",
           ...(deployment.stateStore ? ["--name", deployment.stateStore] : []),
           "--no-input",
+          // Alchemy prints notices on stdout, ahead of the JSON this parses.
+          "--log-level",
+          "none",
         ],
         { cwd: `${import.meta.dirname}/..`, stderr: "inherit" },
       ),

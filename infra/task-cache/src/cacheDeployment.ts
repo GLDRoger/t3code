@@ -17,7 +17,7 @@ export const avalonCache = {
   stack: "AvalonFlowTaskCache",
   name: "avalon-flow-task-cache",
   project: "avalon-flow",
-  workersDev: undefined,
+  workersDev: "avalonflow",
   stateStore: "avalon-flow-cache-state",
   registry: "avalon-flow-task-cache",
   adopt: false,

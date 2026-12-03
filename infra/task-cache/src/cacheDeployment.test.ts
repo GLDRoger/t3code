@@ -7,7 +7,7 @@ import { cacheDeployment, ciCacheMode, isCacheEndpoint } from "./cacheDeployment
 import { remoteCacheUrl } from "./remoteCache.ts";
 
 const upstream = "https://t3-task-cache.pinglabs.workers.dev/projects/t3code";
-const avalon = "https://avalon-flow-task-cache.example.workers.dev/projects/avalon-flow";
+const avalon = "https://avalon-flow-task-cache.avalonflow.workers.dev/projects/avalon-flow";
 
 it("keeps the upstream deployment as the default with its original state and resources", () => {
   const deployment = cacheDeployment();
@@ -46,13 +46,14 @@ it("isolates Avalon Flow's deployment and refuses the upstream endpoint even wit
     stack: "AvalonFlowTaskCache",
     name: "avalon-flow-task-cache",
     project: "avalon-flow",
-    workersDev: undefined,
+    workersDev: "avalonflow",
     stateStore: "avalon-flow-cache-state",
     registry: "avalon-flow-task-cache",
     adopt: false,
     tracing: false,
   });
   expect(isCacheEndpoint(deployment, avalon)).toBe(true);
+  expect(isCacheEndpoint(deployment, avalon.replace("avalonflow", "elsewhere"))).toBe(false);
   const push = {
     GITHUB_ACTIONS: "true",
     GITHUB_REPOSITORY: deployment.repository,
