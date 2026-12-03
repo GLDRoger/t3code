@@ -1,3 +1,4 @@
+import { KIN_STREAM_METHODS } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -44,3 +45,20 @@ it.effect.each([
     );
   }),
 );
+
+// A new stream must be placed on purpose: a heartbeat here would never see a real client ack.
+it("windows exactly the streams nothing paces by acks", () => {
+  assert.deepEqual([...KIN_STREAM_METHODS].sort(), [
+    "kin.approvals.list",
+    "kin.chat.subscribe",
+    "kin.chats.subscribe",
+    "kin.docs.subscribe",
+    "kin.files.subscribe",
+    "kin.money.subscribe",
+    "kin.open.subscribe",
+    "kin.pulse.subscribe",
+    "kin.push.desktopNotices",
+    "kin.refreshes.subscribe",
+    "kin.work.subscribe",
+  ]);
+});
