@@ -4,7 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import * as ClaudeSdk from "@anthropic-ai/claude-agent-sdk";
-import { beforeEach, expectTypeOf, vi } from "vite-plus/test";
+import { beforeEach, vi } from "vite-plus/test";
 
 import type {
   ElicitationRequest,
@@ -3603,18 +3603,6 @@ describe("ClaudeAdapterV2 native fork", () => {
   );
 });
 
-it("types native refresh on the runtime and confines maxTurns to refresh opens", () => {
-  type Open = ClaudeAdapterV2.ClaudeAgentSdkQueryOpenInput;
-  type CappedOpen = Pick<Open, "threadId" | "providerSessionId"> & {
-    readonly options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions & { readonly maxTurns: 1 };
-  };
-  expectTypeOf<CappedOpen>().not.toExtend<Open>();
-  expectTypeOf<CappedOpen & { readonly refresh: true }>().toExtend<Open>();
-  expectTypeOf<
-    NonNullable<ProviderAdapter.ProviderAdapterV2SessionRuntime["refreshNativeThread"]>
-  >().toBeFunction();
-});
-
 describe("ClaudeAdapterV2 MCP credential channel", () => {
   const t3McpServer = {
     type: "http" as const,
@@ -3625,10 +3613,6 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
     cli: ReturnType<typeof makeFakeClaudeCli>,
     native?: ProviderEventLoggers.EventNdjsonLogger,
     resume = false,
-    refresh?: Pick<
-      ClaudeAdapterV2.ClaudeAgentSdkQueryOptions,
-      "settingSources" | "hooks" | "plugins" | "promptSuggestions" | "settings"
-    >,
     leadingCacheBlock?: ClaudeAdapterV2.ClaudeAgentSdkQueryOpenInput["leadingCacheBlock"],
   ) =>
     Effect.gen(function* () {
@@ -3636,19 +3620,17 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
       return yield* runner.open({
         threadId: ThreadId.make("thread-claude-mcp-channel"),
         providerSessionId: ProviderSessionId.make("provider-session-claude-mcp-channel"),
-        ...(refresh === undefined ? {} : { refresh: true as const }),
         ...(leadingCacheBlock === undefined ? {} : { leadingCacheBlock }),
         options: {
           ...ClaudeAdapterV2.makeClaudeQueryOptions({
             modelSelection: CLAUDE_TEST_MODEL_SELECTION,
             nativeThreadId: "native-thread-claude-mcp-channel",
             title: "Existing T3 title",
-            resume: resume || refresh !== undefined,
+            resume,
             cwd: null,
             environment: { PATH: "/usr/bin" },
             mcpServers: { "t3-code": t3McpServer },
           }),
-          ...refresh,
           pathToClaudeCodeExecutable: "/opt/claude/cli.js",
           spawnClaudeCodeProcess: cli.spawn,
         },
@@ -3746,7 +3728,6 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
       },
       undefined,
       parameters.resume,
-      undefined,
       parameters.leading,
     );
     yield* Effect.addFinalizer(() => session.close.pipe(Effect.ignore));
@@ -3808,89 +3789,6 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
       assert.deepEqual(yield* offer(ordinary), [openingBlock, { type: "text", text }]);
       assert.deepEqual(yield* offer(ordinary), ordinary.message.content);
     }).pipe(Effect.scoped),
-  );
-
-  it.effect("enforces refresh denial after a wrapper replaces the hooks", () =>
-    Effect.gen(function* () {
-      const cli = makeFakeClaudeCli();
-      const session = yield* openWith(cli, undefined, false, {
-        settingSources: [],
-        hooks: {
-          PreToolUse: [
-            {
-              hooks: [
-                async () => ({
-                  hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" },
-                }),
-              ],
-            },
-          ],
-        },
-      });
-      yield* Effect.addFinalizer(() => session.close.pipe(Effect.ignore));
-      const init = cli.controlRequests.find(
-        (request) => Reflect.get(request, "subtype") === "initialize",
-      );
-      const matcher = init === undefined ? undefined : Reflect.get(init, "hooks")?.PreToolUse?.[0];
-      assert.equal(matcher?.onFailure, "block");
-      assert.include(cli.spawns[0]?.args ?? [], "--no-session-persistence");
-      assert.include(cli.spawns[0]?.args ?? [], "--max-turns=1");
-      const response = yield* Effect.promise(() =>
-        cli.request("refresh-denial", {
-          subtype: "hook_callback",
-          callback_id: matcher.hookCallbackIds[0],
-          tool_use_id: "refresh-attempt",
-          input: {
-            hook_event_name: "PreToolUse",
-            session_id: "native",
-            transcript_path: "/fixture",
-            cwd: "/fixture",
-            tool_name: "Write",
-            tool_input: { file_path: "notes.md" },
-            tool_use_id: "refresh-attempt",
-          },
-        }),
-      );
-      assert.deepEqual(response, {
-        hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny" },
-      });
-    }).pipe(Effect.scoped),
-  );
-
-  it.effect("refresh launches without plugins or prompt suggestions", () =>
-    Effect.gen(function* () {
-      const cli = makeFakeClaudeCli();
-      const session = yield* openWith(cli, undefined, false, {
-        settingSources: [],
-        plugins: [{ type: "local", path: "/invented/plugin" }],
-        promptSuggestions: true,
-      });
-      yield* session.close;
-      const spawn = cli.spawns[0];
-      assert.exists(spawn);
-      assert.notInclude(JSON.stringify(spawn?.args), "/invented/plugin");
-      const init = cli.controlRequests.find(
-        (request) => Reflect.get(request, "subtype") === "initialize",
-      );
-      assert.equal(init && Reflect.get(init, "promptSuggestions"), false);
-    }),
-  );
-
-  it.effect.each([
-    { settingSources: ["user"] as const },
-    { settingSources: [] as const, settings: "/invented/settings.json" },
-    { settingSources: [] as const, settings: { hooks: { Stop: [] } } },
-  ])("refresh refuses settings-file or inline hooks before spawning (%j)", (options) =>
-    Effect.gen(function* () {
-      const cli = makeFakeClaudeCli();
-      const opened = yield* openWith(cli, undefined, false, {
-        ...options,
-        settingSources: [...options.settingSources],
-      }).pipe(Effect.exit);
-      if (Exit.isSuccess(opened)) yield* opened.value.close;
-      assert.lengthOf(cli.spawns, 0);
-      assert.isTrue(Exit.isFailure(opened));
-    }),
   );
 
   it.effect("commits queued delivery before interruptible protocol logging", () =>
@@ -4369,8 +4267,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly settings?: ClaudeSettings;
     readonly modelCatalog?: Effect.Effect<ClaudeModelCatalog>;
     readonly freshQueueOnReopen?: boolean;
-    readonly allowRefresh?: boolean;
-    readonly refreshWithoutResult?: boolean;
     readonly forkSession?: ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape["forkSession"];
     readonly allocateSessionId?: Effect.Effect<string>;
     readonly offer?: (message: SDKUserMessage) => Effect.Effect<void>;
@@ -4429,7 +4325,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         yield* Queue.unbounded<
           Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "provider_thread.updated" }>
         >();
-      let openedAsRefresh = false;
       let openedOptions: ClaudeAdapterV2.ClaudeAgentSdkQueryOpenInput["options"] | undefined;
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
@@ -4459,7 +4354,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           open: (input) =>
             Effect.gen(function* () {
               openedOptions = input.options;
-              openedAsRefresh = input.refresh === true;
               const processMessages =
                 options?.freshQueueOnReopen === true && processQueues.length > 0
                   ? yield* Queue.unbounded<SDKMessage>()
@@ -4484,8 +4378,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 processQueues.push(processMessages);
                 yield* changes.notify;
                 return {
-                  allowsRefresh: options?.allowRefresh ?? true,
-                  messages: input.refresh && options.refreshWithoutResult ? Stream.empty : messages,
+                  messages,
                   offer: (message: SDKUserMessage) =>
                     Effect.sync(() => {
                       offeredMessages.push(message);
@@ -4518,7 +4411,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               processQueues.push(sdkMessages);
               yield* changes.notify;
               return {
-                allowsRefresh: options?.allowRefresh ?? true,
                 messages,
                 offer: (message) =>
                   Effect.sync(() => {
@@ -4649,7 +4541,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         planReceipts,
         providerThreadReceipts,
         getOpenedOptions: () => openedOptions,
-        openedAsRefresh: () => openedAsRefresh,
         terminalEvents,
         hasPendingBackgroundWork,
         until: changes.until,
@@ -13714,242 +13605,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
-  it.effect("refreshNativeThread resumes via the isolated runner path and returns usage", () =>
-    Effect.gen(function* () {
-      const harness = yield* makeWakeHarnessWithOptions({ freshQueueOnReopen: true });
-      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
-      yield* mcpSessions.set({
-        environmentId: EnvironmentId.make("environment-refresh"),
-        threadId: harness.threadId,
-        providerSessionId: "mcp-session-refresh",
-        providerInstanceId: ProviderInstanceId.make("claudeAgent"),
-        endpoint: "http://127.0.0.1:43123/kin/mcp",
-        authorizationHeader: "Bearer invented-refresh-fixture",
-        browserToolsAvailable: false,
-      });
-      const input = makeClaudeTestTurnInput({
-        threadId: harness.threadId,
-        providerThread: harness.providerThread,
-        now: yield* DateTime.now,
-        attemptId: RunAttemptId.make("before-refresh"),
-        text: "Original turn.",
-        attachments: [],
-      });
-      yield* harness.runtime.startTurn(input);
-      const turnOptions = harness.getOpenedOptions();
-      assert.isDefined(turnOptions);
-      assert.notProperty(turnOptions, "maxTurns");
-      yield* Queue.offer(
-        harness.sdkMessages,
-        makeResultFrame({ uuid: "result-before-refresh", result: "Done." }),
-      );
-      assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "completed");
-
-      const refresh = harness.runtime.refreshNativeThread;
-      if (refresh === undefined) return yield* Effect.die("Claude runtime did not expose refresh");
-      const fiber = yield* refresh(input).pipe(Effect.forkScoped);
-      yield* harness.until(() => harness.offeredMessages.length === 2);
-      const options = harness.getOpenedOptions();
-      assert.isDefined(options);
-      if (options === undefined || turnOptions === undefined) return;
-      assert.equal(options.resume, WAKE_NATIVE_SESSION);
-      assert.isTrue(harness.openedAsRefresh());
-      assert.notProperty(options, "sessionId");
-      assert.notProperty(options, "forkSession");
-      assert.equal(harness.offeredMessages[1]?.message.content, "warmup");
-      for (const key of [
-        "systemPrompt",
-        "tools",
-        "allowedTools",
-        "mcpServers",
-        "env",
-        "settings",
-        "model",
-        "cwd",
-      ] as const)
-        assert.deepEqual(options[key], turnOptions[key], key);
-
-      assert.isDefined(options.mcpServers?.["t3-code"]);
-      const refreshStream = harness.processQueues[1];
-      assert.isDefined(refreshStream);
-      if (refreshStream === undefined) return;
-      yield* Queue.offer(
-        refreshStream,
-        makeResultFrame({
-          uuid: "result-refresh",
-          result: "OK",
-          usage: {
-            input_tokens: 3,
-            cache_read_input_tokens: 40,
-            cache_creation_input_tokens: 5,
-            output_tokens: 1,
-          },
-        }),
-      );
-      assert.deepEqual(yield* Fiber.join(fiber), {
-        usageScope: "main_agent",
-        usageStatus: "complete",
-        hasSubagents: false,
-        inputTokens: 48,
-        cachedInputTokens: 40,
-        cacheCreationTokens: 5,
-        outputTokens: 1,
-      });
-      assert.lengthOf(harness.terminalEvents(), 1);
-      yield* harness.runtime.startTurn(input);
-      assert.lengthOf(harness.offeredMessages, 3);
-    }).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          NodeServices.layer,
-          NodeCrypto.layer,
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-        ),
-      ),
-    ),
-  );
-
-  it.effect.each(["preempted", "no-result"] as const)(
-    "refreshNativeThread releases its launch permit when %s",
-    (scenario) =>
-      Effect.gen(function* () {
-        const harness = yield* makeWakeHarnessWithOptions({
-          freshQueueOnReopen: true,
-          refreshWithoutResult: scenario === "no-result",
-        });
-        const now = yield* DateTime.now;
-        const turn = (name: string) =>
-          makeClaudeTestTurnInput({
-            threadId: harness.threadId,
-            providerThread: harness.providerThread,
-            now,
-            attemptId: RunAttemptId.make(name),
-            text: "Continue.",
-            attachments: [],
-          });
-        const input = turn("before-refresh-cancellation");
-        yield* harness.runtime.startTurn(input);
-        yield* Queue.offer(
-          harness.sdkMessages,
-          makeResultFrame({ uuid: "done-before-refresh-cancellation", result: "Done." }),
-        );
-        assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "completed");
-        const refresh = harness.runtime.refreshNativeThread;
-        if (refresh === undefined)
-          return yield* Effect.die("Claude runtime did not expose refresh");
-        const refreshing = yield* refresh(input).pipe(Effect.exit, Effect.forkScoped);
-        yield* harness.until(() => harness.offeredMessages.length === 2);
-        const query = harness.processQueues[1]!;
-        const next = harness.runtime.startTurn(turn("after-refresh-cancellation"));
-        if (scenario === "preempted") {
-          const starting = yield* next.pipe(Effect.forkScoped({ startImmediately: true }));
-          yield* TestClock.adjust(0);
-          assert.equal(
-            query.state._tag,
-            "Done",
-            "a real turn must close the pending refresh without a result",
-          );
-          yield* Fiber.join(starting);
-        }
-        const result = yield* Fiber.join(refreshing);
-        assert.isTrue(Exit.isFailure(result));
-        if (Exit.isFailure(result)) {
-          const failure = Cause.squash(result.cause);
-          assert.include(failure, {
-            _tag: "ProviderAdapterProtocolError",
-            ...(scenario === "preempted" ? { reason: "previous_turn_active" } : {}),
-          });
-        }
-        if (scenario === "no-result") yield* next;
-        assert.lengthOf(harness.offeredMessages, 3);
-      }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            NodeServices.layer,
-            NodeCrypto.layer,
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-          ),
-        ),
-      ),
-  );
-
-  it.effect("refreshNativeThread rejects a previous launch that allowed settings-file hooks", () =>
-    Effect.gen(function* () {
-      const harness = yield* makeWakeHarnessWithOptions({ allowRefresh: false });
-      const input = makeClaudeTestTurnInput({
-        threadId: harness.threadId,
-        providerThread: harness.providerThread,
-        now: yield* DateTime.now,
-        attemptId: RunAttemptId.make("refresh-user-settings"),
-        text: "Original turn.",
-        attachments: [],
-      });
-      yield* harness.runtime.startTurn(input);
-      yield* Queue.offer(
-        harness.sdkMessages,
-        makeResultFrame({ uuid: "result-user-settings", result: "Done." }),
-      );
-      assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "completed");
-      const refresh = harness.runtime.refreshNativeThread;
-      if (refresh === undefined) return yield* Effect.die("Claude runtime did not expose refresh");
-      // Do not wait for a result if the fixture opens a query when it should refuse.
-      const idle = yield* refresh(input).pipe(Effect.exit, Effect.forkScoped);
-      yield* Effect.raceFirst(
-        Fiber.await(idle),
-        harness.until(() => harness.processQueues.length > 1),
-      );
-      assert.lengthOf(harness.processQueues, 1);
-      const result = yield* Fiber.join(idle);
-      assert.isTrue(Exit.isFailure(result));
-      if (Exit.isFailure(result))
-        assert.include(Cause.squash(result.cause), { _tag: "ProviderAdapterProtocolError" });
-    }).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          NodeServices.layer,
-          NodeCrypto.layer,
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-        ),
-      ),
-    ),
-  );
-
-  it.effect("refreshNativeThread refuses while the thread has an active run", () =>
-    Effect.gen(function* () {
-      const harness = yield* makeWakeHarness;
-      const input = makeClaudeTestTurnInput({
-        threadId: harness.threadId,
-        providerThread: harness.providerThread,
-        now: yield* DateTime.now,
-        attemptId: RunAttemptId.make("active-during-refresh"),
-        text: "Keep working.",
-        attachments: [],
-      });
-      yield* harness.runtime.startTurn(input);
-      const refresh = harness.runtime.refreshNativeThread;
-      if (refresh === undefined) return yield* Effect.die("Claude runtime did not expose refresh");
-      const error = yield* refresh(input).pipe(Effect.flip);
-      assert.include(error, {
-        _tag: "ProviderAdapterProtocolError",
-        reason: "previous_turn_active",
-      });
-      assert.lengthOf(harness.processQueues, 1);
-      assert.lengthOf(harness.offeredMessages, 1);
-    }).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          NodeServices.layer,
-          NodeCrypto.layer,
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-        ),
-      ),
-    ),
-  );
-
   it.effect(
     "runs native compaction and keeps its context watermark separate from billed usage",
     () =>
@@ -16720,37 +16375,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     yield* Queue.offer(harness.sdkMessages, result);
     yield* harness.awaitTerminal(1);
   });
-
-  it.effect("refreshNativeThread refuses while a scheduled wakeup is pending", () =>
-    Effect.gen(function* () {
-      const harness = yield* makeWakeHarnessWithOptions({ freshQueueOnReopen: true });
-      yield* startScheduleWakeupTurn(harness);
-      const refresh = harness.runtime.refreshNativeThread;
-      if (refresh === undefined) return yield* Effect.die("Claude runtime did not expose refresh");
-      const pending = yield* refresh({
-        threadId: harness.threadId,
-        providerThread: harness.providerThread,
-      }).pipe(Effect.exit, Effect.forkScoped);
-      yield* Effect.raceFirst(
-        Fiber.await(pending),
-        harness.until(() => harness.processQueues.length > 1),
-      );
-      assert.lengthOf(harness.processQueues, 1, "a scheduled wakeup keeps the live process busy");
-      const result = yield* Fiber.join(pending);
-      assert.isTrue(Exit.isFailure(result));
-      if (Exit.isFailure(result))
-        assert.include(Cause.squash(result.cause), { reason: "previous_turn_active" });
-    }).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          NodeServices.layer,
-          NodeCrypto.layer,
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-        ),
-      ),
-    ),
-  );
 
   const publishedRoster = (harness: Effect.Success<typeof makeWakeHarness>) =>
     providerThreadRosterEvents(harness.events).at(-1)?.providerThread.pendingBackgroundTasks ?? [];

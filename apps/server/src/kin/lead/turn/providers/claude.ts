@@ -392,7 +392,6 @@ const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunn
           if (plan === undefined) return yield* runner.open(input);
           if (
             plan.seat === "owner" &&
-            !input.refresh &&
             context === undefined &&
             !reportedMissingContext &&
             Option.isSome(settings)
@@ -413,16 +412,12 @@ const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunn
               ? yield* settings.value.getSettings.pipe(Effect.option)
               : Option.none();
           const forkSource =
-            !input.refresh &&
-            forkThread &&
-            plan.seat === "owner" &&
-            input.options.sessionId !== undefined
+            forkThread && plan.seat === "owner" && input.options.sessionId !== undefined
               ? context?.takeForkSource(input.threadId)
               : undefined;
           const chosenId = input.options.sessionId;
           const options = apply(input.options, plan, {
-            // The refresh already denies all tools; the normal policy hook could mark a wake-up.
-            hook: input.refresh ? undefined : decisionHook(plan),
+            hook: decisionHook(plan),
             auth: yield* confiner.ownerAuth(input.options.env),
             environment,
             context,
@@ -438,8 +433,7 @@ const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunn
           });
           if (
             (plan.seat === "owner" || (plan.seat === "confined" && plan.abilities === "lookup")) &&
-            context !== undefined &&
-            !input.refresh
+            context !== undefined
           ) {
             const home = options.env?.HOME ?? (yield* HostProcess.HomeDirectory);
             const configured = options.env?.CLAUDE_CONFIG_DIR?.trim();
@@ -465,7 +459,7 @@ const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunn
               .open({
                 ...input,
                 options,
-                ...(block === undefined || input.refresh || options.resume !== undefined
+                ...(block === undefined || options.resume !== undefined
                   ? {}
                   : { leadingCacheBlock: block }),
               })
@@ -476,9 +470,7 @@ const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunn
             const { sessionId: _sessionId, forkSession: _forkSession, ...rest } = options;
             return open({ ...rest, resume: copy });
           };
-          const opened = yield* !input.refresh &&
-          chosenId !== undefined &&
-          disposable?.forked === true
+          const opened = yield* chosenId !== undefined && disposable?.forked === true
             ? forkSource === undefined || forkSource === chosenId
               ? resumeCopy(chosenId)
               : open({
@@ -496,7 +488,6 @@ const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunn
           const { query } = opened;
           if (
             cache === undefined ||
-            input.refresh ||
             (block === undefined && !forkThread) ||
             (plan.seat !== "owner" && plan.seat !== "confined") ||
             Option.isNone(settings)
