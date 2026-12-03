@@ -12,10 +12,7 @@ import type { PendingUploadOwner } from "../assets/AttachmentUpload.ts";
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import { rpcAuthorizationError } from "../auth/RpcAuthorization.ts";
 import * as ServerConfig from "../config.ts";
-import {
-  refuseReservedAttachments,
-  refuseReservedCommandAttachments,
-} from "../kin/chat/attachmentServePolicy.ts";
+import { commandAttachments } from "../kin/chat/attachmentIds.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 
 import * as AttachmentClaims from "./AttachmentClaims.ts";
@@ -139,7 +136,7 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
   sender: { readonly managesProviders: boolean },
   owner: PendingUploadOwner,
 ) {
-  yield* refuseReservedCommandAttachments(incoming);
+  yield* AttachmentClaims.refuseReservedAttachments(commandAttachments(incoming));
   const command =
     incoming.type === "message.dispatch"
       ? yield* withGuestAttachments(incoming)
@@ -316,7 +313,7 @@ export const launchThread = Effect.fn("ThreadMessageIntake.launchThread")(functi
   const { uploadOwner: owner, ...input } = request;
   const launches = yield* ThreadLaunch.ThreadLaunchService;
   yield* AttachmentClaims.validateAttachmentLimits(input.initialMessage?.attachments ?? []);
-  yield* refuseReservedAttachments(input.initialMessage?.attachments ?? []);
+  yield* AttachmentClaims.refuseReservedAttachments(input.initialMessage?.attachments ?? []);
   if (!input.initialMessage?.attachments.some(AttachmentClaims.attachmentIsPendingUpload)) {
     return yield* launches.launch(input);
   }

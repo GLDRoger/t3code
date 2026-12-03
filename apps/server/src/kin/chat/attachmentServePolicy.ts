@@ -1,4 +1,4 @@
-import type { AuthSessionId, ChatAttachment, OrchestrationV2Command } from "@t3tools/contracts";
+import type { AuthSessionId } from "@t3tools/contracts";
 import {
   KIN_VISUAL_LIBRARIES,
   KIN_VISUAL_LIBRARY_ROUTE,
@@ -18,7 +18,6 @@ import * as AssetAccess from "../../assets/AssetAccess.ts";
 import * as AssetSigner from "../../assets/AssetSigner.ts";
 import { parseAttachmentFileExtension } from "../../attachmentStore.ts";
 import { base64UrlEncode } from "../../auth/utils.ts";
-import { AttachmentClaimError } from "../../orchestration-v2/AttachmentClaims.ts";
 import { requestUrl } from "../../requestUrl.ts";
 import { kinVisualLibraryPath } from "../visualLibraries.ts";
 import * as AttachmentAccess from "./attachmentAccess.ts";
@@ -154,18 +153,3 @@ export const layerKinVisualLibraryRoute = HttpRouter.add(
     }).pipe(Effect.orElseSucceed(() => HttpServerResponse.text("Not Found", { status: 404 })));
   }),
 );
-
-export const refuseReservedAttachments = Effect.fn("AttachmentClaims.refuseKinAttachments")(
-  function* (attachments: readonly ChatAttachment[]) {
-    if (attachments.some((attachment) => isKinAttachmentId(attachment.id)))
-      return yield* new AttachmentClaimError({ message: "Attachment not found." });
-  },
-);
-
-export const refuseReservedCommandAttachments = (command: OrchestrationV2Command) =>
-  refuseReservedAttachments([
-    ...("attachments" in command ? (command.attachments ?? []) : []),
-    ...("attachmentsByQuestionId" in command
-      ? Object.values(command.attachmentsByQuestionId ?? {}).flat()
-      : []),
-  ]);

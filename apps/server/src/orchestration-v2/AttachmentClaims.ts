@@ -9,7 +9,7 @@ import * as Schema from "effect/Schema";
 import { isSvgAttachment } from "@t3tools/shared/image";
 
 import { ownsPendingUpload, type PendingUploadOwner } from "../assets/AttachmentUpload.ts";
-import { refuseReservedAttachments } from "../kin/chat/attachmentServePolicy.ts";
+import { checkReservedAttachments } from "../kin/chat/attachmentIds.ts";
 import {
   parseThreadSegmentFromAttachmentId,
   PENDING_ATTACHMENT_THREAD_SEGMENT,
@@ -40,6 +40,12 @@ export interface ClaimedAttachments {
   /** For a moving claim, where each claimed file came from, so a failed send can put it back. */
   readonly moved: ReadonlyArray<{ readonly from: string; readonly to: string }>;
 }
+
+export const refuseReservedAttachments = (attachments: readonly ChatAttachment[]) =>
+  checkReservedAttachments(
+    attachments,
+    () => new AttachmentClaimError({ message: "Attachment not found." }),
+  );
 
 export function attachmentIsPendingUpload(attachment: ChatAttachment): boolean {
   return parseThreadSegmentFromAttachmentId(attachment.id) === PENDING_ATTACHMENT_THREAD_SEGMENT;
