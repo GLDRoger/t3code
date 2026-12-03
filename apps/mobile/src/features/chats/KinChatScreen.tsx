@@ -1008,6 +1008,8 @@ const SEEN_ROW_CONFIGS = [
 
 // The phone draws its own author line on each bubble; it reads only `hidden` from the display.
 const NO_HEAD_TIME = () => "";
+// ControlPill's height (44, 48 on Android) and the pb-4 under it.
+const NEW_MESSAGES_PILL_COVERAGE = Platform.OS === "android" ? 64 : 60;
 
 function KinChatFeed(props: {
   readonly orgId: string;
@@ -1526,6 +1528,10 @@ function KinChatFeed(props: {
   const showScrollToEnd = !followsEnd && rows.length > 0 && unseen === 0;
   const pillShown = workingStatus !== null || waiting.rows.length > 0;
   const floatingShown = pillShown || showScrollToEnd;
+  // What floats over the feed's end, so its last lines can still scroll clear of it.
+  const endCoverage =
+    (floatingShown ? FLOATING_WORKING_CONTROL_COVERAGE : 0) +
+    (unseen > 0 ? NEW_MESSAGES_PILL_COVERAGE : 0);
 
   const toggleRun = (runId: string) => {
     setExpandedRuns((current) => {
@@ -2012,12 +2018,7 @@ function KinChatFeed(props: {
         ListHeaderComponent={header}
         ListEmptyComponent={empty}
         ListFooterComponent={
-          // The pill floats over the feed's end: the line keeps clear of it while it shows.
-          <View
-            style={{
-              paddingBottom: pillShown ? FLOATING_WORKING_CONTROL_COVERAGE : 0,
-            }}
-          >
+          <View style={{ paddingBottom: endCoverage }}>
             <KinPresenceLines
               environmentId={props.environmentId}
               presence={props.presence}
