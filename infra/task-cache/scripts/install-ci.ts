@@ -3,10 +3,27 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import { ciCacheMode } from "../src/cacheDeployment.ts";
 
-if (process.env.GITHUB_REPOSITORY !== "pingdotgg/t3code" || process.env.GITHUB_ACTIONS !== "true")
-  throw new Error("This setup is only for the maintainer repository's GitHub Actions.");
 const root = NodePath.resolve(import.meta.dirname, "../../..");
+const { endpoint } = JSON.parse(
+  await NodeFSP.readFile(NodePath.join(root, ".task-cache.json"), "utf8"),
+);
+const mode = ciCacheMode(process.env, endpoint);
+if (process.argv.includes("--check")) {
+  process.stdout.write(`${mode ?? ""}\n`);
+  process.exit(0);
+}
+if (!mode)
+  throw new Error("Task-cache setup is not allowed for this repository, event, or endpoint.");
+
+const token = process.env.T3_TASK_CACHE_READ_TOKEN;
+if (!token || token.length < 32) throw new Error("Missing task-cache read credential");
+const githubEnv = process.env.GITHUB_ENV;
+if (!githubEnv) throw new Error("Missing GitHub Actions environment file");
+const directory = process.env.RUNNER_TEMP;
+if (!directory) throw new Error("Missing GitHub Actions temporary directory");
+
 const hookConfig = NodePath.join(NodeOS.homedir(), ".config/vite-plus/run-hook.json");
 await NodeFSP.mkdir(NodePath.dirname(hookConfig), { recursive: true });
 await NodeFSP.writeFile(
@@ -16,11 +33,6 @@ await NodeFSP.writeFile(
     module: NodePath.join(root, "infra/task-cache/src/runHook.ts"),
   }),
 );
-const { endpoint } = JSON.parse(
-  await NodeFSP.readFile(NodePath.join(root, ".task-cache.json"), "utf8"),
-);
-const token = process.env.T3_TASK_CACHE_READ_TOKEN;
-if (!token || token.length < 32) throw new Error("Missing task-cache read credential");
 const credentialFile = NodePath.join(NodeOS.homedir(), ".config/t3-task-cache/credentials.json");
 await NodeFSP.mkdir(NodePath.dirname(credentialFile), { recursive: true, mode: 0o700 });
 await NodeFSP.writeFile(
@@ -28,10 +40,6 @@ await NodeFSP.writeFile(
   JSON.stringify({ [endpoint]: { name: "ci-reader", token } }),
   { mode: 0o600 },
 );
-const githubEnv = process.env.GITHUB_ENV;
-if (!githubEnv) throw new Error("Missing GitHub Actions environment file");
-const directory = process.env.RUNNER_TEMP;
-if (!directory) throw new Error("Missing GitHub Actions temporary directory");
 const shellSetup = NodePath.join(directory, "t3-task-cache.sh");
 const quote = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
 const preload = NodeURL.pathToFileURL(NodePath.join(root, "infra/task-cache/src/preload.mjs")).href;
@@ -46,4 +54,4 @@ await NodeFSP.writeFile(
     "",
   ].join("\n"),
 );
-await NodeFSP.appendFile(githubEnv, `BASH_ENV=${shellSetup}\n`);
+await NodeFSP.appendFile(githubEnv, `BASH_ENV=${shellSetup}\nVP_REMOTE_CACHE=${mode}\n`);

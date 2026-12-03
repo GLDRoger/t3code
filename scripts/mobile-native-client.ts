@@ -19,6 +19,8 @@ import { Argument, Command, Flag } from "effect/cli";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import { isCheckoutCacheEndpoint } from "../infra/task-cache/src/cacheDeployment.ts";
+
 export type NativePlatform = "ios" | "android";
 const NativeClientRecord = Schema.Struct({ fingerprint: Schema.String, binary: Schema.String });
 const encodeRecord = Schema.encodeEffect(Schema.fromJsonString(NativeClientRecord));
@@ -468,9 +470,12 @@ const remoteCache = Effect.fn("nativeClient.remoteCache")(
     if (environment.T3_NATIVE_CLIENT_CACHE === "off") return null;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const { repo } = yield* roots;
     const { endpoint } = yield* decodeEndpoint(
-      yield* fs.readFileString(path.join((yield* roots).repo, ".task-cache.json")),
+      yield* fs.readFileString(path.join(repo, ".task-cache.json")),
     );
+    if (!isCheckoutCacheEndpoint(yield* fs.exists(path.join(repo, "KIN.md")), endpoint))
+      return null;
     const credentials = yield* decodeCredentials(
       yield* fs.readFileString(path.join(home, ".config/t3-task-cache/credentials.json")),
     );
