@@ -16,6 +16,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 
 import { connectionAtomRuntime } from "../connection/runtime";
 import { randomUUID } from "../lib/utils";
+import { getDocumentActivity } from "../lib/documentActivity";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentPresentations } from "../state/presentation";
 import { kinClient } from "./kinClient";
@@ -102,7 +103,7 @@ const connectedSessionsAtom = Atom.make((get): string => {
 }).pipe(Atom.withLabel("kin:outbox:sessions"));
 
 const retry = createKinOutboxRetry({
-  isForeground: () => document.visibilityState === "visible",
+  isForeground: () => getDocumentActivity().visible,
   deliver: () => kinOutbox.deliverConnected(connectedEnvironments),
 });
 
