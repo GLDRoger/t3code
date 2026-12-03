@@ -15,7 +15,6 @@ import {
   type MemoryItemHead,
   kinScheduledTaskWidgetId,
 } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -32,11 +31,11 @@ import { cardChatFor, firingOrigin } from "../../triggers/deferralOrigin.ts";
 import { hex } from "../../triggers/deferrals.ts";
 import * as KinSchedules from "../../triggers/kinSchedules.ts";
 import { recordSkips } from "../../host/offlineSkips.ts";
+import { iso } from "../../dayText.ts";
 
 import { admit } from "../admit.ts";
 import { staleness } from "../stale.ts";
 
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const decodeCard = Schema.decodeUnknownEffect(KinScheduledTaskCard);
 const encodeFire = Schema.encodeEffect(Schema.fromJsonString(KinTriggerFired));
 const decodeEvent = Schema.decodeUnknownEffect(KinEvent);
