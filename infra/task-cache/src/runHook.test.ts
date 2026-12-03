@@ -215,6 +215,9 @@ it("installs without masking .profile and configures CI through bash", async () 
         isAvalonCheckout(NodePath.join(import.meta.dirname, "../../..")),
       ).repository,
       GITHUB_ACTIONS: "true",
+      // CI runs this test inside a pull_request event; pin the event it exercises.
+      GITHUB_EVENT_NAME: "push",
+      GITHUB_REF: "refs/heads/main",
       GITHUB_ENV: githubEnv,
       RUNNER_TEMP: home,
     });
