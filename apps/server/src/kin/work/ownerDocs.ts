@@ -89,7 +89,8 @@ import { docKindWords, keysOfSearch, searchIndexed } from "./searchIndex.ts";
 import {
   clientDocMoneySeen,
   KIN_OWNER_LEVEL,
-  PICTURE_DOC_ORIGIN,
+  pictureOrigin,
+  stableBinding,
   seenBy,
   keyedViewer,
   teamSeq,
@@ -387,7 +388,7 @@ const listWhere = Effect.fn("KinDocs.listWhere")(function* (
   const text = input.text?.trim().toLowerCase() ?? "";
   const keys = keysOfSearch(text);
   return sql.and([
-    sql`r.org_id = ${input.orgId}`,
+    sql`r.org_id = ${stableBinding(sql, input.orgId)}`,
     sql`r.register_id = 'docs'`,
     seenBy(sql, viewer),
     input.archived === true ? sql`r.state = 'dropped'` : sql`r.state != 'dropped'`,
@@ -419,7 +420,7 @@ const listWhere = Effect.fn("KinDocs.listWhere")(function* (
           // A picture is a file with no other record to live on, so it stays on the shelf.
           sql`(${input.files ? sql`` : sql`NOT `}EXISTS (SELECT 1 FROM kin_doc_versions f
               WHERE f.org_id = r.org_id AND f.record_id = r.record_id AND f.body_kind = 'file')
-            OR r.origin_key LIKE ${`${PICTURE_DOC_ORIGIN}%`})`,
+            OR ${pictureOrigin(sql)})`,
         ]),
     ...(text === ""
       ? []
@@ -460,7 +461,7 @@ export const list = Effect.fn("KinDocs.list")(
     const rows = yield* sql<
       Parameters<typeof Docs.toDocRow>[0]
     >`${selectRecords(sql)} WHERE ${where}
-    ORDER BY r.updated_at DESC, r.key LIMIT ${limit} OFFSET ${offset}`;
+    ORDER BY r.updated_at DESC, r.key LIMIT ${stableBinding(sql, limit)} OFFSET ${offset}`;
     const latest = yield* Docs.latestOf(
       input.orgId,
       rows.map((row) => row.recordId),
@@ -803,7 +804,7 @@ const listedOf = Effect.fn("KinDocs.listedOf")(
       total: number;
     }>`SELECT COUNT(*) AS total FROM kin_records r WHERE ${where}`;
     const [row] = yield* sql<Parameters<typeof Docs.toDocRow>[0]>`${selectRecords(sql)}
-      WHERE ${sql.and([where, sql`r.key = ${key}`])}`;
+      WHERE ${sql.and([where, sql`r.key = ${stableBinding(sql, key)}`])}`;
     const version =
       row === undefined
         ? undefined
