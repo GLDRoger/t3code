@@ -11,7 +11,8 @@ import { windowLimitsModel } from "../../provider/claudeUsageLimits.ts";
 import { shortHash } from "../shortHash.ts";
 
 const MINUTE = 60_000;
-const MAX_AGE = 30 * MINUTE;
+// Usage within a window only rises, and unattended readings refresh only at startup or during turns.
+const MAX_AGE = 24 * 60 * MINUTE;
 
 export type PlanRoute = Pick<ModelSelection, "instanceId" | "model">;
 

@@ -972,7 +972,7 @@ describe("KinBudget provider plan notices", () => {
             "stale",
             {
               ...planSnapshot,
-              usageLimits: { ...planReading, checkedAt: "2026-12-04T11:29:59.999Z" },
+              usageLimits: { ...planReading, checkedAt: "2026-12-03T11:00:00.000Z" },
             },
           ],
           [
@@ -981,9 +981,27 @@ describe("KinBudget provider plan notices", () => {
               ...planSnapshot,
               usageLimits: {
                 ...planReading,
-                checkedAt: "2026-12-04T11:29:59.999Z",
+                checkedAt: "2026-12-03T11:00:00.000Z",
                 credentialFingerprint: "fixture-credential-fingerprint",
               },
+            },
+          ],
+          [
+            "23-hour-old",
+            {
+              ...planSnapshot,
+              usageLimits: {
+                ...planReading,
+                checkedAt: "2026-12-03T13:00:00.000Z",
+                windows: [{ ...window, usedPercent: 85 }],
+              },
+            },
+          ],
+          [
+            "future-reading",
+            {
+              ...planSnapshot,
+              usageLimits: { ...planReading, checkedAt: "2026-12-04T12:00:00.001Z" },
             },
           ],
           [
@@ -1059,6 +1077,7 @@ describe("KinBudget provider plan notices", () => {
           if ((yield* notices).length > warned.length) warned.push(id);
         }
         assert.deepStrictEqual(warned, [
+          "23-hour-old",
           "cursor-auto-own-pool",
           "cursor-composer-own-pool",
           "cursor-grok-own-pool",
@@ -1070,7 +1089,7 @@ describe("KinBudget provider plan notices", () => {
           ...planSnapshot,
           usageLimits: {
             ...planReading,
-            checkedAt: "2026-12-04T11:30:00.000Z",
+            checkedAt: "2026-12-03T12:00:00.000Z",
             windows: [
               { ...window, kind: "monthly", usedPercent: 88.7, modelIds: [planRoute.model] },
             ],
