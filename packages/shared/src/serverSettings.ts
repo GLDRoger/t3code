@@ -28,6 +28,7 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import { deepMerge } from "./Struct.ts";
+import { mergeModelRefusal, mergeKinSettings } from "./kinServerSettings.ts";
 import { fromLenientJson } from "./schemaJson.ts";
 import { createModelSelection, readCustomModelEntries } from "./model.ts";
 import {
@@ -401,9 +402,6 @@ export function applyServerSettingsPatch(
     backgroundActivityProfile,
     backgroundActivity,
     worktreeCleanup: worktreeCleanupPatch,
-    kinBackgroundModelSelection,
-    // Keep existing clients wire-compatible; only the host settings file sets this.
-    kinSessionUpkeep: _hostOnlyUpkeep,
     // Merged per entry below; its `null` removals must not reach deepMerge.
     usageLimitSources: usageLimitSourcesPatch,
     textGenerators: textGeneratorsPatch,
@@ -487,22 +485,10 @@ export function applyServerSettingsPatch(
         hiddenModels: [],
         modelOrder: [],
       };
-      // A refusal records only a new hide: the owner's own, or an earlier refusal, stays as it was.
-      if (change.refusedAt !== undefined && preferences.hiddenModels.includes(change.model))
-        continue;
       const hiddenModels = preferences.hiddenModels.filter((model) => model !== change.model);
       if (change.hidden) hiddenModels.push(change.model);
-      const { refusedAt: previous, ...kept } = preferences;
-      const refusedAt = Object.fromEntries(
-        Object.entries(previous ?? {}).filter(([model]) => model !== change.model || change.hidden),
-      );
-      if (change.hidden && change.refusedAt !== undefined)
-        refusedAt[change.model] = change.refusedAt;
-      updated[change.provider] = {
-        ...kept,
-        hiddenModels,
-        ...(Object.keys(refusedAt).length === 0 ? {} : { refusedAt }),
-      };
+      const merged = mergeModelRefusal(preferences, change, hiddenModels);
+      if (merged !== undefined) updated[change.provider] = merged;
     }
     nextModelPreferences = updated;
   }
@@ -519,19 +505,9 @@ export function applyServerSettingsPatch(
       },
     };
   }
-  const { kinBackgroundModelSelection: previousBackgroundModel, ...next } = deepMerge(
-    current,
-    patchForMerge,
-  );
-  const backgroundModel =
-    kinBackgroundModelSelection === undefined
-      ? previousBackgroundModel
-      : kinBackgroundModelSelection;
+  const next = mergeKinSettings(current, patchForMerge);
   const nextWithReplacementsBase = {
     ...next,
-    ...(backgroundModel === "default" || backgroundModel === undefined
-      ? {}
-      : { kinBackgroundModelSelection: backgroundModel }),
     favorites,
     providerModelPreferences: nextModelPreferences,
     ...(worktreeCleanupPatch === undefined
