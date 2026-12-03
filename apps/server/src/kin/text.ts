@@ -1,3 +1,5 @@
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
 export const cutText = (
   text: string,
   max: number,
@@ -10,11 +12,17 @@ export const cutText = (
   } = {},
 ): string => {
   if (text.length <= max) return text;
-  const prefix = text.slice(0, max - (typeof mark === "string" ? mark.length : 0));
-  return (
-    (trimEnd ? prefix.trimEnd() : prefix) +
-    (typeof mark === "string" ? mark : mark(text.length - prefix.length))
-  );
+  // Budgets are still UTF-16 units; only the position of the cut may move back.
+  const end = text.slice(0, max - (typeof mark === "string" ? mark.length : 0)).length;
+  const segments = graphemes.segment(text);
+  const boundary = (at: number) => segments.containing(at)?.index ?? at;
+  let prefix = text.slice(0, boundary(end));
+  let trimmed = trimEnd ? prefix.trimEnd() : prefix;
+  while (trimmed.length < prefix.length) {
+    prefix = text.slice(0, boundary(trimmed.length));
+    trimmed = prefix.trimEnd();
+  }
+  return prefix + (typeof mark === "string" ? mark : mark(text.length - prefix.length));
 };
 
 export const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();

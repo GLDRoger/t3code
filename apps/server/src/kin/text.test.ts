@@ -54,3 +54,26 @@ describe("one-line previews", () => {
     expect(cutLine("\tfirst \r\nsecond", 7)).toBe("first …");
   });
 });
+
+it.each([
+  ["emoji", "A👩‍💻"],
+  ["flag", "A🇮🇳"],
+  ["decomposed accent", "Ae\u0301"],
+  ["Hangul syllable", "A한"],
+  ["CRLF", "A\r\n"],
+])("does not split a %s at the cutoff", (_, text) => {
+  expect(cutText(text, 3)).toBe(text.length === 3 ? text : "A…");
+  expect(cutText(text + "Z", 3)).toBe("A…");
+  expect(cutText(text + "Z", text.length + 1)).toBe(text + "Z");
+});
+
+it("counts everything omitted when a grapheme does not fit the prefix", () => {
+  expect(cutText("A🇮🇳", 2, { mark: (omitted) => `…[${omitted} more chars]` })).toBe(
+    "A…[4 more chars]",
+  );
+  expect(cutText("A🇮🇳", 2, { mark: "" })).toBe("A");
+});
+
+it("also keeps the boundary whole when trimming whitespace", () => {
+  expect(cutText("A \u0600 BBB", 5, { trimEnd: true })).toBe("A…");
+});
