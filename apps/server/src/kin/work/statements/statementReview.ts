@@ -24,6 +24,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlStatement from "effect/sql/Statement";
 
+import { oneLine } from "../../text.ts";
 import { resolveAttachmentPathById } from "../../../attachmentStore.ts";
 import { billedParty } from "../billTo.ts";
 import * as ServerSecretStore from "../../../auth/ServerSecretStore.ts";
@@ -605,7 +606,7 @@ export const buildReview = Effect.fn("KinStatements.buildReview")(function* (
 });
 
 const clamp = (text: string, max: number) => {
-  const chars = Array.from(text.replace(/\s+/g, " ").trim());
+  const chars = Array.from(oneLine(text));
   return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : chars.join("");
 };
 

@@ -4,6 +4,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { oneLine } from "../text.ts";
 import { sentMail } from "../connections/Sending.ts";
 import { formatMoney } from "../work/money.ts";
 import { countedPayment, dueText, ownerZone, recordName } from "../work/recordRows.ts";
@@ -59,7 +60,7 @@ const decodeFields = Schema.decodeUnknownOption(
   ),
 );
 const excerpt = (text: string) => {
-  const flat = text.replace(/\s+/g, " ").trim();
+  const flat = oneLine(text);
   const chars = Array.from(flat);
   return chars.length <= EXCERPT ? flat : `${chars.slice(0, EXCERPT - 1).join("")}…`;
 };

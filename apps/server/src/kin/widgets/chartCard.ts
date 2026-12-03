@@ -14,6 +14,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import { oneLine as line } from "../text.ts";
 import { knownArguments } from "../mcp/knownArguments.ts";
 
 const ChartSeriesInput = knownArguments("Chart series", KinChartSeries);
@@ -62,7 +63,6 @@ export const ChartResult = Schema.Union([
 
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 const currencies: ReadonlySet<string> = new Set(Intl.supportedValuesOf("currency"));
-const line = (text: string) => text.replace(/\s+/g, " ").trim();
 // JSON has no negative zero, and a chart has no use for one.
 const plain = (value: number | null) => (value === null ? null : value + 0);
 const series = (one: KinChartSeries): KinChartSeries => ({

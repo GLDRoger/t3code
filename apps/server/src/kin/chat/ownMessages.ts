@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { oneLine } from "../text.ts";
 import { effectiveAudience } from "../lead/Audience.ts";
 import { ownerLevelSql } from "../people/KinAccess.ts";
 import * as Questions from "../questions/openQuestions.ts";
@@ -352,7 +353,7 @@ export const withdrawOwn = Effect.fn("KinOwnMessages.withdraw")(function* (
   queue: Pick<KinEventQueue["Service"], "enqueue">,
 ) {
   const sql = yield* SqlClient.SqlClient;
-  const why = input.why.replace(/\s+/g, " ").trim();
+  const why = oneLine(input.why);
   const { lead: row, leadId, continued, payload } = yield* ownReply(input);
   if (row.status !== "posted") {
     if (row.withdrawn === why) return { messageId: input.messageId, withdrawn: true } as const;

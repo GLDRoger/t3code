@@ -11,6 +11,7 @@ import {
   kinWhenFormat,
 } from "@t3tools/contracts";
 
+import { oneLine } from "../../text.ts";
 import { REFUSAL_WORDS } from "../../refusalWords.ts";
 import { formatMoney } from "../money.ts";
 import type { KnownRow } from "./bankList.ts";
@@ -46,7 +47,7 @@ export type Review = {
 
 const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
 const clamp = (text: string, max: number) => {
-  const chars = Array.from(text.replace(/\s+/g, " ").trim());
+  const chars = Array.from(oneLine(text));
   return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : chars.join("");
 };
 const SHORT = kinWhenFormat("dateYear", { zone: "UTC", locale: KIN_TEXT_LOCALE });

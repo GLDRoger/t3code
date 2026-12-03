@@ -60,6 +60,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { oneLine } from "../text.ts";
 import type { PendingUploadOwner } from "../../assets/AttachmentUpload.ts";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import * as ServerConfig from "../../config.ts";
@@ -1975,7 +1976,6 @@ const refusedRead = (row: Row) =>
 const fieldLabel = (field: keyof KinBillSaid) =>
   field === "paidBy" ? "paid by" : field === "vendor" ? "payee" : field;
 
-const oneLine = (text: string) => text.replace(/\s+/gu, " ").trim();
 const says = (body: string, value: string) =>
   fold(value) !== "" && ` ${fold(body)} `.includes(` ${fold(value)} `);
 

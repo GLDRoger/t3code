@@ -1,4 +1,3 @@
-import { cutText } from "../text.ts";
 import {
   KinAgentId,
   KinChatError,
@@ -16,6 +15,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { cutText, quoteLine } from "../text.ts";
 import type { KinChatService } from "../chat/KinChatService.ts";
 import { SHARED_REFUSAL } from "../lead/Audience.ts";
 import { routeShown, runRoute } from "../lead/routeCard.ts";
@@ -57,7 +57,6 @@ import {
   notAllowed,
   nothingDone,
   prepare,
-  quoted,
   recordRow,
   refuse,
   runTap,
@@ -176,9 +175,9 @@ const lineOf = (plan: PresentedPlan): string => {
     case "mail_cancel":
       return catalogueShown(plan).line;
     case "start":
-      return `Start ${quoted(plan.title)} now`;
+      return `Start ${quoteLine(plan.title)} now`;
     case "take_default": {
-      const went = `Go with ${quoted(plan.label, 40)} on ${quoted(plan.question, 60)}`;
+      const went = `Go with ${quoteLine(plan.label, 40)} on ${quoteLine(plan.question, 60)}`;
       return plan.final === null ? went : `${went}: ${lineOf(plan.final)}`;
     }
     case "let_talk":
@@ -202,11 +201,11 @@ const lineOf = (plan: PresentedPlan): string => {
     case "undo_default":
       return undoLine(plan);
     case "keep_default":
-      return `Keep ${quoted(plan.label, 40)}`;
+      return `Keep ${quoteLine(plan.label, 40)}`;
     case "undo_answer":
       return UNDO_ANSWER_LINE;
     case "keep_answer":
-      return plan.answer === null ? "Keep it" : `Keep ${quoted(plan.answer, 40)}`;
+      return plan.answer === null ? "Keep it" : `Keep ${quoteLine(plan.answer, 40)}`;
   }
 };
 
@@ -555,9 +554,9 @@ export const run = Effect.fn("KinCardActions.run")(function* (
     row.agentId !== plan.draw.agentId ||
     row.defaultLabel !== plan.label
   )
-    return nothingDone(`${quoted(plan.question)} isn't open as it was`);
+    return nothingDone(`${quoteLine(plan.question)} isn't open as it was`);
   if ((yield* defaultSource(tap.orgId, row, plan.optionId))?.widgetId !== plan.widgetId)
-    return nothingDone(`the card that asked ${quoted(plan.question)} is gone or changed`);
+    return nothingDone(`the card that asked ${quoteLine(plan.question)} is gone or changed`);
   const why = yield* drawHolds(tap.orgId, plan.draw);
   if (why !== undefined) return nothingDone(why);
   // Both draws must still hold: the card that asked, and this one that takes its default.
@@ -576,7 +575,10 @@ export const run = Effect.fn("KinCardActions.run")(function* (
     },
     deps.chat,
   );
-  const went = { title: `Went with ${quoted(plan.label, 40)}`, text: "Answered on a later card." };
+  const went = {
+    title: `Went with ${quoteLine(plan.label, 40)}`,
+    text: "Answered on a later card.",
+  };
   for (const widgetId of new Set([row.widgetId, row.raiseWidgetId]))
     if (widgetId !== null && widgetId !== tap.widget.widgetId)
       yield* deps.chat.closeReplaced({
@@ -584,7 +586,9 @@ export const run = Effect.fn("KinCardActions.run")(function* (
         widgetId: KinWidgetId.make(widgetId),
         outcome: went,
       });
-  return done ?? { title: went.title, text: `Answered ${quoted(plan.question)} with its default.` };
+  return (
+    done ?? { title: went.title, text: `Answered ${quoteLine(plan.question)} with its default.` }
+  );
 });
 
 /** Why closing this task does more than Undo puts back: its next comes, or its hand-back clears. */
@@ -686,7 +690,7 @@ export const takeAtDay = Effect.fn("KinCardActions.takeAtDay")(function* (
 const notStarted = (title: string) =>
   new KinChatError({
     reason: "conflict",
-    message: `${quoted(title)} couldn't start just now, so nothing changed. Try again.`,
+    message: `${quoteLine(title)} couldn't start just now, so nothing changed. Try again.`,
   });
 
 /**
@@ -733,13 +737,13 @@ const runOne = Effect.fn("KinCardActions.runOne")(function* (
         !PENDING_RUNS.includes(runRow.state) ||
         runRow.dueAt !== plan.dueAt
       )
-        return nothingDone(`${quoted(plan.title)} isn't waiting to start any more`);
+        return nothingDone(`${quoteLine(plan.title)} isn't waiting to start any more`);
       const why = yield* drawsHold(orgId, draws);
       if (why !== undefined) return nothingDone(why);
       if (yield* (yield* KinDeferralStopSwitch).isStopped(orgId))
         return nothingDone("Avalon Flow's deferred work is stopped");
       const card = yield* deferralCard(orgId, plan.itemId);
-      if (card === undefined) return nothingDone(`${quoted(plan.title)} is no longer open`);
+      if (card === undefined) return nothingDone(`${quoteLine(plan.title)} is no longer open`);
       const item = {
         ...(plan.chat === null ? {} : { chat: KinChatId.make(plan.chat) }),
         ...(plan.sourceEvent === null ? {} : { source_event: KinEventId.make(plan.sourceEvent) }),
@@ -766,8 +770,8 @@ const runOne = Effect.fn("KinCardActions.runOne")(function* (
           KinEventQueueUnknownEvent: () => Effect.fail(notStarted(plan.title)),
         }),
       );
-      if (!started) return nothingDone(`${quoted(plan.title)} couldn't start`);
-      return { title: "Started", text: `Started ${quoted(plan.title)}.` };
+      if (!started) return nothingDone(`${quoteLine(plan.title)} couldn't start`);
+      return { title: "Started", text: `Started ${quoteLine(plan.title)}.` };
     }
     default:
       return yield* notAllowed("That action can't run from a card.");

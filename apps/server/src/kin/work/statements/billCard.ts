@@ -1,7 +1,7 @@
-import { cutText } from "../../text.ts";
 import { KinChatError, type KinChoiceOutcome, type KinOrgId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
+import { cutLine } from "../../text.ts";
 import { retell } from "../../pulse/KinPulse.ts";
 import type { BillPaidPlan, BillPlan, CardDraw } from "../../widgets/cardPlans.ts";
 import { homeCurrency } from "../companyProfile.ts";
@@ -18,10 +18,7 @@ const refuse = (message: string) => new KinChatError({ reason: "invalid_state", 
 const dueText = (day: string | null) => (day === null ? "No date" : shortDay(day));
 const amount = (plan: Pick<BillPlan, "amountMinor" | "currency">) =>
   formatMoney({ minor: plan.amountMinor, currency: plan.currency });
-const lineVendor = (vendor: string) => {
-  const flat = vendor.replace(/\s+/g, " ").trim();
-  return cutText(flat, 112);
-};
+const lineVendor = (vendor: string) => cutLine(vendor, 112);
 
 export const drawBill = Effect.fn("KinBillCard.draw")(function* (
   orgId: KinOrgId,

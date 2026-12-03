@@ -46,6 +46,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 
+import { oneLine } from "../text.ts";
 import * as KinWatches from "../watches/KinWatches.ts";
 import { KinIdentity, type PersonIdentity } from "../chat/KinIdentity.ts";
 import { type AssignNotice, movedNotices } from "./assignNotices.ts";
@@ -244,19 +245,12 @@ const quoteFor = Effect.fn("KinDeals.quoteFor")(function* (
 /** A concern as stored: its label, or its label, ": " and what was heard. */
 const concernOf = (item: string): KinDealConcern => {
   const at = item.indexOf(": ");
-  const label = (at < 0 ? item : item.slice(0, at)).replace(/\s+/g, " ").trim();
-  const heard =
-    at < 0
-      ? ""
-      : item
-          .slice(at + 2)
-          .replace(/\s+/g, " ")
-          .trim();
+  const label = oneLine(at < 0 ? item : item.slice(0, at));
+  const heard = at < 0 ? "" : oneLine(item.slice(at + 2));
   return heard === "" ? { label } : { label, heard };
 };
 /** Two labels that read the same are one concern. */
-const foldConcern = (label: string) =>
-  label.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
+const foldConcern = (label: string) => oneLine(label.normalize("NFKC")).toLowerCase();
 const CONCERN_LABEL_MAX = 80;
 const CONCERN_HEARD_MAX = 200;
 const CONCERNS_MAX = 10;

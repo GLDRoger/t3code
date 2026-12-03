@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { cutText } from "./text.ts";
+import { cutLine, cutText, oneLine } from "./text.ts";
 
 describe("cutText", () => {
   it.each([60, 80, 100, 112, 120, 160, 200, 240, 280, 300, 600, 4_000])(
@@ -38,5 +38,19 @@ describe("cutText", () => {
     const prefix = "x".repeat(limit);
     expect(cutText(prefix, limit, { mark })).toBe(prefix);
     expect(cutText(prefix + "yz", limit, { mark })).toBe(prefix + suffix);
+  });
+});
+
+describe("one-line previews", () => {
+  it.each([
+    [" \tfirst\r\nsecond\u00a0third  ", "first second third"],
+    ["\u2028 \t", ""],
+    ["first\u200bword", "first\u200bword"],
+  ])("flattens %j", (text, expected) => {
+    expect(oneLine(text)).toBe(expected);
+  });
+
+  it("flattens before cutting and keeps whitespace at the cut", () => {
+    expect(cutLine("\tfirst \r\nsecond", 7)).toBe("first …");
   });
 });

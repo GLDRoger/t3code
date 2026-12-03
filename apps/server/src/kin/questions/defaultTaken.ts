@@ -1,4 +1,3 @@
-import { cutText } from "../text.ts";
 import {
   KinAgentId,
   KinChatError,
@@ -22,6 +21,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { quoteLine, cutText } from "../text.ts";
 import type { KinChatService } from "../chat/KinChatService.ts";
 import { KinEventQueue } from "../lead/KinEventQueue.ts";
 import { putBack, reversal } from "../lead/changeRows.ts";
@@ -42,26 +42,21 @@ export const takenFor = (questionId: string) => [
 /** The told ledger's key for a question's "went with the default" notice is this, then its id. */
 export const TAKEN_KEY = "default_taken:";
 
-const quoted = (text: string, max = 80) => {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return `“${cutText(flat, max)}”`;
-};
-
 /** "You didn't answer by 18:00 (Tue 17 Nov), so I went with “Mark W-8 done” for W-8 Apex review." */
 const takenLine = (
   label: string,
   about: { readonly key: string; readonly title: string } | { readonly question: string },
   by: string,
 ) =>
-  `You didn't answer by ${by}, so I went with ${quoted(label, 60)} ${
-    "key" in about ? `for ${about.key} ${about.title}` : `on ${quoted(about.question, 120)}`
+  `You didn't answer by ${by}, so I went with ${quoteLine(label, 60)} ${
+    "key" in about ? `for ${about.key} ${about.title}` : `on ${quoteLine(about.question, 120)}`
   }.`;
 
 /** The Undo line of a taken default's note: it names the entry only to a person who saw it. */
 export const undoLine = (plan: TakenPlan) =>
   plan.hidden === true
-    ? `Put back what ${quoted(plan.label, 60)} changed`
-    : `Put ${plan.key} ${quoted(plan.title)} back as it was`;
+    ? `Put back what ${quoteLine(plan.label, 60)} changed`
+    : `Put ${plan.key} ${quoteLine(plan.title)} back as it was`;
 /** The question a change carries when Kin made it by taking that question's default. */
 export const takenBy = (
   fields: ReadonlyArray<{ readonly field: string; readonly to: unknown }>,
@@ -282,7 +277,7 @@ export const tellDeclined = Effect.fn("KinDefaultTaken.tellDeclined")(function* 
       ? []
       : yield* sql<{ key: string }>`SELECT r.key FROM kin_records r
           WHERE r.org_id = ${orgId} AND r.record_id = ${input.recordId} AND ${sees}`;
-  const body = `I didn't go with ${quoted(input.label, 60)}: ${shown?.key ?? "it"} changed since I asked. Tell me what you'd like.`;
+  const body = `I didn't go with ${quoteLine(input.label, 60)}: ${shown?.key ?? "it"} changed since I asked. Tell me what you'd like.`;
   yield* askerSays(
     { ...input, messageId: KinMessageId.make(`kin-default-declined:${input.questionId}`), body },
     chat,
@@ -304,7 +299,7 @@ export const tellWithdrawn = Effect.fn("KinDefaultTaken.tellWithdrawn")(function
   },
   chat: Pick<KinChatService["Service"], "notice">,
 ) {
-  const body = `I've closed my question ${quoted(input.question, 80)}: its choices changed since I asked. Tell me what you'd like.`;
+  const body = `I've closed my question ${quoteLine(input.question, 80)}: its choices changed since I asked. Tell me what you'd like.`;
   yield* askerSays(
     { ...input, messageId: KinMessageId.make(`kin-question-withdrawn:${input.questionId}`), body },
     chat,
@@ -576,7 +571,7 @@ export const runTaken = Effect.fn("KinDefaultTaken.run")(function* (
       message: `Only the person it was asked of, or someone who may change ${it ?? "it"}, can undo this.`,
     });
   if (plan.kind === "keep_default")
-    return { title: "Kept", text: `${quoted(plan.label, 60)} stands.` };
+    return { title: "Kept", text: `${quoteLine(plan.label, 60)} stands.` };
   if (row.rev !== plan.rev) return undone(`${it ?? "It"} changed since`);
   if (patch === undefined) return undone(`Avalon Flow can't put ${it ?? "it"} back on its own`);
   const writer: Writer = mayChange

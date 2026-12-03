@@ -20,6 +20,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
 import * as NodeCrypto from "node:crypto";
 
+import { oneLine as flat } from "../text.ts";
 import { storedClientId } from "../chat/KinChatRepository.ts";
 import { keysIn } from "../chat/messageLinks.ts";
 import { KinChatService } from "../chat/KinChatService.ts";
@@ -119,7 +120,6 @@ export const OUTSIDE_REDRAFT_NOTE =
 const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
 /** Draft kinds a teammate files as her own card, which she sends up herself. */
 const CARD_KINDS: ReadonlyArray<StoredDraft["kind"]> = ["mail", "post"];
-const flat = (text: string) => text.replace(/\s+/g, " ").trim();
 const count = (n: number) => n.toLocaleString("en-US");
 /**
  * Why a card can't carry the agent's words whole beside `header` characters of Kin's own, and the
