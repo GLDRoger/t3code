@@ -83,6 +83,7 @@ import {
   viewerOfPeople,
   type KinViewer,
 } from "./teamView.ts";
+import { lookaheadPage } from "./page.ts";
 import * as Touches from "./touches.ts";
 
 /**
@@ -441,11 +442,8 @@ export const history = Effect.fn("KinWork.history")(function* (
       KIN_OWNER_LEVEL,
     ),
   );
-  const page = items.slice(0, limit);
-  const last = page.at(-1);
   return {
-    items: page,
-    nextCursor: items.length > limit && last !== undefined ? `s:${last.seq}` : null,
+    ...lookaheadPage(items, limit, (last) => (last === undefined ? null : `s:${last.seq}`)),
     seq: (yield* asOf(input.orgId, KIN_OWNER_LEVEL)).seq,
   };
 });
@@ -491,11 +489,8 @@ const memberHistory = Effect.fn("KinWork.crm.memberHistory")(function* (
     more = items.length > limit;
     before = items.at(-1)?.seq ?? before;
   }
-  const page = kept.slice(0, limit);
-  const last = page.at(-1);
   return {
-    items: page,
-    nextCursor: kept.length > limit && last !== undefined ? `s:${last.seq}` : null,
+    ...lookaheadPage(kept, limit, (last) => (last === undefined ? null : `s:${last.seq}`)),
     seq: (yield* asOf(input.orgId, viewer)).seq,
   };
 });

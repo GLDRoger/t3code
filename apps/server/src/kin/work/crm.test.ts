@@ -1139,6 +1139,7 @@ it.effect("the client page shows both directions, its contacts, projects and one
         ["W-5", "work", "created"],
       ],
     );
+    assert.strictEqual(first.nextCursor, `s:${first.items[2]!.seq}`);
     const rest = yield* Clients.history([owner], { orgId, key: "C-1", cursor: first.nextCursor! });
     assert.deepStrictEqual(
       rest.items.map((item) => item.record.key),

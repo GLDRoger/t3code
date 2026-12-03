@@ -3553,6 +3553,13 @@ describe("the owner's taps", () => {
         );
       assert.deepStrictEqual(yield* names("teammate"), ["later.pdf"]);
       assert.deepStrictEqual(yield* names(ownerId), ["bill.pdf", "later.pdf"]);
+      const allFiles = yield* OwnerMoney.files(people, { orgId });
+      const firstFile = yield* OwnerMoney.files(people, { orgId, limit: 1 });
+      assert.deepStrictEqual(firstFile, { files: allFiles.files.slice(0, 1), nextCursor: "o:1" });
+      assert.deepStrictEqual(yield* OwnerMoney.files(people, { orgId, limit: 1, cursor: "o:1" }), {
+        files: allFiles.files.slice(1),
+        nextCursor: null,
+      });
 
       const cleared = yield* edit({ listCategory: null, fields: { bill: null, mode: null } });
       assert.deepStrictEqual(

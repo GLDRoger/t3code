@@ -45,6 +45,7 @@ import { wakeRefused } from "./countryWake.ts";
 import { KinRecords } from "./KinRecords.ts";
 import { dates as datesView, moneySummary } from "./moneyViews.ts";
 import { found, ownerWriter, placeRefusals, theOwner } from "./ownerWork.ts";
+import { lookaheadPage } from "./page.ts";
 import { chatLinksFor, iso, workFailure } from "./recordRows.ts";
 import { findBankList } from "./statements/bankList.ts";
 import {
@@ -570,8 +571,9 @@ export const readableFiles = Effect.fn("KinMoney.readableFiles")(function* (
         WHERE json_extract(j.value, '$.id') = a.attachment_id
           AND instr(lower(json_extract(j.value, '$.name')), ${text}) > 0))
     ORDER BY kin_messages.created_at DESC, a.attachment_id LIMIT ${limit + 1} OFFSET ${offset}`;
+  const { items, nextCursor } = lookaheadPage(rows, limit, () => `o:${offset + limit}`);
   return {
-    files: rows.slice(0, limit).flatMap((row): ReadonlyArray<KinWorkFile> => {
+    files: items.flatMap((row): ReadonlyArray<KinWorkFile> => {
       const found = Option.getOrElse(decodeAttachments(row.json ?? "[]"), () => []).find(
         (attachment) => attachment.id === row.id,
       );
@@ -588,7 +590,7 @@ export const readableFiles = Effect.fn("KinMoney.readableFiles")(function* (
             },
           ];
     }),
-    nextCursor: rows.length > limit ? `o:${offset + limit}` : null,
+    nextCursor,
   };
 });
 
