@@ -104,6 +104,7 @@ import {
   teamRecordIn,
   linkedFromOf,
   personSees,
+  stableBinding,
   recordFieldAccess,
   seesProjectTerms,
   placesOf,
@@ -1288,7 +1289,7 @@ export const summaryOf = Effect.fn("KinWork.summaryOf")(function* (
       SUM(r.state = 'doing') AS doing, SUM(r.state = 'waiting') AS waiting,
       SUM(r.due_at IS NOT NULL AND r.due_at < ${now}) AS late,
       SUM(r.due_at IS NOT NULL AND r.due_at >= ${now} AND r.due_at < ${now + WEEK_MS}) AS "dueThisWeek"
-    FROM kin_records r WHERE r.org_id = ${input.orgId} AND r.register_id = 'work'
+    FROM kin_records r WHERE r.org_id = ${stableBinding(sql, input.orgId)} AND r.register_id = 'work'
       AND r.state NOT IN ('done', 'dropped') AND ${team}
     GROUP BY r.owner_kind, r.owner_id ORDER BY COUNT(*) DESC, r.owner_kind, r.owner_id`.pipe(
     Effect.mapError(() => unavailable),
