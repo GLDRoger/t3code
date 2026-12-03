@@ -763,7 +763,7 @@ const planRoute = {
 };
 const planCheckedAt = "2026-12-04T12:00:00.000Z";
 const planNow = Date.parse(planCheckedAt);
-const planReset = "2026-12-07T14:00:06Z";
+const planReset = "2026-12-07T14:00:00Z";
 const planReading: ServerProviderUsageLimits = {
   checkedAt: planCheckedAt,
   windows: [
@@ -831,7 +831,7 @@ describe("KinBudget provider plan notices", () => {
         yield* set(reading(79));
         yield* post("below");
         assert.isEmpty(yield* notices);
-        yield* set(reading(80));
+        yield* set(reading(80, "2026-12-07T13:59:59.800Z"));
         const sql = yield* SqlClient.SqlClient;
         yield* sql`CREATE TRIGGER refuse_plan_mark BEFORE INSERT ON kin_provider_plan_notices
           BEGIN SELECT RAISE(ABORT, 'notice ledger write failed'); END`;
@@ -842,13 +842,13 @@ describe("KinBudget provider plan notices", () => {
         yield* post("at");
         assert.deepStrictEqual(yield* notices, [
           {
-            body: "Claude has used 80% of this week's plan. It resets Mon 7 Dec, 09:00.",
+            body: "Claude has used 80% of this week's plan. It resets Mon 7 Dec, 08:59.",
             chat_id: "owner-chat",
             author_kind: "system",
           },
         ]);
-        yield* set(reading(91, "2026-12-07T14:00:55Z"));
-        yield* post("same-minute");
+        yield* set(reading(91, planReset));
+        yield* post("across-minute");
         assert.lengthOf(yield* notices, 1);
         yield* post("after-restart").pipe(Effect.provide(Layer.fresh(Budget.layer)));
         assert.lengthOf(yield* notices, 1);
@@ -865,6 +865,8 @@ describe("KinBudget provider plan notices", () => {
         const next = reading(94.9, "2026-12-14T14:00:00Z");
         yield* set(next);
         yield* post("new-reset");
+        assert.lengthOf(yield* notices, 1);
+        assert.lengthOf(yield* sql`SELECT 1 FROM kin_provider_plan_notices`, 2);
         yield* set({ ...next, auth: { status: "authenticated", email: "second@example.invalid" } });
         yield* post("new-account");
         assert.deepStrictEqual(

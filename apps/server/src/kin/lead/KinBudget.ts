@@ -127,6 +127,7 @@ const usageJsonValue = (value: unknown): unknown => {
 const defaults: KinBudgetLimits = { leadUnits: null, workerUnits: null, teammateUnits: null };
 export const USUAL_LIMITS = { leadUnits: 2_000_000, workerUnits: 6_000_000 };
 const WARN_AT = 0.8;
+const RESET_JITTER_MINUTES = 6 * 60;
 const CHAT_TAGS = ["chat.message", "widget.action", "chat.reaction"];
 const decodeLimits = Schema.decodeUnknownEffect(KinBudgetLimits);
 const decodeStoredLimits = Schema.decodeUnknownEffect(Schema.fromJsonString(KinBudgetLimits));
@@ -533,7 +534,9 @@ const make = Effect.gen(function* () {
           for (const { kind, usedPercent, resetsAt, resetMinute } of warnings) {
             const marked = yield* sql`SELECT 1 FROM kin_provider_plan_notices
             WHERE org_id = ${orgId} AND provider_instance_id = ${route.instanceId}
-              AND account_key = ${accountKey} AND window_kind = ${kind} AND reset_minute = ${resetMinute}`;
+              AND account_key = ${accountKey} AND window_kind = ${kind}
+              AND reset_minute BETWEEN ${resetMinute - RESET_JITTER_MINUTES} AND ${resetMinute + RESET_JITTER_MINUTES}
+            LIMIT 1`;
             if (marked.length > 0) continue;
             const period = kind === "weekly" ? "week" : "month";
             const text = formatKinWhen(resetsAt, "dayTime", { zone, locale: KIN_TEXT_LOCALE });
