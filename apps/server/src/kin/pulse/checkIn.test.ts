@@ -37,6 +37,7 @@ import { followOwnerZone, onHostClock } from "./checkInSeeds.ts";
 import * as KinPulse from "./KinPulse.ts";
 import { deliverHeld } from "../triggers/heldDelivery.ts";
 import { holdIfQuiet } from "../triggers/quietHold.ts";
+import { raiseAt } from "../questions/rules.ts";
 import { inHoursAt, nudge } from "./nudge.ts";
 import {
   mailLine,
@@ -1568,6 +1569,9 @@ describe("pulse check-ins", () => {
           ownerId: mate,
           dueAt: MONDAY - 2 * DAY,
         });
+        const hours = { days: [1, 2, 3, 4, 5], start: "09:02", end: "18:00" };
+        yield* sql`UPDATE kin_people SET work_hours_json = ${JSON.stringify(hours)}
+          WHERE org_id = ${orgId} AND person_id = ${mate}`;
         const posted: Array<readonly [string, number | undefined]> = [];
         const send = (at: number, factKey: string, person = "Meera") =>
           nudge({
@@ -1596,6 +1600,9 @@ describe("pulse check-ins", () => {
         // Before their hours it is taken and held until they start, as that day's nudge.
         assert.strictEqual(yield* send(MONDAY + 7 * HOUR, factKey), "sent");
         assert.isAbove(posted[0]![1]!, MONDAY + 7 * HOUR);
+        const questionRaisesAt = raiseAt(MONDAY + 7 * HOUR, "UTC", hours);
+        assert.strictEqual(questionRaisesAt, MONDAY + 9 * HOUR + 2 * MINUTE);
+        assert.strictEqual(posted[0]![1], questionRaisesAt);
         assert.include(yield* send(MONDAY + 10 * HOUR, "task_late:nope"), "can't see that fact");
         // Found as clients are: any case, a start of the name, a close spelling, the handle.
         for (const typed of ["meera", "Mee", "Meeru", "@mate"])
