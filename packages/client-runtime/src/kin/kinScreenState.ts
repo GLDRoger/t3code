@@ -33,23 +33,36 @@ import {
 } from "./kinInboxModel.ts";
 import { kinWaitingAskHeld } from "./kinLive.ts";
 
+const CONNECT_A_SERVER = msg("Connect a server");
+
+/** No server with Kin on this device, and where the link to connect one comes from. */
+export const KIN_NO_HOST = {
+  title: msg("No server with Avalon Flow"),
+  detail: msg("Connect to a server that runs Avalon Flow to see your chats."),
+  action: CONNECT_A_SERVER,
+  linkFrom: msg(
+    "Ask whoever runs your team's Avalon Flow for a link from Settings → Sharing & access, or open the join link they sent you.",
+  ),
+};
+
 /**
  * A chat or the chat list that can't open, in the same words on web and phone. A Kin-only phone
  * (no servers to manage) and a teammate (access, not pairing) keep their own sentences.
  */
 export const KIN_DEAD_END: Record<
   "noHost" | "unpaired" | "unauthorized" | "noIdentity",
-  { readonly title: string; readonly detail: string; readonly action?: string }
+  {
+    readonly title: string;
+    readonly detail: string;
+    readonly action?: string;
+    readonly linkFrom?: string;
+  }
 > = {
-  noHost: {
-    title: msg("No server with Avalon Flow"),
-    detail: msg("Connect to a server that runs Avalon Flow to see your chats."),
-    action: msg("Connect a server"),
-  },
+  noHost: KIN_NO_HOST,
   unpaired: {
     title: msg("Not connected to this chat's server"),
     detail: msg("Connect to the server this chat is on to open it."),
-    action: msg("Connect a server"),
+    action: CONNECT_A_SERVER,
   },
   unauthorized: {
     title: msg("Signed out of Avalon Flow here"),
