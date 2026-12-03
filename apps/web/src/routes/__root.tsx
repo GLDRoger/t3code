@@ -55,9 +55,8 @@ import { useUiStateStore } from "../uiStateStore";
 import { configureClientTracing } from "../observability/clientTracing";
 import { resolveInitialServerAuthGateState } from "../environments/primary";
 import { GUEST_PAGE_PATH } from "../guestPage";
-import { KIN_INVITE_LINK_PATH } from "@t3tools/shared/remote";
-import { KinChatOnlyRoot, redirectChatOnlyToKin } from "../kin/KinChatOnlyRoot";
-import { rememberKinTeammate } from "../kin/kinTeammateMark";
+import { KIN_INVITE_LINK_PATH } from "@t3tools/shared/kinJoinLink";
+import { KinChatOnlyRoot, routeKinSession } from "../kin/KinChatOnlyRoot";
 import { redirectCodingToKin } from "../kin/kinNoCode";
 import { hasHostedPairingRequest, isHostedStaticApp } from "../hostedPairing";
 import { useHostedPromptLinkLanding } from "../components/promptLinks/HostedPromptLinkLanding";
@@ -103,11 +102,10 @@ export const Route = createRootRoute({
     }
 
     const authGateState = await resolveInitialServerAuthGateState();
-    redirectChatOnlyToKin(authGateState, location.pathname);
+    routeKinSession(authGateState, location.pathname);
     if (authGateState.status === "authenticated") {
       // Idempotent, so every navigation can ask for it.
       void configureClientTracing();
-      rememberKinTeammate(authGateState.chatOnly === true);
     }
     if (
       authGateState.status === "authenticated" &&

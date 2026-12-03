@@ -1,5 +1,7 @@
 import { PROVIDER_SEND_TURN_MAX_IMAGE_BYTES } from "@t3tools/contracts";
-import { BILL_PHOTO_MAX_PIXELS, type ImageDimensions } from "@t3tools/shared/imageDimensions";
+import type { ImageDimensions } from "./imageDimensions.ts";
+
+export const BILL_PHOTO_MAX_PIXELS = 50_000_000;
 
 export function fitBillPhotoSize(size: ImageDimensions, bytes: number): ImageDimensions | null {
   const pixels = size.width * size.height;

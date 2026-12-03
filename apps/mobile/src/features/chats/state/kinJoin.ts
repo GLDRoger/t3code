@@ -45,7 +45,10 @@ export function readKinJoinStanding(target: KinJoinTarget): KinJoinStanding {
 /** Spends the link for a teammate's session and waits until the app knows what that session is. */
 export async function joinKin(
   target: KinJoinTarget,
-): Promise<{ readonly ok: true } | { readonly ok: false; readonly problem: string }> {
+): Promise<
+  | { readonly ok: true; readonly environmentId: EnvironmentId }
+  | { readonly ok: false; readonly problem: string }
+> {
   const result = await runAtomCommand(
     appAtomRegistry,
     connectPairingUrl,
@@ -62,5 +65,5 @@ export async function joinKin(
   // The same computer may have been this phone's as someone else a moment ago: ask who we are now.
   appAtomRegistry.refresh(kinClient.orgs({ environmentId: result.value, input: {} }));
   appAtomRegistry.set(kinJoinedNameAtom, result.value);
-  return { ok: true };
+  return { ok: true, environmentId: result.value };
 }

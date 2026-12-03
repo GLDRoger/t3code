@@ -7,7 +7,7 @@ import {
   KinPersonId,
   type KinPeopleCreateInviteResult,
 } from "@t3tools/contracts";
-import { resolveRemotePairingTarget } from "@t3tools/shared/remote";
+import { resolveKinInviteTarget } from "@t3tools/shared/kinJoinLink";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 
@@ -21,6 +21,7 @@ import {
   kinInviteLink,
   kinInviteTyped,
   KIN_INVITE_LOCAL_ONLY_NOTE,
+  KIN_INVITE_PUBLIC_HTTP_NOTE,
   kinShareLink,
   kinNamesakeHandle,
   kinOpenCountsFollower,
@@ -279,10 +280,9 @@ describe("kinInviteLink", () => {
     const secret = "kin-default.0b6f.AbC_d-9";
     const link = kinInviteLink("https://kin.example.test:8443/", secret);
     expect(link).toBe(`https://kin.example.test:8443/kin/invite#${secret}`);
-    expect(resolveRemotePairingTarget({ pairingUrl: link })).toMatchObject({
+    expect(resolveKinInviteTarget(link)).toMatchObject({
       credential: secret,
       httpBaseUrl: "https://kin.example.test:8443/",
-      kinInvite: true,
     });
   });
 });
@@ -299,7 +299,7 @@ describe("kinInviteTyped", () => {
 });
 
 describe("kinShareLink", () => {
-  it("carries the host's public address when it has one, and notes only a link that opens nowhere else", () => {
+  it("prefers the public address and warns if the resulting link is local-only or refused", () => {
     const secret = "kin-default.0b6f.AbC_d-9";
     const cases = [
       // Public given: on it, whatever this device reaches Kin at.
@@ -315,7 +315,19 @@ describe("kinShareLink", () => {
         "https://kin.ambermill.example.test/",
         null,
       ],
-      // Public absent: this device's own address, noted when only this machine reaches it.
+      [
+        "http://kin.example.test",
+        "http://192.168.1.3/",
+        "http://kin.example.test/",
+        KIN_INVITE_PUBLIC_HTTP_NOTE,
+      ],
+      [
+        undefined,
+        "http://kin.example.test/",
+        "http://kin.example.test/",
+        KIN_INVITE_PUBLIC_HTTP_NOTE,
+      ],
+      [undefined, "http://192.168.1.3/", "http://192.168.1.3/", null],
       [undefined, "https://kin.example.test/", "https://kin.example.test/", null],
       [undefined, "http://localhost:5733/", "http://localhost:5733/", KIN_INVITE_LOCAL_ONLY_NOTE],
       [undefined, "http://127.0.0.1:3773", "http://127.0.0.1:3773/", KIN_INVITE_LOCAL_ONLY_NOTE],

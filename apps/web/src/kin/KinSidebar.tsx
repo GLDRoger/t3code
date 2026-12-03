@@ -1,5 +1,8 @@
 import { SidebarChromeFooter, SidebarChromeHeader } from "../components/sidebar/SidebarChrome";
 import { SidebarContent, SidebarGroup } from "../components/ui/sidebar";
+import { useRouter } from "@tanstack/react-router";
+import { isChatOnlySession } from "../environments/primary";
+import { openKinSettings } from "./kinSettingsAddress";
 import { hasDesktopWindowChrome } from "./kinDesktopWindow";
 import { KinChatList } from "./KinChatList";
 import { KinNav } from "./KinNav";
@@ -7,6 +10,7 @@ import { KinNewLeadButton } from "./KinNewLeadButton";
 
 /** The app sidebar while Kin is the open list: the same chrome as threads, over Kin's chats. */
 export function KinSidebar() {
+  const router = useRouter();
   return (
     <>
       <SidebarChromeHeader isElectron={hasDesktopWindowChrome} />
@@ -28,7 +32,10 @@ export function KinSidebar() {
           <KinChatList />
         </SidebarGroup>
       </SidebarContent>
-      <SidebarChromeFooter />
+      <SidebarChromeFooter
+        openSettings={() => openKinSettings(router.history)}
+        hostWarnings={!isChatOnlySession()}
+      />
     </>
   );
 }

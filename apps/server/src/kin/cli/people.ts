@@ -8,6 +8,7 @@ import {
   KinOrgId,
   KinPersonId,
 } from "@t3tools/contracts";
+import { inspectKinJoinLink } from "@t3tools/shared/kinJoinLink";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -195,6 +196,10 @@ export const peopleCommand = Command.make("people").pipe(
               });
               const link = new URL("/kin/invite", base.origin);
               link.hash = invite.secret;
+              if (inspectKinJoinLink(link.href)._tag === "Insecure")
+                yield* Console.error(
+                  "This link will be refused because it starts with http://. Use --url with an https:// address.",
+                );
               yield* Console.log(link.href);
             }),
         ),

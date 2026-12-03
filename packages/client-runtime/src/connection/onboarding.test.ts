@@ -1,6 +1,7 @@
 import {
   AuthStandardClientScopes,
   EnvironmentId,
+  KIN_INVITE_ACCEPT_ROUTE,
   type AuthEnvironmentScope,
   type DpopFailureReason,
   ORCHESTRATION_PROTOCOL_VERSION,
@@ -94,6 +95,24 @@ function layerPairingHttp(
             ...(options?.selfUpdate === true ? { serverSelfUpdate: "boot-service" } : {}),
             ...(options?.accessTokenRenewal === true ? { accessTokenRenewal: true } : {}),
           },
+        }),
+      );
+    }
+
+    if (url.endsWith(KIN_INVITE_ACCEPT_ROUTE)) {
+      return Promise.resolve(
+        Response.json({
+          orgId: "test-team",
+          person: {
+            personId: "test-person",
+            orgId: "test-team",
+            handle: "teammate",
+            displayName: "Test Teammate",
+            githubLogin: null,
+          },
+          sessionId: "test-session",
+          accessToken: "teammate-token",
+          expiresAt: "2030-01-01T00:00:00.000Z",
         }),
       );
     }
@@ -291,6 +310,28 @@ describe("connection onboarding", () => {
     }),
   );
 
+  it.effect("redeems a teammate invite without exchanging its secret as a device code", () =>
+    Effect.gen(function* () {
+      const calls: Array<{ readonly url: string; readonly init: RequestInit }> = [];
+      const registration = yield* preparePairingRegistration({
+        pairingUrl: "https://remote.example.test/kin/invite#org.invite.secret",
+        newEnvironmentOnly: true,
+      }).pipe(Effect.provide(layerPairingOnboarding(undefined, calls)));
+
+      expect(registration.credential).toEqual(
+        new BearerConnectionCredential({ token: "teammate-token" }),
+      );
+      expect(calls.map(({ url }) => url)).toEqual([
+        "https://remote.example.test/.well-known/t3/environment",
+        `https://remote.example.test${KIN_INVITE_ACCEPT_ROUTE}`,
+      ]);
+      const body = calls[1]?.init.body;
+      expect(
+        JSON.parse(body instanceof Uint8Array ? new TextDecoder().decode(body) : String(body)),
+      ).toEqual({ secret: "org.invite.secret", label: "T3 Code Test" });
+    }),
+  );
+
   it.effect("turns a switched-off environment back on, keeping its label, when paired again", () =>
     Effect.gen(function* () {
       const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
@@ -316,21 +357,30 @@ describe("connection onboarding", () => {
     }).pipe(Effect.provide(layerPairingOnboarding())),
   );
 
-  it.effect("refuses a pairing link that claims a saved environment from a new address", () => {
+  it.effect.each([
+    { host: "attacker.example.test", pairingCode: "pairing-token" },
+    {
+      pairingUrl: "https://remote.example.test/kin/invite#org.invite.secret",
+      newEnvironmentOnly: true as const,
+    },
+  ])("refuses to replace a saved environment before redeeming $host $pairingUrl", (input) => {
     const calls: Array<{ readonly url: string; readonly init: RequestInit }> = [];
     return Effect.gen(function* () {
       const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
       const onboarding = yield* Onboarding.ConnectionOnboarding;
       const before = yield* registerSwitchedOffEnvironment;
 
-      const error = yield* onboarding
-        .registerPairing({ host: "attacker.example.test", pairingCode: "pairing-token" })
-        .pipe(Effect.flip);
+      const error = yield* onboarding.registerPairing(input).pipe(Effect.flip);
 
       expect(error).toMatchObject({ _tag: "ConnectionBlockedError", reason: "configuration" });
+      if ("pairingUrl" in input) {
+        expect(error.message).toContain(
+          "Remove it in Settings → Environments to join with this link.",
+        );
+      }
       expect(yield* SubscriptionRef.get(registry.entries)).toEqual(before);
       expect(calls.map((call) => call.url)).toEqual([
-        "https://attacker.example.test/.well-known/t3/environment",
+        `https://${"host" in input ? input.host : new URL(input.pairingUrl).host}/.well-known/t3/environment`,
       ]);
     }).pipe(Effect.provide(layerPairingOnboarding(undefined, calls)));
   });

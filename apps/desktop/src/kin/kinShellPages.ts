@@ -12,8 +12,6 @@ export interface KinShellView {
 
 export const KIN_SHELL_COPY = {
   notALink: "That isn't an Avalon Flow join link. Ask whoever sent it for a new one.",
-  insecure:
-    "That link starts with http://, so it isn't safe to sign in with. Ask whoever sent it for a link that starts with https://.",
   spent: "That link has already been used or has run out. Ask whoever sent it for a new one.",
   limit: `You already have ${KIN_DEVICE_LIMIT} devices signed in. Remove one you no longer use under Settings → Your devices, then make a new link.`,
   signedOut:
