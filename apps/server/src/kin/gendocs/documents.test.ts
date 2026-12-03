@@ -591,6 +591,66 @@ it.effect.each(["undo", "label", "default"] as const)(
     }).pipe(Effect.provide(layer)),
 );
 
+it.effect.each([
+  { moves: 1, verdict: "Success", attempts: 2 },
+  { moves: 3, verdict: "Failure", attempts: 3 },
+] as const)("recipe undo publishes $verdict after $moves intervening commits", (sample) =>
+  Effect.gen(function* () {
+    yield* seed;
+    const workspace = yield* Workspace.KinWorkspace;
+    const root = yield* workspace.root(orgId);
+    const template = () =>
+      Effect.map(workspace.recipes(orgId), (all) => all.find((one) => one.name === "quote"));
+    assert.match((yield* writeQuote(1)).next!, /committed it/);
+    const before = yield* template();
+    assert.isDefined(before);
+    assert.match((yield* writeQuote(2)).next!, /committed it/);
+    const edited = yield* template();
+    assert.notStrictEqual(edited?.description, before?.description);
+    let latest = yield* workspace.head(orgId);
+    let publishes = 0;
+    let renders = 0;
+    const outcome = yield* workspace
+      .undoRecipe(
+        orgId,
+        "quote",
+        { _tag: "owner", personId: ownerId },
+        () =>
+          Effect.sync(() => {
+            renders++;
+            return undefined;
+          }),
+        (publish) =>
+          Effect.gen(function* () {
+            if (++publishes <= sample.moves) {
+              yield* git(
+                root,
+                "commit",
+                "--allow-empty",
+                "-m",
+                `Concurrent fixture edit ${publishes}`,
+              ).pipe(Effect.orDie);
+              latest = yield* workspace.head(orgId);
+            }
+            return yield* publish;
+          }),
+      )
+      .pipe(Effect.result);
+    assert.strictEqual(outcome._tag, sample.verdict);
+    assert.deepStrictEqual([renders, publishes], [sample.attempts, sample.attempts]);
+    const head = yield* workspace.head(orgId);
+    if (outcome._tag === "Failure") {
+      assert.strictEqual(outcome.failure.reason, "unavailable");
+      assert.strictEqual(head, latest);
+      assert.strictEqual((yield* template())?.commit, edited?.commit);
+    } else {
+      assert.deepInclude(outcome.success, { _tag: "undone", commit: head, removed: false });
+      assert.strictEqual((yield* template())?.description, before?.description);
+      yield* git(root, "merge-base", "--is-ancestor", latest, head);
+    }
+  }).pipe(Effect.provide(layer)),
+);
+
 const versionsOf = (key: string) =>
   Effect.gen(function* () {
     const doc = yield* Docs.docRow(orgId, { key }, KIN_OWNER_LEVEL);

@@ -905,7 +905,7 @@ export const layer = Layer.effect(
           }),
         );
       // Render without a SQL transaction. Publish in SQL -> workspace lock order, as Docs does.
-      for (;;) {
+      for (let attempt = 0; attempt < 3; attempt++) {
         const change = yield* lock.withPermits(1)(prepare);
         if (change._tag === "refused") return change;
         const finished = yield* publish(
@@ -924,6 +924,9 @@ export const layer = Layer.effect(
         );
         if (finished !== undefined) return finished;
       }
+      return yield* unavailable(
+        "The recipes changed while Avalon Flow was undoing this change. Try again.",
+      );
     }, failed("undo a recipe change"));
 
     const head = Effect.fn("KinWorkspace.head")(
