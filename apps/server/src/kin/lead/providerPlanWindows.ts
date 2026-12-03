@@ -29,25 +29,24 @@ const applies = (
   const windows = limits.windows.map((row) =>
     row === window ? candidate : { ...row, usedPercent: 0 },
   );
+  const exhausted = (rows: ServerProviderUsageWindow[]) =>
+    exhaustedUsageWindow({ ...provider, usageLimits: { ...limits, windows: rows } }, now, model);
   if (provider.driver === "cursor") {
-    // Auto admission needs both pools exhausted but returns the auto pool, not the fallback.
-    if (candidate.id === "autoPercentUsed") windows.unshift({ ...candidate, id: "apiPercentUsed" });
+    // Auto routes are blocked with both pools exhausted, but not with only the API pool exhausted.
+    if (candidate.id === "autoPercentUsed") {
+      const api = { ...candidate, id: "apiPercentUsed" };
+      return exhausted([api, ...windows]) !== undefined && exhausted([api]) === undefined;
+    }
     // The overall billing-cycle row applies on either route, though it never gates admission.
     if (candidate.id === "totalPercentUsed") {
       windows.unshift(
         { ...candidate, id: "autoPercentUsed" },
         { ...candidate, id: "apiPercentUsed" },
       );
-      return (
-        exhaustedUsageWindow({ ...provider, usageLimits: { ...limits, windows } }, now, model) !==
-        undefined
-      );
+      return exhausted(windows) !== undefined;
     }
   }
-  return (
-    exhaustedUsageWindow({ ...provider, usageLimits: { ...limits, windows } }, now, model) ===
-    candidate
-  );
+  return exhausted(windows) === candidate;
 };
 
 export const providerPlanReading = (

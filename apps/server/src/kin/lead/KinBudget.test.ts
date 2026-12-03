@@ -978,21 +978,37 @@ describe("KinBudget provider plan notices", () => {
               },
             },
           ],
-          [
-            "cursor-auto-other-models",
-            {
-              ...planSnapshot,
-              driver: ProviderDriverKind.make("cursor"),
-              usageLimits: {
-                ...planReading,
-                windows: [
-                  { ...window, id: "autoPercentUsed", kind: "monthly", usedPercent: 30 },
-                  { ...window, id: "apiPercentUsed", kind: "monthly", usedPercent: 85 },
-                ],
-              },
-            },
-            "auto",
-          ],
+          ...(
+            [
+              ["cursor-auto-own-pool", "auto", 90, 10, 40],
+              ["cursor-composer-own-pool", "composer-1", 90, 10, 40],
+              ["cursor-grok-own-pool", "grok", 90, 10, 40],
+              ["cursor-auto-other-models", "auto", 30, 100, 40],
+              ["cursor-non-auto-other-models", "claude-sonnet-4-6", 10, 90, 40],
+              ["cursor-non-auto-own-pool", "claude-sonnet-4-6", 100, 10, 40],
+              ["cursor-auto-total", "auto", 10, 10, 90],
+              ["cursor-non-auto-total", "claude-sonnet-4-6", 10, 10, 90],
+            ] as const
+          ).map(
+            ([id, model, auto, api, total]) =>
+              [
+                id,
+                {
+                  ...planSnapshot,
+                  driver: ProviderDriverKind.make("cursor"),
+                  usageLimits: {
+                    ...planReading,
+                    credentialFingerprint: id,
+                    windows: [
+                      { ...window, id: "autoPercentUsed", kind: "monthly", usedPercent: auto },
+                      { ...window, id: "apiPercentUsed", kind: "monthly", usedPercent: api },
+                      { ...window, id: "totalPercentUsed", kind: "monthly", usedPercent: total },
+                    ],
+                  },
+                },
+                model,
+              ] as const,
+          ),
           ...(
             [
               ["session", { ...window, kind: "session" }],
@@ -1016,7 +1032,14 @@ describe("KinBudget provider plan notices", () => {
           );
           if ((yield* notices).length > warned.length) warned.push(id);
         }
-        assert.deepStrictEqual(warned, []);
+        assert.deepStrictEqual(warned, [
+          "cursor-auto-own-pool",
+          "cursor-composer-own-pool",
+          "cursor-grok-own-pool",
+          "cursor-non-auto-other-models",
+          "cursor-auto-total",
+          "cursor-non-auto-total",
+        ]);
         yield* set({
           ...planSnapshot,
           usageLimits: {
@@ -1036,7 +1059,7 @@ describe("KinBudget provider plan notices", () => {
           }),
         ).pipe(Effect.provide(registry));
         assert.deepStrictEqual(
-          (yield* notices).map(({ body }) => body),
+          (yield* notices).slice(warned.length).map(({ body }) => body),
           ["Claude has used 88% of this month's plan. It resets Mon 7 Dec, 09:00."],
         );
       }).pipe(Effect.provide(layer)),
