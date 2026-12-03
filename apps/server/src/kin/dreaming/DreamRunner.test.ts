@@ -372,9 +372,19 @@ const fixture = <A, E>(
                         {
                           id: "turn-1",
                           runAttemptId: dreamAttempt,
-                          startedAt: DateTime.makeUnsafe(timestamp),
-                          tokenUsage: { usedTokens: 42 },
+                          startedAt:
+                            behavior === "failed-turn" ? null : DateTime.makeUnsafe(timestamp),
+                          tokenUsage: behavior === "failed-turn" ? undefined : { usedTokens: 42 },
                         },
+                        ...(behavior === "failed-turn"
+                          ? [
+                              {
+                                id: "previous-turn",
+                                runAttemptId: "previous-attempt",
+                                startedAt: DateTime.makeUnsafe(timestamp),
+                              },
+                            ]
+                          : []),
                       ],
                     }) as never,
               ),
@@ -830,7 +840,7 @@ it.live.each([
 ] as const)(
   "a $behavior dream fails, pushes nothing and tells the owner nothing",
   ({ behavior, failure }) =>
-    fixture(({ git, remote, root, main, behave, notices, turns, turnThreads }) =>
+    fixture(({ git, remote, root, main, behave, notices, turns, turnThreads, charged }) =>
       Effect.gen(function* () {
         behave(behavior);
         const runner = yield* DreamRunner.DreamRunner;
@@ -845,6 +855,10 @@ it.live.each([
         expect(row?.head).toBeNull();
         expect(yield* (yield* FileSystem.FileSystem).exists(turns[0]!.workspaceRoot)).toBe(false);
         expect(notices).toEqual([]);
+        if (behavior === "failed-turn") {
+          expect(charged).toMatchObject([{ orgId, threadId: turnThreads[0] }]);
+          expect(charged[0]).not.toHaveProperty("planRoute");
+        }
         // The stop switch's fan-out finds the running turn's thread.
         expect(turnThreads).toEqual(
           turns.map((turn) => DreamSession.dreamThreadId(turn.dreamId, turn.turn)),

@@ -8378,9 +8378,13 @@ describe("WakeupRunner", () => {
       }).pipe(provideDeterministicTestRuntime),
   );
 
-  it.effect.each(["restartContinuationOfRunId", "usageLimitContinuationOfRunId"] as const)(
-    "recovers abandoned and completed wake-ups once after restart without relaunching (%s)",
-    (continuationLink) =>
+  it.effect.each([
+    { continuationLink: "restartContinuationOfRunId", turnStarted: true },
+    { continuationLink: "usageLimitContinuationOfRunId", turnStarted: true },
+    { continuationLink: "restartContinuationOfRunId", turnStarted: false },
+  ] as const)(
+    "recovers wake-ups without relaunching ($continuationLink, turn started: $turnStarted)",
+    ({ continuationLink, turnStarted }) =>
       Effect.gen(function* () {
         yield* seed;
         const queue = yield* KinEventQueue.KinEventQueue;
@@ -8512,6 +8516,11 @@ describe("WakeupRunner", () => {
             ),
           ),
         );
+        if (!turnStarted) {
+          yield* sql`UPDATE orchestration_v2_projection_provider_turns
+            SET started_at = NULL, payload_json = json_set(payload_json, '$.startedAt', NULL)
+            WHERE thread_id = ${stale!.threadId}`;
+        }
         yield* recoveredRunner.recover;
         yield* recoveredRunner.recover;
         assert.deepStrictEqual(
@@ -8530,14 +8539,19 @@ describe("WakeupRunner", () => {
         assert.strictEqual((yield* (yield* Budget.KinBudget).get(orgId)).leadUnits, 111);
         assert.deepStrictEqual(
           yield* sql`SELECT provider_instance_id FROM kin_provider_plan_notices WHERE org_id = ${orgId}`,
-          [{ provider_instance_id: continuationRoute.instanceId }],
+          turnStarted ? [{ provider_instance_id: continuationRoute.instanceId }] : [],
         );
-        const [notice] = yield* sql<{ body: string }>`SELECT body FROM kin_messages
+        const planNotices = yield* sql<{ body: string }>`SELECT body FROM kin_messages
           WHERE org_id = ${orgId} AND message_id LIKE 'kin-plan-warning:%'`;
-        assert.match(
-          notice?.body ?? "",
-          /^Continuation account has used 85% of this week's plan\./,
-        );
+        if (turnStarted) {
+          assert.lengthOf(planNotices, 1);
+          assert.match(
+            planNotices[0]!.body,
+            /^Continuation account has used 85% of this week's plan\./,
+          );
+        } else {
+          assert.isEmpty(planNotices);
+        }
         assert.deepStrictEqual(yield* sql`SELECT status FROM kin_wakeups ORDER BY status`, [
           { status: "completed" },
           { status: "interrupted" },
