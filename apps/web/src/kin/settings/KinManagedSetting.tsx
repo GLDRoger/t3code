@@ -12,7 +12,7 @@ export function useKinManagedBy(environmentId: EnvironmentId, key: keyof ServerS
 }
 
 /** T3's lock words for a setting an administrator's policy holds. */
-export function useKinManagedWords(managedBy: string | undefined) {
+function useKinManagedWords(managedBy: string | undefined) {
   const gt = useGT();
   return managedBy === undefined ? undefined : gt`Managed by ${{ organization: managedBy }}.`;
 }
@@ -38,5 +38,20 @@ export function KinManagedControl(props: {
         {props.children}
       </div>
     </SharedTooltipTrigger>
+  );
+}
+
+/** A locked row's second line: what it had, then T3's lock words on a line of their own, so touch and narrow screens read the reason. */
+export function KinManagedDetail(props: {
+  readonly managedBy: string | undefined;
+  readonly children: ReactNode;
+}) {
+  const words = useKinManagedWords(props.managedBy);
+  if (words === undefined) return props.children;
+  return (
+    <>
+      {props.children}
+      <span className="block">{words}</span>
+    </>
   );
 }

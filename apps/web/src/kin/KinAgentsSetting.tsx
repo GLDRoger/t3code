@@ -28,11 +28,7 @@ import { KinAgentModelPicker, useKinAgentModels } from "./KinAgentModelPicker";
 import { kinClient } from "./kinClient";
 import { kinNewLeadTarget } from "./KinNewLeadButton";
 import { KinSettingsField, KinSettingsFormDialog } from "./settings/KinSettingsControls";
-import {
-  KinManagedControl,
-  useKinManagedBy,
-  useKinManagedWords,
-} from "./settings/KinManagedSetting";
+import { KinManagedControl, KinManagedDetail, useKinManagedBy } from "./settings/KinManagedSetting";
 import {
   KinSettingsRow,
   KinSettingsSection,
@@ -77,7 +73,9 @@ function ClearUpdates(props: KinWorkTarget) {
       <KinSettingsRow
         title={KIN_CLEAR_UPDATES.row}
         wrap
-        detail={KIN_CLEAR_UPDATES.rowDetail}
+        detail={
+          <KinManagedDetail managedBy={managedBy}>{KIN_CLEAR_UPDATES.rowDetail}</KinManagedDetail>
+        }
         control={
           <KinManagedControl managedBy={managedBy}>
             <Switch
@@ -118,7 +116,11 @@ function OpenAiAgents(props: KinWorkTarget) {
       <KinSettingsRow
         title={KIN_OTHER_PROVIDER_AGENTS.row}
         wrap
-        detail={KIN_OTHER_PROVIDER_AGENTS.rowDetail}
+        detail={
+          <KinManagedDetail managedBy={managedBy}>
+            {KIN_OTHER_PROVIDER_AGENTS.rowDetail}
+          </KinManagedDetail>
+        }
         control={
           <KinManagedControl managedBy={managedBy}>
             <Switch
@@ -142,9 +144,7 @@ function BackgroundModel(props: KinWorkTarget) {
   const { providers, offered } = useKinAgentModels(environmentId);
   const loaded = useAtomValue(serverEnvironment.providersValueAtom(environmentId)) != null;
   const [editing, setEditing] = useState(false);
-  const managedWords = useKinManagedWords(
-    useKinManagedBy(environmentId, "kinBackgroundModelSelection"),
-  );
+  const managedBy = useKinManagedBy(environmentId, "kinBackgroundModelSelection");
   const state = kinBackgroundModel(settings.kinBackgroundModelSelection, loaded ? offered : null);
   const lineOf = (selection: ModelSelection) =>
     kinAgentModelLine(kinLeadModelName(selection.model, providers), selection);
@@ -159,20 +159,18 @@ function BackgroundModel(props: KinWorkTarget) {
       <KinSettingsRow
         title={KIN_BACKGROUND_MODEL.row}
         wrap
-        detail={detail}
+        detail={<KinManagedDetail managedBy={managedBy}>{detail}</KinManagedDetail>}
         status={
-          managedWords !== undefined ? (
-            <KinSettingsStatus tone="quiet">{managedWords}</KinSettingsStatus>
-          ) : state.kind !== "each" && !state.runs ? (
+          state.kind !== "each" && !state.runs ? (
             <KinSettingsStatus tone="attention">
               {KIN_BACKGROUND_MODEL.cantRunStatus}
             </KinSettingsStatus>
           ) : null
         }
         openLabel={KIN_BACKGROUND_MODEL.title}
-        {...(managedWords === undefined ? { onOpen: () => setEditing(true) } : {})}
+        {...(managedBy === undefined ? { onOpen: () => setEditing(true) } : {})}
       />
-      {editing && managedWords === undefined ? (
+      {editing && managedBy === undefined ? (
         <BackgroundModelDialog
           environmentId={environmentId}
           state={state}
