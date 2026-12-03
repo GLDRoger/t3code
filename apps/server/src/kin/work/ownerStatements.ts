@@ -38,6 +38,7 @@ import {
   forgetPassword as forgetKept,
   keepPassword,
   keptAccounts,
+  passwordLabel,
   readWith,
   reviewOf,
   statementRow,
@@ -141,26 +142,28 @@ export const unlock = Effect.fn("KinStatements.unlock")(function* (
       : outcome._tag === "pages"
         ? outcome.facts
         : { bank: null, account: null, kind: "account" as const };
-  const remembered = input.remember
-    ? yield* asViewer(person, keepPassword(input.orgId, facts, input.password, now))
-    : undefined;
   const settled = yield* asViewer(
     person,
-    settleOutcome({
-      orgId: input.orgId,
-      statementId: input.statementId,
-      agentId: stored.agentId,
-      chatId: stored.chatId,
-      now,
-      outcome,
+    Effect.gen(function* () {
+      const settled = yield* settleOutcome({
+        orgId: input.orgId,
+        statementId: input.statementId,
+        agentId: stored.agentId,
+        chatId: stored.chatId,
+        now,
+        outcome,
+      });
+      yield* setCard(
+        {
+          ...base,
+          status: "opened",
+          ...(input.remember ? { remembered: passwordLabel(facts) } : {}),
+        },
+        true,
+      );
+      if (input.remember) yield* keepPassword(input.orgId, facts, input.password, now);
+      return settled;
     }),
-  );
-  yield* asViewer(
-    person,
-    setCard(
-      { ...base, status: "opened", ...(remembered === undefined ? {} : { remembered }) },
-      true,
-    ),
   );
   if (stored.passwordWidgetId !== null)
     yield* tell({

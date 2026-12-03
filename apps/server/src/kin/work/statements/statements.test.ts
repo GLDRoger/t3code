@@ -1216,6 +1216,52 @@ describe("bank statements", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("settles the unlock before a demotion after remembering the password can land", () =>
+    Effect.gen(function* () {
+      yield* seed;
+      const locked = inState(yield* read(1, "statement-layout-a-locked.pdf"), "needs_password");
+      const sql = yield* SqlClient.SqlClient;
+      const co = { ...people[0]!, personId: KinPersonId.make("co") };
+      yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+        VALUES (${co.personId}, ${orgId}, 'co', 'Co', ${at}, 'co_owner')`;
+      const secrets = yield* ServerSecretStore.ServerSecretStore;
+      const set = secrets.set;
+      const demote = sql`UPDATE kin_people SET access = 'member'
+        WHERE org_id = ${orgId} AND person_id = ${co.personId}`.pipe(Effect.asVoid, Effect.orDie);
+      using _afterRemember = vi
+        .spyOn(secrets, "set")
+        .mockImplementation((name, value) =>
+          name.startsWith("kin-statement-")
+            ? set(name, value).pipe(Effect.andThen(sql.afterCommit(demote)))
+            : set(name, value),
+        );
+      const outcome = yield* Effect.result(
+        OwnerStatements.unlock([co], {
+          orgId,
+          statementId: locked.statement,
+          password: Redacted.make(PASSWORD),
+          remember: true,
+        }),
+      );
+      const [statement] = yield* sql`SELECT status FROM kin_bank_statements
+        WHERE org_id = ${orgId} AND statement_id = ${locked.statement}`;
+      const [card] = yield* sql`SELECT json_extract(state_json, '$.status') AS status
+        FROM kin_widgets WHERE org_id = ${orgId} AND type = 'statement_password'`;
+      const [person] = yield* sql`SELECT access FROM kin_people WHERE person_id = ${co.personId}`;
+      const kept = yield* OwnerStatements.passwords(people, { orgId });
+      assert.deepStrictEqual(
+        {
+          unlock: outcome._tag,
+          kept: kept.accounts.length,
+          statement: statement?.status,
+          card: card?.status,
+          access: person?.access,
+        },
+        { unlock: "Success", kept: 1, statement: "read", card: "opened", access: "member" },
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect(
     "asks for a locked PDF's password on a card, and the password is stored nowhere else",
     () =>

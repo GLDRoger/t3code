@@ -1069,6 +1069,11 @@ const identified = Effect.fn("KinStatements.identified")(function* (outcome: Fil
   return { ...outcome, facts: { ...kept, accountId } };
 });
 
+export const passwordLabel = (statement: Pick<Statement, "bank" | "account">) =>
+  statement.account === null
+    ? (statement.bank ?? "this account")
+    : `${statement.bank ?? "account"} ••${statement.account}`;
+
 export const keepPassword = Effect.fn("KinStatements.keepPassword")(function* (
   orgId: KinOrgId,
   statement: Pick<Statement, "bank" | "account" | "kind">,
@@ -1079,15 +1084,10 @@ export const keepPassword = Effect.fn("KinStatements.keepPassword")(function* (
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const accountKey = accountKeyOf(statement);
   const name = secretName(orgId, accountKey);
-  yield* secrets.set(name, new TextEncoder().encode(Redacted.value(password)));
-  const label =
-    statement.account === null
-      ? (statement.bank ?? "this account")
-      : `${statement.bank ?? "account"} ••${statement.account}`;
   yield* sql`INSERT INTO kin_statement_passwords (org_id, account_key, label, secret_name, remembered_at)
-    VALUES (${orgId}, ${accountKey}, ${label}, ${name}, ${now})
+    VALUES (${orgId}, ${accountKey}, ${passwordLabel(statement)}, ${name}, ${now})
     ON CONFLICT (org_id, account_key) DO UPDATE SET remembered_at = excluded.remembered_at`;
-  return label;
+  yield* secrets.set(name, new TextEncoder().encode(Redacted.value(password)));
 });
 
 export const forgetPassword = (
