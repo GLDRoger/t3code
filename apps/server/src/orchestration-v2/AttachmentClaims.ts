@@ -9,8 +9,8 @@ import * as Schema from "effect/Schema";
 import { isSvgAttachment } from "@t3tools/shared/image";
 
 import { ownsPendingUpload, type PendingUploadOwner } from "../assets/AttachmentUpload.ts";
+import { refuseReservedAttachments } from "../kin/chat/attachmentServePolicy.ts";
 import {
-  isKinAttachmentId,
   parseThreadSegmentFromAttachmentId,
   PENDING_ATTACHMENT_THREAD_SEGMENT,
   planAttachmentClaim,
@@ -40,17 +40,6 @@ export interface ClaimedAttachments {
   /** For a moving claim, where each claimed file came from, so a failed send can put it back. */
   readonly moved: ReadonlyArray<{ readonly from: string; readonly to: string }>;
 }
-
-/**
- * A Kin chat's files reach a thread only through Kin's own server path (a lead's wake-up), never
- * by a reference a client or agent names.
- */
-export const refuseKinAttachments = Effect.fn("AttachmentClaims.refuseKinAttachments")(function* (
-  attachments: ReadonlyArray<ChatAttachment>,
-) {
-  if (attachments.some((attachment) => isKinAttachmentId(attachment.id)))
-    return yield* new AttachmentClaimError({ message: "Attachment not found." });
-});
 
 export function attachmentIsPendingUpload(attachment: ChatAttachment): boolean {
   return parseThreadSegmentFromAttachmentId(attachment.id) === PENDING_ATTACHMENT_THREAD_SEGMENT;
@@ -103,7 +92,7 @@ export const claimPendingAttachments = Effect.fn("AttachmentClaims.claimPendingA
     readonly move?: boolean;
   }) {
     yield* validateAttachmentLimits(input.attachments);
-    yield* refuseKinAttachments(input.attachments);
+    yield* refuseReservedAttachments(input.attachments);
     if (
       new Set(input.attachments.map((attachment) => attachment.id)).size !==
       input.attachments.length

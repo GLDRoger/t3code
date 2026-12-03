@@ -8,8 +8,6 @@ import { forgetPendingAttachment, type PendingUploadOwner } from "../../assets/A
 import { resolveAttachmentRelativePath } from "../../attachmentPaths.ts";
 import {
   createAttachmentId,
-  isKinAttachmentId,
-  KIN_ATTACHMENT_ID_PREFIX,
   parseAttachmentFileExtension,
   resolveAttachmentPathById,
 } from "../../attachmentStore.ts";
@@ -19,10 +17,10 @@ import * as DocumentText from "../../provider/DocumentText.ts";
 import { pageImageId } from "../lead/turn/content.ts";
 import { PDF_PAGE_IMAGES } from "../lead/turn/pdfPageImages.ts";
 import { billPhotoPreviewPath } from "../work/billPhotoForModel.ts";
+import { isKinAttachmentId, KIN_ATTACHMENT_ID_PREFIX } from "./attachmentIds.ts";
 
 // Kin's files sit beside threads' in the attachments directory, under their own id prefix.
 const KIN_ATTACHMENT_OWNER = KIN_ATTACHMENT_ID_PREFIX.slice(0, -1);
-export { KIN_ATTACHMENT_ID_PREFIX };
 export const KIN_MAIL_FILE_OWNER = `${KIN_ATTACHMENT_ID_PREFIX}mail`;
 
 /** The page images a turn drew of a stored PDF (`turn/content.ts`) go with it. */
@@ -88,16 +86,16 @@ export const layer = Layer.effect(
       kind: "page" | "file" | "picture",
     ) {
       // A picture's id has no extension suffix, just as for an uploaded image.
-      const id = createAttachmentId(
-        KIN_ATTACHMENT_OWNER,
-        kind === "picture" ? undefined : extension,
-      );
-      const filePath =
-        id === null
-          ? null
-          : resolveAttachmentRelativePath({ attachmentsDir, relativePath: `${id}.${extension}` });
+      const suffix = kind === "picture" ? undefined : extension;
+      const id = createAttachmentId(KIN_ATTACHMENT_OWNER, suffix);
       const message = `The ${kind} could not be saved.`;
-      if (id === null || filePath === null) return yield* refused(message);
+      if (id === null) return yield* refused(message);
+      const filePath = resolveAttachmentRelativePath({
+        attachmentsDir,
+        relativePath: `${id}.${extension}`,
+      });
+      if (filePath === null) return yield* refused(message);
+      const label = kind === "page" ? "visual" : kind;
       yield* fs.makeDirectory(attachmentsDir, { recursive: true }).pipe(
         Effect.andThen(
           typeof content === "string"
@@ -107,10 +105,7 @@ export const layer = Layer.effect(
         Effect.tapError((cause) =>
           kind === "file"
             ? Effect.void
-            : Effect.logWarning(
-                `Kin could not save a ${kind === "page" ? "visual" : kind}.`,
-                cause,
-              ),
+            : Effect.logWarning(`Kin could not save a ${label}.`, cause),
         ),
         Effect.mapError(() => refused(message)),
       );
