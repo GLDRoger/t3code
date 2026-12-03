@@ -22,7 +22,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { homeCurrency } from "./companyProfile.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
 import type { PersonIdentity } from "../chat/KinIdentity.ts";
-import { theOwner } from "./ownerWork.ts";
+import { asViewer, theOwner } from "./ownerWork.ts";
 import { workFailure } from "./recordRows.ts";
 import {
   applyStatement,
@@ -178,42 +178,43 @@ const tell = Effect.fn("KinStatements.tell")(
  * with the password kept for its account, else a fresh password card. Rows it already recorded
  * show as recorded; the rest are offered on a fresh card, or wait for the lead to read the pages.
  */
-export const rereadStatement = Effect.fn("KinStatements.reread")(function* (input: {
-  readonly orgId: KinStatementRereadInput["orgId"];
-  readonly statementId: string;
-}) {
-  const stored = yield* statementRow(input.orgId, input.statementId);
+export const rereadStatement = Effect.fn("KinStatements.reread")(function* (
+  person: PersonIdentity,
+  statementId: string,
+) {
+  const { orgId } = person;
+  const stored = yield* statementRow(orgId, statementId);
   if (stored === undefined) return yield* notFound;
-  const outcome = yield* readStored(input.orgId, stored.attachmentId);
-  const sql = yield* SqlClient.SqlClient;
+  const outcome = yield* readStored(orgId, stored.attachmentId);
   const now = yield* Clock.currentTimeMillis;
   if (outcome._tag === "needs_password" || outcome._tag === "wrong_password") {
     // Read again asks on a fresh card; the file's wrong tries stand, there and from the chat.
-    yield* sql.withTransaction(
+    yield* asViewer(
+      person,
       Effect.gen(function* () {
         const widgetId = yield* askPassword({
-          orgId: input.orgId,
-          statementId: input.statementId,
+          orgId,
+          statementId,
           agentId: stored.agentId,
           chatId: stored.chatId,
           fileName: stored.fileName,
         });
-        const card = yield* passwordCard(input.orgId, widgetId);
+        const card = yield* passwordCard(orgId, widgetId);
         const wait = yield* spentUntil(
-          input.orgId,
+          orgId,
           "card",
           {
-            statementId: input.statementId,
+            statementId,
             chatId: stored.chatId,
             bytes: yield* attachmentBytes(stored.attachmentId),
           },
           now,
         );
-        const detail = wait === undefined ? undefined : yield* waitLine(input.orgId, wait);
+        const detail = wait === undefined ? undefined : yield* waitLine(orgId, wait);
         if (card !== undefined && card.status === "locked" && card.detail !== detail) {
           const { detail: _detail, ...rest } = card;
           yield* updateCard(
-            input.orgId,
+            orgId,
             widgetId,
             detail === undefined ? rest : { ...rest, detail },
             false,
@@ -225,18 +226,19 @@ export const rereadStatement = Effect.fn("KinStatements.reread")(function* (inpu
   }
   if (outcome._tag === "unreadable")
     return { status: "unreadable" as const, reason: outcome.reason, stored, settled: undefined };
-  const settled = yield* settleOutcome({
-    orgId: input.orgId,
-    statementId: input.statementId,
+  const write = settleOutcome({
+    orgId,
+    statementId,
     agentId: stored.agentId,
     chatId: stored.chatId,
     now,
     ...(stored.account === null ? {} : { account: stored.account }),
     outcome,
   });
+  const settled = yield* asViewer(person, write);
   return {
     status: settled._tag === "card" ? ("read" as const) : ("reading" as const),
-    stored: (yield* statementRow(input.orgId, input.statementId)) ?? stored,
+    stored: (yield* statementRow(orgId, statementId)) ?? stored,
     settled,
   };
 });
@@ -290,8 +292,8 @@ export const reread = Effect.fn("KinStatements.rereadRpc")(function* (
   people: ReadonlyArray<PersonIdentity>,
   input: KinStatementRereadInput,
 ) {
-  yield* theOwner(people, input.orgId);
-  const done = yield* rereadStatement(input);
+  const person = yield* theOwner(people, input.orgId);
+  const done = yield* rereadStatement(person, input.statementId);
   const tap = rereadTap(done, input.orgId);
   if (tap !== undefined) yield* tell(tap);
   return { status: done.status };

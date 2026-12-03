@@ -2,6 +2,7 @@
 import "../chat/KinChatService.ts";
 import * as NodeZlib from "node:zlib";
 import { assert, describe, it } from "@effect/vitest";
+import { demoteBeforeSave } from "./ownerWork.testkit.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ServerConfig } from "../../config.ts";
 import * as KinShell from "../shell/KinShell.ts";
@@ -5562,6 +5563,72 @@ describe("who keeps a suggestion", () => {
   );
 });
 
+it.effect.each([
+  "profile",
+  "payment",
+  "void payment",
+  "void entry",
+  "unvoid entry",
+  "expense",
+] as const)("refuses a co-owner demoted before saving %s", (save) =>
+  Effect.gen(function* () {
+    yield* seed;
+    yield* defined(1, { template: "invoices" });
+    const sql = yield* SqlClient.SqlClient;
+    const personId = KinPersonId.make("co");
+    const co = [{ _tag: "person" as const, orgId, personId }];
+    yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+      VALUES (${personId}, ${orgId}, 'co', 'Co', ${at}, 'co_owner')`;
+    const records = yield* KinRecords.KinRecords;
+    const { row } = yield* records.create(orgId, system, {
+      originKey: "demotion-invoice",
+      list: "invoices",
+      title: "Invented Invoice",
+      owner: { _tag: "person", personId: ownerId },
+      amount: { minor: 10_000, currency: "INR" },
+    });
+    yield* OwnerMoney.issue(people, { orgId, key: row.key });
+    const pay = {
+      orgId,
+      key: row.key,
+      amount: { minor: 1_000, currency: "INR" },
+      paidOn: "2026-11-05",
+      clientRequestId: "payment",
+    };
+    yield* OwnerMoney.recordPayment(people, pay);
+    const [payment] = yield* sql<{ id: string }>`SELECT payment_id AS id FROM kin_record_payments
+      WHERE org_id = ${orgId} AND record_id = ${row.recordId}`;
+    const profile = yield* readProfile(orgId);
+    if (save === "unvoid entry") yield* OwnerMoney.voidEntry(people, { orgId, key: row.key });
+    const write = {
+      profile: OwnerMoney.setCompanyProfile(co, {
+        orgId,
+        rev: profile.rev,
+        legalName: "Invented Ltd",
+      }),
+      payment: OwnerMoney.recordPayment(co, { ...pay, clientRequestId: "demotion-payment" }),
+      "void entry": OwnerMoney.voidEntry(co, { orgId, key: row.key }),
+      "unvoid entry": OwnerMoney.unvoidEntry(co, { orgId, key: row.key }),
+      "void payment": OwnerMoney.voidPayment(co, { orgId, key: row.key, paymentId: payment!.id }),
+      expense: OwnerMoneyAnswers.newExpense(co, {
+        orgId,
+        title: "Invented expense",
+        amount: { minor: 2_000, currency: "INR" },
+        paidOn: pay.paidOn,
+        clientRequestId: "demotion-expense",
+      }),
+    }[save];
+    using _beforeSave = demoteBeforeSave(sql, orgId, personId);
+    const outcome = yield* Effect.result<
+      unknown,
+      Effect.Error<typeof write>,
+      Effect.Services<typeof write>
+    >(write);
+    assert.strictEqual(outcome._tag, "Failure");
+    if (outcome._tag === "Failure") assert.strictEqual(outcome.failure, OwnerWork.ownerOnly);
+  }).pipe(Effect.provide(layer)),
+);
+
 describe("an expense typed by hand", () => {
   it.effect(
     "is the owner level's, makes the Expenses list the first time, and keeps its receipt",
@@ -9176,6 +9243,13 @@ describe("money answers", () => {
           "That person isn't on the team.",
         );
         yield* sql`UPDATE kin_people SET removed_at = NULL WHERE person_id = 'meera'`;
+        {
+          using _beforeSave = demoteBeforeSave(sql, orgId, KinPersonId.make("co-owner"));
+          const raced = yield* Effect.result(OwnerMoneyAnswers.matchPartner(as("co-owner"), fresh));
+          assert.strictEqual(raced._tag, "Failure");
+          if (raced._tag === "Failure") assert.strictEqual(raced.failure, OwnerWork.ownerOnly);
+        }
+        yield* sql`UPDATE kin_people SET access = 'co_owner' WHERE org_id = ${orgId} AND person_id = 'co-owner'`;
         // Owner level: a co-owner may say who it was, and that it is still owed.
         assert.deepStrictEqual(yield* OwnerMoneyAnswers.matchPartner(as("co-owner"), fresh), {
           matched: [imported.key, late.key],

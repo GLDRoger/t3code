@@ -67,7 +67,7 @@ import { KinAttachmentStore } from "../chat/KinAttachmentStore.ts";
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
-import type { PersonIdentity } from "../chat/KinIdentity.ts";
+import { KinIdentity, type PersonIdentity } from "../chat/KinIdentity.ts";
 import { keySentSql } from "../chat/keySent.ts";
 import { markOutside } from "../lead/OutsideContent.ts";
 import { billsOnly } from "../lead/billsOnly.ts";
@@ -75,7 +75,7 @@ import { hashedEventId } from "../lead/eventIds.ts";
 import { KinEventQueue } from "../lead/KinEventQueue.ts";
 import { shownAsPicture } from "../lead/turn/content.ts";
 import { PDF_PAGE_IMAGES } from "../lead/turn/pdfPageImages.ts";
-import { ownerLevelSql } from "../people/KinAccess.ts";
+import { ownerLevelSql, requireOwnerLevel } from "../people/KinAccess.ts";
 import { directChatWith } from "../triggers/deferralOrigin.ts";
 import { personNamed } from "../people/personNamed.ts";
 import { REFUSAL_WORDS } from "../refusalWords.ts";
@@ -94,7 +94,7 @@ import { billReader } from "./billReader.ts";
 import { KinRecords, type Writer } from "./KinRecords.ts";
 import { currencyDigits, dayIn, farAbove, largestIn } from "./money.ts";
 import { fold } from "./nameMatch.ts";
-import { confirm, theOwner } from "./ownerWork.ts";
+import { asViewer, confirm, ownerOnly, theOwner } from "./ownerWork.ts";
 import { endOfDay, ownerZone, workFailure } from "./recordRows.ts";
 import { listDef, PRESETS, presetList } from "./registers.ts";
 import { FUNDED_BY, NO_ROOM_FOR_FUNDING, REIMBURSEMENT } from "./reimbursement.ts";
@@ -1604,49 +1604,38 @@ export const add = Effect.fn("KinBills.add")(function* (
     wanted.length === 0 || Option.isNone(store)
       ? undefined
       : yield* store.value.claim(wanted, uploader);
-  const sql = yield* SqlClient.SqlClient;
   const batchId = batchIdFor(`${input.orgId}:${person.personId}:${input.clientRequestId}`);
   const prepared = yield* prepareFiles(claimed?.attachments ?? [], wanted).pipe(
     Effect.onError(() =>
       claimed === undefined || Option.isNone(store) ? Effect.void : store.value.release(claimed),
     ),
   );
-  const { result, created } = yield* sql
-    .withTransaction(
-      Effect.gen(function* () {
-        const again = yield* storedAnswer(
-          input.orgId,
-          person.personId,
-          "add",
-          input.clientRequestId,
-          inputHash,
-        );
-        if (again !== undefined) return { result: yield* decodeAdded(again), created: false };
-        const made = yield* startBatch({
-          orgId: input.orgId,
-          batchId,
-          agentId: reader.agentId,
-          cardChatId: chatId,
-          addedBy: person.personId,
-          prepared: { accepted: prepared.accepted, refused: [...refused, ...prepared.refused] },
-          source: { _tag: "card" },
-        });
-        yield* keepAnswer(
-          input.orgId,
-          person.personId,
-          "add",
-          input.clientRequestId,
-          inputHash,
-          made,
-        );
-        return { result: made, created: true };
-      }),
-    )
-    .pipe(
-      Effect.onError(() =>
-        claimed === undefined || Option.isNone(store) ? Effect.void : store.value.release(claimed),
-      ),
+  const save = Effect.gen(function* () {
+    const again = yield* storedAnswer(
+      input.orgId,
+      person.personId,
+      "add",
+      input.clientRequestId,
+      inputHash,
     );
+    if (again !== undefined) return { result: yield* decodeAdded(again), created: false };
+    const made = yield* startBatch({
+      orgId: input.orgId,
+      batchId,
+      agentId: reader.agentId,
+      cardChatId: chatId,
+      addedBy: person.personId,
+      prepared: { accepted: prepared.accepted, refused: [...refused, ...prepared.refused] },
+      source: { _tag: "card" },
+    });
+    yield* keepAnswer(input.orgId, person.personId, "add", input.clientRequestId, inputHash, made);
+    return { result: made, created: true };
+  });
+  const { result, created } = yield* asViewer(person, save).pipe(
+    Effect.onError(() =>
+      claimed === undefined || Option.isNone(store) ? Effect.void : store.value.release(claimed),
+    ),
+  );
   if (claimed !== undefined && Option.isSome(store)) {
     // Files whose bytes were already a bill, or twice in this add, are on no message: they go.
     const kept = new Set(created ? result.added.map((file) => file.sha256) : []);
@@ -3438,17 +3427,11 @@ export const keepRead = Effect.fn("KinBills.keepRead")(
       input.expect === undefined
         ? input.batchId
         : sha256(yield* encodeStored([input.batchId, input.expect.count, input.expect.revision]));
-    const stored = yield* storedAnswer(
-      input.orgId,
-      person.personId,
-      "keepRead",
-      input.clientRequestId,
-      inputHash,
-    );
-    if (stored !== undefined) return yield* decodeKept(stored);
     const sql = yield* SqlClient.SqlClient;
     return yield* sql.withTransaction(
       Effect.gen(function* () {
+        const { owner } = yield* KinIdentity;
+        yield* requireOwnerLevel(input.orgId, person.personId, owner, ownerOnly);
         const again = yield* storedAnswer(
           input.orgId,
           person.personId,
@@ -3592,10 +3575,12 @@ export const addAnyway = Effect.fn("KinBills.addAnyway")(function* (
   input: KinBillsAddAnywayInput,
 ) {
   const { orgId, clientRequestId, sha256: hash } = input;
-  const { personId } = yield* theOwner(people, orgId);
+  const person = yield* theOwner(people, orgId);
+  const { personId } = person;
   const inputHash = sha256(`addAnyway:${hash}`);
   const sql = yield* SqlClient.SqlClient;
-  return yield* sql.withTransaction(
+  return yield* asViewer(
+    person,
     Effect.gen(function* () {
       const stored = yield* storedAnswer(
         orgId,
@@ -3649,7 +3634,8 @@ export const keepEntered = Effect.fn("KinBills.keepEntered")(function* (
   input: KinBillsKeepEnteredInput,
 ) {
   const { orgId, clientRequestId, sha256: hash } = input;
-  const { personId } = yield* theOwner(people, orgId);
+  const person = yield* theOwner(people, orgId);
+  const { personId } = person;
   const figures = enteredFigures(withCurrency(input.entered, yield* homeCurrency(orgId)));
   const normalized =
     typeof figures === "string"
@@ -3664,7 +3650,8 @@ export const keepEntered = Effect.fn("KinBills.keepEntered")(function* (
         ];
   const inputHash = sha256(yield* encodeStored(["keepEntered", hash, normalized]));
   const sql = yield* SqlClient.SqlClient;
-  return yield* sql.withTransaction(
+  return yield* asViewer(
+    person,
     Effect.gen(function* () {
       // Both modes use one receipt namespace; older Add anyway answers used just the bill hash.
       const stored = yield* storedAnswer(orgId, personId, "addAnyway", clientRequestId, inputHash);
@@ -3715,9 +3702,10 @@ export const dismiss = Effect.fn("KinBills.dismiss")(function* (
   people: ReadonlyArray<PersonIdentity>,
   input: KinBillsDismissInput,
 ) {
-  yield* theOwner(people, input.orgId);
+  const person = yield* theOwner(people, input.orgId);
   const sql = yield* SqlClient.SqlClient;
-  return yield* sql.withTransaction(
+  return yield* asViewer(
+    person,
     Effect.gen(function* () {
       const row = yield* billRow(input.orgId, input.sha256);
       if (row === undefined) return yield* notFound;
@@ -3748,7 +3736,7 @@ export const readAgain = Effect.fn("KinBills.readAgain")(function* (
   people: ReadonlyArray<PersonIdentity>,
   input: KinBillsReadAgainInput,
 ) {
-  yield* theOwner(people, input.orgId);
+  const person = yield* theOwner(people, input.orgId);
   if ((input.sha256 === undefined) === (input.batchId === undefined))
     return yield* invalid("Name one bill or one batch.");
   const sql = yield* SqlClient.SqlClient;
@@ -3765,7 +3753,8 @@ export const readAgain = Effect.fn("KinBills.readAgain")(function* (
     candidates.filter((row) => legacyCurrencyRead(row) === undefined).map(rowAttachment),
   );
   const readsByAttachment = new Map(candidates.map((row) => [row.attachmentId, row.reads]));
-  return yield* sql.withTransaction(
+  return yield* asViewer(
+    person,
     Effect.gen(function* () {
       const rows = yield* selected;
       if (rows.length === 0) return yield* notFound;
