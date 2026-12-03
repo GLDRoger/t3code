@@ -1,5 +1,10 @@
 import { KIN_JOIN_DEVICE_LIMIT_TITLE } from "@t3tools/client-runtime/kin/kinInviteOnboarding";
-import { kinJoinOffersApp, kinJoinReadProblem } from "@t3tools/client-runtime/kin/kinJoin";
+import {
+  KIN_JOIN_LINK_BROKEN,
+  KIN_JOIN_UNREACHABLE,
+  kinJoinOffersApp,
+  kinJoinReadProblem,
+} from "@t3tools/client-runtime/kin/kinJoin";
 import {
   KIN_INVITE_APP_ROUTE,
   KIN_INVITE_BROWSER_ACCEPT_ROUTE,
@@ -19,7 +24,7 @@ import { useState } from "react";
 import { Button } from "../components/ui/button";
 import { StandalonePage, StandalonePageHeader } from "../components/ui/standalone-page";
 
-type JoinOutcome = "joined" | "spent" | "limit";
+type JoinOutcome = "joined" | "spent" | "limit" | "unreachable";
 
 /** The link is single use, so a reload or a second load must not spend it again. */
 let accepting: Promise<JoinOutcome> | null = null;
@@ -32,15 +37,25 @@ function acceptInvite(secret: string) {
     body: JSON.stringify({ secret, label: "Browser" }),
   }).then(
     (response): JoinOutcome =>
-      response.ok ? "joined" : response.status === 409 ? "limit" : "spent",
-    (): JoinOutcome => "spent",
+      response.ok
+        ? "joined"
+        : response.status === 409
+          ? "limit"
+          : response.status >= 500
+            ? "unreachable"
+            : "spent",
+    (): JoinOutcome => "unreachable",
   );
+  // The host never took the link, so trying again must ask it again.
+  void accepting.then((outcome) => {
+    if (outcome === "unreachable") accepting = null;
+  });
   return accepting;
 }
 
 async function joinHere(link: string): Promise<InviteStep> {
   const target = resolveKinInviteTarget(link);
-  if (target === null) return "spent";
+  if (target === null) return "broken";
   const outcome = await acceptInvite(target.credential);
   if (outcome !== "joined") return outcome;
   // A full load, so the connection starts with the new session and the link leaves history.
@@ -61,7 +76,7 @@ async function hostAppScheme(): Promise<string | null> {
   }
 }
 
-type InviteStep = "choose" | "accepted" | "spent" | "limit" | "insecure";
+type InviteStep = "choose" | "accepted" | "spent" | "limit" | "insecure" | "broken" | "unreachable";
 
 export const Route = createFileRoute("/kin/invite")({
   beforeLoad: async (): Promise<{
@@ -71,7 +86,8 @@ export const Route = createFileRoute("/kin/invite")({
     const link = window.location.href;
     const read = inspectKinJoinLink(link, { exact: true });
     if (read._tag !== "Link") {
-      return { step: read._tag === "Insecure" ? "insecure" : "spent", appScheme: null };
+      // Read exactly, the page's own address is never ambiguous; any other refusal is a damaged link.
+      return { step: read._tag === "Insecure" ? "insecure" : "broken", appScheme: null };
     }
     // The phone app may be installed, and opening the link here would spend it before it got there.
     if (kinJoinOffersApp(navigator.userAgent)) {
@@ -97,10 +113,16 @@ function KinInviteView() {
           title={KIN_JOIN_DEVICE_LIMIT_TITLE}
           description="Remove one you no longer use in Your devices, then make a new link for this one."
         />
-      ) : step === "insecure" ? (
+      ) : step === "insecure" || step === "broken" || step === "unreachable" ? (
         <StandalonePageHeader
           title={<T>Can't open this join link</T>}
-          description={m(kinJoinReadProblem("Insecure"))}
+          description={
+            step === "insecure"
+              ? m(kinJoinReadProblem("Insecure"))
+              : step === "broken"
+                ? m(KIN_JOIN_LINK_BROKEN)
+                : KIN_JOIN_UNREACHABLE
+          }
         />
       ) : step === "spent" ? (
         <StandalonePageHeader
