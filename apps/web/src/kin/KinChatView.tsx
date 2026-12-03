@@ -146,7 +146,13 @@ import {
 import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
 import { Alert, AlertDescription } from "../components/ui/alert";
 import { Button } from "../components/ui/button";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../components/ui/empty";
+import {
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyTitle,
+} from "../components/ui/empty";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../components/ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../components/ui/tooltip";
 import { Spinner } from "../components/ui/spinner";
@@ -199,6 +205,7 @@ import {
 import { useKinPresenceNow, useNowMinuteMs } from "./useKinClock";
 import { KinStandInLine } from "./KinStandInLine";
 import { KIN_UNSENT_ATTRIBUTE } from "./KinUpdatedLine";
+import { KinConnectServer, KinConnectServerButton } from "./KinConnectServer";
 import { kinDeadEndCopy } from "./kinTeammateMark";
 import { useKinHostAt } from "./useKinHost";
 import { useKinCountryNeeded } from "./useKinMoney";
@@ -634,6 +641,7 @@ function KinChatStateView(props: {
       </div>
     );
   }
+  if (state._tag === "noHost") return <KinConnectServer />;
   const copy =
     state._tag === "gone"
       ? kinChatGoneCopy(state.reason)
@@ -646,6 +654,11 @@ function KinChatStateView(props: {
         <EmptyTitle>{copy.title}</EmptyTitle>
         <EmptyDescription>{copy.detail}</EmptyDescription>
       </EmptyHeader>
+      {state._tag === "unpaired" ? (
+        <EmptyContent>
+          <KinConnectServerButton />
+        </EmptyContent>
+      ) : null}
     </Empty>
   );
 }
