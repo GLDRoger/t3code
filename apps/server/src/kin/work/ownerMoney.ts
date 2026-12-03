@@ -32,7 +32,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
-import type { PersonIdentity } from "../chat/KinIdentity.ts";
+import { KinIdentity, type PersonIdentity } from "../chat/KinIdentity.ts";
 import { readableFrom } from "../chat/sharing.ts";
 import { remakeForEntry } from "../gendocs/make.ts";
 import { issueEntry } from "../gendocs/amounts.ts";
@@ -44,7 +44,7 @@ import { readProfile, setProfile, waitingOnCountry } from "./companyProfile.ts";
 import { wakeRefused } from "./countryWake.ts";
 import { KinRecords } from "./KinRecords.ts";
 import { dates as datesView, moneySummary } from "./moneyViews.ts";
-import { asViewer, found, ownerWriter, placeRefusals, theOwner } from "./ownerWork.ts";
+import { asViewer, found, ownerAtSave, ownerWriter, placeRefusals, theOwner } from "./ownerWork.ts";
 import { lookaheadPage } from "./page.ts";
 import { chatLinksFor, iso, workFailure } from "./recordRows.ts";
 import { findBankList } from "./statements/bankList.ts";
@@ -391,10 +391,10 @@ export const issue = Effect.fn("KinMoney.issue")(
   function* (people: ReadonlyArray<PersonIdentity>, input: KinIssueInput) {
     const person = yield* theOwner(people, input.orgId);
     const writer = ownerWriter(person);
-    const sql = yield* SqlClient.SqlClient;
     const records = yield* KinRecords;
     const notes = yield* CreditNotes.CreditNotes;
-    const issued = yield* sql.withTransaction(
+    const issued = yield* asViewer(
+      person,
       Effect.gen(function* () {
         if ((yield* records.get(input.orgId, input.key))?.registerId === "credit_notes")
           return yield* notes.issue(input.orgId, writer, input.key);
@@ -411,7 +411,7 @@ export const issue = Effect.fn("KinMoney.issue")(
             orgId: input.orgId,
             entryKey: issued.key,
             requester: { _tag: "owner", personId: person.personId, writer },
-            admit: Effect.void,
+            admit: ownerAtSave(person, (yield* KinIdentity).owner),
           })
         : { documents: [], problems: [] };
     return {
@@ -658,7 +658,7 @@ export const makeReceipt = Effect.fn("KinMoney.makeReceipt")(function* (
           },
     against: input.against,
     extras: { towards: input.towards, mode: input.mode, reference: input.reference },
-    admit: Effect.void,
+    admit: ownerAtSave(person, (yield* KinIdentity).owner),
   });
   if (made.receipt === undefined)
     return yield* new KinChatError({

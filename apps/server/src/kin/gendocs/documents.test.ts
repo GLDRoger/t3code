@@ -3,6 +3,7 @@ import "../chat/KinChatService.ts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- the fake renderer's content hash.
 import * as NodeCrypto from "node:crypto";
 
+import { vi } from "vite-plus/test";
 import * as PlatformCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -394,6 +395,129 @@ const invoice = (more: Partial<LeadDocuments.DocumentInput> = {}): LeadDocuments
   sourceEventId: "event-3",
   ...more,
 });
+it.effect.each([
+  { action: "issue", boundary: "number" },
+  { action: "issue", boundary: "PDF" },
+  { action: "receipt", boundary: "number" },
+  { action: "receipt", boundary: "PDF" },
+  { action: "new invoice", boundary: "first list" },
+  { action: "new invoice", boundary: "draft" },
+  { action: "new invoice", boundary: "PDF" },
+  { action: "invoice from quote", boundary: "draft" },
+  { action: "invoice from quote", boundary: "PDF" },
+] as const)(
+  "refuses a co-owner demoted before $action saves its $boundary",
+  ({ action, boundary }) =>
+    Effect.gen(function* () {
+      const asked = boundary === "first list" ? undefined : yield* seed;
+      if (asked === undefined) {
+        yield* company;
+        yield* OwnerMoney.setCompanyProfile(people, {
+          orgId,
+          rev: 0,
+          legalName: "Invented Company",
+        });
+      }
+      const sql = yield* SqlClient.SqlClient;
+      const personId = KinPersonId.make("co");
+      const co = [{ ...people[0]!, personId }];
+      yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+      VALUES (${personId}, ${orgId}, 'co', 'Co', ${at}, 'co_owner')`;
+      const key = KinRecordKey.make("INV-1");
+      if (action === "issue") {
+        yield* OwnerDocs.render(people, {
+          orgId,
+          recipe: "invoice",
+          entry: key,
+          clientRequestId: "draft",
+        });
+      }
+      if (action === "invoice from quote") {
+        const event = yield* turn(4, "Quote Invented Acme");
+        yield* LeadMoney.define(scope, { sourceEventId: event, template: "quotes" });
+        yield* LeadWork.create(scope, {
+          sourceEventId: event,
+          records: [
+            { list: "quotes", title: "Invented quote", client: "Invented Acme", amount: "5,000" },
+          ],
+        });
+      }
+      const paymentId =
+        action === "receipt"
+          ? (yield* Effect.andThen(
+              issuedInvoice(asked!, key),
+              (yield* KinRecords.KinRecords).pay(
+                orgId,
+                { actor: { _tag: "system" }, via: "import" },
+                key,
+                {
+                  amount: { minor: 1_000, currency: "INR" },
+                  paidOn: "2026-11-10",
+                  originKey: "demotion",
+                },
+              ),
+            )).paymentId
+          : undefined;
+      const invoice = yield* decodeInvoiceForm({
+        orgId,
+        title: "Invented workshop",
+        lines: [{ description: "Workshop", sac: null, quantity: "1", rate: "₹100.00" }],
+        billTo: { name: "Invented Customer", place: "29" },
+        clientRequestId: "demotion-invoice",
+      });
+      const write = {
+        issue: OwnerMoney.issue(co, { orgId, key }),
+        receipt: OwnerMoney.makeReceipt(co, {
+          orgId,
+          paymentId,
+          clientRequestId: "demotion-receipt",
+        }),
+        "new invoice": OwnerMoneyAnswers.newInvoice(co, invoice),
+        "invoice from quote": OwnerMoneyAnswers.invoiceFromQuote(co, {
+          orgId,
+          key: KinRecordKey.make("QT-1"),
+          clientRequestId: "demotion-quote",
+        }),
+      }[action];
+      const jobs = sql`SELECT worker_id FROM kin_doc_jobs
+        WHERE org_id = ${orgId} AND outcome_json IS NOT NULL ORDER BY worker_id`;
+      const records = sql`SELECT key, state FROM kin_records
+        WHERE org_id = ${orgId} AND register_id IN ('invoices', 'receipts', 'quotes') ORDER BY key`;
+      const numbers = sql`SELECT record_id FROM kin_issued_numbers
+        WHERE org_id = ${orgId} ORDER BY record_id`;
+      const beforeMoney = [yield* records, yield* numbers];
+      const before = yield* jobs;
+      const renderer = yield* Render.KinDocRenderer;
+      const render = renderer.render;
+      using _atWrite =
+        boundary === "PDF"
+          ? vi.spyOn(renderer, "render").mockImplementationOnce((request) =>
+              render(request).pipe(
+                Effect.tap(() =>
+                  sql`UPDATE kin_people SET access = 'member'
+            WHERE org_id = ${orgId} AND person_id = ${personId}`.pipe(Effect.orDie),
+                ),
+              ),
+            )
+          : demoteBeforeSave(sql, orgId, personId);
+      const outcome = yield* Effect.result<
+        unknown,
+        Effect.Error<typeof write>,
+        Effect.Services<typeof write>
+      >(write);
+      assert.strictEqual(outcome._tag, "Failure");
+      if (outcome._tag === "Failure") assert.strictEqual(outcome.failure, OwnerWork.ownerOnly);
+      assert.deepStrictEqual(yield* jobs, before);
+      if (boundary !== "PDF") assert.deepStrictEqual([yield* records, yield* numbers], beforeMoney);
+      if (boundary === "first list")
+        assert.isUndefined(
+          (yield* OwnerMoney.lists(people, { orgId })).lists.find(
+            (list) => list.list === "invoices",
+          ),
+        );
+    }).pipe(Effect.provide(layer)),
+);
+
 const versionsOf = (key: string) =>
   Effect.gen(function* () {
     const doc = yield* Docs.docRow(orgId, { key }, KIN_OWNER_LEVEL);

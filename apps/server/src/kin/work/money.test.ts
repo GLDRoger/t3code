@@ -5570,6 +5570,7 @@ it.effect.each([
   "void entry",
   "unvoid entry",
   "expense",
+  "budget",
 ] as const)("refuses a co-owner demoted before saving %s", (save) =>
   Effect.gen(function* () {
     yield* seed;
@@ -5600,6 +5601,7 @@ it.effect.each([
       WHERE org_id = ${orgId} AND record_id = ${row.recordId}`;
     const profile = yield* readProfile(orgId);
     if (save === "unvoid entry") yield* OwnerMoney.voidEntry(people, { orgId, key: row.key });
+    if (save === "budget") yield* defined(3, { template: "expenses" });
     const write = {
       profile: OwnerMoney.setCompanyProfile(co, {
         orgId,
@@ -5610,6 +5612,14 @@ it.effect.each([
       "void entry": OwnerMoney.voidEntry(co, { orgId, key: row.key }),
       "unvoid entry": OwnerMoney.unvoidEntry(co, { orgId, key: row.key }),
       "void payment": OwnerMoney.voidPayment(co, { orgId, key: row.key, paymentId: payment!.id }),
+      budget: OwnerMoneyAnswers.setBudget(co, {
+        orgId,
+        category: "travel",
+        project: null,
+        currency: "INR",
+        limitMinor: 12_000,
+        clientRequestId: "demotion-budget",
+      }),
       expense: OwnerMoneyAnswers.newExpense(co, {
         orgId,
         title: "Invented expense",

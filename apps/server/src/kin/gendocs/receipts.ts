@@ -22,6 +22,7 @@ import {
   isSuggestion,
   keptEntry,
   notedReceiptNumbers,
+  ownerOnly,
   ownerZone,
   type RecordRow,
   stillSuggestion,
@@ -664,6 +665,7 @@ type ReceiptAsk = {
   readonly extras: Extras;
   /** An agent's own write: a receipt on money already recorded where it is, moving none. */
   readonly receiptOnly?: boolean | undefined;
+  readonly recordAdmit?: Effect.Effect<void, KinChatError, SqlClient.SqlClient>;
 };
 
 /** An agent's receipt judged to move no money finds that it would, in its own transaction. */
@@ -684,6 +686,7 @@ export const recordReceipt = Effect.fn("KinReceipts.record")(function* (input: R
   if (receiptOnly && input.advance !== undefined) return yield* invalid(MOVED_SINCE);
   return yield* sql.withTransaction(
     Effect.gen(function* () {
+      yield* input.recordAdmit ?? Effect.void;
       const numbered =
         input.paymentId !== undefined
           ? yield* forPayment(input.orgId, input.writer, input.paymentId, input.extras)
@@ -724,7 +727,9 @@ export const makeReceipt = Effect.fn("KinReceipts.make")(function* (
     readonly admit: Effect.Effect<void, KinChatError, SqlClient.SqlClient>;
   },
 ) {
-  const numbered = yield* recordReceipt(input);
+  const numbered = yield* recordReceipt(
+    input.requester._tag === "owner" ? { ...input, recordAdmit: input.admit } : input,
+  );
   const problems = numbered.problem === undefined ? [] : [numbered.problem];
   const made = yield* receiptDocument({
     orgId: input.orgId,
@@ -733,9 +738,12 @@ export const makeReceipt = Effect.fn("KinReceipts.make")(function* (
     requester: input.requester,
     admit: input.admit,
   }).pipe(
-    Effect.catchIf(isChatError, (error) =>
-      Effect.sync(() => problems.push(error.message)).pipe(Effect.as(undefined)),
-    ),
+    Effect.catchTags({
+      KinChatError: (error) =>
+        error === ownerOnly
+          ? Effect.fail(error)
+          : Effect.sync(() => problems.push(error.message)).pipe(Effect.as(undefined)),
+    }),
   );
   return {
     key: numbered.key,

@@ -1744,6 +1744,7 @@ export const presetList = Effect.fn("KinRegisters.presetList")(function* (
   orgId: KinOrgId,
   id: PresetId,
   now: number,
+  admit: Effect.Effect<void, KinChatError, SqlClient.SqlClient> = Effect.void,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const existing = yield* listDef(orgId, id);
@@ -1751,6 +1752,7 @@ export const presetList = Effect.fn("KinRegisters.presetList")(function* (
   // One transaction, so a country saved meanwhile either rewrites this list or comes after it.
   return yield* sql.withTransaction(
     Effect.gen(function* () {
+      yield* admit;
       const proposal = yield* proposalFor(orgId, { template: id });
       yield* defineList(orgId, proposal, now).pipe(
         // Two first quotes at once: the other made it, which is the same list.
