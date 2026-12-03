@@ -43,6 +43,22 @@ export const kinFollowsEnd = (state: KinFeedFollow) => state.following && !state
 export const kinRepinsEnd = (state: KinFeedFollow, isAtEnd: boolean) =>
   !isAtEnd && kinFollowsEnd(state);
 
+/**
+ * Whether the reader is at the end. A control that hides there (the round button, "New messages")
+ * makes `room` under the last row; reaching that room is arriving, so the room goes before the
+ * finger scrolls into it. `released` is the content length when it went: until the list measures
+ * the smaller content, the reader still counts as there.
+ */
+export const kinFeedAtEnd = (
+  list: {
+    readonly isAtEnd: boolean;
+    readonly distanceFromEnd: number;
+    readonly contentLength: number;
+  },
+  room: number,
+  released: number | null,
+) => list.isAtEnd || list.distanceFromEnd <= room || list.contentLength === released;
+
 /** Returns `state` itself when nothing changes, so scroll events cost no render. */
 export function resolveKinFeedFollow(
   state: KinFeedFollow,
