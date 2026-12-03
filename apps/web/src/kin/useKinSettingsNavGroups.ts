@@ -1,8 +1,9 @@
 import type { settingsNavGroups } from "../components/settings/settingsSearch";
 import { kinListShownAt } from "./kinListSwitch";
-import { KIN_CODING_SETTINGS } from "./kinNoCode";
+import { KIN_CODING_SETTINGS, kinSettingsSearchHidden } from "./kinNoCode";
 import { KIN_WEB_ONLY } from "./kinWebOnly";
-import { useKinHost } from "./useKinHost";
+import { kinHostKeptTarget, useKinHost } from "./useKinHost";
+import { useKinSectionOn } from "./useKinShell";
 
 type SettingsNavGroups = ReturnType<typeof settingsNavGroups>;
 
@@ -13,6 +14,12 @@ type SettingsNavGroups = ReturnType<typeof settingsNavGroups>;
 export function useKinSettingsNavGroups(groups: SettingsNavGroups, pathname: string) {
   const overKin = useKinHost()._tag === "host" && kinListShownAt(pathname) === "kin";
   return kinSettingsNavGroups(groups, { overKin, kinOnly: KIN_WEB_ONLY });
+}
+
+export function useKinSettingsSearchHidden() {
+  const kinHost = useKinHost();
+  const dealsOn = useKinSectionOn(kinHostKeptTarget(kinHost)?.environmentId ?? null, "deals");
+  return kinSettingsSearchHidden({ host: kinHost._tag === "host", dealsOn });
 }
 
 export function kinSettingsNavGroups(
