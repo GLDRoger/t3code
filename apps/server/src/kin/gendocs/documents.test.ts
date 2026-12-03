@@ -24,6 +24,8 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Clock from "effect/Clock";
@@ -499,11 +501,33 @@ it.effect.each([
               ),
             )
           : demoteBeforeSave(sql, orgId, personId);
+      const renderLogs: Readonly<Record<string, unknown>>[] = [];
       const outcome = yield* Effect.result<
         unknown,
         Effect.Error<typeof write>,
         Effect.Services<typeof write>
-      >(write);
+      >(write).pipe(
+        Effect.provide(
+          Logger.layer([
+            Logger.make(({ message, fiber }) => {
+              if (
+                Array.isArray(message) &&
+                message[0] === "Kin document render in write transaction"
+              )
+                renderLogs.push(fiber.getRef(References.CurrentLogAnnotations));
+            }),
+          ]),
+        ),
+      );
+      if (boundary === "PDF" && (action === "issue" || action === "receipt")) {
+        assert.lengthOf(renderLogs, 1);
+        assert.hasAllKeys(renderLogs[0]!, ["documentKind", "elapsedMs"]);
+        assert.strictEqual(
+          renderLogs[0]!.documentKind,
+          action === "issue" ? "issued-entry" : "receipt",
+        );
+        assert.isNumber(renderLogs[0]!.elapsedMs);
+      }
       assert.strictEqual(outcome._tag, "Failure");
       if (outcome._tag === "Failure") assert.strictEqual(outcome.failure, OwnerWork.ownerOnly);
       assert.deepStrictEqual(yield* jobs, before);

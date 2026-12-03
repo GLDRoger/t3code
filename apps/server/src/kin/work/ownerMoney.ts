@@ -34,7 +34,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { KinIdentity, type PersonIdentity } from "../chat/KinIdentity.ts";
 import { readableFrom } from "../chat/sharing.ts";
-import { remakeForEntry } from "../gendocs/make.ts";
+import { remakeForEntry, WriteTransactionRenderKind } from "../gendocs/make.ts";
 import { issueEntry } from "../gendocs/amounts.ts";
 import * as Numbers from "../gendocs/numbering.ts";
 import * as CreditNotes from "../gendocs/creditNotes.ts";
@@ -413,7 +413,7 @@ export const issue = Effect.fn("KinMoney.issue")(
                 entryKey: issued.key,
                 requester: { _tag: "owner", personId: person.personId, writer },
                 admit: ownerAtSave(person, (yield* KinIdentity).owner),
-              })
+              }).pipe(Effect.provideService(WriteTransactionRenderKind, "issued-entry"))
             : { documents: [], problems: [] };
         return {
           ...issued,

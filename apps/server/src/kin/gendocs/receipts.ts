@@ -30,7 +30,7 @@ import {
 import { billedParty, billingClientId } from "../work/billTo.ts";
 import { parseFields } from "../work/lists.ts";
 import { defineList, isUnissuedDraft, listCurrency, listDef, PRESETS } from "../work/registers.ts";
-import { makeDocument, type Requester } from "./make.ts";
+import { makeDocument, type Requester, WriteTransactionRenderKind } from "./make.ts";
 import * as Numbers from "./numbering.ts";
 
 /**
@@ -754,7 +754,12 @@ export const makeReceipt = Effect.fn("KinReceipts.make")(
     input.requester._tag === "agent"
       ? effect
       : Effect.flatMap(SqlClient.SqlClient, (sql) =>
-          sql.withTransaction(input.admit.pipe(Effect.andThen(effect))),
+          sql.withTransaction(
+            input.admit.pipe(
+              Effect.andThen(effect),
+              Effect.provideService(WriteTransactionRenderKind, "receipt"),
+            ),
+          ),
         ),
 );
 
