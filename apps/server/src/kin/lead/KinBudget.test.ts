@@ -864,15 +864,18 @@ describe("KinBudget provider plan notices", () => {
         );
         assert.deepStrictEqual(yield* notices, [
           {
-            body: "Claude has used 80% of this week's plan. It resets Mon 7 Dec, 08:59.",
+            body: "Claude has used 80% of this week's plan. It resets Mon 7 Dec, 09:00.",
             chat_id: "owner-chat",
             author_kind: "system",
             when_json: JSON.stringify({
-              at: "2026-12-07T13:59:59.800Z",
+              at: "2026-12-07T14:00:00.000Z",
               zone: "America/New_York",
-              text: "Mon 7 Dec, 08:59",
+              text: "Mon 7 Dec, 09:00",
             }),
           },
+        ]);
+        assert.deepStrictEqual(yield* sql`SELECT reset_minute FROM kin_provider_plan_notices`, [
+          { reset_minute: Date.parse(planReset) / 60_000 },
         ]);
         yield* set(reading(91, planReset));
         {

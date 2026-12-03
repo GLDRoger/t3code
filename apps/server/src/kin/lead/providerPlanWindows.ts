@@ -87,7 +87,8 @@ export const providerPlanReading = (
       return [];
     const resetsAt = Date.parse(window.resetsAt ?? "");
     if (!Number.isFinite(resetsAt) || resetsAt <= now || !Number.isFinite(usedPercent)) return [];
-    return [{ kind, usedPercent, resetsAt, resetMinute: Math.floor(resetsAt / MINUTE) }];
+    const resetMinute = Math.round(resetsAt / MINUTE);
+    return [{ kind, usedPercent, resetsAt: resetMinute * MINUTE, resetMinute }];
   });
 
   return {
