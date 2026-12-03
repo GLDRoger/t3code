@@ -824,16 +824,16 @@ export type ClaudeAgentSdkQueryOptions = Omit<
   readonly permissionMode: NonNullable<ClaudeQueryOptions["permissionMode"]>;
 } & ClaudeAgentSdkThreadIdentity;
 
-export type ClaudeAgentSdkQueryOpenInput = {
+export interface ClaudeAgentSdkQueryOpenInput {
+  readonly resume?: true;
+  readonly options: ClaudeAgentSdkQueryOptions;
   readonly threadId: ThreadId;
   readonly providerSessionId: OrchestrationV2ProviderSession["id"];
   /** Creates a per-process prompt mapper; queued offers and their logs keep the original message. */
   readonly makePromptMapper?: () => (message: SDKUserMessage) => SDKUserMessage;
   /** Reports the step the CLI is on before the turn can start, such as `mcp`; `undefined` ends it. */
   readonly onStartupPhase?: (phase: string | undefined) => Effect.Effect<void>;
-  readonly resume?: true;
-  readonly options: ClaudeAgentSdkQueryOptions & { readonly maxTurns?: never };
-};
+}
 
 export interface ClaudeAgentSdkQuerySession {
   readonly messages: Stream.Stream<SDKMessage, ClaudeAgentSdkQueryRunnerError>;
@@ -6683,7 +6683,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         );
         const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
         const activeTurn = yield* Ref.make<ActiveClaudeTurnContext | null>(null);
-        const launchPermit = yield* Semaphore.make(1);
         const taskOutputTails = new Map<
           string,
           { readonly fiber: Fiber.Fiber<void>; readonly stop: Deferred.Deferred<void> }
@@ -14290,18 +14289,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           return false;
         });
 
-        const liveProcessKeepsWork = Effect.fnUntraced(function* (live: ClaudeLiveQueryContext) {
-          const { nativeThreadId } = live;
-          return (
-            (yield* liveProcessRunsBackgroundWork(live)) ||
-            scheduledWakeupsByNativeThread.has(nativeThreadId) ||
-            (yield* holdsBufferedWake(
-              nativeThreadId,
-              (yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages ?? [],
-            ))
-          );
-        });
-
         const claudeProjectsDir = Effect.gen(function* () {
           const configuredDir = adapterOptions.environment.CLAUDE_CONFIG_DIR?.trim() ?? "";
           return path.join(
@@ -14492,7 +14479,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             resumeSessionAt === undefined
           ) {
             // Decided before the transcript read: with no pending wakeup then, none can fire during it.
-            const keepsWork = yield* liveProcessKeepsWork(existing);
+            const keepsWork =
+              (yield* liveProcessRunsBackgroundWork(existing)) ||
+              scheduledWakeupsByNativeThread.has(nativeThreadId) ||
+              (yield* holdsBufferedWake(
+                nativeThreadId,
+                (yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages ?? [],
+              ));
             if (yield* liveProcessMissedTranscriptMessages(existing)) {
               if (keepsWork) {
                 yield* Effect.logWarning(
@@ -15448,7 +15441,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             }
           },
           (effect, turnInput) =>
-            launchPermit.withPermit(effect).pipe(
+            effect.pipe(
               Effect.scoped,
               Effect.onError(() =>
                 Ref.get(activeTurn).pipe(
