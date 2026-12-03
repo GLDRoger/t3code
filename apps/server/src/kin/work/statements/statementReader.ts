@@ -156,6 +156,37 @@ const residentKib = (platform: NodeJS.Platform, pid: number) =>
     );
   });
 
+const diagnosticCounters = (pid: number, unit: string | undefined) => {
+  const read = (file: string) => {
+    try {
+      return NodeFS.readFileSync(file, "utf8").trim();
+    } catch {
+      return null;
+    }
+  };
+  const cgroup = /^0::(.*)$/m.exec(read(`/proc/${pid}/cgroup`) ?? "")?.[1];
+  if (cgroup === undefined || (unit !== undefined && !cgroup.endsWith(`/${unit}`))) return;
+  const base = NodePath.join("/sys/fs/cgroup", cgroup);
+  const memoryPeak = read(NodePath.join(base, "memory.peak"));
+  const memoryEvents = read(NodePath.join(base, "memory.events"));
+  const pidsPeak = read(NodePath.join(base, "pids.peak"));
+  return { memoryPeak, memoryEvents, pidsPeak };
+};
+
+const startDiagnostics = (pid: number, unit: string | undefined) => {
+  let counters: ReturnType<typeof diagnosticCounters>;
+  // @effect-diagnostics-next-line globalTimers:off -- CI samples transient cgroups outside the reader fiber.
+  const snapshot = setInterval(() => {
+    const sample = diagnosticCounters(pid, unit);
+    if (sample !== undefined && sample.memoryPeak !== null) counters = sample;
+  }, 20);
+  return (exit: Omit<Ended, "stdout" | "heapExhausted">) => {
+    clearInterval(snapshot);
+    const label = unit === undefined ? "statement unscoped" : "statement scoped";
+    process.stdout.write(`${label} ${JSON.stringify({ ...exit, ...counters })}\n`);
+  };
+};
+
 /** What Node, or Electron run as Node, needs to start: nothing of the server's own secrets. */
 const readerEnv = (environment: NodeJS.ProcessEnv, temp: string, heapMb: number) => {
   const kept = (name: string) => {
@@ -233,6 +264,12 @@ export const runReader = Effect.fn("KinStatements.runReader")(
       });
       let stopped: Stopped | undefined;
       let peakKib = 0;
+      const logExit =
+        platform === "linux" &&
+        environment.KIN_CI_STATEMENT_DIAGNOSTIC === "1" &&
+        child.pid !== undefined
+          ? startDiagnostics(child.pid, scoped.unit)
+          : undefined;
       const stop = (why: Stopped) => {
         stopped ??= why;
         child.kill("SIGKILL");
@@ -269,6 +306,7 @@ export const runReader = Effect.fn("KinStatements.runReader")(
         if (done) return;
         done = true;
         clearInterval(watch);
+        logExit?.({ stopped, peakKib, code, signal: exit });
         resume(
           Effect.succeed({
             code,

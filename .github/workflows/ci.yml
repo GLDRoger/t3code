@@ -523,13 +523,17 @@ jobs:
       contents: read
       id-token: write
     name: Test Server ${{ matrix.shard }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ matrix.runner }}
     # Leave room for cold caches and the longest server integration tests.
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        runner: [blacksmith-4vcpu-ubuntu-2404]
+        include:
+          - shard: statement-reader-8cpu
+            runner: blacksmith-8vcpu-ubuntu-2404
     steps:
       # Depth 2 brings the base commit the change is diffed against.
       - name: Checkout
@@ -563,18 +567,18 @@ jobs:
 
       - name: Cache Chromium
         id: chromium_cache
-        if: steps.changes.outputs.test_server != 'false'
+        if: matrix.shard != 'statement-reader-8cpu' && steps.changes.outputs.test_server != 'false'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
 
       - name: Install Chromium for server browser integration tests
-        if: steps.changes.outputs.test_server != 'false' && steps.chromium_cache.outputs.cache-hit != 'true'
+        if: matrix.shard != 'statement-reader-8cpu' && steps.changes.outputs.test_server != 'false' && steps.chromium_cache.outputs.cache-hit != 'true'
         run: node apps/server/node_modules/playwright-core/cli.js install --only-shell chromium
 
       - name: Install missing Chromium system dependencies
-        if: steps.changes.outputs.test_server != 'false'
+        if: matrix.shard != 'statement-reader-8cpu' && steps.changes.outputs.test_server != 'false'
         run: |
           browser=$(find "$HOME/.cache/ms-playwright" -name chrome-headless-shell -type f -print -quit)
           test -n "$browser"
@@ -583,48 +587,23 @@ jobs:
           fi
 
       - name: Diagnose statement reader startup
-        if: steps.changes.outputs.test_server != 'false' && matrix.shard == 8
-        run: |
-          entry="$PWD/apps/server/src/bin.ts"
-          fixture="$PWD/apps/server/src/kin/work/statements/fixtures/statement-layout-a-locked.pdf"
-          node_path="$(node -p 'process.execPath')"
-          temp="$(mktemp -d)"
-          trap 'rm -rf "$temp"' EXIT
-          { printf '\0\0\0\0'; cat "$fixture"; } > "$temp/input"
-          run_reader() (
-            cd "$temp"
-            ulimit -c 0
-            ulimit -St 60
-            ulimit -Ht 61
-            if [[ "$1" == capped ]]; then ulimit -v 8388608; fi
-            env -i PATH="$PATH" TMPDIR="$temp" TEMP="$temp" TMP="$temp" \
-              ELECTRON_RUN_AS_NODE=1 NODE_OPTIONS=--max-old-space-size=512 \
-              "$node_path" "$entry" __kin-statement --home=INR < input
-          )
-          for mode in capped uncapped; do
-            echo "Synthetic locked PDF ($mode):"
-            if run_reader "$mode"; then echo; else echo "reader exit code: $?"; fi
-          done
-          echo "XDG_RUNTIME_DIR set: ${XDG_RUNTIME_DIR:+yes}"; systemctl --user is-system-running || true
-          systemd-run --version | head -1 || true
-          run_scoped() (
-            cd "$temp"
-            systemd-run --user --scope --quiet --collect -p "MemoryMax=$1" -p MemorySwapMax=0 -p TasksMax=64 \
-              env -i PATH="$PATH" TMPDIR="$temp" TEMP="$temp" TMP="$temp" \
-              ELECTRON_RUN_AS_NODE=1 NODE_OPTIONS=--max-old-space-size=512 \
-              "$node_path" "$entry" __kin-statement --home=INR < input
-          )
-          for max in 1024M 4096M; do
-            echo "Synthetic locked PDF (systemd scope, MemoryMax=$max):"
-            if run_scoped "$max"; then echo; else echo "reader exit code: $?"; fi
-          done
-          journalctl --user -n 20 --no-pager 2>/dev/null | grep -i -E "oom|killed|memory" | cut -c1-200 || true
+        if: steps.changes.outputs.test_server != 'false' && (matrix.shard == 8 || matrix.shard == 'statement-reader-8cpu')
+        env:
+          KIN_CI_STATEMENT_DIAGNOSTIC: "1"
+        run: node apps/server/src/kin/work/statements/statementScopeDiagnostic.mts
+
+      - name: Test the two statement files at 8 vCPUs
+        if: steps.changes.outputs.test_server != 'false' && matrix.shard == 'statement-reader-8cpu'
+        working-directory: apps/server
+        env:
+          KIN_CI_STATEMENT_DIAGNOSTIC: "1"
+        run: vp test run src/kin/work/statements/statementRead.test.ts src/kin/work/statements/statements.test.ts
 
       # Each server test file runs in its own Vitest process, and a fresh install starts
       # Vitest's content-keyed module cache empty, so every file re-transformed its imports.
       # Only pushes to main save it, so pull requests never evict each other's entries.
       - name: Restore Vitest module cache
-        if: steps.changes.outputs.test_server != 'false'
+        if: matrix.shard != 'statement-reader-8cpu' && steps.changes.outputs.test_server != 'false'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: node_modules/.vitest-cache
@@ -632,8 +611,9 @@ jobs:
           restore-keys: vitest-modules-server-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
 
       - name: Test
-        if: steps.changes.outputs.test_server != 'false'
+        if: matrix.shard != 'statement-reader-8cpu' && steps.changes.outputs.test_server != 'false'
         env:
+          KIN_CI_STATEMENT_DIAGNOSTIC: ${{ matrix.shard == 8 && '1' || '0' }}
           T3CODE_TRANSFER_BUDGET_REPORT_PATH: ${{ runner.temp }}/t3code-transfer-budget.md
           T3CODE_TRANSFER_BUDGET_RESULT_PATH: ${{ runner.temp }}/thread-transfer-result.json
           T3CODE_TRANSFER_BUDGET_SCENARIOS_PATH: ${{ runner.temp }}/thread-transfer-scenarios.json
@@ -642,12 +622,12 @@ jobs:
           echo "Disk before tests:"
           df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
           trap 'echo "Disk after tests:"; df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"' EXIT
-          vp run test:cached -- --shard ${{ matrix.shard }}/${{ strategy.job-total }} --concurrency 4 \
+          vp run test:cached -- --shard ${{ matrix.shard }}/8 --concurrency 4 \
             --uncached apps/server/integration/transferBudgetV2.integration.test.ts \
             --verify-hits 1 apps/server
 
       - name: Save Vitest module cache
-        if: github.event_name == 'push' && steps.changes.outputs.test_server != 'false'
+        if: matrix.shard != 'statement-reader-8cpu' && github.event_name == 'push' && steps.changes.outputs.test_server != 'false'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: node_modules/.vitest-cache
