@@ -156,11 +156,13 @@ export const preparePairingRegistration = Effect.fn(
   };
   // The registry checks again under its lease; this early check keeps a refused code unspent.
   const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-  if (
-    input.newEnvironmentOnly &&
-    (yield* SubscriptionRef.get(registry.entries)).has(descriptor.environmentId)
-  ) {
-    return yield* EnvironmentRegistry.environmentAlreadySavedError();
+  if (input.newEnvironmentOnly) {
+    const saved = (yield* SubscriptionRef.get(registry.entries)).get(descriptor.environmentId);
+    if (saved !== undefined) {
+      return yield* EnvironmentRegistry.environmentAlreadySavedError(
+        saved.target._tag === "PrimaryConnectionTarget",
+      );
+    }
   }
   if (input.expectedEnvironmentId === undefined) {
     yield* registry.assertKnownAddress({ ...route, profile: Option.some(route.profile) });

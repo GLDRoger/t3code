@@ -95,11 +95,14 @@ export class PlatformEnvironmentRemovalError extends Schema.TaggedError<Platform
   }
 }
 
-export const environmentAlreadySavedError = () =>
+export const environmentAlreadySavedError = (platformManaged = false) =>
   new ConnectionBlockedError({
     reason: "configuration",
     ...translatableDetail(
       msg("This environment is already saved. The existing connection was not replaced."),
+      platformManaged
+        ? msg("Open the join link in a different browser instead.")
+        : msg("Remove it in Settings → Environments to join with this link."),
     ),
   });
 
@@ -601,6 +604,7 @@ export const make = Effect.gen(function* () {
       environmentId,
       Effect.gen(function* () {
         if ((yield* Ref.get(platformEnvironmentIds)).has(environmentId)) {
+          if (options?.newEnvironmentOnly) return yield* environmentAlreadySavedError(true);
           return false;
         }
         if (options?.knownAddressOnly === true) {

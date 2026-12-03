@@ -60,12 +60,13 @@ export function inspectKinJoinLink(
   const isAppProtocol = options?.isAppProtocol ?? isAppLinkProtocol;
   let links = 0;
   let invite: KinJoinLinkRead = NOT_A_LINK;
-  for (const raw of options?.exact ? [text] : kinLinkCandidates(text)) {
+  const pasted = () => kinLinkCandidates(text.replace(/([,;>])(?=[a-z][\w+.-]*:\/\/)/gi, "$1 "));
+  for (const raw of options?.exact ? [text] : pasted()) {
     if (!URL.canParse(raw)) continue;
     const url = new URL(raw);
     const web = /^(?:https?|wss?):$/.test(url.protocol);
     const app = isAppProtocol(url.protocol);
-    if (!web && !app) continue;
+    if (!web && !app && !/^[a-z][\w+.-]*:\/\//i.test(raw)) continue;
     links++;
     if (web && url.pathname === KIN_INVITE_LINK_PATH) invite = readWebTarget(raw, url);
     if (app && kinJoinWrapperParam(url) !== null) invite = readWrapper(raw, url);

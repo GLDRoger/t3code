@@ -13,6 +13,7 @@ import {
   type KinJoinTarget,
 } from "@t3tools/client-runtime/kin/kinJoin";
 import { inspectKinJoinLink } from "@t3tools/shared/kinJoinLink";
+import type { EnvironmentId } from "@t3tools/contracts";
 import { kinJoinSwitchCopy } from "@t3tools/client-runtime/kin/kinDevice";
 import { useCameraPermissions } from "expo-camera";
 import * as Haptics from "expo-haptics";
@@ -35,12 +36,14 @@ import { readKinIsHome } from "./state/kinHome";
 import { joinKin, readKinJoinStanding } from "./state/kinJoin";
 import { KinWorkFieldBox } from "./components/KinWorkPieces";
 import { readKinSignedInAs } from "./state/useKinReconnect";
+import { useKinHostChooser } from "./state/useKinHost";
 
 export type KinJoinParams = { readonly link?: string };
 
 /** Where a teammate turns the link they were sent into their chats: pasted, scanned or opened. */
 export function KinJoinScreen({ route }: StaticScreenProps<KinJoinParams | undefined>) {
-  const link = route.params?.link?.trim() ?? "";
+  const value = route.params?.link;
+  const link = typeof value === "string" ? value.trim() : "";
   // A second link opened over the form replaces what it held.
   return <KinJoinForm key={link} openedLink={link} />;
 }
@@ -69,7 +72,9 @@ function KinJoinForm(props: { readonly openedLink: string }) {
   const [scanning, setScanning] = useState(false);
   const target = kinJoinTarget(text);
 
-  const openChats = () => {
+  const chooseHost = useKinHostChooser();
+  const openChats = (environmentId: EnvironmentId) => {
+    chooseHost(environmentId);
     if (!readKinIsHome()) {
       navigation.dispatch(StackActions.replace("KinChats"));
       // A first join already restarted Home as the Kin list, and this sheet went with it.
@@ -87,7 +92,7 @@ function KinJoinForm(props: { readonly openedLink: string }) {
     void Haptics.notificationAsync(
       result.ok ? Haptics.NotificationFeedbackType.Success : Haptics.NotificationFeedbackType.Error,
     );
-    if (result.ok) openChats();
+    if (result.ok) openChats(result.environmentId);
     else setProblem(result.problem);
   };
 
@@ -181,7 +186,11 @@ function KinJoinForm(props: { readonly openedLink: string }) {
               }
               action={
                 <View className="items-center gap-3">
-                  <Button tone="primary" label="Open chats" onPress={openChats} />
+                  <Button
+                    tone="primary"
+                    label="Open chats"
+                    onPress={() => openChats(standing.environmentId)}
+                  />
                   {standing._tag === "member" && target !== null ? (
                     <Button
                       tone="text"

@@ -1,3 +1,4 @@
+import { kinJoinReadProblem } from "@t3tools/client-runtime/kin/kinJoin";
 import { inspectKinJoinLink } from "@t3tools/shared/kinJoinLink";
 import { readHostedPairingRequest } from "@t3tools/shared/remote";
 import * as Schema from "effect/Schema";
@@ -87,15 +88,16 @@ export function extractPairingUrlFromQrPayload(payload: string): string {
     throw new PairingQrPayloadEmptyError({});
   }
 
-  try {
+  if (URL.canParse(trimmed)) {
     const url = new URL(trimmed);
-    if (url.protocol === "t3code:") {
+    if (url.protocol === "t3code:" && url.host === "pair") {
       const pairingUrl = url.searchParams.get(MOBILE_PAIRING_URL_PARAM)?.trim() ?? "";
-      if (pairingUrl.length > 0) {
-        return pairingUrl;
+      if (inspectKinJoinLink(pairingUrl)._tag !== "NotALink") {
+        throw new Error(m(kinJoinReadProblem("Invalid")));
       }
+      if (pairingUrl.length > 0) return pairingUrl;
     }
-  } catch {}
+  }
 
   return trimmed;
 }

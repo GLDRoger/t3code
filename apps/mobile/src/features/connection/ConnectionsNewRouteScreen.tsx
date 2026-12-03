@@ -147,6 +147,19 @@ function PairingForm({
     );
   };
 
+  const reportQrScanError = (error: unknown) => {
+    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+    Dialog.alert(
+      gt`Invalid QR code`,
+      error instanceof Error
+        ? (errorDisplayMessage(error, m) ?? error.message)
+        : gt`Scanned QR code was not recognized.`,
+    );
+    setTimeout(() => {
+      setScannerLocked(false);
+    }, 600);
+  };
+
   const handleQrScan = ({ data }: { readonly data: string }) => {
     if (scannerLocked) {
       return;
@@ -163,7 +176,10 @@ function PairingForm({
         navigation.dispatch(StackActions.replace("KinJoin", { link: joinLink.url }));
         return;
       }
-      if (joinLink._tag !== "NotALink") throw new Error(m(kinJoinReadProblem(joinLink._tag)));
+      if (joinLink._tag !== "NotALink") {
+        reportQrScanError(new Error(m(kinJoinReadProblem(joinLink._tag))));
+        return;
+      }
       const { host, code } = parsePairingUrl(pairingUrl);
       setHostInput(host);
       setCodeInput(code);
@@ -171,16 +187,7 @@ function PairingForm({
       setScanComplete(true);
       setScannerLocked(false);
     } catch (error) {
-      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-      Dialog.alert(
-        gt`Invalid QR code`,
-        error instanceof Error
-          ? (errorDisplayMessage(error, m) ?? error.message)
-          : gt`Scanned QR code was not recognized.`,
-      );
-      setTimeout(() => {
-        setScannerLocked(false);
-      }, 600);
+      reportQrScanError(error);
     }
   };
 

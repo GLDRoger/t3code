@@ -373,6 +373,11 @@ describe("connection onboarding", () => {
       const error = yield* onboarding.registerPairing(input).pipe(Effect.flip);
 
       expect(error).toMatchObject({ _tag: "ConnectionBlockedError", reason: "configuration" });
+      if ("pairingUrl" in input) {
+        expect(error.message).toContain(
+          "Remove it in Settings → Environments to join with this link.",
+        );
+      }
       expect(yield* SubscriptionRef.get(registry.entries)).toEqual(before);
       expect(calls.map((call) => call.url)).toEqual([
         `https://${"host" in input ? input.host : new URL(input.pairingUrl).host}/.well-known/t3/environment`,

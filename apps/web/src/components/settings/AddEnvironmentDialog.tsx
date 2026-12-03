@@ -76,6 +76,7 @@ import {
   formatDesktopSshConnectionError,
 } from "./ConnectionsSettings.logic";
 import { kinWebAcceptsPastedJoinLinks } from "../../kin/kinWebOnly";
+import { chooseKinHost } from "../../kin/useKinHost";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 const SSH_PROTOCOL_NAME = "SSH";
@@ -310,7 +311,10 @@ export function AddEnvironmentDialog({
           },
     );
     setIsAddingSavedBackend(false);
-    if ("pairingUrl" in remotePairingInput) void router.navigate({ to: "/kin" });
+    if ("pairingUrl" in remotePairingInput) {
+      chooseKinHost(result.value);
+      void router.navigate({ to: "/kin" });
+    }
   };
 
   const handleSavedBackendSshFieldKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {

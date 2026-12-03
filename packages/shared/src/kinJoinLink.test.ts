@@ -86,6 +86,8 @@ it.each([
 
 it.each([
   ["https://team.example/kin/invite#s1 https://elsewhere.example/", "Ambiguous"],
+  ["https://team.example/kin/invite#s1,https://elsewhere.example/", "Ambiguous"],
+  ["ftp://elsewhere.example/file https://team.example/kin/invite#s1", "Ambiguous"],
   ["http://127.0.0.1:3773/kin/invite#s1", "Insecure"],
   ["https://team.example@elsewhere.example/kin/invite#s1", "Invalid"],
 ])("reports why %s cannot be used", (text, tag) => {

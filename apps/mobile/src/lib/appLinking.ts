@@ -1,4 +1,5 @@
 import type { NavigationState, PartialState } from "@react-navigation/native";
+import { inspectKinJoinLink } from "@t3tools/shared/kinJoinLink";
 
 /**
  * The Expo dev client launches the app via
@@ -9,6 +10,12 @@ import type { NavigationState, PartialState } from "@react-navigation/native";
 export function shouldHandleAppLink(url: string, cloudConfigured: boolean): boolean {
   // Only the route: a thread link's ?prompt= may mention either lifecycle URL.
   const route = url.split(/[?#]/)[0] ?? "";
+  if (
+    /^[a-z][\w+.-]*:\/\/+kin\/join\/*$/i.test(route) ||
+    /^(?:https?:\/\/[^/]+|exps?:\/\/[^/]+\/--)\/kin\/join\/*$/i.test(route)
+  ) {
+    return inspectKinJoinLink(url, { exact: true })._tag === "Link";
+  }
   return (
     !route.includes("://expo-development-client") &&
     !route.includes("://expo-sharing") &&
