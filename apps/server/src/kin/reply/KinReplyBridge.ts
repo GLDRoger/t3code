@@ -46,13 +46,13 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { KIN_VISUAL_CARD_TYPE } from "@t3tools/shared/kinVisual";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 
+import { reconnect } from "../followDomainEvents.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
@@ -2765,8 +2765,7 @@ const make = Effect.gen(function* () {
 
   yield* threads.streamDomainEvents.pipe(
     Stream.runForEach(onEvent),
-    Effect.tapCause(() => Effect.logWarning("Kin reply bridge stream failed; reconnecting.")),
-    Effect.retry(Schedule.min([Schedule.exponential("1 second"), Schedule.spaced("30 seconds")])),
+    reconnect("reply bridge"),
     Effect.forkIn(scope),
   );
 
