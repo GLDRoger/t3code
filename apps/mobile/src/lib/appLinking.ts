@@ -1,9 +1,6 @@
 import type { NavigationState, PartialState } from "@react-navigation/native";
 import { inspectKinJoinLink, type KinJoinLinkRead } from "@t3tools/shared/kinJoinLink";
 
-// A cold start reads its opening link twice, as the initial URL and through the listener.
-let lastJoinRefusal: { readonly url: string; readonly at: number } | undefined;
-
 /**
  * The Expo dev client launches the app via
  * <scheme>://expo-development-client/?url=<packager> — that URL addresses
@@ -23,11 +20,7 @@ export function shouldHandleAppLink(
   ) {
     const read = inspectKinJoinLink(url, { exact: true });
     if (read._tag === "Link") return true;
-    const now = Date.now();
-    if (onJoinRefused && (lastJoinRefusal?.url !== url || now - lastJoinRefusal.at > 5_000)) {
-      lastJoinRefusal = { url, at: now };
-      onJoinRefused(read._tag);
-    }
+    onJoinRefused?.(read._tag);
     return false;
   }
   return (
