@@ -20,6 +20,7 @@ import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
+import { vi } from "vite-plus/test";
 import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as Persistence from "../persistence/KinPersistence.ts";
@@ -839,7 +840,28 @@ describe("KinBudget provider plan notices", () => {
         assert.isEmpty(yield* notices);
         assert.strictEqual((yield* (yield* Budget.KinBudget).get(orgId)).leadUnits, 111);
         yield* sql`DROP TRIGGER refuse_plan_mark`;
-        yield* post("at");
+        const nearReset = Layer.mock(ProviderRegistry)({
+          getProviders: Effect.succeed([reading(80, planReset)]),
+        });
+        const budget = yield* Budget.KinBudget;
+        const withTransaction = sql.withTransaction;
+        const raceBeforeWrite: typeof withTransaction = (write) =>
+          post("at-concurrent").pipe(
+            Effect.provideService(Budget.KinBudget, budget),
+            Effect.orDie,
+            Effect.andThen(withTransaction(write)),
+          );
+        {
+          using transactions = vi.spyOn(sql, "withTransaction");
+          transactions
+            .mockImplementationOnce(withTransaction)
+            .mockImplementationOnce(raceBeforeWrite);
+          yield* charge("at").pipe(Effect.provide(nearReset));
+        }
+        assert.deepStrictEqual(
+          yield* sql`SELECT wakeup_id FROM kin_budget_charges WHERE org_id = ${orgId} ORDER BY wakeup_id`,
+          ["at", "at-concurrent", "below", "failed-mark"].map((wakeup_id) => ({ wakeup_id })),
+        );
         assert.deepStrictEqual(yield* notices, [
           {
             body: "Claude has used 80% of this week's plan. It resets Mon 7 Dec, 08:59.",
@@ -848,7 +870,11 @@ describe("KinBudget provider plan notices", () => {
           },
         ]);
         yield* set(reading(91, planReset));
-        yield* post("across-minute");
+        {
+          using transactions = vi.spyOn(sql, "withTransaction");
+          yield* post("across-minute");
+          assert.strictEqual(transactions.mock.calls.length, 1);
+        }
         assert.lengthOf(yield* notices, 1);
         yield* post("after-restart").pipe(Effect.provide(Layer.fresh(Budget.layer)));
         assert.lengthOf(yield* notices, 1);

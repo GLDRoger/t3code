@@ -524,20 +524,25 @@ const make = Effect.gen(function* () {
         return yield* Effect.logDebug("Kin provider plan reading unavailable");
       const { accountKey, providerName } = reading;
       const warnings = reading.windows.filter(({ usedPercent }) => usedPercent >= WARN_AT * 100);
-      if (warnings.length === 0) return;
+      const isMarked = ({ kind, resetMinute }: (typeof warnings)[number]) =>
+        sql`SELECT 1 FROM kin_provider_plan_notices
+          WHERE org_id = ${orgId} AND provider_instance_id = ${route.instanceId}
+            AND account_key = ${accountKey} AND window_kind = ${kind}
+            AND reset_minute BETWEEN ${resetMinute - RESET_JITTER_MINUTES} AND ${resetMinute + RESET_JITTER_MINUTES}
+          LIMIT 1`.pipe(Effect.map((rows) => rows.length > 0));
+      const pending = yield* Effect.filter(warnings, (window) =>
+        Effect.map(isMarked(window), (marked) => !marked),
+      );
+      if (pending.length === 0) return;
 
       yield* sql.withTransaction(
         Effect.gen(function* () {
           const lead = yield* liveLead(sql, orgId, { prefer: CHIEF_OF_STAFF_DOMAIN });
           if (lead === undefined) return;
           const zone = yield* cache.ownerTimeZone(orgId);
-          for (const { kind, usedPercent, resetsAt, resetMinute } of warnings) {
-            const marked = yield* sql`SELECT 1 FROM kin_provider_plan_notices
-            WHERE org_id = ${orgId} AND provider_instance_id = ${route.instanceId}
-              AND account_key = ${accountKey} AND window_kind = ${kind}
-              AND reset_minute BETWEEN ${resetMinute - RESET_JITTER_MINUTES} AND ${resetMinute + RESET_JITTER_MINUTES}
-            LIMIT 1`;
-            if (marked.length > 0) continue;
+          for (const window of pending) {
+            if (yield* isMarked(window)) continue;
+            const { kind, usedPercent, resetsAt, resetMinute } = window;
             const period = kind === "weekly" ? "week" : "month";
             const text = formatKinWhen(resetsAt, "dayTime", { zone, locale: KIN_TEXT_LOCALE });
             const posted = yield* system({
