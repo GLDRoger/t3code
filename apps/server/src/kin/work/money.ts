@@ -16,6 +16,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { homeCurrency } from "./companyProfile.ts";
+import { fixedPointRate } from "./rateText.ts";
 import { countedEntry } from "./recordRows.ts";
 
 /**
@@ -76,8 +77,6 @@ export const addUp = (amounts: Iterable<KinMoney>, home: string): ReadonlyArray<
     });
 };
 
-const RATE = /^(\d+)(?:\.(\d{1,6}))?$/u;
-
 /**
  * Totals in several currencies as one estimate in `home` at the owner's `rates`, summed exactly
  * and rounded once to a whole unit; currencies with no rate are named in `missing`. Undefined for
@@ -103,12 +102,11 @@ export const aboutTotal = (
       counted += 1;
       continue;
     }
-    const found = RATE.exec(rates.find((one) => one.currency === money.currency)?.rate ?? "");
-    const micros =
-      found === null
-        ? 0n
-        : BigInt(found[1]!) * 1_000_000n + BigInt((found[2] ?? "").padEnd(6, "0"));
-    if (micros === 0n) {
+    const micros = fixedPointRate(
+      rates.find((one) => one.currency === money.currency)?.rate ?? "",
+      6,
+    );
+    if (micros === undefined || micros === 0n) {
       missing.push(money.currency);
       continue;
     }
