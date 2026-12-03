@@ -18,6 +18,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { mayActForAgentOwner } from "../../people/KinAccess.ts";
 import { KinRefreshObserver } from "../../chat/KinRefreshHub.ts";
+import { REFUSAL_WORDS } from "../../refusalWords.ts";
 import { KinRecords, type Writer } from "../KinRecords.ts";
 import type { RecordRow } from "../recordRows.ts";
 import { type FieldValue, fieldText, parseFields } from "../lists.ts";
@@ -670,8 +671,7 @@ export const applyStatement = Effect.fn("KinStatements.apply")(function* (
         const action = decision.action;
         if (action === undefined) return yield* changed;
         if (action.action === "expense") {
-          if (row.direction !== "debit")
-            return yield* invalid("Only money out can be recorded as an expense.");
+          if (row.direction !== "debit") return yield* invalid(REFUSAL_WORDS.expenseOnly);
           const vendor = action.vendor;
           const category =
             action.category !== undefined && categories.includes(action.category)

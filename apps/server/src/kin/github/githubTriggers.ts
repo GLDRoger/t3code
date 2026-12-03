@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import type { KinGithubTrigger } from "@t3tools/contracts";
 import { WRITE_BRANCH_PREFIX } from "../memory/MemoryConfig.ts";
 import { isAgentText, postKey } from "./agentMark.ts";
@@ -152,7 +153,7 @@ export const triageReplies = (
         )
         .toSorted((a, b) => a.createdAt - b.createdAt || a.id - b.id);
 
-const clip = (text: string) => (text.length <= TEXT_CAP ? text : `${text.slice(0, TEXT_CAP - 1)}…`);
+const clip = (text: string) => cutText(text, TEXT_CAP);
 
 /** Lines a person wrote here: no quoted replies and no code, so a quoted call never re-calls. */
 const ownLines = (text: string) => {

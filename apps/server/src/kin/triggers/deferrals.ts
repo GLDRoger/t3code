@@ -40,6 +40,7 @@ import { settleStandingReminder } from "./standingReminder.ts";
 import { CHIEF_OF_STAFF_DOMAIN, liveLead } from "../lead/orgLeads.ts";
 import { memoryDateMillis } from "../memory/frontMatter.ts";
 import { GithubLinkState, githubRef } from "./deferralGithub.ts";
+import { iso } from "../dayText.ts";
 
 export const HEADS_UP_MS = 30 * 60_000;
 
@@ -243,7 +244,6 @@ export const startsAtLevel = (level: string) => level === "L2" || level === "L3"
 
 /** What a deferral's due work is traced back by: the chat it names and the event it came from. */
 
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const decodeEvent = Schema.decodeUnknownEffect(KinEvent);
 
 /**

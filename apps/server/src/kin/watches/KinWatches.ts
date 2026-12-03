@@ -12,10 +12,9 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import * as Audit from "../audit/Audit.ts";
+import { shortHash } from "../shortHash.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { DAY_MS, MINUTE_MS } from "../durations.ts";
 import type { CodeOutcome, Evidence, Found, WatchKind, WatchRow } from "./kinds/kind.ts";
@@ -35,10 +34,8 @@ const LONGEST_INTERVAL_MS = DAY_MS;
 const KEEP_LOOKS_MS = 30 * DAY_MS;
 const PRUNE_BATCH = 5_000;
 
-const shortHash = (text: string) =>
-  NodeCrypto.createHash("sha256").update(text).digest("hex").slice(0, 24);
 const watchIdOf = (orgId: string, kind: string, sourceKey: string) =>
-  `w-${shortHash(`${orgId}\0${kind}\0${sourceKey}`)}`;
+  `w-${shortHash(`${orgId}\0${kind}\0${sourceKey}`, 24)}`;
 
 const encodeEvidence = Schema.encodeEffect(
   Schema.fromJsonString(Schema.Array(Schema.Struct({ kind: Schema.String, id: Schema.String }))),
@@ -143,7 +140,7 @@ export const closeRetired = Effect.fn("KinWatches.closeRetired")(function* (
     WHERE org_id = ${orgId} AND agent_id = ${agentId} AND state = 'open'
     RETURNING watch_id`;
   if (closed.length === 0) return;
-  const roundId = `retired-${shortHash(`${orgId}\0${agentId}\0${at}`)}`;
+  const roundId = `retired-${shortHash(`${orgId}\0${agentId}\0${at}`, 24)}`;
   yield* sql`INSERT INTO kin_watch_looks
       (org_id, look_id, round_id, watch_id, at, why, by, outcome, did, line)
     SELECT org_id, ${roundId} || ':' || watch_id, ${roundId}, watch_id, ${at}, 'routine', 'code',
@@ -269,7 +266,7 @@ export const recordRound = Effect.fn("KinWatches.recordRound")(function* (input:
   const sql = yield* SqlClient.SqlClient;
   const { orgId, at } = input;
   if (input.looks.length === 0) return undefined;
-  const roundId = `r-${shortHash(`${orgId}\0${at}`)}`;
+  const roundId = `r-${shortHash(`${orgId}\0${at}`, 24)}`;
   const counts: Record<string, number> = {};
   yield* sql.withTransaction(
     Effect.gen(function* () {
@@ -279,7 +276,7 @@ export const recordRound = Effect.fn("KinWatches.recordRound")(function* (input:
         const line = lineOf(look.outcome).slice(0, 300);
         const recorded = yield* sql`INSERT INTO kin_watch_looks (org_id, look_id, round_id,
             watch_id, at, why, by, outcome, did, line, evidence_json)
-          SELECT ${orgId}, ${`l-${shortHash(`${roundId}\0${watch.watchId}`)}`}, ${roundId},
+          SELECT ${orgId}, ${`l-${shortHash(`${roundId}\0${watch.watchId}`, 24)}`}, ${roundId},
             ${watch.watchId}, ${at}, ${look.why}, 'code', ${outcome}, ${didOf(look)}, ${line},
             ${yield* encodeEvidence(evidenceOf(look.outcome))}
           FROM kin_watches WHERE org_id = ${orgId} AND watch_id = ${watch.watchId} AND state = 'open'

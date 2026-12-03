@@ -27,10 +27,12 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { readSourceControlHostSettings } from "@t3tools/source-control-core/shared/definition";
 import * as GitHubClient from "@t3tools/source-control-github/shared/definition";
 
+import { oneLine } from "../text.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { KinIdentity, type PersonIdentity } from "../chat/KinIdentity.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { ownerLevel } from "../people/KinAccess.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { KinGhTool } from "./ghTool.ts";
 
 /**
@@ -59,7 +61,7 @@ type People = ReadonlyArray<PersonIdentity>;
 const fail = (reason: KinChatError["reason"], message: string) =>
   new KinChatError({ reason, message });
 const notFound = fail("not_found", "Avalon Flow couldn't find that connection.");
-const notOwner = fail("not_allowed", "Only the owner or a co-owner manages connections.");
+const notOwner = fail("not_allowed", REFUSAL_WORDS.manageConnections);
 const isChatError = Schema.is(KinChatError);
 
 /** The code and page in gh's sign-in output, in either way gh words it. */
@@ -72,11 +74,7 @@ export const deviceCodeOf = (output: string): { code: string; url: string } | nu
 
 /** Never repeat anything token-shaped, whatever gh printed. */
 const scrub = (text: string) =>
-  text
-    .replace(/\b(gh[opusr]_|github_pat_)[A-Za-z0-9_]+/g, "[token]")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 200);
+  oneLine(text.replace(/\b(gh[opusr]_|github_pat_)[A-Za-z0-9_]+/g, "[token]")).slice(0, 200);
 
 /** Why a sign-in didn't finish, in the owner's words, from what gh said. */
 export const signInFailure = (output: string): string => {

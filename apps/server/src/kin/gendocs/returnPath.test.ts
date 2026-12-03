@@ -240,6 +240,34 @@ it("checks leading bytes and text", async () => {
 
 const NS = 'xmlns="http://www.w3.org/2000/svg"';
 const XL = 'xmlns:xlink="http://www.w3.org/1999/xlink"';
+it("requires exact file signatures, not just the name or first few bytes", async () => {
+  for (const [extension, bytes, accepted] of [
+    ["png", png.subarray(0, 8), true],
+    ["png", png.subarray(0, 7), false],
+    ["png", Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0]), false],
+    ["jpg", Buffer.from([0xff, 0xd8, 0xff]), true],
+    ["jpeg", Buffer.from([0xff, 0xd8, 0xff]), true],
+    ["jpeg", Buffer.from([0xff, 0xd8]), false],
+    ["jpeg", Buffer.from([0xff, 0xd8, 0x00]), false],
+    ["webp", Buffer.from("RIFF1234WEBP"), true],
+    ["webp", Buffer.from("RIFF1234WEB"), false],
+    ["webp", Buffer.from("RIFFWEBPxxxx"), false],
+    ["webp", Buffer.from("RIFX1234WEBP"), false],
+    ["png", Buffer.from("GIF89a"), false],
+    ["png", Buffer.from("<svg></svg>"), false],
+    ["pdf", Buffer.from("%PDF-"), true],
+    ["pdf", Buffer.from("%PDF"), false],
+    ["pdf", Buffer.from(" %PDF-"), false],
+    ["pdf", png, false],
+  ] as const) {
+    assert.strictEqual(
+      (await typeMismatch(extension, bytes)) === undefined,
+      accepted,
+      `${extension}: ${bytes.toString("hex")}`,
+    );
+  }
+});
+
 it("takes an SVG only when it parses as a drawing made of listed parts", async () => {
   const svg = (body: string, root = `<svg ${NS} ${XL} viewBox="0 0 10 10">`) =>
     Buffer.from(`${root}${body}</svg>`);

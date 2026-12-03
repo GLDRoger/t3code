@@ -3,9 +3,11 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
+import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import * as Effect from "effect/Effect";
 
 import { withArticle } from "../article.ts";
+import { hasPdfSignature } from "./fileSignatures.ts";
 import { officeProblem } from "./officeCheck.ts";
 import { svgProblem } from "./svgCheck.ts";
 
@@ -86,10 +88,6 @@ const outputName = (ref: string): string | undefined => {
   return name;
 };
 
-const startsWith = (bytes: Uint8Array, prefix: ReadonlyArray<number>, at = 0) =>
-  bytes.length >= at + prefix.length && prefix.every((byte, index) => bytes[at + index] === byte);
-const ascii = (text: string) => [...text].map((char) => char.charCodeAt(0));
-
 const utf8 = (bytes: Uint8Array): string | undefined => {
   if (bytes.includes(0)) return undefined;
   try {
@@ -115,22 +113,16 @@ export const typeMismatch = async (
   const wrong = `its bytes aren't ${withArticle(extension.toUpperCase())} file`;
   switch (extension) {
     case "pdf":
-      return startsWith(bytes, ascii("%PDF-")) ? undefined : wrong;
+      return hasPdfSignature(bytes) ? undefined : wrong;
     case "png":
-      return startsWith(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
-        ? undefined
-        : wrong;
     case "jpg":
     case "jpeg":
-      return startsWith(bytes, [0xff, 0xd8, 0xff]) ? undefined : wrong;
     case "webp":
-      return startsWith(bytes, ascii("RIFF")) && startsWith(bytes, ascii("WEBP"), 8)
-        ? undefined
-        : wrong;
+      return imageMimeTypeFromBytes(bytes) === MIME_TYPES[extension] ? undefined : wrong;
     case "xlsx":
     case "docx":
     case "pptx": {
-      if (!startsWith(bytes, [0x50, 0x4b, 0x03, 0x04])) return wrong;
+      if (![0x50, 0x4b, 0x03, 0x04].every((byte, index) => bytes[index] === byte)) return wrong;
       const problem = await officeProblem(extension, bytes);
       return problem === undefined
         ? undefined

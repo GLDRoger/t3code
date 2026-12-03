@@ -78,6 +78,7 @@ import {
   keyWithheld,
   iso,
   notFound,
+  ownerOnly,
   ownerZone,
   principal,
   principalId,
@@ -117,10 +118,7 @@ import { WEEK_MS } from "../durations.ts";
  * reads the tasks `teamView.ts` gives them and changes their own, and nothing else here.
  */
 
-export const ownerOnly = new KinChatError({
-  reason: "not_allowed",
-  message: "Only the owner or a co-owner can do that in Work.",
-});
+export { ownerOnly } from "./recordRows.ts";
 
 const notTheirProject = new KinChatError({
   reason: "not_allowed",
@@ -168,20 +166,26 @@ export const placeRefusals = Effect.fn("KinWork.placeRefusals")(function* (
 });
 export const writerOf = (viewer: Viewer): Writer =>
   viewer.teammate ? { ...ownerWriter(viewer.person), teammate: true } : ownerWriter(viewer.person);
+export const ownerAtSave = Effect.fn("KinWork.ownerAtSave")(function* (
+  person: PersonIdentity,
+  owner: PersonIdentity,
+) {
+  if (person.orgId !== owner.orgId) return yield* ownerOnly;
+  yield* requireOwnerLevel(person.orgId, person.personId, owner, ownerOnly).pipe(workFailure);
+});
+
 /** The write and its answer run in one transaction; an owner-level caller is asked again inside it. */
 export const asViewer = Effect.fn("KinWork.asViewer")(function* <A, R>(
-  viewer: Viewer,
-  write: Effect.Effect<A, KinChatError, R>,
+  viewer: Viewer | PersonIdentity,
+  write: Effect.Effect<A, { readonly _tag: string }, R>,
 ) {
   const sql = yield* SqlClient.SqlClient;
-  if (viewer.teammate) return yield* sql.withTransaction(write).pipe(workFailure);
-  const { owner } = yield* KinIdentity;
-  return yield* requireOwnerLevel(
-    viewer.person.orgId,
-    viewer.person.personId,
-    owner,
-    ownerOnly,
-  ).pipe(Effect.andThen(write), sql.withTransaction, workFailure);
+  const person = "person" in viewer ? viewer.person : viewer;
+  const guard =
+    "teammate" in viewer && viewer.teammate
+      ? Effect.void
+      : Effect.flatMap(KinIdentity, ({ owner }) => ownerAtSave(person, owner));
+  return yield* guard.pipe(Effect.andThen(write), sql.withTransaction, workFailure);
 });
 
 /**

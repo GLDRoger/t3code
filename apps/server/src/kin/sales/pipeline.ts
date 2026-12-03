@@ -13,7 +13,7 @@ import { KinIdentity } from "../chat/KinIdentity.ts";
 import { turnAsker } from "../lead/Audience.ts";
 import * as Deals from "../work/deals.ts";
 import { leadTool, type Lead, viewOf } from "../work/leadWork.ts";
-import { dayIn, dayWords, formatMoney, timeIn } from "../work/money.ts";
+import { dayOrTime, dayWords, formatMoney } from "../work/money.ts";
 import { iso, ownerZone, workFailure } from "../work/recordRows.ts";
 import { KIN_OWNER_LEVEL, viewerOfPeople } from "../work/teamView.ts";
 import { concernsLine, mineLine, PIPELINE_MINE_NOBODY, totalsLine } from "./text.ts";
@@ -107,8 +107,6 @@ const shownTotals = (totals: KinDealTotals) => ({
   count: totals.count,
   values: totals.values.map(formatMoney),
 });
-const dayOrTime = (at: string, allDay: boolean, zone: string) =>
-  allDay ? dayIn(Date.parse(at), zone) : timeIn(Date.parse(at), zone);
 
 /** The people the turn reads for, by name, in the order `viewOf` gives them. */
 const namesOf = Effect.fnUntraced(function* (lead: Lead, people: ReadonlyArray<KinPersonId>) {

@@ -11,10 +11,9 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous retry-key hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import { isOwnerLevelSql, ownerLevel } from "../people/KinAccess.ts";
+import { shortHash } from "../shortHash.ts";
 import { validZone } from "../triggers/quietHold.ts";
 import { storedWorkHours } from "../triggers/quietHours.ts";
 import { dueWhenText, endOfDay, ownerZone, startOfDay } from "../work/recordRows.ts";
@@ -415,10 +414,7 @@ export const morningPages = Effect.fn("KinPulse.morningPages")(function* (input:
       personId,
       agentId: ctx.chief,
       body,
-      key: NodeCrypto.createHash("sha256")
-        .update(`${orgId}\0${personId}\0morning\0${day}`)
-        .digest("hex")
-        .slice(0, 32),
+      key: shortHash(`${orgId}\0${personId}\0morning\0${day}`, 32),
       form: "brief",
       onlyIfFree: true,
     });

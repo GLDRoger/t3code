@@ -1,6 +1,5 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a synchronous SHA-256 names an unusual lead's read checkout.
-import * as NodeCrypto from "node:crypto";
 import * as SecretScan from "./secretScan.ts";
+import { shortHash } from "../shortHash.ts";
 import {
   readTree,
   readObjects,
@@ -671,9 +670,7 @@ const make = Effect.gen(function* () {
   /** Each lead reads from its own checkout, a sibling of the shared one no-view prepare fills. */
   const readDirFor = (paths: { read: string }, view?: LeadView) => {
     if (view === undefined) return paths.read;
-    const name = /^[A-Za-z0-9_-]{1,80}$/.test(view.lead)
-      ? view.lead
-      : NodeCrypto.createHash("sha256").update(view.lead).digest("hex").slice(0, 32);
+    const name = /^[A-Za-z0-9_-]{1,80}$/.test(view.lead) ? view.lead : shortHash(view.lead, 32);
     return path.join(path.dirname(paths.read), `memory-read-${name}`);
   };
 

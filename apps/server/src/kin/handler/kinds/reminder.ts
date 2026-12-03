@@ -15,7 +15,6 @@ import {
   kinReminderWidgetId,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -56,6 +55,7 @@ import {
   makeDeferralCards,
   hex,
 } from "../../triggers/deferrals.ts";
+import { iso } from "../../dayText.ts";
 
 import { admit } from "../admit.ts";
 
@@ -71,7 +71,6 @@ const encodeReferences = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(
 const decodeEvent = Schema.decodeUnknownEffect(KinEvent);
 const decodeSnapshot = Schema.decodeUnknownEffect(Schema.fromJsonString(DeferralSnapshot));
 const encodeSnapshot = Schema.encodeEffect(Schema.fromJsonString(DeferralSnapshot));
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 export const makeDeferralReads = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;

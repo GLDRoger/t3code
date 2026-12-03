@@ -19,7 +19,6 @@ import {
   type KinWidget,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -43,6 +42,7 @@ import {
   type GroupRow,
   type PostRow,
 } from "./rows.ts";
+import { iso } from "../dayText.ts";
 
 /**
  * The owner's cards for Social: one per group a week, built from Kin's stored drafts and the
@@ -57,7 +57,6 @@ const PACK_TEXT = "Social made a ready-to-post pack. Open Avalon Flow to copy it
 const decodeWeek = Schema.decodeUnknownEffect(KinSocialWeekCard);
 const decodePack = Schema.decodeUnknownEffect(KinSocialPackCard);
 export const readWeek = Schema.decodeUnknownOption(KinSocialWeekCard);
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 
 const isWeekAction = (actionId: string): actionId is KinSocialWeekCardAction =>

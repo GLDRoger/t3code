@@ -16,13 +16,13 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { DeferralSnapshot, deferralTriggerId } from "../triggers/deferrals.ts";
 import { settleStandingReminder } from "../triggers/standingReminder.ts";
 import { ownerZone } from "../work/recordRows.ts";
+import { iso } from "../dayText.ts";
 
 const decodeCard = Schema.decodeUnknownEffect(KinReminderCard);
 // Suspended: `deferrals.ts` reaches this module through the chat service, mid-load.
 const SnapshotJson = Schema.fromJsonString(Schema.suspend(() => DeferralSnapshot));
 const decodeSnapshot = Schema.decodeUnknownEffect(SnapshotJson);
 const encodeSnapshot = Schema.encodeEffect(SnapshotJson);
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 
 const isReminderAction = (actionId: string): actionId is KinReminderCardAction =>

@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import type {
   KinTroubleCause,
   OrchestrationV2ProviderFailure,
@@ -164,5 +165,5 @@ export function troubleDetail(failure: unknown): string | undefined {
   };
   const line = find(failure)?.split("\n")[0]?.trim();
   if (line === undefined || line === "") return undefined;
-  return line.length <= MAX_DETAIL ? line : `${line.slice(0, MAX_DETAIL - 1)}…`;
+  return cutText(line, MAX_DETAIL);
 }

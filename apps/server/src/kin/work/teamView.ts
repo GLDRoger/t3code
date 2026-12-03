@@ -15,6 +15,7 @@ import {
   type KinRecordState,
   type KinWorkPrincipal,
 } from "@t3tools/contracts";
+import { spacedName } from "./nameMatch.ts";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
@@ -38,6 +39,7 @@ import {
   wordsOf,
 } from "./recordRows.ts";
 import { keySentSql } from "../chat/keySent.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 
 /** Lists a project's lead writes in, inside that project; quotes and invoices only as drafts. */
 const LEAD_LISTS = ["work", "milestones", "docs", "quotes", "invoices"] as const;
@@ -1005,7 +1007,7 @@ const REPEAT_REFUSED = new KinChatError({
 });
 const noLongerTeam = new KinChatError({
   reason: "not_allowed",
-  message: "Only the owner or a co-owner can do that in Work.",
+  message: REFUSAL_WORDS.ownerOnlyWork,
 });
 
 /** What a teammate's write may never touch: labels, sharing, money, list detail, clients, projects. */
@@ -1890,7 +1892,6 @@ export const withoutOwnFigures = (text: string, own: string) => {
     mine.has(digitsOf(run)) && !/[A-Z]-$/.test(text.slice(0, at)) ? "" : run,
   );
 };
-const fold = (text: string) => text.toLowerCase().replace(/\s+/g, " ");
 
 /**
  * Why `text` can't go to this person, or undefined: no amount, money document number, client's
@@ -1948,7 +1949,7 @@ export const unreadableBy = Effect.fn("KinTeamView.unreadableBy")(function* (
       ORDER BY r.key LIMIT 1`;
     if (rows[0] !== undefined) return `${rows[0].key} is something they can't see`;
   }
-  const folded = fold(text);
+  const folded = spacedName(text);
   // Labelled entries they can't see, and every client's terms, by their words.
   // A doc Kin wrote from their own approved send-up is one they asked for and were told of.
   const hidden = yield* sql<{ words: string | null }>`SELECT r.title AS words FROM kin_records r
@@ -1961,7 +1962,7 @@ export const unreadableBy = Effect.fn("KinTeamView.unreadableBy")(function* (
       WHERE r.org_id = ${orgId} AND r.register_id = 'clients'
         AND length(json_extract(r.fields_json, '$.terms')) >= 10 AND ${known}
     LIMIT 2000`;
-  const named = hidden.find((row) => row.words !== null && folded.includes(fold(row.words)));
+  const named = hidden.find((row) => row.words !== null && folded.includes(spacedName(row.words)));
   if (named !== undefined) return "it repeats a private entry or a client's terms they can't see";
   const termsFigures = yield* sql<{ terms: string }>`SELECT json_extract(r.fields_json, '$.terms')
       AS terms FROM kin_records r

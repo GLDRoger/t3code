@@ -19,6 +19,7 @@ import type * as HttpClient from "effect/http/HttpClient";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
+import { oneLine } from "../text.ts";
 import { chatReaders, keysIn } from "../chat/messageLinks.ts";
 import { readStoredFile } from "../gendocs/brand.ts";
 import { ownerLevel } from "../people/KinAccess.ts";
@@ -136,7 +137,6 @@ const decodeEvent = Schema.decodeUnknownOption(
 const refused = (message: string) => new KinGatewayError({ reason: "protocol", message });
 
 // A title or calendar name is outside text: one line, so it can't add lines to the card.
-const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
 const deleteTarget = (event: MailCalendarEvent, eventId: string) => {
   if (event.recurrence === "series")
     return Effect.fail(

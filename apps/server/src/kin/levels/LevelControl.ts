@@ -9,7 +9,6 @@ import {
   type KinOrgId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -20,6 +19,7 @@ import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { ownerLevelSql } from "../people/KinAccess.ts";
 import type { PersonIdentity } from "../chat/KinIdentity.ts";
 import * as KinLevels from "../lead/KinLevels.ts";
+import { iso } from "../dayText.ts";
 
 type Lead = { readonly orgId: KinOrgId; readonly agentId: KinAgentId };
 
@@ -38,7 +38,6 @@ export class KinLevelControl extends Context.Service<
 >()("t3/kin/levels/LevelControl/KinLevelControl") {}
 
 const decodeLevel = Schema.decodeUnknownEffect(KinLevel);
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 const refused = (reason: KinChatError["reason"], message: string) =>
   new KinChatError({ reason, message });

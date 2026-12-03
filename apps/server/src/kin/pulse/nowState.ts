@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { oneLine } from "../text.ts";
 import { githubRef, readGithubLinkSets } from "../triggers/deferralGithub.ts";
 import { selectRecords, sensitiveNow, type RecordRow } from "../work/recordRows.ts";
 import { sensitiveShown } from "../work/sensitiveReads.ts";
@@ -35,7 +36,6 @@ export const RoutineHasNowState = Context.Reference("t3/kin/pulse/nowState/Routi
 
 const recordKey = Schema.is(KinRecordKey);
 const encodeKeys = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(KinRecordKey)));
-const oneLine = (text: string) => text.trim().replace(/\s+/g, " ");
 
 export const readNowState = Effect.fn("KinNowState.read")(function* (input: {
   readonly orgId: KinOrgId;

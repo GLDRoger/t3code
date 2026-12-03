@@ -1,6 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off -- synchronous SHA-256 for device ids.
-import * as NodeCrypto from "node:crypto";
-
 import {
   KinPushError,
   type AuthSessionId,
@@ -21,6 +18,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
+import { shortHash } from "../shortHash.ts";
 
 import type { AuthenticatedSession } from "../../auth/EnvironmentAuth.ts";
 import { revokedBySession } from "../auth/ProofKeySessions.ts";
@@ -45,8 +43,7 @@ export type KinPushDevice = {
 };
 
 /** What logs and clients see instead of a token: 12 hex characters of its SHA-256. */
-export const kinPushDeviceId = (token: string) =>
-  NodeCrypto.createHash("sha256").update(token).digest("hex").slice(0, 12);
+export const kinPushDeviceId = (token: string) => shortHash(token, 12);
 
 /** Past this, registering a token drops the person's least recently registered one. */
 export const KIN_PUSH_DEVICES_PER_PERSON = 10;

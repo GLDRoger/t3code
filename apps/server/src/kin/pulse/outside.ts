@@ -1,4 +1,5 @@
 import { normalizeAddress } from "../connections/MailSignals.ts";
+import { shortHash } from "../shortHash.ts";
 import {
   KinEvent,
   KinEventId,
@@ -8,12 +9,9 @@ import {
   type KinOrgId,
   type KinPulseOutsideLine,
 } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import type { KinConnectionActivity, KinConnections } from "../connections/ConnectionsService.ts";
 import * as KinShell from "../shell/KinShell.ts";
@@ -26,6 +24,7 @@ import { logTouch } from "../work/touches.ts";
 import { latestByThread } from "../arrivals/ArrivalStore.ts";
 import { checkInMailMark } from "../arrivals/classify.ts";
 import { CHIEF_OF_STAFF_DOMAIN, liveLead } from "../lead/orgLeads.ts";
+import { iso } from "../dayText.ts";
 
 type MailThread = { readonly connectionId: string; readonly threadId: string };
 
@@ -61,7 +60,6 @@ const cut = (text: string | null | undefined, max: number) => {
   const last = text.charCodeAt(max - 1);
   return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
 };
-const isoOf = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 export const mailLine = (
   label: string,
@@ -287,11 +285,9 @@ export const markMailLines = Effect.fn("KinPulseOutside.markMailLines")(function
 });
 
 const decodeEvent = Schema.decodeUnknownEffect(KinEvent);
-const shortHash = (text: string) =>
-  NodeCrypto.createHash("sha256").update(text).digest("hex").slice(0, 32);
 
 export const outsideKey = (line: KinPulseOutsideLine) =>
-  `outside:${shortHash(`${line.connection}\0${line.source}\0${line.id}`)}`;
+  `outside:${shortHash(`${line.connection}\0${line.source}\0${line.id}`, 32)}`;
 
 /**
  * Between check-ins: processes bank alerts and wakes an agent once per calendar watch match.
@@ -354,7 +350,7 @@ export const wakeMatches = Effect.fn("KinPulseOutside.wakeMatches")(function* (
         Effect.catch((cause) => Effect.logWarning("Kin couldn't note client mail", { cause })),
       );
     }
-    const eventId = KinEventId.make(`pulse-${shortHash(`${orgId}\0${key}`)}`);
+    const eventId = KinEventId.make(`pulse-${shortHash(`${orgId}\0${key}`, 32)}`);
     const notBefore =
       "rule" in match
         ? yield* personQuietUntil(orgId, match.rule.saidBy, at)
@@ -366,7 +362,7 @@ export const wakeMatches = Effect.fn("KinPulseOutside.wakeMatches")(function* (
           orgId,
           eventId,
           agentId,
-          receivedAt: isoOf(at),
+          receivedAt: iso(at),
           dedupeKey: key,
           provenance: { _tag: "system" },
           factKeys: [],

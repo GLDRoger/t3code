@@ -6,6 +6,7 @@ import type {
   KinWidgetId,
 } from "@t3tools/contracts";
 
+import { oneLine } from "../text.ts";
 import type { NowState } from "../pulse/nowState.ts";
 
 /** The most lines a morning brief or evening summary body may have, widgets aside. */
@@ -86,7 +87,7 @@ const githubGaps: Record<RoutineGithubGap, string> = {
 };
 
 const clip = (value: string, max: number) => {
-  const flat = value.replace(/\s+/g, " ").trim();
+  const flat = oneLine(value);
   if (flat.length <= max) return flat;
   const cut = flat.slice(0, max - 1);
   // Never leave half of an escape pair at the cut.

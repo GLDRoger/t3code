@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import {
   formatKinWhen,
   KIN_TEXT_LOCALE,
@@ -62,8 +63,6 @@ const NUDGE_BACK_OFF_MS = 7 * DAY_MS;
 const ASK_LIFE_MS = 30 * DAY_MS;
 const QUESTION_MAX = 240;
 const ACTION_LINE_MAX = 200;
-const clamp = (text: string, max: number) =>
-  text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 /** "Thu 26 Nov" in `zone`. */
 const dayWord = (ms: number, zone: string) =>
   formatKinWhen(ms, "day", { zone, locale: KIN_TEXT_LOCALE }).replace(/,/g, "");
@@ -109,7 +108,7 @@ export const factCardShown = (plan: FactCardPlan) => {
     case "invoice_choice": {
       const { payment } = plan;
       if (payment === null) return { label: "None of these", line: "" };
-      const label = clamp(
+      const label = cutText(
         recordName(payment.key, payment.number === payment.key ? null : payment.number),
         80,
       );
@@ -399,7 +398,7 @@ export const postFactCard = Effect.fn("KinFactCards.post")(function* (input: {
             clientId,
             expiresAt: (yield* Clock.currentTimeMillis) + ASK_LIFE_MS,
             render: () => ({
-              question: clamp(input.question, QUESTION_MAX),
+              question: cutText(input.question, QUESTION_MAX),
               ...(input.detail === undefined ? {} : { detail: input.detail }),
               options: sealed.map((plan) => ({
                 label: factCardShown(plan).label,
@@ -429,7 +428,7 @@ export const postFactCard = Effect.fn("KinFactCards.post")(function* (input: {
           {
             chatId,
             clientMessageId: clientId,
-            question: clamp(input.question, QUESTION_MAX),
+            question: cutText(input.question, QUESTION_MAX),
             ...(input.detail === undefined ? {} : { detail: input.detail }),
             ...(input.whileOpen === undefined ? {} : { whileOpen: input.whileOpen }),
             options: input.options.map((one) => ({ label: one.label })),

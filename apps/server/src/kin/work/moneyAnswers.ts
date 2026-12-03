@@ -6,7 +6,6 @@ import {
   type KinOrgId,
   KinPersonId,
 } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -45,7 +44,7 @@ import { fieldText, parseFields } from "./lists.ts";
 import type { ListDef } from "./registers.ts";
 import { reviewOf } from "./statements/statementReview.ts";
 import type { Statement } from "./statements/statementTable.ts";
-import { DAY_MS } from "../durations.ts";
+import { addDays, daysBetween } from "../dayText.ts";
 
 /**
  * The owner's money questions, answered by code from what Kin stores: cash from the statements
@@ -58,11 +57,6 @@ const STALE_DAYS = 7;
 const HORIZONS = [30, 60, 90] as const;
 const ITEMS_SHOWN = 50;
 const REPEATS_PER_ENTRY = 400;
-
-const shift = (day: string, days: number) =>
-  DateTime.formatIsoDate(DateTime.makeUnsafe(Date.parse(`${day}T00:00:00Z`) + days * DAY_MS));
-const daysBetween = (from: string, to: string) =>
-  Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / DAY_MS);
 
 const shown = (totals: ReadonlyArray<KinMoney>) =>
   totals.length === 0 ? "none" : totals.map(formatMoney).join(" + ");
@@ -948,7 +942,7 @@ export const outlook = Effect.fn("KinMoneyAnswers.outlook")(function* (
   const home = yield* homeCurrency(orgId);
   const today = dayIn(now, zone);
   const horizons = days === undefined ? [...HORIZONS] : [days];
-  const ends = horizons.map((one) => ({ days: one, end: endOfDay(shift(today, one), zone) }));
+  const ends = horizons.map((one) => ({ days: one, end: endOfDay(addDays(today, one), zone) }));
   const last = Math.max(...ends.map((one) => one.end));
   const bank = (yield* findBankList(orgId))?.id ?? "bank_transactions";
   const notOutgoing = ["invoices", "quotes", "receipts", "clients", "contacts", "projects", bank];

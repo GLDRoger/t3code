@@ -20,7 +20,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import type { PersonIdentity } from "../chat/KinIdentity.ts";
+import { KinIdentity, type PersonIdentity } from "../chat/KinIdentity.ts";
 import { entryInputs, keepTypedInvoiceInputs } from "../gendocs/entryInputs.ts";
 import { makeDocument } from "../gendocs/make.ts";
 import { invoiceFromQuote as draftFromQuote } from "../gendocs/quotes.ts";
@@ -41,10 +41,10 @@ import { findBankList } from "./statements/bankList.ts";
 import type { AlertBalance } from "./statements/bankAlerts.ts";
 import { KinRecords, requestHashOf } from "./KinRecords.ts";
 import { answeredByHand } from "./bills.ts";
-import { dueMillis, ownFiles, ownerWriter, theOwner } from "./ownerWork.ts";
-import { iso, notFound, type RecordRow, workFailure } from "./recordRows.ts";
+import { asViewer, dueMillis, ownFiles, ownerAtSave, ownerWriter, theOwner } from "./ownerWork.ts";
+import { isOwnerOnly, iso, notFound, type RecordRow, workFailure } from "./recordRows.ts";
 import { matchPartner as matchPartnerOf, partnersOwed } from "./partnersOwed.ts";
-import { listDef, listOrPreset, presetList } from "./registers.ts";
+import { listDef, presetList } from "./registers.ts";
 
 /** Money's answers as the owner's apps read them: the agent's own figures, never re-added here. */
 
@@ -288,17 +288,20 @@ export const setBudget = Effect.fn("KinMoneyAnswers.rpc.setBudget")(function* (
       return yield* notFound(input.project);
     projectId = project.recordId;
   }
-  yield* setBudgetFor(
-    input.orgId,
-    {
-      category,
-      projectId,
-      currency: input.currency,
-      limitMinor: input.limitMinor,
-      sourceEventId: `owner:${person.personId}:${input.clientRequestId}`,
-    },
-    { kind: "person", id: person.personId },
-    yield* Clock.currentTimeMillis,
+  yield* asViewer(
+    person,
+    setBudgetFor(
+      input.orgId,
+      {
+        category,
+        projectId,
+        currency: input.currency,
+        limitMinor: input.limitMinor,
+        sourceEventId: `owner:${person.personId}:${input.clientRequestId}`,
+      },
+      { kind: "person", id: person.personId },
+      yield* Clock.currentTimeMillis,
+    ),
   );
   return yield* budgetsOf(input.orgId);
 }, workFailure);
@@ -359,18 +362,25 @@ const draftDocument = Effect.fn("KinMoneyAnswers.draftDocument")(function* (
     title: recipe.title,
     requester: { _tag: "owner", personId: person.personId, writer: ownerWriter(person) },
     jobKey,
-    admit: Effect.void,
+    admit: ownerAtSave(person, (yield* KinIdentity).owner),
   }).pipe(
     Effect.map((document) => ({
       invoice: invoice.key,
       documents: document.documents.map((doc) => ({ key: doc.key, title: doc.title })),
       problems: [] as ReadonlyArray<string>,
     })),
-    Effect.catchIf(Schema.is(KinChatError), (error) =>
-      placeMissing(invoice, error.message).pipe(
-        Effect.map((problem) => ({ invoice: invoice.key, documents: [], problems: [problem] })),
-      ),
-    ),
+    Effect.catchTags({
+      KinChatError: (error) =>
+        isOwnerOnly(error)
+          ? Effect.fail(error)
+          : placeMissing(invoice, error.message).pipe(
+              Effect.map((problem) => ({
+                invoice: invoice.key,
+                documents: [],
+                problems: [problem],
+              })),
+            ),
+    }),
   );
 });
 
@@ -401,7 +411,7 @@ export const invoiceFromQuote = Effect.fn("KinMoneyAnswers.rpc.invoiceFromQuote"
   input: KinInvoiceFromQuoteInput,
 ) {
   const person = yield* theOwner(people, input.orgId);
-  const made = yield* draftFromQuote(input.orgId, ownerWriter(person), input.key);
+  const made = yield* asViewer(person, draftFromQuote(input.orgId, ownerWriter(person), input.key));
   const recipe = yield* invoiceTemplate(input.orgId);
   if (recipe === undefined)
     return {
@@ -463,7 +473,12 @@ export const newInvoice = Effect.fn("KinMoneyAnswers.rpc.newInvoice")(function* 
     input.project === undefined
       ? undefined
       : yield* recordOf(input.orgId, input.project, "projects");
-  const def = yield* listOrPreset(input.orgId, "invoices", yield* Clock.currentTimeMillis);
+  const def = yield* presetList(
+    input.orgId,
+    "invoices",
+    yield* Clock.currentTimeMillis,
+    ownerAtSave(person, (yield* KinIdentity).owner),
+  );
   const { amountConfirmed, ...request } = input;
   const total = linesBeforeTax(input.lines, yield* homeCurrency(input.orgId));
   if (amountConfirmed === false && def !== undefined && total !== undefined)
@@ -471,12 +486,12 @@ export const newInvoice = Effect.fn("KinMoneyAnswers.rpc.newInvoice")(function* 
   const dueAt = input.dueOn === undefined ? null : yield* dueMillis(input.orgId, input.dueOn, true);
   const notes = input.notes?.trim() ?? "";
   const records = yield* KinRecords;
-  const sql = yield* SqlClient.SqlClient;
   const given = {
     lines: input.lines,
     ...(input.gstRate === undefined ? {} : { gstRate: input.gstRate }),
   };
-  const invoice = yield* sql.withTransaction(
+  const invoice = yield* asViewer(
+    person,
     Effect.gen(function* () {
       const { row } = yield* records.create(input.orgId, ownerWriter(person), {
         list: "invoices",
@@ -527,44 +542,46 @@ export const newExpense = Effect.fn("KinMoneyAnswers.rpc.newExpense")(function* 
   const person = yield* theOwner(people, input.orgId);
   const { amountConfirmed, ...request } = input;
   yield* countryFirst(input.orgId);
-  const sql = yield* SqlClient.SqlClient;
-  const def = yield* presetList(input.orgId, "expenses", yield* Clock.currentTimeMillis);
-  if (def === undefined) return yield* invalid("Avalon Flow couldn't make the Expenses list.");
-  const paidWith = def.fields.find((field) => field.key === "paidWith")?.choices ?? [];
-  const fields = {
-    ...(input.vendor === undefined ? {} : { vendor: input.vendor }),
-    ...(input.paidWith === undefined ? {} : { paidWith: sameWord(paidWith, input.paidWith)! }),
-    ...(input.fundedBy === undefined
-      ? {}
-      : { fundedBy: `person:${input.fundedBy}`, reimbursement: "owed" }),
-    ...(input.receipt === undefined || input.receipt.length === 0
-      ? {}
-      : { receipt: [...input.receipt] }),
-  };
-  const category = sameWord(def.categories, input.category);
-  const dateAt = yield* dueMillis(input.orgId, input.paidOn, true);
-  const create = (yield* KinRecords).create(input.orgId, ownerWriter(person), {
-    list: "expenses",
-    originKey: `owner:${input.clientRequestId}`,
-    requestHash: requestHashOf(request),
-    title: input.title,
-    owner: { _tag: "person", personId: person.personId },
-    amount: input.amount,
-    ...(amountConfirmed === false ? { askSlip: true } : {}),
-    dateAt,
-    dateAllDay: true,
-    ...(category === undefined ? {} : { category }),
-    ...(Object.keys(fields).length === 0 ? {} : { fields }),
-  });
-  // The files are checked and kept in one transaction, so none slips in between the two. A
-  // bill's file answers that bill (`bills.ts`).
-  const { row } = yield* sql.withTransaction(
-    ownFiles(person, "{}", fields).pipe(
-      Effect.andThen(create),
-      Effect.tap(({ row }) => answeredByHand(input.orgId, row.recordId, input.receipt ?? [])),
-    ),
+  return yield* asViewer(
+    person,
+    Effect.gen(function* () {
+      const def = yield* presetList(input.orgId, "expenses", yield* Clock.currentTimeMillis);
+      if (def === undefined) return yield* invalid("Avalon Flow couldn't make the Expenses list.");
+      const paidWith = def.fields.find((field) => field.key === "paidWith")?.choices ?? [];
+      const fields = {
+        ...(input.vendor === undefined ? {} : { vendor: input.vendor }),
+        ...(input.paidWith === undefined ? {} : { paidWith: sameWord(paidWith, input.paidWith)! }),
+        ...(input.fundedBy === undefined
+          ? {}
+          : { fundedBy: `person:${input.fundedBy}`, reimbursement: "owed" }),
+        ...(input.receipt === undefined || input.receipt.length === 0
+          ? {}
+          : { receipt: [...input.receipt] }),
+      };
+      const category = sameWord(def.categories, input.category);
+      const dateAt = yield* dueMillis(input.orgId, input.paidOn, true);
+      const create = (yield* KinRecords).create(input.orgId, ownerWriter(person), {
+        list: "expenses",
+        originKey: `owner:${input.clientRequestId}`,
+        requestHash: requestHashOf(request),
+        title: input.title,
+        owner: { _tag: "person", personId: person.personId },
+        amount: input.amount,
+        ...(amountConfirmed === false ? { askSlip: true } : {}),
+        dateAt,
+        dateAllDay: true,
+        ...(category === undefined ? {} : { category }),
+        ...(Object.keys(fields).length === 0 ? {} : { fields }),
+      });
+      // The files are checked and kept in one transaction, so none slips in between the two. A
+      // bill's file answers that bill (`bills.ts`).
+      const { row } = yield* ownFiles(person, "{}", fields).pipe(
+        Effect.andThen(create),
+        Effect.tap(({ row }) => answeredByHand(input.orgId, row.recordId, input.receipt ?? [])),
+      );
+      return { expense: row.key };
+    }),
   );
-  return { expense: row.key };
 }, workFailure);
 
 /**
@@ -577,9 +594,9 @@ export const matchPartner = Effect.fn("KinMoneyAnswers.rpc.matchPartner")(functi
   input: KinMatchPartnerInput,
 ) {
   const person = yield* theOwner(people, input.orgId);
-  const sql = yield* SqlClient.SqlClient;
   // The teammate, the rows and their totals are read and written in one transaction.
-  const matched = yield* sql.withTransaction(
+  const matched = yield* asViewer(
+    person,
     matchPartnerOf(
       input.orgId,
       ownerWriter(person),

@@ -5,6 +5,7 @@ import {
   type KinEvent,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import { isPdf, mimeOf } from "../../files/declaredType.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -55,10 +56,6 @@ export const pageImageId = (pdfId: string, page: number) => {
 };
 
 const extensionOf = (name: string) => name.split(".").at(-1)?.toLowerCase() ?? "";
-const mimeOf = (attachment: ChatAttachment) =>
-  attachment.mimeType.toLowerCase().split(";", 1)[0]?.trim() ?? "";
-const isPdf = (attachment: ChatAttachment) =>
-  mimeOf(attachment) === "application/pdf" || extensionOf(attachment.name) === "pdf";
 const PLAIN_TEXT = new Set(["csv", "tsv", "txt", "md", "json", "log"]);
 const isPlainText = (attachment: ChatAttachment) =>
   mimeOf(attachment).startsWith("text/") || PLAIN_TEXT.has(extensionOf(attachment.name));

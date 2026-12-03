@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import {
+  EventId,
   KinAgentId,
   type KinEvent,
   KinOrgId,
@@ -11,9 +12,14 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
+
+import { OrchestratorDomainEventStreamError } from "../../orchestration-v2/Orchestrator.ts";
 
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
@@ -139,5 +145,55 @@ it.effect("a lead thread's notice becomes one task.finished event for its chat; 
       ),
       [[leadThread, notice, ["task-1"], "org:owner-chat", "system", ["w0"]]],
     );
+  }).pipe(Effect.provide(KinPersistence.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)))),
+);
+
+it.effect("resumes delivering task notices after the domain event stream fails", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* ownerOnlyWakeup({ orgId, agentId, wakeupId: "w0" });
+    yield* sql`INSERT INTO kin_agent_threads (thread_id, org_id, agent_id, started_at)
+        VALUES (${leadThread}, ${orgId}, ${agentId}, '2026-11-08T00:00:00.000Z')`;
+    const first = yield* Deferred.make<void>();
+    const delivered = yield* Deferred.make<KinEvent>();
+    let subscriptions = 0;
+    yield* Layer.build(
+      TaskWake.layer.pipe(
+        Layer.provideMerge(
+          Layer.mock(KinEventQueue)({
+            enqueue: (event) =>
+              Deferred.succeed(delivered, event).pipe(Effect.as({ event, duplicate: false })),
+          }),
+        ),
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadRecords: () => Effect.succeed({ messages: [], runs: [] } as never),
+            streamDomainEvents: Stream.suspend(() =>
+              ++subscriptions === 1
+                ? Stream.fromEffect(
+                    Deferred.succeed(first, undefined).pipe(
+                      Effect.andThen(Effect.fail(new OrchestratorDomainEventStreamError({}))),
+                    ),
+                  )
+                : Stream.make({
+                    id: EventId.make("notice-event"),
+                    threadId: leadThread,
+                    occurredAt: DateTime.makeUnsafe(0),
+                    type: "message.updated" as const,
+                    payload: message(notice, "wake"),
+                  }).pipe(Stream.concat(Stream.never)),
+            ),
+          }),
+        ),
+      ),
+    );
+    yield* Deferred.await(first);
+    yield* TestClock.adjust(999);
+    assert.strictEqual(subscriptions, 1);
+    yield* TestClock.adjust(1);
+    assert.strictEqual(subscriptions, 2);
+    const event = yield* Deferred.await(delivered);
+    if (event._tag !== "task.finished") assert.fail(`Unexpected event: ${event._tag}`);
+    assert.deepStrictEqual([event.messageId, event.chatId], [notice, "org:owner-chat"]);
   }).pipe(Effect.provide(KinPersistence.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)))),
 );

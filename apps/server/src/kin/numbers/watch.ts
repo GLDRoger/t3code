@@ -9,6 +9,7 @@ import {
   OrchestratorMcpFailure,
   type KinOrgId,
 } from "@t3tools/contracts";
+import { titleKey as nameKey } from "../work/nameMatch.ts";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import { McpSchema, Tool } from "effect/ai";
 import * as Clock from "effect/Clock";
@@ -76,7 +77,6 @@ export const NumbersWatchResult = Schema.Struct({
 });
 
 const quoted = (word: string) => `"${word}"`;
-const nameKey = (name: string) => name.trim().replace(/\s+/g, " ").toLowerCase();
 
 /** Each agent's and person's name in this company, by `kind:id`. */
 const namesOf = Effect.fn("KinNumbersWatch.names")(function* (orgId: KinOrgId) {

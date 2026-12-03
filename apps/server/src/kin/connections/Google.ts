@@ -1,4 +1,3 @@
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
 import * as HttpClient from "effect/http/HttpClient";
@@ -38,6 +37,7 @@ import {
   vendorAnswer,
 } from "./MailTools.ts";
 import type { AuthServer } from "./OAuth.ts";
+import { iso } from "../dayText.ts";
 
 /** Google's sign-in, fixed: Kin uses the owner's own Web client, never discovery. */
 const GOOGLE_SERVER: AuthServer = {
@@ -296,7 +296,6 @@ const agendaEvent = (event: unknown): ReadonlyArray<MailAgendaEvent> => {
 
 const calendarOf = (calendarId: string | undefined) =>
   `${CALENDAR}/${encodeURIComponent(calendarId ?? "primary")}/events`;
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 /**
  * Inbox threads since `since`, at most `ACTIVITY_MAIL`. Gmail doesn't say which end of a long

@@ -25,14 +25,15 @@ import * as Duration from "effect/Duration";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import * as PubSub from "effect/PubSub";
 import type * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 import type * as Statement from "effect/sql/Statement";
 import * as Stream from "effect/Stream";
 
+import { settledSignals } from "../hashedLive.ts";
 import type { PendingUploadOwner } from "../../assets/AttachmentUpload.ts";
+import { shortHash } from "../shortHash.ts";
 import {
   createAttachmentId,
   parseAttachmentFileExtension,
@@ -224,25 +225,13 @@ export function build(
   store: Option.Option<KinAttachmentStore["Service"]>,
   lock: Semaphore.Semaphore,
 ) {
-  const hashOf = (orgId: string) =>
-    NodeCrypto.createHash("sha256").update(orgId).digest("hex").slice(0, 24);
-  const rootDir = (orgId: KinOrgId) => NodePath.join(roots.stateDir, "kin", "files", hashOf(orgId));
+  const rootDir = (orgId: KinOrgId) =>
+    NodePath.join(roots.stateDir, "kin", "files", shortHash(orgId, 24));
   const trashDir = (orgId: KinOrgId) =>
-    NodePath.join(roots.stateDir, "kin", "files-trash", hashOf(orgId));
-  const hubs = new Map<string, PubSub.PubSub<void>>();
-  const hubOf = Effect.fn("KinFiles.hub")(function* (orgId: KinOrgId) {
-    const held = hubs.get(orgId);
-    if (held !== undefined) return held;
-    const made = yield* PubSub.sliding<void>(1);
-    const hub = hubs.get(orgId) ?? made;
-    hubs.set(orgId, hub);
-    return hub;
-  });
+    NodePath.join(roots.stateDir, "kin", "files-trash", shortHash(orgId, 24));
+  const signals = settledSignals<KinOrgId>("250 millis");
   // Moves `kin.files.subscribe` once the change commits, never for a rollback.
-  const announce = (orgId: KinOrgId) =>
-    sql.afterCommit(
-      Effect.flatMap(hubOf(orgId), (hub) => PubSub.publish(hub, undefined)).pipe(Effect.asVoid),
-    );
+  const announce = (orgId: KinOrgId) => sql.afterCommit(signals.publish(orgId));
 
   const rowsBy = (where: Statement.Fragment) => V.rowsBy(sql, where);
   const chainOf = Effect.fn("KinFiles.chainOf")(function* (orgId: KinOrgId, fileId: string) {
@@ -336,7 +325,7 @@ export function build(
     const base = [
       "kin",
       place.kind === "files" ? "files" : place.kind === "trash" ? "files-trash" : "files-staging",
-      hashOf(place.orgId),
+      shortHash(place.orgId, 24),
     ];
     for (const part of base) {
       at = NodePath.join(at, part);
@@ -3109,13 +3098,10 @@ export function build(
   const changes = (orgId: KinOrgId, actor: FilesActor) =>
     Stream.unwrap(
       Effect.gen(function* () {
-        const hub = yield* hubOf(orgId);
-        const subscription = yield* PubSub.subscribe(hub);
+        const settled = yield* signals.subscribe(orgId);
         let rev = 0;
         let last = yield* viewToken(orgId, actor);
-        const next = PubSub.take(subscription).pipe(
-          Effect.andThen(Effect.sleep(Duration.millis(250))),
-          Effect.andThen(PubSub.takeUpTo(subscription, 1)),
+        const next = settled.pipe(
           Effect.andThen(viewToken(orgId, actor)),
           Effect.map((token) => {
             if (token === last) return undefined;

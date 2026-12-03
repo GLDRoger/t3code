@@ -18,6 +18,7 @@ import { shown } from "../work/leadDocs.ts";
 import { admitted, type Lead, leadTool } from "../work/leadWork.ts";
 import type { RecordRow } from "../work/recordRows.ts";
 import { listDef } from "../work/registers.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { entrySensitive } from "./facts.ts";
 import {
   type DocumentInput,
@@ -57,7 +58,6 @@ const denied = (message: string) => new KinChatError({ reason: "not_allowed", me
 const sha256 = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 /** A recipe for a document of money or terms: what it is written from is private whatever it reads. */
 const MONEY_RECIPE = /quote|invoice|receipt|statement|contract|proposal/i;
-const PAUSED = "Avalon Flow is paused by the owner, so nothing new is made until they resume it.";
 type Result = typeof DocumentResult.Type;
 const answer = (result: Result) => result;
 
@@ -148,7 +148,7 @@ const fileTaken = Effect.fn("KinAgentFiles.file")(function* (
 export const fileDocument = leadTool("KinAgentFiles.document", (lead, input: DocumentInput) =>
   Effect.gen(function* () {
     yield* admitted(lead, "kin_document", input);
-    if (yield* isOrgPaused(lead.orgId)) return yield* denied(PAUSED);
+    if (yield* isOrgPaused(lead.orgId)) return yield* denied(REFUSAL_WORDS.paused);
     if (input.file === undefined)
       return yield* invalid(
         "Nothing was filed. Without a recipe, make the file with your own tools and give its full path in file; kin_recipes lists the files Avalon Flow makes itself.",
@@ -238,7 +238,7 @@ const kept = (name: string, folder: string) =>
 export const writeRecipe = leadTool("KinAgentFiles.writeRecipe", (lead, input: DocumentInput) =>
   Effect.gen(function* () {
     yield* admitted(lead, "kin_document", input);
-    if (yield* isOrgPaused(lead.orgId)) return yield* denied(PAUSED);
+    if (yield* isOrgPaused(lead.orgId)) return yield* denied(REFUSAL_WORDS.paused);
     const name = input.recipe;
     if (name === undefined) return yield* invalid("Name the recipe to write in recipe.");
     const sql = yield* SqlClient.SqlClient;
