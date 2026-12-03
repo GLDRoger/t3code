@@ -1,11 +1,9 @@
-import { unsupportedImageAttachmentMessage } from "@t3tools/shared/image";
-import { fileAttachmentTooLargeMessage } from "@t3tools/client-runtime/state/attachments";
 import {
-  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
   isProviderSendTurnSupportedImageMimeType,
   type EnvironmentId,
   type KinAttachment,
+  ThreadId,
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { useEffect, useRef, useState } from "react";
@@ -19,13 +17,13 @@ import {
 } from "../components/chat/ComposerAttachmentStrip";
 import {
   classifyComposerAttachmentFile,
-  composerFileAttachmentMimeType,
   fileAttachmentCapabilityBlockReason,
   fileAttachmentStagingLimit,
   normalizeComposerImageFileMimeType,
   readComposerImageBytes,
 } from "../components/chat/composerAttachmentFiles";
 import { serializeComposerImages } from "../components/chat/composerImagePersistence";
+import { useComposerAttachmentIntake } from "../components/chat/useComposerAttachmentIntake";
 import { openExpandedImagePreview } from "../components/chat/ExpandedImageDialog";
 import type { EditedImage } from "../components/chat/ImageAnnotationOverlay";
 import {
@@ -138,6 +136,22 @@ export function useKinComposerAttachments(input: {
     };
   }, [draft.images, target]);
 
+  const draftNow = () => store().getComposerDraft(target);
+  const startUploads = (attachments: ReadonlyArray<DraftAttachment>) => {
+    for (const image of attachments)
+      startAttachmentUpload({ environmentId, image, draftTarget: target });
+  };
+
+  /** What the box's other images already take of the message's image cap. */
+  const heldImageBytes = (except: ReadonlySet<string>) =>
+    [...(draftNow()?.images ?? []), ...(draftNow()?.files ?? [])]
+      .filter(
+        (one) =>
+          !except.has(one.id) &&
+          (one.type === "image" || isProviderSendTurnSupportedImageMimeType(one.mimeType)),
+      )
+      .reduce((sum, one) => sum + one.sizeBytes, 0);
+
   /**
    * New photos with those already in the box, under the message's image cap: re-encoded when
    * together they would pass it (`kinPhotosFit`), or null when even that can't fit them.
@@ -145,15 +159,6 @@ export function useKinComposerAttachments(input: {
   const fitPhotos = async (
     images: ReadonlyArray<ComposerImageAttachment>,
   ): Promise<ReadonlyArray<ComposerImageAttachment> | null> => {
-    const current = store().getComposerDraft(target);
-    const replacing = new Set(images.map((image) => image.id));
-    const held = [...(current?.images ?? []), ...(current?.files ?? [])]
-      .filter(
-        (one) =>
-          !replacing.has(one.id) &&
-          (one.type === "image" || isProviderSendTurnSupportedImageMimeType(one.mimeType)),
-      )
-      .reduce((sum, one) => sum + one.sizeBytes, 0);
     const fitted = await kinPhotosFit({
       items: images.map((image) => ({
         source: image,
@@ -161,7 +166,7 @@ export function useKinComposerAttachments(input: {
         longEdge: null,
         reencode: image.mimeType !== "image/gif",
       })),
-      cap: KIN_PHOTO_FIT.cap - held,
+      cap: KIN_PHOTO_FIT.cap - heldImageBytes(new Set(images.map((image) => image.id))),
       encode: async (image, step) => {
         const file = await kinPhotoReencode(image.file, step.quality, step.maxEdge);
         if (file === null) return null;
@@ -180,125 +185,98 @@ export function useKinComposerAttachments(input: {
     return fitted._tag === "fits" ? fitted.items : null;
   };
 
-  const add = async (files: ReadonlyArray<File>): Promise<boolean> => {
-    if (!canPost || files.length === 0) return false;
-    // Slots are reserved before the first await, so two pastes can't both take the last one.
-    let reserved =
-      (store().getComposerDraft(target)?.images.length ?? 0) +
-      (store().getComposerDraft(target)?.files.length ?? 0) +
-      countPreparingComposerImages(target);
-    let refusal: string | null = null;
-    const acceptedImages: File[] = [];
-    const acceptedFiles: ComposerFileAttachment[] = [];
-    for (const file of files) {
-      const kind = classifyComposerAttachmentFile(file);
-      if (reserved >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS) {
-        refusal = `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message.`;
-        continue;
-      }
-      if (kind === "unsupported-image") {
-        refusal = unsupportedImageAttachmentMessage(file.name);
-        continue;
-      }
-      if (kind === "image") {
-        acceptedImages.push(normalizeComposerImageFileMimeType(file));
-      } else if (stagingLimit === null) {
-        refusal = "This server does not support file attachments.";
-        continue;
-      } else if (file.size <= 0) {
-        refusal = `'${file.name}' is empty or could not be read.`;
-        continue;
-      } else if (file.size > stagingLimit) {
-        refusal = fileAttachmentTooLargeMessage(file.name, stagingLimit);
-        continue;
-      } else {
-        const mimeType = composerFileAttachmentMimeType(file);
-        const typed =
-          file.type === mimeType
-            ? file
-            : new File([file], file.name, { type: mimeType, lastModified: file.lastModified });
-        acceptedFiles.push({
-          type: "file",
-          id: randomUUID(),
-          name: typed.name || "file",
-          mimeType,
-          sizeBytes: typed.size,
-          file: typed,
-        });
-      }
-      reserved += 1;
-    }
-    setError(refusal);
-    const storedFiles = new Set(
-      store().addFiles(target, acceptedFiles, { appendReference: false }).addedIds,
-    );
-    for (const file of acceptedFiles) {
-      if (storedFiles.has(file.id))
-        startAttachmentUpload({ environmentId, image: file, draftTarget: target });
-    }
-    const added = storedFiles.size > 0;
-    if (acceptedImages.length === 0) return added;
+  const storeImages = (images: ReadonlyArray<ComposerImageAttachment>): string[] => {
+    const stored = store().addImages(target, [...images]);
+    startUploads(images.filter((image) => stored.includes(image.id)));
+    return stored;
+  };
 
-    const placeholders = acceptedImages.map((file) => ({
+  /**
+   * Photos that together pass the message's image cap keep their places as new tiles while
+   * `fitPhotos` shrinks them; the shared intake lets go of its own tiles when this returns.
+   */
+  const addImages = (images: ReadonlyArray<ComposerImageAttachment>): string[] => {
+    const bytes = images.reduce((sum, image) => sum + image.sizeBytes, 0);
+    if (bytes <= KIN_PHOTO_FIT.cap - heldImageBytes(new Set())) return storeImages(images);
+    const waiting = images.map((image) => ({
+      ...image,
       id: randomUUID(),
-      name: file.name || "image",
-      file,
-      hidden: false,
+      previewUrl: URL.createObjectURL(image.file),
     }));
-    const prepare = (file: File) =>
-      prepareImageForAttachment(file, PROVIDER_SEND_TURN_MAX_IMAGE_BYTES, photoMaxEdge).catch(
-        () => ({ ok: false, reason: "unreadable" }) as const,
-      );
-    // A HEIC tile's thumbnail starts its one conversion, so this edge must ask first. HEIC
-    // conversions run one at a time; other photos stay one at a time in the loop below.
-    const heic = new Map(
-      acceptedImages.filter((file) => isHeicImageFile(file)).map((file) => [file, prepare(file)]),
+    addPreparingComposerImages(
+      target,
+      waiting.map(({ id, name, file }) => ({ id, name, file, hidden: false })),
     );
-    addPreparingComposerImages(target, placeholders);
-    const prepared: ComposerImageAttachment[] = [];
-    for (const { id, file } of placeholders) {
-      const result = await (heic.get(file) ?? prepare(file));
-      if (!result.ok) {
-        setError(
-          result.reason === "unreadable"
-            ? `'${file.name}' could not be read as an image.`
-            : `'${file.name}' is too large to attach, even after compression.`,
-        );
-        continue;
-      }
-      inheritComposerImageThumbnail(file, result.file);
-      prepared.push({
-        type: "image",
-        id,
-        name: result.file.name || "image",
-        mimeType: result.file.type,
-        sizeBytes: result.file.size,
-        previewUrl: URL.createObjectURL(result.file),
-        file: result.file,
-      });
-    }
-    // A placeholder removed from the strip meanwhile stays removed.
-    const kept = removePreparingComposerImages(target, new Set(placeholders.map(({ id }) => id)));
-    const fitted = await fitPhotos(prepared.filter((image) => kept.has(image.id)));
-    if (fitted === null) {
-      for (const image of prepared) URL.revokeObjectURL(image.previewUrl);
-      setError(KIN_PHOTO_FIT.tooLarge);
-      return added;
-    }
-    const images = [...fitted];
-    const stored = new Set(store().addImages(target, images));
-    for (const image of new Set([...prepared, ...images])) {
-      if (stored.has(image.id))
-        startAttachmentUpload({ environmentId, image, draftTarget: target });
-      else URL.revokeObjectURL(image.previewUrl);
-    }
-    return added || stored.size > 0;
+    void fitPhotos(waiting).then((fitted) => {
+      // A tile removed meanwhile stays removed.
+      const kept = removePreparingComposerImages(target, new Set(waiting.map(({ id }) => id)));
+      if (fitted === null) setError(KIN_PHOTO_FIT.tooLarge);
+      const stored = new Set(storeImages((fitted ?? []).filter(({ id }) => kept.has(id))));
+      const shown = new Set(
+        (fitted ?? []).flatMap((image) => (stored.has(image.id) ? [image.previewUrl] : [])),
+      );
+      for (const image of [...waiting, ...(fitted ?? [])])
+        if (!shown.has(image.previewUrl)) URL.revokeObjectURL(image.previewUrl);
+    });
+    return [];
   };
 
   const removeImage = (imageId: string) => {
     if (removePreparingComposerImages(target, new Set([imageId])).size > 0) return;
     releaseAttachmentUpload(imageId);
     store().removeImage(target, imageId);
+  };
+
+  const intake = useComposerAttachmentIntake({
+    // A Kin chat has no thread; this id only routes the intake's refusals to `setThreadError`.
+    activeThreadId: ThreadId.make(target),
+    activePendingProgress: null,
+    activePendingIsResponding: false,
+    pendingUserInputs: NONE,
+    supportsQuestionAttachments: false,
+    isLiteralPendingAnswer: false,
+    projectSelectionRequired: false,
+    questionAttachmentTarget: null,
+    attachmentTargetKey: target,
+    fileStagingLimit: stagingLimit,
+    ...(photoMaxEdge === undefined ? {} : { imageMaxEdge: photoMaxEdge }),
+    promptRef: NO_PROMPT,
+    composerImagesRef: { current: [...draft.images] },
+    composerFilesRef: { current: [...draft.files] },
+    composerEditorRef: NO_EDITOR,
+    isRevertingCheckpointRef: NOT_REVERTING,
+    setThreadError: (_thread, message) => setError(message),
+    countReservedAttachments: () =>
+      (draftNow()?.images.length ?? 0) +
+      (draftNow()?.files.length ?? 0) +
+      countPreparingComposerImages(target),
+    addComposerImage: (image) => addImages([image]),
+    addComposerImagesToDraft: addImages,
+    addComposerFilesToDraft: (files) => {
+      const result = store().addFiles(target, files, { appendReference: false });
+      startUploads(files.filter((file) => result.committedIds.includes(file.id)));
+      return result;
+    },
+    removeComposerImageFromDraft: removeImage,
+    insertAttachmentReferences: () => false,
+  });
+
+  const add = async (picked: ReadonlyArray<File>): Promise<boolean> => {
+    if (!canPost) return false;
+    const files = picked.map((file) =>
+      classifyComposerAttachmentFile(file) === "image"
+        ? normalizeComposerImageFileMimeType(file)
+        : file,
+    );
+    // A HEIC tile's thumbnail starts its one conversion, so this edge must ask first.
+    for (const file of files)
+      if (isHeicImageFile(file))
+        void prepareImageForAttachment(
+          file,
+          PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+          photoMaxEdge,
+        ).catch(() => undefined);
+    return (await intake.stageComposerAttachments(files)).staged > 0;
   };
 
   /** T3's drawing tool saved: the flattened picture takes the draft picture's place and id. */
@@ -491,6 +469,9 @@ export function KinComposerAttachmentStrip(props: {
 }
 
 const NONE: ReadonlyArray<never> = [];
+const NO_PROMPT = { current: "" };
+const NO_EDITOR = { current: null };
+const NOT_REVERTING = { current: false };
 const noop = () => {};
 const noCopy = () => Promise.resolve();
 
