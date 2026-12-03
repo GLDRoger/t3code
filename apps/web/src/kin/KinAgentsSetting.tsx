@@ -29,6 +29,11 @@ import { kinClient } from "./kinClient";
 import { kinNewLeadTarget } from "./KinNewLeadButton";
 import { KinSettingsField, KinSettingsFormDialog } from "./settings/KinSettingsControls";
 import {
+  KinManagedControl,
+  useKinManagedBy,
+  useKinManagedWords,
+} from "./settings/KinManagedSetting";
+import {
   KinSettingsRow,
   KinSettingsSection,
   KinSettingsStatus,
@@ -63,6 +68,7 @@ function ClearUpdates(props: KinWorkTarget) {
   const settings = useEnvironmentSettings(props.environmentId);
   const updateSettings = useUpdateEnvironmentSettings(props.environmentId);
   const searchableSetting = useSearchableSetting();
+  const managedBy = useKinManagedBy(props.environmentId, "kinClearUpdatesAfterReply");
   return (
     <KinSettingsSection
       title={KIN_CLEAR_UPDATES.section}
@@ -73,27 +79,29 @@ function ClearUpdates(props: KinWorkTarget) {
         wrap
         detail={KIN_CLEAR_UPDATES.rowDetail}
         control={
-          <Switch
-            checked={settings.kinClearUpdatesAfterReply}
-            onCheckedChange={(checked) => {
-              const next = Boolean(checked);
-              void applyKinClearUpdatesSave(
-                props.environmentId,
-                next,
-                () =>
-                  new Promise<boolean>((resolve) => {
-                    updateSettings(
-                      { kinClearUpdatesAfterReply: next },
-                      {
-                        onSaved: () => resolve(true),
-                        onFailed: () => resolve(false),
-                      },
-                    );
-                  }),
-              );
-            }}
-            aria-label={KIN_CLEAR_UPDATES.row}
-          />
+          <KinManagedControl managedBy={managedBy}>
+            <Switch
+              checked={settings.kinClearUpdatesAfterReply}
+              onCheckedChange={(checked) => {
+                const next = Boolean(checked);
+                void applyKinClearUpdatesSave(
+                  props.environmentId,
+                  next,
+                  () =>
+                    new Promise<boolean>((resolve) => {
+                      updateSettings(
+                        { kinClearUpdatesAfterReply: next },
+                        {
+                          onSaved: () => resolve(true),
+                          onFailed: () => resolve(false),
+                        },
+                      );
+                    }),
+                );
+              }}
+              aria-label={KIN_CLEAR_UPDATES.row}
+            />
+          </KinManagedControl>
         }
       />
     </KinSettingsSection>
@@ -104,6 +112,7 @@ function ClearUpdates(props: KinWorkTarget) {
 function OpenAiAgents(props: KinWorkTarget) {
   const settings = useEnvironmentSettings(props.environmentId);
   const updateSettings = useUpdateEnvironmentSettings(props.environmentId);
+  const managedBy = useKinManagedBy(props.environmentId, "kinNonClaudeAgents");
   return (
     <KinSettingsSection title={KIN_OTHER_PROVIDER_AGENTS.section}>
       <KinSettingsRow
@@ -111,13 +120,15 @@ function OpenAiAgents(props: KinWorkTarget) {
         wrap
         detail={KIN_OTHER_PROVIDER_AGENTS.rowDetail}
         control={
-          <Switch
-            checked={settings.kinNonClaudeAgents}
-            onCheckedChange={(checked) =>
-              void updateSettings({ kinNonClaudeAgents: Boolean(checked) })
-            }
-            aria-label={KIN_OTHER_PROVIDER_AGENTS.row}
-          />
+          <KinManagedControl managedBy={managedBy}>
+            <Switch
+              checked={settings.kinNonClaudeAgents}
+              onCheckedChange={(checked) =>
+                void updateSettings({ kinNonClaudeAgents: Boolean(checked) })
+              }
+              aria-label={KIN_OTHER_PROVIDER_AGENTS.row}
+            />
+          </KinManagedControl>
         }
       />
     </KinSettingsSection>
@@ -131,6 +142,9 @@ function BackgroundModel(props: KinWorkTarget) {
   const { providers, offered } = useKinAgentModels(environmentId);
   const loaded = useAtomValue(serverEnvironment.providersValueAtom(environmentId)) != null;
   const [editing, setEditing] = useState(false);
+  const managedWords = useKinManagedWords(
+    useKinManagedBy(environmentId, "kinBackgroundModelSelection"),
+  );
   const state = kinBackgroundModel(settings.kinBackgroundModelSelection, loaded ? offered : null);
   const lineOf = (selection: ModelSelection) =>
     kinAgentModelLine(kinLeadModelName(selection.model, providers), selection);
@@ -147,16 +161,18 @@ function BackgroundModel(props: KinWorkTarget) {
         wrap
         detail={detail}
         status={
-          state.kind !== "each" && !state.runs ? (
+          managedWords !== undefined ? (
+            <KinSettingsStatus tone="quiet">{managedWords}</KinSettingsStatus>
+          ) : state.kind !== "each" && !state.runs ? (
             <KinSettingsStatus tone="attention">
               {KIN_BACKGROUND_MODEL.cantRunStatus}
             </KinSettingsStatus>
           ) : null
         }
         openLabel={KIN_BACKGROUND_MODEL.title}
-        onOpen={() => setEditing(true)}
+        {...(managedWords === undefined ? { onOpen: () => setEditing(true) } : {})}
       />
-      {editing ? (
+      {editing && managedWords === undefined ? (
         <BackgroundModelDialog
           environmentId={environmentId}
           state={state}

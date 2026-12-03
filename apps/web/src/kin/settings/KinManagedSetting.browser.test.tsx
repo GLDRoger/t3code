@@ -1,0 +1,55 @@
+import type { EnvironmentId, ServerSettings } from "@t3tools/contracts";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
+
+vi.mock(import("../../state/managedPolicy"), async (original) => ({
+  ...(await original()),
+  useManagedPolicy: () => ({
+    organization: "Example Corp",
+    lockedSettings: ["kinNonClaudeAgents"],
+  }),
+}));
+
+import { render } from "../../../test/render";
+import { Switch } from "../../components/ui/switch";
+import { KinManagedControl, useKinManagedBy } from "./KinManagedSetting";
+import { KinSettingsRow } from "./KinSettingsLayout";
+import "~/index.css";
+
+function Row(props: { readonly setting: keyof ServerSettings; readonly onSave: () => void }) {
+  const managedBy = useKinManagedBy("env-1" as EnvironmentId, props.setting);
+  return (
+    <KinSettingsRow
+      title={props.setting}
+      control={
+        <KinManagedControl managedBy={managedBy}>
+          <Switch checked={false} onCheckedChange={props.onSave} aria-label={props.setting} />
+        </KinManagedControl>
+      }
+    />
+  );
+}
+
+describe("an Avalon Flow settings row for a server setting", () => {
+  it("shows a setting the policy locks as managed and does not save it", async () => {
+    const saveLocked = vi.fn();
+    const saveOpen = vi.fn();
+    await using _screen = await render(
+      <>
+        <Row setting="kinNonClaudeAgents" onSave={saveLocked} />
+        <Row setting="kinClearUpdatesAfterReply" onSave={saveOpen} />
+      </>,
+    );
+    const inert = document.querySelector<HTMLElement>("[inert]")!;
+    expect(inert.querySelector('[role="switch"]')?.getAttribute("aria-label")).toBe(
+      "kinNonClaudeAgents",
+    );
+    await userEvent.hover(inert.parentElement!);
+    await expect.element(page.getByText("Managed by Example Corp.")).toBeVisible();
+    await userEvent.click(inert.parentElement!);
+    expect(saveLocked).not.toHaveBeenCalled();
+
+    await userEvent.click(page.getByRole("switch", { name: "kinClearUpdatesAfterReply" }));
+    expect(saveOpen).toHaveBeenCalledOnce();
+  });
+});
