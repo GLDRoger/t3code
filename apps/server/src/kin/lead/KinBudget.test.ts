@@ -810,8 +810,8 @@ const planSetup = Effect.gen(function* () {
         },
         snapshot,
       ]),
-    notices: sql<{ body: string; chat_id: string; author_kind: string }>`
-      SELECT body, chat_id, author_kind FROM kin_messages WHERE org_id = ${orgId} ORDER BY seq`,
+    notices: sql<{ body: string; chat_id: string; author_kind: string; when_json: string | null }>`
+      SELECT body, chat_id, author_kind, when_json FROM kin_messages WHERE org_id = ${orgId} ORDER BY seq`,
   };
 });
 
@@ -867,6 +867,11 @@ describe("KinBudget provider plan notices", () => {
             body: "Claude has used 80% of this week's plan. It resets Mon 7 Dec, 08:59.",
             chat_id: "owner-chat",
             author_kind: "system",
+            when_json: JSON.stringify({
+              at: "2026-12-07T13:59:59.800Z",
+              zone: "America/New_York",
+              text: "Mon 7 Dec, 08:59",
+            }),
           },
         ]);
         yield* set(reading(91, planReset));

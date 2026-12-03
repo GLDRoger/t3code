@@ -552,6 +552,7 @@ const make = Effect.gen(function* () {
               messageId: `kin-plan-warning:${shortHash([orgId, route.instanceId, accountKey, kind, resetMinute].join("\0"), 32)}`,
               body: `${providerName} has used ${Math.floor(usedPercent)}% of this ${period}'s plan. It resets ${text}.`,
               now,
+              when: { at: DateTime.formatIso(DateTime.makeUnsafe(resetsAt)), zone, text },
             });
             if (posted)
               yield* sql`INSERT INTO kin_provider_plan_notices
