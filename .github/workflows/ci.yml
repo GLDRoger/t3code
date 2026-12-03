@@ -510,10 +510,7 @@ jobs:
           trap report_web_diagnostics EXIT
           vp run --filter @t3tools/web test --shard ${{ matrix.shard }}/${{ strategy.job-total }}
 
-  # apps/server sets `fileParallelism: false`, so its test files run strictly
-  # one at a time. Sharding spreads them over separate runners instead of
-  # separate workers, so no two server test files ever share a machine and the
-  # isolation that flag buys is preserved exactly. The shards
+  # Each server test file runs in its own Vitest process. The shards
   # split files by recorded duration (apps/server/src/testUtils/weightedShardSequencer.ts).
   # The shards are the longest jobs, so they gate themselves instead of waiting
   # ~15s for `changes`: a shard the change cannot affect stops after checkout.
@@ -523,17 +520,13 @@ jobs:
       contents: read
       id-token: write
     name: Test Server ${{ matrix.shard }}
-    runs-on: ${{ matrix.runner }}
-    # Leave room for cold caches and the longest server integration tests.
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    # The 4-core shards take about 5–9 minutes. Allow extra time for cold caches and slow cache reads.
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
-        runner: [blacksmith-4vcpu-ubuntu-2404]
-        include:
-          - shard: statement-reader-8cpu
-            runner: blacksmith-8vcpu-ubuntu-2404
     steps:
       # Depth 2 brings the base commit the change is diffed against.
       - name: Checkout
@@ -567,18 +560,18 @@ jobs:
 
       - name: Cache Chromium
         id: chromium_cache
-        if: matrix.shard != 'statement-reader-8cpu' && steps.changes.outputs.test_server != 'false'
+        if: steps.changes.outputs.test_server != 'false'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
 
       - name: Install Chromium for server browser integration tests
-        if: matrix.shard != 'statement-reader-8cpu' && steps.changes.outputs.test_server != 'false' && steps.chromium_cache.outputs.cache-hit != 'true'
+        if: steps.changes.outputs.test_server != 'false' && steps.chromium_cache.outputs.cache-hit != 'true'
         run: node apps/server/node_modules/playwright-core/cli.js install --only-shell chromium
 
       - name: Install missing Chromium system dependencies
-        if: matrix.shard != 'statement-reader-8cpu' && steps.changes.outputs.test_server != 'false'
+        if: steps.changes.outputs.test_server != 'false'
         run: |
           browser=$(find "$HOME/.cache/ms-playwright" -name chrome-headless-shell -type f -print -quit)
           test -n "$browser"
@@ -586,39 +579,11 @@ jobs:
             node apps/server/node_modules/playwright-core/cli.js install-deps chromium
           fi
 
-      - name: Diagnose statement reader startup
-        if: steps.changes.outputs.test_server != 'false' && (matrix.shard == 8 || matrix.shard == 'statement-reader-8cpu')
-        env:
-          KIN_CI_STATEMENT_DIAGNOSTIC: "1"
-        run: |
-          touch apps/server/.kin-statement-ci-diagnostic
-          node apps/server/src/kin/work/statements/statementScopeDiagnostic.mts
-
-      - name: Compare virtual caps with task tracing
-        if: steps.changes.outputs.test_server != 'false' && (matrix.shard == 8 || matrix.shard == 'statement-reader-8cpu')
-        env:
-          VP_REMOTE_CACHE: "off"
-        run: |
-          cp package.json "$RUNNER_TEMP/statement-package.json"
-          trap 'cp "$RUNNER_TEMP/statement-package.json" package.json' EXIT
-          node --input-type=module -e '
-            import { readFileSync, writeFileSync } from "node:fs";
-            const manifest = JSON.parse(readFileSync("package.json", "utf8"));
-            manifest.scripts["statement:diagnose"] = "node apps/server/src/kin/work/statements/statementScopeDiagnostic.mts --traced";
-            writeFileSync("package.json", JSON.stringify(manifest));
-          '
-          vp run --cache statement:diagnose
-
-      - name: Test the two statement files at 8 vCPUs without task tracing
-        if: steps.changes.outputs.test_server != 'false' && matrix.shard == 'statement-reader-8cpu'
-        working-directory: apps/server
-        run: vp test run src/kin/work/statements/statementRead.test.ts src/kin/work/statements/statements.test.ts
-
       # Each server test file runs in its own Vitest process, and a fresh install starts
       # Vitest's content-keyed module cache empty, so every file re-transformed its imports.
       # Only pushes to main save it, so pull requests never evict each other's entries.
       - name: Restore Vitest module cache
-        if: matrix.shard != 'statement-reader-8cpu' && steps.changes.outputs.test_server != 'false'
+        if: steps.changes.outputs.test_server != 'false'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: node_modules/.vitest-cache
@@ -626,25 +591,25 @@ jobs:
           restore-keys: vitest-modules-server-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
 
       - name: Test
-        if: matrix.shard != 'statement-reader-8cpu' && steps.changes.outputs.test_server != 'false'
+        if: steps.changes.outputs.test_server != 'false'
         env:
-          KIN_CI_STATEMENT_DIAGNOSTIC: ${{ matrix.shard == 8 && '1' || '0' }}
           T3CODE_TRANSFER_BUDGET_REPORT_PATH: ${{ runner.temp }}/t3code-transfer-budget.md
           T3CODE_TRANSFER_BUDGET_RESULT_PATH: ${{ runner.temp }}/thread-transfer-result.json
           T3CODE_TRANSFER_BUDGET_SCENARIOS_PATH: ${{ runner.temp }}/thread-transfer-scenarios.json
-        # One process per file spends ~2s starting before its tests run; one file per vCPU overlaps that.
+        # One file per vCPU overlaps Vitest startup. File tracing injects sparse mappings
+        # into child processes; the statement tests need the real reader's address-space budget.
         run: |
           echo "Disk before tests:"
           df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
           trap 'echo "Disk after tests:"; df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"' EXIT
-          vp run test:cached -- --shard ${{ matrix.shard }}/8 --concurrency 4 \
+          vp run test:cached -- --shard ${{ matrix.shard }}/${{ strategy.job-total }} --concurrency 4 \
             --uncached apps/server/src/kin/work/statements/statementRead.test.ts \
             --uncached apps/server/src/kin/work/statements/statements.test.ts \
             --uncached apps/server/integration/transferBudgetV2.integration.test.ts \
             --verify-hits 1 apps/server
 
       - name: Save Vitest module cache
-        if: matrix.shard != 'statement-reader-8cpu' && github.event_name == 'push' && steps.changes.outputs.test_server != 'false'
+        if: github.event_name == 'push' && steps.changes.outputs.test_server != 'false'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: node_modules/.vitest-cache

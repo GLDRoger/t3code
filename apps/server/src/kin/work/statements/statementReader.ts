@@ -32,7 +32,6 @@ export type ReaderLimits = {
   readonly residentMb: number;
   /** Off only in tests, to prove the parent's own bound holds without the reader's stream check. */
   readonly precheck?: boolean;
-  readonly diagnosticAddressSpaceKib?: number;
 };
 // Measured on invented statements: a 300-page, 9,000-row PDF and a 20,000-row CSV each read in
 // under a second, under 300 MB resident. The caps leave room for real banks' PDFs, with their
@@ -173,40 +172,6 @@ const residentKib = (platform: NodeJS.Platform, pid: number) =>
     );
   });
 
-const diagnosticCounters = (pid: number, unit: string | undefined) => {
-  const read = (file: string) => {
-    try {
-      return NodeFS.readFileSync(file, "utf8").trim();
-    } catch {
-      return null;
-    }
-  };
-  const cgroup = /^0::(.*)$/m.exec(read(`/proc/${pid}/cgroup`) ?? "")?.[1];
-  if (cgroup === undefined || (unit !== undefined && !cgroup.endsWith(`/${unit}`))) return;
-  const base = NodePath.join("/sys/fs/cgroup", cgroup);
-  const memoryPeak = read(NodePath.join(base, "memory.peak"));
-  const memoryEvents = read(NodePath.join(base, "memory.events"));
-  const pidsPeak = read(NodePath.join(base, "pids.peak"));
-  return { memoryPeak, memoryEvents, pidsPeak };
-};
-
-const startDiagnostics = (pid: number, unit: string | undefined) => {
-  let counters: ReturnType<typeof diagnosticCounters>;
-  // @effect-diagnostics-next-line globalTimers:off -- CI samples transient cgroups outside the reader fiber.
-  const snapshot = setInterval(() => {
-    const sample = diagnosticCounters(pid, unit);
-    if (sample !== undefined && sample.memoryPeak !== null) counters = sample;
-  }, 20);
-  return (exit: Omit<Ended, "stdout" | "heapExhausted">) => {
-    clearInterval(snapshot);
-    const label = unit === undefined ? "statement unscoped" : "statement scoped";
-    process.stdout.write(`${label} ${JSON.stringify({ ...exit, ...counters })}\n`);
-  };
-};
-
-// The task runner filters its test subprocesses' environment.
-const diagnosticMarker = new URL("../../../../.kin-statement-ci-diagnostic", import.meta.url);
-
 /** What Node, or Electron run as Node, needs to start: nothing of the server's own secrets. */
 export const readerEnv = (environment: NodeJS.ProcessEnv, temp: string, heapMb: number) => {
   const kept = (name: string) => {
@@ -285,9 +250,7 @@ export const runReader = Effect.fn("KinStatements.runReader")(
         : limitedCommand(scoped.command, scoped.args, {
             cpuSeconds: CPU_SECONDS,
             addressSpaceKiB:
-              scoped.unit === undefined && platform === "linux"
-                ? (limits.diagnosticAddressSpaceKib ?? ADDRESS_SPACE_KIB)
-                : undefined,
+              scoped.unit === undefined && platform === "linux" ? ADDRESS_SPACE_KIB : undefined,
           });
     const finished = yield* Effect.callback<Ended>((resume, signal) => {
       const child = NodeChildProcess.spawn(command.command, [...command.args], {
@@ -298,12 +261,6 @@ export const runReader = Effect.fn("KinStatements.runReader")(
       });
       let stopped: Stopped | undefined;
       let peakKib = 0;
-      const logExit =
-        platform === "linux" &&
-        (environment.KIN_CI_STATEMENT_DIAGNOSTIC === "1" || NodeFS.existsSync(diagnosticMarker)) &&
-        child.pid !== undefined
-          ? startDiagnostics(child.pid, scoped.unit)
-          : undefined;
       const stop = (why: Stopped) => {
         stopped ??= why;
         child.kill("SIGKILL");
@@ -340,7 +297,6 @@ export const runReader = Effect.fn("KinStatements.runReader")(
         if (done) return;
         done = true;
         clearInterval(watch);
-        logExit?.({ stopped, peakKib, code, signal: exit });
         resume(
           Effect.succeed({
             code,
