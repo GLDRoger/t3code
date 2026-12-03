@@ -757,6 +757,7 @@ export function KinPlaceView({
           ) : place === "clients" && (addClient ?? addProject) !== null ? (
             <Button
               size="sm"
+              aria-label={addClient === null ? KIN_PROJECTS.add : addLabel}
               onClick={
                 addClient === null
                   ? (addProject ?? undefined)
@@ -764,7 +765,10 @@ export function KinPlaceView({
               }
             >
               <PlusIcon />
-              {addClient === null ? KIN_PROJECTS.add : addLabel}
+              {/* At phone width the tabs fill the bar, so the button keeps only its plus. */}
+              <span className="max-sm:hidden">
+                {addClient === null ? KIN_PROJECTS.add : addLabel}
+              </span>
             </Button>
           ) : null}
         </div>

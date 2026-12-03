@@ -7,6 +7,7 @@ import {
   kinKeyShown,
   kinCodingLanding,
   kinSettingHidden,
+  kinSettingsSearchHidden,
   kinSettingsShown,
 } from "./kinNoCode";
 import { KIN_SETTINGS_SEARCH_ITEMS } from "./kinSettingsSearch";
@@ -53,6 +54,23 @@ describe("the Kin web app's settings", () => {
     expect(listed).toEqual(
       expect.arrayContaining(["/settings/providers", "/settings/appearance", "/settings/about"]),
     );
+    expect(paths(groups).filter((path) => !listed.includes(path))).toMatchInlineSnapshot(`
+      [
+        "/settings/chat",
+        "/settings/diffs",
+        "/settings/voice",
+        "/settings/snap-shot",
+        "/settings/threads",
+        "/settings/browser",
+        "/settings/devices",
+        "/settings/scheduled-tasks",
+        "/settings/projects",
+        "/settings/source-control",
+        "/settings/worktrees",
+        "/settings/labs",
+        "/settings/archived",
+      ]
+    `);
     expect(
       kinSettingsShown([{ to: "/settings/threads" }, { to: "/settings/keybindings" }], true),
     ).toEqual([{ to: "/settings/keybindings" }]);
@@ -177,6 +195,8 @@ describe("the Kin web app's settings", () => {
 
   it("draws every row of every page in T3 Code's own build", () => {
     expect(kinSettingsShown(SETTINGS_SEARCH_ITEMS, false)).toBe(SETTINGS_SEARCH_ITEMS);
+    const hidden = kinSettingsSearchHidden({ host: true, dealsOn: true }, false);
+    expect(SETTINGS_SEARCH_ITEMS.filter(hidden)).toEqual([]);
     const anchors = [
       ...SETTINGS_SEARCH_ITEMS.map((item) => item.id),
       ...KIN_CODING_SETTING_ROWS,

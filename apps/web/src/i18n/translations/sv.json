@@ -22188,5 +22188,6 @@
   ],
   "c406c37af4f11a8f": "Länken avvisas eftersom den börjar med http://. Öppna Avalon Flow på en adress som börjar med https:// och skapa länken där.",
   "e56184b482c4f5d6": "Klistra in teamets inbjudningslänk i fältet Värd och lämna parkopplingskoden tom.",
-  "08596bbe4247c667": "Det går inte att öppna den här inbjudningslänken"
+  "08596bbe4247c667": "Det går inte att öppna den här inbjudningslänken",
+  "3ba70ed9c790993c": "Länken är avklippt eller har ändrats. Öppna hela länken som ditt team skickade, eller be dem om en ny."
 }
