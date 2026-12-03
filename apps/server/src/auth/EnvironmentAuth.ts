@@ -1,4 +1,5 @@
 import { authHooks } from "../kin/auth/authHooks.ts";
+import { ignoresBrowserCookie } from "../kin/auth/browserCookie.ts";
 import { cliAuthHooks } from "../kin/auth/sessionHooks.ts";
 import {
   AuthAccessTokenType,
@@ -807,19 +808,7 @@ export const trustedBrowserOrigins = (
     ...config.devAllowedOrigins,
   ]);
 
-/**
- * WebKit sends a SameSite=Lax cookie on a sandboxed frame's own requests back here. Cross-site,
- * the session rides only on a top-level page load or a request from a trusted app origin.
- */
-export function ignoresBrowserCookie(
-  headers: Readonly<Record<string, string | undefined>>,
-  trustedOrigins: ReadonlySet<string>,
-): boolean {
-  if (headers["sec-fetch-site"] !== "cross-site") return false;
-  if (headers["sec-fetch-mode"] === "navigate" && headers["sec-fetch-dest"] === "document")
-    return false;
-  return headers.origin === undefined || !trustedOrigins.has(headers.origin);
-}
+export { ignoresBrowserCookie };
 
 // Missing Origin allows same-origin reads and non-browser clients; otherwise require
 // same-origin Sec-Fetch-Site, this server's host (including X-Forwarded-Host), or a trusted app origin.
