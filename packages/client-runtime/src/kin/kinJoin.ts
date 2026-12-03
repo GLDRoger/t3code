@@ -86,7 +86,7 @@ export function kinJoinReadProblem(tag: Exclude<KinJoinLinkRead["_tag"], "Link">
 }
 
 export const KIN_JOIN_UNREACHABLE =
-  "Couldn't reach your team's Avalon Flow. Check your connection and try again. Your link hasn't been used.";
+  "Couldn't reach your team's Avalon Flow. Check your connection and try again. If it still won't open, ask your team for a new link.";
 /**
  * What a teammate's browser or phone says once their access ended, wherever Kin finds it out;
  * `left` when they left the team themselves from this device.
