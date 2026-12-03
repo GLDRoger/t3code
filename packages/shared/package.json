@@ -179,6 +179,10 @@
       "types": "./src/htmlRender.ts",
       "import": "./src/htmlRender.ts"
     },
+    "./kinBillPhotoSize": {
+      "types": "./src/kinBillPhotoSize.ts",
+      "import": "./src/kinBillPhotoSize.ts"
+    },
     "./kinVisual": {
       "types": "./src/kinVisual.ts",
       "import": "./src/kinVisual.ts"
@@ -234,6 +238,10 @@
     "./orchestrationTiming": {
       "types": "./src/orchestrationTiming.ts",
       "import": "./src/orchestrationTiming.ts"
+    },
+    "./kinJoinLink": {
+      "types": "./src/kinJoinLink.ts",
+      "import": "./src/kinJoinLink.ts"
     },
     "./remote": {
       "types": "./src/remote.ts",

@@ -1,0 +1,56 @@
+import { KIN_INVITE_ACCEPT_ROUTE, KinInviteAcceptResult } from "@t3tools/contracts";
+import { resolveKinInviteTarget } from "@t3tools/shared/kinJoinLink";
+import * as Effect from "effect/Effect";
+import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import { BearerConnectionCredential } from "../connection/catalog.ts";
+import { mapRemoteEnvironmentError } from "../connection/errors.ts";
+import { ConnectionBlockedError, type ConnectionAttemptError } from "../connection/model.ts";
+import { environmentEndpointUrl } from "../environment/endpoint.ts";
+import { executeEnvironmentHttpRequest, type RemoteEnvironmentRequestError } from "../rpc/http.ts";
+
+export const KIN_JOIN_LINK_SPENT =
+  "This link has already been used or has expired. Ask your team for a new one.";
+
+export const KIN_JOIN_DEVICE_LIMIT_TITLE = "You already have 10 devices signed in";
+export const KIN_JOIN_DEVICE_LIMIT = `${KIN_JOIN_DEVICE_LIMIT_TITLE}. Remove one in Your devices, then ask for a new link.`;
+
+/** The host answers 400 for a used, expired or revoked invite alike, so one sentence covers them. */
+export function mapKinInviteError(error: RemoteEnvironmentRequestError): ConnectionAttemptError {
+  if (
+    error._tag === "RemoteEnvironmentAuthUndeclaredStatusError" &&
+    (error.status === 400 || error.status === 409)
+  ) {
+    return new ConnectionBlockedError({
+      reason: "authentication",
+      detail: error.status === 409 ? KIN_JOIN_DEVICE_LIMIT : KIN_JOIN_LINK_SPENT,
+      hop: "server",
+    });
+  }
+  return mapRemoteEnvironmentError(error);
+}
+
+export function resolveKinInviteRegistration(pairingUrl: string | undefined) {
+  const target = resolveKinInviteTarget(pairingUrl);
+  if (target === null) return null;
+  const requestUrl = environmentEndpointUrl(target.httpBaseUrl, KIN_INVITE_ACCEPT_ROUTE);
+  return {
+    ...target,
+    redeemBearer: Effect.fn("clientRuntime.authorization.acceptRemoteKinInvite")(function* (
+      label?: string,
+    ) {
+      const { accessToken } = yield* executeEnvironmentHttpRequest(
+        requestUrl,
+        10_000,
+        HttpClientRequest.post(requestUrl).pipe(
+          HttpClientRequest.bodyJsonUnsafe({
+            secret: target.credential,
+            ...(label ? { label: label.slice(0, 80) } : {}),
+          }),
+          (yield* HttpClient.HttpClient).pipe(HttpClient.filterStatusOk).execute,
+          Effect.flatMap(HttpClientResponse.schemaBodyJson(KinInviteAcceptResult)),
+        ),
+      ).pipe(Effect.mapError(mapKinInviteError));
+      return new BearerConnectionCredential({ token: accessToken });
+    }),
+  };
+}

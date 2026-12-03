@@ -75,6 +75,7 @@ import { kinWaiting } from "./kinWaiting";
 import { KinWaitsForFolds } from "./KinWaitsFor";
 import { kinWaitingAskView } from "@t3tools/client-runtime/kin/kinWaitingAsk";
 import { KinStandInLine } from "./KinStandInLine";
+import { KinConnectServer } from "./KinConnectServer";
 import { kinDeadEndCopy } from "./kinTeammateMark";
 import { useKinInboxShown } from "./useKinAttention";
 import { kinHostKeptTarget, useKinInbox } from "./useKinHost";
@@ -122,6 +123,10 @@ export function KinChatList() {
         </Button>
       </div>
     );
+  }
+  // On a wide window the page beside this list carries the rest and the button.
+  if (state._tag === "noHost") {
+    return <KinConnectServer inList />;
   }
   if (state._tag !== "ready") {
     const copy = state._tag === "offline" ? OFFLINE_COPY : kinDeadEndCopy(state._tag);

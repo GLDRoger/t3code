@@ -6,11 +6,11 @@ import * as NodeV8 from "node:v8";
 import { PROVIDER_SEND_TURN_MAX_IMAGE_BYTES } from "@t3tools/contracts";
 import type { Canvas, Image } from "@napi-rs/canvas";
 import {
-  BILL_PHOTO_MAX_PIXELS,
   IMAGE_ATTACHMENT_MAX_EDGE,
   IMAGE_DIMENSIONS_HEADER_BYTES,
   readImageDimensions,
 } from "@t3tools/shared/imageDimensions";
+import { BILL_PHOTO_MAX_PIXELS } from "@t3tools/shared/kinBillPhotoSize";
 
 import { openPdfPageDocument, PDF_PAGE_IMAGES } from "../lead/turn/pdfPageImages.ts";
 import {

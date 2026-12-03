@@ -60,7 +60,7 @@ import {
   releaseAttachmentUpload,
   startAttachmentUpload,
 } from "../lib/attachmentUploadQueue";
-import { prepareImageForBill } from "../lib/imageCompression";
+import { prepareImageForBill } from "./kinBillPhoto";
 import { cn, randomUUID } from "../lib/utils";
 import { KinBillFixDialog, KinNewExpenseDialog } from "./KinMoneyForms";
 import { KinLoadFailed, KinWorkNotice, KinWorkRowSkeletons } from "./KinWorkParts";

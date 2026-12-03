@@ -8,3 +8,8 @@ const KIN_WEB_BUILD: string = "kin-web:off";
  */
 export const KIN_WEB_ONLY =
   KIN_WEB_BUILD === "kin-web:on" || import.meta.env.VITE_KIN_WEB_ONLY === "1";
+
+// The full client has no remote teammate mode; only the coding-free browser build can save one.
+export function kinWebAcceptsPastedJoinLinks(): boolean {
+  return KIN_WEB_ONLY && window.desktopBridge === undefined;
+}

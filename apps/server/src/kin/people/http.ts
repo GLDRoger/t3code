@@ -61,8 +61,13 @@ export const layer = Layer.effectDiscard(
         const request = yield* HttpServerRequest.HttpServerRequest;
         const input = yield* request.json.pipe(Effect.flatMap(decodeAccept));
         const people = yield* People.make.pipe(Effect.provideContext(kin.services.value));
-        // The phone app's route: what kind of device it is isn't the body's to say.
-        const result = yield* people.accept({ ...input, deviceType: "mobile" });
+        const client = deriveAuthClientMetadata({ request });
+        // Native phone networking uses OkHttp or CFNetwork, not a browser user agent.
+        const deviceType =
+          !client.userAgent || /(?:^okhttp\/|\bCFNetwork\/)/i.test(client.userAgent)
+            ? "mobile"
+            : client.deviceType;
+        const result = yield* people.accept({ ...input, deviceType });
         return yield* HttpServerResponse.json(result, { headers: { "cache-control": "no-store" } });
       }).pipe(
         atDeviceLimit,

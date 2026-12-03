@@ -1,6 +1,6 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { EnvironmentId, ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
-import { KIN_INVITE_LINK_PATH } from "@t3tools/shared/remote";
+import { KIN_INVITE_LINK_PATH } from "@t3tools/shared/kinJoinLink";
 import { redirect } from "@tanstack/react-router";
 
 import { isElectron } from "../env";
