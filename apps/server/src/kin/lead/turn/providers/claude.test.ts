@@ -31,7 +31,7 @@ import {
   OWNER_SEAT_NO_SUBAGENTS,
   OWNER_SEAT_OFF,
 } from "./claude.ts";
-import { captureClaudeOptions } from "./claude.testkit.ts";
+import { captureLeadingBlock, captureClaudeOptions } from "./claude.testkit.ts";
 import { BILLS_SEAT_INSTRUCTIONS, kinInstructions, REVIEW_SEAT_INSTRUCTIONS } from "../session.ts";
 import { KinSessionContext } from "../sessionContext.ts";
 import { ownerOnlyWakeup, wakeupRun } from "../../Audience.testkit.ts";
@@ -428,7 +428,7 @@ it.effect.each([true, false])(
         }).pipe(Effect.provide(ServerSettingsService.layerTest({ kinForkShortCache: short })));
         const ttl = short && thread.startsWith("kin:owner-fork:") ? "5m" : "1h";
         assert.strictEqual(options.env?.CLAUDE_CODE_PROMPT_CACHE_TTL, ttl);
-        assert.strictEqual(leadingCacheBlock?.cache_control.ttl, ttl);
+        assert.strictEqual(leadingCacheBlock?.cache_control?.ttl, ttl);
       }
     }).pipe(Effect.provide(claudeForkFixture)),
 );
@@ -1297,7 +1297,7 @@ it.effect(
         const options = input?.options;
         return JSON.stringify({
           systemPrompt: options?.systemPrompt,
-          leadingCacheBlock: input?.leadingCacheBlock,
+          leadingCacheBlock: captureLeadingBlock(input),
           tools: options?.tools,
           disallowedTools: options?.disallowedTools,
           mcpServers: Object.entries(options?.mcpServers ?? {}).map(([name, server]) => {
@@ -1324,12 +1324,12 @@ it.effect(
         yield* fs.writeFileString(`${memory}/clients.md`, "Orbit Dental pays late.");
         yield* ownerOnlyWakeup({ orgId, agentId, wakeupId: `${threadId}:second` });
         const second = yield* wakeUp(threadId, `second-${threadId}`);
-        assert.isDefined(first?.leadingCacheBlock, threadId);
+        assert.isDefined(captureLeadingBlock(first), threadId);
         assert.strictEqual(prefix(second), prefix(first), threadId);
         // Kin's tools are listed before the first request goes out (ClaudeAdapterV2 does this for
         // resumed sessions only).
         assert.strictEqual(first?.options.env?.MCP_CONNECTION_NONBLOCKING, "0", threadId);
-        prompts.push(first?.leadingCacheBlock?.text ?? "");
+        prompts.push(captureLeadingBlock(first)?.text ?? "");
       }
       assert.deepStrictEqual(prompts, [
         kinInstructions("owner", "claudeAgent").text,

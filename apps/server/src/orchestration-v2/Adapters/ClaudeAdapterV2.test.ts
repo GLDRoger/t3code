@@ -3613,14 +3613,12 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
     cli: ReturnType<typeof makeFakeClaudeCli>,
     native?: ProviderEventLoggers.EventNdjsonLogger,
     resume = false,
-    leadingCacheBlock?: ClaudeAdapterV2.ClaudeAgentSdkQueryOpenInput["leadingCacheBlock"],
   ) =>
     Effect.gen(function* () {
       const runner = yield* ClaudeAdapterV2.ClaudeAgentSdkQueryRunner;
       return yield* runner.open({
         threadId: ThreadId.make("thread-claude-mcp-channel"),
         providerSessionId: ProviderSessionId.make("provider-session-claude-mcp-channel"),
-        ...(leadingCacheBlock === undefined ? {} : { leadingCacheBlock }),
         options: {
           ...ClaudeAdapterV2.makeClaudeQueryOptions({
             modelSelection: CLAUDE_TEST_MODEL_SELECTION,
@@ -3695,100 +3693,6 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
       ),
       Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     ),
-  );
-
-  const openingBlock = {
-    type: "text",
-    text: "Fixture standing instructions.",
-    cache_control: { type: "ephemeral", ttl: "1h" },
-  } as const;
-
-  const captureOffers = Effect.fnUntraced(function* (parameters: {
-    readonly resume?: boolean;
-    readonly leading?: typeof openingBlock;
-  }) {
-    const cli = makeFakeClaudeCli();
-    const frames = yield* Queue.unbounded<SDKUserMessage>();
-    const session = yield* openWith(
-      {
-        ...cli,
-        spawn: (options) => {
-          const child = cli.spawn(options);
-          let pending = "";
-          child.stdin.on("data", (chunk: Buffer) => {
-            pending += chunk.toString("utf8");
-            for (let end = pending.indexOf("\n"); end >= 0; end = pending.indexOf("\n")) {
-              const frame = JSON.parse(pending.slice(0, end));
-              pending = pending.slice(end + 1);
-              if (frame.type === "user") Queue.offerUnsafe(frames, frame);
-            }
-          });
-          return child;
-        },
-      },
-      undefined,
-      parameters.resume,
-      parameters.leading,
-    );
-    yield* Effect.addFinalizer(() => session.close.pipe(Effect.ignore));
-    return (message: SDKUserMessage) =>
-      session.offer(message).pipe(
-        Effect.andThen(Queue.take(frames)),
-        Effect.map((frame) => frame.message.content),
-      );
-  });
-
-  it.effect("the block is prepended only on a new native session's first offer", () =>
-    Effect.gen(function* () {
-      const original = ClaudeAdapterV2.makeClaudeUserMessage({ text: "Original briefing." });
-      for (const resume of [false, true]) {
-        const offer = yield* captureOffers({ resume, leading: openingBlock });
-        assert.deepEqual(
-          yield* offer(original),
-          resume
-            ? original.message.content
-            : [openingBlock, { type: "text", text: original.message.content }],
-        );
-        assert.deepEqual(yield* offer({ ...original, priority: "now" }), original.message.content);
-        assert.deepEqual(yield* offer(original), original.message.content);
-      }
-    }).pipe(Effect.scoped),
-  );
-
-  it.effect("keeps the first offer's media and last text block after the cache block", () =>
-    Effect.gen(function* () {
-      const offer = yield* captureOffers({ leading: openingBlock });
-      const content = [
-        {
-          type: "image",
-          source: { type: "base64", media_type: "image/png", data: "Zml4dHVyZQ==" },
-        },
-        { type: "text", text: "Original briefing with attachment." },
-      ] satisfies SDKUserMessage["message"]["content"];
-      const ordinary = ClaudeAdapterV2.makeClaudeUserMessage({ text: "Ignored replacement." });
-      assert.deepEqual(
-        yield* offer({
-          ...ordinary,
-          message: { ...ordinary.message, content },
-        }),
-        [openingBlock, ...content],
-      );
-    }).pipe(Effect.scoped),
-  );
-
-  it.effect("a T3 thread's first message and a /goal are unchanged", () =>
-    Effect.gen(function* () {
-      const text = "Original T3 prompt.";
-      const ordinary = ClaudeAdapterV2.makeClaudeUserMessage({ text });
-      const goal = ClaudeAdapterV2.makeClaudeUserMessage({ text: "/goal Stay on task" });
-      const plain = yield* captureOffers({});
-      assert.deepEqual(yield* plain(ordinary), ordinary.message.content);
-      const offer = yield* captureOffers({ leading: openingBlock });
-      assert.deepEqual(yield* offer(goal), goal.message.content);
-      // The session's rules are only ever in its first block: a goal must not use it up.
-      assert.deepEqual(yield* offer(ordinary), [openingBlock, { type: "text", text }]);
-      assert.deepEqual(yield* offer(ordinary), ordinary.message.content);
-    }).pipe(Effect.scoped),
   );
 
   it.effect("commits queued delivery before interruptible protocol logging", () =>

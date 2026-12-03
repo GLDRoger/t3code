@@ -19,6 +19,7 @@ import { KinServer } from "../../../KinServer.ts";
 import { type KinSessionPlan, KinSessions } from "../session.ts";
 import * as SessionContext from "../sessionContext.ts";
 import { OWNER_FORK_THREAD_PREFIX } from "../../sessionAudience.ts";
+import { cachedOpeningPrompt } from "./claudeOpeningBlock.ts";
 import type { KinProvider } from "./provider.ts";
 
 const DRIVER = "claudeAgent";
@@ -454,16 +455,16 @@ const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunn
                     ...(ttl === "5m" || ttl === "1h" ? { ttl } : {}),
                   },
                 };
-          const open = (options: Options) =>
-            runner
+          const open = (options: Options) => {
+            const makePromptMapper = cachedOpeningPrompt(block, options.resume);
+            return runner
               .open({
                 ...input,
                 options,
-                ...(block === undefined || options.resume !== undefined
-                  ? {}
-                  : { leadingCacheBlock: block }),
+                ...(makePromptMapper === undefined ? {} : { makePromptMapper }),
               })
               .pipe(Effect.map((query) => ({ query, options })));
+          };
           // Opened again for the same turn, a copy resumes the session it made, so the turn goes as
           // it would to the owner chat's warm session; it is never re-sent as a fresh briefing.
           const resumeCopy = (copy: string) => {
