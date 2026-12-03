@@ -114,6 +114,7 @@ import {
   type KinMessage,
   type KinPresence,
   type KinReactionEmoji,
+  type KinWaitingItem,
   type KinWakeupId,
   kinWhenFormat,
 } from "@t3tools/contracts";
@@ -520,6 +521,7 @@ export function KinChatView(props: {
           members={group?.members ?? summary?.members ?? []}
           direct={summary?.kind === "direct"}
           waitingChat={kinWaitingChat(summary)}
+          waiting={inbox?._tag === "Success" ? inbox.value.value.waiting : null}
           teamRoomId={teamRoomId}
           ownsLead={ownedAgentId !== null}
           about={screen.about}
@@ -699,6 +701,8 @@ function KinChatFeed(props: {
   readonly direct: boolean;
   /** A direct chat's agent, which messages can wait on; null until the chat is known. */
   readonly waitingChat: KinWaitingChat;
+  /** The viewer's open waiting items from the inbox; null until it is read. */
+  readonly waiting: ReadonlyArray<KinWaitingItem> | null;
   /** The org's Team room, where a discussion's outcome links to. */
   readonly teamRoomId: KinChatId | null;
   readonly ownsLead: boolean;
@@ -767,6 +771,7 @@ function KinChatFeed(props: {
     retired: props.retired !== null,
     readOnly: props.readOnly !== null,
     newLine,
+    waiting: props.waiting,
   });
   const { streamed, widgets, pending, rows, display, landIndex, openRow, followsEnd, unseen } =
     feed;

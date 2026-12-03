@@ -341,7 +341,7 @@ export const create = Effect.fn("KinLeadProvision.create")(function* (input: Cre
       yield* leadsChanged(orgId);
       return { _tag: "created" as const, lead };
     }),
-  );
+  ).pipe(Effect.tap(() => checkLeadNoticeNow(orgId)));
 });
 
 export const list = Effect.fn("KinLeadProvision.list")(function* () {
