@@ -1,5 +1,5 @@
 import { KIN_BILLS } from "@t3tools/client-runtime/kin/kinBills";
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId, PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
 
@@ -34,7 +34,13 @@ vi.mock(import("../lib/attachmentUploadQueue"), async (importOriginal) => ({
 }));
 vi.mock(import("~/state/entities"), async (importOriginal) => ({
   ...(await importOriginal()),
-  useServerConfigs: (() => new Map([["env-1", { environment: { capabilities: {} } }]])) as never,
+  useServerConfigs: (() =>
+    new Map([
+      [
+        "env-1",
+        { environment: { capabilities: { fileAttachments: { maxUploadBytes: 1024 * 1024 } } } },
+      ],
+    ])) as never,
 }));
 vi.mock(import("./kinClient"), async (importOriginal) => {
   const real = await importOriginal();
@@ -108,6 +114,37 @@ describe("a chat opened to add bills", () => {
     await userEvent.upload(input, new File(["%PDF"], "bill.pdf", { type: "application/pdf" }));
     await expect.element(screen.getByText(KIN_BILLS.attachLine)).not.toBeInTheDocument();
     expect(add).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a file the draft waits to have attached again", () => {
+  it("takes its marker's place in a full draft and starts uploading", async () => {
+    const draftKey = "reattach-draft";
+    setup(draftKey);
+    const target = kinAttachmentTarget(draftKey);
+    const markers = Array.from({ length: PROVIDER_SEND_TURN_MAX_ATTACHMENTS }, (_, index) => ({
+      type: "file" as const,
+      id: `marker-${index}`,
+      name: `bill-${index}.pdf`,
+      mimeType: "application/pdf",
+      sizeBytes: 4,
+      file: null,
+    }));
+    useComposerDraftStore.getState().addFiles(target, markers, { appendReference: false });
+    let add: (files: File[]) => Promise<boolean> = async () => false;
+    await using _screen = await render(
+      <AppAtomRegistryProvider>
+        <Composer draftKey={draftKey} attach={(next) => (add = next)} />
+      </AppAtomRegistryProvider>,
+      { router: false }, // the strip renders no links
+    );
+
+    const picked = new File(["%PDF"], "bill-7.pdf", { type: "application/pdf" });
+    expect(await add([picked])).toBe(true);
+    const files = useComposerDraftStore.getState().getComposerDraft(target)?.files ?? [];
+    expect(files).toHaveLength(PROVIDER_SEND_TURN_MAX_ATTACHMENTS);
+    expect(files[7]?.file).toBe(picked);
+    expect(uploads.started).toEqual([{ id: files[7]?.id, file: picked }]);
   });
 });
 

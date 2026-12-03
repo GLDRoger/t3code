@@ -1,20 +1,15 @@
 import { kinLocalImageUrls } from "@t3tools/client-runtime/kin/kinAttachments";
 import type { EnvironmentId, KinAttachment } from "@t3tools/contracts";
+import { useAtomValue } from "@effect/atom-react";
 import { useEffect, useSyncExternalStore } from "react";
 
 import { useAssetUrls } from "../assets/assetUrls";
 import { openExpandedImagePreview } from "../components/chat/ExpandedImageDialog";
 import { GuestMessageAttachments } from "../components/chat/GuestMessageAttachments";
+import { loadedHandoffMessageIdsAtom } from "../components/chat/optimisticUserMessages";
 import { kinLocalPreviews } from "./kinOutbox";
 
 const NO_RESOURCES: ReadonlyArray<never> = [];
-const loaded = (src: string) =>
-  new Promise<void>((resolve) => {
-    const image = new Image();
-    image.onload = () => resolve();
-    image.onerror = () => resolve();
-    image.src = src;
-  });
 
 /**
  * A Kin message's files, drawn as a thread message's are. The bytes load from signed asset URLs
@@ -53,20 +48,16 @@ export function KinMessageAttachments(props: {
   );
   const handoff = [...local.keys()].map((id) => hostUrlById.get(id));
   const ready =
-    props.unposted !== true && handoff.length > 0 && handoff.every((src) => src !== undefined)
-      ? handoff.join("\n")
-      : "";
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- preloads the host's images so the local copies swap out without an empty frame
+    props.unposted !== true && handoff.length > 0 && handoff.every((src) => src !== undefined);
+  // No blob URLs go in: `kinLocalPreviews` owns this tab's copies and frees them on `forget`.
+  const preloaded =
+    useAtomValue(
+      loadedHandoffMessageIdsAtom(JSON.stringify(ready ? [[clientMessageId, handoff, []]] : [])),
+    ).length > 0;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- frees this tab's copies in the outbox's store once the host's images have loaded
   useEffect(() => {
-    if (ready === "" || clientMessageId === undefined) return;
-    let current = true;
-    void Promise.all(ready.split("\n").map(loaded)).then(() => {
-      if (current) kinLocalPreviews.forget(clientMessageId);
-    });
-    return () => {
-      current = false;
-    };
-  }, [ready, clientMessageId]);
+    if (preloaded && clientMessageId !== undefined) kinLocalPreviews.forget(clientMessageId);
+  }, [preloaded, clientMessageId]);
   const url = (id: string) => local.get(id) ?? hostUrlById.get(id);
   const filesReady = attachments.every(
     (attachment) => attachment.type !== "file" || url(attachment.id) !== undefined,
