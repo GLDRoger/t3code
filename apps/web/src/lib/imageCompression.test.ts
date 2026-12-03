@@ -14,6 +14,7 @@ import {
 import { KIN_CHAT_PHOTO_MAX_EDGE } from "@t3tools/client-runtime/kin/kinPhotoFit";
 import type { SnapShotSource } from "@t3tools/contracts";
 import { hydrateImagesFromPersisted } from "../composerDraftStore";
+import { kinPhotoReencode } from "../kin/kinPhotoReencode";
 import { readImageColorSpace } from "./imageCanvas";
 import { resizeSnapShotSource } from "./snapShotSource";
 
@@ -481,6 +482,22 @@ describe("attachment max edge", () => {
     );
     return { decode, canvases, encodes, fillRect };
   }
+
+  it.each([
+    [null, { width: 3000, height: 2250 }],
+    [2400, { width: 2400, height: 1800 }],
+  ])("re-encodes a prepared PNG at the requested quality and edge %s", async (edge, size) => {
+    const { canvases, encodes, fillRect } = stubDecoder({ width: 3000, height: 2250 });
+    const original = image(pngHeader(3000, 2250), "photo.png", "image/png");
+
+    const result = await kinPhotoReencode(original, 0.7, edge);
+
+    expect(canvases).toEqual([size]);
+    expect(encodes).toEqual([{ type: "image/jpeg", quality: 0.7 }]);
+    expect(fillRect).toHaveBeenCalledWith(0, 0, size.width, size.height);
+    expect(result?.name).toBe("photo.jpg");
+    expect(result?.lastModified).toBe(original.lastModified);
+  });
 
   it("scales a large PNG screenshot under the byte cap to 2000px and keeps it a PNG", async () => {
     const { decode, canvases, encodes, fillRect } = stubDecoder({ width: 3024, height: 1964 });
