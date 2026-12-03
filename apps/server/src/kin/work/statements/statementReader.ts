@@ -157,7 +157,7 @@ const residentKib = (platform: NodeJS.Platform, pid: number) =>
   });
 
 /** What Node, or Electron run as Node, needs to start: nothing of the server's own secrets. */
-const readerEnv = (environment: NodeJS.ProcessEnv, temp: string, heapMb: number) => {
+export const readerEnv = (environment: NodeJS.ProcessEnv, temp: string, heapMb: number) => {
   const kept = (name: string) => {
     const value = environment[name];
     return value === undefined ? {} : { [name]: value };
@@ -171,6 +171,8 @@ const readerEnv = (environment: NodeJS.ProcessEnv, temp: string, heapMb: number)
     TMP: temp,
     ELECTRON_RUN_AS_NODE: "1",
     NODE_OPTIONS: `--max-old-space-size=${heapMb}`,
+    // pdf.js loads a native canvas whose Tokio pool otherwise grows with the machine.
+    TOKIO_WORKER_THREADS: "2",
   };
 };
 
