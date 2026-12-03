@@ -44,7 +44,8 @@ import { readProfile, setProfile, waitingOnCountry } from "./companyProfile.ts";
 import { wakeRefused } from "./countryWake.ts";
 import { KinRecords } from "./KinRecords.ts";
 import { dates as datesView, moneySummary } from "./moneyViews.ts";
-import { found, ownerWriter, placeRefusals, theOwner } from "./ownerWork.ts";
+import { asViewer, found, ownerWriter, placeRefusals, theOwner } from "./ownerWork.ts";
+import { lookaheadPage } from "./page.ts";
 import { chatLinksFor, iso, workFailure } from "./recordRows.ts";
 import { findBankList } from "./statements/bankList.ts";
 import {
@@ -426,6 +427,12 @@ export const issue = Effect.fn("KinMoney.issue")(
   (effect) => effect.pipe(Effect.provide(CreditNotes.layer), workFailure),
 );
 
+const withoutDocuments = <A extends object>(entry: A) => ({
+  ...entry,
+  documents: [],
+  problems: [],
+});
+
 /** The owner's Void tap: kept with its number, so the series stays complete. */
 export const voidEntry = Effect.fn("KinMoney.void")(
   function* (people: ReadonlyArray<PersonIdentity>, input: KinVoidInput) {
@@ -434,13 +441,11 @@ export const voidEntry = Effect.fn("KinMoney.void")(
     const row = yield* records.get(input.orgId, input.key);
     const notes = yield* CreditNotes.CreditNotes;
     const writer = ownerWriter(person);
-    return {
-      ...(yield* row?.registerId === "credit_notes"
+    const write =
+      row?.registerId === "credit_notes"
         ? notes.voidEntry(input.orgId, writer, input.key)
-        : Numbers.voidEntry(input.orgId, writer, input.key)),
-      documents: [],
-      problems: [],
-    };
+        : Numbers.voidEntry(input.orgId, writer, input.key);
+    return withoutDocuments(yield* asViewer(person, write));
   },
   (effect) => effect.pipe(Effect.provide(CreditNotes.layer), workFailure),
 );
@@ -451,11 +456,8 @@ export const unvoidEntry = Effect.fn("KinMoney.unvoid")(function* (
   input: KinVoidInput,
 ) {
   const person = yield* theOwner(people, input.orgId);
-  return {
-    ...(yield* Numbers.unvoidEntry(input.orgId, ownerWriter(person), input.key)),
-    documents: [],
-    problems: [],
-  };
+  const write = Numbers.unvoidEntry(input.orgId, ownerWriter(person), input.key);
+  return withoutDocuments(yield* asViewer(person, write));
 }, workFailure);
 
 /** What Issue's confirmation shows: the number it would give now, which a concurrent issue may take. */
@@ -473,7 +475,6 @@ export const recordPayment = Effect.fn("KinMoney.recordPayment")(function* (
 ) {
   const person = yield* theOwner(people, input.orgId);
   const records = yield* KinRecords;
-  const sql = yield* SqlClient.SqlClient;
   // A draft invoice isn't owed until it is issued, so nothing can be paid on it yet.
   const entry = yield* records.get(input.orgId, input.key);
   if (entry !== undefined && (yield* isUnissuedDraft(input.orgId, entry)))
@@ -493,7 +494,8 @@ export const recordPayment = Effect.fn("KinMoney.recordPayment")(function* (
       .pipe(Effect.map(({ row }) => row));
   const { tds } = input;
   // The cash and the TDS are recorded together or not at all.
-  const row = yield* sql.withTransaction(
+  const row = yield* asViewer(
+    person,
     tds === undefined
       ? pay(input.amount, false)
       : input.amount.minor === 0
@@ -514,11 +516,9 @@ export const voidPayment = Effect.fn("KinMoney.voidPayment")(function* (
   const person = yield* theOwner(people, input.orgId);
   const records = yield* KinRecords;
   yield* found(input.orgId, input);
-  const row = yield* records.voidPayment(
-    input.orgId,
-    ownerWriter(person),
-    input.key,
-    input.paymentId,
+  const row = yield* asViewer(
+    person,
+    records.voidPayment(input.orgId, ownerWriter(person), input.key, input.paymentId),
   );
   return yield* chatLinksFor(
     input.orgId,
@@ -570,8 +570,9 @@ export const readableFiles = Effect.fn("KinMoney.readableFiles")(function* (
         WHERE json_extract(j.value, '$.id') = a.attachment_id
           AND instr(lower(json_extract(j.value, '$.name')), ${text}) > 0))
     ORDER BY kin_messages.created_at DESC, a.attachment_id LIMIT ${limit + 1} OFFSET ${offset}`;
+  const { items, nextCursor } = lookaheadPage(rows, limit, () => `o:${offset + limit}`);
   return {
-    files: rows.slice(0, limit).flatMap((row): ReadonlyArray<KinWorkFile> => {
+    files: items.flatMap((row): ReadonlyArray<KinWorkFile> => {
       const found = Option.getOrElse(decodeAttachments(row.json ?? "[]"), () => []).find(
         (attachment) => attachment.id === row.id,
       );
@@ -588,7 +589,7 @@ export const readableFiles = Effect.fn("KinMoney.readableFiles")(function* (
             },
           ];
     }),
-    nextCursor: rows.length > limit ? `o:${offset + limit}` : null,
+    nextCursor,
   };
 });
 
@@ -606,8 +607,8 @@ export const setCompanyProfile = Effect.fn("KinMoney.setCompanyProfile")(functio
 ) {
   const person = yield* theOwner(people, input.orgId);
   const { orgId, rev, ...patch } = input;
-  const sql = yield* SqlClient.SqlClient;
-  return yield* sql.withTransaction(
+  return yield* asViewer(
+    person,
     Effect.gen(function* () {
       const before = yield* waitingOnCountry(orgId);
       const saved = yield* setProfile(

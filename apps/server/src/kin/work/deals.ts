@@ -38,6 +38,7 @@ import {
   KIN_LEFT_FIELD,
   KIN_RECORD_CHANGES_CAP,
 } from "@t3tools/contracts";
+import { titleKey as fold } from "./nameMatch.ts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -1829,7 +1830,6 @@ export const setQuietDays = Effect.fn("KinDeals.setQuietDays")(function* (
 });
 
 const encodeStages = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(KinDealStageSchema)));
-const fold = (name: string) => name.trim().toLowerCase().replace(/\s+/g, " ");
 const slug = (name: string) =>
   fold(name)
     .normalize("NFKD")

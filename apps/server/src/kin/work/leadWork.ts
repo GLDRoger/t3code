@@ -70,7 +70,7 @@ import {
 import { campaignsNamed, partyPage, projectDetail, sourceShown } from "./crm.ts";
 import { personMiss, personNamed } from "../people/personNamed.ts";
 import { keyEventSql } from "../chat/keySent.ts";
-import { fold, matchName } from "./nameMatch.ts";
+import { fold, matchName, titleKey } from "./nameMatch.ts";
 import { lastContacts } from "./touches.ts";
 import {
   agentMayFund,
@@ -2403,7 +2403,6 @@ const asField =
     );
 
 export const retryKey = (value: string) => shortHash(value, 32);
-const titleKey = (title: string) => title.trim().replace(/\s+/g, " ").toLowerCase();
 
 const runQuery = Effect.fnUntraced(function* (lead: Lead, input: typeof QueryInput.Type) {
   const records = yield* KinRecords;

@@ -5,6 +5,7 @@ import * as KinShell from "../shell/KinShell.ts";
 // Loaded first: the chat and trigger modules import each other.
 import "../chat/KinChatService.ts";
 import { assert, it } from "@effect/vitest";
+import { demoteBeforeSave } from "./ownerWork.testkit.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ServerConfig } from "../../config.ts";
 import {
@@ -1139,6 +1140,7 @@ it.effect("the client page shows both directions, its contacts, projects and one
         ["W-5", "work", "created"],
       ],
     );
+    assert.strictEqual(first.nextCursor, `s:${first.items[2]!.seq}`);
     const rest = yield* Clients.history([owner], { orgId, key: "C-1", cursor: first.nextCursor! });
     assert.deepStrictEqual(
       rest.items.map((item) => item.record.key),
@@ -4066,6 +4068,68 @@ it.effect("Work refuses a save after a co-owner becomes a member", () =>
     assert.deepEqual([result._tag, wrote], ["Failure", false]);
     if (result._tag === "Failure") assert.strictEqual(result.failure, OwnerWork.ownerOnly);
   }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each(["create", "create with contact", "update", "update contact", "log touch"] as const)(
+  "refuses a co-owner demoted before the %s transaction",
+  (save) =>
+    Effect.gen(function* () {
+      yield* seed;
+      const sql = yield* SqlClient.SqlClient;
+      const co = { ...owner, personId: KinPersonId.make("co") };
+      yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+      VALUES (${co.personId}, ${orgId}, 'co', 'Co', ${at}, 'co_owner')`;
+      const party = yield* Clients.createParty([owner], {
+        orgId,
+        name: "Invented client",
+        clientRequestId: "party",
+      });
+      const contact = yield* Clients.createContact([owner], {
+        orgId,
+        name: "Invented contact",
+        party: party.key,
+        clientRequestId: "contact",
+      });
+      const write = {
+        create: Clients.createParty([co], {
+          orgId,
+          name: "Invented new client",
+          clientRequestId: "new",
+        }),
+        "create with contact": Clients.createParty([co], {
+          orgId,
+          name: "Invented new client",
+          clientRequestId: "new",
+          contact: { name: "Invented new contact" },
+        }),
+        update: Clients.updateParty([co], {
+          orgId,
+          key: party.key,
+          rev: party.rev,
+          terms: "net 30",
+        }),
+        "update contact": Clients.updateContact([co], {
+          orgId,
+          key: contact.key,
+          rev: contact.rev,
+          sensitive: true,
+        }),
+        "log touch": Clients.logTouch([co], {
+          orgId,
+          party: party.key,
+          kind: "call",
+          clientRequestId: "touch",
+        }),
+      }[save];
+      using _beforeSave = demoteBeforeSave(sql, orgId, co.personId);
+      const outcome = yield* Effect.result<
+        unknown,
+        Effect.Error<typeof write>,
+        Effect.Services<typeof write>
+      >(write);
+      assert.strictEqual(outcome._tag, "Failure");
+      if (outcome._tag === "Failure") assert.strictEqual(outcome.failure, OwnerWork.ownerOnly);
+    }).pipe(Effect.provide(layer)),
 );
 
 it.effect(

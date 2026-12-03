@@ -1,4 +1,5 @@
 import * as KinShell from "../shell/KinShell.ts";
+import { typedName } from "./nameMatch.ts";
 import { shortHash } from "../shortHash.ts";
 import { listSectionRefused, sectionOfList, sectionOfRegister } from "../shell/sections.ts";
 import {
@@ -1078,7 +1079,7 @@ const fieldKey = (fields: ReadonlyArray<FieldDef>, named: string) =>
   fields.find(
     (one) =>
       one.key === named ||
-      one.label.toLowerCase() === named.trim().toLowerCase() ||
+      one.label.toLowerCase() === typedName(named) ||
       one.key === keyFor(named),
   )?.key ?? named.trim();
 
@@ -1096,7 +1097,7 @@ export const remindTarget = (
   labels: { readonly dateLabel?: string | undefined; readonly dueLabel?: string | undefined },
   named: string,
 ) => {
-  const word = named.trim().toLowerCase();
+  const word = typedName(named);
   const field = fieldKey(fields, named);
   if (fields.some((one) => one.key === field)) return field;
   if (word === OWN_DATE || word === labels.dateLabel?.trim().toLowerCase()) return OWN_DATE;

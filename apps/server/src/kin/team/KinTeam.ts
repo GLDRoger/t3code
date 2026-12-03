@@ -17,6 +17,7 @@ import {
   type KinOrgId,
   type KinPrincipal,
 } from "@t3tools/contracts";
+import { typedName as fold } from "../work/nameMatch.ts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -203,7 +204,6 @@ const guarded =
           ).pipe(Effect.andThen(Effect.fail(unavailable()))),
       ),
     );
-const fold = (value: string) => value.trim().toLowerCase();
 
 /**
  * The Team room: where agents hold discussions with each other, the one place an agent's message

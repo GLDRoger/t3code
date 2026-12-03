@@ -6,6 +6,8 @@ import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it, vi } from "@effect/vitest";
+import { demoteBeforeSave } from "../ownerWork.testkit.ts";
+import { ownerOnly } from "../ownerWork.ts";
 import {
   AuthKinChatScope,
   AuthSessionId,
@@ -942,6 +944,17 @@ describe("bank statements", () => {
         yield* confirmAll((yield* reviewCardOf(first.statement)).card),
       );
       assert.lengthOf(yield* bankRows, 20);
+      const co = { ...people[0]!, personId: KinPersonId.make("co") };
+      yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+        VALUES (${co.personId}, ${orgId}, 'co', 'Co', ${at}, 'co_owner')`;
+      {
+        using _beforeSave = demoteBeforeSave(sql, orgId, co.personId);
+        const raced = yield* Effect.result(
+          OwnerStatements.reread([co], { orgId, statementId: first.statement }),
+        );
+        assert.strictEqual(raced._tag, "Failure");
+        if (raced._tag === "Failure") assert.strictEqual(raced.failure, ownerOnly);
+      }
       // Read again, it is still those rows: confirmed again, no row is added beside them.
       yield* OwnerStatements.reread(people, { orgId, statementId: first.statement });
       assert.strictEqual(
@@ -1427,10 +1440,7 @@ describe("bank statements", () => {
         const sql = yield* SqlClient.SqlClient;
         const first = inState(yield* read(1, NAME, threePageStatement().bytes), "reading");
         const before = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM kin_widgets`;
-        const done = yield* OwnerStatements.rereadStatement({
-          orgId,
-          statementId: first.statement,
-        });
+        const done = yield* OwnerStatements.rereadStatement(people[0]!, first.statement);
         assert.strictEqual(done.status, "reading");
         const tap = OwnerStatements.rereadTap(done, orgId)!;
         assert.isNull(tap.widgetId);
@@ -1529,10 +1539,7 @@ describe("bank statements", () => {
           assert.isTrue(shown.some((row) => row.matched === "transfer between own accounts"));
 
           // From the host, as `kin statement reread` does it: read again, tell the lead, queue it.
-          const done = yield* OwnerStatements.rereadStatement({
-            orgId,
-            statementId: first.statement,
-          });
+          const done = yield* OwnerStatements.rereadStatement(people[0]!, first.statement);
           assert.strictEqual(done.status, "reading");
           const tap = OwnerStatements.rereadTap(done, orgId)!;
           const told = yield* sql.withTransaction(tellLead(tap));

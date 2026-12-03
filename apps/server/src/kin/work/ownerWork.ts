@@ -171,18 +171,18 @@ export const writerOf = (viewer: Viewer): Writer =>
   viewer.teammate ? { ...ownerWriter(viewer.person), teammate: true } : ownerWriter(viewer.person);
 /** The write and its answer run in one transaction; an owner-level caller is asked again inside it. */
 export const asViewer = Effect.fn("KinWork.asViewer")(function* <A, R>(
-  viewer: Viewer,
-  write: Effect.Effect<A, KinChatError, R>,
+  viewer: Viewer | PersonIdentity,
+  write: Effect.Effect<A, { readonly _tag: string }, R>,
 ) {
   const sql = yield* SqlClient.SqlClient;
-  if (viewer.teammate) return yield* sql.withTransaction(write).pipe(workFailure);
-  const { owner } = yield* KinIdentity;
-  return yield* requireOwnerLevel(
-    viewer.person.orgId,
-    viewer.person.personId,
-    owner,
-    ownerOnly,
-  ).pipe(Effect.andThen(write), sql.withTransaction, workFailure);
+  const person = "person" in viewer ? viewer.person : viewer;
+  const guard =
+    "teammate" in viewer && viewer.teammate
+      ? Effect.void
+      : Effect.flatMap(KinIdentity, ({ owner }) =>
+          requireOwnerLevel(person.orgId, person.personId, owner, ownerOnly),
+        );
+  return yield* guard.pipe(Effect.andThen(write), sql.withTransaction, workFailure);
 });
 
 /**

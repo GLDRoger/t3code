@@ -6,6 +6,7 @@ import * as NodeCrypto from "node:crypto";
 import * as PlatformCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import { demoteBeforeSave } from "../work/ownerWork.testkit.ts";
 import {
   EnvironmentId,
   KinAgentId,
@@ -1595,6 +1596,16 @@ describe("recipe documents", () => {
           Effect.orElseSucceed(() => false),
         ),
       );
+      const sql = yield* SqlClient.SqlClient;
+      const [co] = someone;
+      yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+        VALUES (${co!.personId}, ${orgId}, 'co', 'Co', ${at}, 'co_owner')`;
+      {
+        using _beforeSave = demoteBeforeSave(sql, orgId, co!.personId);
+        const raced = yield* Effect.result(OwnerDocs.render(someone, asked));
+        assert.strictEqual(raced._tag, "Failure");
+        if (raced._tag === "Failure") assert.strictEqual(raced.failure, OwnerWork.ownerOnly);
+      }
       const made = yield* OwnerDocs.render(people, asked);
       assert.deepStrictEqual(
         [made.documents.map((one) => [one.key, one.version]), made.preview, made.sensitive],
@@ -1614,7 +1625,6 @@ describe("recipe documents", () => {
           all.recipes.filter((one) => one.default === true).map((one) => one.name),
         );
       assert.deepStrictEqual(yield* defaults(), ["credit-note", "invoice", "quotation", "receipt"]);
-      const sql = yield* SqlClient.SqlClient;
       yield* sql`INSERT INTO kin_recipe_defaults (org_id, list, recipe, set_by_person_id, set_at)
         VALUES (${orgId}, 'invoices', 'gone', ${ownerId}, 0)`;
       assert.deepStrictEqual(
