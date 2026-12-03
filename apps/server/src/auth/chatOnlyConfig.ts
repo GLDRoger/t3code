@@ -16,6 +16,8 @@ export const isChatOnly = (scopes: ReadonlyArray<AuthEnvironmentScope>) =>
   scopes.length > 0 && scopes.every(isChatScope);
 
 const decodeAssetCreateUrl = Schema.decodeUnknownOption(AssetCreateUrlInput);
+const requestsStoredAttachment = (payload: unknown) =>
+  Option.exists(decodeAssetCreateUrl(payload), ({ resource }) => resource._tag === "attachment");
 
 /** No override for chat RPCs or sessions with other grants. Empty grants get no exceptions. */
 export const chatOnlyRpcDecision = (
@@ -33,11 +35,7 @@ export const chatOnlyRpcDecision = (
     method === WS_METHODS.attachmentsCreateUploadUrl ||
     method === WS_METHODS.attachmentsDelete ||
     // Uploads remain pending until claimed; authorizeAttachmentRead checks chat membership.
-    (method === WS_METHODS.assetsCreateUrl &&
-      Option.exists(
-        decodeAssetCreateUrl(payload),
-        ({ resource }) => resource._tag === "attachment",
-      ))
+    (method === WS_METHODS.assetsCreateUrl && requestsStoredAttachment(payload))
   );
 };
 
