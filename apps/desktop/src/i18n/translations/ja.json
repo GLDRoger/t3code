@@ -198,5 +198,6 @@
   "4188ef53a7b02ef1": "画像",
   "e3c238346b7042ce": "There is more than one link here. Paste just the join link.",
   "867c7cce0a0da6e1": "That doesn't look like a join link. Paste the whole link your team sent you.",
-  "68e6cd40ceef9501": "このリンクは http:// で始まるため、安全にサインインできません。送信者に https:// で始まるリンクを送ってもらってください。"
+  "68e6cd40ceef9501": "このリンクは http:// で始まるため、安全にサインインできません。送信者に https:// で始まるリンクを送ってもらってください。",
+  "3ba70ed9c790993c": "このリンクは途中で切れているか、変更されています。チームから届いたリンクを最後まで開くか、新しいリンクを依頼してください。"
 }

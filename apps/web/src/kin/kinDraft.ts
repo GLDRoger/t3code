@@ -6,17 +6,54 @@ import {
   KIN_COMPOSER_DRAFT_PREFIX,
 } from "@t3tools/client-runtime/kin/kinDraft";
 import type { EnvironmentId } from "@t3tools/contracts";
+import { collectComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { Atom } from "effect/reactivity";
 
-import { DraftId, useComposerDraftStore } from "../composerDraftStore";
+import {
+  type ComposerThreadDraftState,
+  DraftId,
+  useComposerDraftStore,
+} from "../composerDraftStore";
+import { ensureInlineContextReferences } from "../lib/composerContextReferences";
+import { fileContextReference } from "../lib/composerContextRecords";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 
 /** A Kin chat's words and files sit in T3's composer drafts, which outlast a reload, as on the phone. */
 export const kinAttachmentTarget = (draftKey: string) =>
   DraftId.make(kinComposerDraftKey(draftKey));
 
+/**
+ * The words a person typed in a Kin box. Kin attaches files without inline links, but T3's store
+ * appends one per file when it restores a saved draft; the box has no chips, so those are cut off
+ * again. Only a tail the restore would have appended goes, so pasted links and spacing stay.
+ */
+function kinTypedDraftText(
+  draft: Pick<ComposerThreadDraftState, "prompt" | "files"> | undefined,
+): string {
+  if (draft === undefined) return "";
+  const { prompt, files } = draft;
+  if (files.length === 0 || !prompt.includes("](t3-context:")) return prompt;
+  const occurrences = collectComposerContextReferences(prompt);
+  const linked = new Set<string>(occurrences.map((occurrence) => occurrence.contextId));
+  // Files attached since the restore have no link, and the restore never added one for them.
+  const references = files
+    .map(fileContextReference)
+    .filter((reference) => linked.has(reference.contextId));
+  const own = new Set(references.map((reference) => reference.contextId));
+  for (const occurrence of occurrences) {
+    if (!own.has(occurrence.contextId)) continue;
+    // The restore puts a space before a link only when the words end without one.
+    const cuts = prompt[occurrence.start - 1] === " " ? [occurrence.start - 1] : [];
+    for (const cut of [...cuts, occurrence.start]) {
+      const typed = prompt.slice(0, cut);
+      if (ensureInlineContextReferences(typed, references) === prompt) return typed;
+    }
+  }
+  return prompt;
+}
+
 const draftText = (state: ReturnType<typeof useComposerDraftStore.getState>, draftKey: string) =>
-  state.draftsByThreadKey[kinComposerDraftKey(draftKey)]?.prompt ?? "";
+  kinTypedDraftText(state.draftsByThreadKey[kinComposerDraftKey(draftKey)]);
 
 export const kinDraftAtom = Atom.family((key: string) =>
   Atom.writable(

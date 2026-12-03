@@ -1,3 +1,4 @@
+import { kinWorkerCommands } from "./kin/work/workerCommands.ts";
 import { enableCliCompileCache } from "./cliCompileCache.ts";
 
 // Packaged builds load this graph with require(esm): top-level await anywhere in it breaks them.
@@ -5,6 +6,7 @@ import { enableCliCompileCache } from "./cliCompileCache.ts";
 // paths dispatch before the full CLI module graph (seconds of evaluation) loads.
 export async function runCliCommand() {
   const command = process.argv[2];
+  const kinWorker = kinWorkerCommands.get(command ?? "");
   // Install the socket guards before importing code that can open outbound connections.
   // Fast paths such as the Cursor SDK worker never reach runCli, so they need these here too.
   const { extendConnectionAttemptTimeout, ignoreMacosTypeOfServiceEinval } =
@@ -22,15 +24,8 @@ export async function runCliCommand() {
       // Exit 2 identifies document rejections; OS and process failures remain retryable.
       process.exitCode = 2;
     }
-  } else if (command === "__kin-statement") {
-    const { runStatementWorker } = await import("./kin/work/statements/statementWorker.ts");
-    await runStatementWorker();
-  } else if (command === "__kin-bill-cutter") {
-    const { runBillCutterWorker } = await import("./kin/work/billCutterWorker.ts");
-    await runBillCutterWorker(process.argv[3]!);
-  } else if (command === "__kin-statement-check") {
-    const { runStatementCheck } = await import("./kin/work/statements/statementCheck.ts");
-    await runStatementCheck(process.argv[3]!);
+  } else if (kinWorker) {
+    await kinWorker(process.argv[3]!);
   } else if (command === "__managed-chatgpt-token") {
     const { runManagedChatGptTokenCli } = await import("./cli/managedChatGptToken.ts");
     await runManagedChatGptTokenCli(process.argv.slice(3));

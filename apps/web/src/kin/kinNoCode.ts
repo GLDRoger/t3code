@@ -4,7 +4,9 @@ import { KIN_INVITE_LINK_PATH } from "@t3tools/shared/kinJoinLink";
 import { redirect } from "@tanstack/react-router";
 
 import { isElectron } from "../env";
+import type { SettingsSearchItem } from "../components/settings/settingsSearch";
 import { GUEST_PAGE_PATH } from "../guestPage";
+import { KIN_SETTINGS_SEARCH_ITEMS } from "./kinSettingsSearch";
 import { KIN_WEB_ONLY } from "./kinWebOnly";
 
 declare module "@tanstack/react-router" {
@@ -141,15 +143,31 @@ export function kinSettingHidden(id: string | undefined, kinOnly = KIN_WEB_ONLY)
 export const kinKeyShown = (command: string, kinOnly = KIN_WEB_ONLY): boolean =>
   !kinSettingHidden(`${KEYBINDING_ANCHOR}${command}`, kinOnly);
 
+const codingSetting = (item: { readonly id?: string; readonly to: string }) =>
+  KIN_CODING_SETTINGS.has(item.to) || kinSettingHidden(item.id, true);
+
 /** The settings pages and search rows the app offers, less the coding ones in the Kin web app. */
 export function kinSettingsShown<Item extends { readonly id?: string; readonly to: string }>(
   items: ReadonlyArray<Item>,
   kinOnly = KIN_WEB_ONLY,
 ): ReadonlyArray<Item> {
-  return kinOnly
-    ? items.filter((item) => !KIN_CODING_SETTINGS.has(item.to) && !kinSettingHidden(item.id, true))
-    : items;
+  return kinOnly ? items.filter((item) => !codingSetting(item)) : items;
 }
+
+const KIN_SEARCH_IDS: ReadonlySet<string> = new Set(
+  KIN_SETTINGS_SEARCH_ITEMS.map((item) => item.id),
+);
+
+/**
+ * What the app's settings search leaves out for Kin: Kin's own settings without a host running
+ * Kin, Deal stages while Deals is off, and in the Kin web app the coding settings.
+ */
+export const kinSettingsSearchHidden =
+  (kin: { readonly host: boolean; readonly dealsOn: boolean }, kinOnly = KIN_WEB_ONLY) =>
+  (item: SettingsSearchItem): boolean =>
+    (KIN_SEARCH_IDS.has(item.id) && !kin.host) ||
+    (item.id === "kin-deals" && !kin.dealsOn) ||
+    (kinOnly && codingSetting(item));
 
 // T3 Code's two-part addresses that aren't a thread's `/<environmentId>/<threadId>`.
 const NOT_A_THREAD = new Set(["draft", "projects", "settings", "kin"]);

@@ -197,5 +197,6 @@
   "4188ef53a7b02ef1": "Images",
   "e3c238346b7042ce": "There is more than one link here. Paste just the join link.",
   "867c7cce0a0da6e1": "That doesn't look like a join link. Paste the whole link your team sent you.",
-  "68e6cd40ceef9501": "Ce lien commence par http:// et ne permet pas de se connecter en toute sécurité. Demandez à la personne qui vous l’a envoyé un lien qui commence par https://."
+  "68e6cd40ceef9501": "Ce lien commence par http:// et ne permet pas de se connecter en toute sécurité. Demandez à la personne qui vous l’a envoyé un lien qui commence par https://.",
+  "3ba70ed9c790993c": "Ce lien est incomplet ou a été modifié. Ouvrez le lien complet envoyé par votre équipe, ou demandez-lui un nouveau lien."
 }
