@@ -177,5 +177,6 @@
   "4188ef53a7b02ef1": "图片",
   "e3c238346b7042ce": "There is more than one link here. Paste just the join link.",
   "867c7cce0a0da6e1": "That doesn't look like a join link. Paste the whole link your team sent you.",
-  "68e6cd40ceef9501": "此链接以 http:// 开头，无法安全登录。请让发送者提供一个以 https:// 开头的链接。"
+  "68e6cd40ceef9501": "此链接以 http:// 开头，无法安全登录。请让发送者提供一个以 https:// 开头的链接。",
+  "3ba70ed9c790993c": "此链接不完整或已被修改。请打开团队发给你的完整链接，或向他们索取新链接。"
 }
