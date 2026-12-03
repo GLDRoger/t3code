@@ -150,6 +150,7 @@ import { kinClient, type KinSynced } from "./state/kinClient";
 import { deliverKinOutbox, kinOutbox } from "./state/kinOutboxDelivery";
 import {
   initialKinFeedFollow,
+  kinFeedAtEnd,
   kinRepinsEnd,
   resolveKinFeedFollow,
   type KinFeedFollowEvent,
@@ -1055,6 +1056,8 @@ function KinChatFeed(props: {
   const composerRef = useRef<KinComposerHandle>(null);
   const dragging = useRef(false);
   const lastScroll = useRef({ offset: 0, content: 0 });
+  const endRoom = useRef(0);
+  const endReleased = useRef<number | null>(null);
   const markedSeq = useRef(0);
   const attemptedSeq = useRef(0);
   const marking = useRef(false);
@@ -1394,8 +1397,16 @@ function KinChatFeed(props: {
     const { contentLength, scrollLength } = list.getState();
     void list.scrollToOffset({ offset: contentLength - scrollLength, animated });
   };
+  const atEnd = () => {
+    const list = listRef.current?.getState();
+    if (list === undefined) return true;
+    if (endReleased.current !== list.contentLength) endReleased.current = null;
+    const isAtEnd = kinFeedAtEnd(list, endRoom.current, endReleased.current);
+    if (isAtEnd && endRoom.current > 0) endReleased.current = list.contentLength;
+    return isAtEnd;
+  };
   const checkEnd = () => {
-    const isAtEnd = listRef.current?.getState().isAtEnd ?? true;
+    const isAtEnd = atEnd();
     // The list skips its own re-pin while its opening scroll runs; following, pin it ourselves.
     if (!dragging.current && kinRepinsEnd(followRef.current, isAtEnd)) pinToEnd(false);
     transition({ type: "end-check", isAtEnd });
@@ -1409,7 +1420,7 @@ function KinChatFeed(props: {
     const movedUp =
       offset < lastScroll.current.offset - 1 && content === lastScroll.current.content;
     lastScroll.current = { offset, content };
-    if ((dragging.current || movedUp) && listRef.current?.getState().isAtEnd === false) {
+    if ((dragging.current || movedUp) && !atEnd()) {
       leftEndByHand();
     }
     checkEnd();
@@ -1532,6 +1543,11 @@ function KinChatFeed(props: {
   const endCoverage =
     (floatingShown ? FLOATING_WORKING_CONTROL_COVERAGE : 0) +
     (unseen > 0 ? NEW_MESSAGES_PILL_COVERAGE : 0);
+  const leavingRoom = endCoverage - (pillShown ? FLOATING_WORKING_CONTROL_COVERAGE : 0);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- scroll callbacks read, in the drag's frame, the part of the room that goes at the end
+  useEffect(() => {
+    endRoom.current = leavingRoom;
+  }, [leavingRoom, endRoom]);
 
   const toggleRun = (runId: string) => {
     setExpandedRuns((current) => {
@@ -1999,6 +2015,7 @@ function KinChatFeed(props: {
         viewabilityConfigCallbackPairs={seenPairs}
         onScrollBeginDrag={() => {
           dragging.current = true;
+          endReleased.current = null;
           transition({ type: "drag-begin" });
         }}
         onScrollEndDrag={() => {
