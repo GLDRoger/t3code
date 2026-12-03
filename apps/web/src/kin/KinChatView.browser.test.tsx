@@ -1,3 +1,4 @@
+import { KIN_SEND_HOLD_MS } from "@t3tools/client-runtime/kin/kinLive";
 import { EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -185,7 +186,7 @@ vi.mock(import("./kinClient"), async (importOriginal) => {
 });
 
 import "~/index.css";
-import { render } from "../../test/render";
+import { act, fakeTimers, render } from "../../test/render";
 import { AppAtomRegistryProvider } from "../rpc/atomRegistry";
 import { KinChatView } from "./KinChatView";
 
@@ -311,11 +312,17 @@ describe("Stop sits where Send is", () => {
     await using _screen = await screen("chat-hold");
     const box = page.getByRole("textbox");
     await userEvent.type(box, "Invented: and bring the ladder");
+    using _timers = fakeTimers();
     await userEvent.keyboard("{Enter}");
     await expect.element(box).toHaveValue("");
-    expect(page.getByRole("button", { name: "Stop Ada" }).query()).toBeNull();
-    // The hold ends on its own, and the spot is Stop again.
-    await expect.element(page.getByRole("button", { name: "Stop Ada" })).toBeVisible();
+
+    const stop = page.getByRole("button", { name: "Stop Ada" });
+    await act(() => vi.advanceTimersByTime(KIN_SEND_HOLD_MS - 1));
+    await expect.element(stop).not.toBeInTheDocument();
+    await expect.element(page.getByRole("button", { name: "Submit message" })).toBeVisible();
+
+    await act(() => vi.advanceTimersByTime(1));
+    await expect.element(stop).toBeVisible();
     expect(host.stopped).toEqual([]);
   });
 });
