@@ -8378,9 +8378,9 @@ describe("WakeupRunner", () => {
       }).pipe(provideDeterministicTestRuntime),
   );
 
-  it.effect(
-    "recovers abandoned and completed wake-ups once after restart without relaunching",
-    () =>
+  it.effect.each(["restartContinuationOfRunId", "usageLimitContinuationOfRunId"] as const)(
+    "recovers abandoned and completed wake-ups once after restart without relaunching (%s)",
+    (continuationLink) =>
       Effect.gen(function* () {
         yield* seed;
         const queue = yield* KinEventQueue.KinEventQueue;
@@ -8421,15 +8421,27 @@ describe("WakeupRunner", () => {
         yield* sql`UPDATE kin_budget SET lead_units = 0 WHERE org_id = ${orgId}`;
         yield* sql`UPDATE kin_wakeups SET status = 'running', ended_at = NULL, tokens_json = NULL, quiet_since = 1 WHERE status = 'completed'`;
         yield* sql`UPDATE kin_events SET state = 'claimed' WHERE state = 'done'`;
-        // A restart continuation of the wake-up's run, with its own attempt and provider turn.
+        const continuationRoute = {
+          instanceId: ProviderInstanceId.make("fixture-continuation-account"),
+          model: "fixture-continuation-model",
+        };
+        yield* TestClock.adjust("1 second");
+        const startedAt = yield* Clock.currentTimeMillis;
+        const checkedAt = DateTime.formatIso(DateTime.makeUnsafe(startedAt));
+        const resetsAt = DateTime.formatIso(
+          DateTime.makeUnsafe(startedAt + 7 * 24 * 60 * 60 * 1000),
+        );
         const [root] = yield* sql<{ runId: string }>`
           SELECT run_id AS "runId" FROM orchestration_v2_projection_runs ORDER BY ordinal`;
         yield* sql`INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider,
             provider_thread_id, status, requested_at, completed_at, payload_json, provider_instance_id)
           SELECT 'restart-continuation', thread_id, ordinal + 1, provider, provider_thread_id, status,
             requested_at, completed_at, json_set(payload_json, '$.id', 'restart-continuation',
-              '$.ordinal', ordinal + 1, '$.restartContinuationOfRunId', run_id,
-              '$.activeAttemptId', 'restart-attempt'), provider_instance_id
+              '$.ordinal', ordinal + 1, ${`$.${continuationLink}`}, run_id,
+              '$.activeAttemptId', 'restart-attempt',
+              '$.providerInstanceId', ${continuationRoute.instanceId},
+              '$.modelSelection.instanceId', ${continuationRoute.instanceId},
+              '$.modelSelection.model', ${continuationRoute.model}), ${continuationRoute.instanceId}
           FROM orchestration_v2_projection_runs WHERE run_id = ${root!.runId}`;
         yield* sql`INSERT INTO orchestration_v2_projection_run_attempts (attempt_id, thread_id, run_id,
             attempt_ordinal, root_node_id, provider, provider_thread_id, provider_turn_id, status,
@@ -8437,14 +8449,15 @@ describe("WakeupRunner", () => {
           SELECT 'restart-attempt', thread_id, 'restart-continuation', attempt_ordinal, root_node_id,
             provider, provider_thread_id, 'restart-turn', status, json_set(payload_json,
               '$.id', 'restart-attempt', '$.runId', 'restart-continuation',
-              '$.providerTurnId', 'restart-turn'), provider_instance_id
+              '$.providerTurnId', 'restart-turn',
+              '$.providerInstanceId', ${continuationRoute.instanceId}), ${continuationRoute.instanceId}
           FROM orchestration_v2_projection_run_attempts WHERE run_id = ${root!.runId}`;
         yield* sql`INSERT INTO orchestration_v2_projection_provider_turns (provider_turn_id, thread_id,
             provider_thread_id, node_id, run_attempt_id, ordinal, status, started_at, completed_at,
             payload_json)
           SELECT 'restart-turn', thread_id, provider_thread_id, node_id, 'restart-attempt', ordinal + 1,
-            status, started_at, completed_at, json_set(payload_json, '$.id', 'restart-turn',
-              '$.runAttemptId', 'restart-attempt', '$.ordinal', ordinal + 1)
+            status, ${startedAt}, completed_at, json_set(payload_json, '$.id', 'restart-turn',
+              '$.runAttemptId', 'restart-attempt', '$.ordinal', ordinal + 1, '$.startedAt', ${checkedAt})
           FROM orchestration_v2_projection_provider_turns WHERE run_attempt_id IN (
             SELECT attempt_id FROM orchestration_v2_projection_run_attempts
             WHERE run_id = ${root!.runId})`;
@@ -8472,8 +8485,32 @@ describe("WakeupRunner", () => {
           yield* ThreadManagement.ThreadManagementService,
           stale!,
         );
+        const provider = {
+          ...backgroundProvider,
+          auth: { status: "authenticated", email: "continuation@example.invalid" },
+          displayName: "Continuation account",
+          checkedAt,
+          instanceId: continuationRoute.instanceId,
+          usageLimits: {
+            checkedAt,
+            windows: [
+              {
+                id: "seven_day",
+                kind: "weekly",
+                label: "Weekly",
+                modelIds: [continuationRoute.model],
+                usedPercent: 85,
+                resetsAt,
+              },
+            ],
+          },
+        } satisfies ServerProvider;
         const recoveredRunner = yield* WakeupRunner.WakeupRunner.pipe(
-          Effect.provide(Layer.fresh(WakeupRunner.layer)),
+          Effect.provide(
+            Layer.fresh(WakeupRunner.layer).pipe(
+              Layer.provide(ProviderRegistryMock.layer([provider])),
+            ),
+          ),
         );
         yield* recoveredRunner.recover;
         yield* recoveredRunner.recover;
@@ -8491,6 +8528,16 @@ describe("WakeupRunner", () => {
           [{ quiet_since: null }],
         );
         assert.strictEqual((yield* (yield* Budget.KinBudget).get(orgId)).leadUnits, 111);
+        assert.deepStrictEqual(
+          yield* sql`SELECT provider_instance_id FROM kin_provider_plan_notices WHERE org_id = ${orgId}`,
+          [{ provider_instance_id: continuationRoute.instanceId }],
+        );
+        const [notice] = yield* sql<{ body: string }>`SELECT body FROM kin_messages
+          WHERE org_id = ${orgId} AND message_id LIKE 'kin-plan-warning:%'`;
+        assert.match(
+          notice?.body ?? "",
+          /^Continuation account has used 85% of this week's plan\./,
+        );
         assert.deepStrictEqual(yield* sql`SELECT status FROM kin_wakeups ORDER BY status`, [
           { status: "completed" },
           { status: "interrupted" },

@@ -6,6 +6,8 @@ import {
   KinTriggerFired,
   KinTriggerFireId,
   KinTriggerId,
+  ProviderInstanceId,
+  RunAttemptId,
   ThreadId,
   VcsProcessTimeoutError,
 } from "@t3tools/contracts";
@@ -24,6 +26,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as ProviderRegistryMock from "../../provider/testUtils/providerRegistryMock.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as Vcs from "../../vcs/VcsProcess.ts";
@@ -49,6 +52,13 @@ const timestamp = "2026-11-07T00:00:00.000Z";
 const encodeFire = Schema.encodeEffect(Schema.fromJsonString(KinTriggerFired));
 const gitLayer = Vcs.layer.pipe(Layer.provide(NodeServices.layer));
 const model = { instanceId: "codex", model: "gpt-5.1-codex" };
+
+const dreamAttempt = RunAttemptId.make("fixture-dream-attempt");
+const dreamRunRoute = {
+  instanceId: ProviderInstanceId.make("fixture-dream-account"),
+  model: "fixture-dream-model",
+};
+type DreamCharge = Parameters<KinBudget.KinBudget["Service"]["chargeDream"]>[0];
 
 const liveToken = `${"t".repeat(20)}_${"Q".repeat(22)}`;
 
@@ -108,8 +118,7 @@ const fixture = <A, E>(
     readonly notices: Array<string>;
     readonly refuseBudget: () => void;
     readonly hooks: RunnerHooks;
-    /** Each dream turn's thread as the budget was charged for it. */
-    readonly charged: Array<string>;
+    readonly charged: Array<DreamCharge>;
   }) => Effect.Effect<
     A,
     E,
@@ -182,7 +191,7 @@ const fixture = <A, E>(
 
     let behavior: Behavior = "good";
     let budgetAllowed = true;
-    const charged: Array<string> = [];
+    const charged: Array<DreamCharge> = [];
     const hooks: RunnerHooks = {
       beforeDelete: Effect.void,
       beforeMaterial: Effect.void,
@@ -313,6 +322,7 @@ const fixture = <A, E>(
     });
     const runner = DreamRunner.layer.pipe(
       Layer.provide(files),
+      Layer.provide(ProviderRegistryMock.layer()),
       Layer.provide(Layer.succeed(KinIssuedTokens.KinIssuedTokens, tokens.service)),
       Layer.provideMerge(
         Layer.mergeAll(
@@ -332,7 +342,7 @@ const fixture = <A, E>(
               })),
             chargeDream: (input) =>
               Effect.sync(() => {
-                charged.push(`${input.threadId} ${input.usage.map((turn) => turn.usedTokens)}`);
+                charged.push(input);
                 return { day: "2026-11-08", units: 1 };
               }),
           }),
@@ -345,10 +355,29 @@ const fixture = <A, E>(
           recovery,
           Scan.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
-            getThreadRecords: () =>
-              Effect.succeed({
-                providerTurns: [{ id: "turn-1", tokenUsage: { usedTokens: 42 } }],
-              } as never),
+            getThreadRecords: (_threadId, sections) =>
+              Effect.succeed(
+                (sections.some((section) => section === "runs")
+                  ? {
+                      runs: [
+                        {
+                          activeAttemptId: dreamAttempt,
+                          providerInstanceId: dreamRunRoute.instanceId,
+                          modelSelection: dreamRunRoute,
+                        },
+                      ],
+                    }
+                  : {
+                      providerTurns: [
+                        {
+                          id: "turn-1",
+                          runAttemptId: dreamAttempt,
+                          startedAt: DateTime.makeUnsafe(timestamp),
+                          tokenUsage: { usedTokens: 42 },
+                        },
+                      ],
+                    }) as never,
+              ),
           }),
         ),
       ),
@@ -484,7 +513,14 @@ it.live("a fixture dream lands its changes on the default branch and records dre
         ["extract", model.model],
       ]);
       // The night's model turn counts against the day's budget, under its own thread.
-      expect(charged).toEqual([`${DreamSession.dreamThreadId(outcome.dreamId, "extract")} 42`]);
+      expect(charged).toMatchObject([
+        {
+          orgId,
+          threadId: DreamSession.dreamThreadId(outcome.dreamId, "extract"),
+          usage: [{ providerTurnId: "turn-1", usedTokens: 42 }],
+          planRoute: dreamRunRoute,
+        },
+      ]);
       const [row] = yield* runRow();
       expect(row).toMatchObject({
         status: "succeeded",
