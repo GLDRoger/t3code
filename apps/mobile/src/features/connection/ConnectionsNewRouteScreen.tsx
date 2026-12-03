@@ -26,7 +26,8 @@ import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { AppText as Text, AppTextInput, type AppTextInputProps } from "../../components/ui/AppText";
 import { FrostedCutout } from "../../components/ui/FrostedCutout";
 import { buildPairingUrl, extractPairingUrlFromQrPayload, parsePairingUrl } from "./pairing";
-import { readKinJoinLink } from "@t3tools/shared/remote";
+import { inspectKinJoinLink } from "@t3tools/shared/kinJoinLink";
+import { kinJoinReadProblem } from "@t3tools/client-runtime/kin/kinJoin";
 import { useRemoteConnections } from "../../state/use-remote-environment-registry";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { hasCloudPublicConfig } from "../cloud/publicConfig";
@@ -155,13 +156,14 @@ function PairingForm({
 
     try {
       const pairingUrl = extractPairingUrlFromQrPayload(data);
-      const joinLink = readKinJoinLink(pairingUrl);
-      if (joinLink !== null) {
+      const joinLink = inspectKinJoinLink(pairingUrl);
+      if (joinLink._tag === "Link") {
         // A teammate's link has its own screen, which says what joining does before it is spent.
         setScannerLocked(false);
-        navigation.dispatch(StackActions.replace("KinJoin", { link: joinLink }));
+        navigation.dispatch(StackActions.replace("KinJoin", { link: joinLink.url }));
         return;
       }
+      if (joinLink._tag !== "NotALink") throw new Error(m(kinJoinReadProblem(joinLink._tag)));
       const { host, code } = parsePairingUrl(pairingUrl);
       setHostInput(host);
       setCodeInput(code);
@@ -183,9 +185,14 @@ function PairingForm({
   };
 
   const handleSubmit = async () => {
-    const joinLink = codeInput.trim() === "" ? readKinJoinLink(hostInput) : null;
-    if (joinLink !== null) {
-      navigation.dispatch(StackActions.replace("KinJoin", { link: joinLink }));
+    const joinLink = inspectKinJoinLink(hostInput);
+    if (joinLink._tag === "Link") {
+      navigation.dispatch(StackActions.replace("KinJoin", { link: joinLink.url }));
+      return;
+    }
+    if (joinLink._tag !== "NotALink") {
+      setOwnAttempt(true);
+      setSubmitError(m(kinJoinReadProblem(joinLink._tag)));
       return;
     }
     const pairingUrl = buildPairingUrl(hostInput, codeInput);

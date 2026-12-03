@@ -1,6 +1,11 @@
 import { expect, it } from "vite-plus/test";
 
-import { buildKinJoinAppLink, readKinJoinLink, resolveKinInviteTarget } from "./kinJoinLink.ts";
+import {
+  buildKinJoinAppLink,
+  inspectKinJoinLink,
+  readKinJoinLink,
+  resolveKinInviteTarget,
+} from "./kinJoinLink.ts";
 import { resolveRemotePairingTarget } from "./remote.ts";
 
 it("reads a teammate's invite link as an invite, never as a pairing code", () => {
@@ -32,9 +37,7 @@ it("finds a teammate's join link however it arrives, and nothing else", () => {
   expect(readKinJoinLink(buildKinJoinAppLink("t3code", link))).toBe(link);
   expect(readKinJoinLink(buildKinJoinAppLink("t3code-dev", link))).toBe(link);
   expect(readKinJoinLink(buildKinJoinAppLink("kin", link))).toBeNull();
-  expect(readKinJoinLink("http://192.168.1.20:3773/kin/invite#org.invite.secret")).toBe(
-    "http://192.168.1.20:3773/kin/invite#org.invite.secret",
-  );
+  expect(readKinJoinLink("http://192.168.1.20:3773/kin/invite#org.invite.secret")).toBeNull();
 
   expect(readKinJoinLink("")).toBeNull();
   expect(readKinJoinLink("kin.example.com")).toBeNull();
@@ -44,4 +47,48 @@ it("finds a teammate's join link however it arrives, and nothing else", () => {
   expect(readKinJoinLink("t3code://pair?pairingUrl=https%3A%2F%2Fkin.example.com")).toBeNull();
   expect(readKinJoinLink(`t3code://kin/other?link=${encodeURIComponent(link)}`)).toBeNull();
   expect(readKinJoinLink("javascript://kin.example.com/kin/invite#org.invite.secret")).toBeNull();
+});
+
+it.each([
+  ["userinfo before another host", "https://team.example@evil.example/kin/invite#s1"],
+  ["look-alike host with encoded userinfo", "https://te%61m.example@evil.example/kin/invite#s1"],
+  ["empty userinfo", "https://@team.example/kin/invite#s1"],
+  [
+    "two different links",
+    "Old: https://evil.example/kin/invite#s2 New: https://team.example/kin/invite#s1",
+  ],
+  ["the same link twice", "https://team.example/kin/invite#s1 https://team.example/kin/invite#s1"],
+  ["a join link and a web link", "https://team.example/kin/invite#s1 https://team.example/"],
+  ["query", "https://team.example/kin/invite?next=x#s1"],
+  ["empty query", "https://team.example/kin/invite?#s1"],
+  ["a normalized path", "https://team.example/other/../kin/invite#s1"],
+  ["a fragment with another parameter", "https://team.example/kin/invite#s1&next=x"],
+  ["public HTTP", "http://203.0.113.7/kin/invite#s1"],
+  ["loopback HTTP", "http://127.0.0.1:3773/kin/invite#s1"],
+  [
+    "wrapper with extra fields",
+    buildKinJoinAppLink("t3code", "https://team.example/kin/invite#s1") + "&next=x",
+  ],
+  [
+    "nested wrapper",
+    buildKinJoinAppLink(
+      "t3code",
+      buildKinJoinAppLink("t3code", "https://team.example/kin/invite#s1"),
+    ),
+  ],
+  [
+    "text in wrapper",
+    buildKinJoinAppLink("t3code", "Join here: https://team.example/kin/invite#s1"),
+  ],
+])("refuses %s", (_case, text) => {
+  expect(readKinJoinLink(text)).toBeNull();
+});
+
+it.each([
+  ["https://team.example/kin/invite#s1 https://elsewhere.example/", "Ambiguous"],
+  ["http://127.0.0.1:3773/kin/invite#s1", "Insecure"],
+  ["https://team.example@elsewhere.example/kin/invite#s1", "Invalid"],
+])("reports why %s cannot be used", (text, tag) => {
+  expect(inspectKinJoinLink(text)._tag).toBe(tag);
+  expect(resolveKinInviteTarget(text)).toBeNull();
 });

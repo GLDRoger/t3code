@@ -114,15 +114,30 @@ export interface ResolvedRemotePairingTarget {
   readonly wsBaseUrl: string;
 }
 
-export const remotePairingTarget = (url: URL, credential: string): ResolvedRemotePairingTarget => {
-  const base = new URL(url);
-  base.pathname = "/";
-  base.search = "";
-  base.hash = "";
-  base.protocol = base.protocol.replace(/^ws/, "http");
-  const httpBaseUrl = base.toString();
-  base.protocol = base.protocol.replace(/^http/, "ws");
-  return { credential, httpBaseUrl, wsBaseUrl: base.toString() };
+export const toHttpBaseUrl = (url: URL): string => {
+  const next = new URL(url.toString());
+  if (next.protocol === "ws:") {
+    next.protocol = "http:";
+  } else if (next.protocol === "wss:") {
+    next.protocol = "https:";
+  }
+  next.pathname = "/";
+  next.search = "";
+  next.hash = "";
+  return next.toString();
+};
+
+export const toWsBaseUrl = (url: URL): string => {
+  const next = new URL(url.toString());
+  if (next.protocol === "http:") {
+    next.protocol = "ws:";
+  } else if (next.protocol === "https:") {
+    next.protocol = "wss:";
+  }
+  next.pathname = "/";
+  next.search = "";
+  next.hash = "";
+  return next.toString();
 };
 
 export interface HostedPairingRequest {
@@ -188,8 +203,6 @@ export const readPairingAppLink = (value: string): string | null => {
   return url.searchParams.get(PAIRING_APP_LINK_PARAM)?.trim() || null;
 };
 
-export { KIN_INVITE_LINK_PATH, readKinJoinLink } from "./kinJoinLink.ts";
-
 export const resolveRemotePairingTarget = (input: {
   readonly pairingUrl?: string;
   readonly host?: string;
@@ -214,14 +227,22 @@ export const resolveRemotePairingTarget = (input: {
         hostedPairingRequest.host,
         "hosted-pairing-host",
       );
-      return remotePairingTarget(hostedBackendUrl, hostedPairingRequest.token);
+      return {
+        credential: hostedPairingRequest.token,
+        httpBaseUrl: toHttpBaseUrl(hostedBackendUrl),
+        wsBaseUrl: toWsBaseUrl(hostedBackendUrl),
+      };
     }
 
     const credential = getPairingTokenFromUrl(url) ?? "";
     if (!credential) {
       throw new RemotePairingTokenMissingError({ host: url.host });
     }
-    return remotePairingTarget(url, credential);
+    return {
+      credential,
+      httpBaseUrl: toHttpBaseUrl(url),
+      wsBaseUrl: toWsBaseUrl(url),
+    };
   }
 
   const host = input.host?.trim() ?? "";
@@ -234,5 +255,9 @@ export const resolveRemotePairingTarget = (input: {
     throw new RemotePairingCodeMissingError({ host: normalizedHost.host });
   }
 
-  return remotePairingTarget(normalizedHost, pairingCode);
+  return {
+    credential: pairingCode,
+    httpBaseUrl: toHttpBaseUrl(normalizedHost),
+    wsBaseUrl: toWsBaseUrl(normalizedHost),
+  };
 };

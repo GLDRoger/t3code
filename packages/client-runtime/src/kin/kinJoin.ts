@@ -11,7 +11,8 @@ import {
 } from "@t3tools/contracts";
 import { kinDestinations, type KinDestination, type KinPlacesRefused } from "./kinNavigation.ts";
 import { kinSectionOn, type KinListSectionId } from "./kinShell.ts";
-import { readKinJoinLink } from "@t3tools/shared/kinJoinLink";
+import { msg } from "gt-i18n";
+import { readKinJoinLink, type KinJoinLinkRead } from "@t3tools/shared/kinJoinLink";
 
 /** A join link a teammate gave the app, and the address it points at, shown before joining. */
 export interface KinJoinTarget {
@@ -65,8 +66,18 @@ export function kinJoinStanding(
   return match.connected ? { _tag: "member", environmentId: match.environmentId } : { _tag: "new" };
 }
 
-export const KIN_JOIN_NO_LINK =
-  "That doesn't look like a join link. Paste the whole link your team sent you.";
+const KIN_JOIN_NO_LINK = msg(
+  "That doesn't look like a join link. Paste the whole link your team sent you.",
+);
+const KIN_JOIN_AMBIGUOUS = msg("There is more than one link here. Paste just the join link.");
+const KIN_JOIN_INSECURE = msg("Ask your team for a join link that starts with https://.");
+
+export function kinJoinReadProblem(tag: Exclude<KinJoinLinkRead["_tag"], "Link">): string {
+  if (tag === "Ambiguous") return KIN_JOIN_AMBIGUOUS;
+  if (tag === "Insecure") return KIN_JOIN_INSECURE;
+  return KIN_JOIN_NO_LINK;
+}
+
 export const KIN_JOIN_UNREACHABLE =
   "Couldn't reach your team's Avalon Flow. Check your connection and try again. Your link hasn't been used.";
 /**
@@ -95,6 +106,8 @@ export const KIN_JOIN_NEW_LINK = "I have a new link";
 export const kinJoinNeedsNewLink = (problem: string | null) =>
   problem !== null &&
   problem !== KIN_JOIN_NO_LINK &&
+  problem !== KIN_JOIN_AMBIGUOUS &&
+  problem !== KIN_JOIN_INSECURE &&
   problem !== KIN_JOIN_UNREACHABLE &&
   problem !== KIN_JOIN_UPDATE_APP &&
   problem !== KIN_JOIN_FAILED;

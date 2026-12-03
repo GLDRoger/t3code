@@ -1,19 +1,6 @@
-import { getPairingTokenFromUrl, isAppLinkProtocol, remotePairingTarget } from "./remote.ts";
+import { isAppLinkProtocol, toHttpBaseUrl, toWsBaseUrl } from "./remote.ts";
 
 export const KIN_INVITE_LINK_PATH = "/kin/invite";
-
-export const readKinInviteSecret = (url: URL): string =>
-  url.pathname === KIN_INVITE_LINK_PATH && getPairingTokenFromUrl(url) === null
-    ? url.hash.slice(1).trim()
-    : "";
-
-export function resolveKinInviteTarget(link: string | undefined) {
-  if (!link || !URL.canParse(link)) return null;
-  const url = new URL(link);
-  if (!/^(?:https?|wss?):$/.test(url.protocol)) return null;
-  const secret = readKinInviteSecret(url);
-  return secret ? remotePairingTarget(new URL(url.origin), decodeURIComponent(secret)) : null;
-}
 
 export const buildKinJoinAppLink = (scheme: string, joinLink: string): string =>
   `${scheme}://kin/join?${new URLSearchParams({ link: joinLink })}`;
@@ -24,22 +11,81 @@ export const kinLinkCandidates = (text: string): Iterable<string> =>
 export const kinJoinWrapperParam = (url: URL): "link" | null =>
   url.host === "kin" && url.pathname === "/join" ? "link" : null;
 
-/** People paste whole messages, so a link may sit among other words. */
-export function readKinJoinLink(text: string): string | null {
-  for (const candidate of kinLinkCandidates(text)) {
-    if (!URL.canParse(candidate)) continue;
-    const url = new URL(candidate);
-    if (isAppLinkProtocol(url.protocol)) {
-      const param = kinJoinWrapperParam(url);
-      const wrapped = param && url.searchParams.get(param);
-      const inner = wrapped ? readKinJoinLink(wrapped) : null;
-      if (inner !== null) return inner;
-    } else if (
-      (url.protocol === "https:" || url.protocol === "http:") &&
-      readKinInviteSecret(url)
-    ) {
-      return url.toString();
-    }
+export type KinJoinLinkRead =
+  | { readonly _tag: "Link"; readonly url: string; readonly origin: string }
+  | { readonly _tag: "NotALink" }
+  | { readonly _tag: "Invalid" }
+  | { readonly _tag: "Insecure" }
+  | { readonly _tag: "Ambiguous" };
+
+const NOT_A_LINK = { _tag: "NotALink" } as const;
+const INVALID = { _tag: "Invalid" } as const;
+
+// Match the raw path and authority: URL otherwise normalizes dot segments and drops empty userinfo.
+const WEB_TARGET = /^https?:\/\/[^/@?#\\%\s]+\/kin\/invite#([\w.-]+)$/i;
+const SPACE_OR_CONTROL = /[\s\u0000-\u001f\u007f-\u009f]/;
+
+function readWebTarget(raw: string, url: URL): KinJoinLinkRead {
+  if (
+    url.pathname !== KIN_INVITE_LINK_PATH ||
+    !WEB_TARGET.test(raw) ||
+    SPACE_OR_CONTROL.test(raw) ||
+    url.username !== "" ||
+    url.password !== ""
+  ) {
+    return INVALID;
   }
-  return null;
+  if (url.protocol !== "https:") return { _tag: "Insecure" };
+  return { _tag: "Link", url: url.toString(), origin: url.origin };
+}
+
+function readWrapper(raw: string, url: URL): KinJoinLinkRead {
+  const link = url.searchParams.get("link");
+  if (
+    !/^[\w-]+:\/\/kin\/join\?link=[^&#]+$/i.test(raw) ||
+    SPACE_OR_CONTROL.test(raw) ||
+    link === null ||
+    !URL.canParse(link)
+  ) {
+    return INVALID;
+  }
+  return readWebTarget(link, new URL(link));
+}
+
+/** People can paste a whole message, but it must name only one link. */
+export function inspectKinJoinLink(
+  text: string,
+  options?: { readonly exact?: boolean; readonly isAppProtocol?: (protocol: string) => boolean },
+): KinJoinLinkRead {
+  const isAppProtocol = options?.isAppProtocol ?? isAppLinkProtocol;
+  let links = 0;
+  let invite: KinJoinLinkRead = NOT_A_LINK;
+  for (const raw of options?.exact ? [text] : kinLinkCandidates(text)) {
+    if (!URL.canParse(raw)) continue;
+    const url = new URL(raw);
+    const web = /^(?:https?|wss?):$/.test(url.protocol);
+    const app = isAppProtocol(url.protocol);
+    if (!web && !app) continue;
+    links++;
+    if (web && url.pathname === KIN_INVITE_LINK_PATH) invite = readWebTarget(raw, url);
+    if (app && kinJoinWrapperParam(url) !== null) invite = readWrapper(raw, url);
+    if (links > 1 && invite._tag !== "NotALink") return { _tag: "Ambiguous" };
+  }
+  return invite;
+}
+
+export function readKinJoinLink(text: string): string | null {
+  const read = inspectKinJoinLink(text);
+  return read._tag === "Link" ? read.url : null;
+}
+
+export function resolveKinInviteTarget(link: string | undefined) {
+  if (!link || !URL.canParse(link)) return null;
+  const url = new URL(link);
+  if (readWebTarget(link, url)._tag !== "Link") return null;
+  return {
+    credential: url.hash.slice(1),
+    httpBaseUrl: toHttpBaseUrl(url),
+    wsBaseUrl: toWsBaseUrl(url),
+  };
 }

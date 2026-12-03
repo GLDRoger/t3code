@@ -5,7 +5,7 @@ import {
   KIN_INVITE_BROWSER_ACCEPT_ROUTE,
   KinInviteAppResult,
 } from "@t3tools/contracts";
-import { buildKinJoinAppLink } from "@t3tools/shared/kinJoinLink";
+import { buildKinJoinAppLink, resolveKinInviteTarget } from "@t3tools/shared/kinJoinLink";
 import { createFileRoute } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -33,8 +33,10 @@ function acceptInvite(secret: string) {
   return accepting;
 }
 
-async function joinHere(secret: string): Promise<InviteStep> {
-  const outcome = await acceptInvite(secret);
+async function joinHere(link: string): Promise<InviteStep> {
+  const target = resolveKinInviteTarget(link);
+  if (target === null) return "spent";
+  const outcome = await acceptInvite(target.credential);
   if (outcome !== "joined") return outcome;
   // A full load, so the connection starts with the new session and the link leaves history.
   window.location.replace("/kin");
@@ -61,13 +63,13 @@ export const Route = createFileRoute("/kin/invite")({
     readonly step: InviteStep;
     readonly appScheme: string | null;
   }> => {
-    const secret = window.location.hash.slice(1);
-    if (!secret) return { step: "spent", appScheme: null };
+    const link = window.location.href;
+    if (resolveKinInviteTarget(link) === null) return { step: "spent", appScheme: null };
     // The phone app may be installed, and opening the link here would spend it before it got there.
     if (kinJoinOffersApp(navigator.userAgent)) {
       return { step: "choose", appScheme: await hostAppScheme() };
     }
-    return { step: await joinHere(secret), appScheme: null };
+    return { step: await joinHere(link), appScheme: null };
   },
   component: KinInviteView,
 });
@@ -119,7 +121,7 @@ function KinInviteView() {
               disabled={joining}
               onClick={async () => {
                 setJoining(true);
-                setStep(await joinHere(window.location.hash.slice(1)));
+                setStep(await joinHere(window.location.href));
               }}
             >
               Continue in the browser

@@ -55,7 +55,7 @@ import { useUiStateStore } from "../uiStateStore";
 import { configureClientTracing } from "../observability/clientTracing";
 import { resolveInitialServerAuthGateState } from "../environments/primary";
 import { GUEST_PAGE_PATH } from "../guestPage";
-import { KIN_INVITE_LINK_PATH } from "@t3tools/shared/remote";
+import { KIN_INVITE_LINK_PATH } from "@t3tools/shared/kinJoinLink";
 import { KinChatOnlyRoot, routeKinSession } from "../kin/KinChatOnlyRoot";
 import { redirectCodingToKin } from "../kin/kinNoCode";
 import { hasHostedPairingRequest, isHostedStaticApp } from "../hostedPairing";

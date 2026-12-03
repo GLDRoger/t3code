@@ -1,4 +1,4 @@
-import { readKinJoinLink } from "@t3tools/shared/kinJoinLink";
+import { inspectKinJoinLink } from "@t3tools/shared/kinJoinLink";
 import { readHostedPairingRequest } from "@t3tools/shared/remote";
 import * as Schema from "effect/Schema";
 import { msg } from "gt-react-native";
@@ -53,8 +53,9 @@ export function parsePairingUrl(url: string): { host: string; code: string } {
   if (!trimmed) return { host: "", code: "" };
 
   // A teammate's join link carries its secret as the whole fragment; splitting it would drop it.
-  const joinLink = readKinJoinLink(trimmed);
-  if (joinLink !== null) return { host: joinLink, code: "" };
+  const joinLink = inspectKinJoinLink(trimmed);
+  if (joinLink._tag === "Link") return { host: joinLink.url, code: "" };
+  if (joinLink._tag !== "NotALink") return { host: trimmed, code: "" };
 
   try {
     const parsed = new URL(trimmed);

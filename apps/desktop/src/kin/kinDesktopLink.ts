@@ -1,8 +1,7 @@
 import {
-  KIN_INVITE_LINK_PATH,
+  inspectKinJoinLink,
   kinJoinWrapperParam,
   kinLinkCandidates,
-  readKinInviteSecret,
 } from "@t3tools/shared/kinJoinLink";
 import { readHashParams } from "@t3tools/shared/remote";
 
@@ -24,9 +23,7 @@ const onlyKeys = (params: URLSearchParams, allowed: string) =>
   [...params.keys()].every((key) => key === allowed);
 
 /**
- * One join or device link, exactly as a Kin host makes it, in the form the window loads: an
- * invite keeps its secret in the fragment, and a device link's token moves to the fragment so it
- * never reaches a request line. Anything else in the link, or a name and password, is refused.
+ * Move a device link's token to the fragment so it never reaches a request line.
  */
 function readTarget(raw: string): KinDesktopLink {
   if (SPACE_OR_CONTROL.test(raw) || !/^https?:\/\//i.test(raw) || !URL.canParse(raw)) {
@@ -34,38 +31,35 @@ function readTarget(raw: string): KinDesktopLink {
   }
   const url = new URL(raw);
   if (url.username !== "" || url.password !== "") return NOT_A_LINK;
-  let target: URL;
-  if (url.pathname === KIN_INVITE_LINK_PATH) {
-    if (url.search !== "" || !readKinInviteSecret(url)) return NOT_A_LINK;
-    target = url;
-  } else if (url.pathname === PAIR_PATH) {
-    const query = url.searchParams;
-    const fragment = readHashParams(url);
-    const tokens = [...query.getAll(PAIR_TOKEN_PARAM), ...fragment.getAll(PAIR_TOKEN_PARAM)];
-    const token = tokens[0]?.trim() ?? "";
-    if (tokens.length !== 1 || token === "") return NOT_A_LINK;
-    if (!onlyKeys(query, PAIR_TOKEN_PARAM) || !onlyKeys(fragment, PAIR_TOKEN_PARAM)) {
-      return NOT_A_LINK;
-    }
-    target = new URL(PAIR_PATH, url.origin);
-    target.hash = new URLSearchParams([[PAIR_TOKEN_PARAM, token]]).toString();
-  } else {
+  if (url.pathname !== PAIR_PATH) return NOT_A_LINK;
+  const query = url.searchParams;
+  const fragment = readHashParams(url);
+  const tokens = [...query.getAll(PAIR_TOKEN_PARAM), ...fragment.getAll(PAIR_TOKEN_PARAM)];
+  const token = tokens[0]?.trim() ?? "";
+  if (tokens.length !== 1 || token === "") return NOT_A_LINK;
+  if (!onlyKeys(query, PAIR_TOKEN_PARAM) || !onlyKeys(fragment, PAIR_TOKEN_PARAM)) {
     return NOT_A_LINK;
   }
+  const target = new URL(PAIR_PATH, url.origin);
+  target.hash = new URLSearchParams([[PAIR_TOKEN_PARAM, token]]).toString();
   if (target.protocol !== "https:" && !LOOPBACK_HOSTNAMES.has(target.hostname)) {
     return { _tag: "Insecure" };
   }
   return { _tag: "Link", url: target.toString(), origin: target.origin };
 }
 
-/** The one link inside the app's own `kin://kin/join?link=…` or `kin://pair?pairingUrl=…`. */
+/** The one device link inside the app's own `kin://pair?pairingUrl=…`. */
 function readWrapped(url: URL): KinDesktopLink {
-  const param =
-    kinJoinWrapperParam(url) ??
-    (url.host === "pair" && (url.pathname === "" || url.pathname === "/") ? "pairingUrl" : null);
-  if (param === null || url.username !== "" || url.password !== "" || url.hash !== "") {
+  if (
+    url.host !== "pair" ||
+    (url.pathname !== "" && url.pathname !== "/") ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.hash !== ""
+  ) {
     return NOT_A_LINK;
   }
+  const param = "pairingUrl";
   const values = url.searchParams.getAll(param);
   if (values.length !== 1 || !onlyKeys(url.searchParams, param)) return NOT_A_LINK;
   return readTarget(values[0] ?? "");
@@ -84,6 +78,8 @@ export function isKinOsLink(value: string): boolean {
  */
 export function readKinOsLink(value: string): KinDesktopLink {
   if (SPACE_OR_CONTROL.test(value) || !isKinOsLink(value)) return NOT_A_LINK;
+  const invite = inspectKinJoinLink(value, { exact: true, isAppProtocol: isAppScheme });
+  if (invite._tag !== "NotALink") return invite._tag === "Invalid" ? NOT_A_LINK : invite;
   return readWrapped(new URL(value));
 }
 
@@ -93,6 +89,9 @@ export function readKinOsLink(value: string): KinDesktopLink {
  * rather than guessed between. Plain http is refused off this machine.
  */
 export function readKinDesktopLink(text: string): KinDesktopLink {
+  const invite = inspectKinJoinLink(text, { isAppProtocol: isAppScheme });
+  if (invite._tag !== "NotALink") return invite._tag === "Invalid" ? NOT_A_LINK : invite;
+
   const found = new Map<string, KinDesktopLink>();
   for (const candidate of kinLinkCandidates(text)) {
     if (!URL.canParse(candidate)) continue;

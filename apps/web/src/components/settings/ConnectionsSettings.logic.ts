@@ -1,4 +1,5 @@
-import { readKinJoinLink } from "@t3tools/shared/kinJoinLink";
+import { inspectKinJoinLink } from "@t3tools/shared/kinJoinLink";
+import { kinJoinReadProblem } from "@t3tools/client-runtime/kin/kinJoin";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import * as DateTime from "effect/DateTime";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
@@ -244,7 +245,7 @@ export function parsePairingUrlFields(
   input: string,
 ): { readonly host: string; readonly pairingCode: string } | null {
   const trimmed = input.trim();
-  if (!trimmed) return null;
+  if (!trimmed || inspectKinJoinLink(trimmed)._tag !== "NotALink") return null;
 
   try {
     const urlLikeInput =
@@ -281,8 +282,9 @@ export function parseRemotePairingFields(
   | { readonly host: string; readonly pairingCode: string }
   | { readonly pairingUrl: string; readonly newEnvironmentOnly: true } {
   const pairingCode = input.pairingCode.trim();
-  const pairingUrl = pairingCode === "" ? readKinJoinLink(input.host) : null;
-  if (pairingUrl !== null) return { pairingUrl, newEnvironmentOnly: true };
+  const join = inspectKinJoinLink(input.host);
+  if (join._tag === "Link") return { pairingUrl: join.url, newEnvironmentOnly: true };
+  if (join._tag !== "NotALink") throw new Error(resolve(kinJoinReadProblem(join._tag)));
   const parsedPairingUrl = parsePairingUrlFields(input.host);
   if (parsedPairingUrl) return parsedPairingUrl;
 
