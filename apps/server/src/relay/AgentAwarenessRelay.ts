@@ -50,8 +50,7 @@ import {
 } from "../cloud/config.ts";
 import { EnvironmentSigningKey } from "../cloud/environmentKeys.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import { isPrivateKinActivity } from "../kin/activityPrivacy.ts";
-import * as KinEnabled from "../kin/KinEnabled.ts";
+import { activityPrivacy, privacyLayer } from "../threadPrivacy.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -434,11 +433,7 @@ export const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const random = yield* SecureRandom.SecureRandom;
   const signingKey = yield* EnvironmentSigningKey;
-  const { enabled: kinEnabled } = yield* KinEnabled.KinEnabled;
-  const isPrivateThread = (
-    id: ThreadId,
-    thread?: Pick<AgentAwarenessThread, "projectId" | "lineage">,
-  ) => kinEnabled && isPrivateKinActivity(id, thread);
+  const { isPrivateThread, hideUnknown } = yield* activityPrivacy;
   const scope = yield* Effect.scope;
   const startedAt = (yield* DateTime.now).epochMilliseconds;
   const catchUpRequests = yield* Queue.dropping<void>(1);
@@ -593,11 +588,11 @@ export const make = Effect.gen(function* () {
     // Deleted threads leave the shell but retain the project and lineage needed to vet tombstones.
     const threadIdentity =
       threadShell ??
-      (kinEnabled
+      (hideUnknown
         ? Option.getOrUndefined(yield* threads.getThreadRecords(threadId, []).pipe(Effect.option))
             ?.thread
         : undefined);
-    if (kinEnabled && (threadIdentity === undefined || isPrivateThread(threadId, threadIdentity)))
+    if (hideUnknown && (threadIdentity === undefined || isPrivateThread(threadId, threadIdentity)))
       return;
     yield* trackSubagentRequest(threadId, threadShell);
     if (
@@ -1030,4 +1025,4 @@ export const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(AgentAwarenessRelay, make).pipe(Layer.provide(KinEnabled.layer));
+export const layer = Layer.effect(AgentAwarenessRelay, make).pipe(Layer.provide(privacyLayer));
