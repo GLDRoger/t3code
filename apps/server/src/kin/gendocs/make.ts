@@ -18,7 +18,7 @@ import { KinRecords, type Writer } from "../work/KinRecords.ts";
 import { KIN_OWNER_LEVEL } from "../work/teamView.ts";
 import { isMoney, parseFields } from "../work/lists.ts";
 import { dayIn, formatMoney } from "../work/money.ts";
-import { ownerOnly, ownerZone, type RecordRow } from "../work/recordRows.ts";
+import { isOwnerOnly, ownerZone, type RecordRow } from "../work/recordRows.ts";
 import { priceDraft, pricedByDocuments, unpriced } from "./amounts.ts";
 import { gatherFacts, jobSensitive } from "./facts.ts";
 import { issuedNumber } from "./numbering.ts";
@@ -534,7 +534,7 @@ export const remakeForEntry = Effect.fn("KinDocMaker.remake")(function* (input: 
     }).pipe(
       Effect.catchTags({
         KinChatError: (error) =>
-          error === ownerOnly
+          isOwnerOnly(error)
             ? Effect.fail(error)
             : Effect.sync(() => problems.push(error.message)).pipe(Effect.as(undefined)),
       }),

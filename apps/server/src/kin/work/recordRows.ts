@@ -142,6 +142,9 @@ export const ownerOnly = new KinChatError({
   message: REFUSAL_WORDS.ownerOnlyWork,
 });
 
+export const isOwnerOnly = (error: KinChatError) =>
+  error.reason === ownerOnly.reason && error.message === ownerOnly.message;
+
 export const unavailable = new KinChatError({
   reason: "unavailable",
   message: "Work is unavailable right now. Try again.",

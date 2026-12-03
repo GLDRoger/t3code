@@ -393,36 +393,39 @@ export const issue = Effect.fn("KinMoney.issue")(
     const writer = ownerWriter(person);
     const records = yield* KinRecords;
     const notes = yield* CreditNotes.CreditNotes;
-    const issued = yield* asViewer(
+    return yield* asViewer(
       person,
       Effect.gen(function* () {
-        if ((yield* records.get(input.orgId, input.key))?.registerId === "credit_notes")
-          return yield* notes.issue(input.orgId, writer, input.key);
-        const issued = yield* issueEntry(input.orgId, writer, input.key);
-        if (issued.number === null || issued.state !== "open") return issued;
-        if ((yield* records.get(input.orgId, issued.key))?.registerId !== "quotes") return issued;
-        const sent = yield* records.update(input.orgId, writer, issued.key, { state: "waiting" });
-        return { ...issued, state: sent.state };
+        const issueAndMarkSent = Effect.gen(function* () {
+          if ((yield* records.get(input.orgId, input.key))?.registerId === "credit_notes")
+            return yield* notes.issue(input.orgId, writer, input.key);
+          const issued = yield* issueEntry(input.orgId, writer, input.key);
+          if (issued.number === null || issued.state !== "open") return issued;
+          if ((yield* records.get(input.orgId, issued.key))?.registerId !== "quotes") return issued;
+          const sent = yield* records.update(input.orgId, writer, issued.key, { state: "waiting" });
+          return { ...issued, state: sent.state };
+        });
+        const issued = yield* issueAndMarkSent;
+        const remade =
+          issued.number !== null && issued.state !== "dropped"
+            ? yield* remakeForEntry({
+                orgId: input.orgId,
+                entryKey: issued.key,
+                requester: { _tag: "owner", personId: person.personId, writer },
+                admit: ownerAtSave(person, (yield* KinIdentity).owner),
+              })
+            : { documents: [], problems: [] };
+        return {
+          ...issued,
+          documents: remade.documents.map((doc) => ({
+            key: KinRecordKey.make(doc.key),
+            title: doc.title,
+            version: doc.version,
+          })),
+          problems: remade.problems,
+        };
       }),
     );
-    const remade =
-      issued.number !== null && issued.state !== "dropped"
-        ? yield* remakeForEntry({
-            orgId: input.orgId,
-            entryKey: issued.key,
-            requester: { _tag: "owner", personId: person.personId, writer },
-            admit: ownerAtSave(person, (yield* KinIdentity).owner),
-          })
-        : { documents: [], problems: [] };
-    return {
-      ...issued,
-      documents: remade.documents.map((doc) => ({
-        key: KinRecordKey.make(doc.key),
-        title: doc.title,
-        version: doc.version,
-      })),
-      problems: remade.problems,
-    };
   },
   (effect) => effect.pipe(Effect.provide(CreditNotes.layer), workFailure),
 );

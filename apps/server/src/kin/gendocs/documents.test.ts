@@ -61,12 +61,11 @@ import { ensureBankList } from "../work/statements/bankList.ts";
 import { codingAgentSource } from "../lead/OutsideContent.ts";
 import * as LeadDocuments from "./leadDocuments.ts";
 import { answerReceiptCard } from "./receiptProposals.ts";
-import { createsMoney, recordReceipt } from "./receipts.ts";
+import { createsMoney, makeReceipt, recordReceipt, unsetAgainst } from "./receipts.ts";
 import { assembleInputs, needsEntry, parseRecipe } from "./recipe.ts";
 import { labelChange } from "./recipeLabels.ts";
 import { checkReferences } from "./references.ts";
 import * as Render from "./render.ts";
-import { unsetAgainst } from "./receipts.ts";
 import { STARTER_FILES } from "./starter.ts";
 import { sheetCells } from "./tables.ts";
 import { KinToolchain } from "./toolchain.ts";
@@ -508,7 +507,8 @@ it.effect.each([
       assert.strictEqual(outcome._tag, "Failure");
       if (outcome._tag === "Failure") assert.strictEqual(outcome.failure, OwnerWork.ownerOnly);
       assert.deepStrictEqual(yield* jobs, before);
-      if (boundary !== "PDF") assert.deepStrictEqual([yield* records, yield* numbers], beforeMoney);
+      if (boundary !== "PDF" || action === "issue" || action === "receipt")
+        assert.deepStrictEqual([yield* records, yield* numbers], beforeMoney);
       if (boundary === "first list")
         assert.isUndefined(
           (yield* OwnerMoney.lists(people, { orgId })).lists.find(
@@ -516,6 +516,42 @@ it.effect.each([
           ),
         );
     }).pipe(Effect.provide(layer)),
+);
+
+it.effect("rolls back advance money on a fresh owner refusal at PDF filing", () =>
+  Effect.gen(function* () {
+    yield* seed;
+    const sql = yield* SqlClient.SqlClient;
+    const [client] = yield* sql<{ key: string }>`SELECT key FROM kin_records
+      WHERE org_id = ${orgId} AND register_id = 'clients'`;
+    const writer = OwnerWork.ownerWriter(people[0]!);
+    const refusal = new KinChatError({
+      reason: "not_allowed",
+      message: OwnerWork.ownerOnly.message,
+    });
+    let admissions = 0;
+    const outcome = yield* Effect.result(
+      makeReceipt({
+        orgId,
+        writer,
+        requester: { _tag: "owner", personId: ownerId, writer },
+        advance: {
+          client: client!.key,
+          amount: { minor: 50_000, currency: "INR" },
+          receivedOn: "2026-11-12",
+          originKey: "receipt:advance:owner:invented",
+        },
+        extras: {},
+        admit: Effect.suspend(() => (++admissions === 1 ? Effect.void : Effect.fail(refusal))),
+      }),
+    );
+    assert.strictEqual(admissions, 2);
+    assert.strictEqual(outcome._tag, "Failure");
+    if (outcome._tag === "Failure") assert.strictEqual(outcome.failure, refusal);
+    assert.isEmpty((yield* OwnerMoney.receipts(people, { orgId })).receipts);
+    assert.isEmpty(yield* sql`SELECT payment_id FROM kin_record_payments WHERE org_id = ${orgId}`);
+    assert.isEmpty(yield* sql`SELECT record_id FROM kin_issued_numbers WHERE org_id = ${orgId}`);
+  }).pipe(Effect.provide(layer)),
 );
 
 it.effect.each(["undo", "label", "default"] as const)(

@@ -42,7 +42,7 @@ import type { AlertBalance } from "./statements/bankAlerts.ts";
 import { KinRecords, requestHashOf } from "./KinRecords.ts";
 import { answeredByHand } from "./bills.ts";
 import { asViewer, dueMillis, ownFiles, ownerAtSave, ownerWriter, theOwner } from "./ownerWork.ts";
-import { iso, notFound, ownerOnly, type RecordRow, workFailure } from "./recordRows.ts";
+import { isOwnerOnly, iso, notFound, type RecordRow, workFailure } from "./recordRows.ts";
 import { matchPartner as matchPartnerOf, partnersOwed } from "./partnersOwed.ts";
 import { listDef, presetList } from "./registers.ts";
 
@@ -371,7 +371,7 @@ const draftDocument = Effect.fn("KinMoneyAnswers.draftDocument")(function* (
     })),
     Effect.catchTags({
       KinChatError: (error) =>
-        error === ownerOnly
+        isOwnerOnly(error)
           ? Effect.fail(error)
           : placeMissing(invoice, error.message).pipe(
               Effect.map((problem) => ({
