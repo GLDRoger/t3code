@@ -77,6 +77,7 @@ export function useComposerAttachmentIntake(input: {
   readonly questionAttachmentTarget: DraftId | null;
   readonly attachmentTargetKey: string;
   readonly fileStagingLimit: number | null;
+  readonly imageMaxEdge?: number;
   readonly promptRef: ChatComposerProps["promptRef"];
   readonly composerImagesRef: ChatComposerProps["composerImagesRef"];
   readonly composerFilesRef: ChatComposerProps["composerFilesRef"];
@@ -109,6 +110,7 @@ export function useComposerAttachmentIntake(input: {
     questionAttachmentTarget,
     attachmentTargetKey,
     fileStagingLimit,
+    imageMaxEdge,
     promptRef,
     composerImagesRef,
     composerFilesRef,
@@ -305,6 +307,7 @@ export function useComposerAttachmentIntake(input: {
       const result = await prepareImageForAttachment(
         file,
         PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+        imageMaxEdge,
       ).catch(() => ({ ok: false, reason: "unreadable" }) as const);
       if (!result.ok) {
         compressionErrors.set(

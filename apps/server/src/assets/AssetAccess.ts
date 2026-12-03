@@ -32,11 +32,6 @@ import {
   readImageDimensions,
   type ImageDimensions,
 } from "@t3tools/shared/imageDimensions";
-import {
-  kinVisualFileReferences,
-  kinVisualPageDocument,
-  resolveKinVisualFileReferences,
-} from "@t3tools/shared/kinVisual";
 import { MCP_APP_MAX_HTML_BYTES } from "@t3tools/shared/mcpApp";
 import {
   isProjectFaviconPath,
@@ -57,17 +52,8 @@ import * as Stream from "effect/Stream";
 import { base64UrlDecodeUtf8, base64UrlEncode } from "../auth/utils.ts";
 import * as AssetSigner from "./AssetSigner.ts";
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
-import {
-  isKinAttachmentId,
-  parseAttachmentFileExtension,
-  resolveAttachmentPathById,
-} from "../attachmentStore.ts";
-import {
-  authorizeAttachmentServe,
-  kinVisualSources,
-  type KinVisualSources,
-} from "../kin/chat/attachmentAccess.ts";
-import { KIN_MAIL_FILE_OWNER } from "../kin/chat/KinAttachmentStore.ts";
+import { parseAttachmentFileExtension, resolveAttachmentPathById } from "../attachmentStore.ts";
+import * as AttachmentPolicy from "../kin/chat/attachmentServePolicy.ts";
 import * as ServerConfig from "../config.ts";
 import { findThemeBackground } from "../environmentTheme.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -177,7 +163,6 @@ const AssetClaimsSchema = Schema.Union([
     version: Schema.Literal(1),
     kind: Schema.Literal("attachment"),
     attachmentId: Schema.String,
-    /** The session a Kin chat file's URL was minted for; each request re-checks it. */
     reader: Schema.optionalKey(AuthSessionId),
     download: Schema.optionalKey(Schema.Boolean),
     fileName: Schema.optionalKey(Schema.String),
@@ -233,6 +218,7 @@ type AssetClaims = typeof AssetClaimsSchema.Type;
 const AssetClaimsJson = Schema.fromJsonString(AssetClaimsSchema);
 const decodeAssetClaims = Schema.decodeUnknownOption(AssetClaimsJson);
 const encodeAssetClaims = Schema.encodeSync(AssetClaimsJson);
+export { ASSET_TOKEN_TTL_MS, encodeAssetClaims, type AssetClaims };
 
 export type ResolvedAsset =
   | {
@@ -245,8 +231,7 @@ export type ResolvedAsset =
       readonly renderIntent?: "mcp-app" | "file-preview";
       /** Authority is checked per request, so no cache may answer for it. */
       readonly noStore?: boolean;
-      /** A Kin chat's HTML: served sealed, with only these sources and for this reader. */
-      readonly kinVisual?: KinVisualSources & { readonly reader: AuthSessionId };
+      readonly policyResponse?: AttachmentPolicy.AttachmentPolicyResponse;
     }
   | {
       readonly kind: "bytes";
@@ -291,45 +276,6 @@ export const readMcpAppHtml = Effect.fn("AssetAccess.readMcpAppHtml")(function* 
     position += chunk.byteLength;
   }
   return bytes;
-});
-
-/** The agent's page as served: chat files it names become this reader's URLs for them. */
-export const readKinVisualPage = Effect.fn("AssetAccess.readKinVisualPage")(function* (
-  filePath: string,
-  visual: KinVisualSources & { readonly reader: AuthSessionId },
-) {
-  const bytes = yield* readMcpAppHtml(filePath);
-  if (bytes === null) return null;
-  const html = new TextDecoder().decode(bytes);
-  const urls: Record<string, string> = {};
-  const signer = yield* AssetSigner.AssetSigner;
-  const expiresAt = (yield* Clock.currentTimeMillis) + ASSET_TOKEN_TTL_MS;
-  for (const id of kinVisualFileReferences(html)) {
-    const attachmentId = id.toLowerCase();
-    const file = visual.files.find((candidate) => candidate.attachmentId === attachmentId);
-    const mimeType = file?.mimeType?.split(";", 1)[0]?.trim() ?? "";
-    // Pictures, sound and video only: a page never loads a chat's other files.
-    const media = /^(?:audio|video)\/[\w!#$&^.+-]+$/i.test(mimeType);
-    if (file === undefined || !(media || parseAttachmentFileExtension(attachmentId) === null))
-      continue;
-    // Each URL names the reader, who is checked against the chat again when it is fetched.
-    const encodedPayload = base64UrlEncode(
-      encodeAssetClaims({
-        version: 1,
-        kind: "attachment",
-        attachmentId,
-        reader: visual.reader,
-        ...(media ? { mimeType } : {}),
-        expiresAt,
-      }),
-    );
-    const signature = yield* signer.sign(encodedPayload).pipe(Effect.option);
-    if (Option.isSome(signature))
-      urls[id] = `${ASSET_ROUTE_PREFIX}/${encodedPayload}.${signature.value}/file`;
-  }
-  return kinVisualPageDocument(resolveKinVisualFileReferences(html, urls), visual.hosts, {
-    brand: visual.brand,
-  });
 });
 
 const readToolOutputImage = Effect.fn("AssetAccess.readToolOutputImage")(function* (input: {
@@ -704,7 +650,6 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
 
 export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (input: {
   readonly resource: AssetResource;
-  /** The authenticated session asking; a Kin chat file's URL works only for it. */
   readonly reader?: AuthSessionId;
   readonly workspaceRoot?: string;
   readonly projectFaviconPath?: string;
@@ -831,10 +776,9 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
           resource: input.resource,
         });
       }
-      const reader = isKinAttachmentId(input.resource.attachmentId) ? input.reader : undefined;
-      if (isKinAttachmentId(input.resource.attachmentId) && reader === undefined) {
+      const reader = AttachmentPolicy.issueReader(input.resource.attachmentId, input.reader);
+      if (reader === false)
         return yield* new AssetAttachmentNotFoundError({ resource: input.resource });
-      }
       const extension = parseAttachmentFileExtension(input.resource.attachmentId);
       const isGenericFile = extension !== null;
       const videoMimeType = input.resource.mimeType?.split(";", 1)[0]?.trim() ?? "";
@@ -1101,11 +1045,8 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
   if (!claims || claims.expiresAt <= (yield* Clock.currentTimeMillis)) return null;
 
   if (claims.kind === "attachment") {
-    const kinFile = isKinAttachmentId(claims.attachmentId);
-    // A refusal reads exactly as a missing file.
-    if (kinFile && !(yield* authorizeAttachmentServe(claims.reader, claims.attachmentId))) {
-      return null;
-    }
+    const reader = yield* AttachmentPolicy.authorize(claims);
+    if (reader === false) return null;
     const config = yield* ServerConfig.ServerConfig;
     const attachmentPath = resolveAttachmentPathById({
       attachmentsDir: config.attachmentsDir,
@@ -1125,23 +1066,16 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
       ),
       Effect.orElseSucceed(() => Option.none()),
     );
-    const download =
-      claims.download || claims.attachmentId.toLowerCase().startsWith(`${KIN_MAIL_FILE_OWNER}-`);
-    // Every HTML file of a Kin chat takes this path, so none is ever served under T3's policy.
-    const kinVisual =
-      kinFile && claims.reader !== undefined && !download && /\.html?$/i.test(attachmentPath)
-        ? { ...(yield* kinVisualSources(claims.attachmentId)), reader: claims.reader }
-        : undefined;
+    const presentation = yield* AttachmentPolicy.present(attachmentPath, claims, reader);
     return Option.isSome(info) && info.value.type === "File"
       ? ({
           kind: "file",
           path: attachmentPath,
-          ...(kinVisual === undefined ? {} : { kinVisual }),
-          ...(download ? { download: true } : {}),
+          ...(claims.download ? { download: true } : {}),
           ...(claims.fileName !== undefined ? { fileName: claims.fileName } : {}),
           ...(claims.mimeType !== undefined ? { mimeType: claims.mimeType } : {}),
           ...(claims.renderIntent === "mcp-app" ? { renderIntent: "mcp-app" as const } : {}),
-          ...(kinFile ? { noStore: true } : {}),
+          ...presentation,
         } satisfies ResolvedAsset)
       : null;
   }

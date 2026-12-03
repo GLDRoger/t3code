@@ -4,30 +4,46 @@ import {
   AuthDiagnosticsReadScope,
   AuthKinChatScope,
   AuthKinTasksScope,
+  AuthOrchestrationOperateScope,
   AuthSessionId,
   CLIENT_GUARDED_RPC_SCOPES,
   KIN_RPC_AGGREGATES,
   KinChatError,
   KinOrgId,
   KinRpcs,
+  RpcScopeAuthorization,
   kinRpcAccess,
   WsRpcGroup,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Headers from "effect/http/Headers";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import { RpcGroup, RpcMessage, RpcServer } from "effect/rpc";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
-import { authorizeRpc } from "../auth/RpcAuthorization.ts";
+import {
+  authorizeRpc,
+  layer as rpcAuthorizationLayer,
+  rpcAuthorizationError,
+} from "../auth/RpcAuthorization.ts";
+import {
+  RpcInstrumentation,
+  rpcInstrumentationLayer,
+} from "../observability/RpcInstrumentation.ts";
 import { layerKinAuthTest, pairSession } from "./auth/ProofKeySessions.testkit.ts";
 import { KinIdentity, KinIdentityConfig } from "./chat/KinIdentity.ts";
 import * as Repository from "./chat/KinChatRepository.ts";
 import type { Services } from "./KinServer.ts";
 import { KIN_READ_RPCS } from "./readRpcs.ts";
-import { admits, decodeKinAfterAccess, forPerson } from "./rpcHandlers.ts";
+import { admits, forPerson, servedWsRpcGroup } from "./rpcHandlers.ts";
 import { countryFirstMessage } from "./work/companyProfile.ts";
 
 it.effect("decodes mail rule limits only from 1 through 1000", () =>
@@ -558,18 +574,80 @@ it.effect("a coding agent key reaches no RPC: every method T3 and Kin serve refu
   }),
 );
 
-it("the socket leaves every Kin payload for the gate to decode, and every other as it was", () => {
-  const wire = decodeKinAfterAccess(WsRpcGroup);
-  const raw: ReadonlyArray<string> = [...wire.requests.values()]
-    .filter((rpc) => (rpc.payloadSchema as Schema.Top) === Schema.Unknown)
-    .map((rpc) => rpc._tag);
-  assert.deepStrictEqual(raw.toSorted(), KinRpcs.map((rpc) => rpc._tag).toSorted());
-  for (const [tag, rpc] of wire.requests) {
-    const was = WsRpcGroup.requests.get(rpc._tag);
-    assert.isDefined(was);
-    // The scope check still runs first, on every method.
-    assert.deepStrictEqual(rpc.middlewares, was.middlewares);
-    if (!raw.includes(tag)) assert.strictEqual(rpc, was);
-  }
-  assert.strictEqual(wire.requests.size, WsRpcGroup.requests.size);
-});
+const socketGroupWithFiles = servedWsRpcGroup.pipe(
+  Effect.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_FILES_ENABLED: true }))),
+);
+
+it.effect("the served socket preserves scope middleware and defers only Kin payload decoding", () =>
+  Effect.gen(function* () {
+    const wire = yield* socketGroupWithFiles;
+    const raw = [...wire.requests.values()]
+      .filter((rpc) => (rpc.payloadSchema as Schema.Top) === Schema.Unknown)
+      .map((rpc) => rpc._tag);
+    assert.deepStrictEqual(raw.toSorted(), KinRpcs.map((rpc) => rpc._tag).toSorted());
+    const missingScope = raw.filter(
+      (tag) => !wire.requests.get(tag)?.middlewares.has(RpcScopeAuthorization),
+    );
+    assert.strictEqual(
+      missingScope.length,
+      0,
+      `served Kin RPCs missing scope authorization (first: ${missingScope[0]})`,
+    );
+    const expected = WsRpcGroup.middleware(RpcInstrumentation);
+    assert.strictEqual(wire.requests.size, expected.requests.size);
+    for (const [tag, rpc] of wire.requests) {
+      const was = expected.requests.get(tag)!;
+      assert.deepStrictEqual([...rpc.middlewares], [...was.middlewares], tag);
+      if (!raw.includes(rpc._tag)) assert.strictEqual(rpc.payloadSchema, was.payloadSchema);
+    }
+  }),
+);
+
+it.effect("the served socket refuses host-only RPCs for a chat-only teammate", () =>
+  Effect.gen(function* () {
+    const wire = yield* socketGroupWithFiles;
+    const restricted = RpcGroup.make(
+      ...[...wire.requests.values()].filter(
+        (rpc) => rpc._tag === "kin.host.cacheDaily" || rpc._tag === "kin.refreshes.announce",
+      ),
+    );
+    const exits = yield* Queue.unbounded<Exit.Exit<unknown, unknown>>();
+    const reached = Effect.fail(
+      new KinChatError({ reason: "invalid_state", message: "Handler reached" }),
+    );
+    const server = yield* RpcServer.makeNoSerialization(restricted, {
+      onFromServer: (response) =>
+        response._tag === "Exit" ? Queue.offer(exits, response.exit) : Effect.void,
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          restricted.toLayer({
+            "kin.host.cacheDaily": () => reached,
+            "kin.refreshes.announce": () => reached,
+          }),
+          rpcAuthorizationLayer(session("ravi").scopes),
+          rpcInstrumentationLayer,
+        ),
+      ),
+    );
+
+    const failures: Record<string, unknown> = {};
+    const methods = ["kin.host.cacheDaily", "kin.refreshes.announce"] as const;
+    for (const [index, tag] of methods.entries()) {
+      yield* server.write(0, {
+        _tag: "Request",
+        id: RpcMessage.RequestId(String(index + 1)),
+        tag,
+        // The socket accepts raw payloads even though the client type is specific.
+        payload: null as never,
+        headers: Headers.empty,
+      });
+      const exit = yield* Queue.take(exits);
+      failures[tag] = Exit.isFailure(exit) ? Cause.squash(exit.cause) : exit;
+    }
+    assert.deepStrictEqual(failures, {
+      "kin.host.cacheDaily": rpcAuthorizationError(AuthDiagnosticsReadScope),
+      "kin.refreshes.announce": rpcAuthorizationError(AuthOrchestrationOperateScope),
+    });
+  }),
+);

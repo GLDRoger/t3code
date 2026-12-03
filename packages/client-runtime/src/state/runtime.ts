@@ -114,7 +114,7 @@ interface EnvironmentQueryAtomOptions<Input, A, E, R> extends Omit<
   readonly isFinal?: (value: A) => boolean;
   /**
    * A held answer outlives a reconnect: only `refreshTrigger` (or a read still owed when the
-   * connection dropped) reads again. For hosts whose triggers resume across sessions, as Kin's do.
+   * connection dropped) reads again. Use when the host's refresh signals resume across sessions.
    */
   readonly keepAcrossSessions?: boolean;
   /**

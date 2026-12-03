@@ -51,7 +51,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import { Link, useParams } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 import { BellOffIcon, ChevronDownIcon, ChevronRightIcon, BotIcon, PinIcon } from "lucide-react";
-import { useState, useSyncExternalStore } from "react";
+import { useState } from "react";
 
 import { Alert, AlertDescription } from "../components/ui/alert";
 import { Badge } from "../components/ui/badge";
@@ -62,6 +62,7 @@ import { Skeleton } from "../components/ui/skeleton";
 import { toastManager } from "../components/ui/toast";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import { cn } from "../lib/utils";
+import { useKinPageVisible } from "./KinSinceLookedLine";
 import { ApproveOnPhone } from "./ApproveOnPhone";
 import { KinRestoreButton, useKinRestore } from "./KinAgentRetire";
 import { KinAvatar } from "./KinAvatar";
@@ -221,12 +222,6 @@ const NOBODY_KEPT: ReadonlySet<KinChatId> = new Set();
 type LeadsResult = AsyncResult.AsyncResult<KinLeadsListResult, unknown>;
 const noLeadsAtom: Atom.Atom<LeadsResult> = Atom.make<LeadsResult>(AsyncResult.initial());
 
-const subscribeVisibility = (onChange: () => void) => {
-  document.addEventListener("visibilitychange", onChange);
-  return () => document.removeEventListener("visibilitychange", onChange);
-};
-const pageVisible = () => document.visibilityState === "visible";
-
 /**
  * The chats on top, then "Settled (N)" over the rest, opened or closed as this browser last left
  * it. Who is up is worked out when the page comes back into view; while it is in view a row only
@@ -260,7 +255,7 @@ function KinFoldedChats(props: {
     profilesResult === null ? null : Option.getOrNull(AsyncResult.value(profilesResult));
   const myProfile = profiles?.profiles.find((one) => props.me.has(one.personId)) ?? null;
   const settleAfterHours = kinChatsSettleAfterHours(myProfile);
-  const inView = useSyncExternalStore(subscribeVisibility, pageVisible, () => true);
+  const inView = useKinPageVisible();
   const [kept, setKept] = useState({ inView: false, settleAfterHours, ids: NOBODY_KEPT });
   const entering = inView && !kept.inView;
   const refold = entering || kept.settleAfterHours !== settleAfterHours;

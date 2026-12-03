@@ -1,3 +1,4 @@
+import { KIN_STREAM_METHODS } from "@t3tools/contracts";
 import {
   ORCHESTRATION_V2_WS_METHODS,
   type TerminalAttachStreamEvent,
@@ -31,13 +32,7 @@ const COUNT_WINDOWED_STREAMS: ReadonlySet<string> = new Set([
   WS_METHODS.subscribeServerConfig,
   ORCHESTRATION_V2_WS_METHODS.subscribeShell,
   ORCHESTRATION_V2_WS_METHODS.subscribeThread,
-  "kin.chat.subscribe",
-  "kin.chats.subscribe",
-  "kin.work.subscribe",
-  "kin.docs.subscribe",
-  "kin.refreshes.subscribe",
-  "kin.pulse.subscribe",
-  "kin.money.subscribe",
+  ...KIN_STREAM_METHODS,
 ]);
 
 const byteLengthOf = (value: unknown) => (typeof value === "string" ? Buffer.byteLength(value) : 0);

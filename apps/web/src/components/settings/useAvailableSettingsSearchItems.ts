@@ -11,18 +11,13 @@ import { useEnvironments, usePrimaryEnvironmentId } from "~/state/environments";
 import { usePeerLinkHosts } from "~/state/peerLinks";
 import { useEnvironmentQuery } from "~/state/query";
 import { useEnvironmentScope } from "~/state/session";
-import { kinSettingsShown } from "~/kin/kinNoCode";
-import { kinHostKeptTarget, useKinHost } from "~/kin/useKinHost";
-import { useKinSectionOn } from "~/kin/useKinShell";
+import { useKinSettingsSearchHidden } from "~/kin/useKinSettingsNavGroups";
 import { isWslSettingsRowVisible } from "./ConnectionsSettings.logic";
 import { isProviderSettingsEnvironmentAvailable } from "./ProviderSettingsPanel.logic";
 import {
   filterAvailableSettingsSearchItems,
   getThreadAutoSettlementSearchAvailability,
 } from "./settingsSearch";
-
-const NO_SECTIONS_OFF: ReadonlyArray<string> = [];
-const DEALS_OFF: ReadonlyArray<string> = ["deals"];
 
 /** Any environment whose server enables secret providers; gates the Secrets page, nav and search. */
 export function useHasSecretProvidersEnvironment() {
@@ -69,9 +64,7 @@ export function useAvailableSettingsSearchItems() {
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const canMaintain = useEnvironmentScope(primaryEnvironmentId, AuthEnvironmentMaintainScope);
   const hasPeerLinkHost = usePeerLinkHosts().length > 0;
-  const kinHost = useKinHost();
-  const hasKinHost = kinHost._tag === "host";
-  const kinDealsOn = useKinSectionOn(kinHostKeptTarget(kinHost)?.environmentId ?? null, "deals");
+  const kinHidden = useKinSettingsSearchHidden();
   const cloudLinkState = usePrimaryCloudLinkState().data;
   // Same fallback as the Connections row: older servers imply a tunnel from `linked`.
   const managedTunnelActive =
@@ -87,7 +80,7 @@ export function useAvailableSettingsSearchItems() {
   const wslSettingsRowVisible =
     isWslSettingsRowVisible({ state: desktopWsl.data, error: desktopWsl.error }) === true;
 
-  const available = filterAvailableSettingsSearchItems({
+  return filterAvailableSettingsSearchItems({
     localEnvironmentDisabled,
     hasCloudPublicConfig: cloudPublicConfig,
     hasEnvironment,
@@ -97,13 +90,11 @@ export function useAvailableSettingsSearchItems() {
     hasThreadAutoSettlement,
     managedTunnelActive,
     hasPeerLinkHost,
-    hasKinHost,
-    kinSectionsOff: kinDealsOn ? NO_SECTIONS_OFF : DEALS_OFF,
+    isHidden: kinHidden,
     hasFastWorktreeCheckoutEnvironment,
     hasAgentFeedbackEnvironment,
     hasTextGeneratorsEnvironment,
     hasPrimaryEnvironment: primaryEnvironmentId !== null,
     hasSecretProvidersEnvironment,
   });
-  return kinSettingsShown(available);
 }

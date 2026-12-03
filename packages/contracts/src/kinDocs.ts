@@ -757,6 +757,7 @@ const KIN_DOCS_WS_METHODS = {
   delete: "kin.docs.delete",
 } as const;
 
+export type { KIN_DOCS_WS_METHODS };
 const error = Schema.Union([KinChatError, EnvironmentAuthorizationError]);
 // Owner only, on the server; a chat-only session is refused before any handler runs.
 export const KinDocsRpcs = [

@@ -8,7 +8,10 @@ import {
   ClientWebDeployment,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
+import { AuthKinChatScope, AuthKinTasksScope, inheritsKinChat } from "./kinAuth.ts";
 import { RuntimeMode } from "./providerPolicy.ts";
+
+export { AuthKinChatScope, AuthKinTasksScope } from "./kinAuth.ts";
 
 export const ServerAuthPolicy = Schema.Literals([
   "desktop-managed-local",
@@ -48,10 +51,6 @@ export const AuthAccessWriteScope = "access:write" as const;
 export const AuthRelayReadScope = "relay:read" as const;
 export const AuthRelayWriteScope = "relay:write" as const;
 export const AuthRelayConfigureScope = "relay:configure" as const;
-/** Kin chat only: a member's session can use Kin chat methods and nothing else. */
-export const AuthKinChatScope = "kin:chat" as const;
-/** A person's coding-agent key: accepted only by Kin's tasks endpoint, never granted by pairing. */
-export const AuthKinTasksScope = "kin:tasks" as const;
 export const AuthEnvironmentScope = Schema.Literals([
   AuthOrchestrationReadScope,
   AuthOrchestrationOperateScope,
@@ -145,8 +144,7 @@ export function sessionGrantsScope(
   scope: AuthEnvironmentScope,
 ): boolean {
   if (!session.authenticated) return false;
-  const granted = session.permissions ?? session.scopes ?? [];
-  if (scope === AuthKinChatScope && AuthStandardClientScopes.every((s) => granted.includes(s)))
+  if (inheritsKinChat(scope, session.permissions ?? session.scopes ?? [], AuthStandardClientScopes))
     return true;
   if (session.permissions !== undefined) return session.permissions.includes(scope);
   if (session.scopes?.includes(scope)) return true;
