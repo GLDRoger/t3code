@@ -37,6 +37,20 @@ const token = ["gh", "p_"].join("") + "A1b2C3d4E5".repeat(3) + "abcdef";
 // TRIG-20 installs git-filter-repo on the Kin host; machines without it skip the real rewrite.
 const filterRepoMissing = NodeChildProcess.spawnSync("git-filter-repo", ["--version"]).status !== 0;
 
+const expectedPurgeGitEnv = () => ({
+  ...Object.fromEntries(
+    Object.keys(process.env)
+      .filter((name) => /^GIT_/i.test(name))
+      .map((name) => [name, undefined]),
+  ),
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_ATTR_NOSYSTEM: "1",
+  GIT_NO_REPLACE_OBJECTS: "1",
+  GIT_ASKPASS: "",
+});
+
 const actionId = KinActionId.make("act-1");
 const thumbprint = "T".repeat(43);
 const targetDigest = "d".repeat(64);
@@ -280,6 +294,14 @@ describe.skipIf(filterRepoMissing)("purge with git-filter-repo", () => {
         pullHead,
         remoteHistory,
       } = yield* fixture(mode === "redact_text");
+      const vcs = yield* Vcs.VcsProcess;
+      const calls: Vcs.VcsProcessInput[] = [];
+      const recordingGit = Layer.succeed(Vcs.VcsProcess, {
+        run: (input) => {
+          calls.push(input);
+          return vcs.run(input);
+        },
+      });
       yield* Effect.gen(function* () {
         const memory = yield* Memory.Memory;
         const writer = yield* Writer.MemoryWriter;
@@ -302,6 +324,23 @@ describe.skipIf(filterRepoMissing)("purge with git-filter-repo", () => {
             : dropPlan(remoteUrl);
         yield* fs.makeDirectory(`${root}/state/purge-scratch/mirror-stale`, { recursive: true });
         const exit = yield* runPurge(plan);
+
+        const clone = calls.find(
+          (input) => input.operation === "Memory.gitHardened" && input.args.includes("--no-local"),
+        );
+        expect(clone?.env).toStrictEqual({ ...expectedPurgeGitEnv(), GCM_INTERACTIVE: "never" });
+        const rewrite = calls.find((input) => input.operation === "KinPurge.filterRepo");
+        expect(rewrite?.env).toStrictEqual({
+          ...expectedPurgeGitEnv(),
+          GIT_DIR: ".",
+          GIT_CONFIG_COUNT: "3",
+          GIT_CONFIG_KEY_0: "core.hooksPath",
+          GIT_CONFIG_VALUE_0: "/dev/null",
+          GIT_CONFIG_KEY_1: "core.fsmonitor",
+          GIT_CONFIG_VALUE_1: "false",
+          GIT_CONFIG_KEY_2: "core.attributesFile",
+          GIT_CONFIG_VALUE_2: "/dev/null",
+        });
 
         expect(Exit.isSuccess(exit)).toBe(true);
         expect(yield* fs.readDirectory(`${root}/state/purge-scratch`)).toEqual([]);
@@ -391,7 +430,7 @@ describe.skipIf(filterRepoMissing)("purge with git-filter-repo", () => {
           (yield* memory.readItemQuietly(orgId, KinMemoryItemId.make("claim-leak"))).head.status,
         ).toBe("cancelled");
         expect(yield* fs.readFileString(`${paths.read}/INDEX.md`)).toContain("Purged item");
-      }).pipe(Effect.provide(writerLayer()));
+      }).pipe(Effect.provide(writerLayer().pipe(Layer.provide(recordingGit))));
     }).pipe(Effect.provide(services), Effect.scoped),
   );
 
@@ -952,7 +991,18 @@ it.effect("the owner push passes only credential references and never prompts", 
     expect(call?.env).toHaveProperty("SSH_AUTH_SOCK", undefined);
 
     const helperOnly = yield* pushWith({ credentialHelper: "osxkeychain" }, { code: 0 });
-    expect(helperOnly.calls[0]?.env?.GIT_SSH_COMMAND).toBe("false");
+    const helperEnv = helperOnly.calls[0]?.env;
+    expect(helperEnv).toStrictEqual({
+      ...expectedPurgeGitEnv(),
+      HOME: helperEnv?.HOME,
+      XDG_CONFIG_HOME: helperEnv?.HOME,
+      GIT_ASKPASS: "false",
+      SSH_ASKPASS: "false",
+      SSH_ASKPASS_REQUIRE: "never",
+      SSH_AUTH_SOCK: undefined,
+      GCM_INTERACTIVE: "never",
+      GIT_SSH_COMMAND: "false",
+    });
   }),
 );
 

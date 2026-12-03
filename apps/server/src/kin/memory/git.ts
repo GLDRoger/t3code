@@ -1,7 +1,7 @@
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import { MemoryConfig } from "./MemoryConfig.ts";
-import { SSH_HARDENING } from "./purgePush.ts";
+import { hardenedGitEnv, SSH_HARDENING } from "./purgePush.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { VcsProcess } from "../../vcs/VcsProcess.ts";
@@ -91,12 +91,7 @@ export const memoryGit = Effect.fn("Memory.gitHardened")(function* (
           ...args,
         ],
         env: {
-          GIT_CONFIG_NOSYSTEM: "1",
-          GIT_CONFIG_GLOBAL: "/dev/null",
-          GIT_TERMINAL_PROMPT: "0",
-          GIT_ATTR_NOSYSTEM: "1",
-          GIT_NO_REPLACE_OBJECTS: "1",
-          GIT_ASKPASS: "",
+          ...hardenedGitEnv,
           GCM_INTERACTIVE: "never",
           ...env,
           ...(config?.sshCommand

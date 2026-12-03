@@ -31,7 +31,7 @@ import {
 } from "./guardRails.ts";
 import { kinShapeFailure } from "./lint.ts";
 import { MemoryPullRequests, type MemoryPullRequestRefused } from "./MemoryPullRequests.ts";
-import { readTree, verifyTree } from "./objects.ts";
+import { commitMemoryIndex, readTree } from "./objects.ts";
 import type { MemoryWriteFailure } from "./writeFailure.ts";
 
 /** The commit of the open guard-rails PR, kept so its head never changes under the owner. */
@@ -221,40 +221,29 @@ const make = Effect.gen(function* () {
           .makeTempDirectoryScoped()
           .pipe(Effect.mapError((cause) => new MemoryError({ orgId, operation: "land", cause })));
         const env = { ...(yield* identity()), GIT_INDEX_FILE: `${temporary}/index` };
-        const expected = new Map(
-          (yield* provide(readTree(orgId, writer, remote))).map((entry) => [
-            entry.relative,
-            { mode: entry.mode, sha: entry.sha },
-          ]),
+        const indexedGit = (args: ReadonlyArray<string>, stdin?: string) =>
+          git(orgId, writer, args, env, stdin);
+        const expected = new Map<string, { mode: string; sha: string }>(
+          (yield* provide(readTree(orgId, writer, remote))).map((entry) => [entry.relative, entry]),
         );
-        yield* git(orgId, writer, ["read-tree", remote], env);
+        yield* indexedGit(["read-tree", remote]);
         for (const [path, text] of [
           [CODEOWNERS_PATH, files.codeowners],
           [MEMORY_CHECK_PATH, files.workflow],
         ] as const) {
-          const blob = yield* git(
-            orgId,
-            writer,
-            ["hash-object", "-w", "--no-filters", "--stdin"],
-            env,
-            text,
-          );
-          yield* git(
-            orgId,
-            writer,
-            ["update-index", "--add", "--cacheinfo", `100644,${blob},${path}`],
-            env,
-          );
+          const blob = yield* indexedGit(["hash-object", "-w", "--no-filters", "--stdin"], text);
+          yield* indexedGit(["update-index", "--add", "--cacheinfo", `100644,${blob},${path}`]);
           expected.set(path, { mode: "100644", sha: blob });
         }
-        const tree = yield* git(orgId, writer, ["write-tree"], env);
-        yield* provide(verifyTree(orgId, writer, tree, expected));
-        return yield* git(
-          orgId,
-          writer,
-          ["commit-tree", tree, "-p", remote],
-          env,
-          "kin: bring the memory repo's guard rails up to date\n",
+        return yield* provide(
+          commitMemoryIndex(
+            orgId,
+            writer,
+            indexedGit,
+            expected,
+            remote,
+            "kin: bring the memory repo's guard rails up to date\n",
+          ),
         );
       }),
     );
@@ -506,32 +495,23 @@ const make = Effect.gen(function* () {
                 Effect.mapError((cause) => new MemoryError({ orgId, operation: "land", cause })),
               );
             const env = { ...(yield* identity()), GIT_INDEX_FILE: `${temporary}/index` };
-            yield* git(orgId, writer, ["read-tree", local], env);
-            yield* git(
-              orgId,
-              writer,
+            const indexedGit = (args: ReadonlyArray<string>, stdin?: string) =>
+              git(orgId, writer, args, env, stdin);
+            yield* indexedGit(["read-tree", local]);
+            yield* indexedGit(
               ["update-index", "--index-info"],
-              env,
               kept.map((entry) => `${entry.mode} ${entry.sha}\t${entry.relative}`).join("\n") +
                 "\n",
             );
-            const tree = yield* git(orgId, writer, ["write-tree"], env);
-            yield* provide(
-              verifyTree(
+            return yield* provide(
+              commitMemoryIndex(
                 orgId,
                 writer,
-                tree,
-                new Map(
-                  [...entries].map(([path, entry]) => [path, { mode: entry.mode, sha: entry.sha }]),
-                ),
+                indexedGit,
+                entries,
+                local,
+                "kin: keep memory changes that waited for review\n",
               ),
-            );
-            return yield* git(
-              orgId,
-              writer,
-              ["commit-tree", tree, "-p", local],
-              env,
-              "kin: keep memory changes that waited for review\n",
             );
           }),
         );
