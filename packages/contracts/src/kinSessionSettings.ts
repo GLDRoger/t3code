@@ -16,6 +16,7 @@ export const KinSessionCompactAtTokens = NonNegativeInt.pipe(
   ),
 );
 
+// Change the built-in model for Kin background checks here.
 export const DEFAULT_KIN_BACKGROUND_MODEL_SELECTION: ModelSelection = {
   instanceId: ProviderInstanceId.make("claudeAgent"),
   model: "claude-haiku-5-5",
@@ -29,11 +30,15 @@ const togglePatch = Schema.optionalKey(Schema.Boolean);
 const Placement = Schema.Literals(["first_block", "system"]);
 
 export const kinServerSettingsFields = {
+  /** Experimental: agents may also run on Codex models, confined to their tools in every chat. */
   kinNonClaudeAgents: off,
   kinTriggerSendOnly: on,
+  /** A turn's progress updates leave the chat once its reply is posted; nothing is deleted. */
   kinClearUpdatesAfterReply: off,
   kinInstructionPlacement: Placement.pipe(withDefault(Effect.succeed("first_block" as const))),
   kinSessionCarry: on,
+  // Host-local: only the host's own settings file sets these; no client patch carries them.
+  // On: live captures showed every copy reading its parent's whole cached prefix.
   kinSessionFork: on,
   kinForkShortCache: off,
   kinSessionUpkeep: on,
