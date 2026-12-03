@@ -1,5 +1,5 @@
 import { SessionHooks } from "../kin/auth/sessionHooks.ts";
-import { isTasksKey, TasksKeyAudience } from "../kin/tasksKey/audience.ts";
+import { allowsGeneralSession, allowsSessionToken } from "../kin/tasksKey/audience.ts";
 import {
   AuthSessionId,
   AuthAdministrativeClientScopes,
@@ -299,12 +299,7 @@ export class SessionCredentialIssueError extends Schema.TaggedError<SessionCrede
   }
 }
 
-export interface ActiveSession {
-  readonly sessionId: AuthSessionId;
-  readonly subject: string;
-  readonly method: ServerAuthSessionMethod;
-  readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
-}
+type ActiveSession = Pick<AuthClientSession, "sessionId" | "subject" | "method" | "scopes">;
 
 export class SessionCredentialVerificationError extends Schema.TaggedError<SessionCredentialVerificationError>()(
   "SessionCredentialVerificationError",
@@ -675,18 +670,10 @@ const make = Effect.gen(function* () {
   const getActive: SessionStore["Service"]["getActive"] = (sessionId) =>
     Effect.all([loadActiveSession(sessionId), DateTime.now]).pipe(
       Effect.map(([found, now]) =>
-        found.pipe(
-          Option.filter(
-            (active) =>
-              active.expiresAt.epochMilliseconds > now.epochMilliseconds &&
-              !isTasksKey(active.scopes),
-          ),
-          Option.map((active): ActiveSession => ({
-            sessionId: active.sessionId,
-            subject: active.subject,
-            method: active.method,
-            scopes: active.scopes,
-          })),
+        Option.flatMap(found, ({ expiresAt, sessionId, subject, method, scopes }) =>
+          expiresAt.epochMilliseconds > now.epochMilliseconds && allowsGeneralSession(scopes)
+            ? Option.some({ sessionId, subject, method, scopes })
+            : Option.none(),
         ),
       ),
       Effect.mapError((cause) => new SessionCredentialVerificationError({ sessionId, cause })),
@@ -960,8 +947,7 @@ const make = Effect.gen(function* () {
           revokedAt: row.value.revokedAt,
         });
       }
-      // A Kin coding-agent key is a session to its own endpoint only, whether Kin is on or off.
-      if (isTasksKey(row.value.scopes) && !(yield* TasksKeyAudience)) {
+      if (!(yield* allowsSessionToken(row.value.scopes))) {
         return yield* new UnknownSessionTokenError({ sessionId: claims.sid });
       }
       if (
@@ -1196,7 +1182,7 @@ const make = Effect.gen(function* () {
         revokedAt: row.value.revokedAt,
       });
     }
-    if (isTasksKey(row.value.scopes)) {
+    if (!allowsGeneralSession(row.value.scopes)) {
       return yield* new UnknownWebSocketSessionError({ sessionId: claims.sid });
     }
 

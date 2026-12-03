@@ -1,13 +1,7 @@
-import { decodeKinAfterAccess, makeKinHandlers, servedGroup } from "./kin/rpcHandlers.ts";
+import { makeKinHandlerContext, servedWsRpcGroup, withoutKinRpcs } from "./kin/rpcHandlers.ts";
 import { guardWorkflowDefinitions } from "./kin/workflowDefinitions.ts";
-import { filesSwitch } from "./kin/files/switch.ts";
 import { authorizeAttachmentReadOnHost } from "./kin/chat/attachmentAccess.ts";
-import {
-  gateKinFile,
-  loadAppRequirement,
-  recordClientBuild,
-  type KinAppConnection,
-} from "./kin/appRequirement.ts";
+import { gateKinFile, loadKinAppConnection, type KinAppConnection } from "./kin/appRequirement.ts";
 import {
   AgentToolsListError,
   GitCommandError,
@@ -127,7 +121,6 @@ import {
   type PullRequestRef,
   WS_METHODS,
   WsRpcGroup,
-  parseKinAppLevel,
 } from "@t3tools/contracts";
 import {
   HttpRouter,
@@ -770,12 +763,12 @@ function projectFileFailureContext(
 const PROVIDER_STATUS_DEBOUNCE_MS = 200;
 
 // Middleware added later wraps middleware added earlier, so instrumentation wraps authorization.
-const ServerWsRpcGroup = decodeKinAfterAccess(WsRpcGroup).middleware(RpcInstrumentation);
+const ServerWsRpcGroup = withoutKinRpcs(WsRpcGroup).middleware(RpcInstrumentation);
 
 // RpcGroup.toLayer derives each handler's requirements by scanning every RPC in
 // the group, so its type cost grows with handlers × RPCs. Near 200 methods that
 // crosses TypeScript's instantiation limit and the layer's requirements degrade to
-// `any`, so the handlers are registered as disjoint, smaller groups.
+// `any`, so the handlers are registered as two disjoint, smaller groups.
 type ServerWsRpc = RpcGroup.Rpcs<typeof ServerWsRpcGroup>;
 const SPLIT_WS_RPC_PREFIXES = [
   "server",
@@ -791,39 +784,10 @@ type SplitWsRpc = Extract<
 >;
 const isSplitWsRpc = (rpc: ServerWsRpc): rpc is SplitWsRpc =>
   SPLIT_WS_RPC_PREFIXES.some((prefix) => rpc._tag.startsWith(`${prefix}.`));
-// Kin's methods get groups of their own (Work's and the outside's apart): one is too deep to type.
-const KIN_OUTSIDE_WS_RPC_PREFIXES = [
-  "connections",
-  "mailRules",
-  "github",
-  "social",
-  "docs",
-  "bankSenders",
-  "billSenders",
-  "bills",
-] as const;
-type KinWorkWsRpc = Extract<ServerWsRpc, { readonly _tag: `kin.work.${string}` }>;
-type KinOutsideWsRpc = Extract<
-  ServerWsRpc,
-  { readonly _tag: `kin.${(typeof KIN_OUTSIDE_WS_RPC_PREFIXES)[number]}.${string}` }
->;
-type KinWsRpc = Exclude<
-  Extract<ServerWsRpc, { readonly _tag: `kin.${string}` }>,
-  KinWorkWsRpc | KinOutsideWsRpc
->;
-type OtherWsRpc = Exclude<ServerWsRpc, SplitWsRpc | KinWsRpc | KinWorkWsRpc | KinOutsideWsRpc>;
-const isKinWorkWsRpc = (rpc: ServerWsRpc): rpc is KinWorkWsRpc => rpc._tag.startsWith("kin.work.");
-const isKinOutsideWsRpc = (rpc: ServerWsRpc): rpc is KinOutsideWsRpc =>
-  KIN_OUTSIDE_WS_RPC_PREFIXES.some((prefix) => rpc._tag.startsWith(`kin.${prefix}.`));
-const isKinWsRpc = (rpc: ServerWsRpc): rpc is KinWsRpc =>
-  rpc._tag.startsWith("kin.") && !isKinWorkWsRpc(rpc) && !isKinOutsideWsRpc(rpc);
-const isOtherWsRpc = (rpc: ServerWsRpc): rpc is OtherWsRpc =>
-  !isSplitWsRpc(rpc) && !isKinWsRpc(rpc) && !isKinWorkWsRpc(rpc) && !isKinOutsideWsRpc(rpc);
+const isOtherWsRpc = (rpc: ServerWsRpc): rpc is Exclude<ServerWsRpc, SplitWsRpc> =>
+  !isSplitWsRpc(rpc);
 const serverWsRpcs = Array.from(ServerWsRpcGroup.requests.values());
 const SplitWsRpcGroup = RpcGroup.make(...serverWsRpcs.filter(isSplitWsRpc));
-const KinWsRpcGroup = RpcGroup.make(...serverWsRpcs.filter(isKinWsRpc));
-const KinWorkWsRpcGroup = RpcGroup.make(...serverWsRpcs.filter(isKinWorkWsRpc));
-const KinOutsideWsRpcGroup = RpcGroup.make(...serverWsRpcs.filter(isKinOutsideWsRpc));
 const OtherWsRpcGroup = RpcGroup.make(...serverWsRpcs.filter(isOtherWsRpc));
 function toAuthAccessStreamEvent(
   change: Exclude<
@@ -943,15 +907,6 @@ function readClientAnalyticsProps(request: HttpServerRequest.HttpServerRequest) 
     ...(hasDeviceModel ? { deviceModel, clientDeviceModel: deviceModel } : {}),
     ...(isClientConnectionMethod(connectionMethod) ? { connectionMethod } : {}),
   };
-}
-
-// Kept out of the analytics props: only the Kin app gate and its record read it.
-function readClientKinLevel(request: HttpServerRequest.HttpServerRequest): number | undefined {
-  const raw = Option.match(requestUrl(request), {
-    onNone: () => "",
-    onSome: (url) => url.searchParams.get("clientKinLevel") ?? "",
-  });
-  return parseKinAppLevel(raw) ?? undefined;
 }
 
 /**
@@ -2144,7 +2099,6 @@ export const layerWsRpc = (
       });
 
       const handlers = ServerWsRpcGroup.of({
-        ...(yield* makeKinHandlers(currentSession, usage, kinApp)),
         [WS_METHODS.issuesList]: (input) => issues.list(input),
         [WS_METHODS.issuesDetail]: (input) => issues.detail(input),
         [WS_METHODS.issuesComments]: (input) => issues.comments(input),
@@ -4054,16 +4008,12 @@ export const layerWsRpc = (
           ),
       });
       const splitHandlers: Pick<typeof handlers, SplitWsRpc["_tag"]> = handlers;
-      const kinHandlers: Pick<typeof handlers, KinWsRpc["_tag"]> = handlers;
-      const kinWorkHandlers: Pick<typeof handlers, KinWorkWsRpc["_tag"]> = handlers;
-      const kinOutsideHandlers: Pick<typeof handlers, KinOutsideWsRpc["_tag"]> = handlers;
-      const otherHandlers: Pick<typeof handlers, OtherWsRpc["_tag"]> = handlers;
+      const otherHandlers: Pick<typeof handlers, Exclude<ServerWsRpc, SplitWsRpc>["_tag"]> =
+        handlers;
       return Context.mergeAll(
         yield* SplitWsRpcGroup.toHandlers(splitHandlers),
-        yield* KinWsRpcGroup.toHandlers(kinHandlers),
-        yield* KinWorkWsRpcGroup.toHandlers(kinWorkHandlers),
-        yield* KinOutsideWsRpcGroup.toHandlers(kinOutsideHandlers),
         yield* OtherWsRpcGroup.toHandlers(otherHandlers),
+        yield* makeKinHandlerContext(currentSession, usage, kinApp),
       );
     }),
   );
@@ -4091,9 +4041,8 @@ export const layer = Layer.unwrap(
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
     const sql = yield* SqlClient.SqlClient;
-    // Release configuration: changing it takes a restart, which reconnects every socket.
-    const kinAppRequirement = yield* loadAppRequirement();
-    const servedWsRpcGroup = servedGroup(ServerWsRpcGroup, yield* filesSwitch);
+    const connectKinApp = yield* loadKinAppConnection;
+    const rpcGroup = yield* servedWsRpcGroup;
     return HttpRouter.add(
       "GET",
       "/ws",
@@ -4131,16 +4080,12 @@ export const layer = Layer.unwrap(
           ];
         }
         const clientAnalyticsProps = readClientAnalyticsProps(request);
-        const kinLevel = readClientKinLevel(request);
-        yield* recordClientBuild(session, {
-          ...clientAnalyticsProps,
-          ...(kinLevel === undefined ? {} : { kinLevel }),
-        });
+        const kinApp = yield* connectKinApp(session, url.value, clientAnalyticsProps);
         yield* analytics.recordOwners(readClientOwners(request), "client");
         const reportProfiles = yield* serverBrowser.profileReporter;
         const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
           const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
-          yield* RpcServer.make(servedWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
+          yield* RpcServer.make(rpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
             Effect.provideService(RpcServer.Protocol, withOutputWindow(protocol)),
             Effect.provide(
               Layer.merge(
@@ -4173,16 +4118,7 @@ export const layer = Layer.unwrap(
               serverBrowser,
               reportProfiles,
               readSettingsClient(url.value),
-              {
-                client: {
-                  ...(clientAnalyticsProps.surface === undefined
-                    ? {}
-                    : { surface: clientAnalyticsProps.surface }),
-                  ...(clientAnalyticsProps.os === undefined ? {} : { os: clientAnalyticsProps.os }),
-                  ...(kinLevel === undefined ? {} : { kinLevel }),
-                },
-                requirement: kinAppRequirement,
-              },
+              kinApp,
             ).pipe(
               Layer.provideMerge(RpcSerialization.layerJson),
               // Handler-context reporters see only request defects, not server-wide defects.

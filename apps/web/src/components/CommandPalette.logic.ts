@@ -610,10 +610,8 @@ export function filterCommandPaletteGroups(
     threadSearchItems: ReadonlyArray<CommandPaletteActionItem>;
     /** Threads whose messages match, best first; threads already listed are skipped. */
     threadMessageItems?: ReadonlyArray<CommandPaletteActionItem>;
-    /** Kin work items and docs the server matched, in its order; they are not ranked again here. */
-    kinItems?: ReadonlyArray<CommandPaletteActionItem>;
-    /** Said beside Kin's heading when the server's answer was cut at its limit. */
-    kinNarrow?: string | null;
+    /** Groups ranked elsewhere, shown last as given. */
+    extraGroups?: ReadonlyArray<CommandPaletteGroup>;
     now?: number;
   },
   resolve: MessageResolver = m,
@@ -719,23 +717,14 @@ export function filterCommandPaletteGroups(
   const listed = new Set(groups.flatMap((group) => group.items.map((item) => item.value)));
   // The items arrive cut to what the palette shows; see `nextShownOrder`.
   const messageItems = (input.threadMessageItems ?? []).filter((item) => !listed.has(item.value));
-  const kinItems = input.kinItems ?? [];
-  return [
-    ...groups,
-    ...(messageItems.length === 0
-      ? []
-      : [{ value: "threads-messages", label: resolve(msg("In messages")), items: messageItems }]),
-    ...(kinItems.length === 0
-      ? []
+  const searched =
+    messageItems.length === 0
+      ? groups
       : [
-          {
-            value: "kin-search",
-            // oxlint-disable-next-line t3code/no-untranslated-copy -- Kin's copy stays English until Kin is translated
-            label: input.kinNarrow ? `Work and docs · ${input.kinNarrow}` : "Work and docs",
-            items: kinItems,
-          },
-        ]),
-  ];
+          ...groups,
+          { value: "threads-messages", label: resolve(msg("In messages")), items: messageItems },
+        ];
+  return [...searched, ...(input.extraGroups ?? [])];
 }
 
 /** Every option inside a submenu as one row, e.g. "New thread in t3code" or "Change theme: Dracula". */
