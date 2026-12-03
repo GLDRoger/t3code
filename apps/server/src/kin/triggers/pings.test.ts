@@ -28,7 +28,7 @@ import * as Repo from "../chat/KinChatRepository.ts";
 import * as Memory from "../memory/Memory.ts";
 import * as Cache from "../memory/MemoryCache.ts";
 import { authorise, fingerprint } from "../memory/sensitivity.ts";
-import * as Persistence from "../persistence/KinPersistence.ts";
+import { runKinMigrations } from "../persistence/KinMigrations.ts";
 import * as Pings from "./pings.ts";
 
 const decodePerson = Schema.decodeEffect(KinPersonId);
@@ -70,7 +70,9 @@ const head = Schema.decodeSync(MemoryItemHead)({
   trust: "owner",
   links: [],
 });
-const database = Persistence.layer.pipe(Layer.provideMerge(Sqlite.layerMemory));
+const database = Layer.effectDiscard(runKinMigrations()).pipe(
+  Layer.provideMerge(Sqlite.layerMemory),
+);
 function layer(
   profile?: { tz?: string; quiet_hours?: { from: string; to: string } },
   readHead: (
