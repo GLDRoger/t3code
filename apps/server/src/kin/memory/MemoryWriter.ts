@@ -5,7 +5,7 @@ import { toPersistenceSqlError, type PersistenceSqlError } from "../../persisten
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
-import { readFiles, readCommit, readTree, objectHash, verifyTree } from "./objects.ts";
+import { readFiles, readCommit, readTree, objectHash, commitMemoryIndex } from "./objects.ts";
 import { buildIndex } from "./buildIndex.ts";
 import { isCheckoutPath } from "./checkoutPaths.ts";
 import * as MemoryCache from "./MemoryCache.ts";
@@ -793,7 +793,11 @@ const make = Effect.gen(function* () {
     message: string,
     rulesAuthor?: string,
   ) {
-    return yield* Effect.scoped(
+    return yield* commitMemoryIndex(
+      orgId,
+      writer,
+      parent,
+      message,
       Effect.gen(function* () {
         const temporary = yield* io(orgId, fs.makeTempDirectoryScoped());
         const env = {
@@ -806,7 +810,9 @@ const make = Effect.gen(function* () {
                 GIT_AUTHOR_EMAIL: "kin-owner@localhost",
               }),
         };
-        yield* git(orgId, writer, ["read-tree", "--empty"], env);
+        const indexedGit = (args: ReadonlyArray<string>, stdin?: string) =>
+          git(orgId, writer, args, env, stdin);
+        yield* indexedGit(["read-tree", "--empty"]);
         const entries = yield* treeAt(orgId, writer, parent);
         const metadata = new Map(entries.map((entry) => [entry.relative, entry]));
         const finalFiles = new Map(parentFiles);
@@ -822,25 +828,18 @@ const make = Effect.gen(function* () {
           const blob =
             mode === "160000"
               ? bytes.toString("ascii")
-              : yield* git(orgId, writer, ["hash-object", "-w", "--no-filters", input], env);
+              : yield* indexedGit(["hash-object", "-w", "--no-filters", input]);
           expected.set(file, {
             mode,
             sha: mode === "160000" ? bytes.toString("ascii") : objectHash(bytes, parent.length),
           });
-          yield* git(
-            orgId,
-            writer,
-            ["update-index", "--add", "--cacheinfo", `${mode},${blob},${file}`],
-            env,
-          );
+          yield* indexedGit(["update-index", "--add", "--cacheinfo", `${mode},${blob},${file}`]);
         }
-        const tree = yield* git(orgId, writer, ["write-tree"], env);
-        yield* verifyTree(orgId, writer, tree, expected).pipe(
-          Effect.provideService(FileSystem.FileSystem, fs),
-          Effect.provideService(VcsProcess, vcs),
-        );
-        return yield* git(orgId, writer, ["commit-tree", tree, "-p", parent], env, message);
+        return { git: indexedGit, expected };
       }),
+    ).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(VcsProcess, vcs),
     );
   });
   const repoFor = Effect.fn("MemoryWriter.repoFor")(function* (orgId: KinOrgId) {
