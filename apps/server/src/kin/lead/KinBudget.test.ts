@@ -791,11 +791,11 @@ const planSetup = Effect.gen(function* () {
   yield* sql`INSERT INTO kin_trigger_settings VALUES (${orgId}, 'America/New_York', '09:00', '18:00', '02:00', 0, 1, '10:00', '{}')`;
   const snapshots = yield* Ref.make<ReadonlyArray<ServerProvider>>([]);
   const registry = Layer.mock(ProviderRegistry)({ getProviders: Ref.get(snapshots) });
-  const charge = Effect.fn("test.chargeLeadPlan")(function* (id: string) {
+  const charge = Effect.fn("test.chargeLeadPlan")(function* (id: string, route = planRoute) {
     const wakeupId = KinWakeupId.make(id);
     yield* sql`INSERT INTO kin_wakeups (org_id, wakeup_id, agent_id, model, started_at, status, event_ids)
       VALUES (${orgId}, ${wakeupId}, ${agentId}, 'not-the-run-model', ${planNow}, 'completed', '[]')`;
-    yield* (yield* Budget.KinBudget).charge({ orgId, wakeupId, usage, planRoute });
+    yield* (yield* Budget.KinBudget).charge({ orgId, wakeupId, usage, planRoute: route });
   });
   return {
     registry,
@@ -883,7 +883,8 @@ describe("KinBudget provider plan notices", () => {
       Effect.gen(function* () {
         const { charge, registry, set, notices } = yield* planSetup;
         const window = planReading.windows[0]!;
-        for (const [id, snapshot] of [
+        const warned: string[] = [];
+        for (const [id, snapshot, model] of [
           ["missing", planSnapshot],
           [
             "unavailable",
@@ -899,6 +900,35 @@ describe("KinBudget provider plan notices", () => {
           [
             "identity",
             { ...planSnapshot, usageLimits: planReading, auth: { status: "authenticated" } },
+          ],
+          [
+            "seat-based-credits",
+            {
+              ...planSnapshot,
+              driver: ProviderDriverKind.make("codex"),
+              usageLimits: {
+                ...planReading,
+                windows: [
+                  { ...window, id: "primary", usedPercent: 30 },
+                  { ...window, id: "individual", kind: "monthly", usedPercent: 85 },
+                ],
+              },
+            },
+          ],
+          [
+            "cursor-auto-other-models",
+            {
+              ...planSnapshot,
+              driver: ProviderDriverKind.make("cursor"),
+              usageLimits: {
+                ...planReading,
+                windows: [
+                  { ...window, id: "autoPercentUsed", kind: "monthly", usedPercent: 30 },
+                  { ...window, id: "apiPercentUsed", kind: "monthly", usedPercent: 85 },
+                ],
+              },
+            },
+            "auto",
           ],
           ...(
             [
@@ -918,9 +948,12 @@ describe("KinBudget provider plan notices", () => {
           ),
         ] as const) {
           yield* set(snapshot);
-          yield* charge(id).pipe(Effect.provide(registry));
-          assert.isEmpty(yield* notices, id);
+          yield* charge(id, { ...planRoute, model: model ?? planRoute.model }).pipe(
+            Effect.provide(registry),
+          );
+          if ((yield* notices).length > warned.length) warned.push(id);
         }
+        assert.deepStrictEqual(warned, []);
         yield* set({
           ...planSnapshot,
           usageLimits: {

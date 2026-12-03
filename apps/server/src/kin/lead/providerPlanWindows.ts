@@ -3,8 +3,10 @@ import {
   type ModelSelection,
   PROVIDER_DISPLAY_NAMES,
   type ServerProvider,
+  type ServerProviderUsageLimits,
   type ServerProviderUsageWindow,
 } from "@t3tools/contracts";
+import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
 import { windowLimitsModel } from "../../provider/claudeUsageLimits.ts";
 import { shortHash } from "../shortHash.ts";
 
@@ -14,30 +16,38 @@ const MAX_AGE = 30 * MINUTE;
 export type PlanRoute = Pick<ModelSelection, "instanceId" | "model">;
 
 const applies = (
-  driver: ServerProvider["driver"],
+  provider: ServerProvider,
+  limits: ServerProviderUsageLimits,
   window: ServerProviderUsageWindow,
   model: string,
+  now: number,
 ) => {
-  if (window.modelIds !== undefined && !window.modelIds.includes(model)) return false;
-  if (window.providerIds !== undefined && !window.providerIds.includes(model.split("/")[0] ?? ""))
-    return false;
+  if (provider.driver === "claudeAgent" && !windowLimitsModel(window, model)) return false;
 
-  switch (driver) {
-    case "claudeAgent":
-      return windowLimitsModel(window, model);
-    case "opencode":
-      return !window.id.startsWith("go_") || model.startsWith("opencode-go/");
-    case "antigravity": {
-      const bucket = window.id.match(/^(gemini|3p)-/)?.[1];
-      return bucket === "gemini"
-        ? model.startsWith("gemini-")
-        : bucket === "3p" && /^(claude|gpt)-/.test(model);
+  // Probe the admission rule for scope, not exhaustion; keep noncandidate plan rows for Codex seats.
+  const candidate = { ...window, usedPercent: 100 };
+  const windows = limits.windows.map((row) =>
+    row === window ? candidate : { ...row, usedPercent: 0 },
+  );
+  if (provider.driver === "cursor") {
+    // Auto admission needs both pools exhausted but returns the auto pool, not the fallback.
+    if (candidate.id === "autoPercentUsed") windows.unshift({ ...candidate, id: "apiPercentUsed" });
+    // The overall billing-cycle row applies on either route, though it never gates admission.
+    if (candidate.id === "totalPercentUsed") {
+      windows.unshift(
+        { ...candidate, id: "autoPercentUsed" },
+        { ...candidate, id: "apiPercentUsed" },
+      );
+      return (
+        exhaustedUsageWindow({ ...provider, usageLimits: { ...limits, windows } }, now, model) !==
+        undefined
+      );
     }
-    case "cursor":
-      return window.id !== "autoPercentUsed" || /^(auto|default|grok|composer)/.test(model);
-    default:
-      return true;
   }
+  return (
+    exhaustedUsageWindow({ ...provider, usageLimits: { ...limits, windows } }, now, model) ===
+    candidate
+  );
 };
 
 export const providerPlanReading = (
@@ -74,7 +84,7 @@ export const providerPlanReading = (
 
   const windows = limits.windows.flatMap((window) => {
     const { kind, usedPercent } = window;
-    if ((kind !== "weekly" && kind !== "monthly") || !applies(provider.driver, window, model))
+    if ((kind !== "weekly" && kind !== "monthly") || !applies(provider, limits, window, model, now))
       return [];
     const resetsAt = Date.parse(window.resetsAt ?? "");
     if (!Number.isFinite(resetsAt) || resetsAt <= now || !Number.isFinite(usedPercent)) return [];
