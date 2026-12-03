@@ -24,6 +24,7 @@ import {
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
+import { useMessages } from "gt-react-native";
 import { useState } from "react";
 import { Share, View } from "react-native";
 
@@ -253,6 +254,7 @@ function KinDeviceLinkView(props: {
   readonly onRenew: () => void;
 }) {
   const { made } = props;
+  const m = useMessages();
   const { environmentId, orgId, personId } = props.target;
   const connection = Option.getOrNull(
     useAtomValue(environmentSession.preparedConnectionValueAtom(environmentId)),
@@ -316,7 +318,7 @@ function KinDeviceLinkView(props: {
       </ListSection>
       {note === null ? null : (
         <Text textRole="footnote" className="px-4 text-warning-foreground">
-          {note}
+          {m(note)}
         </Text>
       )}
       <View className="gap-3">

@@ -68,12 +68,14 @@ import { retireLabels } from "./sensitivity.ts";
 import * as MemoryLander from "./MemoryLander.ts";
 import { MemoryPullRequests } from "./MemoryPullRequests.ts";
 import { asPersonWaits } from "../triggers/deferralGithub.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import {
   memoryWriteFailure,
   observeMemoryWrite,
   type MemoryWriteFailure,
   type MemoryWriteOperation,
 } from "./writeFailure.ts";
+import { DAY_MS } from "../durations.ts";
 
 export const RESTART_JOURNAL_LINE =
   "Avalon Flow restarted during this turn; what was noted before the restart may not have been saved.";
@@ -570,7 +572,7 @@ const make = Effect.gen(function* () {
   ) {
     const subject = wakeupSubject(ctx);
     // A day of slack for clock changes; the walk stops at older commits, so it stays short.
-    const since = Date.parse(ctx.startedAt) - 86_400_000;
+    const since = Date.parse(ctx.startedAt) - DAY_MS;
     const bound = since > 0 ? [`--since=${DateTime.formatIso(DateTime.makeUnsafe(since))}`] : [];
     const log = yield* git(orgId, writer, [
       "log",
@@ -1023,7 +1025,7 @@ const make = Effect.gen(function* () {
       change.label !== "share"
     )
       return yield* new MemoryWriteRejected({
-        reason: "Only the owner lets the team know an item",
+        reason: REFUSAL_WORDS.shareItem,
       });
     const superseded =
       change.supersedes === undefined

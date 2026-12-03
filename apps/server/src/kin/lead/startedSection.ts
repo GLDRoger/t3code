@@ -1,10 +1,10 @@
 import type { KinAgentId, KinOrgId } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { heldWork } from "./KinBudget.ts";
 import { DAY_MS } from "../durations.ts";
+import { iso } from "../dayText.ts";
 
 /**
  * What a lead started and where it stands now, read from Kin's own rows at turn time, so the
@@ -24,7 +24,6 @@ const cut = (text: string) => {
     ? chars.join("")
     : `${chars.slice(0, SUMMARY_CHARS - 1).join("")}…`;
 };
-const iso = (at: number) => DateTime.formatIso(DateTime.makeUnsafe(at));
 // A hand-off's event: queued is not picked up yet, claimed is being worked on.
 const HANDOFF_STATE: Record<string, string> = {
   queued: "not picked up yet",

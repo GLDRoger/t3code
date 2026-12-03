@@ -11,8 +11,6 @@ import {
   KinWidgetId,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -21,6 +19,7 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as Scheduler from "../../scheduling/Scheduler.ts";
+import { shortHash } from "../shortHash.ts";
 import { KinChatService } from "../chat/KinChatService.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { HOUR_MS } from "../durations.ts";
@@ -63,6 +62,7 @@ import {
   grantNow,
   limitNow,
 } from "./rules.ts";
+import { iso } from "../dayText.ts";
 
 /*
  * Kin's suggestions to the owner: the rules (`rules.ts`) over its own rows, at most one card a
@@ -237,7 +237,7 @@ export const tick = Effect.fn("KinRecommend.tick")(function* (orgId: KinOrgId, a
       (item.dueAt === undefined || DateTime.toEpochMillis(item.dueAt) > todayEnds),
   ).length;
   if (open.counts.needsYou - nonPressingTasks > NEEDS_YOU_BUSY) return skipped("busy");
-  const recId = `rec-${NodeCrypto.createHash("sha256").update(`${best.rule}\0${best.subject}\0${day}`).digest("hex").slice(0, 32)}`;
+  const recId = `rec-${shortHash(`${best.rule}\0${best.subject}\0${day}`, 32)}`;
   const plans = (["do", "not_now"] as const).map(
     (answer) =>
       ({
@@ -298,8 +298,6 @@ export const tick = Effect.fn("KinRecommend.tick")(function* (orgId: KinOrgId, a
     }),
   );
 });
-
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 /** One Settings row: what Kin noticed, what came of it, and its one button. */
 const rowOf = Effect.fn("KinRecommend.rowOf")(function* (ctx: RuleContext, row: StoredRow) {

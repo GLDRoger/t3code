@@ -1,26 +1,36 @@
-/** A photo again as a JPEG at `quality`, its long edge at most `maxEdge`; null keeps every pixel. */
+import { readImageColorSpace } from "../lib/imageCanvas";
+import {
+  canRecompress,
+  encodeWithinBudget,
+  fileNameForMimeType,
+  MAX_COMPRESSIBLE_SOURCE_BYTES,
+} from "../lib/imageCompression";
+
+export function kinReencodedPhotoFile(file: File, blob: Blob): File {
+  return new File([blob], fileNameForMimeType(file.name || "image", blob.type), {
+    type: blob.type,
+    lastModified: file.lastModified,
+  });
+}
+
 export async function kinPhotoReencode(
   file: File,
   quality: number,
   maxEdge: number | null,
 ): Promise<File | null> {
-  if (typeof createImageBitmap !== "function" || typeof OffscreenCanvas !== "function") return null;
+  if (!canRecompress() || file.size > MAX_COMPRESSIBLE_SOURCE_BYTES) return null;
   let bitmap: ImageBitmap | undefined;
   try {
     bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
-    const longest = Math.max(bitmap.width, bitmap.height);
-    const scale = maxEdge === null || longest <= maxEdge ? 1 : maxEdge / longest;
-    const canvas = new OffscreenCanvas(
-      Math.max(1, Math.round(bitmap.width * scale)),
-      Math.max(1, Math.round(bitmap.height * scale)),
+    const encoded = await encodeWithinBudget(
+      bitmap,
+      await readImageColorSpace(file),
+      maxEdge ?? Infinity,
+      Infinity,
+      "image/jpeg",
+      { quality },
     );
-    const context = canvas.getContext("2d");
-    if (context === null) return null;
-    context.imageSmoothingQuality = "high";
-    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-    const blob = await canvas.convertToBlob({ type: "image/jpeg", quality });
-    const base = (file.name || "image").replace(/\.[^.]+$/, "");
-    return new File([blob], `${base}.jpg`, { type: "image/jpeg", lastModified: file.lastModified });
+    return encoded && kinReencodedPhotoFile(file, encoded.blob);
   } catch {
     return null;
   } finally {

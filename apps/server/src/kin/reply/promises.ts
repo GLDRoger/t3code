@@ -1,7 +1,7 @@
 import type { KinAgentId, KinChatId, KinOrgId } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
+import { iso } from "../dayText.ts";
 
 /** The message id prefix of a relay a wake-up made (`KinHandoff.relay`). */
 export const relayPrefix = (wakeupId: string) => `kin-relay:${wakeupId}:`;
@@ -23,7 +23,6 @@ const sentenceAt = (text: string, start: number, length: number) => {
   const to = text.slice(start + length).search(/[.!?\n]/);
   return text.slice(from + 1, to < 0 ? undefined : start + length + to);
 };
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 /**
  * Who a reply said it would tell, ask or pass something to, when nothing in the turn did: no relay,

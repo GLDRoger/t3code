@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- RS256 signing and the service-account key file.
+// @effect-diagnostics nodeBuiltinImport:off -- The service-account key file.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 
@@ -13,8 +13,10 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
+import { signJwt } from "../signJwt.ts";
+import { retryPushOnce } from "./retryPushOnce.ts";
+
 export const FCM_TOKEN_URL = "https://oauth2.googleapis.com/token";
-export const FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging";
 const FCM_ORIGIN = "https://fcm.googleapis.com";
 // Google's access tokens last an hour; one is renewed this long before it ends.
 const ASSERTION_TTL_S = 60 * 60;
@@ -44,24 +46,6 @@ export class KinFcmTransport extends Context.Service<
     readonly send: (push: KinFcmPush) => Effect.Effect<KinFcmResult>;
   }
 >()("t3/kin/push/Fcm/KinFcmTransport") {}
-
-const base64Url = (value: string | Buffer) => Buffer.from(value).toString("base64url");
-
-/** The signed JWT Google exchanges for an access token (OAuth 2.0 for service accounts). */
-const fcmAssertion = (credentials: KinFcmCredentials, nowMs: number) => {
-  const iat = Math.floor(nowMs / 1000);
-  const signingInput = `${base64Url(JSON.stringify({ alg: "RS256", typ: "JWT" }))}.${base64Url(
-    JSON.stringify({
-      iss: credentials.clientEmail,
-      scope: FCM_SCOPE,
-      aud: FCM_TOKEN_URL,
-      iat,
-      exp: iat + ASSERTION_TTL_S,
-    }),
-  )}`;
-  const signature = NodeCrypto.sign("sha256", Buffer.from(signingInput), credentials.key);
-  return `${signingInput}.${base64Url(signature)}`;
-};
 
 const ServiceAccount = Schema.Struct({
   type: Schema.Literal("service_account"),
@@ -120,8 +104,6 @@ const fcmReason = (body: unknown) => {
 };
 
 const unreachable: KinFcmResult = { status: 0, reason: "transport" };
-// No answer, or Google's own trouble: worth one more try.
-const RETRY_STATUSES = new Set([0, 500, 503]);
 
 export const makeFcmTransport = Effect.fn("KinFcm.makeTransport")(function* (
   credentials: KinFcmCredentials,
@@ -144,11 +126,19 @@ export const makeFcmTransport = Effect.fn("KinFcm.makeTransport")(function* (
 
   const exchange = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
+    const iat = Math.floor(now / 1000);
+    const claims = {
+      iss: credentials.clientEmail,
+      scope: "https://www.googleapis.com/auth/firebase.messaging",
+      aud: FCM_TOKEN_URL,
+      iat,
+      exp: iat + ASSERTION_TTL_S,
+    };
     const answer = yield* post(
       HttpClientRequest.post(FCM_TOKEN_URL).pipe(
         HttpClientRequest.bodyUrlParams({
           grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
-          assertion: fcmAssertion(credentials, now),
+          assertion: signJwt({ alg: "RS256", key: credentials.key }, claims),
         }),
       ),
     ).pipe(Effect.option);
@@ -204,18 +194,18 @@ export const makeFcmTransport = Effect.fn("KinFcm.makeTransport")(function* (
 
   return KinFcmTransport.of({
     status: "ready",
-    // At most one retry per push, and one renewal of a token Google stopped taking.
     send: Effect.fn("KinFcmTransport.send")(function* (push: KinFcmPush) {
       const token = yield* accessToken;
       if (token === undefined) return { status: 0, reason: "auth" };
-      const result = yield* attempt(push, token);
-      if (RETRY_STATUSES.has(result.status)) return yield* attempt(push, token);
-      if (result.status === 401) {
-        if (access?.value === token) access = undefined;
-        const renewed = yield* accessToken;
-        if (renewed !== undefined) return yield* attempt(push, renewed);
-      }
-      return result;
+      return yield* retryPushOnce(
+        attempt(push, token),
+        Effect.fnUntraced(function* (result: KinFcmResult) {
+          if (result.status !== 401) return result;
+          if (access?.value === token) access = undefined;
+          const renewed = yield* accessToken;
+          return renewed === undefined ? result : yield* attempt(push, renewed);
+        }),
+      );
     }),
   });
 });

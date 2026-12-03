@@ -1,4 +1,5 @@
 import type { NavigationState, PartialState } from "@react-navigation/native";
+import { inspectKinJoinLink, type KinJoinLinkRead } from "@t3tools/shared/kinJoinLink";
 
 /**
  * The Expo dev client launches the app via
@@ -6,9 +7,22 @@ import type { NavigationState, PartialState } from "@react-navigation/native";
  * the launcher, not app navigation. Without this filter it falls through
  * to the NotFound wildcard route on every dev launch.
  */
-export function shouldHandleAppLink(url: string, cloudConfigured: boolean): boolean {
+export function shouldHandleAppLink(
+  url: string,
+  cloudConfigured: boolean,
+  onJoinRefused?: (problem: Exclude<KinJoinLinkRead["_tag"], "Link">) => void,
+): boolean {
   // Only the route: a thread link's ?prompt= may mention either lifecycle URL.
   const route = url.split(/[?#]/)[0] ?? "";
+  if (
+    /^[a-z][\w+.-]*:\/\/+kin\/join\/*$/i.test(route) ||
+    /^(?:https?:\/\/[^/]+|exps?:\/\/[^/]+\/--)\/kin\/join\/*$/i.test(route)
+  ) {
+    const read = inspectKinJoinLink(url, { exact: true });
+    if (read._tag === "Link") return true;
+    onJoinRefused?.(read._tag);
+    return false;
+  }
   return (
     !route.includes("://expo-development-client") &&
     !route.includes("://expo-sharing") &&

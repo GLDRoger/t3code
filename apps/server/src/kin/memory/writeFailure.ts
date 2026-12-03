@@ -2,6 +2,7 @@ import type { KinOrgId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import {
   QUOTE_MISSING,
   QUOTE_NO_WORDS,
@@ -131,7 +132,7 @@ const rejectionReasons: Readonly<Record<string, MemoryWriteFailure>> = {
   "Kind does not match path": "wrong-folder",
   "Cannot overwrite malformed recorded item": "unreadable-existing-note",
   "Cannot change recorded item kind": "note-type-changed",
-  "Only the owner lets the team know an item": "share-owner-only",
+  [REFUSAL_WORDS.shareItem]: "share-owner-only",
   "Supersession requires the same source and kind": "different-source-or-type",
   "besides names only open items of the same kind that share a link with it": "unrelated-notes",
   "Cannot replace a different item": "different-item",

@@ -1,5 +1,6 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
 import * as NodeCrypto from "node:crypto";
+import { cutText } from "../text.ts";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import {
   KIN_RECORDS_PAGE_CAP,
@@ -40,6 +41,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { isSqlError } from "effect/sql/SqlError";
 
 import { KinRefreshObserver, KinWorkRefresh } from "../chat/KinRefreshHub.ts";
+import { shortHash } from "../shortHash.ts";
 import type { ClosedSubject } from "../open/closeSubject.ts";
 import { hashedEventId } from "../lead/eventIds.ts";
 import { KinEventQueue } from "../lead/KinEventQueue.ts";
@@ -628,9 +630,7 @@ const conflict = (key: string, rev: number) =>
 export const requestHashOf = ({ clientRequestId: _, ...request }: { clientRequestId: string }) =>
   NodeCrypto.createHash("sha256").update(stableStringify(request)).digest("hex");
 const recordIdFor = (orgId: string, originKey: string) =>
-  KinRecordId.make(
-    `rec_${NodeCrypto.createHash("sha256").update(`${orgId.length}:${orgId}${originKey}`).digest("hex").slice(0, 24)}`,
-  );
+  KinRecordId.make(`rec_${shortHash(`${orgId.length}:${orgId}${originKey}`, 24)}`);
 const shown = (value: string | number | boolean | null | undefined) =>
   value === null || value === undefined ? null : String(value);
 const shownPrincipal = (who: KinWorkPrincipal | null | undefined) =>
@@ -804,7 +804,7 @@ export const clientsPinned = (sql: SqlClient.SqlClient, orgId: KinOrgId) =>
   );
 
 export const paymentIdFor = (orgId: string, originKey: string) =>
-  `pay_${NodeCrypto.createHash("sha256").update(`${orgId.length}:${orgId}${originKey}`).digest("hex").slice(0, 20)}`;
+  `pay_${shortHash(`${orgId.length}:${orgId}${originKey}`, 20)}`;
 
 /** What a write may set on a list: its states, kinds, fields, and an amount, date or repeat. */
 const dealsOnly = new KinChatError({
@@ -1628,7 +1628,7 @@ const make = Effect.gen(function* () {
                       (name === "due" ? row.dueAllDay : row.dateAllDay) === 1 ? "date" : "dateTime",
                       { zone, locale: KIN_TEXT_LOCALE },
                     )
-                  : `"${to.length > 120 ? `${to.slice(0, 119)}…` : to}"`;
+                  : `"${cutText(to, 120)}"`;
       const did =
         value === undefined
           ? `changed ${label} (value not shown)`
@@ -4501,7 +4501,7 @@ const make = Effect.gen(function* () {
           commentSeq,
           now,
           "commented",
-          note.length > 280 ? `${note.slice(0, 279)}…` : note,
+          cutText(note, 280),
         ).pipe(
           // A teammate whose agent this no longer is still comments; the agent just isn't woken.
           Effect.catchTags({ KinChatError: () => Effect.succeed(false) }),

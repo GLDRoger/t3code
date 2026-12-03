@@ -1,5 +1,6 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- standingKey is a pure synchronous hash.
 import * as NodeCrypto from "node:crypto";
+import { cutText } from "../text.ts";
 import {
   KIN_COMPANY_CHAT_TEAM_ID,
   KIN_TEAM_ROOM_TEAM_ID,
@@ -667,9 +668,7 @@ export class KinLeadPrompt extends Context.Service<
             // Raised only for the owner's yes/no on the lead's latest message or a 👎 on any, or
             // for a changed answer on the message a reaction last woke the lead for.
             const yes = reactionAnswer(event.emoji) === "yes";
-            const excerpt = encoded(
-              body.length <= REACTED_EXCERPT ? body : `${body.slice(0, REACTED_EXCERPT)}…`,
-            );
+            const excerpt = encoded(cutText(body, REACTED_EXCERPT, { mark: () => "…" }));
             const changed =
               event.withdrawn === true
                 ? `from ${event.emoji} to no reaction`
@@ -4169,9 +4168,7 @@ const attachedNames = (message: KinMessage) =>
     ? {}
     : {
         attachments: message.attachments.map((attachment) =>
-          attachment.name.length <= ATTACHED_NAME_LIMIT
-            ? attachment.name
-            : `${attachment.name.slice(0, ATTACHED_NAME_LIMIT)}…`,
+          cutText(attachment.name, ATTACHED_NAME_LIMIT, { mark: () => "…" }),
         ),
       };
 

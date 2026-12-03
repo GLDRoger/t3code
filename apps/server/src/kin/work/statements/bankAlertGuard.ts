@@ -1,5 +1,6 @@
 import { isKinCurrency, parseKinMoney } from "@t3tools/contracts";
 
+import { oneLine as tidy } from "../../text.ts";
 import { DAY_MS } from "../../durations.ts";
 import type { AlertProposal } from "./BankAlertReader.ts";
 import type { BankAlert } from "./bankAlerts.ts";
@@ -36,7 +37,6 @@ const minorOf = (printed: string, currency: string) => {
   return "money" in result ? result.money.minor : undefined;
 };
 
-const tidy = (text: string) => text.replace(/\s+/g, " ").trim();
 const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 const wayOf = (block: string) => {

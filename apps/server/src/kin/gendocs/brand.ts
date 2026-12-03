@@ -1,3 +1,4 @@
+import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous content hash; Digest would add a service to every caller.
 import * as NodeCrypto from "node:crypto";
 import * as NodeZlib from "node:zlib";
@@ -25,14 +26,11 @@ const LOGO_CAPS = { bytes: 10 * 1024 * 1024, side: 12_000 } as const;
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 
 type Sniffed = { readonly mimeType: KinCompanyLogo["mimeType"]; readonly extension: string };
-const startsWith = (bytes: Uint8Array, prefix: ReadonlyArray<number>) =>
-  prefix.every((byte, index) => bytes[index] === byte);
-const PNG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-
 /** What the bytes are, of the logo types; a declared type is the sender's word, not this. */
 export const sniffImage = (bytes: Uint8Array): Sniffed | undefined => {
-  if (startsWith(bytes, PNG)) return { mimeType: "image/png", extension: "png" };
-  if (startsWith(bytes, [0xff, 0xd8, 0xff])) return { mimeType: "image/jpeg", extension: "jpg" };
+  const mimeType = imageMimeTypeFromBytes(bytes);
+  if (mimeType === "image/png") return { mimeType, extension: "png" };
+  if (mimeType === "image/jpeg") return { mimeType, extension: "jpg" };
   const head = new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(0, 4096));
   return /^(?:﻿)?\s*(?:<\?xml[^>]*>\s*)?(?:<!--[\s\S]*?-->\s*)*<svg[\s>]/i.test(head)
     ? { mimeType: "image/svg+xml", extension: "svg" }

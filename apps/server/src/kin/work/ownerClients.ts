@@ -83,6 +83,7 @@ import {
   viewerOfPeople,
   type KinViewer,
 } from "./teamView.ts";
+import { lookaheadPage } from "./page.ts";
 import * as Touches from "./touches.ts";
 
 /**
@@ -441,11 +442,8 @@ export const history = Effect.fn("KinWork.history")(function* (
       KIN_OWNER_LEVEL,
     ),
   );
-  const page = items.slice(0, limit);
-  const last = page.at(-1);
   return {
-    items: page,
-    nextCursor: items.length > limit && last !== undefined ? `s:${last.seq}` : null,
+    ...lookaheadPage(items, limit, (last) => (last === undefined ? null : `s:${last.seq}`)),
     seq: (yield* asOf(input.orgId, KIN_OWNER_LEVEL)).seq,
   };
 });
@@ -491,11 +489,8 @@ const memberHistory = Effect.fn("KinWork.crm.memberHistory")(function* (
     more = items.length > limit;
     before = items.at(-1)?.seq ?? before;
   }
-  const page = kept.slice(0, limit);
-  const last = page.at(-1);
   return {
-    items: page,
-    nextCursor: kept.length > limit && last !== undefined ? `s:${last.seq}` : null,
+    ...lookaheadPage(kept, limit, (last) => (last === undefined ? null : `s:${last.seq}`)),
     seq: (yield* asOf(input.orgId, viewer)).seq,
   };
 });
@@ -838,25 +833,18 @@ export const createParty = Effect.fn("KinWork.createParty")(function* (
         return yield* stillSeen(person, yield* create, input.name);
       });
   const { contact } = input;
-  const row =
-    contact === undefined
-      ? viewer.teammate
-        ? yield* asViewer(viewer, made.pipe(workFailure))
-        : yield* (yield* SqlClient.SqlClient).withTransaction(made).pipe(workFailure)
-      : yield* (yield* SqlClient.SqlClient)
-          .withTransaction(
-            Effect.gen(function* () {
-              const party = yield* made;
-              yield* contactIn(viewer, {
-                orgId: input.orgId,
-                party: party.key,
-                ...contact,
-                clientRequestId: input.clientRequestId,
-              });
-              return party;
-            }),
-          )
-          .pipe(workFailure);
+  const write = Effect.gen(function* () {
+    const party = yield* made;
+    if (contact !== undefined)
+      yield* contactIn(viewer, {
+        orgId: input.orgId,
+        party: party.key,
+        ...contact,
+        clientRequestId: input.clientRequestId,
+      });
+    return party;
+  });
+  const row = yield* asViewer(viewer, write);
   return viewer.teammate ? yield* memberOut(row, person) : yield* partyOut(row);
 });
 
@@ -898,6 +886,24 @@ export const updateParty = Effect.fn("KinWork.updateParty")(function* (
   const { person } = viewer;
   const fields = { ...defined(partyFields(input)), ...defined(tagged(input)) };
   const write = Effect.gen(function* () {
+    if (viewer.teammate) {
+      yield* memberParty(person.personId, input.orgId, { key: input.key }, true);
+      if (
+        defines(input, [
+          "terms",
+          "address",
+          "gstin",
+          "taxNumber",
+          "accountsForTax",
+          "placeOfSupply",
+          "sensitive",
+          "active",
+          "owner",
+        ]) ||
+        input.kind === "vendor"
+      )
+        return yield* MEMBER_FIELDS;
+    }
     const before = yield* inList(input.orgId, input.key, "clients");
     const beforeFields = parseFields(before.fieldsJson);
     if (!viewer.teammate) yield* checkPartyTax(input, beforeFields);
@@ -927,33 +933,8 @@ export const updateParty = Effect.fn("KinWork.updateParty")(function* (
     if (reprice !== undefined) yield* reprice(ownerWriter(person));
     return row;
   });
-  if (!viewer.teammate) {
-    const sql = yield* SqlClient.SqlClient;
-    return yield* partyOut(yield* sql.withTransaction(write).pipe(workFailure));
-  }
-  const row = yield* asViewer(
-    viewer,
-    Effect.gen(function* () {
-      yield* memberParty(person.personId, input.orgId, { key: input.key }, true);
-      if (
-        defines(input, [
-          "terms",
-          "address",
-          "gstin",
-          "taxNumber",
-          "accountsForTax",
-          "placeOfSupply",
-          "sensitive",
-          "active",
-          "owner",
-        ]) ||
-        input.kind === "vendor"
-      )
-        return yield* MEMBER_FIELDS;
-      return yield* write;
-    }).pipe(workFailure),
-  );
-  return yield* memberOut(row, person);
+  const row = yield* asViewer(viewer, write);
+  return viewer.teammate ? yield* memberOut(row, person) : yield* partyOut(row);
 });
 
 /** The stored category a change asks for: `kind` first, and `prospect` within a client. */
@@ -1030,6 +1011,11 @@ export const updateContact = Effect.fn("KinWork.updateContact")(function* (
   const { person } = viewer;
   const fields = fieldsOf(detailsOf(input));
   const write = Effect.gen(function* () {
+    if (viewer.teammate)
+      yield* memberChangesContact(input.orgId, person.personId, input.key, {
+        ownersFields: input.sensitive !== undefined || input.party !== undefined,
+      });
+
     const partyId =
       input.party === undefined
         ? undefined
@@ -1048,17 +1034,7 @@ export const updateContact = Effect.fn("KinWork.updateContact")(function* (
       viewer.teammate,
     );
   });
-  if (!viewer.teammate) return Crm.toContact(yield* write);
-  const row = yield* asViewer(
-    viewer,
-    Effect.gen(function* () {
-      yield* memberChangesContact(input.orgId, person.personId, input.key, {
-        ownersFields: input.sensitive !== undefined || input.party !== undefined,
-      });
-      return yield* write;
-    }),
-  );
-  return Crm.toContact(row);
+  return Crm.toContact(yield* asViewer(viewer, write));
 });
 
 const targetOf = Effect.fn("KinWork.crm.target")(function* (
@@ -1227,47 +1203,45 @@ export const logTouch = Effect.fn("KinWork.logTouch")(function* (
   const viewer = yield* viewerOf(people, input.orgId);
   const { person } = viewer;
   const records = yield* KinRecords;
-  const sql = yield* SqlClient.SqlClient;
   const now = yield* Clock.currentTimeMillis;
   const at = input.at === undefined ? now : calendarTimeMillis(input.at);
   // A member's requests have their own keys, so a retry never finds someone else's.
   const origin = viewer.teammate ? `member:${person.personId}:touch` : "owner:touch";
-  const { touch, partyId } = yield* sql
-    .withTransaction(
-      Effect.gen(function* () {
-        const party = viewer.teammate
-          ? yield* memberParty(person.personId, input.orgId, { key: input.party }, false)
-          : yield* inList(input.orgId, input.party, "clients");
-        const logged = yield* Touches.logTouch(input.orgId, {
+  const { touch, partyId } = yield* asViewer(
+    viewer,
+    Effect.gen(function* () {
+      const party = viewer.teammate
+        ? yield* memberParty(person.personId, input.orgId, { key: input.party }, false)
+        : yield* inList(input.orgId, input.party, "clients");
+      const logged = yield* Touches.logTouch(input.orgId, {
+        partyId: party.recordId,
+        kind: input.kind,
+        at,
+        note: input.note ?? "",
+        personId: person.personId,
+        by: { kind: "person", id: person.personId },
+        originKey: `${origin}:${input.clientRequestId}`,
+        now,
+      });
+      const { next } = input;
+      if (next !== undefined)
+        yield* records.create(input.orgId, writerOf(viewer), {
+          originKey: `${origin}-next:${input.clientRequestId}`,
+          requestHash: requestHashOf({ clientRequestId: input.clientRequestId, ...next }),
+          title: next.title,
+          owner: me(person),
+          category: "task",
+          side: "ours",
           partyId: party.recordId,
-          kind: input.kind,
-          at,
-          note: input.note ?? "",
-          personId: person.personId,
-          by: { kind: "person", id: person.personId },
-          originKey: `${origin}:${input.clientRequestId}`,
-          now,
+          dueAt:
+            next.dueAt === undefined
+              ? null
+              : yield* dueMillis(input.orgId, next.dueAt, next.dueAllDay),
+          dueAllDay: next.dueAt !== undefined && next.dueAllDay === true,
         });
-        const { next } = input;
-        if (next !== undefined)
-          yield* records.create(input.orgId, writerOf(viewer), {
-            originKey: `${origin}-next:${input.clientRequestId}`,
-            requestHash: requestHashOf({ clientRequestId: input.clientRequestId, ...next }),
-            title: next.title,
-            owner: me(person),
-            category: "task",
-            side: "ours",
-            partyId: party.recordId,
-            dueAt:
-              next.dueAt === undefined
-                ? null
-                : yield* dueMillis(input.orgId, next.dueAt, next.dueAllDay),
-            dueAllDay: next.dueAt !== undefined && next.dueAllDay === true,
-          });
-        return { touch: logged, partyId: party.recordId };
-      }),
-    )
-    .pipe(workFailure);
+      return { touch: logged, partyId: party.recordId };
+    }),
+  );
   yield* records.announce(input.orgId, [partyId]);
   return touch;
 });

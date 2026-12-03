@@ -8,6 +8,7 @@ import { KinDesktopAlerts } from "./KinDesktopAlerts";
 import { hasDesktopWindowChrome } from "./kinDesktopWindow";
 import { KinAgentPageHost } from "./KinAgentPage";
 import { KinChatList } from "./KinChatList";
+import { KinConnectServer } from "./KinConnectServer";
 import { KinGroupDialogHost } from "./KinGroupDialog";
 import { KinLeadDialogHost } from "./KinLeadDialog";
 import { KinNewLeadButton } from "./KinNewLeadButton";
@@ -58,7 +59,8 @@ const noChat = (
  * a wide one already shows it in the sidebar, so the page shows what needs you.
  */
 export function KinNoChat() {
-  const target = kinNewLeadTarget(useKinHost());
+  const host = useKinHost();
+  const target = kinNewLeadTarget(host);
   return (
     <>
       <WorkspacePageHeader electron={hasDesktopWindowChrome}>
@@ -79,7 +81,9 @@ export function KinNoChat() {
         <KinChatList />
       </nav>
       <div className="hidden min-h-0 flex-1 overflow-y-auto md:flex">
-        {target === null ? (
+        {host._tag === "none" ? (
+          <KinConnectServer />
+        ) : target === null ? (
           noChat
         ) : (
           <KinToday environmentId={target.environmentId} orgId={target.orgId} fallback={noChat} />

@@ -3601,6 +3601,7 @@ it.effect("a fee saved by hand closes its Use-it card; a late tap changes nothin
     const fee = "Net 30, 1.5% late fee";
     const address = "Invented 9 Dock Lane";
     const decode = Schema.decodeUnknownEffect(KinChoiceCardState);
+    const longTerms = "x".repeat(558) + "word";
     for (const sample of [
       {
         label: "Juniper Cold Chain",
@@ -3613,6 +3614,12 @@ it.effect("a fee saved by hand closes its Use-it card; a late tap changes nothin
         partial: false,
         saved: "Net 45",
         outcome: "Changed by hand since: Terms is now Net 45.",
+      },
+      {
+        label: "Invented Long Terms",
+        partial: false,
+        saved: `${longTerms} and more terms`,
+        outcome: `Changed by hand since: Terms is now ${longTerms}…`,
       },
       {
         label: "Invented Tidewater",

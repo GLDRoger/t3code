@@ -11,7 +11,6 @@ import {
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -36,6 +35,7 @@ import {
 import { memoryDateMillis } from "../memory/frontMatter.ts";
 import { KIN_OWNER_LEVEL, listNumberSeenBy, seenBy } from "../work/teamView.ts";
 import type { WatchReader } from "./readRpcs.ts";
+import { iso } from "../dayText.ts";
 
 export class KinFollowUpItems extends Context.Service<
   KinFollowUpItems,
@@ -71,7 +71,6 @@ export const rememberSnapshots = Layer.effect(
 
 const activeStates = ["armed", "heads_up", "asked", "grace", "snoozed"];
 const decodeCard = Schema.decodeUnknownOption(Schema.fromJsonString(KinDeferralCard));
-const iso = (at: number) => DateTime.formatIso(DateTime.makeUnsafe(at));
 
 const recordReferences = (head: MemoryItemHead) => {
   // Deferrals.sectionOff returns a boolean; the list also needs the matching section.

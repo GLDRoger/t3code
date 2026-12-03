@@ -28,7 +28,7 @@ import { SecretProviderId, SecretProviderSlug } from "./secretReference.ts";
 import { containsSecretReference, SettingsSecretValue } from "./settingsSecretValue.ts";
 import { EnvironmentMachineKind, ThreadEnvMode, WorktreeSubmodules } from "./environment.ts";
 import { KeybindingShortcut } from "./keybindings.ts";
-import { KinSessionCompactAtTokens } from "./kinSessionSettings.ts";
+import { kinServerSettingsFields, kinServerSettingsPatchFields } from "./kinSessionSettings.ts";
 import {
   CustomModelSetting,
   DEFAULT_TEXT_GENERATION_MODEL,
@@ -1444,12 +1444,7 @@ export const CloudSpeechCredentials = Schema.Struct({
   openrouter: CloudSpeechCredential,
 });
 
-// Change the built-in model for Kin background checks here.
-export const DEFAULT_KIN_BACKGROUND_MODEL_SELECTION: ModelSelection = {
-  instanceId: ProviderInstanceId.make("claudeAgent"),
-  model: "claude-haiku-5-5",
-  options: [{ id: "effort", value: "medium" }],
-};
+export { DEFAULT_KIN_BACKGROUND_MODEL_SELECTION } from "./kinSessionSettings.ts";
 
 export const ServerSettings = Schema.Struct({
   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
@@ -1465,23 +1460,7 @@ export const ServerSettings = Schema.Struct({
   worktreesDirectory: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   /** macOS only, Labs beta: clone new worktrees from a cached checkout instead of writing every file. */
   fastWorktreeCheckout: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
-  /** Kin, experimental: agents may also run on Codex models, confined to their tools in every chat. */
-  kinNonClaudeAgents: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
-  kinTriggerSendOnly: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
-  /** Kin: a turn's progress updates leave the chat once its reply is posted; nothing is deleted. */
-  kinClearUpdatesAfterReply: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
-  kinInstructionPlacement: Schema.Literals(["first_block", "system"]).pipe(
-    Schema.withDecodingDefault(Effect.succeed("first_block" as const)),
-  ),
-  kinSessionCarry: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
-  // Host-local: only the host's own settings file sets these; no client patch carries them.
-  // On: live captures showed every copy reading its parent's whole cached prefix.
-  kinSessionFork: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
-  kinForkShortCache: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
-  kinSessionUpkeep: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
-  kinSessionCompactAtTokens: KinSessionCompactAtTokens.pipe(
-    Schema.withDecodingDefault(Effect.succeed(500_000)),
-  ),
+  ...kinServerSettingsFields,
   /** Server-maintained history keeps old worktrees eligible for cleanup and review diffs. */
   previousWorktreesDirectories: Schema.Array(TrimmedString).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
@@ -1982,13 +1961,7 @@ export const ServerSettingsPatch = Schema.Struct({
   ),
   worktreesDirectory: Schema.optionalKey(TrimmedString),
   fastWorktreeCheckout: Schema.optionalKey(Schema.Boolean),
-  kinNonClaudeAgents: Schema.optionalKey(Schema.Boolean),
-  kinTriggerSendOnly: Schema.optionalKey(Schema.Boolean),
-  kinClearUpdatesAfterReply: Schema.optionalKey(Schema.Boolean),
-  kinInstructionPlacement: Schema.optionalKey(Schema.Literals(["first_block", "system"])),
-  kinSessionCarry: Schema.optionalKey(Schema.Boolean),
-  kinSessionUpkeep: Schema.optionalKey(Schema.Boolean),
-  kinSessionCompactAtTokens: Schema.optionalKey(KinSessionCompactAtTokens),
+  ...kinServerSettingsPatchFields,
   responseStreamingMode: Schema.optionalKey(ResponseStreamingMode),
   agentFeedback: Schema.optionalKey(Schema.Struct({ mode: AgentFeedbackMode })),
   enableProviderUpdateChecks: Schema.optionalKey(Schema.Boolean),

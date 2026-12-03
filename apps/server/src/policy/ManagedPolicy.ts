@@ -6,11 +6,7 @@
  */
 import * as NodeModule from "node:module";
 
-import {
-  KIN_HOST_POLICY,
-  ManagedPolicyDocument,
-  type ManagedPolicySummary,
-} from "@t3tools/contracts";
+import { ManagedPolicyDocument, type ManagedPolicySummary } from "@t3tools/contracts";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -30,7 +26,7 @@ import {
 } from "@t3tools/shared/managedPolicyFile";
 
 import { telemetryChannel } from "../config.ts";
-import * as KinEnabled from "../kin/KinEnabled.ts";
+import { loadPolicyFloor, policyFloor, policyFloorLayer } from "./hostPolicyFloor.ts";
 import * as ManagedLimits from "./managedLimits.ts";
 import * as ManagedProviders from "./managedProviders.ts";
 import * as ManagedSettings from "./managedSettings.ts";
@@ -51,7 +47,6 @@ export class ManagedPolicy extends Context.Service<
 
 type LimitsSummary = NonNullable<ManagedPolicySummary["limits"]>;
 
-const kinPolicySource = "Avalon Flow's built-in policy";
 const encodeDocumentJson = Schema.encodeEffect(Schema.fromJsonString(ManagedPolicyDocument));
 
 /** What `t3 policy show` compares to tell whether a running server loaded the effective policy. */
@@ -65,7 +60,7 @@ export const loadedPolicy = Effect.fn("ManagedPolicy.loadedPolicy")(function* (
     new TextEncoder().encode(json),
   );
   return {
-    source: policy.hasInstalledPolicy ? policy.path : kinPolicySource,
+    source: policy.hasInstalledPolicy ? policy.path : policyFloor.summarySource,
     organization: policy.document.organization,
     fingerprint: Hex.encode(digest).slice(0, 12),
   };
@@ -86,9 +81,9 @@ export function deniedBy(
 export const fromDocument = Effect.fn("ManagedPolicy.fromDocument")(function* (
   path: string,
   installed: ManagedPolicyDocument | undefined,
-  kinEnabled = false,
+  floor?: typeof policyFloor.apply,
 ) {
-  const document = kinEnabled ? withKinPolicy(installed) : installed;
+  const document = floor === undefined ? installed : floor(installed);
   if (document === undefined) {
     return ManagedPolicy.of({
       path,
@@ -100,8 +95,8 @@ export const fromDocument = Effect.fn("ManagedPolicy.fromDocument")(function* (
     });
   }
   const maxRuntimeMode = document.limits?.maxRuntimeMode;
-  // Reject malformed installed settings even when Kin's floor would replace them.
-  if (kinEnabled && installed?.settings !== undefined) {
+  // Reject malformed installed settings even when the floor would replace them.
+  if (floor !== undefined && installed?.settings !== undefined) {
     const fileSettings = ManagedSettings.makeManagedSettings(installed.settings, maxRuntimeMode);
     if (fileSettings._tag === "Invalid") {
       return yield* new ManagedPolicyFileError({ path, reason: fileSettings.reason });
@@ -141,19 +136,6 @@ export const fromDocument = Effect.fn("ManagedPolicy.fromDocument")(function* (
     },
   });
 });
-
-function withKinPolicy(installed: ManagedPolicyDocument | undefined): ManagedPolicyDocument {
-  if (installed === undefined) return KIN_HOST_POLICY;
-  return {
-    ...installed,
-    settings: { ...installed.settings, ...KIN_HOST_POLICY.settings },
-    limits: {
-      ...installed.limits,
-      ...KIN_HOST_POLICY.limits,
-      updates: { ...installed.limits?.updates, ...KIN_HOST_POLICY.limits.updates },
-    },
-  };
-}
 
 // Copies only what clients may see; other limits can carry values that stay on the server.
 function summarizeLimits(
@@ -226,15 +208,14 @@ const make = Effect.gen(function* () {
         "grok",
       ]),
   });
-  const { enabled } = yield* KinEnabled.KinEnabled;
   const policy = yield* fromDocument(
     installed?.source ?? managedPolicyPath(platform),
     installed?.document,
-    enabled,
+    yield* loadPolicyFloor,
   );
   if (policy.summary !== undefined) {
     yield* Effect.logInfo("Managed policy applies.", {
-      path: policy.hasInstalledPolicy ? policy.path : "Kin's built-in policy",
+      path: policy.hasInstalledPolicy ? policy.path : policyFloor.logSource,
       organization: policy.summary.organization,
       lockedSettings: policy.summary.lockedSettings,
     });
@@ -246,7 +227,7 @@ const make = Effect.gen(function* () {
 const requireForFfi = NodeModule.createRequire(import.meta.url);
 
 export const layer = Layer.effect(ManagedPolicy, make).pipe(
-  Layer.provide(KinEnabled.layer),
+  Layer.provide(policyFloorLayer),
   Layer.provide(
     layerWindowsRegistry(async () => requireForFfi("ffi-rs") as typeof import("ffi-rs")),
   ),

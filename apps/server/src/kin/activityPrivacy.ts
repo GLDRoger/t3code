@@ -4,17 +4,24 @@ import {
   type ProjectId,
   type ThreadId,
 } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import { KinEnabled } from "./KinEnabled.ts";
 
-const isKinThreadId = (id: ThreadId) =>
+export const isPrivateId = (id: ThreadId) =>
   id.startsWith("kin:") || id.startsWith("kin-shared:") || id.startsWith("kin-dream:");
 
-export const isPrivateKinActivity = (
+const isPrivateKinActivity = (
   id: ThreadId,
   thread?: { readonly projectId: ProjectId; readonly lineage: OrchestrationV2AppThreadLineage },
 ) =>
-  isKinThreadId(id) ||
+  isPrivateId(id) ||
   (thread !== undefined &&
     (isKinLeadProjectId(thread.projectId) ||
       thread.projectId.startsWith("kin-dream:") ||
-      isKinThreadId(thread.lineage.rootThreadId) ||
-      (thread.lineage.parentThreadId !== null && isKinThreadId(thread.lineage.parentThreadId))));
+      isPrivateId(thread.lineage.rootThreadId) ||
+      (thread.lineage.parentThreadId !== null && isPrivateId(thread.lineage.parentThreadId))));
+
+export const activityPrivacy = Effect.map(KinEnabled, ({ enabled }) => ({
+  hideUnknown: enabled,
+  isPrivateThread: enabled ? isPrivateKinActivity : () => false,
+}));

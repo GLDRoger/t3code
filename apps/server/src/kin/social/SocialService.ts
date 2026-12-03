@@ -18,9 +18,9 @@ import {
   formatKinWhen,
   KIN_TEXT_LOCALE,
 } from "@t3tools/contracts";
+import { typedName } from "../work/nameMatch.ts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
-import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -88,6 +88,7 @@ import {
 } from "./SocialProvider.ts";
 import { zernio } from "./Zernio.ts";
 import { DAY_MS } from "../durations.ts";
+import { iso } from "../dayText.ts";
 
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 const notAllowed = (message: string) => new KinChatError({ reason: "not_allowed", message });
@@ -99,7 +100,6 @@ const asKinError = (cause: unknown) =>
   isKinError(cause)
     ? cause
     : unavailable("Avalon Flow couldn't do that just now. Try again in a minute.");
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 /** A key waits this long between Kin showing what it reaches and the owner's Confirm. */
 const CHECK_TTL_MS = 10 * 60_000;
 /** Reads are kept this long: a week's numbers don't move by the minute, and X charges per read. */
@@ -560,7 +560,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
   /** The group an agent named: "our own", or a client by name, key or id. */
   const groupNamed = Effect.fn("KinSocial.groupNamed")(function* (orgId: KinOrgId, name: string) {
     const groups = yield* ownerLevelGroups(orgId);
-    const wanted = name.trim().toLowerCase();
+    const wanted = typedName(name);
     if (["own", "our own", "ours", "us", "company", "our"].includes(wanted)) {
       const own = groups.find((group) => group.partyId === null);
       if (own === undefined)
@@ -822,7 +822,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
     if (groupName === undefined) return yield* invalid('Name the group: "our own" or the client.');
     const group = yield* groupNamed(lead.orgId, groupName);
     const accounts = accountsOf(group);
-    const wanted = (input.account ?? existing?.accountId ?? "").trim().toLowerCase();
+    const wanted = typedName(input.account ?? existing?.accountId ?? "");
     const byId = accounts.find((one) => one.accountId.toLowerCase() === wanted);
     const byHandle = accounts.filter(
       (one) =>

@@ -34,6 +34,7 @@ import { looksLikeSignInMail, senderVerdictForAddress, WITHHELD } from "./MailTe
 import type { ListedTool } from "./Pinning.ts";
 import { type MailFile } from "./MailProvider.ts";
 import { DAY_MS } from "../durations.ts";
+import { iso } from "../dayText.ts";
 
 /** Kin's mail tools, arguments, errors, cutting and limits: the same for every mail vendor. */
 
@@ -199,7 +200,6 @@ const MAX_RECIPIENTS = 10;
 const MESSAGE_CHARS = 12_000;
 const PREVIEW_CHARS = 300;
 const LINE_BREAK = /[\r\n]/;
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 const read = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const write = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };

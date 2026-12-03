@@ -16,6 +16,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { homeCurrency } from "./companyProfile.ts";
+import { fixedPointRate } from "./rateText.ts";
 import { countedEntry } from "./recordRows.ts";
 
 /**
@@ -76,8 +77,6 @@ export const addUp = (amounts: Iterable<KinMoney>, home: string): ReadonlyArray<
     });
 };
 
-const RATE = /^(\d+)(?:\.(\d{1,6}))?$/u;
-
 /**
  * Totals in several currencies as one estimate in `home` at the owner's `rates`, summed exactly
  * and rounded once to a whole unit; currencies with no rate are named in `missing`. Undefined for
@@ -103,12 +102,11 @@ export const aboutTotal = (
       counted += 1;
       continue;
     }
-    const found = RATE.exec(rates.find((one) => one.currency === money.currency)?.rate ?? "");
-    const micros =
-      found === null
-        ? 0n
-        : BigInt(found[1]!) * 1_000_000n + BigInt((found[2] ?? "").padEnd(6, "0"));
-    if (micros === 0n) {
+    const micros = fixedPointRate(
+      rates.find((one) => one.currency === money.currency)?.rate ?? "",
+      6,
+    );
+    if (micros === undefined || micros === 0n) {
       missing.push(money.currency);
       continue;
     }
@@ -132,6 +130,8 @@ export const dayIn = (ms: number, zone: string) =>
 /** An instant as `zone`'s own clock reads it, with its offset: `2026-12-05T00:16:00.000+14:00`. */
 export const timeIn = (ms: number, zone: string) =>
   DateTime.formatIsoOffset(DateTime.makeZonedUnsafe(ms, { timeZone: zone }));
+export const dayOrTime = (at: string, allDay: boolean, zone: string) =>
+  allDay ? dayIn(Date.parse(at), zone) : timeIn(Date.parse(at), zone);
 /** `Mon 23 Nov 2026`: the day an instant falls on in `zone`, beside a due's machine value. */
 export const dayWords = (ms: number, zone: string) =>
   formatKinWhen(ms, "dayYear", { zone, locale: KIN_TEXT_LOCALE }).replace(/,/g, "");

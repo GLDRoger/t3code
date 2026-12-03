@@ -191,5 +191,8 @@
   "699e785bd8e7ccee": "Kopiera e-postadress",
   "7b82ecc522028dbb": "Kopiera bild",
   "a99041bf11de0677": "Skrivbordskonfiguration",
-  "4188ef53a7b02ef1": "Bilder"
+  "4188ef53a7b02ef1": "Bilder",
+  "e3c238346b7042ce": "There is more than one link here. Paste just the join link.",
+  "867c7cce0a0da6e1": "That doesn't look like a join link. Paste the whole link your team sent you.",
+  "68e6cd40ceef9501": "Länken börjar med http:// och är därför inte säker att logga in med. Be den som skickade den om en länk som börjar med https://."
 }

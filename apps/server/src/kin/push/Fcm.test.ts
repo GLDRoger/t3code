@@ -13,8 +13,8 @@ import * as Logger from "effect/Logger";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as TestClock from "effect/testing/TestClock";
 
+import { assertSignedJwt } from "../signJwt.testkit.ts";
 import {
-  FCM_SCOPE,
   FCM_TOKEN_URL,
   KinFcmTransport,
   layer,
@@ -79,8 +79,6 @@ const fakeGoogle = (answer: (url: string, calls: number) => { status: number; bo
   );
   return { requests, client };
 };
-
-const decodePart = (part: string): unknown => JSON.parse(Buffer.from(part, "base64url").toString());
 
 it.effect("loads the service account only from its file, and never says what is in it", () =>
   Effect.gen(function* () {
@@ -156,26 +154,20 @@ it.effect("signs the token exchange, keeps the access token until near its end, 
     assert.strictEqual(exchange?.url, FCM_TOKEN_URL);
     const form = new URLSearchParams(exchange?.body);
     assert.strictEqual(form.get("grant_type"), "urn:ietf:params:oauth:grant-type:jwt-bearer");
-    const [header, claims, signature] = (form.get("assertion") ?? "").split(".") as [
-      string,
-      string,
-      string,
-    ];
-    assert.deepStrictEqual(decodePart(header), { alg: "RS256", typ: "JWT" });
-    assert.deepStrictEqual(decodePart(claims), {
-      iss: "kin-push@ambermill-kin.iam.gserviceaccount.example",
-      scope: FCM_SCOPE,
-      aud: FCM_TOKEN_URL,
-      iat: NOW / 1000,
-      exp: NOW / 1000 + 3600,
-    });
-    assert.isTrue(
-      NodeCrypto.verify(
-        "sha256",
-        Buffer.from(`${header}.${claims}`),
-        file.publicKey,
-        Buffer.from(signature, "base64url"),
-      ),
+    const assertion = form.get("assertion");
+    assert.isNotNull(assertion);
+    if (assertion === null) return;
+    assertSignedJwt(
+      assertion,
+      file.publicKey,
+      { alg: "RS256", typ: "JWT" },
+      {
+        iss: "kin-push@ambermill-kin.iam.gserviceaccount.example",
+        scope: "https://www.googleapis.com/auth/firebase.messaging",
+        aud: "https://oauth2.googleapis.com/token",
+        iat: NOW / 1000,
+        exp: NOW / 1000 + 3600,
+      },
     );
     assert.strictEqual(sent?.url, send);
     assert.strictEqual(sent?.authorization, "Bearer access-1");
@@ -233,6 +225,10 @@ it.effect(
         },
         { status: 503, body: { error: { status: "UNAVAILABLE" } } },
         { status: 503, body: { error: { status: "UNAVAILABLE" } } },
+        { status: 500, body: {} },
+        { status: 401, body: { error: { status: "UNAUTHENTICATED" } } },
+        { status: 401, body: { error: { status: "UNAUTHENTICATED" } } },
+        { status: 500, body: { error: { status: "INTERNAL" } } },
       ];
       const google = fakeGoogle((url) =>
         url === FCM_TOKEN_URL
@@ -246,6 +242,13 @@ it.effect(
       assert.deepStrictEqual(yield* fcm.send(push), { status: 404, reason: "UNREGISTERED" });
       assert.deepStrictEqual(yield* fcm.send(push), { status: 503, reason: "UNAVAILABLE" });
       assert.strictEqual(google.requests.filter((one) => one.url !== FCM_TOKEN_URL).length, 3);
+
+      // A second attempt is final, even if its response would trigger the other retry path.
+      assert.deepStrictEqual(yield* fcm.send(push), { status: 401, reason: "UNAUTHENTICATED" });
+      assert.strictEqual(google.requests.filter((one) => one.url === FCM_TOKEN_URL).length, 1);
+      assert.deepStrictEqual(yield* fcm.send(push), { status: 500, reason: "INTERNAL" });
+      assert.strictEqual(google.requests.filter((one) => one.url === FCM_TOKEN_URL).length, 2);
+      assert.strictEqual(google.requests.filter((one) => one.url !== FCM_TOKEN_URL).length, 7);
 
       // A service account Google refuses sends nothing and asks Google again next time.
       const refused = fakeGoogle(() => ({ status: 400, body: { error: "invalid_grant" } }));

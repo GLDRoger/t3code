@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
+import { reconnect } from "../followDomainEvents.ts";
 import { ServerEnvironment } from "../../environment/ServerEnvironment.ts";
 import { OrchestratorV2 } from "../../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
@@ -124,6 +125,7 @@ export const layer = Layer.effectDiscard(
           ? tasks.observe(event.payload).pipe(Effect.ignoreCause({ log: true }))
           : Effect.void,
       ),
+      reconnect("delegated task"),
       forkParked,
     );
   }),

@@ -4,6 +4,7 @@ import {
   KIN_TEAM_COPY,
   KIN_TEAM_GROUPS as GROUPS,
   KIN_INVITE_PHONE_NOTE,
+  KIN_INVITE_PUBLIC_HTTP_NOTE,
   KIN_TEAMMATE_NAME_MAX,
   KIN_TEAM_ADD_COPY,
   kinInviteLinkCopy,
@@ -19,6 +20,7 @@ import {
 import type { EnvironmentId, KinPersonPlaceSwitches } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { CheckIcon, ChevronDownIcon, CopyIcon, ShareIcon } from "lucide-react";
+import { useMessages } from "gt-react";
 import { useId, useState } from "react";
 
 import { Alert, AlertDescription } from "../components/ui/alert";
@@ -297,6 +299,7 @@ function InviteLink(props: {
   readonly onClose: () => void;
 }) {
   const { invite } = props;
+  const m = useMessages();
   const connection = Option.getOrNull(usePreparedConnection(props.environmentId));
   const publicUrl = useKinPublicUrl(props.environmentId);
   const { copyToClipboard, isCopied } = useCopyToClipboard({
@@ -323,6 +326,11 @@ function InviteLink(props: {
           </Alert>
         ) : (
           <div className="flex flex-col gap-3">
+            {shared.note === null ? null : (
+              <Alert variant="warning">
+                <AlertDescription>{m(shared.note)}</AlertDescription>
+              </Alert>
+            )}
             <Label htmlFor={linkId} className="sr-only">
               {KIN_TEAM_COPY.inviteLinkFor(invite.displayName)}
             </Label>
@@ -350,11 +358,8 @@ function InviteLink(props: {
                 </Button>
               ) : null}
             </div>
-            <p className="text-xs text-muted-foreground">{KIN_INVITE_PHONE_NOTE}</p>
-            {shared.note === null ? null : (
-              <Alert variant="warning">
-                <AlertDescription>{shared.note}</AlertDescription>
-              </Alert>
+            {shared.note === KIN_INVITE_PUBLIC_HTTP_NOTE ? null : (
+              <p className="text-xs text-muted-foreground">{KIN_INVITE_PHONE_NOTE}</p>
             )}
           </div>
         )}

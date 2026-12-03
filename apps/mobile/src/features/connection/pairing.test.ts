@@ -45,6 +45,14 @@ describe("extractPairingUrlFromQrPayload", () => {
       ),
     ).toBe("https://remote.example.com/pair#token=pairing-token");
   });
+
+  it("does not unwrap an invite as a device pairing link", () => {
+    expect(() =>
+      extractPairingUrlFromQrPayload(
+        "t3code://pair?pairingUrl=https%3A%2F%2Fteam.example%2Fkin%2Finvite%23s1",
+      ),
+    ).toThrow("That doesn't look like a join link.");
+  });
 });
 
 describe("parsePairingUrl", () => {

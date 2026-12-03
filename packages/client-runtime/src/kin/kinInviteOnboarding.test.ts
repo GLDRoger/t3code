@@ -1,6 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
 
-import { KIN_JOIN_DEVICE_LIMIT, KIN_JOIN_LINK_SPENT, mapKinInviteError } from "./errors.ts";
+import {
+  KIN_JOIN_DEVICE_LIMIT,
+  KIN_JOIN_LINK_SPENT,
+  mapKinInviteError,
+} from "./kinInviteOnboarding.ts";
 import { RemoteEnvironmentAuthUndeclaredStatusError } from "../rpc/http.ts";
 
 describe("mapKinInviteError", () => {

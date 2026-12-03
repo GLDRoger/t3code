@@ -1,7 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import { AuthStandardClientScopes, EnvironmentId } from "@t3tools/contracts";
 
-import { KIN_JOIN_LINK_SPENT } from "../connection/errors.ts";
+import { KIN_JOIN_LINK_SPENT } from "./kinInviteOnboarding.ts";
 import { ConnectionBlockedError, ConnectionTransientError } from "../connection/model.ts";
 import {
   KIN_JOIN_FAILED,

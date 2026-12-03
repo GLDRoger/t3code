@@ -1,5 +1,6 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- synchronous hashes keep raw prompt text out of shadow storage.
 import * as NodeCrypto from "node:crypto";
+import { isOrgPaused } from "./orgState.ts";
 import {
   KinWakeupId,
   type KinAgentId,
@@ -272,8 +273,7 @@ export const carryFacts = Effect.fn("KinSessionCarry.facts")(function* (
     SELECT member_id, principal_kind, person_id, agent_id, role, joined_at
     FROM kin_chat_members WHERE org_id = ${orgId} AND chat_id = ${chat} AND left_at IS NULL
     ORDER BY member_id LIMIT ${FINGERPRINT_ROWS_LIMIT + 1}`;
-  const [stop] = yield* sql<{ paused: number }>`
-    SELECT paused FROM kin_org_state WHERE org_id = ${orgId} LIMIT 1`;
+  const paused = yield* isOrgPaused(orgId);
   const fingerprint = {
     chat,
     model: fingerprintJson(input.model),
@@ -537,7 +537,7 @@ export const carryFacts = Effect.fn("KinSessionCarry.facts")(function* (
         : confined.audience !== null &&
           confined.audience === confined.seenAudience &&
           confined.audience === priorFingerprint?.members,
-    paused: stop?.paused === 1 || fingerprint.stop !== priorFingerprint?.stop,
+    paused: paused || fingerprint.stop !== priorFingerprint?.stop,
     sameStanding:
       seenStanding == null || priorFingerprint?.standing == null
         ? undefined

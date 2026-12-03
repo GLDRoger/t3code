@@ -1,7 +1,3 @@
-import {
-  isProviderSendTurnSupportedImageMimeType,
-  PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
-} from "@t3tools/contracts";
 import { isHeicImageFile } from "@t3tools/shared/image";
 export { isHeicImageFile } from "@t3tools/shared/image";
 import {
@@ -9,11 +5,6 @@ import {
   fitImageAttachmentSize,
   IMAGE_ATTACHMENT_MAX_EDGE,
 } from "@t3tools/client-runtime/image-attachment-size";
-import { fitBillPhotoSize } from "@t3tools/client-runtime/kin/billPhotoSize";
-import {
-  IMAGE_DIMENSIONS_HEADER_BYTES,
-  readImageDimensions,
-} from "@t3tools/shared/imageDimensions";
 import { msg } from "gt-react";
 
 import { m } from "../i18n/messages";
@@ -327,10 +318,7 @@ export async function inheritComposerImageThumbnail(source: File, target: File):
 }
 
 async function renderComposerImageThumbnail(file: File): Promise<string | null> {
-  if (isHeicImageFile(file)) {
-    const [first] = heicPreparations.get(file)?.values() ?? [];
-    return (first ?? prepareHeicImage(file, MAX_DIMENSION)).thumbnail;
-  }
+  if (isHeicImageFile(file)) return prepareHeicImage(file).thumbnail;
   // Placeholders thumbnail the uncompressed source, which can be big enough to OOM the decode.
   if (!canRecompress() || file.size > MAX_COMPRESSIBLE_SOURCE_BYTES) return null;
   try {
@@ -355,22 +343,17 @@ async function renderComposerImageThumbnailFromBitmap(
   }
 }
 
-async function encodeWithinBudget(
+export async function encodeWithinBudget(
   bitmap: ImageBitmap,
   colorSpace: PredefinedColorSpace,
-  maxDimension: number | ImageSize,
+  maxDimension: number,
   budgetChars: number,
   preferredMimeType?: "image/jpeg",
+  options?: { readonly quality?: number; readonly size?: ImageSize },
 ): Promise<{ blob: Blob; mimeType: string; imageSize: ImageSize } | null> {
-  let size = maxDimension;
-  if (typeof size === "number") {
-    const scale = Math.min(1, size / Math.max(bitmap.width, bitmap.height));
-    size = {
-      width: Math.max(1, Math.round(bitmap.width * scale)),
-      height: Math.max(1, Math.round(bitmap.height * scale)),
-    };
-  }
-  const { width, height } = size;
+  const scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height));
+  const width = options?.size?.width ?? Math.max(1, Math.round(bitmap.width * scale));
+  const height = options?.size?.height ?? Math.max(1, Math.round(bitmap.height * scale));
   const target = createCanvas(width, height, colorSpace);
   if (!target) return null;
 
@@ -387,7 +370,7 @@ async function encodeWithinBudget(
   }
   target.context.drawImage(bitmap, 0, 0, width, height);
 
-  for (const quality of QUALITY_STEPS) {
+  for (const quality of options?.quality === undefined ? QUALITY_STEPS : [options.quality]) {
     const encoded = await encodeCanvas(target.canvas, colorSpace, quality, mimeType);
     if (!encoded) break;
     if (dataUrlLength(encoded) <= budgetChars) {
@@ -563,10 +546,29 @@ type HeicPreparation = {
   image: Promise<CompressImageFileResult>;
   thumbnail: Promise<string | null>;
 };
-/** By max edge: a thumbnail takes whichever preparation of the file came first. */
+
 const heicPreparations = new WeakMap<File, Map<number, HeicPreparation>>();
 // Preparing tiles share full-size decodes, so keep only one HEIC bitmap alive at a time.
 let heicPreparationQueue = Promise.resolve();
+
+function prepareHeicImage(file: File, maxEdge?: number) {
+  const byEdge = heicPreparations.get(file) ?? new Map<number, HeicPreparation>();
+  // The thumbnail can reuse whichever preparation started first.
+  const edge = maxEdge ?? byEdge.keys().next().value ?? MAX_DIMENSION;
+  heicPreparations.set(file, byEdge);
+  const cached = byEdge.get(edge);
+  if (cached) return cached;
+  let resolveThumbnail!: (src: string | null) => void;
+  const thumbnail = new Promise<string | null>((resolve) => {
+    resolveThumbnail = resolve;
+  });
+  const image = queueHeicImage(() => convertHeicImage(file, resolveThumbnail, edge)).finally(() =>
+    resolveThumbnail(null),
+  );
+  const preparation = { image, thumbnail };
+  byEdge.set(edge, preparation);
+  return preparation;
+}
 
 function queueHeicImage(convert: () => Promise<CompressImageFileResult>) {
   const image = heicPreparationQueue.then(convert);
@@ -575,23 +577,6 @@ function queueHeicImage(convert: () => Promise<CompressImageFileResult>) {
     () => undefined,
   );
   return image;
-}
-
-function prepareHeicImage(file: File, maxEdge: number) {
-  const byEdge = heicPreparations.get(file) ?? new Map<number, HeicPreparation>();
-  heicPreparations.set(file, byEdge);
-  const cached = byEdge.get(maxEdge);
-  if (cached) return cached;
-  let resolveThumbnail!: (src: string | null) => void;
-  const thumbnail = new Promise<string | null>((resolve) => {
-    resolveThumbnail = resolve;
-  });
-  const image = queueHeicImage(() =>
-    convertHeicImage(file, resolveThumbnail, false, maxEdge),
-  ).finally(() => resolveThumbnail(null));
-  const preparation = { image, thumbnail };
-  byEdge.set(maxEdge, preparation);
-  return preparation;
 }
 
 async function readPixelsAsDisplayP3(
@@ -605,11 +590,21 @@ async function readPixelsAsDisplayP3(
   return createImageBitmap(new ImageData(pixels.data, width, height, { colorSpace: "display-p3" }));
 }
 
+type HeicEncoder = (
+  bitmap: ImageBitmap,
+  colorSpace: PredefinedColorSpace,
+  reinterpretDisplayP3: boolean,
+) => Promise<CompressImageFileResult>;
+
+export function encodeHeicImage(file: File, encode: HeicEncoder) {
+  return queueHeicImage(() => convertHeicImage(file, () => {}, MAX_DIMENSION, encode));
+}
+
 async function convertHeicImage(
   file: File,
   onThumbnail: (src: string | null) => void,
-  forBill = false,
   maxEdge: number = MAX_DIMENSION,
+  encode?: HeicEncoder,
 ): Promise<CompressImageFileResult> {
   if (file.size > MAX_COMPRESSIBLE_SOURCE_BYTES) {
     return { ok: false, reason: "too-large" };
@@ -628,9 +623,8 @@ async function convertHeicImage(
       const { heicTo } = await import("heic-to/csp");
       bitmap = await heicTo({ blob: file, type: "bitmap" });
     }
-    if (forBill) {
-      return await encodeBillPhoto(
-        file,
+    if (encode) {
+      return await encode(
         bitmap,
         metadata.displayP3 ? "display-p3" : "srgb",
         !decodedNatively && metadata.displayP3,
@@ -672,71 +666,6 @@ async function convertHeicImage(
   }
 }
 
-async function encodeBillPhoto(
-  file: File,
-  bitmap: ImageBitmap,
-  colorSpace: PredefinedColorSpace,
-  reinterpretDisplayP3 = false,
-): Promise<CompressImageFileResult> {
-  const size = fitBillPhotoSize(bitmap, file.size) ?? bitmap;
-  const budget = Math.floor(PROVIDER_SEND_TURN_MAX_IMAGE_BYTES / 3) * 4;
-  for (const scale of [1, ...FALLBACK_SCALE_STEPS]) {
-    const target = {
-      width: Math.max(1, Math.floor(size.width * scale)),
-      height: Math.max(1, Math.floor(size.height * scale)),
-    };
-    const corrected = reinterpretDisplayP3
-      ? await readPixelsAsDisplayP3(bitmap, target)
-      : undefined;
-    if (reinterpretDisplayP3 && corrected === undefined) return { ok: false, reason: "unreadable" };
-    try {
-      const encoded = await encodeWithinBudget(
-        corrected ?? bitmap,
-        colorSpace,
-        target,
-        budget,
-        "image/jpeg",
-      );
-      if (encoded)
-        return {
-          ok: true,
-          file: new File([encoded.blob], fileNameForMimeType(file.name, encoded.mimeType), {
-            type: encoded.mimeType,
-            lastModified: file.lastModified,
-          }),
-          recompressed: true,
-          imageSize: encoded.imageSize,
-        };
-    } finally {
-      corrected?.close();
-    }
-  }
-  return { ok: false, reason: "too-large" };
-}
-
-export async function prepareImageForBill(file: File): Promise<CompressImageFileResult> {
-  if (file.size > MAX_COMPRESSIBLE_SOURCE_BYTES) return { ok: false, reason: "too-large" };
-  if (isHeicImageFile(file)) return queueHeicImage(() => convertHeicImage(file, () => {}, true));
-  if (!isProviderSendTurnSupportedImageMimeType(file.type))
-    return { ok: false, reason: "unreadable" };
-  let bitmap: ImageBitmap | undefined;
-  try {
-    const header = readImageDimensions(
-      new Uint8Array(await file.slice(0, IMAGE_DIMENSIONS_HEADER_BYTES).arrayBuffer()),
-    );
-    if (header && fitBillPhotoSize(header, file.size) === null)
-      return { ok: true, file, recompressed: false };
-    bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
-    if (fitBillPhotoSize(bitmap, file.size) === null)
-      return { ok: true, file, recompressed: false };
-    return await encodeBillPhoto(file, bitmap, await readImageColorSpace(file));
-  } catch {
-    return { ok: false, reason: "unreadable" };
-  } finally {
-    bitmap?.close();
-  }
-}
-
 /** `maxEdge` stays at the default for a thread; a Kin chat passes its own. */
 export async function prepareImageForAttachment(
   file: File,
@@ -754,3 +683,5 @@ export async function prepareImageForAttachment(
 
   return result.ok ? { ...result, recompressed: true } : result;
 }
+
+export { canRecompress, FALLBACK_SCALE_STEPS, fileNameForMimeType, readPixelsAsDisplayP3 };

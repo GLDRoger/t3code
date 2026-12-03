@@ -13,6 +13,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as Electron from "electron";
 
+import { kinJoinReadProblem } from "@t3tools/client-runtime/kin/kinJoin";
 import { KIN_INVITE_BROWSER_ACCEPT_ROUTE } from "@t3tools/contracts";
 
 import * as DesktopAssets from "../app/DesktopAssets.ts";
@@ -28,6 +29,7 @@ import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as DesktopIpc from "../ipc/DesktopIpc.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
+import { m } from "../i18n/messages.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
 import {
   kinShellAllowsPermission,
@@ -326,7 +328,7 @@ const make = Effect.gen(function* () {
     if (link._tag !== "Link") {
       const problem =
         link._tag === "Insecure"
-          ? KIN_SHELL_COPY.insecure
+          ? m(kinJoinReadProblem("Insecure"))
           : link._tag === "Ambiguous"
             ? KIN_SHELL_COPY.ambiguous
             : KIN_SHELL_COPY.notALink;

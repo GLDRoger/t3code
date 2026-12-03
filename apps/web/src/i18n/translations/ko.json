@@ -2524,9 +2524,18 @@
   "03c79ea75d707c8e": "Move read chats to Settled",
   "9fda38fbef5287ff": "Unread chats and chats that need you always stay up.",
   "46a3cb1659e2cf5f": "Couldn't save that.",
+  "72cc77d395f94972": "Connect a server",
   "2ad60a7ffd421057": "No server with Avalon Flow",
   "c8bb98458a26ec17": "Connect to a server that runs Avalon Flow to see your chats.",
-  "72cc77d395f94972": "Connect a server",
+  "867c7cce0a0da6e1": "That doesn't look like a join link. Paste the whole link your team sent you.",
+  "e3c238346b7042ce": "There is more than one link here. Paste just the join link.",
+  "68e6cd40ceef9501": "이 링크는 http://로 시작하므로 안전하게 로그인할 수 없습니다. 링크를 보낸 사람에게 https://로 시작하는 링크를 요청하세요.",
+  "d6e5cb9a66442905": "This environment is already saved. The existing connection was not replaced.",
+  "800bba8f31876b6c": "Open the join link in a different browser instead.",
+  "143c82fd7fe6a788": "Remove it in Settings → Environments to join with this link.",
+  "015bf0645fd66fed": "Ask whoever runs your team's Avalon Flow to make a join link in Settings → Team → Add teammate → Make link, then paste it into Host and leave the code blank.",
+  "29121d5b18e986cb": "Ask whoever runs your team's Avalon Flow to make a join link in Settings → Team → Add teammate → Make link, then open it in your browser.",
+  "d4d809a01c4bf173": "Open your team's join link in your browser instead.",
   "2864b930e1d7b44d": "Not connected to this chat's server",
   "9b7f3d6379d14dc5": "Connect to the server this chat is on to open it.",
   "eab1f3cd4a0e52ee": "Signed out of Avalon Flow here",
@@ -21208,5 +21217,8 @@
       }
     },
     "(으)로 업데이트"
-  ]
+  ],
+  "c406c37af4f11a8f": "이 링크는 http://로 시작하므로 거부됩니다. https://로 시작하는 주소에서 Avalon Flow를 열고 링크를 만드세요.",
+  "e56184b482c4f5d6": "팀의 초대 링크를 호스트에 붙여넣고 페어링 코드는 비워 두세요.",
+  "08596bbe4247c667": "이 초대 링크를 열 수 없습니다"
 }

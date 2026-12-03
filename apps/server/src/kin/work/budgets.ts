@@ -1,10 +1,9 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import { KinChatError, type KinOrgId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
+import { shortHash } from "../shortHash.ts";
 import { homeCurrency } from "./companyProfile.ts";
 import { aboutInHome, ratesWords, recordedRate } from "./recordedRate.ts";
 import {
@@ -31,12 +30,10 @@ export type BudgetTarget = {
   readonly projectId: string | null;
   readonly currency: string;
 };
-const digest = (text: string) =>
-  NodeCrypto.createHash("sha256").update(text).digest("hex").slice(0, 24);
 const targetOf = (target: Omit<BudgetTarget, "currency">) =>
   `${target.category?.toLowerCase() ?? ""}\u0000${target.projectId ?? ""}`;
 const budgetIdOf = (target: BudgetTarget) =>
-  `bg_${digest(`${targetOf(target)}\u0000${target.currency}`)}`;
+  `bg_${shortHash(`${targetOf(target)}\u0000${target.currency}`, 24)}`;
 
 const refused = (message: string) => new KinChatError({ reason: "not_allowed", message });
 

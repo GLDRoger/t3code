@@ -1,3 +1,4 @@
+import { cutText } from "../../text.ts";
 import {
   KIN_CHOICE_UNDO_ACTION,
   KinChatError,
@@ -189,7 +190,7 @@ export const repaidLine = (plan: RepaidPlan) => {
       LINE_MAX,
     );
   const text = [line(true), line(false)].find((one) => one.length <= LINE_MAX) ?? line(false);
-  return text.length <= LINE_MAX ? text : `${text.slice(0, LINE_MAX - 1)}…`;
+  return cutText(text, LINE_MAX);
 };
 
 /**
