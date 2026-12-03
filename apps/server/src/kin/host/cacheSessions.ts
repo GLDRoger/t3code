@@ -19,7 +19,6 @@ import * as Stream from "effect/Stream";
 
 import type { McpThreadInvocationScope } from "../../mcp/McpInvocationContext.ts";
 import type {
-  ClaudeAgentSdkQueryOpenInput,
   ClaudeAgentSdkQueryOptions,
   ClaudeAgentSdkQuerySession,
 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
@@ -34,7 +33,11 @@ export const CACHE_LIFETIME_MS = 60 * 60_000;
 const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 const hashJson = (value: unknown) => hash(JSON.stringify(value));
 
-export type LeadingBlock = NonNullable<ClaudeAgentSdkQueryOpenInput["leadingCacheBlock"]>;
+export interface LeadingBlock {
+  readonly type: "text";
+  readonly text: string;
+  readonly cache_control: { readonly type: "ephemeral"; readonly ttl?: "5m" | "1h" };
+}
 
 interface ObservedList {
   readonly scope: McpThreadInvocationScope;
