@@ -100,6 +100,13 @@ for (const [name, files, event, tier, jobs] of [
   ["Rust file", ["native/hyprland-snap-shot/src/main.rs"], pr, "fast", [...build, "rust"]],
   ["release smoke input", ["scripts/release-smoke.ts"], pr, "fast", [...build, "release_smoke"]],
   [
+    "release smoke's transitive manifest parser",
+    ["scripts/lib/update-manifest.ts"],
+    pr,
+    "fast",
+    [...build, "test_mobile", "test_web", "test_server", "release_smoke"],
+  ],
+  [
     "unmapped source",
     ["unmapped.config"],
     pr,

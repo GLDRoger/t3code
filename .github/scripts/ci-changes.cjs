@@ -202,7 +202,7 @@ const FULL_CI_PATHS = [
 ];
 
 const RELEASE_SMOKE_INPUT =
-  /^scripts\/(release-smoke|update-release-package-versions|resolve-nightly-release|merge-release-update-manifests|merge-update-manifests|lib\/tagged-source-version)\.ts$|^packages\/shared\/src\/schemaJson\.ts$/;
+  /^scripts\/(release-smoke|update-release-package-versions|resolve-nightly-release|merge-release-update-manifests|merge-update-manifests|lib\/(tagged-source-version|update-manifest))\.ts$|^packages\/shared\/src\/schemaJson\.ts$/;
 
 function fullCIReason(files, { name, ref, pullRequest, addedLabel }) {
   if (name === "push" && ref === "refs/heads/main") return "this is a push to main";
