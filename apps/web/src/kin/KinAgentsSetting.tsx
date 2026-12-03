@@ -28,7 +28,11 @@ import { KinAgentModelPicker, useKinAgentModels } from "./KinAgentModelPicker";
 import { kinClient } from "./kinClient";
 import { kinNewLeadTarget } from "./KinNewLeadButton";
 import { KinSettingsField, KinSettingsFormDialog } from "./settings/KinSettingsControls";
-import { KinManagedControl, KinManagedDetail, useKinManagedBy } from "./settings/KinManagedSetting";
+import {
+  KinManagedDetail,
+  kinManagedControlProps,
+  useKinManagedBy,
+} from "./settings/KinManagedSetting";
 import {
   KinSettingsRow,
   KinSettingsSection,
@@ -74,32 +78,33 @@ function ClearUpdates(props: KinWorkTarget) {
         title={KIN_CLEAR_UPDATES.row}
         wrap
         detail={
-          <KinManagedDetail managedBy={managedBy}>{KIN_CLEAR_UPDATES.rowDetail}</KinManagedDetail>
+          <KinManagedDetail managedBy={managedBy} id="kin-clear-updates-lock">
+            {KIN_CLEAR_UPDATES.rowDetail}
+          </KinManagedDetail>
         }
         control={
-          <KinManagedControl managedBy={managedBy}>
-            <Switch
-              checked={settings.kinClearUpdatesAfterReply}
-              onCheckedChange={(checked) => {
-                const next = Boolean(checked);
-                void applyKinClearUpdatesSave(
-                  props.environmentId,
-                  next,
-                  () =>
-                    new Promise<boolean>((resolve) => {
-                      updateSettings(
-                        { kinClearUpdatesAfterReply: next },
-                        {
-                          onSaved: () => resolve(true),
-                          onFailed: () => resolve(false),
-                        },
-                      );
-                    }),
-                );
-              }}
-              aria-label={KIN_CLEAR_UPDATES.row}
-            />
-          </KinManagedControl>
+          <Switch
+            checked={settings.kinClearUpdatesAfterReply}
+            onCheckedChange={(checked) => {
+              const next = Boolean(checked);
+              void applyKinClearUpdatesSave(
+                props.environmentId,
+                next,
+                () =>
+                  new Promise<boolean>((resolve) => {
+                    updateSettings(
+                      { kinClearUpdatesAfterReply: next },
+                      {
+                        onSaved: () => resolve(true),
+                        onFailed: () => resolve(false),
+                      },
+                    );
+                  }),
+              );
+            }}
+            aria-label={KIN_CLEAR_UPDATES.row}
+            {...kinManagedControlProps(managedBy, "kin-clear-updates-lock")}
+          />
         }
       />
     </KinSettingsSection>
@@ -117,20 +122,19 @@ function OpenAiAgents(props: KinWorkTarget) {
         title={KIN_OTHER_PROVIDER_AGENTS.row}
         wrap
         detail={
-          <KinManagedDetail managedBy={managedBy}>
+          <KinManagedDetail managedBy={managedBy} id="kin-other-agents-lock">
             {KIN_OTHER_PROVIDER_AGENTS.rowDetail}
           </KinManagedDetail>
         }
         control={
-          <KinManagedControl managedBy={managedBy}>
-            <Switch
-              checked={settings.kinNonClaudeAgents}
-              onCheckedChange={(checked) =>
-                void updateSettings({ kinNonClaudeAgents: Boolean(checked) })
-              }
-              aria-label={KIN_OTHER_PROVIDER_AGENTS.row}
-            />
-          </KinManagedControl>
+          <Switch
+            checked={settings.kinNonClaudeAgents}
+            onCheckedChange={(checked) =>
+              void updateSettings({ kinNonClaudeAgents: Boolean(checked) })
+            }
+            aria-label={KIN_OTHER_PROVIDER_AGENTS.row}
+            {...kinManagedControlProps(managedBy, "kin-other-agents-lock")}
+          />
         }
       />
     </KinSettingsSection>
@@ -159,7 +163,11 @@ function BackgroundModel(props: KinWorkTarget) {
       <KinSettingsRow
         title={KIN_BACKGROUND_MODEL.row}
         wrap
-        detail={<KinManagedDetail managedBy={managedBy}>{detail}</KinManagedDetail>}
+        detail={
+          <KinManagedDetail managedBy={managedBy} id="kin-background-model-lock">
+            {detail}
+          </KinManagedDetail>
+        }
         status={
           state.kind !== "each" && !state.runs ? (
             <KinSettingsStatus tone="attention">

@@ -12,7 +12,7 @@ vi.mock(import("../../state/managedPolicy"), async (original) => ({
 
 import { render } from "../../../test/render";
 import { Switch } from "../../components/ui/switch";
-import { KinManagedControl, useKinManagedBy } from "./KinManagedSetting";
+import { KinManagedDetail, kinManagedControlProps, useKinManagedBy } from "./KinManagedSetting";
 import { KinSettingsRow } from "./KinSettingsLayout";
 import "~/index.css";
 
@@ -21,10 +21,18 @@ function Row(props: { readonly setting: keyof ServerSettings; readonly onSave: (
   return (
     <KinSettingsRow
       title={props.setting}
+      detail={
+        <KinManagedDetail managedBy={managedBy} id={`${props.setting}-lock`}>
+          What it does.
+        </KinManagedDetail>
+      }
       control={
-        <KinManagedControl managedBy={managedBy}>
-          <Switch checked={false} onCheckedChange={props.onSave} aria-label={props.setting} />
-        </KinManagedControl>
+        <Switch
+          checked={false}
+          onCheckedChange={props.onSave}
+          aria-label={props.setting}
+          {...kinManagedControlProps(managedBy, `${props.setting}-lock`)}
+        />
       }
     />
   );
@@ -40,14 +48,12 @@ describe("an Avalon Flow settings row for a server setting", () => {
         <Row setting="kinClearUpdatesAfterReply" onSave={saveOpen} />
       </>,
     );
-    const inert = document.querySelector<HTMLElement>("[inert]")!;
-    expect(inert.querySelector('[role="switch"]')?.getAttribute("aria-label")).toBe(
-      "kinNonClaudeAgents",
-    );
-    await userEvent.hover(inert.parentElement!);
-    await expect.element(page.getByText("Managed by Example Corp.")).toBeVisible();
-    await userEvent.click(inert.parentElement!);
+    const locked = page.getByRole("switch", { name: "kinNonClaudeAgents" });
+    await expect.element(locked).toBeDisabled();
+    await expect.element(locked).toHaveAccessibleDescription("Managed by Example Corp.");
+    await userEvent.click(locked, { force: true });
     expect(saveLocked).not.toHaveBeenCalled();
+    expect(page.getByText(/Managed by/).elements()).toHaveLength(1);
 
     await userEvent.click(page.getByRole("switch", { name: "kinClearUpdatesAfterReply" }));
     expect(saveOpen).toHaveBeenCalledOnce();
