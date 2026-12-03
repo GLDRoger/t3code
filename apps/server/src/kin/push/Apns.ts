@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- ES256 signing, the .p8 file and APNs' HTTP/2 API.
+// @effect-diagnostics nodeBuiltinImport:off -- The .p8 file and APNs' HTTP/2 API.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeHttp2 from "node:http2";
@@ -16,6 +16,8 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+
+import { signJwt } from "../signJwt.ts";
 
 const ORIGINS: Record<KinApsEnvironment, string> = {
   development: "https://api.sandbox.push.apple.com",
@@ -65,19 +67,11 @@ export class KinApnsTransport extends Context.Service<
   }
 >()("t3/kin/push/Apns/KinApnsTransport") {}
 
-const base64Url = (value: string | Buffer) => Buffer.from(value).toString("base64url");
-
-/** APNs provider token: ES256 over `{alg, kid}.{iss, iat}`. */
-export const apnsProviderToken = (credentials: KinApnsCredentials, nowMs: number) => {
-  const signingInput = `${base64Url(JSON.stringify({ alg: "ES256", kid: credentials.keyId }))}.${base64Url(
-    JSON.stringify({ iss: credentials.teamId, iat: Math.floor(nowMs / 1000) }),
-  )}`;
-  const signature = NodeCrypto.sign("sha256", Buffer.from(signingInput), {
-    key: credentials.key,
-    dsaEncoding: "ieee-p1363",
-  });
-  return `${signingInput}.${base64Url(signature)}`;
-};
+export const apnsProviderToken = (credentials: KinApnsCredentials, nowMs: number) =>
+  signJwt(
+    { alg: "ES256", kid: credentials.keyId, key: credentials.key },
+    { iss: credentials.teamId, iat: Math.floor(nowMs / 1000) },
+  );
 
 export const apnsRequestHeaders = (
   credentials: KinApnsCredentials,

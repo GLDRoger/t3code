@@ -13,8 +13,8 @@ import * as Logger from "effect/Logger";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as TestClock from "effect/testing/TestClock";
 
+import { assertSignedJwt } from "../signJwt.testkit.ts";
 import {
-  FCM_SCOPE,
   FCM_TOKEN_URL,
   KinFcmTransport,
   layer,
@@ -50,7 +50,6 @@ const keyFile = Effect.acquireRelease(
         ...account,
         private_key: ec.privateKey.export({ type: "pkcs8", format: "pem" }),
       }),
-      publicKey: pair.publicKey,
     };
   }),
   ({ dir }) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
@@ -79,8 +78,6 @@ const fakeGoogle = (answer: (url: string, calls: number) => { status: number; bo
   );
   return { requests, client };
 };
-
-const decodePart = (part: string): unknown => JSON.parse(Buffer.from(part, "base64url").toString());
 
 it.effect("loads the service account only from its file, and never says what is in it", () =>
   Effect.gen(function* () {
@@ -129,9 +126,14 @@ it.effect("loads the service account only from its file, and never says what is 
 it.effect("signs the token exchange, keeps the access token until near its end, and renews", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(NOW);
-    const file = yield* keyFile;
-    const loaded = yield* load({ KIN_FCM_SERVICE_ACCOUNT_FILE: file.good });
-    if (loaded._tag !== "Success") return assert.fail("no credentials");
+    const { privateKey, publicKey } = NodeCrypto.generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+    });
+    const credentials = {
+      projectId: "ambermill-kin",
+      clientEmail: "kin-push@ambermill-kin.iam.gserviceaccount.example",
+      key: privateKey,
+    };
     const send = `https://fcm.googleapis.com/v1/projects/ambermill-kin/messages:send`;
     let refuse = false;
     const google = fakeGoogle((url, calls) =>
@@ -142,7 +144,7 @@ it.effect("signs the token exchange, keeps the access token until near its end, 
             { status: 401, body: { error: { status: "UNAUTHENTICATED", code: 401 } } })
           : { status: 200, body: { name: "projects/ambermill-kin/messages/1" } },
     );
-    const fcm = yield* makeFcmTransport(loaded.success).pipe(
+    const fcm = yield* makeFcmTransport(credentials).pipe(
       Effect.provideService(HttpClient.HttpClient, google.client),
     );
     const push = {
@@ -156,26 +158,20 @@ it.effect("signs the token exchange, keeps the access token until near its end, 
     assert.strictEqual(exchange?.url, FCM_TOKEN_URL);
     const form = new URLSearchParams(exchange?.body);
     assert.strictEqual(form.get("grant_type"), "urn:ietf:params:oauth:grant-type:jwt-bearer");
-    const [header, claims, signature] = (form.get("assertion") ?? "").split(".") as [
-      string,
-      string,
-      string,
-    ];
-    assert.deepStrictEqual(decodePart(header), { alg: "RS256", typ: "JWT" });
-    assert.deepStrictEqual(decodePart(claims), {
-      iss: "kin-push@ambermill-kin.iam.gserviceaccount.example",
-      scope: FCM_SCOPE,
-      aud: FCM_TOKEN_URL,
-      iat: NOW / 1000,
-      exp: NOW / 1000 + 3600,
-    });
-    assert.isTrue(
-      NodeCrypto.verify(
-        "sha256",
-        Buffer.from(`${header}.${claims}`),
-        file.publicKey,
-        Buffer.from(signature, "base64url"),
-      ),
+    const assertion = form.get("assertion");
+    assert.isNotNull(assertion);
+    if (assertion === null) return;
+    assertSignedJwt(
+      assertion,
+      publicKey,
+      { alg: "RS256", typ: "JWT" },
+      {
+        iss: "kin-push@ambermill-kin.iam.gserviceaccount.example",
+        scope: "https://www.googleapis.com/auth/firebase.messaging",
+        aud: "https://oauth2.googleapis.com/token",
+        iat: NOW / 1000,
+        exp: NOW / 1000 + 3600,
+      },
     );
     assert.strictEqual(sent?.url, send);
     assert.strictEqual(sent?.authorization, "Bearer access-1");
