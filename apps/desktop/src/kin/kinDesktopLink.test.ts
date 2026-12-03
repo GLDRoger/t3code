@@ -58,7 +58,11 @@ describe("readKinDesktopLink", () => {
       ["join link wrapped for the app", buildKinJoinAppLink(APP_SCHEME, INVITE), INVITE],
       ["link for another device", PAIR, PAIR],
       ["device link wrapped for the app", buildPairingAppLink(PAIR), PAIR],
-      ["a local join link over http", "http://127.0.0.1:3773/kin/invite#org.inv.s", "Insecure"],
+      [
+        "a local join link over http",
+        "http://127.0.0.1:3773/kin/invite#org.inv.s",
+        "http://127.0.0.1:3773/kin/invite#org.inv.s",
+      ],
       [
         "localhost over http",
         "http://localhost:3773/pair#token=abc",
@@ -98,7 +102,7 @@ describe("readKinDesktopLink", () => {
       [
         "a local join link over http",
         joinWrapper("http://localhost:7521/kin/invite#o.i.s"),
-        "Insecure",
+        "http://localhost:7521/kin/invite#o.i.s",
       ],
       [
         "another machine over http",

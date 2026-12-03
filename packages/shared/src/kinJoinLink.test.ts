@@ -37,7 +37,6 @@ it("finds a teammate's join link however it arrives, and nothing else", () => {
   expect(readKinJoinLink(buildKinJoinAppLink("t3code", link))).toBe(link);
   expect(readKinJoinLink(buildKinJoinAppLink("t3code-dev", link))).toBe(link);
   expect(readKinJoinLink(buildKinJoinAppLink("kin", link))).toBeNull();
-  expect(readKinJoinLink("http://192.168.1.20:3773/kin/invite#org.invite.secret")).toBeNull();
 
   expect(readKinJoinLink("")).toBeNull();
   expect(readKinJoinLink("kin.example.com")).toBeNull();
@@ -64,7 +63,6 @@ it.each([
   ["a normalized path", "https://team.example/other/../kin/invite#s1"],
   ["a fragment with another parameter", "https://team.example/kin/invite#s1&next=x"],
   ["public HTTP", "http://203.0.113.7/kin/invite#s1"],
-  ["loopback HTTP", "http://127.0.0.1:3773/kin/invite#s1"],
   [
     "wrapper with extra fields",
     buildKinJoinAppLink("t3code", "https://team.example/kin/invite#s1") + "&next=x",
@@ -88,9 +86,41 @@ it.each([
   ["https://team.example/kin/invite#s1 https://elsewhere.example/", "Ambiguous"],
   ["https://team.example/kin/invite#s1,https://elsewhere.example/", "Ambiguous"],
   ["ftp://elsewhere.example/file https://team.example/kin/invite#s1", "Ambiguous"],
-  ["http://127.0.0.1:3773/kin/invite#s1", "Insecure"],
+  ["http://team.example/kin/invite#s1", "Insecure"],
+  ["http://localhost.example.com/kin/invite#s1", "Insecure"],
+  ["http://10.0.0.1.example.com/kin/invite#s1", "Insecure"],
+  ["http://team.ts.net.example.com/kin/invite#s1", "Insecure"],
+  ["http://[2606:4700::1111]/kin/invite#s1", "Insecure"],
+  ["http://127.0.0.1@example.com/kin/invite#s1", "Invalid"],
   ["https://team.example@elsewhere.example/kin/invite#s1", "Invalid"],
 ])("reports why %s cannot be used", (text, tag) => {
   expect(inspectKinJoinLink(text)._tag).toBe(tag);
   expect(resolveKinInviteTarget(text)).toBeNull();
+});
+
+it.each([
+  ["loopback name", "localhost:3773"],
+  ["loopback IPv4", "127.0.0.1:3773"],
+  ["loopback IPv6", "[::1]:3773"],
+  ["private IPv4 (10/8)", "10.0.0.1"],
+  ["private IPv4 (172.16/12)", "172.16.0.1"],
+  ["private IPv4 (192.168/16)", "192.168.1.20:3773"],
+  ["IPv6 unique local", "[fd12::b]"],
+  ["IPv4 link-local", "169.254.1.5"],
+  ["IPv6 link-local", "[fe80::1234]"],
+  ["Tailscale IPv4", "100.64.0.1"],
+  ["Tailscale IPv6", "[fd7a:115c:a1e0::1]"],
+  ["Tailscale MagicDNS", "avalon.team.ts.net"],
+  ["mDNS name", "avalon.local"],
+  ["bare hostname", "avalon"],
+])("accepts HTTP on %s", (_case, host) => {
+  const link = `http://${host}/kin/invite#s1`;
+  expect(readKinJoinLink(link)).toBe(link);
+  expect(inspectKinJoinLink(link, { exact: true })._tag).toBe("Link");
+  expect(readKinJoinLink(buildKinJoinAppLink("t3code-dev", link))).toBe(link);
+  expect(resolveKinInviteTarget(link)).toEqual({
+    credential: "s1",
+    httpBaseUrl: `http://${host}/`,
+    wsBaseUrl: `ws://${host}/`,
+  });
 });

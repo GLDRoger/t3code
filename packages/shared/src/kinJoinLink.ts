@@ -1,3 +1,4 @@
+import { isPrivateNetworkHost } from "./hostClassification.ts";
 import { isAppLinkProtocol, toHttpBaseUrl, toWsBaseUrl } from "./remote.ts";
 
 export const KIN_INVITE_LINK_PATH = "/kin/invite";
@@ -35,7 +36,9 @@ function readWebTarget(raw: string, url: URL): KinJoinLinkRead {
   ) {
     return INVALID;
   }
-  if (url.protocol !== "https:") return { _tag: "Insecure" };
+  if (url.protocol === "http:" && !isPrivateNetworkHost(url.hostname)) {
+    return { _tag: "Insecure" };
+  }
   return { _tag: "Link", url: url.toString(), origin: url.origin };
 }
 

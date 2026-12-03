@@ -86,7 +86,7 @@ export function readKinOsLink(value: string): KinDesktopLink {
 /**
  * The link a Kin host makes to sign a device in, found in pasted text: a teammate's join link or
  * a link for another device, bare or wrapped once for the app. Two different links are refused
- * rather than guessed between. Plain http is refused off this machine.
+ * rather than guessed between.
  */
 export function readKinDesktopLink(text: string): KinDesktopLink {
   const invite = inspectKinJoinLink(text, { isAppProtocol: isAppScheme });
