@@ -41,7 +41,10 @@ export const KIN_NO_HOST = {
   detail: msg("Connect to a server that runs Avalon Flow to see your chats."),
   action: CONNECT_A_SERVER,
   linkFrom: msg(
-    "Ask whoever runs your team's Avalon Flow for a link from Settings → Sharing & access, or open the join link they sent you.",
+    "Ask whoever runs your team's Avalon Flow to make a join link in Settings → Team → Add teammate → Make link, then paste it into Host and leave the code blank.",
+  ),
+  linkFromBrowser: msg(
+    "Ask whoever runs your team's Avalon Flow to make a join link in Settings → Team → Add teammate → Make link, then open it in your browser.",
   ),
 };
 
@@ -56,6 +59,7 @@ export const KIN_DEAD_END: Record<
     readonly detail: string;
     readonly action?: string;
     readonly linkFrom?: string;
+    readonly linkFromBrowser?: string;
   }
 > = {
   noHost: KIN_NO_HOST,

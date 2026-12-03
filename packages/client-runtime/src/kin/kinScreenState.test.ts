@@ -669,9 +669,13 @@ describe("KIN_DEAD_END", () => {
   it.each(Object.entries(KIN_DEAD_END))(
     "%s says one thing on every screen, in the person's words",
     (_tag, copy) => {
-      const words = [copy.title, copy.detail, copy.action, copy.linkFrom].flatMap((text) =>
-        text === undefined ? [] : [mFallback(text)],
-      );
+      const words = [
+        copy.title,
+        copy.detail,
+        copy.action,
+        copy.linkFrom,
+        copy.linkFromBrowser,
+      ].flatMap((text) => (text === undefined ? [] : [mFallback(text)]));
       for (const text of words) expect(text).not.toMatch(/environment|T3|Codex|Claude|\bpair/i);
     },
   );
