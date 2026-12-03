@@ -12,8 +12,9 @@ import {
   KIN_VISUAL_OUTER_DOCUMENT,
   kinVisualContentSecurityPolicy,
 } from "@t3tools/shared/kinVisual";
+import { MCP_APP_MAX_HTML_BYTES } from "@t3tools/shared/mcpApp";
 import serverPackage from "../package.json" with { type: "json" };
-import { ASSET_ROUTE_PREFIX } from "./assets/AssetAccess.ts";
+import { ASSET_ROUTE_PREFIX, issueAssetUrl } from "./assets/AssetAccess.ts";
 
 import { AuthKinChatScope, AuthSessionId, KinOrgId, KinPersonId } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -53,7 +54,10 @@ describe("Kin chat file URLs", () => {
       const mailedHtml = "<!doctype html><title>Mailed</title>";
       yield* fs.writeFileString(`${config.attachmentsDir}/${mailId}.html`, mailedHtml);
       const visualId = "kin-chat-33333333-3333-4333-8333-333333333333-html";
-      const visualHtml = `<!doctype html><title>t</title><img src="kin-file:${kinFileId}"><img src="kin-file:kin-chat-elsewhere"><script>fetch("https://evil.example.com")</script>`;
+      const documentId = "kin-chat-44444444-4444-4444-8444-444444444444-pdf";
+      const audioId = "kin-chat-55555555-5555-4555-8555-555555555555-mp3";
+      yield* fs.writeFileString(`${config.attachmentsDir}/${audioId}.mp3`, "audio");
+      const visualHtml = `<!doctype html><title>t</title><img src="kin-file:${kinFileId}"><img src="kin-file:kin-chat-elsewhere"><a href="kin-file:${documentId}">PDF</a><audio src="kin-file:${audioId}"></audio><script>fetch("https://evil.example.com")</script>`;
       yield* fs.writeFileString(`${config.attachmentsDir}/${visualId}.html`, visualHtml);
       const allowedHosts: Array<string> = [];
       const member = AuthSessionId.make("member-session");
@@ -81,14 +85,18 @@ describe("Kin chat file URLs", () => {
           Layer.mock(KinChatService)({
             attachmentReadable: (people, attachmentId) =>
               Effect.succeed(
-                [kinFileId, visualId, mailId].includes(attachmentId) &&
+                [kinFileId, visualId, mailId, audioId].includes(attachmentId) &&
                   Array.isArray(people) &&
                   people.some((person) => inChat.has(person.personId)),
               ),
             visualSources: () =>
               Effect.succeedSome({
                 orgId,
-                files: [{ attachmentId: kinFileId, mimeType: "image/png" }],
+                files: [
+                  { attachmentId: kinFileId, mimeType: "image/png" },
+                  { attachmentId: documentId, mimeType: "application/pdf" },
+                  { attachmentId: audioId, mimeType: "audio/mpeg; charset=binary" },
+                ],
               }),
           }),
           Layer.mock(KinVisualHosts)({ served: () => Effect.succeed(allowedHosts) }),
@@ -172,6 +180,21 @@ describe("Kin chat file URLs", () => {
       );
       expect(missing).toMatchObject({ status: 404, body: "Not Found" });
 
+      const resource = { _tag: "attachment", attachmentId: kinFileId } as const;
+      const unsigned = yield* issueAssetUrl({ resource }).pipe(
+        Effect.provide(layerRouteServices),
+        Effect.flip,
+      );
+      expect(unsigned._tag).toBe("AssetAttachmentNotFoundError");
+      const issued = yield* issueAssetUrl({ resource, reader: member }).pipe(
+        Effect.provide(layerRouteServices),
+      );
+      expect(yield* fetch("GET", issued.relativeUrl)).toMatchObject({
+        status: 200,
+        body: "pixels",
+        cacheControl: "private, no-store",
+      });
+
       const memberUrl = yield* mint(kinFileId, member);
       expect(yield* fetch("GET", memberUrl)).toEqual({
         status: 200,
@@ -201,6 +224,12 @@ describe("Kin chat file URLs", () => {
         const response = yield* client.execute(
           HttpClientRequest.get(`${visualUrl}${query}`).pipe(HttpClientRequest.setHeaders(headers)),
         );
+        expect(response.headers["permissions-policy"]).toBe(
+          "camera=(), microphone=(), geolocation=(), display-capture=(), usb=(), bluetooth=(), payment=()",
+        );
+        expect(response.headers["referrer-policy"]).toBe("no-referrer");
+        expect(response.headers["x-content-type-options"]).toBe("nosniff");
+        expect(response.headers["x-dns-prefetch-control"]).toBe("off");
         return {
           status: response.status,
           body: yield* response.text,
@@ -223,6 +252,7 @@ describe("Kin chat file URLs", () => {
       expect(outer.body).not.toContain("evil.example.com");
       // Asked for outside a frame, the page is not handed over: nothing would hold its navigation.
       expect(yield* page("?frame=1")).toEqual(outer);
+      expect(yield* page("", { "sec-fetch-dest": "iframe" })).toEqual(outer);
       expect(yield* page("?frame=1", { "sec-fetch-dest": "document" })).toEqual(outer);
       const inner = yield* page("?frame=1", { "sec-fetch-dest": "iframe" });
       expect(inner).toMatchObject({ ...sealed, policy: kinVisualContentSecurityPolicy("page") });
@@ -239,6 +269,15 @@ describe("Kin chat file URLs", () => {
       expect(picture).toBeDefined();
       expect(yield* fetch("GET", picture!)).toMatchObject({ status: 200, body: "pixels" });
       expect(markup).toContain('<img src="kin-file:kin-chat-elsewhere">');
+      expect(markup).toContain(`href="kin-file:${documentId}"`);
+      const audio = /<audio src="(\/api\/assets\/[^"]+)">/.exec(markup)?.[1];
+      expect(audio).toBeDefined();
+      expect(yield* fetch("GET", audio!)).toMatchObject({
+        status: 200,
+        body: "audio",
+        contentType: "audio/mpeg",
+        cacheControl: "private, no-store",
+      });
       // The owner's list is the only way an outside host enters the policy, and never for script.
       allowedHosts.push("tiles.example.com");
       const widened = (yield* page("?frame=1", { "sec-fetch-dest": "iframe" })).policy ?? "";
@@ -266,6 +305,18 @@ describe("Kin chat file URLs", () => {
             ...missing,
             body: method === "GET" ? missing.body : "",
           });
+
+      yield* fs.writeFile(
+        `${config.attachmentsDir}/${visualId}.html`,
+        new Uint8Array(2 * MCP_APP_MAX_HTML_BYTES),
+      );
+      const oversized = yield* client.execute(
+        HttpClientRequest.get(`${visualUrl}?frame=1`).pipe(
+          HttpClientRequest.setHeader("sec-fetch-dest", "iframe"),
+        ),
+      );
+      expect(oversized.status).toBe(413);
+      expect(yield* oversized.text).toBe("This page is too large to show.");
 
       inChat.delete(member);
       expect(yield* fetch("GET", memberUrl)).toEqual(missing);
