@@ -57,6 +57,18 @@ describe("shouldHandleAppLink", () => {
     expect(shouldHandleAppLink(url, true, onJoinRefused)).toBe(false);
     expect(onJoinRefused).toHaveBeenCalledExactlyOnceWith("Insecure");
   });
+
+  it("alerts once when a cold start reads the same refused join link twice", () => {
+    vi.useFakeTimers();
+    const onJoinRefused = vi.fn();
+    const url = "t3code://kin/join?link=https%3A%2F%2Fteam.example%2Fpair%23s1";
+    shouldHandleAppLink(url, true, onJoinRefused);
+    shouldHandleAppLink(url, true, onJoinRefused);
+    vi.advanceTimersByTime(10_000);
+    shouldHandleAppLink(url, true, onJoinRefused);
+    vi.useRealTimers();
+    expect(onJoinRefused).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("file deep links", () => {
