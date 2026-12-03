@@ -227,7 +227,7 @@ const asApi = (answer: KinGitHubAppRead): ApiAnswer => ({
   status: answer.status,
   headers: answer.headers,
   body: parsed(answer),
-  text: "",
+  text: answer.status === 403 ? new TextDecoder().decode(answer.bytes) : "",
   ...(answer.cut ? { truncated: true as const } : {}),
 });
 const moved = (status: number) => status >= 300 && status < 400;
