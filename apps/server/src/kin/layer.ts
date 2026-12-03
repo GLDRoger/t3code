@@ -1,3 +1,10 @@
+import * as ServerHttp from "../http.ts";
+import * as KinPeopleHttp from "./people/http.ts";
+import * as KinExportHttp from "./work/exportHttp.ts";
+import * as KinFilesHttp from "./files/http.ts";
+import * as KinVisualFonts from "./visualFonts.ts";
+import * as KinGitHubAppSetupHttp from "./github/appSetupHttp.ts";
+import * as KinGitHubHookHttp from "./github/hookHttp.ts";
 import { mailRuleTap } from "./arrivals/mailRuleTap.ts";
 import { KinWidgetId } from "@t3tools/contracts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -360,3 +367,13 @@ export const mcpRegistryLayer = <E, R, E2, R2>(
     Layer.provide(settings),
     Layer.provide(SqlitePersistence.layerConfig),
   );
+
+export const layerRoutes = Layer.mergeAll(
+  ServerHttp.layerKinVisualLibraryRoute,
+  KinVisualFonts.layer,
+  KinPeopleHttp.layer,
+  KinExportHttp.layer,
+  KinFilesHttp.layer,
+  KinGitHubAppSetupHttp.layer,
+  KinGitHubHookHttp.layer,
+);
