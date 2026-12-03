@@ -947,6 +947,7 @@ function composerDraftContent({
   modelSelectionExplicit: _modelSelectionExplicit,
   runtimeMode: _runtimeMode,
   interactionMode: _interactionMode,
+  keepUnsavedImageMarkers: _keepUnsavedImageMarkers,
   ...content
 }: ComposerThreadDraftState) {
   return content;

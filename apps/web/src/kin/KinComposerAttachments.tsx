@@ -193,29 +193,9 @@ export function useKinComposerAttachments(input: {
     return fitted._tag === "fits" ? fitted.items : null;
   };
 
-  const removeFile = (fileId: string) => {
-    const file = store()
-      .getComposerDraft(target)
-      ?.files.find((candidate) => candidate.id === fileId);
-    if (file) releaseDraftAttachment(file);
-    else releaseAttachmentUpload(fileId);
-    store().removeFile(target, fileId);
-  };
-
   const storeImages = (images: ReadonlyArray<ComposerImageAttachment>): string[] => {
     const stored = store().addImages(target, [...images]);
-    const added = images.filter((image) => stored.includes(image.id));
-    startUploads(added);
-    // A photo picked again takes the place of its marker; a re-shrunk photo's size differs.
-    const markers = (draftNow()?.files ?? []).filter(
-      (file) => composerFileNeedsReattach(file) && file.mimeType.startsWith("image/"),
-    );
-    for (const image of added) {
-      const marker = markers.find((file) => file.name === image.name);
-      if (marker === undefined) continue;
-      markers.splice(markers.indexOf(marker), 1);
-      removeFile(marker.id);
-    }
+    startUploads(images.filter((image) => stored.includes(image.id)));
     return stored;
   };
 
@@ -349,6 +329,15 @@ export function useKinComposerAttachments(input: {
     return { src: stored.previewUrl, file: stored.file };
   };
 
+  const removeFile = (fileId: string) => {
+    const file = store()
+      .getComposerDraft(target)
+      ?.files.find((candidate) => candidate.id === fileId);
+    if (file) releaseDraftAttachment(file);
+    else releaseAttachmentUpload(fileId);
+    store().removeFile(target, fileId);
+  };
+
   /**
    * Waits for the uploads and returns what the message carries. The draft keeps its files until
    * `clear`, so a send that fails here leaves the composer as it was.
@@ -435,6 +424,9 @@ export function KinComposerAttachmentStrip(props: {
   const { resolvedTheme } = useTheme();
   const [previewFileId, setPreviewFileId] = useState<string | null>(null);
   const previewFile = state.files.find((file) => file.id === previewFileId);
+  // Picking a photo again adds a new tile and leaves its row, so that row only offers removal.
+  const lostPhotos = state.files.filter(isLostPhoto);
+  const files = state.files.filter((file) => !isLostPhoto(file));
 
   if (state.count === 0) return null;
   return (
@@ -466,9 +458,24 @@ export function KinComposerAttachmentStrip(props: {
           onRemoveFile={state.removeFile}
         />
       ) : null}
-      {state.files.length > 0 ? (
+      {lostPhotos.length > 0 ? (
         <ComposerAttachmentFileList
-          files={state.files}
+          files={lostPhotos}
+          resolvedTheme={resolvedTheme}
+          supportsAttachmentUploads
+          maxFileAttachmentBytes={state.maxFileBytes}
+          // No staging limit: the row reads "Remove to send" instead of "Attach again".
+          fileStagingLimit={null}
+          environmentId={environmentId}
+          attachmentDraftTarget={state.target}
+          canOperateThread={state.canAttach}
+          onPreviewFile={setPreviewFileId}
+          onRemoveFile={state.removeFile}
+        />
+      ) : null}
+      {files.length > 0 ? (
+        <ComposerAttachmentFileList
+          files={files}
           resolvedTheme={resolvedTheme}
           supportsAttachmentUploads
           maxFileAttachmentBytes={state.maxFileBytes}
@@ -488,6 +495,14 @@ export function KinComposerAttachmentStrip(props: {
         />
       )}
     </div>
+  );
+}
+
+/** A photo storage refused: picking it again goes in as a new photo, never into this row. */
+function isLostPhoto(file: ComposerFileAttachment): boolean {
+  return (
+    composerFileNeedsReattach(file) &&
+    classifyComposerAttachmentFile({ name: file.name, type: file.mimeType }) === "image"
   );
 }
 
