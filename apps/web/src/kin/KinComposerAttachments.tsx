@@ -125,11 +125,17 @@ export function useKinComposerAttachments(input: {
         drafts.clearPersistedAttachments(target);
         return;
       }
+      keepUnsavedImageMarkers(target);
       const serialized = await serializeComposerImages(
         images,
         drafts.getComposerDraft(target)?.persistedAttachments ?? [],
       );
-      if (!cancelled) void drafts.syncPersistedAttachments(target, serialized);
+      if (cancelled) return;
+      await drafts.syncPersistedAttachments(target, serialized);
+      // Storage refused a photo: save again at once, so a marker is kept while the page is open.
+      const after = drafts.getComposerDraft(target);
+      if (!cancelled && after !== null && after.nonPersistedImageIds.length > 0)
+        await drafts.syncPersistedAttachments(target, after.persistedAttachments);
     })();
     return () => {
       cancelled = true;
@@ -148,6 +154,8 @@ export function useKinComposerAttachments(input: {
       .filter(
         (one) =>
           !except.has(one.id) &&
+          // A photo to attach again has no bytes to send.
+          !(one.type === "file" && composerFileNeedsReattach(one)) &&
           (one.type === "image" || isProviderSendTurnSupportedImageMimeType(one.mimeType)),
       )
       .reduce((sum, one) => sum + one.sizeBytes, 0);
@@ -185,9 +193,29 @@ export function useKinComposerAttachments(input: {
     return fitted._tag === "fits" ? fitted.items : null;
   };
 
+  const removeFile = (fileId: string) => {
+    const file = store()
+      .getComposerDraft(target)
+      ?.files.find((candidate) => candidate.id === fileId);
+    if (file) releaseDraftAttachment(file);
+    else releaseAttachmentUpload(fileId);
+    store().removeFile(target, fileId);
+  };
+
   const storeImages = (images: ReadonlyArray<ComposerImageAttachment>): string[] => {
     const stored = store().addImages(target, [...images]);
-    startUploads(images.filter((image) => stored.includes(image.id)));
+    const added = images.filter((image) => stored.includes(image.id));
+    startUploads(added);
+    // A photo picked again takes the place of its marker; a re-shrunk photo's size differs.
+    const markers = (draftNow()?.files ?? []).filter(
+      (file) => composerFileNeedsReattach(file) && file.mimeType.startsWith("image/"),
+    );
+    for (const image of added) {
+      const marker = markers.find((file) => file.name === image.name);
+      if (marker === undefined) continue;
+      markers.splice(markers.indexOf(marker), 1);
+      removeFile(marker.id);
+    }
     return stored;
   };
 
@@ -319,15 +347,6 @@ export function useKinComposerAttachments(input: {
     if (stored === undefined) return null;
     startAttachmentUpload({ environmentId, image: stored, draftTarget: target });
     return { src: stored.previewUrl, file: stored.file };
-  };
-
-  const removeFile = (fileId: string) => {
-    const file = store()
-      .getComposerDraft(target)
-      ?.files.find((candidate) => candidate.id === fileId);
-    if (file) releaseDraftAttachment(file);
-    else releaseAttachmentUpload(fileId);
-    store().removeFile(target, fileId);
   };
 
   /**
@@ -470,6 +489,20 @@ export function KinComposerAttachmentStrip(props: {
       )}
     </div>
   );
+}
+
+/** Asks the draft store to keep this draft's unsaved images as markers to attach again. */
+function keepUnsavedImageMarkers(target: string) {
+  useComposerDraftStore.setState((state) => {
+    const draft = state.draftsByThreadKey[target];
+    if (draft === undefined || draft.keepUnsavedImageMarkers === true) return state;
+    return {
+      draftsByThreadKey: {
+        ...state.draftsByThreadKey,
+        [target]: { ...draft, keepUnsavedImageMarkers: true },
+      },
+    };
+  });
 }
 
 const NONE: ReadonlyArray<never> = [];
