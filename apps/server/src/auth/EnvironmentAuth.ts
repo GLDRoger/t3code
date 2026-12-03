@@ -808,6 +808,8 @@ export const trustedBrowserOrigins = (
     ...config.devAllowedOrigins,
   ]);
 
+export { ignoresBrowserCookie };
+
 // Missing Origin allows same-origin reads and non-browser clients; otherwise require
 // same-origin Sec-Fetch-Site, this server's host (including X-Forwarded-Host), or a trusted app origin.
 export function isBrowserOriginAllowed(

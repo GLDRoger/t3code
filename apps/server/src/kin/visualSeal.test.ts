@@ -24,8 +24,8 @@ import * as Effect from "effect/Effect";
 import { chromium, type Browser } from "playwright-core";
 
 import { ASSET_ROUTE_PREFIX } from "../assets/AssetAccess.ts";
+import { ignoresBrowserCookie } from "../auth/EnvironmentAuth.ts";
 import { DESKTOP_RENDERER_ORIGINS } from "../httpCors.ts";
-import { ignoresBrowserCookie } from "./auth/browserCookie.ts";
 import { hostilePage, OUTSIDE, REPORT } from "./visualSeal.testkit.ts";
 
 const TEST_BROWSER_ENV = "T3CODE_TEST_HEADLESS_SHELL";
