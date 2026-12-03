@@ -3,6 +3,7 @@ import { m } from "~/i18n/messages";
 import { pipe } from "effect/Function";
 import { ChevronsLeftRightEllipsisIcon, PlusIcon, TerminalIcon } from "lucide-react";
 import { useAtomValue } from "@effect/atom-react";
+import { useRouter } from "@tanstack/react-router";
 import {
   type KeyboardEvent,
   type ReactElement,
@@ -74,6 +75,7 @@ import {
   parseRemotePairingFields,
   formatDesktopSshConnectionError,
 } from "./ConnectionsSettings.logic";
+import { kinWebAcceptsPastedJoinLinks } from "../../kin/kinWebOnly";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 const SSH_PROTOCOL_NAME = "SSH";
@@ -108,6 +110,7 @@ export function AddEnvironmentDialog({
   readonly onErrorChange: (error: string | null) => void;
 }) {
   const gt = useGT();
+  const router = useRouter();
   const desktopBridge = window.desktopBridge;
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const connectPairing = useAtomCommand(connectPairingAtom, { reportFailure: false });
@@ -244,6 +247,7 @@ export function AddEnvironmentDialog({
       remotePairingInput = parseRemotePairingFields({
         host: savedBackendHost,
         pairingCode: savedBackendPairingCode,
+        allowKinJoin: kinWebAcceptsPastedJoinLinks(),
       });
     } catch (error) {
       const message =
@@ -306,6 +310,7 @@ export function AddEnvironmentDialog({
           },
     );
     setIsAddingSavedBackend(false);
+    if ("pairingUrl" in remotePairingInput) void router.navigate({ to: "/kin" });
   };
 
   const handleSavedBackendSshFieldKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {

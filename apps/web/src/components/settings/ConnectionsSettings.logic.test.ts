@@ -94,11 +94,22 @@ describe("parseRemotePairingFields", () => {
     vi.stubGlobal("window", { location: { origin: "https://app.example.test" } });
     try {
       expect(
-        parseRemotePairingFields({ host: `Join here: <${pairingUrl}>`, pairingCode: "" }),
+        parseRemotePairingFields({
+          host: `Join here: <${pairingUrl}>`,
+          pairingCode: "",
+          allowKinJoin: true,
+        }),
       ).toEqual({ pairingUrl, newEnvironmentOnly: true });
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("refuses a join link when the client cannot keep it out of coding screens", () => {
+    const host = "https://team.example.test/kin/invite#org.invite.secret";
+    expect(() => parseRemotePairingFields({ host, pairingCode: "" })).toThrow(
+      "Open your team's join link in your browser instead.",
+    );
   });
 });
 

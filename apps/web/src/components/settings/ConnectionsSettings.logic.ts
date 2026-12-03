@@ -276,6 +276,7 @@ export function parseRemotePairingFields(
   input: {
     readonly host: string;
     readonly pairingCode: string;
+    readonly allowKinJoin?: boolean;
   },
   resolve: MessageResolver = m,
 ):
@@ -283,7 +284,12 @@ export function parseRemotePairingFields(
   | { readonly pairingUrl: string; readonly newEnvironmentOnly: true } {
   const pairingCode = input.pairingCode.trim();
   const join = inspectKinJoinLink(input.host);
-  if (join._tag === "Link") return { pairingUrl: join.url, newEnvironmentOnly: true };
+  if (join._tag === "Link") {
+    if (input.allowKinJoin !== true) {
+      throw new Error(resolve(msg("Open your team's join link in your browser instead.")));
+    }
+    return { pairingUrl: join.url, newEnvironmentOnly: true };
+  }
   if (join._tag !== "NotALink") throw new Error(resolve(kinJoinReadProblem(join._tag)));
   const parsedPairingUrl = parsePairingUrlFields(input.host);
   if (parsedPairingUrl) return parsedPairingUrl;
