@@ -301,6 +301,25 @@ describe("parseGhApi", () => {
   });
 });
 
+describe("GitHub refusal", () => {
+  it.each([
+    {
+      name: "a plain authorization 403 despite the proxy's retry-after",
+      response:
+        'HTTP/2 403 Forbidden\r\nRetry-After: 60\r\n\r\n{"message":"Resource not accessible by integration"}',
+      refused: undefined,
+    },
+    {
+      name: "a body-only secondary limit with an HTTP-date",
+      response:
+        'HTTP/2 403 Forbidden\r\nRetry-After: Thu, 01 Jan 1970 00:01:00 GMT\r\n\r\n{"message":"You have exceeded a secondary rate limit"}',
+      refused: { until: 60_000 },
+    },
+  ])("classifies $name", ({ response, refused }) => {
+    assert.deepStrictEqual(GitHubWatch.refusedFor(GitHubWatch.parseGhApi(response), 0), refused);
+  });
+});
+
 describe("KinGitHubWatch", () => {
   it.effect(
     "a question about a pull request closes when it is merged or closed; the rest stay open",
