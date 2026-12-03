@@ -13,12 +13,12 @@ import { readImageColorSpace } from "../lib/imageCanvas";
 import {
   type CompressImageFileResult,
   encodeWithinBudget,
-  IMAGE_ENCODE_SCALE_STEPS,
+  encodeHeicImage,
+  FALLBACK_SCALE_STEPS,
   MAX_COMPRESSIBLE_SOURCE_BYTES,
   readPixelsAsDisplayP3,
-  reencodedImageFile,
-  withHeicBitmap,
 } from "../lib/imageCompression";
+import { kinReencodedPhotoFile } from "./kinPhotoReencode";
 
 async function encodeBillPhoto(
   file: File,
@@ -28,7 +28,7 @@ async function encodeBillPhoto(
 ): Promise<CompressImageFileResult> {
   const size = fitBillPhotoSize(bitmap, file.size) ?? bitmap;
   const budget = Math.floor(PROVIDER_SEND_TURN_MAX_IMAGE_BYTES / 3) * 4;
-  for (const scale of IMAGE_ENCODE_SCALE_STEPS) {
+  for (const scale of [1, ...FALLBACK_SCALE_STEPS]) {
     const target = {
       width: Math.max(1, Math.floor(size.width * scale)),
       height: Math.max(1, Math.floor(size.height * scale)),
@@ -38,17 +38,18 @@ async function encodeBillPhoto(
       : undefined;
     if (reinterpretDisplayP3 && corrected === undefined) return { ok: false, reason: "unreadable" };
     try {
-      const blob = await encodeWithinBudget(
+      const encoded = await encodeWithinBudget(
         corrected ?? bitmap,
         colorSpace,
-        target,
+        Infinity,
         budget,
         "image/jpeg",
+        { size: target },
       );
-      if (blob)
+      if (encoded)
         return {
           ok: true,
-          file: reencodedImageFile(file, blob),
+          file: kinReencodedPhotoFile(file, encoded.blob),
           recompressed: true,
           imageSize: target,
         };
@@ -62,7 +63,7 @@ async function encodeBillPhoto(
 export async function prepareImageForBill(file: File): Promise<CompressImageFileResult> {
   if (file.size > MAX_COMPRESSIBLE_SOURCE_BYTES) return { ok: false, reason: "too-large" };
   if (isHeicImageFile(file)) {
-    return withHeicBitmap(file, (bitmap, colorSpace, reinterpretDisplayP3) =>
+    return encodeHeicImage(file, (bitmap, colorSpace, reinterpretDisplayP3) =>
       encodeBillPhoto(file, bitmap, colorSpace, reinterpretDisplayP3),
     );
   }
