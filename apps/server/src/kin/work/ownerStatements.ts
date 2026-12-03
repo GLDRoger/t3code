@@ -21,8 +21,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { homeCurrency } from "./companyProfile.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
-import type { PersonIdentity } from "../chat/KinIdentity.ts";
-import { asViewer, theOwner } from "./ownerWork.ts";
+import { KinIdentity, type PersonIdentity } from "../chat/KinIdentity.ts";
+import { asViewer, ownerAtSave, theOwner } from "./ownerWork.ts";
 import { workFailure } from "./recordRows.ts";
 import {
   applyStatement,
@@ -75,7 +75,7 @@ export const unlock = Effect.fn("KinStatements.unlock")(function* (
   people: ReadonlyArray<PersonIdentity>,
   input: KinStatementUnlockInput,
 ) {
-  yield* theOwner(people, input.orgId);
+  const person = yield* theOwner(people, input.orgId);
   const stored = yield* statementRow(input.orgId, input.statementId);
   if (stored === undefined) return yield* notFound;
   if (stored.status === "read" || isReading(stored)) return { status: "opened" as const };
@@ -100,12 +100,18 @@ export const unlock = Effect.fn("KinStatements.unlock")(function* (
   const bytes = yield* attachmentBytes(stored.attachmentId);
   const file = { statementId: input.statementId, chatId: stored.chatId, bytes };
   // Taken before the file is opened, so tries at once can't all get through.
-  const waiting = yield* takeTry(input.orgId, "card", file, now);
+  const waiting = yield* takeTry(
+    input.orgId,
+    "card",
+    file,
+    now,
+    ownerAtSave(person, (yield* KinIdentity).owner),
+  );
   // Out of tries, the card stays open for the right password once the wait is over.
   const spent = (refillAt: number) =>
     waitLine(input.orgId, refillAt).pipe(
       Effect.flatMap((detail) =>
-        sql.withTransaction(setCard({ ...base, status: "locked", detail }, false)),
+        asViewer(person, setCard({ ...base, status: "locked", detail }, false)),
       ),
       Effect.as({ status: "limit" as const }),
     );
@@ -114,12 +120,13 @@ export const unlock = Effect.fn("KinStatements.unlock")(function* (
   if (outcome._tag === "wrong_password" || outcome._tag === "needs_password") {
     const last = yield* spentUntil(input.orgId, "card", file, now);
     if (last !== undefined) return yield* spent(last);
-    yield* sql.withTransaction(setCard({ ...base, status: "wrong" }, false));
+    yield* asViewer(person, setCard({ ...base, status: "wrong" }, false));
     return { status: "wrong" as const };
   }
-  yield* clearTries(input.orgId, file);
+  yield* asViewer(person, clearTries(input.orgId, file));
   if (outcome._tag === "unreadable") {
-    yield* sql.withTransaction(
+    yield* asViewer(
+      person,
       Effect.gen(function* () {
         yield* sql`UPDATE kin_bank_statements SET status = 'unreadable', reason = ${outcome.reason}
           WHERE org_id = ${input.orgId} AND statement_id = ${input.statementId}`;
@@ -135,17 +142,21 @@ export const unlock = Effect.fn("KinStatements.unlock")(function* (
         ? outcome.facts
         : { bank: null, account: null, kind: "account" as const };
   const remembered = input.remember
-    ? yield* keepPassword(input.orgId, facts, input.password, now)
+    ? yield* asViewer(person, keepPassword(input.orgId, facts, input.password, now))
     : undefined;
-  const settled = yield* settleOutcome({
-    orgId: input.orgId,
-    statementId: input.statementId,
-    agentId: stored.agentId,
-    chatId: stored.chatId,
-    now,
-    outcome,
-  });
-  yield* sql.withTransaction(
+  const settled = yield* asViewer(
+    person,
+    settleOutcome({
+      orgId: input.orgId,
+      statementId: input.statementId,
+      agentId: stored.agentId,
+      chatId: stored.chatId,
+      now,
+      outcome,
+    }),
+  );
+  yield* asViewer(
+    person,
     setCard(
       { ...base, status: "opened", ...(remembered === undefined ? {} : { remembered }) },
       true,
@@ -304,17 +315,16 @@ export const forgetPassword = Effect.fn("KinStatements.forget")(function* (
   people: ReadonlyArray<PersonIdentity>,
   input: KinStatementForgetPasswordInput,
 ) {
-  yield* theOwner(people, input.orgId);
+  const person = yield* theOwner(people, input.orgId);
   const stored = yield* statementRow(input.orgId, input.statementId);
   const review =
     stored?.reviewJson === null || stored === undefined ? undefined : reviewOf(stored.reviewJson);
   if (stored === undefined || review === undefined) return yield* notFound;
-  yield* forgetKept(input.orgId, review.statement);
+  yield* asViewer(person, forgetKept(input.orgId, review.statement));
   const card = yield* passwordCard(input.orgId, stored.passwordWidgetId);
   if (card !== undefined && stored.passwordWidgetId !== null) {
     const { remembered: _remembered, ...rest } = card;
-    const sql = yield* SqlClient.SqlClient;
-    yield* sql.withTransaction(updateCard(input.orgId, stored.passwordWidgetId, rest, true));
+    yield* asViewer(person, updateCard(input.orgId, stored.passwordWidgetId, rest, true));
   }
   return { status: "opened" as const };
 }, workFailure);
@@ -339,8 +349,8 @@ export const passwords = Effect.fn("KinStatements.passwordsRpc")(function* (
   people: ReadonlyArray<PersonIdentity>,
   input: KinStatementPasswordsInput,
 ) {
-  yield* theOwner(people, input.orgId);
-  return yield* keptAccounts(input.orgId);
+  const person = yield* theOwner(people, input.orgId);
+  return yield* asViewer(person, keptAccounts(input.orgId));
 }, workFailure);
 
 /** Forgets one kept account's password from the list, outside any statement's card. */
@@ -348,9 +358,9 @@ export const forgetAccount = Effect.fn("KinStatements.forgetAccountRpc")(functio
   people: ReadonlyArray<PersonIdentity>,
   input: KinStatementForgetAccountInput,
 ) {
-  yield* theOwner(people, input.orgId);
-  yield* forgetKeptAccount(input.orgId, input.account);
-  return yield* keptAccounts(input.orgId);
+  const person = yield* theOwner(people, input.orgId);
+  yield* asViewer(person, forgetKeptAccount(input.orgId, input.account));
+  return yield* asViewer(person, keptAccounts(input.orgId));
 }, workFailure);
 
 export const apply = Effect.fn("KinStatements.applyRpc")(function* (

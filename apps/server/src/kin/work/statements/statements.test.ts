@@ -1144,6 +1144,78 @@ describe("bank statements", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect.each([
+    "unlock",
+    "unlock and remember",
+    "unlock unreadable",
+    "forget password",
+    "forget account",
+    "list kept passwords",
+  ] as const)("refuses a co-owner demoted before a statement can %s", (action) =>
+    Effect.gen(function* () {
+      yield* seed;
+      const unreadable = action === "unlock unreadable";
+      const locked = unreadable
+        ? inState(
+            yield* read(
+              1,
+              "unreadable.csv",
+              new TextEncoder().encode("Invented invalid statement"),
+            ),
+            "unreadable",
+          )
+        : inState(yield* read(1, "statement-layout-a-locked.pdf"), "needs_password");
+      const sql = yield* SqlClient.SqlClient;
+      const co = { ...people[0]!, personId: KinPersonId.make("co") };
+      yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+          VALUES (${co.personId}, ${orgId}, 'co', 'Co', ${at}, 'co_owner')`;
+      const ref = { orgId, statementId: locked.statement };
+      const unlock = { ...ref, password: Redacted.make(PASSWORD), remember: true };
+      if (unreadable)
+        yield* sql`UPDATE kin_bank_statements SET status = 'needs_password'
+          WHERE org_id = ${orgId} AND statement_id = ${locked.statement}`;
+      const unlocking = action === "unlock" || action === "unlock and remember" || unreadable;
+      if (!unlocking) yield* OwnerStatements.unlock(people, unlock);
+      const secrets = yield* ServerSecretStore.ServerSecretStore;
+      const storedSecrets = Effect.gen(function* () {
+        const names = yield* sql<{
+          name: string;
+        }>`SELECT secret_name AS name FROM kin_statement_passwords
+          WHERE org_id = ${orgId} ORDER BY secret_name`;
+        return yield* Effect.forEach(names, ({ name }) =>
+          secrets.get(name).pipe(Effect.map(Option.isSome)),
+        );
+      });
+      const beforeSecrets = yield* storedSecrets;
+      const passwords = yield* OwnerStatements.passwords(people, { orgId });
+      const write = {
+        unlock: OwnerStatements.unlock([co], { ...unlock, remember: false }),
+        "unlock and remember": OwnerStatements.unlock([co], unlock),
+        "unlock unreadable": OwnerStatements.unlock([co], { ...unlock, remember: false }),
+        "forget password": OwnerStatements.forgetPassword([co], ref),
+        "forget account": OwnerStatements.forgetAccount([co], {
+          orgId,
+          account: passwords.accounts[0]?.account ?? "",
+        }),
+        "list kept passwords": OwnerStatements.passwords([co], { orgId }),
+      }[action];
+      // Unlock takes a try and clears its budget before remembering or settling the result.
+      using _beforeSave = demoteBeforeSave(sql, orgId, co.personId, unlocking ? 2 : 0);
+      const outcome = yield* Effect.result<
+        unknown,
+        Effect.Error<typeof write>,
+        Effect.Services<typeof write>
+      >(write);
+      assert.strictEqual(outcome._tag, "Failure");
+      if (outcome._tag === "Failure") assert.strictEqual(outcome.failure, ownerOnly);
+      assert.deepStrictEqual(yield* OwnerStatements.passwords(people, { orgId }), passwords);
+      assert.deepStrictEqual(yield* storedSecrets, beforeSecrets);
+      const [stored] = yield* sql`SELECT status FROM kin_bank_statements
+          WHERE statement_id = ${locked.statement}`;
+      assert.strictEqual(stored?.status, unlocking ? "needs_password" : "read");
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect(
     "asks for a locked PDF's password on a card, and the password is stored nowhere else",
     () =>

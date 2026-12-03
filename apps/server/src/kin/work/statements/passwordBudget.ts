@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- a file's tries are keyed by a hash of its bytes.
-import { formatKinWhen } from "@t3tools/contracts";
+import { formatKinWhen, type KinChatError } from "@t3tools/contracts";
 import * as NodeCrypto from "node:crypto";
 
 import type { KinOrgId } from "@t3tools/contracts";
@@ -41,12 +41,14 @@ export const takeTry = Effect.fn("KinStatements.takePasswordTry")(function* (
   way: PasswordWay,
   input: { readonly statementId: string; readonly chatId: string; readonly bytes: Uint8Array },
   now: number,
+  admit: Effect.Effect<void, KinChatError, SqlClient.SqlClient> = Effect.void,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const keys = keysFor(way, input);
   return yield* sql
     .withTransaction(
       Effect.gen(function* () {
+        yield* admit;
         for (const key of keys) {
           yield* sql`INSERT OR IGNORE INTO kin_statement_password_budget
               (org_id, budget_key, remaining, refill_at)
