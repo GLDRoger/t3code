@@ -23,6 +23,7 @@ import { isSqlError } from "effect/sql/SqlError";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
+import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import { nextScheduledRunAt } from "../../scheduledTasks/Schedule.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import { VcsProcess } from "../../vcs/VcsProcess.ts";
@@ -150,6 +151,7 @@ const make = Effect.gen(function* () {
   const cache = yield* MemoryCache.MemoryCache;
   const session = yield* DreamSession.DreamSession;
   const budget = yield* KinBudget.KinBudget;
+  const providerRegistry = yield* Effect.serviceOption(ProviderRegistry);
   const inbox = yield* KinTriggerInbox.KinTriggerInbox;
   const store = yield* KinTriggerStore.KinTriggerStore;
   const ticks = yield* Scheduler.Scheduler;
@@ -428,9 +430,31 @@ const make = Effect.gen(function* () {
   const charge = Effect.fn("DreamRunner.charge")(
     function* (orgId: KinOrgId, threadId: ThreadId) {
       const { providerTurns } = yield* threads.getThreadRecords(threadId, ["providerTurns"]);
-      yield* budget.chargeDream({
+      const ran = providerTurns.filter(
+        (turn) => turn.startedAt !== null && turn.runAttemptId !== null,
+      );
+      const run =
+        Option.isNone(providerRegistry) || ran.length === 0
+          ? undefined
+          : yield* threads.getThreadRecords(threadId, ["runs"], { latestRunLimit: 1 }).pipe(
+              Effect.map(({ runs }) => runs[0]),
+              Effect.catch(() =>
+                Effect.logDebug("Kin dream plan route unavailable").pipe(Effect.as(undefined)),
+              ),
+            );
+      const usedRun =
+        run && ran.some((turn) => turn.runAttemptId === run.activeAttemptId) ? run : undefined;
+      const chargeDream = budget.chargeDream({
         orgId,
         threadId,
+        ...(usedRun === undefined
+          ? {}
+          : {
+              planRoute: {
+                instanceId: usedRun.providerInstanceId,
+                model: usedRun.modelSelection.model,
+              },
+            }),
         usage: providerTurns.map((turn) => ({
           providerTurnId: turn.id,
           ...(turn.turnTokenUsage === undefined ? {} : { turnTokenUsage: turn.turnTokenUsage }),
@@ -438,6 +462,9 @@ const make = Effect.gen(function* () {
           usedTokens: turn.tokenUsage?.usedTokens,
         })),
       });
+      yield* Option.isSome(providerRegistry)
+        ? chargeDream.pipe(Effect.provideService(ProviderRegistry, providerRegistry.value))
+        : chargeDream;
     },
     (effect, orgId, threadId) =>
       effect.pipe(

@@ -923,7 +923,8 @@ const make = Effect.gen(function* () {
 
     if (row.runId === null) return;
     const runIds = new Set([row.runId]);
-    for (const run of yield* runsFrom(threads, row.threadId, row.runId)) {
+    const runs = yield* runsFrom(threads, threadId, row.runId);
+    for (const run of runs) {
       if (
         KinIdentity.isAdoptedRunMessage(row.wakeupId, run.userMessageId) ||
         (run.restartContinuationOfRunId !== undefined &&
@@ -934,7 +935,10 @@ const make = Effect.gen(function* () {
         runIds.add(run.id);
     }
     // Every attempt of those runs, retries and steering restarts included, by T3's run index.
-    const attempts = yield* sql<{ attemptId: string }>`SELECT attempt_id AS "attemptId"
+    const attempts = yield* sql<{
+      attemptId: string;
+      runId: RunId;
+    }>`SELECT attempt_id AS "attemptId", run_id AS "runId"
       FROM orchestration_v2_projection_run_attempts
       WHERE thread_id = ${row.threadId} AND run_id IN ${sql.in([...runIds])} ORDER BY attempt_id`;
     const { thread, providerTurns } = yield* threads.getThreadRecords(
@@ -950,19 +954,36 @@ const make = Effect.gen(function* () {
       ...(turn.tokenUsage === undefined ? {} : { tokenUsage: turn.tokenUsage }),
       usedTokens: turn.tokenUsage?.usedTokens,
     }));
-    yield* budget.charge({ orgId: row.orgId, wakeupId: row.wakeupId, usage });
+    const last = providerTurns.reduce<(typeof providerTurns)[number] | undefined>(
+      (latest, turn) =>
+        turn.startedAt !== null &&
+        (latest?.startedAt == null ||
+          DateTime.toEpochMillis(turn.startedAt) >= DateTime.toEpochMillis(latest.startedAt))
+          ? turn
+          : latest,
+      undefined,
+    );
+    const usedRunId = attempts.find((attempt) => attempt.attemptId === last?.runAttemptId)?.runId;
+    const usedRun = runs.find((run) => run.id === usedRunId);
+    const charge = budget.charge({
+      orgId: row.orgId,
+      wakeupId: row.wakeupId,
+      usage,
+      ...(usedRun === undefined
+        ? {}
+        : {
+            planRoute: {
+              instanceId: usedRun.providerInstanceId,
+              model: usedRun.modelSelection.model,
+            },
+          }),
+    });
+    yield* Option.isSome(providerRegistry)
+      ? charge.pipe(Effect.provideService(ProviderRegistry, providerRegistry.value))
+      : charge;
     // What the session carried and what the provider read from or wrote to its prompt cache; the
     // endpoint's "Kin endpoint tool list." line has the tool list's hash for the same thread.
     yield* Effect.gen(function* () {
-      const last = providerTurns.reduce<(typeof providerTurns)[number] | undefined>(
-        (latest, turn) =>
-          turn.startedAt !== null &&
-          (latest?.startedAt == null ||
-            DateTime.toEpochMillis(turn.startedAt) >= DateTime.toEpochMillis(latest.startedAt))
-            ? turn
-            : latest,
-        undefined,
-      );
       const toolListSha = agentSessions?.lastToolList(threadId) ?? null;
       const contextTokens = last?.tokenUsage?.usedTokens ?? null;
       const completedAt = last?.completedAt ?? last?.startedAt;
