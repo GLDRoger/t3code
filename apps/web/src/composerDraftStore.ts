@@ -2436,6 +2436,7 @@ export function partializeComposerDraftStoreState(
     if (
       draft.prompt.length === 0 &&
       draft.persistedAttachments.length === 0 &&
+      draft.images.length === 0 &&
       draft.files.length === 0 &&
       draft.terminalContexts.length === 0 &&
       draft.previewAnnotations.length === 0 &&
@@ -2516,6 +2517,19 @@ export function partializeComposerDraftStoreState(
       ...(draft.runtimeMode ? { runtimeMode: draft.runtimeMode } : {}),
       ...(draft.interactionMode ? { interactionMode: draft.interactionMode } : {}),
     };
+    // An image whose data URL storage refused comes back as a file to attach again.
+    const keptImageIds = new Set(draft.persistedAttachments.map(({ id }) => id));
+    const droppedImages = draft.images.filter(({ id }) => !keptImageIds.has(id));
+    if (droppedImages.length > 0)
+      persistedDraft.files = [
+        ...(persistedDraft.files ?? []),
+        ...droppedImages.map(({ id, name, mimeType, sizeBytes }) => ({
+          id,
+          name,
+          mimeType,
+          sizeBytes,
+        })),
+      ];
     persistedDraftsByThreadKey[threadKey] = persistedDraft;
   }
   const persistedDraftThreadsByThreadKey: DeepMutable<

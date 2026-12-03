@@ -6,7 +6,12 @@ import { cdp, page, userEvent } from "vite-plus/test/browser";
 import "~/index.css";
 import { render } from "../../test/render";
 import { ExpandedImageDialogHost } from "../components/chat/ExpandedImageDialog";
-import { COMPOSER_DRAFT_STORAGE_KEY, useComposerDraftStore } from "../composerDraftStore";
+import {
+  COMPOSER_DRAFT_STORAGE_KEY,
+  composerFileNeedsReattach,
+  partializeComposerDraftStoreState,
+  useComposerDraftStore,
+} from "../composerDraftStore";
 import { AppAtomRegistryProvider } from "../rpc/atomRegistry";
 import {
   KinAttachButton,
@@ -291,6 +296,49 @@ describe("a draft with files, read back after a reload", () => {
           },
         );
       expect(appAtomRegistry.get(kinDraftAtom(draftKey))).toBe(typed);
+    } finally {
+      localStorage.removeItem(COMPOSER_DRAFT_STORAGE_KEY);
+      setup(draftKey);
+    }
+  });
+
+  it("with a photo the browser had no room to keep shows it to attach again", async () => {
+    const draftKey = "restored-photo";
+    setup(draftKey);
+    const target = kinAttachmentTarget(draftKey);
+    // A shrunk photo's data URL is megabytes; the browser refuses it like a full localStorage.
+    const keep = Storage.prototype.setItem;
+    using _full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      if (value.includes(";base64,")) throw new DOMException("full", "QuotaExceededError");
+      keep.call(this, key, value);
+    });
+    let add: (files: File[]) => Promise<boolean> = async () => false;
+    await using _screen = await render(
+      <AppAtomRegistryProvider>
+        <Composer draftKey={draftKey} attach={(next) => (add = next)} />
+      </AppAtomRegistryProvider>,
+      { router: false }, // the strip renders no links
+    );
+    useComposerDraftStore.getState().setPrompt(target, "Tidewater yard photos from today");
+    expect(await add([await picture("tidewater-yard.png", "#2a7")])).toBe(true);
+    await expect
+      .element(page.getByLabelText("Draft attachment may not persist"))
+      .toBeInTheDocument();
+    const saved = partializeComposerDraftStoreState(useComposerDraftStore.getState());
+    _full.mockRestore();
+    localStorage.setItem(COMPOSER_DRAFT_STORAGE_KEY, JSON.stringify({ version: 9, state: saved }));
+    try {
+      await useComposerDraftStore.persist.rehydrate();
+      const draft = useComposerDraftStore.getState().getComposerDraft(target);
+      expect(appAtomRegistry.get(kinDraftAtom(draftKey))).toBe("Tidewater yard photos from today");
+      expect(draft?.images).toEqual([]);
+      expect(draft?.files.map((file) => [file.name, composerFileNeedsReattach(file)])).toEqual([
+        ["tidewater-yard.png", true],
+      ]);
     } finally {
       localStorage.removeItem(COMPOSER_DRAFT_STORAGE_KEY);
       setup(draftKey);
