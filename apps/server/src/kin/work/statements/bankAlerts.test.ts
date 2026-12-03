@@ -23,6 +23,7 @@ import { KinWorkspace } from "../../gendocs/workspace.ts";
 import { KinBudget } from "../../lead/KinBudget.ts";
 import * as KinEventQueue from "../../lead/KinEventQueue.ts";
 import { KinLevelGate } from "../../lead/LevelGate.ts";
+import { withFixtureClock } from "../../fixtureClock.testkit.ts";
 import * as KinPersistence from "../../persistence/KinPersistence.ts";
 import { newCompanyProfileJson } from "../companyProfile.ts";
 import { parseFields } from "../lists.ts";
@@ -101,6 +102,7 @@ const layer = Layer.mergeAll(
   Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "kin-bank-alerts-" })),
   Layer.provideMerge(NodeServices.layer),
+  withFixtureClock(NOW),
 );
 
 const entries = Effect.gen(function* () {
