@@ -515,7 +515,6 @@ jobs:
   # The shards are the longest jobs, so they gate themselves instead of waiting
   # ~15s for `changes`: a shard the change cannot affect stops after checkout.
   test_server:
-    if: ${{ !startsWith(github.head_ref, 'kin/worker/') }}
     permissions:
       contents: read
       id-token: write

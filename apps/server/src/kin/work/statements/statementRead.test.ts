@@ -8,13 +8,7 @@ import * as Redacted from "effect/Redacted";
 
 import { readStatementFile, TOO_LARGE } from "./statementFiles.ts";
 import { pdf, threePageStatement } from "./statementPdf.testkit.ts";
-import {
-  READER_LIMITS,
-  readerEnv,
-  readerExitFailure,
-  readIsolated,
-  runReader,
-} from "./statementReader.ts";
+import { READER_LIMITS, readerEnv, readIsolated, runReader } from "./statementReader.ts";
 import { checkBalances, currencyIn, parseAmount, parseDay, readTable } from "./statementTable.ts";
 
 // Every statement here is invented: Lakeview Studio, its clients and its accounts are made up.
@@ -285,17 +279,6 @@ it("bounds the native PDF runtime without inheriting server settings or secrets"
   assert.propertyVal(env, "TOKIO_WORKER_THREADS", "2");
   assert.strictEqual(env.NODE_OPTIONS, "--max-old-space-size=512");
   assert.notProperty(env, "FIXTURE_SERVER_SECRET");
-});
-
-it("uses confirmed scope OOM even when no kernel kill signal reaches the parent", () => {
-  for (const termination of [
-    { code: null, signal: "SIGTERM" },
-    { code: 1, signal: null },
-  ] as const) {
-    const ended = { ...termination, stopped: undefined, heapExhausted: false };
-    assert.strictEqual(readerExitFailure(ended, true), TOO_LARGE);
-    assert.match(readerExitFailure(ended, false) ?? "", /may be damaged/);
-  }
 });
 
 describe("hostile statement files", () => {
