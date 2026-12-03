@@ -29,6 +29,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as Scheduler from "../../scheduling/Scheduler.ts";
+import { ServerActivation } from "../../serverActivation.ts";
 import { KinChatService } from "../chat/KinChatService.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
 import { announceRefreshes, subscribeRefreshes } from "../chat/refreshes.ts";
@@ -153,6 +154,8 @@ const run = <A, E, R>(
       Kin.layer.pipe(
         Layer.provide(kinSecretsTest),
         Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
+        // These cases drive recommendation sweeps; the server's five-second scheduler stays parked.
+        Layer.provide(Layer.succeed(ServerActivation, Effect.never)),
         Layer.provideMerge(environment),
         Layer.provideMerge(authorityLayer),
       ),

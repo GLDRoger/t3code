@@ -24,7 +24,7 @@ import { classify, type ArrivalHeaders } from "../arrivals/classify.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
 import { markOutside, snapshotSource, storedStamp } from "../lead/OutsideContent.ts";
-import * as KinPersistence from "../persistence/KinPersistence.ts";
+import { runKinMigrations } from "../persistence/KinMigrations.ts";
 import { coveredToday, looseOffsetMs, queueCheckIn } from "./checkIn.ts";
 import { toolAdmitted } from "../lead/SharedTools.ts";
 import { PulseHandleInput, runHandle } from "./mcp.ts";
@@ -65,7 +65,7 @@ const afternoon = KinMemoryItemId.make("checkin-afternoon");
 const decodeEventJson = Schema.decodeUnknownSync(Schema.fromJsonString(KinEvent));
 
 const layer = KinEventQueue.layer.pipe(
-  Layer.provideMerge(KinPersistence.layer),
+  Layer.provideMerge(Layer.effectDiscard(runKinMigrations())),
   Layer.provideMerge(Sqlite.layerMemory),
 );
 
