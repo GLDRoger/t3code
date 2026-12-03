@@ -1,12 +1,15 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as Effect from "effect/Effect";
 
 import { MODEL_COVERS, modelsFor, modelsToReconfirm } from "./kin-model.ts";
 
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
-import { kinTests } from "./check-changed.kin.ts";
+import { kinChangedChecks, kinTests } from "./check-changed.kin.ts";
 
 it.each([
   ["apps/server/src/kin/persistence/migrations/K203_Watches.ts", ["leaver", "budgets", "wire"]],
@@ -72,6 +75,41 @@ it("asks to re-confirm a model whose covered code changed without it", () => {
   ]);
   assert.deepStrictEqual(modelsToReconfirm(["scripts/kin-model.ts"]), []);
 });
+
+it.effect("keeps branch and model steps ordered when a model is skipped", () =>
+  Effect.gen(function* () {
+    const root = NodePath.resolve(import.meta.dirname, "..");
+    const checks = yield* kinChangedChecks(
+      root,
+      "HEAD",
+      [
+        "verification/kin/checkin/CheckIn.tla",
+        "verification/kin/money/view.ts",
+        "apps/server/src/kin/lead/KinEventQueue.ts",
+      ],
+      (name, args) => ({ name, run: Effect.succeed({ ok: true, output: args.join(" ") }) }),
+    );
+
+    assert.deepStrictEqual(
+      checks.steps.map(({ name }) => name),
+      ["kin branch", "kin model money"],
+    );
+    assert.deepStrictEqual(yield* checks.steps[1]!.run, {
+      ok: true,
+      output: "exec node scripts/kin-model.ts money --if-java",
+    });
+    assert.isFalse(checks.cacheable);
+    assert.include(checks.notes[0], "checkin: NOT RUN");
+    assert.include(checks.notes[1], "reply: covered code changed");
+  }).pipe(
+    Effect.provide([
+      ConfigProvider.layer(
+        ConfigProvider.fromEnv({ env: { CHECK_CHANGED_SKIP_MODELS: "checkin" } }),
+      ),
+      NodeServices.layer,
+    ]),
+  ),
+);
 
 it("covers, for each Kin model, exactly the files its README's Covers names, and each exists", () => {
   const root = NodePath.resolve(import.meta.dirname, "..");
