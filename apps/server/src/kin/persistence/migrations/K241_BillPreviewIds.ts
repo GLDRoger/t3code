@@ -2,7 +2,8 @@ import { isProviderSendTurnSupportedImageMimeType } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { billPhotoPreviewId, isBillPdf } from "../../work/billPhotoForModel.ts";
+import { isPdf } from "../../files/declaredType.ts";
+import { billPhotoPreviewId } from "../../work/billPhotoForModel.ts";
 
 export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -22,7 +23,7 @@ export default Effect.gen(function* () {
     SELECT org_id AS "orgId", sha256, attachment_id AS id, name, mime_type AS "mimeType"
     FROM kin_bill_reads WHERE file_type = 'image'`;
   for (const photo of photos) {
-    if (isBillPdf(photo) || !isProviderSendTurnSupportedImageMimeType(photo.mimeType)) continue;
+    if (isPdf(photo) || !isProviderSendTurnSupportedImageMimeType(photo.mimeType)) continue;
     const previewId = billPhotoPreviewId(photo.id);
     if (previewId !== null)
       yield* sql`UPDATE kin_bill_reads SET preview_id = ${previewId}
