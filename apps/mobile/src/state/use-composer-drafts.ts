@@ -279,6 +279,7 @@ function withReferencedContextFiles(
   text: string,
   context: OrchestrationMessageContext | undefined,
 ): ComposerDraft {
+  if (draft.inlineReferences === false) return { ...draft, text, context };
   const previousIds = new Set(
     draft.context?.records.flatMap((record) =>
       "attachmentId" in record ? [record.attachmentId] : [],
@@ -459,6 +460,8 @@ export interface ComposerDraft {
   readonly freshContext?: boolean;
   readonly workspaceSelection?: ComposerDraftWorkspaceSelection;
   readonly project?: ComposerDraftProject;
+  /** False: files sit beside the text, so reloads add no links and text edits keep every file. */
+  readonly inlineReferences?: boolean;
 }
 
 export interface ComposerDraftProject {
@@ -501,6 +504,7 @@ export type ComposerDraftSettingsUpdate = Pick<
   | "freshContext"
   | "workspaceSelection"
   | "project"
+  | "inlineReferences"
 >;
 
 const ComposerDraftWorkspaceSelectionSchema = Schema.Struct({
@@ -536,6 +540,7 @@ const ComposerDraftSchema = Schema.Struct({
   freshContext: Schema.optional(Schema.Boolean),
   workspaceSelection: Schema.optional(ComposerDraftWorkspaceSelectionSchema),
   project: Schema.optional(ComposerDraftProjectSchema),
+  inlineReferences: Schema.optional(Schema.Boolean),
 });
 
 const PersistedComposerDraftsSchema = Schema.Struct({
@@ -651,6 +656,7 @@ function restoreMissingComposerFileReferences(
   draft: ComposerDraft,
   attachments = draft.attachments,
 ): ComposerDraft {
+  if (draft.inlineReferences === false) return draft;
   const records = [...(draft.context?.records ?? [])];
   const usedIds = new Set<string>(records.map((record) => record.contextId));
   const referenced = new Set(
