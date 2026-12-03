@@ -6,6 +6,7 @@ import {
   KinChatError,
   KinFilesRpcs,
   KinRpcs,
+  WsRpcGroup,
   kinOwnerLevel,
   authScopeRequiredResponse,
   kinAccessAllows,
@@ -22,6 +23,7 @@ import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcSchema from "effect/rpc/RpcSchema";
 import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
+import { RpcInstrumentation } from "../observability/RpcInstrumentation.ts";
 import type { UsageService } from "../usage/UsageService.ts";
 import {
   gateFor,
@@ -38,6 +40,7 @@ import { makeKinPicturesHandlers } from "./pictures/rpcHandlers.ts";
 import { makeKinMemoryHandlers } from "./memory/rpcHandlers.ts";
 import { KinServer, type Services } from "./KinServer.ts";
 import { KinFiles } from "./files/KinFiles.ts";
+import { filesSwitch } from "./files/switch.ts";
 import { accessOf } from "./people/KinAccess.ts";
 import { makeKinPushHandlers } from "./push/rpcHandlers.ts";
 import { KIN_READ_RPCS, readOnlyStream } from "./readRpcs.ts";
@@ -57,6 +60,8 @@ import { countryFirstForPerson, isCountryFirst } from "./work/companyProfile.ts"
 import { REFUSAL_WORDS } from "./refusalWords.ts";
 
 const group = RpcGroup.make(...KinRpcs);
+const kinTags = KinRpcs.map((rpc) => rpc._tag);
+export const withoutKinRpcs = (wire: typeof WsRpcGroup) => wire.omit(...kinTags);
 const isKinChatError = Schema.is(KinChatError);
 // Every Kin group's error union holds this, and a member's client already reads it as a refusal.
 const refusal = (message: string) =>
@@ -158,6 +163,9 @@ export const servedGroup = <R extends Rpc.Any>(
     ? wire
     : (wire.omit(...(FILES_METHODS as ReadonlySet<never>)) as unknown as RpcGroup.RpcGroup<R>);
 
+const wsWireGroup = decodeKinAfterAccess(WsRpcGroup).middleware(RpcInstrumentation);
+export const servedWsRpcGroup = Effect.map(filesSwitch, (on) => servedGroup(wsWireGroup, on));
+
 export const makeKinHandlers = Effect.fn("makeKinHandlers")(function* (
   session: AuthenticatedSession,
   usage?: UsageService["Service"],
@@ -251,4 +259,43 @@ export const makeKinHandlers = Effect.fn("makeKinHandlers")(function* (
   }
   // Every entry keeps its handler's signature; only a refusal is added, typed as the group's error.
   return guarded as typeof handlers;
+});
+
+// Register subsets so Effect's handler-requirements type does not hit the instantiation limit.
+type KinRpc = (typeof KinRpcs)[number];
+type WorkRpc = Extract<KinRpc, { readonly _tag: `kin.work.${string}` }>;
+const isWork = (rpc: KinRpc): rpc is WorkRpc => rpc._tag.startsWith("kin.work.");
+const workGroup = RpcGroup.make(...KinRpcs.filter(isWork));
+const outsideFamilies = [
+  "connections",
+  "mailRules",
+  "github",
+  "social",
+  "docs",
+  "bankSenders",
+  "billSenders",
+  "bills",
+] as const;
+type OutsideRpc = Extract<
+  KinRpc,
+  { readonly _tag: `kin.${(typeof outsideFamilies)[number]}.${string}` }
+>;
+const prefixes = outsideFamilies.map((family) => `kin.${family}.`);
+const isOutside = (rpc: KinRpc): rpc is OutsideRpc =>
+  prefixes.some((prefix) => rpc._tag.startsWith(prefix));
+const outsideGroup = RpcGroup.make(...KinRpcs.filter(isOutside));
+const otherGroup = RpcGroup.make(...KinRpcs.filter((rpc) => !isWork(rpc) && !isOutside(rpc)));
+
+export const makeKinHandlerContext = Effect.fn("KinRpc.handlers")(function* (
+  ...args: Parameters<typeof makeKinHandlers>
+) {
+  const handlers = yield* makeKinHandlers(...args);
+  const work: Pick<typeof handlers, WorkRpc["_tag"]> = handlers;
+  const other: Pick<typeof handlers, RpcGroup.Rpcs<typeof otherGroup>["_tag"]> = handlers;
+  const outside: Pick<typeof handlers, OutsideRpc["_tag"]> = handlers;
+  return Context.mergeAll(
+    yield* workGroup.toHandlers(work),
+    yield* outsideGroup.toHandlers(outside),
+    yield* otherGroup.toHandlers(other),
+  );
 });

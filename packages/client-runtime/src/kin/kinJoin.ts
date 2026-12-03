@@ -74,6 +74,11 @@ const KIN_JOIN_INSECURE = msg(
   "That link starts with http://, so it isn't safe to sign in with. Ask whoever sent it for a link that starts with https://.",
 );
 
+/** An opened join link that is cut short or changed, so there is nothing to paste instead. */
+export const KIN_JOIN_LINK_BROKEN = msg(
+  "This link is cut short or has been changed. Open the whole link your team sent you, or ask them for a new one.",
+);
+
 export function kinJoinReadProblem(tag: Exclude<KinJoinLinkRead["_tag"], "Link">): string {
   if (tag === "Ambiguous") return KIN_JOIN_AMBIGUOUS;
   if (tag === "Insecure") return KIN_JOIN_INSECURE;
@@ -81,7 +86,7 @@ export function kinJoinReadProblem(tag: Exclude<KinJoinLinkRead["_tag"], "Link">
 }
 
 export const KIN_JOIN_UNREACHABLE =
-  "Couldn't reach your team's Avalon Flow. Check your connection and try again. Your link hasn't been used.";
+  "Couldn't reach your team's Avalon Flow. Check your connection and try again. If it still won't open, ask your team for a new link.";
 /**
  * What a teammate's browser or phone says once their access ended, wherever Kin finds it out;
  * `left` when they left the team themselves from this device.

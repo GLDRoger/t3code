@@ -15,6 +15,7 @@ import {
 import {
   buildRootGroups,
   type CommandPaletteActionItem,
+  type CommandPaletteGroup,
   type CommandPaletteSubmenuItem,
   ITEM_ICON_CLASS,
 } from "../components/CommandPalette.logic";
@@ -228,6 +229,14 @@ export function useKinPalette(input: {
           };
         });
 
+  // Kin's hits come ranked by the server, so they sit in their own group after the palette's.
+  const kinGroups = (inView: boolean): CommandPaletteGroup[] => {
+    const items = kinItems(inView);
+    if (items.length === 0) return [];
+    const label = kinNarrow ? `Work and docs · ${kinNarrow}` : "Work and docs";
+    return [{ value: "kin-search", label, items }];
+  };
+
   return {
     actionItems,
     /** Over Kin, Open settings opens Kin's own Settings; null elsewhere. */
@@ -255,9 +264,8 @@ export function useKinPalette(input: {
             settingsSearchItems: [],
             threadSearchItems: [],
             threadMessageItems: [],
-            kinItems: kinItems(inView),
-            kinNarrow,
+            extraGroups: kinGroups(inView),
           }
-        : { kinItems: kinItems(inView), kinNarrow },
+        : { extraGroups: kinGroups(inView) },
   };
 }

@@ -13,8 +13,7 @@ import {
   type AuthEnvironmentScope,
   type EnvironmentId,
   type ClientGuardedRpcTag,
-  KIN_CHAT_WS_METHODS,
-  KIN_PUSH_WS_METHODS,
+  type KinSubscriptionRpcTag,
   ORCHESTRATION_V2_WS_METHODS,
   WS_METHODS,
 } from "@t3tools/contracts";
@@ -61,6 +60,7 @@ export type EnvironmentRpcTag = keyof WsRpcProtocolClient & string;
 type RpcMethod<TTag extends EnvironmentRpcTag> = WsRpcProtocolClient[TTag];
 
 export type EnvironmentSubscriptionRpcTag =
+  | KinSubscriptionRpcTag
   | typeof WS_METHODS.providerAuthSubscribe
   | typeof WS_METHODS.providerInstallSubscribe
   | typeof ORCHESTRATION_V2_WS_METHODS.subscribeShell
@@ -90,17 +90,7 @@ export type EnvironmentSubscriptionRpcTag =
   | typeof WS_METHODS.subscribeWorktreeSetup
   | typeof WS_METHODS.subscribeProjectClones
   | typeof WS_METHODS.terminalAttach
-  | typeof WS_METHODS.terminalObserve
-  | typeof KIN_CHAT_WS_METHODS.chatsSubscribe
-  | typeof KIN_CHAT_WS_METHODS.chatSubscribe
-  | "kin.docs.subscribe"
-  | "kin.work.subscribe"
-  | "kin.refreshes.subscribe"
-  | "kin.pulse.subscribe"
-  | "kin.money.subscribe"
-  | "kin.open.subscribe"
-  | typeof KIN_PUSH_WS_METHODS.watch
-  | typeof KIN_PUSH_WS_METHODS.desktopNotices;
+  | typeof WS_METHODS.terminalObserve;
 
 export type EnvironmentStreamCommandRpcTag =
   | typeof WS_METHODS.chatGptHandoffSubscribe

@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 import {
   AuthDiagnosticsReadScope,
   AuthEnvironmentScope,
+  AuthGrantScope,
   AuthKinChatScope,
   AuthKinTasksScope,
   AuthStandardClientScopes,
@@ -25,8 +26,28 @@ it("calls a session chat-only when it reaches Kin chats and none of the coding a
   expect(sessionIsChatOnly(granted(["kin:chat", "orchestration:read"]))).toBe(false);
   // An owner's standard session reaches chat through its other grants, never as chat-only.
   expect(sessionIsChatOnly(granted([...AuthStandardClientScopes]))).toBe(false);
+  expect(sessionGrantsScope(granted(AuthStandardClientScopes), AuthKinChatScope)).toBe(true);
+  for (const missing of AuthStandardClientScopes)
+    expect(
+      sessionGrantsScope(
+        granted(AuthStandardClientScopes.filter((scope) => scope !== missing)),
+        AuthKinChatScope,
+      ),
+    ).toBe(false);
+  expect(
+    sessionGrantsScope({ ...granted([]), scopes: AuthStandardClientScopes }, AuthKinChatScope),
+  ).toBe(false);
   expect(sessionIsChatOnly(granted([]))).toBe(false);
   expect(sessionIsChatOnly({ ...granted(["kin:chat"]), authenticated: false })).toBe(false);
+});
+
+const isEnvironmentScope = Schema.is(AuthEnvironmentScope);
+const isGrantScope = Schema.is(AuthGrantScope);
+
+it("decodes a coding-agent key's scope without allowing a pairing grant to mint it", () => {
+  expect(isEnvironmentScope(AuthKinTasksScope)).toBe(true);
+  expect(isGrantScope(AuthKinTasksScope)).toBe(false);
+  expect(isGrantScope(AuthKinChatScope)).toBe(true);
 });
 
 it.each(KinBankSenderRpcs)(

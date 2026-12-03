@@ -190,5 +190,6 @@
   "4188ef53a7b02ef1": "Obrazy",
   "e3c238346b7042ce": "There is more than one link here. Paste just the join link.",
   "867c7cce0a0da6e1": "That doesn't look like a join link. Paste the whole link your team sent you.",
-  "68e6cd40ceef9501": "Ten link zaczyna się od http://, więc nie można się przez niego bezpiecznie zalogować. Poproś nadawcę o link zaczynający się od https://."
+  "68e6cd40ceef9501": "Ten link zaczyna się od http://, więc nie można się przez niego bezpiecznie zalogować. Poproś nadawcę o link zaczynający się od https://.",
+  "3ba70ed9c790993c": "Ten link jest ucięty lub został zmieniony. Otwórz cały link od zespołu albo poproś o nowy."
 }

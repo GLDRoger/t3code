@@ -694,7 +694,6 @@ function MessageAttachmentImage(props: {
   const previewSource = remoteAttachmentImageSource(props.environmentId, props.attachmentId, props);
   const { resource } = previewSource;
   const sourceIdentifier = filePreviewSourceIdentifier(previewSource);
-  // Unposted, the host has no bytes to serve, so nothing asks it for them.
   const served = props.unposted === true ? null : resource;
   const uri = useAssetUrl(props.environmentId, served);
   const refreshAssetUrl = useRefreshAssetUrl(props.environmentId, served);
@@ -1207,7 +1206,7 @@ function UserMessageVideo(props: {
   );
 }
 
-/** A message's files as its bubble shows them; a guest's waiting message and Kin chats use it too. */
+/** A message's files as its bubble shows them; a guest's waiting message uses it too. */
 export function MessageAttachmentList(props: {
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly environmentId: EnvironmentId;
@@ -1683,8 +1682,6 @@ function useMarkdownStyles(): MarkdownStyleSets {
 export function AgentMessageFoldHeader(props: {
   readonly environmentId: EnvironmentId;
   readonly senderThreadId?: ThreadId;
-  /** Who sent it, when the caller knows: Kin names the agent, not a thread. */
-  readonly label?: string;
   /** A linked environment's sender title, for when this client cannot reach it. */
   readonly senderTitle?: string;
   readonly summary: string;
@@ -1696,13 +1693,10 @@ export function AgentMessageFoldHeader(props: {
 }) {
   const reply = props.reply === true;
   const senderShell = useQuietThreadShell(
-    props.label === undefined && props.senderThreadId
-      ? scopeThreadRef(props.environmentId, props.senderThreadId)
-      : null,
+    props.senderThreadId ? scopeThreadRef(props.environmentId, props.senderThreadId) : null,
   );
   const gt = useGT();
-  const label =
-    props.label ?? (senderShell?.title.trim() || props.senderTitle?.trim() || gt`Agent`);
+  const label = senderShell?.title.trim() || props.senderTitle?.trim() || gt`Agent`;
   return (
     <Pressable
       accessibilityRole="button"

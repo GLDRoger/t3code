@@ -23932,5 +23932,6 @@
   ],
   "c406c37af4f11a8f": "Ten link zostanie odrzucony, bo zaczyna się od http://. Otwórz Avalon Flow pod adresem zaczynającym się od https:// i utwórz tam link.",
   "e56184b482c4f5d6": "Wklej link z zaproszeniem do zespołu w polu Host i zostaw pole kodu parowania puste.",
-  "08596bbe4247c667": "Nie można otworzyć tego linku z zaproszeniem"
+  "08596bbe4247c667": "Nie można otworzyć tego linku z zaproszeniem",
+  "3ba70ed9c790993c": "Ten link jest ucięty lub został zmieniony. Otwórz cały link od zespołu albo poproś o nowy."
 }

@@ -26,8 +26,7 @@ import { deriveProjectGroupLabel } from "@t3tools/client-runtime/state/project-g
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { hasCloudPublicConfig } from "../cloud/publicConfig";
-import { KinSettings } from "../chats/KinSettings";
-import { useKinIsHome } from "../chats/state/kinHome";
+import { useKinSettingsOverride } from "../chats/KinSettings";
 import { useKinHost } from "../chats/state/useKinHost";
 import { useAdaptiveWorkspaceLayout } from "../layout/adaptive-workspace-context";
 import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
@@ -42,8 +41,7 @@ import { usePaneRole } from "../../components/ui/Pane";
 import { useGT, useMessages } from "gt-react-native";
 
 export function SettingsRouteScreen() {
-  // Where Kin is the whole app, Settings is its own short list with none of the coding pages.
-  return useKinIsHome() ? <KinSettings /> : <CodingSettingsRouteScreen />;
+  return useKinSettingsOverride() ?? <CodingSettingsRouteScreen />;
 }
 
 function CodingSettingsRouteScreen() {

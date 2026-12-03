@@ -1,0 +1,40 @@
+import { KIN_INVITE_BROWSER_ACCEPT_ROUTE } from "@t3tools/contracts";
+
+/**
+ * What the host said about a join link. `unreachable` makes no claim about the link: a proxy can
+ * answer 502 or drop the connection after the host has already spent it.
+ */
+export type KinInviteOutcome = "joined" | "spent" | "limit" | "unreachable" | "failed";
+
+/** `null` when no answer came back at all. */
+export function kinInviteOutcome(status: number | null): KinInviteOutcome {
+  if (status === null || status >= 500) return "unreachable";
+  if (status >= 200 && status < 300) return "joined";
+  // The host answers 400 only when it refused the link itself: used, expired, revoked or forged.
+  if (status === 400) return "spent";
+  if (status === 409) return "limit";
+  return "failed";
+}
+
+/** Each link is single use, so asking again for the same link reuses the host's first answer. */
+const answers = new Map<string, Promise<KinInviteOutcome>>();
+
+export function acceptKinInvite(secret: string): Promise<KinInviteOutcome> {
+  const known = answers.get(secret);
+  if (known !== undefined) return known;
+  const answer = fetch(KIN_INVITE_BROWSER_ACCEPT_ROUTE, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    credentials: "same-origin",
+    body: JSON.stringify({ secret, label: "Browser" }),
+  }).then(
+    (response) => kinInviteOutcome(response.status),
+    () => kinInviteOutcome(null),
+  );
+  answers.set(secret, answer);
+  // Without a definite answer, trying again asks the host again; it alone enforces single use.
+  void answer.then((outcome) => {
+    if (outcome === "unreachable" || outcome === "failed") answers.delete(secret);
+  });
+  return answer;
+}
