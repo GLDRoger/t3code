@@ -569,7 +569,7 @@ export const layerAssetRoute = HttpRouter.add(
         ),
       );
     }
-    if ("policyResponse" in asset && asset.policyResponse) {
+    if ("policyResponse" in asset && asset.policyResponse !== undefined) {
       return yield* asset
         .policyResponse(url.value, request)
         .pipe(

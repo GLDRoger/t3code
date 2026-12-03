@@ -21,6 +21,7 @@ import * as Option from "effect/Option";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NativeAppIconResolver from "./assets/NativeAppIconResolver.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
+import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
 import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolver.ts";
 import { SourceControlDrivers } from "./sourceControl/builtInDrivers.ts";
 import * as WorkspacePaths from "./workspace/WorkspacePaths.ts";
@@ -130,6 +131,7 @@ describe("Kin chat file URLs", () => {
         // Reached only by other asset kinds.
         Layer.mock(Orchestrator.OrchestratorV2)({}),
         Layer.mock(NativeAppIconResolver.NativeAppIconResolver)({}),
+        Layer.mock(ProjectFaviconResolver.ProjectFaviconResolver)({}),
         Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
         Layer.succeed(SourceControlDrivers)([]),
       );
