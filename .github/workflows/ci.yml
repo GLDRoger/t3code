@@ -64,7 +64,6 @@ jobs:
   # file, docs included. The `Check` job at the end of this file passes only
   # when every other job passes or was skipped by `changes`.
   lint:
-    if: ${{ !startsWith(github.head_ref, 'kin/worker/') }}
     permissions:
       contents: read
       id-token: write
@@ -130,7 +129,7 @@ jobs:
       id-token: write
     name: Build and Typecheck
     needs: changes
-    if: ${{ !startsWith(github.head_ref, 'kin/worker/') && (!cancelled() && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false')) }}
+    if: ${{ (!cancelled() && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false')) }}
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
@@ -290,7 +289,7 @@ jobs:
       id-token: write
     name: Test
     needs: changes
-    if: ${{ !startsWith(github.head_ref, 'kin/worker/') && (!cancelled() && needs.changes.outputs.test != 'false') }}
+    if: ${{ (!cancelled() && needs.changes.outputs.test != 'false') }}
     runs-on: blacksmith-8vcpu-ubuntu-2404
     # The other packages alone reached 9m28s including setup in PR #1121.
     timeout-minutes: 15
@@ -390,7 +389,7 @@ jobs:
       contents: read
     name: Test Mobile
     needs: changes
-    if: ${{ !startsWith(github.head_ref, 'kin/worker/') && !cancelled() && needs.changes.outputs.test_mobile != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.test_mobile != 'false' }}
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 15
     steps:
@@ -427,7 +426,7 @@ jobs:
       id-token: write
     name: Test Web ${{ matrix.shard }}
     needs: changes
-    if: ${{ !startsWith(github.head_ref, 'kin/worker/') && (!cancelled() && needs.changes.outputs.test_web != 'false') }}
+    if: ${{ (!cancelled() && needs.changes.outputs.test_web != 'false') }}
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 20
     strategy:
@@ -723,7 +722,7 @@ jobs:
       id-token: write
     name: Release Smoke
     needs: changes
-    if: ${{ !startsWith(github.head_ref, 'kin/worker/') && (!cancelled() && needs.changes.outputs.release_smoke != 'false') }}
+    if: ${{ (!cancelled() && needs.changes.outputs.release_smoke != 'false') }}
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 15
     steps:

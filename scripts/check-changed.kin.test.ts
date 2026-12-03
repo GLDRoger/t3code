@@ -5,6 +5,52 @@ import { assert, it } from "@effect/vitest";
 
 import { MODEL_COVERS, modelsFor, modelsToReconfirm } from "./kin-model.ts";
 
+import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
+import { kinTests } from "./check-changed.kin.ts";
+
+it.each([
+  ["apps/server/src/kin/persistence/migrations/K203_Watches.ts", ["leaver", "budgets", "wire"]],
+  ["apps/server/src/kin/persistence/KinMigrations.ts", ["leaver", "budgets", "wire"]],
+  ["apps/server/src/kin/work/mcp/docTools.ts", ["budgets", "wire"]],
+  ["apps/server/src/kin/work/leadWork.ts", ["budgets", "wire"]],
+  ["apps/server/src/kin/mcp/agentContextBudget.json", ["budgets", "wire"]],
+  ["apps/server/src/mcp/toolkits/thread/tools.ts", ["budgets"]],
+  ["packages/contracts/src/kinChat.ts", ["budgets", "wire"]],
+  ["packages/shared/src/kinVisual.ts", ["budgets"]],
+  ["apps/web/src/components/sidebar/SidebarThreadRow.tsx", []],
+  ["apps/mobile/src/features/chats/widgets/KinVisual.tsx", ["phone", "coverage"]],
+  ["packages/client-runtime/src/mcpApps/host.ts", ["phone"]],
+  ["apps/server/src/kin/people/leaver.test.ts", ["wire"]],
+] as const)("runs cross-file checks for %s", (file, checks) => {
+  const tests = {
+    coverage: [
+      "apps/server/src/kin/work/counted.test.ts",
+      "apps/server/src/kin/featureMap/featureMap.test.ts",
+    ],
+    wire: [
+      "apps/server/src/kin/wireBudget.test.ts",
+      "apps/server/src/kin/work/counted.test.ts",
+      "apps/server/src/kin/featureMap/featureMap.test.ts",
+      "evals/mcp-tool-use/kin-checks.test.ts",
+    ],
+    leaver: ["apps/server/src/kin/people/leaver.test.ts"],
+    phone: [
+      "apps/mobile/src/features/chats/contract/mcpAppWebView.kin-contract.test.ts",
+      "apps/mobile/src/features/chats/widgets/kinVisualMessage.test.ts",
+    ],
+    budgets: [
+      "apps/server/src/kin/lead/deferredTools.test.ts",
+      "apps/server/src/kin/mcp/layer.test.ts",
+    ],
+  };
+  if (checks.some((check) => check === "phone"))
+    assert.include(decide([file], readWorkspace(), false).affected, "@t3tools/mobile");
+  assert.deepStrictEqual(
+    kinTests([file], /\.(?:[cm]?[jt]sx?|astro)$/, /\.test\.[cm]?[jt]sx?$/),
+    checks.flatMap((check) => tests[check]),
+  );
+});
+
 it("checks a Kin model only when its folder or its runner changed", () => {
   assert.deepStrictEqual(modelsFor(["verification/kin/checkin/CheckIn.tla"]), ["checkin"]);
   assert.deepStrictEqual(modelsFor(["verification/kin/money/view.ts"]), ["money"]);
