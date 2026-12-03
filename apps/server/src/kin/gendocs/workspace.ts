@@ -110,6 +110,10 @@ export type RecipeUndo =
       readonly restored: Revision | null;
     }
   | { readonly _tag: "refused"; readonly reason: string };
+type PublishUndo<R> = (
+  write: Effect.Effect<RecipeUndo | undefined, KinChatError>,
+) => Effect.Effect<RecipeUndo | undefined, KinChatError, R>;
+
 // Only Kin writes commit messages here: a job's, a merge's and an undo's never read like these.
 const STARTER_SUBJECTS = ["Kin's starter recipes", "Kin's starter recipes, rendered by Kin"];
 const STARTER_RECIPES = Object.keys(STARTER_FILES).flatMap((file) => {
@@ -183,12 +187,13 @@ export class KinWorkspace extends Context.Service<
      * Puts the recipe back as it was before its last change, as a new commit: itself undoable.
      * What comes back is checked and rendered from its sample as a new change is.
      */
-    readonly undoRecipe: (
+    readonly undoRecipe: <R = never>(
       orgId: KinOrgId,
       name: string,
       by: ChangedBy,
       verify: VerifyChange,
-    ) => Effect.Effect<RecipeUndo, KinChatError>;
+      publish?: PublishUndo<R>,
+    ) => Effect.Effect<RecipeUndo, KinChatError, R>;
     /**
      * The job's change to `recipes/<recipe>/` as it would be kept, checked but not committed:
      * `commit` is its tree, which renders as a commit does.
@@ -810,68 +815,68 @@ export const layer = Layer.effect(
       failed("copy a recipe", "Avalon Flow couldn't read the recipe to render it."),
     );
 
-    const undoRecipe = Effect.fn("KinWorkspace.undoRecipe")(
-      function* (orgId: KinOrgId, name: string, by: ChangedBy, verify: VerifyChange) {
-        const refused = (reason: string) => ({ _tag: "refused", reason }) as const;
-        if (!recipeName.test(name)) return refused("Avalon Flow can't name that recipe");
-        const root = yield* ensureLocked(orgId);
-        const folder = `recipes/${name}`;
-        const last = yield* lastChange(root, name);
-        if (last.commit === "") return refused(`there is no ${name} recipe`);
-        const parent = yield* git(root, [
-          "rev-parse",
-          "--verify",
-          "--quiet",
-          `${last.commit}^`,
-        ]).pipe(Effect.orElseSucceed(() => ""));
-        if (parent === "")
+    const prepareUndo = Effect.fn("KinWorkspace.prepareUndo")(function* (
+      orgId: KinOrgId,
+      name: string,
+      by: ChangedBy,
+      verify: VerifyChange,
+    ) {
+      const refused = (reason: string) => ({ _tag: "refused", reason }) as const;
+      if (!recipeName.test(name)) return refused("Avalon Flow can't name that recipe");
+      const root = yield* ensureLocked(orgId);
+      const folder = `recipes/${name}`;
+      const last = yield* lastChange(root, name);
+      if (last.commit === "") return refused(`there is no ${name} recipe`);
+      const parent = yield* git(root, ["rev-parse", "--verify", "--quiet", `${last.commit}^`]).pipe(
+        Effect.orElseSucceed(() => ""),
+      );
+      if (parent === "")
+        return refused(`the ${name} recipe is as Avalon Flow started it; there is nothing to undo`);
+      const head = yield* git(root, ["rev-parse", "--verify", DEFAULT_BRANCH]);
+      const before = yield* git(root, ["ls-tree", "-d", "--name-only", parent, "--", folder]);
+      // Staged in a private index and committed off main, so main moves only once it is checked.
+      const env = { GIT_INDEX_FILE: path.join(root, ".git", "kin-undo-index") };
+      yield* git(root, ["read-tree", head], { env });
+      yield* git(root, ["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", folder], { env });
+      if (before !== "")
+        yield* git(root, ["read-tree", `--prefix=${folder}/`, `${parent}:${folder}`], { env });
+      const tree = yield* git(root, ["write-tree"], { env });
+      yield* fs.remove(env.GIT_INDEX_FILE, { force: true });
+      if (tree === (yield* git(root, ["rev-parse", `${head}^{tree}`])))
+        return refused(`the ${name} recipe's last change left it as it was`);
+      const commit = yield* git(root, [
+        ...COMMITTER,
+        "commit-tree",
+        tree,
+        "-p",
+        head,
+        "-m",
+        `Undo the last change to the ${name} recipe`,
+        "-m",
+        by._tag === "agent" ? `Kin-Agent: ${by.agentId}` : `Kin-Person: ${by.personId}`,
+      ]);
+      if (before !== "") {
+        const checked = yield* checkTree(root, tree, name);
+        if (checked._tag === "refused")
+          return refused(`what it would bring back can't be kept: ${checked.reason}`);
+        const unrendered = yield* verify({
+          commit,
+          recipe: checked.recipe,
+          sample: checked.sample,
+          files: checked.files,
+          template: checked.template,
+        });
+        if (unrendered !== undefined)
           return refused(
-            `the ${name} recipe is as Avalon Flow started it; there is nothing to undo`,
+            `what it would bring back can't be kept, so Avalon Flow left the recipe as it is: ${unrendered}`,
           );
-        const head = yield* git(root, ["rev-parse", "--verify", DEFAULT_BRANCH]);
-        const before = yield* git(root, ["ls-tree", "-d", "--name-only", parent, "--", folder]);
-        // Staged in a private index and committed off main, so main moves only once it is checked.
-        const env = { GIT_INDEX_FILE: path.join(root, ".git", "kin-undo-index") };
-        yield* git(root, ["read-tree", head], { env });
-        yield* git(root, ["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", folder], { env });
-        if (before !== "")
-          yield* git(root, ["read-tree", `--prefix=${folder}/`, `${parent}:${folder}`], { env });
-        const tree = yield* git(root, ["write-tree"], { env });
-        yield* fs.remove(env.GIT_INDEX_FILE, { force: true });
-        if (tree === (yield* git(root, ["rev-parse", `${head}^{tree}`])))
-          return refused(`the ${name} recipe's last change left it as it was`);
-        const commit = yield* git(root, [
-          ...COMMITTER,
-          "commit-tree",
-          tree,
-          "-p",
-          head,
-          "-m",
-          `Undo the last change to the ${name} recipe`,
-          "-m",
-          by._tag === "agent" ? `Kin-Agent: ${by.agentId}` : `Kin-Person: ${by.personId}`,
-        ]);
-        if (before !== "") {
-          const checked = yield* checkTree(root, tree, name);
-          if (checked._tag === "refused")
-            return refused(`what it would bring back can't be kept: ${checked.reason}`);
-          const unrendered = yield* verify({
-            commit,
-            recipe: checked.recipe,
-            sample: checked.sample,
-            files: checked.files,
-            template: checked.template,
-          });
-          if (unrendered !== undefined)
-            return refused(
-              `what it would bring back can't be kept, so Avalon Flow left the recipe as it is: ${unrendered}`,
-            );
-        }
+      }
+      const restored = before === "" ? null : yield* lastChange(root, name, parent);
+      const publish = Effect.gen(function* () {
         yield* git(root, ["update-ref", `refs/heads/${DEFAULT_BRANCH}`, commit, head]);
         yield* git(root, ["reset", "-q", "--hard", commit]);
         // What it brought back may be an older starter: the next read brings today's.
         current.delete(root);
-        const restored = before === "" ? null : yield* lastChange(root, name, parent);
         yield* refresh.touch(orgId, "recipes");
         return {
           _tag: "undone",
@@ -880,10 +885,46 @@ export const layer = Layer.effect(
           restored:
             restored === null ? null : { commit: restored.commit, workerId: restored.workerId },
         } as const;
-      },
-      lock.withPermits(1),
-      failed("undo a recipe change"),
-    );
+      });
+      return { _tag: "prepared", head, root, publish } as const;
+    });
+
+    const undoRecipe = Effect.fn("KinWorkspace.undoRecipe")(function* <R = never>(
+      orgId: KinOrgId,
+      name: string,
+      by: ChangedBy,
+      verify: VerifyChange,
+      publish?: PublishUndo<R>,
+    ) {
+      const prepare = prepareUndo(orgId, name, by, verify);
+      if (publish === undefined)
+        return yield* lock.withPermits(1)(
+          Effect.gen(function* () {
+            const change = yield* prepare;
+            return change._tag === "refused" ? change : yield* change.publish;
+          }),
+        );
+      // Render without a SQL transaction. Publish in SQL -> workspace lock order, as Docs does.
+      for (;;) {
+        const change = yield* lock.withPermits(1)(prepare);
+        if (change._tag === "refused") return change;
+        const finished = yield* publish(
+          lock
+            .withPermits(1)(
+              Effect.gen(function* () {
+                if (
+                  (yield* git(change.root, ["rev-parse", "--verify", DEFAULT_BRANCH])) !==
+                  change.head
+                )
+                  return undefined;
+                return yield* change.publish;
+              }),
+            )
+            .pipe(failed("undo a recipe change")),
+        );
+        if (finished !== undefined) return finished;
+      }
+    }, failed("undo a recipe change"));
 
     const head = Effect.fn("KinWorkspace.head")(
       function* (orgId: KinOrgId) {

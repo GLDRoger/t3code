@@ -66,7 +66,7 @@ import {
   asViewer,
   inList,
   millis,
-  ownerOnly,
+  ownerAtSave,
   ownerWriter,
   placeRefusals,
   theOwner,
@@ -83,7 +83,7 @@ import {
   workFailure,
 } from "./recordRows.ts";
 import { KinMemoryChanges } from "../memory/MemoryChanges.ts";
-import { ownerLevelSql, requireOwnerLevel } from "../people/KinAccess.ts";
+import { ownerLevelSql } from "../people/KinAccess.ts";
 import { EVERY_RECORD_KIND, search as runSearch } from "./search.ts";
 import { docKindWords, keysOfSearch, searchIndexed } from "./searchIndex.ts";
 import {
@@ -1011,7 +1011,7 @@ export const render = Effect.fn("KinDocs.render")(function* (
     title,
     requester: { _tag: "owner", personId: person.personId, writer: ownerWriter(person) },
     jobKey: `owner:${person.personId}:${input.clientRequestId}`,
-    admit: requireOwnerLevel(input.orgId, person.personId, owner, ownerOnly).pipe(workFailure),
+    admit: ownerAtSave(person, owner),
     preview: input.preview === true,
   });
   const previewBytes = made.files.reduce((sum, file) => sum + file.bytes.length, 0);
@@ -1047,10 +1047,12 @@ export const undoRecipe = Effect.fn("KinDocs.undoRecipe")(function* (
   input: KinRecipeUndoInput,
 ) {
   const person = yield* theOwner(people, input.orgId);
-  const undone = yield* undoLabelled(input.orgId, input.recipe, {
-    _tag: "owner",
-    personId: person.personId,
-  });
+  const undone = yield* undoLabelled(
+    input.orgId,
+    input.recipe,
+    { _tag: "owner", personId: person.personId },
+    ownerAtSave(person, (yield* KinIdentity).owner),
+  );
   if (undone._tag === "refused")
     return yield* new KinChatError({
       reason: "invalid_state",
@@ -1172,6 +1174,7 @@ export const labelRecipe = Effect.fn("KinDocs.labelRecipe")(function* (
     person.personId,
     input.commit,
     input.sensitive,
+    ownerAtSave(person, (yield* KinIdentity).owner),
   )) satisfies KinRecipeClearLabelResult;
 }, workFailure);
 
@@ -1185,5 +1188,6 @@ export const setDefaultRecipe = Effect.fn("KinDocs.setDefaultRecipe")(function* 
     input.orgId,
     input.recipe,
     person.personId,
+    ownerAtSave(person, (yield* KinIdentity).owner),
   )) satisfies KinRecipeDefaultResult;
 }, workFailure);

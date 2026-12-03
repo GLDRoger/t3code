@@ -518,6 +518,43 @@ it.effect.each([
     }).pipe(Effect.provide(layer)),
 );
 
+it.effect.each(["undo", "label", "default"] as const)(
+  "refuses a co-owner demoted before a recipe %s",
+  (action) =>
+    Effect.gen(function* () {
+      yield* seed;
+      assert.match((yield* writeQuote(1)).next!, /committed it/);
+      assert.match((yield* writeQuote(2)).next!, /committed it/);
+      const workspace = yield* Workspace.KinWorkspace;
+      const head = yield* workspace.head(orgId);
+      const commit = (yield* workspace.recipes(orgId)).find((one) => one.name === "quote")!.commit;
+      const sql = yield* SqlClient.SqlClient;
+      const personId = KinPersonId.make("co");
+      const co = [{ ...people[0]!, personId }];
+      yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+        VALUES (${personId}, ${orgId}, 'co', 'Co', ${at}, 'co_owner')`;
+      const labels = sql`SELECT recipe, commit_sha, sensitive FROM kin_recipe_labels
+        WHERE org_id = ${orgId} ORDER BY recipe, commit_sha`;
+      const defaults = sql`SELECT recipe FROM kin_recipe_defaults WHERE org_id = ${orgId}`;
+      const before = [yield* labels, yield* defaults];
+      const write = {
+        undo: OwnerDocs.undoRecipe(co, { orgId, recipe: "quote" }),
+        label: OwnerDocs.labelRecipe(co, { orgId, recipe: "quote", commit, sensitive: true }),
+        default: OwnerDocs.setDefaultRecipe(co, { orgId, recipe: "invoice" }),
+      }[action];
+      using _beforeSave = demoteBeforeSave(sql, orgId, personId);
+      const outcome = yield* Effect.result<
+        unknown,
+        Effect.Error<typeof write>,
+        Effect.Services<typeof write>
+      >(write);
+      assert.strictEqual(outcome._tag, "Failure");
+      if (outcome._tag === "Failure") assert.strictEqual(outcome.failure, OwnerWork.ownerOnly);
+      assert.strictEqual(yield* workspace.head(orgId), head);
+      assert.deepStrictEqual([yield* labels, yield* defaults], before);
+    }).pipe(Effect.provide(layer)),
+);
+
 const versionsOf = (key: string) =>
   Effect.gen(function* () {
     const doc = yield* Docs.docRow(orgId, { key }, KIN_OWNER_LEVEL);
