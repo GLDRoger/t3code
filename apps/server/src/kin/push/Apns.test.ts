@@ -71,10 +71,7 @@ it.effect("loads the .p8 only when fully configured, and signs a token APNs can 
     assert.strictEqual(loaded._tag, "Success");
     if (loaded._tag !== "Success") return;
     assert.isTrue(loaded.success.key.equals(privateKey));
-    const jwt = apnsProviderToken(
-      { ...loaded.success, key: privateKey },
-      Date.parse("2026-11-08T00:00:00Z"),
-    );
+    const jwt = apnsProviderToken(loaded.success, Date.parse("2026-11-08T00:00:00Z"));
     assertSignedJwt(
       jwt,
       { key: publicKey, dsaEncoding: "ieee-p1363" },

@@ -50,6 +50,7 @@ const keyFile = Effect.acquireRelease(
         ...account,
         private_key: ec.privateKey.export({ type: "pkcs8", format: "pem" }),
       }),
+      publicKey: pair.publicKey,
     };
   }),
   ({ dir }) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
@@ -126,14 +127,9 @@ it.effect("loads the service account only from its file, and never says what is 
 it.effect("signs the token exchange, keeps the access token until near its end, and renews", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(NOW);
-    const { privateKey, publicKey } = NodeCrypto.generateKeyPairSync("rsa", {
-      modulusLength: 2048,
-    });
-    const credentials = {
-      projectId: "ambermill-kin",
-      clientEmail: "kin-push@ambermill-kin.iam.gserviceaccount.example",
-      key: privateKey,
-    };
+    const file = yield* keyFile;
+    const loaded = yield* load({ KIN_FCM_SERVICE_ACCOUNT_FILE: file.good });
+    if (loaded._tag !== "Success") return assert.fail("no credentials");
     const send = `https://fcm.googleapis.com/v1/projects/ambermill-kin/messages:send`;
     let refuse = false;
     const google = fakeGoogle((url, calls) =>
@@ -144,7 +140,7 @@ it.effect("signs the token exchange, keeps the access token until near its end, 
             { status: 401, body: { error: { status: "UNAUTHENTICATED", code: 401 } } })
           : { status: 200, body: { name: "projects/ambermill-kin/messages/1" } },
     );
-    const fcm = yield* makeFcmTransport(credentials).pipe(
+    const fcm = yield* makeFcmTransport(loaded.success).pipe(
       Effect.provideService(HttpClient.HttpClient, google.client),
     );
     const push = {
@@ -163,7 +159,7 @@ it.effect("signs the token exchange, keeps the access token until near its end, 
     if (assertion === null) return;
     assertSignedJwt(
       assertion,
-      publicKey,
+      file.publicKey,
       { alg: "RS256", typ: "JWT" },
       {
         iss: "kin-push@ambermill-kin.iam.gserviceaccount.example",
