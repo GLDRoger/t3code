@@ -26,6 +26,7 @@ import { ServerConfig } from "../../config.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
+import { withFixtureClock } from "../fixtureClock.testkit.ts";
 import * as KinPersistence from "../persistence/KinPersistence.ts";
 import * as AppHook from "./appHook.ts";
 import * as AppKey from "./appKey.ts";
@@ -123,7 +124,6 @@ const setup = (
 ) =>
   Effect.gen(function* () {
     yield* seed;
-    yield* TestClock.setTime(T0);
     const github = new FakeGitHub(emptyWorld("rhea-gh", T0));
     const store = yield* ServerSecretStore.ServerSecretStore;
     if (options.app !== false) {
@@ -184,6 +184,7 @@ const layer = KinPersistence.layer.pipe(
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "kin-github-hook-" })),
   Layer.provideMerge(NodeServices.layer),
   Layer.provideMerge(PlatformNodeCrypto.layer),
+  withFixtureClock(T0),
 );
 
 /** Kin with a public address, as `KIN_PUBLIC_URL` names one. */

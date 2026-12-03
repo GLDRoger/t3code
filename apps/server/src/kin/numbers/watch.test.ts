@@ -14,7 +14,6 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
-import * as TestClock from "effect/testing/TestClock";
 
 import { ServerConfig } from "../../config.ts";
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
@@ -25,6 +24,7 @@ import { SHARED_REFUSAL } from "../lead/Audience.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
 import { KinLevelGate } from "../lead/LevelGate.ts";
 import { inheritOutside, OUTSIDE_REFUSAL, stampEvent } from "../lead/OutsideContent.ts";
+import { withFixtureClock } from "../fixtureClock.testkit.ts";
 import * as KinPersistence from "../persistence/KinPersistence.ts";
 import { numberSenses } from "../pulse/senses/numbers.ts";
 import * as KinSchedules from "../triggers/kinSchedules.ts";
@@ -119,6 +119,7 @@ const layer = Layer.mergeAll(
   Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "kin-numbers-watch-" })),
   Layer.provideMerge(NodeServices.layer),
+  withFixtureClock(NOW),
 );
 
 /** The owner (Rhea), a member (Meera) and one lead with its direct chat with the owner. */
@@ -126,7 +127,6 @@ const seed = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   saves.length = 0;
   cancels.length = 0;
-  yield* TestClock.setTime(NOW);
   yield* sql`INSERT INTO kin_orgs VALUES (${orgId}, 'Ambermill', ${at})`;
   yield* sql`INSERT INTO kin_trigger_settings (org_id, time_zone, morning_brief, evening_summary,
       dream, full_rebuild_weekday, owner_check_weekday, owner_check, quiet_hours_json)
