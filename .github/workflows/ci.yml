@@ -1,8 +1,9 @@
 name: CI
 
 on:
+  # Not `labeled` or `edited`: any label or description edit would restart CI and cancel the
+  # run in flight. A new label or title is read on the next push, or on close and reopen.
   pull_request:
-    types: [opened, synchronize, reopened, labeled, edited]
   workflow_dispatch:
   push:
     branches:
