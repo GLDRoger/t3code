@@ -203,6 +203,7 @@ import {
   legacySeenBy,
   listMoneySeenBy,
   notesSeenBy,
+  stableBinding,
   viewerOfPeople,
   ROOM_LISTS,
   teamSeesField,
@@ -4253,17 +4254,21 @@ const make = Effect.gen(function* () {
   });
 
   const filterOf = (orgId: KinOrgId, input: QueryInput, now: number) => {
-    const where = [sql`r.org_id = ${orgId}`, sql`r.register_id = ${input.list ?? "work"}`];
+    const where = [
+      sql`r.org_id = ${stableBinding(sql, orgId)}`,
+      sql`r.register_id = ${stableBinding(sql, input.list ?? "work")}`,
+    ];
     if (input.team !== undefined) where.push(personSees(sql, input.team));
     if (input.view !== undefined) where.push(viewSees(sql, input.view));
     if (input.withoutSensitive === true) where.push(sql`NOT ${keyWithheld(sql)}`);
     if (input.partyId !== undefined) where.push(sql`r.party_id IS ${input.partyId}`);
-    if (input.projectId !== undefined) where.push(sql`r.project_id = ${input.projectId}`);
+    if (input.projectId !== undefined)
+      where.push(sql`r.project_id = ${stableBinding(sql, input.projectId)}`);
     if (input.repo !== undefined) where.push(sql`lower(r.repo) = lower(${input.repo})`);
     if (input.owner !== undefined)
       where.push(
         input.orAlsoOn === true && input.owner._tag === "person"
-          ? sql`((r.owner_kind = 'person' AND r.owner_id = ${input.owner.personId})
+          ? sql`((r.owner_kind = 'person' AND r.owner_id = ${stableBinding(sql, input.owner.personId)})
               OR ${alsoOnIt(sql, input.owner.personId)})`
           : sql`r.owner_kind = ${input.owner._tag} AND r.owner_id = ${principalId(input.owner)}`,
       );
@@ -4359,7 +4364,7 @@ const make = Effect.gen(function* () {
             : sql`${seen}${invoiceDayColumns(sql, input.invoiceDue === "terms")}`;
         const rows = yield* sql<RecordRow>`${selectRecords(sql, extra)} WHERE ${filter}
           ORDER BY ${order}
-          LIMIT ${limit} OFFSET ${Math.max(input.offset ?? 0, 0)}`;
+          LIMIT ${stableBinding(sql, limit)} OFFSET ${Math.max(input.offset ?? 0, 0)}`;
         return { rows, total: count?.total ?? 0, seq };
       }),
     );
@@ -4383,7 +4388,7 @@ const make = Effect.gen(function* () {
             CASE WHEN r.register_id = 'work' THEN json_extract(r.fields_json, '$.alsoOn') END
               AS "alsoOn"
           FROM kin_records r WHERE ${filterOf(orgId, input, now)}
-          ORDER BY r.record_id LIMIT ${MOVE_ROWS_CAP}`;
+          ORDER BY r.record_id LIMIT ${stableBinding(sql, MOVE_ROWS_CAP)}`;
       }),
     );
   });
