@@ -1,23 +1,23 @@
 import { expect, it } from "vite-plus/test";
 
-import { buildKinJoinAppLink, readKinJoinLink, resolveRemotePairingTarget } from "./remote.ts";
+import { buildKinJoinAppLink, readKinJoinLink, resolveKinInviteTarget } from "./kinJoinLink.ts";
+import { resolveRemotePairingTarget } from "./remote.ts";
 
 it("reads a teammate's invite link as an invite, never as a pairing code", () => {
+  expect(resolveKinInviteTarget("https://remote.example.com/kin/invite#org.invite.secret")).toEqual(
+    {
+      credential: "org.invite.secret",
+      httpBaseUrl: "https://remote.example.com/",
+      wsBaseUrl: "wss://remote.example.com/",
+    },
+  );
+  const pairingUrl = "https://remote.example.com/kin/invite#token=pairing-token";
+  expect(resolveKinInviteTarget(pairingUrl)).toBeNull();
   expect(
     resolveRemotePairingTarget({
-      pairingUrl: "https://remote.example.com/kin/invite#org.invite.secret",
+      pairingUrl,
     }),
-  ).toEqual({
-    credential: "org.invite.secret",
-    httpBaseUrl: "https://remote.example.com/",
-    wsBaseUrl: "wss://remote.example.com/",
-    kinInvite: true,
-  });
-  expect(
-    resolveRemotePairingTarget({
-      pairingUrl: "https://remote.example.com/kin/invite#token=pairing-token",
-    }),
-  ).not.toHaveProperty("kinInvite");
+  ).toMatchObject({ credential: "pairing-token" });
 });
 
 it("finds a teammate's join link however it arrives, and nothing else", () => {

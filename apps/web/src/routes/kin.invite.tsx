@@ -1,10 +1,11 @@
+import { KIN_JOIN_DEVICE_LIMIT_TITLE } from "@t3tools/client-runtime/kin/kinInviteOnboarding";
 import { kinJoinOffersApp } from "@t3tools/client-runtime/kin/kinJoin";
 import {
   KIN_INVITE_APP_ROUTE,
   KIN_INVITE_BROWSER_ACCEPT_ROUTE,
   KinInviteAppResult,
 } from "@t3tools/contracts";
-import { buildKinJoinAppLink } from "@t3tools/shared/remote";
+import { buildKinJoinAppLink } from "@t3tools/shared/kinJoinLink";
 import { createFileRoute } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -82,7 +83,7 @@ function KinInviteView() {
         <StandalonePageHeader title="Opening your chats" description="One moment." />
       ) : step === "limit" ? (
         <StandalonePageHeader
-          title="You already have 10 devices signed in"
+          title={KIN_JOIN_DEVICE_LIMIT_TITLE}
           description="Remove one you no longer use in Your devices, then make a new link for this one."
         />
       ) : step === "spent" ? (

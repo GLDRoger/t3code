@@ -7,7 +7,7 @@ import {
   KinPersonId,
   type KinPeopleCreateInviteResult,
 } from "@t3tools/contracts";
-import { resolveRemotePairingTarget } from "@t3tools/shared/remote";
+import { resolveKinInviteTarget } from "@t3tools/shared/kinJoinLink";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 
@@ -279,10 +279,9 @@ describe("kinInviteLink", () => {
     const secret = "kin-default.0b6f.AbC_d-9";
     const link = kinInviteLink("https://kin.example.test:8443/", secret);
     expect(link).toBe(`https://kin.example.test:8443/kin/invite#${secret}`);
-    expect(resolveRemotePairingTarget({ pairingUrl: link })).toMatchObject({
+    expect(resolveKinInviteTarget(link)).toMatchObject({
       credential: secret,
       httpBaseUrl: "https://kin.example.test:8443/",
-      kinInvite: true,
     });
   });
 });

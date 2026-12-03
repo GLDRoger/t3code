@@ -7,6 +7,7 @@ import {
   formatAccessTimestamp,
   isServerNetworkAccessible,
   parseManualDesktopSshTarget,
+  parseRemotePairingFields,
   resolveAccessEnvironmentId,
   resolveCurrentOriginPairingUrl,
   resolveTailscaleServeBaseUrl,
@@ -84,6 +85,20 @@ describe("formatDesktopSshTarget", () => {
   it("leaves IPv6 without a port and named hosts unchanged", () => {
     expect(formatDesktopSshTarget({ ...target, username: null, port: null })).toBe("::1");
     expect(formatDesktopSshTarget({ ...target, hostname: "devbox" })).toBe("root@devbox:2222");
+  });
+});
+
+describe("parseRemotePairingFields", () => {
+  it("keeps a pasted teammate invite intact for redemption instead of requiring a pairing code", () => {
+    const pairingUrl = "https://team.example.test/kin/invite#org.invite.secret";
+    vi.stubGlobal("window", { location: { origin: "https://app.example.test" } });
+    try {
+      expect(
+        parseRemotePairingFields({ host: `Join here: <${pairingUrl}>`, pairingCode: "" }),
+      ).toEqual({ pairingUrl, newEnvironmentOnly: true });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

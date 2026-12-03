@@ -11,7 +11,7 @@ import {
 } from "@t3tools/contracts";
 import { kinDestinations, type KinDestination, type KinPlacesRefused } from "./kinNavigation.ts";
 import { kinSectionOn, type KinListSectionId } from "./kinShell.ts";
-import { readKinJoinLink } from "@t3tools/shared/remote";
+import { readKinJoinLink } from "@t3tools/shared/kinJoinLink";
 
 /** A join link a teammate gave the app, and the address it points at, shown before joining. */
 export interface KinJoinTarget {
