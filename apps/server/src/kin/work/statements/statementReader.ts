@@ -187,6 +187,9 @@ const startDiagnostics = (pid: number, unit: string | undefined) => {
   };
 };
 
+// The task runner filters its test subprocesses' environment.
+const diagnosticMarker = new URL("../../../../.kin-statement-ci-diagnostic", import.meta.url);
+
 /** What Node, or Electron run as Node, needs to start: nothing of the server's own secrets. */
 const readerEnv = (environment: NodeJS.ProcessEnv, temp: string, heapMb: number) => {
   const kept = (name: string) => {
@@ -266,7 +269,7 @@ export const runReader = Effect.fn("KinStatements.runReader")(
       let peakKib = 0;
       const logExit =
         platform === "linux" &&
-        environment.KIN_CI_STATEMENT_DIAGNOSTIC === "1" &&
+        (environment.KIN_CI_STATEMENT_DIAGNOSTIC === "1" || NodeFS.existsSync(diagnosticMarker)) &&
         child.pid !== undefined
           ? startDiagnostics(child.pid, scoped.unit)
           : undefined;

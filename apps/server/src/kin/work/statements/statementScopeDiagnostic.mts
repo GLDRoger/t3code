@@ -41,3 +41,22 @@ const probe = Effect.gen(function* () {
 });
 await Effect.runPromise(probe);
 await Effect.runPromise(probe.pipe(Effect.provide(scope)));
+
+await Effect.runPromise(
+  Effect.gen(function* () {
+    const live = yield* AgentScope;
+    process.stderr.write("Locked fixture with TasksMax=12\n");
+    yield* runReader(locked, KIN_DEFAULT_HOME_CURRENCY).pipe(
+      Effect.provideService(AgentScope, {
+        ...live,
+        wrap: (input) =>
+          live.wrap({
+            ...input,
+            properties: input.properties?.map((property) =>
+              property === "TasksMax=64" ? "TasksMax=12" : property,
+            ),
+          }),
+      }),
+    );
+  }).pipe(Effect.provide(scope)),
+);
