@@ -1,5 +1,5 @@
 import type { ORCHESTRATION_V2_WS_METHODS, WS_METHODS } from "@t3tools/contracts";
-import { expectTypeOf, it } from "vitest";
+import { expectTypeOf, it } from "vite-plus/test";
 
 import type { EnvironmentSubscriptionRpcTag } from "../rpc/client.ts";
 
