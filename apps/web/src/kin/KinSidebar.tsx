@@ -32,7 +32,6 @@ export function KinSidebar() {
           <KinChatList />
         </SidebarGroup>
       </SidebarContent>
-      {/* The corner holds only Kin's Settings; a teammate's session runs nothing on this host. */}
       <SidebarChromeFooter
         openSettings={() => openKinSettings(router.history)}
         hostWarnings={!isChatOnlySession()}

@@ -8,10 +8,7 @@ import { rememberKinTeammate } from "./kinTeammateMark";
 
 type AuthGateState = Awaited<ReturnType<typeof resolveInitialServerAuthGateState>>;
 
-/**
- * Marks whether this browser is a teammate's, and lands a teammate's session on Kin's list; a
- * settings address opens that page over it.
- */
+/** Marks a teammate's browser and lands its session on Kin's list, any settings page over it. */
 export function routeKinSession(authGateState: AuthGateState, pathname: string) {
   if (authGateState.status === "authenticated")
     rememberKinTeammate(authGateState.chatOnly === true);
