@@ -6,6 +6,8 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import { isCheckoutCacheEndpoint } from "../src/cacheDeployment.ts";
+import { isAvalonCheckout } from "../src/remoteCache.ts";
 
 const project = NodePath.join(import.meta.dirname, "../../..");
 const env = {
@@ -48,6 +50,8 @@ try {
   const { endpoint } = JSON.parse(
     await NodeFSP.readFile(NodePath.join(project, ".task-cache.json"), "utf8"),
   );
+  if (!isCheckoutCacheEndpoint(isAvalonCheckout(project), endpoint))
+    throw new Error("Set the deployed Avalon Flow cache endpoint before running smoke.");
   for (const [path, method] of [
     ["fetch", "POST"],
     ["blob/12345678-1234-1234-1234-123456789abc", "GET"],
