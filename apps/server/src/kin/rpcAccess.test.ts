@@ -632,12 +632,14 @@ it.effect("the served socket refuses host-only RPCs for a chat-only teammate", (
     );
 
     const failures: Record<string, unknown> = {};
-    for (const [index, tag] of ["kin.host.cacheDaily", "kin.refreshes.announce"].entries()) {
+    const methods = ["kin.host.cacheDaily", "kin.refreshes.announce"] as const;
+    for (const [index, tag] of methods.entries()) {
       yield* server.write(0, {
         _tag: "Request",
         id: RpcMessage.RequestId(String(index + 1)),
         tag,
-        payload: null,
+        // The socket accepts raw payloads even though the client type is specific.
+        payload: null as never,
         headers: Headers.empty,
       });
       const exit = yield* Queue.take(exits);
