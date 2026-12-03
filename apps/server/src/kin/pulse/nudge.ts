@@ -11,8 +11,10 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { NUDGE_PREFIX } from "../reply/promises.ts";
 import { personMiss, personNamed } from "../people/personNamed.ts";
 import {
+  hoursStartAfter,
   isQuiet,
   KIN_DEFAULT_QUIET_HOURS,
+  quietEndAfter,
   storedWorkHours,
   workingAt,
 } from "../triggers/quietHours.ts";
@@ -42,18 +44,6 @@ export const inHoursAt = (
   return hours !== undefined
     ? workingAt(hours, zone, at)
     : !isQuiet(at, zone, KIN_DEFAULT_QUIET_HOURS);
-};
-
-const STEP_MS = 5 * 60 * 1000;
-/** The first moment after `at` inside this person's hours, within the next 8 days. */
-const nextInHours = (
-  person: { readonly timeZone: string | null; readonly workHours: string | null },
-  ownerZoneId: string,
-  at: number,
-) => {
-  for (let t = Math.ceil(at / STEP_MS) * STEP_MS; t < at + 8 * DAY_MS; t += STEP_MS)
-    if (inHoursAt(person, ownerZoneId, t)) return t;
-  return undefined;
 };
 
 /** Each teammate (not the owner), and whether they are inside their hours now. */
@@ -144,9 +134,21 @@ export const nudge = Effect.fn("KinPulse.nudge")(function* (input: {
   if (recordId !== undefined && (yield* nudgeDeclined(orgId, recordId, personId, at)))
     return yield* declined();
   const zone = person.timeZone ?? (yield* ownerZone(orgId));
-  // Outside their hours it is held until they start, and counts for that day.
-  const starts = inHoursAt(person, zone, at) ? undefined : nextInHours(person, zone, at);
-  if (!inHoursAt(person, zone, at) && starts === undefined)
+  const inside = inHoursAt(person, zone, at);
+  let starts: number | undefined;
+  if (!inside) {
+    const hours = storedWorkHours(person.workHours);
+    if (hours === undefined) starts = quietEndAfter(KIN_DEFAULT_QUIET_HOURS, zone, at);
+    else if (hours.start !== hours.end) {
+      starts = hoursStartAfter(hours, zone, at);
+      // A spring-forward can shift a nonexistent start past the end of that shift.
+      if (starts !== undefined && !workingAt(hours, zone, starts)) {
+        const next = hoursStartAfter(hours, zone, starts);
+        starts = next !== undefined && workingAt(hours, zone, next) ? next : undefined;
+      }
+    }
+  }
+  if (!inside && starts === undefined)
     return yield* refuse(
       `${person.name} is outside their working hours. Leave it for the next check-in in their hours.`,
     );

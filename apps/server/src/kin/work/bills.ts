@@ -81,7 +81,8 @@ import { directChatWith } from "../triggers/deferralOrigin.ts";
 import { personNamed } from "../people/personNamed.ts";
 import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { cutBillPage } from "./billCutter.ts";
-import { billPhotoForModel, isBillPdf as isPdf } from "./billPhotoForModel.ts";
+import { isPdf, mimeOf } from "../files/declaredType.ts";
+import { billPhotoForModel } from "./billPhotoForModel.ts";
 import {
   BILL_GRID,
   MAX_BILL_BOXES,
@@ -145,8 +146,6 @@ const sha256 = (bytes: Uint8Array | string) =>
 const billWidgetId = (batchId: string) => KinWidgetId.make(`bills:${batchId}`);
 const batchIdFor = (key: string) => `b-${sha256(key).slice(0, 24)}`;
 
-const mimeOf = (file: Pick<ChatAttachment, "mimeType">) =>
-  file.mimeType.toLowerCase().split(";", 1)[0]?.trim() ?? "";
 const isText = (file: Pick<ChatAttachment, "mimeType">) => mimeOf(file) === "text/plain";
 /** A bill is a photo or a PDF; anything else is refused on its own. */
 const isBillFile = (file: Pick<ChatAttachment, "type" | "mimeType" | "name">) =>

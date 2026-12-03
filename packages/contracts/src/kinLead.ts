@@ -1104,6 +1104,13 @@ export const KinBudgetLimits = Schema.Struct({
   teammateUnits: Schema.optional(Schema.NullOr(KinBudgetUnits)),
 });
 export type KinBudgetLimits = typeof KinBudgetLimits.Type;
+export const formatKinBudgetUnits = (n: number) =>
+  n >= 1_000_000
+    ? `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`
+    : n >= 1_000
+      ? `${Math.round(n / 1_000)}k`
+      : `${Math.round(n)}`;
+
 /** The daily limits Settings offers, smallest first, as multiples of the host's usual one. */
 export const KIN_DAILY_LIMIT_STEPS = [
   { times: 0.5, label: "Half the usual" },

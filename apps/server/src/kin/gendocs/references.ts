@@ -1,6 +1,7 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- pure, synchronous content hashes (git's blob id among them); Digest would add a service.
 import * as NodeCrypto from "node:crypto";
 import { KinChatError, type KinOrgId } from "@t3tools/contracts";
+import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -9,6 +10,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { readProfile } from "../work/companyProfile.ts";
 import { chatFiles, fileNamed, readStoredFile, sniffImage } from "./brand.ts";
+import { hasPdfSignature } from "./fileSignatures.ts";
 import { svgProblem } from "./svgCheck.ts";
 
 /**
@@ -42,13 +44,8 @@ const invalid = (message: string) => new KinChatError({ reason: "invalid_state",
 const NOTHING = "Nothing started.";
 
 const sniffReference = (bytes: Uint8Array) => {
-  if (bytes.length >= 5 && new TextDecoder().decode(bytes.subarray(0, 5)) === "%PDF-")
-    return { mimeType: "application/pdf", extension: "pdf" } as const;
-  if (
-    bytes.length >= 12 &&
-    new TextDecoder().decode(bytes.subarray(0, 4)) === "RIFF" &&
-    new TextDecoder().decode(bytes.subarray(8, 12)) === "WEBP"
-  )
+  if (hasPdfSignature(bytes)) return { mimeType: "application/pdf", extension: "pdf" } as const;
+  if (imageMimeTypeFromBytes(bytes) === "image/webp")
     return { mimeType: "image/webp", extension: "webp" } as const;
   return sniffImage(bytes);
 };

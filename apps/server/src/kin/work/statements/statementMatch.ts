@@ -1,6 +1,7 @@
 import { kinImpliedRate } from "@t3tools/contracts";
 
 import { currencyDigits, dayIn, formatMinor } from "../money.ts";
+import { fixedPointRate } from "../rateText.ts";
 import { RAILS } from "./statementRegion.ts";
 import type { StatementRow } from "./statementTable.ts";
 import { DAY_MS } from "../../durations.ts";
@@ -390,16 +391,9 @@ export const overOffer = (row: StatementRow, invoice: InvoiceCandidate, currency
 
 /** A named credit's rate is offered within a tenth of a rate the company was paid at. */
 const RATE_BAND_PARTS = 10n;
-const RATE = /^(\d+)(?:\.(\d{1,6}))?$/u;
-const rateMicros = (rate: string) => {
-  const found = RATE.exec(rate);
-  return found === null
-    ? undefined
-    : BigInt(found[1]!) * 1_000_000n + BigInt((found[2] ?? "").padEnd(6, "0"));
-};
 // In whole millionths, so exactly 10% above and below are alike; an unreadable rate is outside.
 const inBand = (rate: string, recorded: string) => {
-  const [offered, base] = [rateMicros(rate), rateMicros(recorded)];
+  const [offered, base] = [fixedPointRate(rate, 6), fixedPointRate(recorded, 6)];
   if (offered === undefined || base === undefined || base === 0n) return false;
   return (offered > base ? offered - base : base - offered) * RATE_BAND_PARTS <= base;
 };
