@@ -1,6 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off - Effect's crypto has no RSA signing for the App JWT.
-import * as NodeCrypto from "node:crypto";
-
 import type { KinGitHubAgents, KinGitHubAppAccount, KinOrgId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
@@ -21,6 +18,7 @@ import type { HttpMethod } from "effect/http/HttpMethod";
 
 import { ServerConfig } from "../../config.ts";
 import { shortHash } from "../shortHash.ts";
+import { signJwt } from "../signJwt.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { KinServer } from "../KinServer.ts";
@@ -294,22 +292,6 @@ const coverage = (state: AppState) =>
         ]),
       ]);
 
-const base64Url = (value: string | Buffer) => Buffer.from(value).toString("base64url");
-
-/** RS256 App JWT; GitHub accepts at most 10 minutes and recommends backdating `iat` a minute. */
-const signAppJwt = (appId: string, privateKeyPem: string, nowSeconds: number) => {
-  const header = base64Url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
-  const payload = base64Url(
-    JSON.stringify({ iat: nowSeconds - 60, exp: nowSeconds + 540, iss: appId }),
-  );
-  const signature = NodeCrypto.sign(
-    "sha256",
-    Buffer.from(`${header}.${payload}`),
-    privateKeyPem,
-  ).toString("base64url");
-  return Redacted.make(`${header}.${payload}.${signature}`);
-};
-
 /** Never repeat a credential an agent typed into a command, whatever its shape. */
 const scrubCommand = (text: string) =>
   text
@@ -421,9 +403,10 @@ export const make = Effect.gen(function* () {
     const secrets = Option.flatMap(stored, (value) => decodeSecrets(Redacted.value(value)));
     if (Option.isNone(secrets)) return undefined;
     const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
-    // A key node can't read fails this look, never the loop that runs it.
+    // GitHub recommends backdating iat by a minute and caps the token at ten minutes.
+    const claims = { iat: now - 60, exp: now + 540, iss: appId };
     return yield* Effect.try({
-      try: () => signAppJwt(appId, secrets.value.privateKeyPem, now),
+      try: () => Redacted.make(signJwt({ alg: "RS256", key: secrets.value.privateKeyPem }, claims)),
       catch: () => "unreadable key" as const,
     }).pipe(Effect.orElseSucceed(() => undefined));
   });
