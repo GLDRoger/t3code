@@ -1,12 +1,12 @@
 import { KIN_BILLS } from "@t3tools/client-runtime/kin/kinBills";
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId, PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render } from "../../test/render";
 import { ExpandedImageDialogHost } from "../components/chat/ExpandedImageDialog";
-import { useComposerDraftStore } from "../composerDraftStore";
+import { COMPOSER_DRAFT_STORAGE_KEY, useComposerDraftStore } from "../composerDraftStore";
 import { AppAtomRegistryProvider } from "../rpc/atomRegistry";
 import {
   KinAttachButton,
@@ -14,7 +14,8 @@ import {
   kinPreviewKey,
   useKinComposerAttachments,
 } from "./KinComposerAttachments";
-import { kinAttachmentTarget } from "./kinDraft";
+import { appAtomRegistry } from "../rpc/atomRegistry";
+import { kinAttachmentTarget, kinDraftAtom } from "./kinDraft";
 import { KinMessageAttachments } from "./KinMessageAttachments";
 import { kinLocalPreviews } from "./kinOutbox";
 
@@ -34,7 +35,13 @@ vi.mock(import("../lib/attachmentUploadQueue"), async (importOriginal) => ({
 }));
 vi.mock(import("~/state/entities"), async (importOriginal) => ({
   ...(await importOriginal()),
-  useServerConfigs: (() => new Map([["env-1", { environment: { capabilities: {} } }]])) as never,
+  useServerConfigs: (() =>
+    new Map([
+      [
+        "env-1",
+        { environment: { capabilities: { fileAttachments: { maxUploadBytes: 1024 * 1024 } } } },
+      ],
+    ])) as never,
 }));
 vi.mock(import("./kinClient"), async (importOriginal) => {
   const real = await importOriginal();
@@ -108,6 +115,37 @@ describe("a chat opened to add bills", () => {
     await userEvent.upload(input, new File(["%PDF"], "bill.pdf", { type: "application/pdf" }));
     await expect.element(screen.getByText(KIN_BILLS.attachLine)).not.toBeInTheDocument();
     expect(add).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a file the draft waits to have attached again", () => {
+  it("takes its marker's place in a full draft and starts uploading", async () => {
+    const draftKey = "reattach-draft";
+    setup(draftKey);
+    const target = kinAttachmentTarget(draftKey);
+    const markers = Array.from({ length: PROVIDER_SEND_TURN_MAX_ATTACHMENTS }, (_, index) => ({
+      type: "file" as const,
+      id: `marker-${index}`,
+      name: `bill-${index}.pdf`,
+      mimeType: "application/pdf",
+      sizeBytes: 4,
+      file: null,
+    }));
+    useComposerDraftStore.getState().addFiles(target, markers, { appendReference: false });
+    let add: (files: File[]) => Promise<boolean> = async () => false;
+    await using _screen = await render(
+      <AppAtomRegistryProvider>
+        <Composer draftKey={draftKey} attach={(next) => (add = next)} />
+      </AppAtomRegistryProvider>,
+      { router: false }, // the strip renders no links
+    );
+
+    const picked = new File(["%PDF"], "bill-7.pdf", { type: "application/pdf" });
+    expect(await add([picked])).toBe(true);
+    const files = useComposerDraftStore.getState().getComposerDraft(target)?.files ?? [];
+    expect(files).toHaveLength(PROVIDER_SEND_TURN_MAX_ATTACHMENTS);
+    expect(files[7]?.file).toBe(picked);
+    expect(uploads.started).toEqual([{ id: files[7]?.id, file: picked }]);
   });
 });
 
@@ -193,5 +231,69 @@ describe("drawing on a picture before it goes", () => {
       .element(page.getByRole("button", { name: "Draw on image" }))
       .not.toBeInTheDocument();
     kinLocalPreviews.forget(clientMessageId);
+  });
+});
+
+describe("a draft with files, read back after a reload", () => {
+  const marker = (id: string, name: string) => ({
+    id,
+    name,
+    mimeType: "application/pdf",
+    sizeBytes: 4,
+  });
+  const orbit = marker("file-orbit", "bill-orbit.pdf");
+  const lantern = marker("file-lantern", "lantern-quote.pdf");
+  const pastedLink = "see [old.pdf](t3-context://v1/file/file_elsewhere)";
+
+  it.each([
+    ["one file and nothing typed", "", [orbit]],
+    ["two files and nothing typed", "", [orbit, lantern]],
+    ["words on two lines", "Rent for March\nand the deposit", [orbit, lantern]],
+    ["words ending in a line break", "Rent for March\n", [orbit]],
+    ["words with spaces around and inside", "  two  spaces\t", [orbit]],
+    ["a link the person pasted", pastedLink, [orbit]],
+    [
+      "the person's own file linked by hand",
+      `look at [bill-orbit.pdf](t3-context://v1/file/file_file-orbit) again`,
+      [orbit],
+    ],
+  ])("with %s shows and sends only what was typed", async (_name, typed, files) => {
+    const draftKey = `restored-${files.length}-${typed.length}`;
+    setup(draftKey);
+    localStorage.setItem(
+      COMPOSER_DRAFT_STORAGE_KEY,
+      JSON.stringify({
+        version: 9,
+        state: {
+          draftsByThreadKey: {
+            [kinAttachmentTarget(draftKey)]: { prompt: typed, attachments: [], files },
+          },
+          draftThreadsByThreadKey: {},
+          logicalProjectDraftThreadKeyByLogicalProjectKey: {},
+        },
+      }),
+    );
+    try {
+      await useComposerDraftStore.persist.rehydrate();
+      const draft = useComposerDraftStore
+        .getState()
+        .getComposerDraft(kinAttachmentTarget(draftKey));
+      // The "attach again" marks stay: the files are there, without their bytes.
+      expect(draft?.files.map((file) => file.name)).toEqual(files.map((file) => file.name));
+      expect(appAtomRegistry.get(kinDraftAtom(draftKey))).toBe(typed);
+      useComposerDraftStore
+        .getState()
+        .addFiles(
+          kinAttachmentTarget(draftKey),
+          [{ ...marker("file-later", "later.pdf"), type: "file", file: null }],
+          {
+            appendReference: false,
+          },
+        );
+      expect(appAtomRegistry.get(kinDraftAtom(draftKey))).toBe(typed);
+    } finally {
+      localStorage.removeItem(COMPOSER_DRAFT_STORAGE_KEY);
+      setup(draftKey);
+    }
   });
 });

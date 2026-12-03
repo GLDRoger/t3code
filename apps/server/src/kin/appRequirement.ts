@@ -192,3 +192,16 @@ export const recordClientBuild = Effect.fn("KinAppRequirement.recordClientBuild"
     Effect.catchCause((cause) => Effect.logWarning("Could not record Kin client build", cause)),
   );
 });
+
+export const loadKinAppConnection = Effect.map(loadAppRequirement(), (requirement) =>
+  Effect.fn("KinAppRequirement.connect")(function* (
+    session: AuthenticatedSession,
+    url: URL,
+    props: Omit<KinAppClient, "kinLevel"> & { appVersion?: string; clientOs?: string },
+  ) {
+    const kinLevel = parseKinAppLevel(url.searchParams.get("clientKinLevel") ?? "");
+    const client = kinLevel === null ? props : { ...props, kinLevel };
+    yield* recordClientBuild(session, client);
+    return { client, requirement } satisfies KinAppConnection;
+  }),
+);

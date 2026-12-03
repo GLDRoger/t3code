@@ -5,7 +5,7 @@ import {
   type PreparedConnection,
   type SupervisorConnectionState,
 } from "../connection/index.ts";
-import type { RpcSession } from "../rpc/index.ts";
+import { subscriptionRetryDelay, type RpcSession } from "../rpc/index.ts";
 import { EnvironmentQueryStore } from "../state/queryPersistence.ts";
 import { queryPersistenceKey } from "../state/runtime.ts";
 import {
@@ -31,6 +31,7 @@ import {
   type KinWaitingItem,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
@@ -198,6 +199,32 @@ const fact = (key: string, title = key) =>
   }) as unknown as KinPulseFact;
 
 describe("Kin streams", () => {
+  it.each([
+    [0, 1_000],
+    [1, 2_000],
+    [2, 4_000],
+    [3, 8_000],
+    [4, 16_000],
+    [5, 30_000],
+    [6, 30_000],
+    [7, 30_000],
+    [8, 30_000],
+    [9, 30_000],
+    [10, 30_000],
+    [11, 30_000],
+    [12, 30_000],
+    [13, 30_000],
+    [14, 30_000],
+    [15, 30_000],
+    [16, 30_000],
+    [17, 30_000],
+    [18, 30_000],
+    [19, 30_000],
+    [20, 30_000],
+  ])("keeps the previous retry delay for attempt %i", (attempt, millis) => {
+    expect(subscriptionRetryDelay("1 second", attempt)).toEqual(Duration.millis(millis));
+  });
+
   it.effect(
     "Needs attention folds what moved, and a new session names the page held so nothing is resent",
     () =>

@@ -70,7 +70,7 @@ export function FloatingWorkingControl(props: {
   readonly agents: SubagentPillSegment | null;
   readonly onOpenAgents: () => void;
   readonly queuedCount: number;
-  /** Words for the queue segment in place of "N queued", such as a Kin chat's "2 waiting". */
+  /** Words for the queue segment and its screen-reader label in place of "N queued". */
   readonly queueLabel?: string | null;
   readonly onOpenQueue: () => void;
   readonly lift?: SharedValue<number>;

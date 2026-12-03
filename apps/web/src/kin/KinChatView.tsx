@@ -158,6 +158,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../components/ui/tooltip"
 import { Spinner } from "../components/ui/spinner";
 import { hasDesktopWindowChrome } from "./kinDesktopWindow";
 import { cn } from "../lib/utils";
+import { useKinPageVisible } from "./KinSinceLookedLine";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { useAtomCommand } from "../state/use-atom-command";
 import type { KinFace } from "./KinAgentFace";
@@ -829,7 +830,7 @@ function KinChatFeed(props: {
   const canLoadEarlier = props.connected && earlierPage !== null;
 
   const { connected, unread } = props;
-  const focused = typeof document === "undefined" || document.visibilityState === "visible";
+  const focused = useKinPageVisible();
   const markRead = (seq: number) =>
     runKinCommand(appAtomRegistry, kinClient.markRead, {
       environmentId: props.environmentId,

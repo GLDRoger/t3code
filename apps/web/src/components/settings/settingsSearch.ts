@@ -78,9 +78,6 @@ export interface SettingsSearchItem {
   readonly wslAvailableOnly?: boolean;
   readonly managedTunnelOnly?: boolean;
   readonly peerLinksOnly?: boolean;
-  readonly kinOnly?: boolean;
-  /** A Kin section the setting belongs to; it hides while that section is off. */
-  readonly kinSection?: string;
   readonly fastWorktreeCheckoutOnly?: boolean;
   readonly agentFeedbackOnly?: boolean;
   readonly textGeneratorsOnly?: boolean;
@@ -98,9 +95,7 @@ export interface SettingsSearchAvailability {
   readonly hasThreadAutoSettlement: boolean;
   readonly managedTunnelActive?: boolean;
   readonly hasPeerLinkHost?: boolean;
-  readonly hasKinHost?: boolean;
-  /** The Kin sections the company has switched off. */
-  readonly kinSectionsOff?: ReadonlyArray<string>;
+  readonly isHidden?: (item: SettingsSearchItem) => boolean;
   readonly hasFastWorktreeCheckoutEnvironment?: boolean;
   readonly hasAgentFeedbackEnvironment?: boolean;
   /** An environment without a provider allow-list, which hides text generators. */
@@ -1740,9 +1735,7 @@ export function filterAvailableSettingsSearchItems(
       (!item.requiresThreadAutoSettlement || availability.hasThreadAutoSettlement) &&
       (!item.managedTunnelOnly || availability.managedTunnelActive === true) &&
       (!item.peerLinksOnly || availability.hasPeerLinkHost === true) &&
-      (!item.kinOnly || availability.hasKinHost === true) &&
-      (item.kinSection === undefined ||
-        availability.kinSectionsOff?.includes(item.kinSection) !== true) &&
+      availability.isHidden?.(item) !== true &&
       (!item.fastWorktreeCheckoutOnly ||
         availability.hasFastWorktreeCheckoutEnvironment === true) &&
       (!item.agentFeedbackOnly || availability.hasAgentFeedbackEnvironment === true) &&
