@@ -140,6 +140,22 @@ type Ended = {
   readonly peakKib: number;
 };
 
+export function readerExitFailure(
+  ended: Pick<Ended, "code" | "signal" | "stopped" | "heapExhausted">,
+  scopeOom = false,
+): string | undefined {
+  // A kill nobody here sent is the kernel's: a scope's memory limit or the processor-time cap.
+  if (
+    scopeOom ||
+    ended.stopped === "memory" ||
+    ended.stopped === "output" ||
+    ended.heapExhausted ||
+    (ended.stopped === undefined && (ended.signal === "SIGKILL" || ended.signal === "SIGXCPU"))
+  )
+    return TOO_LARGE;
+  return ended.code === 0 ? undefined : DAMAGED;
+}
+
 /** A process's resident memory in KiB, by its PID, or undefined once it is gone. */
 const residentKib = (platform: NodeJS.Platform, pid: number) =>
   new Promise<number | undefined>((resolve) => {
@@ -191,7 +207,7 @@ const startDiagnostics = (pid: number, unit: string | undefined) => {
 const diagnosticMarker = new URL("../../../../.kin-statement-ci-diagnostic", import.meta.url);
 
 /** What Node, or Electron run as Node, needs to start: nothing of the server's own secrets. */
-const readerEnv = (environment: NodeJS.ProcessEnv, temp: string, heapMb: number) => {
+export const readerEnv = (environment: NodeJS.ProcessEnv, temp: string, heapMb: number) => {
   const kept = (name: string) => {
     const value = environment[name];
     return value === undefined ? {} : { [name]: value };
@@ -205,11 +221,14 @@ const readerEnv = (environment: NodeJS.ProcessEnv, temp: string, heapMb: number)
     TMP: temp,
     ELECTRON_RUN_AS_NODE: "1",
     NODE_OPTIONS: `--max-old-space-size=${heapMb}`,
+    // pdf.js loads a native canvas whose Tokio pool otherwise grows with the machine.
+    TOKIO_WORKER_THREADS: "2",
   };
 };
 
 // Two reads at once at most, so a burst of statements can't take the machine's memory.
 const readers = Semaphore.makeUnsafe(2);
+let nextReaderScope = 0;
 
 // In a bundle import.meta.url is a chunk beside bin.mjs; development and tests use the source.
 const entry = NodeURL.fileURLToPath(
@@ -240,6 +259,8 @@ export const runReader = Effect.fn("KinStatements.runReader")(
       `--home=${home}`,
       ...(limits.precheck === false ? ["--no-precheck"] : []),
     ];
+    // Retain the scope result until the subprocess exit has been classified.
+    const scopeOwner = `kin-statement-reader:${++nextReaderScope}`;
     const scoped =
       platform === "win32"
         ? { command: executable, args, unit: undefined }
@@ -247,9 +268,16 @@ export const runReader = Effect.fn("KinStatements.runReader")(
             command: executable,
             args,
             name: "kin-statement",
+            threadId: scopeOwner,
             env,
             properties: [`MemoryMax=${limits.residentMb}M`, "MemorySwapMax=0", "TasksMax=64"],
           });
+    const unit = scoped.unit;
+    if (unit !== undefined) {
+      yield* Effect.addFinalizer(() =>
+        scopes.stop(unit).pipe(Effect.ensuring(scopes.clear(scopeOwner))),
+      );
+    }
     const command =
       platform === "win32"
         ? scoped
@@ -335,10 +363,7 @@ export const runReader = Effect.fn("KinStatements.runReader")(
       child.stdin.once("close", () => head.fill(0));
       child.stdin.write(head);
       child.stdin.end(bytes);
-    }).pipe(
-      Effect.timeoutOption(Duration.millis(limits.timeoutMs)),
-      Effect.ensuring(scoped.unit === undefined ? Effect.void : scopes.stop(scoped.unit)),
-    );
+    }).pipe(Effect.timeoutOption(Duration.millis(limits.timeoutMs)));
     if (Option.isNone(finished))
       return {
         outcome: failed(
@@ -353,15 +378,16 @@ export const runReader = Effect.fn("KinStatements.runReader")(
       stopped: ended.stopped,
       peakKib: ended.peakKib,
     });
-    // A kill nobody here sent is the kernel's: a scope's memory limit or the processor-time cap.
-    if (
-      ended.stopped === "memory" ||
-      ended.stopped === "output" ||
-      ended.heapExhausted ||
-      (ended.stopped === undefined && (ended.signal === "SIGKILL" || ended.signal === "SIGXCPU"))
-    )
-      return run(failed(TOO_LARGE));
-    if (ended.code !== 0) return run(failed(DAMAGED));
+    const scopeOom =
+      unit !== undefined &&
+      ended.code !== 0 &&
+      (yield* scopes
+        .oomKilled(scopeOwner)
+        .pipe(
+          Effect.timeoutOrElse({ duration: "2 seconds", orElse: () => Effect.succeed(false) }),
+        ));
+    const failure = readerExitFailure(ended, scopeOom);
+    if (failure !== undefined) return run(failed(failure));
     return run(
       Option.match(decodeOutcome(ended.stdout), {
         onNone: () => failed(DAMAGED),
