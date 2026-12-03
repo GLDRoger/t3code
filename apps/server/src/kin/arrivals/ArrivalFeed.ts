@@ -19,7 +19,7 @@ import { KinConnections, MAIL_FEED_WINDOW } from "../connections/ConnectionsServ
 import { type MailArrival, receivedAmong } from "../connections/MailProvider.ts";
 import { normalizeAddress } from "../connections/MailSignals.ts";
 import { MAIL_PRESETS } from "../connections/mailProviders.ts";
-import { DAY_MS, MINUTE_MS } from "../durations.ts";
+import { cappedBackoffMs, DAY_MS, MINUTE_MS } from "../durations.ts";
 import { KinHostCare } from "../host/KinHostCare.ts";
 import { KinEventQueue } from "../lead/KinEventQueue.ts";
 import { mailLine } from "../pulse/outside.ts";
@@ -476,7 +476,7 @@ const runtimeLayer = Layer.effectDiscard(
           const stoppedSince =
             next?.stoppedSince ?? (now - since >= BACK_OFF_MAX_MS ? since : undefined);
           due.set(key, {
-            at: now + Math.min(BACK_OFF_MAX_MS, FEED_EVERY_MS * 2 ** failures),
+            at: now + cappedBackoffMs(FEED_EVERY_MS, failures, BACK_OFF_MAX_MS),
             failures,
             ...(stoppedSince === undefined ? {} : { stoppedSince }),
           });
