@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { installForPhoneHome, kinPhoneHome } from "@t3tools/client-runtime/kin/kinListSwitch";
-import { AsyncResult, Atom } from "effect/reactivity";
+import { Effect, Option, Stream } from "effect";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 import { KIN_ONLY } from "../../../lib/kinOnly";
 import { appAtomRegistry } from "../../../state/atom-registry";
@@ -34,20 +35,16 @@ export function readKinIsHome(): boolean {
   return appAtomRegistry.get(kinHomeAtom) === "kin" || KIN_ONLY;
 }
 
-/** Whether Kin is Home, once this device has read what it saved. */
-export function whenKinIsHomeKnown(): Promise<boolean> {
-  return new Promise((resolve) => {
-    let unsubscribe: (() => void) | null = null;
-    let done = false;
-    const read = (home: "loading" | "kin" | "coding") => {
-      if (done || home === "loading") return;
-      done = true;
-      unsubscribe?.();
-      resolve(home === "kin" || KIN_ONLY);
-    };
-    unsubscribe = appAtomRegistry.subscribe(kinHomeAtom, read, { immediate: true });
-    if (done) unsubscribe();
-  });
+export async function restoreCodingLaunchURL(restore: () => Promise<string | null>) {
+  const restored = KIN_ONLY ? null : await restore();
+  if (restored === null) return null;
+  const home = await Effect.runPromise(
+    AtomRegistry.toStream(appAtomRegistry, kinHomeAtom).pipe(
+      Stream.filter((home) => home !== "loading"),
+      Stream.runHead,
+    ),
+  );
+  return Option.contains(home, "coding") ? restored : null;
 }
 
 /** App-lifetime: runs `kin` where Kin is Home (always in a Kin-only build) and `coding` elsewhere. */
