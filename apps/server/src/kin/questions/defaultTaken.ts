@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import {
   KinAgentId,
   KinChatError,
@@ -43,7 +44,7 @@ export const TAKEN_KEY = "default_taken:";
 
 const quoted = (text: string, max = 80) => {
   const flat = text.replace(/\s+/g, " ").trim();
-  return `“${flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`}”`;
+  return `“${cutText(flat, max)}”`;
 };
 
 /** "You didn't answer by 18:00 (Tue 17 Nov), so I went with “Mark W-8 done” for W-8 Apex review." */
@@ -204,7 +205,7 @@ export const tellTaken = Effect.fn("KinDefaultTaken.tell")(function* (
       ...(shown === undefined ? { hidden: true as const } : {}),
     });
     const asked = {
-      question: line.length <= 240 ? line : `${line.slice(0, 239)}…`,
+      question: cutText(line, 240),
       options: [{ label: "Undo" }, { label: "Keep it" }],
       actions: [{ label: "Undo", line: undoLine(plan("undo_default")) }, undefined],
       untilAnswered: true as const,

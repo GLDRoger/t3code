@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import {
   type KinAgentId,
   KinRoleTags,
@@ -26,7 +27,7 @@ const LISTED_CAP = 6;
 
 const clip = (text: string, limit: number) => {
   const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= limit ? flat : `${flat.slice(0, limit - 1)}…`;
+  return cutText(flat, limit);
 };
 
 /** Memory items the seat lists: open, valid decisions carrying one of these links. */

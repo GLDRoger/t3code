@@ -1,5 +1,6 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
 import * as NodeCrypto from "node:crypto";
+import { cutText } from "../text.ts";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import {
   KIN_RECORDS_PAGE_CAP,
@@ -1627,7 +1628,7 @@ const make = Effect.gen(function* () {
                       (name === "due" ? row.dueAllDay : row.dateAllDay) === 1 ? "date" : "dateTime",
                       { zone, locale: KIN_TEXT_LOCALE },
                     )
-                  : `"${to.length > 120 ? `${to.slice(0, 119)}…` : to}"`;
+                  : `"${cutText(to, 120)}"`;
       const did =
         value === undefined
           ? `changed ${label} (value not shown)`
@@ -4500,7 +4501,7 @@ const make = Effect.gen(function* () {
           commentSeq,
           now,
           "commented",
-          note.length > 280 ? `${note.slice(0, 279)}…` : note,
+          cutText(note, 280),
         ).pipe(
           // A teammate whose agent this no longer is still comments; the agent just isn't woken.
           Effect.catchTags({ KinChatError: () => Effect.succeed(false) }),

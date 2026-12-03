@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import { pauseMailRulesFor } from "../arrivals/ruleLifecycle.ts";
 import {
   KinCardAsker,
@@ -62,9 +63,6 @@ const recordCount = (held: LeaverHeld) =>
   held.deals + held.prospects + held.clients + held.followUps + held.promises;
 const heldCount = (held: LeaverHeld) => recordCount(held) + held.watches;
 
-const clamp = (text: string, max: number) =>
-  text.length <= max ? text : `${text.slice(0, max - 1)}…`;
-
 /** The card's button and the line under it, for each answer. */
 export const leaverShown = (plan: Pick<LeaverPlan, "personName" | "to">) =>
   plan.to === null
@@ -73,7 +71,7 @@ export const leaverShown = (plan: Pick<LeaverPlan, "personName" | "to">) =>
         line: `They stay in ${plan.personName}'s name, and are ${plan.personName}'s again if ${plan.personName} comes back`,
       }
     : {
-        label: clamp(`Give them to ${plan.to.name}`, LABEL_MAX),
+        label: cutText(`Give them to ${plan.to.name}`, LABEL_MAX),
         line: `${plan.to.name} looks after every one from now on, and is told once`,
       };
 
@@ -135,7 +133,7 @@ export const leaverCards = Effect.fn("KinLeaver.cards")(function* (input: {
       clientId: `kin-leaver:${gone.personId}:${removedAt}${input.expired ? `:${input.expired}` : ""}`,
       expiresAt: (yield* Clock.currentTimeMillis) + ASK_LIFE_MS,
       render: () => ({
-        question: clamp(
+        question: cutText(
           `${gone.displayName} left the team and looked after ${heldText(held)}. Who takes them?`,
           240,
         ),
@@ -313,7 +311,7 @@ export const runLeaver = Effect.fn("KinLeaver.run")(function* (
         key: `leaver-${plan.personId}-${plan.removedAt}`,
       });
   }
-  const title = clamp(`Given to ${toName}`, 120);
+  const title = cutText(`Given to ${toName}`, 120);
   const after =
     held.watches === 0
       ? " To move one on, change who looks after it on its page."

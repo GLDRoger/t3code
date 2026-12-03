@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import {
   formatKinWhen,
   KIN_DOC_CARD,
@@ -141,7 +142,7 @@ const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).dige
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const oneLine = (text: string, max: number) => {
   const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
+  return cutText(flat, max);
 };
 const refuse = (message: string) => new KinChatError({ reason: "invalid_state", message });
 

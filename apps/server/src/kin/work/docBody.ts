@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import { KinChatError, type KinDocOperation, type KinDocSection } from "@t3tools/contracts";
 import { diffLines, FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
 import * as Schema from "effect/Schema";
@@ -148,9 +149,7 @@ const occurrences = (body: string, phrase: string) => {
 
 const SHOWN_TEXT = 4_000;
 const shownText = (text: string) =>
-  text.length <= SHOWN_TEXT
-    ? text
-    : `${text.slice(0, SHOWN_TEXT)}…[${text.length - SHOWN_TEXT} more chars]`;
+  cutText(text, SHOWN_TEXT, { mark: (omitted) => `…[${omitted} more chars]` });
 
 /**
  * Applies `operations` to the current body in order, all or nothing. Every expected hash is

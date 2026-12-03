@@ -1,5 +1,6 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous hash of the file; Digest would add a service.
 import * as NodeCrypto from "node:crypto";
+import { cutText } from "../text.ts";
 
 import {
   KIN_CURRENCY_CODES,
@@ -460,7 +461,8 @@ const kindOf = (raw: string): "client" | "prospect" | "vendor" => {
   return "client";
 };
 
-const clip = (text: string, length: number) => text.trim().slice(0, length).trim();
+const clip = (text: string, length: number) =>
+  cutText(text.trim(), length, { mark: "", trimEnd: true });
 
 type Stored = {
   readonly clients: ReadonlyArray<{

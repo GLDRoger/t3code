@@ -1,3 +1,4 @@
+import { cutText } from "../../text.ts";
 import {
   KinChatError,
   type KinChoiceOutcome,
@@ -367,7 +368,7 @@ export const paymentLabel = (plan: PaymentPlan) => {
   if (plan.invoiceRev !== undefined) {
     const numbers = plan.splits?.map(({ number }) => number) ?? [plan.number];
     const label = `Record ${money(plan, plan.amountMinor)} on ${numbers.join(", ")}`;
-    return label.length <= 80 ? label : `${label.slice(0, 79)}…`;
+    return cutText(label, 80);
   }
   return plan.splits !== undefined
     ? `Record ${money(plan, plan.amountMinor)} from ${plan.bankKey}`

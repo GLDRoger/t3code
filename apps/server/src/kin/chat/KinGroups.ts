@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import {
   KIN_COMPANY_CHAT_TEAM_ID,
   KIN_TEAM_ROOM_TEAM_ID,
@@ -141,7 +142,7 @@ const COMPANY_TITLE = "Company chat";
 
 const openingWords = (body: string) => {
   const line = body.replace(/\s+/g, " ").trim();
-  return line.length <= 80 ? line : `${line.slice(0, 79).trimEnd()}…`;
+  return cutText(line, 80, { trimEnd: true });
 };
 
 /** The company chat while it is on, and who answers there by default. */

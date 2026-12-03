@@ -1,4 +1,5 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
+import { cutText } from "../text.ts";
 import * as NodeCrypto from "node:crypto";
 import {
   KIN_CODING_AGENT_UNNAMED,
@@ -78,7 +79,7 @@ const authorId = (author: CommentAuthor) =>
   author._tag === "agent" ? author.agentId : author.personId;
 const oneLine = (text: string, max: number) => {
   const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
+  return cutText(flat, max);
 };
 const notFound = (key: string) =>
   new KinChatError({ reason: "not_found", message: `No entry ${key.slice(0, 40)} in Work.` });

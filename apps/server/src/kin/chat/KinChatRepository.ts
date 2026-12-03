@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import { STORED_UPDATE_PREFIX } from "../reply/turnVoice.ts";
 import { filesSwitch } from "../files/switch.ts";
 import { ACTIVE_RUN_STATUSES } from "../../orchestration-v2/ThreadManagementService.ts";
@@ -541,7 +542,7 @@ const excerptOf = (about: {
     .slice(0, EXCERPT_LINES)
     .join("\n");
   if (lines === "") return undefined;
-  return lines.length <= EXCERPT_CHARS ? lines : `${lines.slice(0, EXCERPT_CHARS - 1).trimEnd()}…`;
+  return cutText(lines, EXCERPT_CHARS, { trimEnd: true });
 };
 const withoutNoQuestion = ({
   question,

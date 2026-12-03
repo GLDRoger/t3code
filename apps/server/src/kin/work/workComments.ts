@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import {
   type KinAttachment,
   KinChatError,
@@ -57,7 +58,7 @@ import { viewVisible } from "./teamView.ts";
 const NOTICE_WORDS = 280;
 const oneLine = (text: string, max: number) => {
   const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
+  return cutText(flat, max);
 };
 
 /**

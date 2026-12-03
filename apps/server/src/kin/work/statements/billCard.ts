@@ -1,3 +1,4 @@
+import { cutText } from "../../text.ts";
 import { KinChatError, type KinChoiceOutcome, type KinOrgId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
@@ -19,7 +20,7 @@ const amount = (plan: Pick<BillPlan, "amountMinor" | "currency">) =>
   formatMoney({ minor: plan.amountMinor, currency: plan.currency });
 const lineVendor = (vendor: string) => {
   const flat = vendor.replace(/\s+/g, " ").trim();
-  return flat.length <= 112 ? flat : `${flat.slice(0, 111)}…`;
+  return cutText(flat, 112);
 };
 
 export const drawBill = Effect.fn("KinBillCard.draw")(function* (

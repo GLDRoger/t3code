@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import * as KinShell from "../shell/KinShell.ts";
 import { listSectionRefused, type SectionId, sectionOfList } from "../shell/sections.ts";
 import {
@@ -140,7 +141,7 @@ const notFound = (what: string) =>
 export const notAllowed = (message: string) => new KinChatError({ reason: "not_allowed", message });
 export const quoted = (text: string, max = 80) => {
   const flat = text.replace(/\s+/g, " ").trim();
-  return `“${flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`}”`;
+  return `“${cutText(flat, max)}”`;
 };
 
 /**

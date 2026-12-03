@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import {
   KIN_TEAM_ROOM_TEAM_ID,
   KinAgentId,
@@ -982,7 +983,7 @@ const make = Effect.gen(function* () {
           orgId,
           roomId: message.chatId,
           key,
-          topic: question.length <= 120 ? question : `${question.slice(0, 119).trimEnd()}…`,
+          topic: cutText(question, 120, { trimEnd: true }),
           question,
           opener: first,
           decider,

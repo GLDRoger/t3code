@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import {
   AuthKinChatScope,
   KIN_MEMORY_CHANGES_CARD,
@@ -214,7 +215,7 @@ type Provenance = NonNullable<KinMemoryListItem["provenance"]>;
 /** The item's own one-line account, else the start of what it says. */
 const previewOf = ({ head, body }: MemoryItem) => {
   const text = (head.what ?? body).replace(/\s+/g, " ").trim();
-  return text.length > PREVIEW_MAX ? `${text.slice(0, PREVIEW_MAX - 1).trimEnd()}…` : text;
+  return cutText(text, PREVIEW_MAX, { trimEnd: true });
 };
 
 const make = Effect.gen(function* () {
@@ -699,10 +700,7 @@ const make = Effect.gen(function* () {
             {
               itemId: item.head.id,
               title: item.head.title,
-              snippet:
-                body.length > SEARCH_SNIPPET
-                  ? `${body.slice(0, SEARCH_SNIPPET - 1).trimEnd()}…`
-                  : body,
+              snippet: cutText(body, SEARCH_SNIPPET, { trimEnd: true }),
               sensitive: item.head.sensitive !== false,
               recordedAt: Number.isFinite(recordedAt) ? recordedAt : 0,
               saidBy: item.head.said_by,

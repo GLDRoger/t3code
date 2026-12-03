@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import {
   KinAgentId,
   KinChatError,
@@ -128,7 +129,7 @@ const labelOf = (plan: PresentedPlan): string => {
       return "Start it now";
     case "take_default": {
       const label = `Take the default: ${plan.label}`;
-      return label.length <= LABEL_MAX ? label : `${label.slice(0, LABEL_MAX - 1)}…`;
+      return cutText(label, LABEL_MAX);
     }
     case "let_talk":
       return routeShown(plan).label;
