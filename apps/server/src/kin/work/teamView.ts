@@ -15,6 +15,7 @@ import {
   type KinRecordState,
   type KinWorkPrincipal,
 } from "@t3tools/contracts";
+import { spacedName as fold } from "./nameMatch.ts";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
@@ -1891,7 +1892,6 @@ export const withoutOwnFigures = (text: string, own: string) => {
     mine.has(digitsOf(run)) && !/[A-Z]-$/.test(text.slice(0, at)) ? "" : run,
   );
 };
-const fold = (text: string) => text.toLowerCase().replace(/\s+/g, " ");
 
 /**
  * Why `text` can't go to this person, or undefined: no amount, money document number, client's

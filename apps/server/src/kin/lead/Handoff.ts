@@ -13,6 +13,7 @@ import {
   type KinWidgetId,
   type KinOrgId,
 } from "@t3tools/contracts";
+import { typedName as fold } from "../work/nameMatch.ts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -245,7 +246,6 @@ const fromOwnerAlone = (event: KinEvent, self: Colleague) => {
       return false;
   }
 };
-const fold = (value: string) => value.trim().toLowerCase();
 export const describeAgents = (
   leads: ReadonlyArray<{ readonly name: string; readonly domain: string }>,
 ) => leads.map((lead) => `${lead.name} (${lead.domain})`).join(", ");
