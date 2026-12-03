@@ -72,6 +72,10 @@ import { KinSocialRpcs, KIN_SOCIAL_RPC_SCOPES } from "./kinSocial.ts";
 import { KinPicturesRpcs, KIN_PICTURES_RPC_SCOPES } from "./kinPictures.ts";
 import { KinOwnerTimeZone, KinOwnerTimeZoneGetInput, KinOwnerTimeZoneRead } from "./kinTriggers.ts";
 import { EnvironmentAuthorizationError, AuthKinChatScope } from "./auth.ts";
+import type { KIN_CHAT_WS_METHODS } from "./kinChat.ts";
+import type { KIN_DOCS_WS_METHODS } from "./kinDocs.ts";
+import type { KIN_PUSH_WS_METHODS } from "./kinPush.ts";
+import type { KIN_WORK_WS_METHODS } from "./kinWork.ts";
 
 const KinError = Schema.Union([KinChatError, EnvironmentAuthorizationError]);
 const KinBudgetRpcs = [
@@ -204,6 +208,15 @@ export const KinChatAndBudgetRpcs = [
   ...KinTimeZoneRpcs,
   ...KinVisualRpcs,
 ] as const;
+export type KinSubscriptionRpcTag =
+  | (typeof KIN_CHAT_WS_METHODS)["chatsSubscribe" | "chatSubscribe"]
+  | typeof KIN_DOCS_WS_METHODS.subscribe
+  | typeof KIN_WORK_WS_METHODS.subscribe
+  | "kin.refreshes.subscribe"
+  | "kin.pulse.subscribe"
+  | "kin.money.subscribe"
+  | "kin.open.subscribe"
+  | (typeof KIN_PUSH_WS_METHODS)["watch" | "desktopNotices"];
 export const KinRpcs = [
   ...KinChatAndBudgetRpcs,
   ...KinApprovalRpcs,
