@@ -793,11 +793,7 @@ const make = Effect.gen(function* () {
     message: string,
     rulesAuthor?: string,
   ) {
-    return yield* commitMemoryIndex(
-      orgId,
-      writer,
-      parent,
-      message,
+    return yield* Effect.scoped(
       Effect.gen(function* () {
         const temporary = yield* io(orgId, fs.makeTempDirectoryScoped());
         const env = {
@@ -835,11 +831,11 @@ const make = Effect.gen(function* () {
           });
           yield* indexedGit(["update-index", "--add", "--cacheinfo", `${mode},${blob},${file}`]);
         }
-        return { git: indexedGit, expected };
+        return yield* commitMemoryIndex(orgId, writer, indexedGit, expected, parent, message).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(VcsProcess, vcs),
+        );
       }),
-    ).pipe(
-      Effect.provideService(FileSystem.FileSystem, fs),
-      Effect.provideService(VcsProcess, vcs),
     );
   });
   const repoFor = Effect.fn("MemoryWriter.repoFor")(function* (orgId: KinOrgId) {

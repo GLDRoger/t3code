@@ -215,37 +215,37 @@ const make = Effect.gen(function* () {
     remote: string,
     files: GuardRails,
   ) {
-    return yield* provide(
-      commitMemoryIndex(
-        orgId,
-        writer,
-        remote,
-        "kin: bring the memory repo's guard rails up to date\n",
-        Effect.gen(function* () {
-          const temporary = yield* fs
-            .makeTempDirectoryScoped()
-            .pipe(Effect.mapError((cause) => new MemoryError({ orgId, operation: "land", cause })));
-          const env = { ...(yield* identity()), GIT_INDEX_FILE: `${temporary}/index` };
-          const indexedGit = (args: ReadonlyArray<string>, stdin?: string) =>
-            git(orgId, writer, args, env, stdin);
-          const expected = new Map<string, { mode: string; sha: string }>(
-            (yield* provide(readTree(orgId, writer, remote))).map((entry) => [
-              entry.relative,
-              entry,
-            ]),
-          );
-          yield* indexedGit(["read-tree", remote]);
-          for (const [path, text] of [
-            [CODEOWNERS_PATH, files.codeowners],
-            [MEMORY_CHECK_PATH, files.workflow],
-          ] as const) {
-            const blob = yield* indexedGit(["hash-object", "-w", "--no-filters", "--stdin"], text);
-            yield* indexedGit(["update-index", "--add", "--cacheinfo", `100644,${blob},${path}`]);
-            expected.set(path, { mode: "100644", sha: blob });
-          }
-          return { git: indexedGit, expected };
-        }),
-      ),
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const temporary = yield* fs
+          .makeTempDirectoryScoped()
+          .pipe(Effect.mapError((cause) => new MemoryError({ orgId, operation: "land", cause })));
+        const env = { ...(yield* identity()), GIT_INDEX_FILE: `${temporary}/index` };
+        const indexedGit = (args: ReadonlyArray<string>, stdin?: string) =>
+          git(orgId, writer, args, env, stdin);
+        const expected = new Map<string, { mode: string; sha: string }>(
+          (yield* provide(readTree(orgId, writer, remote))).map((entry) => [entry.relative, entry]),
+        );
+        yield* indexedGit(["read-tree", remote]);
+        for (const [path, text] of [
+          [CODEOWNERS_PATH, files.codeowners],
+          [MEMORY_CHECK_PATH, files.workflow],
+        ] as const) {
+          const blob = yield* indexedGit(["hash-object", "-w", "--no-filters", "--stdin"], text);
+          yield* indexedGit(["update-index", "--add", "--cacheinfo", `100644,${blob},${path}`]);
+          expected.set(path, { mode: "100644", sha: blob });
+        }
+        return yield* provide(
+          commitMemoryIndex(
+            orgId,
+            writer,
+            indexedGit,
+            expected,
+            remote,
+            "kin: bring the memory repo's guard rails up to date\n",
+          ),
+        );
+      }),
     );
   });
 
@@ -487,30 +487,33 @@ const make = Effect.gen(function* () {
           }
         }
         if (kept.length === 0) return;
-        const commit = yield* provide(
-          commitMemoryIndex(
-            orgId,
-            writer,
-            local,
-            "kin: keep memory changes that waited for review\n",
-            Effect.gen(function* () {
-              const temporary = yield* fs
-                .makeTempDirectoryScoped()
-                .pipe(
-                  Effect.mapError((cause) => new MemoryError({ orgId, operation: "land", cause })),
-                );
-              const env = { ...(yield* identity()), GIT_INDEX_FILE: `${temporary}/index` };
-              const indexedGit = (args: ReadonlyArray<string>, stdin?: string) =>
-                git(orgId, writer, args, env, stdin);
-              yield* indexedGit(["read-tree", local]);
-              yield* indexedGit(
-                ["update-index", "--index-info"],
-                kept.map((entry) => `${entry.mode} ${entry.sha}\t${entry.relative}`).join("\n") +
-                  "\n",
+        const commit = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const temporary = yield* fs
+              .makeTempDirectoryScoped()
+              .pipe(
+                Effect.mapError((cause) => new MemoryError({ orgId, operation: "land", cause })),
               );
-              return { git: indexedGit, expected: entries };
-            }),
-          ),
+            const env = { ...(yield* identity()), GIT_INDEX_FILE: `${temporary}/index` };
+            const indexedGit = (args: ReadonlyArray<string>, stdin?: string) =>
+              git(orgId, writer, args, env, stdin);
+            yield* indexedGit(["read-tree", local]);
+            yield* indexedGit(
+              ["update-index", "--index-info"],
+              kept.map((entry) => `${entry.mode} ${entry.sha}\t${entry.relative}`).join("\n") +
+                "\n",
+            );
+            return yield* provide(
+              commitMemoryIndex(
+                orgId,
+                writer,
+                indexedGit,
+                entries,
+                local,
+                "kin: keep memory changes that waited for review\n",
+              ),
+            );
+          }),
         );
         yield* git(orgId, writer, ["update-ref", `refs/heads/${main}`, commit, local]);
         yield* memory.record(orgId, main, local, commit);

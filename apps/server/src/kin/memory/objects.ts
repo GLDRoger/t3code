@@ -2,7 +2,6 @@
 import * as NodeCrypto from "node:crypto";
 import type { KinOrgId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
-import type * as Scope from "effect/Scope";
 import { memoryGit } from "./git.ts";
 import { MemoryCheckoutInvalid } from "./Memory.ts";
 
@@ -213,29 +212,19 @@ export const verifyTree = Effect.fn("Memory.verifyTree")(function* (
     });
 });
 
-// Keep the staged index alive through verification and commit, within the caller's operation span.
-export const commitMemoryIndex = Effect.fnUntraced(function* <GitError, StageError>(
+// Verification and commit share the caller's operation span.
+export const commitMemoryIndex = Effect.fnUntraced(function* <GitError>(
   orgId: KinOrgId,
   writer: string,
+  git: (args: ReadonlyArray<string>, stdin?: string) => Effect.Effect<string, GitError>,
+  expected: ReadonlyMap<string, { mode: string; sha: string }>,
   parent: string,
   message: string,
-  stage: Effect.Effect<
-    {
-      readonly git: (
-        args: ReadonlyArray<string>,
-        stdin?: string,
-      ) => Effect.Effect<string, GitError>;
-      readonly expected: ReadonlyMap<string, { mode: string; sha: string }>;
-    },
-    StageError,
-    Scope.Scope
-  >,
 ) {
-  const { git, expected } = yield* stage;
   const tree = yield* git(["write-tree"]);
   yield* verifyTree(orgId, writer, tree, expected);
   return yield* git(["commit-tree", tree, "-p", parent], message);
-}, Effect.scoped);
+});
 
 export const ancestors = Effect.fn("Memory.ancestors")(function* (
   orgId: KinOrgId,
