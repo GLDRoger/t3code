@@ -1,5 +1,6 @@
 import { KinShellRpcs, KIN_SHELL_RPC_SCOPES } from "./kinShell.ts";
 import * as Rpc from "effect/rpc/Rpc";
+import * as RpcSchema from "effect/rpc/RpcSchema";
 import * as Schema from "effect/Schema";
 import {
   KinAgentCharacterSetInput,
@@ -238,6 +239,10 @@ export const KinRpcs = [
   ...KinBillRpcs,
   ...KinAppRpcs,
 ] as const;
+
+export const KIN_STREAM_METHODS = KinRpcs.filter((rpc) =>
+  RpcSchema.isStreamSchema(rpc.successSchema),
+).map((rpc) => rpc._tag);
 export const KIN_RPC_SCOPES = {
   ...KIN_CHAT_RPC_SCOPES,
   ...KIN_APPROVAL_RPC_SCOPES,
