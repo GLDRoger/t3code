@@ -154,6 +154,7 @@ const toolkits = (tasks: ReadonlyArray<ScheduledTask>, writes: Ref.Ref<Array<str
         list: () => Effect.succeed([]),
       }),
     ),
+    Layer.provide(ScheduledTaskFence.layer),
     Layer.provide(scheduledTasks(tasks, writes)),
     Layer.provide(
       Layer.mock(ProjectService.ProjectService)({

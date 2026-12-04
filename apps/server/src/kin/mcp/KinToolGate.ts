@@ -10,7 +10,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { OrchestratorMcpTarget } from "@t3tools/contracts";
 
-import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
+import { TOOL_CALL, TOOL_SEARCH } from "../../mcp/McpToolExposure.ts";
 import * as McpToolPolicy from "./toolPolicy.ts";
 import { McpInvocationContext, type McpThreadCaller } from "../../mcp/McpInvocationContext.ts";
 import { KinServer, type Services } from "../KinServer.ts";
@@ -485,7 +485,9 @@ export const workerPolicy = (services: Context.Context<Services>, host: HelperMo
   });
   return {
     visible: (name: string) =>
-      workerMayReach(name) ? Effect.succeed(true) : Effect.map(isWorker, (worker) => !worker),
+      name === TOOL_CALL || workerMayReach(name)
+        ? Effect.succeed(true)
+        : Effect.map(isWorker, (worker) => !worker),
     offered: (
       settings: Parameters<typeof kinHelperProviders>[0],
       providers: Parameters<typeof kinHelperProviders>[1],
@@ -494,9 +496,24 @@ export const workerPolicy = (services: Context.Context<Services>, host: HelperMo
         worker ? kinHelperProviders(settings, providers) : providers,
       ),
     refusal: Effect.fn("KinToolGate.workerRefusal")(
-      function* (tool: string, args: unknown) {
+      function* (name: string, input: unknown) {
         const { delegated, turn } = yield* lineage((yield* caller)?.thread);
         if (!delegated) return undefined;
+        let tool = name;
+        let args = input;
+        if (name === TOOL_CALL) {
+          if (!Predicate.isReadonlyObject(input) || typeof input.name !== "string")
+            return WORKER_REFUSAL;
+          tool = input.name.trim();
+          args = input.arguments;
+          if (
+            tool === TOOL_CALL ||
+            tool === TOOL_SEARCH ||
+            (args !== undefined && !Predicate.isReadonlyObject(args))
+          )
+            return WORKER_REFUSAL;
+          args ??= {};
+        }
         if (!workerMayReach(tool)) return WORKER_REFUSAL;
         if (yield* namesOtherMachine(args)) return REMOTE_REFUSAL;
         if (turn === undefined) return SHARED_REFUSAL;
@@ -531,7 +548,7 @@ export const callCounts = Layer.unwrap(
     });
     yield* Effect.addFinalizer(() => flush);
     yield* Effect.forkScoped(Effect.forever(Effect.delay(flush, "1 hour")));
-    return McpHttpServer.toolCallAround((effect, { target }) => {
+    return McpToolPolicy.toolCallAround((effect, { target }) => {
       counts.set(target, (counts.get(target) ?? 0) + 1);
       return effect;
     });
