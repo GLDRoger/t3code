@@ -352,6 +352,13 @@ describe("KinStop", () => {
           assert.deepStrictEqual(yield* stop.interrupt(owner, input), { interrupted: true });
           assert.deepStrictEqual(yield* stop.interrupt(owner, input), { interrupted: false });
           if (mode === "stop") {
+            const other = KinPersonId.make("co-owner");
+            yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+              VALUES (${other}, ${orgId}, 'other', 'Other Owner', ${DateTime.formatIso(yield* DateTime.now)}, 'co_owner')`;
+            assert.deepStrictEqual(
+              yield* stop.interrupt([{ _tag: "person", orgId, personId: other }], input),
+              { interrupted: false },
+            );
             assert.deepStrictEqual(
               yield* sql`SELECT status FROM kin_wakeups WHERE org_id = ${orgId} ORDER BY wakeup_id`,
               [{ status: "running" }],

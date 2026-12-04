@@ -1578,6 +1578,8 @@ const make = Effect.gen(function* () {
           // Under the steer lock, so no steer lands once the wake-up stops waiting.
           const next = yield* steering.lock.withPermits(1)(
             Effect.gen(function* () {
+              if (!result.timedOut && result.run?.status === "completed")
+                yield* clearStopRequest(orgId, wakeupId, result.run.id).pipe(provideSql);
               const personStopped = yield* wasStopped(row);
               // A Stop may reach an adopted run before this waiter has followed it.
               if (personStopped && !result.timedOut) {
@@ -1637,8 +1639,6 @@ const make = Effect.gen(function* () {
         : result.run?.status === "completed"
           ? "completed"
           : "failed";
-      if (ended === "completed" && result.run !== null)
-        yield* clearStopRequest(row.orgId, row.wakeupId, result.run.id).pipe(provideSql);
       const personStopped = yield* wasStopped(row);
       // The org stop switch hands back events not already ended by a person's Stop.
       const stopped = ended === "failed" && !personStopped && (yield* paused(row.orgId));
