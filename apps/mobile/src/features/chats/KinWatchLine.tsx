@@ -19,12 +19,12 @@ import { ListActionRow } from "../../components/ui/ListActionRow";
 import { ListRow } from "../../components/ui/ListRow";
 import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { ListSection } from "../../components/ui/ListSection";
-import { Sheet } from "../../components/ui/Sheet";
 import { useNowMinuteMs } from "../../lib/clock";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { kinClient } from "./state/kinClient";
 import type { KinWorkTarget } from "./state/useKinWork";
+import { KinPlainSheet } from "./components/KinPlainSheet";
 
 /**
  * The line on a record Kin watches, in `kinWatchLine`'s words, beside the record's set-aside note:
@@ -79,7 +79,7 @@ export function KinWatchLine(props: KinWorkTarget & { readonly recordKey: KinRec
       </ListSection>
       {open ? (
         // Plain: the line itself heads the sheet, so no new title is read.
-        <Sheet variant="plain" title={view.text} onClose={() => setOpen(false)}>
+        <KinPlainSheet title={view.text} onClose={() => setOpen(false)}>
           <View className="px-4 pt-7 pb-10">
             <ListSection>
               <View className="bg-grouped-card">
@@ -113,7 +113,7 @@ export function KinWatchLine(props: KinWorkTarget & { readonly recordKey: KinRec
               )}
             </ListSection>
           </View>
-        </Sheet>
+        </KinPlainSheet>
       ) : null}
     </>
   );
