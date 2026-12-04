@@ -3818,6 +3818,29 @@ describe("Kin mail end to end, on a fake mailbox", () => {
       },
     );
 
+    it.effect("picks up a bill from a mailbox change-feed gap longer than a week", () =>
+      setUp((fake) =>
+        Effect.gen(function* () {
+          const box = yield* connect(fake, vendor, to);
+          yield* approved();
+          yield* readMail(box);
+          yield* TestClock.adjust("8 days");
+          const mail = fake.deliver({
+            ...pdfMail,
+            to,
+            at: NOW + 60_000,
+            authResults: billAuth(to),
+          });
+          yield* yield* arrivalTick();
+          assert.lengthOf(
+            (yield* arrivalRows).filter((row) => row.class === "gap"),
+            1,
+          );
+          assert.deepStrictEqual(yield* caughtIds, [mail.id]);
+        }),
+      ),
+    );
+
     it.effect("queues and drains a catch-up once with metadata-only search", () => {
       const reads: Array<URL> = [];
       return setUp(
