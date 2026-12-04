@@ -417,9 +417,11 @@ const listWhere = Effect.fn("KinDocs.listWhere")(function* (
     ...(input.files === undefined
       ? []
       : [
-          // A picture is a file with no other record to live on, so it stays on the shelf.
+          // Saved mail belongs on the Docs shelf, not under Made files. Pictures keep their existing shelf entry.
           sql`(${input.files ? sql`` : sql`NOT `}EXISTS (SELECT 1 FROM kin_doc_versions f
-              WHERE f.org_id = r.org_id AND f.record_id = r.record_id AND f.body_kind = 'file')
+              WHERE f.org_id = r.org_id AND f.record_id = r.record_id AND f.body_kind = 'file'
+                AND (CASE WHEN json_valid(f.file_json) THEN json_extract(f.file_json, '$.source.kind') END)
+                  IS NOT 'mail')
             OR ${pictureOrigin(sql)})`,
         ]),
     ...(text === ""
@@ -788,7 +790,7 @@ export const search = Effect.fn("KinDocs.search")(
 );
 
 const DOC_KEY = `${LISTS.docs.prefix}-`;
-/** The Docs list a screen opens on, which `acceptRows` keeps current: not archived, no files. */
+/** The Docs list a screen opens on, which `acceptRows` keeps current: not archived, no made files. */
 const DOCS_SHELF = { archived: false, files: false } as const;
 /** As Work's stream: a burst is read once, and past this many docs it is read again whole. */
 const DOCS_BATCH = 512;
