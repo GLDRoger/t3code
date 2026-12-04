@@ -988,7 +988,7 @@ it.effect("Run now probe: a failure writing native run state cannot lose a press
   }).pipe(Effect.provide(layer)),
 );
 
-it.effect.each(["insert", "clear"] as const)(
+it.effect.each(["insert", "clear", "persistent insert failure"] as const)(
   "Run now probe: an aborted %s rolls back the receipt and retains the press",
   (cut) =>
     Effect.gen(function* () {
@@ -996,7 +996,7 @@ it.effect.each(["insert", "clear"] as const)(
       yield* reconcileNative;
       const sql = yield* SqlClient.SqlClient;
       yield* pressNativeCard("manual-with-aborted-handoff");
-      if (cut === "insert")
+      if (cut !== "clear")
         yield* sql`CREATE TEMP TRIGGER abort_native_fire BEFORE INSERT ON kin_trigger_inbox
         BEGIN SELECT RAISE(ABORT, 'inbox write unavailable'); END`;
       else
@@ -1007,6 +1007,24 @@ it.effect.each(["insert", "clear"] as const)(
       assert.isEmpty(yield* nativeFires());
       assert.isEmpty(yield* nativeRuns());
       assert.equal((yield* KinSchedules.readSchedule(sql, orgId, scheduleId))?.runNowAt, start);
+      if (cut === "persistent insert failure") {
+        yield* TestClock.adjust(3 * 60_000 - 1);
+        yield* reconcileNative;
+        assert.equal((yield* KinSchedules.readSchedule(sql, orgId, scheduleId))?.runNowAt, start);
+        yield* TestClock.adjust(1);
+        yield* reconcileNative;
+        yield* reconcileNative;
+        assert.isNull((yield* KinSchedules.readSchedule(sql, orgId, scheduleId))?.runNowAt);
+        assert.isEmpty(yield* nativeFires());
+        const refused = "Avalon Flow couldn't start it now. Ask your agent in the chat.";
+        assert.include((yield* nativeCard()).state.lastRun, { status: "skipped", note: refused });
+        assert.deepStrictEqual(
+          yield* sql`SELECT body FROM kin_messages WHERE org_id = ${orgId}
+            AND message_id LIKE 'kin-run-skipped:%' ORDER BY seq`,
+          [{ body: refused }],
+        );
+        yield* pressNativeCard("manual-after-expiry");
+      }
       yield* sql`DROP TRIGGER abort_native_fire`;
       yield* reconcileNative.pipe(
         Effect.provide(Layer.fresh(ScheduledTasks.layer.pipe(Layer.provide(Handler.layer)))),

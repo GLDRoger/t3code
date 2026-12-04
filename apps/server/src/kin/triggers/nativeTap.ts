@@ -11,6 +11,7 @@ import * as ThreadManagement from "../../orchestration-v2/ThreadManagementServic
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import * as Repository from "../chat/KinChatRepository.ts";
 import { iso } from "../dayText.ts";
+import { MINUTE_MS } from "../durations.ts";
 import { notice, scheduledTaskWidgetId } from "../handler/kinds/task.ts";
 import { makeCardWriter } from "../lead/LeadDelivery.ts";
 import * as KinTriggerInbox from "./KinTriggerInbox.ts";
@@ -19,6 +20,7 @@ import { matchesNativeInbox, matchesNativeTask, nativeFire, nativeTapRange } fro
 
 import { KIN_SCHEDULE_TASK_PREFIX } from "./taskIds.ts";
 
+const HANDOFF_LIMIT_MS = 3 * MINUTE_MS;
 const refused = "Avalon Flow couldn't start it now. Ask your agent in the chat.";
 const decodeCard = Schema.decodeUnknownOption(KinScheduledTaskCard);
 
@@ -92,7 +94,8 @@ export const makeNativeTap = Effect.fn("KinSchedules.makeNativeTap")(function* (
     if (row.deletedAt === null) {
       const now = yield* Clock.currentTimeMillis;
       const run = `tap:${SecureRandom.uuidV4Unsafe()}:manual`;
-      const task = yield* readNativeTask(sql, row.taskId);
+      const expired = now - pressedAt >= HANDOFF_LIMIT_MS;
+      const task = expired ? undefined : yield* readNativeTask(sql, row.taskId);
       const thread =
         task === undefined ||
         !row.taskId.startsWith(KIN_SCHEDULE_TASK_PREFIX) ||
