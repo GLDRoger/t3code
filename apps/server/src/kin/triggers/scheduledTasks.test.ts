@@ -41,6 +41,7 @@ import * as MemoryCache from "../memory/MemoryCache.ts";
 import * as TriggerScheduler from "./KinTriggerScheduler.ts";
 import * as TriggerService from "./KinTriggerService.ts";
 import * as Retirement from "../lead/Retirement.ts";
+import { iso } from "../dayText.ts";
 import { dayIn } from "../work/money.ts";
 import { withFixtureClock } from "../fixtureClock.testkit.ts";
 import { addLead, fixture, item, orgId, seed } from "./routines.testkit.ts";
@@ -1321,7 +1322,7 @@ it.effect(
                           summary: "Outside appointment",
                           start: null,
                           status: null,
-                          updated: new Date(updatedAt).toISOString(),
+                          updated: iso(updatedAt),
                         },
                       ]
                     : [],
@@ -1402,7 +1403,7 @@ it.effect(
       }
 
       const [first, second] = yield* summaries;
-      assert.equal(first?.outsideId, `${eventId}:${new Date(updatedAt).toISOString()}`);
+      assert.equal(first?.outsideId, `${eventId}:${iso(updatedAt)}`);
       assert.isNull(second?.outsideId, "the next check-in must not repeat a seen outside item");
 
       // Off: the task stops, so its next slot brings nothing; on again, it comes back.
