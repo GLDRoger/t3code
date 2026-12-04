@@ -1,4 +1,4 @@
-import { KIN_SEND_HOLD_MS } from "@t3tools/client-runtime/kin/kinLive";
+import { KIN_SEND_HOLD_MS, KIN_STOP_PENDING_MAX_MS } from "@t3tools/client-runtime/kin/kinLive";
 import { EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -17,6 +17,7 @@ const WORKING: Readonly<Record<string, ReadonlyArray<string>>> = vi.hoisted(() =
   "chat-two": ["agent-ada", "agent-finn"],
   "chat-fail": ["agent-ada"],
   "chat-hold": ["agent-ada"],
+  "chat-late": ["agent-ada"],
   // Direct chats with Finn, where a message can wait for the reply.
   "direct-full": ["agent-finn"],
   "direct-twice": ["agent-finn"],
@@ -324,6 +325,26 @@ describe("Stop sits where Send is", () => {
     await act(() => vi.advanceTimersByTime(1));
     await expect.element(stop).toBeVisible();
     expect(host.stopped).toEqual([]);
+  });
+
+  it("offers Stop again when the run hasn't stopped after 10 seconds, and a press asks again", async () => {
+    setup(null);
+    await using _screen = await screen("chat-late");
+    using _timers = fakeTimers();
+    await userEvent.click(page.getByRole("button", { name: "Stop Ada" }));
+    const stopping = page.getByRole("button", { name: "Stopping…" });
+    await expect.element(stopping).toBeVisible();
+
+    await act(() => vi.advanceTimersByTime(KIN_STOP_PENDING_MAX_MS - 1));
+    await expect.element(stopping).toBeVisible();
+    await act(() => vi.advanceTimersByTime(1));
+    const again = page.getByRole("button", { name: "Stop Ada" });
+    await expect.element(again).toBeVisible();
+    await expect.element(again).not.toHaveAttribute("aria-disabled");
+
+    await userEvent.click(again);
+    await expect.element(stopping).toBeVisible();
+    expect(host.stopped).toEqual(["w-agent-ada", "w-agent-ada"]);
   });
 });
 

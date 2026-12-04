@@ -175,6 +175,7 @@ import {
 } from "@t3tools/client-runtime/kin/kinLive";
 import { useKinLabelHold } from "@t3tools/client-runtime/kin/react/kinFaceHooks";
 import { kinNowMs } from "@t3tools/client-runtime/kin/kinNow";
+import { useKinStopsNow } from "@t3tools/client-runtime/kin/react/kinStopPending";
 import {
   kinAgentAvatar,
   type KinAvatarView,
@@ -1213,6 +1214,9 @@ function KinChatFeed(props: {
   };
   // Per wake-up, so a new run starts with a fresh Stop and one agent's Stop never shows on another.
   const [stops, setStops] = useState<ReadonlyMap<string, KinStopState>>(new Map());
+  const [stopPressedAt, setStopPressedAt] = useState<ReadonlyMap<string, number>>(new Map());
+  // A Stop that never lands is usable again after a while, as on a coding thread.
+  const composerStops = useKinStopsNow(stops, stopPressedAt);
   // This person's last send here, from the composer or a tapped prompt: the composer's Stop waits on it.
   const [sentAt, setSentAt] = useState<number | null>(null);
   const markSent = () => setSentAt(kinNowMs());
@@ -1242,8 +1246,9 @@ function KinChatFeed(props: {
       : (wakeupId: string) => {
           // What waits behind it is held before the Stop goes anywhere.
           waiting.stopped(wakeupId);
-          if (stops.get(wakeupId) === "stopping") return;
+          if (composerStops.get(wakeupId) === "stopping") return;
           setStopState(wakeupId, "stopping");
+          setStopPressedAt((current) => new Map(current).set(wakeupId, kinNowMs()));
           // Stopping holds until the wake-up's presence clears.
           void stopLead(wakeupId).then((sent) => {
             if (!sent) setStopState(wakeupId, "failed");
@@ -1821,7 +1826,7 @@ function KinChatFeed(props: {
             : {
                 presence: props.presence,
                 mayStop: props.mayStop,
-                stops,
+                stops: composerStops,
                 agentNames: props.viewer.agentNames,
                 onStop,
               }
