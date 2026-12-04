@@ -17,7 +17,8 @@ import {
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
-import { useState, type ReactElement, type ReactNode } from "react";
+import { useMessages } from "gt-react-native";
+import { useState, useSyncExternalStore, type ReactElement, type ReactNode } from "react";
 import { View } from "react-native";
 
 import { AppBar } from "../../components/ui/AppBar";
@@ -63,13 +64,13 @@ import {
 } from "@t3tools/client-runtime/kin/kinChatListRows";
 import { kinNowMs } from "@t3tools/client-runtime/kin/kinNow";
 import {
-  formatKinTime,
   kinDirectory,
   kinWaitingBannerView,
   type KinChatRowView,
   type KinDirectory,
   type KinInboxScreenState,
 } from "@t3tools/client-runtime/kin/kinScreenState";
+import { msUntilRelativeTimeChange, relativeTime } from "../../lib/time";
 import { kinClient } from "./state/kinClient";
 import { kinWaiting } from "./state/kinWaiting";
 import { useKinWaitingCount } from "@t3tools/client-runtime/kin/react/kinWaitingHooks";
@@ -672,6 +673,27 @@ function KinAgentsToMessage(props: {
   );
 }
 
+/** The row's time as its RelativeTime shows it, re-read when that text changes, for the spoken label. */
+function useKinRowTime(sentAt: string | null): () => string {
+  const messages = useMessages();
+  const subscribe = (onChange: () => void) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      const delayMs = sentAt === null ? null : msUntilRelativeTimeChange(sentAt);
+      if (delayMs === null) return;
+      timer = setTimeout(() => {
+        onChange();
+        schedule();
+      }, delayMs);
+    };
+    schedule();
+    return () => clearTimeout(timer);
+  };
+  const read = () => (sentAt === null ? "" : relativeTime(sentAt, Date.now(), messages));
+  const shown = useSyncExternalStore(subscribe, read, read);
+  return () => shown;
+}
+
 /** A chat's row; what this phone keeps waiting to send there stands in for its last line. */
 function KinListChatRow(props: {
   readonly row: KinChatListRow;
@@ -683,7 +705,8 @@ function KinListChatRow(props: {
     environmentId: props.environmentId,
     chatId: props.row.chat.chatId,
   });
-  const label = kinChatListRowLabel(props.row, (date) => formatKinTime(date));
+  const time = useKinRowTime(props.row.view.sentAt);
+  const label = kinChatListRowLabel(props.row, time);
   return (
     <KinChatRow
       row={props.row}
@@ -713,11 +736,12 @@ function KinCompanyChatRow(props: {
     ),
   )?.members;
   const roomLine = members === undefined ? null : kinRoomLine(members, props.me);
+  const time = useKinRowTime(props.row.view.sentAt);
   return (
     <KinChatRow
       row={props.row}
       roomLine={roomLine}
-      accessibilityLabel={[kinChatListRowLabel(props.row, (date) => formatKinTime(date)), roomLine]
+      accessibilityLabel={[kinChatListRowLabel(props.row, time), roomLine]
         .filter((part) => part !== null)
         .join(" ")}
       onPress={props.onPress}

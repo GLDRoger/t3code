@@ -23,7 +23,6 @@ import {
   type KinWaitsForGroup,
 } from "@t3tools/client-runtime/kin/kinInboxModel";
 import {
-  formatKinTime,
   kinDirectory,
   kinMeIn,
   kinWaitingBannerView,
@@ -52,6 +51,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import { Link, useParams } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 import { BellOffIcon, ChevronDownIcon, ChevronRightIcon, BotIcon, PinIcon } from "lucide-react";
+import { msg, useMessages } from "gt-react";
 import { type MouseEvent as ReactMouseEvent, useState } from "react";
 
 import { Alert, AlertDescription } from "../components/ui/alert";
@@ -64,6 +64,7 @@ import { toastManager } from "../components/ui/toast";
 import { contextMenuSourceOf } from "../contextMenuSource";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import { readLocalApi } from "../localApi";
+import { formatRelativeTime } from "../timestampFormat";
 import { useAtomCommand } from "../state/use-atom-command";
 import { cn } from "../lib/utils";
 import { useKinPageVisible } from "./KinSinceLookedLine";
@@ -526,7 +527,13 @@ function KinChatListItem(props: {
   const { row } = props;
   const { view, chat } = row;
   const unread = view.unread > 0;
-  const time = (date: Date) => formatKinTime(date, props.now);
+  const messages = useMessages();
+  // T3's sidebar row time: "now", then "5m", "2h", "3d".
+  const time = (date: Date) => {
+    const parts = formatRelativeTime(date.toISOString(), props.now.getTime(), messages);
+    if (parts === null) return "";
+    return parts.suffix === null ? messages(msg({ context: "relative time" })`now`) : parts.value;
+  };
   // Messages this device keeps to send after the agent's reply: "2 waiting" or "2 held".
   const waiting = useKinWaitingCount(kinWaiting, {
     environmentId: props.environmentId,
