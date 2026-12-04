@@ -1,5 +1,5 @@
 import { isPrivateNetworkHost } from "./hostClassification.ts";
-import { isAppLinkProtocol, toHttpBaseUrl, toWsBaseUrl } from "./remote.ts";
+import { isAppLinkProtocol, resolveRemotePairingTarget } from "./remote.ts";
 
 export const KIN_INVITE_LINK_PATH = "/kin/invite";
 
@@ -87,9 +87,5 @@ export function resolveKinInviteTarget(link: string | undefined) {
   if (!link || !URL.canParse(link)) return null;
   const url = new URL(link);
   if (readWebTarget(link, url)._tag !== "Link") return null;
-  return {
-    credential: url.hash.slice(1),
-    httpBaseUrl: toHttpBaseUrl(url),
-    wsBaseUrl: toWsBaseUrl(url),
-  };
+  return resolveRemotePairingTarget({ host: url.origin, pairingCode: url.hash.slice(1) });
 }
