@@ -177,7 +177,7 @@ import { DAY_MS as SOFT_REPLY_WINDOW_MS } from "../durations.ts";
 import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { arrivalNoteId, isDismissedArrival } from "./arrivalNotes.ts";
 import { keySentSql } from "./keySent.ts";
-import { memberReads, visibleToPeople } from "./sharing.ts";
+import { memberReads } from "./sharing.ts";
 
 const decodeChoiceCard = Schema.decodeUnknownEffect(KinChoiceCardState);
 const decodeDocCard = Schema.decodeUnknownEffect(KinDocCardState);
@@ -2657,113 +2657,134 @@ const make = Effect.gen(function* () {
   );
   // Earlier versions posted Kin's own notes (a memory change, a reminder it set) as system rows.
   // No feed draws them, so none is a chat's last line.
-  const isBookkeeping = Effect.fn("KinChatService.isBookkeeping")(function* (message: KinMessage) {
-    if (message.author._tag !== "system") return false;
-    if (message.widgetId === null) return BOOKKEEPING_TEXT.test(message.body);
-    const widget = yield* repo.getWidget({ orgId: message.orgId, widgetId: message.widgetId });
-    if (Option.isNone(widget)) return false;
-    if (widget.value.type === KIN_MEMORY_CHANGES_CARD) return true;
-    if (widget.value.type !== "deferral") return false;
-    const phase = Option.getOrUndefined(deferralCardOption(widget.value.state))?.phase;
-    // A card still asking the owner something is theirs to see.
-    return !(widget.value.closedAt === null && (phase === "heads_up" || phase === "asked"));
-  });
-  /**
-   * A chat's row with its last message not yet linked. The list passes what it already read: the
-   * viewer's member row (checked readable), the chat and its unread count.
-   */
-  const unlinkedSummary = Effect.fn("KinChatService.unlinkedSummary")(function* (
-    identity: PersonIdentity,
-    chatId: KinChatId,
-    known?: {
-      readonly member: KinChatMember;
-      readonly chat: KinChat & { readonly lastSeq: number };
-      readonly unread: number | undefined;
+  const isBookkeeping = (
+    candidate: {
+      readonly systemText: string | null;
+      readonly systemWidgetId: KinWidgetId | null;
     },
-  ): Effect.fn.Return<KinChatSummary, ServiceError> {
-    const member = known?.member ?? (yield* memberFor(identity, chatId));
-    const chat =
-      known?.chat ?? (yield* requireRecord(repo.getChat({ orgId: identity.orgId, chatId })));
-    // Owners' history keeps dismissed messages, which no feed draws; the preview skips them.
-    const history = yield* repo.history({
-      ...chat,
-      beforeSeq: chat.lastSeq + 1,
+    widgets: ReadonlyMap<KinWidgetId, KinWidget>,
+  ) => {
+    if (candidate.systemWidgetId === null)
+      return candidate.systemText !== null && BOOKKEEPING_TEXT.test(candidate.systemText);
+    const widget = widgets.get(candidate.systemWidgetId);
+    if (widget === undefined) return false;
+    if (widget.type === KIN_MEMORY_CHANGES_CARD) return true;
+    if (widget.type !== "deferral") return false;
+    const phase = Option.getOrUndefined(deferralCardOption(widget.state))?.phase;
+    // A card still asking the owner something is theirs to see.
+    return !(widget.closedAt === null && (phase === "heads_up" || phase === "asked"));
+  };
+
+  const unlinkedRows = Effect.fn("KinChatService.unlinkedRows")(function* (
+    identity: PersonIdentity,
+    entries: ReadonlyArray<{
+      readonly chat: KinChat;
+      readonly member: KinChatMember;
+      readonly unread: number;
+    }>,
+  ) {
+    if (entries.length === 0) return [];
+    const { orgId, personId } = identity;
+    const history = yield* repo.previewCandidates({
+      orgId,
+      personId,
+      chatIds: entries.map(({ chat }) => chat.chatId),
       limit: PREVIEW_LOOKBACK,
-      viewerMemberId: member.memberId,
-      receipts: false,
-      links: false,
     });
-    let lastMessage: KinMessage | null = null;
-    for (const message of history.messages.toReversed()) {
-      if (message.status === "dismissed" || (yield* isBookkeeping(message))) continue;
-      lastMessage = message;
-      break;
-    }
-    const group = chat.kind !== "direct";
-    const author =
-      group &&
-      lastMessage?.author._tag === "human" &&
-      lastMessage.author.memberId !== member.memberId
-        ? yield* repo.getPerson({ orgId: chat.orgId, personId: lastMessage.author.personId })
-        : Option.none();
-    const shown =
-      lastMessage === null
-        ? null
-        : (yield* docsForViewer(identity.orgId, identity, {
-            messages: [lastMessage],
-            widgets: [],
-          }).pipe(
-            Effect.provideService(SqlClient.SqlClient, sql),
-            Effect.mapError(toPersistenceSqlError("KinChatService.privateDocs")),
-          )).messages[0]!;
-    // A chat between two people is called by the other one's name, for each of them.
-    const pair = kinIsPeopleChat(chat) ? yield* repo.listMembers(chat) : null;
-    const other =
-      pair === null
-        ? undefined
-        : pair.find(
-            (row) =>
-              row.principal._tag === "person" && row.principal.personId !== identity.personId,
-          );
-    const otherName =
-      other?.principal._tag === "person"
-        ? Option.getOrUndefined(
-            yield* repo.getPerson({ orgId: chat.orgId, personId: other.principal.personId }),
-          )?.displayName
+    const historyByChat = Map.groupBy(history, (message) => message.chatId);
+    const widgetIds = [
+      ...new Set(
+        history.flatMap((message) =>
+          message.status !== "dismissed" && message.systemWidgetId !== null
+            ? [message.systemWidgetId]
+            : [],
+        ),
+      ),
+    ];
+    const widgets = widgetIds.length === 0 ? [] : yield* repo.listWidgetsById({ orgId, widgetIds });
+    const byWidgetId = new Map(widgets.map((widget) => [widget.widgetId, widget]));
+    const messageIds = entries.flatMap(({ chat }) => {
+      const preview = historyByChat
+        .get(chat.chatId)
+        ?.find((message) => message.status !== "dismissed" && !isBookkeeping(message, byWidgetId));
+      return preview === undefined ? [] : [preview.messageId];
+    });
+    const messages =
+      messageIds.length === 0 ? [] : yield* repo.previewMessages({ orgId, personId, messageIds });
+    const viewed = yield* docsForViewer(orgId, identity, { messages, widgets: [] }).pipe(
+      Effect.provideService(SqlClient.SqlClient, sql),
+      Effect.mapError(toPersistenceSqlError("KinChatService.privateDocs")),
+    );
+    const lastByChat = new Map(viewed.messages.map((message) => [message.chatId, message]));
+    const memberChatIds = entries.flatMap(({ chat }) =>
+      chat.kind === "direct" || kinIsPeopleChat(chat) ? [chat.chatId] : [],
+    );
+    const members =
+      memberChatIds.length === 0
+        ? []
+        : yield* repo.listMembersInChats({ orgId, chatIds: memberChatIds });
+    const membersByChat = Map.groupBy(members, (member) => member.chatId);
+    const labels = entries.map(({ chat, member }) => {
+      const last = lastByChat.get(chat.chatId);
+      const author = last?.author;
+      // A chat between two people is called by the other one's name, for each of them.
+      const other = kinIsPeopleChat(chat)
+        ? membersByChat
+            .get(chat.chatId)
+            ?.find((row) => row.principal._tag === "person" && row.principal.personId !== personId)
+            ?.principal
         : undefined;
-    let lastMessageAt = chat.lastMessageAt;
-    if (lastMessageAt !== null && history.messages.at(-1)?.seq !== chat.lastSeq) {
-      const [latest] = yield* sql<{ at: KinChat["lastMessageAt"] }>`SELECT (
-          SELECT created_at FROM kin_messages
-          WHERE org_id = ${chat.orgId} AND chat_id = ${chat.chatId} AND seq < ${chat.lastSeq}
-            AND ${visibleToPeople(sql)}
-          ORDER BY seq DESC LIMIT 1
-        ) AS at FROM kin_messages
-        WHERE org_id = ${chat.orgId} AND chat_id = ${chat.chatId} AND seq = ${chat.lastSeq}
-          AND NOT ${visibleToPeople(sql)}`.pipe(
-        Effect.mapError(toPersistenceSqlError("KinChatService.unlinkedSummary")),
-      );
-      if (latest !== undefined) lastMessageAt = latest.at;
-    }
-    const lines = Option.isSome(presence) ? presence.value.lines(identity.orgId, chatId) : [];
-    const activeWakeups = lines
-      .filter(kinHasActiveWakeup)
-      .map(({ agentId, wakeupId }) => ({ agentId, wakeupId }));
-    return {
-      ...chat,
-      lastMessageAt,
-      ...(otherName === undefined ? {} : { title: otherName }),
-      // A list row never carries a group's member list, but a pair's two are who it is with.
-      members: pair ?? (group ? [member] : yield* repo.listMembers(chat)),
-      lastMessage: shown,
-      ...(Option.isSome(author) ? { lastAuthorName: author.value.displayName } : {}),
-      // The Team room never counts toward a badge: a quiet "new" dot at most.
-      ...(chat.teamId === KIN_TEAM_ROOM_TEAM_ID
-        ? { unread: 0, fresh: (known?.unread ?? (yield* repo.unreadCount(member))) > 0 }
-        : { unread: known?.unread ?? (yield* repo.unreadCount(member)) }),
-      working: lines.some((line) => WORKING_PRESENCE.has(line.state)),
-      ...(activeWakeups.length === 0 ? {} : { activeWakeups }),
-    };
+      return {
+        authorId:
+          chat.kind !== "direct" && author?._tag === "human" && author.memberId !== member.memberId
+            ? author.personId
+            : undefined,
+        otherId: other?._tag === "person" ? other.personId : undefined,
+      };
+    });
+    const personIds = [
+      ...new Set(
+        labels.flatMap(({ authorId, otherId }) =>
+          [authorId, otherId].filter((id) => id !== undefined),
+        ),
+      ),
+    ];
+    const people = personIds.length === 0 ? [] : yield* repo.listPeople({ orgId, personIds });
+    const names = new Map(people.map((person) => [person.personId, person.displayName]));
+    const missed = entries.flatMap(({ chat }) =>
+      chat.lastMessageAt !== null && historyByChat.get(chat.chatId)?.[0]?.seq !== chat.lastSeq
+        ? [chat.chatId]
+        : [],
+    );
+    const latest =
+      missed.length === 0 ? [] : yield* repo.peopleActivity({ orgId, chatIds: missed });
+    const activity = new Map(latest.map((row) => [row.chatId, row]));
+    return entries.map(({ chat, member, unread }, index): KinChatSummary => {
+      const { authorId, otherId } = labels[index]!;
+      const authorName = authorId === undefined ? undefined : names.get(authorId);
+      const otherName = otherId === undefined ? undefined : names.get(otherId);
+      const corrected = activity.get(chat.chatId);
+      const lines = Option.isSome(presence) ? presence.value.lines(orgId, chat.chatId) : [];
+      const activeWakeups = lines
+        .filter(kinHasActiveWakeup)
+        .map(({ agentId, wakeupId }) => ({ agentId, wakeupId }));
+      return {
+        ...chat,
+        lastMessageAt: corrected === undefined ? chat.lastMessageAt : corrected.at,
+        ...(otherName === undefined ? {} : { title: otherName }),
+        // A group carries only the viewer's membership; a pair also says who it is with.
+        members:
+          chat.kind === "direct" || kinIsPeopleChat(chat)
+            ? (membersByChat.get(chat.chatId) ?? [])
+            : [member],
+        lastMessage: lastByChat.get(chat.chatId) ?? null,
+        ...(authorName === undefined ? {} : { lastAuthorName: authorName }),
+        // The Team room never counts toward a badge: a quiet "new" dot at most.
+        ...(chat.teamId === KIN_TEAM_ROOM_TEAM_ID ? { unread: 0, fresh: unread > 0 } : { unread }),
+        working: lines.some((line) => WORKING_PRESENCE.has(line.state)),
+        ...(activeWakeups.length === 0 ? {} : { activeWakeups }),
+      };
+    });
   });
   /** The rows' last messages linked for the viewer: one read of what they may open, for all. */
   const linkRows = Effect.fn("KinChatService.linkRows")(function* (
@@ -2782,13 +2803,19 @@ const make = Effect.gen(function* () {
         : { ...row, lastMessage: byId.get(row.lastMessage.messageId) ?? row.lastMessage },
     );
   });
-  const summary = Effect.fn("KinChatService.summary")(function* (
-    identity: PersonIdentity,
-    chatId: KinChatId,
-  ) {
-    const [row] = yield* linkRows(identity, [yield* unlinkedSummary(identity, chatId)]);
-    return row!;
-  });
+  const summary = Effect.fn("KinChatService.summary")(
+    function* (identity: PersonIdentity, chatId: KinChatId) {
+      const member = yield* memberFor(identity, chatId);
+      const chat = yield* requireRecord(repo.getChat(member));
+      const unread = yield* repo.unreadCount(member);
+      const [row] = yield* linkRows(
+        identity,
+        yield* unlinkedRows(identity, [{ chat, member, unread }]),
+      );
+      return row!;
+    },
+    (effect) => transaction(effect).pipe(NodeSqliteClient.readOnly),
+  );
   const snapshot = Effect.fn("KinChatService.snapshot")(
     function* (identities: ReadonlyArray<PersonIdentity>, others: boolean) {
       const chats: Array<KinChatSummary> = [];
@@ -2797,25 +2824,31 @@ const make = Effect.gen(function* () {
       const seeing = new Set<PersonIdentity>();
       for (const identity of identities) {
         const unread = yield* repo.unreadCounts(identity);
-        const rows: Array<KinChatSummary> = [];
-        for (const member of yield* repo.listMembersByPerson(identity)) {
-          if (member.leftAt !== null) continue;
-          const chat = yield* requireRecord(repo.getChat(member));
-          if (
-            !(yield* roomReadable(identity, chat).pipe(
-              Effect.provideService(SqlClient.SqlClient, sql),
-            ))
-          )
-            continue;
-          rows.push(
-            yield* unlinkedSummary(identity, member.chatId, {
-              member,
-              chat,
-              unread: unread.get(member.chatId),
-            }),
-          );
+        const members = (yield* repo.listMembersByPerson(identity)).filter(
+          (member) => member.leftAt === null,
+        );
+        const found =
+          members.length === 0
+            ? []
+            : yield* repo.listChats({
+                orgId: identity.orgId,
+                chatIds: members.map((member) => member.chatId),
+              });
+        const byId = new Map(found.map((chat) => [chat.chatId, chat]));
+        const room = found.find((chat) => chat.teamId === KIN_TEAM_ROOM_TEAM_ID);
+        const readsRoom =
+          room === undefined ||
+          (yield* roomReadable(identity, room).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+          ));
+        const entries = [];
+        for (const member of members) {
+          const chat = byId.get(member.chatId);
+          if (chat === undefined) return yield* notFound;
+          if (chat.teamId === KIN_TEAM_ROOM_TEAM_ID && !readsRoom) continue;
+          entries.push({ chat, member, unread: unread.get(chat.chatId) ?? 0 });
         }
-        chats.push(...(yield* linkRows(identity, rows)));
+        chats.push(...(yield* linkRows(identity, yield* unlinkedRows(identity, entries))));
         const sees = others && (yield* repo.seesOwnersWaiting(identity));
         if (sees) seeing.add(identity);
         waiting.push(

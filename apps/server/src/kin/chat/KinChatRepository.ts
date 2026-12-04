@@ -65,7 +65,7 @@ import { encodeNames, linkAccessStamp, nameKeys, nameThreads, withLinks } from "
 import { messageForViewer } from "./messageView.ts";
 import { dismissedArrivalSql } from "./arrivalNotes.ts";
 import { keySentSql } from "./keySent.ts";
-import { chatShared, readableBy, readableFrom, recordJoin } from "./sharing.ts";
+import { chatShared, readableBy, readableFrom, recordJoin, visibleToPeople } from "./sharing.ts";
 import { accessSql } from "../people/KinAccess.ts";
 import { REFUSAL_WORDS } from "../refusalWords.ts";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -217,6 +217,14 @@ const AgentActivityRow = Schema.Struct({
 const agentColumns = `agent_id AS "agentId", org_id AS "orgId", display_name AS "displayName", role AS "role", owner_person_id AS "ownerPersonId"`;
 const ChatRow = KinChat;
 const chatColumns = `org_id AS "orgId", chat_id AS "chatId", kind AS "kind", title AS "title", team_id AS "teamId", last_seq AS "lastSeq", last_message_at AS "lastMessageAt", created_at AS "createdAt", archived_at AS "archivedAt", lead_agent_id AS "leadAgentId"`;
+const PreviewCandidate = Schema.Struct({
+  chatId: KinChatId,
+  messageId: KinMessageId,
+  seq: KinMessage.fields.seq,
+  status: KinMessage.fields.status,
+  systemWidgetId: Schema.NullOr(KinWidgetId),
+  systemText: Schema.NullOr(Schema.String),
+});
 const MemberRow = Schema.Struct({
   ...KinChatMember.fields,
   principal: Schema.fromJsonString(KinChatMember.fields.principal),
@@ -671,17 +679,46 @@ export class KinChatRepository extends Context.Service<
       RepositoryError
     >;
     readonly listAllOrgs: () => Effect.Effect<ReadonlyArray<KinOrg>, RepositoryError>;
-    readonly listPeople: (input: Scope) => Effect.Effect<ReadonlyArray<KinPerson>, RepositoryError>;
+    readonly listPeople: (
+      input: Scope & { readonly personIds?: ReadonlyArray<KinPersonId> },
+    ) => Effect.Effect<ReadonlyArray<KinPerson>, RepositoryError>;
     readonly listAgents: (
       input: Scope,
     ) => Effect.Effect<
       ReadonlyArray<KinAgent & { readonly retiredAt: IsoDateTime | null }>,
       RepositoryError
     >;
-    readonly listChats: (input: Scope) => Effect.Effect<ReadonlyArray<KinChat>, RepositoryError>;
+    readonly listChats: (
+      input: Scope & { readonly chatIds?: ReadonlyArray<KinChatId> },
+    ) => Effect.Effect<ReadonlyArray<KinChat>, RepositoryError>;
     readonly listMembers: (
       input: ChatScope,
     ) => Effect.Effect<ReadonlyArray<KinChatMember>, RepositoryError>;
+    readonly listMembersInChats: (
+      input: Scope & { readonly chatIds: ReadonlyArray<KinChatId> },
+    ) => Effect.Effect<ReadonlyArray<KinChatMember>, RepositoryError>;
+    readonly listWidgetsById: (
+      input: Scope & { readonly widgetIds: ReadonlyArray<KinWidgetId> },
+    ) => Effect.Effect<ReadonlyArray<KinWidget>, RepositoryError>;
+    readonly previewCandidates: (
+      input: Scope & {
+        readonly personId: KinPersonId;
+        readonly chatIds: ReadonlyArray<KinChatId>;
+        readonly limit: number;
+      },
+    ) => Effect.Effect<ReadonlyArray<typeof PreviewCandidate.Type>, RepositoryError>;
+    readonly previewMessages: (
+      input: Scope & {
+        readonly personId: KinPersonId;
+        readonly messageIds: ReadonlyArray<KinMessageId>;
+      },
+    ) => Effect.Effect<ReadonlyArray<KinMessage>, RepositoryError>;
+    readonly peopleActivity: (
+      input: Scope & { readonly chatIds: ReadonlyArray<KinChatId> },
+    ) => Effect.Effect<
+      ReadonlyArray<{ chatId: KinChatId; at: KinChat["lastMessageAt"] }>,
+      RepositoryError
+    >;
     readonly listMembersByPerson: (
       input: Scope & { readonly personId: KinPersonId },
     ) => Effect.Effect<ReadonlyArray<KinChatMember>, RepositoryError>;
@@ -813,8 +850,6 @@ export class KinChatRepository extends Context.Service<
         KinChatHistoryInput & {
           readonly viewerMemberId?: KinMemberId;
           readonly receipts?: false;
-          /** The caller links the messages it keeps, as a chat list does once for all its rows. */
-          readonly links?: false;
         },
     ) => Effect.Effect<KinChatHistoryResult, RepositoryError>;
     readonly messagesAfter: (
@@ -928,6 +963,10 @@ const make = Effect.gen(function* () {
     ? messageColumns
     : messageColumns.replace('file_refs_json AS "storedFileRefs"', 'NULL AS "storedFileRefs"');
   const sql = yield* SqlClient.SqlClient;
+  const idsIn = (ids: ReadonlyArray<string>) =>
+    sql`(SELECT value FROM json_each(${JSON.stringify(ids)}))`;
+  const historyStatus = (owner: Statement.Fragment, memberId: string | Statement.Fragment | null) =>
+    sql`(${owner} OR status NOT IN ('suggested', 'dismissed') OR author_member_id = ${memberId})`;
   const linked = (...args: Parameters<typeof withLinks>) =>
     withLinks(...args).pipe(Effect.provideService(SqlClient.SqlClient, sql));
   // People read an agent's helper threads and entries by their names, never a link or a key.
@@ -1740,7 +1779,9 @@ const make = Effect.gen(function* () {
           Request: Schema.Unknown,
           Result: PersonRow,
           execute: () =>
-            sql`SELECT ${sql.literal(personColumns)} FROM kin_people WHERE org_id = ${input.orgId} ORDER BY handle, person_id`,
+            sql`SELECT ${sql.literal(personColumns)} FROM kin_people WHERE org_id = ${input.orgId}
+              ${input.personIds === undefined ? sql`` : sql`AND person_id IN ${idsIn(input.personIds)}`}
+              ORDER BY handle, person_id`,
         })(input).pipe(NodeSqliteClient.readOnly);
       },
       Effect.mapError(toRepositoryError("KinChatRepository.listPeople")),
@@ -1762,7 +1803,9 @@ const make = Effect.gen(function* () {
           Request: Schema.Unknown,
           Result: ChatRow,
           execute: () =>
-            sql`SELECT ${sql.literal(chatColumns)} FROM kin_chats WHERE org_id = ${input.orgId} ORDER BY last_message_at DESC, chat_id`,
+            sql`SELECT ${sql.literal(chatColumns)} FROM kin_chats WHERE org_id = ${input.orgId}
+              ${input.chatIds === undefined ? sql`` : sql`AND chat_id IN ${idsIn(input.chatIds)}`}
+              ORDER BY last_message_at DESC, chat_id`,
         })(input).pipe(NodeSqliteClient.readOnly);
       },
       Effect.mapError(toRepositoryError("KinChatRepository.listChats")),
@@ -1777,6 +1820,100 @@ const make = Effect.gen(function* () {
         })(input).pipe(NodeSqliteClient.readOnly);
       },
       Effect.mapError(toRepositoryError("KinChatRepository.listMembers")),
+    ),
+    listMembersInChats: Effect.fn("KinChatRepository.listMembersInChats")(
+      function* (input) {
+        return yield* SqlSchema.findAll({
+          Request: Schema.Unknown,
+          Result: MemberRow,
+          execute: () =>
+            sql`SELECT ${sql.literal(memberColumns)} FROM kin_chat_members
+              WHERE org_id = ${input.orgId} AND chat_id IN ${idsIn(input.chatIds)}
+              ORDER BY chat_id, joined_at, member_id`,
+        })(input).pipe(NodeSqliteClient.readOnly);
+      },
+      Effect.mapError(toRepositoryError("KinChatRepository.listMembersInChats")),
+    ),
+    listWidgetsById: Effect.fn("KinChatRepository.listWidgetsById")(
+      function* (input) {
+        return yield* SqlSchema.findAll({
+          Request: Schema.Unknown,
+          Result: WidgetRow,
+          execute: () =>
+            sql`SELECT ${sql.literal(widgetColumns)} FROM kin_widgets
+              WHERE org_id = ${input.orgId} AND widget_id IN ${idsIn(input.widgetIds)}
+              ORDER BY widget_id`,
+        })(input).pipe(NodeSqliteClient.readOnly);
+      },
+      Effect.mapError(toRepositoryError("KinChatRepository.listWidgetsById")),
+    ),
+    previewCandidates: Effect.fn("KinChatRepository.previewCandidates")(
+      function* (input) {
+        return yield* SqlSchema.findAll({
+          Request: Schema.Unknown,
+          Result: PreviewCandidate,
+          // The correlated LIMIT bounds each chat's history read, even for very long chats.
+          execute: () =>
+            sql`SELECT chat_id AS "chatId", message_id AS "messageId", seq, status,
+              CASE WHEN author_kind = 'system' THEN widget_id END AS "systemWidgetId",
+              CASE WHEN author_kind = 'system' AND widget_id IS NULL AND withdrawn_json IS NULL
+                THEN body END AS "systemText"
+              FROM kin_messages
+              WHERE org_id = ${input.orgId} AND message_id IN (
+                SELECT picked.value
+                FROM kin_chat_members reader
+                JOIN kin_chats c ON c.org_id = reader.org_id AND c.chat_id = reader.chat_id
+                CROSS JOIN json_each((
+                  SELECT json_group_array(message_id) FROM (
+                    SELECT message_id FROM kin_messages
+                    WHERE org_id = reader.org_id AND chat_id = reader.chat_id AND seq <= c.last_seq
+                      AND ${historyStatus(sql`reader.role = 'owner'`, sql`reader.member_id`)}
+                      AND ${readableFrom(sql, input.orgId, sql`COALESCE(reader.joined_seq, 0)`)}
+                      AND NOT ${dismissedArrivalSql(sql)}
+                    ORDER BY seq DESC LIMIT ${input.limit}
+                  )
+                )) picked
+                WHERE reader.org_id = ${input.orgId} AND reader.person_id = ${input.personId}
+                  AND reader.principal_kind = 'person' AND reader.left_at IS NULL
+                  AND reader.chat_id IN ${idsIn(input.chatIds)}
+              )
+              ORDER BY chat_id, seq DESC`,
+        })(input).pipe(NodeSqliteClient.readOnly);
+      },
+      Effect.mapError(toRepositoryError("KinChatRepository.previewCandidates")),
+    ),
+    previewMessages: Effect.fn("KinChatRepository.previewMessages")(
+      function* (input) {
+        const rows = yield* SqlSchema.findAll({
+          Request: Schema.Unknown,
+          Result: MessageRow,
+          execute: () =>
+            sql`SELECT ${sql.literal(columns)} FROM kin_messages
+              WHERE org_id = ${input.orgId} AND message_id IN ${idsIn(input.messageIds)}
+              ORDER BY chat_id, seq DESC`,
+        })(input).pipe(NodeSqliteClient.readOnly);
+        return rows.map((row) =>
+          messageForViewer(row, { _tag: "person", personId: input.personId }),
+        );
+      },
+      Effect.mapError(toRepositoryError("KinChatRepository.previewMessages")),
+    ),
+    peopleActivity: Effect.fn("KinChatRepository.peopleActivity")(
+      function* (input) {
+        return yield* sql<{ chatId: KinChatId; at: KinChat["lastMessageAt"] }>`
+          SELECT c.chat_id AS "chatId", (
+            SELECT created_at FROM kin_messages
+            WHERE org_id = c.org_id AND chat_id = c.chat_id AND seq < c.last_seq
+              AND ${visibleToPeople(sql)}
+            ORDER BY seq DESC LIMIT 1
+          ) AS at
+          FROM kin_chats c JOIN kin_messages tail
+            ON tail.org_id = c.org_id AND tail.chat_id = c.chat_id AND tail.seq = c.last_seq
+          WHERE c.org_id = ${input.orgId} AND c.chat_id IN ${idsIn(input.chatIds)}
+            AND NOT ${visibleToPeople(sql, "tail")}
+          ORDER BY c.chat_id`.pipe(NodeSqliteClient.readOnly);
+      },
+      Effect.mapError(toRepositoryError("KinChatRepository.peopleActivity")),
     ),
     listMembersByPerson: Effect.fn("KinChatRepository.listMembersByPerson")(
       function* (input) {
@@ -2622,7 +2759,7 @@ const make = Effect.gen(function* () {
                 execute:
                   () => sql`SELECT ${sql.literal(columns)} FROM kin_messages WHERE org_id = ${input.orgId}
  AND chat_id = ${input.chatId} AND seq < ${request.beforeSeq}
- AND (${viewer === null || viewer.role === "owner" ? 1 : 0} = 1 OR status NOT IN ('suggested', 'dismissed') OR author_member_id = ${viewer?.memberId ?? null})
+ AND ${historyStatus(viewer === null || viewer.role === "owner" ? sql`1` : sql`0`, viewer?.memberId ?? null)}
  AND ${readableBy(sql, input.orgId, viewer?.memberId)}
  AND NOT ${viewer?.principal._tag === "person" ? dismissedArrivalSql(sql) : sql`0`}
  ORDER BY seq DESC LIMIT ${request.limit + 1}`,
@@ -2631,12 +2768,9 @@ const make = Effect.gen(function* () {
                 .slice(0, request.limit)
                 .reverse()
                 .map((m) => messageForViewer(m, viewer?.principal));
-              const messages =
-                input.links === false
-                  ? shaped
-                  : yield* linked(input.orgId, viewer?.principal, shaped, {
-                      receipts: input.receipts !== false,
-                    });
+              const messages = yield* linked(input.orgId, viewer?.principal, shaped, {
+                receipts: input.receipts !== false,
+              });
               const widgets =
                 messages.length === 0
                   ? []

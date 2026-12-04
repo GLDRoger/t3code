@@ -34,6 +34,7 @@ import {
   KinChatId,
   KinMemberId,
   type KinChatListEvent,
+  KIN_TEAM_ROOM_TEAM_ID,
   type KinChatStreamEvent,
   KinActionId,
   KinMessageId,
@@ -383,6 +384,173 @@ const progressSettings = Effect.fnUntraced(function* (flipOnRead = false) {
   );
   return { configured, settings, update, drained };
 });
+
+it.effect("opens large chat lists with a fixed number of statements", () =>
+  Effect.gen(function* () {
+    const repo = yield* Repository.KinChatRepository;
+    const service = yield* Service.KinChatService;
+    const identity = yield* Identity.KinIdentity.pipe(Effect.provide(identityLayer));
+    yield* pairSession(session.sessionId);
+    const person = Option.getOrThrow(Option.fromUndefinedOr((yield* identity.resolve(session))[0]));
+    yield* repo.insertAgent({
+      orgId: person.orgId,
+      agentId,
+      ownerPersonId: person.personId,
+      displayName: "Venue Lead",
+      role: "lead",
+      createdAt: timestamp,
+    });
+    const sql = yield* SqlClient.SqlClient;
+    const { orgId } = person;
+    const mate = KinPersonId.make("list-mate");
+    const leaver = KinPersonId.make("list-leaver");
+    const guest = KinPersonId.make("list-guest");
+    for (const personId of [mate, leaver, guest]) {
+      yield* repo.insertPerson({
+        orgId,
+        personId,
+        handle: personId,
+        displayName: personId,
+        githubLogin: null,
+        createdAt: timestamp,
+      });
+    }
+    const guestSession = {
+      ...session,
+      sessionId: AuthSessionId.make("list-guest-session"),
+      scopes: [AuthKinChatScope],
+    };
+    yield* sql`INSERT INTO kin_session_bindings (session_id, org_id, person_id, bound_at)
+      VALUES (${guestSession.sessionId}, ${orgId}, ${guest}, 0)`;
+    const [guestViewer] = yield* identity.resolve(guestSession);
+    assert.strictEqual(guestViewer?.personId, guest);
+    yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, built_in, created_at)
+      VALUES (${orgId}, 'docs', 'Docs', 'D', 1, 0)`;
+    yield* sql`INSERT INTO kin_records (org_id, record_id, register_id, key, title, owner_kind,
+      owner_id, sensitive, created_by_kind, origin_key, created_at, updated_at)
+      VALUES (${orgId}, 'list-doc', 'docs', 'D-1', 'Venue costs', 'agent', ${agentId}, 1, 'agent', 'list-doc', 0, 0)`;
+    yield* sql`INSERT INTO kin_chats (org_id, chat_id, kind, direct_key, last_seq, last_message_at, created_at)
+      VALUES (${orgId}, 'direct-fixture', 'direct', 'direct-fixture', 1, ${timestamp}, ${timestamp})`;
+    yield* sql`INSERT INTO kin_chat_members (org_id, chat_id, member_id, principal_kind, person_id,
+      agent_id, role, joined_at) VALUES
+      (${orgId}, 'direct-fixture', 'direct-fixture-owner', 'person', ${person.personId}, NULL, 'owner', ${timestamp}),
+      (${orgId}, 'direct-fixture', 'direct-fixture-lead', 'agent', NULL, ${agentId}, 'member', ${timestamp})`;
+    yield* sql`INSERT INTO kin_messages (org_id, chat_id, message_id, seq, author_kind, author_person_id,
+      author_member_id, author_role, kind, body, mentions_json, status, created_at)
+      VALUES (${orgId}, 'direct-fixture', 'direct-fixture-message', 1, 'human', ${person.personId},
+        'direct-fixture-owner', 'owner', 'text', 'Is the venue ready?', '[]', 'posted', ${timestamp})`;
+    const refs = JSON.stringify([
+      {
+        _tag: "doc",
+        key: "D-1",
+        version: 1,
+        section: "pricing",
+        title: "Venue costs",
+        sectionTitle: "Deposit amount",
+      },
+    ]);
+    const page =
+      "## Needs you\n- Approve the venue deposit\n\n## Updated costs\n" +
+      "- The supplier confirmed the revised date and agreed to hold the original rate.\n".repeat(
+        20,
+      );
+    const earlier =
+      "The supplier is checking the schedule with the venue. Please keep Friday free.";
+    const open = (viewer: Identity.PersonIdentity, acceptPreview = false) =>
+      Stream.runHead(
+        service.subscribeChats([viewer], { acceptPreview, acceptWaitsFor: true }),
+      ).pipe(Effect.map(Option.getOrThrow));
+    const count = (effect: ReturnType<typeof open>) =>
+      Effect.suspend(() => {
+        let statements = 0;
+        return effect.pipe(
+          Effect.provideService(Statement.CurrentTransformer, (statement) => {
+            statements++;
+            return Effect.succeed(statement);
+          }),
+          Effect.map((result) => ({ result, statements })),
+        );
+      });
+    const counts = [];
+    for (const [first, size] of [
+      [1, 50],
+      [50, 300],
+      [300, 1000],
+    ] as const) {
+      const chatNumbers = JSON.stringify(Array.from({ length: size - first }, (_, i) => first + i));
+      yield* sql`WITH RECURSIVE ids(n) AS (
+        VALUES (CAST(${first} AS INTEGER)) UNION ALL SELECT n + 1 FROM ids WHERE n + 1 < ${size}
+      ) INSERT INTO kin_chats (org_id, chat_id, kind, title, team_id, last_seq, last_message_at, created_at)
+        SELECT ${orgId}, 'list-' || n, 'team_group', 'Venue ' || n,
+          CASE WHEN n = 1 THEN ${KIN_TEAM_ROOM_TEAM_ID}
+            WHEN n = 5 THEN 'people:list-mate:owner' END, 26,
+          '2026-11-08T09:00:26.000Z', ${timestamp} FROM ids`;
+      yield* sql`INSERT INTO kin_chat_members (org_id, chat_id, member_id, principal_kind, person_id,
+        role, joined_at, left_at, joined_seq)
+        SELECT c.org_id, c.chat_id, c.chat_id || ':' || p.person_id, 'person', p.person_id,
+          CASE p.person_id WHEN ${person.personId} THEN 'owner' ELSE 'member' END, ${timestamp},
+          CASE WHEN p.person_id = ${leaver} AND c.chat_id = 'list-2' THEN ${timestamp} END,
+          CASE WHEN p.person_id = ${person.personId} THEN 0
+            WHEN p.person_id = ${guest} AND c.chat_id = 'list-4' THEN 27 ELSE 3 END
+        FROM kin_chats c JOIN kin_people p ON p.org_id = c.org_id
+        WHERE c.org_id = ${orgId} AND c.chat_id IN (SELECT 'list-' || value FROM json_each(${chatNumbers}))
+          AND (p.person_id IN (${person.personId}, ${mate}) OR c.chat_id IN ('list-1', 'list-2', 'list-3', 'list-4'))`;
+      yield* sql`INSERT INTO kin_chat_members (org_id, chat_id, member_id, principal_kind,
+        agent_id, role, joined_at)
+        SELECT org_id, chat_id, chat_id || ':lead', 'agent', ${agentId}, 'member', ${timestamp}
+        FROM kin_chats WHERE org_id = ${orgId} AND chat_id IN (SELECT 'list-' || value FROM json_each(${chatNumbers}))`;
+      yield* sql`WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM seq WHERE n < 26)
+        INSERT INTO kin_messages (org_id, chat_id, message_id, seq, author_kind, author_person_id,
+          author_member_id, author_role, kind, body, mentions_json, status, created_at, refs_json,
+          author_agent_id, author_owner_person_id, author_thread_id)
+        SELECT c.org_id, c.chat_id,
+          CASE WHEN c.chat_id = 'list-3' AND n = 26 THEN 'kin-handoff:' ELSE '' END || c.chat_id || ':' || n,
+          n, CASE WHEN n < 25 OR c.chat_id = 'list-6' THEN 'human'
+            WHEN c.chat_id IN ('list-1', 'list-2', 'list-3', 'list-4') THEN 'system' ELSE 'agent' END,
+          CASE WHEN n < 25 OR c.chat_id = 'list-6' THEN ${mate} END,
+          CASE WHEN n < 25 OR c.chat_id = 'list-6' THEN c.chat_id || ':' || ${mate}
+            WHEN c.chat_id NOT IN ('list-1', 'list-2', 'list-3', 'list-4') THEN c.chat_id || ':lead' END,
+          'member', CASE WHEN n >= 25 AND c.chat_id IN ('list-1', 'list-2', 'list-3', 'list-4') THEN 'system' ELSE 'text' END,
+          CASE WHEN n = 26 AND c.chat_id = 'list-2' THEN 'Remembered: a fixture note'
+            WHEN n >= 25 AND c.chat_id <> 'list-6' THEN ${page} ELSE ${earlier} END,
+          '[]', CASE WHEN n = 26 AND c.chat_id = 'list-4' THEN 'dismissed' ELSE 'posted' END,
+          printf('2026-11-08T09:00:%02d.000Z', n), CASE WHEN n >= 25 THEN ${refs} END,
+          CASE WHEN n >= 25 AND c.chat_id NOT IN ('list-1', 'list-2', 'list-3', 'list-4', 'list-6') THEN ${agentId} END,
+          CASE WHEN n >= 25 AND c.chat_id NOT IN ('list-1', 'list-2', 'list-3', 'list-4', 'list-6') THEN ${person.personId} END,
+          CASE WHEN n >= 25 AND c.chat_id NOT IN ('list-1', 'list-2', 'list-3', 'list-4', 'list-6') THEN ${threadId} END
+        FROM kin_chats c CROSS JOIN seq
+        WHERE c.org_id = ${orgId} AND c.chat_id LIKE 'list-%'
+          AND c.chat_id IN (SELECT 'list-' || value FROM json_each(${chatNumbers}))`;
+      const { result, statements } = yield* count(open(person, true));
+      assert.strictEqual(result._tag === "snapshot" && result.chats.length, size);
+      counts.push(statements);
+      if (size === 1000) {
+        const row = (event: KinChatListEvent, chatId: string) =>
+          event._tag === "snapshot"
+            ? event.chats.find((chat) => chat.chatId === chatId)
+            : undefined;
+        assert.deepInclude(row(result, "list-1"), { unread: 0, fresh: true });
+        assert.strictEqual(row(result, "list-2")?.lastMessage?.messageId, "list-2:25");
+        assert.strictEqual(row(result, "list-3")?.lastMessageAt, "2026-11-08T09:00:25.000Z");
+        assert.strictEqual(row(result, "list-4")?.lastMessage?.messageId, "list-4:25");
+        assert.strictEqual(row(result, "list-5")?.title, mate);
+        assert.strictEqual(row(result, "list-6")?.lastAuthorName, mate);
+        assert.strictEqual(row(result, "list-5")?.lastMessage?.refs?.[0]?.title, "Venue costs");
+        const teammate = yield* open({ ...person, personId: mate });
+        assert.isUndefined(row(teammate, "list-1"));
+        assert.strictEqual(
+          row(teammate, "list-5")?.lastMessage?.refs?.[0]?.title,
+          "a private document",
+        );
+        assert.isUndefined(row(yield* open({ ...person, personId: leaver }), "list-2"));
+        assert.isDefined(guestViewer);
+        assert.isNull(row(yield* open(guestViewer), "list-4")?.lastMessage);
+      }
+    }
+    assert.deepStrictEqual(counts, [counts[0], counts[0], counts[0]]);
+    assert.isAtMost(counts[0]!, 20);
+  }).pipe(Effect.provide(layer)),
+);
 
 describe("KinChatService", () => {
   it.effect.each([
@@ -3531,7 +3699,7 @@ describe("KinChatService", () => {
           gist: "Approve the venue deposit",
           brief: false,
         });
-        assert.strictEqual(short?.lastMessage?.body, body.slice(0, 280));
+        assert.strictEqual(short?.lastMessage?.body, "Approve the venue deposit");
         // The waiting row shows the message's own words, so it comes whole again.
         yield* service.addWaiting(agent, {
           chatId: chat.chatId,
