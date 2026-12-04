@@ -16,7 +16,7 @@ import {
 } from "../../../claudeConfinement.ts";
 import { cacheSessionsOf } from "../../../host/cacheSessions.ts";
 import { KinServer } from "../../../KinServer.ts";
-import { type KinSessionPlan, KinSessions } from "../session.ts";
+import { GITHUB_GUARD_UNAVAILABLE_MESSAGE, type KinSessionPlan, KinSessions } from "../session.ts";
 import * as SessionContext from "../sessionContext.ts";
 import { OWNER_FORK_THREAD_PREFIX } from "../../sessionAudience.ts";
 import { cachedOpeningPrompt } from "./claudeOpeningBlock.ts";
@@ -358,7 +358,7 @@ const decisionHook = (plan: KinSessionPlan): HookCallbackMatcher => ({
 
 class ClaudeGitHubGuardUnavailable extends ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError {
   override get message() {
-    return this.cause instanceof Error ? this.cause.message : super.message;
+    return GITHUB_GUARD_UNAVAILABLE_MESSAGE;
   }
 }
 

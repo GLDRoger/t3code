@@ -169,12 +169,15 @@ export const leadThreadInstructions = (
   return placement === "system" ? text : JSON.stringify([placement, instructionVersion, text]);
 };
 
+export const GITHUB_GUARD_UNAVAILABLE_MESSAGE =
+  "Could not start the agent: the GitHub command guard could not be installed. Check server storage and permissions, then restart the server.";
+
 class GitHubGuardUnavailable extends Schema.TaggedError<
   GitHubGuardUnavailable,
   { readonly brand: unique symbol }
 >()("GitHubGuardUnavailable", { cause: Schema.Defect() }) {
   override get message() {
-    return "Could not start the agent: the GitHub command guard could not be installed. Check server storage and permissions, then restart the server.";
+    return GITHUB_GUARD_UNAVAILABLE_MESSAGE;
   }
 }
 

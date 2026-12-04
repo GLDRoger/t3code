@@ -184,14 +184,21 @@ it.effect.each([false, true])(
             .pipe(Effect.flip);
         }).pipe(
           Effect.provide(
-            claude.install(
-              Layer.mock(Runner)({
-                open: () => Effect.die("an unguarded query must not open"),
-              }),
-            ),
+            claude
+              .install(
+                Layer.mock(Runner)({
+                  open: () => Effect.die("an unguarded query must not open"),
+                }),
+              )
+              .pipe(
+                Layer.provide(
+                  Layer.merge(
+                    kin(() => undefined),
+                    ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true })),
+                  ),
+                ),
+              ),
           ),
-          Effect.provide(kin(() => undefined)),
-          Effect.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
         );
         assert.match(failure.message, /GitHub command guard could not be installed/);
       } else {
