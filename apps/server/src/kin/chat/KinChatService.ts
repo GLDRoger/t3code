@@ -172,6 +172,8 @@ import * as Reach from "../lead/Reach.ts";
 import { ownerLevel, ownerLevelSql, ownsAgent } from "../people/KinAccess.ts";
 import { HELD_ID } from "../triggers/heldDelivery.ts";
 import { holdFor, relayWakeup } from "../triggers/quietHold.ts";
+/** Matches the choice card's window and the wake-up catch-up: older messages are not worth a wake. */
+import { DAY_MS as SOFT_REPLY_WINDOW_MS } from "../durations.ts";
 import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { arrivalNoteId, isDismissedArrival } from "./arrivalNotes.ts";
 import { keySentSql } from "./keySent.ts";
@@ -745,8 +747,6 @@ const chatOwnAsker = (widget: KinWidget) => {
     ? Option.getOrUndefined(decodeAsker(widget.state))?.askedBy
     : undefined;
 };
-/** Matches the choice card's window and the wake-up catch-up: older messages are not worth a wake. */
-const SOFT_REPLY_WINDOW_MS = 24 * 60 * 60 * 1000;
 const decodeAskSubmit = Schema.decodeUnknownEffect(KinAskSubmit);
 const askUnavailable = new KinChatError({
   reason: "unavailable",

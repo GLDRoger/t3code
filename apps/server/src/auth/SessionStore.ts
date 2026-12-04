@@ -1,4 +1,4 @@
-import { SessionHooks } from "../kin/auth/sessionHooks.ts";
+import { recordReusableDevSession, SessionHooks } from "../kin/auth/sessionHooks.ts";
 import { allowsGeneralSession, allowsSessionToken } from "../kin/tasksKey/audience.ts";
 import {
   AuthSessionId,
@@ -611,14 +611,7 @@ const make = Effect.gen(function* () {
         expiresAt: REUSABLE_DEV_SESSION_EXPIRES_AT,
       })
       .pipe(
-        Effect.mapError(
-          (cause) => new SessionCredentialIssueError({ sessionId: devAuth.sessionId, cause }),
-        ),
-      );
-    // The operator configured this credential, so Kin treats it like a paired one.
-    yield* (yield* SessionHooks)
-      .recordPairedSession(devAuth.sessionId, { method: "reusable-dev-token" })
-      .pipe(
+        Effect.andThen(recordReusableDevSession(devAuth.sessionId)),
         Effect.mapError(
           (cause) => new SessionCredentialIssueError({ sessionId: devAuth.sessionId, cause }),
         ),

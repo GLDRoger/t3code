@@ -12,6 +12,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
 import { Command } from "effect/cli";
 import * as RepairPairing from "./repairPairing.ts";
 import * as TestClock from "effect/testing/TestClock";
@@ -24,7 +25,7 @@ import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
 import { SessionHooks } from "./sessionHooks.ts";
 import * as ProofKeySessions from "./ProofKeySessions.ts";
 
-const makeLayer = (enabled: boolean) =>
+const makeLayer = (enabled: boolean, overrides?: Partial<ServerConfig.ServerConfig["Service"]>) =>
   layerAuth.pipe(
     Layer.provide(ManagedPolicy.layerTest()),
     Layer.provide(
@@ -34,7 +35,12 @@ const makeLayer = (enabled: boolean) =>
       ),
     ),
     Layer.provideMerge(Sqlite.layerConfig),
-    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "kin-auth-keys-" })),
+    Layer.provide(
+      Layer.effect(
+        ServerConfig.ServerConfig,
+        Effect.map(ServerConfig.ServerConfig, (config) => ({ ...config, ...overrides })),
+      ).pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "kin-auth-keys-" }))),
+    ),
   );
 const layer = makeLayer(true);
 const kinOffCli = <A, E, R>(runtime: Layer.Layer<A, E, R>) =>
@@ -74,6 +80,29 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("Kin proof key se
         expect(Exit.isSuccess(exit)).toBe(valid);
       }
     }),
+  );
+
+  it.effect(
+    "records the configured reusable dev session as paired during server auth setup",
+    () => {
+      const token = "reusable-dev-auth-token-that-is-long-enough";
+      return Effect.gen(function* () {
+        const sessions = yield* SessionStore.SessionStore;
+        const session = yield* sessions.verify(token);
+        const sql = yield* SqlClient.SqlClient;
+        const paired = yield* sql<{ via: string; pairing_link_id: string | null }>`
+        SELECT via, pairing_link_id FROM kin_auth_paired_sessions WHERE session_id = ${session.sessionId}
+      `;
+        expect(paired).toEqual([{ via: "reusable-dev-token", pairing_link_id: null }]);
+      }).pipe(
+        Effect.provide(
+          makeLayer(true, {
+            devUrl: new URL("http://127.0.0.1:5173"),
+            devAuthToken: Redacted.make(token),
+          }),
+        ),
+      );
+    },
   );
 
   it.effect("enabled store initialization failure cannot select allow-all hooks", () =>

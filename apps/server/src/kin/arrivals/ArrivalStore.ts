@@ -248,17 +248,23 @@ export const gap = Effect.fn("KinArrivalStore.gap")(function* (
 ) {
   const sql = yield* SqlClient.SqlClient;
   yield* sql`INSERT INTO kin_arrivals (org_id, arrival_id, connection_id, message_id, noticed_at,
-      received_at, class, state, outcome, reason, settled_at)
+      received_at, class, state, outcome, reason, settled_at, retry_at)
     VALUES (${orgId}, ${`gap_${shortHash([orgId, connectionId, String(window.from)].join("\0"), 32)}`}, ${connectionId},
       ${`gap:${window.from}`}, ${window.to}, ${window.from}, 'gap', 'settled', 'nothing',
-      ${reason.slice(0, 200)}, ${window.to})
+      ${reason.slice(0, 200)}, ${window.to}, ${window.to})
     ON CONFLICT DO NOTHING`;
 });
 
-/** What is past its 30 days goes; a parked message waits for its read however long. */
+/** Parked mail and pending gap work survive the history retention window. */
 export const prune = Effect.fn("KinArrivalStore.prune")(function* (now: number) {
   const sql = yield* SqlClient.SqlClient;
   // Retention scans every org, bounded by the batch.
   yield* sql`DELETE FROM kin_arrivals WHERE rowid IN (SELECT rowid FROM kin_arrivals
-      WHERE noticed_at < ${now - KEEP_MS} AND state != 'parked' ORDER BY noticed_at LIMIT 5000)`;
+      WHERE noticed_at < ${now - KEEP_MS} AND state != 'parked'
+        AND (class IS NOT 'gap' OR retry_at IS NULL OR NOT EXISTS (
+          SELECT 1 FROM kin_connections c WHERE c.org_id = kin_arrivals.org_id
+            AND c.connection_id = kin_arrivals.connection_id AND c.removed_at IS NULL
+            AND c.person_id IS NULL
+        ))
+      ORDER BY noticed_at LIMIT 5000)`;
 });

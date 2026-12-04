@@ -1383,6 +1383,11 @@ describe("bank statements", () => {
           { concurrency: "unbounded" },
         );
         assert.isAtMost(statuses.filter((one) => one === "wrong").length, 4);
+        assert.deepStrictEqual(
+          yield* sql`SELECT budget_key AS "key" FROM kin_statement_password_budget
+            WHERE budget_key LIKE 'card:file:%'`,
+          [{ key: "card:file:ff8f4d693c0ef8a2748327d7a0d0b0e6:lead-chat" }],
+        );
         assert.deepStrictEqual(yield* unlock(first.statement, PASSWORD), "limit");
         // Read again, or the same file sent again in the chat, starts nothing over.
         yield* OwnerStatements.reread(people, { orgId, statementId: first.statement });

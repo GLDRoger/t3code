@@ -1,10 +1,11 @@
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { fillKinRules, isKinCase, kinJudgedCall } from "./kin.ts";
-import type { McpToolUseCase, SampleRun } from "./run.ts";
+import type * as Runner from "./run.ts";
 
 export const rubricTurn = (
-  testCase: McpToolUseCase,
-  sample: SampleRun,
+  testCase: Runner.McpToolUseCase,
+  sample: Runner.SampleRun,
   valueText: (value: unknown) => string,
 ) => ({
   text: sample.deliveredText ?? sample.text,
@@ -80,3 +81,35 @@ export const rubricChecks = (
     };
   });
 };
+
+/** The rubric's checks, answered by the shell model about the turn's visible reply and calls. */
+export const rubricJudge = ({
+  addUsage,
+  callModel,
+  isPricedModel,
+  valueText,
+}: Pick<typeof Runner, "addUsage" | "callModel" | "isPricedModel" | "valueText">) =>
+  Effect.fn("evaluateMcpToolUse.rubric")(function* (
+    testCase: Runner.McpToolUseCase,
+    sample: Runner.SampleRun,
+    config: Runner.RunConfig,
+    usage: Runner.Usage,
+  ) {
+    const { rubric } = testCase.expect;
+    if (rubric === undefined) return [];
+    if (sample.stopReason === "failed_early")
+      return rubric.checks.map((question) => ({
+        check: `rubric ${question}`,
+        pass: false,
+        why: "not judged: the turn was cut off at a forbidden call",
+      }));
+    if (!isPricedModel(config.shellModel))
+      return yield* Effect.die(new Error("A rubric needs a Claude shell model."));
+    const response = yield* callModel(
+      config.apiKey,
+      rubricRequest(config.shellModel, rubric, rubricTurn(testCase, sample, valueText)),
+      config.apiKey ? undefined : (config.anthropic ?? config.proxy),
+    );
+    addUsage(usage, response.usage);
+    return rubricChecks(rubric, response.content);
+  });

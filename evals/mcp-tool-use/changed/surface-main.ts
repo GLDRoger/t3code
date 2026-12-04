@@ -13,9 +13,8 @@ import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Schema from "effect/Schema";
 
-import { RunManifest } from "../gate.ts";
+import { decodeManifest } from "../gate.ts";
 import { readCases, surfaceOf } from "./surface.ts";
 
 const { values } = NodeUtil.parseArgs({
@@ -29,9 +28,7 @@ if (values.run === undefined || values.cases === undefined) {
   console.error("Usage: pnpm kin:surface --run <run folder> [--out <file>]");
   process.exit(2);
 }
-const manifest = Schema.decodeSync(Schema.fromJsonString(RunManifest))(
-  NodeFS.readFileSync(NodePath.join(values.run, "run.json"), "utf8"),
-);
+const manifest = decodeManifest(NodeFS.readFileSync(NodePath.join(values.run, "run.json"), "utf8"));
 if (manifest.harness === "app-server" || manifest.userInstructions !== "drop") {
   console.error("Surface capture needs the capture harness with user instructions dropped.");
   process.exit(2);

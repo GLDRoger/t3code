@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as Schema from "effect/Schema";
 import { KIN_LAYOUTS, KIN_PLACEMENTS } from "./kin-session-wire.ts";
@@ -37,6 +38,9 @@ export const RunManifest = Schema.Struct({
   ),
 });
 export type RunManifest = typeof RunManifest.Type;
+const RunManifestJson = Schema.fromJsonString(RunManifest);
+export const decodeManifest = Schema.decodeUnknownSync(RunManifestJson);
+export const decodeManifestEffect = Schema.decodeUnknownEffect(RunManifestJson);
 
 /** Settings two runs must share to be compared. The starting sample count may differ. */
 const SHARED = [
@@ -271,3 +275,6 @@ export const graderSourcesForRun = () =>
     )
     .toSorted()
     .map((name) => NodeFS.readFileSync(new URL(name, import.meta.url), "utf8"));
+
+export const hash = (text: string | Uint8Array) =>
+  NodeCrypto.createHash("sha256").update(text).digest("hex").slice(0, 16);
