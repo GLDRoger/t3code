@@ -4207,6 +4207,106 @@ describe("Kin mail end to end, on a fake mailbox", () => {
       },
     );
 
+    it.effect(
+      "finishes a mailbox gap with skips when a bank sender's second page keeps failing",
+      () => {
+        const bank = "alerts@harborbank.example";
+        const bankPages: boolean[] = [];
+        const logs: unknown[] = [];
+        let bankFetches = 0;
+        return setUp(
+          (fake) =>
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const box = yield* connect(fake, vendor, to);
+              yield* approved();
+              yield* approveFixtureAlertSender(orgId, owner);
+              yield* readMail(box);
+              yield* TestClock.adjust("8 days");
+              const restart = yield* Clock.currentTimeMillis;
+              const bankAuth =
+                vendor === "google"
+                  ? ["mx.google.com; dmarc=pass (p=REJECT) header.from=harborbank.example"]
+                  : [outlookDmarc("harborbank.example")];
+              for (let i = 0; i < 76; i++) {
+                fake.deliver({
+                  to,
+                  from: bank,
+                  subject: "UPI debit",
+                  body: `Rs.19.00 has been debited from account **4821 on 16-11-26. Your UPI transaction reference number is ${632211110019 + i}.`,
+                  at: NOW + 60_000 + i,
+                  authResults: bankAuth,
+                });
+              }
+              const bill = fake.deliver({
+                ...pdfMail,
+                to,
+                at: NOW + 120_000,
+                authResults: billAuth(to),
+              });
+              yield* createAndReadGap();
+              for (const minutes of [1, 2, 1, 4, 1, 8, 1, 16, 1, 30]) {
+                yield* TestClock.adjust(`${minutes} minutes`);
+                yield* yield* gapTick();
+              }
+              const earlyBills = yield* caughtIds;
+              const readGap = sql`SELECT retry_at AS retry,
+              json_extract(refs_json, '$.finishedAt') AS finished,
+              json_extract(refs_json, '$.gaveUpAt') AS abandoned,
+              json_extract(refs_json, '$.skipped') AS skipped
+              FROM kin_arrivals WHERE class = 'gap'`;
+              const earlyGap = yield* readGap;
+              const finished = yield* Clock.currentTimeMillis;
+
+              yield* TestClock.setTime(restart + 14 * DAY_MS);
+              yield* yield* gapTick();
+              assert.deepStrictEqual([earlyBills, yield* caughtIds], [[bill.id], [bill.id]]);
+              assert.deepStrictEqual(earlyGap, [
+                {
+                  retry: null,
+                  finished,
+                  abandoned: null,
+                  skipped: JSON.stringify([{ sender: bank, errorKind: "unavailable" }]),
+                },
+              ]);
+              assert.deepStrictEqual(yield* readGap, earlyGap);
+              assert.lengthOf(
+                bankPages.filter((later) => later),
+                5,
+              );
+              assert.lengthOf(bankPages, 10);
+              assert.strictEqual(bankFetches, 375);
+              assert.deepStrictEqual(logs.at(-1), [
+                "Kin couldn't catch up a mailbox gap",
+                { skipped: "unavailable" },
+              ]);
+            }),
+          {
+            mailRead: (url) => {
+              if (fullRead(url)) bankFetches++;
+              if (
+                !searchList(url) ||
+                !(url.searchParams.get("q") ?? url.searchParams.get("$search"))?.includes(bank)
+              )
+                return;
+              const later = laterPage(url);
+              bankPages.push(later);
+              if (later) return new Response(null, { status: 400 });
+            },
+          },
+        ).pipe(
+          Effect.provide(
+            Logger.layer([
+              Logger.make(({ message }) => {
+                if (Array.isArray(message) && message[0] === "Kin couldn't catch up a mailbox gap")
+                  logs.push(message);
+              }),
+            ]),
+          ),
+        );
+      },
+    );
+
     it.effect("backs off a gap listing that times out", () => {
       const entered = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();

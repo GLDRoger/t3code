@@ -26,6 +26,9 @@ const Progress = Schema.fromJsonString(
     pageToken: Schema.optional(Schema.String),
     failures: Schema.optional(Schema.Number),
     errorKind: Schema.optional(Schema.String),
+    skipped: Schema.optional(
+      Schema.Array(Schema.Struct({ sender: Schema.String, errorKind: Schema.String })),
+    ),
     billsFrom: Schema.optional(Schema.Number),
     bankAlertsFrom: Schema.optional(Schema.Number),
     finishedAt: Schema.optional(Schema.Number),
@@ -39,6 +42,7 @@ const decodeProgress = Schema.decodeUnknownEffect(Progress);
 const encodeProgress = Schema.encodeEffect(Progress);
 
 const BILL_GAP_WINDOW = 90 * DAY_MS;
+const SENDER_FAILURE_LIMIT = 5;
 const byPageOrder = (
   a: Pick<BillSearchMessage, "receivedAt" | "messageId">,
   b: Pick<BillSearchMessage, "receivedAt" | "messageId">,
@@ -53,8 +57,11 @@ export const gapErrorKind = (error: unknown) => {
   return Schema.isSchemaError(error) ? "SchemaError" : "unknown";
 };
 
-const logFailure = (orgId: KinOrgId, connectionId: string, failed: string) =>
-  Effect.logWarning("Kin couldn't catch up a mailbox gap", { orgId, connectionId, failed });
+const logFailure = (orgId: KinOrgId, connectionId: string, failed: string, skipped = false) =>
+  Effect.logWarning(
+    "Kin couldn't catch up a mailbox gap",
+    skipped ? { skipped: failed } : { orgId, connectionId, failed },
+  );
 
 export const finishExpiredMailGaps = Effect.fn("KinArrivalFeed.finishExpiredMailGaps")(function* (
   now: number,
@@ -138,20 +145,29 @@ const runPage = Effect.fn("KinArrivalFeed.readGapPage")(function* (
   const coverage = {
     ...(progress.billsFrom === undefined ? {} : { billsFrom: progress.billsFrom }),
     ...(progress.bankAlertsFrom === undefined ? {} : { bankAlertsFrom: progress.bankAlertsFrom }),
+    ...(progress.skipped === undefined ? {} : { skipped: progress.skipped }),
   };
   const backOff = Effect.fn("KinArrivalFeed.backOffMailGap")(function* (
     address: string,
     errorKind: string,
   ) {
-    yield* logFailure(orgId, connectionId, errorKind);
+    const nextFailures = failures + 1;
+    const skipped = nextFailures >= SENDER_FAILURE_LIMIT;
+    if (!skipped) yield* logFailure(orgId, connectionId, errorKind);
     const at = yield* Clock.currentTimeMillis;
     const next = yield* encodeProgress({
       ...coverage,
       sender: address,
-      failures: failures + 1,
+      ...(skipped
+        ? { skipped: [...(progress.skipped ?? []), { sender: address, errorKind }] }
+        : { failures: nextFailures }),
       errorKind,
     });
-    yield* checkpoint(next, at + cappedBackoffMs(MINUTE_MS, failures + 1, 30 * MINUTE_MS));
+    const advanced = yield* checkpoint(
+      next,
+      at + cappedBackoffMs(MINUTE_MS, nextFailures, 30 * MINUTE_MS),
+    );
+    if (skipped && advanced.length > 0) yield* logFailure(orgId, connectionId, errorKind, true);
   });
   const listed =
     sender === undefined || from > gap.to
