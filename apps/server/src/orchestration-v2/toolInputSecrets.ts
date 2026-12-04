@@ -105,7 +105,9 @@ function redactCommandSecrets(
   }
 
   let program: string | undefined;
-  let pending: "secret" | "user" | undefined;
+  let pending: "secret" | "user" | "sudo-option" | undefined;
+  let declaration = false;
+  let sudo = false;
   let end = 0;
   const chunks: string[] = [];
   const original = (from: number, to?: number) =>
@@ -122,8 +124,11 @@ function redactCommandSecrets(
     if (isShellCommandBreak(word)) {
       program = undefined;
       pending = undefined;
+      declaration = false;
+      sudo = false;
     } else if (pending !== undefined) {
-      safe = pending === "secret" ? secretValue(word) : redactUserPassword(word);
+      if (pending === "secret") safe = secretValue(word);
+      else if (pending === "user") safe = redactUserPassword(word);
       pending = undefined;
     } else {
       const assignment = /^([a-z_][a-z0-9_]*)=(.+)$/is.exec(word);
@@ -140,13 +145,31 @@ function redactCommandSecrets(
         else if (word.startsWith("-u")) safe = "-u" + redactUserPassword(word.slice(2));
         else if (word.startsWith("--user=")) safe = "--user=" + redactUserPassword(word.slice(7));
       }
-      if (program === undefined && assignment === null) {
+      if (program === undefined && assignment === null && !declaration) {
         const name = unquoteShellWord(word).split("/").at(-1);
-        if (name !== "env" && name !== "command" && name !== "exec") program = name;
+        if (name === "sudo") {
+          sudo = true;
+        } else if (sudo && word.startsWith("-")) {
+          if (
+            /^(?:-[ughpCDRT]|--(?:user|group|host|prompt|close-from|chdir|chroot|command-timeout))$/.test(
+              word,
+            )
+          )
+            pending = "sudo-option";
+        } else if (
+          name === "export" ||
+          name === "declare" ||
+          name === "readonly" ||
+          name === "local"
+        ) {
+          declaration = true;
+        } else if (name !== "env" && name !== "command" && name !== "exec") {
+          program = name;
+        }
       }
       safe = safe
         .replace(
-          /(authorization:(?:[ \t]|\\[ \t])+bearer(?:[ \t]|\\[ \t])+)[^"'\s]+/gi,
+          /(authorization:(?:[ \t]|\\[ \t])*(?:bearer|token|basic)(?:[ \t]|\\[ \t])*)[^"'\\\s][^"'\s]*/gi,
           "$1" + REDACTED,
         )
         .replace(

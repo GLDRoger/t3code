@@ -117,6 +117,38 @@ describe("redactToolInputSecrets", () => {
       'curl -H "Authorization: Bearer fixture" https://example.invalid',
       'curl -H "Authorization: Bearer [REDACTED]" https://example.invalid',
     ],
+    [
+      'curl -H "Authorization: token fixture" https://example.invalid',
+      'curl -H "Authorization: token [REDACTED]" https://example.invalid',
+    ],
+    [
+      'curl -H "Authorization: Basic Zml4dHVyZQ==" https://example.invalid',
+      'curl -H "Authorization: Basic [REDACTED]" https://example.invalid',
+    ],
+    [
+      'curl -H "Authorization:Bearer fixture" https://example.invalid',
+      'curl -H "Authorization:Bearer [REDACTED]" https://example.invalid',
+    ],
+    [
+      'curl -H "Authorization:Bearerfixture" https://example.invalid',
+      'curl -H "Authorization:Bearer[REDACTED]" https://example.invalid',
+    ],
+    [
+      "export GH_TOKEN=fixture PASSWORD='fixture words'",
+      "export GH_TOKEN=[REDACTED] PASSWORD='[REDACTED]'",
+    ],
+    ["declare -x API_TOKEN=fixture", "declare -x API_TOKEN=[REDACTED]"],
+    ["local PASSWORD=fixture", "local PASSWORD=[REDACTED]"],
+    ["readonly API_TOKEN=fixture", "readonly API_TOKEN=[REDACTED]"],
+    [
+      "sudo -u tester GH_TOKEN=fixture gh api user",
+      "sudo -u tester GH_TOKEN=[REDACTED] gh api user",
+    ],
+    ["echo PASSWORD=fixture", "echo PASSWORD=fixture"],
+    [
+      'curl -H "Authorization: Bearer " https://example.invalid',
+      'curl -H "Authorization: Bearer " https://example.invalid',
+    ],
     ["PASSWORD='fixture words' ./login --quiet", "PASSWORD='[REDACTED]' ./login --quiet"],
     ["echo ok; PASSWORD=fixture ./login", "echo ok; PASSWORD=[REDACTED] ./login"],
     [
