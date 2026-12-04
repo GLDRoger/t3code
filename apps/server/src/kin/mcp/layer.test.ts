@@ -123,7 +123,7 @@ import {
 import * as NetAddress from "effect/net/NetAddress";
 import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
 import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import { OrchestratorMcpFailure, ScheduledTaskError, ScheduledTaskId } from "@t3tools/contracts";
 import * as McpSessions from "../../mcp/McpSessionRegistry.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
@@ -221,6 +221,7 @@ const overPin = (
 /** Listed only with linked environments on, which this server has off. */
 const OUTSIDE_THE_WORK_UNLISTED = ["t3_environment_link"];
 const SCHEDULED_TASKS_REACHED = "Invented: the scheduled-task service was reached";
+const KIN_SCHEDULE_ID = ScheduledTaskId.make("scheduled-task:kin:webhook:github-app");
 /** What reached another machine: a forwarded call, or a task sent there. */
 const forwarded: Array<string> = [];
 const forwardedTo = (what: string) =>
@@ -250,7 +251,10 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(GitVcsDriver)({}),
   Layer.mock(GitWorkflowService)({}),
   Layer.mock(ManagedProjectFolders)({ namedProjectsRoot: "" }),
-  Layer.mock(McpProviderSessions)({ toolResultEpoch: () => Effect.succeed(0) }),
+  Layer.mock(McpProviderSessions)({
+    toolResultEpoch: () => Effect.succeed(0),
+    recordToolResult: () => Effect.void,
+  }),
   Layer.mock(OrchestrationEventStore)({}),
   Layer.mock(PeerForwarding)({ call: () => forwardedTo("call") }),
   Layer.mock(EnvironmentThemeService)({}),
@@ -280,7 +284,35 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(RemoteDelegation)({ delegate: () => forwardedTo("delegate") }),
   Layer.mock(RepositoryIdentityResolver)({}),
   Layer.mock(ScheduledTaskService)({
-    list: () => Effect.die(SCHEDULED_TASKS_REACHED),
+    list: () =>
+      Effect.succeed({
+        tasks: [
+          {
+            id: KIN_SCHEDULE_ID,
+            title: "Invented check",
+            prompt: "Check the build",
+            enabled: true,
+            schedule: { type: "webhook", signature: null },
+            projectId: liveThreadShell(ThreadId.make("ordinary-thread")).projectId,
+            threadId: null,
+            workspaceStrategy: { type: "root" },
+            modelSelection: selection,
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            createdBy: "system",
+            creationSource: "server",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+            nextRunAt: null,
+            lastRunAt: null,
+            lastRunStatus: "never",
+            lastRunError: null,
+            runCount: 0,
+          },
+        ],
+      }),
+    runNow: ({ id }) =>
+      Effect.fail(new ScheduledTaskError({ taskId: id, message: SCHEDULED_TASKS_REACHED })),
     upsert: () => Effect.die(SCHEDULED_TASKS_REACHED),
   }),
   Layer.mock(SecretRequests)({}),
@@ -1879,6 +1911,9 @@ it.effect.each([true, false])(
           yield* plainOff.call("t3_added_later", {}),
         );
         assert.notInclude(yield* plain.call("list_scheduled_tasks", {}), WORKER_REFUSAL);
+        const fenced = yield* plain.call("run_scheduled_task_now", { taskId: KIN_SCHEDULE_ID });
+        assert.include(fenced, "is managed by Avalon Flow");
+        assert.notInclude(fenced, SCHEDULED_TASKS_REACHED);
         const deferred = { "t3-tool-exposure": "deferred" };
         const query = { query: "schedule_task request_secret create_threads t3_added_later" };
         const plainFound = yield* (yield* open(
