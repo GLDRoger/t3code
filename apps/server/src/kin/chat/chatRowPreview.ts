@@ -28,10 +28,15 @@ export const previewRow = (
   if (last === null || kinMessageShape(last) === "bubble" || waitedOn(last.messageId)) return chat;
   const body = cut(last.body);
   if (body.length === last.body.length || body.trim() === "") return chat;
+  const gist = kinPageGist(last.body);
   const { embeds: _embeds, turnChanges: _turnChanges, ...message } = last;
   return {
     ...chat,
-    lastMessage: { ...message, body },
-    lastPreview: { gist: kinPageGist(last.body), brief: kinIsBrief(last.body, last.form) },
+    // Tap previews read the body itself, not lastPreview. An empty body also means "card" or "files".
+    lastMessage: {
+      ...message,
+      body: last.kind !== "widget_action" && gist !== "" && gist.length < body.length ? gist : body,
+    },
+    lastPreview: { gist, brief: kinIsBrief(last.body, last.form) },
   };
 };
