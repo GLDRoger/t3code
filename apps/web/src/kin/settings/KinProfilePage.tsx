@@ -4,7 +4,7 @@ import { KIN_PROFILE_COPY } from "@t3tools/client-runtime/kin/kinProfiles";
 import { useState } from "react";
 
 import { Button } from "../../components/ui/button";
-import { isChatOnlySession, signOutThisBrowser } from "../../environments/primary";
+import { isChatOnlySession, signOutThisBrowser } from "../kinChatOnlySession";
 import { KinBriefsSetting } from "../KinBriefs";
 import { KinConfirm } from "../KinConfirm";
 import { KinProfileBody, useKinMe } from "../KinProfileSheet";

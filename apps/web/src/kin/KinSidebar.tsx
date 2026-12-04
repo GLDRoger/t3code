@@ -1,7 +1,7 @@
 import { SidebarChromeFooter, SidebarChromeHeader } from "../components/sidebar/SidebarChrome";
 import { SidebarContent, SidebarGroup } from "../components/ui/sidebar";
 import { useRouter } from "@tanstack/react-router";
-import { isChatOnlySession } from "../environments/primary";
+import { isChatOnlySession } from "./kinChatOnlySession";
 import { openKinSettings } from "./kinSettingsAddress";
 import { hasDesktopWindowChrome } from "./kinDesktopWindow";
 import { KinChatList } from "./KinChatList";

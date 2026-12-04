@@ -8,11 +8,7 @@ import type {
   AuthSessionId,
   AuthSessionState,
 } from "@t3tools/contracts";
-import {
-  EnvironmentHttpCommonError,
-  PRIMARY_LOCAL_ENVIRONMENT_ID,
-  sessionIsChatOnly,
-} from "@t3tools/contracts";
+import { EnvironmentHttpCommonError, PRIMARY_LOCAL_ENVIRONMENT_ID } from "@t3tools/contracts";
 import type { EnvironmentHttpCommonError as EnvironmentHttpCommonErrorType } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -27,6 +23,7 @@ import { PrimaryEnvironmentHttpClient } from "./httpClient";
 import { runPrimaryHttp } from "../../lib/runtime";
 import { msg } from "gt-react";
 import { m } from "../../i18n/messages";
+import { noteKinBootstrapSession } from "../../kin/kinChatOnlySession";
 
 const PrimaryEnvironmentRequestOperation = Schema.Literals([
   "fetch-session-state",
@@ -38,7 +35,6 @@ const PrimaryEnvironmentRequestOperation = Schema.Literals([
   "list-client-sessions",
   "revoke-client-session",
   "revoke-other-client-sessions",
-  "sign-out",
 ]);
 type PrimaryEnvironmentRequestOperation = typeof PrimaryEnvironmentRequestOperation.Type;
 
@@ -138,8 +134,7 @@ export interface ServerClientSessionRecord {
 }
 
 type ServerAuthGateState =
-  // chatOnly: a teammate's session, which reaches Kin chats and nothing else in the app.
-  | { status: "authenticated"; chatOnly?: true }
+  | { status: "authenticated" }
   | {
       status: "requires-auth";
       auth: AuthSessionState["auth"];
@@ -198,20 +193,6 @@ export async function fetchSessionState(): Promise<AuthSessionState> {
       });
     }
   });
-}
-
-/** Ends this browser's own session on its server and drops its cookie. */
-export async function signOutThisBrowser(): Promise<void> {
-  try {
-    await runPrimaryHttp(
-      PrimaryEnvironmentHttpClient.pipe(
-        Effect.flatMap((client) => client.auth.signOut({ headers: {} })),
-      ),
-    );
-  } catch (error) {
-    throw PrimaryEnvironmentRequestError.fromCause({ operation: "sign-out", cause: error });
-  }
-  resolvedAuthenticatedGateState = null;
 }
 
 function readHttpApiStatus(error: unknown): number | null {
@@ -335,10 +316,9 @@ function isTransportError(error: unknown): boolean {
 
 async function bootstrapServerAuth(urlCredential: string | null): Promise<ServerAuthGateState> {
   const currentSession = await fetchSessionState();
+  noteKinBootstrapSession(currentSession, urlCredential);
   if (currentSession.authenticated && !urlCredential) {
-    return sessionIsChatOnly(currentSession)
-      ? { status: "authenticated", chatOnly: true }
-      : { status: "authenticated" };
+    return { status: "authenticated" };
   }
 
   const bootstrapCredential = urlCredential ?? getDesktopBootstrapCredential();
@@ -426,17 +406,6 @@ export async function resolveInitialServerAuthGateState(): Promise<ServerAuthGat
         bootstrapPromise = null;
       }
     });
-}
-
-/**
- * A teammate's session, which reaches Kin chats and nothing else. Read after the root route
- * loads; it only changes across a full page load, since signing in reloads.
- */
-export function isChatOnlySession(): boolean {
-  return (
-    resolvedAuthenticatedGateState?.status === "authenticated" &&
-    resolvedAuthenticatedGateState.chatOnly === true
-  );
 }
 
 export function __resetServerAuthBootstrapForTests() {
