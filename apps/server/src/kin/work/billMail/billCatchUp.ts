@@ -22,7 +22,7 @@ import { dayIn } from "../money.ts";
 import { ownerZone, startOfDay } from "../recordRows.ts";
 import { BILL_SENDERS_OWNER_ONLY } from "./billSenders.ts";
 
-const MAX_MAIL = 200;
+export const CATCH_UP_MAIL_LIMIT = 200;
 const LISTING_MS = 20_000;
 const RESUME_MS = 15 * MINUTE_MS;
 const MAX_SAVED_SEARCHES = 64;
@@ -164,9 +164,9 @@ export const readSince = Effect.fn("KinBillSenders.readSince")(function* (
   });
 
   const deadline = (yield* Clock.currentTimeMillis) + LISTING_MS;
-  let queued = yield* queueThrough(cursors[0]?.through ?? -Infinity, MAX_MAIL);
+  let queued = yield* queueThrough(cursors[0]?.through ?? -Infinity, CATCH_UP_MAIL_LIMIT);
   let stopped = "";
-  while (queued < MAX_MAIL && cursors.length > 0) {
+  while (queued < CATCH_UP_MAIL_LIMIT && cursors.length > 0) {
     const cursor = cursors[0]!;
     yield* onlyOwnerLevel(orgId, personId, BILL_SENDERS_OWNER_ONLY);
     yield* requireReadable;
@@ -214,10 +214,10 @@ export const readSince = Effect.fn("KinBillSenders.readSince")(function* (
       cursors.sort((a, b) => b.through - a.through);
     }
     // A later page in any inbox can still have newer messages than the tail of this page.
-    queued += yield* queueThrough(cursors[0]?.through ?? -Infinity, MAX_MAIL - queued);
+    queued += yield* queueThrough(cursors[0]?.through ?? -Infinity, CATCH_UP_MAIL_LIMIT - queued);
   }
-  if (stopped !== "") queued += yield* queueThrough(-Infinity, MAX_MAIL - queued);
-  const older = queued === MAX_MAIL && (pending.length > 0 || cursors.length > 0);
+  if (stopped !== "") queued += yield* queueThrough(-Infinity, CATCH_UP_MAIL_LIMIT - queued);
+  const older = queued === CATCH_UP_MAIL_LIMIT && (pending.length > 0 || cursors.length > 0);
   if (older || stopped !== "") {
     const expiresAt = (yield* Clock.currentTimeMillis) + RESUME_MS;
     const first = saved.keys().next();

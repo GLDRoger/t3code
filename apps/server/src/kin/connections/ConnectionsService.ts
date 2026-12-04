@@ -975,7 +975,11 @@ export class KinConnections extends Context.Service<
       orgId: KinOrgId,
       connectionId?: string,
     ) => Effect.Effect<
-      ReadonlyArray<{ readonly connectionId: string; readonly service: string }>,
+      ReadonlyArray<{
+        readonly connectionId: string;
+        readonly service: string;
+        readonly ownUntil: number | null;
+      }>,
       KinChatError
     >;
     /** Server use only, never an agent tool. */
@@ -3126,7 +3130,11 @@ const make = Effect.gen(function* () {
       if (connectionId !== undefined && row.connectionId !== connectionId) continue;
       const provider = yield* billProvider(orgId, row, true);
       if (provider !== undefined)
-        mailboxes.push({ connectionId: row.connectionId, service: provider.mailService });
+        mailboxes.push({
+          connectionId: row.connectionId,
+          service: provider.mailService,
+          ownUntil: yield* ownUntil(orgId, row.accountLabel).pipe(provideSql),
+        });
     }
     return mailboxes;
   }, settle);

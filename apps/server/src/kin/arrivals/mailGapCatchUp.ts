@@ -5,11 +5,16 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { KinConnections } from "../connections/ConnectionsService.ts";
+import { KinConnections, type BillSearchMessage } from "../connections/ConnectionsService.ts";
+import { receivedAfter } from "../connections/MailProvider.ts";
 import { normalizeAddress } from "../connections/MailSignals.ts";
-import { cappedBackoffMs, MINUTE_MS } from "../durations.ts";
+import { cappedBackoffMs, DAY_MS, MINUTE_MS } from "../durations.ts";
 import { sectionOnFor } from "../shell/KinShell.ts";
-import { listCatchUpPage, queueCatchUpBills } from "../work/billMail/billCatchUp.ts";
+import {
+  CATCH_UP_MAIL_LIMIT,
+  listCatchUpPage,
+  queueCatchUpBills,
+} from "../work/billMail/billCatchUp.ts";
 import { alertMessage } from "../work/statements/alertMail.ts";
 import { ALERT_RETRY_WINDOW, takeAlerts } from "../work/statements/bankAlerts.ts";
 import { sendersOf } from "../work/statements/bankSenderRows.ts";
@@ -19,6 +24,10 @@ const Progress = Schema.fromJsonString(
     sender: Schema.String,
     pageToken: Schema.optional(Schema.String),
     failures: Schema.optional(Schema.Number),
+    since: Schema.optional(Schema.Number),
+    pageAfter: Schema.optional(
+      Schema.Struct({ receivedAt: Schema.Number, messageId: Schema.String }),
+    ),
   }),
 );
 const decodeProgress = Schema.decodeUnknownEffect(Progress);
@@ -26,6 +35,14 @@ const encodeProgress = Schema.encodeEffect(Progress);
 const encodeTruncation = Schema.encodeEffect(
   Schema.fromJsonString(Schema.Struct({ unreadBefore: Schema.Number })),
 );
+
+const BILL_GAP_WINDOW = 90 * DAY_MS;
+const byPageOrder = (
+  a: Pick<BillSearchMessage, "receivedAt" | "messageId">,
+  b: Pick<BillSearchMessage, "receivedAt" | "messageId">,
+) =>
+  b.receivedAt - a.receivedAt ||
+  (a.messageId < b.messageId ? -1 : a.messageId > b.messageId ? 1 : 0);
 
 export const finishExpiredMailGaps = Effect.fn("KinArrivalFeed.finishExpiredMailGaps")(function* (
   now: number,
@@ -67,10 +84,9 @@ const runPage = Effect.fn("KinArrivalFeed.readGapPage")(function* (
 ) {
   const sql = yield* SqlClient.SqlClient;
   const connections = yield* KinConnections;
-  const readable = connections
-    .billMailboxes(orgId, connectionId)
-    .pipe(Effect.map((mailboxes) => mailboxes.length > 0));
-  if (!(yield* readable)) return;
+  const mailboxes = connections.billMailboxes(orgId, connectionId);
+  const [mailbox] = yield* mailboxes;
+  if (mailbox === undefined) return;
 
   const progress = gap.progress === null ? { sender: "" } : yield* decodeProgress(gap.progress);
   const moneyOn = yield* sectionOnFor(orgId, "money");
@@ -82,12 +98,16 @@ const runPage = Effect.fn("KinArrivalFeed.readGapPage")(function* (
       SELECT address, 0, 1 FROM kin_bank_senders WHERE org_id = ${orgId} AND state = 'approved'
     )
     WHERE address > ${progress.sender}
-      OR (${progress.pageToken !== undefined || progress.failures !== undefined ? 1 : 0} = 1 AND address = ${progress.sender})
+      OR (${progress.pageToken !== undefined || progress.pageAfter !== undefined || progress.failures !== undefined ? 1 : 0} = 1 AND address = ${progress.sender})
     GROUP BY address ORDER BY address LIMIT 2`;
 
-  // Manual "since" has no date cap. Use the existing approved bank-alert recovery window
-  // for unattended mail, anchored to the restart of reading, not the time of a later retry.
-  const from = Math.max(gap.from, gap.to - ALERT_RETRY_WINDOW);
+  const earliest = Math.max(gap.from, mailbox.ownUntil === null ? -Infinity : mailbox.ownUntil + 1);
+  const billsFrom = Math.max(earliest, gap.to - BILL_GAP_WINDOW);
+  const bankFrom = Math.max(earliest, gap.to - ALERT_RETRY_WINDOW);
+  const from = sender?.bill === 1 ? billsFrom : bankFrom;
+  const sameListing = sender?.address === progress.sender && from === progress.since;
+  const pageToken = sameListing ? progress.pageToken : undefined;
+  const pageAfter = sameListing ? progress.pageAfter : undefined;
   const checkpoint = (next: string | null, retryAt: number | null) =>
     sql`UPDATE kin_arrivals SET refs_json = ${next}, retry_at = ${retryAt}
       WHERE org_id = ${orgId} AND arrival_id = ${gap.id}
@@ -99,30 +119,31 @@ const runPage = Effect.fn("KinArrivalFeed.readGapPage")(function* (
     yield* checkpoint(next, at + cappedBackoffMs(MINUTE_MS, failures + 1, 30 * MINUTE_MS));
   });
   const listed =
-    sender === undefined
+    sender === undefined || from > gap.to
       ? undefined
       : yield* Effect.result(
-          listCatchUpPage(
-            orgId,
-            connectionId,
-            sender.address,
-            from,
-            sender.address === progress.sender ? progress.pageToken : undefined,
-            { through: gap.to },
-          ),
+          listCatchUpPage(orgId, connectionId, sender.address, from, pageToken, {
+            through: gap.to,
+          }),
         );
   const found =
     listed?._tag === "Success" && Option.isSome(listed.success) && !("_tag" in listed.success.value)
       ? listed.success.value
       : undefined;
-  if (sender !== undefined && found === undefined) {
+  if (sender !== undefined && listed !== undefined && found === undefined) {
     yield* backOff(sender.address);
     return;
   }
-  const messages = [...new Map(found?.messages.map((one) => [one.messageId, one])).values()];
+  // Gmail can return more messages than its thread page size.
+  const candidates = [...new Map(found?.messages.map((one) => [one.messageId, one])).values()]
+    .filter((one) => pageAfter === undefined || byPageOrder(one, pageAfter) > 0)
+    .sort(byPageOrder);
+  const messages = candidates.slice(0, CATCH_UP_MAIL_LIMIT);
+  const pageContinues = candidates.length > messages.length;
   if (sender?.bank === 1) {
     // The alert ledger makes reprocessing an unfinished page safe even after a process exit.
-    for (const { messageId } of messages) {
+    for (const { messageId, receivedAt } of messages) {
+      if (receivedAt < bankFrom) continue;
       if (!(yield* sendersOf(orgId, sender.address)).has(sender.address)) break;
       const fetched = yield* Effect.result(connections.billMessage(orgId, connectionId, messageId));
       if (fetched._tag === "Failure") {
@@ -132,7 +153,7 @@ const runPage = Effect.fn("KinArrivalFeed.readGapPage")(function* (
       const message = fetched.success;
       if (
         message?.receivedAt == null ||
-        message.receivedAt < from ||
+        message.receivedAt < bankFrom ||
         message.receivedAt > gap.to ||
         normalizeAddress(message.fromAddress) !== sender.address
       )
@@ -147,30 +168,41 @@ const runPage = Effect.fn("KinArrivalFeed.readGapPage")(function* (
     }
   }
 
-  const nextPage = found?.nextPage ?? null;
-  const pending = sender !== undefined && (nextPage !== null || moreSenders !== undefined);
+  const nextPage = pageContinues ? pageToken : (found?.nextPage ?? undefined);
+  const last = pageContinues ? messages.at(-1) : undefined;
+  const more = nextPage !== undefined || last !== undefined;
+  const pending = sender !== undefined && (more || moreSenders !== undefined);
   const next = pending
     ? yield* encodeProgress({
         sender: sender.address,
-        ...(nextPage === null
+        ...(more ? { since: from } : {}),
+        ...(nextPage === undefined ? {} : { pageToken: nextPage }),
+        ...(last === undefined
           ? {}
           : {
-              pageToken: nextPage,
-              ...(failures === 0 ? {} : { failures }),
+              pageAfter: { receivedAt: last.receivedAt, messageId: last.messageId },
             }),
+        ...(more && failures > 0 ? { failures } : {}),
       })
-    : from > gap.from
-      ? yield* encodeTruncation({ unreadBefore: from })
+    : billsFrom > gap.from
+      ? yield* encodeTruncation({ unreadBefore: billsFrom })
       : null;
   yield* sql.withTransaction(
     Effect.gen(function* () {
-      if (!(yield* readable)) return;
+      const [current] = yield* mailboxes;
+      if (current === undefined) return;
       const advanced = yield* checkpoint(next, pending ? now + MINUTE_MS : null);
       if (advanced.length === 0 || sender?.bill !== 1 || !(yield* sectionOnFor(orgId, "money")))
         return;
       const [approved] = yield* sql`SELECT 1 FROM kin_bill_senders
         WHERE org_id = ${orgId} AND address = ${sender.address} AND state = 'approved'`;
-      if (approved !== undefined) yield* queueCatchUpBills(orgId, sender.address, messages, null);
+      if (approved !== undefined)
+        yield* queueCatchUpBills(
+          orgId,
+          sender.address,
+          messages.filter((message) => receivedAfter(message.receivedAt, current.ownUntil)),
+          null,
+        );
     }),
   );
 });

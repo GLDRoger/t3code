@@ -49,9 +49,11 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
 import { ServerConfig } from "../../config.ts";
+import { DAY_MS } from "../durations.ts";
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
 import { Scheduler } from "../../scheduling/Scheduler.ts";
 import * as ArrivalFeed from "../arrivals/ArrivalFeed.ts";
+import * as ArrivalStore from "../arrivals/ArrivalStore.ts";
 import { catchUpMailGap } from "../arrivals/mailGapCatchUp.ts";
 import * as MailRules from "../arrivals/KinMailRules.ts";
 import * as Chat from "../chat/KinChatRepository.ts";
@@ -3761,6 +3763,38 @@ describe("Kin mail end to end, on a fake mailbox", () => {
       }),
     );
 
+  it.effect("checkpoints at 200 gap bills even when one Gmail thread contains more", () =>
+    setUp((fake) =>
+      Effect.gen(function* () {
+        const box = yield* connect(fake, "google", ACCOUNTS);
+        yield* approved();
+        yield* readMail(box);
+        yield* TestClock.adjust("8 days");
+        const at = NOW + 1_000;
+        const first = fake.deliver({ ...pdfMail, to: ACCOUNTS, at });
+        const mail = [
+          first,
+          ...Array.from({ length: 200 }, (_, i) =>
+            fake.deliver({
+              ...pdfMail,
+              threadId: first.threadId,
+              to: ACCOUNTS,
+              at: at + i + 1,
+            }),
+          ),
+        ];
+        yield* createAndReadGap();
+        assert.lengthOf(yield* caughtIds, 200);
+        yield* TestClock.adjust("1 minute");
+        yield* yield* gapTick();
+        assert.deepStrictEqual(
+          yield* caughtIds,
+          mail.toReversed().map(({ id }) => id),
+        );
+      }),
+    ),
+  );
+
   it.effect("reads new mail in both mailboxes while a bank gap read is still running", () =>
     setUp((fake, _cards, gates) =>
       Effect.gen(function* () {
@@ -4258,31 +4292,57 @@ describe("Kin mail end to end, on a fake mailbox", () => {
       ),
     );
 
-    it.effect("bounds the mailbox gap to the last 14 days and the original restart time", () =>
-      setUp((fake) =>
+    it.effect("reads 90 days of gap bills but only 14 days of bank alerts", () =>
+      setUp((fake, _cards, gates) =>
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
           const box = yield* connect(fake, vendor, to);
           yield* approved();
+          yield* approveFixtureAlertSender(orgId, owner);
           yield* readMail(box);
-          yield* TestClock.adjust("16 days");
+          yield* TestClock.adjust("105 days");
           const end = yield* Clock.currentTimeMillis;
-          const start = end - 14 * 24 * 60 * 60_000;
           const deliver = (at: number) =>
             fake.deliver({ ...pdfMail, to, at, authResults: billAuth(to) });
-          deliver(start - 1);
-          const first = deliver(start);
+          deliver(end - 100 * DAY_MS);
+          deliver(end - 90 * DAY_MS - 1);
+          const first = deliver(end - 90 * DAY_MS);
+          const older = deliver(end - 60 * DAY_MS);
           const last = deliver(end);
           deliver(end + 1);
+
+          const bank = (at: number) => {
+            const day = new Date(at).toISOString().slice(0, 10).split("-").reverse().join("-");
+            fake.deliver({
+              to,
+              from: "Harbor Bank alerts <alerts@harborbank.example>",
+              subject: "UPI debit",
+              body: `Rs.19.00 has been debited from account **4821 on ${day}. Your UPI transaction reference number is 632211110019.`,
+              at,
+              authResults:
+                vendor === "google"
+                  ? ["mx.google.com; dmarc=pass (p=REJECT) header.from=harborbank.example"]
+                  : [outlookDmarc("harborbank.example")],
+            });
+          };
+          bank(end - 60 * DAY_MS);
+          bank(end - 14 * DAY_MS - 1);
+          bank(end - 14 * DAY_MS);
+          let bankReads = 0;
+          gates.alertRead = Effect.sync(() => {
+            bankReads++;
+          });
           yield* readMail(box);
           yield* TestClock.adjust("1 day");
           yield* yield* gapTick();
-          assert.deepStrictEqual(yield* caughtIds, [last.id, first.id]);
-          assert.deepStrictEqual(
-            yield* sql`SELECT json_extract(refs_json, '$.unreadBefore') AS cutoff
-            FROM kin_arrivals WHERE class = 'gap'`,
-            [{ cutoff: start }],
-          );
+          yield* TestClock.adjust("1 minute");
+          yield* yield* gapTick();
+
+          assert.deepStrictEqual(yield* caughtIds, [last.id, older.id, first.id]);
+          assert.strictEqual(bankReads, 1);
+          assert.deepStrictEqual(yield* sql`SELECT outcome, sent_at FROM kin_bank_alerts`, [
+            { outcome: "recorded", sent_at: end - 14 * DAY_MS },
+          ]);
         }),
       ),
     );
@@ -4541,6 +4601,16 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           const mail = fake.deliver({ ...billMail, to, at: floor + 1 });
           assert.include(yield* catchUp(), { queued: 1, older: false });
           assert.deepStrictEqual(yield* caughtIds, [mail.id]);
+
+          const gapBill = fake.deliver({ ...billMail, to, at: floor + 2 });
+          yield* ArrivalStore.gap(
+            orgId,
+            newBox.connectionId,
+            { from: floor - DAY_MS, to: yield* Clock.currentTimeMillis },
+            "fixture",
+          );
+          yield* yield* gapTick();
+          assert.deepStrictEqual(yield* caughtIds, [gapBill.id, mail.id]);
         }),
       ),
     );
