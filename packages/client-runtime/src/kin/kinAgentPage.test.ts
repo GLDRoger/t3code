@@ -92,6 +92,7 @@ describe("kinAgentUsageLine", () => {
     [{ turns: 1, tokens: 900 }, "1 reply this month, about 900 tokens."],
     [{ turns: 3, tokens: 0 }, "3 replies this month."],
     [{ turns: 12, tokens: 1_240_000 }, "12 replies this month, about 1.2M tokens."],
+    [{ turns: 40, tokens: 1_000_000 }, "40 replies this month, about 1M tokens."],
   ])("%j", (used, line) => {
     expect(kinAgentUsageLine(used as never)).toBe(line);
   });

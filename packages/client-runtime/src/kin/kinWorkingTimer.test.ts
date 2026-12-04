@@ -20,6 +20,7 @@ it.each([
   { name: "a future start", elapsedMs: -1_000, expected: "0s" },
   { name: "an invalid start", start: "not a time", elapsedMs: 0, expected: "0s" },
   { name: "a device two minutes fast", elapsedMs: 185_000, offsetMs: -120_000, expected: "1m 5s" },
+  { name: "a device five minutes fast", elapsedMs: 365_000, offsetMs: -300_000, expected: "1m 5s" },
   {
     name: "a future start after clock correction",
     elapsedMs: 60_000,
