@@ -19,10 +19,10 @@ import { Button } from "../components/ui/button";
 import { StandalonePage, StandalonePageHeader } from "../components/ui/standalone-page";
 import { acceptKinInvite, kinInviteMayRetry } from "../kin/kinInviteAccept";
 
-async function joinHere(link: string): Promise<InviteStep> {
+async function joinHere(link: string, again = false): Promise<InviteStep> {
   const target = resolveKinInviteTarget(link);
   if (target === null) return "broken";
-  const outcome = await acceptKinInvite(target.credential);
+  const outcome = await acceptKinInvite(target.credential, { again });
   if (outcome !== "joined") return outcome;
   // A full load, so the connection starts with the new session and the link leaves history.
   window.location.replace("/kin");
@@ -130,7 +130,7 @@ function KinInviteView() {
                 disabled={joining}
                 onClick={async () => {
                   setJoining(true);
-                  setStep(await joinHere(window.location.href));
+                  setStep(await joinHere(window.location.href, true));
                   setJoining(false);
                 }}
               >

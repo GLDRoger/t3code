@@ -20,12 +20,21 @@ export function kinInviteOutcome(status: number | null): KinInviteOutcome {
 export const kinInviteMayRetry = (outcome: string) =>
   outcome === "unreachable" || outcome === "failed";
 
-/** Each link is single use, so asking again for the same link reuses the host's first answer. */
+/**
+ * Each link is single use, so asking again for the same link reuses the host's first answer. The
+ * router runs the invite page's load twice on open, so only `again` (Try again) asks anew, and only
+ * after an answer that promised nothing about the link.
+ */
 const answers = new Map<string, Promise<KinInviteOutcome>>();
 
-export function acceptKinInvite(secret: string): Promise<KinInviteOutcome> {
+export async function acceptKinInvite(
+  secret: string,
+  options?: { readonly again?: boolean },
+): Promise<KinInviteOutcome> {
   const known = answers.get(secret);
-  if (known !== undefined) return known;
+  if (known !== undefined && !(options?.again === true && kinInviteMayRetry(await known))) {
+    return known;
+  }
   const answer = fetch(KIN_INVITE_BROWSER_ACCEPT_ROUTE, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -36,9 +45,5 @@ export function acceptKinInvite(secret: string): Promise<KinInviteOutcome> {
     () => kinInviteOutcome(null),
   );
   answers.set(secret, answer);
-  // Without a definite answer, trying again asks the host again; it alone enforces single use.
-  void answer.then((outcome) => {
-    if (kinInviteMayRetry(outcome)) answers.delete(secret);
-  });
   return answer;
 }
