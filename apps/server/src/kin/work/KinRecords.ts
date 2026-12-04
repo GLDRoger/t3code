@@ -7,6 +7,7 @@ import {
   KIN_TEXT_LOCALE,
   KIN_WORK_ALSO_ON_MAX,
   KinChatError,
+  KIN_CONTACT_EMAIL_ERROR,
   KinAgentId,
   KinChatId,
   type KinMessageId,
@@ -165,7 +166,7 @@ import {
   unknownList,
   verifyRefs,
 } from "./registers.ts";
-import { contactFields } from "./contactDetails.ts";
+import { contactEmailsOk, contactFields } from "./contactDetails.ts";
 import {
   BANK_CREDIT_ORIGIN,
   bankStates,
@@ -1969,6 +1970,8 @@ const make = Effect.gen(function* () {
     if (list === "deals" && writer.deal !== true) return yield* dealsOnly;
     const contact = list === "contacts" ? contactFields({}, input.fields ?? {}) : input.fields;
     if (isChatError(contact)) return yield* contact;
+    if (list === "contacts" && contact !== undefined && !contactEmailsOk({}, contact))
+      return yield* invalid(KIN_CONTACT_EMAIL_ERROR);
     const tagged = yield* cleanTags(orgId, list, contact).pipe(provideSql);
     const fields = Object.fromEntries(
       Object.entries(tagged ?? {}).filter(
@@ -2704,6 +2707,8 @@ const make = Effect.gen(function* () {
             writer.namesSeenBy,
           );
         const stored = parseFields(row.fieldsJson);
+        if (contact !== undefined && !contactEmailsOk(stored, contact))
+          return yield* invalid(KIN_CONTACT_EMAIL_ERROR);
         const alsoOn =
           list === "work"
             ? yield* alsoOnFor(

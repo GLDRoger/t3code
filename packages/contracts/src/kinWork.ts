@@ -1229,6 +1229,8 @@ const Notes = KinText.check(Schema.isMaxLength(4_000));
 const ShortText = KinTrimmedText.check(Schema.isMaxLength(200));
 /** How many emails, and how many phones, one contact takes. */
 export const KIN_CONTACT_DETAILS_MAX = 8;
+export const KIN_CONTACT_EMAIL_ERROR = "Enter an email like name@example.com.";
+export const kinEmailOk = (email: string) => /^[^\s<>@,;"]+@[^\s<>@,;"]+$/.test(email);
 /** Every one, main first, trimmed with blanks and repeats dropped; it wins over `email` or `phone`. */
 const ContactDetails = Schema.Array(KinText.check(Schema.isMaxLength(200))).check(
   Schema.isMaxLength(50),
