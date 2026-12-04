@@ -41,7 +41,6 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { ServerConfig } from "../../config.ts";
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
-import * as Sqlite from "../../persistence/Sqlite.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
 import * as RefreshHub from "../chat/KinRefreshHub.ts";
 import { subscribeRefreshes } from "../chat/refreshes.ts";
@@ -61,6 +60,7 @@ import {
   followsCodingAgent,
 } from "../lead/OutsideContent.ts";
 import * as KinPersistence from "../persistence/KinPersistence.ts";
+import { makeMigratedSqliteLayer } from "../persistence/migratedSqlite.testkit.ts";
 import * as BillFiles from "../chat/KinAttachmentStore.ts";
 import * as Chat from "../chat/KinChatRepository.ts";
 import * as ChatHub from "../chat/KinChatHub.ts";
@@ -423,6 +423,8 @@ const chatKeeping = (cards: Array<Card>) =>
     Layer.provideMerge(ChatHub.layer.pipe(Layer.provideMerge(Chat.layer))),
   );
 
+const sqlite = makeMigratedSqliteLayer();
+
 const layerWithRefreshes = <R>(
   fake: Pick<Fake, "fetch">,
   refreshes: Layer.Layer<R, never, SqlClient.SqlClient>,
@@ -444,7 +446,7 @@ const layerWithRefreshes = <R>(
     Layer.provideMerge(refreshes),
     Layer.provide(KinEventQueue.layer),
     Layer.provideMerge(KinPersistence.layer),
-    Layer.provideMerge(Sqlite.layerMemory),
+    Layer.provideMerge(sqlite),
     Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
     Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "kin-connections-" })),
     Layer.provideMerge(Layer.mergeAll(NodeServices.layer, PlatformCrypto.layer)),
