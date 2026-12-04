@@ -1817,79 +1817,85 @@ const make = Effect.gen(function* () {
       }),
     );
   });
-  const cleanup = Effect.fn("WakeupRunner.cleanup")(function* (
-    row: typeof RunningRow.Type,
-    interrupted: boolean | "retry" = false,
-    failure: unknown = null,
-    snapshot?: PendingSnapshot,
-  ) {
-    // An interrupted wake-up lands what it staged: the agent may already have said it saved it,
-    // and its events may be done. Otherwise, staged changes are dropped.
-    if (Option.isSome(writer)) {
-      const memory = writer.value;
-      const landed =
-        interrupted &&
-        (yield* memory.staged(row.orgId, row.wakeupId).pipe(Effect.orElseSucceed(() => false)))
-          ? yield* memory.commitWakeup(row.orgId, row.wakeupId, "completed").pipe(
-              Effect.tap(
-                ({ commit }) =>
-                  sql`UPDATE kin_wakeups SET memory_commit = ${commit} WHERE org_id = ${row.orgId} AND wakeup_id = ${row.wakeupId}`,
-              ),
-              Effect.as(true),
-              Effect.catchCause((cause) =>
-                Effect.logError("Kin couldn't land a stopped wake-up's memory", {
-                  wakeupId: row.wakeupId,
-                  cause,
-                }).pipe(Effect.as(false)),
-              ),
-            )
-          : false;
-      if (!landed) yield* memory.discard(row.orgId, row.wakeupId).pipe(Effect.ignore);
-    }
-    yield* endReply(row);
-    const [running] =
-      yield* sql`SELECT 1 FROM kin_wakeups WHERE org_id = ${row.orgId} AND wakeup_id = ${row.wakeupId} AND status = 'running'`;
-    if (running === undefined) return;
-    if (row.threadId !== null) {
-      const projection = yield* threads.getThreadRecords(row.threadId, []).pipe(Effect.option);
-      if (Option.isSome(projection))
-        yield* threads
-          .interruptThread({
-            projectId: projection.value.thread.projectId,
-            threadId: row.threadId,
-            ...(row.runId === null ? {} : { runId: row.runId }),
-            commandId: CommandId.make(`kin-exit:${row.wakeupId}`),
-          })
-          .pipe(Effect.ignore);
-    }
-    if (row.threadId?.startsWith(OWNER_FORK_THREAD_PREFIX) !== true)
-      yield* clearMissingThread(row).pipe(Effect.ignore);
-    yield* capture(row, false, snapshot).pipe(Effect.ensuring(endDisposable(row)), Effect.ignore);
-    if (interrupted === "retry") {
-      const lane = Option.isSome(bridge) ? yield* bridge.value.lane(row) : Option.none();
-      const released = yield* queue.release({
-        orgId: row.orgId,
-        wakeupId: row.wakeupId,
-        countAttempt: true,
-        attemptLimit: "run",
-        notBefore: yield* Clock.currentTimeMillis,
-      });
-      const cardTaps = yield* cardTapsOf(row.orgId, released.failedEventIds);
-      yield* settleCardTaps(row.orgId, cardTaps);
-      if (
-        released.failedEventIds.length > cardTaps.length &&
-        Option.isSome(bridge) &&
-        Option.isSome(lane)
-      )
-        yield* bridge.value.failed({
+  const cleanup = Effect.fn("WakeupRunner.cleanup")(
+    function* (
+      row: typeof RunningRow.Type,
+      interrupted: boolean | "retry" = false,
+      failure: unknown = null,
+      snapshot?: PendingSnapshot,
+    ) {
+      // An interrupted wake-up lands what it staged: the agent may already have said it saved it,
+      // and its events may be done. Otherwise, staged changes are dropped.
+      if (Option.isSome(writer)) {
+        const memory = writer.value;
+        const landed =
+          interrupted &&
+          (yield* memory.staged(row.orgId, row.wakeupId).pipe(Effect.orElseSucceed(() => false)))
+            ? yield* memory.commitWakeup(row.orgId, row.wakeupId, "completed").pipe(
+                Effect.tap(
+                  ({ commit }) =>
+                    sql`UPDATE kin_wakeups SET memory_commit = ${commit} WHERE org_id = ${row.orgId} AND wakeup_id = ${row.wakeupId}`,
+                ),
+                Effect.as(true),
+                Effect.catchCause((cause) =>
+                  Effect.logError("Kin couldn't land a stopped wake-up's memory", {
+                    wakeupId: row.wakeupId,
+                    cause,
+                  }).pipe(Effect.as(false)),
+                ),
+              )
+            : false;
+        if (!landed) yield* memory.discard(row.orgId, row.wakeupId).pipe(Effect.ignore);
+      }
+      yield* endReply(row);
+      const [running] =
+        yield* sql`SELECT 1 FROM kin_wakeups WHERE org_id = ${row.orgId} AND wakeup_id = ${row.wakeupId} AND status = 'running'`;
+      if (running === undefined) return;
+      if (row.threadId !== null) {
+        const projection = yield* threads.getThreadRecords(row.threadId, []).pipe(Effect.option);
+        if (Option.isSome(projection))
+          yield* threads
+            .interruptThread({
+              projectId: projection.value.thread.projectId,
+              threadId: row.threadId,
+              ...(row.runId === null ? {} : { runId: row.runId }),
+              commandId: CommandId.make(`kin-exit:${row.wakeupId}`),
+            })
+            .pipe(Effect.ignore);
+      }
+      if (row.threadId?.startsWith(OWNER_FORK_THREAD_PREFIX) !== true)
+        yield* clearMissingThread(row).pipe(Effect.ignore);
+      yield* capture(row, false, snapshot).pipe(Effect.ensuring(endDisposable(row)), Effect.ignore);
+      if (interrupted === "retry") {
+        const lane = Option.isSome(bridge) ? yield* bridge.value.lane(row) : Option.none();
+        const released = yield* queue.release({
           orgId: row.orgId,
           wakeupId: row.wakeupId,
-          lane: lane.value,
-          outcome: "gave_up",
+          countAttempt: true,
+          attemptLimit: "run",
+          notBefore: yield* Clock.currentTimeMillis,
         });
-    } else if (interrupted) yield* queue.requeueUnfinished(row.orgId, row.wakeupId);
-    else yield* finishWakeup(row, "failed", null, failure);
-  });
+        const cardTaps = yield* cardTapsOf(row.orgId, released.failedEventIds);
+        yield* settleCardTaps(row.orgId, cardTaps);
+        if (
+          released.failedEventIds.length > cardTaps.length &&
+          Option.isSome(bridge) &&
+          Option.isSome(lane)
+        )
+          yield* bridge.value.failed({
+            orgId: row.orgId,
+            wakeupId: row.wakeupId,
+            lane: lane.value,
+            outcome: "gave_up",
+          });
+      } else if (interrupted) yield* queue.requeueUnfinished(row.orgId, row.wakeupId);
+      else yield* finishWakeup(row, "failed", null, failure);
+    },
+    (effect, ...args) => {
+      const [row] = args;
+      return effect.pipe(Effect.ensuring(stop.settleStopped(row.orgId, row.wakeupId)));
+    },
+  );
 
   /** One line per wake-up: each stage's ms since the first claimed event was queued. */
   const logLatency = Effect.fn("WakeupRunner.logLatency")(

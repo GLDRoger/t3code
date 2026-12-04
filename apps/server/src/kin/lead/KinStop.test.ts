@@ -194,6 +194,7 @@ describe("KinStop", () => {
     ["an owner's stop answers true once, then says who stopped it only when it ends", "stop"],
     ["a card stop force-stops the run after the interrupt is ignored for 30 seconds", "card"],
     ["a reply that completes before the interrupt takes effect is not called stopped", "complete"],
+    ["a stopped run posts once when its reply wind-down fails", "wind-down"],
   ] as const)("%s", ([, mode]) =>
     Effect.gen(function* () {
       const entered = yield* Queue.unbounded<ThreadId>();
@@ -236,7 +237,8 @@ describe("KinStop", () => {
           }),
         preparing: () => Effect.void,
         begin: () => Effect.void,
-        complete: () => Effect.void,
+        complete: () =>
+          mode === "wind-down" ? Effect.die("fixture reply wind-down failed") : Effect.void,
         end: () => Effect.void,
         failed: (input) => Effect.sync(() => void failures.push(`line ${input.outcome}`)),
       });
@@ -274,7 +276,7 @@ describe("KinStop", () => {
         yield* stop.attach(fanOut);
         yield* queue.enqueue(event("work"));
         yield* queue.enqueue(event("more-work"));
-        const run = yield* runner.runOnce(orgId, agentId).pipe(Effect.forkChild);
+        const run = yield* runner.runOnce(orgId, agentId).pipe(Effect.exit, Effect.forkChild);
         yield* TestClock.adjust("20 seconds");
         const threadId = yield* Queue.take(entered);
         yield* threads
@@ -372,7 +374,7 @@ describe("KinStop", () => {
           if (mode !== "complete") yield* Deferred.succeed(interrupt, undefined);
         }
         if (mode === "complete") {
-          yield* Fiber.join(run);
+          assert.strictEqual((yield* Fiber.join(run))._tag, "Success");
           assert.strictEqual(yield* lastRunStatus(threadId), "completed");
           assert.deepStrictEqual(
             yield* sql`SELECT body FROM kin_messages WHERE org_id = ${orgId} ORDER BY seq`,
@@ -387,13 +389,17 @@ describe("KinStop", () => {
           return;
         }
         yield* worker.drain();
-        yield* Fiber.join(run);
+        assert.strictEqual(
+          (yield* Fiber.join(run))._tag,
+          mode === "wind-down" ? "Failure" : "Success",
+        );
+        if (mode === "wind-down") assert.strictEqual(yield* lastRunStatus(threadId), "interrupted");
         if (mode === "stop") yield* TestClock.adjust("15 seconds");
         assert.deepStrictEqual(yield* stop.interrupt(owner, input), { interrupted: false });
-        // A deliberate stop is no failure, and the chat says who stopped it, once.
+        // The chat says who stopped it, once.
         assert.deepStrictEqual(
           yield* sql`SELECT status FROM kin_wakeups WHERE org_id = ${orgId} ORDER BY wakeup_id`,
-          [{ status: "interrupted" }],
+          [{ status: mode === "wind-down" ? "failed" : "interrupted" }],
         );
         assert.deepStrictEqual(
           yield* sql`SELECT chat_id, body FROM kin_messages WHERE org_id = ${orgId} ORDER BY seq`,
