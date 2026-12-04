@@ -68,6 +68,24 @@ describe("redactToolInputSecrets", () => {
       `/bin/zsh -lc 'curl -H "Authorization: Bearer fixture" https://example.invalid'`,
       `/bin/zsh -lc 'curl -H "Authorization: Bearer [REDACTED]" https://example.invalid'`,
     ],
+    [
+      `/bin/zsh -lc "curl -u tester:fixture https://example.invalid -d '{}'"`,
+      `/bin/zsh -lc "curl -u tester:[REDACTED] https://example.invalid -d '{}'"`,
+    ],
+    [`/bin/bash -lc "TOKEN=fixture ./login 'x'"`, `/bin/bash -lc "TOKEN=[REDACTED] ./login 'x'"`],
+    [
+      `/bin/bash -lc "mysql -pfixture -e 'select 1'"`,
+      `/bin/bash -lc "mysql -p[REDACTED] -e 'select 1'"`,
+    ],
+    [
+      `/bin/bash -lc "login --password fixture 'x'"`,
+      `/bin/bash -lc "login --password [REDACTED] 'x'"`,
+    ],
+    [
+      String.raw`/bin/zsh -lc "curl -u \"tester:fixture words\" https://example.invalid"`,
+      String.raw`/bin/zsh -lc "curl -u \"tester:[REDACTED]\" https://example.invalid"`,
+    ],
+    [`/bin/bash -lc "printf '%s' 'git log -p'"`, `/bin/bash -lc "printf '%s' 'git log -p'"`],
     ["/bin/bash -lc 'git log -p'", "/bin/bash -lc 'git log -p'"],
     ["login --password \\\n fixture", "login --password \\\n [REDACTED]"],
     [

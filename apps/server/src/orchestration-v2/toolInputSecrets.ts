@@ -52,7 +52,22 @@ const redactUserPassword = (word: string) => {
     : word[0] + prefix + REDACTED + word.at(-1);
 };
 
-function redactCommandSecrets(command: string, allowWrapper = true): string {
+function redactDoubleQuotedScript(raw: string) {
+  const offsets = [0];
+  const chars: string[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === "\\" && /["\\$\x60]/.test(raw[i + 1] ?? "")) i++;
+    chars.push(raw[i]!);
+    offsets.push(i + 1);
+  }
+  return redactCommandSecrets(chars.join(""), false, { raw, offsets });
+}
+
+function redactCommandSecrets(
+  command: string,
+  allowWrapper = true,
+  doubleQuoted?: { readonly raw: string; readonly offsets: ReadonlyArray<number> },
+): string {
   if (allowWrapper) {
     const [program, flag, argument] = shellCommandWords(command);
     if (
@@ -62,17 +77,29 @@ function redactCommandSecrets(command: string, allowWrapper = true): string {
       isShellCommandFlag(flag[0]) &&
       argument !== undefined
     ) {
-      const script = singleQuotedShellScript(argument[0]);
-      if (script !== undefined) {
-        const safe = redactCommandSecrets(script, false);
-        if (safe !== script)
+      const word = argument[0];
+      if (/^"(?:[^"\\]|\\[\s\S])*"$/.test(word)) {
+        const raw = word.slice(1, -1);
+        const safe = redactDoubleQuotedScript(raw);
+        if (safe !== raw)
           return (
-            command.slice(0, argument.index) +
-            "'" +
-            safe.replaceAll("'", "'\\''") +
-            "'" +
-            command.slice(argument.index + argument[0].length)
+            command.slice(0, argument.index + 1) +
+            safe +
+            command.slice(argument.index + word.length - 1)
           );
+      } else {
+        const script = singleQuotedShellScript(word);
+        if (script !== undefined) {
+          const safe = redactCommandSecrets(script, false);
+          if (safe !== script)
+            return (
+              command.slice(0, argument.index) +
+              "'" +
+              safe.replaceAll("'", "'\\''") +
+              "'" +
+              command.slice(argument.index + word.length)
+            );
+        }
       }
     }
   }
@@ -81,6 +108,13 @@ function redactCommandSecrets(command: string, allowWrapper = true): string {
   let pending: "secret" | "user" | undefined;
   let end = 0;
   const chunks: string[] = [];
+  const original = (from: number, to?: number) =>
+    doubleQuoted === undefined
+      ? command.slice(from, to)
+      : doubleQuoted.raw.slice(
+          doubleQuoted.offsets[from],
+          to === undefined ? undefined : doubleQuoted.offsets[to],
+        );
   for (const match of shellCommandWords(command)) {
     const word = match[0];
     if (word === "\\\n") continue;
@@ -121,10 +155,13 @@ function redactCommandSecrets(command: string, allowWrapper = true): string {
         );
     }
     if (safe === word) continue;
-    chunks.push(command.slice(end, match.index), safe);
+    chunks.push(
+      original(end, match.index),
+      doubleQuoted === undefined ? safe : safe.replace(/["\\$\x60]/g, "\\$&"),
+    );
     end = match.index + word.length;
   }
-  return end === 0 ? command : chunks.join("") + command.slice(end);
+  return end === 0 ? original(0) : chunks.join("") + original(end);
 }
 
 export function redactToolInputSecrets(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
