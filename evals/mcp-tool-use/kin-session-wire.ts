@@ -200,14 +200,12 @@ const fullWakeWithChanges = (full: string, changes: string | undefined) => {
 };
 
 const kinSessionReplay = (
-  testCase: McpToolUseCase,
+  { testCase, base: { codex, leadingInstructions } }: Sample,
   layout: KinLayout,
-  codex: boolean,
   reminders: ApiMessage["content"],
-  leadingInstructions: string | undefined,
 ) => {
   checkCarry(testCase);
-  if (!sessionLayout(testCase, layout, codex)) return undefined;
+  if (!sessionLayout(testCase, layout, codex !== undefined)) return undefined;
   const { carry, world } = testCase.setup;
   const summary =
     carry?.compactedBefore !== undefined && carry.summary !== undefined
@@ -272,19 +270,14 @@ const kinSessionReplay = (
 type PushMessage = (role: ApiMessage["role"], ...blocks: ReadonlyArray<Block>) => void;
 
 export const replayOpening = (
-  { testCase, base: { codex, leadingInstructions } }: Sample,
+  sample: Sample,
   layout: KinLayout,
   reminders: ReadonlyArray<Block>,
   notes: ReadonlyArray<string | undefined>,
   push: PushMessage,
 ) => {
-  const session = kinSessionReplay(
-    testCase,
-    layout,
-    codex !== undefined,
-    reminders,
-    leadingInstructions,
-  );
+  const session = kinSessionReplay(sample, layout, reminders);
+  const { leadingInstructions } = sample.base;
   const compacted = session?.summary !== undefined;
   const initial = [
     ...(leadingInstructions === undefined || compacted
