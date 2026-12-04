@@ -1,17 +1,44 @@
+// @effect-diagnostics globalTimers:off - A render clock for a React hook, outside an Effect runtime.
+
 import { useSyncExternalStore } from "react";
 
-import { deadlineStore } from "../../clock.ts";
 import { kinStopsNow, type KinStopState } from "../kinLive.ts";
-import { kinClockOffsetMs, kinNowMs } from "../kinNow.ts";
+import { kinNowMs } from "../kinNow.ts";
 
-/** `kinStopsNow` for the composer, rendered again once when the next pending Stop runs out. */
+/**
+ * Now, for one set of stops: read when made, then again by a one-shot timer as each pending Stop
+ * runs out. Now is the snapshot so the composer's view changes with it.
+ */
+export function kinStopsClock(
+  stops: ReadonlyMap<string, KinStopState>,
+  pressedAt: ReadonlyMap<string, number>,
+) {
+  let now = kinNowMs();
+  return {
+    getSnapshot: () => now,
+    subscribe: (listener: () => void) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const arm = () => {
+        const ends = kinStopsNow(stops, pressedAt, now).ends;
+        if (ends === null) return;
+        timer = setTimeout(() => {
+          now = Math.max(kinNowMs(), ends);
+          arm();
+          listener();
+        }, ends - now);
+      };
+      arm();
+      return () => clearTimeout(timer);
+    },
+  };
+}
+
+/** `kinStopsNow` for the composer, rendered again when each pending Stop runs out. */
 export function useKinStopsNow(
   stops: ReadonlyMap<string, KinStopState>,
   pressedAt: ReadonlyMap<string, number>,
 ): ReadonlyMap<string, KinStopState> {
-  const now = kinNowMs();
-  const { ends } = kinStopsNow(stops, pressedAt, now);
-  const store = deadlineStore(ends === null ? null : ends - kinClockOffsetMs());
-  const passed = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
-  return kinStopsNow(stops, pressedAt, passed && ends !== null ? Math.max(now, ends) : now).stops;
+  const clock = kinStopsClock(stops, pressedAt);
+  const now = useSyncExternalStore(clock.subscribe, clock.getSnapshot, clock.getSnapshot);
+  return kinStopsNow(stops, pressedAt, now).stops;
 }
