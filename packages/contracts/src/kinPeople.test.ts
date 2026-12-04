@@ -1,6 +1,10 @@
+import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
-import { kinIsLocalOnlyHost } from "./kinPeople.ts";
+import { KinAccessMeResult, kinIsLocalOnlyHost } from "./kinPeople.ts";
+
+const decodeAccessMe = Schema.decodeUnknownOption(KinAccessMeResult);
+const encodeAccessMe = Schema.encodeSync(KinAccessMeResult);
 
 // The CLI took 127.0.0.2 as reachable and the apps didn't, so the invite warning differed.
 describe("an invite link's host", () => {
@@ -31,3 +35,17 @@ describe("an invite link's host", () => {
     expect(kinIsLocalOnlyHost(new URL(`http://${host}:3773/`).hostname)).toBe(local);
   });
 });
+
+it.each(["", "US", "us", "U", "USA", "U1", " US", "US\n", "ÜS", null, undefined])(
+  "preserves the access response's country contract for %j",
+  (country) => {
+    const access = { personId: "rhea", access: "owner", homeCurrency: "USD" };
+    const input = country === undefined ? access : { ...access, country };
+    const original = /^[A-Z]{2}$/;
+    const decoded = decodeAccessMe(input);
+    expect(decoded._tag === "Some").toBe(country == null || original.test(country));
+    if (decoded._tag === "Some") {
+      expect(encodeAccessMe(decoded.value)).toEqual(input);
+    }
+  },
+);
