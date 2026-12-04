@@ -3,6 +3,7 @@ import {
   type AuthEnvironmentScope,
   type AuthSessionState,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -12,7 +13,7 @@ import {
   resolveInitialServerAuthGateState,
 } from "../environments/primary";
 import { __setPrimaryHttpRunnerForTests } from "../lib/runtime";
-import { isChatOnlySession, signOutThisBrowser } from "./kinChatOnlySession";
+import { enterKinSession, isChatOnlySession, signOutThisBrowser } from "./kinChatOnlySession";
 
 const AUTH = {
   policy: "loopback-browser",
@@ -30,9 +31,12 @@ const signedIn = (permissions: ReadonlyArray<AuthEnvironmentScope>): AuthSession
 
 let session: AuthSessionState = { authenticated: false, auth: AUTH };
 const disposers: Array<() => Promise<void>> = [];
-const serveSession = async () =>
+const serveSession = async (
+  extra: Omit<Parameters<typeof installEnvironmentHttpTest>[0], "session"> = {},
+) =>
   disposers.push(
-    (await installEnvironmentHttpTest({ session: () => Effect.succeed(session) })).dispose,
+    (await installEnvironmentHttpTest({ ...extra, session: () => Effect.succeed(session) }))
+      .dispose,
   );
 
 beforeEach(async () => {
@@ -54,6 +58,7 @@ describe("a chat-only session", () => {
     await expect(resolveInitialServerAuthGateState()).resolves.toMatchObject({
       status: "authenticated",
     });
+    enterKinSession();
     expect(isChatOnlySession()).toBe(true);
   });
 
@@ -62,12 +67,14 @@ describe("a chat-only session", () => {
     await expect(resolveInitialServerAuthGateState()).resolves.toMatchObject({
       status: "authenticated",
     });
+    enterKinSession();
     expect(isChatOnlySession()).toBe(false);
   });
 
   it("ends when this browser signs out, and the next load asks the server again", async () => {
     session = signedIn(["kin:chat"]);
     await resolveInitialServerAuthGateState();
+    enterKinSession();
     expect(isChatOnlySession()).toBe(true);
 
     const signOut = vi.fn(() => Promise.resolve());
@@ -81,6 +88,34 @@ describe("a chat-only session", () => {
     await expect(resolveInitialServerAuthGateState()).resolves.toMatchObject({
       status: "requires-auth",
     });
+    expect(isChatOnlySession()).toBe(false);
+  });
+
+  it("holds until the root route takes a sign-in a pairing link makes in the same tab", async () => {
+    session = signedIn(["kin:chat"]);
+    await resolveInitialServerAuthGateState();
+    enterKinSession();
+
+    session = signedIn(AuthStandardClientScopes);
+    await serveSession({
+      browserSession: () =>
+        Effect.succeed({
+          authenticated: true,
+          scopes: [],
+          sessionMethod: "browser-session-cookie",
+          expiresAt: DateTime.makeUnsafe("2026-05-01T00:00:00.000Z"),
+        }),
+    });
+    vi.stubGlobal("window", {
+      location: new URL("http://localhost/kin#token=owner-link"),
+      history: { state: null, replaceState: () => {} },
+    });
+    vi.stubGlobal("document", { title: "T3 Code" });
+    await expect(resolveInitialServerAuthGateState()).resolves.toMatchObject({
+      status: "authenticated",
+    });
+    expect(isChatOnlySession()).toBe(true);
+    enterKinSession();
     expect(isChatOnlySession()).toBe(false);
   });
 });

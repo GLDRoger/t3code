@@ -5,6 +5,7 @@ import { __resetServerAuthBootstrapForTests } from "../environments/primary/auth
 import { PrimaryEnvironmentHttpClient } from "../environments/primary/httpClient";
 import { runPrimaryHttp } from "../lib/runtime";
 
+let fetchedChatOnly = false;
 let chatOnly = false;
 
 /**
@@ -12,7 +13,12 @@ let chatOnly = false;
  * signed in before this load counts: one a credential signs in here reloads before it is read.
  */
 export function noteKinBootstrapSession(session: AuthSessionState, urlCredential: string | null) {
-  chatOnly = !urlCredential && sessionIsChatOnly(session);
+  fetchedChatOnly = !urlCredential && sessionIsChatOnly(session);
+}
+
+/** The root route let a session in: from here its readers see what the bootstrap found. */
+export function enterKinSession() {
+  chatOnly = fetchedChatOnly;
 }
 
 /**
@@ -30,6 +36,7 @@ export async function signOutThisBrowser(): Promise<void> {
       Effect.flatMap((client) => client.auth.signOut({ headers: {} })),
     ),
   );
+  fetchedChatOnly = false;
   chatOnly = false;
   // T3 exports no other way to drop its remembered sign-in; this puts its state back to a fresh
   // load's, which the page that follows a sign-out starts from anyway.
