@@ -16,6 +16,7 @@ import {
 import {
   fillKinRules,
   hasKinSessionLayout,
+  kinLeadInstructions,
   kinOwnerDay,
   kinSessionSplit,
   kinTurnBlocks,
@@ -293,7 +294,7 @@ export const replayOpening = (
 };
 
 export const replayKinWakes = (
-  { base, testCase }: Sample,
+  { base, testCase, kinFiles }: Sample,
   session: ReturnType<typeof kinSessionReplay>,
   appServer: boolean,
   push: PushMessage,
@@ -335,7 +336,17 @@ export const replayKinWakes = (
     replayCalls(turn.toolCalls);
     if (turn.reply) push("assistant", text(turn.reply));
   }
-  return { pushPrompt, pushContext };
+  const { world } = testCase.setup;
+  return {
+    message: session?.last.message ?? fillKinRules(testCase.prompt, world),
+    // Codex has no lead session to carry the instructions, so its prompt opens with them.
+    leadPrefix:
+      world?.kinLead === true && base.codex !== undefined ? `${kinLeadInstructions}\n\n` : "",
+    finish: (prompt: () => string) => {
+      if (testCase.prompt !== "") pushPrompt(prompt(), kinFiles, session?.last.context);
+      else if (session?.last.context) pushContext(session.last.context);
+    },
+  };
 };
 
 export const prepareEvalCase = Effect.fn("evaluateMcpToolUse.prepareCase")(function* (
