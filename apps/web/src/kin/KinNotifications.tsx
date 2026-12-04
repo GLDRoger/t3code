@@ -52,9 +52,7 @@ import type { KinSettingsTarget } from "./settings/kinSettingsTarget";
 import { closeSettledKinAlerts, keepKinAlert, kinAlertTag } from "./kinSystemAlerts";
 import { useKinInbox } from "./useKinHost";
 
-const NOTIFICATION_PERMISSION_ASKED_KEY = "t3code:kin:notification-permission-asked:v1";
 const permissionListeners = new Set<() => void>();
-let askedNotificationPermissionInSession = false;
 
 function readNotificationPermission(): KinAlertPermission {
   if (
@@ -70,26 +68,7 @@ function notifyPermissionChange() {
   for (const listener of permissionListeners) listener();
 }
 
-function hasAskedNotificationPermission(): boolean {
-  if (askedNotificationPermissionInSession) return true;
-  try {
-    return window.localStorage.getItem(NOTIFICATION_PERMISSION_ASKED_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function markNotificationPermissionAsked(): void {
-  askedNotificationPermissionInSession = true;
-  try {
-    window.localStorage.setItem(NOTIFICATION_PERMISSION_ASKED_KEY, "1");
-  } catch {
-    // Storage can be blocked; the session flag still prevents repeated prompts.
-  }
-}
-
 async function requestKinNotificationPermission() {
-  markNotificationPermissionAsked();
   const result = await settlePromise(() => Notification.requestPermission());
   notifyPermissionChange();
   return result;
@@ -275,30 +254,6 @@ export function KinMessageAlerts() {
       document.removeEventListener("keydown", unlockNotificationAudio);
     };
   }, [mode]);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- asks the browser for notification permission once on the first interaction after signing into Kin
-  useEffect(() => {
-    if (environmentId === null || !hasDesktopNotifications(mode)) return;
-    if (
-      typeof Notification === "undefined" ||
-      !window.isSecureContext ||
-      Notification.permission !== "default" ||
-      hasAskedNotificationPermission()
-    ) {
-      return;
-    }
-    const askOnce = () => {
-      document.removeEventListener("pointerdown", askOnce);
-      document.removeEventListener("keydown", askOnce);
-      if (Notification.permission !== "default" || hasAskedNotificationPermission()) return;
-      void requestKinNotificationPermission();
-    };
-    document.addEventListener("pointerdown", askOnce);
-    document.addEventListener("keydown", askOnce);
-    return () => {
-      document.removeEventListener("pointerdown", askOnce);
-      document.removeEventListener("keydown", askOnce);
-    };
-  }, [environmentId, mode]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- raises the system's notification and sound, outside React, for a message that just arrived
   useEffect(() => {
     if (rows === null || environmentId === null) return;
