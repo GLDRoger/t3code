@@ -113,7 +113,7 @@ describe("a note on a task", () => {
     setup([]);
     await using _screen = await render(
       <AppAtomRegistryProvider>
-        <KinTaskNoteComposer {...target} />
+        <KinTaskNoteComposer {...target} itemKey={KinRecordKey.make("T-42")} />
       </AppAtomRegistryProvider>,
     );
     const box = page.getByRole("textbox", { name: "Add a note…" });
