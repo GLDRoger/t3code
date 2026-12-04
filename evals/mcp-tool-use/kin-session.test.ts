@@ -3,9 +3,8 @@ import { ProviderInstanceId } from "@t3tools/contracts";
 import { compileClaudeModelSelection } from "../../apps/server/src/claudeModelOptions.ts";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
-import { assert, it } from "@effect/vitest";
+import { assert, it, vi } from "@effect/vitest";
 import * as Schema from "effect/Schema";
-import { vi } from "vitest";
 
 import {
   CARRIED_TURN_NOTE,
