@@ -60,16 +60,16 @@ const ghRepoHost = (repo: string | undefined) =>
 function ghRead(args: ReadonlyArray<string>, envHost: string | undefined) {
   let host: string | undefined;
   let repoHost: string | undefined;
-  let method: string | undefined;
-  let hasFields = false;
+  let silent = false;
   let cloneFork = false;
   let readDevelopmentBranch = false;
-  let query: string | undefined;
   const parts: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const word = args[i]!;
     if (word === "--") break;
     if (word === "--help" || word === "-h") return;
+    if (word === "--silent" || word === "--silent=true") silent = true;
+    if (word === "--silent=false") silent = false;
     if (word === "--clone" || word === "--clone=true") cloneFork = true;
     if (word === "--clone=false") cloneFork = false;
     if (/^(?:--(?:list|checkout|worktree)(?:=|$)|-[lc]$)/.test(word)) readDevelopmentBranch = true;
@@ -84,13 +84,6 @@ function ghRead(args: ReadonlyArray<string>, envHost: string | undefined) {
         repoHost = ghRepoHost(value);
       } else if (flag === "--hostname") {
         host = hostName(value);
-      } else if (flag === "-X" || flag === "--method") {
-        method = value?.toUpperCase();
-      } else if (flag === "-f" || flag === "-F" || flag === "--raw-field" || flag === "--field") {
-        hasFields = true;
-        if (value?.startsWith("query=")) query = value.slice(6);
-      } else if (flag === "--input") {
-        hasFields = true;
       }
     } else if (!word.startsWith("-") && parts.length < 3) {
       parts.push(word);
@@ -99,14 +92,7 @@ function ghRead(args: ReadonlyArray<string>, envHost: string | undefined) {
   const [group, sub, action] = parts;
   if (group === undefined) return;
   if (group === "api") {
-    if (sub === undefined) return;
-    // GraphQL reads also use POST; only a literal mutation is known to be a write here.
-    if (
-      sub === "graphql"
-        ? /^\s*mutation\b/.test(query ?? "")
-        : !["GET", "HEAD"].includes(method ?? (hasFields ? "POST" : "GET"))
-    )
-      return;
+    if (silent) return;
   } else if (
     group !== "co" &&
     group !== "status" &&

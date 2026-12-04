@@ -1187,8 +1187,12 @@ it.effect(
         ["git -C /work/repo fetch --depth 1 git@example.com:group/repo.git", "example.com"],
         ...[
           "api repos/fixture/site/issues/1/comments",
+          "api -X PATCH repos/fixture/site/issues/1 -f state=closed",
           "api -X GET search/issues -f q=fixture",
           "api graphql -f 'query={viewer{login}}'",
+          "api graphql -f 'query=mutation { fixture }'",
+          "api -XDELETE repos/fixture/site/issues/1",
+          "api repos/fixture/site/issues -f title=fixture",
           "issue view 12 --comments",
           "issue list",
           "issue status",
@@ -1246,9 +1250,8 @@ it.effect(
         "gh repo fork fixture/site --clone=false",
         "gh search",
         "gh pr merge 1",
-        "gh api repos/fixture/site/issues -f title=fixture",
-        "gh api -XDELETE repos/fixture/site/issues/1",
-        "gh api graphql -f 'query=mutation { fixture }'",
+        "gh api --silent -X PATCH repos/fixture/site/issues/1 -f state=closed",
+        "gh api --silent -XDELETE repos/fixture/site/issues/1",
         "gh issue view --help",
       ]) {
         expect.soft(yield* allows("Bash", { command }), command).toBe(true);
