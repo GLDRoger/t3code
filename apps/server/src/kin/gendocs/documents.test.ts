@@ -739,6 +739,23 @@ const writeQuote = (n: number, sensitive = 0, own: Parameters<typeof editQuote>[
   });
 
 describe("recipe documents", () => {
+  it.effect("reuses document jobs across missing and undefined optional inputs", () =>
+    Effect.gen(function* () {
+      yield* seed;
+      const request = { recipe: "report", title: "Sample report", sourceEventId: "event-3" };
+      const inputs = { body: "A sample report.", title: "Sample" };
+      const renders = rendered.length;
+      const made = yield* LeadDocuments.make(scope, {
+        ...request,
+        inputs: { ...inputs, subtitle: undefined },
+      });
+      const retry = yield* LeadDocuments.make(scope, { ...request, inputs });
+      assert.strictEqual(made.documents[0]?.version, 1);
+      assert.deepStrictEqual(retry.documents, made.documents);
+      assert.strictEqual(rendered.length, renders + 1);
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("are made in the call from the recipe's declared inputs, read from stored rows", () =>
     Effect.gen(function* () {
       yield* seed;
@@ -2454,17 +2471,22 @@ describe("recipe documents", () => {
           originKey: "test:prd",
         },
       );
-      const asPdf = yield* LeadDocuments.make(scope, {
+      const pdfRequest = {
         title: "Invented PRD",
         recipe: "report",
         doc: prd.row.key,
         sourceEventId: quiet,
-      });
+      };
+      const asPdf = yield* LeadDocuments.make(scope, pdfRequest);
       assert.deepStrictEqual(
         [latestData().title, latestData().blocks.map((block: { kind: string }) => block.kind)],
         ["Invented PRD", ["heading", "paragraph"]],
       );
       assert.isTrue(asPdf.sensitive);
+      const blank = yield* Effect.flip(
+        LeadDocuments.make(scope, { ...pdfRequest, inputs: { body: undefined } }),
+      );
+      assert.match(blank.message, /report needs body/);
       const notText = yield* Effect.flip(
         LeadDocuments.make(scope, {
           title: "Again",

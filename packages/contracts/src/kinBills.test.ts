@@ -1,8 +1,10 @@
 import { expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 
-import { KinBillBatchCard, KinBillRow, KinBillsKeepReadInput } from "./kinBills.ts";
+import { KinBillBatchCard, KinBillRead, KinBillRow, KinBillsKeepReadInput } from "./kinBills.ts";
 
+const decodeBillRead = Schema.decodeUnknownOption(KinBillRead);
+const encodeBillRead = Schema.encodeSync(KinBillRead);
 const encode = Schema.encodeSync(KinBillRow);
 const decode = Schema.decodeUnknownSync(KinBillRow);
 
@@ -57,3 +59,14 @@ it("keeps old cards and keep calls decodable and round-trips the guarded card da
   expect(keep(input)).toEqual(input);
   expect(keep({ ...input, expect: keepable })).toEqual({ ...input, expect: keepable });
 });
+
+it.each(["", "USD", "usd", "US", "USDX", "U1D", " USD", "USD\n", "ÜSD"])(
+  "preserves the bill currency contract for %j",
+  (currency) => {
+    const input = { currency };
+    const original = /^[A-Z]{3}$/;
+    const decoded = decodeBillRead(input);
+    expect(decoded._tag === "Some").toBe(original.test(currency));
+    if (decoded._tag === "Some") expect(encodeBillRead(decoded.value)).toEqual(input);
+  },
+);

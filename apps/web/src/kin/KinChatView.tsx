@@ -208,6 +208,7 @@ import {
 } from "./KinMessageRows";
 import { useKinPresenceNow, useNowMinuteMs } from "./useKinClock";
 import { KinStandInLine } from "./KinStandInLine";
+import { KIN_COMPOSER_ATTRIBUTE } from "./KinPageLine";
 import { KIN_UNSENT_ATTRIBUTE } from "./KinUpdatedLine";
 import { KinConnectServer, KinConnectServerButton } from "./KinConnectServer";
 import { kinDeadEndCopy } from "./kinTeammateMark";
@@ -1877,6 +1878,7 @@ function KinComposer(props: {
                   autoFocus={pending !== null}
                   value={text}
                   aria-label={`Message ${recipient}`}
+                  {...{ [KIN_COMPOSER_ATTRIBUTE]: "" }}
                   {...(mention === null
                     ? {}
                     : {

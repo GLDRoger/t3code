@@ -65,12 +65,7 @@ import { rubricJudge, Rubric } from "./rubric.ts";
 import { type AppServer, openAppServer } from "./appServer.ts";
 import * as Kin from "./kin.ts";
 import * as SessionWire from "./kin-session-wire.ts";
-import {
-  replayKinWakes,
-  requestEffort,
-  sessionLayout,
-  type KinLayout,
-} from "./kin-session-wire.ts";
+import { requestEffort, sessionLayout, type KinLayout } from "./kin-session-wire.ts";
 import { runAppServerSample } from "./kinAppServer.ts";
 // What kinAppServer.ts runs a sample with.
 export { addUsage, callModel, encodeJson, EvalToolCallError, isPricedModel, settle, valueText };
@@ -1403,27 +1398,16 @@ export const buildMessages = (sample: Sample, layout: KinLayout = "legacy", appS
     replayCalls(turn.toolCalls);
     if (turn.text) push(turn.role, text(Kin.fillKinRules(turn.text)));
   }
-  const { pushPrompt, pushContext } = replayKinWakes(sample, session, appServer, push, replayCalls);
-  const message = session?.last.message ?? Kin.fillKinRules(testCase.prompt, testCase.setup.world);
+  const wake = SessionWire.replayKinWakes(sample, session, appServer, push, replayCalls);
   const userText =
     testCase.promptContext === undefined
-      ? message
-      : projectComposerContextForProvider({ text: message, ...testCase.promptContext });
+      ? wake.message
+      : projectComposerContextForProvider({ text: wake.message, ...testCase.promptContext });
   const inline =
     sideChatContext === undefined ? userText : withInlineContext(sideChatContext, userText);
-  // Codex has no lead session to carry the instructions, so its prompt opens with them.
-  const prompt =
-    testCase.setup.world?.kinLead === true && base.codex !== undefined
-      ? `${Kin.kinLeadInstructions}\n\n${inline}`
-      : inline;
+  const prompt = wake.leadPrefix + inline;
   const childPrompt = () => taskPrompt({ task: prompt, role: delegateRole });
-  if (testCase.prompt !== "")
-    pushPrompt(
-      role === "delegated-child" ? childPrompt() : prompt,
-      sample.kinFiles,
-      session?.last.context,
-    );
-  else if (session?.last.context) pushContext(session.last.context);
+  wake.finish(() => (role === "delegated-child" ? childPrompt() : prompt));
   // Claude Code gives a subagent its SubagentStart hooks' context as a reminder after the task.
   if (native && base.subagentContext) {
     push("user", reminder(`SubagentStart hook additional context: ${base.subagentContext}`));
@@ -4036,10 +4020,7 @@ const main = Effect.gen(function* () {
           ),
         }),
         onSuccess: ({ sample, rubric }) => {
-          const checks = [
-            ...gradeSample(testCase.expect, sample, pastedText(testCase), worldFilePaths(testCase)),
-            ...rubric,
-          ];
+          const checks = KinRun.gradeReply(testCase, sample, rubric);
           const { secret } = testCase.expect;
           const state = Margin.sampleState(checks);
           const unmocked = Kin.kinUnmocked(testCase, sample.calls);

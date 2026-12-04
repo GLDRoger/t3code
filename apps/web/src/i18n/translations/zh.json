@@ -20841,6 +20841,8 @@
   ],
   "c406c37af4f11a8f": "此链接以 http:// 开头，将被拒绝。请用以 https:// 开头的地址打开 Avalon Flow，再创建链接。",
   "e56184b482c4f5d6": "将团队的邀请链接粘贴到「主机」字段中，配对码留空。",
+  "83eb2ec6e6b70faa": "Get a banner when a message arrives while this tab is in the background.",
+  "80fefb82a874d4c4": "Allow alerts",
   "08596bbe4247c667": "无法打开此邀请链接",
   "46738edd9b835bb2": "无法连接到你团队的 Avalon Flow。请检查网络连接后重试。如果仍然打不开，请向团队索要新的链接。",
   "d7c9745fb8394234": "加入失败。请重试；如果一直这样，请向团队索要新的链接。",

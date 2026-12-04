@@ -220,14 +220,14 @@ function fullCIReason(files, { name, ref, pullRequest, addedLabel }) {
   if (pullRequest.head.ref.startsWith("train/")) return "the head branch starts with train/";
   if (pullRequest.title.startsWith("chore(upstream)"))
     return "the pull request title starts with chore(upstream)";
-  // Git quotes unusual paths in the line-based diff; don't route on an ambiguous filename.
-  if (files === null || files.some((file) => file.startsWith('"')))
-    return "the changed paths could not be determined safely";
+  if (files === null) return "the changed paths could not be determined safely";
   if (files.some((file) => FULL_CI_PATHS.some((pattern) => pattern.test(file))))
     return "a dependency, CI, or migration file changed";
 }
 
-function decideCI(files, packages, event) {
+function decideCI(changedFiles, packages, event) {
+  // Git quotes unusual paths in the line-based diff; don't route on an ambiguous filename.
+  const files = changedFiles?.some((file) => file.startsWith('"')) ? null : changedFiles;
   const reason = fullCIReason(files, event);
   const full = reason !== undefined;
   const { affected, outputs } = decide(files, packages, full);
@@ -243,7 +243,6 @@ function decideCI(files, packages, event) {
     test_mobile: testMobile,
     rust: full || files.some((file) => RUST.test(file)),
     release_smoke: full || files.some((file) => RELEASE_SMOKE_INPUT.test(file)),
-    mobile_native: full || outputs.mobile_native,
   };
   const skipped = [
     [
@@ -260,7 +259,7 @@ function decideCI(files, packages, event) {
     [gates.release_smoke, "Release Smoke", "no release-smoke inputs changed"],
   ].flatMap(([run, job, why]) => (run ? [] : [`- ${job} skipped because ${why}.`]));
   const summary = full
-    ? `Full tier: ${reason}. Every job is required.`
+    ? `Full tier: ${reason}. Linux jobs are required. Native analysis follows the changed paths.`
     : ["Fast tier: this pull request runs only the affected jobs.", "", ...skipped].join("\n");
   return { affected, outputs: gates, summary };
 }

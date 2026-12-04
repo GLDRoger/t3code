@@ -69,7 +69,6 @@ import { billPhoto, scannedBillPdf } from "../../../scripts/kin-bill-cutter-benc
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../../config.ts";
-import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import * as AttachmentStore from "../chat/KinAttachmentStore.ts";
 import * as KinChatHub from "../chat/KinChatHub.ts";
@@ -85,6 +84,7 @@ import { SHARED_REFUSAL } from "../lead/Audience.ts";
 import { fullSessionRefusal } from "../lead/AgentSession.ts";
 import { billPhotoMode, FILE_LINE, KinTurnContent } from "../lead/turn/content.ts";
 import * as KinPersistence from "../persistence/KinPersistence.ts";
+import { makeMigratedSqliteLayer } from "../persistence/migratedSqlite.testkit.ts";
 import * as Bills from "./bills.ts";
 import type { BillBox } from "./billCutterProtocol.ts";
 import * as LeadBills from "./leadBills.ts";
@@ -145,7 +145,7 @@ const services = Layer.mergeAll(
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "kin-bills-" })),
   Layer.provideMerge(KinRefreshHub.layer),
   Layer.provideMerge(KinPersistence.layer),
-  Layer.provideMerge(Sqlite.layerMemory),
+  Layer.provideMerge(makeMigratedSqliteLayer()),
   Layer.provideMerge(NodeServices.layer),
   Layer.provideMerge(
     Layer.succeed(
