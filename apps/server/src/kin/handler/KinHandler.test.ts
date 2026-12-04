@@ -129,7 +129,7 @@ it.effect(
       const service = yield* TriggerService.KinTriggerService;
       yield* service.syncItem(reminder);
       yield* service.syncItem(task);
-      yield* TestClock.setTime(taskAt + 3 * HOUR_MS);
+      yield* TestClock.setTime(taskAt + 3 * HOUR_MS + MINUTE_MS);
       yield* wakeClock;
       yield* drain;
       yield* drain;
