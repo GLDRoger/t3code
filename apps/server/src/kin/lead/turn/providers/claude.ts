@@ -16,10 +16,11 @@ import {
 } from "../../../claudeConfinement.ts";
 import { cacheSessionsOf } from "../../../host/cacheSessions.ts";
 import { KinServer } from "../../../KinServer.ts";
-import { type KinSessionPlan, KinSessions } from "../session.ts";
+import { GITHUB_GUARD_UNAVAILABLE_MESSAGE, type KinSessionPlan, KinSessions } from "../session.ts";
 import * as SessionContext from "../sessionContext.ts";
 import { OWNER_FORK_THREAD_PREFIX } from "../../sessionAudience.ts";
 import { cachedOpeningPrompt } from "./claudeOpeningBlock.ts";
+import { shellOutsideRead, webHost } from "../shellOutsideRead.ts";
 import type { KinProvider } from "./provider.ts";
 
 const DRIVER = "claudeAgent";
@@ -313,13 +314,6 @@ const WEB_READS: ReadonlySet<string> = new Set([
   ...capabilities.webSearch,
   ...capabilities.webFetch,
 ]);
-/** The host of a page fetch's `url`; a search has none. */
-const hostOf = (input: unknown) => {
-  const url =
-    typeof input === "object" && input !== null ? (input as { url?: unknown }).url : undefined;
-  return typeof url === "string" && URL.canParse(url) ? new URL(url).hostname : undefined;
-};
-
 /**
  * The plan's decision as a PreToolUse hook. It runs in this process before Claude Code's
  * permission modes, so its deny holds under bypassPermissions too; `block` refuses the call if the
@@ -346,13 +340,27 @@ const decisionHook = (plan: KinSessionPlan): HookCallbackMatcher => ({
         const marked = await Effect.runPromise(plan.fileRead(file));
         return marked === undefined ? {} : refused(marked);
       }
-      if (!WEB_READS.has(input.tool_name)) return {};
-      // What it reads is outside text: the turn is marked before the result reaches the model.
-      const marked = await Effect.runPromise(plan.webRead(hostOf(input.tool_input)));
+      const toolInput = input.tool_input as { command?: unknown; url?: unknown } | undefined;
+      const shellRead =
+        (input.tool_name === "Monitor" ||
+          capabilities.shell.some((tool) => tool === input.tool_name)) &&
+        typeof toolInput?.command === "string"
+          ? shellOutsideRead(toolInput.command)
+          : undefined;
+      if (shellRead === undefined && !WEB_READS.has(input.tool_name)) return {};
+      const marked = await Effect.runPromise(
+        plan.webRead(shellRead?.host ?? webHost(toolInput?.url)),
+      );
       return marked === undefined ? {} : refused(marked);
     },
   ],
 });
+
+class ClaudeGitHubGuardUnavailable extends ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError {
+  override get message() {
+    return GITHUB_GUARD_UNAVAILABLE_MESSAGE;
+  }
+}
 
 const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunner, E, R>) =>
   Layer.effect(
@@ -376,15 +384,21 @@ const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunn
           const forkThread = input.threadId.startsWith(OWNER_FORK_THREAD_PREFIX);
           const disposable = forkThread ? context?.disposable(input.threadId) : undefined;
           const environment = yield* HostProcess.Environment;
-          const plan = yield* sessions.plan({
-            threadId: input.threadId,
-            cwd: input.options.cwd,
-            driver: DRIVER,
-            path: (input.options.env ?? environment).PATH,
-            // Claude Code turns its ToolSearch off for a model without tool_reference blocks and
-            // then lists every tool up front, so a deferred tool stays reachable on any model.
-            toolLookup: true,
-          });
+          const plan = yield* sessions
+            .plan({
+              threadId: input.threadId,
+              cwd: input.options.cwd,
+              driver: DRIVER,
+              path: (input.options.env ?? environment).PATH,
+              // Claude Code turns its ToolSearch off for a model without tool_reference blocks and
+              // then lists every tool up front, so a deferred tool stays reachable on any model.
+              toolLookup: true,
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) => new ClaudeGitHubGuardUnavailable({ method: "open", cause }),
+              ),
+            );
           if (forkThread && (disposable === undefined || plan?.seat !== "owner"))
             return yield* new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
               method: "open",
