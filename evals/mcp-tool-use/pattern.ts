@@ -174,3 +174,7 @@ export const casePattern = (pattern: string): RegExp => {
     .join("");
   return new RegExp(source, hoisted.join(""));
 };
+
+export const plainQuotes = (text: string) => text.replaceAll(/[‘’]/g, "'").replaceAll(/[“”]/g, '"');
+export const matchesPattern = (pattern: string, value: string) =>
+  casePattern(plainQuotes(pattern)).test(plainQuotes(value));
