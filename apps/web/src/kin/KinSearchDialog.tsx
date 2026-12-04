@@ -2,10 +2,11 @@ import { useKinViewerScope } from "./useKinOwnerLevel";
 import {
   KIN_SEARCH,
   kinSearchHint,
+  kinSearchHit,
   kinSearchPlaceholder,
   type KinSearchHitView,
 } from "@t3tools/client-runtime/kin/kinDocs";
-import { useId } from "react";
+import { useId, useRef, type KeyboardEvent } from "react";
 
 import {
   Dialog,
@@ -35,6 +36,27 @@ export function KinSearchDialog(
   const shell = useKinShell(props.environmentId);
   const placeholder = kinSearchPlaceholder(shell);
   const closedId = useId();
+  const resultsRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  // Enter in the box opens the first result; the arrows move focus through the result buttons,
+  // where Enter is the button's own click.
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.nativeEvent.isComposing) return;
+    const fromBox = event.target === inputRef.current;
+    const first = state.hits?.[0];
+    if (event.key === "Enter" && fromBox && first !== undefined && state.text.trim() !== "") {
+      event.preventDefault();
+      props.onOpen(kinSearchHit(first, shell));
+      return;
+    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    const rows = Array.from(resultsRef.current?.querySelectorAll("button") ?? []);
+    const at = rows.findIndex((row) => row === event.target);
+    if (!fromBox && at === -1) return;
+    event.preventDefault();
+    const next = event.key === "ArrowDown" ? Math.min(at + 1, rows.length - 1) : at - 1;
+    (next < 0 ? inputRef.current : rows[next])?.focus();
+  };
   return (
     <Dialog
       open
@@ -47,8 +69,9 @@ export function KinSearchDialog(
           <DialogTitle>{KIN_SEARCH.title}</DialogTitle>
         </DialogHeader>
         <DialogPanel>
-          <div className="flex min-h-64 flex-col gap-3">
+          <div className="flex min-h-64 flex-col gap-3" onKeyDown={onKeyDown}>
             <Input
+              ref={inputRef}
               type="search"
               autoFocus
               autoComplete="off"
@@ -64,13 +87,15 @@ export function KinSearchDialog(
             {state.text.trim() === "" ? (
               <KinWorkNotice {...kinSearchHint(scope, shell)} />
             ) : (
-              <KinSearchHits
-                state={state}
-                scope={scope}
-                shell={shell}
-                onRetry={search.retry}
-                onOpen={props.onOpen}
-              />
+              <div ref={resultsRef} className="contents">
+                <KinSearchHits
+                  state={state}
+                  scope={scope}
+                  shell={shell}
+                  onRetry={search.retry}
+                  onOpen={props.onOpen}
+                />
+              </div>
             )}
           </div>
         </DialogPanel>
