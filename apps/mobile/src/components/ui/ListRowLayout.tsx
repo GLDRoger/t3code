@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { Platform, useWindowDimensions, View } from "react-native";
 
+import { kinWholeWords } from "../../features/chats/components/kinTextGrows";
 import { cn } from "../../lib/cn";
 import { AppText } from "./AppText";
 import { SymbolView, type AppSymbolName } from "./AppSymbol";
@@ -42,11 +43,6 @@ export function ListRowLayout({
 }) {
   const { fontScale } = useWindowDimensions();
   const stackDetail = fontScale >= 1.5;
-  // One line per word: a word wider than the row shrinks to fit instead of splitting.
-  const wholeWords =
-    labelWholeWords === true && fontScale > 1
-      ? { numberOfLines: label.trim().split(/\s+/).length, adjustsFontSizeToFit: true }
-      : {};
   return (
     <View
       className={cn(
@@ -84,7 +80,7 @@ export function ListRowLayout({
                 ? "text-primary-text"
                 : "text-foreground"
           }
-          {...wholeWords}
+          {...kinWholeWords(label, labelWholeWords === true && fontScale > 1)}
         >
           {label}
         </AppText>
