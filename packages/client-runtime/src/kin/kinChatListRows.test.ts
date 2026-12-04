@@ -263,6 +263,31 @@ describe("kinChatListRows", () => {
     ).toBe("Agents are working.");
   });
 
+  it("says Paused, and shows no agent working, while every agent is paused", () => {
+    const closed = row("notices", {
+      messageId: "kin-no-lead:org:since:1",
+      author: { _tag: "system" },
+      kind: "system",
+      body: "No agent is running\n\nNobody is watching for you right now.",
+    });
+    const chief = row("chief", { body: "On it." }, { agentId: "lead", working: true });
+    const books = row("books", { body: "Done." }, { agentId: "books", working: true });
+    const paused = (agents: ReadonlyArray<string>, every: boolean) =>
+      kinChatListRows(
+        { rows: [closed, chief, books], waiting: [] } as unknown as KinInboxView,
+        directory,
+        { agents: new Set(agents), every },
+      );
+    const all = paused(["lead", "books"], true);
+    expect(all.find((item) => item.chat.chatId === "notices")?.preview).toBe("Paused");
+    expect(all.filter((item) => item.working)).toEqual([]);
+    const some = paused(["lead"], false);
+    expect(some.find((item) => item.chat.chatId === "notices")?.preview).toBe(
+      "Agents are working.",
+    );
+    expect(some.filter((item) => item.working).map((item) => item.chat.chatId)).toEqual(["books"]);
+  });
+
   it("names the author in a group, where more than one lead can write", () => {
     expect(list([row("group", { body: "On it." }, { kind: "team_group" })])[0]).toMatchObject({
       author: "Tech lead",

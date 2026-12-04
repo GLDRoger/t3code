@@ -1,6 +1,7 @@
-import type { KinOrgState } from "@t3tools/contracts";
+import type { KinLeadProfile, KinOrgState } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
+import { kinAgentGroups } from "./kinAgentRetire.ts";
 import { KIN_RETRY, kinFailure } from "./kinAnswers.ts";
 import { formatKinDeferralTime } from "./kinDeferralPresentation.ts";
 import { KIN_AGENTS_PAGE } from "./kinLeadPresentation.ts";
@@ -33,6 +34,20 @@ export const KIN_STOP = {
 } as const;
 
 export const KIN_STOP_REASON_MAX = 200;
+
+/** The active agents paused on their own pages, and whether that is every one of them. */
+export interface KinPausedAgents {
+  readonly agents: ReadonlySet<string>;
+  readonly every: boolean;
+}
+
+export function kinPausedAgents(leads: ReadonlyArray<KinLeadProfile>): KinPausedAgents {
+  const active = kinAgentGroups(leads).active;
+  const agents = new Set(
+    active.flatMap((lead) => (lead.paused === undefined ? [] : [lead.agentId])),
+  );
+  return { agents, every: active.length > 0 && agents.size === active.length };
+}
 
 export type KinStopBusy = "stop" | "resume" | null;
 
