@@ -1,18 +1,22 @@
 import { kinJoinReadProblem } from "@t3tools/client-runtime/kin/kinJoin";
 import { inspectKinJoinLink } from "@t3tools/shared/kinJoinLink";
 import { StackActions } from "@react-navigation/native";
+import type { GT } from "gt-react-native";
 
 import { m } from "../../i18n/messages";
 import { KIN_ONLY } from "../../lib/kinOnly";
+import { CONNECT_TO_TEAM } from "./kinOnlyCopy";
 
 /** What a Kin-only app changes on T3's add-environment screen; null in every other app. */
-export const kinOnly = KIN_ONLY
-  ? {
-      title: "Connect to your team",
-      action: "Connect",
-      footer: "The address and code come from the computer your Avalon Flow runs on.",
-    }
-  : null;
+export const kinOnlyConnectCopy = (gt: GT) =>
+  KIN_ONLY
+    ? {
+        title: CONNECT_TO_TEAM,
+        action: "Connect",
+        caption: gt`Scan the code the computer running your Avalon Flow shows`,
+        footer: "The address and code come from the computer your Avalon Flow runs on.",
+      }
+    : null;
 
 /**
  * Hands a teammate's join link to the join screen instead of spending it in the pairing form. That

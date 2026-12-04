@@ -1,5 +1,5 @@
-import { isHeicImageFile } from "@t3tools/shared/image";
-export { isHeicImageFile } from "@t3tools/shared/image";
+import { isHeicImageFile } from "@t3tools/shared/attachmentKind";
+export { isHeicImageFile } from "@t3tools/shared/attachmentKind";
 import {
   downscalableImageMimeType,
   fitImageAttachmentSize,

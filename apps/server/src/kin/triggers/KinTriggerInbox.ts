@@ -20,6 +20,7 @@ import {
   PersistenceSqlError,
   toPersistenceSqlError,
 } from "../../persistence/Errors.ts";
+import { DAY_MS } from "../durations.ts";
 import { scheduleTaskId } from "./kinSchedules.ts";
 
 const encodeFire = Schema.encodeEffect(Schema.fromJsonString(KinTriggerFired));
@@ -274,7 +275,7 @@ const make = Effect.gen(function* () {
       function* (now) {
         const at = yield* decodeMillis(now);
         const rows = yield* sql`
-        DELETE FROM kin_trigger_inbox WHERE consumed_at < ${at - 7 * 24 * 60 * 60 * 1000}
+        DELETE FROM kin_trigger_inbox WHERE consumed_at < ${at - 7 * DAY_MS}
         RETURNING fire_id
       `;
         return rows.length;

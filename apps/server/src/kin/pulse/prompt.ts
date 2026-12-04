@@ -16,6 +16,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { sentMail, type SentMail } from "../connections/Sending.ts";
+import { DAY_MS } from "../durations.ts";
 import { cappedText, encoded } from "../lead/quote.ts";
 import { tracked } from "../lead/tracked.ts";
 import { ownerLevelSql } from "../people/KinAccess.ts";
@@ -239,9 +240,6 @@ export const buildPulseSection = Effect.fn("KinLeadPrompt.pulse")(function* (inp
   };
 });
 
-/** How far back a hold's end still explains a fact told now. */
-const ENDED_WITHIN_MS = 60 * 24 * 60 * 60_000;
-
 /**
  * For facts a check-in tells for the first time since a hold on them ended: "set aside by Finance
  * on the owner's word on 2026-11-20 until 2026-12-17; that day came" (or "lifted by Meera on …").
@@ -256,7 +254,7 @@ const asideEnded = Effect.fn("KinLeadPrompt.asideEnded")(function* (
 ) {
   const lines = new Map<string, string>();
   if (facts.length === 0) return lines;
-  const holds = yield* endedHolds(orgId, now - ENDED_WITHIN_MS, now);
+  const holds = yield* endedHolds(orgId, now - 60 * DAY_MS, now);
   if (holds.length === 0) return lines;
   const sql = yield* SqlClient.SqlClient;
   const [agent] = yield* sql<{ owner: string }>`SELECT owner_person_id AS owner FROM kin_agents
