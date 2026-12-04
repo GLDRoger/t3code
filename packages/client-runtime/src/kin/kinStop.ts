@@ -35,8 +35,9 @@ export const KIN_STOP = {
 
 export const KIN_STOP_REASON_MAX = 200;
 
-/** The active agents paused on their own pages, and whether that is every one of them. */
+/** One company's active agents paused on their own pages, and whether that is every one of them. */
 export interface KinPausedAgents {
+  readonly orgId?: string | undefined;
   readonly agents: ReadonlySet<string>;
   readonly every: boolean;
 }
@@ -46,7 +47,11 @@ export function kinPausedAgents(leads: ReadonlyArray<KinLeadProfile>): KinPaused
   const agents = new Set(
     active.flatMap((lead) => (lead.paused === undefined ? [] : [lead.agentId])),
   );
-  return { agents, every: active.length > 0 && agents.size === active.length };
+  return {
+    orgId: leads[0]?.orgId,
+    agents,
+    every: active.length > 0 && agents.size === active.length,
+  };
 }
 
 export type KinStopBusy = "stop" | "resume" | null;

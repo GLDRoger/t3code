@@ -291,6 +291,15 @@ describe("kinChatListRows", () => {
       "books",
       "group",
     ]);
+    const elsewhere = kinChatListRows(
+      { rows: [closed, chief, books, group], waiting: [] } as unknown as KinInboxView,
+      directory,
+      { orgId: "another-company", agents: new Set(["lead", "books"]), every: true },
+    );
+    expect(elsewhere.find((item) => item.chat.chatId === "notices")?.preview).toBe(
+      "Agents are working.",
+    );
+    expect(elsewhere.filter((item) => item.working)).toHaveLength(3);
   });
 
   it("names the author in a group, where more than one lead can write", () => {

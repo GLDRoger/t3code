@@ -129,15 +129,17 @@ export function kinChatListRows(
     const view = kinChatRowView(row, directory);
     const retired = kinRetiredDirectAgentId(row.chat, directory.retiredAgents) !== null;
     const fresh = row.chat.lastMessage === null;
+    // A host can hold several companies: one company's pauses say nothing about another's chats.
+    const here = paused?.orgId === undefined || paused.orgId === row.chat.orgId ? paused : null;
     return {
       chat: row.chat,
       view,
       author: view.author === "You" || row.chat.kind !== "direct" ? view.author : null,
       // Nobody is there to say hello to.
       preview:
-        retired && fresh ? KIN_RETIRED_LABEL : previewOf(row.chat, view, inbox.waiting, paused),
+        retired && fresh ? KIN_RETIRED_LABEL : previewOf(row.chat, view, inbox.waiting, here),
       needsYou: row.fold === "needsYou",
-      working: workingIn(row.chat, paused),
+      working: workingIn(row.chat, here),
       fresh,
       retired,
       company: row.chat.teamId === KIN_COMPANY_CHAT_TEAM_ID,
