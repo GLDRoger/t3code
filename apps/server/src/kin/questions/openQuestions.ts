@@ -26,6 +26,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
 import * as NodeCrypto from "node:crypto";
 
+import { WEEK_MS as DISMISSAL_WINDOW_MS } from "../durations.ts";
 import { cutLine, quoteLine } from "../text.ts";
 import type { KinChatService } from "../chat/KinChatService.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
@@ -1061,8 +1062,6 @@ export const wokenByTheirWords = Effect.fn("KinQuestions.wokenByTheirWords")(fun
     LIMIT 1`;
   return woke.length > 0;
 });
-
-const DISMISSAL_WINDOW_MS = 7 * 86_400_000;
 
 const dismissedRepeat = Effect.fn("KinQuestions.dismissedRepeat")(function* (
   input: {

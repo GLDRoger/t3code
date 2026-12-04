@@ -146,6 +146,8 @@ import {
   undoneTurnText,
 } from "../questions/openQuestions.ts";
 import { askTurnText, inheritAskPrivacy, openAskLines } from "../questions/KinAsks.ts";
+/** A lead with no finished wake-up yet reads the last day's reactions. */
+import { DAY_MS as FEEDBACK_FIRST_WINDOW_MS } from "../durations.ts";
 import { approvedTurnText } from "../questions/sentUpDraft.ts";
 import { asksUndo, recentChanges, UNDO_RULE } from "./undoSection.ts";
 import { encoded, encodedCappedText, quote, quoteLines } from "./quote.ts";
@@ -4138,8 +4140,6 @@ const GITHUB_ACCOUNTS_SHOWN = 12;
 const REACTED_EXCERPT = 280;
 const FEEDBACK_EXCERPT = 80;
 const FEEDBACK_LIMIT = 10;
-/** A lead with no finished wake-up yet reads the last day's reactions. */
-const FEEDBACK_FIRST_WINDOW_MS = 24 * 60 * 60 * 1000;
 const REACTION_WITHDRAWN =
   "The earlier go-ahead no longer stands: stop what you started for it if you can (task_cancel for a task you delegated) and undo what is safely undoable. Then tell the owner in one line what you stopped and what had already happened.";
 const REACTION_NOW_YES = "It now means go ahead: do it as for a 👍 and say so in one line.";
