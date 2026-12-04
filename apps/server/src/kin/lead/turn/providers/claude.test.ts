@@ -1160,6 +1160,8 @@ it.effect(
         ["curl localhost:3000/health https://example.com/a", "example.com"],
         ["pwd && /usr/bin/wget 'https://example.com/a' -O /tmp/fixture", "example.com"],
         ["git clone https://example.com/group/repo.git", "example.com"],
+        ["git pull https://example.com/group/repo.git", "example.com"],
+        ["git ls-remote git@example.com:group/repo.git", "example.com"],
         ["for u in a; do curl https://example.com/$u; done", "example.com"],
         ["if true; then curl https://example.com/a; else pwd; fi", "example.com"],
         ["if false; then pwd; elif curl https://example.com/a; then pwd; fi", "example.com"],
@@ -1240,6 +1242,9 @@ it.effect(
       }
       for (const command of [
         "git fetch origin",
+        "git pull origin",
+        "git submodule update",
+        "git submodule update -- --remote",
         "git clone ../repo",
         "npm fetch",
         "echo curl",
@@ -1259,6 +1264,7 @@ it.effect(
       }
       for (const [command, outside] of [
         ["curl localhost:3000/health", false],
+        ["git submodule update --remote", true],
         ["curl -fsS http://127.4.3.2:8080/", false],
         ["curl --url=http://[::1]:3000/a http://0.0.0.0/a https://fixture.localhost/a", false],
         ["curl -H 'Accept: text/plain' -o /tmp/test http://localhost/a", false],

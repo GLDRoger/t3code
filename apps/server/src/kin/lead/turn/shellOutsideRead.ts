@@ -366,7 +366,17 @@ function readFrom(words: ReadonlyArray<string>, nested: number) {
       ? 2
       : 1;
   }
-  if (args[subcommand] !== "clone" && args[subcommand] !== "fetch") return;
+  const sub = args[subcommand];
+  if (sub === "submodule") {
+    const rest = args.slice(subcommand + 1);
+    const separator = rest.indexOf("--");
+    const options = separator === -1 ? rest : rest.slice(0, separator);
+    return options.find((word) => !word.startsWith("-")) === "update" &&
+      options.includes("--remote")
+      ? { host: undefined }
+      : undefined;
+  }
+  if (sub !== "clone" && sub !== "fetch" && sub !== "pull" && sub !== "ls-remote") return;
   // A configured remote name is not evidence of fetching a new repository.
   const host = args
     .slice(subcommand + 1)
