@@ -308,6 +308,7 @@ export function KinMessageRow(props: {
             attachments={attachments}
             previewKey={props.previewKey}
             clientMessageId={message.clientMessageId}
+            own={row.own}
           />
         </div>
       )}
@@ -955,6 +956,7 @@ export function KinPendingRow(props: {
             previewKey={props.previewKey}
             clientMessageId={entry.clientMessageId}
             unposted
+            own
           />
         </div>
       )}

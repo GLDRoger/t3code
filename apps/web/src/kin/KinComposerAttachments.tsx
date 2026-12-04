@@ -40,6 +40,7 @@ import {
   useComposerThreadDraft,
 } from "../composerDraftStore";
 import { useTheme } from "../hooks/useTheme";
+import { KIN_PREPARING_IMAGES } from "./KinComposerNotice";
 import {
   awaitAttachmentUploads,
   getUploadedAttachments,
@@ -406,7 +407,7 @@ export function useKinComposerAttachments(input: {
     /** Why the last pick was turned away; the rest of the draft can still go. */
     refusal: error,
     /** Why the draft cannot go as it stands. */
-    blockReason: blockReason ?? (preparing.length > 0 ? "Preparing images" : null),
+    blockReason: blockReason ?? (preparing.length > 0 ? KIN_PREPARING_IMAGES : null),
     canAttach: canPost && config !== null,
     maxFileBytes,
     stagingLimit,

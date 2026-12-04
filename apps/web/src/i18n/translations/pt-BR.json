@@ -22340,5 +22340,7 @@
   "c406c37af4f11a8f": "Este link será recusado porque começa com http://. Abra o Avalon Flow em um endereço que comece com https:// e crie o link lá.",
   "e56184b482c4f5d6": "Cole o link de convite da equipe no campo Host e deixe o código de pareamento em branco.",
   "08596bbe4247c667": "Não é possível abrir este link de convite",
+  "46738edd9b835bb2": "Não foi possível acessar o Avalon Flow da sua equipe. Verifique sua conexão e tente novamente. Se ainda não abrir, peça um novo link à sua equipe.",
+  "d7c9745fb8394234": "Não foi possível entrar. Tente novamente ou peça um novo link à sua equipe se isso continuar acontecendo.",
   "3ba70ed9c790993c": "Este link está incompleto ou foi alterado. Abra o link completo que sua equipe enviou ou peça um novo."
 }

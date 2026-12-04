@@ -1,25 +1,26 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { acceptKinInvite, kinInviteOutcome } from "./kinInviteAccept";
+import { acceptKinInvite, kinInviteMayRetry, kinInviteOutcome } from "./kinInviteAccept";
 
 describe("kinInviteOutcome", () => {
   it.each([
-    [204, "joined"],
-    [400, "spent"],
-    [409, "limit"],
+    [204, "joined", false],
+    [400, "spent", false],
+    [409, "limit", false],
     // The host never read the link: wrong origin, wrong body, or an older host without the route.
-    [403, "failed"],
-    [404, "failed"],
-    [415, "failed"],
-    [429, "failed"],
+    [403, "failed", true],
+    [404, "failed", true],
+    [415, "failed", true],
+    [429, "failed", true],
     // A proxy may answer these after the host spent the link, so they promise nothing about it.
-    [500, "unreachable"],
-    [502, "unreachable"],
-    [503, "unreachable"],
-    [504, "unreachable"],
-    [null, "unreachable"],
-  ] as const)("reads %s as %s", (status, outcome) => {
+    [500, "unreachable", true],
+    [502, "unreachable", true],
+    [503, "unreachable", true],
+    [504, "unreachable", true],
+    [null, "unreachable", true],
+  ] as const)("reads %s as %s, offering Try again: %s", (status, outcome, retry) => {
     expect(kinInviteOutcome(status)).toBe(outcome);
+    expect(kinInviteMayRetry(outcome)).toBe(retry);
   });
 });
 
