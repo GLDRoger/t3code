@@ -44,7 +44,7 @@ import {
   unlockNotificationAudio,
 } from "../threadNotifications";
 import { hasDesktopWindowChrome } from "./kinDesktopWindow";
-import { KinPageLine } from "./KinPageLine";
+import { focusAfterPageLine, KinPageLine } from "./KinPageLine";
 import { KIN_PLACE_PATH, kinRecordPlace } from "./kinPlaces";
 import { KinSettingsChoice } from "./settings/KinSettingsControls";
 import {
@@ -256,26 +256,41 @@ export function KinAlertNotice() {
     })
   )
     return null;
-  const allow = async () => {
+  const allow = async (pressed: HTMLElement) => {
+    const keyboard = pressed.matches(":focus-visible");
     if (hasNotificationSound(mode)) unlockNotificationAudio();
     setAsking(true);
     await requestKinNotificationPermission();
     setAsking(false);
+    // Only a choice hides the line; a prompt closed without one leaves it, and focus, in place.
+    if (keyboard && readNotificationPermission() !== "default") focusAfterPageLine(pressed);
+  };
+  const dismiss = (pressed: HTMLElement) => {
+    setDismissed(true);
+    if (pressed.matches(":focus-visible")) focusAfterPageLine(pressed);
   };
   return (
     <KinPageLine>
       {m(KIN_ALERT_NOTICE.line)}{" "}
-      <Button size="xs" variant="link" disabled={asking} onClick={() => void allow()}>
-        {m(KIN_ALERT_NOTICE.allow)}
-      </Button>{" "}
-      <Button
-        size="icon-micro"
-        variant="ghost"
-        aria-label={m(KIN_ALERT_NOTICE.dismiss)}
-        onClick={() => setDismissed(true)}
-      >
-        <XIcon aria-hidden />
-      </Button>
+      {/* One box, so the × centres on Allow alerts instead of sitting on the text baseline. */}
+      <span className="inline-flex items-center gap-1">
+        <Button
+          size="xs"
+          variant="link"
+          disabled={asking}
+          onClick={(event) => void allow(event.currentTarget)}
+        >
+          {m(KIN_ALERT_NOTICE.allow)}
+        </Button>
+        <Button
+          size="icon-micro"
+          variant="ghost"
+          aria-label={m(KIN_ALERT_NOTICE.dismiss)}
+          onClick={(event) => dismiss(event.currentTarget)}
+        >
+          <XIcon aria-hidden />
+        </Button>
+      </span>
     </KinPageLine>
   );
 }
