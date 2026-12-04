@@ -15,6 +15,7 @@ import {
   type KinChatListRow,
   kinRoomLine,
   KIN_CHATS_EMPTY,
+  KIN_CHATS_PIN,
 } from "@t3tools/client-runtime/kin/kinChatListRows";
 import {
   KIN_WAITING_TITLE,
@@ -51,7 +52,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import { Link, useParams } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 import { BellOffIcon, ChevronDownIcon, ChevronRightIcon, BotIcon, PinIcon } from "lucide-react";
-import { useState } from "react";
+import { type MouseEvent as ReactMouseEvent, useState } from "react";
 
 import { Alert, AlertDescription } from "../components/ui/alert";
 import { Badge } from "../components/ui/badge";
@@ -60,7 +61,10 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../components/
 import { useSidebar } from "../components/ui/sidebar";
 import { Skeleton } from "../components/ui/skeleton";
 import { toastManager } from "../components/ui/toast";
+import { contextMenuSourceOf } from "../contextMenuSource";
 import { useLocalStorage } from "../hooks/useLocalStorage";
+import { readLocalApi } from "../localApi";
+import { useAtomCommand } from "../state/use-atom-command";
 import { cn } from "../lib/utils";
 import { useKinPageVisible } from "./KinSinceLookedLine";
 import { ApproveOnPhone } from "./ApproveOnPhone";
@@ -282,7 +286,7 @@ function KinFoldedChats(props: {
       me={props.me}
       environmentId={props.environmentId}
       active={row.chat.chatId === props.openChatId}
-      pinned={!fold.fixed.has(row.chat.chatId) && row.pinnedAt !== null}
+      {...(fold.fixed.has(row.chat.chatId) ? {} : { pinned: row.pinnedAt !== null })}
       now={props.now}
       onOpen={props.onOpen}
     />
@@ -514,7 +518,7 @@ function KinChatListItem(props: {
   readonly me?: ReadonlySet<string>;
   readonly environmentId: EnvironmentId;
   readonly active: boolean;
-  /** Pinned to the top by this person; the rows always on top show no pin. */
+  /** Pinned to the top by this person; absent on rows that can't be pinned (always on top). */
   readonly pinned?: boolean;
   readonly now: Date;
   readonly onOpen: () => void;
@@ -528,11 +532,39 @@ function KinChatListItem(props: {
     environmentId: props.environmentId,
     chatId: chat.chatId,
   });
+  const canPin = useAtomValue(kinClient.pin.permissionAtom(props.environmentId));
+  const runPin = useAtomCommand(kinClient.pin, KIN_CHATS_PIN.failed);
+  const { pinned } = props;
+  const api = readLocalApi();
+  const togglePin = async (current: boolean, at: ReactMouseEvent) => {
+    const clicked = await api?.contextMenu.show(
+      [
+        current
+          ? { id: "unpin" as const, label: KIN_CHATS_PIN.unpin, icon: "pin-off" }
+          : { id: "pin" as const, label: KIN_CHATS_PIN.pin, icon: "pin" },
+      ],
+      { x: at.clientX, y: at.clientY },
+      contextMenuSourceOf(at),
+    );
+    if (clicked === undefined || clicked === null) return;
+    await runPin({
+      environmentId: props.environmentId,
+      input: { chatId: chat.chatId, pinned: clicked === "pin" },
+    });
+  };
+  const openPinMenu =
+    !canPin || pinned === undefined || api === undefined
+      ? undefined
+      : (event: ReactMouseEvent) => {
+          event.preventDefault();
+          void togglePin(pinned, event);
+        };
   return (
     <li>
       <Link
         to="/kin/$environmentId/$orgId/$chatId"
         params={{ environmentId: props.environmentId, orgId: chat.orgId, chatId: chat.chatId }}
+        onContextMenu={openPinMenu}
         aria-label={
           waiting === null
             ? kinChatListRowLabel(row, time)
