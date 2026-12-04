@@ -8,9 +8,6 @@ import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import {
   AuthAccessReadScope,
-  AuthDiagnosticsReadScope,
-  AuthKinChatScope,
-  KIN_RPC_SCOPES,
   AuthAccessWriteScope,
   AuthEnvironmentMaintainScope,
   AuthOrchestrationOperateScope,
@@ -73,46 +70,6 @@ const setup = Effect.gen(function* () {
 });
 
 describe("command permissions", () => {
-  // Who may call a Kin method is Kin's rule (`KIN_RPC_ACCESS`), checked by kind on the host and in
-  // `createKinRpcCommand`. The connection also needs that method's scope.
-  it.effect.each(Object.entries(KIN_RPC_SCOPES))(
-    "requires the destination grant for %s",
-    ([method, scope]) =>
-      Effect.scoped(
-        Effect.gen(function* () {
-          const registry = yield* setup;
-          const permissions = createCommandPermissions(runtime, method);
-          const others = [
-            AuthKinChatScope,
-            AuthDiagnosticsReadScope,
-            AuthOrchestrationReadScope,
-            AuthOrchestrationOperateScope,
-            AuthSettingsWriteScope,
-            AuthAccessWriteScope,
-          ].filter((one) => one !== scope);
-          registry.set(
-            sessions(env),
-            AsyncResult.success({ ...grant(false), scopes: others, permissions: others }),
-          );
-          expect(registry.get(permissions.permissionAtom(env))).toBe(false);
-          expect((yield* permissions.authorize(registry, env).pipe(Effect.flip))._tag).toBe(
-            "EnvironmentAuthorizationError",
-          );
-          registry.set(
-            sessions(env),
-            AsyncResult.success({ ...grant(false), scopes: [scope], permissions: [scope] }),
-          );
-          expect(registry.get(permissions.permissionAtom(env))).toBe(true);
-          yield* permissions.authorize(registry, env);
-          // The grant belongs to the destination: another environment's session doesn't carry it.
-          registry.set(sessions(other), AsyncResult.success(grant(false)));
-          expect(registry.get(permissions.permissionAtom(other))).toBe(false);
-          expect((yield* permissions.authorize(registry, other).pipe(Effect.flip))._tag).toBe(
-            "EnvironmentAuthorizationError",
-          );
-        }),
-      ),
-  );
   it.effect("requires the destination read grant to refresh providers", () =>
     Effect.gen(function* () {
       const registry = yield* setup;

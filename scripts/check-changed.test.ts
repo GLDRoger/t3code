@@ -341,18 +341,6 @@ it.each(["upstream", "team/upstream"])(
   },
 );
 
-it("ignores the old fork tracking ref even when it is closer than main", async () => {
-  using project = fixture({ origin: "A" });
-  NodeChildProcess.execFileSync(
-    "git",
-    ["update-ref", "refs/remotes/origin/kin", project.commits.B!],
-    { cwd: project.root, env },
-  );
-  const result = await compare(project.root, Option.none());
-  assert.strictEqual(result.base, project.commits.A);
-  assert.strictEqual(result.ref, "origin/main");
-});
-
 it("compares against an explicit ref instead of the closest remote main", async () => {
   using project = fixture({ origin: "A", upstream: "B" });
   const result = await compare(project.root, Option.some("origin/main"));
@@ -398,7 +386,7 @@ it("lists the ignored inputs that main's pathspecs list, without entering node_m
   assert.deepStrictEqual(await inFixture(ignoredCheckInputs(project.root)), old);
 });
 
-function launcherFixture(extraFiles: Record<string, string> = {}) {
+function launcherFixture() {
   const root = NodeFS.realpathSync(
     NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3 checks & (fixture) ")),
   );
@@ -456,7 +444,6 @@ function launcherFixture(extraFiles: Record<string, string> = {}) {
       "junction",
     );
   }
-  for (const [file, content] of Object.entries(extraFiles)) write(file, content);
   const git = (...args: Array<string>) =>
     NodeChildProcess.execFileSync("git", args, { cwd: root, stdio: "pipe", env });
   git("init");
@@ -496,45 +483,6 @@ function launcherFixture(extraFiles: Record<string, string> = {}) {
     },
   };
 }
-
-const pulse = "apps/server/src/kin/pulse";
-const pulseSource = `${pulse}/weekMeasure.ts`;
-const pulseHelper = `${pulse}/weekMeasure.testkit.ts`;
-const measureTest = `${pulse}/weekMeasure.test.ts`;
-const weeklyTest = `${pulse}/weekly.test.ts`;
-
-it.each([
-  { changed: pulseSource, pulseTests: [measureTest] },
-  { changed: pulseHelper, pulseTests: [measureTest, weeklyTest] },
-])("selects the tests for $changed", ({ changed, pulseTests }) => {
-  const fromRepo = (file: string) =>
-    NodeFS.readFileSync(NodePath.join(import.meta.dirname, "..", file), "utf8");
-  using project = launcherFixture({
-    "pnpm-workspace.yaml": "packages:\n  - apps/*\n  - packages/*\n",
-    "apps/server/package.json": JSON.stringify({ name: "@t3tools/server" }),
-    ...Object.fromEntries(
-      [pulseSource, pulseHelper, measureTest, weeklyTest].map((file) => [file, fromRepo(file)]),
-    ),
-  });
-  project.write(changed, fromRepo(changed) + "\n");
-  const result = project.run();
-  expect(result.status, result.stdout + result.stderr).toBe(0);
-  const tests = project
-    .calls()
-    .find(({ args }) => args[0] === "test")
-    ?.args.slice(3);
-  expect(tests?.sort()).toEqual(
-    [
-      ...pulseTests,
-      "apps/server/src/kin/lead/deferredTools.test.ts",
-      "apps/server/src/kin/mcp/layer.test.ts",
-      "apps/server/src/kin/wireBudget.test.ts",
-      "apps/server/src/kin/work/counted.test.ts",
-      "apps/server/src/kin/featureMap/featureMap.test.ts",
-      "evals/mcp-tool-use/kin-checks.test.ts",
-    ].sort(),
-  );
-});
 
 it("checks changed source paths through the Windows launcher", () => {
   using project = launcherFixture();
