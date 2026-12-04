@@ -13,6 +13,7 @@ import {
   kinConnectionDraft,
   kinConnectionDraftTyped,
   kinConnectionProvider,
+  kinConnectionAttentionRank,
   kinConnectionStatus,
   kinHeldSince,
   kinIsMailConnection,
@@ -167,11 +168,6 @@ function rowStatus(status: KinConnectionStatus) {
     </KinSettingsStatus>
   );
 }
-
-const needsLook = (connection: KinConnection) => {
-  const tone = kinConnectionStatus(connection).tone;
-  return tone === "error" || tone === "attention" ? 0 : 1;
-};
 
 function ConnectionsBody(
   props: Target & {
@@ -481,7 +477,11 @@ function ConnectionsBody(
             <KinSettingsEmpty>{MAIL.otherServicesEmpty}</KinSettingsEmpty>
           ) : (
             others
-              .toSorted((a, b) => needsLook(a) - needsLook(b) || a.label.localeCompare(b.label))
+              .toSorted(
+                (a, b) =>
+                  kinConnectionAttentionRank(a) - kinConnectionAttentionRank(b) ||
+                  a.label.localeCompare(b.label),
+              )
               .map((connection) =>
                 openRow(connection, connection.label, kinConnectionProvider(connection)),
               )
