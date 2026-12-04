@@ -25,6 +25,7 @@ import { useState } from "react";
 
 import { Button } from "../components/ui/button";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../components/ui/menu";
+import { appAtomRegistry } from "../rpc/atomRegistry";
 import { KinAvatar } from "./KinAvatar";
 import { KinConfirm } from "./KinConfirm";
 import { kinClient } from "./kinClient";
