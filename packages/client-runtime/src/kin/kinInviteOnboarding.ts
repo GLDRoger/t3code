@@ -81,6 +81,13 @@ function inviteTarget(pairingUrl: string | undefined) {
       route: Pick<BearerConnectionRegistration, "target" | "profile">,
       label?: string,
     ) {
+      // Never fall back to React Native's fetch: it would follow a redirect with the secret.
+      if (inviteFetch === undefined && globalThis.navigator?.product === "ReactNative") {
+        return yield* new ConnectionBlockedError({
+          reason: "configuration",
+          ...translatableDetail(msg("The pairing details are invalid.")),
+        });
+      }
       const { accessToken } = yield* executeEnvironmentHttpRequest(
         requestUrl,
         10_000,
