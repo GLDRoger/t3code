@@ -1,10 +1,8 @@
-import { KIN_WORK_COPY } from "@t3tools/client-runtime/kin/kinWorkChanges";
+import { KIN_UNDO_MS, KIN_WORK_COPY } from "@t3tools/client-runtime/kin/kinWorkChanges";
 import { useEffect } from "react";
 import { View } from "react-native";
 
 import { Toast } from "../../../components/ui/Toast";
-
-const UNDO_MS = 8_000;
 
 /**
  * A change with a way back, such as Mark done or a new due date: its Undo, for eight seconds.
@@ -19,7 +17,7 @@ export function KinTasksUndoToast(props: {
   const { onDismiss, onUndo } = props;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the Undo stays eight seconds, then the change only lives in the task's Activity
   useEffect(() => {
-    const timer = setTimeout(onDismiss, UNDO_MS);
+    const timer = setTimeout(onDismiss, KIN_UNDO_MS);
     return () => clearTimeout(timer);
   }, [onDismiss]);
   const toast = (
