@@ -463,8 +463,10 @@ export const kinContactDraftCheck = (
   saved?: KinContactDraft,
 ): string | null => {
   if (draft.name.trim() === "") return "Give them a name.";
-  const savedEmails = new Set((saved?.emails ?? []).map((one) => one.trim()));
-  const refused = keptEmails(draft.emails).find((one) => !savedEmails.has(one) && !kinEmailOk(one));
+  const savedEmails = new Set((saved?.emails ?? []).map((one) => one.trim().toLowerCase()));
+  const refused = keptEmails(draft.emails).find(
+    (one) => !savedEmails.has(one.toLowerCase()) && !kinEmailOk(one),
+  );
   if (refused !== undefined)
     return /[,;]/.test(refused) && kinContactDetailCanAdd(draft.emails)
       ? `${KIN_CONTACT_EMAIL_ERROR} ${KIN_WORK_FORM_COPY.contact.secondEmail}`

@@ -564,6 +564,7 @@ describe("kinContactDraftCheck", () => {
   it("lets an old email or phone stay as saved, and checks it once retyped", () => {
     const saved = { ...contact, emails: ["front desk"], phones: ["ask Mira"] };
     expect(kinContactDraftCheck({ ...saved, name: "Ravi Rao" }, saved)).toBeNull();
+    expect(kinContactDraftCheck({ ...saved, emails: ["Front Desk"] }, saved)).toBeNull();
     expect(
       kinContactDraftCheck({ ...saved, emails: ["ravi@example.com", "front desk"] }, saved),
     ).toBeNull();
