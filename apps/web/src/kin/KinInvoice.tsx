@@ -1010,7 +1010,7 @@ export function KinInvoiceDocuments(props: {
   );
 }
 
-/** A doc's made file, such as an invoice's PDF: open it in a tab or keep a copy. */
+/** A doc's made file, such as an invoice's PDF: keep a copy, or open a picture or video in a tab. */
 export function KinDocFileCard(props: {
   readonly environmentId: EnvironmentId;
   readonly file: KinDocFile;
@@ -1025,6 +1025,8 @@ export function KinDocFileCard(props: {
     },
   ]);
   const href = url ?? null;
+  // The host serves only pictures and videos for a browser to show; any other file downloads.
+  const shows = file.mimeType.startsWith("image/") || file.mimeType.startsWith("video/");
   const row = (
     <div className="flex flex-wrap items-center gap-3 rounded-lg border border-border p-3">
       <FileTextIcon aria-hidden className="size-5 shrink-0 text-muted-foreground" />
@@ -1033,18 +1035,20 @@ export function KinDocFileCard(props: {
         <span className="text-xs text-muted-foreground tabular-nums">{kinDocFileLine(file)}</span>
       </span>
       <span className="flex gap-2">
+        {shows ? (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={href === null}
+            render={href === null ? undefined : <a href={href} target="_blank" rel="noreferrer" />}
+          >
+            <ExternalLinkIcon />
+            Open
+          </Button>
+        ) : null}
         <Button
           size="sm"
-          variant="outline"
-          disabled={href === null}
-          render={href === null ? undefined : <a href={href} target="_blank" rel="noreferrer" />}
-        >
-          <ExternalLinkIcon />
-          Open
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
+          variant={shows ? "ghost" : "outline"}
           disabled={href === null}
           render={href === null ? undefined : <a href={href} download={file.name} />}
         >
