@@ -150,29 +150,33 @@ describe("redeeming a teammate's invite while connecting", () => {
     }).pipe(Effect.ensuring(Effect.sync(() => Object.assign(URL, { canParse }))));
   });
 
-  it.effect("refuses to replace a saved environment before redeeming the invite", () => {
-    const calls: Array<{ readonly url: string; readonly init: RequestInit }> = [];
-    return Effect.gen(function* () {
-      const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-      const onboarding = yield* Onboarding.ConnectionOnboarding;
-      yield* registry.start;
-      const before = yield* SubscriptionRef.get(registry.entries);
-      expect(before.has(environmentId)).toBe(true);
+  it.effect(
+    "refuses to reactivate a switched-off saved environment before redeeming the invite",
+    () => {
+      const calls: Array<{ readonly url: string; readonly init: RequestInit }> = [];
+      return Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const onboarding = yield* Onboarding.ConnectionOnboarding;
+        yield* registry.start;
+        yield* registry.setEnabled(environmentId, false);
+        const before = yield* SubscriptionRef.get(registry.entries);
+        expect(before.get(environmentId)).toMatchObject({ target: savedTarget, enabled: false });
 
-      const error = yield* onboarding
-        .registerPairing({ pairingUrl: INVITE_LINK, newEnvironmentOnly: true })
-        .pipe(Effect.flip);
+        const error = yield* onboarding
+          .registerPairing({ pairingUrl: INVITE_LINK, newEnvironmentOnly: true })
+          .pipe(Effect.flip);
 
-      expect(error).toMatchObject({ _tag: "ConnectionBlockedError", reason: "configuration" });
-      expect(error.message).toContain(
-        "Remove it in Settings → Environments to join with this link.",
-      );
-      expect(yield* SubscriptionRef.get(registry.entries)).toEqual(before);
-      expect(calls.map((call) => call.url)).toEqual([
-        "https://remote.example.test/.well-known/t3/environment",
-      ]);
-    }).pipe(Effect.provide(layerInviteOnboarding(calls, [savedTarget])));
-  });
+        expect(error).toMatchObject({ _tag: "ConnectionBlockedError", reason: "configuration" });
+        expect(error.message).toContain(
+          "Remove it in Settings → Environments to join with this link.",
+        );
+        expect(yield* SubscriptionRef.get(registry.entries)).toEqual(before);
+        expect(calls.map((call) => call.url)).toEqual([
+          "https://remote.example.test/.well-known/t3/environment",
+        ]);
+      }).pipe(Effect.provide(layerInviteOnboarding(calls, [savedTarget])));
+    },
+  );
 });
 
 describe("mapKinInviteError", () => {
