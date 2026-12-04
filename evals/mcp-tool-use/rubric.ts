@@ -1,4 +1,19 @@
 import * as Schema from "effect/Schema";
+import { fillKinRules, isKinCase, kinJudgedCall } from "./kin.ts";
+import type { McpToolUseCase, SampleRun } from "./run.ts";
+
+export const rubricTurn = (
+  testCase: McpToolUseCase,
+  sample: SampleRun,
+  valueText: (value: unknown) => string,
+) => ({
+  text: sample.deliveredText ?? sample.text,
+  calls: sample.calls.map((call) =>
+    isKinCase(testCase)
+      ? kinJudgedCall(call)
+      : `${call.tool} ${valueText(call.input).slice(0, 600)}`,
+  ),
+});
 
 /**
  * A judgement no regex can make, such as "does this read like the character", asked of a judge
@@ -27,7 +42,7 @@ export const rubricRequest = (
     {
       role: "user",
       content: [
-        ...(rubric.context === undefined ? [] : [`Context:\n${rubric.context}`]),
+        ...(rubric.context === undefined ? [] : [`Context:\n${fillKinRules(rubric.context)}`]),
         `The reply:\n<reply>\n${turn.text}\n</reply>`,
         `Tool calls it made:\n${turn.calls.length === 0 ? "(none)" : turn.calls.join("\n")}`,
         `Questions, in order:\n${rubric.checks.map((check, index) => `${index + 1}. ${check}`).join("\n")}`,

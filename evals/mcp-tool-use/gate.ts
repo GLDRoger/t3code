@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFS from "node:fs";
 import * as Schema from "effect/Schema";
 import { KIN_LAYOUTS, KIN_PLACEMENTS } from "./kin-session-wire.ts";
 import { kinRunPlacement } from "./kin.ts";
@@ -250,3 +252,22 @@ export const report = (result: ReturnType<typeof compare>) => {
     ),
   ].join("\n");
 };
+
+/** Files beside the runner that neither run samples nor grade them. */
+export const NOT_GRADER: ReadonlySet<string> = new Set([
+  "gate.ts",
+  "compare.ts",
+  "regrade.ts",
+  "trim-capture.ts",
+  "estimate.ts",
+  "kin-checks.ts",
+]);
+export const graderSourcesForRun = () =>
+  NodeFS.readdirSync(import.meta.dirname)
+    .filter(
+      (name) =>
+        (name.endsWith(".ts") && !name.endsWith(".test.ts") && !NOT_GRADER.has(name)) ||
+        name.endsWith(".txt"),
+    )
+    .toSorted()
+    .map((name) => NodeFS.readFileSync(new URL(name, import.meta.url), "utf8"));

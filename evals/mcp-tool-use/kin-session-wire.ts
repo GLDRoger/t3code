@@ -1,5 +1,9 @@
-import type { ServerSettings } from "@t3tools/contracts";
+import { ProviderInstanceId, type ServerSettings } from "@t3tools/contracts";
+import { compileClaudeModelSelection } from "../../apps/server/src/claudeModelOptions.ts";
+import { CLAUDE_PROVIDER } from "../../apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -9,8 +13,19 @@ import {
   TURN_DIVIDER,
   withSessionChanges,
 } from "../../apps/server/src/kin/lead/LeadPrompt.ts";
-import { fillKinRules, hasKinSessionLayout, kinOwnerDay, kinSessionSplit } from "./kin.ts";
-import type { ApiMessage, McpToolUseCase } from "./run.ts";
+import {
+  fillKinRules,
+  hasKinSessionLayout,
+  kinOwnerDay,
+  kinSessionSplit,
+  kinTurnBlocks,
+  text,
+  type KinTurnFiles,
+} from "./kin.ts";
+import { kinSeatOf } from "./kin-seat.ts";
+import type { ApiMessage, Arm, Base, Block, McpToolUseCase, Sample } from "./run.ts";
+
+const reminder = (value: string) => text(`<system-reminder>\n${value}\n</system-reminder>`);
 
 export const KIN_SESSION_BETAS =
   "advanced-tool-use-2025-11-20,per-turn-control-2026-07-01,extended-cache-ttl-2025-04-11";
@@ -116,19 +131,6 @@ export const kinSessionWireMessages = (messages: ReadonlyArray<ApiMessage>) =>
 
 type Carry = NonNullable<McpToolUseCase["setup"]["carry"]>;
 type Call = NonNullable<Carry["earlier"][number]["toolCalls"]>[number];
-
-export const loadKinCarry = Effect.fn("evaluateMcpToolUse.loadKinCarry")(function* <E, R>(
-  testCase: McpToolUseCase,
-  loadCalls: (calls?: ReadonlyArray<Call>) => Effect.Effect<ReadonlyArray<Call>, E, R>,
-) {
-  checkCarry(testCase);
-  const { carry } = testCase.setup;
-  if (carry === undefined) return undefined;
-  const earlier = yield* Effect.forEach(carry.earlier, (turn) =>
-    loadCalls(turn.toolCalls).pipe(Effect.map((toolCalls) => ({ ...turn, toolCalls }))),
-  );
-  return { ...carry, earlier };
-});
 
 const recentLines = (section: string | undefined) => section?.split("\n").slice(3, -1) ?? [];
 const recentLine = (line: string) => {
@@ -266,3 +268,85 @@ export const kinSessionReplay = (
         : kinSessionStartText(leadingInstructions),
   };
 };
+
+export const replayKinWakes = (
+  { base, testCase }: Sample,
+  session: ReturnType<typeof kinSessionReplay>,
+  appServer: boolean,
+  push: (role: ApiMessage["role"], ...blocks: ReadonlyArray<Block>) => void,
+  replayCalls: (calls: ReadonlyArray<Call> | undefined) => void,
+) => {
+  let firstWake = true;
+  // The CLI's per-turn system position does not replay across all Messages routes. Keep its
+  // context beside the same user content instead; the tail mark still follows the context.
+  const pushContext = (context: string) => {
+    if (session?.summary !== undefined) push("user", reminder(context));
+    else push("system", text(context));
+  };
+  const pushPrompt = (prompt: string, files?: KinTurnFiles, context?: string) => {
+    push("user", ...kinTurnBlocks(files, prompt, base.codex !== undefined));
+    const restoration = firstWake ? session?.restoration : undefined;
+    if (firstWake && base.kinClaude && !appServer && kinSeatOf(testCase) === undefined) {
+      const { cwd, platform, date } = base.environment;
+      const environment = [
+        `# Environment\nYou have been invoked in the following environment: \n - Primary working directory: ${cwd}\n - Platform: ${platform}`,
+        base.deferredAnnouncement,
+        "<total_tokens>15000000 tokens left</total_tokens>",
+        context ?? (date === undefined ? undefined : `Today's date is ${date}.`),
+        restoration,
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+      pushContext(environment);
+    } else {
+      // A seat with its own system prompt still hears which tools wait behind ToolSearch.
+      const deferredHere =
+        firstWake && kinSeatOf(testCase) !== undefined ? base.deferredAnnouncement : undefined;
+      const perTurn = [deferredHere, context, restoration].filter(Boolean).join("\n\n");
+      if (perTurn) pushContext(perTurn);
+    }
+    firstWake = false;
+  };
+  for (const turn of session?.earlier ?? []) {
+    pushPrompt(turn.message, undefined, turn.context);
+    replayCalls(turn.toolCalls);
+    if (turn.reply) push("assistant", text(turn.reply));
+  }
+  return { pushPrompt, pushContext };
+};
+
+export const prepareEvalCase = Effect.fn("evaluateMcpToolUse.prepareCase")(function* (
+  testCase: McpToolUseCase,
+  arm: Arm = "tools",
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const loadCalls = (calls: ReadonlyArray<Call> = []) =>
+    Effect.forEach(calls, (call) =>
+      call.resultFile === undefined
+        ? Effect.succeed(call)
+        : fs
+            .readFileString(path.resolve(import.meta.dirname, "../..", call.resultFile))
+            .pipe(Effect.map((result) => ({ ...call, result }))),
+    );
+  checkCarry(testCase);
+  const setup = { ...testCase.setup };
+  const loadTurn = <T extends { readonly toolCalls?: ReadonlyArray<Call> | undefined }>(turn: T) =>
+    loadCalls(turn.toolCalls).pipe(Effect.map((toolCalls) => ({ ...turn, toolCalls })));
+  if (setup.carry === undefined)
+    setup.priorTurns = yield* Effect.forEach(setup.priorTurns ?? [], loadTurn);
+  else
+    setup.carry = { ...setup.carry, earlier: yield* Effect.forEach(setup.carry.earlier, loadTurn) };
+  return { ...testCase, expect: expectationsForLayout(testCase, arm), setup };
+});
+
+export const requestEffort = (base: Base, explicit?: string) =>
+  explicit ??
+  base.codex?.reasoning.effort ??
+  (base.kinClaude
+    ? compileClaudeModelSelection({
+        instanceId: ProviderInstanceId.make(CLAUDE_PROVIDER),
+        model: base.model,
+      }).effort
+    : undefined) ??
+  "high";
