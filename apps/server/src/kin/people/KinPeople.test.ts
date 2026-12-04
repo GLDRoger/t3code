@@ -154,17 +154,23 @@ it.effect(
         handle: "expired",
         ttlHours: 1,
       });
-      yield* TestClock.adjust(`${KIN_INVITE_DEFAULT_TTL_HOURS - 1} hours`);
+      yield* TestClock.adjust("59 minutes");
       assert.include(
         (yield* service.listInvites(ownerSession, input.orgId)).invites.map(
           (invite) => invite.inviteId,
         ),
         expired.inviteId,
       );
-      yield* TestClock.adjust("1 hour");
+      yield* TestClock.adjust("1 minute");
       assert.equal(
         (yield* service.accept({ secret: expired.secret }).pipe(Effect.flip))._tag,
         "KinChatError",
+      );
+      assert.notInclude(
+        (yield* service.listInvites(ownerSession, input.orgId)).invites.map(
+          (invite) => invite.inviteId,
+        ),
+        expired.inviteId,
       );
       assert.equal(
         (yield* service.accept({ secret: invite.secret + "x" }).pipe(Effect.flip))._tag,
@@ -1039,10 +1045,19 @@ it.effect("only the owner can list and revoke pending invites; revoked secrets a
     assert.equal(revoked.message, unknown.message);
     const expired = yield* service.createInvite(ownerSession, {
       orgId,
-      displayName: "Expired",
-      ttlHours: 1,
+      displayName: "Arjun",
     });
-    yield* TestClock.adjust(`${KIN_INVITE_DEFAULT_TTL_HOURS} hours`);
+    const capped = yield* service.createInvite(ownerSession, {
+      orgId,
+      displayName: "Zoya",
+      ttlHours: KIN_INVITE_DEFAULT_TTL_HOURS + 1,
+    });
+    yield* TestClock.adjust(`${KIN_INVITE_DEFAULT_TTL_HOURS - 1} hours`);
+    assert.sameMembers(
+      (yield* service.listInvites(ownerSession, orgId)).invites.map((row) => row.inviteId),
+      [expired.inviteId, capped.inviteId],
+    );
+    yield* TestClock.adjust("1 hour");
     assert.deepEqual((yield* service.listInvites(ownerSession, orgId)).invites, []);
     assert.propertyVal(
       yield* service
