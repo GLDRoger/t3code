@@ -150,5 +150,8 @@ describe("kinTimeZoneChoices", () => {
     expect(kinTimeZoneChoices("Asia/Kolkata", "new york")).toContain("America/New_York");
     expect(kinTimeZoneChoices("Invented/Zone", "invented")).toEqual(["Invented/Zone"]);
     expect(kinTimeZoneChoices("Asia/Kolkata", "").length).toBeLessThanOrEqual(40);
+    expect(kinTimeZoneChoices("Asia/Kolkata", "utc")).toContain("UTC");
+    expect(kinTimeZoneChoices("Asia/Kolkata", "gmt")).toContain("UTC");
+    expect(kinTimeZoneChoices("UTC", "calcutta")).toContain("Asia/Kolkata");
   });
 });
