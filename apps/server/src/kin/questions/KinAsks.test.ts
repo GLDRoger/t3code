@@ -808,7 +808,9 @@ it.effect("a record close moots its ask, but a Done tap answers its own ask atom
     const recordsBefore = yield* sql`SELECT record_id FROM kin_records ORDER BY record_id`;
     yield* sql`CREATE TEMP TRIGGER refuse_ask_end BEFORE UPDATE OF ending ON kin_asks
       WHEN NEW.ending = 'answered' BEGIN SELECT RAISE(IGNORE); END`;
-    assert.propertyVal(yield* Effect.flip(chat.act(rhea, tap(widget))), "reason", "widget_changed");
+    const refused = yield* Effect.flip(chat.act(rhea, tap(widget)));
+    assert.propertyVal(refused, "reason", "widget_changed");
+    assert.strictEqual(refused.message, "This card changed or was answered. Look at it again.");
     assert.isNull((yield* asks.read(next.askId, [rhea])).widget.closedAt);
     assert.deepStrictEqual(yield* events, [{ key: `ask:${first.askId}:moot`, agent: agentId }]);
     yield* sql`DROP TRIGGER refuse_ask_end`;
