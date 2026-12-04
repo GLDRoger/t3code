@@ -282,7 +282,7 @@ import {
 } from "../../apps/server/src/kin/reply/turnVoice.ts";
 import { TURN_EVENT_TOOLS } from "../../apps/server/src/kin/lead/eventIds.ts";
 import { noticeDay } from "../../apps/server/src/kin/work/crm.ts";
-import type { ApiTool, Block, Call, McpToolUseCase, SampleRun } from "./run.ts";
+import type { ApiTool, Block, Call, McpToolUseCase, Sample, SampleRun } from "./run.ts";
 
 export { kinInstructions, kinLeadInstructions };
 
@@ -2719,12 +2719,38 @@ export const kinTurnBlocks = (files: KinTurnFiles | undefined, prompt: string, c
 const KIN_TOOLS = names(...KIN_TOOLKITS, TasksKeyToolkit);
 export const isKinTool = (tool: string) => KIN_TOOLS.has(tool);
 /** A mock's answer to a call as the agent reads it: a Kin tool's is filled in by Kin's code. */
-export const kinAnswer = (
+export const replyMock = (
+  sample: Sample,
   name: string,
-  mock: unknown,
-  input: unknown,
-  world?: McpToolUseCase["setup"]["world"],
-) => (isKinTool(name) ? fillKinMock(mock, input, world) : mock);
+  input: Readonly<Record<string, unknown>>,
+  selected: { readonly mock: unknown; readonly prior?: unknown },
+) => {
+  const given = selected.mock;
+  const fallback =
+    given === undefined || given === "default"
+      ? (defaultReplyMock(sample, name, input) ?? given)
+      : given;
+  const mock = isKinTool(name)
+    ? fillKinMock(
+        fallback,
+        selected.prior === undefined ? input : { ...input, prior: selected.prior },
+        sample.testCase.setup.world,
+      )
+    : fallback;
+  const error = isRecord(mock) ? mock.$error : undefined;
+  if (error === undefined && mock !== undefined && mock !== "default")
+    sample.mockHistory.set(name, [
+      ...(sample.mockHistory.get(name) ?? []),
+      { input, output: mock },
+    ]);
+  return { mock, error };
+};
+
+export const unloadedToolError = (name: string, deferred: boolean) =>
+  deferred
+    ? `This tool's schema was not sent to the API. To use it, call ToolSearch with query "select:${name}", then retry.`
+    : `No such tool available: ${name}`;
+
 const unmocked = (testCase: McpToolUseCase, tool: string) => {
   const mock = testCase.setup.mocks?.[tool];
   return KIN_TOOLS.has(tool) && !isReplyEnding(tool) && (mock === undefined || mock === "default");

@@ -2459,12 +2459,10 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
   const refusal = Kin.kinSeatRefusal(testCase, name);
   if (refusal !== undefined) return failed(refusal);
   if (!base.codex && !hasTool(tools, call.name)) {
-    const error = base.kinClaude
-      ? hasTool(base.deferred, call.name)
-        ? `This tool's schema was not sent to the API. To use it, call ToolSearch with query "select:${call.name}", then retry.`
-        : `No such tool available: ${call.name}`
-      : `InputValidationError: ${call.name} is deferred. Load it with ToolSearch first.`;
-    return failed(`<tool_use_error>${error}</tool_use_error>`);
+    const error = `InputValidationError: ${call.name} is deferred. Load it with ToolSearch first.`;
+    return failed(
+      `<tool_use_error>${base.kinClaude ? Kin.unloadedToolError(call.name, hasTool(base.deferred, call.name)) : error}</tool_use_error>`,
+    );
   }
   const noop = Kin.nativeNoop(name, input);
   if (noop !== undefined) return toolResult(call.id, noop);
@@ -2497,21 +2495,13 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
       '`fields` values are saved as files. Leave out `value` and `delivery: "secretRef"`.',
     );
   }
-  const selected = nextMock(sample, name, testCase.setup.mocks?.[name], input);
-  const mock = Kin.kinAnswer(
+  const { mock, error } = Kin.replyMock(
+    sample,
     name,
-    selected.mock === undefined || selected.mock === "default"
-      ? (Kin.defaultReplyMock(sample, name, input) ?? selected.mock)
-      : selected.mock,
-    selected.prior === undefined ? input : { ...input, prior: selected.prior },
-    testCase.setup.world,
+    input,
+    nextMock(sample, name, testCase.setup.mocks?.[name], input),
   );
-  if (isRecord(mock) && mock.$error !== undefined) return failed(valueText(mock.$error));
-  if (mock !== undefined && mock !== "default")
-    sample.mockHistory.set(name, [
-      ...(sample.mockHistory.get(name) ?? []),
-      { input, output: mock },
-    ]);
+  if (error !== undefined) return failed(valueText(error));
   if (isT3Name(call.name) && PREVIEW_TOOLS.has(name)) {
     if (testCase.setup.world?.browserAgentAccess === false)
       return failed(
