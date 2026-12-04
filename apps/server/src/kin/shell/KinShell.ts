@@ -15,7 +15,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { SqlError, UnknownError } from "effect/sql/SqlError";
 
 import { KinRefreshObserver, KinWorkRefresh } from "../chat/KinRefreshHub.ts";
-import { accessSql } from "../people/KinAccess.ts";
+import { isOwnerLevelSql } from "../people/KinAccess.ts";
 import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { listSectionRefused, type SectionId } from "./sections.ts";
 
@@ -350,9 +350,8 @@ export const set = Effect.fn("KinShell.set")(function* (
   return yield* sql
     .withTransaction(
       Effect.gen(function* () {
-        const [allowed] = yield* sql`SELECT 1 FROM kin_people p
-      WHERE p.org_id = ${orgId} AND p.person_id = ${personId} AND p.removed_at IS NULL
-      AND ${sql.literal(accessSql("p"))} IN ('owner', 'co_owner')`;
+        const [allowed] = yield* sql`SELECT 1 FROM kin_people p WHERE p.org_id = ${orgId}
+      AND p.person_id = ${personId} AND p.removed_at IS NULL AND ${sql.literal(isOwnerLevelSql("p"))}`;
         if (allowed === undefined)
           return yield* new KinChatError({
             reason: "not_allowed",

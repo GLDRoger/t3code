@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/sql/SqlClient";
 import type { Fragment } from "effect/sql/Statement";
 
-import { accessSql } from "../people/KinAccess.ts";
+import { isOwnerLevelSql } from "../people/KinAccess.ts";
 
 export interface NativeTask {
   readonly title: string;
@@ -41,7 +41,7 @@ const switchOn = (sql: SqlClient.SqlClient, pending: Fragment, native: Fragment)
 
 const setterAllowed = (sql: SqlClient.SqlClient, org: Fragment, setter: Fragment) =>
   sql`EXISTS (SELECT 1 FROM kin_people p WHERE p.org_id = ${org} AND p.person_id = ${setter}
-    AND p.removed_at IS NULL AND ${sql.literal(accessSql("p"))} IN ('owner', 'co_owner'))`;
+    AND p.removed_at IS NULL AND ${sql.literal(isOwnerLevelSql("p"))})`;
 
 /**
  * Composable relation for bulk and single reads. `configured_on` is the switch retirement and

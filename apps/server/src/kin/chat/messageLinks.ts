@@ -25,7 +25,7 @@ import { oneLine } from "../text.ts";
 import { chips as fileChips } from "../files/visibility.ts";
 import { shortHash } from "../shortHash.ts";
 import { turnChanges } from "../lead/turnChanges.ts";
-import { accessSql, ownerLevel } from "../people/KinAccess.ts";
+import { accessSql, isOwnerLevelSql, ownerLevel } from "../people/KinAccess.ts";
 import {
   KIN_OWNER_LEVEL,
   linkRecordGrants,
@@ -181,7 +181,8 @@ export const linkAccessStamp = Effect.fn("KinMessageLinks.accessStamp")(function
   const sql = yield* SqlClient.SqlClient;
   const [row] = yield* sql<{ grants: string }>`
     WITH reader AS (
-      SELECT ${sql.literal(accessSql("p"))} AS access, sees_clients, sees_docs, sees_money
+      SELECT ${sql.literal(accessSql("p"))} AS access, ${sql.literal(isOwnerLevelSql("p"))} AS owner_level,
+        sees_clients, sees_docs, sees_money
         FROM kin_people p WHERE p.org_id = ${orgId} AND p.person_id = ${personId}
     ), openAgentChats AS (
       SELECT c.chat_id ${directAgentChats(sql, orgId, personId)}
@@ -205,7 +206,7 @@ export const linkAccessStamp = Effect.fn("KinMessageLinks.accessStamp")(function
         )
       )),
       (SELECT json_group_array(chat_id ORDER BY chat_id) FROM closedAgentChats),
-      CASE WHEN access NOT IN ('owner', 'co_owner') THEN (
+      CASE WHEN NOT owner_level THEN (
         SELECT json_group_array(json_array(kind, grant_id) ORDER BY kind, grant_id)
         FROM (
           ${linkRecordGrants(sql, orgId, personId)}
