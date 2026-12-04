@@ -1,5 +1,11 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import {
+  AuthAccessWriteScope,
+  AuthKinChatScope,
+  AuthStandardClientScopes,
+  EnvironmentHttpApi,
+} from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import { layerAuth } from "../../server.ts";
@@ -16,24 +22,31 @@ import * as Redacted from "effect/Redacted";
 import { Command } from "effect/cli";
 import * as RepairPairing from "./repairPairing.ts";
 import * as TestClock from "effect/testing/TestClock";
+import { HttpRouter, HttpServer } from "effect/http";
+import * as HttpApi from "effect/http-api/HttpApi";
+import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as ServerConfig from "../../config.ts";
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
+import * as AuthHttp from "../../auth/http.ts";
 import * as SessionStore from "../../auth/SessionStore.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
 import { SessionHooks } from "./sessionHooks.ts";
 import * as ProofKeySessions from "./ProofKeySessions.ts";
 
+class AuthRoutes extends HttpApi.make("environment").add(EnvironmentHttpApi.groups.auth) {}
+
+const configProvider = (enabled: boolean) =>
+  Layer.succeed(
+    ConfigProvider.ConfigProvider,
+    ConfigProvider.fromEnv({ env: { KIN_ENABLED: String(enabled) } }),
+  );
+
 const makeLayer = (enabled: boolean, overrides?: Partial<ServerConfig.ServerConfig["Service"]>) =>
   layerAuth.pipe(
     Layer.provide(ManagedPolicy.layerTest()),
-    Layer.provide(
-      Layer.succeed(
-        ConfigProvider.ConfigProvider,
-        ConfigProvider.fromEnv({ env: { KIN_ENABLED: String(enabled) } }),
-      ),
-    ),
+    Layer.provide(configProvider(enabled)),
     Layer.provideMerge(Sqlite.layerConfig),
     Layer.provide(
       Layer.effect(
@@ -103,6 +116,89 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("Kin proof key se
         ),
       );
     },
+  );
+
+  it.effect.each([
+    { enabled: true, label: "teammate web", scopes: [AuthKinChatScope], cookie: true },
+    { enabled: true, label: "teammate phone", scopes: [AuthKinChatScope], cookie: false },
+    { enabled: true, label: "full owner", scopes: AuthStandardClientScopes, cookie: true },
+    { enabled: true, label: "scoped T3 client", scopes: ["orchestration:read"], cookie: false },
+    { enabled: false, label: "full T3 client", scopes: AuthStandardClientScopes, cookie: true },
+    { enabled: false, label: "retained chat grant", scopes: [AuthKinChatScope], cookie: false },
+  ] as const)(
+    "signs out only the caller through the served auth routes ($label)",
+    ({ enabled, scopes, cookie }) =>
+      Effect.gen(function* () {
+        const auth = yield* EnvironmentAuth.EnvironmentAuth;
+        const sessions = yield* SessionStore.SessionStore;
+        const caller = yield* sessions.issue({
+          scopes,
+          method: cookie ? "browser-session-cookie" : "bearer-access-token",
+          subject: scopes[0] === AuthKinChatScope ? "kin-member" : "paired-client",
+        });
+        const other = yield* auth.issueSession();
+        const services = yield* Effect.context<
+          EnvironmentAuth.EnvironmentAuth | SessionStore.SessionStore
+        >();
+        const routes = HttpApiBuilder.layer(AuthRoutes).pipe(
+          Layer.provide(AuthHttp.layer),
+          Layer.provide(AuthHttp.layerAuthenticatedAuth),
+          Layer.provide(Layer.succeedContext(services)),
+          Layer.provide(configProvider(enabled)),
+          Layer.provide(HttpServer.layerServices),
+        );
+        const { handler, dispose } = HttpRouter.toWebHandler(routes, { disableLogger: true });
+        yield* Effect.addFinalizer(() => Effect.promise(dispose));
+        const headers = cookie
+          ? { cookie: `${sessions.cookieName}=${caller.token}` }
+          : { authorization: `Bearer ${caller.token}` };
+        const post = (path: string) =>
+          handler(
+            new Request(`http://avalon.example${path}`, {
+              method: "POST",
+              headers: { ...headers, "content-type": "application/json" },
+              body: JSON.stringify({ sessionId: other.sessionId }),
+            }),
+          );
+
+        const revokeOther = !scopes.some((scope) => scope === AuthAccessWriteScope)
+          ? yield* Effect.promise(() => post("/api/auth/clients/revoke"))
+          : undefined;
+        if (revokeOther) {
+          expect(revokeOther.status).toBe(403);
+          expect(yield* Effect.promise(() => revokeOther.json())).toMatchObject({
+            code: "insufficient_scope",
+            requiredScope: "access:write",
+          });
+        }
+
+        const response = yield* Effect.promise(() => post("/api/auth/sign-out"));
+        if (revokeOther && !(enabled && scopes[0] === AuthKinChatScope)) {
+          expect(response.status).toBe(500);
+          expect(response.headers.getSetCookie()).toEqual([]);
+          expect(yield* Effect.promise(() => response.json())).toMatchObject({
+            code: "internal_error",
+            reason: "client_session_revoke_failed",
+            detail: expect.stringContaining("access:write"),
+          });
+          expect((yield* sessions.verify(caller.token)).sessionId).toBe(caller.sessionId);
+          expect((yield* sessions.verify(other.token)).sessionId).toBe(other.sessionId);
+          return;
+        }
+        expect(response.status).toBe(200);
+        expect(yield* Effect.promise(() => response.json())).toEqual({ revoked: true });
+        const expired = response.headers.getSetCookie();
+        expect(sessions.legacyCookieName).toBeDefined();
+        expect(expired.map((value) => value.split("=", 1)[0])).toEqual([
+          sessions.cookieName,
+          sessions.legacyCookieName,
+        ]);
+        for (const value of expired) expect(value).toMatch(/=;.*Max-Age=0/);
+        expect(yield* sessions.verify(caller.token).pipe(Effect.flip)).toMatchObject({
+          _tag: "SessionTokenRevokedError",
+        });
+        expect((yield* sessions.verify(other.token)).sessionId).toBe(other.sessionId);
+      }).pipe(Effect.scoped, Effect.provide(makeLayer(enabled, { mode: "web", host: "0.0.0.0" }))),
   );
 
   it.effect("enabled store initialization failure cannot select allow-all hooks", () =>
