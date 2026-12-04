@@ -87,10 +87,7 @@ export const LEAD_T3_TOOLS = [
   "t3_thread_send_attachments",
 ] as const satisfies ReadonlyArray<T3Tool>;
 
-/**
- * The lead T3 tools that only write and ship code: listed to an engineering lead alone. Every
- * other lead delegates code with delegate_task, and its tasks keep all of `LEAD_T3_TOOLS`.
- */
+/** Only engineering leads and their helpers get these T3 tools. */
 export const CODING_T3_TOOLS = [
   "t3_project_create",
   "t3_project_update",
