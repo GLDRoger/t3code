@@ -65,9 +65,13 @@ import { toastManager } from "../components/ui/toast";
 import { contextMenuSourceOf } from "../contextMenuSource";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import { readLocalApi } from "../localApi";
-import { formatRelativeTime } from "../timestampFormat";
+import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
+import { useRelativeTimeState } from "../hooks/useRelativeTimeState";
+import { useClientSettings } from "../hooks/useSettings";
+import { formatChatTimestampTooltip } from "../timestampFormat";
 import { useAtomCommand } from "../state/use-atom-command";
 import { cn } from "../lib/utils";
+import { kinChatRowWords } from "./kinChatRowTime";
 import { useKinPageVisible } from "./KinSinceLookedLine";
 import { ApproveOnPhone } from "./ApproveOnPhone";
 import { KinRestoreButton, useKinRestore } from "./KinAgentRetire";
@@ -290,7 +294,6 @@ function KinFoldedChats(props: {
       active={row.chat.chatId === props.openChatId}
       pinned={!fold.fixed.has(row.chat.chatId) && row.pinnedAt !== null}
       pinnable={kinChatListRowPinnable(row, fold.fixed, props.me)}
-      now={props.now}
       onOpen={props.onOpen}
     />
   );
@@ -415,7 +418,6 @@ function KinRetiredChats(props: {
             row={row}
             environmentId={environmentId}
             active={row.chat.chatId === props.openChatId}
-            now={props.now}
             onOpen={props.onOpen}
           />
         ))}
@@ -525,19 +527,25 @@ function KinChatListItem(props: {
   readonly pinned?: boolean;
   /** Offers Pin or Unpin on a right click. */
   readonly pinnable?: boolean;
-  readonly now: Date;
   readonly onOpen: () => void;
 }) {
   const { row } = props;
   const { view, chat } = row;
   const unread = view.unread > 0;
   const messages = useMessages();
-  // T3's sidebar row time: "now", then "5m", "2h", "3d".
-  const time = (date: Date) => {
-    const parts = formatRelativeTime(date.toISOString(), props.now.getTime(), messages);
-    if (parts === null) return "";
-    return parts.suffix === null ? messages(msg({ context: "relative time" })`now`) : parts.value;
-  };
+  // Read at the exact instant, as the phone row is, and re-rendered only when the words change.
+  const relative = useRelativeTimeState(view.sentAt);
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
+  const time =
+    view.sentAt === null || relative.status !== "relative"
+      ? null
+      : {
+          words: kinChatRowWords(relative, messages),
+          date: formatChatTimestampTooltip(view.sentAt, timestampFormat, messages),
+        };
+  const label = kinChatListRowLabel(row, () =>
+    time === null ? "" : `${time.words}, ${time.date}`,
+  );
   // Messages this device keeps to send after the agent's reply: "2 waiting" or "2 held".
   const waiting = useKinWaitingCount(kinWaiting, {
     environmentId: props.environmentId,
@@ -576,11 +584,7 @@ function KinChatListItem(props: {
         to="/kin/$environmentId/$orgId/$chatId"
         params={{ environmentId: props.environmentId, orgId: chat.orgId, chatId: chat.chatId }}
         onContextMenu={openPinMenu}
-        aria-label={
-          waiting === null
-            ? kinChatListRowLabel(row, time)
-            : `${kinChatListRowLabel(row, time)}, ${waiting}`
-        }
+        aria-label={waiting === null ? label : `${label}, ${waiting}`}
         aria-current={props.active ? "page" : undefined}
         data-active={props.active}
         onClick={props.onOpen}
@@ -600,10 +604,15 @@ function KinChatListItem(props: {
             {props.pinned === true ? (
               <PinIcon aria-hidden className="size-3 shrink-0 text-sidebar-muted-foreground" />
             ) : null}
-            {view.sentAt === null ? null : (
-              <span className="shrink-0 text-xs text-sidebar-muted-foreground tabular-nums">
-                {time(new Date(view.sentAt))}
-              </span>
+            {time === null ? null : (
+              <SharedTooltipTrigger
+                render={
+                  <span className="shrink-0 text-xs text-sidebar-muted-foreground tabular-nums" />
+                }
+                label={time.date}
+              >
+                {time.words}
+              </SharedTooltipTrigger>
             )}
           </span>
           <span className="flex items-center gap-1.5">
