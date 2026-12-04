@@ -68,14 +68,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "../components/ui/select";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "../components/ui/table";
+import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
 import { Toggle, ToggleGroup } from "../components/ui/toggle-group";
 import { cn } from "../lib/utils";
 import {
@@ -89,6 +82,7 @@ import { KinNewExpenseDialog, KinNewInvoiceDialog } from "./KinMoneyForms";
 import { KinBillsAddedLink } from "./KinBills";
 import { KinWorkStateIcon } from "./KinWorkStateIcon";
 import { kinClient } from "./kinClient";
+import { KinPinnedTable } from "./KinPinnedTable";
 import { KinPlaceCombobox } from "./KinPlaceCombobox";
 import {
   useKinListChanges,
@@ -494,7 +488,7 @@ function KinListEntries(
           ) : rows.length === 0 ? (
             <KinWorkNotice {...nothing} />
           ) : layout === "table" ? (
-            <Table pinFirstColumn>
+            <KinPinnedTable>
               <TableHeader>
                 <TableRow>
                   {columns.map((column) => (
@@ -545,7 +539,7 @@ function KinListEntries(
                   </TableRow>
                 ))}
               </TableBody>
-            </Table>
+            </KinPinnedTable>
           ) : (
             <ul className="flex flex-col">
               {rows.map((row) => (
