@@ -394,7 +394,7 @@ it.effect(
             kind: "scheduled",
             ref: fire?.fireId,
             reason: "time_passed",
-            at: Number(fire?.fireId.split(":").at(-1)).sort(),
+            at: Number(fire?.fireId.split(":").at(-1)),
           },
         ],
       );
