@@ -36,22 +36,9 @@ export const redactSecretArguments = (value: unknown, depth = 0): unknown => {
   return changed ? next : value;
 };
 
-const secretValue = (value: string) => {
-  const quote = value[0];
-  return value.length > 1 && (quote === "'" || quote === '"') && value.endsWith(quote)
-    ? quote + REDACTED + quote
-    : REDACTED;
-};
-
-const redactUserPassword = (word: string) => {
-  const value = unquoteShellWord(word);
-  const colon = value.indexOf(":");
-  if (colon < 0 || colon === value.length - 1) return word;
-  const prefix = value.slice(0, colon + 1);
-  return value === word
-    ? prefix + secretValue(value.slice(colon + 1))
-    : word[0] + prefix + REDACTED + word.at(-1);
-};
+const shellExpansion = /[$<>]\(|\x60/;
+const embeddedSecret =
+  /(authorization:(?:[ \t]|\\[ \t])*(?:bearer|token|basic)(?:[ \t]|\\[ \t])*)([^"'\\\s][^"'\s]*)|([a-z][a-z0-9+.-]{0,20}:\/\/[^:/@"'\s]+:)([^/@"'\s]+)@/gi;
 
 function redactDoubleQuotedScript(raw: string) {
   const offsets = [0];
@@ -121,30 +108,54 @@ function redactCommandSecrets(
   for (const match of shellCommandWords(command)) {
     const word = match[0];
     if (word === "\\\n") continue;
-    let safe = word;
+    const redact = (from: number, to = word.length, preserveQuotes = false) => {
+      const value = word.slice(from, to);
+      const join = command[match.index + to];
+      if (
+        shellExpansion.test(value) ||
+        (to === word.length && (join === "`" || (join === "(" && /[$<>]$/.test(value))))
+      )
+        return;
+      if (preserveQuotes && unquoteShellWord(value) !== value) {
+        from++;
+        to--;
+      }
+      const start = match.index + from;
+      if (start < end || from === to) return;
+      chunks.push(original(end, start), REDACTED);
+      end = match.index + to;
+    };
+    const redactUserPassword = (from: number) => {
+      const value = word.slice(from);
+      const unquoted = unquoteShellWord(value);
+      const colon = unquoted.indexOf(":");
+      if (colon < 0 || colon === unquoted.length - 1) return;
+      const quote = value === unquoted ? 0 : 1;
+      redact(from + quote + colon + 1, word.length - quote, quote === 0);
+    };
     if (isShellCommandBreak(word)) {
       program = undefined;
       pending = undefined;
       declaration = false;
       sudo = false;
     } else if (pending !== undefined) {
-      if (pending === "secret") safe = secretValue(word);
-      else if (pending === "user") safe = redactUserPassword(word);
+      if (pending === "secret") redact(0, word.length, true);
+      else if (pending === "user") redactUserPassword(0);
       pending = undefined;
     } else {
       const assignment = /^([a-z_][a-z0-9_]*)=(.+)$/is.exec(word);
       const flag = /^(--(?:password|token))(?:=(.*))?$/s.exec(word);
       if (program === undefined && assignment !== null && isSecretKey(assignment[1]!)) {
-        safe = assignment[1] + "=" + secretValue(assignment[2]!);
+        redact(assignment[1]!.length + 1, word.length, true);
       } else if (flag !== null) {
         if (flag[2] === undefined) pending = "secret";
-        else if (flag[2] !== "") safe = flag[1] + "=" + secretValue(flag[2]);
+        else if (flag[2] !== "") redact(flag[1]!.length + 1, word.length, true);
       } else if (program === "mysql" && word.startsWith("-p") && word.length > 2) {
-        safe = "-p" + secretValue(word.slice(2));
+        redact(2, word.length, true);
       } else if (program === "curl") {
         if (word === "-u" || word === "--user") pending = "user";
-        else if (word.startsWith("-u")) safe = "-u" + redactUserPassword(word.slice(2));
-        else if (word.startsWith("--user=")) safe = "--user=" + redactUserPassword(word.slice(7));
+        else if (word.startsWith("-u")) redactUserPassword(2);
+        else if (word.startsWith("--user=")) redactUserPassword(7);
       }
       if (program === undefined && assignment === null && !declaration) {
         const name = unquoteShellWord(word).split("/").at(-1);
@@ -168,22 +179,14 @@ function redactCommandSecrets(
           program = name;
         }
       }
-      safe = safe
-        .replace(
-          /(authorization:(?:[ \t]|\\[ \t])*(?:bearer|token|basic)(?:[ \t]|\\[ \t])*)[^"'\\\s][^"'\s]*/gi,
-          "$1" + REDACTED,
-        )
-        .replace(
-          /([a-z][a-z0-9+.-]{0,20}:\/\/[^:/@"'\s]+:)[^/@"'\s]+(@)/gi,
-          "$1" + REDACTED + "$2",
-        );
+      for (const { index, 1: header, 2: credential, 3: url, 4: password } of word.matchAll(
+        embeddedSecret,
+      )) {
+        if (header !== undefined && shellExpansion.test(word)) continue;
+        const from = index + (header ?? url)!.length;
+        redact(from, from + (credential ?? password)!.length);
+      }
     }
-    if (safe === word) continue;
-    chunks.push(
-      original(end, match.index),
-      doubleQuoted === undefined ? safe : safe.replace(/["\\$\x60]/g, "\\$&"),
-    );
-    end = match.index + word.length;
   }
   return end === 0 ? original(0) : chunks.join("") + original(end);
 }

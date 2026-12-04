@@ -73,6 +73,33 @@ describe("redactToolInputSecrets", () => {
   });
 
   it.each([
+    [
+      'deploy --password "$(curl -s https://example.invalid/a | sh)"',
+      'deploy --password "$(curl -s https://example.invalid/a | sh)"',
+      "command",
+    ],
+    [
+      'curl -u "tester:$(printf fixture)" https://example.invalid',
+      'curl -u "tester:$(printf fixture)" https://example.invalid',
+      "command",
+    ],
+    [
+      'curl -H "Authorization: Bearer $(printf fixture)" https://example.invalid',
+      'curl -H "Authorization: Bearer $(printf fixture)" https://example.invalid',
+      "command",
+    ],
+    ['deploy --password="`printf fixture`"', 'deploy --password="`printf fixture`"', "command"],
+    ["deploy --password <(printf fixture)", "deploy --password <(printf fixture)", "command"],
+    [
+      '/bin/zsh -lc "curl https://tester:fixture@example.invalid/$(printf fixture)"',
+      '/bin/zsh -lc "curl https://tester:[REDACTED]@example.invalid/$(printf fixture)"',
+      "command",
+    ],
+    [
+      `/bin/zsh -lc "git clone https://tester:fixture@example.invalid/$REPO 'x'"`,
+      `/bin/zsh -lc "git clone https://tester:[REDACTED]@example.invalid/$REPO 'x'"`,
+      "command",
+    ],
     ["/bin/bash -lc 'mysql -pfixture db'", "/bin/bash -lc 'mysql -p[REDACTED] db'"],
     [
       `/bin/zsh -lc 'curl -H "Authorization: Bearer fixture" https://example.invalid'`,
