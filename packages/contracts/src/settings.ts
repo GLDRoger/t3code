@@ -28,7 +28,7 @@ import { SecretProviderId, SecretProviderSlug } from "./secretReference.ts";
 import { containsSecretReference, SettingsSecretValue } from "./settingsSecretValue.ts";
 import { EnvironmentMachineKind, ThreadEnvMode, WorktreeSubmodules } from "./environment.ts";
 import { KeybindingShortcut } from "./keybindings.ts";
-import { kinServerSettingsFields, kinServerSettingsPatchFields } from "./kinSessionSettings.ts";
+import * as KinSettings from "./kinSessionSettings.ts";
 import {
   CustomModelSetting,
   DEFAULT_TEXT_GENERATION_MODEL,
@@ -218,14 +218,6 @@ export const EnvironmentIdentificationMode = Schema.Literals([
 export type EnvironmentIdentificationMode = typeof EnvironmentIdentificationMode.Type;
 export const DEFAULT_ENVIRONMENT_IDENTIFICATION_MODE: EnvironmentIdentificationMode = "artwork";
 
-/**
- * @deprecated Read by nothing since Kin lost its code mode: a session with Kin always opens to Kin.
- * Kept so saved settings and older builds decode; it goes once no supported build predates that.
- */
-export const KinStartList = Schema.Literals(["lastUsed", "threads", "kin"]);
-export type KinStartList = typeof KinStartList.Type;
-const DEFAULT_KIN_START_LIST: KinStartList = "lastUsed";
-
 export const SnapShotKeyChord = KeybindingShortcut.check(
   Schema.makeFilter(
     (shortcut) =>
@@ -394,8 +386,7 @@ export const ProviderModelPreferences = Schema.Record(
   Schema.Struct({
     hiddenModels: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
     modelOrder: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
-    /** Hidden models the provider refused here, with when (epoch ms); un-hiding one clears it. */
-    refusedAt: Schema.optionalKey(Schema.Record(Schema.String, Schema.Number)),
+    refusedAt: KinSettings.refusedModelTimes,
   }),
 );
 export type ModelPreferences = {
@@ -514,9 +505,7 @@ export const ClientSettingsSchema = Schema.Struct({
   glassOpacity: GlassOpacity.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_GLASS_OPACITY)),
   ),
-  kinStartList: KinStartList.pipe(
-    Schema.withDecodingDefault(Effect.succeed(DEFAULT_KIN_START_LIST)),
-  ),
+  kinStartList: KinSettings.startList,
   fontSizeInterface: InterfaceFontSize.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_INTERFACE_FONT_SIZE)),
   ),
@@ -1444,7 +1433,7 @@ export const CloudSpeechCredentials = Schema.Struct({
   openrouter: CloudSpeechCredential,
 });
 
-export { DEFAULT_KIN_BACKGROUND_MODEL_SELECTION } from "./kinSessionSettings.ts";
+export { DEFAULT_KIN_BACKGROUND_MODEL_SELECTION, KinStartList } from "./kinSessionSettings.ts";
 
 export const ServerSettings = Schema.Struct({
   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
@@ -1460,7 +1449,7 @@ export const ServerSettings = Schema.Struct({
   worktreesDirectory: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   /** macOS only, Labs beta: clone new worktrees from a cached checkout instead of writing every file. */
   fastWorktreeCheckout: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
-  ...kinServerSettingsFields,
+  ...KinSettings.kinServerSettingsFields,
   /** Server-maintained history keeps old worktrees eligible for cleanup and review diffs. */
   previousWorktreesDirectories: Schema.Array(TrimmedString).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
@@ -1624,8 +1613,7 @@ export const ServerSettings = Schema.Struct({
   addProjectBaseDirectory: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   /** Clones default to `<addProjectBaseDirectory>/<host>/<owner>/<repo>`, like ghq. */
   ghqCloneLayout: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
-  // Absent uses the built-in selection; null uses each agent’s own model.
-  kinBackgroundModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  kinBackgroundModelSelection: KinSettings.backgroundModel,
   textGenerationModelSelection: ModelSelection.pipe(
     Schema.withDecodingDefault(
       Effect.succeed({
@@ -1913,7 +1901,7 @@ export const ServerSettingsPatch = Schema.Struct({
       Schema.Struct({
         ...ModelFavorite.fields,
         hidden: Schema.Boolean,
-        refusedAt: Schema.optionalKey(Schema.Number),
+        refusedAt: KinSettings.refusedModelTimePatch,
       }),
     ),
   ),
@@ -1961,7 +1949,7 @@ export const ServerSettingsPatch = Schema.Struct({
   ),
   worktreesDirectory: Schema.optionalKey(TrimmedString),
   fastWorktreeCheckout: Schema.optionalKey(Schema.Boolean),
-  ...kinServerSettingsPatchFields,
+  ...KinSettings.kinServerSettingsPatchFields,
   responseStreamingMode: Schema.optionalKey(ResponseStreamingMode),
   agentFeedback: Schema.optionalKey(Schema.Struct({ mode: AgentFeedbackMode })),
   enableProviderUpdateChecks: Schema.optionalKey(Schema.Boolean),
@@ -2053,9 +2041,7 @@ export const ServerSettingsPatch = Schema.Struct({
   worktreeSubmodules: Schema.optionalKey(Schema.NullOr(WorktreeSubmodules)),
   addProjectBaseDirectory: Schema.optionalKey(TrimmedString),
   ghqCloneLayout: Schema.optionalKey(Schema.Boolean),
-  kinBackgroundModelSelection: Schema.optionalKey(
-    Schema.Union([Schema.NullOr(ModelSelection), Schema.Literal("default")]),
-  ),
+  kinBackgroundModelSelection: KinSettings.backgroundModelPatch,
   textGenerationModelSelection: Schema.optionalKey(ModelSelectionPatch),
   threadTitleInstructions: Schema.optionalKey(TrimmedString),
   branchNamingMode: Schema.optionalKey(BranchNamingMode),
@@ -2227,7 +2213,7 @@ export const ClientSettingsPatch = Schema.Struct({
   diffLayout: Schema.optionalKey(DiffLayout),
   environmentIdentificationMode: Schema.optionalKey(EnvironmentIdentificationMode),
   glassOpacity: Schema.optionalKey(GlassOpacity),
-  kinStartList: Schema.optionalKey(KinStartList),
+  kinStartList: KinSettings.startListPatch,
   onboardingCompletedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
   fontSizeInterface: Schema.optionalKey(InterfaceFontSize),
   fontSizePrompt: Schema.optionalKey(PromptFontSize),
