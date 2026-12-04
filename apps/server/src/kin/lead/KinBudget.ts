@@ -40,6 +40,7 @@ import { isOrgOwner } from "./orgState.ts";
 import { trackedCardTapIds } from "./cardTapDeliveries.ts";
 import { ownerLevelSql } from "../people/KinAccess.ts";
 import { shortHash } from "../shortHash.ts";
+import { plural } from "../text.ts";
 import { type PlanRoute, providerPlanReading } from "./providerPlanWindows.ts";
 
 type Priority = "P0" | "P1" | "P2" | "P3" | "P4";
@@ -50,6 +51,7 @@ export type Usage = {
   readonly usedTokens?: number | undefined;
 };
 type BudgetError = KinChatError | PersistenceSqlError;
+
 const validCount = (value: number | undefined) =>
   value !== undefined && Number.isFinite(value) && value >= 0;
 const count = (value: number | undefined) => (validCount(value) ? value! : 0);
@@ -467,7 +469,6 @@ const make = Effect.gen(function* () {
     if (state?.sent != null) return;
     const { text: at, when } = yield* clock(orgId, nextReset);
     const held = yield* waiting(orgId);
-    const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
     const list = held.agents
       .map((row) => {
         const parts = [

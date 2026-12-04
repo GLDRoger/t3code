@@ -321,9 +321,6 @@ export const duePosts = Effect.fn("KinSocialRows.due")(function* (now: number) {
     ORDER BY at_ms, org_id, post_id LIMIT 100`;
 });
 
-export const sha256Hex = (bytes: Uint8Array) =>
-  NodeCrypto.createHash("sha256").update(bytes).digest("hex");
-
 export const newId = (prefix: string) => `${prefix}${NodeCrypto.randomBytes(10).toString("hex")}`;
 
 /** What Confirm signs: each post left on the card, exactly as it will go. */
