@@ -6,7 +6,6 @@ import { Pressable, ScrollView, Text as SystemText, useWindowDimensions, View } 
 import { SymbolView } from "../../../components/ui/AppSymbol";
 import { ListActionRow } from "../../../components/ui/ListActionRow";
 import { ListSection } from "../../../components/ui/ListSection";
-import { Sheet } from "../../../components/ui/Sheet";
 import { cn } from "../../../lib/cn";
 import { copyTextWithHaptic } from "../../../lib/copyTextWithHaptic";
 import {
@@ -19,6 +18,7 @@ import {
   KIN_QUICK_REACTIONS,
   KIN_REACTION_NAMES,
 } from "@t3tools/client-runtime/kin/kinReactions";
+import { KinPlainSheet } from "./KinPlainSheet";
 
 const PER_ROW = 6;
 const ALL_ROWS = [KIN_PICKER_REACTIONS.slice(0, PER_ROW), KIN_PICKER_REACTIONS.slice(PER_ROW)];
@@ -49,7 +49,7 @@ export function KinMessageSheet(props: {
   const { onReact, onClose } = props;
   const hasBody = props.body.trim().length > 0;
   return (
-    <Sheet variant="plain" title="Message actions" onClose={onClose}>
+    <KinPlainSheet title="Message actions" onClose={onClose}>
       {selecting ? (
         <ScrollView
           style={{ height: Math.min(textHeight, height * 0.7), flexGrow: 0 }}
@@ -153,6 +153,6 @@ export function KinMessageSheet(props: {
           ) : null}
         </View>
       )}
-    </Sheet>
+    </KinPlainSheet>
   );
 }
