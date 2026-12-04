@@ -332,17 +332,36 @@ const make = Effect.gen(function* () {
     function* (orgId: KinOrgId, wakeupId: KinWakeupId) {
       yield* sql.withTransaction(
         Effect.gen(function* () {
-          const [request] = yield* sql<{ chatId: string; body: string; endedAt: string }>`
+          const [request] = yield* sql<{
+            chatId: string;
+            body: string;
+            endedAt: string;
+            runId: RunId;
+            runStatus: "interrupted" | "cancelled" | "completed" | "failed";
+            wakeupStatus: string;
+          }>`
             SELECT json_extract(e.json, '$._stopRequest.chatId') AS "chatId",
-              json_extract(e.json, '$._stopRequest.body') AS body, r.completed_at AS "endedAt"
+              json_extract(e.json, '$._stopRequest.body') AS body, r.completed_at AS "endedAt",
+              r.run_id AS "runId", r.status AS "runStatus", w.status AS "wakeupStatus"
             FROM kin_events e JOIN kin_wakeups w ON w.org_id = e.org_id AND w.wakeup_id = e.wakeup_id
             JOIN orchestration_v2_projection_runs r ON r.thread_id = w.thread_id
               AND r.run_id = json_extract(e.json, '$._stopRequest.runId')
             WHERE e.org_id = ${orgId} AND e.wakeup_id = ${wakeupId} AND e.state = 'done'
-              AND r.status IN ('interrupted', 'cancelled') AND r.completed_at IS NOT NULL
+              AND r.status IN ('interrupted', 'cancelled', 'completed', 'failed')
+              AND r.completed_at IS NOT NULL
               AND ${acceptedStop(sql)}
             ORDER BY e.event_id LIMIT 1`;
           if (request === undefined) return;
+          if (request.runStatus === "failed" && request.wakeupStatus === "running") return;
+          if (
+            request.runStatus === "completed" ||
+            (request.runStatus === "failed" && request.wakeupStatus !== "interrupted")
+          ) {
+            yield* clearStopRequest(orgId, wakeupId, request.runId).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+            );
+            return;
+          }
           yield* tellStopped(
             orgId,
             wakeupId,

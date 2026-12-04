@@ -195,6 +195,7 @@ describe("KinStop", () => {
     ["a card stop force-stops the run after the interrupt is ignored for 30 seconds", "card"],
     ["a reply that completes before the interrupt takes effect is not called stopped", "complete"],
     ["a stopped run posts once when its reply wind-down fails", "wind-down"],
+    ["a run that fails after Stop posts once and consumes the request", "provider-failed"],
   ] as const)("%s", ([, mode]) =>
     Effect.gen(function* () {
       const entered = yield* Queue.unbounded<ThreadId>();
@@ -202,6 +203,7 @@ describe("KinStop", () => {
       const interrupt = yield* Deferred.make<void>();
       const cardWaitStarted = yield* Deferred.make<void>();
       const asked = mode === "card";
+      const finishesNaturally = mode === "complete" || mode === "provider-failed";
       // Whatever a failure would set off: a trouble's notice, or a line in the chat.
       const failures: Array<string> = [];
       const care = Layer.succeed(
@@ -360,13 +362,14 @@ describe("KinStop", () => {
             );
           }
           yield* Deferred.succeed(finish, undefined);
-          if (mode === "complete")
+          if (finishesNaturally)
             yield* threads
               .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "run.updated" })
               .pipe(
                 Stream.filter(
                   ({ event }) =>
-                    event.type === "run.updated" && event.payload.status === "completed",
+                    event.type === "run.updated" &&
+                    event.payload.status === (mode === "complete" ? "completed" : "failed"),
                 ),
                 Stream.take(1),
                 Stream.runDrain,
@@ -386,6 +389,10 @@ describe("KinStop", () => {
           );
           yield* Deferred.succeed(interrupt, undefined);
           yield* worker.drain();
+          assert.isEmpty(
+            yield* sql`SELECT 1 FROM kin_events WHERE org_id = ${orgId}
+            AND json_type(json, '$._stopRequest') IS NOT NULL ORDER BY event_id`,
+          );
           return;
         }
         yield* worker.drain();
@@ -394,6 +401,8 @@ describe("KinStop", () => {
           mode === "wind-down" ? "Failure" : "Success",
         );
         if (mode === "wind-down") assert.strictEqual(yield* lastRunStatus(threadId), "interrupted");
+        if (mode === "provider-failed")
+          assert.strictEqual(yield* lastRunStatus(threadId), "failed");
         if (mode === "stop") yield* TestClock.adjust("15 seconds");
         assert.deepStrictEqual(yield* stop.interrupt(owner, input), { interrupted: false });
         // The chat says who stopped it, once.
@@ -404,6 +413,10 @@ describe("KinStop", () => {
         assert.deepStrictEqual(
           yield* sql`SELECT chat_id, body FROM kin_messages WHERE org_id = ${orgId} ORDER BY seq`,
           [{ chat_id: "owner-chat", body: "Owner stopped Lead." }],
+        );
+        assert.isEmpty(
+          yield* sql`SELECT 1 FROM kin_events WHERE org_id = ${orgId}
+          AND json_type(json, '$._stopRequest') IS NOT NULL ORDER BY event_id`,
         );
         // Its batch is over: not split to run alone, no try spent, nothing held for a trouble.
         assert.deepStrictEqual(
@@ -432,8 +445,9 @@ describe("KinStop", () => {
       }).pipe(
         Effect.provide(
           harness({
-            untilInterrupted: mode !== "complete",
-            ...(mode === "complete" ? { holdRunning: finish } : {}),
+            untilInterrupted: !finishesNaturally,
+            ...(finishesNaturally ? { holdRunning: finish } : {}),
+            failed: mode === "provider-failed",
             holdInterrupt: interrupt,
             onTurn: ({ threadId }) => Queue.offer(entered, threadId).pipe(Effect.asVoid),
           }).pipe(Layer.provide(Layer.mergeAll(care, bridge))),
