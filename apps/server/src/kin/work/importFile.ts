@@ -9,6 +9,7 @@ import {
   KIN_IMPORT_MAX_ROWS,
   KinChatError,
   kinCurrency,
+  kinEmailOk,
   type KinDealStage,
   type KinImportApplied,
   type KinImportApplyInput,
@@ -282,7 +283,6 @@ export const proposeColumns = (headers: ReadonlyArray<string>): Array<KinImportT
   });
 };
 
-const EMAIL = /^[^\s@<>(),;:"]+@[^\s@<>(),;:"]+\.[^\s@<>(),;:"]+$/;
 /** Mail anyone can sign up for: the same domain says nothing about the same company. */
 const PUBLIC_MAIL = new Set([
   "gmail.com",
@@ -710,7 +710,7 @@ const resolve = (
   for (const { line, cells: raw } of csv.rows) {
     const emails: Array<string> = [];
     for (const one of read.emails(raw).flatMap(splitEmails))
-      if (EMAIL.test(one)) emails.push(one);
+      if (kinEmailOk(one)) emails.push(one);
       else
         leave(
           line,

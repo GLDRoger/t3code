@@ -534,6 +534,8 @@ describe("kinContactDraftCheck", () => {
   const contact = { ...kinContactDraftOf(), name: "Ravi" };
   it.each([
     [{ emails: ["not-an-email"] }, "Enter an email like name@example.com."],
+    [{ emails: ["rhea;ops@team"] }, "Enter an email like name@example.com."],
+    [{ emails: [" rhea@team "] }, null],
     [{ emails: ["ravi@example.com", "not-an-email"] }, "Enter an email like name@example.com."],
     [{ phones: ["call reception"] }, "Enter a phone number with digits in it."],
     [{ phones: ["+91 98450 12345", "call reception"] }, "Enter a phone number with digits in it."],

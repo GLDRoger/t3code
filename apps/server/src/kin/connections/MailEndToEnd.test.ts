@@ -2604,6 +2604,28 @@ describe("Kin mail end to end, on a fake mailbox", () => {
         }),
     ),
   );
+  it.effect("refuses an Outlook reply to a malformed address before drawing a card", () =>
+    setUp((fake, cards) =>
+      Effect.gen(function* () {
+        yield* connect(fake, "microsoft", HELLO);
+        const incoming = fake.deliver({
+          to: HELLO,
+          from: "rhea;ops@team.example",
+          subject: "Friday delivery",
+          body: "Does Friday work?",
+          at: NOW - 60_000,
+        });
+        yield* wake({ person: owner });
+        const problem = yield* Effect.flip(
+          callTool(HELLO, "mail_reply", { threadId: incoming.threadId, body: "Friday works." }),
+        );
+        assert.include(problem.message, "in to isn't a plain address such as ana@example.com.");
+        assert.lengthOf(cards, 0);
+        assert.lengthOf(fake.sent(), 0);
+      }),
+    ),
+  );
+
   it.effect("wakes on client mail once, replies in its own account and thread, once", () =>
     setUp((fake, cards) =>
       Effect.gen(function* () {

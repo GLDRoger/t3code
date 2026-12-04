@@ -9,6 +9,7 @@ import {
   KinPersonId,
   type KinSendCard,
   formatKinWhen,
+  kinEmailOk,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -196,13 +197,21 @@ const optional = (args: Readonly<Record<string, unknown>>, name: string) => {
   return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
 };
 
-const checkAddresses = (values: ReadonlyArray<string>, what: string, max: number) => {
-  if (values.length > max) return refused(`At most ${max} addresses in ${what}.`);
-  const bad = values.find((value) => !ADDRESS.test(value));
+const addressError = (
+  values: ReadonlyArray<string>,
+  what: string,
+  accepts: (value: string) => boolean,
+) => {
+  const bad = values.find((value) => !accepts(value));
   return bad === undefined
     ? undefined
     : refused(`${bad.slice(0, 80)} in ${what} isn't a plain address such as ana@example.com.`);
 };
+
+const checkAddresses = (values: ReadonlyArray<string>, what: string, max: number) =>
+  values.length > max
+    ? refused(`At most ${max} addresses in ${what}.`)
+    : addressError(values, what, (value) => ADDRESS.test(value));
 
 const docLabels: Readonly<Record<string, string>> = {
   invoices: "Invoice",
@@ -560,6 +569,8 @@ export const prepareMail = Effect.fn("KinSending.prepareMail")(function* (input:
       mailbox,
       threadId,
     );
+    const badTo = addressError(target.to, "to", kinEmailOk);
+    if (badTo !== undefined) return yield* badTo;
     const from =
       fromOf(input.account, input.sendAs, target.receivedAt) ??
       fromOf(input.account, input.sendAs, null) ??
@@ -1010,6 +1021,8 @@ export const sendMail = Effect.fn("KinSending.sendMail")(function* (
       );
     return yield* handOff(provider.deleteEvent(http, token, prepared));
   }
+  const badTo = addressError(prepared.to, "to", kinEmailOk);
+  if (badTo !== undefined) return yield* badTo;
   const raw = mime(prepared, yield* filesOf(prepared.attachments));
   return yield* handOff(provider.sendMessage(http, token, { raw, threadId: prepared.threadId }));
 });

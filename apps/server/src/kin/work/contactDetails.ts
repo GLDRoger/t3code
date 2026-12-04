@@ -1,6 +1,6 @@
-import { KIN_CONTACT_DETAILS_MAX, KinChatError } from "@t3tools/contracts";
+import { KIN_CONTACT_DETAILS_MAX, KinChatError, kinEmailOk } from "@t3tools/contracts";
 
-import { fieldList, fieldText, type FieldValue, type FieldValues } from "./lists.ts";
+import type { FieldValue, FieldValues } from "./lists.ts";
 
 /**
  * A contact's emails and phones. `email` and `phone` stay the main one, read everywhere as
@@ -22,12 +22,22 @@ const cleaned = (list: ReadonlyArray<unknown>, same: (text: string) => string) =
   });
 };
 
+type ContactFields = Readonly<Record<string, FieldValue | null>>;
+
 /** Every email or phone stored on a contact, main first. */
-export const contactAll = (fields: FieldValues, kind: "email" | "phone"): ReadonlyArray<string> => {
-  const all = fieldList(fields, `${kind}s`);
-  if (all.length > 0) return all;
-  const one = fieldText(fields, kind);
-  return one === null ? [] : [one];
+export const contactAll = (
+  fields: ContactFields,
+  kind: "email" | "phone",
+): ReadonlyArray<string> => {
+  const all = fields[`${kind}s`];
+  if (Array.isArray(all) && all.length > 0) return all;
+  const one = fields[kind];
+  return typeof one === "string" ? [one] : [];
+};
+
+export const contactEmailsOk = (stored: FieldValues, wanted: ContactFields) => {
+  const before = contactAll(stored, "email");
+  return contactAll(wanted, "email").every((email) => kinEmailOk(email) || before.includes(email));
 };
 
 /**
@@ -36,8 +46,8 @@ export const contactAll = (fields: FieldValues, kind: "email" | "phone"): Readon
  */
 export const contactFields = (
   stored: FieldValues,
-  given: Readonly<Record<string, FieldValue | null>>,
-): Readonly<Record<string, FieldValue | null>> | KinChatError => {
+  given: ContactFields,
+): ContactFields | KinChatError => {
   const out: Record<string, FieldValue | null> = { ...given };
   for (const kind of KINDS) {
     const list = given[kind.all];

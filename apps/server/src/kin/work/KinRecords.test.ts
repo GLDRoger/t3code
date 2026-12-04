@@ -6124,6 +6124,173 @@ it.effect(
     }).pipe(Effect.provide(layer)),
 );
 
+const emailContact = Effect.gen(function* () {
+  yield* seed;
+  const records = yield* KinRecords.KinRecords;
+  const { row: client } = yield* records.create(orgId, ownerWrites, {
+    list: "clients",
+    originKey: "client",
+    title: "Tidewater Freight",
+    owner: { _tag: "person", personId: ownerId },
+  });
+  return {
+    records,
+    input: {
+      list: "contacts",
+      originKey: "contact",
+      title: "Rhea",
+      owner: { _tag: "person", personId: ownerId } as const,
+      partyId: client.recordId,
+    },
+  };
+});
+
+const savedEmailContact = Effect.gen(function* () {
+  const { records, input } = yield* emailContact;
+  const { row } = yield* records.create(orgId, ownerWrites, input);
+  const sql = yield* SqlClient.SqlClient;
+  const email = "rhea at team";
+  yield* sql`UPDATE kin_records SET fields_json = ${JSON.stringify({ email })}
+    WHERE org_id = ${orgId} AND record_id = ${row.recordId}`;
+  return { records, key: row.key, email };
+});
+
+it.effect("contact email save refuses a new malformed address", () =>
+  Effect.gen(function* () {
+    const { records, input } = yield* emailContact;
+    const result = yield* Effect.result(
+      records.create(orgId, ownerWrites, { ...input, fields: { email: "rhea at team" } }),
+    );
+    assert.strictEqual(result._tag, "Failure");
+    if (result._tag === "Failure")
+      assert.include(result.failure, {
+        reason: "invalid_state",
+        message: "Enter an email like name@example.com.",
+      });
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("contact email save keeps an old malformed address when editing the contact", () =>
+  Effect.gen(function* () {
+    const { records, key, email } = yield* savedEmailContact;
+    const unchanged = yield* records.update(orgId, ownerWrites, key, { fields: { email } });
+    assert.deepStrictEqual(JSON.parse(unchanged.fieldsJson), { email });
+    const edited = yield* records.update(orgId, ownerWrites, key, {
+      title: "Rhea Rao",
+      fields: { phone: "000", emails: [email, "rhea@team.example"] },
+    });
+    assert.strictEqual(edited.title, "Rhea Rao");
+    assert.deepStrictEqual(JSON.parse(edited.fieldsJson), {
+      email,
+      emails: [email, "rhea@team.example"],
+      phone: "000",
+    });
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("contact email save refuses to replace an old malformed address with another", () =>
+  Effect.gen(function* () {
+    const { records, key, email } = yield* savedEmailContact;
+    const result = yield* Effect.result(
+      records.update(orgId, ownerWrites, key, { fields: { email: "rhea;ops@team.example" } }),
+    );
+    assert.strictEqual(result._tag, "Failure");
+    assert.deepStrictEqual(JSON.parse((yield* records.get(orgId, key))!.fieldsJson), { email });
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("contact email save accepts dotless addresses for new and existing contacts", () =>
+  Effect.gen(function* () {
+    const { records, key } = yield* savedEmailContact;
+    const email = "rhea@team";
+    const edited = yield* records.update(orgId, ownerWrites, key, { fields: { email } });
+    assert.deepStrictEqual(JSON.parse(edited.fieldsJson), { email });
+    const { row } = yield* records.create(orgId, ownerWrites, {
+      list: "contacts",
+      originKey: "another-contact",
+      title: "Meera",
+      owner: { _tag: "person", personId: ownerId },
+      partyId: edited.partyId!,
+      fields: { email: " meera@team " },
+    });
+    assert.deepStrictEqual(JSON.parse(row.fieldsJson), { email: "meera@team" });
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("the Work RPC and MCP tools share the contact email save rule", () =>
+  Effect.gen(function* () {
+    const { records, input } = yield* emailContact;
+    yield* turn();
+    const { row } = yield* records.create(orgId, ownerWrites, input);
+    const party = (yield* records.get(orgId, "C-1"))!.key;
+    const services = yield* Effect.context<
+      KinIdentity | SqlClient.SqlClient | KinRecords.KinRecords
+    >();
+    const rpc = yield* makeKinWorkHandlers({
+      sessionId: AuthSessionId.make("owner-session"),
+      subject: "browser",
+      method: "browser-session-cookie",
+      scopes: AuthStandardClientScopes,
+    }).pipe(
+      Effect.provideService(KinServer, {
+        services: Option.some(services as unknown as Context.Context<KinServices>),
+        subscribeForViewer: Option.none(),
+        taskCardUpdater: Layer.empty,
+      }),
+    );
+    const email = "rhea;ops@team.example";
+    const problem = { reason: "invalid_state", message: "Enter an email like name@example.com." };
+    assert.include(
+      yield* Effect.flip(
+        rpc["kin.work.createContact"]({
+          orgId,
+          clientRequestId: "bad",
+          party,
+          name: "Meera",
+          email,
+        }),
+      ),
+      problem,
+    );
+    assert.include(
+      yield* Effect.flip(
+        rpc["kin.work.updateContact"]({ orgId, key: row.key, rev: row.rev, email }),
+      ),
+      problem,
+    );
+    const toolkit = yield* KinWorkToolkit.pipe(
+      Effect.provide(McpToolAccess.HandlersLayer.layer(workHandlers)),
+    );
+    const scope = scopeOf(lead);
+    const caller = {
+      ...scope,
+      thread: { ...scope.thread!, providerInstanceId: ProviderInstanceId.make("codex") },
+    };
+    const tools = Layer.mergeAll(
+      liveThreadsLayer,
+      Layer.mock(KinDocRenderer)({}),
+      Layer.mock(LeadMemory)({}),
+    );
+    for (const [tool, args] of [
+      ["record_create", { records: [{ list: "contacts", title: "Meera", client: party, email }] }],
+      ["record_update", { key: row.key, fields: { email } }],
+      ["record_update", { keys: [row.key], emails: [email] }],
+    ] as const) {
+      const refusal = (yield* toolkit
+        .handle(tool, { sourceEventId: "ask-event", ...args })
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.provideService(McpInvocationContext, caller),
+          Effect.provide(tools),
+        )).at(-1)!;
+      assert.include(refusal, { isFailure: true, failureOrigin: "handler" });
+      assert.include(refusal.encodedResult, problem);
+    }
+    assert.deepStrictEqual(JSON.parse((yield* records.get(orgId, row.key))!.fieldsJson), {});
+  }).pipe(Effect.provide(layer)),
+);
+
 it.effect("a member sees a place only while it is on, and nothing of it while it is off", () =>
   Effect.gen(function* () {
     yield* seed;
