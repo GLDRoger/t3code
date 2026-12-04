@@ -551,8 +551,8 @@ function KinChatListItem(props: {
     const clicked = await api?.contextMenu.show(
       [
         current
-          ? { id: "unpin" as const, label: KIN_CHATS_PIN.unpin, icon: "pin-off" }
-          : { id: "pin" as const, label: KIN_CHATS_PIN.pin, icon: "pin" },
+          ? { id: "unpin" as const, label: messages(msg("Unpin")), icon: "pin-off" }
+          : { id: "pin" as const, label: messages(msg("Pin")), icon: "pin" },
       ],
       { x: at.clientX, y: at.clientY },
       contextMenuSourceOf(at),
