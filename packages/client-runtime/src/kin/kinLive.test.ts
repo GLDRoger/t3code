@@ -275,7 +275,7 @@ describe("a Stop that never lands", () => {
     expect(composer([], 10_000)).toEqual({ kind: "send" });
   });
 
-  it("re-renders once, when the next pending Stop runs out, and keeps other states", () => {
+  it("names when the next pending Stop runs out, and keeps other states", () => {
     const stops = new Map([
       ["w1", "stopping" as const],
       ["w2", "stopping" as const],
