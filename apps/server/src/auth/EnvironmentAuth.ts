@@ -505,7 +505,9 @@ export class EnvironmentAuth extends Context.Service<
   EnvironmentAuth,
   {
     readonly getDescriptor: () => Effect.Effect<ServerAuthDescriptor>;
-    readonly isBrowserOriginAllowed: (request: HttpServerRequest.HttpServerRequest) => boolean;
+    readonly isBrowserOriginAllowed: (
+      request: HttpServerRequest.HttpServerRequest,
+    ) => Effect.Effect<boolean>;
     readonly getSessionState: (
       request: HttpServerRequest.HttpServerRequest,
     ) => Effect.Effect<AuthSessionState, ServerAuthInternalError>;
@@ -1785,7 +1787,9 @@ export const make = Effect.gen(function* () {
     getDescriptor: Effect.fn("EnvironmentAuth.getDescriptor")(function () {
       return Effect.succeed(descriptor);
     }),
-    isBrowserOriginAllowed: (request) => isBrowserOriginAllowed(request, trustedBrowserOrigins),
+    isBrowserOriginAllowed: Effect.fnUntraced(function* (request) {
+      return yield* Effect.succeed(isBrowserOriginAllowed(request, trustedBrowserOrigins));
+    }),
     getSessionState,
     createBrowserSession,
     exchangeBootstrapCredentialForAccessToken,

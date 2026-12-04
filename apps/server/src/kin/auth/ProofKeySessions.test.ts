@@ -9,6 +9,7 @@ import {
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Digest from "effect/crypto/Digest";
 import { layerAuth } from "../../server.ts";
 import * as CliAuth from "./EnvironmentAuthRuntime.ts";
 import * as Queue from "effect/Queue";
@@ -32,6 +33,7 @@ import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as AuthHttp from "../../auth/http.ts";
 import { makeDpopKey } from "../../auth/dpop.testkit.ts";
 import * as SessionStore from "../../auth/SessionStore.ts";
+import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
 import { SessionHooks } from "./sessionHooks.ts";
@@ -140,12 +142,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("Kin proof key se
         });
         const other = yield* auth.issueSession();
         const services = yield* Effect.context<
-          EnvironmentAuth.EnvironmentAuth | SessionStore.SessionStore
+          EnvironmentAuth.EnvironmentAuth | SessionStore.SessionStore | Digest.Digest
         >();
         const routes = HttpApiBuilder.layer(AuthRoutes).pipe(
           Layer.provide(AuthHttp.layer),
           Layer.provide(AuthHttp.layerAuthenticatedAuth),
-          Layer.provide(Layer.succeedContext(services)),
+          Layer.provideMerge(Layer.succeedContext(services)),
+          Layer.provideMerge(Layer.mock(ServerSecretStore.ServerSecretStore)({})),
           Layer.provide(configProvider(enabled)),
           Layer.provide(HttpServer.layerServices),
         );

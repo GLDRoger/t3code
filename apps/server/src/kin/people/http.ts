@@ -81,7 +81,8 @@ export const layer = Layer.effectDiscard(
         const request = yield* HttpServerRequest.HttpServerRequest;
         // The cookie this sets is a session, so the request gets the checks a cookie request
         // does; a JSON body also keeps plain cross-site forms out.
-        if (!auth.isBrowserOriginAllowed(request)) return HttpServerResponse.empty({ status: 403 });
+        if (!(yield* auth.isBrowserOriginAllowed(request)))
+          return HttpServerResponse.empty({ status: 403 });
         if (
           request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !==
           "application/json"
