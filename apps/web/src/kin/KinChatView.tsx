@@ -82,7 +82,7 @@ import {
 } from "@t3tools/client-runtime/kin/react/kinFaceHooks";
 import { KIN_WORKING_COPY } from "@t3tools/client-runtime/kin/kinChatWorking";
 import { useKinSendHoldNow } from "@t3tools/client-runtime/kin/react/kinSendHold";
-import { useKinStopsNow } from "@t3tools/client-runtime/kin/react/kinStopPending";
+import { kinLatestStop, useKinStopsNow } from "@t3tools/client-runtime/kin/react/kinStopPending";
 import { kinNowMs } from "@t3tools/client-runtime/kin/kinNow";
 import { KIN_MESSAGE_MAX_LENGTH, KIN_COMPOSER_COPY } from "@t3tools/client-runtime/kin/kinOutbox";
 import {
@@ -512,11 +512,15 @@ export function KinChatView(props: {
           stopLead={
             summary === undefined
               ? null
-              : (wakeupId) =>
-                  runKinCommand(appAtomRegistry, kinClient.leadInterrupt, {
-                    environmentId: state.environmentId,
-                    input: { orgId: summary.orgId, wakeupId: wakeupId as KinWakeupId },
-                  }).then((result) => result._tag === "Success")
+              : (wakeupId, again) =>
+                  runKinCommand(
+                    appAtomRegistry,
+                    kinClient[again ? "leadInterruptAgain" : "leadInterrupt"],
+                    {
+                      environmentId: state.environmentId,
+                      input: { orgId: summary.orgId, wakeupId: wakeupId as KinWakeupId },
+                    },
+                  ).then((result) => result._tag === "Success")
           }
           charter={screen.charter}
           setsUp={screen.setsUp}
@@ -692,7 +696,7 @@ function KinChatFeed(props: {
   readonly held: KinLabelHoldSnapshot;
   /** Whether the viewer may stop this agent's run here; the host still decides. */
   readonly mayStop: (agentId: string) => boolean;
-  readonly stopLead: ((wakeupId: string) => Promise<boolean>) | null;
+  readonly stopLead: ((wakeupId: string, again: boolean) => Promise<boolean>) | null;
   /** What the owner wrote this lead is for; the intro shows it before the first message. */
   readonly charter: string | null;
   /** The viewer's own Chief of staff, whose intro may name the company's answer. */
@@ -737,6 +741,7 @@ function KinChatFeed(props: {
   // Per wake-up, so a new run starts with a fresh Stop and one agent's Stop never shows on another.
   const [stops, setStops] = useState<ReadonlyMap<string, KinStopState>>(new Map());
   const [stopPressedAt, setStopPressedAt] = useState<ReadonlyMap<string, number>>(new Map());
+  const [latestStop] = useState(kinLatestStop);
   // A Stop that never lands is usable again after a while, as on a coding thread.
   const composerStops = useKinStopsNow(stops, stopPressedAt);
   // This person's last send here, from the box, an intro prompt or Retry: the composer's Stop waits on it.
@@ -828,11 +833,13 @@ function KinChatFeed(props: {
           // What waits behind it is held before the Stop goes anywhere.
           waiting.stopped(wakeupId);
           if (composerStops.get(wakeupId) === "stopping") return;
+          const at = kinNowMs();
           setStopState(wakeupId, "stopping");
-          setStopPressedAt((current) => new Map(current).set(wakeupId, kinNowMs()));
-          // Stopping holds until the wake-up's presence clears.
-          void stopLead(wakeupId).then((sent) => {
-            if (!sent) setStopState(wakeupId, "failed");
+          setStopPressedAt((current) => new Map(current).set(wakeupId, at));
+          // Stopping holds until the wake-up's presence clears; past the window it asks again.
+          const sent = stopLead(wakeupId, stops.get(wakeupId) === "stopping");
+          void latestStop(wakeupId, sent).then((ok) => {
+            if (!ok) setStopState(wakeupId, "failed");
           });
         };
 

@@ -33,6 +33,15 @@ export function kinStopsClock(
   };
 }
 
+/** Per wake-up, only the latest Stop press's answer counts: an earlier press's refusal reads as sent. */
+export function kinLatestStop() {
+  const latest = new Map<string, Promise<boolean>>();
+  return (wakeupId: string, sent: Promise<boolean>) => {
+    latest.set(wakeupId, sent);
+    return sent.then((ok) => ok || latest.get(wakeupId) !== sent);
+  };
+}
+
 /** `kinStopsNow` for the composer, rendered again when each pending Stop runs out. */
 export function useKinStopsNow(
   stops: ReadonlyMap<string, KinStopState>,

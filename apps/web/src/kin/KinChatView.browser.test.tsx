@@ -4,12 +4,15 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 // The host: what Send was sent, and a refusal it answers with when set; which runs were asked to
-// stop, and whether it refuses a Stop.
+// stop, and whether it refuses a Stop; how many Stops were pressed again past the window, and a
+// first Stop's answer held back until the test gives it.
 const host = vi.hoisted(() => ({
   sends: [] as Array<Record<string, unknown>>,
   refuse: null as string | null,
   stopped: [] as Array<unknown>,
   stopFails: false,
+  again: 0,
+  firstAnswer: null as Promise<boolean> | null,
 }));
 // Group chats with agents at work, by chat: who is working, as wake-up ids "w-<agent>".
 const WORKING: Readonly<Record<string, ReadonlyArray<string>>> = vi.hoisted(() => ({
@@ -18,6 +21,7 @@ const WORKING: Readonly<Record<string, ReadonlyArray<string>>> = vi.hoisted(() =
   "chat-fail": ["agent-ada"],
   "chat-hold": ["agent-ada"],
   "chat-late": ["agent-ada"],
+  "chat-stale": ["agent-ada"],
   // Direct chats with Finn, where a message can wait for the reply.
   "direct-full": ["agent-finn"],
   "direct-twice": ["agent-finn"],
@@ -138,6 +142,20 @@ vi.mock(import("./kinClient"), async (importOriginal) => {
           ],
         }
       : group(chatId);
+  const stopCommand = (again: boolean) => ({
+    label: "test:leadInterrupt",
+    permissionAtom: () => allowed,
+    run: commandRun(
+      async (_registry: unknown, { input }: { readonly input: Record<string, unknown> }) => {
+        host.stopped.push(input.wakeupId);
+        if (again) host.again++;
+        const sent = again || host.firstAnswer === null ? !host.stopFails : await host.firstAnswer;
+        return sent
+          ? AsyncResult.success({})
+          : AsyncResult.failure(Cause.fail(new Refused({ reason: "not_allowed", message: "" })));
+      },
+    ),
+  });
   const inbox = Atom.make(synced({ chats: Object.keys(WORKING).map(summary) }));
   const members = Atom.make(AsyncResult.success({ chat: group("chat-one"), members: [] }));
   const orgs = Atom.make(AsyncResult.success({ orgs: [], me: [] }));
@@ -150,18 +168,8 @@ vi.mock(import("./kinClient"), async (importOriginal) => {
       inbox: () => inbox,
       orgs: () => orgs,
       chatMembers: () => members,
-      leadInterrupt: {
-        label: "test:leadInterrupt",
-        permissionAtom: () => allowed,
-        run: commandRun(
-          async (_registry: unknown, { input }: { readonly input: Record<string, unknown> }) => {
-            host.stopped.push(input.wakeupId);
-            return host.stopFails
-              ? AsyncResult.failure(Cause.fail(new Refused({ reason: "not_allowed", message: "" })))
-              : AsyncResult.success({});
-          },
-        ),
-      },
+      leadInterrupt: stopCommand(false),
+      leadInterruptAgain: stopCommand(true),
       send: {
         label: "test:send",
         permissionAtom: () => allowed,
@@ -198,6 +206,8 @@ function setup(refuse: string | null, stopFails = false) {
   host.refuse = refuse;
   host.stopped = [];
   host.stopFails = stopFails;
+  host.again = 0;
+  host.firstAnswer = null;
 }
 
 const screen = (chatId: string) =>
@@ -348,6 +358,28 @@ describe("Stop sits where Send is", () => {
     await userEvent.click(again);
     await expect.element(stopping).toBeVisible();
     expect(host.stopped).toEqual(["w-agent-ada", "w-agent-ada"]);
+    expect(host.again).toBe(1);
+  });
+
+  it("keeps the new Stop's window when the first Stop's late answer is a refusal", async () => {
+    setup(null);
+    let answer = (_sent: boolean) => {};
+    host.firstAnswer = new Promise<boolean>((resolve) => (answer = resolve));
+    await using _screen = await screen("chat-stale");
+    const stop = page.getByRole("button", { name: "Stop Ada" });
+    await expect.element(stop).toBeVisible();
+    using _timers = fakeTimers({ now: Date.parse("2026-11-30T09:05:00.000Z") });
+    await act(() => stop.element().dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    await act(() => vi.advanceTimersByTime(KIN_STOP_PENDING_MAX_MS));
+    await act(() => stop.element().dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    expect(host.again).toBe(1);
+
+    await act(async () => {
+      answer(false);
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(page.getByRole("button", { name: "Try stopping again" }).query()).toBeNull();
+    expect(page.getByRole("button", { name: "Stopping…" }).query()).not.toBeNull();
   });
 });
 

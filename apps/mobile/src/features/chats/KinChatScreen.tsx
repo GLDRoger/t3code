@@ -175,7 +175,7 @@ import {
 } from "@t3tools/client-runtime/kin/kinLive";
 import { useKinLabelHold } from "@t3tools/client-runtime/kin/react/kinFaceHooks";
 import { kinNowMs } from "@t3tools/client-runtime/kin/kinNow";
-import { useKinStopsNow } from "@t3tools/client-runtime/kin/react/kinStopPending";
+import { kinLatestStop, useKinStopsNow } from "@t3tools/client-runtime/kin/react/kinStopPending";
 import {
   kinAgentAvatar,
   type KinAvatarView,
@@ -448,11 +448,15 @@ function KinLiveChat(props: {
         stopLead={
           environmentId === null || summary === undefined
             ? null
-            : (wakeupId) =>
-                runKinCommand(appAtomRegistry, kinClient.leadInterrupt, {
-                  environmentId,
-                  input: { orgId: summary.orgId, wakeupId: wakeupId as KinWakeupId },
-                }).then((result) => result._tag === "Success")
+            : (wakeupId, again) =>
+                runKinCommand(
+                  appAtomRegistry,
+                  kinClient[again ? "leadInterruptAgain" : "leadInterrupt"],
+                  {
+                    environmentId,
+                    input: { orgId: summary.orgId, wakeupId: wakeupId as KinWakeupId },
+                  },
+                ).then((result) => result._tag === "Success")
         }
         markRead={
           environmentId === null || chatId === null
@@ -621,7 +625,7 @@ type ReadHistory = (
 ) => Promise<Exit.Exit<KinChatHistoryResult, unknown>>;
 
 type MarkRead = (seq: number) => Promise<boolean>;
-type StopLead = (wakeupId: string) => Promise<boolean>;
+type StopLead = (wakeupId: string, again: boolean) => Promise<boolean>;
 
 /** The lead's presence while the feed is live; a stale one would claim work that may be over. */
 const livePresence = (state: KinChatScreenState): KinPresence | undefined =>
@@ -1215,6 +1219,7 @@ function KinChatFeed(props: {
   // Per wake-up, so a new run starts with a fresh Stop and one agent's Stop never shows on another.
   const [stops, setStops] = useState<ReadonlyMap<string, KinStopState>>(new Map());
   const [stopPressedAt, setStopPressedAt] = useState<ReadonlyMap<string, number>>(new Map());
+  const [latestStop] = useState(kinLatestStop);
   // A Stop that never lands is usable again after a while, as on a coding thread.
   const composerStops = useKinStopsNow(stops, stopPressedAt);
   // This person's last send here, from the composer or a tapped prompt: the composer's Stop waits on it.
@@ -1247,11 +1252,13 @@ function KinChatFeed(props: {
           // What waits behind it is held before the Stop goes anywhere.
           waiting.stopped(wakeupId);
           if (composerStops.get(wakeupId) === "stopping") return;
+          const at = kinNowMs();
           setStopState(wakeupId, "stopping");
-          setStopPressedAt((current) => new Map(current).set(wakeupId, kinNowMs()));
-          // Stopping holds until the wake-up's presence clears.
-          void stopLead(wakeupId).then((sent) => {
-            if (!sent) setStopState(wakeupId, "failed");
+          setStopPressedAt((current) => new Map(current).set(wakeupId, at));
+          // Stopping holds until the wake-up's presence clears; past the window it asks again.
+          const sent = stopLead(wakeupId, stops.get(wakeupId) === "stopping");
+          void latestStop(wakeupId, sent).then((ok) => {
+            if (!ok) setStopState(wakeupId, "failed");
           });
         };
   const landed = useRef<string | null>(null);
