@@ -3,6 +3,7 @@ import * as DateTime from "effect/DateTime";
 
 import { KIN_RETRY, kinFailure } from "./kinAnswers.ts";
 import { formatKinDeferralTime } from "./kinDeferralPresentation.ts";
+import { KIN_AGENTS_PAGE } from "./kinLeadPresentation.ts";
 import type { KinWorkReadState } from "./kinWorkForms.ts";
 
 /** The company stop switch (`kin.org.*`): its Settings row and the line a stopped chat shows. */
@@ -64,6 +65,8 @@ export function kinStopRow(input: {
   /** Why the last stop or resume didn't go through (`kinListSend`), until the next one. */
   readonly problem: string | null;
   readonly nameOf: (personId: string) => string | null;
+  /** Each active agent is paused on its own page: none works, though the switch is off. */
+  readonly everyAgentPaused?: boolean;
   readonly timeZone?: string;
 }): KinStopRowView {
   const { read, canAct, busy, problem } = input;
@@ -76,7 +79,7 @@ export function kinStopRow(input: {
   if (!state.paused)
     return {
       _tag: "running",
-      lines: [KIN_STOP.running],
+      lines: [input.everyAgentPaused === true ? KIN_AGENTS_PAGE.paused : KIN_STOP.running],
       reason: null,
       action: canAct
         ? {

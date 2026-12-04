@@ -824,7 +824,7 @@ function BillPicture(props: {
     return (
       <a
         {...(opens === null ? {} : { href: opens, download: view.file.name })}
-        aria-label={`Open ${name}`}
+        aria-label={`Download ${name}`}
         aria-disabled={opens === null}
         className="flex min-w-0 items-center gap-2 py-1 text-sm text-foreground underline-offset-4 hover:underline"
       >

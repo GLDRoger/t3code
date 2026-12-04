@@ -1,6 +1,5 @@
 import * as Cache from "effect/Cache";
-import * as KinScheduledTaskFence from "../kin/mcp/ScheduledTaskFence.ts";
-import { layerToolPolicy, McpToolPolicy } from "../kin/mcp/toolPolicy.ts";
+import { layerToolPolicy, McpToolPolicy } from "./McpToolPolicy.ts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -1417,9 +1416,9 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
   return yield* registration.pipe(Effect.provideService(McpServer.McpServer, tracingServer));
 });
 
-export const EndsClaudeTurn = Context.Reference<boolean>("McpHttpServer.EndsClaudeTurn", {
-  defaultValue: () => false,
-});
+export const ToolResultTransform = Context.Service<
+  (result: McpSchema.CallToolResult) => McpSchema.CallToolResult
+>("McpHttpServer.ToolResultTransform");
 
 /**
  * A toolkit handler returns its tool's result type, so it cannot answer with a request for the
@@ -1470,6 +1469,7 @@ const withAdvertisedSchemas = Effect.fn("McpHttpServer.withAdvertisedSchemas")(f
     ...server,
     addTool: Effect.fn("McpServer.addTool", { attributes: routineSpan })(function (options) {
       const tool = tools[options.tool.name];
+      const transform = tool && Context.getOrUndefined(tool.annotations, ToolResultTransform);
       return server.addTool(
         tool === undefined
           ? options
@@ -1479,22 +1479,13 @@ const withAdvertisedSchemas = Effect.fn("McpHttpServer.withAdvertisedSchemas")(f
                 ...options.tool,
                 inputSchema: advertisedJsonSchema(tool, schemaOptions),
               }),
-              handle: Context.get(tool.annotations, EndsClaudeTurn)
-                ? (payload) =>
-                    Effect.map(options.handle(payload), (result) =>
-                      !isInputRequired(result) &&
-                      result.isError !== true &&
-                      !(
-                        Predicate.hasProperty(result.structuredContent, "shown") &&
-                        result.structuredContent.shown === true
-                      )
-                        ? new McpSchema.CallToolResult({
-                            ...result,
-                            _meta: { ...result._meta, "claude/endTurn": true },
-                          })
-                        : result,
-                    )
-                : options.handle,
+              handle:
+                transform === undefined
+                  ? options.handle
+                  : (payload) =>
+                      Effect.map(options.handle(payload), (result) =>
+                        isInputRequired(result) ? result : transform(result),
+                      ),
             },
       );
     }),
@@ -1579,15 +1570,9 @@ export const layerPreviewToolkit = Layer.mergeAll(
 export const layerOrchestratorToolkit = toolkitRegistration(
   OrchestratorToolkit,
   OrchestratorHandlers.layer,
-).pipe(
-  Layer.provide(OrchestratorMcpService.layer),
-  Layer.provide(ThreadMetadataMcpService.layer),
-  Layer.provide(KinScheduledTaskFence.layer),
-);
+).pipe(Layer.provide(OrchestratorMcpService.layer), Layer.provide(ThreadMetadataMcpService.layer));
 
-export const layerThreadToolkit = toolkitRegistration(ThreadToolkit, ThreadHandlers.layer).pipe(
-  Layer.provide(KinScheduledTaskFence.layer),
-);
+export const layerThreadToolkit = toolkitRegistration(ThreadToolkit, ThreadHandlers.layer);
 const layerWorkflowToolkit = toolkitRegistration(WorkflowToolkit, WorkflowHandlers.layer);
 
 export const layerMessageToolkit = toolkitRegistration(MessageToolkit, MessageHandlers.layer);
@@ -1670,18 +1655,6 @@ export const layerInProcessMcpServer = McpServer.middleware<{
   { global: true },
 ).pipe(Layer.provideMerge(McpServer.McpServer.layer));
 
-/**
- * Runs every tool call on the server this joins inside `around`, whichever toolkit registered
- * the tool; it may run the call where it chooses, such as on a database reader.
- */
-export const toolCallAround = <E extends McpSchema.McpErrorBase, R>(
-  around: McpServer.middleware.Fn<never, E, R>,
-) =>
-  McpServer.middleware()(
-    (effect, options) => (options.method === "tools/call" ? around(effect, options) : effect),
-    { global: true },
-  );
-
 export const layerMcpTransport = <RA, RE, RR>(
   registrations: Layer.Layer<RA, RE, RR>,
   options: { readonly instructions?: string } = {},
@@ -1750,7 +1723,7 @@ const layerToolExposure = Layer.effect(
             inputSchema: tool.inputSchema,
             isEnabled: () => isToolRegistrationEnabled(annotations),
           })),
-          (tool) => policy.visible(tool.name),
+          (tool) => policy?.visible(tool.name) ?? Effect.succeed(true),
         ),
       () => server.notifications["notifications/tools/list_changed"]({}),
     );

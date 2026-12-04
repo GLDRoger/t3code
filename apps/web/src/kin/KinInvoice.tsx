@@ -46,7 +46,6 @@ import {
   ChevronLeftIcon,
   DownloadIcon,
   EllipsisIcon,
-  ExternalLinkIcon,
   FileTextIcon,
   ReceiptIcon,
   RotateCcwIcon,
@@ -1010,7 +1009,7 @@ export function KinInvoiceDocuments(props: {
   );
 }
 
-/** A doc's made file, such as an invoice's PDF: open it in a tab or keep a copy. */
+/** A doc's made file, such as an invoice's PDF. The host serves these to keep, so the one button is Download. */
 export function KinDocFileCard(props: {
   readonly environmentId: EnvironmentId;
   readonly file: KinDocFile;
@@ -1037,15 +1036,6 @@ export function KinDocFileCard(props: {
           size="sm"
           variant="outline"
           disabled={href === null}
-          render={href === null ? undefined : <a href={href} target="_blank" rel="noreferrer" />}
-        >
-          <ExternalLinkIcon />
-          Open
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          disabled={href === null}
           render={href === null ? undefined : <a href={href} download={file.name} />}
         >
           <DownloadIcon />
@@ -1054,7 +1044,7 @@ export function KinDocFileCard(props: {
       </span>
     </div>
   );
-  // A picture is shown as itself, above the row that opens and downloads it.
+  // A picture is shown as itself, above the row that downloads it.
   if (href === null || !file.mimeType.startsWith("image/")) return row;
   return (
     <>

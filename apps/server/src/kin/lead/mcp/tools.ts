@@ -13,6 +13,7 @@ import {
 import * as Context from "effect/Context";
 import * as Fiber from "effect/Fiber";
 import * as Schema from "effect/Schema";
+import * as Predicate from "effect/Predicate";
 import * as SqlClient from "effect/sql/SqlClient";
 import { McpSchema, Prompt, Tool } from "effect/ai";
 import { turnEventToolkit } from "../eventIds.ts";
@@ -49,7 +50,7 @@ import * as AgentUpdate from "../agentUpdate.ts";
 import { KinRefreshObserver } from "../../chat/KinRefreshHub.ts";
 import { KinLevelGate } from "../LevelGate.ts";
 import * as Lead from "../LeadMemory.ts";
-import { EndsClaudeTurn } from "../../../mcp/McpHttpServer.ts";
+import { ToolResultTransform } from "../../../mcp/McpHttpServer.ts";
 import * as McpToolAccess from "../../../mcp/McpToolAccess.ts";
 
 // tools/list runs this before handler services are provided; the Kin MCP endpoint provides `KinIdentity`.
@@ -95,6 +96,16 @@ export const GitHubWatchInput = Schema.Struct({
   mentions: Schema.optional(Schema.Boolean),
   triage: Schema.optional(Schema.Boolean),
 });
+const endClaudeTurn = (result: McpSchema.CallToolResult) =>
+  result.isError === true ||
+  (Predicate.hasProperty(result.structuredContent, "shown") &&
+    result.structuredContent.shown === true)
+    ? result
+    : new McpSchema.CallToolResult({
+        ...result,
+        _meta: { ...result._meta, "claude/endTurn": true },
+      });
+
 export const KinLeadToolkit = turnEventToolkit(
   Tool.make("kin_leads", {
     ...handoff,
@@ -223,7 +234,7 @@ export const KinLeadToolkit = turnEventToolkit(
     ],
     dependencies: [...shared.dependencies, KinIdentity, SqlClient.SqlClient],
   })
-    .annotate(EndsClaudeTurn, true)
+    .annotate(ToolResultTransform, endClaudeTurn)
     .annotate(McpSchema.EnabledWhen, enabled),
   Tool.make("kin_skip", {
     ...shared,
@@ -236,7 +247,7 @@ export const KinLeadToolkit = turnEventToolkit(
     toModelOutput: (text) => [Prompt.textPart({ text })],
     dependencies: [...shared.dependencies, KinIdentity, SqlClient.SqlClient],
   })
-    .annotate(EndsClaudeTurn, true)
+    .annotate(ToolResultTransform, endClaudeTurn)
     .annotate(McpSchema.EnabledWhen, enabled),
   Tool.make("kin_react", {
     ...chat,

@@ -46,6 +46,7 @@ import {
   KinOrgId,
   KinPersonId,
   KIN_TEAM_ROOM_TEAM_ID,
+  KIN_CHARACTER_SEATS,
   KinWakeupId,
   KinWidgetId,
   DEFAULT_SERVER_SETTINGS,
@@ -53,10 +54,21 @@ import {
   ProviderSessionId,
   ThreadId,
 } from "@t3tools/contracts";
-import { McpServer, Tool, Toolkit } from "effect/ai";
+import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 import { KinAgentSessions } from "./KinAgentSessions.ts";
 import * as KinIssuedTokens from "./KinIssuedTokens.ts";
-import { REMOTE_REFUSAL, TASK_LIMIT_REFUSAL, WORKER_REFUSAL } from "./KinToolGate.ts";
+import {
+  REMOTE_REFUSAL,
+  TASK_LIMIT_REFUSAL,
+  WORKER_REFUSAL,
+  workerPolicy,
+  helperModelHost,
+} from "./KinToolGate.ts";
+import { McpInvocationContext } from "../../mcp/McpInvocationContext.ts";
+import { layerToolPolicy } from "../../mcp/McpToolPolicy.ts";
+import { layerPolicy } from "./toolPolicy.ts";
+import { TOOL_CALL, TOOL_SEARCH } from "../../mcp/McpToolExposure.ts";
+import { TASKS_KEY_TOOLS } from "../tasksKey/mcp.ts";
 import { OUTSIDE_REFUSAL, OUTSIDE_TOOLS } from "../lead/OutsideContent.ts";
 import { SHARED_REFUSAL } from "../lead/Audience.ts";
 import { KinBudget } from "../lead/KinBudget.ts";
@@ -111,7 +123,7 @@ import {
 import * as NetAddress from "effect/net/NetAddress";
 import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
 import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import { OrchestratorMcpFailure, ScheduledTaskError, ScheduledTaskId } from "@t3tools/contracts";
 import * as McpSessions from "../../mcp/McpSessionRegistry.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
@@ -209,6 +221,7 @@ const overPin = (
 /** Listed only with linked environments on, which this server has off. */
 const OUTSIDE_THE_WORK_UNLISTED = ["t3_environment_link"];
 const SCHEDULED_TASKS_REACHED = "Invented: the scheduled-task service was reached";
+const KIN_SCHEDULE_ID = ScheduledTaskId.make("scheduled-task:kin:webhook:github-app");
 /** What reached another machine: a forwarded call, or a task sent there. */
 const forwarded: Array<string> = [];
 const forwardedTo = (what: string) =>
@@ -238,7 +251,10 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(GitVcsDriver)({}),
   Layer.mock(GitWorkflowService)({}),
   Layer.mock(ManagedProjectFolders)({ namedProjectsRoot: "" }),
-  Layer.mock(McpProviderSessions)({ toolResultEpoch: () => Effect.succeed(0) }),
+  Layer.mock(McpProviderSessions)({
+    toolResultEpoch: () => Effect.succeed(0),
+    recordToolResult: () => Effect.void,
+  }),
   Layer.mock(OrchestrationEventStore)({}),
   Layer.mock(PeerForwarding)({ call: () => forwardedTo("call") }),
   Layer.mock(EnvironmentThemeService)({}),
@@ -268,7 +284,35 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(RemoteDelegation)({ delegate: () => forwardedTo("delegate") }),
   Layer.mock(RepositoryIdentityResolver)({}),
   Layer.mock(ScheduledTaskService)({
-    list: () => Effect.die(SCHEDULED_TASKS_REACHED),
+    list: () =>
+      Effect.succeed({
+        tasks: [
+          {
+            id: KIN_SCHEDULE_ID,
+            title: "Invented check",
+            prompt: "Check the build",
+            enabled: true,
+            schedule: { type: "webhook", signature: null },
+            projectId: liveThreadShell(ThreadId.make("ordinary-thread")).projectId,
+            threadId: null,
+            workspaceStrategy: { type: "root" },
+            modelSelection: selection,
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            createdBy: "system",
+            creationSource: "server",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+            nextRunAt: null,
+            lastRunAt: null,
+            lastRunStatus: "never",
+            lastRunError: null,
+            runCount: 0,
+          },
+        ],
+      }),
+    runNow: ({ id }) =>
+      Effect.fail(new ScheduledTaskError({ taskId: id, message: SCHEDULED_TASKS_REACHED })),
     upsert: () => Effect.die(SCHEDULED_TASKS_REACHED),
   }),
   Layer.mock(SecretRequests)({}),
@@ -1867,6 +1911,9 @@ it.effect.each([true, false])(
           yield* plainOff.call("t3_added_later", {}),
         );
         assert.notInclude(yield* plain.call("list_scheduled_tasks", {}), WORKER_REFUSAL);
+        const fenced = yield* plain.call("run_scheduled_task_now", { taskId: KIN_SCHEDULE_ID });
+        assert.include(fenced, "is managed by Avalon Flow");
+        assert.notInclude(fenced, SCHEDULED_TASKS_REACHED);
         const deferred = { "t3-tool-exposure": "deferred" };
         const query = { query: "schedule_task request_secret create_threads t3_added_later" };
         const plainFound = yield* (yield* open(
@@ -1950,6 +1997,146 @@ it.effect.each([true, false])(
         for (const name of [...OUTSIDE_THE_WORK, "t3_added_later"])
           assert.notInclude(found, `"${name}"`);
         assert.include(yield* deferring.list, "t3_thread_read");
+        const proxy = yield* open("/mcp", workerIssued.config.authorizationHeader, {
+          "t3-tool-exposure": "deferred-proxy",
+        });
+        assert.include(yield* proxy.list, TOOL_CALL);
+        assert.notInclude(yield* worker.list, TOOL_CALL);
+        const proxiedSearch = yield* proxy.call(TOOL_SEARCH, {
+          query: "t3_thread_read schedule_task request_secret t3_added_later",
+        });
+        assert.include(proxiedSearch, "t3_thread_read");
+        for (const hidden of ["schedule_task", "request_secret", "t3_added_later"])
+          assert.notInclude(proxiedSearch, `"${hidden}"`);
+        for (const [name, args] of [
+          ["t3_thread_read", { threadId }],
+          ["schedule_task", {}],
+          ["delegate_task", unknownModel],
+          ...elsewhere,
+        ] as const)
+          assert.strictEqual(
+            yield* proxy.call(TOOL_CALL, { name, arguments: args }),
+            yield* proxy.call(name, args),
+            name,
+          );
+        for (const args of [
+          {},
+          { name: "" },
+          { name: 42 },
+          { name: TOOL_CALL },
+          { name: TOOL_SEARCH },
+          { name: "tool_that_is_not_registered" },
+          { name: "t3_thread_read", arguments: [] },
+          { name: "t3_thread_read", arguments: null },
+          { name: "t3_thread_read", arguments: "not an object" },
+        ])
+          assert.include(yield* proxy.call(TOOL_CALL, args), WORKER_REFUSAL);
+
+        // Inert handlers let every registered name reach the real gate without starting work.
+        const probePolicy = workerPolicy(kin.services.value, yield* helperModelHost);
+        const catalog = yield* Layer.build(withInProcessToolServer(McpHttpServer.layerTools));
+        const t3Names = Context.get(catalog, McpServer.McpServer).tools.map(
+          ({ tool }) => tool.name,
+        );
+        t3Names.push("t3_added_later");
+        const allNames = [
+          ...new Set([...t3Names, ...Object.keys(SHARED_TOOLS), ...TASKS_KEY_TOOLS]),
+        ].toSorted();
+        const probeToolkit = Toolkit.make(
+          ...t3Names.map((name) =>
+            Tool.make(name, {
+              success: Schema.Struct({ reached: Schema.Boolean }),
+              failure: OrchestratorMcpFailure,
+              failureMode: "return",
+            }),
+          ),
+        );
+        const registerProbe = McpHttpServer.toolkitRegistration(
+          probeToolkit,
+          McpToolAccess.toLayer(
+            probeToolkit,
+            Object.fromEntries(
+              t3Names.map((name) => [
+                name,
+                McpToolAccess.reads(() => Effect.succeed({ reached: true })),
+              ]),
+            ),
+          ),
+        );
+        const gateServer = yield* Layer.build(
+          Layer.mergeAll(registerProbe, McpHttpServer.layerToolSearch, layerToolPolicy).pipe(
+            Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+            Layer.provide(layerPolicy(probePolicy)),
+          ),
+        );
+        const probe = Context.get(gateServer, McpServer.McpServer);
+        const probeClient = McpSchema.McpServerClient.of({
+          clientId: 1,
+          clientCapabilities: {},
+          clientInfo: initialize.clientInfo,
+          protocolVersion: "2025-06-18",
+          initializePayload: initialize,
+          getClient: Effect.die("unused"),
+        });
+        const scope = {
+          environmentId: EnvironmentId.make("environment"),
+          requestNamespace: "a5",
+          issuedAt: 0,
+          capabilities: new Set<never>(),
+          client: undefined,
+          thread: {
+            threadId: ThreadId.make("worker-thread"),
+            providerSessionId: ProviderSessionId.make("a5"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+        };
+        const probeCall = (name: string, args: Record<string, unknown>) =>
+          probe
+            .callTool({ name, arguments: args })
+            .pipe(
+              Effect.provideService(McpInvocationContext, scope),
+              Effect.provideService(McpSchema.McpServerClient, probeClient),
+              Effect.result,
+            );
+        for (const domain of [...KIN_CHARACTER_SEATS, "content", "support", "sales", "tech-lead"]) {
+          yield* sql`UPDATE kin_leads SET domain = ${domain} WHERE agent_id = ${agentId}`;
+          for (const name of allNames) {
+            const direct = yield* probeCall(name, {});
+            const carrier = yield* probeCall(TOOL_CALL, { name, arguments: {} });
+            assert.strictEqual(carrier._tag, direct._tag, `${domain}: ${name}`);
+            if (t3Names.includes(name))
+              assert.deepStrictEqual(carrier, direct, `${domain}: ${name}`);
+          }
+        }
+        // An engineering colleague in the company lends this lead's helpers nothing.
+        yield* sql`INSERT INTO kin_agents (agent_id, org_id, display_name, role, owner_person_id, created_at) VALUES ('lead-engineer', ${person.orgId}, 'Engineer', 'lead', ${person.personId}, '1970-01-01T00:00:00.000Z')`;
+        yield* sql`INSERT INTO kin_leads (agent_id, org_id, name, level, level_since, models_json, worker_projects_json, owner_chat_id, domain)
+          VALUES ('lead-engineer', ${person.orgId}, 'Engineer', 'L1', 0, '{}', '[]', ${chat.chatId}, 'engineering')`;
+        yield* sql`UPDATE kin_leads SET domain = 'finance' WHERE agent_id = ${agentId}`;
+        for (const issuedTo of [workerIssued, yield* issueFor("nested-thread")]) {
+          const token = issuedTo.config.authorizationHeader;
+          const helper = yield* open("/mcp", token);
+          assert.notInclude(yield* helper.list, "t3_project_delete");
+          assert.include(yield* helper.list, "delegate_task");
+          const helperProxy = yield* open("/mcp", token, {
+            "t3-tool-exposure": "deferred-proxy",
+          });
+          assert.notInclude(
+            yield* helperProxy.call(TOOL_SEARCH, { query: "t3_project_delete" }),
+            '"t3_project_delete"',
+          );
+          const name = "t3_project_delete";
+          const args = { projectId: "invented-project" };
+          const refusal = yield* helperProxy.call(name, args);
+          assert.include(refusal, WORKER_REFUSAL);
+          assert.strictEqual(
+            yield* helperProxy.call(TOOL_CALL, { name, arguments: args }),
+            refusal,
+          );
+        }
+        yield* sql`DELETE FROM kin_leads WHERE agent_id = 'lead-engineer'`;
+        yield* sql`DELETE FROM kin_agents WHERE agent_id = 'lead-engineer'`;
+        yield* sql`UPDATE kin_leads SET domain = 'engineering' WHERE agent_id = ${agentId}`;
         // Its own tasks count against the owner's daily limit, as the lead's do.
         const budget = Context.get(kin.services.value, KinBudget);
         yield* budget.set([person], {

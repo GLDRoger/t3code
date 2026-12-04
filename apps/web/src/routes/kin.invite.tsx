@@ -1,5 +1,3 @@
-import { KIN_RETRY } from "@t3tools/client-runtime/kin/kinAnswers";
-import { KIN_JOIN_DEVICE_LIMIT_TITLE } from "@t3tools/client-runtime/kin/kinInviteOnboarding";
 import {
   KIN_JOIN_LINK_BROKEN,
   kinJoinOffersApp,
@@ -14,17 +12,19 @@ import {
 import { createFileRoute } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { T, useMessages } from "gt-react";
+import { getTranslationsSnapshot, GTProvider, T, useMessages } from "gt-react";
 import { useState } from "react";
 
+import { readBrowserClientSettings } from "../clientPersistenceStorage";
 import { Button } from "../components/ui/button";
 import { StandalonePage, StandalonePageHeader } from "../components/ui/standalone-page";
 import { acceptKinInvite, kinInviteMayRetry } from "../kin/kinInviteAccept";
+import { kinInviteLocale } from "../kin/kinInviteLanguage";
 
-async function joinHere(link: string): Promise<InviteStep> {
+async function joinHere(link: string, again = false): Promise<InviteStep> {
   const target = resolveKinInviteTarget(link);
   if (target === null) return "broken";
-  const outcome = await acceptKinInvite(target.credential);
+  const outcome = await acceptKinInvite(target.credential, { again });
   if (outcome !== "joined") return outcome;
   // A full load, so the connection starts with the new session and the link leaves history.
   window.location.replace("/kin");
@@ -66,30 +66,73 @@ type InviteStep =
   | "unreachable"
   | "failed";
 
+function inviteLocale(): string | null {
+  // Unreadable settings count as saved: the page keeps its language and the join still runs.
+  let hasSavedSettings = true;
+  try {
+    hasSavedSettings = readBrowserClientSettings() !== null;
+  } catch {
+    // Storage is blocked or holds something that no longer decodes.
+  }
+  return kinInviteLocale(hasSavedSettings, navigator.languages);
+}
+
 export const Route = createFileRoute("/kin/invite")({
   beforeLoad: async (): Promise<{
     readonly link: string;
     readonly step: InviteStep;
     readonly appScheme: string | null;
+    readonly locale: string | null;
   }> => {
     const link = window.location.href;
+    const locale = inviteLocale();
+    // Loaded before the page draws, so it opens in that language rather than switching from English.
+    if (locale !== null) await getTranslationsSnapshot(locale).catch(() => undefined);
     const read = inspectKinJoinLink(link, { exact: true });
     if (read._tag !== "Link") {
       // Read exactly, the page's own address is never ambiguous; any other refusal is a damaged link.
-      return { link, step: read._tag === "Insecure" ? "insecure" : "broken", appScheme: null };
+      return {
+        link,
+        step: read._tag === "Insecure" ? "insecure" : "broken",
+        appScheme: null,
+        locale,
+      };
     }
     // The phone app may be installed, and opening the link here would spend it before it got there.
     if (kinJoinOffersApp(navigator.userAgent)) {
-      return { link, step: "choose", appScheme: await hostAppScheme() };
+      return { link, step: "choose", appScheme: await hostAppScheme(), locale };
     }
-    return { link, step: await joinHere(link), appScheme: null };
+    return { link, step: await joinHere(link), appScheme: null, locale };
   },
   component: KinInviteRoute,
+  // The join runs in `beforeLoad`: without this the page is empty until the host answers.
+  pendingComponent: KinInvitePending,
+  pendingMs: 0,
+  pendingMinMs: 0,
 });
 
+// In the page's language: GT shows the line once that catalog has loaded, never English first.
+// A phone browser hasn't joined yet: it is still finding out whether to offer the app.
+function KinInvitePending() {
+  const locale = inviteLocale();
+  const line = (
+    <p className="text-sm text-muted-foreground">
+      {kinJoinOffersApp(navigator.userAgent) ? <T>One moment.</T> : <T>Joining your team…</T>}
+    </p>
+  );
+  return (
+    <StandalonePage>
+      {locale === null ? line : <GTProvider locale={locale}>{line}</GTProvider>}
+    </StandalonePage>
+  );
+}
+
 // A new link pasted into this tab changes only the fragment: it starts over, not with the old result.
+// A visitor who never chose a language sees this page in the browser's; nothing is saved.
 function KinInviteRoute() {
-  return <KinInviteView key={Route.useRouteContext().link} />;
+  const { link, locale } = Route.useRouteContext();
+  const view = <KinInviteView key={link} />;
+  return locale === null ? view : <GTProvider locale={locale}>{view}</GTProvider>;
 }
 
 function KinInviteView() {
@@ -101,11 +144,13 @@ function KinInviteView() {
   return (
     <StandalonePage>
       {step === "accepted" ? (
-        <StandalonePageHeader title="Opening your chats" description="One moment." />
+        <StandalonePageHeader title={<T>Opening your chats</T>} description={<T>One moment.</T>} />
       ) : step === "limit" ? (
         <StandalonePageHeader
-          title={KIN_JOIN_DEVICE_LIMIT_TITLE}
-          description="Remove one you no longer use in Your devices, then make a new link for this one."
+          title={<T>You already have 10 devices signed in</T>}
+          description={
+            <T>Remove one you no longer use in Your devices, then make a new link for this one.</T>
+          }
         />
       ) : step === "insecure" ||
         step === "broken" ||
@@ -130,28 +175,38 @@ function KinInviteView() {
                 disabled={joining}
                 onClick={async () => {
                   setJoining(true);
-                  setStep(await joinHere(window.location.href));
+                  setStep(await joinHere(window.location.href, true));
                   setJoining(false);
                 }}
               >
-                {KIN_RETRY}
+                <T>Try again</T>
               </Button>
             </div>
           ) : null}
         </>
       ) : step === "spent" ? (
         <StandalonePageHeader
-          title="This invite link no longer works"
-          description="Invite links open once and stop working after a while. Ask the person who sent it for a new one."
+          title={<T>This invite link no longer works</T>}
+          description={
+            <T>
+              Invite links open once and stop working after a while. Ask the person who sent it for
+              a new one.
+            </T>
+          }
         />
       ) : (
         <>
           <StandalonePageHeader
-            title="Join your team"
+            title={<T>Join your team</T>}
             description={
-              context.appScheme === null
-                ? "This link works once."
-                : "This link works once. Open it in the app if it's on this phone, or carry on here in the browser."
+              context.appScheme === null ? (
+                <T>This link works once.</T>
+              ) : (
+                <T>
+                  This link works once. Open it in the app if it's on this phone, or carry on here
+                  in the browser.
+                </T>
+              )
             }
           />
           <div className="mt-6 flex flex-wrap gap-2">
@@ -164,7 +219,7 @@ function KinInviteView() {
                   />
                 }
               >
-                Open in the app
+                <T>Open in the app</T>
               </Button>
             )}
             <Button
@@ -175,13 +230,15 @@ function KinInviteView() {
                 setStep(await joinHere(window.location.href));
               }}
             >
-              Continue in the browser
+              <T>Continue in the browser</T>
             </Button>
           </div>
           {triedApp ? (
             <p className="mt-4 text-sm text-muted-foreground">
-              Don't have the app? Ask whoever invited you for it, or continue in the browser. This
-              link still works.
+              <T>
+                Don't have the app? Ask whoever invited you for it, or continue in the browser. This
+                link still works.
+              </T>
             </p>
           ) : null}
         </>

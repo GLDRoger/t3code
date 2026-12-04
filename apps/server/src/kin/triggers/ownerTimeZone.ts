@@ -8,6 +8,7 @@ import {
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -96,11 +97,12 @@ const make = Effect.gen(function* () {
     const [row] = yield* sql<{
       time_zone: string;
     }>`SELECT time_zone FROM kin_trigger_settings WHERE org_id = ${orgId} ORDER BY org_id`;
-    return yield* decode(
-      row === undefined
-        ? { orgId, timeZone: unsetOwnerZone(), fromHost: true }
-        : { orgId, timeZone: row.time_zone },
-    );
+    if (row !== undefined) {
+      const stored = yield* decode({ orgId, timeZone: row.time_zone }).pipe(Effect.option);
+      if (Option.isSome(stored)) return stored.value;
+      yield* Effect.logWarning("Kin saved company time zone is invalid", { orgId });
+    }
+    return yield* decode({ orgId, timeZone: unsetOwnerZone(), fromHost: true });
   });
 
   return KinOwnerTimeZone.of({

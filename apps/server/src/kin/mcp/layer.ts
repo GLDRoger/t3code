@@ -1,3 +1,4 @@
+import { registerToolkit } from "./registerToolkit.ts";
 import type { ThreadId } from "@t3tools/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous diagnostic hash; Digest would add a service.
 import * as NodeCrypto from "node:crypto";
@@ -12,7 +13,8 @@ import * as Schema from "effect/Schema";
 import { HttpEffect, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { parseBearerToken } from "../../auth/EnvironmentAuth.ts";
 import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
-import { McpToolPolicy } from "./toolPolicy.ts";
+import { layerPolicy } from "./toolPolicy.ts";
+import * as ScheduledTaskFence from "./ScheduledTaskFence.ts";
 import {
   type McpThreadInvocationScope,
   type McpThreadCaller,
@@ -37,7 +39,7 @@ import * as KinToolGate from "./KinToolGate.ts";
 import { KinAgentSessions } from "./KinAgentSessions.ts";
 import { KinBoot } from "../lead/sessionCarry.ts";
 
-const registration = McpHttpServer.toolkitRegistration(KinChatToolkit, handlers, { kin: true });
+const registration = registerToolkit(KinChatToolkit, handlers);
 
 const fromJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 const toJson = Schema.encodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
@@ -246,11 +248,7 @@ export const transport = (base: typeof McpHttpServer.layer) =>
       const host = yield* KinToolGate.helperModelHost;
       const boot = yield* KinBoot;
       return Layer.merge(
-        base.pipe(
-          Layer.provide(
-            Layer.succeed(McpToolPolicy, KinToolGate.workerPolicy(kin.services.value, host)),
-          ),
-        ),
+        base.pipe(Layer.provide(layerPolicy(KinToolGate.workerPolicy(kin.services.value, host)))),
         endpoint(
           Layer.mergeAll(
             McpHttpServer.layerTools,
@@ -272,7 +270,7 @@ export const transport = (base: typeof McpHttpServer.layer) =>
         ),
       );
     }),
-  );
+  ).pipe(Layer.provide(ScheduledTaskFence.layer));
 
 export const registry = <E, R>(base: Layer.Layer<McpSessionRegistry.McpSessionRegistry, E, R>) =>
   Layer.effectContext(

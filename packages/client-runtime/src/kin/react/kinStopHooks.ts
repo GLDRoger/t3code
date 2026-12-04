@@ -4,6 +4,7 @@ import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { useState } from "react";
 
+import { kinAgentGroups } from "../kinAgentRetire.ts";
 import { kinListSend } from "../kinLists.ts";
 import type { KinScreenTarget } from "../kinScreenReads.ts";
 import { kinStopChatLine, kinStopReason, kinStopRow, type KinStopBusy } from "../kinStop.ts";
@@ -25,6 +26,7 @@ export function makeKinStopHooks<R, ER>(app: KinHookApp<R, ER>) {
     const read = kinWorkReadState(useAtomValue(atom));
     const canAct = useAtomValue(kinClient.orgPause.permissionAtom(environmentId));
     const profiles = useAtomValue(kinClient.profiles({ environmentId, input: { orgId } }));
+    const leads = useAtomValue(kinClient.leads({ environmentId, input: { orgId } }));
     const pause = useAtomCommand(kinClient.orgPause, { reportFailure: false });
     const resume = useAtomCommand(kinClient.orgResume, { reportFailure: false });
     const [busy, setBusy] = useState<KinStopBusy>(null);
@@ -42,6 +44,7 @@ export function makeKinStopHooks<R, ER>(app: KinHookApp<R, ER>) {
       refresh();
     };
     const people = Option.getOrNull(AsyncResult.value(profiles))?.profiles ?? [];
+    const active = kinAgentGroups(Option.getOrNull(AsyncResult.value(leads))?.leads ?? []).active;
     const row = kinStopRow({
       read,
       canAct,
@@ -49,6 +52,7 @@ export function makeKinStopHooks<R, ER>(app: KinHookApp<R, ER>) {
       problem,
       nameOf: (personId) =>
         people.find((profile) => profile.personId === personId)?.displayName ?? null,
+      everyAgentPaused: active.length > 0 && active.every((lead) => lead.paused !== undefined),
     });
     return {
       row,

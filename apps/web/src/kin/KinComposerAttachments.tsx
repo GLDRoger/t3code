@@ -479,6 +479,7 @@ export function KinComposerAttachmentStrip(props: {
           canOperateThread={state.canAttach}
           onPreviewFile={setPreviewFileId}
           onRemoveFile={state.removeFile}
+          removeLabel={lostPhotoRemoveLabel}
         />
       ) : null}
       {files.length > 0 ? (
@@ -508,6 +509,9 @@ export function KinComposerAttachmentStrip(props: {
 
 const KIN_LOST_PHOTOS_BLOCK =
   "Remove the rows marked “Remove to send”. Those photos were not kept, so add them again if you need them.";
+
+// The re-picked tile's × is already "Remove <name>"; this one removes the copy that wasn't kept.
+const lostPhotoRemoveLabel = (file: ComposerFileAttachment) => `Remove ${file.name}, not kept`;
 
 /** A photo storage refused: picking it again goes in as a new photo, never into this row. */
 function isLostPhoto(file: ComposerFileAttachment): boolean {

@@ -1,3 +1,4 @@
+import { registerToolkit } from "../mcp/registerToolkit.ts";
 import { KinChatError, OrchestratorMcpFailure } from "@t3tools/contracts";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 import * as Context from "effect/Context";
@@ -6,7 +7,6 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
-import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import { McpInvocationContext } from "../../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
 import { ThreadManagementService } from "../../orchestration-v2/ThreadManagementService.ts";
@@ -105,9 +105,7 @@ const handlers = (memory?: Pick<Memory["Service"], "items">) =>
   });
 
 const register = (memory?: Pick<Memory["Service"], "items">) =>
-  McpHttpServer.toolkitRegistration(withAlwaysLoaded(KinConnectionsToolkit), handlers(memory), {
-    kin: true,
-  });
+  registerToolkit(withAlwaysLoaded(KinConnectionsToolkit), handlers(memory));
 
 export const registration = register();
 export const registrationWithMemory = Layer.unwrap(Effect.map(Memory, register));

@@ -13,7 +13,7 @@ import { KIN_DEFAULT_QUIET_HOURS } from "./quietHours.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { keepAllDayDays } from "../work/allDayZone.ts";
 import { KinRecords } from "../work/KinRecords.ts";
-import { ownerZone, unsetOwnerZone } from "../work/recordRows.ts";
+import { ownerZone } from "../work/recordRows.ts";
 
 /**
  * The company's clock and the retired routines' Stop hooks. The morning brief, evening summary
@@ -57,9 +57,11 @@ const make = Effect.gen(function* () {
   const scheduler = yield* KinTriggerScheduler.KinTriggerScheduler;
   // Open Work screens read again once all-day days moved with the zone.
   const records = yield* Effect.serviceOption(KinRecords);
-  const settingsFor = Effect.fn("KinRoutines.settingsFor")(function* (orgId: KinOrgId) {
+  const settingsFor = Effect.fn("KinRoutines.settingsFor")(function* (
+    orgId: KinOrgId,
+    timeZone: string,
+  ) {
     const [row] = yield* sql<{
-      time_zone: string;
       morning_brief: string;
       evening_summary: string;
       dream: string;
@@ -72,7 +74,7 @@ const make = Effect.gen(function* () {
       row === undefined
         ? {
             orgId,
-            timeZone: unsetOwnerZone(),
+            timeZone,
             morningBrief: "08:30",
             eveningSummary: "18:30",
             dream: "03:00",
@@ -83,7 +85,7 @@ const make = Effect.gen(function* () {
           }
         : {
             orgId,
-            timeZone: row.time_zone,
+            timeZone,
             morningBrief: row.morning_brief,
             eveningSummary: row.evening_summary,
             dream: row.dream,
@@ -147,8 +149,8 @@ const make = Effect.gen(function* () {
     sql
       .withTransaction(
         Effect.gen(function* () {
-          const settings = yield* settingsFor(orgId);
-          yield* configure({ ...settings, timeZone });
+          const settings = yield* settingsFor(orgId, timeZone);
+          yield* configure(settings);
         }),
       )
       .pipe(
