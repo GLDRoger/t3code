@@ -59,6 +59,7 @@ const kin = (
   refusal: (thread: ThreadId) => string | undefined,
   policy?: (thread: ThreadId) => Effect.Effect<string | undefined>,
   onPlan?: () => void,
+  webRead?: (thread: ThreadId, host: string | undefined) => Effect.Effect<string | undefined>,
 ) =>
   Layer.succeed(KinServer, {
     taskCardUpdater: Layer.empty,
@@ -67,7 +68,7 @@ const kin = (
         KinAgentSessionPolicy,
         KinAgentSessionPolicy.of({
           refusal: (thread) => policy?.(thread) ?? Effect.sync(() => refusal(thread)),
-          webSearch: (thread) => Effect.sync(() => refusal(thread)),
+          webSearch: webRead ?? ((thread) => Effect.sync(() => refusal(thread))),
           delegated: (thread) =>
             Effect.sync(() => {
               onPlan?.();
@@ -92,6 +93,7 @@ const open = <Session extends Observed>(
     readonly enabled?: boolean;
     readonly model?: string;
     readonly onPlan?: () => void;
+    readonly webRead?: Parameters<typeof kin>[3];
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -106,7 +108,7 @@ const open = <Session extends Observed>(
   }).pipe(
     Effect.provide(
       Layer.merge(
-        kin(options.refusal ?? (() => undefined), options.policy, options.onPlan),
+        kin(options.refusal ?? (() => undefined), options.policy, options.onPlan, options.webRead),
         ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: options.enabled ?? true })),
       ),
     ),
@@ -289,6 +291,72 @@ it.effect.each([
       assert.notInclude(shared.wire.prompt, "<pull_request_linking>");
       assert.isFalse(shared.builtins);
     }).pipe(Effect.provide(layer(`kin-acp-instructions-${driver}-`))),
+);
+
+it.effect.each([
+  ["acpRegistry", "kin:tech", "terminal", "outside.example"],
+  ["antigravity", "task-from-lead", "fetch", "outside.example"],
+  ["acpRegistry", "kin:tech", "raw shell", "outside.example"],
+  ["acpRegistry", "kin:tech", "command subject", "outside.example"],
+  ["acpRegistry", "kin:tech", "local terminal", undefined],
+  ["acpRegistry", "kin:tech", "local shell permission", undefined],
+  ["acpRegistry", "kin:tech", "failed terminal mark", "outside.example"],
+  ["acpRegistry", "kin:tech", "failed fetch mark", "outside.example"],
+] as const)("%s %s applies outside-content policy to %s", ([driver, thread, request, host]) =>
+  Effect.gen(function* () {
+    const failed = request.startsWith("failed");
+    const isTerminal = request.endsWith("terminal") || request === "failed terminal mark";
+    let outside = false;
+    const reads: Array<[string, string | undefined]> = [];
+    const { stateDir } = yield* ServerConfig.ServerConfig;
+    const session = yield* open(makeAcpFake(driver), thread, {
+      ...(thread === "task-from-lead" ? { cwd: () => `${stateDir}/scratch` } : {}),
+      refusal: () => (outside ? SESSION_REFUSAL.outside : undefined),
+      webRead: (threadId, fromHost) =>
+        Effect.sync(() => {
+          reads.push([threadId, fromHost]);
+          if (failed) return SESSION_REFUSAL.none;
+          outside = true;
+          return undefined;
+        }),
+    });
+    const url = host === undefined ? "http://localhost:3000/" : `https://${host}/fixture`;
+    if (isTerminal) {
+      assert.deepStrictEqual(
+        yield* session.terminal({
+          sessionId: "session-fixture",
+          command: "curl",
+          args: ["-s", url],
+        }),
+        failed ? { refused: SESSION_REFUSAL.none } : "allowed",
+      );
+    } else {
+      const toolCall = { toolCallId: "tool-fixture" };
+      const permission =
+        request.endsWith("fetch mark") || request === "fetch"
+          ? { toolCall: { ...toolCall, kind: "fetch" as const, rawInput: { url } } }
+          : request === "command subject"
+            ? {
+                toolCall,
+                subject: { type: "command" as const, cwd: stateDir, command: `curl -s ${url}` },
+              }
+            : {
+                toolCall: {
+                  ...toolCall,
+                  kind: "execute" as const,
+                  rawInput: { command: `curl -s ${url}` },
+                },
+              };
+      assert.deepStrictEqual(yield* session.permission(permission), {
+        outcome: { outcome: "selected", optionId: failed ? "fixture-reject" : "fixture-allow" },
+      });
+    }
+    assert.deepStrictEqual(
+      yield* session.askRead,
+      host !== undefined && !failed ? { refused: SESSION_REFUSAL.outside } : "allowed",
+    );
+    assert.deepStrictEqual(reads, host === undefined ? [] : [[thread, host]]);
+  }).pipe(Effect.provide(layer("kin-acp-outside-read-"))),
 );
 
 const limited = (driver: string, limit: KinProviderLimit) =>

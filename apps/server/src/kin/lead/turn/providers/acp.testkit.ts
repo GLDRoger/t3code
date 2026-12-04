@@ -12,6 +12,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as AcpErrors from "effect-acp/errors";
+import type * as AcpSchema from "effect-acp/compat";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 
 import type { Answer, ProviderFake } from "../conformance.testkit.ts";
@@ -164,6 +165,23 @@ export const makeAcpFake = (driver: string, appendAdvertised = false) =>
                   variables: Object.keys(environment),
                 },
           askShell: served$("terminal", { command: "gh", args: ["pr", "list"] }),
+          terminal: (request: AcpSchema.CreateTerminalRequest) => served$("terminal", request),
+          permission: (
+            request: Omit<AcpSchema.RequestPermissionRequest, "sessionId" | "options">,
+          ) =>
+            handlers
+              .get("permission")?.(
+                {
+                  ...request,
+                  sessionId: "session-fixture",
+                  options: [
+                    { kind: "allow_once", name: "Allow", optionId: "fixture-allow" },
+                    { kind: "reject_once", name: "Reject", optionId: "fixture-reject" },
+                  ],
+                },
+                {},
+              )
+              .pipe(Effect.orDie) ?? Effect.die("ACP did not install a permission handler"),
           askRead: served$("read", { path: `${cwd}/notes.md` }),
         };
       }),

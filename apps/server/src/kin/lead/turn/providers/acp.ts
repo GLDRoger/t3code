@@ -6,12 +6,14 @@ import { AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Predicate from "effect/Predicate";
 import * as AcpErrors from "effect-acp/errors";
 import type { AcpRequestHandler } from "effect-acp/protocol";
 import type * as AcpSchema from "effect-acp/compat";
 
 import { antigravityAppendsSystemPrompt } from "../../../../provider/acp/AntigravityAcpSupport.ts";
 import { type KinSessionPlan, KinSessions } from "../session.ts";
+import { shellOutsideRead, webHost } from "../shellOutsideRead.ts";
 import type { KinProvider } from "./provider.ts";
 
 type Runtime = AcpSessionRuntime.AcpSessionRuntime["Service"];
@@ -38,19 +40,35 @@ const option = (request: AcpSchema.RequestPermissionRequest, kind: "allow" | "re
   request.options.find((each) => each.kind === `${kind}_once`) ??
   request.options.find((each) => each.kind.startsWith(kind));
 
+const permissionOutsideRead = ({ subject, toolCall }: AcpSchema.RequestPermissionRequest) => {
+  const input = Predicate.isObject(toolCall.rawInput) ? toolCall.rawInput : undefined;
+  if (toolCall.kind === "fetch") return { host: webHost(input?.url) };
+  const command = subject?.type === "command" ? subject.command : input?.command;
+  return typeof command === "string" ? shellOutsideRead(command) : undefined;
+};
+
 /**
  * Kin answers the agent's asks and T3's own file and terminal service from the plan. ACP carries
  * no reason with a refusal, and can't take back tools an agent runs without asking.
  */
 const shaped = (runtime: Runtime, plan: KinSessionPlan, antigravity: boolean): Runtime => {
+  const check = (outsideRead: () => ReturnType<typeof shellOutsideRead>) =>
+    plan.refusal.pipe(
+      Effect.flatMap((why) => {
+        if (why !== undefined) return Effect.succeed(why);
+        const read = outsideRead();
+        return read === undefined ? Effect.undefined : plan.webRead(read.host);
+      }),
+    );
   const guard =
     <Request, Response>(
       method: string,
       register: (handler: AcpRequestHandler<Request, Response>) => Effect.Effect<void>,
+      outsideRead?: (request: Request) => ReturnType<typeof shellOutsideRead>,
     ) =>
     (handler: AcpRequestHandler<Request, Response>) =>
       register((request, context) =>
-        plan.refusal.pipe(
+        check(() => outsideRead?.(request)).pipe(
           Effect.flatMap((why) =>
             why === undefined
               ? handler(request, context)
@@ -88,10 +106,11 @@ const shaped = (runtime: Runtime, plan: KinSessionPlan, antigravity: boolean): R
         }),
     // Kin decides every ask itself, as on every provider; no one is shown one.
     handleRequestPermission: () =>
-      runtime.handleRequestPermission((request) =>
-        plan.refusal.pipe(
+      runtime.handleRequestPermission((request) => {
+        const allow = option(request, "allow");
+        return check(() => (allow === undefined ? undefined : permissionOutsideRead(request))).pipe(
           Effect.map((why) => {
-            const chosen = option(request, why === undefined ? "allow" : "reject");
+            const chosen = why === undefined ? allow : option(request, "reject");
             return {
               outcome:
                 chosen === undefined
@@ -99,11 +118,17 @@ const shaped = (runtime: Runtime, plan: KinSessionPlan, antigravity: boolean): R
                   : { outcome: "selected" as const, optionId: chosen.optionId },
             };
           }),
-        ),
-      ),
+        );
+      }),
     handleReadTextFile: guard("fs/read_text_file", runtime.handleReadTextFile),
     handleWriteTextFile: guard("fs/write_text_file", runtime.handleWriteTextFile),
-    handleCreateTerminal: guard("terminal/create", runtime.handleCreateTerminal),
+    handleCreateTerminal: guard("terminal/create", runtime.handleCreateTerminal, (request) =>
+      shellOutsideRead([
+        ...(request.env ?? []).map(({ name, value }) => `${name}=${value}`),
+        request.command,
+        ...(request.args ?? []),
+      ]),
+    ),
   };
 };
 
