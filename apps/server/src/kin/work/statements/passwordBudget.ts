@@ -1,12 +1,10 @@
-// @effect-diagnostics nodeBuiltinImport:off -- a file's tries are keyed by a hash of its bytes.
 import { formatKinWhen, type KinChatError } from "@t3tools/contracts";
-import * as NodeCrypto from "node:crypto";
-
 import type { KinOrgId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { shortHash } from "../../shortHash.ts";
 import { textLocale } from "../companyProfile.ts";
 import { ownerZone } from "../recordRows.ts";
 
@@ -23,12 +21,13 @@ const TRIES = 5;
 const COOL_OFF_MS = 15 * 60_000;
 
 export type PasswordWay = "card" | "chat";
-const fileOf = (bytes: Uint8Array) =>
-  NodeCrypto.createHash("sha256").update(bytes).digest("hex").slice(0, 32);
 const keysFor = (
   way: PasswordWay,
   input: { readonly statementId: string; readonly chatId: string; readonly bytes: Uint8Array },
-) => [`${way}:st:${input.statementId}`, `${way}:file:${fileOf(input.bytes)}:${input.chatId}`];
+) => [
+  `${way}:st:${input.statementId}`,
+  `${way}:file:${shortHash(input.bytes, 32)}:${input.chatId}`,
+];
 
 class Spent extends Schema.TaggedError<Spent>()("Spent", { refillAt: Schema.Number }) {}
 
