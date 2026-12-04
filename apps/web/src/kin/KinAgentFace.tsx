@@ -5,6 +5,7 @@ import {
   KIN_FACE_REST,
   kinFaceFrame,
   kinFaceLayers,
+  kinFaceExpressions,
   kinFaceSeed,
   type KinFaceEase,
   type KinFaceFrame,
@@ -16,7 +17,7 @@ import {
 import type { KinFaceState, KinFaceTurn } from "@t3tools/client-runtime/kin/kinFaces";
 import type { KinMessage } from "@t3tools/contracts";
 import { useKinFaceDozing, useKinShownFace } from "@t3tools/client-runtime/kin/react/kinFaceHooks";
-import { blobatar, type Expression } from "blobatar";
+import { blobatar } from "blobatar";
 import { happy, idle, sad, sleepy, smug, surprised, thinking, unsure } from "blobatar/expression";
 import {
   type CSSProperties,
@@ -42,25 +43,9 @@ export interface KinFace {
   };
 }
 
+const POSE = kinFaceExpressions({ happy, idle, sad, sleepy, smug, surprised, thinking, unsure });
+
 const NO_MESSAGES: ReadonlyArray<KinMessage> = [];
-
-const lookingDown: Expression = { ...idle, p: { ...idle.p, edy: 8, esy: 0.85 } };
-const determined: Expression = { ...idle, p: { ...idle.p, esx: 1.2, esy: 0.7, tilt: -6 } };
-
-// Reading looks down at the page, writing narrows in concentration, thinking looks up and away,
-// a tool gets a determined squint, and a new message from the person widens the eyes.
-const POSE: Record<KinFacePose, Expression> = {
-  idle,
-  dozing: sleepy,
-  thinking,
-  reading: lookingDown,
-  writing: smug,
-  tool: determined,
-  waiting: unsure,
-  failed: sad,
-  done: happy,
-  noticed: surprised,
-};
 
 /**
  * Still, it is one image of its pose, as cheap as any avatar. Live, it is a small creature: its

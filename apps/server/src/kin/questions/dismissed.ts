@@ -3,14 +3,12 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
+import { sha256Hex as hash } from "../shortHash.ts";
 import { type QuestionRow, readQuestion } from "./openQuestions.ts";
 
 const decodeEvent = Schema.decodeUnknownEffect(KinEvent);
-const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 /** The wake-up a dismissal queues for its asker: one per dismissal, by when it closed. */
