@@ -1,3 +1,5 @@
+import { PROVIDER_SEND_TURN_MAX_TOTAL_IMAGE_BYTES } from "@t3tools/contracts";
+
 /**
  * A photo sent in a Kin chat keeps its pixels up to this long edge, so a receipt that is a third
  * of a collage can still be read; a T3 thread's stay at `IMAGE_ATTACHMENT_MAX_EDGE`. Not 4,032:
@@ -11,8 +13,7 @@ export const KIN_CHAT_PHOTO_MAX_EDGE = 3200;
  * long edge, and never past either floor. A PDF is never one of these.
  */
 export const KIN_PHOTO_FIT = {
-  /** A message's images together, as `chatAttachment.ts` caps them (its constant isn't exported). */
-  cap: 80 * 1024 * 1024,
+  cap: PROVIDER_SEND_TURN_MAX_TOTAL_IMAGE_BYTES,
   qualities: [0.85, 0.8, 0.75, 0.7],
   edges: [3200, 2800, 2400],
   minEdge: 2400,
