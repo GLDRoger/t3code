@@ -74,6 +74,7 @@ import {
 } from "./thread-outbox-model";
 import { flushThreadOutbox, threadOutboxManager } from "./thread-outbox";
 import { kinComposerDraftGoesWith } from "@t3tools/client-runtime/kin/kinDraft";
+import { kinDraftWithoutFile } from "../features/chats/state/kinComposerDraft";
 import { composerDraftEnvironmentId } from "../lib/composerAttachmentUploadQueue";
 
 const COMPOSER_DRAFTS_SCHEMA_VERSION = 1;
@@ -1603,6 +1604,8 @@ export function removeComposerDraftAttachment(draftKey: string, imageId: string)
   const previousAttachments = getComposerDraftSnapshot(draftKey).attachments;
   updateComposerDrafts((current) => {
     const existing = normalizeDraft(current[draftKey]);
+    if (existing.inlineReferences === false)
+      return withComposerDraft(current, draftKey, kinDraftWithoutFile(existing, imageId));
     const removedIds = new Set(
       existing.context?.records
         .filter((record) => "attachmentId" in record && record.attachmentId === imageId)
