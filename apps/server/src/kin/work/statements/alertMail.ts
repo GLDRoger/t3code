@@ -9,7 +9,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type { KinConnectionActivity } from "../../connections/ConnectionsService.ts";
 import { KinConnections } from "../../connections/ConnectionsService.ts";
 import { toolsOf } from "../../connections/ConnectionRows.ts";
-import { MAIL_TOOL, addressesIn } from "../../connections/MailProvider.ts";
+import { MAIL_TOOL, addressesIn, type MailMessage } from "../../connections/MailProvider.ts";
 import type { OnMail } from "../../pulse/outside.ts";
 import { KinRecords } from "../KinRecords.ts";
 import * as BankAlertReader from "./BankAlertReader.ts";
@@ -33,6 +33,20 @@ import { senderDmarcPassed } from "./bankAlertMailReading.ts";
  */
 
 const CANDIDATE_THREADS = 3;
+
+export const alertMessage = (message: MailMessage) =>
+  message.body === null
+    ? []
+    : [
+        {
+          messageId: message.messageId,
+          fromAddress: message.fromAddress,
+          subject: message.subject,
+          date: message.date,
+          authResults: message.authResults,
+          text: message.body.text,
+        },
+      ];
 
 export const takeAlertMail = Effect.fn("KinBankAlerts.mail")(function* (
   connections: Pick<KinConnections["Service"], "readThread">,
@@ -138,20 +152,7 @@ export const takeAlertMail = Effect.fn("KinBankAlerts.mail")(function* (
       ...(replayAddress === undefined ? {} : { replayAddress }),
       retryOnly,
       recheckedThread: retries.has(threadId),
-      messages: messages.flatMap((message) =>
-        message.body === null
-          ? []
-          : [
-              {
-                messageId: message.messageId,
-                fromAddress: message.fromAddress,
-                subject: message.subject,
-                date: message.date,
-                authResults: message.authResults,
-                text: message.body.text,
-              },
-            ],
-      ),
+      messages: messages.flatMap(alertMessage),
       now,
     }).pipe(Effect.provideService(BankAlertReader.BankAlertReader, onceDown));
     tally.recorded += taken.recorded;
@@ -224,17 +225,12 @@ export const alertsOnMail = Effect.fn("KinBankAlerts.onMail")(function* (
 ) {
   const context = yield* Effect.context<SqlClient.SqlClient | KinRecords>();
   const reader = yield* Effect.serviceOption(BankAlertReader.BankAlertReader);
-  const unavailable = BankAlertReader.BankAlertReader.of({
-    read: Effect.fn("KinBankAlertReader.missing")(() =>
-      Effect.fail(new BankAlertReader.BankAlertReaderUnavailable()),
-    ),
-  });
   const onMail: OnMail = (orgId, activity) =>
     takeAlertMail(connections, orgId, activity).pipe(
       Effect.as(true),
       Effect.provideService(
         BankAlertReader.BankAlertReader,
-        Option.getOrElse(reader, () => unavailable),
+        Option.getOrElse(reader, () => BankAlertReader.unavailableReader),
       ),
       Effect.provideContext(context),
       Effect.catchCause((cause) => {

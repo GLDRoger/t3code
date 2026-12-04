@@ -53,6 +53,10 @@ export class BankAlertReader extends Context.Service<
 
 const unavailable = () => new BankAlertReaderUnavailable();
 
+export const unavailableReader = BankAlertReader.of({
+  read: Effect.fn("KinBankAlertReader.missing")(() => Effect.fail(unavailable())),
+});
+
 const make = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const generation = yield* TextGeneration.TextGeneration;

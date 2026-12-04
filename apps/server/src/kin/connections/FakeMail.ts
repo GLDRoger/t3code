@@ -443,7 +443,7 @@ export const makeFakeMail = (store: FakeMailStore = memoryStore(), now = Date.no
   const matches = (message: FakeMailMessage, words: string) =>
     words
       .split(/\s+/)
-      .filter((word) => word !== "" && !/^(?:(?:in|after|before):|received>=)/.test(word))
+      .filter((word) => word !== "" && !/^(?:(?:in|after|before):|received[<>]=)/.test(word))
       .every((word) => {
         const from = /^from:(.+)$/.exec(word)?.[1];
         return from !== undefined

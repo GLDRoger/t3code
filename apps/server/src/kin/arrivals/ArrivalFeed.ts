@@ -1,5 +1,6 @@
 import { KinOrgId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -30,6 +31,7 @@ import { readBillMail } from "../work/billMail/billMailReads.ts";
 import { KinRecords } from "../work/KinRecords.ts";
 import { quietBankSenderAddresses } from "../work/statements/bankSenderRows.ts";
 import * as ArrivalStore from "./ArrivalStore.ts";
+import { catchUpMailGap, finishExpiredMailGaps, gapErrorKind } from "./mailGapCatchUp.ts";
 import { type ArrivalRows, classify } from "./classify.ts";
 import { companyRuleMailbox } from "./ruleAccess.ts";
 import { mailRuleHeaderFacts, matchMailRule } from "./ruleMatch.ts";
@@ -74,6 +76,8 @@ class KinArrivalFeedError extends Schema.TaggedError<KinArrivalFeedError>()("Kin
   }
 }
 
+const isArrivalFeedError = Schema.is(KinArrivalFeedError);
+
 export class KinArrivalFeed extends Context.Service<
   KinArrivalFeed,
   {
@@ -86,6 +90,11 @@ export class KinArrivalFeed extends Context.Service<
       connectionId: string,
       moneyOn?: boolean,
     ) => Effect.Effect<FeedRead, KinArrivalFeedError>;
+    readonly catchUpGap: (
+      orgId: KinOrgId,
+      connectionId: string,
+      now: number,
+    ) => Effect.Effect<void, KinArrivalFeedError>;
   }
 >()("t3/kin/arrivals/ArrivalFeed/KinArrivalFeed") {}
 
@@ -359,7 +368,13 @@ const make = Effect.gen(function* () {
       ),
   );
 
-  return KinArrivalFeed.of({ read });
+  const context = yield* Effect.context<KinConnections | SqlClient.SqlClient>();
+  const catchUpGap: KinArrivalFeed["Service"]["catchUpGap"] = (orgId, connectionId, now) =>
+    catchUpMailGap(orgId, connectionId, now).pipe(
+      Effect.provideContext(context),
+      Effect.mapError((cause) => new KinArrivalFeedError({ connectionId, cause })),
+    );
+  return KinArrivalFeed.of({ read, catchUpGap });
 });
 
 export const layer = Layer.effect(KinArrivalFeed, make);
@@ -402,6 +417,47 @@ const runtimeLayer = Layer.effectDiscard(
     >();
     let moneyWasOff = new Set<KinOrgId>();
     let pruned = Number.NEGATIVE_INFINITY;
+    // A person's own mailbox is theirs alone (`turnMailbox.ts`): never read for the company.
+    const watched = sql`preset IN ${sql.in(MAIL_PRESETS)} AND removed_at IS NULL
+      AND paused_at IS NULL AND person_id IS NULL`;
+    let nextGapPass = Number.NEGATIVE_INFINITY;
+    yield* ticks.register(
+      "kin-mail-gaps",
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
+        if (now < nextGapPass) return;
+        nextGapPass = now + FEED_EVERY_MS;
+        yield* finishExpiredMailGaps(now);
+        const rows = yield* sql<{ orgId: KinOrgId; connectionId: string }>`SELECT
+            c.org_id AS "orgId", c.connection_id AS "connectionId"
+          FROM kin_connections c WHERE ${watched} AND c.state = 'active' AND EXISTS (
+            SELECT 1 FROM kin_arrivals g WHERE g.org_id = c.org_id
+              AND g.connection_id = c.connection_id AND g.class = 'gap'
+              AND g.state = 'settled' AND g.retry_at <= ${now})
+          ORDER BY c.org_id, c.created_at, c.connection_id`.pipe(NodeSqliteClient.readOnly);
+        for (const { orgId, connectionId } of rows) {
+          yield* feed.catchUpGap(orgId, connectionId, yield* Clock.currentTimeMillis).pipe(
+            Effect.catchCause((cause) => {
+              if (Cause.hasInterruptsOnly(cause)) return Effect.void;
+              const error = Cause.squash(cause);
+              return Effect.logWarning("Kin couldn't catch up a mailbox gap", {
+                orgId,
+                connectionId,
+                failed: gapErrorKind(isArrivalFeedError(error) ? error.cause : error),
+              });
+            }),
+          );
+        }
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.void
+            : Effect.logWarning("Kin couldn't catch up a mailbox gap", {
+                failed: gapErrorKind(Cause.squash(cause)),
+              }),
+        ),
+      ),
+    );
     yield* ticks.register(
       "kin-arrivals",
       Effect.gen(function* () {
@@ -417,9 +473,6 @@ const runtimeLayer = Layer.effectDiscard(
           Effect.catch((cause) => Effect.logWarning("Kin couldn't route held mail", { cause })),
         );
         // Scheduler maintenance: every org's live mail connections; each read is org-scoped.
-        // A person's own mailbox is theirs alone (`turnMailbox.ts`): never read for the company.
-        const watched = sql`preset IN ${sql.in(MAIL_PRESETS)} AND removed_at IS NULL
-          AND paused_at IS NULL AND person_id IS NULL`;
         const rows = yield* sql<{ orgId: KinOrgId; connectionId: string; since: number }>`SELECT
             org_id AS "orgId", connection_id AS "connectionId", COALESCE(last_ok_at, created_at) AS since
           FROM kin_connections WHERE ${watched} AND state = 'active'
