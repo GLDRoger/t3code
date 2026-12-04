@@ -190,6 +190,11 @@ describe("redactToolInputSecrets", () => {
       "login --password [REDACTED] --config ./settings.json",
     ],
     ['login --password "fixture words"', 'login --password "[REDACTED]"'],
+    ['login "--password" fixture', 'login "--password" [REDACTED]', "command"],
+    [
+      'curl "-u" tester:fixture https://example.invalid',
+      'curl "-u" tester:[REDACTED] https://example.invalid',
+    ],
     ["login --token=fixture", "login --token=[REDACTED]"],
     ["login --token=fixture\\ words && pwd", "login --token=[REDACTED] && pwd"],
     [

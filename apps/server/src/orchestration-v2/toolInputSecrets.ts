@@ -135,16 +135,19 @@ function redactCommandSecrets(
         wrapper = isShellCommandFlag(word) ? "script" : undefined;
       }
       const assignment = /^([a-z_][a-z0-9_]*)=(.*)$/is.exec(word);
+      const option = unquoteShellWord(word);
       const flag = /^(--(?:password|token))(?:=(.*))?$/s.exec(word);
       if (program === undefined && assignment !== null && isSecretKey(assignment[1]!)) {
         redact(assignment[1]!.length + 1, word.length, true);
+      } else if (option === "--password" || option === "--token") {
+        pending = "secret";
       } else if (flag !== null) {
         if (flag[2] === undefined) pending = "secret";
         else if (flag[2] !== "") redact(flag[1]!.length + 1, word.length, true);
       } else if (program === "mysql" && word.startsWith("-p") && word.length > 2) {
         redact(2, word.length, true);
       } else if (program === "curl") {
-        if (word === "-u" || word === "--user") pending = "user";
+        if (option === "-u" || option === "--user") pending = "user";
         else if (word.startsWith("-u")) redactUserPassword(2);
         else if (word.startsWith("--user=")) redactUserPassword(7);
       }
