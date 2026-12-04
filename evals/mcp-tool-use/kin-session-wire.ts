@@ -340,7 +340,8 @@ export const replayKinWakes = (
   return {
     message: session?.last.message ?? fillKinRules(testCase.prompt, world),
     // Codex has no lead session to carry the instructions, so its prompt opens with them.
-    leadPrefix: world?.kinLead === true && base.codex ? `${kinLeadInstructions}\n\n` : "",
+    leadPrefix:
+      world?.kinLead === true && base.codex !== undefined ? `${kinLeadInstructions}\n\n` : "",
     finish: (prompt: () => string) => {
       if (testCase.prompt !== "") pushPrompt(prompt(), kinFiles, session?.last.context);
       else if (session?.last.context) pushContext(session.last.context);

@@ -419,8 +419,8 @@ it("keeps the final session reminder when the replay prompt is empty", () => {
   // Replay normally selects and splits wakes with a turn divider. Supply their results
   // to exercise the final message assembly with an empty wake.
   const emptyWake = kinSessionSplit(TURN_DIVIDER);
-  using _layout = vi.spyOn(Kin, "hasKinSessionLayout").mockReturnValueOnce(true);
-  using _split = vi.spyOn(Kin, "kinSessionSplit").mockReturnValueOnce(emptyWake);
+  using _layout = vi.spyOn(Kin, "hasKinSessionLayout").mockReturnValue(true);
+  using _split = vi.spyOn(Kin, "kinSessionSplit").mockReturnValue(emptyWake);
   const sample = makeSample(
     { ...compactAt(earlier.length), prompt: "" },
     { ...caseBase(), reminders: [date] },
