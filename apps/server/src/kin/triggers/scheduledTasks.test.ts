@@ -84,6 +84,7 @@ const harness = (
     | Layer.Layer<never>
     | Layer.Layer<KinHostCare>
     | Layer.Layer<RoutineContent.KinRoutineContent | KinConnections> = Layer.empty,
+  inboxFields?: Parameters<typeof nativeScheduler>[5],
 ) => {
   const recorded = {
     launches: [] as ThreadLaunchService.ThreadLaunchInput[],
@@ -96,7 +97,7 @@ const harness = (
     Layer.provideMerge(TriggerService.layer),
     Layer.provideMerge(LeadDelivery.layer),
     Layer.provideMerge(Budget.layer.pipe(Layer.provide(MemoryCache.layer))),
-    Layer.provideMerge(nativeScheduler(orgId, "lead-a", recorded, workers, projects)),
+    Layer.provideMerge(nativeScheduler(orgId, "lead-a", recorded, workers, projects, inboxFields)),
     Layer.provideMerge(
       fixture([task], {
         register: Effect.fn("test.registerTick")(function* <E, R>(
@@ -1072,27 +1073,54 @@ it.effect("Run now probe: two presses in the same millisecond run once each", ()
 
 it.effect.each([
   "no task",
-  "wrong task id",
+  "non-Kin task id",
+  "older task id",
+  "unarchived inbox",
+  "unarchived inbox on the timer",
+  "deleted inbox",
+  "wrong inbox project",
+  "webhook task",
   "bound task",
   "wrong project",
   "missing inbox",
-] as const)("Run now refuses a %s once without making a fire", (shape) =>
-  Effect.gen(function* () {
+] as const)("native admission: %s", (shape) => {
+  const { layer, workers } = harness(
+    undefined,
+    Layer.empty,
+    shape.startsWith("unarchived inbox")
+      ? { archivedAt: null }
+      : shape === "deleted inbox"
+        ? { deletedAt: iso(start) }
+        : shape === "wrong inbox project"
+          ? { projectId: ProjectId.make("other-project") }
+          : undefined,
+  );
+  return Effect.gen(function* () {
     yield* nativeSetup();
     yield* reconcileNative;
-    yield* pressNativeCard("manual-with-invalid-backing");
+    if (shape !== "unarchived inbox on the timer")
+      yield* pressNativeCard("manual-with-invalid-backing");
     const sql = yield* SqlClient.SqlClient;
+    let id: string = taskId;
     switch (shape) {
       case "no task":
         yield* sql`DELETE FROM scheduled_tasks WHERE task_id = ${taskId}`;
         break;
-      case "wrong task id": {
-        const forgedId = "scheduled-task:other";
+      case "older task id":
+      case "non-Kin task id": {
+        const forgedId =
+          shape === "older task id"
+            ? "scheduled-task:kin:schedule:earlier-id"
+            : "scheduled-task:other";
+        id = forgedId;
         yield* sql`UPDATE scheduled_tasks SET task_id = ${forgedId} WHERE task_id = ${taskId}`;
         yield* sql`UPDATE kin_schedules SET task_id = ${forgedId} WHERE org_id = ${orgId}
             AND schedule_id = ${scheduleId}`;
         break;
       }
+      case "webhook task":
+        yield* sql`UPDATE scheduled_tasks SET schedule_json = '{"type":"webhook"}' WHERE task_id = ${taskId}`;
+        break;
       case "bound task":
         yield* sql`UPDATE scheduled_tasks SET thread_id = 'unrelated-thread' WHERE task_id = ${taskId}`;
         break;
@@ -1106,6 +1134,17 @@ it.effect.each([
     }
     yield* reconcileNative;
     yield* reconcileNative;
+    if (shape.startsWith("unarchived inbox") || shape === "older task id") {
+      const pressed = shape === "unarchived inbox on the timer" ? 0 : 1;
+      assert.lengthOf(yield* nativeRuns(), pressed, "Avalon Flow press");
+      yield* sql`UPDATE kin_lead_deliveries SET status = 'delivered' WHERE org_id = ${orgId}`;
+      const native = yield* KinSchedules.readNativeTask(sql, id);
+      yield* TestClock.setTime(Date.parse(native!.nextRunAt!));
+      yield* workers.get("scheduled-tasks")!;
+      yield* reconcileNative;
+      assert.lengthOf(yield* nativeRuns(), pressed + 1, "native timer");
+      return;
+    }
     const refused = "Avalon Flow couldn't start it now. Ask your agent in the chat.";
     assert.isEmpty(
       yield* sql`SELECT fire_id FROM kin_trigger_inbox WHERE org_id = ${orgId}
@@ -1119,8 +1158,8 @@ it.effect.each([
           AND message_id LIKE 'kin-run-skipped:%' ORDER BY seq`,
       [{ chatId: "chat-a", body: refused }],
     );
-  }).pipe(Effect.provide(layer)),
-);
+  }).pipe(Effect.provide(layer));
+});
 
 const legacyCheckIn = Effect.fn("test.legacyCheckIn")(function* (
   kind: "morning" | "afternoon" | "weekly" | "evening",

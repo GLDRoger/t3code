@@ -165,8 +165,7 @@ const make = Effect.gen(function* () {
     )
       return yield* refuse(taskId, "not_kin_shape");
     const projection = yield* threads.getThreadProjection(schedule.inboxThreadId);
-    if (!matchesNativeInbox(schedule, task, projection.thread))
-      return yield* refuse(taskId, "not_kin_shape");
+    if (!matchesNativeInbox(task, projection.thread)) return yield* refuse(taskId, "not_kin_shape");
     const now = yield* Clock.currentTimeMillis;
     yield* inbox.put(yield* nativeFire(schedule, `${run[1]}:${run[2]}`, Number(run[1]), now), now);
     return { threadId: schedule.inboxThreadId, projection, resumed: false };

@@ -17,6 +17,8 @@ import * as KinTriggerInbox from "./KinTriggerInbox.ts";
 import { type KinSchedule, readNativeTask, readSchedule } from "./kinSchedules.ts";
 import { matchesNativeInbox, matchesNativeTask, nativeFire } from "./nativeFire.ts";
 
+import { KIN_SCHEDULE_TASK_PREFIX } from "./taskIds.ts";
+
 const refused = "Avalon Flow couldn't start it now. Ask your agent in the chat.";
 const decodeCard = Schema.decodeUnknownOption(KinScheduledTaskCard);
 const tapPrefix = (taskId: string) => `ns:${taskId}:tap`;
@@ -95,10 +97,12 @@ export const makeNativeTap = Effect.fn("KinSchedules.makeNativeTap")(function* (
       const run = `tap:${SecureRandom.uuidV4Unsafe()}:manual`;
       const task = yield* readNativeTask(sql, row.taskId);
       const thread =
-        task === undefined || !matchesNativeTask(row, task)
+        task === undefined ||
+        !row.taskId.startsWith(KIN_SCHEDULE_TASK_PREFIX) ||
+        !matchesNativeTask(row, task)
           ? null
           : yield* threads.getThreadShell(row.inboxThreadId);
-      if (task === undefined || thread === null || !matchesNativeInbox(row, task, thread))
+      if (task === undefined || thread === null || !matchesNativeInbox(task, thread))
         yield* refuse(row, pressedAt, `ns:${row.taskId}:${run}`, now);
       else {
         const fire = yield* nativeFire(row, run, now, now);
