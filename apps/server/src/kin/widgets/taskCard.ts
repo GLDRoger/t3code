@@ -13,6 +13,7 @@ import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
+import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import { modelNotOffered } from "../lead/leadModels.ts";
 
@@ -35,7 +36,7 @@ const statusFor = (shell: OrchestrationV2ThreadShell): KinTaskCardState["status"
     case "rolled_back":
       return "cancelled";
     case "completed":
-      return "done";
+      return backgroundWorkHoldsCompletion(shell.pendingBackgroundTasks ?? []) ? "waiting" : "done";
     case "waiting":
     case "idle":
       return "waiting";
