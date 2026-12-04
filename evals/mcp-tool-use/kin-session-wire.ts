@@ -199,7 +199,7 @@ const fullWakeWithChanges = (full: string, changes: string | undefined) => {
   ].join("\n\n");
 };
 
-export const kinSessionReplay = (
+const kinSessionReplay = (
   testCase: McpToolUseCase,
   layout: KinLayout,
   codex: boolean,
@@ -269,11 +269,41 @@ export const kinSessionReplay = (
   };
 };
 
+type PushMessage = (role: ApiMessage["role"], ...blocks: ReadonlyArray<Block>) => void;
+
+export const replayOpening = (
+  { testCase, base: { codex, leadingInstructions } }: Sample,
+  layout: KinLayout,
+  reminders: ReadonlyArray<Block>,
+  notes: ReadonlyArray<string | undefined>,
+  push: PushMessage,
+) => {
+  const session = kinSessionReplay(
+    testCase,
+    layout,
+    codex !== undefined,
+    reminders,
+    leadingInstructions,
+  );
+  const compacted = session?.summary !== undefined;
+  const initial = [
+    ...(leadingInstructions === undefined || compacted
+      ? []
+      : [{ ...text(leadingInstructions), cache_control: KIN_SESSION_CACHE }]),
+    ...(session?.reminders ?? reminders),
+    ...notes.flatMap((note) => (note ? [reminder(note)] : [])),
+  ];
+  if (session?.summary !== undefined) push("user", text(session.summary));
+  if (initial.length > 0 || (leadingInstructions === undefined && !compacted))
+    push("user", ...initial);
+  return session;
+};
+
 export const replayKinWakes = (
   { base, testCase }: Sample,
   session: ReturnType<typeof kinSessionReplay>,
   appServer: boolean,
-  push: (role: ApiMessage["role"], ...blocks: ReadonlyArray<Block>) => void,
+  push: PushMessage,
   replayCalls: (calls: ReadonlyArray<Call> | undefined) => void,
 ) => {
   let firstWake = true;

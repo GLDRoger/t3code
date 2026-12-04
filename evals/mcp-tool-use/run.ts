@@ -66,7 +66,6 @@ import { type AppServer, openAppServer } from "./appServer.ts";
 import * as Kin from "./kin.ts";
 import * as SessionWire from "./kin-session-wire.ts";
 import {
-  kinSessionReplay,
   replayKinWakes,
   requestEffort,
   sessionLayout,
@@ -1327,8 +1326,10 @@ const loadTools = (tools: Array<ApiTool>, id: string, found: ReadonlyArray<ApiTo
   return { type: "tool_result", tool_use_id: id, content };
 };
 
-/** Messages for a case: reminders, context, prior turns with real tool blocks, then the prompt. */
-/** `appServer`: Codex sends its own environment, so the request leaves out Claude Code's. */
+/**
+ * Messages for a case: reminders, context, prior turns with real tool blocks, then the prompt.
+ * `appServer`: Codex sends its own environment, so the request leaves out Claude Code's.
+ */
 export const buildMessages = (sample: Sample, layout: KinLayout = "legacy", appServer = false) => {
   const { testCase, base, tools } = sample;
   const messages: Array<ApiMessage> = [];
@@ -1363,18 +1364,7 @@ export const buildMessages = (sample: Sample, layout: KinLayout = "legacy", appS
     base.gitStatusAt === undefined
       ? base.reminders
       : base.reminders.toSpliced(base.gitStatusAt, 0, reminder(gitStatus(testCase)));
-  const leading = base.leadingInstructions;
-  const session = kinSessionReplay(testCase, layout, base.codex !== undefined, reminders, leading);
-  const compacted = session?.summary !== undefined;
-  const initial = [
-    ...(leading === undefined || compacted
-      ? []
-      : [{ ...text(leading), cache_control: SessionWire.KIN_SESSION_CACHE }]),
-    ...(session?.reminders ?? reminders),
-    ...notes.flatMap((note) => (note ? [reminder(note)] : [])),
-  ];
-  if (session?.summary !== undefined) push("user", text(session.summary));
-  if (initial.length > 0 || (leading === undefined && !compacted)) push("user", ...initial);
+  const session = SessionWire.replayOpening(sample, layout, reminders, notes, push);
   const toolSearch = findTool(base, "ToolSearch")?.name ?? "ToolSearch";
   let nextId = 0;
   const replayCalls = (toolCalls: ReadonlyArray<typeof PriorToolCall.Type> = []) => {
