@@ -34,6 +34,7 @@ import {
 } from "../ui/sidebar";
 import { readPullRequestListPreferences } from "../pullRequest/pullRequestListPreferences";
 import { useKinBrandProduct } from "../../kin/useKinListSwitch";
+import { KinSidebarBrand } from "../../kin/KinSidebarBrand";
 import { readIssueListPreferences } from "../issue/issueListPreferences";
 import { IssueGlyph } from "../issue/issuePresentation";
 import { isSidebarUtilityPage, useNavigateToMainApp } from "./mainAppLocation";
@@ -173,19 +174,22 @@ function HistoryNavigationButton({
 function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
   const gt = useGT();
   const kinProduct = useKinBrandProduct();
-  const className = cn(
-    "relative z-10 ml-[var(--workspace-titlebar-content-left)] h-7 w-fit min-w-0 shrink-0 items-center overflow-hidden rounded-md outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset",
-    onBackdrop ? "text-white" : "text-foreground",
-  );
   if (kinProduct !== null) {
     return (
-      <span className={cn(className, "flex")}>
+      <KinSidebarBrand onBackdrop={onBackdrop}>
         <SidebarBrandMark onBackdrop={onBackdrop} product={kinProduct} />
-      </span>
+      </KinSidebarBrand>
     );
   }
   return (
-    <Link aria-label={gt`T3 Code home`} className={cn(className, "hidden md:flex")} to="/">
+    <Link
+      aria-label={gt`T3 Code home`}
+      className={cn(
+        "relative z-10 ml-[var(--workspace-titlebar-content-left)] hidden h-7 w-fit min-w-0 shrink-0 items-center overflow-hidden rounded-md outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset md:flex",
+        onBackdrop ? "text-white" : "text-foreground",
+      )}
+      to="/"
+    >
       <SidebarBrandMark onBackdrop={onBackdrop} />
     </Link>
   );
@@ -276,8 +280,8 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
   };
   const handleSettingsClick = () => {
     closeMobileSidebar();
-    if (openSettings) openSettings();
-    else void navigate({ to: "/settings" });
+    if (openSettings) return openSettings();
+    void navigate({ to: "/settings" });
   };
 
   const handleUsageClick = () => {
@@ -303,6 +307,12 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
             </span>
           </SidebarMenuButton>
         </SidebarMenuItem>
+      ) : noCoding ? (
+        <SidebarUtilityItem
+          icon={<SettingsIcon />}
+          label={gt`Settings`}
+          onClick={handleSettingsClick}
+        />
       ) : (
         <>
           <SidebarUtilityItem
@@ -310,27 +320,25 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
             label={gt`Settings`}
             onClick={handleSettingsClick}
           />
-          {pullRequestsSupported && !noCoding ? (
+          {pullRequestsSupported ? (
             <SidebarUtilityItem
               icon={<PullRequestGlyph.pullRequest />}
               label={gt`Pull requests`}
               onClick={handlePullRequestsClick}
             />
           ) : null}
-          {issuesSupported && !noCoding ? (
+          {issuesSupported ? (
             <SidebarUtilityItem
               icon={<IssueGlyph.issue />}
               label={gt({ context: "sidebar link to the list of issues" })`Issues`}
               onClick={handleIssuesClick}
             />
           ) : null}
-          {noCoding ? null : (
-            <SidebarUtilityItem
-              icon={<ChartNoAxesColumnIcon />}
-              label={gt`Usage`}
-              onClick={handleUsageClick}
-            />
-          )}
+          <SidebarUtilityItem
+            icon={<ChartNoAxesColumnIcon />}
+            label={gt`Usage`}
+            onClick={handleUsageClick}
+          />
         </>
       )}
       <SidebarThreadUndoNotice />
