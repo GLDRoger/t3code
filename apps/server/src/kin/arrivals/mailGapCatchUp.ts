@@ -10,6 +10,7 @@ import { KinConnections, type BillSearchMessage } from "../connections/Connectio
 import { receivedAfter } from "../connections/MailProvider.ts";
 import { normalizeAddress } from "../connections/MailSignals.ts";
 import { cappedBackoffMs, DAY_MS, MINUTE_MS } from "../durations.ts";
+import { senseAfresh } from "../pulse/lastTick.ts";
 import { sectionOnFor } from "../shell/KinShell.ts";
 import {
   CATCH_UP_MAIL_LIMIT,
@@ -94,9 +95,12 @@ export const finishExpiredMailGaps = Effect.fn("KinArrivalFeed.finishExpiredMail
 ) {
   const sql = yield* SqlClient.SqlClient;
   const refs = sql`CASE WHEN json_valid(refs_json) THEN refs_json ELSE '{}' END`;
-  yield* sql`UPDATE kin_arrivals SET retry_at = NULL, refs_json = json_set(
-      ${refs}, '$.gaveUpAt', ${now}, '$.errorKind', COALESCE(json_extract(${refs}, '$.errorKind'), 'deadline'))
-    WHERE class = 'gap' AND retry_at IS NOT NULL AND noticed_at < ${now - ALERT_RETRY_WINDOW}`;
+  const ended = yield* sql<{ orgId: KinOrgId }>`UPDATE kin_arrivals SET retry_at = NULL,
+      refs_json = json_set(${refs}, '$.gaveUpAt', ${now},
+        '$.errorKind', COALESCE(json_extract(${refs}, '$.errorKind'), 'deadline'))
+    WHERE class = 'gap' AND retry_at IS NOT NULL AND noticed_at < ${now - ALERT_RETRY_WINDOW}
+    RETURNING org_id AS "orgId"`;
+  for (const orgId of new Set(ended.map((row) => row.orgId))) yield* senseAfresh(orgId);
 });
 
 // The scheduler serializes this sweep. A gap's retry_at is its pending marker; refs_json
@@ -312,6 +316,7 @@ const runPage = Effect.fn("KinArrivalFeed.readGapPage")(function* (
           : { ...windows, finishedAt: yield* Clock.currentTimeMillis },
       );
       const advanced = yield* checkpoint(next, pending ? now + MINUTE_MS : null);
+      if (advanced.length > 0 && !pending) yield* senseAfresh(orgId);
       if (advanced.length === 0 || !billApproved) return;
       const queued = yield* queueCatchUpBills(
         orgId,

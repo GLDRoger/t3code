@@ -375,6 +375,7 @@ const make = Effect.gen(function* () {
   const catchUpGap: KinArrivalFeed["Service"]["catchUpGap"] = (orgId, connectionId, now) =>
     catchUpMailGap(orgId, connectionId, now).pipe(
       Effect.provideContext(context),
+      Effect.provideService(KinRefreshObserver, refresh),
       Effect.mapError((cause) => new KinArrivalFeedError({ connectionId, cause })),
     );
   return KinArrivalFeed.of({ read, catchUpGap });
@@ -395,6 +396,7 @@ const runtimeLayer = Layer.effectDiscard(
     const chat = yield* KinChatService;
     const connections = yield* KinConnections;
     const queue = yield* KinEventQueue;
+    const refresh = yield* KinRefreshObserver;
     const store = yield* Effect.serviceOption(KinAttachmentStore);
     const repo = yield* Effect.serviceOption(KinChatRepository);
     const hub = yield* Effect.serviceOption(KinChatHub);
@@ -430,7 +432,7 @@ const runtimeLayer = Layer.effectDiscard(
         const now = yield* Clock.currentTimeMillis;
         if (now < nextGapPass) return;
         nextGapPass = now + FEED_EVERY_MS;
-        yield* finishExpiredMailGaps(now);
+        yield* finishExpiredMailGaps(now).pipe(Effect.provideService(KinRefreshObserver, refresh));
         const rows = yield* sql<{ orgId: KinOrgId; connectionId: string }>`SELECT
             c.org_id AS "orgId", c.connection_id AS "connectionId"
           FROM kin_connections c WHERE ${watched} AND c.state = 'active' AND EXISTS (

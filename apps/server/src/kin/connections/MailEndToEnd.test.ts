@@ -948,7 +948,9 @@ const arrivalSources = Effect.fn("test.arrivalSources")(function* () {
           );
         }),
     }),
-    Effect.provideService(KinRefreshObserver, { touch: () => Effect.void }),
+    Effect.provideService(KinRefreshObserver, {
+      touch: (_orgId, topic) => Effect.sync(() => void touched.push(topic)),
+    }),
   );
   return sources;
 });
@@ -3939,7 +3941,8 @@ describe("Kin mail end to end, on a fake mailbox", () => {
             at: NOW + 60_000,
             authResults: billAuth(to),
           });
-          yield* createAndReadGap();
+          // Finishing tells open Needs attention and Tasks screens, which would otherwise wait for a tick.
+          assert.include(yield* readTouches(createAndReadGap()), "pulse");
           assert.lengthOf(
             (yield* arrivalRows).filter((row) => row.class === "gap"),
             1,
@@ -4405,7 +4408,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
             yield* yield* gapTick();
             assert.isNumber((yield* retry)[0]?.retry, "the deadline is strictly greater");
             yield* TestClock.adjust("1 minute");
-            yield* yield* gapTick();
+            assert.deepStrictEqual(yield* readTouches(yield* gapTick()), ["pulse"]);
             assert.deepStrictEqual(yield* retry, [{ retry: null }]);
             assert.deepStrictEqual(
               yield* sql`SELECT json_extract(refs_json, '$.gaveUpAt') AS at,
