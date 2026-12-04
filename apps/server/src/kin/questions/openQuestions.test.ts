@@ -1,6 +1,7 @@
 import { legacyAskCall } from "./legacyAsk.testkit.ts";
-import * as Sqlite from "../../persistence/Sqlite.ts";
+import { ServerActivation } from "../../serverActivation.ts";
 import * as KinPersistence from "../persistence/KinPersistence.ts";
+import { makeMigratedSqliteLayer } from "../persistence/migratedSqlite.testkit.ts";
 import * as ChatLayers from "../chat/layer.ts";
 import { pairSession } from "../auth/ProofKeySessions.testkit.ts";
 import { kinSecretsTest } from "../lead/layer.testkit.ts";
@@ -53,7 +54,7 @@ import { KinChatService, waitingFor } from "../chat/KinChatService.ts";
 import { KinGroups } from "../chat/KinGroups.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
 import { environment } from "../chat/TaskCard.testkit.ts";
-import { authorityLayer, startAgentWakeup } from "../chat/WakeupAuthority.testkit.ts";
+import { authorityLayerWithDatabase, startAgentWakeup } from "../chat/WakeupAuthority.testkit.ts";
 import * as Kin from "../layer.ts";
 import * as KinToolGate from "../mcp/KinToolGate.ts";
 import { effectiveAudience, SHARED_REFUSAL } from "../lead/Audience.ts";
@@ -138,6 +139,9 @@ const scopeOf = (agent: string): McpInvocationScope => ({
   },
 });
 
+const database = KinPersistence.layer.pipe(Layer.provideMerge(makeMigratedSqliteLayer()));
+const authorityLayer = authorityLayerWithDatabase(database);
+
 const kinServices = Layer.unwrap(
   Effect.gen(function* () {
     const services = Option.getOrThrow((yield* Kin.KinServer).services);
@@ -146,28 +150,34 @@ const kinServices = Layer.unwrap(
     );
   }),
 );
-const layer = Layer.mergeAll(
-  McpHttpServer.toolkitRegistration(KinLeadToolkit, leadHandlers),
-  McpHttpServer.toolkitRegistration(KinPulseToolkit, pulseHandlers),
-  KinToolGate.layer,
-).pipe(
-  Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-  Layer.provideMerge(kinServices),
-  Layer.provideMerge(
-    Layer.mock(ThreadManagement.ThreadManagementService)({
-      getThreadShell: (id) => Effect.succeed({ ...liveThreadShell(id), providerInstanceId }),
-    }),
-  ),
-  Layer.provideMerge(
-    Kin.layer.pipe(
-      Layer.provide(kinSecretsTest),
-      Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
-      Layer.provideMerge(environment),
+const makeLayer = (parkScheduler: boolean) =>
+  Layer.mergeAll(
+    McpHttpServer.toolkitRegistration(KinLeadToolkit, leadHandlers),
+    McpHttpServer.toolkitRegistration(KinPulseToolkit, pulseHandlers),
+    KinToolGate.layer,
+  ).pipe(
+    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+    Layer.provideMerge(kinServices),
+    Layer.provideMerge(
+      Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadShell: (id) => Effect.succeed({ ...liveThreadShell(id), providerInstanceId }),
+      }),
     ),
-  ),
-  Layer.provideMerge(authorityLayer),
-  Layer.provideMerge(kinSecretsTest),
-);
+    Layer.provideMerge(
+      Kin.layer.pipe(
+        Layer.provide(kinSecretsTest),
+        Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
+        // These tests drive due work directly; the unrelated sent-mail scan stays parked.
+        Layer.provide(parkScheduler ? Layer.succeed(ServerActivation, Effect.never) : Layer.empty),
+        Layer.provideMerge(environment),
+      ),
+    ),
+    Layer.provideMerge(authorityLayer),
+    Layer.provideMerge(kinSecretsTest),
+  );
+
+const layer = makeLayer(true);
+const chatWakeLayer = makeLayer(false);
 
 /** A tool call exactly as an agent's provider sends it: its JSON answer, or its refusal. */
 const callAs = Effect.fn("test.callAs")(function* (
@@ -6740,12 +6750,12 @@ it.effect.each([
         }
         const payments = yield* sql`SELECT 1 FROM kin_record_payments WHERE org_id = ${orgId}`;
         assert.isEmpty(payments);
-      }).pipe(Effect.provide(layer), Effect.scoped),
+      }).pipe(Effect.provide(chatWakeLayer), Effect.scoped),
     ),
 );
 
 const isolatedQuestionLayer = ChatLayers.layer.pipe(
-  Layer.provideMerge(KinPersistence.layer.pipe(Layer.provideMerge(Sqlite.layerMemory))),
+  Layer.provideMerge(database),
   Layer.provideMerge(environment),
 );
 
