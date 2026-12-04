@@ -215,6 +215,24 @@ describe("a marked draft that already holds an old link keeps every file", () =>
     );
   });
 
+  // Words a person pasted that happen to name an old record are still theirs; T3's chip goes whole.
+  const pasted = `before [words I pasted myself](t3-context://v1/file/quote) after ${link(receipt)}`;
+  it.each([
+    ["the marked box cuts no word", { inlineReferences: false }, pasted],
+    ["T3's box, unmarked, takes the chip as before", {}, `before  after ${link(receipt)}`],
+  ])("a tile's remove over an old record: %s", async (_name, mark, text) => {
+    setup();
+    const { inlineReferences: _mark, ...unmarked } = damaged;
+    await reopen({ ...unmarked, ...mark, text: pasted });
+    removeComposerDraftAttachment(key, quote.id);
+    expect(getComposerDraftSnapshot(key)).toEqual({
+      ...mark,
+      text,
+      attachments: [receipt],
+      context: context([receipt]),
+    });
+  });
+
   it("sends every file after the words were cleared, and lets them go only then", async () => {
     setup();
     await reopen(damaged);
