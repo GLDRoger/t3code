@@ -5,6 +5,7 @@ import {
   type KinCheckIn,
   CommandId,
   KinChatId,
+  KinConnectionId,
   ProjectId,
   ProviderInstanceId,
   KinMessageId,
@@ -24,6 +25,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as Chat from "../chat/KinChatService.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
+import { KinConnections } from "../connections/ConnectionsService.ts";
 import * as CheckIns from "../pulse/checkIns.ts";
 import { followOwnerZone, onHostClock, seedCheckIns } from "../pulse/checkInSeeds.ts";
 import { weeklyPipelineOf } from "../work/dealStages.ts";
@@ -78,7 +80,7 @@ const harness = (
   services:
     | Layer.Layer<never>
     | Layer.Layer<KinHostCare>
-    | Layer.Layer<RoutineContent.KinRoutineContent> = Layer.empty,
+    | Layer.Layer<RoutineContent.KinRoutineContent | KinConnections> = Layer.empty,
 ) => {
   const recorded = {
     launches: [] as ThreadLaunchService.ThreadLaunchInput[],
@@ -1260,11 +1262,47 @@ it.effect(
   "briefs are their receiver's own: Settings and the chat move one schedule, and days and off reach it",
   () => {
     let evening: string | null = null;
+    const connectionId = KinConnectionId.make("brief-calendar");
+    const eventId = "outside-appointment";
+    let updatedAt = 0;
+    let seenThrough = 0;
     const { layer, kinTicks, workers } = harness(
       undefined,
-      Layer.mock(RoutineContent.KinRoutineContent)({
-        eveningFacts: () => Effect.sync(() => evening),
-      }),
+      Layer.merge(
+        Layer.mock(RoutineContent.KinRoutineContent)({
+          eveningFacts: () => Effect.sync(() => evening),
+        }),
+        Layer.mock(KinConnections)({
+          activity: () =>
+            Clock.currentTimeMillis.pipe(
+              Effect.map((until) => ({
+                _tag: "mail" as const,
+                connectionId,
+                since: seenThrough,
+                until,
+                account: null,
+                cursor: null,
+                mail: [],
+                calendar:
+                  updatedAt > seenThrough
+                    ? [
+                        {
+                          eventId,
+                          summary: "Outside appointment",
+                          start: null,
+                          status: null,
+                          updated: new Date(updatedAt).toISOString(),
+                        },
+                      ]
+                    : [],
+              })),
+            ),
+          activitySeen: (_orgId, _connectionId, until) =>
+            Effect.sync(() => {
+              seenThrough = until;
+            }),
+        }),
+      ),
     );
     return Effect.gen(function* () {
       yield* setup();
@@ -1293,9 +1331,14 @@ it.effect(
         { kind: "evening", at: "18:30", days: weekdays, around: true, on: true },
       ]);
 
-      const summaries = sql<{ key: string }>`SELECT dedupe_key AS key FROM kin_events
+      const summaries = sql<{ outsideId: string | null }>`
+        SELECT json_extract(json, '$.outside[0].id') AS "outsideId" FROM kin_events
         WHERE org_id = ${orgId} AND tag = 'pulse' AND dedupe_key LIKE 'checkin:checkin-evening:%'
         ORDER BY queued_at`;
+      yield* sql`INSERT INTO kin_connections (org_id, connection_id, preset, label, kind,
+          url_host, auth, reach, state, created_at, updated_at)
+        VALUES (${orgId}, ${connectionId}, 'google', 'Company calendar', 'builtin',
+          'google.example', 'oauth', 'closed', 'active', 1, 1)`;
       yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, built_in, created_at)
         VALUES (${orgId}, 'work', 'Work', 'W', 1, 0) ON CONFLICT DO NOTHING`;
       const hour = 60 * 60_000;
@@ -1308,6 +1351,7 @@ it.effect(
         const before = (yield* summaries).length;
         const at = Date.parse((yield* native("Evening summary")).nextRunAt!);
         evening = activity;
+        if (activity !== null) updatedAt = at;
         if (task !== null) {
           const dueAt = task === "due today" ? at + hour : at - 48 * hour;
           yield* sql`INSERT INTO kin_records (org_id, record_id, register_id, key, title, state,
@@ -1326,6 +1370,10 @@ it.effect(
         if (task !== null)
           yield* sql`DELETE FROM kin_records WHERE org_id = ${orgId} AND record_id = 'invented-task'`;
       }
+
+      const [first, second] = yield* summaries;
+      assert.equal(first?.outsideId, `${eventId}:${new Date(updatedAt).toISOString()}`);
+      assert.isNull(second?.outsideId, "the next check-in must not repeat a seen outside item");
 
       // Off: the task stops, so its next slot brings nothing; on again, it comes back.
       const save = (input: Omit<Parameters<typeof CheckIns.saveBrief>[1], "orgId">) =>
