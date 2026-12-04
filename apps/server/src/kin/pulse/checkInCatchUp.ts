@@ -71,6 +71,7 @@ const recordPassed = Effect.fn("KinPulse.recordPassedSlots")(function* (
   const slots = slotsBetween(
     { type: "fixed_time", timeOfDay: task.timeOfDay, weekdays: [...task.weekdays] },
     at.zone,
+    // A Run now press is neither a native occurrence nor a schedule edit.
     Math.max(task.lastRunAt ?? 0, row.since),
     Math.min(task.nextRunAt, at.now + 1),
   );

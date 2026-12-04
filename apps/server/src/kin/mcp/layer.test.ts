@@ -1,3 +1,11 @@
+import * as ScheduledTasks from "../triggers/scheduledTasks.ts";
+import * as KinTriggerInbox from "../triggers/KinTriggerInbox.ts";
+import * as LeadDelivery from "../lead/LeadDelivery.ts";
+import * as Memory from "../memory/Memory.ts";
+import * as Scheduler from "../../scheduling/Scheduler.ts";
+import * as CheckIns from "../pulse/checkIns.ts";
+import * as KinSchedules from "../triggers/kinSchedules.ts";
+import { nativeScheduler } from "../triggers/kinSchedules.testkit.ts";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import * as UsageService from "../../usage/UsageService.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -43,6 +51,7 @@ import {
   AuthStandardClientScopes,
   EnvironmentId,
   KinAgentId,
+  KinMemoryItemId,
   KinOrgId,
   KinPersonId,
   KIN_TEAM_ROOM_TEAM_ID,
@@ -367,11 +376,12 @@ const toolHandlerServices = Layer.mergeAll(
   HandoffTestkit.layerUnused,
 ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
-it.effect.each([true, false])(
-  "production composition shares identity and gates the endpoint (enabled=%s)",
-  (enabled) =>
+it.effect.each(["enabled", "disabled", "run-now"] as const)(
+  "production composition shares identity and gates the endpoint (%s)",
+  (mode) =>
     Effect.scoped(
       Effect.gen(function* () {
+        const enabled = mode !== "disabled";
         const runnerStarts = yield* Queue.unbounded<void>();
         // GitHub's login is the stand-in, never this machine's own gh (`KIN_DEV_FAKE_GITHUB`).
         const fs = yield* FileSystem.FileSystem;
@@ -388,7 +398,11 @@ it.effect.each([true, false])(
           | OrchestratorV2
           | ClaudeAdapter.ClaudeAgentSdkQueryRunner
           | KinSessionContext
-          | ServerConfig;
+          | ServerConfig
+          | ScheduledTaskService
+          | ThreadLaunchService
+          | ThreadManagementService
+          | ProjectService;
         const ready = yield* Deferred.make<Context.Context<Composed>>();
         const offered: ClaudeAdapter.ClaudeAgentSdkQueryOptions[] = [];
         const adapters = kinAdapters(
@@ -419,6 +433,12 @@ it.effect.each([true, false])(
             })),
           ),
         );
+        const native = nativeScheduler(
+          "kin-default",
+          "lead",
+          { launches: [], sends: [] },
+          new Map(),
+        );
         const routes = Layer.merge(
           Kin.mcpLayer(t3Composition),
           Layer.effectDiscard(
@@ -429,7 +449,7 @@ it.effect.each([true, false])(
         ).pipe(
           Layer.provideMerge(adapters),
           // Production builds the registry before the native scheduler is in scope.
-          Layer.provide(scheduledTasks),
+          Layer.provide(mode === "run-now" ? native : scheduledTasks),
           Layer.provideMerge(Kin.mcpRegistryLayer(baseRegistry, serverSettings)),
           Layer.provideMerge(
             authorityLayerWithDatabase(
@@ -469,7 +489,8 @@ it.effect.each([true, false])(
         // The wake-up runner, the chat wake bridge, the worker tracker, the finished-task watch,
         // the Work import, the issued amounts check, archiving earlier projects, offline notices,
         // the document toolchain warm-up, and the scheduler's tick with its look in Sent.
-        assert.strictEqual(yield* Queue.size(runnerStarts), enabled ? 11 : 0);
+        if (mode !== "run-now")
+          assert.strictEqual(yield* Queue.size(runnerStarts), enabled ? 11 : 0);
         const services = yield* Deferred.await(ready);
         const kin = Context.get(services, Kin.KinServer);
         const registry = Context.get(services, McpSessions.McpSessionRegistry);
@@ -602,6 +623,83 @@ it.effect.each([true, false])(
           return;
         }
         assert.isTrue(enabled);
+        if (mode === "run-now") {
+          const person = Context.get(kin.services.value, KinIdentity).owner;
+          const agentId = KinAgentId.make("lead");
+          const chatService = Context.get(kin.services.value, KinChatService);
+          const sql = Context.get(kin.services.value, SqlClient.SqlClient);
+          const orgId = person.orgId;
+          yield* sql`INSERT INTO kin_agents (agent_id, org_id, display_name, role, owner_person_id, created_at)
+            VALUES (${agentId}, ${orgId}, 'Sample lead', 'lead', ${person.personId}, '1970-01-01T00:00:00.000Z')`;
+          const chat = yield* chatService.createDirect(person, { orgId, agentId });
+          yield* sql`INSERT INTO kin_leads (agent_id, org_id, name, level, level_since, models_json, worker_projects_json, owner_chat_id)
+            VALUES (${agentId}, ${orgId}, 'Sample lead', 'L1', 0, ${JSON.stringify(selection)}, '[]', ${chat.chatId})`;
+          const scheduleId = KinMemoryItemId.make("checkin-weekly");
+          yield* Effect.gen(function* () {
+            const schedules = yield* KinSchedules.KinSchedules;
+            yield* schedules.save({
+              orgId,
+              agentId,
+              scheduleId,
+              chatId: chat.chatId,
+              title: "Sample check-in",
+              prompt: "Report a fixture count.",
+              existing: false,
+              saidBy: person.personId,
+              sourceEvent: "test:weekly",
+              every: { at: "12:00", days: [0, 1, 2, 3, 4, 5, 6] },
+              checkIn: true,
+              now: yield* Clock.currentTimeMillis,
+            });
+          }).pipe(
+            Effect.provide(KinSchedules.layer),
+            Effect.provide(services),
+            Effect.provide(kin.services.value),
+          );
+          const requested = yield* CheckIns.act([person], {
+            orgId,
+            scheduleId,
+            action: "run_now",
+          }).pipe(Effect.provide(services), Effect.provide(kin.services.value));
+          assert.isTrue(requested.checkIns[0]?.runNowPending);
+          yield* Effect.gen(function* () {
+            const schedules = yield* ScheduledTasks.KinScheduledTasks;
+            yield* schedules.reconcile(orgId);
+            yield* schedules.reconcile(orgId);
+          }).pipe(
+            Effect.provide(
+              ScheduledTasks.layerWithHandler.pipe(
+                Layer.provide(LeadDelivery.serviceLayer),
+                Layer.provide(KinTriggerInbox.layer),
+                Layer.provide(Layer.mock(Memory.Memory)({})),
+                Layer.provide(Layer.mock(Scheduler.Scheduler)({ register: () => Effect.void })),
+              ),
+            ),
+            Effect.provide(services),
+            Effect.provide(kin.services.value),
+          );
+          const taskId = KinSchedules.scheduleTaskId(orgId, scheduleId);
+          const fires = yield* sql<{ fireId: string; done: number }>`SELECT fire_id AS "fireId",
+            consumed_at IS NOT NULL AS done FROM kin_trigger_inbox WHERE org_id = ${orgId}
+              AND fire_id LIKE ${`ns:${taskId}:%`} ORDER BY fire_id`;
+          assert.lengthOf(fires, 1);
+          assert.match(fires[0]!.fireId, /:tap:[^:]+:manual$/);
+          assert.equal(fires[0]!.done, 1);
+          assert.deepStrictEqual(
+            yield* sql`SELECT tag FROM kin_events
+            WHERE org_id = ${orgId} AND dedupe_key = ${`checkin:${scheduleId}:${fires[0]!.fireId}`}
+            ORDER BY event_id`,
+            [{ tag: "pulse" }],
+          );
+
+          assert.include(
+            (yield* Context.get(services, ScheduledTaskService).list()).tasks.find(
+              (task) => task.id === taskId,
+            ),
+            { lastRunAt: null, runCount: 0 },
+          );
+          return;
+        }
         const runnerContext = Context.getOption(kin.services.value, KinSessionContext).pipe(
           Option.getOrThrow,
         );

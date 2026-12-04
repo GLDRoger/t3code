@@ -215,7 +215,7 @@ const make = Effect.gen(function* () {
               VALUES (${event.fireId}, ${event.orgId}, ${payload}, ${at})
               ON CONFLICT (org_id, fire_id) DO NOTHING RETURNING fire_id
             `.pipe(Effect.map((rows) => rows.length === 1));
-            // A native schedule's run, which only the sink writes, for a schedule Kin has a row for.
+            // Native schedule fires need a matching authority row in this org.
             if (
               event.payload.kind === "time" &&
               event.payload.subject.type === "scheduled_task" &&

@@ -258,7 +258,7 @@ export class KinSchedules extends Context.Service<
     readonly save: (input: SaveInput) => Effect.Effect<void, KinChatError>;
     /** Deletes the native task, then marks its row deleted; a row left alone fires nothing. */
     readonly cancel: (orgId: KinOrgId, scheduleId: string) => Effect.Effect<void, KinChatError>;
-    /** Applies this org's card taps (Run now, Pause, Resume, Delete) to the native tasks. */
+    /** Applies this org's pause, resume and delete taps to the native tasks. */
     readonly applyTaps: (orgId: KinOrgId) => Effect.Effect<void, KinChatError>;
   }
 >()("t3/kin/triggers/kinSchedules") {}
@@ -412,14 +412,6 @@ const make = Effect.gen(function* () {
           WHERE task_id = ${row.taskId} AND pending_enabled = ${row.pendingEnabled}`.pipe(
           Effect.mapError(sqlError),
         );
-      }
-      if (row.runNowAt !== null) {
-        // Cleared first: the run is handed to the sink now, and a repeat would run it twice.
-        yield* sql`UPDATE kin_schedules SET run_now_at = NULL
-          WHERE task_id = ${row.taskId} AND run_now_at = ${row.runNowAt}`.pipe(
-          Effect.mapError(sqlError),
-        );
-        yield* tasks.runNow({ id: row.taskId }).pipe(logged("run now"));
       }
     }
   }, Effect.mapError(asChatError));

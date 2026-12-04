@@ -1,12 +1,14 @@
 import * as Crypto from "@effect/platform-node/NodeCrypto";
 import { Project, ThreadId } from "@t3tools/contracts";
 import * as ConfigProvider from "effect/ConfigProvider";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
 import { OrchestratorCommandRejectedError } from "../../orchestration-v2/Orchestrator.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
@@ -130,6 +132,16 @@ export const nativeScheduler = (
   });
   const management = Layer.mock(ThreadManagementService.ThreadManagementService)({
     getThreadProjection: () => Effect.succeed(inbox),
+    getThreadShell: (id) =>
+      Effect.succeed(
+        id === inbox.thread.id
+          ? {
+              ...liveThreadShell(id, { activeRunId: null }),
+              projectId: inbox.thread.projectId,
+              archivedAt: DateTime.makeUnsafe(inbox.thread.archivedAt!),
+            }
+          : null,
+      ),
     sendToThread: (input) =>
       Effect.gen(function* () {
         recorded.sends.push(input.scheduledTaskId ?? "unscheduled");
