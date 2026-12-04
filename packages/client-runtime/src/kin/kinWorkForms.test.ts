@@ -1,5 +1,11 @@
 // @effect-diagnostics globalDate:off - The target hint is read against a fixed local day.
-import { type KinContact, KinChatError, KinRecordId, KinRecordKey } from "@t3tools/contracts";
+import {
+  KIN_CONTACT_DETAILS_MAX,
+  type KinContact,
+  KinChatError,
+  KinRecordId,
+  KinRecordKey,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
@@ -534,7 +540,14 @@ describe("kinContactDraftCheck", () => {
   const contact = { ...kinContactDraftOf(), name: "Ravi" };
   it.each([
     [{ emails: ["not-an-email"] }, "Enter an email like name@example.com."],
-    [{ emails: ["rhea;ops@team"] }, "Enter an email like name@example.com."],
+    [
+      { emails: ["rhea;ops@team"] },
+      "Enter an email like name@example.com. For a second email, use Add another email.",
+    ],
+    [
+      { emails: ["rhea, meera@team.example"] },
+      "Enter an email like name@example.com. For a second email, use Add another email.",
+    ],
     [{ emails: [" rhea@team "] }, null],
     [{ emails: ["ravi@example.com", "not-an-email"] }, "Enter an email like name@example.com."],
     [{ phones: ["call reception"] }, "Enter a phone number with digits in it."],
@@ -559,6 +572,13 @@ describe("kinContactDraftCheck", () => {
     );
     expect(kinContactDraftCheck({ ...saved, phones: ["ask Ravi"] }, saved)).toBe(
       "Enter a phone number with digits in it.",
+    );
+  });
+
+  it("points to Add another email only while another field can still be added", () => {
+    const full = Array.from({ length: KIN_CONTACT_DETAILS_MAX }, (_, at) => `r${at}@team.example`);
+    expect(kinContactDraftCheck({ ...contact, emails: [...full.slice(1), "a,b@team"] })).toBe(
+      "Enter an email like name@example.com.",
     );
   });
 });

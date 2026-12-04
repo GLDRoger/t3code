@@ -103,6 +103,8 @@ export const KIN_WORK_FORM_COPY = {
     email: "Email",
     phone: "Phone",
     addEmail: "Add another email",
+    /** Said after the email refusal when the typed text looks like two addresses in one field. */
+    secondEmail: "For a second email, use Add another email.",
     addPhone: "Add another phone",
     removeEmail: "Remove this email",
     removePhone: "Remove this phone",
@@ -462,8 +464,11 @@ export const kinContactDraftCheck = (
 ): string | null => {
   if (draft.name.trim() === "") return "Give them a name.";
   const savedEmails = new Set((saved?.emails ?? []).map((one) => one.trim()));
-  if (keptEmails(draft.emails).some((one) => !savedEmails.has(one) && !kinEmailOk(one)))
-    return KIN_CONTACT_EMAIL_ERROR;
+  const refused = keptEmails(draft.emails).find((one) => !savedEmails.has(one) && !kinEmailOk(one));
+  if (refused !== undefined)
+    return /[,;]/.test(refused) && kinContactDetailCanAdd(draft.emails)
+      ? `${KIN_CONTACT_EMAIL_ERROR} ${KIN_WORK_FORM_COPY.contact.secondEmail}`
+      : KIN_CONTACT_EMAIL_ERROR;
   const savedPhones = new Set((saved?.phones ?? []).map((one) => one.trim()));
   if (keptPhones(draft.phones).some((one) => !savedPhones.has(one) && !kinContactPhoneOk(one)))
     return "Enter a phone number with digits in it.";
