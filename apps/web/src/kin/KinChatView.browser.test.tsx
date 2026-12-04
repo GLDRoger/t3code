@@ -335,7 +335,7 @@ describe("Stop sits where Send is", () => {
     using _timers = fakeTimers({ now: Date.parse("2026-11-30T09:05:00.000Z") });
     // userEvent and a retried expect.element move fake time on while they wait, so until the mark
     // the press is a plain DOM click and the page is read once.
-    await act(() => stop.element().click());
+    await act(() => stop.element().dispatchEvent(new MouseEvent("click", { bubbles: true })));
     const stopping = page.getByRole("button", { name: "Stopping…" });
     expect(stopping.query()).not.toBeNull();
     await act(() => vi.advanceTimersByTime(KIN_STOP_PENDING_MAX_MS - 1));
