@@ -789,7 +789,7 @@ jobs:
             | all(to_entries[];
                 .value.result == "success"
                 or (.value.result == "skipped"
-                  and $gates.tier == "fast"
+                  and ($gates.tier == "fast" or .key == "mobile_native_static_analysis")
                   and (($renamed[.key] // [.key]) | all(.[]; $gates[.] == "false"))))' > /dev/null
 
       # thread-transfer-report.yml reads this artifact after CI, so a run whose
