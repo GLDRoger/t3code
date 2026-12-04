@@ -441,11 +441,10 @@ describe("a draft with files, read back after a reload", () => {
       expect(hook?.files.map((file) => file.name)).toEqual(["tidewater-yard.png"]);
       expect(hook?.blockReason).toBe(blocked);
 
-      // The new tile's × has the same name; this one sits in the row that says to remove it.
-      const row = screen.getByText("Remove to send").element().parentElement;
-      const removeRow = row?.querySelector('button[aria-label="Remove tidewater-yard.png"]');
-      if (!(removeRow instanceof HTMLElement)) throw new Error("no remove on the row");
-      await userEvent.click(removeRow);
+      // The new tile's × is "Remove tidewater-yard.png"; the row's × names the copy that wasn't kept.
+      await userEvent.click(
+        screen.getByRole("button", { name: "Remove tidewater-yard.png, not kept", exact: true }),
+      );
       await vi.waitFor(() => expect(hook?.blockReason).toBeNull());
       expect(hook?.files).toEqual([]);
       const images = hook?.images ?? [];
