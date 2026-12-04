@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { kinAskWidgetView } from "@t3tools/client-runtime/kin/kinAskBlocks";
+import { kinAskWidgetView, kinHasAskBlocks } from "@t3tools/client-runtime/kin/kinAskBlocks";
 import type { KinChartView } from "@t3tools/client-runtime/kin/kinChart";
 import { kinAccessAtom } from "@t3tools/client-runtime/kin/kinAccess";
 import {
@@ -52,10 +52,6 @@ export function KinChartCard(props: { readonly view: KinChartView }) {
   );
 }
 
-// Only a card that carries blocks is decoded again as an ask; every other card draws as before.
-const hasAskBlocks = (widget: KinWidget | undefined): widget is KinWidget =>
-  typeof widget?.state === "object" && widget.state !== null && "blocks" in widget.state;
-
 /** The native card for a message's widget. Only a `visual` card draws a page, in a sealed view. */
 export const KinWidgetView = memo(function KinWidgetView(props: {
   readonly widget: KinWidget | undefined;
@@ -98,7 +94,7 @@ export const KinWidgetView = memo(function KinWidgetView(props: {
         <KinChoiceCard
           choice={view.choice}
           ask={
-            hasAskBlocks(props.widget)
+            kinHasAskBlocks(props.widget)
               ? kinAskWidgetView(props.widget, { personId: props.viewerPersonId, access })
               : null
           }

@@ -1110,16 +1110,21 @@ export const kinMailNeedingSignIn = (connections: ReadonlyArray<KinConnection>) 
       kinIsMailConnection(connection) && !connection.paused && connection.state === "needs_sign_in",
   );
 
+export const kinConnectionAttentionRank = (connection: KinConnection) => {
+  const tone = kinConnectionStatus(connection).tone;
+  return tone === "error" || tone === "attention" ? 0 : 1;
+};
+
 /** Every company mail account in one group: what needs you first, then by address. */
 export function kinCompanyMail(connections: ReadonlyArray<KinConnection>) {
-  const rank = (connection: KinConnection) => {
-    const tone = kinConnectionStatus(connection).tone;
-    return tone === "error" || tone === "attention" ? 0 : 1;
-  };
   const address = (connection: KinConnection) => connection.accountLabel ?? connection.label;
   return connections
     .filter(kinIsMailConnection)
-    .sort((a, b) => rank(a) - rank(b) || address(a).localeCompare(address(b)));
+    .sort(
+      (a, b) =>
+        kinConnectionAttentionRank(a) - kinConnectionAttentionRank(b) ||
+        address(a).localeCompare(address(b)),
+    );
 }
 
 /** A company mail account's line: its provider, then what is wrong, if anything. */

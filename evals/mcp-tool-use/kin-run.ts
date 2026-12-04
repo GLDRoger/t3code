@@ -6,6 +6,17 @@ import type { KinLayout } from "./kin-session-wire.ts";
 // These runner bindings are only read when its CLI calls the hook.
 import * as Runner from "./run.ts";
 
+// OpenAI's standard API prices (developers.openai.com/api/docs/pricing, November 2026); output
+// includes reasoning. GPT runs bill a ChatGPT sign-in instead: this is what the API would charge.
+const codexApiPrices = {
+  "gpt-6.1-sol": { input: 2, output: 10, cacheWrite: 0, cacheRead: 0.1 },
+  "gpt-6-astra": { input: 10, output: 50, cacheWrite: 0, cacheRead: 1 },
+};
+export const pricesFor = (model: string) =>
+  Object.hasOwn(codexApiPrices, model)
+    ? codexApiPrices[model as keyof typeof codexApiPrices]
+    : Runner.PRICES[model as keyof typeof Runner.PRICES];
+
 type Cases = ReadonlyArray<Runner.McpToolUseCase>;
 
 /** The first request of a sample, as the dry run prints it. */

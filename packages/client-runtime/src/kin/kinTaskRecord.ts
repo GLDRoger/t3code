@@ -771,6 +771,13 @@ export interface KinActivityLine {
   } | null;
 }
 
+export const kinActivityTail = (line: KinActivityLine) => {
+  const said = [line.text, line.via === null ? "" : `via ${line.via}`]
+    .filter((part) => part !== "")
+    .join(", ");
+  return said === "" ? `· ${line.when}` : `${said} · ${line.when}`;
+};
+
 const SHOWN_CHANGES = ["due", "title", "notes"] as const;
 
 function changeIcon(change: KinRecordChange): KinActivityIcon {
