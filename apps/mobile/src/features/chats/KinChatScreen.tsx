@@ -1256,7 +1256,8 @@ function KinChatFeed(props: {
           setStopState(wakeupId, "stopping");
           setStopPressedAt((current) => new Map(current).set(wakeupId, at));
           // Stopping holds until the wake-up's presence clears; past the window it asks again.
-          const sent = stopLead(wakeupId, stops.get(wakeupId) === "stopping");
+          // Any press after the first asks afresh: the first request may still be in flight.
+          const sent = stopLead(wakeupId, stopPressedAt.has(wakeupId));
           void latestStop(wakeupId, sent).then((ok) => {
             if (!ok) setStopState(wakeupId, "failed");
           });

@@ -316,6 +316,9 @@ describe("Stop sits where Send is", () => {
     await userEvent.click(page.getByRole("button", { name: "Stop Ada" }));
     await expect.element(page.getByRole("button", { name: "Try stopping again" })).toBeVisible();
     await expect.element(page.getByRole("alert")).toHaveTextContent("Couldn't stop");
+    // A press after a refusal asks the host afresh; it never joins an earlier request.
+    await userEvent.click(page.getByRole("button", { name: "Try stopping again" }));
+    await vi.waitFor(() => expect(host.again).toBe(1));
   });
 
   it("keeps Send in place for a moment after this person sends, so a double click can't stop", async () => {
