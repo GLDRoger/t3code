@@ -3,13 +3,23 @@ import {
   AuthOrchestrationOperateScope,
   EnvironmentAuthorizationError,
   KinChatError,
+  KinOrgId,
+  KinPersonId,
   type EnvironmentId,
   type KinMessage,
   type KinMessageId,
+  type KinOrgsListResult,
 } from "@t3tools/contracts";
-import { AtomRegistry } from "effect/reactivity";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import { PrimaryConnectionTarget } from "../connection/model.ts";
+import type { EnvironmentPresentation } from "../connection/presentation.ts";
+import { EnvironmentRegistry } from "../connection/registry.ts";
+import * as runtimeState from "../state/runtime.ts";
 import { KIN_FIXTURE_CHAT_ID, makeKinFixtureMessages } from "./kinChatFixtures.ts";
 import {
   classifyKinSendFailure,
@@ -23,6 +33,7 @@ import {
   type KinOutboxStorage,
   type KinSendOutcome,
 } from "./kinOutbox.ts";
+import { createKinOutboxDelivery } from "./kinOutboxDelivery.ts";
 import { createKinOutboxRetry } from "./kinOutboxRetry.ts";
 
 const ENV = "env-kin" as EnvironmentId;
@@ -534,6 +545,221 @@ describe("kinOutbox", () => {
       [1, "one"],
       [2, "two"],
     ]);
+  });
+});
+
+function setupDelivery() {
+  vi.useFakeTimers();
+  const disk = makeStorage();
+  const host = makeHost();
+  const registry = AtomRegistry.make();
+  const generation = Atom.make(1);
+  const generationSpy = vi
+    .spyOn(runtimeState, "environmentSessionGenerationAtom")
+    .mockReturnValue(generation);
+  const orgs = Atom.make<AsyncResult.AsyncResult<KinOrgsListResult>>(AsyncResult.initial()).pipe(
+    Atom.keepAlive,
+  );
+  const presentationsAtom = Atom.make(
+    new Map<EnvironmentId, EnvironmentPresentation>([
+      [
+        ENV,
+        {
+          entry: {
+            target: new PrimaryConnectionTarget({
+              environmentId: ENV,
+              label: "Ambermill",
+              httpBaseUrl: "http://ambermill.example.test",
+              wsBaseUrl: "ws://ambermill.example.test",
+            }),
+            profile: Option.none(),
+            enabled: true,
+          },
+          connection: { phase: "connected", error: null, traceId: null },
+          serverConfig: null,
+          refusedRouteIds: [],
+        },
+      ],
+    ]),
+  );
+  let id = 0;
+  let replyGate: Promise<void> | undefined;
+  let unsubscribe: (() => void) | undefined;
+  const delivery = createKinOutboxDelivery({
+    runtime: Atom.runtime(
+      Layer.effect(EnvironmentRegistry, Effect.die("Unexpected registry read")),
+    ),
+    registry,
+    kinClient: {
+      orgs: () => orgs,
+      send: {
+        label: "test.send",
+        requiredScopes: () => [],
+        permissionAtom: () => Atom.make(true),
+        permissionStateAtom: () => Atom.make<"granted">("granted"),
+        run: (_, { environmentId, input: { chatId, clientMessageId, body } }) =>
+          Effect.gen(function* () {
+            // Bounds a resend loop so a regression still reaches the assertion.
+            if (host.calls.length === 10) host.setDropReplies(false);
+            const outcome = yield* Effect.promise(() =>
+              host.send({
+                environmentId,
+                chatId,
+                clientMessageId,
+                body,
+                error: null,
+                createdAt: "2026-11-08T09:00:00.000Z",
+              }),
+            );
+            const gate = replyGate;
+            if (gate !== undefined) yield* Effect.promise(() => gate);
+            if (outcome._tag === "sent") return outcome.message;
+            return yield* new KinChatError({ reason: "unavailable", message: "No reply" });
+          }),
+      },
+    },
+    presentationsAtom,
+    storage: disk.storage,
+    makeId: () => `client-${++id}`,
+    isForeground: () => true,
+  });
+  host.setOnline(true);
+  const pairAs = (person: string | undefined) =>
+    registry.set(
+      orgs,
+      person === undefined
+        ? AsyncResult.initial()
+        : AsyncResult.success({
+            orgs: [],
+            me: [{ orgId: KinOrgId.make("ambermill"), personId: KinPersonId.make(person) }],
+          }),
+    );
+  pairAs("meera");
+  return {
+    host,
+    disk,
+    holdReply: () => {
+      const gate = Promise.withResolvers<void>();
+      replyGate = gate.promise;
+      return () => {
+        replyGate = undefined;
+        gate.resolve();
+      };
+    },
+    pairAs,
+    retry: delivery.retry,
+    reconnect: () => registry.update(generation, (current) => current + 1),
+    followSessions: () => {
+      unsubscribe = delivery.followSessions();
+      return vi.advanceTimersByTimeAsync(0);
+    },
+    enqueue: (body: string) =>
+      delivery.kinOutbox.enqueue({ environmentId: ENV, chatId: CHAT, body }),
+    chat: () => registry.get(delivery.kinOutbox.chatAtom(ENV, CHAT)),
+    expectNextAfter: async (ms: number) => {
+      const before = host.calls.length;
+      await vi.advanceTimersByTimeAsync(ms - 1);
+      expect(host.calls).toHaveLength(before);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(host.calls).toHaveLength(before + 1);
+    },
+    [Symbol.dispose]: () => {
+      unsubscribe?.();
+      delivery.retry.pause();
+      registry.dispose();
+      generationSpy.mockRestore();
+      vi.useRealTimers();
+    },
+  };
+}
+
+describe("createKinOutboxDelivery", () => {
+  it("backs off on a connected host and keeps one message and ID through a lost reply", async () => {
+    using t = setupDelivery();
+    t.host.setDropReplies(true);
+    await t.followSessions();
+    const release = t.holdReply();
+    await t.enqueue("Send the invoice");
+    const sending = t.retry.run();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.host.calls).toEqual(["client-1"]);
+    release();
+    await sending;
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(t.host.calls).toEqual(["client-1"]);
+    for (const ms of [5_000, 10_000, 20_000, 40_000, 60_000, 60_000]) await t.expectNextAfter(ms);
+    expect(t.chat()).toMatchObject([{ state: "waiting", clientMessageId: "client-1" }]);
+    expect(t.disk.saved()).toMatchObject([
+      { body: "Send the invoice", clientMessageId: "client-1" },
+    ]);
+
+    t.host.setDropReplies(false);
+    await t.expectNextAfter(60_000);
+    expect(t.host.calls).toEqual(Array.from({ length: 8 }, () => "client-1"));
+    expect([...t.host.rows.values()]).toMatchObject([{ body: "Send the invoice" }]);
+    expect(t.chat()).toMatchObject([{ state: "sent", clientMessageId: "client-1" }]);
+    expect(t.disk.saved()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(t.host.calls).toHaveLength(8);
+  });
+
+  it("wakes immediately for a new generation and on resume, each resetting the wait", async () => {
+    using t = setupDelivery();
+    t.host.setDropReplies(true);
+    await t.enqueue("Send the invoice");
+    await t.followSessions();
+    await t.expectNextAfter(5_000);
+    await t.expectNextAfter(10_000);
+
+    t.reconnect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.host.calls).toHaveLength(4);
+    await t.expectNextAfter(5_000);
+
+    t.retry.pause();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(t.host.calls).toHaveLength(5);
+    await t.retry.resume();
+    expect(t.host.calls).toHaveLength(6);
+    await t.expectNextAfter(5_000);
+
+    const release = t.holdReply();
+    await t.expectNextAfter(10_000);
+    t.reconnect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.host.calls).toHaveLength(8);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.host.calls).toHaveLength(9);
+    await t.expectNextAfter(5_000);
+  });
+
+  it("wakes on identity resolution and re-pairing, sending only as the current person", async () => {
+    using t = setupDelivery();
+    await t.enqueue("Meera's message");
+    t.pairAs("rhea");
+    await t.enqueue("Rhea's message");
+    t.pairAs(undefined);
+    await t.followSessions();
+    expect(t.host.calls).toEqual([]);
+
+    t.host.setDropReplies(true);
+    t.pairAs("meera");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.host.calls).toEqual(["client-1"]);
+    expect(t.chat()).toMatchObject([{ state: "waiting" }, { state: "waiting" }]);
+
+    t.host.setDropReplies(false);
+    t.pairAs("rhea");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.host.calls).toEqual(["client-1", "client-2"]);
+    expect(t.chat()).toMatchObject([{ state: "waiting" }, { state: "sent" }]);
+
+    t.pairAs("meera");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.host.calls).toEqual(["client-1", "client-2", "client-1"]);
+    expect(t.chat()).toMatchObject([{ state: "sent" }, { state: "sent" }]);
   });
 });
 
