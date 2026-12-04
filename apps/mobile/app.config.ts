@@ -2,7 +2,7 @@ import type { ExpoConfig } from "expo/config";
 
 import { BRAND_ASSET_PATHS } from "../../scripts/lib/brand-assets.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
-import { KIN_ONLY_BUILT } from "./src/lib/kinOnly.ts";
+import { isKinOnlyBuild } from "./src/lib/kinOnly.ts";
 
 type AppVariant = "development" | "preview" | "production";
 
@@ -13,8 +13,7 @@ process.env.EXPO_NO_TYPESCRIPT_SETUP = "1";
 
 const APP_VARIANT = resolveAppVariant(repoEnv.APP_VARIANT);
 const isIosPersonalTeamBuild = repoEnv.T3CODE_IOS_PERSONAL_TEAM === "1";
-// Kin and nothing else: no coding threads, tabs or settings.
-const isKinOnly = KIN_ONLY_BUILT || repoEnv.EXPO_PUBLIC_KIN_ONLY === "1";
+const isKinOnly = isKinOnlyBuild(repoEnv.EXPO_PUBLIC_KIN_ONLY);
 // The share extension and the widgets feed coding threads, so a Kin-only app ships neither.
 const shipsCodingExtensions = !isIosPersonalTeamBuild && !isKinOnly;
 // One camera permission on iOS serves both the QR scanner and Kin's photos of bills.

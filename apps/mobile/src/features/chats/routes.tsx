@@ -80,7 +80,7 @@ import { KinWorkItemScreen } from "./KinWorkItemScreen";
 import { KinWorkNewScreen } from "./KinWorkNewScreen";
 import { KinWorkScreen } from "./KinWorkScreen";
 
-/** Kin's root-stack routes, spread into `Stack.tsx`. Kin files must never import `Stack.tsx`. */
+/** Kin's root-stack routes, added by `lib/kinOnlyStackNavigator`. Kin files must never import `Stack.tsx`. */
 export const KIN_SCREENS = {
   KinChats: createNativeStackScreen({
     screen: KinChatsScreen,

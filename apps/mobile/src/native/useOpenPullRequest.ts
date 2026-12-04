@@ -42,7 +42,6 @@ export function useNavigateToPullRequest(options?: { readonly replace?: boolean 
     reportDefect: false,
   });
   return async (url: string, context: PullRequestContext | null) => {
-    // A Kin-only app has no pull request screen; the link opens where the pull request lives.
     if (KIN_ONLY) return tryOpenWebLink(url, "pull-request");
     const isLatestPress = takeLatestPress();
     // Read at press time so a config push does not hand every link a new handler.
