@@ -8,10 +8,12 @@ import * as Path from "effect/Path";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 
+import { ServerConfig } from "../../config.ts";
 import { type FakeMail, fileStore, makeFakeMail } from "./FakeMail.ts";
 import { MAIL_TOOL, type MailActivity, type Mailbox, type MailProvider } from "./MailProvider.ts";
 import type { KinGatewayError } from "./McpGateway.ts";
 import { MAIL_PROVIDERS } from "./mailProviders.ts";
+import { sendMail } from "./Sending.ts";
 
 /**
  * One table of cases, run through the fake mailbox against every mail vendor's mapping. A new
@@ -797,6 +799,55 @@ describe.each(Object.values(MAIL_PROVIDERS))("$name mail, on the fake mailbox", 
     ),
   );
 });
+
+it.effect("refuses a prepared Outlook reply with a malformed recipient before sending", () =>
+  run(MAIL_PROVIDERS.microsoft, ({ provider, fake, http, token }) =>
+    Effect.gen(function* () {
+      const asked = fake.deliver({
+        to: BILLING,
+        from: CLIENT,
+        subject: "Quote Q-7",
+        body: "Can you send the quote?",
+        at: NOW - HOUR,
+      });
+      const result = yield* Effect.result(
+        sendMail(
+          provider,
+          http,
+          token,
+          {
+            _tag: "email",
+            to: ["rhea;ops@team.example"],
+            cc: [],
+            subject: "Re: Quote Q-7",
+            body: "Attached.",
+            threadId: asked.threadId,
+            inReplyTo: asked.messageId,
+            references: null,
+            attachments: [],
+          },
+          OWNER,
+          (request) => request,
+        ),
+      );
+      assert.deepStrictEqual(
+        {
+          sent: fake.sent().map((mail) => mail.to),
+          refusal: result._tag === "Failure" ? result.failure.message : null,
+        },
+        {
+          sent: [],
+          refusal: "rhea;ops@team.example in to isn't a plain address such as ana@example.com.",
+        },
+      );
+    }).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "kin-send-test-" }).pipe(Layer.orDie),
+      ),
+      Effect.provide(NodeServices.layer),
+    ),
+  ),
+);
 
 it.effect("reads and clears a provider failure from another fake using the same file", () =>
   Effect.gen(function* () {
