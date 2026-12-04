@@ -330,13 +330,16 @@ describe("Stop sits where Send is", () => {
   it("offers Stop again when the run hasn't stopped after 10 seconds, and a press asks again", async () => {
     setup(null);
     await using _screen = await screen("chat-late");
-    using _timers = fakeTimers();
-    await userEvent.click(page.getByRole("button", { name: "Stop Ada" }));
+    const stop = page.getByRole("button", { name: "Stop Ada" });
+    await expect.element(stop).toBeVisible();
+    using _timers = fakeTimers({ now: Date.parse("2026-11-30T09:05:00.000Z") });
+    // userEvent and a retried expect.element move fake time on while they wait, so until the mark
+    // the press is a plain DOM click and the page is read once.
+    await act(() => stop.element().click());
     const stopping = page.getByRole("button", { name: "Stopping…" });
-    await expect.element(stopping).toBeVisible();
-
+    expect(stopping.query()).not.toBeNull();
     await act(() => vi.advanceTimersByTime(KIN_STOP_PENDING_MAX_MS - 1));
-    await expect.element(stopping).toBeVisible();
+    expect(stopping.query()).not.toBeNull();
     await act(() => vi.advanceTimersByTime(1));
     const again = page.getByRole("button", { name: "Stop Ada" });
     await expect.element(again).toBeVisible();
