@@ -39,6 +39,7 @@ const command = Command.make(
       .pipe(Effect.flatMap(fs.realPath));
     const git = (args: readonly string[]) =>
       spawner.string(ChildProcess.make("git", args, { cwd: serverDir }));
+    // Needs both git remotes fetched: `upstream` (T3's repository) and `mine` (ours).
     const upstream = (yield* git(["merge-base", "upstream/main", "mine/main"])).trim();
     const upstreamPaths = new Set(
       (yield* git(["ls-tree", "-r", "--name-only", "-z", upstream, "--", "."])).split("\0"),
