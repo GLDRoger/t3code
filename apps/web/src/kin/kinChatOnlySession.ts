@@ -11,10 +11,7 @@ function fromT3<T>(value: T | undefined, name: string): T {
   return value;
 }
 
-/**
- * A teammate's session, which reaches Kin chats and nothing else. Read after the root route
- * loads; it only changes across a full page load, since signing in reloads.
- */
+/** Reads the currently cached primary sign-in gate: a teammate's reaches Kin chats only. */
 export function isChatOnlySession(): boolean {
   const current = fromT3(primaryAuth.currentServerAuthGateState, "currentServerAuthGateState");
   return isKinTeammateGate(current());

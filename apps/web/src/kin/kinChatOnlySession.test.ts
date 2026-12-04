@@ -81,6 +81,7 @@ describe("a teammate's sign-in gate", () => {
     expect(server.calls.signOut).toBe(1);
     expect(isChatOnlySession()).toBe(false);
     expect(routeGate).toStrictEqual({ status: "authenticated", chatOnly: true });
+    expect(isKinTeammateGate(routeGate)).toBe(true);
 
     session = { authenticated: false, auth: AUTH };
     await expect(resolveInitialServerAuthGateState()).resolves.toMatchObject({
