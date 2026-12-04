@@ -15,7 +15,7 @@ import { KinAttachmentStore } from "../chat/KinAttachmentStore.ts";
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { KinConnections, MAIL_FEED_WINDOW } from "../connections/ConnectionsService.ts";
 import { type MailArrival, receivedAmong } from "../connections/MailProvider.ts";
 import { normalizeAddress } from "../connections/MailSignals.ts";

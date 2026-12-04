@@ -19,7 +19,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { turnChat } from "../lead/Audience.ts";
 import * as LeadAccess from "../lead/LeadAccess.ts";
 import * as Reach from "../lead/Reach.ts";

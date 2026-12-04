@@ -21,7 +21,7 @@ import { KinChatHub } from "../chat/KinChatHub.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
 import { sharedChatOf } from "../triggers/deferralOrigin.ts";
 
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { DAY_MS } from "../durations.ts";
 import { CHIEF_OF_STAFF_DOMAIN, liveLead } from "../lead/orgLeads.ts";
 import { noticeHolder } from "../pulse/holderNotice.ts";

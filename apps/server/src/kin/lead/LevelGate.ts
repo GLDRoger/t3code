@@ -25,7 +25,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import type { AgentIdentity } from "../chat/KinIdentity.ts";
 import {
   AUDIENCE_MOVED,

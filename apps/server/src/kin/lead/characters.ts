@@ -4,7 +4,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import type { KinChatService } from "../chat/KinChatService.ts";
+import type { KinChatService } from "../chat/KinChatServiceKey.ts";
 import * as Docs from "../work/docs.ts";
 import type { Writer } from "../work/KinRecords.ts";
 import { type CharacterMoney, defaultCharacterFor, shippedLines } from "./characterDefaults.ts";

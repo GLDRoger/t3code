@@ -9,7 +9,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import type { KinChatService } from "../chat/KinChatService.ts";
+import type { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { storedStamp } from "../lead/OutsideContent.ts";
 import * as Reach from "../lead/Reach.ts";
 import * as Docs from "../work/docs.ts";

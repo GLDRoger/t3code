@@ -32,7 +32,7 @@ import * as NodeCrypto from "node:crypto";
 
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
-import { KinChatService, type ServiceError } from "../chat/KinChatService.ts";
+import { KinChatService, type ServiceError } from "../chat/KinChatServiceKey.ts";
 import type { PersonIdentity } from "../chat/KinIdentity.ts";
 import { markPrivate, privateTo } from "../connections/privateTurn.ts";
 import { DAY_MS } from "../durations.ts";

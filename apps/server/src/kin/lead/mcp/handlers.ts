@@ -27,7 +27,7 @@ import {
 } from "../../reply/KinReplyBridge.ts";
 import { laneFor } from "../../reply/replyLane.ts";
 import { proposeMailRule } from "../../arrivals/proposeMailRule.ts";
-import { KinChatService } from "../../chat/KinChatService.ts";
+import { KinChatService } from "../../chat/KinChatServiceKey.ts";
 import { KinServer } from "../../KinServer.ts";
 import { askQuestion, inAskTurn } from "../../questions/askTool.ts";
 import { KinHandoff } from "../Handoff.ts";

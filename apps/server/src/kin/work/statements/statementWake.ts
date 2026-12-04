@@ -18,7 +18,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { KinChatHub } from "../../chat/KinChatHub.ts";
-import { KinChatService } from "../../chat/KinChatService.ts";
+import { KinChatService } from "../../chat/KinChatServiceKey.ts";
 import { KinChatRepository } from "../../chat/KinChatRepository.ts";
 import { KinFloor } from "../../floor/KinFloor.ts";
 import { ownerOnlyChat } from "../../lead/Audience.ts";

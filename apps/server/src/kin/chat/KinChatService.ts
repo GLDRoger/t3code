@@ -97,7 +97,6 @@ import {
 } from "@t3tools/shared/kinVisual";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
-import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Struct from "effect/Struct";
 import * as Effect from "effect/Effect";
@@ -178,6 +177,9 @@ import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { arrivalNoteId, isDismissedArrival } from "./arrivalNotes.ts";
 import { keySentSql } from "./keySent.ts";
 import { memberReads, visibleToPeople } from "./sharing.ts";
+import { KinChatService } from "./KinChatServiceKey.ts";
+
+export { KinChatService } from "./KinChatServiceKey.ts";
 
 const decodeChoiceCard = Schema.decodeUnknownEffect(KinChoiceCardState);
 const decodeDocCard = Schema.decodeUnknownEffect(KinDocCardState);
@@ -278,425 +280,422 @@ type WaitingInput = Pick<
   "chatId" | "personId" | "messageId" | "widgetId" | "reason"
 >;
 
-export class KinChatService extends Context.Service<
-  KinChatService,
-  {
-    readonly attachMailRuleTap: (
-      handler: MailRuleTapHandler,
-    ) => Effect.Effect<void, never, Scope.Scope>;
-    /** `refused`: after a refused tap on a choice card rolled back, as its own step. */
-    readonly attachChoiceAnswers: (
-      handler: ChoiceAnswerHandler,
-      refused?: ChoiceRefusedHandler,
-      dismissed?: ChoiceDismissHandler,
-    ) => Effect.Effect<void, never, Scope.Scope>;
-    /**
-     * Reads a deferral's committed item for a card tap, attached by the lead runtime that owns
-     * memory. The tap reads it before its transaction, so it never waits on the memory lock there.
-     */
-    readonly attachDeferralItems: (
-      read: DeferralItemReader,
-      github?: typeof KinDeferralGithubReader.Service,
-    ) => Effect.Effect<void, never, Scope.Scope>;
-    readonly dismissArrival: (input: {
-      readonly orgId: KinOrgId;
-      readonly key: string;
-    }) => Effect.Effect<void, ServiceError>;
-    readonly dismissCardTapFailures: (input: {
-      readonly orgId: KinOrgId;
+export type KinChatServiceShape = {
+  readonly attachMailRuleTap: (
+    handler: MailRuleTapHandler,
+  ) => Effect.Effect<void, never, Scope.Scope>;
+  /** `refused`: after a refused tap on a choice card rolled back, as its own step. */
+  readonly attachChoiceAnswers: (
+    handler: ChoiceAnswerHandler,
+    refused?: ChoiceRefusedHandler,
+    dismissed?: ChoiceDismissHandler,
+  ) => Effect.Effect<void, never, Scope.Scope>;
+  /**
+   * Reads a deferral's committed item for a card tap, attached by the lead runtime that owns
+   * memory. The tap reads it before its transaction, so it never waits on the memory lock there.
+   */
+  readonly attachDeferralItems: (
+    read: DeferralItemReader,
+    github?: typeof KinDeferralGithubReader.Service,
+  ) => Effect.Effect<void, never, Scope.Scope>;
+  readonly dismissArrival: (input: {
+    readonly orgId: KinOrgId;
+    readonly key: string;
+  }) => Effect.Effect<void, ServiceError>;
+  readonly dismissCardTapFailures: (input: {
+    readonly orgId: KinOrgId;
+    readonly chatId: KinChatId;
+    readonly eventIds: ReadonlyArray<KinEventId>;
+  }) => Effect.Effect<void, ServiceError>;
+  readonly replaceSystemNotice: (
+    input: Parameters<typeof replaceSystemNotice>[0],
+  ) => Effect.Effect<void, ServiceError>;
+  readonly notice: (input: {
+    readonly messageId: KinMessageId;
+    readonly orgId: KinOrgId;
+    readonly chatId: KinChatId;
+    readonly body: string;
+    /** Files Kin already stored, such as a worker's screenshots; never a member's upload. */
+    readonly attachments?: ReadonlyArray<KinAttachment>;
+    readonly askRef?: NonNullable<KinMessage["askRef"]>;
+    readonly waitingFor?: KinPersonId;
+    /** Who `body` is for (`WriteAudience`), checked against the chat in the write's transaction. */
+    readonly audience: WriteAudience;
+    /** Posted as this lead while it is in the chat, such as a relay held through quiet hours. */
+    readonly from?: KinAgentId;
+    /** A row one agent sent into another's chat, or the answer carried back (`KinMessageRelay`). */
+    readonly relay?: KinMessageRelay;
+    readonly discussionId?: KinDiscussionId;
+    /** Shown, but never pushed or counted as unread. */
+    readonly silent?: true;
+    /** The time `body` names, which each reader's client puts on their own clock. */
+    readonly when?: KinMessageWhen;
+    /** A page Kin wrote under the reader's greeting, such as a teammate's morning page. */
+    readonly form?: "brief";
+  }) => Effect.Effect<
+    { readonly message: KinMessage; readonly waiting: KinWaitingItem | null },
+    ServiceError
+  >;
+  readonly resolveNotice: (input: {
+    readonly orgId: KinOrgId;
+    readonly waitingId: KinWaitingId;
+    readonly resolution: "answered" | "closed";
+  }) => Effect.Effect<void, ServiceError>;
+  readonly orgs: (
+    identities: ReadonlyArray<PersonIdentity>,
+  ) => Effect.Effect<KinOrgsListResult, ServiceError>;
+  readonly subscribe: (
+    identity: PersonCaller,
+    input: KinChatSubscribeInput,
+  ) => Stream.Stream<KinChatStreamEvent, ServiceError>;
+  readonly subscribeChats: (
+    identities: ReadonlyArray<PersonIdentity>,
+    input: KinChatsSubscribeInput,
+  ) => Stream.Stream<KinChatListEvent, ServiceError>;
+  readonly mute: (
+    identity: PersonCaller,
+    input: KinChatsMuteInput,
+  ) => Effect.Effect<KinChatMember, ServiceError>;
+  /** Pins or unpins a chat on the caller's own list; nobody else's row changes. */
+  readonly pin: (
+    identity: PersonCaller,
+    input: KinChatsPinInput,
+  ) => Effect.Effect<KinChatMember, ServiceError>;
+  /**
+   * Empties a chat for everyone in it, for good; memory, members and settings stay. The
+   * organisation's owner clears a group; a direct chat with a lead is cleared by the one
+   * person in it. A lead's turn answering a deleted message stops without a reply.
+   */
+  readonly clear: (
+    identity: PersonCaller,
+    input: KinChatsClearInput,
+  ) => Effect.Effect<KinChatsClearResult, ServiceError>;
+  readonly leaveChat: (
+    identity: PersonIdentity,
+    input: { readonly chatId: KinChatId; readonly memberId: KinMemberId },
+  ) => Effect.Effect<void, ServiceError>;
+  readonly createDirect: (
+    identity: PersonCaller,
+    input: KinChatsCreateDirectInput,
+  ) => Effect.Effect<KinChat, ServiceError>;
+  readonly send: (identity: Caller, input: SendInput) => Effect.Effect<KinMessage, ServiceError>;
+  readonly markLapsedQuestion: (
+    input: Parameters<Repository.KinChatRepository["Service"]["markLapsedQuestion"]>[0],
+  ) => Effect.Effect<void, ServiceError>;
+  /** A wake-up's one reply in a chat grows by a later segment of the same turn, in place. */
+  readonly extendReply: (
+    agent: AgentIdentity,
+    input: {
       readonly chatId: KinChatId;
-      readonly eventIds: ReadonlyArray<KinEventId>;
-    }) => Effect.Effect<void, ServiceError>;
-    readonly replaceSystemNotice: (
-      input: Parameters<typeof replaceSystemNotice>[0],
-    ) => Effect.Effect<void, ServiceError>;
-    readonly notice: (input: {
       readonly messageId: KinMessageId;
-      readonly orgId: KinOrgId;
-      readonly chatId: KinChatId;
       readonly body: string;
-      /** Files Kin already stored, such as a worker's screenshots; never a member's upload. */
-      readonly attachments?: ReadonlyArray<KinAttachment>;
-      readonly askRef?: NonNullable<KinMessage["askRef"]>;
-      readonly waitingFor?: KinPersonId;
-      /** Who `body` is for (`WriteAudience`), checked against the chat in the write's transaction. */
-      readonly audience: WriteAudience;
-      /** Posted as this lead while it is in the chat, such as a relay held through quiet hours. */
-      readonly from?: KinAgentId;
-      /** A row one agent sent into another's chat, or the answer carried back (`KinMessageRelay`). */
-      readonly relay?: KinMessageRelay;
-      readonly discussionId?: KinDiscussionId;
-      /** Shown, but never pushed or counted as unread. */
-      readonly silent?: true;
-      /** The time `body` names, which each reader's client puts on their own clock. */
-      readonly when?: KinMessageWhen;
-      /** A page Kin wrote under the reader's greeting, such as a teammate's morning page. */
-      readonly form?: "brief";
-    }) => Effect.Effect<
-      { readonly message: KinMessage; readonly waiting: KinWaitingItem | null },
-      ServiceError
-    >;
-    readonly resolveNotice: (input: {
-      readonly orgId: KinOrgId;
-      readonly waitingId: KinWaitingId;
-      readonly resolution: "answered" | "closed";
-    }) => Effect.Effect<void, ServiceError>;
-    readonly orgs: (
-      identities: ReadonlyArray<PersonIdentity>,
-    ) => Effect.Effect<KinOrgsListResult, ServiceError>;
-    readonly subscribe: (
-      identity: PersonCaller,
-      input: KinChatSubscribeInput,
-    ) => Stream.Stream<KinChatStreamEvent, ServiceError>;
-    readonly subscribeChats: (
-      identities: ReadonlyArray<PersonIdentity>,
-      input: KinChatsSubscribeInput,
-    ) => Stream.Stream<KinChatListEvent, ServiceError>;
-    readonly mute: (
-      identity: PersonCaller,
-      input: KinChatsMuteInput,
-    ) => Effect.Effect<KinChatMember, ServiceError>;
-    /** Pins or unpins a chat on the caller's own list; nobody else's row changes. */
-    readonly pin: (
-      identity: PersonCaller,
-      input: KinChatsPinInput,
-    ) => Effect.Effect<KinChatMember, ServiceError>;
-    /**
-     * Empties a chat for everyone in it, for good; memory, members and settings stay. The
-     * organisation's owner clears a group; a direct chat with a lead is cleared by the one
-     * person in it. A lead's turn answering a deleted message stops without a reply.
-     */
-    readonly clear: (
-      identity: PersonCaller,
-      input: KinChatsClearInput,
-    ) => Effect.Effect<KinChatsClearResult, ServiceError>;
-    readonly leaveChat: (
-      identity: PersonIdentity,
-      input: { readonly chatId: KinChatId; readonly memberId: KinMemberId },
-    ) => Effect.Effect<void, ServiceError>;
-    readonly createDirect: (
-      identity: PersonCaller,
-      input: KinChatsCreateDirectInput,
-    ) => Effect.Effect<KinChat, ServiceError>;
-    readonly send: (identity: Caller, input: SendInput) => Effect.Effect<KinMessage, ServiceError>;
-    readonly markLapsedQuestion: (
-      input: Parameters<Repository.KinChatRepository["Service"]["markLapsedQuestion"]>[0],
-    ) => Effect.Effect<void, ServiceError>;
-    /** A wake-up's one reply in a chat grows by a later segment of the same turn, in place. */
-    readonly extendReply: (
-      agent: AgentIdentity,
-      input: {
-        readonly chatId: KinChatId;
-        readonly messageId: KinMessageId;
-        readonly body: string;
-        readonly lead?: true;
-        readonly money?: ReadonlyArray<string>;
-        /** An earlier turn's message: joined only while nothing but Kin's lines came after it. */
-        readonly onlyIfLast?: true;
-      },
-    ) => Effect.Effect<KinMessage, ServiceError>;
-    /** Whether this person is in the chat whose message carries the stored file. */
-    readonly attachmentReadable: (
-      caller: PersonCaller,
-      attachmentId: string,
-    ) => Effect.Effect<boolean, ServiceError>;
-    readonly read: (
-      identity: AgentIdentity,
-      input: {
-        readonly chatId: KinChatId;
-        readonly afterSeq?: number | undefined;
-        readonly beforeSeq?: number | undefined;
-        readonly limit?: number | undefined;
-      },
-    ) => Effect.Effect<ReadonlyArray<KinMessage>, ServiceError>;
-    readonly history: (
-      identity: Caller,
-      input: KinChatHistoryInput,
-    ) => Effect.Effect<KinChatHistoryResult, ServiceError>;
-    readonly markRead: (
-      identity: Caller,
-      input: KinMessagesMarkReadInput,
-    ) => Effect.Effect<void, ServiceError>;
-    readonly upsertWidget: (
-      identity: Identity,
-      input: WidgetUpsertInput,
-    ) => Effect.Effect<KinWidget, ServiceError>;
-    readonly createTaskCard: (input: {
-      readonly orgId: KinOrgId;
+      readonly lead?: true;
+      readonly money?: ReadonlyArray<string>;
+      /** An earlier turn's message: joined only while nothing but Kin's lines came after it. */
+      readonly onlyIfLast?: true;
+    },
+  ) => Effect.Effect<KinMessage, ServiceError>;
+  /** Whether this person is in the chat whose message carries the stored file. */
+  readonly attachmentReadable: (
+    caller: PersonCaller,
+    attachmentId: string,
+  ) => Effect.Effect<boolean, ServiceError>;
+  readonly read: (
+    identity: AgentIdentity,
+    input: {
       readonly chatId: KinChatId;
-      readonly audience: WriteAudience;
-      readonly authorAgentId: KinAgentId;
-      readonly threadId: ThreadId;
-      /** T3's id for the delegated task, which task_cancel takes; else the thread's. */
-      readonly taskId?: NodeId;
+      readonly afterSeq?: number | undefined;
+      readonly beforeSeq?: number | undefined;
+      readonly limit?: number | undefined;
+    },
+  ) => Effect.Effect<ReadonlyArray<KinMessage>, ServiceError>;
+  readonly history: (
+    identity: Caller,
+    input: KinChatHistoryInput,
+  ) => Effect.Effect<KinChatHistoryResult, ServiceError>;
+  readonly markRead: (
+    identity: Caller,
+    input: KinMessagesMarkReadInput,
+  ) => Effect.Effect<void, ServiceError>;
+  readonly upsertWidget: (
+    identity: Identity,
+    input: WidgetUpsertInput,
+  ) => Effect.Effect<KinWidget, ServiceError>;
+  readonly createTaskCard: (input: {
+    readonly orgId: KinOrgId;
+    readonly chatId: KinChatId;
+    readonly audience: WriteAudience;
+    readonly authorAgentId: KinAgentId;
+    readonly threadId: ThreadId;
+    /** T3's id for the delegated task, which task_cancel takes; else the thread's. */
+    readonly taskId?: NodeId;
+    readonly title: string;
+    readonly model: string | null;
+  }) => Effect.Effect<KinWidget, ServiceError, OrchestratorV2 | ServerEnvironment>;
+  readonly reviseChoice: (input: {
+    readonly orgId: KinOrgId;
+    readonly widgetId: KinWidgetId;
+    readonly expectedRevision: number;
+    readonly state: Pick<KinChoiceCardState, "question" | "detail" | "options">;
+    readonly rebind: (widget: KinWidget) => Effect.Effect<void, SqlError.SqlError>;
+  }) => Effect.Effect<KinWidget, ServiceError>;
+  /**
+   * Server-only: closes an unanswered choice card, as replaced by a newer one for the same
+   * thing, or with `outcome` saying what became of it (an open question's default taken).
+   */
+  readonly closeReplaced: (input: {
+    readonly orgId: KinOrgId;
+    readonly widgetId: KinWidgetId;
+    readonly outcome?: KinChoiceOutcome;
+    /** The newer card that replaces it: its answer is told on this one too. */
+    readonly by?: KinWidgetId;
+    /** Its title once closed, where the open one said it was still open. */
+    readonly question?: string;
+  }) => Effect.Effect<void, ServiceError>;
+  /**
+   * Server-only: a choice card `closeReplaced` closed with an outcome takes taps again, as it was
+   * asked, from `awaiting`. False when it is not such a card.
+   */
+  readonly reopenClosed: (input: {
+    readonly orgId: KinOrgId;
+    readonly widgetId: KinWidgetId;
+    readonly awaiting: ReadonlyArray<KinPersonId>;
+  }) => Effect.Effect<boolean, ServiceError>;
+  readonly reopenAnswered: (input: {
+    readonly orgId: KinOrgId;
+    readonly widgetId: KinWidgetId;
+    readonly revision: number;
+    readonly personId: KinPersonId;
+    readonly optionId: string;
+  }) => Effect.Effect<boolean, ServiceError>;
+  /** Server-only: what became of a send card's Confirm: sending, then sent or failed. */
+  readonly setSendOutcome: (input: {
+    readonly orgId: KinOrgId;
+    readonly widgetId: KinWidgetId;
+    readonly outcome: NonNullable<KinSendCard["outcome"]>;
+    /** "chat" when the chat turned shared since the Confirm: the caller passes no reason. */
+    readonly audience?: "owner" | "chat";
+  }) => Effect.Effect<KinWidget, ServiceError>;
+  /** Server-only: a draft's doc card was sent up; from then on it says to whom, once. */
+  readonly setDocCardSent: (input: {
+    readonly orgId: KinOrgId;
+    readonly widgetId: KinWidgetId;
+    readonly sent: NonNullable<NonNullable<KinDocCardState["draft"]>["sent"]>;
+  }) => Effect.Effect<KinWidget, ServiceError>;
+  /** Server-only: the owner asked for changes first on what a draft's card sent up; it is sendable again. */
+  readonly setDocCardChangesFirst: (input: {
+    readonly orgId: KinOrgId;
+    readonly widgetId: KinWidgetId;
+    readonly changesFirst: NonNullable<NonNullable<KinDocCardState["draft"]>["changesFirst"]>;
+  }) => Effect.Effect<KinWidget, ServiceError>;
+  /**
+   * Server-only: what a draft's card sent up changed before it was approved; it is sendable
+   * again, with the doc's title and client as they are now, which Send to checks.
+   */
+  readonly setDocCardChanged: (input: {
+    readonly orgId: KinOrgId;
+    readonly widgetId: KinWidgetId;
+    readonly changed: NonNullable<NonNullable<KinDocCardState["draft"]>["changed"]>;
+    readonly now?: {
       readonly title: string;
-      readonly model: string | null;
-    }) => Effect.Effect<KinWidget, ServiceError, OrchestratorV2 | ServerEnvironment>;
-    readonly reviseChoice: (input: {
-      readonly orgId: KinOrgId;
-      readonly widgetId: KinWidgetId;
-      readonly expectedRevision: number;
-      readonly state: Pick<KinChoiceCardState, "question" | "detail" | "options">;
-      readonly rebind: (widget: KinWidget) => Effect.Effect<void, SqlError.SqlError>;
-    }) => Effect.Effect<KinWidget, ServiceError>;
-    /**
-     * Server-only: closes an unanswered choice card, as replaced by a newer one for the same
-     * thing, or with `outcome` saying what became of it (an open question's default taken).
-     */
-    readonly closeReplaced: (input: {
-      readonly orgId: KinOrgId;
-      readonly widgetId: KinWidgetId;
-      readonly outcome?: KinChoiceOutcome;
-      /** The newer card that replaces it: its answer is told on this one too. */
-      readonly by?: KinWidgetId;
-      /** Its title once closed, where the open one said it was still open. */
-      readonly question?: string;
-    }) => Effect.Effect<void, ServiceError>;
-    /**
-     * Server-only: a choice card `closeReplaced` closed with an outcome takes taps again, as it was
-     * asked, from `awaiting`. False when it is not such a card.
-     */
-    readonly reopenClosed: (input: {
-      readonly orgId: KinOrgId;
-      readonly widgetId: KinWidgetId;
-      readonly awaiting: ReadonlyArray<KinPersonId>;
-    }) => Effect.Effect<boolean, ServiceError>;
-    readonly reopenAnswered: (input: {
-      readonly orgId: KinOrgId;
-      readonly widgetId: KinWidgetId;
-      readonly revision: number;
+      readonly client: NonNullable<KinDocCardState["draft"]>["client"];
+    };
+  }) => Effect.Effect<KinWidget, ServiceError>;
+  /**
+   * Server-only, in the doc write's transaction: its draft cards take the doc's new text (a long
+   * one's opening, with `whole`), and open chats read each card again, as its viewer may see it
+   * now (`docsForViewer`).
+   */
+  readonly refreshDocCards: (input: {
+    readonly orgId: KinOrgId;
+    readonly recordId: string;
+    readonly text?: string;
+    readonly whole?: NonNullable<KinDocCardState["draft"]>["whole"];
+  }) => Effect.Effect<void, ServiceError>;
+  /** Server-only: refused unless this person may post a message in this chat now (`send`'s check). */
+  readonly mayPost: (
+    person: PersonIdentity,
+    chatId: KinChatId,
+  ) => Effect.Effect<void, ServiceError>;
+  /**
+   * Server-only: the owner switched an unanswered send card's From. Bound to the revision he
+   * saw, and keeps the card's posted time, so its expiry doesn't move.
+   */
+  readonly setSendCard: (input: {
+    readonly orgId: KinOrgId;
+    readonly widgetId: KinWidgetId;
+    readonly revision: number;
+    readonly detail: string;
+    readonly send: KinSendCard;
+  }) => Effect.Effect<KinWidget, ServiceError>;
+  readonly act: (
+    identity: PersonCaller,
+    input: KinWidgetsActInput,
+  ) => Effect.Effect<KinMessage, ServiceError>;
+  /**
+   * The person decided an approval card on their own tap (signed approve or reject): their read
+   * mark reaches the card's message, in a chat of theirs.
+   */
+  readonly answeredApproval: (
+    people: Viewers,
+    actionId: KinActionId,
+  ) => Effect.Effect<void, ServiceError>;
+  /** Whether `act` would let this person tap the card at all: an active writing member who reads it. */
+  readonly canTap: (
+    identity: PersonIdentity,
+    input: { readonly widgetId: KinWidgetId },
+  ) => Effect.Effect<void, ServiceError>;
+  /** Posts a lead's choice card under the same floor and flood rules as its text replies. */
+  /**
+   * Turns the caller's reaction on or off; one per member per message, so a new one replaces
+   * theirs. An owner's 👍/👎 answers a yes/no choice card like a tap, and on the lead's latest
+   * question wakes it as a soft reply; a 👎 elsewhere wakes it once. Privileged cards refuse.
+   */
+  readonly react: (
+    identity: Caller,
+    // `chatId` pins the message to one chat: `kin_react` passes its wake-up's lane.
+    input: KinMessagesReactInput & { readonly chatId?: KinChatId },
+  ) => Effect.Effect<KinReaction, ServiceError>;
+  readonly postAsk: (
+    identity: AgentIdentity,
+    input: {
+      readonly chatId: KinChatId;
       readonly personId: KinPersonId;
-      readonly optionId: string;
-    }) => Effect.Effect<boolean, ServiceError>;
-    /** Server-only: what became of a send card's Confirm: sending, then sent or failed. */
-    readonly setSendOutcome: (input: {
+      readonly state: KinChoiceCardState;
+      readonly clientMessageId: string;
+      /** Kin's own unprompted card: it waits in Needs you but never rings. */
+      readonly silent?: true;
+    },
+  ) => Effect.Effect<KinWidget, ServiceError>;
+  readonly readAsk: (
+    caller: Viewers,
+    askId: KinAskId,
+  ) => Effect.Effect<{ askId: KinAskId; chatId: KinChatId; widget: KinWidget }, ServiceError>;
+  readonly mootAsks: (input: Asks.MootInput) => Effect.Effect<number, ServiceError>;
+  /** A card Kin asks through the ask record (`KinAsks.open`, host source), and where it is. */
+  readonly openHostAsk: (
+    input: HostAsk,
+  ) => Effect.Effect<
+    { askId: KinAskId; widgetId: KinWidgetId; messageId: KinMessageId; retry: boolean },
+    ServiceError
+  >;
+  readonly sweepAsks: (orgId: KinOrgId, now: number) => Effect.Effect<void, ServiceError>;
+  readonly ask: (
+    identity: AgentIdentity,
+    input: ChoiceCard.AskInput & {
+      readonly chatId: KinChatId;
+      readonly clientMessageId: string;
+      /** For the one person whose chat it is, its words already checked for them (`askTo`). */
+      readonly forChat?: true;
+      /** Kin's own unprompted card: it waits in Needs you but never rings. */
+      readonly silent?: true;
+    },
+  ) => Effect.Effect<KinWidget, ServiceError>;
+  /** A card Kin fills from stored rows, such as a doc card; no tap answers it. */
+  readonly showCard: (
+    identity: AgentIdentity,
+    input: {
+      readonly chatId: KinChatId;
+      readonly clientMessageId: string;
+      readonly type: typeof KIN_DOC_CARD;
+      readonly state: unknown;
+      /** The turn's own: `evidence` in a turn nobody's message woke, as a chart posts. */
+      readonly intent?: "answer" | "evidence";
+    },
+  ) => Effect.Effect<KinWidget, ServiceError>;
+  readonly showMailRule: (
+    identity: AgentIdentity,
+    input: {
+      readonly chatId: KinChatId;
+      readonly state: KinMailRuleCardState;
+      /** Older open proposals this one changes: each closes as replaced, so only one can be tapped. */
+      readonly replaces?: ReadonlyArray<KinWidgetId>;
+    },
+  ) => Effect.Effect<KinWidget, ServiceError>;
+  /** `kin_chart`'s card: the agent's own message in that chat, limited like any other post. */
+  readonly chart: (
+    identity: AgentIdentity,
+    input: ChartCard.ChartInput & {
+      readonly chatId: KinChatId;
+      readonly clientMessageId: string;
+      /** The intent the turn's text reply carries: an answer, or evidence when nobody asked. */
+      readonly intent: "answer" | "evidence";
+    },
+  ) => Effect.Effect<KinWidget | { readonly figure: string }, ServiceError>;
+  /** `kin_visual`'s card: the page is kept as a file of that chat and the card points at it. */
+  readonly visual: (
+    identity: AgentIdentity,
+    input: VisualCard.VisualInput & {
+      readonly chatId: KinChatId;
+      readonly clientMessageId: string;
+      readonly intent: "answer" | "evidence";
+    },
+  ) => Effect.Effect<KinWidget | { readonly figure: string }, ServiceError>;
+  /**
+   * `kin_picture`'s image and its doc's chip, on the turn's reply in that chat, or on a message
+   * of its own outside one. `attachmentId` is the image it carries: a retry's is the earlier one.
+   */
+  readonly picture: (
+    identity: AgentIdentity,
+    input: {
+      readonly chatId: KinChatId;
+      readonly clientMessageId: string;
+      readonly intent: "answer" | "evidence";
+      readonly attachment: KinAttachment;
+      readonly doc: Repository.PictureDoc;
+    },
+  ) => Effect.Effect<
+    { readonly placed: "reply" | "message"; readonly attachmentId: string },
+    ServiceError
+  >;
+  /**
+   * Before a batch of `kin_picture`'s images is made: the agent may post in the chat, and how
+   * many of them, in order, the reply (or the turn's messages, outside one) has room for, those
+   * placed already included. With room for none, it fails.
+   */
+  readonly pictureRoom: (
+    identity: AgentIdentity,
+    input: { readonly chatId: KinChatId; readonly clientMessageIds: ReadonlyArray<string> },
+  ) => Effect.Effect<number, ServiceError>;
+  readonly replyCard: (
+    agent: AgentIdentity,
+    chatId: KinChatId,
+  ) => Effect.Effect<KinMessageId | null, ServiceError>;
+  readonly settleFigures: (
+    agent: AgentIdentity,
+    chatId: KinChatId,
+    intent: "answer" | "evidence",
+  ) => Effect.Effect<void, ServiceError>;
+  readonly discardFigures: (input: {
+    orgId: KinOrgId;
+    agentId: KinAgentId;
+    wakeupId: NonNullable<AgentIdentity["wakeupId"]>;
+    chatId?: KinChatId;
+  }) => Effect.Effect<number, ServiceError>;
+  readonly setChoiceOutcome: (
+    agent: AgentIdentity,
+    input: { chatId: KinChatId; text: string },
+  ) => Effect.Effect<boolean, ServiceError>;
+  /** What the route serving a chat's page needs: the org it belongs to and that chat's files. */
+  readonly visualSources: (attachmentId: string) => Effect.Effect<
+    Option.Option<{
       readonly orgId: KinOrgId;
-      readonly widgetId: KinWidgetId;
-      readonly outcome: NonNullable<KinSendCard["outcome"]>;
-      /** "chat" when the chat turned shared since the Confirm: the caller passes no reason. */
-      readonly audience?: "owner" | "chat";
-    }) => Effect.Effect<KinWidget, ServiceError>;
-    /** Server-only: a draft's doc card was sent up; from then on it says to whom, once. */
-    readonly setDocCardSent: (input: {
-      readonly orgId: KinOrgId;
-      readonly widgetId: KinWidgetId;
-      readonly sent: NonNullable<NonNullable<KinDocCardState["draft"]>["sent"]>;
-    }) => Effect.Effect<KinWidget, ServiceError>;
-    /** Server-only: the owner asked for changes first on what a draft's card sent up; it is sendable again. */
-    readonly setDocCardChangesFirst: (input: {
-      readonly orgId: KinOrgId;
-      readonly widgetId: KinWidgetId;
-      readonly changesFirst: NonNullable<NonNullable<KinDocCardState["draft"]>["changesFirst"]>;
-    }) => Effect.Effect<KinWidget, ServiceError>;
-    /**
-     * Server-only: what a draft's card sent up changed before it was approved; it is sendable
-     * again, with the doc's title and client as they are now, which Send to checks.
-     */
-    readonly setDocCardChanged: (input: {
-      readonly orgId: KinOrgId;
-      readonly widgetId: KinWidgetId;
-      readonly changed: NonNullable<NonNullable<KinDocCardState["draft"]>["changed"]>;
-      readonly now?: {
-        readonly title: string;
-        readonly client: NonNullable<KinDocCardState["draft"]>["client"];
-      };
-    }) => Effect.Effect<KinWidget, ServiceError>;
-    /**
-     * Server-only, in the doc write's transaction: its draft cards take the doc's new text (a long
-     * one's opening, with `whole`), and open chats read each card again, as its viewer may see it
-     * now (`docsForViewer`).
-     */
-    readonly refreshDocCards: (input: {
-      readonly orgId: KinOrgId;
-      readonly recordId: string;
-      readonly text?: string;
-      readonly whole?: NonNullable<KinDocCardState["draft"]>["whole"];
-    }) => Effect.Effect<void, ServiceError>;
-    /** Server-only: refused unless this person may post a message in this chat now (`send`'s check). */
-    readonly mayPost: (
-      person: PersonIdentity,
-      chatId: KinChatId,
-    ) => Effect.Effect<void, ServiceError>;
-    /**
-     * Server-only: the owner switched an unanswered send card's From. Bound to the revision he
-     * saw, and keeps the card's posted time, so its expiry doesn't move.
-     */
-    readonly setSendCard: (input: {
-      readonly orgId: KinOrgId;
-      readonly widgetId: KinWidgetId;
-      readonly revision: number;
-      readonly detail: string;
-      readonly send: KinSendCard;
-    }) => Effect.Effect<KinWidget, ServiceError>;
-    readonly act: (
-      identity: PersonCaller,
-      input: KinWidgetsActInput,
-    ) => Effect.Effect<KinMessage, ServiceError>;
-    /**
-     * The person decided an approval card on their own tap (signed approve or reject): their read
-     * mark reaches the card's message, in a chat of theirs.
-     */
-    readonly answeredApproval: (
-      people: Viewers,
-      actionId: KinActionId,
-    ) => Effect.Effect<void, ServiceError>;
-    /** Whether `act` would let this person tap the card at all: an active writing member who reads it. */
-    readonly canTap: (
-      identity: PersonIdentity,
-      input: { readonly widgetId: KinWidgetId },
-    ) => Effect.Effect<void, ServiceError>;
-    /** Posts a lead's choice card under the same floor and flood rules as its text replies. */
-    /**
-     * Turns the caller's reaction on or off; one per member per message, so a new one replaces
-     * theirs. An owner's 👍/👎 answers a yes/no choice card like a tap, and on the lead's latest
-     * question wakes it as a soft reply; a 👎 elsewhere wakes it once. Privileged cards refuse.
-     */
-    readonly react: (
-      identity: Caller,
-      // `chatId` pins the message to one chat: `kin_react` passes its wake-up's lane.
-      input: KinMessagesReactInput & { readonly chatId?: KinChatId },
-    ) => Effect.Effect<KinReaction, ServiceError>;
-    readonly postAsk: (
-      identity: AgentIdentity,
-      input: {
-        readonly chatId: KinChatId;
-        readonly personId: KinPersonId;
-        readonly state: KinChoiceCardState;
-        readonly clientMessageId: string;
-        /** Kin's own unprompted card: it waits in Needs you but never rings. */
-        readonly silent?: true;
-      },
-    ) => Effect.Effect<KinWidget, ServiceError>;
-    readonly readAsk: (
-      caller: Viewers,
-      askId: KinAskId,
-    ) => Effect.Effect<{ askId: KinAskId; chatId: KinChatId; widget: KinWidget }, ServiceError>;
-    readonly mootAsks: (input: Asks.MootInput) => Effect.Effect<number, ServiceError>;
-    /** A card Kin asks through the ask record (`KinAsks.open`, host source), and where it is. */
-    readonly openHostAsk: (
-      input: HostAsk,
-    ) => Effect.Effect<
-      { askId: KinAskId; widgetId: KinWidgetId; messageId: KinMessageId; retry: boolean },
-      ServiceError
-    >;
-    readonly sweepAsks: (orgId: KinOrgId, now: number) => Effect.Effect<void, ServiceError>;
-    readonly ask: (
-      identity: AgentIdentity,
-      input: ChoiceCard.AskInput & {
-        readonly chatId: KinChatId;
-        readonly clientMessageId: string;
-        /** For the one person whose chat it is, its words already checked for them (`askTo`). */
-        readonly forChat?: true;
-        /** Kin's own unprompted card: it waits in Needs you but never rings. */
-        readonly silent?: true;
-      },
-    ) => Effect.Effect<KinWidget, ServiceError>;
-    /** A card Kin fills from stored rows, such as a doc card; no tap answers it. */
-    readonly showCard: (
-      identity: AgentIdentity,
-      input: {
-        readonly chatId: KinChatId;
-        readonly clientMessageId: string;
-        readonly type: typeof KIN_DOC_CARD;
-        readonly state: unknown;
-        /** The turn's own: `evidence` in a turn nobody's message woke, as a chart posts. */
-        readonly intent?: "answer" | "evidence";
-      },
-    ) => Effect.Effect<KinWidget, ServiceError>;
-    readonly showMailRule: (
-      identity: AgentIdentity,
-      input: {
-        readonly chatId: KinChatId;
-        readonly state: KinMailRuleCardState;
-        /** Older open proposals this one changes: each closes as replaced, so only one can be tapped. */
-        readonly replaces?: ReadonlyArray<KinWidgetId>;
-      },
-    ) => Effect.Effect<KinWidget, ServiceError>;
-    /** `kin_chart`'s card: the agent's own message in that chat, limited like any other post. */
-    readonly chart: (
-      identity: AgentIdentity,
-      input: ChartCard.ChartInput & {
-        readonly chatId: KinChatId;
-        readonly clientMessageId: string;
-        /** The intent the turn's text reply carries: an answer, or evidence when nobody asked. */
-        readonly intent: "answer" | "evidence";
-      },
-    ) => Effect.Effect<KinWidget | { readonly figure: string }, ServiceError>;
-    /** `kin_visual`'s card: the page is kept as a file of that chat and the card points at it. */
-    readonly visual: (
-      identity: AgentIdentity,
-      input: VisualCard.VisualInput & {
-        readonly chatId: KinChatId;
-        readonly clientMessageId: string;
-        readonly intent: "answer" | "evidence";
-      },
-    ) => Effect.Effect<KinWidget | { readonly figure: string }, ServiceError>;
-    /**
-     * `kin_picture`'s image and its doc's chip, on the turn's reply in that chat, or on a message
-     * of its own outside one. `attachmentId` is the image it carries: a retry's is the earlier one.
-     */
-    readonly picture: (
-      identity: AgentIdentity,
-      input: {
-        readonly chatId: KinChatId;
-        readonly clientMessageId: string;
-        readonly intent: "answer" | "evidence";
-        readonly attachment: KinAttachment;
-        readonly doc: Repository.PictureDoc;
-      },
-    ) => Effect.Effect<
-      { readonly placed: "reply" | "message"; readonly attachmentId: string },
-      ServiceError
-    >;
-    /**
-     * Before a batch of `kin_picture`'s images is made: the agent may post in the chat, and how
-     * many of them, in order, the reply (or the turn's messages, outside one) has room for, those
-     * placed already included. With room for none, it fails.
-     */
-    readonly pictureRoom: (
-      identity: AgentIdentity,
-      input: { readonly chatId: KinChatId; readonly clientMessageIds: ReadonlyArray<string> },
-    ) => Effect.Effect<number, ServiceError>;
-    readonly replyCard: (
-      agent: AgentIdentity,
-      chatId: KinChatId,
-    ) => Effect.Effect<KinMessageId | null, ServiceError>;
-    readonly settleFigures: (
-      agent: AgentIdentity,
-      chatId: KinChatId,
-      intent: "answer" | "evidence",
-    ) => Effect.Effect<void, ServiceError>;
-    readonly discardFigures: (input: {
-      orgId: KinOrgId;
-      agentId: KinAgentId;
-      wakeupId: NonNullable<AgentIdentity["wakeupId"]>;
-      chatId?: KinChatId;
-    }) => Effect.Effect<number, ServiceError>;
-    readonly setChoiceOutcome: (
-      agent: AgentIdentity,
-      input: { chatId: KinChatId; text: string },
-    ) => Effect.Effect<boolean, ServiceError>;
-    /** What the route serving a chat's page needs: the org it belongs to and that chat's files. */
-    readonly visualSources: (attachmentId: string) => Effect.Effect<
-      Option.Option<{
-        readonly orgId: KinOrgId;
-        readonly files: ReadonlyArray<{
-          readonly attachmentId: string;
-          readonly mimeType: string | null;
-        }>;
-      }>,
-      ServiceError
-    >;
-    readonly addWaiting: (
-      identity: Identity,
-      input: WaitingInput,
-    ) => Effect.Effect<KinWaitingItem, ServiceError>;
-    readonly resolveWaiting: (
-      identity: Identity,
-      input: { readonly waitingId: KinWaitingId; readonly resolution: string },
-    ) => Effect.Effect<KinWaitingItem, ServiceError>;
-  }
->()("t3/kin/chat/KinChatService") {}
+      readonly files: ReadonlyArray<{
+        readonly attachmentId: string;
+        readonly mimeType: string | null;
+      }>;
+    }>,
+    ServiceError
+  >;
+  readonly addWaiting: (
+    identity: Identity,
+    input: WaitingInput,
+  ) => Effect.Effect<KinWaitingItem, ServiceError>;
+  readonly resolveWaiting: (
+    identity: Identity,
+    input: { readonly waitingId: KinWaitingId; readonly resolution: string },
+  ) => Effect.Effect<KinWaitingItem, ServiceError>;
+};
 
 const decodeRead = Schema.decodeUnknownEffect(
   Schema.Struct({

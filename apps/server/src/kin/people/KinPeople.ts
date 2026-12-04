@@ -61,7 +61,7 @@ import { SessionStore } from "../../auth/SessionStore.ts";
 import { sessionUploadOwner } from "../../assets/AttachmentUpload.ts";
 import { iso } from "../dayText.ts";
 import { KinAttachmentStore } from "../chat/KinAttachmentStore.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { KinGroups } from "../chat/KinGroups.ts";
 import * as LeadAccess from "../lead/LeadAccess.ts";
 import * as Reach from "../lead/Reach.ts";

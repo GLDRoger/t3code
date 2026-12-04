@@ -22,7 +22,7 @@ import {
   type ChoiceDismissHandler,
   type ChoiceRefusedHandler,
   KinChatService,
-} from "../chat/KinChatService.ts";
+} from "../chat/KinChatServiceKey.ts";
 import { isNotChecked, KinConnections, type StaleAsk } from "../connections/ConnectionsService.ts";
 import { cardDecision } from "../memory/decisions.ts";
 import { KinMemoryChanges } from "../memory/MemoryChanges.ts";

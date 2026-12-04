@@ -23,7 +23,7 @@ import * as NodeCrypto from "node:crypto";
 import { oneLine as flat } from "../text.ts";
 import { storedClientId } from "../chat/KinChatRepository.ts";
 import { keysIn } from "../chat/messageLinks.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import type { AgentIdentity } from "../chat/KinIdentity.ts";
 import {
   aborted,

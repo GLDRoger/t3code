@@ -20,7 +20,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as Chat from "../chat/layer.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { KinBudget } from "../lead/KinBudget.ts";
 import { KinConnections } from "../connections/ConnectionsService.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";

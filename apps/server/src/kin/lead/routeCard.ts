@@ -15,7 +15,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
 import { shortHash } from "../shortHash.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { ownerLevel } from "../people/KinAccess.ts";
 import type { RoutePlan } from "../widgets/cardPlans.ts";
 import { wakeEvent } from "./ChatWake.ts";
