@@ -14,7 +14,7 @@ import {
   STANDARD_THEME_PREVIEW_COLORS,
   type ThemePreviewColors,
 } from "@t3tools/shared/themePreview";
-import { kinOnlyThemeIds, kinOnlyThemeOptions } from "./kinOnlyTheme";
+import { kinOnlyThemeIds, kinOnlyThemeOptions } from "./kinOnly";
 
 export const DEFAULT_MOBILE_THEME_ID = MOBILE_DEFAULT_THEME_ID;
 export const MOBILE_THEME_IDS = [...SHARED_MOBILE_THEME_IDS, "material-you"] as const;

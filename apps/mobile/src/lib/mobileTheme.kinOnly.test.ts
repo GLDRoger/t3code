@@ -1,5 +1,5 @@
 import { BUILT_IN_THEMES } from "@t3tools/shared/themePalettes";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterAll, describe, expect, it, vi } from "vite-plus/test";
 
 import {
   DEFAULT_MOBILE_THEME_ID,
@@ -7,7 +7,15 @@ import {
   resolveMobileThemeIds,
 } from "./mobileTheme";
 
-vi.mock("./kinOnly", () => ({ KIN_ONLY: true }));
+const devFlag = vi.hoisted(() => {
+  const before = process.env.EXPO_PUBLIC_KIN_ONLY;
+  process.env.EXPO_PUBLIC_KIN_ONLY = "1";
+  return before;
+});
+afterAll(() => {
+  if (devFlag === undefined) delete process.env.EXPO_PUBLIC_KIN_ONLY;
+  else process.env.EXPO_PUBLIC_KIN_ONLY = devFlag;
+});
 
 describe("themes in the Kin-only build", () => {
   it("names the default theme Avalon Flow and offers every other theme but T3 Chat", () => {
