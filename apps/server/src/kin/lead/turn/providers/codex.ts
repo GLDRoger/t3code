@@ -11,6 +11,7 @@ import * as CodexAdapterV2 from "../../../../orchestration-v2/Adapters/CodexAdap
 import { AGENT_THREAD_ENV } from "../../../../preview/PortScanner.ts";
 import { sessionVariablePatterns } from "../../../claudeConfinement.ts";
 import { type KinSessionPlan, KinSessions, type KinShell } from "../session.ts";
+import { shellOutsideRead, webHost } from "../shellOutsideRead.ts";
 import type { KinProvider } from "./provider.ts";
 
 const DRIVER = "codex";
@@ -355,10 +356,24 @@ type Answers = {
  */
 const kinApprovals = (
   client: Client,
-  refusal: (nativeThreadId: string) => Effect.Effect<string | undefined>,
+  planFor: (nativeThreadId: string) => KinSessionPlan | undefined,
 ): Answers => {
-  const decided = (asked: { readonly threadId: string; readonly turnId: string }) =>
-    refusal(asked.threadId).pipe(
+  const admit = (nativeThreadId: string, command?: string | ReadonlyArray<string> | null) => {
+    const plan = planFor(nativeThreadId);
+    if (plan === undefined) return Effect.undefined;
+    return plan.refusal.pipe(
+      Effect.flatMap((reason) => {
+        if (reason !== undefined) return Effect.succeed(reason);
+        const read = shellOutsideRead(command);
+        return read === undefined ? Effect.undefined : plan.webRead(read.host);
+      }),
+    );
+  };
+  const decided = (
+    asked: { readonly threadId: string; readonly turnId: string },
+    command?: string | null,
+  ) =>
+    admit(asked.threadId, command).pipe(
       Effect.tap((why) =>
         why === undefined
           ? Effect.void
@@ -371,15 +386,15 @@ const kinApprovals = (
               .pipe(Effect.ignore),
       ),
     );
-  const legacy = (asked: { readonly conversationId: string }) =>
-    refusal(asked.conversationId).pipe(
+  const legacy = (asked: { readonly conversationId: string }, command?: ReadonlyArray<string>) =>
+    admit(asked.conversationId, command).pipe(
       Effect.map((why) => ({
         decision: why === undefined ? ("approved" as const) : { denied: { rejection: why } },
       })),
     );
   return {
     "item/commandExecution/requestApproval": (asked) =>
-      decided(asked).pipe(
+      decided(asked, asked.command).pipe(
         Effect.map((why) => ({ decision: why === undefined ? "accept" : "decline" })),
       ),
     "item/fileChange/requestApproval": (asked) =>
@@ -388,8 +403,8 @@ const kinApprovals = (
       ),
     // Full access already holds what an admitted call needs; nothing more is ever granted.
     "item/permissions/requestApproval": () => Effect.succeed({ permissions: {} }),
-    execCommandApproval: legacy,
-    applyPatchApproval: legacy,
+    execCommandApproval: (asked) => legacy(asked, asked.command),
+    applyPatchApproval: (asked) => legacy(asked),
   };
 };
 
@@ -461,6 +476,29 @@ const install = <E, R>(base: Layer.Layer<CodexAdapterV2.CodexAppServerClientFact
               if (parent !== undefined) seats.set(thread.id, parent);
             }),
           );
+          for (const method of ["item/started", "item/completed"] as const)
+            yield* client.handleServerNotification(method, ({ item, threadId }) => {
+              const plan = seats.get(threadId);
+              if (plan?.seat !== "owner" && plan?.seat !== "delegated") return Effect.void;
+              // Codex may announce a command's start while approval is still pending.
+              if (
+                item.type === "commandExecution" &&
+                method === "item/completed" &&
+                (item.status === "completed" || item.status === "failed")
+              ) {
+                const read = shellOutsideRead(item.command);
+                return read === undefined
+                  ? Effect.void
+                  : plan.webRead(read.host).pipe(Effect.asVoid);
+              }
+              if (item.type !== "webSearch") return Effect.void;
+              const action = item.action;
+              const host =
+                action?.type === "openPage" || action?.type === "findInPage"
+                  ? webHost(action.url)
+                  : undefined;
+              return plan.webRead(host).pipe(Effect.asVoid);
+            });
           const t3Thread = (params: Params) => {
             const settings = params.config as Readonly<Record<string, unknown>> | null | undefined;
             const id = settings?.[`shell_environment_policy.set.${AGENT_THREAD_ENV}`];
@@ -469,13 +507,24 @@ const install = <E, R>(base: Layer.Layer<CodexAdapterV2.CodexAppServerClientFact
           const placed = Effect.fn("KinCodex.place")(function* (params: Params) {
             const thread = t3Thread(params);
             const cwd = typeof params.cwd === "string" ? params.cwd : input.runtimePolicy.cwd;
-            const plan = yield* sessions.plan({
-              threadId: thread,
-              cwd: cwd ?? undefined,
-              driver: DRIVER,
-              path: input.environment.PATH,
-              toolLookup: typeof params.model === "string" && (yield* catalog).has(params.model),
-            });
+            const plan = yield* sessions
+              .plan({
+                threadId: thread,
+                cwd: cwd ?? undefined,
+                driver: DRIVER,
+                path: input.environment.PATH,
+                toolLookup: typeof params.model === "string" && (yield* catalog).has(params.model),
+              })
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new CodexErrors.CodexAppServerRequestError({
+                      code: -32603,
+                      errorMessage: cause.message,
+                      cause,
+                    }),
+                ),
+              );
             if (plan === undefined || plan.seat === "dream") return null;
             starting.set(thread, plan);
             if (typeof params.threadId === "string") seats.set(params.threadId, plan);
@@ -487,7 +536,7 @@ const install = <E, R>(base: Layer.Layer<CodexAdapterV2.CodexAppServerClientFact
           });
           const asked = answering(
             client,
-            kinApprovals(client, (native) => seats.get(native)?.refusal ?? Effect.undefined),
+            kinApprovals(client, (native) => seats.get(native)),
             (native) => seats.has(native),
           );
           return rewriting(

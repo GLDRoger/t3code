@@ -15,7 +15,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { fullSessionRefusal } from "../../AgentSession.ts";
+import { fullSessionRefusal, webSearchRefusal } from "../../AgentSession.ts";
 import * as ServerConfig from "../../../../config.ts";
 import * as CodexAdapterV2 from "../../../../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as Codex from "./codex.ts";
@@ -323,8 +323,8 @@ it.effect(
               Effect.andThen(fullSessionRefusal(threadId)),
               Effect.provideService(SqlClient.SqlClient, sql),
             ),
-          // Codex's own web search stays off in a confined session: nothing asks this.
-          webSearch: () => Effect.die("unused web search"),
+          webSearch: (thread, host) =>
+            webSearchRefusal(thread, host).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
           delegated: () => Effect.succeed(false),
           toolDirectories: ["/kin-home/kin-tools/gh-pinned"],
           agentName: () => Effect.succeed("Tech lead"),
@@ -510,7 +510,6 @@ it.effect(
       for (const [method, payload] of [
         ["item/commandExecution/requestApproval", command("echo hi")],
         ["item/fileChange/requestApproval", patch],
-        ["item/commandExecution/requestApproval", curl],
         ["item/commandExecution/requestApproval", command("ls", "sub-agent")],
       ] as const)
         assert.deepStrictEqual(yield* ask(method, payload), { decision: "accept" }, method);
@@ -542,15 +541,71 @@ it.effect(
           permissions: {},
         },
       );
-      // Within the same turn the next call is decided again: outside text read, so refused.
-      yield* sql`INSERT INTO kin_wakeup_outside_reads (org_id, wakeup_id, read_at, source)
-        VALUES (${orgId}, 'wake-codex', 0, 'conn_mail')`;
+      const assertOutsideRefusal = Effect.gen(function* () {
+        assert.deepStrictEqual(
+          yield* ask("item/commandExecution/requestApproval", command("echo hi")),
+          { decision: "decline" },
+        );
+        assert.deepStrictEqual(steers().at(-1), refusedWith(SESSION_REFUSAL.outside));
+        yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = 'wake-codex'`;
+      });
+      for (const payload of [curl, command("wget https://example.com", "sub-agent")]) {
+        assert.deepStrictEqual(yield* ask("item/commandExecution/requestApproval", payload), {
+          decision: "accept",
+        });
+        yield* assertOutsideRefusal;
+      }
+      assert.deepStrictEqual(
+        yield* ask("execCommandApproval", {
+          conversationId: "native-owner",
+          command: ["/bin/bash", "-lc", "git fetch https://example.com/group/repo.git"],
+        }),
+        { decision: "approved" },
+      );
+      yield* assertOutsideRefusal;
+
+      for (const [method, action] of [
+        ["item/started", { type: "search", query: "invented vendor" }],
+        ["item/completed", { type: "openPage", url: "https://example.com/public" }],
+      ] as const) {
+        const event = { item: { type: "webSearch", id: "web-item", query: "", action } };
+        yield* (
+          notified.get(method)?.({
+            ...event,
+            threadId: "native-plain",
+            turnId: "turn-native-plain",
+          }) ?? Effect.void
+        );
+        assert.deepStrictEqual(
+          yield* ask("item/commandExecution/requestApproval", command("echo hi")),
+          { decision: "accept" },
+        );
+        yield* (
+          notified.get(method)?.({
+            ...event,
+            threadId: "native-owner",
+            turnId: "turn-native-owner",
+          }) ?? Effect.void
+        );
+        yield* assertOutsideRefusal;
+      }
+      const commandEvent = {
+        threadId: "native-owner",
+        turnId: "turn-native-owner",
+        item: { type: "commandExecution", command: "/bin/bash -lc 'curl https://example.com'" },
+      };
+      yield* notified.get("item/started")?.(commandEvent) ?? Effect.void;
       assert.deepStrictEqual(
         yield* ask("item/commandExecution/requestApproval", command("echo hi")),
-        { decision: "decline" },
+        { decision: "accept" },
       );
-      assert.deepStrictEqual(steers().at(-1), refusedWith(SESSION_REFUSAL.outside));
-      yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = 'wake-codex'`;
+      yield* (
+        notified.get("item/completed")?.({
+          ...commandEvent,
+          item: { ...commandEvent.item, status: "completed" },
+        }) ?? Effect.void
+      );
+      yield* assertOutsideRefusal;
       // A teammate is now in the owner's chat: every kind of ask is refused with the session refusal.
       yield* sql`UPDATE kin_wakeups SET audience = 'shared' WHERE wakeup_id = 'wake-codex'`;
       for (const [method, payload] of [
@@ -570,7 +625,7 @@ it.effect(
         decision: { denied: { rejection: SESSION_REFUSAL.shared } },
       });
       // Every ask Kin could place was decided on its own; the rest keep T3's handler.
-      assert.strictEqual(decided, 13);
+      assert.strictEqual(decided, 23);
       assert.strictEqual(answers.get("item/tool/requestUserInput"), shownToAPerson);
     }).pipe(
       Effect.provide(
