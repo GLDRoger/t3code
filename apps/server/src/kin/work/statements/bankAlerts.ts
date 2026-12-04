@@ -3,6 +3,7 @@ import { shortHash } from "../../shortHash.ts";
 import { normalizeAddress } from "../../connections/MailSignals.ts";
 import { type KinOrgId, KinPersonId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { KinRecords, type Writer } from "../KinRecords.ts";
@@ -346,7 +347,12 @@ export const takeAlerts = Effect.fn("KinBankAlerts.take")(function* (
   if (owner === null || !(yield* bankAlertMailbox(orgId, input.connectionId)))
     return tally satisfies AlertTally;
   const senders = input.senders ?? (yield* sendersOf(orgId));
-  const reader = yield* BankAlertReader.BankAlertReader;
+  const records = Option.getOrUndefined(yield* Effect.serviceOption(KinRecords));
+  const availableReader = yield* Effect.serviceOption(BankAlertReader.BankAlertReader);
+  const reader =
+    records === undefined
+      ? BankAlertReader.unavailableReader
+      : Option.getOrElse(availableReader, () => BankAlertReader.unavailableReader);
   const retryable = canRetryAlert(sql, input.now, input.replayAddress);
   const seenAlert = (alertId: string) =>
     sql<{ retry: number | null; address: string | null }>`SELECT sender_address AS address,
@@ -521,7 +527,8 @@ export const takeAlerts = Effect.fn("KinBankAlerts.take")(function* (
             refusal !== undefined ||
             typeof reading === "string" ||
             reading._tag !== "alert" ||
-            authorized === undefined
+            authorized === undefined ||
+            records === undefined
           ) {
             const outcome = refusal ?? "sender";
             if (outcome !== "sender") tally.rejected++;
@@ -539,7 +546,7 @@ export const takeAlerts = Effect.fn("KinBankAlerts.take")(function* (
             authorized,
             alert,
             input.now,
-          );
+          ).pipe(Effect.provideService(KinRecords, records));
           tally[done.outcome]++;
           return {
             ...identity,

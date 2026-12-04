@@ -225,17 +225,12 @@ export const alertsOnMail = Effect.fn("KinBankAlerts.onMail")(function* (
 ) {
   const context = yield* Effect.context<SqlClient.SqlClient | KinRecords>();
   const reader = yield* Effect.serviceOption(BankAlertReader.BankAlertReader);
-  const unavailable = BankAlertReader.BankAlertReader.of({
-    read: Effect.fn("KinBankAlertReader.missing")(() =>
-      Effect.fail(new BankAlertReader.BankAlertReaderUnavailable()),
-    ),
-  });
   const onMail: OnMail = (orgId, activity) =>
     takeAlertMail(connections, orgId, activity).pipe(
       Effect.as(true),
       Effect.provideService(
         BankAlertReader.BankAlertReader,
-        Option.getOrElse(reader, () => unavailable),
+        Option.getOrElse(reader, () => BankAlertReader.unavailableReader),
       ),
       Effect.provideContext(context),
       Effect.catchCause((cause) => {

@@ -30,7 +30,7 @@ import { readBillMail } from "../work/billMail/billMailReads.ts";
 import { KinRecords } from "../work/KinRecords.ts";
 import { quietBankSenderAddresses } from "../work/statements/bankSenderRows.ts";
 import * as ArrivalStore from "./ArrivalStore.ts";
-import { catchUpMailGap } from "./mailGapCatchUp.ts";
+import { catchUpMailGap, finishExpiredMailGaps } from "./mailGapCatchUp.ts";
 import { type ArrivalRows, classify } from "./classify.ts";
 import { companyRuleMailbox } from "./ruleAccess.ts";
 import { mailRuleHeaderFacts, matchMailRule } from "./ruleMatch.ts";
@@ -418,6 +418,7 @@ const runtimeLayer = Layer.effectDiscard(
       "kin-arrivals",
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
+        yield* finishExpiredMailGaps(now);
         if (now - pruned >= PRUNE_EVERY_MS) {
           pruned = now;
           yield* Effect.andThen(ArrivalStore.prune(now), pruneHeldBillMail(now)).pipe(
