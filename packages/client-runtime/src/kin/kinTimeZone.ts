@@ -16,6 +16,7 @@ import { createKinRpcCommand } from "./kinAccess.ts";
 import { kinNowMs } from "./kinNow.ts";
 
 export const KIN_TIME_ZONE_PLACEHOLDER = "City or region";
+export const KIN_TIME_ZONE_NO_MATCH = "No time zone matches that.";
 
 const WALL_CLOCK = /^(\d{2}):(\d{2})$/;
 
@@ -61,6 +62,15 @@ const CURRENT_NAMES: Readonly<Record<string, string>> = {
 
 /** A zone as profiles name it: "Asia/Kolkata", never the old "Asia/Calcutta". */
 export const kinZoneName = (zone: string) => CURRENT_NAMES[zone] ?? zone;
+
+const OLD_NAMES: Readonly<Record<string, string>> = {
+  UTC: "GMT",
+  ...Object.fromEntries(Object.entries(CURRENT_NAMES).map(([old, current]) => [current, old])),
+};
+
+/** What finds a zone when typed, lowercased with "_" and "/" as spaces: "calcutta" finds Kolkata. */
+export const kinZoneSearchText = (zone: string) =>
+  `${zone} ${OLD_NAMES[zone] ?? ""}`.toLowerCase().replace(/[_/]+/g, " ");
 
 const OFFSET_ONLY = /^(GMT|UTC)([+\-\u2212]|$)/;
 // POSIX signs: `Etc/GMT-13` is thirteen hours ahead of UTC.

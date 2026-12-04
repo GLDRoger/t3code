@@ -1,3 +1,5 @@
+import * as KinPersistence from "../persistence/KinPersistence.ts";
+import { makeMigratedSqliteLayer } from "../persistence/migratedSqlite.testkit.ts";
 import { pairSession } from "../auth/ProofKeySessions.testkit.ts";
 import { kinSecretsTest } from "../lead/layer.testkit.ts";
 import { assert, it } from "@effect/vitest";
@@ -50,7 +52,7 @@ import { KinChatService } from "../chat/KinChatService.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
 import { environment } from "../chat/TaskCard.testkit.ts";
 import {
-  authorityLayer,
+  authorityLayerWithDatabase,
   endAgentWakeups,
   startAgentWakeup,
 } from "../chat/WakeupAuthority.testkit.ts";
@@ -178,6 +180,9 @@ const watchApi = (github: FakeGitHub) =>
         return GitHubWatch.parseGhApi(ghApiOutput(answer) + ghApiStderr(request.path, answer));
       }),
   });
+
+const database = KinPersistence.layer.pipe(Layer.provideMerge(makeMigratedSqliteLayer()));
+const authorityLayer = authorityLayerWithDatabase(database);
 
 const harness = (config: Record<string, unknown> = {}, options: { readonly app?: true } = {}) => {
   const github = new FakeGitHub(emptyWorld(OWNER_LOGIN, 0));

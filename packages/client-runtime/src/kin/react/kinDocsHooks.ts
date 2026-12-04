@@ -29,6 +29,8 @@ import {
   type KinDocsShow,
   type KinSearchState,
 } from "../kinDocs.ts";
+import { kinListSend } from "../kinLists.ts";
+import { kinDocLabelAction } from "../kinTemplates.ts";
 import { kinCaughtUp } from "../kinCaughtUp.ts";
 import { kinWhatWeSellAnswer } from "../kinSetUp.ts";
 import { type KinDocsLive, kinDocsPageFollower } from "../kinDocsStream.ts";
@@ -67,7 +69,7 @@ const NO_WORDS = { text: "" };
 
 /** Docs' live change number, lists, linked docs, What we sell, one doc and search, on one app's client. */
 export function makeKinDocsHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinDocsUses) {
-  const { kinClient, kinReads, registry, useAtomCommand } = app;
+  const { kinClient, kinReads, registry, useAtomCommand, kinHostConnected } = app;
   const { useKinOpenChat, useKinPagedList } = uses;
   const docLists = kinPagedKeeper<KinDocsFilter, KinDocListRow>();
   const docsLiveAtom = ({ environmentId, orgId }: KinScreenTarget) =>
@@ -343,8 +345,36 @@ export function makeKinDocsHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinDocsUse
     return { state, search };
   }
 
+  /** Raising or lowering a doc's private label from its menu, with the result of applying it. */
+  function useKinDocLabelAction(target: KinScreenTarget, doc: KinDocDetail) {
+    const allowed = useAtomValue(kinClient.docLabel.permissionAtom(target.environmentId));
+    const send = useAtomCommand(kinClient.docLabel, { reportFailure: false });
+    const [problem, setProblem] = useState<string | null>(null);
+    const action = allowed ? kinDocLabelAction(doc) : null;
+    const apply = async () => {
+      if (action === null) return;
+      setProblem(null);
+      const sent = await kinListSend({
+        online: () => kinHostConnected(target.environmentId),
+        send: () =>
+          send({
+            environmentId: target.environmentId,
+            input: { orgId: target.orgId, key: doc.key, sensitive: action.sensitive },
+          }),
+      });
+      if (!sent.ok) setProblem(sent.problem);
+    };
+    return {
+      action,
+      problem,
+      dismiss: () => setProblem(null),
+      apply,
+    };
+  }
+
   return {
     useKinDocsLive,
+    useKinDocLabelAction,
     useKinDocsList,
     useKinDocsUnder,
     useKinWhatWeSell,

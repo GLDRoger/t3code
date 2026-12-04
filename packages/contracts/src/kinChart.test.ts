@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import { KinChartCardState, kinChartProblem, type KinChartSpec } from "./kinChart.ts";
+import { KinMoneyBudgets } from "./kinMoneyAnswers.ts";
 
 const chart: KinChartSpec = {
   chart: "bar",
@@ -13,6 +14,8 @@ const chart: KinChartSpec = {
   series: [{ name: "This week", values: [12, null, 0] }],
   comparison: { name: "Last week", values: [9, 14, -2] },
 };
+const decodeBudgets = Schema.decodeUnknownOption(KinMoneyBudgets);
+const encodeBudgets = Schema.encodeSync(KinMoneyBudgets);
 const decode = Schema.decodeOption(KinChartCardState);
 const decodeStored = Schema.decodeUnknownOption(KinChartCardState);
 const many = (count: number) => Array.from({ length: count }, (_, index) => `P${index}`);
@@ -207,4 +210,34 @@ describe("kinChartProblem", () => {
     };
     expect(decodeStored(JSON.parse(JSON.stringify(stored)))._tag).toBe("Some");
   });
+});
+
+it.each([
+  "2026-01",
+  "2026-12",
+  "2026-00",
+  "2026-13",
+  "0999-05",
+  "10000-01",
+  "2026-1",
+  "2026-01-01",
+  "2026-01\n",
+  " 2026-01",
+])("preserves the budget and chart month contracts for %j", (month) => {
+  const original = /^\d{4}-(0[1-9]|1[0-2])$/;
+  const accepted = original.test(month);
+  const input = { month, budgets: [] };
+  const decoded = decodeBudgets(input);
+  expect(decoded._tag === "Some").toBe(accepted);
+  if (decoded._tag === "Some") expect(encodeBudgets(decoded.value)).toEqual(input);
+
+  const chartWithMonth: KinChartSpec = {
+    ...chart,
+    labelType: "month",
+    labels: [month],
+    series: [{ name: "Signups", values: [12] }],
+    comparison: null,
+  };
+  expect(kinChartProblem(chartWithMonth) === null).toBe(accepted);
+  expect(decodeStored(chartWithMonth)._tag === "Some").toBe(accepted);
 });

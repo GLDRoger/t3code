@@ -174,6 +174,23 @@ describe("editing a profile", () => {
     );
   });
 
+  it("finds a time zone by its city, as the phone does, and saves its zone id", async () => {
+    setup({}, "saved");
+    await using _mine = await opened("/kin", rhea);
+    await page.getByRole("button", { name: "Edit name: Rhea" }).click();
+    const zone = page.getByRole("combobox", { name: "Time zone" });
+    await zone.fill("new york");
+    await expect.element(page.getByRole("option", { name: "America/New York" })).toBeVisible();
+    await zone.fill("kolkata");
+    await page.getByRole("option", { name: "Asia/Kolkata" }).click();
+    await expect.element(zone).toHaveValue("Asia/Kolkata");
+    await page.getByRole("button", { name: "Save profile" }).click();
+    await expect
+      .element(page.getByRole("button", { name: "Save profile" }))
+      .not.toBeInTheDocument();
+    expect(state.updates).toEqual([{ orgId, personId: rhea, timeZone: "Asia/Kolkata" }]);
+  });
+
   it("keeps the picture when the form is cancelled", async () => {
     setup({}, "saved", true);
     await using _mine = await opened("/kin", rhea);

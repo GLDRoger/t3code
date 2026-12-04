@@ -1,3 +1,4 @@
+import * as NodeUtil from "node:util";
 import * as Handler from "../handler/KinHandler.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -5,6 +6,7 @@ import {
   type KinCheckIn,
   CommandId,
   KinChatId,
+  KinConnectionId,
   ProjectId,
   ProviderInstanceId,
   KinMessageId,
@@ -17,6 +19,7 @@ import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -24,6 +27,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as Chat from "../chat/KinChatService.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
+import { KinConnections } from "../connections/ConnectionsService.ts";
 import * as CheckIns from "../pulse/checkIns.ts";
 import { followOwnerZone, onHostClock, seedCheckIns } from "../pulse/checkInSeeds.ts";
 import { weeklyPipelineOf } from "../work/dealStages.ts";
@@ -37,6 +41,7 @@ import * as MemoryCache from "../memory/MemoryCache.ts";
 import * as TriggerScheduler from "./KinTriggerScheduler.ts";
 import * as TriggerService from "./KinTriggerService.ts";
 import * as Retirement from "../lead/Retirement.ts";
+import { iso } from "../dayText.ts";
 import { dayIn } from "../work/money.ts";
 import { withFixtureClock } from "../fixtureClock.testkit.ts";
 import { addLead, fixture, item, orgId, seed } from "./routines.testkit.ts";
@@ -78,7 +83,7 @@ const harness = (
   services:
     | Layer.Layer<never>
     | Layer.Layer<KinHostCare>
-    | Layer.Layer<RoutineContent.KinRoutineContent> = Layer.empty,
+    | Layer.Layer<RoutineContent.KinRoutineContent | KinConnections> = Layer.empty,
 ) => {
   const recorded = {
     launches: [] as ThreadLaunchService.ThreadLaunchInput[],
@@ -86,7 +91,8 @@ const harness = (
   };
   const workers = new Map<string, Effect.Effect<void>>();
   const kinTicks = new Map<string, Effect.Effect<void>>();
-  const layer = Layer.merge(ScheduledTasks.layer, Handler.layer).pipe(
+  const layer = ScheduledTasks.layer.pipe(
+    Layer.provideMerge(Handler.layer),
     Layer.provideMerge(TriggerService.layer),
     Layer.provideMerge(LeadDelivery.layer),
     Layer.provideMerge(Budget.layer.pipe(Layer.provide(MemoryCache.layer))),
@@ -120,7 +126,7 @@ const setup = Effect.fn("test.scheduledSetup")(function* () {
 const tick = Effect.fn("test.scheduledTick")(function* (at: number) {
   yield* TestClock.setTime(at);
   yield* (yield* TriggerScheduler.KinTriggerScheduler).runDue();
-  yield* (yield* ScheduledTasks.KinScheduledTasks).drain(orgId);
+  yield* (yield* ScheduledTasks.KinScheduledTasks).reconcile(orgId);
   yield* (yield* Handler.KinHandler).drain(orgId);
 });
 
@@ -480,7 +486,7 @@ const runNow = Effect.fn("test.nativeRunNow")(function* (overlapping = false) {
       WHERE status = 'pending'`;
   yield* TestClock.adjust("1 second");
   yield* (yield* ScheduledTaskService.ScheduledTaskService).runNow({ id: taskId });
-  yield* (yield* ScheduledTasks.KinScheduledTasks).drain(orgId);
+  yield* (yield* ScheduledTasks.KinScheduledTasks).reconcile(orgId);
 });
 
 const bareThreads = (recorded: ReturnType<typeof harness>["recorded"]) =>
@@ -511,14 +517,14 @@ it.effect(
       });
       assert.lengthOf((yield* tasks.list()).tasks, 1);
       assert.lengthOf(yield* sql`SELECT 1 FROM kin_schedules`, 1);
-      yield* (yield* ScheduledTasks.KinScheduledTasks).drain(orgId);
+      yield* (yield* ScheduledTasks.KinScheduledTasks).reconcile(orgId);
       assert.equal((yield* nativeCard()).widget.chatId, "chat-a");
 
       // Its time comes on T3's clock: Kin's lead wakes, owner-only in the owner's chat, no thread.
       yield* TestClock.setTime(Date.parse(native!.nextRunAt!));
       yield* workers.get("scheduled-tasks")!;
-      yield* (yield* ScheduledTasks.KinScheduledTasks).drain(orgId);
-      yield* (yield* ScheduledTasks.KinScheduledTasks).drain(orgId);
+      yield* (yield* ScheduledTasks.KinScheduledTasks).reconcile(orgId);
+      yield* (yield* ScheduledTasks.KinScheduledTasks).reconcile(orgId);
       const [run] = yield* nativeRuns();
       assert.lengthOf(yield* nativeRuns(), 1);
       assert.deepInclude(run, { agentId: "lead-a", origin: null });
@@ -561,7 +567,7 @@ it.effect(
 
       yield* (yield* KinSchedules.KinSchedules).cancel(orgId, scheduleId);
       assert.lengthOf((yield* tasks.list()).tasks, 0);
-      yield* (yield* ScheduledTasks.KinScheduledTasks).drain(orgId);
+      yield* (yield* ScheduledTasks.KinScheduledTasks).reconcile(orgId);
       assert.lengthOf(yield* sql`SELECT 1 FROM kin_schedules`, 0);
       assert.isNotNull((yield* nativeCard()).widget.closedAt);
     }).pipe(Effect.provide(layer));
@@ -601,6 +607,57 @@ it.effect("a failed save leaves no task that can launch, and an orphaned task is
     yield* tasks.runNow({ id: orphan.id });
     assert.equal(bareThreads(recorded), 0);
     assert.equal((yield* tasks.list()).tasks[0]?.lastRunStatus, "failed");
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("an interrupted native settlement rolls back and a fresh consumer runs it once", () => {
+  const { layer, workers } = harness();
+  const warnings: unknown[] = [];
+  const logger = Logger.layer(
+    [
+      Logger.make(({ message, logLevel }) => {
+        if (logLevel === "Warn" && String(message).startsWith("Kin scheduled run failed"))
+          warnings.push(message);
+      }),
+    ],
+    { mergeWithExisting: false },
+  );
+  return Effect.gen(function* () {
+    yield* nativeSetup();
+    const sql = yield* SqlClient.SqlClient;
+    const tasks = yield* ScheduledTaskService.ScheduledTaskService;
+    const drain = Effect.flatMap(ScheduledTasks.KinScheduledTasks, (tasks) =>
+      tasks.reconcile(orgId),
+    );
+    yield* drain;
+    yield* TestClock.setTime(Date.parse((yield* tasks.list()).tasks[0]!.nextRunAt!));
+    yield* workers.get("scheduled-tasks")!;
+    const fire = sql`SELECT consumed_at AS "consumedAt", attempts, retry_at AS "retryAt",
+      outcome_json AS outcome FROM kin_trigger_inbox WHERE org_id = ${orgId}
+      AND fire_id LIKE ${`ns:${taskId}:%`} ORDER BY fire_id`;
+    const pending = [{ consumedAt: null, attempts: 0, retryAt: null, outcome: null }];
+    yield* sql`CREATE TEMP TRIGGER abort_native_settle BEFORE UPDATE OF consumed_at ON kin_trigger_inbox
+      BEGIN SELECT RAISE(ABORT, 'cut between dispatch and settlement'); END`;
+    yield* drain.pipe(Effect.provide(logger));
+    assert.lengthOf(warnings, 1);
+    assert.include(
+      NodeUtil.inspect(warnings[0], { depth: 5 }),
+      "cut between dispatch and settlement",
+    );
+    assert.deepStrictEqual(yield* fire, pending);
+    assert.isEmpty(yield* nativeRuns());
+    assert.isNull((yield* nativeCard()).state.lastRun);
+    yield* sql`DROP TRIGGER abort_native_settle`;
+    yield* TestClock.adjust("5 seconds");
+    yield* drain.pipe(
+      Effect.provide(Layer.fresh(ScheduledTasks.layer.pipe(Layer.provide(Handler.layer)))),
+    );
+    yield* drain;
+    assert.lengthOf(yield* nativeRuns(), 1);
+    assert.deepStrictEqual(yield* fire, [
+      { ...pending[0], consumedAt: yield* Clock.currentTimeMillis },
+    ]);
+    assert.equal((yield* nativeCard()).state.lastRun?.status, "running");
   }).pipe(Effect.provide(layer));
 });
 
@@ -679,14 +736,14 @@ const nativeSetupInGroup = Effect.fn("test.nativeSetupInGroup")(function* (
     VALUES ('set-event', ${orgId}, 'lead-a', 'chat.message', 'P0', ${JSON.stringify(asked)}, 0, 0,
       'done', 'set-wake')`;
   yield* save({ chatId: "group-a", forChat });
-  yield* (yield* ScheduledTasks.KinScheduledTasks).drain(orgId);
+  yield* (yield* ScheduledTasks.KinScheduledTasks).reconcile(orgId);
 });
 
 it.effect("a slot while the routine's last run is still going is skipped and counted", () => {
   const { layer } = harness();
   return Effect.gen(function* () {
     yield* nativeSetup();
-    yield* (yield* ScheduledTasks.KinScheduledTasks).drain(orgId);
+    yield* (yield* ScheduledTasks.KinScheduledTasks).reconcile(orgId);
     yield* runNow();
     assert.lengthOf(yield* nativeRuns(), 1);
     // Its turn hasn't ended: the next two are skipped, one run at a time.
@@ -844,7 +901,7 @@ it.effect("the card's Pause, Run now and Delete act on the native task", () => {
     yield* nativeSetup();
     const chat = yield* Chat.KinChatService;
     const tasks = yield* ScheduledTaskService.ScheduledTaskService;
-    const drain = (yield* ScheduledTasks.KinScheduledTasks).drain(orgId);
+    const drain = (yield* ScheduledTasks.KinScheduledTasks).reconcile(orgId);
     yield* drain;
     const tap = Effect.fn("test.nativeTap")(function* (actionId: string) {
       const { widget } = yield* nativeCard();
@@ -922,7 +979,7 @@ it.effect(
     return Effect.gen(function* () {
       yield* nativeSetup();
       const tasks = yield* ScheduledTaskService.ScheduledTaskService;
-      const drain = (yield* ScheduledTasks.KinScheduledTasks).drain(orgId);
+      const drain = (yield* ScheduledTasks.KinScheduledTasks).reconcile(orgId);
       const people = [owner];
       const added = yield* CheckIns.save(people, {
         orgId,
@@ -1018,48 +1075,108 @@ it.effect("a check-in the host slept through fires once when Kin is back that da
     yield* sql`UPDATE kin_leads SET models_json = ${MODELS} WHERE org_id = ${orgId}`;
     const tick = kinTicks.get("kin-scheduled-tasks")!;
     yield* tick;
+    // Keep the three-hour boundary on the same host day, including in Brisbane.
     yield* CheckIns.save([owner], {
       orgId,
       agentId: KinAgentId.make("lead-a"),
-      title: "Evening check-in",
+      title: "Catch-up check-in",
       what: "Look over the day.",
-      at: "18:00",
+      at: "16:00",
       days: [0, 1, 2, 3, 4, 5, 6],
     });
     const tasks = yield* ScheduledTaskService.ScheduledTaskService;
-    const evening = (yield* tasks.list()).tasks.find((row) => row.title === "Evening check-in")!;
-    const opens = Date.parse(evening.nextRunAt!);
+    const checkIn = (yield* tasks.list()).tasks.find((row) => row.title === "Catch-up check-in")!;
+    assert.isNotNull(checkIn.nextRunAt);
+    const opens = Date.parse(checkIn.nextRunAt!);
     // Kin's pass runs just before T3's scheduler sees the slot, so its minutely work is done.
     yield* TestClock.setTime(opens + 12 * 60_000 - 5_000);
     yield* tick;
     // The host sleeps through the slot and wakes twelve minutes in: T3 skips the run as missed.
     yield* TestClock.setTime(opens + 12 * 60_000);
     yield* workers.get("scheduled-tasks")!;
-    const skipped = (yield* tasks.list()).tasks.find((row) => row.id === evening.id)!;
+    const skipped = (yield* tasks.list()).tasks.find((row) => row.id === checkIn.id)!;
     assert.isAbove(Date.parse(skipped.nextRunAt!), opens + 12 * 60_000);
     // It fires in the next pass, five seconds on, not a minute.
     yield* tick;
     assert.deepStrictEqual(
       yield* sql`SELECT fire_id AS "fireId", consumed_at IS NOT NULL AS done
-        FROM kin_trigger_inbox WHERE fire_id LIKE ${`ns:${evening.id}:%`}`,
-      [{ fireId: `ns:${evening.id}:${opens}:scheduled`, done: 1 }],
+        FROM kin_trigger_inbox WHERE fire_id LIKE ${`ns:${checkIn.id}:%`}`,
+      [{ fireId: `ns:${checkIn.id}:${opens}:scheduled`, done: 1 }],
     );
-    // The next evening it wakes past the catch-up window: that slot alone is recorded, once.
+    // At exactly three hours the slot is skipped, even across repeated passes.
     const next = opens + 24 * 60 * 60_000;
-    yield* TestClock.setTime(next + 3 * 60 * 60_000 + 60_000);
+    yield* TestClock.setTime(next + 3 * 60 * 60_000);
     yield* workers.get("scheduled-tasks")!;
     yield* tick;
     yield* tick;
     assert.deepStrictEqual(
       yield* sql`SELECT kind, ref, reason, at FROM kin_offline_skips
-        WHERE ref LIKE ${`ns:${evening.id}:%`} ORDER BY at`,
-      [{ kind: "check_in", ref: `ns:${evening.id}:${next}`, reason: "time_passed", at: next }],
+        WHERE ref LIKE ${`ns:${checkIn.id}:%`} ORDER BY at`,
+      [{ kind: "check_in", ref: `ns:${checkIn.id}:${next}`, reason: "time_passed", at: next }],
+    );
+    assert.isEmpty(
+      yield* sql`SELECT fire_id FROM kin_trigger_inbox WHERE org_id = ${orgId}
+      AND fire_id = ${`ns:${checkIn.id}:${next}:scheduled`}`,
+    );
+    const third = next + 24 * 60 * 60_000;
+    yield* TestClock.setTime(third + 3 * 60 * 60_000 - 60_000);
+    yield* workers.get("scheduled-tasks")!;
+    yield* tick;
+    yield* tick;
+    const thirdFire = `ns:${checkIn.id}:${third}:scheduled`;
+    assert.deepStrictEqual(
+      yield* sql`SELECT fire_id AS "fireId", consumed_at IS NOT NULL AS done
+        FROM kin_trigger_inbox WHERE org_id = ${orgId} AND fire_id = ${thirdFire}`,
+      [{ fireId: thirdFire, done: 1 }],
     );
   }).pipe(Effect.provide(Layer.merge(layer, identity)));
 });
 
+it.effect("the weekly check-in follows the owner's clock across daylight saving", () => {
+  const { layer, kinTicks, workers } = harness();
+  return Effect.gen(function* () {
+    yield* setup();
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE kin_leads SET models_json = ${MODELS} WHERE org_id = ${orgId}`;
+    yield* sql`UPDATE kin_trigger_settings SET time_zone = 'America/New_York' WHERE org_id = ${orgId}`;
+    const tick = kinTicks.get("kin-scheduled-tasks")!;
+    yield* TestClock.setTime(Date.parse("2026-10-26T11:00:00Z"));
+    yield* tick;
+    const weekly = KinMemoryItemId.make("checkin-weekly");
+    const id = KinSchedules.scheduleTaskId(orgId, weekly);
+    yield* CheckIns.act([owner], { orgId, scheduleId: weekly, action: "turn_on" });
+    yield* tick;
+    const fires = sql`SELECT fire_id AS id FROM kin_trigger_inbox WHERE org_id = ${orgId}
+      AND fire_id LIKE ${`ns:${id}:%`} ORDER BY received_at, fire_id`;
+    const pulses = sql`SELECT 1 FROM kin_events WHERE org_id = ${orgId} AND tag = 'pulse'
+      AND json_extract(json, '$.checkIn.scheduleId') = ${weekly} ORDER BY received_at, event_id`;
+    const expected = [];
+    for (const nine of ["2026-10-26T13:00:00.000Z", "2026-11-02T14:00:00.000Z"]) {
+      const nominal = Date.parse(nine);
+      const host = DateTime.toParts(
+        DateTime.makeZonedUnsafe(nominal, { timeZone: KinSchedules.hostTimeZone() }),
+      );
+      // The five-minute lead-in cannot extend into the previous host day.
+      const at = nominal - Math.min(5, host.hour * 60 + host.minute) * 60_000;
+      const opens = DateTime.formatIso(DateTime.makeUnsafe(at));
+      yield* TestClock.setTime(at - 60_000);
+      yield* tick;
+      assert.equal((yield* KinSchedules.readNativeTask(sql, id))?.nextRunAt, opens);
+      yield* workers.get("scheduled-tasks")!;
+      yield* tick;
+      assert.deepStrictEqual(yield* fires, expected);
+      yield* TestClock.setTime(at);
+      yield* workers.get("scheduled-tasks")!;
+      yield* tick;
+      expected.push({ id: `ns:${id}:${at}:scheduled` });
+      assert.deepStrictEqual(yield* fires, expected);
+      assert.lengthOf(yield* pulses, expected.length);
+    }
+  }).pipe(Effect.provide(Layer.merge(layer, identity)));
+});
+
 it.effect(
-  "seeds all four check-ins with only morning on; the weekly switch restores its run",
+  "startup seeds four default check-ins, follows the owner's time zone, and applies all Settings actions",
   () => {
     const projects = new Set<string>();
     const { layer, kinTicks, workers } = harness(projects);
@@ -1086,10 +1203,10 @@ it.effect(
 
       const weekly = KinMemoryItemId.make("checkin-weekly");
       const taskId = KinSchedules.scheduleTaskId(orgId, weekly);
-      const drain = (yield* ScheduledTasks.KinScheduledTasks).drain(orgId);
+      const drain = (yield* ScheduledTasks.KinScheduledTasks).reconcile(orgId);
       const runNative = workers.get("scheduled-tasks")!;
       const fires = sql`SELECT fire_id AS id FROM kin_trigger_inbox
-        WHERE org_id = ${orgId} AND fire_id LIKE ${`ns:${taskId}:%`}`;
+        WHERE org_id = ${orgId} AND fire_id LIKE ${`ns:${taskId}:%`} ORDER BY fire_id`;
       const weeklyPulse = sql`SELECT dedupe_key AS key FROM kin_events WHERE org_id = ${orgId}
         AND tag = 'pulse' AND json_extract(json, '$.checkIn.scheduleId') = ${weekly}`;
       yield* TestClock.setTime(opens);
@@ -1138,6 +1255,30 @@ it.effect(
       yield* drain;
       assert.deepStrictEqual(yield* fires, [{ id: `ns:${taskId}:${due}:scheduled` }]);
       assert.deepStrictEqual(yield* weeklyPulse, [{ key: "checkin:checkin-weekly:2026-11-16" }]);
+
+      yield* TestClock.adjust(1);
+      const requested = yield* CheckIns.act(people, {
+        orgId,
+        scheduleId: weekly,
+        action: "run_now",
+      });
+      assert.isTrue(requested.checkIns.find((row) => row.scheduleId === weekly)?.runNowPending);
+      yield* drain;
+      yield* drain;
+      assert.deepStrictEqual(yield* fires, [
+        { id: `ns:${taskId}:${due}:scheduled` },
+        { id: `ns:${taskId}:${due + 1}:manual` },
+      ]);
+      assert.isFalse(
+        (yield* CheckIns.list(people, orgId)).checkIns.find((row) => row.scheduleId === weekly)
+          ?.runNowPending,
+      );
+      yield* CheckIns.act(people, { orgId, scheduleId: weekly, action: "turn_off" });
+      yield* drain;
+      assert.equal((yield* KinSchedules.readNativeTask(sql, taskId))?.enabled, 0);
+      yield* CheckIns.act(people, { orgId, scheduleId: weekly, action: "remove" });
+      yield* drain;
+      assert.isUndefined(yield* KinSchedules.readNativeTask(sql, taskId));
     }).pipe(Effect.provide(Layer.merge(layer, identity)));
   },
 );
@@ -1176,11 +1317,47 @@ it.effect(
   "briefs are their receiver's own: Settings and the chat move one schedule, and days and off reach it",
   () => {
     let evening: string | null = null;
+    const connectionId = KinConnectionId.make("brief-calendar");
+    const eventId = "outside-appointment";
+    let updatedAt = 0;
+    let seenThrough = 0;
     const { layer, kinTicks, workers } = harness(
       undefined,
-      Layer.mock(RoutineContent.KinRoutineContent)({
-        eveningFacts: () => Effect.sync(() => evening),
-      }),
+      Layer.merge(
+        Layer.mock(RoutineContent.KinRoutineContent)({
+          eveningFacts: () => Effect.sync(() => evening),
+        }),
+        Layer.mock(KinConnections)({
+          activity: () =>
+            Clock.currentTimeMillis.pipe(
+              Effect.map((until) => ({
+                _tag: "mail" as const,
+                connectionId,
+                since: seenThrough,
+                until,
+                account: null,
+                cursor: null,
+                mail: [],
+                calendar:
+                  updatedAt > seenThrough
+                    ? [
+                        {
+                          eventId,
+                          summary: "Outside appointment",
+                          start: null,
+                          status: null,
+                          updated: iso(updatedAt),
+                        },
+                      ]
+                    : [],
+              })),
+            ),
+          activitySeen: (_orgId, _connectionId, until) =>
+            Effect.sync(() => {
+              seenThrough = until;
+            }),
+        }),
+      ),
     );
     return Effect.gen(function* () {
       yield* setup();
@@ -1188,7 +1365,7 @@ it.effect(
       yield* sql`UPDATE kin_leads SET models_json = ${MODELS} WHERE org_id = ${orgId}`;
       yield* kinTicks.get("kin-scheduled-tasks")!;
       const tasks = yield* ScheduledTaskService.ScheduledTaskService;
-      const drain = (yield* ScheduledTasks.KinScheduledTasks).drain(orgId);
+      const drain = (yield* ScheduledTasks.KinScheduledTasks).reconcile(orgId);
       const host = KinSchedules.hostTimeZone();
       const zone = "Asia/Kolkata";
       const weekdays = [1, 2, 3, 4, 5];
@@ -1209,9 +1386,14 @@ it.effect(
         { kind: "evening", at: "18:30", days: weekdays, around: true, on: true },
       ]);
 
-      const summaries = sql<{ key: string }>`SELECT dedupe_key AS key FROM kin_events
+      const summaries = sql<{ outsideId: string | null }>`
+        SELECT json_extract(json, '$.outside[0].id') AS "outsideId" FROM kin_events
         WHERE org_id = ${orgId} AND tag = 'pulse' AND dedupe_key LIKE 'checkin:checkin-evening:%'
         ORDER BY queued_at`;
+      yield* sql`INSERT INTO kin_connections (org_id, connection_id, preset, label, kind,
+          url_host, auth, reach, state, created_at, updated_at)
+        VALUES (${orgId}, ${connectionId}, 'google', 'Company calendar', 'builtin',
+          'google.example', 'oauth', 'closed', 'active', 1, 1)`;
       yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, built_in, created_at)
         VALUES (${orgId}, 'work', 'Work', 'W', 1, 0) ON CONFLICT DO NOTHING`;
       const hour = 60 * 60_000;
@@ -1224,6 +1406,7 @@ it.effect(
         const before = (yield* summaries).length;
         const at = Date.parse((yield* native("Evening summary")).nextRunAt!);
         evening = activity;
+        if (activity !== null) updatedAt = at;
         if (task !== null) {
           const dueAt = task === "due today" ? at + hour : at - 48 * hour;
           yield* sql`INSERT INTO kin_records (org_id, record_id, register_id, key, title, state,
@@ -1242,6 +1425,10 @@ it.effect(
         if (task !== null)
           yield* sql`DELETE FROM kin_records WHERE org_id = ${orgId} AND record_id = 'invented-task'`;
       }
+
+      const [first, second] = yield* summaries;
+      assert.equal(first?.outsideId, `${eventId}:${iso(updatedAt)}`);
+      assert.isNull(second?.outsideId, "the next check-in must not repeat a seen outside item");
 
       // Off: the task stops, so its next slot brings nothing; on again, it comes back.
       const save = (input: Omit<Parameters<typeof CheckIns.saveBrief>[1], "orgId">) =>

@@ -1136,7 +1136,7 @@ it.effect(
       });
       const allows = (tool: string, input: unknown) =>
         Effect.promise(() => hookAllows(full, tool, input));
-      const shell = { command: "gh pr list" };
+      const shell = { command: "gh auth status" };
       // No running turn on the thread, such as a run Kin hasn't adopted: Kin's tools only.
       assert.isFalse(yield* allows("Bash", shell));
       assert.isFalse(yield* allows("Read", { file_path: "notes.md" }));
@@ -1153,6 +1153,201 @@ it.effect(
         yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = 'wake-full'`;
         return row === undefined ? undefined : stampReads(row.source);
       });
+      for (const [command, host] of [
+        ["curl -s https://example.com/pricing?x=1", "example.com"],
+        ["curl example.com/a", "example.com"],
+        ["curl --url=https://example.com/a", "example.com"],
+        ["curl localhost:3000/health https://example.com/a", "example.com"],
+        ["pwd && /usr/bin/wget 'https://example.com/a' -O /tmp/fixture", "example.com"],
+        ["git clone https://example.com/group/repo.git", "example.com"],
+        ["git pull https://example.com/group/repo.git", "example.com"],
+        ["git ls-remote git@example.com:group/repo.git", "example.com"],
+        ["for u in a; do curl https://example.com/$u; done", "example.com"],
+        ["if true; then curl https://example.com/a; else pwd; fi", "example.com"],
+        ["if false; then pwd; elif curl https://example.com/a; then pwd; fi", "example.com"],
+        ["while curl https://example.com/a; do pwd; done", "example.com"],
+        ["{ curl https://example.com/a; }", "example.com"],
+        ["(curl https://example.com/a)", "example.com"],
+        ["! curl https://example.com/a", "example.com"],
+        ["timeout --signal TERM -k2 10 curl https://example.com/a", "example.com"],
+        ["sudo -u tester curl https://example.com/a", "example.com"],
+        ["sudo -Eu tester curl https://example.com/a", "example.com"],
+        ["sudo -Eubob curl https://example.com/a", "example.com"],
+        ['eval "curl https://example.com/a"', "example.com"],
+        ["eval curl https://example.com/a", "example.com"],
+        ["env -S'curl https://example.com/a'", "example.com"],
+        ["env --split-string='curl https://example.com/a'", "example.com"],
+        ["sh -c -- 'curl https://example.com/a'", "example.com"],
+        ["env -i -u HOME curl https://example.com/a", "example.com"],
+        ["nice -n 5 curl https://example.com/a", "example.com"],
+        ["nohup -- curl https://example.com/a", "example.com"],
+        ["time -p curl https://example.com/a", "example.com"],
+        ["stdbuf -oL curl https://example.com/a", "example.com"],
+        ["command -- curl https://example.com/a", "example.com"],
+        ["exec -a alias curl https://example.com/a", "example.com"],
+        ["busybox wget https://example.com/a", "example.com"],
+        ["printf '%s' a | xargs -I{} curl https://example.com/{}", "example.com"],
+        ["echo `curl https://example.com/a`", "example.com"],
+        ["out=$(curl https://example.com/a)", "example.com"],
+        ['echo "$(curl https://example.com/a)"', "example.com"],
+        ['echo "`curl https://example.com/a`"', "example.com"],
+        [`sh -c 'bash -c "curl https://example.com/a"'`, "example.com"],
+
+        ["git -C /work/repo fetch --depth 1 git@example.com:group/repo.git", "example.com"],
+        ["git fetch --multiple ./repo git@example.invalid:repo.git", "example.invalid"],
+        ["git clone https://example.invalid/repo clone:fixture", "example.invalid"],
+        ...[
+          "api repos/fixture/site/issues/1/comments",
+          "api -X PATCH repos/fixture/site/issues/1 -f state=closed",
+          "api -X GET search/issues -f q=fixture",
+          "api graphql -f 'query={viewer{login}}'",
+          "api graphql -f 'query=mutation { fixture }'",
+          "api -XDELETE repos/fixture/site/issues/1",
+          "api repos/fixture/site/issues -f title=fixture",
+          "issue view 12 --comments",
+          "issue list",
+          "issue status",
+          "issue artifact list 12",
+          "issue artifact view 12 fixture",
+          "issue develop 12 --list",
+          "issue develop 12 --checkout",
+          "issue develop 12 --list=false --checkout=true",
+          "issue develop 12 --checkout=false -c",
+          "issue develop 12 --checkout --base --checkout=false",
+          "issue develop 12 --list=false --checkout=false -cbfixture",
+          "issue develop 12 --list=false --checkout=true --worktree /tmp/fixture",
+          "pr -R fixture/site view 3 --comments",
+          "pr diff 3",
+          "pr ls",
+          "pr checks 3",
+          "pr status",
+          "pr checkout 3",
+          "pr merge 1",
+          "pr close 3",
+          "pr reopen 3",
+          "pr ready 3",
+          "pr lock 3",
+          "issue close 1",
+          "issue reopen 1",
+          "issue lock 1",
+          "issue pin 1",
+          "issue delete 1",
+          "repo create new --template fixture/site --clone",
+          "repo create new -p fixture/site -c",
+          "codespace ssh -c fixture",
+          "cs cp fixture.txt remote:fixture.txt",
+          "alias set iv 'issue view'; gh iv 1",
+          "fixture-extension 1",
+          "ext exec fixture-extension --help",
+          "co 3",
+          "repo clone fixture/site",
+          "repo fork fixture/site --clone",
+          "repo view",
+          "repo list fixture",
+          "repo read-file README.md",
+          "repo read-dir",
+          "search code fixture",
+          "gist view",
+          "gist clone fixture",
+          "gist list",
+          "release view",
+          "release list",
+          "release download",
+          "run view --log",
+          "run download",
+          "run watch 123",
+          "workflow view --yaml",
+          "discussion view 2",
+          "project item-list 2",
+          "agent view 2",
+          "status",
+        ].map((command) => [`gh ${command}`, "github.com"] as const),
+        ["GH_HOST=forge.example gh repo view", "forge.example"],
+        ["gh api --hostname forge.example user", "forge.example"],
+        ["gh -R forge.example/fixture/site issue view 12", "forge.example"],
+        ["gh repo clone forge.example/fixture/site", "forge.example"],
+      ] as const) {
+        expect.soft(yield* allows("Bash", { command }), command).toBe(true);
+        expect.soft(yield* allows("Bash", { command: "cat /tmp/fixture" }), command).toBe(false);
+        expect.soft(yield* read, command).toEqual([{ k: "web", host }]);
+      }
+      for (const command of [
+        "git fetch origin",
+        "git pull origin",
+        "git submodule update",
+        "git submodule update -- --remote",
+        "git clone ../repo",
+        "git fetch ./repo main:local-main",
+        "git clone ./repo clone:fixture",
+        "npm fetch",
+        "echo curl",
+        "gh auth status",
+        "gh config list",
+        "gh issue comment 1 --body fixture",
+        "gh issue develop 12",
+        "gh issue develop 12 --list=false --checkout=false",
+        "gh issue develop 12 --list --list=false --checkout=false",
+        "gh issue develop 12 -l -l=false",
+        "gh repo fork fixture/site --clone=false",
+        "gh search",
+        "gh alias list",
+        "gh repo create new --template fixture/site --clone=false",
+        "gh api --silent -X PATCH repos/fixture/site/issues/1 -f state=closed",
+        "gh api --silent -XDELETE repos/fixture/site/issues/1",
+        "gh issue view --help",
+      ]) {
+        expect.soft(yield* allows("Bash", { command }), command).toBe(true);
+        expect.soft(yield* read, command).toBeUndefined();
+      }
+      for (const [command, outside] of [
+        ["curl localhost:3000/health", false],
+        ["export http_proxy=http://proxy.example; curl http://localhost/a", true],
+        ["export http_proxy=http://proxy.example; sh -c 'curl http://localhost/a'", true],
+        ["curl -s http://localhost/a > /dev/null", false],
+        ["curl localhost:3000 2>&1", false],
+        ["curl --retry 5 http://localhost/a", false],
+        ["curl --compressed http://localhost/a", false],
+        ["curl --noproxy '*' http://localhost:3000/health", false],
+        ["curl --noproxy * http://localhost:3000/health", true],
+        ["curl --noproxy '*' https://example.invalid/health", true],
+        [
+          "curl --noproxy '*' --connect-to localhost:80:example.invalid:80 http://localhost/a",
+          true,
+        ],
+        ["curl --json '{}' http://localhost/a", false],
+        ["curl -T fixture.txt http://localhost/a", false],
+        ["curl -s http://localhost/a > /dev/null && curl https://example.com/a", true],
+        ["git submodule update --remote", true],
+        ["curl -fsS http://127.4.3.2:8080/", false],
+        ["curl --url=http://[::1]:3000/a http://0.0.0.0/a https://fixture.localhost/a", false],
+        ["curl -H 'Accept: text/plain' -o /tmp/test http://localhost/a", false],
+        ["curl --version", false],
+        ["command -v curl", false],
+        ['printf "%s" "curl https://example.com/a"', false],
+        ["printf '%s' '$(curl https://example.com/a)'", false],
+        ['echo "$(pwd) curl https://example.com/a"', false],
+        ["timeout 10 curl localhost:3000/a", false],
+        ["echo https://example.com/a | xargs -n1 curl", true],
+        ["xargs -tI {} curl {} < urls", true],
+        ['eval "curl localhost:3000/a"', false],
+        ["curl --help all", false],
+        ["curl -o /tmp/test -H 'Accept: text/plain'", false],
+        ["wget --version", false],
+        ["wget --max-redirect=0 -q http://localhost/a", false],
+        ["curl -sSL localhost:3000/health", true],
+        ["curl --resolve localhost:80:192.0.2.4 http://localhost/a", true],
+        ["curl --connect-to localhost:80:example.com:80 http://localhost/a", true],
+        ["curl -x https://proxy.example http://localhost/a", true],
+        ["curl --proxy=https://proxy.example http://localhost/a", true],
+        ["curl -K /tmp/curl.fixture", true],
+        ["wget -i /tmp/urls.fixture", true],
+        ["wget http://localhost/a", true],
+      ] as const) {
+        expect.soft(yield* allows("Bash", { command }), command).toBe(true);
+        expect.soft(yield* allows("Bash", { command: "cat /tmp/fixture" }), command).toBe(!outside);
+        const mark = yield* read;
+        expect.soft(mark !== undefined, command).toBe(outside);
+      }
       assert.isTrue(yield* allows("WebFetch", { url: "https://example.com/pricing?x=1" }));
       assert.isFalse(yield* allows("Bash", shell));
       assert.deepStrictEqual(yield* read, [{ k: "web", host: "example.com" }]);
@@ -1497,7 +1692,7 @@ it.effect(
         );
       const denial = (options: typeof task | undefined, tool: string, input: unknown) =>
         Effect.promise(() => hookDenial(options, tool, input));
-      const shell = { command: "git clone https://github.com/invented/site && gh pr create" };
+      const shell = { command: "git status" };
 
       // Any other T3 thread opens untouched.
       assert.strictEqual(yield* open("plain-thread"), task);
@@ -1560,17 +1755,24 @@ it.effect(
       // The asking turn finished: an owner-only turn's rule still holds for its task.
       yield* sql`UPDATE kin_wakeups SET status = 'completed' WHERE wakeup_id = 'wake-owner'`;
       assert.isUndefined(yield* denial(child, "Bash", shell));
-      // The turn read outside text: its tasks lose the shell and T3's tools with it.
-      yield* sql`INSERT INTO kin_wakeup_outside_reads (org_id, wakeup_id, read_at, source)
-        VALUES (${orgId}, 'wake-owner', 0, 'conn_mail')`;
-      for (const session of [child, grandchild]) {
-        assert.strictEqual(yield* denial(session, "Bash", shell), SESSION_REFUSAL.outside);
-        assert.strictEqual(
-          yield* denial(session, "mcp__t3__delegate_task", { task: "x" }),
-          SESSION_REFUSAL.outside,
-        );
+      for (const [tool, command] of [
+        ["Bash", "git clone https://example.com/demo/repo"],
+        ["Monitor", "curl https://example.com/feed"],
+      ] as const) {
+        expect.soft(yield* denial(grandchild, tool, { command }), tool).toBeUndefined();
+        const [marked] = yield* sql<{ source: string }>`SELECT source FROM kin_wakeup_outside_reads
+          WHERE wakeup_id = 'wake-owner'`;
+        expect
+          .soft(stampReads(marked?.source ?? ""), tool)
+          .toEqual([{ k: "web", host: "example.com" }]);
+        for (const session of [child, grandchild]) {
+          expect.soft(yield* denial(session, "Bash", shell), tool).toBe(SESSION_REFUSAL.outside);
+          expect
+            .soft(yield* denial(session, "mcp__t3__delegate_task", { task: "x" }), tool)
+            .toBe(SESSION_REFUSAL.outside);
+        }
+        yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = 'wake-owner'`;
       }
-      yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = 'wake-owner'`;
       // Someone else joined the chat: the turn is shared now, and so are its tasks.
       yield* sql`UPDATE kin_wakeups SET aborted_at = 1 WHERE wakeup_id = 'wake-owner'`;
       assert.strictEqual(yield* denial(grandchild, "Bash", shell), SESSION_REFUSAL.aborted);

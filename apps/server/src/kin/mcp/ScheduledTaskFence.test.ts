@@ -41,6 +41,7 @@ const caller = McpToolAccessTestkit.liveThreadShell(callerId);
 const sameProject = caller.projectId;
 const otherProject = ProjectId.make("project:kin-fence-other");
 const kinId = ScheduledTaskId.make("scheduled-task:kin:webhook:github-app");
+const kinScheduleId = ScheduledTaskId.make("scheduled-task:kin:schedule:company:sch-nightly");
 const plainId = ScheduledTaskId.make("scheduled-task:nightly");
 
 const task = (id: ScheduledTaskId, projectId: ProjectId): ScheduledTask => ({
@@ -196,13 +197,14 @@ const attempts = (id: ScheduledTaskId) =>
 
 describe("Kin's scheduled tasks behind T3's MCP tools", () => {
   it.effect.each([
-    { caller: "in the same project", projectId: sameProject },
-    { caller: "in another project", projectId: otherProject },
-  ])("refuse an agent $caller while Kin is on", ({ projectId }) =>
+    { caller: "in the same project", projectId: sameProject, id: kinId },
+    { caller: "in another project", projectId: otherProject, id: kinId },
+    { caller: "acting on an owner schedule", projectId: sameProject, id: kinScheduleId },
+  ])("refuse an agent $caller while Kin is on", ({ projectId, id }) =>
     Effect.gen(function* () {
       const writes = yield* Ref.make<Array<string>>([]);
       yield* Effect.gen(function* () {
-        for (const [tool, args] of attempts(kinId)) {
+        for (const [tool, args] of attempts(id)) {
           expect(declaredFailure(yield* call(tool, args)), tool).toMatchObject({
             message: expect.stringContaining("is managed by Avalon Flow"),
           });
@@ -212,7 +214,7 @@ describe("Kin's scheduled tasks behind T3's MCP tools", () => {
           projectId,
           prompt: "Check the build",
           schedule: { type: "interval", everyMs: 3_600_000 },
-          clientRequestId: "kin:webhook:github-app",
+          clientRequestId: id.slice("scheduled-task:".length),
         });
         expect(created.isError).toBe(false);
         const listed = yield* call("list_scheduled_tasks", { projectId });
@@ -222,13 +224,13 @@ describe("Kin's scheduled tasks behind T3's MCP tools", () => {
         }
       }).pipe(
         Effect.provide(
-          toolkits([task(kinId, projectId), task(plainId, projectId)], writes).pipe(
+          toolkits([task(id, projectId), task(plainId, projectId)], writes).pipe(
             Layer.provide(kinEnabled(true)),
           ),
         ),
       );
       const all = yield* Ref.get(writes);
-      expect(all.filter((write) => write.includes("kin:webhook"))).toEqual([]);
+      expect(all.filter((write) => write.endsWith(id))).toEqual([]);
       expect(all.filter((write) => write.endsWith(plainId))).toEqual([
         `upsert ${plainId}`,
         `upsert ${plainId}`,

@@ -9,6 +9,7 @@ import { kinWorkChoicesAtom, kinWorkLiveAtom } from "./useKinWork";
 export { kinListsOf } from "@t3tools/client-runtime/kin/react/kinMoneyHooks";
 
 export const {
+  useKinKeepSuggestion,
   useKinLists,
   useKinMoneySummary,
   useKinListContext,

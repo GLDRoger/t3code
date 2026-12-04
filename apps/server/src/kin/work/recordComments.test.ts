@@ -25,7 +25,6 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { ServerConfig } from "../../config.ts";
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
-import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as ChatRepository from "../chat/KinChatRepository.ts";
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
@@ -38,7 +37,7 @@ import {
   renderSource,
   stampKey,
 } from "../lead/OutsideContent.ts";
-import * as KinPersistence from "../persistence/KinPersistence.ts";
+import { makeMigratedSqliteLayer } from "../persistence/migratedSqlite.testkit.ts";
 import * as KinShell from "../shell/KinShell.ts";
 import { setProjectNote } from "../tasksKey/acts.ts";
 import { commentMine, setStateMine } from "../tasksKey/tasks.ts";
@@ -96,8 +95,7 @@ const gate = Layer.mock(KinLevelGate)({
 });
 const layer = Layer.mergeAll(KinRecords.layer, identity, gate, KinShell.layer).pipe(
   Layer.provideMerge(KinEventQueue.layer),
-  Layer.provideMerge(KinPersistence.layer),
-  Layer.provideMerge(Sqlite.layerMemory),
+  Layer.provideMerge(makeMigratedSqliteLayer()),
   Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "kin-comments-" })),
   Layer.provideMerge(NodeServices.layer),

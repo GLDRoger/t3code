@@ -80,14 +80,8 @@ export function KinBillSendersSection(props: KinWorkTarget) {
     kinClient.billSendersList.permissionStateAtom(environmentId),
     environmentId,
   );
-  const { state, refresh } = useKinBillSenders(props, gate === null);
+  const { state, refresh, change } = useKinBillSenders(props, gate === null);
 
-  const commands = {
-    approve: useAtomCommand(kinClient.billSendersApprove, { reportFailure: false }),
-    decline: useAtomCommand(kinClient.billSendersDecline, { reportFailure: false }),
-    remove: useAtomCommand(kinClient.billSendersRemove, { reportFailure: false }),
-    add: useAtomCommand(kinClient.billSendersAdd, { reportFailure: false }),
-  };
   const readSinceCommand = useAtomCommand(kinClient.billSendersReadSince, {
     reportFailure: false,
   });
@@ -151,19 +145,7 @@ export function KinBillSendersSection(props: KinWorkTarget) {
     setBusy(address);
     setProblem(null);
     setSaid(null);
-    const input = { orgId, address };
-    const command =
-      action === "approve"
-        ? commands.approve
-        : action === "decline"
-          ? commands.decline
-          : action === "remove"
-            ? commands.remove
-            : commands.add;
-    const outcome = await kinListSend({
-      online: () => kinHostConnected(environmentId),
-      send: () => command({ environmentId, input }),
-    });
+    const outcome = await change(action, address);
     setBusy(null);
     refresh();
     if (!outcome.ok) {

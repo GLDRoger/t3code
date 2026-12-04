@@ -7,6 +7,7 @@ import {
   kinChatListAgents,
   kinChatListFold,
   kinChatListRowLabel,
+  kinChatListRowPinnable,
   kinChatListRows,
   kinChatsKeptUp,
   kinChatsSettleAfterHours,
@@ -596,6 +597,28 @@ describe("kinChatListFold", () => {
     const kept: ReadonlySet<KinChatId> = new Set([KinChatId.make("chief")]);
     expect(kinChatsKeptUp(kept, rows.slice(0, 1))).toBe(kept);
     expect([...kinChatsKeptUp(kept, rows)]).toEqual(["chief", "books"]);
+  });
+
+  it("offers a pin only where the chat's details have the pin switch", () => {
+    const group = row("group", said, { kind: "team_group", teamId: "sales" });
+    const pair = row("pair", said, { kind: "team_group", teamId: "people:owner:zoya" });
+    const pairChat = pair.chat as { members: ReadonlyArray<object> };
+    pairChat.members = [
+      member({ _tag: "person", personId: "owner" }),
+      member({ _tag: "person", personId: "zoya" }),
+    ];
+    const rows = list([company, chief, group, old("sales-lead"), pair, old("old")]);
+    const { fixed } = kinChatListFold(rows, { mainAgentId: "chief" as never, now: NOW });
+    expect(
+      rows.map((item) => [item.chat.chatId, kinChatListRowPinnable(item, fixed, directory.me)]),
+    ).toEqual([
+      ["company", false],
+      ["chief", false],
+      ["group", true],
+      ["sales-lead", true],
+      ["pair", false],
+      ["old", false],
+    ]);
   });
 
   it("says a pinned chat is pinned", () => {

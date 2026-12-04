@@ -107,6 +107,7 @@ export type KinChartSpec = typeof KinChartFields.Type;
 
 const DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
 const MONTH = /^\d{4}-(0[1-9]|1[0-2])$/;
+export const KinMonth = Schema.String.check(Schema.isPattern(MONTH));
 
 /** A `YYYY-MM-DD` the calendar has; `2026-02-30` is not one. */
 export const kinRealDay = (label: string) => {

@@ -7,6 +7,7 @@ import { kinOwnsDirectChat } from "@t3tools/client-runtime/kin/kinClearChat";
 import { useAtomValue } from "@effect/atom-react";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import { resolveTimelineIsAtEnd } from "../components/chat/MessagesTimeline.logic";
+import { ScrollToEndButton } from "../components/chat/TimelineOverlays";
 import {
   attachTimelineViewport,
   navigationReleasesFollow,
@@ -1369,6 +1370,10 @@ function KinChatFeed(props: {
               <ArrowDownIcon />
               New messages
             </Button>
+          </div>
+        ) : !followsEnd && rows.length > 0 ? (
+          <div className="absolute inset-x-0 bottom-full">
+            <ScrollToEndButton bottom={6} summary={null} onScrollToEnd={jumpToEnd} />
           </div>
         ) : null}
         {notice === null ? (

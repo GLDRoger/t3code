@@ -3,48 +3,19 @@ import {
   type KinListOpen,
   type KinMoneySuggestionView,
 } from "@t3tools/client-runtime/kin/kinMoney";
-import { kinListSend, kinSuggestionKeep } from "@t3tools/client-runtime/kin/kinLists";
+import { kinSuggestionKeep } from "@t3tools/client-runtime/kin/kinLists";
 import { KIN_WORK_COPY } from "@t3tools/client-runtime/kin/kinWorkChanges";
 import type { KinListDefinition, KinRecord, KinRecordKey } from "@t3tools/contracts";
-import { useAtomValue } from "@effect/atom-react";
-import { useState } from "react";
 import { Pressable, View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { ListSection } from "../../components/ui/ListSection";
 import { appAtomRegistry } from "../../state/atom-registry";
-import { useAtomCommand } from "../../state/use-atom-command";
 import { kinClient } from "./state/kinClient";
-import { kinHostConnected } from "./state/useKinHost";
+import { useKinKeepSuggestion } from "./state/useKinMoney";
 import type { KinWorkTarget } from "./state/useKinWork";
 import { kinLines, useKinTextGrows } from "./components/kinTextGrows";
-
-/**
- * Keep or decline money an agent suggested, with the same Keep and Not needed a suggested task
- * has. The host refuses anyone below a co-owner; `allowed` hides the taps where it would.
- */
-function useKinKeepSuggestion(target: KinWorkTarget, onChanged: () => void) {
-  const { environmentId, orgId } = target;
-  const allowed = useAtomValue(kinClient.workConfirm.permissionAtom(environmentId));
-  const confirm = useAtomCommand(kinClient.workConfirm, { reportFailure: false });
-  const decline = useAtomCommand(kinClient.workDecline, { reportFailure: false });
-  const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState<{ key: KinRecordKey; text: string } | null>(null);
-  const act = async (row: { readonly key: KinRecordKey; readonly rev: number }, keep: boolean) => {
-    setBusy(true);
-    setProblem(null);
-    const input = { orgId, key: row.key, rev: row.rev };
-    const sent = await kinListSend({
-      online: () => kinHostConnected(environmentId),
-      send: () => (keep ? confirm : decline)({ environmentId, input }),
-    });
-    setBusy(false);
-    if (sent.ok) onChanged();
-    else setProblem({ key: row.key, text: sent.problem });
-  };
-  return { allowed, busy, problem, act };
-}
 
 function KeepButtons(props: {
   readonly title: string;

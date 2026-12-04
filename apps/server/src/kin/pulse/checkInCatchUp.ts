@@ -5,6 +5,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { staleness } from "../handler/stale.ts";
 import { recordSkips, slotsBetween, type SkipReason } from "../host/offlineSkips.ts";
 import * as KinSchedules from "../triggers/kinSchedules.ts";
 import { ownerZone } from "../work/recordRows.ts";
@@ -12,7 +13,7 @@ import { inHoursAt } from "./nudge.ts";
 import { scheduleState } from "../triggers/scheduleLive.ts";
 
 /** A check-in the host slept through is still worth having this long after its window opened. */
-const CATCH_UP_MS = 3 * 60 * 60_000;
+const CATCH_UP_MS = staleness.missedCheckIn.windowMs;
 
 const decodeFire = Schema.decodeEffect(KinTriggerFired);
 const decodeDays = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(Schema.Number)));

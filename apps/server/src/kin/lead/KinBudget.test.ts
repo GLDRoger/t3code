@@ -26,6 +26,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
+import { withFixtureClock } from "../fixtureClock.testkit.ts";
 import * as Persistence from "../persistence/KinPersistence.ts";
 import * as Chat from "../chat/KinChatRepository.ts";
 import * as Hub from "../chat/KinChatHub.ts";
@@ -119,16 +120,17 @@ describe("KinBudget", () => {
         );
       }).pipe(Effect.provide(layer)),
   );
-  it.effect("resets at owner-local midnight across both DST transitions", () =>
-    Effect.gen(function* () {
+  it.effect("resets at owner-local midnight across both DST transitions", () => {
+    const transitions = [
+      ["2026-03-08T05:00:00.000Z", "2026-03-09T04:00:00.000Z", 23],
+      ["2026-11-01T04:00:00.000Z", "2026-11-02T05:00:00.000Z", 25],
+    ] as const;
+    return Effect.gen(function* () {
       yield* seed;
       const budget = yield* Budget.KinBudget;
       const sql = yield* SqlClient.SqlClient;
       yield* sql`INSERT INTO kin_trigger_settings VALUES (${orgId}, 'America/New_York', '09:00', '18:00', '02:00', 0, 1, '10:00', '{}')`;
-      for (const [start, reset, hours] of [
-        ["2026-03-08T05:00:00.000Z", "2026-03-09T04:00:00.000Z", 23],
-        ["2026-11-01T04:00:00.000Z", "2026-11-02T05:00:00.000Z", 25],
-      ] as const) {
+      for (const [start, reset, hours] of transitions) {
         yield* TestClock.setTime(Date.parse(start));
         const before = yield* budget.get(orgId);
         yield* sql`UPDATE kin_budget SET lead_units = 2000000 WHERE org_id = ${orgId} AND day = ${before.day}`;
@@ -139,8 +141,8 @@ describe("KinBudget", () => {
         assert.strictEqual(after.leadUnits, 0);
         assert.isTrue((yield* budget.admit(orgId, "P3")).allowed);
       }
-    }).pipe(Effect.provide(layer)),
-  );
+    }).pipe(Effect.provide(layer.pipe(withFixtureClock(Date.parse(transitions[0][0])))));
+  });
   it.effect(
     "charges fractional cached usage atomically once, preserving identical retries across days",
     () =>
@@ -767,6 +769,7 @@ const planRoute = {
 };
 const planCheckedAt = "2026-12-04T12:00:00.000Z";
 const planNow = Date.parse(planCheckedAt);
+const planLayer = layer.pipe(withFixtureClock(planNow));
 const planReset = "2026-12-07T14:00:00Z";
 const planReading: ServerProviderUsageLimits = {
   checkedAt: planCheckedAt,
@@ -789,7 +792,6 @@ const planSnapshot: ServerProvider = {
   slashCommands: [],
 };
 const planSetup = Effect.gen(function* () {
-  yield* TestClock.setTime(planNow);
   yield* seed;
   const sql = yield* SqlClient.SqlClient;
   yield* sql`INSERT INTO kin_trigger_settings VALUES (${orgId}, 'America/New_York', '09:00', '18:00', '02:00', 0, 1, '10:00', '{}')`;
@@ -913,7 +915,7 @@ describe("KinBudget provider plan notices", () => {
             "Claude has used 94% of this week's plan. It resets Mon 14 Dec, 09:00.",
           ],
         );
-      }).pipe(Effect.provide(layer)),
+      }).pipe(Effect.provide(planLayer)),
   );
 
   it.effect("keeps a successful charge when the plan warning dies", () =>
@@ -929,7 +931,7 @@ describe("KinBudget provider plan notices", () => {
         [{ wakeup_id: "warning-defect", units: 55.5 }],
       );
       assert.isEmpty(yield* notices);
-    }).pipe(Effect.provide(layer)),
+    }).pipe(Effect.provide(planLayer)),
   );
 
   it.effect("propagates an interrupted plan warning without logging a failed post", () =>
@@ -949,7 +951,7 @@ describe("KinBudget provider plan notices", () => {
       );
       assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause));
       assert.isEmpty(warnings);
-    }).pipe(Effect.provide(layer)),
+    }).pipe(Effect.provide(planLayer)),
   );
 
   it.effect(
@@ -1107,6 +1109,6 @@ describe("KinBudget provider plan notices", () => {
           (yield* notices).slice(warned.length).map(({ body }) => body),
           ["Claude has used 88% of this month's plan. It resets Mon 7 Dec, 09:00."],
         );
-      }).pipe(Effect.provide(layer)),
+      }).pipe(Effect.provide(planLayer)),
   );
 });
