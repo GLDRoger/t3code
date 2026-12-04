@@ -12,12 +12,14 @@ import {
 import { createFileRoute } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { T, useMessages } from "gt-react";
+import { getTranslationsSnapshot, GTProvider, T, useMessages } from "gt-react";
 import { useState } from "react";
 
+import { readBrowserClientSettings } from "../clientPersistenceStorage";
 import { Button } from "../components/ui/button";
 import { StandalonePage, StandalonePageHeader } from "../components/ui/standalone-page";
 import { acceptKinInvite, kinInviteMayRetry } from "../kin/kinInviteAccept";
+import { kinInviteLocale } from "../kin/kinInviteLanguage";
 
 async function joinHere(link: string, again = false): Promise<InviteStep> {
   const target = resolveKinInviteTarget(link);
@@ -69,25 +71,37 @@ export const Route = createFileRoute("/kin/invite")({
     readonly link: string;
     readonly step: InviteStep;
     readonly appScheme: string | null;
+    readonly locale: string | null;
   }> => {
     const link = window.location.href;
+    const locale = kinInviteLocale(readBrowserClientSettings() !== null, navigator.languages);
+    // Loaded before the page draws, so it opens in that language rather than switching from English.
+    if (locale !== null) await getTranslationsSnapshot(locale).catch(() => undefined);
     const read = inspectKinJoinLink(link, { exact: true });
     if (read._tag !== "Link") {
       // Read exactly, the page's own address is never ambiguous; any other refusal is a damaged link.
-      return { link, step: read._tag === "Insecure" ? "insecure" : "broken", appScheme: null };
+      return {
+        link,
+        step: read._tag === "Insecure" ? "insecure" : "broken",
+        appScheme: null,
+        locale,
+      };
     }
     // The phone app may be installed, and opening the link here would spend it before it got there.
     if (kinJoinOffersApp(navigator.userAgent)) {
-      return { link, step: "choose", appScheme: await hostAppScheme() };
+      return { link, step: "choose", appScheme: await hostAppScheme(), locale };
     }
-    return { link, step: await joinHere(link), appScheme: null };
+    return { link, step: await joinHere(link), appScheme: null, locale };
   },
   component: KinInviteRoute,
 });
 
 // A new link pasted into this tab changes only the fragment: it starts over, not with the old result.
+// A visitor who never chose a language sees this page in the browser's; nothing is saved.
 function KinInviteRoute() {
-  return <KinInviteView key={Route.useRouteContext().link} />;
+  const { link, locale } = Route.useRouteContext();
+  const view = <KinInviteView key={link} />;
+  return locale === null ? view : <GTProvider locale={locale}>{view}</GTProvider>;
 }
 
 function KinInviteView() {
