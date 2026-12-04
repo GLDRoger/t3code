@@ -20,15 +20,14 @@ import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import * as Sqlite from "../../persistence/Sqlite.ts";
-import * as KinPersistence from "../persistence/KinPersistence.ts";
+import { makeMigratedSqliteLayer } from "../persistence/migratedSqlite.testkit.ts";
 import { endOfDay } from "../work/recordRows.ts";
 import * as KinEventQueue from "./KinEventQueue.ts";
 
 const decodeEvent = Schema.decodeUnknownEffect(KinEvent);
 const decodeEventJson = Schema.decodeEffect(Schema.fromJsonString(KinEvent));
 
-const database = Layer.provideMerge(KinPersistence.layer, Sqlite.layerMemory);
+const database = makeMigratedSqliteLayer();
 const layer = KinEventQueue.layer.pipe(Layer.provideMerge(database));
 
 const seed = Effect.fn("test.seed")(function* (org = "a", agent = `lead-${org}`) {

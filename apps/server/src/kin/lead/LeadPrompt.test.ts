@@ -107,6 +107,7 @@ import {
   decodeBody,
   orgId,
   agentId,
+  makePromptFixture,
   chatId,
   personId,
   memberId,
@@ -118,11 +119,8 @@ import {
   task,
   noteBody,
   notes,
-  database,
-  repository,
   memory,
   teamMemory,
-  layer as baseLayer,
   seed,
   teammateId,
   teammateMember,
@@ -131,6 +129,8 @@ import {
   stored,
   promptChunks,
 } from "./LeadPrompt.testkit.ts";
+
+const { database, repository, layer: baseLayer } = makePromptFixture();
 
 // Every prompt this file builds, on every seat and wake kind, tells no agent to write a marker word.
 const noMarker = (built: string) => Effect.sync(() => expect(built).not.toContain("NO_REPLY"));
