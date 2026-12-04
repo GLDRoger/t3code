@@ -9,7 +9,6 @@ import {
   KinPersonId,
   type KinSendCard,
   formatKinWhen,
-  kinEmailOk,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -184,6 +183,10 @@ const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
 // Plain ASCII addresses only: no names, no comments, nothing a header could hide.
 const ADDRESS =
   /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$/;
+// Bare MIME mailboxes have no quoting or SMTPUTF8 negotiation; keep dotless reply hosts.
+const MIME_ADDRESS =
+  /^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$/;
+const isMimeAddress = (value: string) => MIME_ADDRESS.test(value);
 const LINE_BREAK = /[\r\n]/;
 
 const strings = (value: unknown) =>
@@ -569,7 +572,7 @@ export const prepareMail = Effect.fn("KinSending.prepareMail")(function* (input:
       mailbox,
       threadId,
     );
-    const badTo = addressError(target.to, "to", kinEmailOk);
+    const badTo = addressError(target.to, "to", isMimeAddress);
     if (badTo !== undefined) return yield* badTo;
     const from =
       fromOf(input.account, input.sendAs, target.receivedAt) ??
@@ -1021,8 +1024,13 @@ export const sendMail = Effect.fn("KinSending.sendMail")(function* (
       );
     return yield* handOff(provider.deleteEvent(http, token, prepared));
   }
-  const badTo = addressError(prepared.to, "to", kinEmailOk);
-  if (badTo !== undefined) return yield* badTo;
+  const badAddress =
+    addressError(prepared.to, "to", isMimeAddress) ??
+    addressError(prepared.cc, "cc", isMimeAddress) ??
+    (prepared.from == null
+      ? undefined
+      : addressError([prepared.from.address], "from", isMimeAddress));
+  if (badAddress !== undefined) return yield* badAddress;
   const raw = mime(prepared, yield* filesOf(prepared.attachments));
   return yield* handOff(provider.sendMessage(http, token, { raw, threadId: prepared.threadId }));
 });

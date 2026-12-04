@@ -800,56 +800,103 @@ describe.each(Object.values(MAIL_PROVIDERS))("$name mail, on the fake mailbox", 
   );
 });
 
-it.effect("refuses a prepared Outlook reply with a malformed recipient before sending", () =>
-  run(MAIL_PROVIDERS.microsoft, ({ provider, fake, http, token }) =>
-    Effect.gen(function* () {
-      const asked = fake.deliver({
-        to: BILLING,
-        from: CLIENT,
-        subject: "Quote Q-7",
-        body: "Can you send the quote?",
-        at: NOW - HOUR,
-      });
-      const result = yield* Effect.result(
-        sendMail(
-          provider,
-          http,
-          token,
-          {
-            _tag: "email",
-            to: ["rhea;ops@team.example"],
-            cc: [],
-            subject: "Re: Quote Q-7",
-            body: "Attached.",
-            threadId: asked.threadId,
-            inReplyTo: asked.messageId,
-            references: null,
-            attachments: [],
+describe.each(Object.values(MAIL_PROVIDERS))("$name outgoing MIME", (vendor) => {
+  it.effect.each(["new", "reply"] as const)("%s sends only unambiguous mailbox addresses", (kind) =>
+    run(vendor, ({ provider, fake, http, token, requests }) =>
+      Effect.gen(function* () {
+        const asked = fake.deliver({
+          to: BILLING,
+          from: CLIENT,
+          subject: "Quote Q-7",
+          body: "Can you send the quote?",
+          at: NOW - HOUR,
+        });
+        const outgoing: string[] = [];
+        const capturing: MailProvider = {
+          ...provider,
+          sendMessage: (client, accessToken, message) => {
+            outgoing.push(message.raw.split("\r\n\r\n", 1)[0] ?? "");
+            return provider.sendMessage(client, accessToken, message);
           },
-          OWNER,
-          (request) => request,
-        ),
-      );
-      assert.deepStrictEqual(
-        {
-          sent: fake.sent().map((mail) => mail.to),
-          refusal: result._tag === "Failure" ? result.failure.message : null,
-        },
-        {
-          sent: [],
-          refusal: "rhea;ops@team.example in to isn't a plain address such as ana@example.com.",
-        },
-      );
-    }).pipe(
-      Effect.provide(
-        ServerConfig.layerTest(process.cwd(), { prefix: "kin-send-test-" }).pipe(
-          Layer.orDie,
-          Layer.provideMerge(NodeServices.layer),
+        };
+        const prepared = {
+          _tag: "email",
+          to: ["quotes+west@team.example"],
+          cc: ["billing@team.example"],
+          from: { address: BILLING, name: null },
+          subject: "Quote Q-7",
+          body: "Attached.",
+          threadId: kind === "reply" ? asked.threadId : null,
+          inReplyTo: kind === "reply" ? asked.messageId : null,
+          references: null,
+          attachments: [],
+        } as const;
+        const send = (mail: Parameters<typeof sendMail>[3]) =>
+          sendMail(capturing, http, token, mail, OWNER, (request) => request);
+        const sent = yield* Effect.result(send(prepared));
+        assert.strictEqual(sent._tag, "Success");
+        const headers = outgoing.pop()?.split("\r\n");
+        assert.deepStrictEqual(
+          headers?.filter((line) => /^(From|To|Cc|Bcc|Reply-To):/.test(line)),
+          [`From: ${BILLING}`, `To: ${prepared.to[0]}`, `Cc: ${prepared.cc[0]}`],
+        );
+        const requestsBefore = requests.length;
+        const outcomes = [];
+        const expected = [];
+        for (const address of [
+          "sample;ops@team.example",
+          "sample:ops@team.example",
+          "sample(ops)@team.example",
+          "sample\\ops@team.example",
+          "sample[ops]@team.example",
+          "sämple@team.example",
+        ]) {
+          for (const field of ["to", "cc", "from"] as const) {
+            const result = yield* Effect.result(
+              send({
+                ...prepared,
+                [field]: field === "from" ? { address, name: "Sample" } : [address],
+              }),
+            );
+            outcomes.push({
+              address,
+              field,
+              refusal: result._tag === "Failure" ? result.failure.message : null,
+            });
+            expected.push({
+              address,
+              field,
+              refusal: `${address} in ${field} isn't a plain address such as ana@example.com.`,
+            });
+          }
+        }
+        assert.deepStrictEqual(
+          {
+            outcomes,
+            headers: outgoing.map((head) =>
+              head.split("\r\n").filter((line) => /^(From|To|Cc):/.test(line)),
+            ),
+            requests: requests.length - requestsBefore,
+            sent: fake.sent().map(({ to, cc }) => ({ to, cc })),
+          },
+          {
+            outcomes: expected,
+            headers: [],
+            requests: 0,
+            sent: [{ to: prepared.to, cc: prepared.cc }],
+          },
+        );
+      }).pipe(
+        Effect.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "kin-send-test-" }).pipe(
+            Layer.orDie,
+            Layer.provideMerge(NodeServices.layer),
+          ),
         ),
       ),
     ),
-  ),
-);
+  );
+});
 
 it.effect("reads and clears a provider failure from another fake using the same file", () =>
   Effect.gen(function* () {
