@@ -1,8 +1,8 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import { expect, it } from "vite-plus/test";
 
-import { recordServerClock } from "../clock";
-import { formatWorkingTimer } from "./kinWorkingTimer";
+import { recordServerClock } from "../clock.ts";
+import { formatWorkingTimer } from "./kinWorkingTimer.ts";
 
 const startedAt = "2026-12-02T10:00:00.000Z";
 const startedAtMs = Date.parse(startedAt);
