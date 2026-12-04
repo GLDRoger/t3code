@@ -123,8 +123,8 @@ export const missedCheckIns = Effect.fn("KinPulse.missedCheckIns")(function* (
 ) {
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<{
-    taskId: string;
-    scheduleId: string;
+    taskId: KinSchedules.KinSchedule["taskId"];
+    scheduleId: KinSchedules.KinSchedule["scheduleId"];
     timeOfDay: string | null;
     weekdays: string | null;
     nextRunAt: string | null;

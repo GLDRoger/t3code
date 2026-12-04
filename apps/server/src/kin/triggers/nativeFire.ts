@@ -1,4 +1,5 @@
 import { KinTriggerFireId, KinTriggerFired } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
@@ -59,6 +60,8 @@ export const lastNativeTapAt = Effect.fn("KinSchedules.lastNativeTapAt")(functio
   const [tap] = yield* sql<{
     at: number | null;
   }>`SELECT max(received_at) AS at FROM kin_trigger_inbox
-    WHERE ${nativeTapRange(sql, row)} AND received_at BETWEEN ${from} AND ${through}`;
+    WHERE ${nativeTapRange(sql, row)} AND received_at BETWEEN ${from} AND ${through}`.pipe(
+    NodeSqliteClient.readOnly,
+  );
   return tap?.at ?? null;
 });

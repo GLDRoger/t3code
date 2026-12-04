@@ -1207,7 +1207,7 @@ it.effect.each([
     shape.startsWith("unarchived inbox")
       ? { archivedAt: null }
       : shape === "deleted inbox"
-        ? { deletedAt: iso(start) }
+        ? { deletedAt: DateTime.makeUnsafe(start) }
         : shape === "wrong inbox project"
           ? { projectId: ProjectId.make("other-project") }
           : undefined,
