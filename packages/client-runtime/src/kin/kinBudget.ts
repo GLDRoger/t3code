@@ -1,4 +1,9 @@
-import { KIN_DAILY_LIMIT_STEPS, type KinBudget, type KinBudgetLimits } from "@t3tools/contracts";
+import {
+  formatKinBudgetUnits,
+  KIN_DAILY_LIMIT_STEPS,
+  type KinBudget,
+  type KinBudgetLimits,
+} from "@t3tools/contracts";
 import { kinCount } from "./kinCount.ts";
 
 // What a host that doesn't send its own usual limit means by it; choices scale both.
@@ -30,13 +35,6 @@ export interface KinDailyLimitChoice {
 
 const NO_LIMIT = "none";
 
-const units = (n: number) =>
-  n >= 1_000_000
-    ? `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`
-    : n >= 1_000
-      ? `${Math.round(n / 1_000)}k`
-      : `${Math.round(n)}`;
-
 /** Choosing no limit is asked once first; any other choice is made at once. */
 export const kinDailyLimitAsks = (choice: KinDailyLimitChoice) => choice.value === NO_LIMIT;
 
@@ -59,7 +57,7 @@ export function kinDailyLimitChoices(budget: KinBudget | null): {
       const leadUnits = Math.round(usual.leadUnits * times);
       return {
         value: String(times),
-        label: `${label} (${units(leadUnits)} units a day)`,
+        label: `${label} (${formatKinBudgetUnits(leadUnits)} units a day)`,
         limits: { leadUnits, workerUnits: Math.round(usual.workerUnits * times), ...kept },
       };
     }),
@@ -97,7 +95,7 @@ export function kinDailyLimitWaiting(budget: KinBudget | null): ReadonlyArray<{
 
 const share = (used: number, limit: number | null) =>
   limit === null
-    ? `${units(used)} units`
+    ? `${formatKinBudgetUnits(used)} units`
     : `${Math.round((used / Math.max(limit, 1)) * 100)}% of the limit`;
 
 /** Today's spend against each limit: "agents 40% of the limit, tasks they started 1.2M units". */
