@@ -1,4 +1,3 @@
-import { makeKinMailRulesHooks } from "@t3tools/client-runtime/kin/react/kinMailRulesHooks";
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { kinFailureText } from "@t3tools/client-runtime/kin/kinAnswers";
@@ -20,6 +19,7 @@ import {
   kinMailRuleList,
   KIN_MAIL_RULE_LIST as LIST,
 } from "@t3tools/client-runtime/kin/kinMailRules";
+import { makeKinMailRulesHooks } from "@t3tools/client-runtime/kin/react/kinMailRulesHooks";
 import type {
   EnvironmentId,
   KinAgentId,
@@ -49,6 +49,7 @@ import { useAtomCommand } from "../../../state/use-atom-command";
 import { SettingsRow } from "../../settings/components/SettingsRow";
 import { KinFoldSection, KinWorkLoading } from "../components/KinWorkPieces";
 import { kinClient, retryKinAccess } from "../state/kinClient";
+import { kinHookApp } from "../state/kinHookApp";
 import { kinHostConnected } from "../state/useKinHost";
 import { kinMailRulePhoneLines, kinPhoneBreakable } from "./kinMailRuleText";
 import {
@@ -57,8 +58,6 @@ import {
   KinConnectionsMissing,
   type KinConnectionsParams,
 } from "./kinConnectionTarget";
-
-import { kinHookApp } from "../state/kinHookApp";
 
 type Target = { readonly environmentId: EnvironmentId; readonly orgId: KinOrgId };
 export type KinMailRuleParams = KinConnectionsParams & {

@@ -1,4 +1,3 @@
-import { makeKinMailRulesHooks } from "@t3tools/client-runtime/kin/react/kinMailRulesHooks";
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { kinFailureText } from "@t3tools/client-runtime/kin/kinAnswers";
 import { kinListSend } from "@t3tools/client-runtime/kin/kinLists";
@@ -20,6 +19,7 @@ import {
   type KinMailRuleLead,
   type KinMailRuleLineView,
 } from "@t3tools/client-runtime/kin/kinMailRules";
+import { makeKinMailRulesHooks } from "@t3tools/client-runtime/kin/react/kinMailRulesHooks";
 import type { EnvironmentId, KinAgentId, KinMailRule, KinOrgId } from "@t3tools/contracts";
 import { useId, useRef, useState } from "react";
 
@@ -37,6 +37,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { Breakable } from "../KinBreakable";
 import { KinConfirm } from "../KinConfirm";
 import { kinClient } from "../kinClient";
+import { kinHookApp } from "../kinHookApp";
 import { useNowMinuteMs } from "../useKinClock";
 import { kinHostConnected } from "../useKinHost";
 import {
@@ -52,8 +53,6 @@ import {
   KinSettingsShowAll,
   KinSettingsStatus,
 } from "./KinSettingsLayout";
-
-import { kinHookApp } from "../kinHookApp";
 
 type Target = { readonly environmentId: EnvironmentId; readonly orgId: KinOrgId };
 

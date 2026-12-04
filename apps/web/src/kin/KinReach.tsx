@@ -1,4 +1,3 @@
-import { makeKinReachHooks } from "@t3tools/client-runtime/kin/react/kinReachHooks";
 import { useAtomValue } from "@effect/atom-react";
 import {
   KIN_REACH_COPY,
@@ -10,6 +9,7 @@ import {
 import { KIN_AGENTS_COPY } from "@t3tools/client-runtime/kin/kinLeadPresentation";
 import { kinAgentAvatar } from "@t3tools/client-runtime/kin/kinScreenState";
 import { KIN_SETTINGS_COPY } from "@t3tools/client-runtime/kin/kinSettingsSpread";
+import { makeKinReachHooks } from "@t3tools/client-runtime/kin/react/kinReachHooks";
 import type {
   EnvironmentId,
   KinAgentId,
@@ -29,6 +29,7 @@ import { appAtomRegistry } from "../rpc/atomRegistry";
 import { KinAvatar } from "./KinAvatar";
 import { KinConfirm } from "./KinConfirm";
 import { kinClient } from "./kinClient";
+import { kinHookApp } from "./kinHookApp";
 import { kinProfileRequestAtom } from "./kinTeamForm";
 import {
   KinSettingsEmpty,
@@ -37,8 +38,6 @@ import {
   KinSettingsSection,
   KinSettingsStatus,
 } from "./settings/KinSettingsLayout";
-
-import { kinHookApp } from "./kinHookApp";
 
 interface KinReachTarget {
   readonly environmentId: EnvironmentId;

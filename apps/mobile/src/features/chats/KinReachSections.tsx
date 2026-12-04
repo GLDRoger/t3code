@@ -1,4 +1,3 @@
-import { makeKinReachHooks } from "@t3tools/client-runtime/kin/react/kinReachHooks";
 import { useNavigation } from "@react-navigation/native";
 import { KIN_AGENTS_COPY } from "@t3tools/client-runtime/kin/kinLeadPresentation";
 import {
@@ -8,6 +7,7 @@ import {
   kinReachRows,
   kinReachShared,
 } from "@t3tools/client-runtime/kin/kinReach";
+import { makeKinReachHooks } from "@t3tools/client-runtime/kin/react/kinReachHooks";
 import type {
   EnvironmentId,
   KinLeadProfile,
@@ -25,7 +25,6 @@ import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { ListSection } from "../../components/ui/ListSection";
 import { Menu } from "../../components/ui/Menu";
 import { KinAvatar } from "./components/KinAvatar";
-
 import { kinHookApp } from "./state/kinHookApp";
 
 interface KinReachTarget {
