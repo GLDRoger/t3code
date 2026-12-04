@@ -337,7 +337,7 @@ const PUBLIC_MAIL = new Set([
 ]);
 const domainOf = (email: string) => {
   const domain = email.slice(email.lastIndexOf("@") + 1).toLowerCase();
-  return PUBLIC_MAIL.has(domain) ? undefined : domain;
+  return !domain.includes(".") || PUBLIC_MAIL.has(domain) ? undefined : domain;
 };
 const splitEmails = (cell: string) =>
   cell

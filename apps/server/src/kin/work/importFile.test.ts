@@ -468,6 +468,45 @@ describe("bringing a file in", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect.each([
+    { stored: "zoya@team", incoming: "meera@team", match: false },
+    { stored: "arjun@gmail", incoming: "ravi@gmail", match: false },
+    { stored: "zoya@team", incoming: "zoya@team", match: true },
+  ])(
+    "checks unnamed CSV rows with dotless emails ($incoming, stored $stored)",
+    ({ stored, incoming, match }) =>
+      Effect.gen(function* () {
+        const { kestrel } = yield* seed;
+        yield* Clients.createContact([rhea], {
+          orgId,
+          party: kestrel,
+          name: "Contact at Invented Kestrel Freight",
+          email: stored,
+          clientRequestId: stored,
+        });
+        const checked = yield* ImportFile.check([rhea], {
+          orgId,
+          file: fileOf(`Company,Contact name,E-mail\n,Contact,${incoming}\n`),
+          mapping: { columns: ["client.name", "contact.name", "contact.email"] },
+        });
+        assert.deepStrictEqual(
+          checked.matches.map(({ key, by }) => [key, by]),
+          match ? [[kestrel, "email"]] : [],
+        );
+        assert.deepStrictEqual(
+          checked.leftOut,
+          match
+            ? []
+            : [
+                {
+                  line: 2,
+                  reason: "This row names no client, and no client Avalon Flow has uses its email.",
+                },
+              ],
+        );
+      }).pipe(Effect.provide(layer)),
+  );
+
   it.effect(
     "imports as checked: in-file duplicates collapse, several emails and phones, deals through Deals, and a rerun changes nothing",
     () =>
