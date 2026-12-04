@@ -38,7 +38,7 @@ export const redactSecretArguments = (value: unknown, depth = 0): unknown => {
 
 const shellExpansion = /[$<>]\(|\x60/;
 const embeddedSecret =
-  /(authorization:(?:[ \t]|\\[ \t])*(?:bearer|token|basic)(?:[ \t]|\\[ \t])*)([^"'\\\s][^"'\s]*)|([a-z][a-z0-9+.-]{0,20}:\/\/[^:/@"'\s]+:)([^/@"'\s]+)@/gi;
+  /((?:authorization:(?:[ \t]|\\[ \t])*(?:bearer|token|basic)|(?:private-token|x-api-key):)(?:[ \t]|\\[ \t])*)([^"'\\\s][^"'\s]*)|([a-z][a-z0-9+.-]{0,20}:\/\/[^:/@"'\s]+:)([^/@"'\s]+)@|([?&](?:apikey|api_key|access_token|token)=)([^&#"'\\\s]+)/gi;
 
 function redactDoubleQuotedScript(raw: string) {
   const offsets = [0];
@@ -171,12 +171,27 @@ function redactCommandSecrets(
           if (allowWrapper && name !== undefined && isShellCommand(name)) wrapper = "flag";
         }
       }
-      for (const { index, 1: header, 2: credential, 3: url, 4: password } of word.matchAll(
-        embeddedSecret,
-      )) {
-        if (header !== undefined && shellExpansion.test(word)) continue;
-        const from = index + (header ?? url)!.length;
-        redact(from, from + (credential ?? password)!.length);
+      const scheme = word.indexOf("://");
+      const queryStart = scheme < 0 ? -1 : word.indexOf("?", scheme + 3);
+      const fragment = scheme < 0 ? -1 : word.indexOf("#", scheme + 3);
+      let hasExpansion: boolean | undefined;
+      for (const {
+        index,
+        1: header,
+        2: credential,
+        3: url,
+        4: password,
+        5: param,
+        6: value,
+      } of word.matchAll(embeddedSecret)) {
+        if (header !== undefined && (hasExpansion ??= shellExpansion.test(word))) continue;
+        if (
+          param !== undefined &&
+          (queryStart < 0 || index < queryStart || (fragment >= 0 && index > fragment))
+        )
+          continue;
+        const from = index + (header ?? url ?? param)!.length;
+        redact(from, from + (credential ?? password ?? value)!.length);
       }
     }
   }

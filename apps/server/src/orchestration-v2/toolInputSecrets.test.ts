@@ -74,6 +74,27 @@ describe("redactToolInputSecrets", () => {
 
   it.each([
     [
+      'curl -H "PRIVATE-TOKEN: fixture" https://example.invalid',
+      'curl -H "PRIVATE-TOKEN: [REDACTED]" https://example.invalid',
+    ],
+    [
+      "curl -H X-Api-Key:fixture https://example.invalid",
+      "curl -H X-Api-Key:[REDACTED] https://example.invalid",
+    ],
+    [
+      'curl "https://tester:fixture@example.invalid/?apikey=one&api_key=two&access_token=three&token=four&view=brief#token=five"',
+      'curl "https://tester:[REDACTED]@example.invalid/?apikey=[REDACTED]&api_key=[REDACTED]&access_token=[REDACTED]&token=[REDACTED]&view=brief#token=five"',
+      "command",
+    ],
+    [
+      String.raw`curl https://example.invalid/?token=fixture\&api_key=second`,
+      String.raw`curl https://example.invalid/?token=[REDACTED]\&api_key=[REDACTED]`,
+    ],
+    [
+      "echo '?token=notes' 'https://example.invalid/#?token=notes'",
+      "echo '?token=notes' 'https://example.invalid/#?token=notes'",
+    ],
+    [
       "bash -c 'TOKEN=first ./login' && login --password second",
       "bash -c 'TOKEN=[REDACTED] ./login' && login --password [REDACTED]",
       "command",
