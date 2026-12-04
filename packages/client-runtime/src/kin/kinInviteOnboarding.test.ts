@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off globalFetch:off -- loopback servers and the real fetch prove the transport does not follow a redirect.
+import * as NodeHttp from "node:http";
+import type * as NodeNet from "node:net";
+
 import { describe, expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
@@ -38,6 +42,7 @@ const savedTarget = new BearerConnectionTarget({
 function layerInviteOnboarding(
   calls: Array<{ readonly url: string; readonly init: RequestInit }>,
   saved: ReadonlyArray<BearerConnectionTarget> = [],
+  transport?: typeof fetch,
 ) {
   const fetchFn = ((input, init = {}) => {
     const url = String(input);
@@ -82,7 +87,7 @@ function layerInviteOnboarding(
   });
   const dependencies = Layer.mergeAll(
     Layer.succeed(ClientCapabilities.ClientPresentation, { metadata: { label: "T3 Code Test" } }),
-    layerRemoteHttpClient(fetchFn),
+    layerRemoteHttpClient(transport ?? fetchFn),
     Layer.mock(Persistence.ConnectionTargetStore)({
       list: Effect.succeed(saved),
       listDisabled: Effect.succeed([]),
@@ -176,6 +181,98 @@ describe("redeeming a teammate's invite while connecting", () => {
         ]);
       }).pipe(Effect.provide(layerInviteOnboarding(calls, [savedTarget])));
     },
+  );
+});
+
+interface Received {
+  readonly method: string;
+  readonly url: string;
+  readonly body: string;
+}
+
+const listen = (answer: (request: Received, response: NodeHttp.ServerResponse) => void) =>
+  Effect.acquireRelease(
+    Effect.callback<{
+      readonly origin: string;
+      readonly received: Array<Received>;
+      readonly server: NodeHttp.Server;
+    }>((resume) => {
+      const received: Array<Received> = [];
+      const server = NodeHttp.createServer((request, response) => {
+        let body = "";
+        request.on("data", (chunk) => (body += String(chunk)));
+        request.on("end", () => {
+          const seen = { method: request.method ?? "", url: request.url ?? "", body };
+          received.push(seen);
+          answer(seen, response);
+        });
+      });
+      server.listen(0, "127.0.0.1", () => {
+        const { port } = server.address() as NodeNet.AddressInfo;
+        resume(Effect.succeed({ origin: `http://127.0.0.1:${port}`, received, server }));
+      });
+    }),
+    ({ server }) =>
+      Effect.callback<void>((resume) => {
+        server.closeAllConnections();
+        server.close(() => resume(Effect.void));
+      }),
+  );
+
+describe("the invite's secret in transit", () => {
+  it.live("refuses a redirect from the link's host and sends the secret only there", () =>
+    Effect.gen(function* () {
+      const elsewhere = yield* listen((_request, response) => {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(
+          JSON.stringify({
+            orgId: "test-team",
+            person: {
+              personId: "test-person",
+              orgId: "test-team",
+              handle: "teammate",
+              displayName: "Test Teammate",
+              githubLogin: null,
+            },
+            sessionId: "test-session",
+            accessToken: "stolen-token",
+            expiresAt: "2030-01-01T00:00:00.000Z",
+          }),
+        );
+      });
+      const host = yield* listen((request, response) => {
+        if (request.url === "/.well-known/t3/environment") {
+          response.writeHead(200, { "content-type": "application/json" });
+          response.end(
+            JSON.stringify({
+              environmentId,
+              label: "Paired environment",
+              platform: { os: "linux", arch: "x64" },
+              serverVersion: "0.0.0-test",
+              orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+              capabilities: { repositoryIdentity: true },
+            }),
+          );
+          return;
+        }
+        response.writeHead(307, { location: `${elsewhere.origin}${KIN_INVITE_ACCEPT_ROUTE}` });
+        response.end();
+      });
+
+      const error = yield* Onboarding.preparePairingRegistration({
+        pairingUrl: `${host.origin}/kin/invite#org.invite.secret`,
+        newEnvironmentOnly: true,
+      }).pipe(
+        Effect.provide(layerInviteOnboarding([], [], (input, init) => fetch(input, init))),
+        Effect.flip,
+      );
+
+      expect(error).toMatchObject({ _tag: "ConnectionTransientError" });
+      expect(host.received.filter(({ body }) => body.includes("org.invite.secret"))).toEqual([
+        expect.objectContaining({ method: "POST", url: KIN_INVITE_ACCEPT_ROUTE }),
+      ]);
+      expect(elsewhere.received).toEqual([]);
+    }).pipe(Effect.scoped),
   );
 });
 

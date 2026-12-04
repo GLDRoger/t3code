@@ -39,6 +39,8 @@ export async function acceptKinInvite(
     method: "POST",
     headers: { "content-type": "application/json" },
     credentials: "same-origin",
+    // A redirect would carry the secret elsewhere; unfollowed, it reads as a failed answer.
+    redirect: "manual",
     body: JSON.stringify({ secret, label: "Browser" }),
   }).then(
     (response) => kinInviteOutcome(response.status),

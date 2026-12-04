@@ -18,6 +18,8 @@ describe("kinInviteOutcome", () => {
     [503, "unreachable", true],
     [504, "unreachable", true],
     [null, "unreachable", true],
+    // An unfollowed redirect reads as an opaque answer with status 0.
+    [0, "failed", true],
   ] as const)("reads %s as %s, offering Try again: %s", (status, outcome, retry) => {
     expect(kinInviteOutcome(status)).toBe(outcome);
     expect(kinInviteMayRetry(outcome)).toBe(retry);
@@ -44,6 +46,9 @@ describe("acceptKinInvite", () => {
       expect(await acceptKinInvite("third", { again: true })).toBe("spent");
       expect(await acceptKinInvite("third", { again: true })).toBe("spent");
       expect(asked()).toEqual(["first", "second", "third", "third"]);
+      expect(fetchMock.mock.calls.map(([, init]) => init?.redirect)).toEqual(
+        Array(4).fill("manual"),
+      );
     } finally {
       vi.unstubAllGlobals();
     }

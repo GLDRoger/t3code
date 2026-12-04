@@ -7,7 +7,7 @@ import { resolveKinInviteTarget } from "@t3tools/shared/kinJoinLink";
 import { msg } from "gt-i18n";
 import * as Effect from "effect/Effect";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { BearerConnectionCredential, BearerConnectionRegistration } from "../connection/catalog.ts";
 import { mapRemoteEnvironmentError } from "../connection/errors.ts";
 import { ConnectionBlockedError, type ConnectionAttemptError } from "../connection/model.ts";
@@ -52,6 +52,12 @@ export const refuseSavedEnvironment = Effect.fn("kin.refuseSavedEnvironment")(fu
   }
 });
 
+// React Native's own fetch follows redirects whatever it is asked, so the phone sends with Expo's.
+let inviteFetch: typeof globalThis.fetch | undefined;
+export const sendInvitesWith = (fetchFn: typeof globalThis.fetch) => {
+  inviteFetch = fetchFn;
+};
+
 /** A teammate's invite link, redeemed for a chat-only session instead of a device code. */
 export const readTarget = (pairingUrl: string | undefined) =>
   Effect.try({
@@ -85,6 +91,11 @@ function inviteTarget(pairingUrl: string | undefined) {
           }),
           (yield* HttpClient.HttpClient).pipe(HttpClient.filterStatusOk).execute,
           Effect.flatMap(HttpClientResponse.schemaBodyJson(KinInviteAcceptResult)),
+          // A redirect would carry the secret elsewhere; unfollowed, it fails as any other status.
+          Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+          inviteFetch === undefined
+            ? (request) => request
+            : Effect.provideService(FetchHttpClient.Fetch, inviteFetch),
         ),
       ).pipe(Effect.mapError(mapKinInviteError));
       return new BearerConnectionRegistration({
