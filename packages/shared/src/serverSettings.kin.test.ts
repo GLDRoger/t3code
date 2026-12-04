@@ -62,6 +62,7 @@ describe("serverSettings helpers", () => {
 describe("synchronized model preferences", () => {
   const provider = ProviderInstanceId.make("codex_work");
   const legacy = {
+    favorites: [{ provider, model: "sol" }],
     providerModelPreferences: { [provider]: { hiddenModels: ["astra"], modelOrder: ["sol"] } },
   };
 
