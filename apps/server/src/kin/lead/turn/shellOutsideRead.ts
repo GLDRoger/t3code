@@ -1,3 +1,5 @@
+import { kinIsLocalOnlyHost } from "@t3tools/contracts";
+
 import {
   isShellCommand,
   isShellCommandFlag,
@@ -118,6 +120,125 @@ function ghRead(args: ReadonlyArray<string>, envHost: string | undefined) {
   return { host: host ?? repoHost ?? webHost(sub) ?? webHost(action) ?? envHost ?? "github.com" };
 }
 
+const fetchTarget = (word: string) => {
+  const url = /^[a-z][a-z0-9+.-]*:\/\//i.test(word) ? word : `http://${word}`;
+  const host = webHost(url);
+  // Restrict the exemption to literal HTTP hosts, not URL-parser normalization or shell syntax.
+  const literal = /^https?:\/\/(\[::1\]|[a-z0-9.-]+)(?::\d+)?(?:[/?#]|$)/i.exec(url)?.[1];
+  const local = host !== undefined && literal?.toLowerCase() === host && kinIsLocalOnlyHost(host);
+  return { host, local };
+};
+
+const localFetchFlags = new Set([
+  "--silent",
+  "--show-error",
+  "--fail",
+  "--fail-with-body",
+  "--head",
+  "--include",
+  "--verbose",
+  "--quiet",
+  "--no-verbose",
+  "--globoff",
+  "--insecure",
+  "--no-progress-meter",
+  "--disable",
+  "--no-config",
+  "--no-proxy",
+  "--no-location",
+]);
+const localFetchValues = new Set([
+  "--output",
+  "--output-document",
+  "--output-file",
+  "--header",
+  "--user",
+  "--user-agent",
+  "--referer",
+  "--request",
+  "--data",
+  "--data-raw",
+  "--data-binary",
+  "--connect-timeout",
+  "--max-time",
+  "--timeout",
+  "--write-out",
+]);
+
+function fetchRead(program: "curl" | "wget", args: ReadonlyArray<string>, routedByEnv: boolean) {
+  let options = true;
+  let uncertain = routedByEnv;
+  let redirects = program === "wget";
+  let localHost: string | undefined;
+  let unclearTarget = false;
+  const target = (word: string) => {
+    const { host, local } = fetchTarget(word);
+    if (!local && host !== undefined) return { host };
+    if (local) localHost ??= host;
+    else unclearTarget = true;
+    return undefined;
+  };
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i]!;
+    if (!options || !word.startsWith("-") || word === "-") {
+      const outside = target(word);
+      if (outside !== undefined) return outside;
+    } else if (word === "--") {
+      options = false;
+    } else if (word.startsWith("--")) {
+      const equals = word.indexOf("=");
+      const flag = equals < 0 ? word : word.slice(0, equals);
+      const value = () => (equals < 0 ? args[++i] : word.slice(equals + 1));
+      if (flag === "--help" || flag === "--version") return;
+      if (flag === "--config" || (program === "wget" && flag === "--input-file"))
+        return { host: undefined };
+      if (program === "curl" && flag === "--url") {
+        const url = value();
+        if (url !== undefined) {
+          const outside = target(url);
+          if (outside !== undefined) return outside;
+        }
+      } else if (flag === "--max-redirect" && program === "wget") {
+        redirects = value() !== "0";
+      } else if (localFetchValues.has(flag)) {
+        const argument = value();
+        if (flag === "--header" && /^\s*(?:host|:authority)\s*:/i.test(argument ?? ""))
+          uncertain = true;
+      } else if (!localFetchFlags.has(flag)) {
+        if (
+          ["--proxy", "--preproxy", "--resolve", "--connect-to", "--request-target"].includes(flag)
+        )
+          value();
+        uncertain = true;
+      }
+    } else {
+      for (let j = 1; j < word.length; j++) {
+        const flag = word[j]!;
+        if (
+          (program === "curl" && flag === "K") ||
+          (program === "wget" && (flag === "i" || flag === "e"))
+        )
+          return { host: undefined };
+        if (program === "wget" && "hV".includes(flag)) return;
+        if (program === "curl" && (flag === "h" || flag === "V")) return;
+        if ((program === "curl" ? "oHuAedXmw" : "OoUT").includes(flag)) {
+          const argument = word.slice(j + 1) || args[++i];
+          if (flag === "H" && /^\s*(?:host|:authority)\s*:/i.test(argument ?? "")) uncertain = true;
+          break;
+        }
+        if (!(program === "curl" ? "sfSvIiNgkq46" : "qvS46").includes(flag)) uncertain = true;
+        if (program === "curl" && "xU".includes(flag)) {
+          if (j + 1 === word.length) i++;
+          break;
+        }
+      }
+    }
+  }
+  return unclearTarget || (localHost !== undefined && (uncertain || redirects))
+    ? { host: undefined }
+    : undefined;
+}
+
 function readFrom(words: ReadonlyArray<string>, allowShellWrapper: boolean) {
   const index = words.findIndex(
     (word) => !/^[a-z_][a-z0-9_]*=/i.test(word) && !prefixes.has(executable(word)),
@@ -132,7 +253,11 @@ function readFrom(words: ReadonlyArray<string>, allowShellWrapper: boolean) {
     return script === undefined ? undefined : shellOutsideRead(script, false);
   }
   if (program === "curl" || program === "wget")
-    return { host: args.map(webHost).find((host) => host !== undefined) };
+    return fetchRead(
+      program,
+      args,
+      words.slice(0, index).some((word) => /^(?:http|https|all|ftp)_proxy=/i.test(word)),
+    );
   if (program === "gh") {
     const envHost = words.slice(0, index).findLast((word) => word.startsWith("GH_HOST="));
     return ghRead(args, hostName(unquoteShellWord(envHost?.slice(8) ?? "")));

@@ -1155,6 +1155,9 @@ it.effect(
       });
       for (const [command, host] of [
         ["curl -s https://example.com/pricing?x=1", "example.com"],
+        ["curl example.com/a", "example.com"],
+        ["curl --url=https://example.com/a", "example.com"],
+        ["curl localhost:3000/health https://example.com/a", "example.com"],
         ["pwd && /usr/bin/wget 'https://example.com/a' -O /tmp/fixture", "example.com"],
         ["git clone https://example.com/group/repo.git", "example.com"],
         ["git -C /work/repo fetch --depth 1 git@example.com:group/repo.git", "example.com"],
@@ -1218,6 +1221,30 @@ it.effect(
       ]) {
         expect.soft(yield* allows("Bash", { command }), command).toBe(true);
         expect.soft(yield* read, command).toBeUndefined();
+      }
+      for (const [command, outside] of [
+        ["curl localhost:3000/health", false],
+        ["curl -fsS http://127.4.3.2:8080/", false],
+        ["curl --url=http://[::1]:3000/a http://0.0.0.0/a https://fixture.localhost/a", false],
+        ["curl -H 'Accept: text/plain' -o /tmp/test http://localhost/a", false],
+        ["curl --version", false],
+        ["curl --help all", false],
+        ["curl -o /tmp/test -H 'Accept: text/plain'", false],
+        ["wget --version", false],
+        ["wget --max-redirect=0 -q http://localhost/a", false],
+        ["curl -sSL localhost:3000/health", true],
+        ["curl --resolve localhost:80:192.0.2.4 http://localhost/a", true],
+        ["curl --connect-to localhost:80:example.com:80 http://localhost/a", true],
+        ["curl -x https://proxy.example http://localhost/a", true],
+        ["curl --proxy=https://proxy.example http://localhost/a", true],
+        ["curl -K /tmp/curl.fixture", true],
+        ["wget -i /tmp/urls.fixture", true],
+        ["wget http://localhost/a", true],
+      ] as const) {
+        expect.soft(yield* allows("Bash", { command }), command).toBe(true);
+        expect.soft(yield* allows("Bash", { command: "cat /tmp/fixture" }), command).toBe(!outside);
+        const mark = yield* read;
+        expect.soft(mark !== undefined, command).toBe(outside);
       }
       assert.isTrue(yield* allows("WebFetch", { url: "https://example.com/pricing?x=1" }));
       assert.isFalse(yield* allows("Bash", shell));
