@@ -889,11 +889,11 @@ describe("kinMailRuleHistoryRows: what matched, when, and what happened", () => 
     ],
     [
       { catchUp: { state: "done", bills: 2, bankAlerts: 0 } },
-      `${read} It has since picked up 2 bills from then; other mail from those days wasn't looked at.`,
+      `${read} It has since found 2 bill emails from then; other mail from those days wasn't looked at.`,
     ],
     [
       { catchUp: { state: "done", bills: 1, bankAlerts: 3 } },
-      `${read} It has since picked up 1 bill and 3 bank alerts from then; other mail from those days wasn't looked at.`,
+      `${read} It has since found 1 bill email and 3 bank alerts from then; other mail from those days wasn't looked at.`,
     ],
     [
       { catchUp: { state: "done", bills: 0, bankAlerts: 0 } },
@@ -903,6 +903,10 @@ describe("kinMailRuleHistoryRows: what matched, when, and what happened", () => 
       { catchUp: { state: "done", bankAlerts: 0 } },
       `${read} It has since looked for bank alerts from then and found none; other mail from those days wasn't looked at.`,
     ],
+    [
+      { catchUp: { state: "done", bills: null, bankAlerts: null } },
+      `${read} It has since looked for bills and bank alerts from then; other mail from those days wasn't looked at.`,
+    ],
     [{ catchUp: { state: "done" } }, `${read} Mail from those days hasn't been looked at.`],
     [
       { catchUp: { state: "stopped", bills: 0 } },
@@ -910,7 +914,7 @@ describe("kinMailRuleHistoryRows: what matched, when, and what happened", () => 
     ],
     [
       { catchUp: { state: "stopped", bills: 1 } },
-      `${read} It picked up 1 bill from then but couldn't finish looking, so some mail from those days hasn't been looked at.`,
+      `${read} It found 1 bill email from then but couldn't finish looking, so some mail from those days hasn't been looked at.`,
     ],
     [
       { to: NOV_24_0942 + HOURS_5 },

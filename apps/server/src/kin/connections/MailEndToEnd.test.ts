@@ -3955,6 +3955,40 @@ describe("Kin mail end to end, on a fake mailbox", () => {
       ),
     );
 
+    it.effect("reads a gap as still trying while its mailbox can't be searched", () =>
+      setUp((fake) =>
+        Effect.gen(function* () {
+          const connectionId = yield* connect(fake, vendor, to);
+          const connections = yield* KinConnections;
+          const search = (mode: "off" | "read") =>
+            Effect.gen(function* () {
+              const { tools } = yield* connections.get(people(owner), { orgId, connectionId });
+              const tool = tools.find((one) => one.name === "mail_search")!;
+              yield* connections.setToolModes(people(owner), {
+                orgId,
+                connectionId,
+                modes: [{ tool: tool.name, mode, digest: tool.pinDigest }],
+              });
+            });
+          const catchUpOf = (yield* SqlClient.SqlClient)<{
+            retryAt: number | null;
+            refsJson: string | null;
+          }>`SELECT retry_at AS "retryAt", refs_json AS "refsJson" FROM kin_arrivals
+            WHERE class = 'gap'`.pipe(Effect.map(([gap]) => mailGapCatchUpOf(gap!)));
+          yield* approved();
+          yield* readMail(connectionId);
+          yield* TestClock.adjust("8 days");
+          fake.deliver({ ...pdfMail, to, at: NOW + 60_000, authResults: billAuth(to) });
+          yield* search("off");
+          yield* createAndReadGap();
+          assert.deepStrictEqual(yield* catchUpOf, { state: "retrying" });
+          yield* search("read");
+          yield* yield* gapTick();
+          assert.deepStrictEqual(yield* catchUpOf, { state: "done", bills: 1 });
+        }),
+      ),
+    );
+
     it.effect(
       "resumes a committed mailbox gap once, without reopening an already paid bill",
       () => {
@@ -4378,6 +4412,9 @@ describe("Kin mail end to end, on a fake mailbox", () => {
                 json_extract(refs_json, '$.errorKind') AS kind FROM kin_arrivals WHERE class = 'gap'`,
               [{ at: yield* Clock.currentTimeMillis, kind: "throttled" }],
             );
+            const [gap] = yield* sql<{ retryAt: number | null; refsJson: string | null }>`SELECT
+                retry_at AS "retryAt", refs_json AS "refsJson" FROM kin_arrivals WHERE class = 'gap'`;
+            assert.deepStrictEqual(mailGapCatchUpOf(gap!), { state: "stopped" });
             yield* sql`UPDATE kin_connections SET paused_at = NULL WHERE connection_id = ${box}`;
             yield* yield* gapTick();
             assert.lengthOf(searches, 1);

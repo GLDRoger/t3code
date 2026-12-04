@@ -61,9 +61,10 @@ export const mailGapCatchUpOf = (row: {
 }): KinMailGapCatchUp | undefined => {
   const progress = row.refsJson === null ? {} : Option.getOrUndefined(readProgress(row.refsJson));
   if (progress === undefined) return undefined;
+  // A catch-up from before counts were kept has a window but no count: null, not zero.
   const found = {
-    ...(progress.billsFrom === undefined ? {} : { bills: progress.bills ?? 0 }),
-    ...(progress.bankAlertsFrom === undefined ? {} : { bankAlerts: progress.bankAlerts ?? 0 }),
+    ...(progress.billsFrom === undefined ? {} : { bills: progress.bills ?? null }),
+    ...(progress.bankAlertsFrom === undefined ? {} : { bankAlerts: progress.bankAlerts ?? null }),
   };
   if (progress.gaveUpAt !== undefined || (progress.finishedAt !== undefined && progress.skipped))
     return { state: "stopped", ...found };
@@ -178,13 +179,15 @@ const runPage = Effect.fn("KinArrivalFeed.readGapPage")(function* (
     ...(progress.billsFrom === undefined ? {} : { billsFrom: progress.billsFrom }),
     ...(progress.bankAlertsFrom === undefined ? {} : { bankAlertsFrom: progress.bankAlertsFrom }),
     ...(progress.skipped === undefined ? {} : { skipped: progress.skipped }),
-    ...(progress.bills === undefined ? {} : { bills: progress.bills }),
+    ...(progress.billsFrom !== undefined && progress.bills === undefined
+      ? {}
+      : { bills: progress.bills ?? 0 }),
   };
   let alertsTaken = 0;
-  const alertsFound = () => {
-    const total = (progress.bankAlerts ?? 0) + alertsTaken;
-    return total === 0 ? {} : { bankAlerts: total };
-  };
+  const alertsFound = () =>
+    progress.bankAlertsFrom !== undefined && progress.bankAlerts === undefined
+      ? {}
+      : { bankAlerts: (progress.bankAlerts ?? 0) + alertsTaken };
   const backOff = Effect.fn("KinArrivalFeed.backOffMailGap")(function* (
     address: string,
     errorKind: string,
@@ -318,8 +321,9 @@ const runPage = Effect.fn("KinArrivalFeed.readGapPage")(function* (
       );
       if (queued > 0)
         yield* sql`UPDATE kin_arrivals SET refs_json = json_set(refs_json, '$.bills',
-            COALESCE(json_extract(refs_json, '$.bills'), 0) + ${queued})
-          WHERE org_id = ${orgId} AND arrival_id = ${gap.id}`;
+            json_extract(refs_json, '$.bills') + ${queued})
+          WHERE org_id = ${orgId} AND arrival_id = ${gap.id}
+            AND json_extract(refs_json, '$.bills') IS NOT NULL`;
     }),
   );
 });
