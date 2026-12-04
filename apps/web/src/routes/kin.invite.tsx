@@ -74,7 +74,14 @@ export const Route = createFileRoute("/kin/invite")({
     readonly locale: string | null;
   }> => {
     const link = window.location.href;
-    const locale = kinInviteLocale(readBrowserClientSettings() !== null, navigator.languages);
+    // Unreadable settings count as saved: the page keeps its language and the join still runs.
+    let hasSavedSettings = true;
+    try {
+      hasSavedSettings = readBrowserClientSettings() !== null;
+    } catch {
+      // Storage is blocked or holds something that no longer decodes.
+    }
+    const locale = kinInviteLocale(hasSavedSettings, navigator.languages);
     // Loaded before the page draws, so it opens in that language rather than switching from English.
     if (locale !== null) await getTranslationsSnapshot(locale).catch(() => undefined);
     const read = inspectKinJoinLink(link, { exact: true });
