@@ -1,10 +1,16 @@
-import { KIN_INVITE_ACCEPT_ROUTE, KinInviteAcceptResult } from "@t3tools/contracts";
+import {
+  type EnvironmentId,
+  KIN_INVITE_ACCEPT_ROUTE,
+  KinInviteAcceptResult,
+} from "@t3tools/contracts";
 import { resolveKinInviteTarget } from "@t3tools/shared/kinJoinLink";
 import * as Effect from "effect/Effect";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
-import { BearerConnectionCredential } from "../connection/catalog.ts";
+import { BearerConnectionCredential, BearerConnectionRegistration } from "../connection/catalog.ts";
 import { mapRemoteEnvironmentError } from "../connection/errors.ts";
 import { ConnectionBlockedError, type ConnectionAttemptError } from "../connection/model.ts";
+import * as EnvironmentRegistry from "../connection/registry.ts";
 import { environmentEndpointUrl } from "../environment/endpoint.ts";
 import { executeEnvironmentHttpRequest, type RemoteEnvironmentRequestError } from "../rpc/http.ts";
 
@@ -29,13 +35,30 @@ export function mapKinInviteError(error: RemoteEnvironmentRequestError): Connect
   return mapRemoteEnvironmentError(error);
 }
 
-export function resolveKinInviteRegistration(pairingUrl: string | undefined) {
+/** A web-pasted invite may only add a new environment; checked before the invite is spent. */
+export const refuseSavedEnvironment = Effect.fn("kin.refuseSavedEnvironment")(function* (
+  input: { readonly newEnvironmentOnly?: true },
+  environmentId: EnvironmentId,
+) {
+  if (!input.newEnvironmentOnly) return;
+  const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+  const saved = (yield* SubscriptionRef.get(registry.entries)).get(environmentId);
+  if (saved !== undefined) {
+    return yield* EnvironmentRegistry.environmentAlreadySavedError(
+      saved.target._tag === "PrimaryConnectionTarget",
+    );
+  }
+});
+
+/** A teammate's invite link, redeemed for a chat-only session instead of a device code. */
+export function readTarget(pairingUrl: string | undefined) {
   const target = resolveKinInviteTarget(pairingUrl);
   if (target === null) return null;
   const requestUrl = environmentEndpointUrl(target.httpBaseUrl, KIN_INVITE_ACCEPT_ROUTE);
   return {
     ...target,
-    redeemBearer: Effect.fn("clientRuntime.authorization.acceptRemoteKinInvite")(function* (
+    redeem: Effect.fn("clientRuntime.authorization.acceptRemoteKinInvite")(function* (
+      route: Pick<BearerConnectionRegistration, "target" | "profile">,
       label?: string,
     ) {
       const { accessToken } = yield* executeEnvironmentHttpRequest(
@@ -50,7 +73,13 @@ export function resolveKinInviteRegistration(pairingUrl: string | undefined) {
           Effect.flatMap(HttpClientResponse.schemaBodyJson(KinInviteAcceptResult)),
         ),
       ).pipe(Effect.mapError(mapKinInviteError));
-      return new BearerConnectionCredential({ token: accessToken });
+      return new BearerConnectionRegistration({
+        ...route,
+        credential: new BearerConnectionCredential({ token: accessToken }),
+      });
     }),
   };
 }
+
+type KinInviteTarget = NonNullable<ReturnType<typeof readTarget>>;
+export const isTarget = (target: object): target is KinInviteTarget => "redeem" in target;

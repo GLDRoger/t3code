@@ -36,7 +36,6 @@ import {
 } from "./catalog.ts";
 import * as ConnectionCredentialStore from "./credentialStore.ts";
 import { mapRemoteDpopEnvironmentError, mapRemoteEnvironmentError } from "./errors.ts";
-import { resolveKinInviteRegistration } from "../kin/kinInviteOnboarding.ts";
 import {
   BearerConnectionTarget,
   ConnectionBlockedError,
@@ -47,6 +46,7 @@ import * as Persistence from "../platform/persistence.ts";
 import * as EnvironmentRegistry from "./registry.ts";
 import { orchestrationProtocolCompatibilityError } from "./compatibility.ts";
 import { connectionRoutes, routeEntry, sshTargetKey } from "./routes.ts";
+import * as KinInvite from "../kin/kinInviteOnboarding.ts";
 
 export interface PairingConnectionInput {
   readonly pairingUrl?: string;
@@ -96,10 +96,10 @@ export class ConnectionOnboarding extends Context.Service<
 
 const resolvePairingTarget = Effect.fn("clientRuntime.connection.onboarding.resolvePairingTarget")(
   function* (input: PairingConnectionInput) {
+    const kinInvite = KinInvite.readTarget(input.pairingUrl);
+    if (kinInvite !== null) return kinInvite;
     return yield* Effect.try({
-      try: () =>
-        resolveKinInviteRegistration(input.pairingUrl) ??
-        Object.assign(resolveRemotePairingTarget(input), { redeemBearer: undefined }),
+      try: () => resolveRemotePairingTarget(input),
       catch: (cause) =>
         new ConnectionBlockedError({
           reason: "configuration",
@@ -154,17 +154,10 @@ export const preparePairingRegistration = Effect.fn(
       wsBaseUrl: target.wsBaseUrl,
     }),
   };
+  yield* KinInvite.refuseSavedEnvironment(input, descriptor.environmentId);
   // The registry checks again under its lease; this early check keeps a refused code unspent.
-  const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-  if (input.newEnvironmentOnly) {
-    const saved = (yield* SubscriptionRef.get(registry.entries)).get(descriptor.environmentId);
-    if (saved !== undefined) {
-      return yield* EnvironmentRegistry.environmentAlreadySavedError(
-        saved.target._tag === "PrimaryConnectionTarget",
-      );
-    }
-  }
   if (input.expectedEnvironmentId === undefined) {
+    const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
     yield* registry.assertKnownAddress({ ...route, profile: Option.some(route.profile) });
   }
   const compatibilityError = orchestrationProtocolCompatibilityError(descriptor);
@@ -172,12 +165,7 @@ export const preparePairingRegistration = Effect.fn(
   if (compatibilityError !== null && compatibilityError.serverUpdateRequired !== true) {
     return yield* compatibilityError;
   }
-  if (target.redeemBearer !== undefined) {
-    return new BearerConnectionRegistration({
-      ...route,
-      credential: yield* target.redeemBearer(presentation.metadata.label),
-    });
-  }
+  if (KinInvite.isTarget(target)) return yield* target.redeem(route, presentation.metadata.label);
   // A key-bound session renews itself, but only on a host that can renew it. The proof is made
   // before the one-time code is sent, so a device that cannot sign keeps the code for bearer.
   const signer = yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner);
@@ -232,12 +220,8 @@ const registerPairingConnection = Effect.fn(
   const registration = yield* preparePairingRegistration(input);
   const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
   const knownAddressOnly = input.expectedEnvironmentId === undefined;
-  if (
-    !(yield* registry.register(registration, {
-      knownAddressOnly,
-      newEnvironmentOnly: input.newEnvironmentOnly === true,
-    }))
-  ) {
+  const newEnvironmentOnly = input.newEnvironmentOnly === true;
+  if (!(yield* registry.register(registration, { knownAddressOnly, newEnvironmentOnly }))) {
     return registration.target.environmentId;
   }
   yield* registry.setCompatibility(registration.target.environmentId, null);
