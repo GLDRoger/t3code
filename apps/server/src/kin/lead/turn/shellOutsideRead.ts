@@ -342,9 +342,22 @@ function readFrom(
         (wrapper === "sudo" && /^-[lvVkK]$/.test(flag))
       )
         return;
-      if (wrapper === "env" && (flag === "-S" || flag === "--split-string") && nested > 0)
-        return scanShell(words[index], nested - 1, routedByEnv);
-      if (values.includes(flag)) index++;
+      const split =
+        wrapper === "env" && nested > 0
+          ? /^(?:-S(.*)|--split-string(?:=(.*))?)$/s.exec(flag)
+          : null;
+      if (split !== null) {
+        const script = split[1] || split[2] || words[index];
+        return scanShell(
+          script === undefined ? undefined : unquoteShellWord(script),
+          nested - 1,
+          routedByEnv,
+        );
+      }
+      const shortValue = /^-[^-]/.test(flag)
+        ? Array.from(flag.slice(1)).findIndex((letter) => values.includes(`-${letter}`))
+        : -1;
+      if (values.includes(flag) || (shortValue >= 0 && shortValue === flag.length - 2)) index++;
     }
     if (wrapper === "timeout") index++;
   }
@@ -352,9 +365,11 @@ function readFrom(
   if (command === undefined) return;
   const program = executable(command);
   const args = words.slice(index + 1);
+  if (nested > 0 && program === "eval") return scanShell(args.join(" "), nested - 1, routedByEnv);
   if (nested > 0 && isShellCommand(program)) {
     const flag = args.findIndex(isShellCommandFlag);
-    return flag < 0 ? undefined : scanShell(args[flag + 1], nested - 1, routedByEnv);
+    const script = args[flag + 1] === "--" ? args[flag + 2] : args[flag + 1];
+    return flag < 0 ? undefined : scanShell(script, nested - 1, routedByEnv);
   }
   if (program === "curl" || program === "wget")
     return fetchRead(program, args, routedByEnv, dynamicTargets);
