@@ -159,7 +159,7 @@ const hasDueToday = Effect.fn("KinPulse.checkInDueToday")(function* (
  * With nothing untold a slot can skip; Run now tells every open fact. `slot`,
  * the host day, keys the event; `day`, the company's, is what the fold and the evening go by.
  */
-export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
+const decideCheckIn = Effect.fn("KinPulse.decideCheckIn")(function* (input: {
   readonly orgId: KinOrgId;
   readonly agentId: KinAgentId;
   readonly scheduleId: KinMemoryItemId;
@@ -177,7 +177,6 @@ export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
   readonly outside: OutsideRead;
   readonly sumUp?: boolean;
 }) {
-  const queue = yield* KinEventQueue.KinEventQueue;
   const { orgId, at } = input;
   // Only open facts: one in hand or set aside is not news, and comes back as news when it ends.
   const read = yield* KinPulse.read({ orgId, at, viewer: { _tag: "owner" }, limit: 200 });
@@ -346,74 +345,85 @@ export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
     (input.scheduleId === MORNING &&
       day !== undefined &&
       (yield* weeklyDue(orgId, day, minute ?? at, { host: input.zone, company })));
-  const queued = yield* sql.withTransaction(
-    queue
-      .enqueue(
-        yield* decodeEvent({
-          _tag: "pulse",
-          orgId,
-          eventId,
-          agentId: input.agentId,
-          receivedAt: DateTime.formatIso(DateTime.makeUnsafe(at)),
-          dedupeKey,
-          provenance: { _tag: "system" },
-          factKeys: [],
-          checkIn: {
-            scheduleId: input.scheduleId,
-            title: input.title.slice(0, 200),
-            what: input.what.slice(0, 2000),
-            slot: slot.slice(0, 200),
-            ...(figures ? { figures: true } : {}),
-            ...(day === undefined ? {} : { day }),
+  const enqueue = Effect.fn("KinPulse.enqueueCheckIn")(function* () {
+    const queue = yield* KinEventQueue.KinEventQueue;
+    const queued = yield* sql.withTransaction(
+      queue
+        .enqueue(
+          yield* decodeEvent({
+            _tag: "pulse",
+            orgId,
+            eventId,
+            agentId: input.agentId,
+            receivedAt: DateTime.formatIso(DateTime.makeUnsafe(at)),
+            dedupeKey,
+            provenance: { _tag: "system" },
+            factKeys: [],
+            checkIn: {
+              scheduleId: input.scheduleId,
+              title: input.title.slice(0, 200),
+              what: input.what.slice(0, 2000),
+              slot: slot.slice(0, 200),
+              ...(figures ? { figures: true } : {}),
+              ...(day === undefined ? {} : { day }),
+            },
+            ...(sent.length === 0 ? {} : { outside: sent }),
+            ...(notListed > 0 ? { outsideNotListed: notListed } : {}),
+          }),
+          {
+            ...(notBefore === undefined ? {} : { notBefore }),
+            ...(day === undefined
+              ? {}
+              : {
+                  // From when it first comes due: its minute, or the end of the quiet hours it waits out.
+                  checkInPause: {
+                    until: (notBefore ?? at) + CONVERSATION_HOLD_CAP_MS,
+                    ...(input.scheduleId === EVENING ? { dayEndsAt: endOfDay(day, company) } : {}),
+                  },
+                }),
           },
-          ...(sent.length === 0 ? {} : { outside: sent }),
-          ...(notListed > 0 ? { outsideNotListed: notListed } : {}),
-        }),
-        {
-          ...(notBefore === undefined ? {} : { notBefore }),
-          ...(day === undefined
-            ? {}
-            : {
-                // From when it first comes due: its minute, or the end of the quiet hours it waits out.
-                checkInPause: {
-                  until: (notBefore ?? at) + CONVERSATION_HOLD_CAP_MS,
-                  ...(input.scheduleId === EVENING ? { dayEndsAt: endOfDay(day, company) } : {}),
-                },
-              }),
-        },
-      )
-      .pipe(
-        Effect.tap((result) =>
-          result.duplicate
-            ? Effect.void
-            : readSchedule(sql, orgId, input.scheduleId).pipe(
-                Effect.flatMap((schedule) =>
-                  itemSource(orgId, input.scheduleId, schedule?.sourceEvent),
-                ),
-                Effect.flatMap((source) => stampEvent(orgId, eventId, source)),
-                Effect.andThen(markTold({ ...told, eventId, facts: tell })),
-                Effect.andThen(reserveLeft({ ...told, eventId, holdIds: left })),
-                Effect.andThen(reserveDeclines({ ...declines, eventId })),
-                Effect.andThen(
-                  heldPast.length === 0
-                    ? Effect.void
-                    : sql`UPDATE kin_events SET state = 'expired' WHERE org_id = ${orgId}
+        )
+        .pipe(
+          Effect.tap((result) =>
+            result.duplicate
+              ? Effect.void
+              : readSchedule(sql, orgId, input.scheduleId).pipe(
+                  Effect.flatMap((schedule) =>
+                    itemSource(orgId, input.scheduleId, schedule?.sourceEvent),
+                  ),
+                  Effect.flatMap((source) => stampEvent(orgId, eventId, source)),
+                  Effect.andThen(markTold({ ...told, eventId, facts: tell })),
+                  Effect.andThen(reserveLeft({ ...told, eventId, holdIds: left })),
+                  Effect.andThen(reserveDeclines({ ...declines, eventId })),
+                  Effect.andThen(
+                    heldPast.length === 0
+                      ? Effect.void
+                      : sql`UPDATE kin_events SET state = 'expired' WHERE org_id = ${orgId}
                         AND event_id IN ${sql.in(heldPast.map((row) => row.eventId))}
                         AND state = 'queued'`,
+                  ),
                 ),
-              ),
+          ),
+          Effect.map((result) => (result.duplicate ? "duplicate" : "queued")),
+          Effect.catchTags({
+            KinEventQueueUnknownAgent: () => Effect.succeed("no_agent" as const),
+            KinEventQueueRetiredAgent: () => Effect.succeed("no_agent" as const),
+          }),
         ),
-        Effect.map((result) => (result.duplicate ? "duplicate" : "queued")),
-        Effect.catchTags({
-          KinEventQueueUnknownAgent: () => Effect.succeed("no_agent" as const),
-          KinEventQueueRetiredAgent: () => Effect.succeed("no_agent" as const),
-        }),
-      ),
-  );
-  return {
-    _tag: queued,
-    facts: tell.length,
-    outside: sent.length,
-    notBefore: notBefore ?? at,
-  } as const;
+    );
+    return {
+      _tag: queued,
+      facts: tell.length,
+      outside: sent.length,
+      notBefore: notBefore ?? at,
+    } as const;
+  });
+  return { _tag: "ready", enqueue } as const;
+});
+
+export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (
+  input: Parameters<typeof decideCheckIn>[0],
+) {
+  const decision = yield* decideCheckIn(input);
+  return decision._tag === "ready" ? yield* decision.enqueue() : decision;
 });
