@@ -1897,13 +1897,7 @@ export const ServerSettingsPatch = Schema.Struct({
     Schema.Array(Schema.Struct({ ...ModelFavorite.fields, favorite: Schema.Boolean })),
   ),
   setModelsHidden: Schema.optionalKey(
-    Schema.Array(
-      Schema.Struct({
-        ...ModelFavorite.fields,
-        hidden: Schema.Boolean,
-        refusedAt: KinSettings.refusedModelTimePatch,
-      }),
-    ),
+    Schema.Array(KinSettings.hiddenModelPatch(ModelFavorite.fields)),
   ),
   setProviderModelOrder: Schema.optionalKey(
     Schema.Struct({ provider: ProviderInstanceId, modelOrder: Schema.Array(TrimmedString) }),
