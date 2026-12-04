@@ -530,6 +530,21 @@ describe("KinPulse", () => {
       const next = (yield* read(at + DAY)).facts.filter((fact) => fact.key === company.key);
       assert.lengthOf(next, 1);
       assert.isEmpty(yield* untold({ ...told, at: at + DAY, facts: next }));
+
+      // "I've got it" holds for as long as the gap is shown, not the usual 3 days.
+      const handled = yield* KinPulse.handle({
+        orgId,
+        at,
+        viewer: { _tag: "owner" },
+        by: { _tag: "person", personId: owner },
+        factKey: company.key,
+        action: "got_it",
+      });
+      assert.strictEqual(DateTime.toEpochMillis(handled.handled!.until!), to + 7 * DAY);
+      const later = (yield* read(at + KinPulse.GOT_IT_MS)).facts.find(
+        (fact) => fact.key === company.key,
+      );
+      assert.isNotNull(later?.handled);
     }).pipe(Effect.provide(layer)),
   );
 

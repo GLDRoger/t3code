@@ -194,6 +194,7 @@ const withStored = (
   const {
     yours,
     quietForMs: _quietForMs,
+    endsAt: _endsAt,
     section: _section,
     overflow: _overflow,
     extraSection: _extraSection,
@@ -1222,7 +1223,10 @@ export const handle = Effect.fn("KinPulse.handle")(function* (input: {
   }
   const byKind = input.by._tag;
   const byId = input.by._tag === "agent" ? input.by.agentId : input.by.personId;
-  const until = input.action === "not_a_problem" ? null : (input.until ?? at + GOT_IT_MS);
+  const until =
+    input.action === "not_a_problem"
+      ? null
+      : (input.until ?? Math.max(at + GOT_IT_MS, raw.endsAt ?? 0));
   yield* sql.withTransaction(
     Effect.gen(function* () {
       yield* sql`INSERT INTO kin_pulse_facts (org_id, fact_key, sense, subject_record_id,

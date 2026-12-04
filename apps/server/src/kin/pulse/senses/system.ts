@@ -9,6 +9,8 @@ import { heldWork } from "../../lead/KinBudget.ts";
 import { DAY_MS } from "../thresholds.ts";
 import { agentOrOwner, iso, type SenseContext, type SensedFact } from "./shared.ts";
 
+const GAP_SHOWN_MS = 7 * DAY_MS;
+
 export const systemSenses = Effect.fn("KinPulse.systemSenses")(function* (ctx: SenseContext) {
   const sql = yield* SqlClient.SqlClient;
   const { orgId, at } = ctx;
@@ -103,7 +105,7 @@ export const systemSenses = Effect.fn("KinPulse.systemSenses")(function* (ctx: S
     JOIN kin_connections c ON c.org_id = a.org_id AND c.connection_id = a.connection_id
       AND c.removed_at IS NULL
     WHERE a.org_id = ${orgId} AND a.class = 'gap' AND a.settled_at IS NOT NULL
-      AND a.received_at IS NOT NULL AND a.noticed_at > ${at - 7 * DAY_MS} AND a.noticed_at <= ${at}
+      AND a.received_at IS NOT NULL AND a.noticed_at > ${at - GAP_SHOWN_MS} AND a.noticed_at <= ${at}
     ORDER BY a.noticed_at, a.arrival_id`,
   );
   for (const row of gaps) {
@@ -115,6 +117,7 @@ export const systemSenses = Effect.fn("KinPulse.systemSenses")(function* (ctx: S
       subject: { kind: "mailbox", key: mailbox, title: mailbox },
       scope: {},
       since: iso(row.to),
+      endsAt: row.to + GAP_SHOWN_MS,
       consequence: kinMailGapText(
         { from: row.from, to: row.to, catchUp: mailGapCatchUpOf(row) },
         { zone: ctx.zone, locale: KIN_TEXT_LOCALE },
