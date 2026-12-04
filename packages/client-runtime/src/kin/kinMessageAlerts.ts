@@ -38,6 +38,22 @@ export function kinAlertSettingsNotice(input: {
   return { status: null, problem: null, canAsk: true };
 }
 
+/**
+ * The one-time line on a web Kin page that asks the browser for banners: only where Settings
+ * would offer Allow alerts, only after a message came in where the person wasn't looking (so not
+ * on a new person's first screen), and never again once dismissed.
+ */
+export function kinAlertNoticeShows(input: {
+  readonly mode: ClientSettings["notificationMode"];
+  readonly permission: KinAlertPermission;
+  readonly desktop: boolean;
+  readonly heardMessage: boolean;
+  readonly dismissed: boolean;
+}): boolean {
+  if (input.desktop || input.dismissed || !input.heardMessage) return false;
+  return kinAlertSettingsNotice(input).canAsk;
+}
+
 export function kinDesktopNoticeShows(
   notice: Pick<KinDesktopNotice, "ring">,
   {

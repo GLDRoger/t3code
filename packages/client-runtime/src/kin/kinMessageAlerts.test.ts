@@ -4,6 +4,7 @@ import { describe, expect, it } from "vite-plus/test";
 import type { KinChatListRow } from "./kinChatListRows.ts";
 import {
   KIN_MESSAGE_ALERTS,
+  kinAlertNoticeShows,
   kinAlertSettingsNotice,
   kinArrivalNotices,
   kinDefaultNotificationMode,
@@ -158,5 +159,37 @@ describe("kinAlertSettingsNotice", () => {
         desktop: false,
       }),
     ).toEqual({ status: null, problem: KIN_MESSAGE_ALERTS.needsSecure, canAsk: false });
+  });
+});
+
+describe("kinAlertNoticeShows", () => {
+  it("offers banners on the web only where Settings would, after a message came in, until dismissed", () => {
+    const shows = (
+      permission: Parameters<typeof kinAlertNoticeShows>[0]["permission"],
+      mode: ClientSettings["notificationMode"],
+      more: { desktop?: boolean; heardMessage?: boolean; dismissed?: boolean } = {},
+    ) =>
+      kinAlertNoticeShows({
+        mode,
+        permission,
+        desktop: more.desktop ?? false,
+        heardMessage: more.heardMessage ?? true,
+        dismissed: more.dismissed ?? false,
+      });
+    const permissions = ["default", "granted", "denied", "insecure"] as const;
+    const modes = ["off", "sound", "notifications", "notifications-and-sound"] as const;
+    const table = permissions.map((permission) => [
+      permission,
+      ...modes.map((mode) => shows(permission, mode)),
+    ]);
+    expect(table).toEqual([
+      ["default", false, false, true, true],
+      ["granted", false, false, false, false],
+      ["denied", false, false, false, false],
+      ["insecure", false, false, false, false],
+    ]);
+    expect(shows("default", "notifications-and-sound", { desktop: true })).toBe(false);
+    expect(shows("default", "notifications-and-sound", { heardMessage: false })).toBe(false);
+    expect(shows("default", "notifications-and-sound", { dismissed: true })).toBe(false);
   });
 });

@@ -1,7 +1,9 @@
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import { kinChatListRows } from "@t3tools/client-runtime/kin/kinChatListRows";
 import { selectKinInboxView } from "@t3tools/client-runtime/kin/kinInboxModel";
 import {
   KIN_MESSAGE_ALERTS,
+  kinAlertNoticeShows,
   kinAlertSettingsNotice,
   kinArrivalNotices,
   kinArrivalText,
@@ -18,7 +20,10 @@ import { kinDirectory } from "@t3tools/client-runtime/kin/kinScreenState";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
-import { useMessages } from "gt-react";
+import * as Schema from "effect/Schema";
+import { Atom } from "effect/reactivity";
+import { msg, useMessages } from "gt-react";
+import { XIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { SettingsScopeProvider } from "../components/settings/SettingsScopeContext";
@@ -29,6 +34,7 @@ import {
 } from "../components/settings/useScopedSettings";
 import { Button } from "../components/ui/button";
 import { toastManager } from "../components/ui/toast";
+import { useLocalStorage } from "../hooks/useLocalStorage";
 import { useClientSettings } from "../hooks/useSettings";
 import {
   hasDesktopNotifications,
@@ -38,6 +44,7 @@ import {
   unlockNotificationAudio,
 } from "../threadNotifications";
 import { hasDesktopWindowChrome } from "./kinDesktopWindow";
+import { KinPageLine } from "./KinPageLine";
 import { KIN_PLACE_PATH, kinRecordPlace } from "./kinPlaces";
 import { KinSettingsChoice } from "./settings/KinSettingsControls";
 import {
@@ -209,6 +216,70 @@ function MessageAlerts() {
   );
 }
 
+const KIN_ALERT_NOTICE = {
+  line: msg("Get a banner when a message arrives while this tab is in the background."),
+  allow: msg("Allow alerts"),
+  dismiss: msg("Dismiss"),
+};
+
+// Not the retired `notification-permission-asked` key: that meant "the browser was asked".
+const ALERT_NOTICE_DISMISSED_KEY = "t3code:kin:alert-notice-dismissed";
+
+/** A message came in this session where the person wasn't looking; the notice waits for one. */
+const kinMessageHeardAtom = Atom.make(false).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("kin:message-heard"),
+);
+
+/**
+ * Once, on the web: asks the browser for banners with Settings' own Allow alerts request, while
+ * the alert setting wants them and the browser hasn't been asked. Settings stays the way back.
+ */
+export function KinAlertNotice() {
+  const m = useMessages();
+  const mode = useClientSettings((settings) => settings.notificationMode);
+  const permission = useNotificationPermission();
+  const heardMessage = useAtomValue(kinMessageHeardAtom);
+  const [dismissed, setDismissed] = useLocalStorage(
+    ALERT_NOTICE_DISMISSED_KEY,
+    false,
+    Schema.Boolean,
+  );
+  const [asking, setAsking] = useState(false);
+  if (
+    !kinAlertNoticeShows({
+      mode,
+      permission,
+      desktop: hasDesktopWindowChrome,
+      heardMessage,
+      dismissed,
+    })
+  )
+    return null;
+  const allow = async () => {
+    if (hasNotificationSound(mode)) unlockNotificationAudio();
+    setAsking(true);
+    await requestKinNotificationPermission();
+    setAsking(false);
+  };
+  return (
+    <KinPageLine>
+      {m(KIN_ALERT_NOTICE.line)}{" "}
+      <Button size="xs" variant="link" disabled={asking} onClick={() => void allow()}>
+        {m(KIN_ALERT_NOTICE.allow)}
+      </Button>{" "}
+      <Button
+        size="icon-micro"
+        variant="ghost"
+        aria-label={m(KIN_ALERT_NOTICE.dismiss)}
+        onClick={() => setDismissed(true)}
+      >
+        <XIcon aria-hidden />
+      </Button>
+    </KinPageLine>
+  );
+}
+
 export const lookingAtKin = () => document.visibilityState === "visible" && document.hasFocus();
 
 /** Where a notice opens, as the phone's tap on the same push does: the entry, the card, the chat. */
@@ -238,6 +309,7 @@ export function KinMessageAlerts() {
   const navigate = useNavigate();
   const onScreenChatId = useParams({ strict: false }).chatId ?? null;
   const seen = useRef<KinUnreadSeen | null>(null);
+  const setHeard = useAtomSet(kinMessageHeardAtom);
   const environmentId = state._tag === "ready" ? state.environmentId : null;
   const rows =
     state._tag === "ready"
@@ -265,6 +337,7 @@ export function KinMessageAlerts() {
       looking: lookingAtKin(),
       onScreenChatId,
     });
+    if (system.length > 0 || inApp.length > 0) setHeard(true);
     const open = (row: (typeof arrivals)[number]) =>
       void openDestination(
         navigate,
@@ -306,6 +379,6 @@ export function KinMessageAlerts() {
       };
     }
     // Runs again on every inbox change; `seen` makes a repeat look at the same counts a no-op.
-  }, [rows, mode, environmentId, navigate, onScreenChatId]);
+  }, [rows, mode, environmentId, navigate, onScreenChatId, setHeard]);
   return null;
 }
