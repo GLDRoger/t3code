@@ -79,6 +79,7 @@ const FinishInput = Schema.Struct({
   orgId: KinOrgId,
   wakeupId: KinWakeupId,
   status: Schema.Literals(["completed", "failed", "interrupted", "timed_out"]),
+  ending: Schema.optional(Schema.Literal("skipped")),
   /**
    * A failure whose cause the server knows and is waiting out (`KinHostCare`): a start that showed
    * nothing goes back to the queue until then without spending an attempt, so nothing is lost.
@@ -1122,8 +1123,11 @@ const make = Effect.gen(function* () {
             WHERE w.org_id = ${input.orgId} AND w.wakeup_id = ${input.wakeupId} AND w.status = 'running'
               AND ${sql.literal(DID_VISIBLE_WORK)}
             ORDER BY w.wakeup_id LIMIT 1`;
+          const skipped = input.status === "completed" && input.ending === "skipped";
           const closed =
-            yield* sql`UPDATE kin_wakeups SET status = ${input.status}, ended_at = ${now}
+            yield* sql`UPDATE kin_wakeups SET status = ${input.status}, ended_at = ${now}${
+              skipped ? sql`, ending = 'skipped', settled_at = ${now}` : sql``
+            }
           WHERE org_id = ${input.orgId} AND wakeup_id = ${input.wakeupId} AND status = 'running'
           RETURNING wakeup_id`;
           if (closed.length === 0) return none;
