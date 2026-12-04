@@ -96,3 +96,22 @@ export const caseState = (
   const lostOne = margin !== undefined && passed < states.length;
   return lostOne || states.includes("margin") ? "margin" : "pass";
 };
+
+export const rowState = (row: {
+  readonly pass: boolean;
+  readonly withinMargin?: boolean | undefined;
+}) => (row.withinMargin === true ? "margin" : row.pass ? "pass" : "fail");
+/** A case's state from its finished samples. */
+export const rowsState = (
+  rows: ReadonlyArray<{
+    readonly pass: boolean;
+    readonly withinMargin?: boolean | undefined;
+    readonly error?: string | undefined;
+  }>,
+  margin: CaseMargin | undefined,
+) => caseState(rows.filter((row) => row.error === undefined).map(rowState), margin);
+export const STATE_LABEL: Record<State, string> = {
+  pass: "pass",
+  margin: "pass within margin",
+  fail: "FAIL",
+};
