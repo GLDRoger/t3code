@@ -123,14 +123,29 @@ const asked = (answer: Effect.Effect<Answer>) => answer;
 const layer = (prefix: string) =>
   ServerConfig.layerTest(process.cwd(), { prefix }).pipe(Layer.provideMerge(NodeServices.layer));
 
-it.effect.each([false, true])(
+it.effect.each([false, true, "defect"] as const)(
   "starts a shell seat only when GitHub's guard was installed (write fails: %s)",
   (writeFails) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const { stateDir } = yield* ServerConfig.ServerConfig;
       const guard = `${stateDir}/kin/gh-sign/gh`;
-      if (writeFails) yield* fs.makeDirectory(guard, { recursive: true });
+      if (writeFails === true) yield* fs.makeDirectory(guard, { recursive: true });
+      const guardFs =
+        writeFails === "defect"
+          ? {
+              ...fs,
+              writeFileString: (...args: Parameters<typeof fs.writeFileString>) =>
+                args[0] === guard
+                  ? Effect.die(new Error("fixture guard writer crashed"))
+                  : fs.writeFileString(...args),
+            }
+          : fs;
+      const install = Layer.mergeAll(
+        kin(() => undefined),
+        ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true })),
+        Layer.succeed(FileSystem.FileSystem, guardFs),
+      );
       const plan = yield* Effect.gen(function* () {
         const sessions = yield* KinSessions;
         const inputs = { driver: "codex", path: "/usr/bin", toolLookup: true };
@@ -147,18 +162,7 @@ it.effect.each([false, true])(
             cwd: `${stateDir}/kin/memory`,
           })
           .pipe(Effect.result);
-      }).pipe(
-        Effect.provide(
-          KinSessions.layer.pipe(
-            Layer.provide(
-              Layer.merge(
-                kin(() => undefined),
-                ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true })),
-              ),
-            ),
-          ),
-        ),
-      );
+      }).pipe(Effect.provide(KinSessions.layer.pipe(Layer.provide(install))));
       if (writeFails) {
         assert.isTrue(Result.isFailure(plan), "an unguarded shell seat must not start");
         if (Result.isFailure(plan)) assert.match(String(plan.failure), /GitHub command guard/);
@@ -190,14 +194,7 @@ it.effect.each([false, true])(
                   open: () => Effect.die("an unguarded query must not open"),
                 }),
               )
-              .pipe(
-                Layer.provide(
-                  Layer.merge(
-                    kin(() => undefined),
-                    ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true })),
-                  ),
-                ),
-              ),
+              .pipe(Layer.provide(install)),
           ),
         );
         assert.match(failure.message, /GitHub command guard could not be installed/);

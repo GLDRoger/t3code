@@ -257,7 +257,10 @@ export class KinSessions extends Context.Service<
         }
       });
       const guard = Option.isSome(policy)
-        ? yield* installGuard(policy.value).pipe(Effect.result)
+        ? yield* installGuard(policy.value).pipe(
+            Effect.result,
+            Effect.catchDefect((cause) => Effect.succeed(Result.fail(cause))),
+          )
         : Result.succeed(undefined);
       const shellOf = Effect.fn("KinSessions.shell")(function* (
         sessions: KinAgentSessionPolicy["Service"],
