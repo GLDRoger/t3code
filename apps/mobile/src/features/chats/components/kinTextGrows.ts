@@ -13,6 +13,5 @@ export function kinLines(lines: number, grows: boolean): number | undefined {
   return grows ? undefined : lines;
 }
 
-/** Above the default text size, one line per word: a word wider than its line shrinks to fit. */
 export const kinWholeWords = (text: string, grows: boolean) =>
   grows ? { numberOfLines: text.trim().split(/\s+/).length, adjustsFontSizeToFit: true } : {};
