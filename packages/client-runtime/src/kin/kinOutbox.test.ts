@@ -431,6 +431,26 @@ describe("kinOutbox", () => {
     expect(full()).toBe(false);
   });
 
+  it("says whether a queued message is on disk, so a box keeps words this device never kept", async () => {
+    const disk = makeStorage();
+    let full = true;
+    const failing = {
+      ...disk,
+      storage: {
+        ...disk.storage,
+        save: (next: string) =>
+          full ? Promise.reject(new Error("disk full")) : disk.storage.save(next),
+      },
+    };
+    const { outbox } = setup(makeHost(), failing, undefined, { warn: () => undefined });
+    const send = (body: string) => outbox.enqueue({ environmentId: ENV, chatId: CHAT, body });
+    expect(await send("Rent for March")).toMatchObject({ _tag: "queued", saved: false });
+    expect(disk.saved()).toEqual([]);
+    full = false;
+    expect(await send("Rent for April")).toMatchObject({ _tag: "queued", saved: true });
+    expect(disk.saved().map((entry: { body: string }) => entry.body)).toContain("Rent for April");
+  });
+
   it("forgets acked entries the stream holds, and a removed environment's entries", async () => {
     const { host, disk, outbox, chat } = setup();
     host.setOnline(true);

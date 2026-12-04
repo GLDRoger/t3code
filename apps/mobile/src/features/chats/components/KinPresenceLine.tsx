@@ -18,7 +18,7 @@ import { KinAvatar } from "./KinAvatar";
 import { kinAgentFaceState, kinLiveFaces } from "@t3tools/client-runtime/kin/kinFaces";
 import { useKinDoneFaces, useKinLineSlots } from "@t3tools/client-runtime/kin/react/kinFaceHooks";
 import { kinAgentAvatar } from "@t3tools/client-runtime/kin/kinScreenState";
-import { formatWorkingTimer } from "@t3tools/client-runtime/clock";
+import { formatWorkingTimer } from "@t3tools/client-runtime/kin/kinWorkingTimer";
 import { useMessages } from "gt-react-native";
 import { useVisibleSecondClock } from "../../threads/use-visible-second-clock";
 import type { EnvironmentId, KinMessage, KinPresence } from "@t3tools/contracts";
