@@ -15,7 +15,12 @@ import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import * as KinPersistence from "../persistence/KinPersistence.ts";
 import * as KinTriggerInbox from "./KinTriggerInbox.ts";
 import * as KinSchedules from "./kinSchedules.ts";
-import { matchesNativeInbox, matchesNativeTask, nativeFire } from "./nativeFire.ts";
+import {
+  lastNativeTapAt,
+  matchesNativeInbox,
+  matchesNativeTask,
+  nativeFire,
+} from "./nativeFire.ts";
 import { KIN_SCHEDULE_TASK_PREFIX, KIN_TASK_PREFIX } from "./taskIds.ts";
 
 export class KinTriggerSinkRefused extends Schema.TaggedError<KinTriggerSinkRefused>()(
@@ -167,7 +172,20 @@ const make = Effect.gen(function* () {
     const projection = yield* threads.getThreadProjection(schedule.inboxThreadId);
     if (!matchesNativeInbox(task, projection.thread)) return yield* refuse(taskId, "not_kin_shape");
     const now = yield* Clock.currentTimeMillis;
-    yield* inbox.put(yield* nativeFire(schedule, `${run[1]}:${run[2]}`, Number(run[1]), now), now);
+    const startedAt = Number(run[1]);
+    const slot = task.nextRunAt === null ? NaN : Date.parse(task.nextRunAt);
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        // Main's manual dispatch moved past due slots, but left a future fixed-time slot alone.
+        if (
+          run[2] === "scheduled" &&
+          slot <= startedAt &&
+          (yield* lastNativeTapAt(sql, schedule, slot, startedAt)) !== null
+        )
+          return;
+        yield* inbox.put(yield* nativeFire(schedule, `${run[1]}:${run[2]}`, startedAt, now), now);
+      }),
+    );
     return { threadId: schedule.inboxThreadId, projection, resumed: false };
   });
 

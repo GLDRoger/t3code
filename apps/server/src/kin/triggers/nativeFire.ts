@@ -1,5 +1,7 @@
 import { KinTriggerFireId, KinTriggerFired } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import type * as SqlClient from "effect/sql/SqlClient";
 
 import { iso } from "../dayText.ts";
 import { leadProjectId } from "../lead/leadProject.ts";
@@ -37,3 +39,26 @@ export const nativeFire = (
       subject: { type: "scheduled_task", itemId: schedule.scheduleId },
     },
   });
+
+export const nativeTapRange = (
+  sql: SqlClient.SqlClient,
+  row: Pick<KinSchedule, "orgId" | "scheduleId" | "taskId">,
+) => {
+  const prefix = `ns:${row.taskId}:tap`;
+  return sql`org_id = ${row.orgId}
+    AND fire_id >= ${`${prefix}:`} AND fire_id < ${`${prefix};`}
+    AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.payload.triggerId') END = ${`native:${row.scheduleId}`}`;
+};
+
+export const lastNativeTapAt = Effect.fn("KinSchedules.lastNativeTapAt")(function* (
+  sql: SqlClient.SqlClient,
+  row: Parameters<typeof nativeTapRange>[1],
+  from: number,
+  through: number,
+) {
+  const [tap] = yield* sql<{
+    at: number | null;
+  }>`SELECT max(received_at) AS at FROM kin_trigger_inbox
+    WHERE ${nativeTapRange(sql, row)} AND received_at BETWEEN ${from} AND ${through}`;
+  return tap?.at ?? null;
+});

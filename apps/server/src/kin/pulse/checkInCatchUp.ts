@@ -8,6 +8,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { staleness } from "../handler/stale.ts";
 import { recordSkips, slotsBetween, type SkipReason } from "../host/offlineSkips.ts";
 import * as KinSchedules from "../triggers/kinSchedules.ts";
+import { lastNativeTapAt } from "../triggers/nativeFire.ts";
 import { ownerZone } from "../work/recordRows.ts";
 import { inHoursAt } from "./nudge.ts";
 import { scheduleState } from "../triggers/scheduleLive.ts";
@@ -71,7 +72,6 @@ const recordPassed = Effect.fn("KinPulse.recordPassedSlots")(function* (
   const slots = slotsBetween(
     { type: "fixed_time", timeOfDay: task.timeOfDay, weekdays: [...task.weekdays] },
     at.zone,
-    // A Run now press is neither a native occurrence nor a schedule edit.
     Math.max(task.lastRunAt ?? 0, row.since),
     Math.min(task.nextRunAt, at.now + 1),
   );
@@ -146,12 +146,16 @@ export const missedCheckIns = Effect.fn("KinPulse.missedCheckIns")(function* (
   const owners = yield* ownerZone(orgId);
   const fires: Array<KinTriggerFired> = [];
   for (const row of rows) {
-    if (row.timeOfDay === null) continue;
+    if (row.timeOfDay === null || row.nextRunAt === null) continue;
+    const nextRunAt = Date.parse(row.nextRunAt);
+    if (nextRunAt <= now) continue;
+    const nativeLastRun = row.lastRunAt === null ? null : Date.parse(row.lastRunAt);
+    const tapAt = yield* lastNativeTapAt(sql, { ...row, orgId }, nativeLastRun ?? 0, now);
     const task = {
       timeOfDay: row.timeOfDay,
       weekdays: row.weekdays === null ? [] : Option.getOrElse(decodeDays(row.weekdays), () => []),
-      nextRunAt: row.nextRunAt === null ? null : Date.parse(row.nextRunAt),
-      lastRunAt: row.lastRunAt === null ? null : Date.parse(row.lastRunAt),
+      nextRunAt,
+      lastRunAt: tapAt ?? nativeLastRun,
     };
     const opens = row.checkIn === 1 ? missedSlot(task, now, zone) : undefined;
     const firing = opens !== undefined && inHoursAt(row, owners, now);

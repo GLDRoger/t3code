@@ -15,23 +15,20 @@ import { notice, scheduledTaskWidgetId } from "../handler/kinds/task.ts";
 import { makeCardWriter } from "../lead/LeadDelivery.ts";
 import * as KinTriggerInbox from "./KinTriggerInbox.ts";
 import { type KinSchedule, readNativeTask, readSchedule } from "./kinSchedules.ts";
-import { matchesNativeInbox, matchesNativeTask, nativeFire } from "./nativeFire.ts";
+import { matchesNativeInbox, matchesNativeTask, nativeFire, nativeTapRange } from "./nativeFire.ts";
 
 import { KIN_SCHEDULE_TASK_PREFIX } from "./taskIds.ts";
 
 const refused = "Avalon Flow couldn't start it now. Ask your agent in the chat.";
 const decodeCard = Schema.decodeUnknownOption(KinScheduledTaskCard);
-const tapPrefix = (taskId: string) => `ns:${taskId}:tap`;
 
 export const nativeTapPending = Effect.fn("KinSchedules.nativeTapPending")(function* (
   sql: SqlClient.SqlClient,
   row: KinSchedule,
 ) {
   if (row.runNowAt !== null) return true;
-  const prefix = tapPrefix(row.taskId);
   const [pending] = yield* sql`SELECT 1 FROM kin_trigger_inbox
-    WHERE org_id = ${row.orgId} AND consumed_at IS NULL
-      AND fire_id >= ${`${prefix}:`} AND fire_id < ${`${prefix};`}
+    WHERE ${nativeTapRange(sql, row)} AND consumed_at IS NULL
     ORDER BY fire_id LIMIT 1`.pipe(NodeSqliteClient.readOnly);
   return pending !== undefined;
 });
