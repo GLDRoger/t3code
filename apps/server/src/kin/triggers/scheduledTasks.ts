@@ -319,7 +319,7 @@ const make = Effect.gen(function* () {
     }
   });
 
-  const reconcile = Effect.fn("KinScheduledTasks.reconcile")(
+  const reconcile = Effect.fn("KinScheduledTasks.drain")(
     function* (orgId: KinOrgId) {
       // A feed the owner confirmed on a numbers card gets its schedule here, once.
       yield* makeFeeds(orgId, schedules).pipe(

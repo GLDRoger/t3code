@@ -71,14 +71,15 @@ export const makeNativeTask = Effect.fn("KinHandler.makeNativeTask")(function* (
   const deliveries = yield* LeadDelivery.KinLeadDelivery;
   const cards = yield* LeadDelivery.makeCardWriter;
   const prepareCheckIn = yield* makeCheckIn();
-  const postNotice = (...args: Parameters<typeof notice>) =>
-    notice(...args).pipe(Effect.provideService(Repository.KinChatRepository, repo));
+  const postNotice = Effect.fn("KinScheduledTasks.notice")((...args: Parameters<typeof notice>) =>
+    notice(...args).pipe(Effect.provideService(Repository.KinChatRepository, repo)),
+  );
   /**
    * One run of a native schedule. Its row says which lead, chat and audience; the task's prompt
    * is acted on only while it hashes to what the owner set up. An edited one is put to the lead
    * once, in the owner's chat, to ask; later runs skip until the owner confirms it.
    */
-  const prepare = Effect.fn("KinHandler.prepareNativeTask")(function* (
+  const prepare = Effect.fn("KinScheduledTasks.runNative")(function* (
     fire: KinTriggerFired,
     now: number,
   ) {
@@ -169,7 +170,7 @@ export const makeNativeTask = Effect.fn("KinHandler.makeNativeTask")(function* (
       const settleCard = (lastRun: KinScheduledTaskCard["lastRun"]) =>
         Option.isSome(widget) ? cards.update(widget.value, { ...base, lastRun }, now) : Effect.void;
       const title = task.title;
-      const skip = Effect.fn("KinHandler.skipNativeTask")(function* (why: string) {
+      const skip = Effect.fn("KinScheduledTasks.skipNative")(function* (why: string) {
         yield* settleCard({ at, status: "skipped", note: why });
         const chatId =
           row.checkIn === 1
