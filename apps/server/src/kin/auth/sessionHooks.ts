@@ -11,7 +11,7 @@ import { allowsGeneralSession, allowsSessionToken } from "../tasksKey/audience.t
 
 // Keep the store's connected-socket check and its clock sample before the strict cutoff.
 const activeSessionLookup =
-  (load: (sessionId: AuthSessionId) => Effect.Effect<Option.Option<AuthClientSession>, unknown>) =>
+  <E>(load: (sessionId: AuthSessionId) => Effect.Effect<Option.Option<AuthClientSession>, E>) =>
   (sessionId: AuthSessionId) =>
     Effect.all([load(sessionId), DateTime.now]).pipe(
       Effect.map(([found, now]) =>
