@@ -1,5 +1,6 @@
 import type { EnvironmentId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Option from "effect/Option";
 import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 
 import type { EnvironmentPresentation } from "../connection/presentation.ts";
@@ -27,18 +28,16 @@ export function createKinOutboxDelivery<R, ER>(platform: {
   readonly isForeground: () => boolean;
 }) {
   const { registry, kinClient, presentationsAtom } = platform;
-  // The directory query drops the last person's answer when the host is paired as someone else.
-  const sessionOrgsAtom = (environmentId: EnvironmentId) =>
-    kinClient.orgs({ environmentId, input: {} });
+  const identityFor = (get: AtomRegistry.AtomRegistry["get"], environmentId: EnvironmentId) =>
+    kinOutboxIdentity(
+      AsyncResult.getOrElse(get(kinClient.orgs({ environmentId, input: {} })), () => null),
+    );
 
   const kinOutbox = createKinOutbox({
     registry,
     storage: platform.storage,
     makeId: platform.makeId,
-    identity: (environmentId) =>
-      kinOutboxIdentity(
-        AsyncResult.getOrElse(registry.get(sessionOrgsAtom(environmentId)), () => null),
-      ),
+    identity: (environmentId) => identityFor((atom) => registry.get(atom), environmentId),
     send: async (record) => {
       const result = await runKinCommand(registry, kinClient.send, {
         environmentId: record.environmentId,
@@ -57,32 +56,33 @@ export function createKinOutboxDelivery<R, ER>(platform: {
     },
   });
 
-  const connectedEnvironments = (): ReadonlySet<EnvironmentId> => {
+  const connectedEnvironments = Atom.make((get) => {
     const connected = new Set<EnvironmentId>();
-    for (const [environmentId, presentation] of registry.get(presentationsAtom)) {
+    for (const [environmentId, presentation] of get(presentationsAtom)) {
       if (presentation.connection.phase === "connected") connected.add(environmentId);
     }
     return connected;
-  };
+  });
 
-  // One key per connected environment and session, so a reconnect reads as new even when the
-  // presentation never leaves "connected"; with who the session is while a send waits on that.
-  const connectedSessionsAtom = Atom.make((get): string => {
-    const keys: string[] = [];
-    for (const [environmentId, presentation] of get(presentationsAtom)) {
-      if (presentation.connection.phase !== "connected") continue;
+  // One key per connected environment and session (a reconnect is new even if the presentation
+  // stayed connected). While nothing waits the last key stays, so a send in flight is not new.
+  const connectedSessionsAtom = Atom.make((get) => {
+    const sessions = new Map<string, string>();
+    const previous = Option.getOrUndefined(get.self<typeof sessions>());
+    for (const environmentId of get(connectedEnvironments)) {
       const generation = get(environmentSessionGenerationAtom(platform.runtime, environmentId));
-      const identity = get(kinOutbox.waitingAtom(environmentId))
-        ? kinOutboxIdentity(AsyncResult.getOrElse(get(sessionOrgsAtom(environmentId)), () => null))
-        : undefined;
-      keys.push(`${environmentId}\u0000${generation}\u0000${JSON.stringify(identity ?? "")}`);
+      const session = `${environmentId}\u0000${generation}\u0000`;
+      const key = get(kinOutbox.waitingAtom(environmentId))
+        ? `${session}${JSON.stringify(identityFor(get, environmentId) ?? "")}`
+        : (previous?.get(session) ?? `${session}""`);
+      sessions.set(session, key);
     }
-    return keys.join("\n");
+    return sessions;
   }).pipe(Atom.withLabel("kin:outbox:sessions"));
 
   const retry = createKinOutboxRetry({
     isForeground: platform.isForeground,
-    deliver: () => kinOutbox.deliverConnected(connectedEnvironments),
+    deliver: () => kinOutbox.deliverConnected(() => registry.get(connectedEnvironments)),
   });
 
   return {
@@ -92,7 +92,7 @@ export function createKinOutboxDelivery<R, ER>(platform: {
     followSessions: () =>
       registry.subscribe(
         connectedSessionsAtom,
-        (keys) => void retry.sessionsChanged(new Set(keys === "" ? [] : keys.split("\n"))),
+        (sessions) => void retry.sessionsChanged(new Set(sessions.values())),
         { immediate: true },
       ),
   };

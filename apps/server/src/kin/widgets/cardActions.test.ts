@@ -22,8 +22,8 @@ import * as Clock from "effect/Clock";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Stream from "effect/Stream";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -35,7 +35,6 @@ import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
-import { KinChatHub } from "../chat/KinChatHub.ts";
 import { KinChatService } from "../chat/KinChatService.ts";
 import { KinConnections, NOT_CHECKED } from "../connections/ConnectionsService.ts";
 import { fileStore, makeFakeMail } from "../connections/FakeMail.ts";
@@ -378,13 +377,24 @@ it.effect("quiet run cards keep going or let only an asker or owner stop that wa
         });
       const stop = Context.get(kin.services, KinStop);
       const queue = Context.get(kin.services, KinEventQueue.KinEventQueue);
+      const interrupted = yield* Deferred.make<void>();
+      const ownerInterrupted = yield* Deferred.make<void>();
       yield* stop.attach({
         pause: () => Effect.void,
         resume: () => Effect.void,
-        interrupt: (orgId, wakeupId, afterInterrupt) =>
+        interrupt: (orgId, wakeupId, personId) =>
           queue
             .finish({ orgId, wakeupId, status: "interrupted" })
-            .pipe(Effect.orDie, Effect.andThen(afterInterrupt ?? Effect.void), Effect.as(true)),
+            .pipe(
+              Effect.orDie,
+              Effect.andThen(
+                Deferred.succeed(
+                  personId === owner.personId ? ownerInterrupted : interrupted,
+                  undefined,
+                ),
+              ),
+              Effect.as("requested" as const),
+            ),
       });
       const wakeup = yield* kin.turn("finance", chatId, "An invented request", dev);
       const post = Effect.fn("test.quietCard")(function* (wakeupId: string, ask: 1 | 2) {
@@ -433,14 +443,8 @@ it.effect("quiet run cards keep going or let only an asker or owner stop that wa
       });
       assert.isNull((yield* kin.widget(decision)).closedAt);
       assert.deepStrictEqual(yield* readStatus(wakeup), [{ status: "running" }]);
-      const events = yield* Context.get(kin.services, KinChatHub).subscribeAll;
       yield* kin.tap(dev, decision, "option-2", "asker-stop");
-      const stopped = yield* events.pipe(
-        Stream.filter((event) => event.type === "message.posted"),
-        Stream.filter((event) => event.message.messageId === `kin-stopped:${wakeup}`),
-        Stream.runHead,
-      );
-      assert.strictEqual(Option.getOrThrow(stopped).message.body, "Dev Malhotra stopped Finance.");
+      yield* Deferred.await(interrupted);
       assert.strictEqual(card(yield* kin.widget(decision)).outcome?.title, "Stopped");
       assert.deepStrictEqual(yield* readStatus(wakeup), [{ status: "interrupted" }]);
 
@@ -465,11 +469,7 @@ it.effect("quiet run cards keep going or let only an asker or owner stop that wa
       assert.deepStrictEqual(yield* readStatus(ownerWakeup), [{ status: "running" }]);
       const ownerStop = yield* post(ownerWakeup, 2);
       yield* kin.tap(owner, ownerStop, "option-2", "owner-stop");
-      yield* events.pipe(
-        Stream.filter((event) => event.type === "message.posted"),
-        Stream.filter((event) => event.message.messageId === `kin-stopped:${ownerWakeup}`),
-        Stream.runHead,
-      );
+      yield* Deferred.await(ownerInterrupted);
       assert.strictEqual(card(yield* kin.widget(ownerStop)).outcome?.title, "Stopped");
       assert.deepStrictEqual(yield* readStatus(ownerWakeup), [{ status: "interrupted" }]);
       assert.deepStrictEqual(decisions, []);
