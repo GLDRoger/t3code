@@ -14,7 +14,9 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Chat from "../chat/KinChatRepository.ts";
-import { authorityLayer } from "../chat/WakeupAuthority.testkit.ts";
+import { authorityLayerWithDatabase } from "../chat/WakeupAuthority.testkit.ts";
+import * as KinPersistence from "../persistence/KinPersistence.ts";
+import { makeMigratedSqliteLayer } from "../persistence/migratedSqlite.testkit.ts";
 import * as Memory from "../memory/Memory.ts";
 import { buildIndex } from "../memory/buildIndex.ts";
 import { encodeDefinition, PRESETS } from "../work/registers.ts";
@@ -188,8 +190,6 @@ export const notes = [
     sensitive: true,
   }),
 ];
-export const database = authorityLayer;
-export const repository = Chat.layer.pipe(Layer.provide(database));
 export const memory = Layer.succeed(
   Memory.Memory,
   Memory.Memory.of({
@@ -250,11 +250,18 @@ export const memory = Layer.succeed(
 );
 export const teamMemory = (env: Record<string, string>) =>
   ConfigProvider.layer(ConfigProvider.fromUnknown(env));
-export const layer = KinLeadPrompt.layer.pipe(
-  Layer.provideMerge(Layer.merge(repository, memory)),
-  Layer.provideMerge(database),
-  Layer.merge(teamMemory({ KIN_TEAM_MEMORY: "on" })),
-);
+export function makePromptFixture() {
+  const database = authorityLayerWithDatabase(
+    KinPersistence.layer.pipe(Layer.provideMerge(makeMigratedSqliteLayer())),
+  );
+  const repository = Chat.layer.pipe(Layer.provide(database));
+  const layer = KinLeadPrompt.layer.pipe(
+    Layer.provideMerge(Layer.merge(repository, memory)),
+    Layer.provideMerge(database),
+    Layer.merge(teamMemory({ KIN_TEAM_MEMORY: "on" })),
+  );
+  return { database, repository, layer };
+}
 export const seed = Effect.gen(function* () {
   const repo = yield* Chat.KinChatRepository;
   yield* repo.insertOrg({ orgId, name: "Invented team", createdAt: timestamp });

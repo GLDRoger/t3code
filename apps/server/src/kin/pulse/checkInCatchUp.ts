@@ -5,14 +5,16 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { staleness } from "../handler/stale.ts";
 import { recordSkips, slotsBetween, type SkipReason } from "../host/offlineSkips.ts";
 import * as KinSchedules from "../triggers/kinSchedules.ts";
+import { lastNativeTapAt } from "../triggers/nativeFire.ts";
 import { ownerZone } from "../work/recordRows.ts";
 import { inHoursAt } from "./nudge.ts";
 import { scheduleState } from "../triggers/scheduleLive.ts";
 
 /** A check-in the host slept through is still worth having this long after its window opened. */
-const CATCH_UP_MS = 3 * 60 * 60_000;
+const CATCH_UP_MS = staleness.missedCheckIn.windowMs;
 
 const decodeFire = Schema.decodeEffect(KinTriggerFired);
 const decodeDays = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(Schema.Number)));
@@ -121,8 +123,8 @@ export const missedCheckIns = Effect.fn("KinPulse.missedCheckIns")(function* (
 ) {
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<{
-    taskId: string;
-    scheduleId: string;
+    taskId: KinSchedules.KinSchedule["taskId"];
+    scheduleId: KinSchedules.KinSchedule["scheduleId"];
     timeOfDay: string | null;
     weekdays: string | null;
     nextRunAt: string | null;
@@ -144,12 +146,16 @@ export const missedCheckIns = Effect.fn("KinPulse.missedCheckIns")(function* (
   const owners = yield* ownerZone(orgId);
   const fires: Array<KinTriggerFired> = [];
   for (const row of rows) {
-    if (row.timeOfDay === null) continue;
+    if (row.timeOfDay === null || row.nextRunAt === null) continue;
+    const nextRunAt = Date.parse(row.nextRunAt);
+    if (nextRunAt <= now) continue;
+    const nativeLastRun = row.lastRunAt === null ? null : Date.parse(row.lastRunAt);
+    const tapAt = yield* lastNativeTapAt(sql, { ...row, orgId }, nativeLastRun ?? 0, now);
     const task = {
       timeOfDay: row.timeOfDay,
       weekdays: row.weekdays === null ? [] : Option.getOrElse(decodeDays(row.weekdays), () => []),
-      nextRunAt: row.nextRunAt === null ? null : Date.parse(row.nextRunAt),
-      lastRunAt: row.lastRunAt === null ? null : Date.parse(row.lastRunAt),
+      nextRunAt,
+      lastRunAt: tapAt ?? nativeLastRun,
     };
     const opens = row.checkIn === 1 ? missedSlot(task, now, zone) : undefined;
     const firing = opens !== undefined && inHoursAt(row, owners, now);

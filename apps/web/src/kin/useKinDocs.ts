@@ -26,6 +26,7 @@ import { kinSchedule, useKinPagedList, type KinWorkTarget } from "./useKinWork";
 import { runKinCommand } from "@t3tools/client-runtime/kin/kinRunCommand";
 
 export const {
+  useKinDocLabelAction,
   useKinDocsLive,
   useKinDocsList,
   useKinDocsUnder,

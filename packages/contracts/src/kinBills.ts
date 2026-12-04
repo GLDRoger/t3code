@@ -64,7 +64,7 @@ export const KinBillRead = Schema.Struct({
   date: Schema.optional(KinDay),
   /** The printed figures as plain numbers (`1200.50`), never converted, in `currency`. */
   amount: Schema.optional(Label),
-  currency: Schema.optional(Schema.String.check(Schema.isPattern(/^[A-Z]{3}$/))),
+  currency: Schema.optional(KinCurrency),
   /** The printed currency symbol or word, when the bill did not print a code. */
   currencyMark: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(8))),
   /** Set by Kin only when the bill did not print its currency. */

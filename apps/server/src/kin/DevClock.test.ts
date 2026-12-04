@@ -17,6 +17,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { ServerConfig } from "../config.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as DevClock from "./DevClock.ts";
+import { withFixtureClock } from "./fixtureClock.testkit.ts";
 import * as KinPersistence from "./persistence/KinPersistence.ts";
 import { personHoldNow } from "./triggers/quietHold.ts";
 import * as KinTriggerInbox from "./triggers/KinTriggerInbox.ts";
@@ -29,6 +30,7 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 const HOUR = 3_600_000;
 // Friday 20 November 2026, 21:00 UTC.
 const EVENING = Date.UTC(2026, 10, 20, 21);
+const SCHEDULED_AT = "2026-11-20T19:30:00.000Z";
 
 const config = (dev: boolean) =>
   Layer.mergeAll(
@@ -100,7 +102,7 @@ describe("Kin's dev clock", () => {
       yield* sql`INSERT INTO kin_orgs VALUES (${orgId}, 'Ambermill', '2026-10-01T00:00:00.000Z')`;
       const store = yield* KinTriggerStore.KinTriggerStore;
       // 09:30 on Saturday 21 November in UTC+14 is 19:30 UTC on Friday.
-      const due = "2026-11-20T19:30:00.000Z";
+      const due = SCHEDULED_AT;
       const morning = yield* decodeTrigger({
         id: "morning",
         orgId,
@@ -128,7 +130,6 @@ describe("Kin's dev clock", () => {
         return taken;
       });
       // 09:29 company time on the real (test) clock.
-      yield* TestClock.setTime(Date.parse(due) - 60_000);
       yield* writeOffset(0);
       const testClock = yield* Clock.Clock;
       // Inside, `Clock` is the dev clock; the test clock under it is stepped directly.
@@ -172,6 +173,7 @@ describe("Kin's dev clock", () => {
           Layer.merge(KinTriggerStore.layer, KinTriggerInbox.layer).pipe(
             Layer.provideMerge(database),
             Layer.provide(Layer.mock(ThreadManagementService.ThreadManagementService)({})),
+            withFixtureClock(Date.parse(SCHEDULED_AT) - 60_000),
           ),
           config(true),
         ),
@@ -220,7 +222,6 @@ describe("Kin's dev clock", () => {
           time_zone, quiet_hours_json, hold_outside_hours)
         VALUES (${personId}, ${orgId}, 'meera', 'Meera', '2026-10-01T00:00:00.000Z', 'UTC',
           '{"from":"22:00","to":"08:00"}', 0)`;
-      yield* TestClock.setTime(EVENING);
       yield* writeOffset(0);
       yield* Effect.gen(function* () {
         assert.isUndefined(yield* personHoldNow(orgId, personId));
@@ -228,6 +229,6 @@ describe("Kin's dev clock", () => {
         yield* (yield* DevClock.KinDevClock).reload;
         assert.strictEqual(yield* personHoldNow(orgId, personId), "quiet");
       }).pipe(Effect.provide(DevClock.layer));
-    }).pipe(Effect.provide(Layer.mergeAll(database, config(true)))),
+    }).pipe(Effect.provide(Layer.mergeAll(database, config(true)).pipe(withFixtureClock(EVENING)))),
   );
 });

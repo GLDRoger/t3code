@@ -950,7 +950,7 @@ export const KinChatSummary = Schema.Struct({
   lastMessage: Schema.NullOr(KinMessage),
   /**
    * With `acceptPreview`, when `lastMessage` is a page: its line, and that message then comes with
-   * its body cut short and without embeds or turn changes. Absent otherwise.
+   * the gist (or a short prefix) as its body, without embeds or turn changes. Absent otherwise.
    */
   lastPreview: Schema.optional(KinChatPreview),
   // In a group, the person who wrote `lastMessage`, when it wasn't the viewer.

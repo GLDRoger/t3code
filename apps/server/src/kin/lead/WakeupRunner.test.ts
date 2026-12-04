@@ -69,6 +69,7 @@ import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -131,6 +132,7 @@ import { KinRefusedModels } from "./refusedModels.ts";
 import { KinHostCare } from "../host/KinHostCare.ts";
 import * as ClaudeAdapter from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { makeFakeClaudeCli } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.testkit.ts";
+import * as KinSchedules from "../triggers/kinSchedules.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import * as ProcessRunner from "../../processRunner.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
@@ -1545,6 +1547,345 @@ describe("WakeupRunner", () => {
         );
       }).pipe(provideDeterministicTestRuntime),
   );
+  it.effect.each([
+    ["deleted native task", "native", true],
+    ["live native task", "native", false],
+    ["feed with no pending number", "feed", true],
+    ["misdirected routine", "misdirected", true],
+    ["native routine withheld in a shared chat", "withheld-native", true],
+    ["memory schedule that vanished", "legacy", true],
+    ["private memory schedule in a shared chat", "withheld-legacy", true],
+    ["private reminder in a shared chat", "withheld-reminder", true],
+    ["answered default", "question", true],
+    ["default still to take", "question", false],
+    ["unreadable default", "unreadable", true],
+    ["dismissal that lost its question", "missing-dismissal", true],
+    ["unavailable answer batched with work", "mixed", false],
+    ["reopened question", "reopened", true],
+    ["dismissed question with work to do", "dismissed", false],
+    ["missing approved draft", "approved", true],
+    ["missing lapsed question", "lapsed", true],
+    ["missing chat answer", "answered", true],
+    ["missing chat answer with an owed reply", "answered", false, "owed"],
+    ["missing chat answer in a reply lane", "answered", false, "reply"],
+    ["review taken back while a morning brief is due", "review", false, "brief"],
+    ["bill already read", "bill", true],
+    ["review taken back", "review", true],
+    ["head start already handled", "prepare", true],
+    ["follow-up no longer due", "draft", true],
+  ] as const)("handles %s at the final admission check", ([, kind, silent, guard]) => {
+    let change = Effect.void;
+    let memoryPresent = kind === "legacy" || kind === "withheld-legacy";
+    const native =
+      kind === "native" || kind === "misdirected" || kind === "withheld-native" || kind === "feed";
+    const itemId = kind === "feed" ? "feed-invented" : "item";
+    const shared = kind.startsWith("withheld-");
+    const hash = "a".repeat(64);
+    const questionState =
+      kind === "reopened"
+        ? "open"
+        : kind === "dismissed" || kind === "missing-dismissal"
+          ? "dismissed"
+          : "default_taken";
+    return Effect.gen(function* () {
+      yield* seed;
+      const sql = yield* SqlClient.SqlClient;
+      if (shared || kind === "review") {
+        const member = shared ? "teammate" : "owner";
+        if (shared)
+          yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+          VALUES ('teammate', ${orgId}, 'teammate', 'Teammate', '2026-11-08T00:00:00.000Z', 'member')`;
+        yield* sql`INSERT INTO kin_chat_members (member_id, org_id, chat_id, principal_kind, person_id, role, joined_at)
+          VALUES ('person-member', ${orgId}, 'owner-chat', 'person', ${member}, 'member', '2026-11-08T00:00:00.000Z')`;
+      }
+      if (kind === "misdirected") yield* seedDirectChats;
+      if (native) {
+        yield* sql`INSERT INTO scheduled_tasks (task_id, title, prompt, enabled, schedule_json,
+            project_id, workspace_strategy_json, model_selection_json, runtime_mode,
+            interaction_mode, created_by, creation_source, created_at, updated_at,
+            last_run_status, run_count)
+          VALUES ('task', 'Invented', 'Invented', 1, '{}', 'p', '{}', '{}',
+            'approval-required', 'plan', 'system', 'server', '2026-11-08T00:00:00.000Z',
+            '2026-11-08T00:00:00.000Z', 'never', 0)`;
+        yield* sql`INSERT INTO kin_schedules (task_id, org_id, schedule_id, agent_id, chat_id,
+            source_event, said_by, audience, content_sha256, inbox_thread_id, created_at, updated_at)
+          VALUES ('task', ${orgId}, ${itemId}, ${agentId}, 'owner-chat', ${kind === "feed" ? "kin-numbers:nw_feed" : "ask"},
+            'owner', 'owner_only', ${yield* KinSchedules.promptSha256("Invented")}, 'inbox', 0, 0)`;
+        if (kind === "native" && silent)
+          change = sql`DELETE FROM scheduled_tasks WHERE task_id = 'task'`.pipe(
+            Effect.orDie,
+            Effect.asVoid,
+          );
+      }
+      if (kind === "legacy")
+        change = Effect.sync(() => {
+          memoryPresent = false;
+        });
+      if (
+        kind === "question" ||
+        kind === "dismissed" ||
+        kind === "reopened" ||
+        kind === "unreadable" ||
+        kind === "missing-dismissal"
+      ) {
+        yield* sql`INSERT INTO kin_questions (question_id, org_id, agent_id, person_id, chat_id, kind,
+            question, options_json, default_label, safe, asked_at, due_at, act_at, state, closed_at)
+          VALUES ('question', ${orgId}, ${agentId}, 'owner', 'owner-chat', 'card',
+            'Which draft?', '[]', 'First', 1, 0, 0, 0, ${questionState}, ${questionState === "dismissed" ? 1 : null})`;
+        if (kind === "question" && silent)
+          change = sql`UPDATE kin_questions SET state = 'answered', answer = 'Second'
+          WHERE org_id = ${orgId} AND question_id = 'question'`.pipe(Effect.orDie, Effect.asVoid);
+      }
+      if (kind === "missing-dismissal")
+        change =
+          sql`DELETE FROM kin_questions WHERE org_id = ${orgId} AND question_id = 'question'`.pipe(
+            Effect.orDie,
+            Effect.asVoid,
+          );
+      if (kind === "bill") {
+        yield* sql`INSERT INTO kin_bill_reads (org_id, sha256, attachment_id, chat_id, message_id,
+            name, file_type, mime_type, size_bytes, batch_id, position, agent_id, card_chat_id,
+            widget_id, added_by_person_id, added_at, state, event_id, reads)
+          VALUES (${orgId}, ${hash}, 'kin-chat-00000000-0000-4000-8000-000000000001', 'owner-chat',
+            'bill-message', 'invented.png', 'image', 'image/png', 68, 'batch', 0, ${agentId},
+            'owner-chat', 'bill-widget', 'owner', 0, 'reading', 'due', 1)`;
+        change =
+          sql`UPDATE kin_bill_reads SET state = 'read', read_at = 1 WHERE org_id = ${orgId} AND sha256 = ${hash}`.pipe(
+            Effect.orDie,
+            Effect.asVoid,
+          );
+      }
+      if (kind === "review") {
+        yield* sql`INSERT INTO kin_chat_members (member_id, org_id, chat_id, principal_kind, agent_id, role, joined_at)
+          VALUES ('agent-member', ${orgId}, 'owner-chat', 'agent', ${agentId}, 'member', '2026-11-08T00:00:00.000Z')`;
+        yield* sql`INSERT INTO kin_messages (message_id, org_id, chat_id, seq, author_kind, author_agent_id,
+            author_owner_person_id, author_thread_id, author_member_id, author_role, kind, body, mentions_json,
+            status, created_at)
+          VALUES ('first', ${orgId}, 'owner-chat', 1, 'agent', ${agentId}, 'owner', 'invented-thread',
+            'agent-member', 'member', 'text', 'Invented update.', '[]', 'posted', '2026-11-08T00:00:00.000Z')`;
+        change =
+          sql`DELETE FROM kin_messages WHERE org_id = ${orgId} AND message_id = 'first'`.pipe(
+            Effect.orDie,
+            Effect.asVoid,
+          );
+      }
+      if (kind === "feed") {
+        yield* sql`INSERT INTO kin_profile_changes (org_id, change_id, agent_id, wakeup_id, patch_json,
+            base_rev, widget_id, proposed_at, applied_at)
+          VALUES (${orgId}, 'nw_feed', ${agentId}, 'earlier',
+            '{"numbers":[],"feed":{"source":"Invented sheet","every":"day","at":"08:00"},"base":"invented"}',
+            0, NULL, 0, 0)`;
+        yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, built_in, created_at)
+          VALUES (${orgId}, 'goals', 'Goals', 'G', 1, 0)`;
+        yield* sql`INSERT INTO kin_records (org_id, record_id, key, title, register_id, owner_kind,
+            owner_id, created_by_kind, origin_key, fields_json, created_at, updated_at, confirmed)
+          VALUES (${orgId}, 'number', 'G-1', 'Invented number', 'goals', 'agent', ${agentId}, 'system', 'number',
+            '{"measure":"manual","source":"Invented sheet"}', 0, 0, 1)`;
+        change =
+          sql`UPDATE kin_records SET state = 'dropped' WHERE org_id = ${orgId} AND record_id = 'number'`.pipe(
+            Effect.orDie,
+            Effect.asVoid,
+          );
+      }
+      const factKey = kind === "prepare" ? "quote_unanswered:QT-1:last=0" : "task_late:W-1:due=0";
+      if (kind === "prepare" || kind === "draft") {
+        const list = kind === "prepare" ? "quotes" : "work";
+        yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, built_in, created_at)
+          VALUES (${orgId}, ${list}, 'Invented list', ${kind === "prepare" ? "QT" : "W"}, 1, 0)`;
+        yield* sql`INSERT INTO kin_records (org_id, record_id, key, state, title, register_id, owner_kind,
+            owner_id, created_by_kind, origin_key, fields_json, created_at, updated_at, confirmed, due_at)
+          VALUES (${orgId}, 'source', ${kind === "prepare" ? "QT-1" : "W-1"}, ${kind === "prepare" ? "waiting" : "open"},
+            'Invented work', ${list}, ${kind === "prepare" ? "agent" : "person"},
+            ${kind === "prepare" ? agentId : "owner"}, 'system', 'source', '{}', 0, 0, 1, 0)`;
+        if (kind === "draft")
+          yield* sql`INSERT INTO kin_pulse_facts (org_id, fact_key, sense, subject_record_id, first_seen_at, last_seen_at)
+            VALUES (${orgId}, ${factKey}, 'task_late', 'source', 0, 0)`;
+        change =
+          sql`UPDATE kin_records SET state = 'done' WHERE org_id = ${orgId} AND record_id = 'source'`.pipe(
+            Effect.orDie,
+            Effect.asVoid,
+          );
+      }
+      const base = { ...event("due"), receivedAt: "2026-11-08T00:00:00.000Z" };
+      yield* (yield* KinEventQueue.KinEventQueue).enqueue(
+        decodeEvent(
+          kind === "bill"
+            ? { ...base, _tag: "bills.read", chatId: "owner-chat", batchId: "batch", bills: [hash] }
+            : kind === "review"
+              ? { ...base, _tag: "pulse", chatId: "owner-chat", review: true, factKeys: [] }
+              : kind === "prepare" || kind === "draft"
+                ? {
+                    ...base,
+                    _tag: "pulse",
+                    factKeys: [factKey],
+                    ...(kind === "draft"
+                      ? {
+                          chatId: "owner-chat",
+                          origin: { agentId, chatId: "owner-chat", personId: "owner" },
+                          dedupeKey: "draft:invented",
+                        }
+                      : {}),
+                  }
+                : {
+                    ...base,
+                    _tag: "deferral.due",
+                    ...(kind === "misdirected" ? { chatId: "other-direct" } : {}),
+                    subject:
+                      native || kind === "legacy" || kind === "withheld-legacy"
+                        ? { type: "scheduled_task", itemId, runId: "fire" }
+                        : kind === "withheld-reminder"
+                          ? { type: "reminder", itemId: "item" }
+                          : {
+                              type: "question",
+                              questionId: "question",
+                              ...(kind === "question" || kind === "unreadable"
+                                ? {}
+                                : kind === "reopened"
+                                  ? { dismissed: true, reopened: true }
+                                  : questionState === "dismissed"
+                                    ? { dismissed: true, at: 1 }
+                                    : { [kind === "mixed" ? "lapsed" : kind]: true }),
+                            },
+                    lateByMs: 0,
+                  },
+        ),
+      );
+      // Both quotes must be silent to isolate the brief guard from the mixed-wake guard.
+      if (guard === "brief")
+        yield* (yield* KinEventQueue.KinEventQueue).enqueue(
+          decodeEvent({
+            ...base,
+            eventId: "brief",
+            dedupeKey: "brief",
+            _tag: "pulse",
+            chatId: "owner-chat",
+            review: true,
+            factKeys: [],
+            checkIn: {
+              scheduleId: "checkin-morning",
+              title: "Morning check-in",
+              what: "Look.",
+              slot: "morning",
+            },
+          }),
+        );
+      if (kind === "mixed")
+        yield* (yield* KinEventQueue.KinEventQueue).enqueue(
+          decodeEvent({
+            ...base,
+            eventId: "valid",
+            dedupeKey: "valid",
+            _tag: "deferral.due",
+            subject: { type: "country", country: "US", currency: "USD" },
+            lateByMs: 0,
+          }),
+        );
+      const failQuestion: Statement.Transformer = (statement, sql) =>
+        Effect.succeed(
+          statement.compile()[0].includes("AND q.question_id =")
+            ? sql.unsafe("SELECT * FROM missing_question_read_fixture")
+            : statement,
+        );
+      yield* (
+        kind === "unreadable"
+          ? run().pipe(Effect.provideService(Statement.CurrentTransformer, failQuestion))
+          : run()
+      ).pipe(Effect.flatMap(Fiber.join));
+      assert.deepEqual(
+        yield* sql`SELECT state, attempts, replied_at FROM kin_events
+        WHERE org_id = ${orgId} ORDER BY event_id`,
+        Array.from({ length: kind === "mixed" || guard === "brief" ? 2 : 1 }, () => ({
+          state: "done",
+          attempts: 0,
+          replied_at: null,
+        })),
+      );
+      assert.lengthOf(
+        yield* sql`SELECT run_id FROM orchestration_v2_projection_runs ORDER BY run_id`,
+        silent ? 0 : 1,
+      );
+      if (silent) {
+        assert.deepEqual(
+          yield* sql`SELECT status, ending, run_id, thread_id, carry_json
+          FROM kin_wakeups WHERE org_id = ${orgId} ORDER BY wakeup_id`,
+          [
+            {
+              status: "completed",
+              ending: "skipped",
+              run_id: null,
+              thread_id: null,
+              carry_json: null,
+            },
+          ],
+        );
+        assert.deepEqual(
+          yield* sql`SELECT message_id FROM kin_messages WHERE org_id = ${orgId} ORDER BY message_id`,
+          [],
+        );
+      }
+      if (kind === "bill")
+        assert.deepEqual(
+          yield* sql`SELECT state, read_at, reads FROM kin_bill_reads
+          WHERE org_id = ${orgId} ORDER BY sha256`,
+          [{ state: "read", read_at: 1, reads: 1 }],
+        );
+      if (kind === "question" || kind === "dismissed" || kind === "reopened")
+        assert.deepEqual(
+          yield* sql`SELECT state, answer FROM kin_questions WHERE org_id = ${orgId} ORDER BY question_id`,
+          [
+            kind === "question" && silent
+              ? { state: "answered", answer: "Second" }
+              : { state: questionState, answer: null },
+          ],
+        );
+    }).pipe(
+      Effect.provide(
+        harnessWith(
+          {
+            readItem: (orgId, id) =>
+              Effect.suspend(() =>
+                memoryPresent
+                  ? Effect.succeed({
+                      head: fixtureHead(orgId, id, "Invented task"),
+                      body: "Body\n",
+                    })
+                  : Effect.fail(new Memory.MemoryNotFound({ orgId, id })),
+              ),
+            prepare: () =>
+              Effect.suspend(() => change).pipe(
+                Effect.as({ head: "abc", indexAsOf: DateTime.makeUnsafe(0), read: "/private/tmp" }),
+              ),
+          },
+          Layer.mergeAll(
+            KinLeadPrompt.layer,
+            Layer.mock(ChatService.KinChatService)({}),
+            Layer.mock(KinRecords.KinRecords)({}),
+            guard === "owed" || guard === "reply"
+              ? Layer.mock(KinReplyBridge)({
+                  lane: () =>
+                    Effect.succeedSome({
+                      chatId: KinChatId.make("owner-chat"),
+                      mode: guard === "reply" ? "reply" : "notice",
+                      owed: guard === "owed",
+                      voice: "text",
+                      leadName: "Lead",
+                    }),
+                  preparing: () => Effect.void,
+                  begin: () => Effect.void,
+                  complete: () => Effect.void,
+                  end: () => Effect.void,
+                })
+              : Layer.empty,
+          ),
+        ),
+      ),
+      (effect) =>
+        kind === "prepare" || kind === "draft"
+          ? TestClock.setTime(Date.UTC(2026, 10, 8, 12)).pipe(Effect.andThen(effect))
+          : effect,
+      provideDeterministicTestRuntime,
+    );
+  });
   it.effect("discards a failed commit session so the next wake-up can stage", () =>
     Effect.gen(function* () {
       let owner: string | undefined;
@@ -8901,6 +9242,7 @@ describe("WakeupRunner", () => {
 
   it.effect.each([
     ["takes over T3's run for a finished task instead of starting its own", true, false, false],
+    ["keeps an adopted run when a silent notice is batched with it", true, false, false, "silent"],
     [
       "a finished task's run on a session that read outside text starts outside-read",
       true,
@@ -8940,6 +9282,7 @@ describe("WakeupRunner", () => {
       const started = yield* Deferred.make<void>();
       const release = yield* Deferred.make<void>();
       const registered = yield* Deferred.make<void>();
+      const steered = yield* Deferred.make<string>();
       let turns = 0;
       let prepares = 0;
       const calls: Array<string> = [];
@@ -8970,6 +9313,7 @@ describe("WakeupRunner", () => {
       const onTurn = ({ threadId }: { readonly threadId: ThreadId }) =>
         Effect.suspend(() => {
           if (++turns === 1) return mark;
+          if (timing === "silent") return Deferred.succeed(started, undefined).pipe(Effect.asVoid);
           if ((live && turns === 2) || (!live && turns === 3))
             return Deferred.succeed(started, undefined).pipe(
               Effect.andThen(Deferred.await(release)),
@@ -9035,7 +9379,24 @@ describe("WakeupRunner", () => {
           assert.isNotNull(parent.providerThreadId);
           assert.strictEqual(noticeRun.providerThreadId, parent.providerThreadId);
           noticeRunId = noticeRun.id;
-          if (live) yield* Deferred.await(started);
+          if (timing === "silent")
+            yield* threads
+              .streamStoredEventsFrom({
+                threadId,
+                afterSequence: 0,
+                eventType: "provider-turn.updated",
+              })
+              .pipe(
+                Stream.filter(
+                  ({ event }) =>
+                    event.type === "provider-turn.updated" &&
+                    event.payload.ordinal === noticeRun.ordinal &&
+                    event.payload.status === "running",
+                ),
+                Stream.take(1),
+                Stream.runDrain,
+              );
+          else if (live) yield* Deferred.await(started);
           else
             yield* threads.waitForThread({
               projectId,
@@ -9079,6 +9440,17 @@ describe("WakeupRunner", () => {
           const taskWake = yield* TaskWake.make;
           yield* taskWake.enqueue(yield* dispatch);
           if (timing === "ends") yield* queue.enqueue(yield* ownerSays("batched-request"));
+          if (timing === "silent")
+            yield* queue.enqueue(
+              decodeEvent({
+                ...event("silent-notice"),
+                receivedAt: DateTime.formatIso(yield* DateTime.now),
+                _tag: "deferral.due",
+                chatId: "owner-chat",
+                subject: { type: "question", questionId: "missing-question", lapsed: true },
+                lateByMs: 0,
+              }),
+            );
           if (timing === "exhausted")
             yield* sql`UPDATE kin_events SET attempts = 3 WHERE tag = 'task.finished'`;
           inspectEarly = readClaim;
@@ -9104,8 +9476,17 @@ describe("WakeupRunner", () => {
         const fiber = yield* run();
         if (!live) yield* Deferred.await(started);
         if (startsDuringPreparation) yield* Deferred.await(registered);
+        const steerRunId =
+          timing === "silent"
+            ? yield* Effect.raceFirst(
+                Deferred.await(steered),
+                Fiber.await(fiber).pipe(Effect.as(null)),
+              )
+            : null;
+        if (timing === "silent" && steerRunId === noticeRunId) yield* check(threadId);
         if (!endsDuringPreparation) yield* Deferred.succeed(release, undefined);
         yield* Fiber.join(fiber);
+        if (timing === "silent") assert.strictEqual(steerRunId, noticeRunId);
         assert.strictEqual(wholeThreadReads.length, readsBefore, "no whole-history read");
         const wakeupRows = sql<{
           wakeupId: string;
@@ -9221,18 +9602,53 @@ describe("WakeupRunner", () => {
           yield* sql`SELECT state FROM kin_events WHERE tag = 'task.finished'`,
           [{ state: "done" }],
         );
+        if (timing === "silent")
+          assert.deepStrictEqual(
+            yield* sql`SELECT ending, launched_at IS NOT NULL AS launched FROM kin_wakeups
+              WHERE wakeup_id = ${wakeups[1]!.wakeupId}`,
+            [{ ending: null, launched: 1 }],
+          );
       }).pipe(
         Effect.scoped,
         Effect.provide(
           harnessWith(
             {
               onTurn,
+              ...(timing === "silent"
+                ? {
+                    holdRunning: (ordinal: number) => (ordinal === 2 ? release : undefined),
+                    onSteer: ({ runId }: { runId: string }) =>
+                      Deferred.succeed(steered, runId).pipe(Effect.asVoid),
+                  }
+                : {}),
               prepare,
               wholeThreadReads,
               ...(timing === "ends" ? { replyText: "Completed the request." } : {}),
             },
-            Layer.merge(
+            Layer.mergeAll(
               failureBridge,
+              timing === "silent"
+                ? Layer.effect(
+                    KinLeadPrompt,
+                    Effect.map(KinLeadPrompt, (prompt) => {
+                      // The task notice is actionable in the real prompt, so isolate the runner's guard.
+                      const silent = (input: KinLeadPromptInput) =>
+                        input.skipSilent &&
+                        input.events.some((event) => event.eventId === "silent-notice")
+                          ? new KinLeadPromptError({
+                              orgId,
+                              reason: "Silent fixture",
+                              silent: true,
+                            })
+                          : undefined;
+                      return {
+                        ...prompt,
+                        build: (input) => silent(input) ?? prompt.build(input),
+                        buildSession: (input) => silent(input) ?? prompt.buildSession(input),
+                      };
+                    }),
+                  )
+                : Layer.empty,
               Layer.effect(
                 KinLeadRegistry.KinLeadRegistry,
                 Effect.map(KinLeadRegistry.KinLeadRegistry, (registry) => ({

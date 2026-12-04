@@ -105,6 +105,10 @@ import { useKinSectionNamed, useKinSectionWords, useKinShell } from "./useKinShe
 
 const COPY = KIN_WORK_FORM_COPY;
 
+// The problem line is last in a scrolling form: on a short screen it appears below the fold.
+// Module-level so React calls it once per mount, not on every render.
+const bringIntoView = (node: HTMLElement | null) => node?.scrollIntoView({ block: "nearest" });
+
 export function FormShell(props: {
   readonly title: string;
   readonly submit: string;
@@ -145,7 +149,9 @@ export function FormShell(props: {
             <div className="flex flex-col gap-4">
               {props.children}
               {props.problem === null ? null : (
-                <KinWorkProblem problem={props.problem} onOpenExisting={props.onOpenExisting} />
+                <div key={props.problem.text} ref={bringIntoView}>
+                  <KinWorkProblem problem={props.problem} onOpenExisting={props.onOpenExisting} />
+                </div>
               )}
             </div>
           </DialogPanel>
@@ -292,7 +298,10 @@ function ContactDetails(props: {
             <Input
               id={at === 0 ? props.id : undefined}
               aria-label={at === 0 ? undefined : `${label} ${at + 1}`}
-              type={email ? "email" : "tel"}
+              // The shared rule decides, so a stored address the browser rejects can still be saved unchanged.
+              {...(email
+                ? { type: "text", inputMode: "email", autoCapitalize: "none", spellCheck: false }
+                : { type: "tel" })}
               value={value}
               maxLength={KIN_WORK_FORM_LIMITS.short}
               autoComplete="off"
@@ -538,6 +547,7 @@ export function KinClientDialog(
                 <p
                   id={`${ids.contactName}-problem`}
                   role="alert"
+                  ref={bringIntoView}
                   className="text-xs text-destructive-foreground"
                 >
                   {COPY.party.contactNameMissing}

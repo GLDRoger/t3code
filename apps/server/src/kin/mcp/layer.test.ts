@@ -1,3 +1,13 @@
+import * as ScheduledTasks from "../triggers/scheduledTasks.ts";
+import * as KinTriggerInbox from "../triggers/KinTriggerInbox.ts";
+import * as LeadDelivery from "../lead/LeadDelivery.ts";
+import * as Memory from "../memory/Memory.ts";
+import * as Scheduler from "../../scheduling/Scheduler.ts";
+import * as CheckIns from "../pulse/checkIns.ts";
+import * as DateTime from "effect/DateTime";
+import { leadProjectId } from "../lead/leadProject.ts";
+import * as KinSchedules from "../triggers/kinSchedules.ts";
+import { nativeScheduler } from "../triggers/kinSchedules.testkit.ts";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import * as UsageService from "../../usage/UsageService.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -42,7 +52,9 @@ import {
   AuthSessionId,
   AuthStandardClientScopes,
   EnvironmentId,
+  EventId,
   KinAgentId,
+  KinMemoryItemId,
   KinOrgId,
   KinPersonId,
   KIN_TEAM_ROOM_TEAM_ID,
@@ -126,6 +138,7 @@ import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
 import { OrchestratorMcpFailure, ScheduledTaskError, ScheduledTaskId } from "@t3tools/contracts";
 import * as McpSessions from "../../mcp/McpSessionRegistry.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
+import { traceSqlRouting } from "../../persistence/testkit/SqliteRouting.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 import * as Kin from "../layer.ts";
 import { ServerActivation } from "../../serverActivation.ts";
@@ -146,7 +159,10 @@ import { TaskFolders } from "../../workspace/TaskFolders.ts";
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
 import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import { PreviewAutomationBroker } from "../../mcp/PreviewAutomationBroker.ts";
-import { OrchestratorV2 } from "../../orchestration-v2/Orchestrator.ts";
+import {
+  OrchestratorProjectionError,
+  OrchestratorV2,
+} from "../../orchestration-v2/Orchestrator.ts";
 import { OrchestrationEventStore } from "../../persistence/OrchestrationEventStore.ts";
 import { ProviderAdapterRegistryV2 } from "../../orchestration-v2/ProviderAdapterRegistry.ts";
 import { ThreadLaunchService } from "../../orchestration-v2/ThreadLaunchService.ts";
@@ -172,6 +188,7 @@ import { ProjectSetupScriptRunner } from "../../project/ProjectSetupScriptRunner
 import { PullRequestReviewGuideService } from "../../pullRequest/PullRequestReviewGuideService.ts";
 import { PullRequestService } from "../../pullRequest/PullRequestService.ts";
 import { ScheduledTaskService } from "../../scheduledTasks/ScheduledTaskService.ts";
+import { projection } from "../triggers/threadProjection.testkit.ts";
 import { SecretRequests } from "../../secrets/SecretRequests.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { SourceControlRepositoryService } from "../../sourceControl/SourceControlRepositoryService.ts";
@@ -243,6 +260,59 @@ const t3Composition = McpHttpServer.toolkitRegistration(
 ).pipe(Layer.provideMerge(McpHttpServer.layer));
 const serverConfig = ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-context-budget-" });
 const serverSettings = ServerSettings.layerTest();
+const scheduledTasks = Layer.mock(ScheduledTaskService)({
+  list: () =>
+    Effect.succeed({
+      tasks: [
+        {
+          id: KIN_SCHEDULE_ID,
+          title: "Invented check",
+          prompt: "Check the build",
+          enabled: true,
+          schedule: { type: "webhook", signature: null },
+          projectId: liveThreadShell(ThreadId.make("ordinary-thread")).projectId,
+          threadId: null,
+          workspaceStrategy: { type: "root" },
+          modelSelection: selection,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          createdBy: "system",
+          creationSource: "server",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          nextRunAt: null,
+          lastRunAt: null,
+          lastRunStatus: "never",
+          lastRunError: null,
+          runCount: 0,
+        },
+      ],
+    }),
+  runNow: ({ id }) =>
+    Effect.fail(new ScheduledTaskError({ taskId: id, message: SCHEDULED_TASKS_REACHED })),
+  upsert: (input) => {
+    if (input.commandId === undefined || input.schedule.type !== "fixed_time")
+      return Effect.die(SCHEDULED_TASKS_REACHED);
+    const now = "2026-01-01T00:00:00.000Z";
+    return Effect.succeed({
+      task: {
+        ...input,
+        id: ScheduledTaskId.make(`scheduled-task:${input.commandId}`),
+        schedule: input.schedule,
+        threadId: null,
+        createdBy: input.createdBy ?? "system",
+        creationSource: input.creationSource ?? "server",
+        createdAt: now,
+        updatedAt: now,
+        nextRunAt: null,
+        lastRunAt: null,
+        lastRunStatus: "never",
+        lastRunError: null,
+        runCount: 0,
+      },
+    });
+  },
+});
 const toolHandlerServices = Layer.mergeAll(
   VcsProcess.layer,
   Layer.mock(AssetSigner)({}),
@@ -283,38 +353,6 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(PullRequestService)({}),
   Layer.mock(RemoteDelegation)({ delegate: () => forwardedTo("delegate") }),
   Layer.mock(RepositoryIdentityResolver)({}),
-  Layer.mock(ScheduledTaskService)({
-    list: () =>
-      Effect.succeed({
-        tasks: [
-          {
-            id: KIN_SCHEDULE_ID,
-            title: "Invented check",
-            prompt: "Check the build",
-            enabled: true,
-            schedule: { type: "webhook", signature: null },
-            projectId: liveThreadShell(ThreadId.make("ordinary-thread")).projectId,
-            threadId: null,
-            workspaceStrategy: { type: "root" },
-            modelSelection: selection,
-            runtimeMode: "approval-required",
-            interactionMode: "default",
-            createdBy: "system",
-            creationSource: "server",
-            createdAt: "2026-01-01T00:00:00.000Z",
-            updatedAt: "2026-01-01T00:00:00.000Z",
-            nextRunAt: null,
-            lastRunAt: null,
-            lastRunStatus: "never",
-            lastRunError: null,
-            runCount: 0,
-          },
-        ],
-      }),
-    runNow: ({ id }) =>
-      Effect.fail(new ScheduledTaskError({ taskId: id, message: SCHEDULED_TASKS_REACHED })),
-    upsert: () => Effect.die(SCHEDULED_TASKS_REACHED),
-  }),
   Layer.mock(SecretRequests)({}),
   serverConfig,
   Layer.mock(ServerEnvironment)({
@@ -323,7 +361,14 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(ServerSecretStore)({}),
   serverSettings,
   Layer.mock(SourceControlRepositoryService)({}),
-  Layer.mock(ThreadLaunchService)({}),
+  Layer.mock(ThreadLaunchService)({
+    launch: (input) => {
+      const inbox = projection(KinOrgId.make("fixture"));
+      return input.commandId.startsWith("kin:schedule-inbox:")
+        ? Effect.succeed({ threadId: inbox.thread.id, projection: inbox, resumed: false })
+        : Effect.die("Unexpected launch in the MCP composition fixture");
+    },
+  }),
   Layer.mock(UsageService.UsageService)({}),
   Layer.mock(ThreadManagementService)({
     getThreadShell: (id) => Effect.succeed(liveThreadShell(id)),
@@ -338,11 +383,12 @@ const toolHandlerServices = Layer.mergeAll(
   HandoffTestkit.layerUnused,
 ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
-it.effect.each([true, false])(
-  "production composition shares identity and gates the endpoint (enabled=%s)",
-  (enabled) =>
+it.effect.each(["enabled", "disabled", "run-now"] as const)(
+  "production composition shares identity and gates the endpoint (%s)",
+  (mode) =>
     Effect.scoped(
       Effect.gen(function* () {
+        const enabled = mode !== "disabled";
         const runnerStarts = yield* Queue.unbounded<void>();
         // GitHub's login is the stand-in, never this machine's own gh (`KIN_DEV_FAKE_GITHUB`).
         const fs = yield* FileSystem.FileSystem;
@@ -359,7 +405,11 @@ it.effect.each([true, false])(
           | OrchestratorV2
           | ClaudeAdapter.ClaudeAgentSdkQueryRunner
           | KinSessionContext
-          | ServerConfig;
+          | ServerConfig
+          | ScheduledTaskService
+          | ThreadLaunchService
+          | ThreadManagementService
+          | ProjectService;
         const ready = yield* Deferred.make<Context.Context<Composed>>();
         const offered: ClaudeAdapter.ClaudeAgentSdkQueryOptions[] = [];
         const adapters = kinAdapters(
@@ -390,6 +440,12 @@ it.effect.each([true, false])(
             })),
           ),
         );
+        const native = nativeScheduler(
+          "kin-default",
+          "lead",
+          { launches: [], sends: [] },
+          new Map(),
+        );
         const routes = Layer.merge(
           Kin.mcpLayer(t3Composition),
           Layer.effectDiscard(
@@ -399,6 +455,8 @@ it.effect.each([true, false])(
           ),
         ).pipe(
           Layer.provideMerge(adapters),
+          // Production builds the registry before the native scheduler is in scope.
+          Layer.provide(mode === "run-now" ? native : scheduledTasks),
           Layer.provideMerge(Kin.mcpRegistryLayer(baseRegistry, serverSettings)),
           Layer.provideMerge(
             authorityLayerWithDatabase(
@@ -438,7 +496,8 @@ it.effect.each([true, false])(
         // The wake-up runner, the chat wake bridge, the worker tracker, the finished-task watch,
         // the Work import, the issued amounts check, archiving earlier projects, offline notices,
         // the document toolchain warm-up, and the scheduler's tick with its look in Sent.
-        assert.strictEqual(yield* Queue.size(runnerStarts), enabled ? 11 : 0);
+        if (mode !== "run-now")
+          assert.strictEqual(yield* Queue.size(runnerStarts), enabled ? 11 : 0);
         const services = yield* Deferred.await(ready);
         const kin = Context.get(services, Kin.KinServer);
         const registry = Context.get(services, McpSessions.McpSessionRegistry);
@@ -571,6 +630,144 @@ it.effect.each([true, false])(
           return;
         }
         assert.isTrue(enabled);
+        if (mode === "run-now") {
+          const person = Context.get(kin.services.value, KinIdentity).owner;
+          const agentId = KinAgentId.make("lead");
+          const chatService = Context.get(kin.services.value, KinChatService);
+          const sql = Context.get(kin.services.value, SqlClient.SqlClient);
+          const orgId = person.orgId;
+          yield* sql`INSERT INTO kin_agents (agent_id, org_id, display_name, role, owner_person_id, created_at)
+            VALUES (${agentId}, ${orgId}, 'Sample lead', 'lead', ${person.personId}, '1970-01-01T00:00:00.000Z')`;
+          const chat = yield* chatService.createDirect(person, { orgId, agentId });
+          yield* sql`INSERT INTO kin_leads (agent_id, org_id, name, level, level_since, models_json, worker_projects_json, owner_chat_id)
+            VALUES (${agentId}, ${orgId}, 'Sample lead', 'L1', 0, ${JSON.stringify(selection)}, '[]', ${chat.chatId})`;
+          const scheduleId = KinMemoryItemId.make("checkin-weekly");
+          yield* Effect.gen(function* () {
+            const schedules = yield* KinSchedules.KinSchedules;
+            yield* schedules.save({
+              orgId,
+              agentId,
+              scheduleId,
+              chatId: chat.chatId,
+              title: "Sample check-in",
+              prompt: "Report a fixture count.",
+              existing: false,
+              saidBy: person.personId,
+              sourceEvent: "test:weekly",
+              every: { at: "12:00", days: [0, 1, 2, 3, 4, 5, 6] },
+              checkIn: true,
+              now: yield* Clock.currentTimeMillis,
+            });
+          }).pipe(
+            Effect.provide(KinSchedules.layer),
+            Effect.provide(services),
+            Effect.provide(kin.services.value),
+          );
+          const inbox = yield* KinSchedules.readSchedule(sql, orgId, scheduleId);
+          assert.isDefined(inbox);
+          const inboxId = inbox!.inboxThreadId;
+          const store = yield* ProjectionStore.ProjectionStoreV2.pipe(
+            Effect.provide(ProjectionStore.layer),
+            Effect.provideService(SqlClient.SqlClient, sql),
+            Effect.provide(NodeCrypto.layer),
+          );
+          const at = yield* DateTime.now;
+          yield* store.apply({
+            id: EventId.make("fixture-scheduled-inbox-created"),
+            type: "thread.created",
+            threadId: inboxId,
+            occurredAt: at,
+            payload: {
+              id: inboxId,
+              projectId: leadProjectId(orgId, agentId),
+              title: "Fixture scheduled inbox",
+              providerInstanceId: selection.instanceId,
+              modelSelection: selection,
+              runtimeMode: "approval-required",
+              interactionMode: "plan",
+              createdBy: "system",
+              creationSource: "server",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: inboxId },
+              forkedFrom: null,
+              createdAt: at,
+              updatedAt: at,
+              archivedAt: at,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          const requested = yield* CheckIns.act([person], {
+            orgId,
+            scheduleId,
+            action: "run_now",
+          }).pipe(Effect.provide(services), Effect.provide(kin.services.value));
+          assert.isTrue(requested.checkIns[0]?.runNowPending);
+          const routing = traceSqlRouting();
+          yield* Effect.gen(function* () {
+            const schedules = yield* ScheduledTasks.KinScheduledTasks;
+            yield* schedules.reconcile(orgId);
+            yield* schedules.reconcile(orgId);
+          }).pipe(
+            Effect.provide(
+              ScheduledTasks.layerWithHandler.pipe(
+                Layer.provide(
+                  Layer.mock(ThreadManagementService)({
+                    getThreadShell: (threadId) =>
+                      store
+                        .getThreadShell(threadId)
+                        .pipe(
+                          Effect.mapError(
+                            (cause) => new OrchestratorProjectionError({ threadId, cause }),
+                          ),
+                        ),
+                  }),
+                ),
+                Layer.provide(LeadDelivery.serviceLayer),
+                Layer.provide(KinTriggerInbox.layer),
+                Layer.provide(Layer.mock(Memory.Memory)({})),
+                Layer.provide(Layer.mock(Scheduler.Scheduler)({ register: () => Effect.void })),
+              ),
+            ),
+            Effect.provide(services),
+            Effect.provide(kin.services.value),
+            routing.trace,
+          );
+          const shellReads = routing.queries.filter(
+            ({ query }) =>
+              query.includes("FROM orchestration_v2_projection_threads t") &&
+              query.includes("t.thread_id = ?"),
+          );
+          assert.deepEqual(
+            shellReads.map(({ connection }) => connection),
+            ["writer"],
+          );
+          const taskId = KinSchedules.scheduleTaskId(orgId, scheduleId);
+          const fires = yield* sql<{ fireId: string; done: number }>`SELECT fire_id AS "fireId",
+            consumed_at IS NOT NULL AS done FROM kin_trigger_inbox WHERE org_id = ${orgId}
+              AND fire_id LIKE ${`ns:${taskId}:%`} ORDER BY fire_id`;
+          assert.lengthOf(fires, 1);
+          assert.match(fires[0]!.fireId, /:tap:[^:]+:manual$/);
+          assert.equal(fires[0]!.done, 1);
+          assert.deepStrictEqual(
+            yield* sql`SELECT tag FROM kin_events
+            WHERE org_id = ${orgId} AND dedupe_key = ${`checkin:${scheduleId}:${fires[0]!.fireId}`}
+            ORDER BY event_id`,
+            [{ tag: "pulse" }],
+          );
+
+          assert.include(
+            (yield* Context.get(services, ScheduledTaskService).list()).tasks.find(
+              (task) => task.id === taskId,
+            ),
+            { lastRunAt: null, runCount: 0 },
+          );
+          return;
+        }
         const runnerContext = Context.getOption(kin.services.value, KinSessionContext).pipe(
           Option.getOrThrow,
         );
@@ -1893,6 +2090,7 @@ it.effect.each([true, false])(
                 ),
               ),
             ),
+            Layer.provide(scheduledTasks),
             Layer.provide(toolHandlerServices),
             Layer.provide(
               Layer.mock(HttpServer.HttpServer)({
@@ -2719,7 +2917,7 @@ it.effect.each([true, false])(
             'gmail.googleapis.com', 'oauth', 'closed', 'active', 1, 1)`;
         const message = yield* chatService.send(person, {
           chatId: chat.chatId,
-          body: "Set up a mail rule for Juniper Cold Chain orders with a file.",
+          body: "Set up a mail rule for Juniper Cold Chain orders with a file. Check the inbox every morning at 9.",
           clientMessageId: "msg-juniper-orders",
         });
         const wakeupId = running!.wakeupId;
@@ -2733,6 +2931,11 @@ it.effect.each([true, false])(
           queued_at, state, wakeup_id) VALUES (${sourceEventId}, ${person.orgId}, ${agentId},
           'chat.message', 'P1', ${JSON.stringify({
             _tag: "chat.message",
+            orgId: person.orgId,
+            agentId,
+            eventId: sourceEventId,
+            receivedAt: "1970-01-01T00:00:00.000Z",
+            dedupeKey: null,
             chatId: chat.chatId,
             messageId: message.messageId,
             provenance: message.author,
@@ -2779,6 +2982,12 @@ it.effect.each([true, false])(
           )
           .toContain(OUTSIDE_REFUSAL);
         yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = ${wakeupId}`;
+        yield* sql`UPDATE kin_leads SET models_json = ${JSON.stringify(selection)}
+          WHERE org_id = ${person.orgId} AND agent_id = ${agentId}`;
+        assert.include(yield* call("kin_schedule", laterRun), '"itemId":"sch-');
+        const [schedule] = yield* sql<{ owner: string }>`SELECT said_by AS owner FROM kin_schedules
+          WHERE org_id = ${person.orgId} AND source_event = ${sourceEventId} ORDER BY schedule_id`;
+        assert.equal(schedule?.owner, person.personId);
         const propose = (args: unknown) => call("mail_rule", args);
         const match = {
           from: [{ address: "orders@junipercold.example" }],
@@ -3182,6 +3391,7 @@ const withInProcessToolServer = <A, E, R>(registrations: Layer.Layer<A, E, R>) =
     Layer.provide(Kin.layer),
     Layer.provide(Sqlite.layerConfig),
     Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: false }))),
+    Layer.provide(scheduledTasks),
     Layer.provide(toolHandlerServices),
     Layer.provide(Layer.mock(OrchestratorV2)({})),
   );

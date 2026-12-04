@@ -18,7 +18,7 @@ import {
 } from "@t3tools/client-runtime/kin/kinProfiles";
 import { kinFormTyped } from "@t3tools/client-runtime/kin/kinWorkForms";
 import { kinFeedViewer } from "@t3tools/client-runtime/kin/kinChatFeed";
-import { KIN_TIME_ZONE_PLACEHOLDER, kinZoneLabel } from "@t3tools/client-runtime/kin/kinTimeZone";
+import { kinZoneLabel } from "@t3tools/client-runtime/kin/kinTimeZone";
 import type {
   EnvironmentId,
   KinAttachment,
@@ -60,6 +60,7 @@ import type { KIN_PROFILE_SETTINGS_SEARCH_ITEMS } from "./kinSettingsSearch";
 
 type KinProfileSearchId = (typeof KIN_PROFILE_SETTINGS_SEARCH_ITEMS)[number]["id"];
 import { KinTasksKeysSection } from "./KinTasksKeys";
+import { KinTimeZoneCombobox } from "./KinTimeZoneCombobox";
 import { useKinOwnerLevelKnown } from "./useKinOwnerLevel";
 import { KIN_DIALOG_PARTS, KIN_SHEET_PARTS } from "./kinOverlayParts";
 import { KinMyDevices } from "./KinDevices";
@@ -521,14 +522,6 @@ function KinProfileRows(props: {
   );
 }
 
-const timeZones = (() => {
-  try {
-    return Intl.supportedValuesOf("timeZone");
-  } catch {
-    return [];
-  }
-})();
-
 /** A picture picked in the form: uploaded already, claimed by the host only when the form saves. */
 interface PickedPicture {
   readonly attachment: KinAttachment;
@@ -777,20 +770,11 @@ function KinProfileForm(props: {
       </KinSettingsField>
       <KinSettingsField label={KIN_PROFILE_COPY.timeZoneLabel}>
         {(ids) => (
-          <>
-            <Input
-              id={ids.control}
-              list={`${ids.control}-zones`}
-              value={draft.timeZone}
-              placeholder={KIN_TIME_ZONE_PLACEHOLDER}
-              onChange={(event) => set({ timeZone: event.target.value })}
-            />
-            <datalist id={`${ids.control}-zones`}>
-              {timeZones.map((zone) => (
-                <option key={zone} value={zone} />
-              ))}
-            </datalist>
-          </>
+          <KinTimeZoneCombobox
+            id={ids.control}
+            value={draft.timeZone}
+            onChange={(timeZone) => set({ timeZone })}
+          />
         )}
       </KinSettingsField>
       {props.mine ? (

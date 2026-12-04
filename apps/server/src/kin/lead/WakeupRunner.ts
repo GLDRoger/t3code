@@ -334,11 +334,12 @@ const make = Effect.gen(function* () {
   }) => (Option.isSome(bridge) ? bridge.value.end(row) : Effect.void);
   const finishWakeup = Effect.fn("WakeupRunner.finishWakeup")(function* (
     row: typeof RunningRow.Type,
-    status: "completed" | "failed" | "interrupted" | "timed_out",
+    result: "completed" | "failed" | "interrupted" | "timed_out" | "skipped",
     setup: SetupFailure | null = null,
     failure: unknown = null,
     forced = false,
   ) {
+    const status = result === "skipped" ? "completed" : result;
     // Read first: finishing returns retried events to the queue, which drops their lane.
     const lane =
       status === "completed" || Option.isNone(bridge)
@@ -371,6 +372,7 @@ const make = Effect.gen(function* () {
       orgId: row.orgId,
       wakeupId: row.wakeupId,
       status,
+      ...(result === "skipped" ? { ending: "skipped" as const } : {}),
       ...(holdUntil === undefined ? {} : { holdUntil }),
       ...(forced ? { final: true } : {}),
     });
@@ -392,7 +394,7 @@ const make = Effect.gen(function* () {
     if (quiet && (finished.stranded > 0 || finished.replied > 0)) quiet = false;
     let told = false;
     if (Option.isSome(care)) {
-      if (status === "completed") yield* care.value.succeeded(row.orgId, row.agentId);
+      if (result === "completed") yield* care.value.succeeded(row.orgId, row.agentId);
       const held = finished.heldEventIds ?? [];
       // Kin holds the turns of a cause it waits out; others tell once their first retry failed too.
       const tell =
@@ -2543,6 +2545,9 @@ const make = Effect.gen(function* () {
               agentId,
               wakeupId,
               events,
+              ...(row.runId === null && lane?.mode !== "reply" && lane?.owed !== true
+                ? { skipSilent: true as const }
+                : {}),
               memoryHead: pinned.head,
               ...(pinned.rulesHead === undefined ? {} : { rulesHead: pinned.rulesHead }),
               budgetContext,
@@ -2571,11 +2576,17 @@ const make = Effect.gen(function* () {
               Effect.provideService(KinDeferralGithubReader, linkReader),
               Effect.catchTags({
                 KinLeadPromptError: (error) =>
-                  error.mailRuleHold === undefined
-                    ? Effect.fail(error)
-                    : Effect.succeed(error.mailRuleHold),
+                  error.silent === true
+                    ? Effect.succeed("skipped" as const)
+                    : error.mailRuleHold === undefined
+                      ? Effect.fail(error)
+                      : Effect.succeed(error.mailRuleHold),
               }),
             );
+            if (rendered === "skipped") {
+              yield* finishWakeup(row, "skipped");
+              return;
+            }
             if ("reason" in rendered) {
               yield* sql
                 .withTransaction(

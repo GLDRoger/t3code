@@ -3,45 +3,16 @@ import {
   type KinListOpen,
   type KinMoneySuggestionView,
 } from "@t3tools/client-runtime/kin/kinMoney";
-import { kinListSend, kinSuggestionKeep } from "@t3tools/client-runtime/kin/kinLists";
+import { kinSuggestionKeep } from "@t3tools/client-runtime/kin/kinLists";
 import { KIN_WORK_COPY } from "@t3tools/client-runtime/kin/kinWorkChanges";
 import type { KinListDefinition, KinRecord, KinRecordKey } from "@t3tools/contracts";
-import { useAtomValue } from "@effect/atom-react";
-import { useState } from "react";
 
 import { Button } from "../components/ui/button";
 import { appAtomRegistry } from "../rpc/atomRegistry";
-import { useAtomCommand } from "../state/use-atom-command";
 import { kinClient } from "./kinClient";
 import { KinWorkSection } from "./KinWorkParts";
-import { kinHostConnected } from "./useKinHost";
+import { useKinKeepSuggestion } from "./useKinMoney";
 import type { KinWorkTarget } from "./useKinWork";
-
-/**
- * Keep or decline money an agent suggested, with the same Keep and Not needed a suggested task
- * has. The host refuses anyone below a co-owner; `allowed` hides the taps where it would.
- */
-function useKinKeepSuggestion(target: KinWorkTarget, onChanged: () => void) {
-  const { environmentId, orgId } = target;
-  const allowed = useAtomValue(kinClient.workConfirm.permissionAtom(environmentId));
-  const confirm = useAtomCommand(kinClient.workConfirm, { reportFailure: false });
-  const decline = useAtomCommand(kinClient.workDecline, { reportFailure: false });
-  const [busy, setBusy] = useState<KinRecordKey | null>(null);
-  const [problem, setProblem] = useState<{ key: KinRecordKey; text: string } | null>(null);
-  const act = async (row: { readonly key: KinRecordKey; readonly rev: number }, keep: boolean) => {
-    setBusy(row.key);
-    setProblem(null);
-    const input = { orgId, key: row.key, rev: row.rev };
-    const sent = await kinListSend({
-      online: () => kinHostConnected(environmentId),
-      send: () => (keep ? confirm : decline)({ environmentId, input }),
-    });
-    setBusy(null);
-    if (sent.ok) onChanged();
-    else setProblem({ key: row.key, text: sent.problem });
-  };
-  return { allowed, busy, problem, act };
-}
 
 function KeepButtons(props: {
   readonly title: string;
@@ -113,7 +84,7 @@ export function KinMoneySuggested(
                 <span className="pt-1">
                   <KeepButtons
                     title={row.title}
-                    busy={keep.busy !== null}
+                    busy={keep.busy}
                     onKeep={() => void keep.act(row, true)}
                     onDecline={() => void keep.act(row, false)}
                   />
@@ -158,7 +129,7 @@ export function KinSuggestionKeep(
         {note === null ? null : <p className="text-sm text-muted-foreground">{note}</p>}
         <KeepButtons
           title={item.title}
-          busy={keep.busy !== null}
+          busy={keep.busy}
           onKeep={() => void keep.act(item, true)}
           onDecline={declines ? () => void keep.act(item, false) : null}
         />

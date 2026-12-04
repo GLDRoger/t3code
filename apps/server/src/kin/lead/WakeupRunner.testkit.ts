@@ -1054,6 +1054,7 @@ Tidewater Freight`
       ...(options.memoryChanges?.changedItems === undefined
         ? {}
         : { changedItems: options.memoryChanges.changedItems }),
+      query: () => Effect.succeed([]),
       readPromptSnapshot: () =>
         Effect.succeed({ rules: "rules", index: "index", items: [], bodies: new Map() }),
       readItemQuietly:

@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 import { AuthKinChatScope, EnvironmentAuthorizationError } from "./auth.ts";
 import { IsoDateTime, NonNegativeInt, PositiveInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { KinRequestId } from "./kinSchemas.ts";
+import { KinMonth as month } from "./kinChart.ts";
 import { KinChatError, KinOrgId, KinPersonId, KinTrimmedText } from "./kinChat.ts";
 import { KinSacCode } from "./kinFinance.ts";
 import {
@@ -265,7 +266,6 @@ export type KinOutlook = typeof KinOutlook.Type;
 export const KinOutlookInput = Schema.Struct({ orgId: KinOrgId });
 export type KinOutlookInput = typeof KinOutlookInput.Type;
 
-const Month = Schema.String.check(Schema.isPattern(/^\d{4}-(0[1-9]|1[0-2])$/));
 const BudgetCategory = KinTrimmedText.check(Schema.isMaxLength(80));
 export const KinMoneyBudgetStatus = Schema.Literals(["ok", "near", "over"]);
 export type KinMoneyBudgetStatus = typeof KinMoneyBudgetStatus.Type;
@@ -300,10 +300,7 @@ export const KinMoneyBudget = Schema.Struct({
   ),
 });
 export type KinMoneyBudget = typeof KinMoneyBudget.Type;
-export const KinMoneyBudgets = Schema.Struct({
-  month: Month,
-  budgets: Schema.Array(KinMoneyBudget),
-});
+export const KinMoneyBudgets = Schema.Struct({ month, budgets: Schema.Array(KinMoneyBudget) });
 export type KinMoneyBudgets = typeof KinMoneyBudgets.Type;
 export const KinMoneyBudgetsInput = Schema.Struct({ orgId: KinOrgId });
 export type KinMoneyBudgetsInput = typeof KinMoneyBudgetsInput.Type;

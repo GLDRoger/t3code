@@ -9,9 +9,7 @@ import {
   kinMailRuleHistoryRows,
   kinMailRuleLimitDraft,
   kinMailRulePageView,
-  kinMailRulePermissions,
   kinMailRulePreviewView,
-  kinMailRuleResumeSend,
   kinMailRuleRowView,
   kinMailRuleRunNowAnswer,
   kinMailRuleSetLimitSend,
@@ -21,15 +19,8 @@ import {
   type KinMailRuleLead,
   type KinMailRuleLineView,
 } from "@t3tools/client-runtime/kin/kinMailRules";
-import type {
-  EnvironmentId,
-  KinAgentId,
-  KinLeadsListResult,
-  KinMailRule,
-  KinOrgId,
-} from "@t3tools/contracts";
-import * as Option from "effect/Option";
-import { AsyncResult, Atom } from "effect/reactivity";
+import { makeKinMailRulesHooks } from "@t3tools/client-runtime/kin/react/kinMailRulesHooks";
+import type { EnvironmentId, KinAgentId, KinMailRule, KinOrgId } from "@t3tools/contracts";
 import { useId, useRef, useState } from "react";
 
 import { useSearchableSetting } from "../../components/settings/settingsSearch";
@@ -42,11 +33,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from "../../components/ui/select";
-import { randomUUID } from "../../lib/utils";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Breakable } from "../KinBreakable";
 import { KinConfirm } from "../KinConfirm";
 import { kinClient } from "../kinClient";
+import { kinHookApp } from "../kinHookApp";
 import { useNowMinuteMs } from "../useKinClock";
 import { kinHostConnected } from "../useKinHost";
 import {
@@ -66,30 +57,8 @@ import {
 type Target = { readonly environmentId: EnvironmentId; readonly orgId: KinOrgId };
 
 const HISTORY_FIRST = 20;
-const NO_LEADS: Atom.Atom<AsyncResult.AsyncResult<KinLeadsListResult, unknown>> = Atom.make(
-  AsyncResult.initial(),
-);
-
-function useMailRulePermissions(environmentId: EnvironmentId) {
-  const list = useAtomValue(kinClient.mailRulesList.permissionStateAtom(environmentId));
-  const can = kinMailRulePermissions({
-    list,
-    pause: useAtomValue(kinClient.mailRulePause.permissionAtom(environmentId)),
-    resume: useAtomValue(kinClient.mailRuleResume.permissionAtom(environmentId)),
-    remove: useAtomValue(kinClient.mailRuleRemove.permissionAtom(environmentId)),
-    history: useAtomValue(kinClient.mailRuleHistoryRead.permissionAtom(environmentId)),
-    preview: useAtomValue(kinClient.mailRulePreview.permissionAtom(environmentId)),
-    runNow: useAtomValue(kinClient.mailRuleRunNow.permissionAtom(environmentId)),
-    setLimit: useAtomValue(kinClient.mailRuleSetLimit.permissionAtom(environmentId)),
-  });
-  return { list, can };
-}
-
-/** Every lead, retired ones too, for names; only the owner level reads it, as here. */
-function useMailRuleLeads(target: Target, ready: boolean): ReadonlyArray<KinMailRuleLead> {
-  const result = useAtomValue(ready ? kinClient.agents(target) : NO_LEADS);
-  return Option.getOrNull(AsyncResult.value(result))?.leads ?? [];
-}
+const { useMailRulePermissions, useMailRuleLeads, useMailRuleSends } =
+  makeKinMailRulesHooks(kinHookApp);
 
 /** Pause, Resume (asking which lead when it must) and Remove (asking once), for list and page. */
 function useMailRuleControls(
@@ -99,17 +68,12 @@ function useMailRuleControls(
   reload: () => void,
   onRemoved?: () => void,
 ) {
-  const { environmentId, orgId } = target;
-  const pauseCommand = useAtomCommand(kinClient.mailRulePause, { reportFailure: false });
-  const removeCommand = useAtomCommand(kinClient.mailRuleRemove, { reportFailure: false });
-  const resumeCommand = useAtomCommand(kinClient.mailRuleResume, { reportFailure: false });
-  const openChat = useAtomCommand(kinClient.chatWithAgent, { reportFailure: false });
+  const sends = useMailRuleSends(target);
   const [busy, setBusy] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [removing, setRemoving] = useState<KinMailRule | null>(null);
   const [resuming, setResuming] = useState<KinMailRule | null>(null);
   const [chosen, setChosen] = useState<KinAgentId | null>(null);
-  const online = () => kinHostConnected(environmentId);
   const active = leads.filter((lead) => lead.retired === undefined);
 
   const settle = async (
@@ -126,12 +90,7 @@ function useMailRuleControls(
     return outcome.ok;
   };
   const pause = (rule: KinMailRule) =>
-    void settle(rule, COPY.pauseFailed, () =>
-      kinListSend({
-        online,
-        send: () => pauseCommand({ environmentId, input: { orgId, ruleId: rule.ruleId } }),
-      }),
-    );
+    void settle(rule, COPY.pauseFailed, () => sends.pause(rule.ruleId));
   const askResume = (rule: KinMailRule) => {
     const own = active.find((lead) => lead.agentId === rule.agentId);
     setChosen(rule.pausedWhy === "agent" || own === undefined ? null : rule.agentId);
@@ -158,12 +117,7 @@ function useMailRuleControls(
         onConfirm={() => {
           if (removing === null) return;
           const rule = removing;
-          void settle(rule, COPY.removeFailed, () =>
-            kinListSend({
-              online,
-              send: () => removeCommand({ environmentId, input: { orgId, ruleId: rule.ruleId } }),
-            }),
-          ).then((ok) => {
+          void settle(rule, COPY.removeFailed, () => sends.remove(rule.ruleId)).then((ok) => {
             if (ok) onRemoved?.();
           });
         }}
@@ -188,16 +142,7 @@ function useMailRuleControls(
           if (resuming === null || resumingLead == null) return;
           const rule = resuming;
           const agentId = resumingLead.agentId as KinAgentId;
-          void settle(rule, COPY.resumeFailed, () =>
-            kinMailRuleResumeSend({
-              rule,
-              agentId,
-              newId: randomUUID,
-              online,
-              openChat: (input) => openChat({ environmentId, input }),
-              resume: (input) => resumeCommand({ environmentId, input }),
-            }),
-          );
+          void settle(rule, COPY.resumeFailed, () => sends.resume(rule, agentId));
         }}
         onClose={() => setResuming(null)}
       >

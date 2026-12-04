@@ -107,6 +107,7 @@ import {
   decodeBody,
   orgId,
   agentId,
+  makePromptFixture,
   chatId,
   personId,
   memberId,
@@ -118,11 +119,8 @@ import {
   task,
   noteBody,
   notes,
-  database,
-  repository,
   memory,
   teamMemory,
-  layer as baseLayer,
   seed,
   teammateId,
   teammateMember,
@@ -131,6 +129,8 @@ import {
   stored,
   promptChunks,
 } from "./LeadPrompt.testkit.ts";
+
+const { database, repository, layer: baseLayer } = makePromptFixture();
 
 // Every prompt this file builds, on every seat and wake kind, tells no agent to write a marker word.
 const noMarker = (built: string) => Effect.sync(() => expect(built).not.toContain("NO_REPLY"));
@@ -4491,8 +4491,8 @@ it.effect(
       yield* insertLeadMessage("missed", "Here is the plan for today.");
       yield* sql`INSERT INTO kin_leads (agent_id, org_id, name, level_since, models_json, worker_projects_json, owner_chat_id)
         VALUES (${agentId}, ${orgId}, 'Lead', 0, '{}', '[]', ${chatId})`;
-      yield* sql`INSERT INTO kin_wakeups (wakeup_id, org_id, agent_id, model, started_at, status, event_ids)
-        VALUES ('earlier', ${orgId}, ${agentId}, 'model', 100, 'completed', '[]')`;
+      yield* sql`INSERT INTO kin_wakeups (wakeup_id, org_id, agent_id, model, started_at, status, event_ids, run_id, launched_at)
+        VALUES ('earlier', ${orgId}, ${agentId}, 'model', 100, 'completed', '[]', 'earlier-run', 100)`;
       // Maintenance after the reaction is not a turn the lead saw it in.
       yield* sql`INSERT INTO kin_wakeups (wakeup_id, org_id, agent_id, model, started_at, status, event_ids, kind, carry_json)
         VALUES ('kin-upkeep:fixture', ${orgId}, ${agentId}, 'model', 540, 'completed', '[]', 'upkeep', NULL),
@@ -4502,6 +4502,10 @@ it.effect(
         sql`INSERT INTO kin_reactions (org_id, chat_id, message_id, member_id, emoji, created_at, removed_at, woke_at)
           VALUES (${orgId}, ${chatId}, ${messageId}, ${memberId}, ${emoji}, ${at}, NULL, ${woke})`;
       yield* react("landed", "❤️", 500);
+      yield* sql`INSERT INTO kin_wakeups (wakeup_id, org_id, agent_id, model, started_at, status, event_ids, ending, settled_at, run_id)
+        VALUES ('early-drop', ${orgId}, ${agentId}, 'model', 510, 'completed', '[]', NULL, NULL, NULL),
+          ('adopted-only', ${orgId}, ${agentId}, 'model', 515, 'completed', '[]', NULL, NULL, 'adopted-run'),
+          ('no-turn', ${orgId}, ${agentId}, 'model', 520, 'completed', '[]', 'skipped', 530, NULL)`;
       // Already shown to the earlier wake-up, and one that woke the lead itself.
       yield* react("seen-before", "👍", 50);
       yield* react("missed", "👎", 600, 600);
@@ -4545,8 +4549,11 @@ it.effect(
       expect(built).toContain(
         `Owner reacted 👎 to your message "Here is the plan for today." (a reaction, not text).`,
       );
+      yield* sql`UPDATE kin_wakeups SET started_at = 900, prepared_at = 1000, launched_at = 1000, run_id = 'real-run'
+        WHERE org_id = ${orgId} AND wakeup_id = ${input.wakeupId}`;
       const thumbsUp = yield* prompt.build({
         ...input,
+        wakeupId: KinWakeupId.make("after-real-turn"),
         lane: { chatId, mode: "reply" },
         events: [
           decodeEvent({
@@ -4567,6 +4574,7 @@ it.effect(
       expect(thumbsUp).toContain(
         `Owner reacted 👍 to your message "CI is green." (a reaction, not text).`,
       );
+      expect(thumbsUp).not.toContain("# Owner reactions");
       expect(built).not.toContain("Invented private plan");
       // Without a chat being answered there is nothing to read reactions in.
       expect(

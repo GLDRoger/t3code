@@ -156,12 +156,12 @@ const applyNativeTap = Effect.fn("KinScheduledTasks.applyNativeTap")(function* (
   if (state?.task === undefined || state.row.deletedAt !== null)
     return yield* invalid("This scheduled task was deleted.");
   const enabled = state.on;
-  const where = sql`task_id = ${schedule.taskId}`;
+  const where = sql`org_id = ${schedule.orgId} AND task_id = ${schedule.taskId}`;
   switch (action) {
     case "run_now": {
       if (schedule.runNowAt !== null || card.lastRun?.status === "running")
         return yield* invalid("It's already running.");
-      yield* sql`UPDATE kin_schedules SET run_now_at = ${now}, updated_at = ${now} WHERE ${where}`;
+      yield* sql`UPDATE kin_schedules SET run_now_at = ${now} WHERE ${where}`;
       return {
         state: { ...card, lastRun: { at: iso(now), status: "running" } },
         closed: false,

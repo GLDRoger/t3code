@@ -7,6 +7,8 @@ import {
   KIN_CAPABILITY_WORDS,
   KinAgentId,
   KinOrgId,
+  ProviderInstanceId,
+  ProviderSessionId,
   kinProviderFacts,
   type KinProviderLimit,
   ThreadId,
@@ -14,11 +16,14 @@ import {
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../../../config.ts";
+import * as ClaudeAdapterV2 from "../../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { kinSecretVariables } from "../../claudeConfinement.testkit.ts";
 import { KinServer, type Services as KinServices } from "../../KinServer.ts";
 import * as Sqlite from "../../../persistence/Sqlite.ts";
@@ -32,11 +37,13 @@ import type { Answer, Observed, ProviderFake } from "./conformance.testkit.ts";
 import { KIN_PROVIDERS } from "./providers.ts";
 import { acpFake, antigravityFake, makeAcpFake } from "./providers/acp.testkit.ts";
 import { claudeFake } from "./providers/claude.testkit.ts";
+import { claude } from "./providers/claude.ts";
 import { codexFake } from "./providers/codex.testkit.ts";
 import {
   BILLS_SEAT_INSTRUCTIONS,
   CONFINED_WEB_SEARCH,
   kinInstructions,
+  KinSessions,
   leadThreadInstructions,
 } from "./session.ts";
 
@@ -56,6 +63,7 @@ const kin = (
   refusal: (thread: ThreadId) => string | undefined,
   policy?: (thread: ThreadId) => Effect.Effect<string | undefined>,
   onPlan?: () => void,
+  webRead?: (thread: ThreadId, host: string | undefined) => Effect.Effect<string | undefined>,
 ) =>
   Layer.succeed(KinServer, {
     taskCardUpdater: Layer.empty,
@@ -64,7 +72,7 @@ const kin = (
         KinAgentSessionPolicy,
         KinAgentSessionPolicy.of({
           refusal: (thread) => policy?.(thread) ?? Effect.sync(() => refusal(thread)),
-          webSearch: (thread) => Effect.sync(() => refusal(thread)),
+          webSearch: webRead ?? ((thread) => Effect.sync(() => refusal(thread))),
           delegated: (thread) =>
             Effect.sync(() => {
               onPlan?.();
@@ -89,6 +97,7 @@ const open = <Session extends Observed>(
     readonly enabled?: boolean;
     readonly model?: string;
     readonly onPlan?: () => void;
+    readonly webRead?: Parameters<typeof kin>[3];
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -103,7 +112,7 @@ const open = <Session extends Observed>(
   }).pipe(
     Effect.provide(
       Layer.merge(
-        kin(options.refusal ?? (() => undefined), options.policy, options.onPlan),
+        kin(options.refusal ?? (() => undefined), options.policy, options.onPlan, options.webRead),
         ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: options.enabled ?? true })),
       ),
     ),
@@ -113,6 +122,90 @@ const signed = (stateDir: string) => `${stateDir}/kin/gh-sign:${PINNED}:/usr/bin
 const asked = (answer: Effect.Effect<Answer>) => answer;
 const layer = (prefix: string) =>
   ServerConfig.layerTest(process.cwd(), { prefix }).pipe(Layer.provideMerge(NodeServices.layer));
+
+it.effect.each([false, true, "defect"] as const)(
+  "starts a shell seat only when GitHub's guard was installed (write fails: %s)",
+  (writeFails) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const guard = `${stateDir}/kin/gh-sign/gh`;
+      if (writeFails === true) yield* fs.makeDirectory(guard, { recursive: true });
+      const guardFs =
+        writeFails === "defect"
+          ? {
+              ...fs,
+              writeFileString: (...args: Parameters<typeof fs.writeFileString>) =>
+                args[0] === guard
+                  ? Effect.die(new Error("fixture guard writer crashed"))
+                  : fs.writeFileString(...args),
+            }
+          : fs;
+      const install = Layer.mergeAll(
+        kin(() => undefined),
+        ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true })),
+        Layer.succeed(FileSystem.FileSystem, guardFs),
+      );
+      const plan = yield* Effect.gen(function* () {
+        const sessions = yield* KinSessions;
+        const inputs = { driver: "codex", path: "/usr/bin", toolLookup: true };
+        const unrelated = yield* sessions.plan({
+          ...inputs,
+          threadId: ThreadId.make("unrelated"),
+          cwd: stateDir,
+        });
+        assert.isUndefined(unrelated);
+        return yield* sessions
+          .plan({
+            ...inputs,
+            threadId: ThreadId.make("kin:tech"),
+            cwd: `${stateDir}/kin/memory`,
+          })
+          .pipe(Effect.result);
+      }).pipe(Effect.provide(KinSessions.layer.pipe(Layer.provide(install))));
+      if (writeFails) {
+        assert.isTrue(Result.isFailure(plan), "an unguarded shell seat must not start");
+        if (Result.isFailure(plan)) assert.match(String(plan.failure), /GitHub command guard/);
+        const Runner = ClaudeAdapterV2.ClaudeAgentSdkQueryRunner;
+        const failure = yield* Effect.gen(function* () {
+          const runner = yield* Runner;
+          return yield* runner
+            .open({
+              threadId: ThreadId.make("kin:tech"),
+              providerSessionId: ProviderSessionId.make("session-fixture"),
+              options: ClaudeAdapterV2.makeClaudeQueryOptions({
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("claudeAgent"),
+                  model: "fixture",
+                },
+                nativeThreadId: "thread-fixture",
+                resume: false,
+                cwd: `${stateDir}/kin/memory`,
+                attachmentsDir: stateDir,
+                environment: host,
+              }),
+            })
+            .pipe(Effect.flip);
+        }).pipe(
+          Effect.provide(
+            claude
+              .install(
+                Layer.mock(Runner)({
+                  open: () => Effect.die("an unguarded query must not open"),
+                }),
+              )
+              .pipe(Layer.provide(install)),
+          ),
+        );
+        assert.match(failure.message, /GitHub command guard could not be installed/);
+      } else {
+        assert.isTrue(Result.isSuccess(plan));
+        if (Result.isSuccess(plan)) assert.strictEqual(plan.success?.shell?.path, signed(stateDir));
+        assert.match(yield* fs.readFileString(guard), /^#!\/bin\/sh/);
+        assert.strictEqual((yield* fs.stat(guard)).mode & 0o111, 0o111);
+      }
+    }).pipe(Effect.provide(layer("kin-conformance-gh-guard-"))),
+);
 
 it.each([
   ["codex", "ab3f0f941ffab68607ae676d300e2965a427bf88a8b1b67ae0452ed6145de48c"],
@@ -238,6 +331,133 @@ it.effect.each([
       assert.notInclude(shared.wire.prompt, "<pull_request_linking>");
       assert.isFalse(shared.builtins);
     }).pipe(Effect.provide(layer(`kin-acp-instructions-${driver}-`))),
+);
+
+it.effect.each([
+  ["acpRegistry", "kin:tech", "terminal", "outside.example"],
+  ["acpRegistry", "kin:tech", "script terminal", "outside.example"],
+  ["acpRegistry", "kin:tech", "fetch then terminal", "outside.example"],
+  ["acpRegistry", "kin:tech", "fetch then aborted terminal", "outside.example"],
+  ["acpRegistry", "kin:tech", "fetch then expired terminal", "outside.example"],
+  ["acpRegistry", "kin:tech", "fetch then unclassified terminal", "outside.example"],
+  ["antigravity", "task-from-lead", "fetch", "outside.example"],
+  ["acpRegistry", "kin:tech", "raw shell", "outside.example"],
+  ["acpRegistry", "kin:tech", "command subject", "outside.example"],
+  ["acpRegistry", "kin:tech", "local terminal", undefined],
+  ["acpRegistry", "kin:tech", "local shell permission", undefined],
+  ["acpRegistry", "kin:tech", "failed terminal mark", "outside.example"],
+  ["acpRegistry", "kin:tech", "failed fetch mark", "outside.example"],
+] as const)("%s %s applies outside-content policy to %s", ([driver, thread, request, host]) =>
+  Effect.gen(function* () {
+    const failed = request.startsWith("failed");
+    const isTerminal = request.endsWith("terminal") || request === "failed terminal mark";
+    let outside = false;
+    let aborted = false;
+    const reads: Array<[string, string | undefined]> = [];
+    const { stateDir } = yield* ServerConfig.ServerConfig;
+    const session = yield* open(makeAcpFake(driver), thread, {
+      ...(thread === "task-from-lead" ? { cwd: () => `${stateDir}/scratch` } : {}),
+      refusal: () =>
+        aborted ? SESSION_REFUSAL.aborted : outside ? SESSION_REFUSAL.outside : undefined,
+      webRead: (threadId, fromHost) =>
+        Effect.sync(() => {
+          reads.push([threadId, fromHost]);
+          if (failed) return SESSION_REFUSAL.none;
+          outside = true;
+          return undefined;
+        }),
+    });
+    const url = host === undefined ? "http://localhost:3000/" : `https://${host}/fixture`;
+    if (request.startsWith("fetch then ")) {
+      const command =
+        request === "fetch then unclassified terminal" ? "cat /tmp/fixture" : `curl -s ${url}`;
+      const terminal = { sessionId: "session-fixture", command };
+      const approve = Effect.gen(function* () {
+        assert.deepStrictEqual(
+          yield* session.permission({
+            toolCall: { toolCallId: "tool-fixture", kind: "fetch", rawInput: { url, command } },
+          }),
+          { outcome: { outcome: "selected", optionId: "fixture-allow" } },
+        );
+      });
+      const denied = { refused: SESSION_REFUSAL.outside };
+      if (request === "fetch then expired terminal") {
+        yield* session.runTurn(approve);
+        yield* session.runTurn(
+          Effect.gen(function* () {
+            assert.deepStrictEqual(yield* session.terminal(terminal), denied);
+          }),
+        );
+      } else {
+        yield* session.runTurn(
+          Effect.gen(function* () {
+            yield* approve;
+            assert.deepStrictEqual(
+              yield* session.terminal({ ...terminal, command: "pwd" }),
+              denied,
+            );
+            assert.deepStrictEqual(
+              yield* session.terminal({ ...terminal, sessionId: "another" }),
+              denied,
+            );
+            assert.deepStrictEqual(yield* session.terminal({ ...terminal, cwd: "/tmp" }), denied);
+            assert.deepStrictEqual(
+              yield* session.terminal({ ...terminal, env: [{ name: "PATH", value: "/tmp" }] }),
+              denied,
+            );
+            if (request === "fetch then aborted terminal") {
+              aborted = true;
+              assert.deepStrictEqual(yield* session.terminal(terminal), {
+                refused: SESSION_REFUSAL.aborted,
+              });
+              aborted = false;
+            } else {
+              assert.deepStrictEqual(
+                yield* session.terminal(terminal),
+                request === "fetch then terminal" ? "allowed" : denied,
+              );
+              assert.deepStrictEqual(yield* session.terminal(terminal), denied);
+            }
+          }),
+        );
+      }
+    } else if (isTerminal) {
+      assert.deepStrictEqual(
+        yield* session.terminal({
+          sessionId: "session-fixture",
+          ...(request === "script terminal"
+            ? { command: `curl -s ${url}` }
+            : { command: "curl", args: ["-s", url] }),
+        }),
+        failed ? { refused: SESSION_REFUSAL.none } : "allowed",
+      );
+    } else {
+      const toolCall = { toolCallId: "tool-fixture" };
+      const permission =
+        request.endsWith("fetch mark") || request === "fetch"
+          ? { toolCall: { ...toolCall, kind: "fetch" as const, rawInput: { url } } }
+          : request === "command subject"
+            ? {
+                toolCall,
+                subject: { type: "command" as const, cwd: stateDir, command: `curl -s ${url}` },
+              }
+            : {
+                toolCall: {
+                  ...toolCall,
+                  kind: "execute" as const,
+                  rawInput: { command: `curl -s ${url}` },
+                },
+              };
+      assert.deepStrictEqual(yield* session.permission(permission), {
+        outcome: { outcome: "selected", optionId: failed ? "fixture-reject" : "fixture-allow" },
+      });
+    }
+    assert.deepStrictEqual(
+      yield* session.askRead,
+      host !== undefined && !failed ? { refused: SESSION_REFUSAL.outside } : "allowed",
+    );
+    assert.deepStrictEqual(reads, host === undefined ? [] : [[thread, host]]);
+  }).pipe(Effect.provide(layer("kin-acp-outside-read-"))),
 );
 
 const limited = (driver: string, limit: KinProviderLimit) =>

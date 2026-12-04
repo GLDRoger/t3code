@@ -2,6 +2,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import type {
   EnvironmentId,
+  KinOrgId,
   KinOwnerTimeZone,
   KinPartyPage,
   KinPartyRow,
@@ -23,7 +24,7 @@ import { kinAccessMeAtom } from "../kinAccess.ts";
 import { kinSectionNamed, kinSectionOn } from "../kinShell.ts";
 import { kinHostLink, type KinRouteHost } from "../kinHost.ts";
 import type { KinScreenTarget } from "../kinScreenReads.ts";
-import { kinInvitedPeople } from "../kinTeam.ts";
+import { kinInvitedPeople, kinOpenCountsFollower } from "../kinTeam.ts";
 import {
   kinWorkNames,
   kinWorkScreenState,
@@ -71,7 +72,7 @@ import {
   mapPage,
   type KinPagedListState,
 } from "../kinWorkList.ts";
-import type { KinWorkLive } from "../kinWorkStream.ts";
+import { kinWorkListsMoved, type KinWorkLive } from "../kinWorkStream.ts";
 import type { KinHookApp } from "./kinHookApp.ts";
 
 /** The app's own host and environment reads Work's hooks go through. */
@@ -126,6 +127,8 @@ export const kinPagedKeeper = <Filter extends { readonly text: string }, Row>():
   Filter,
   Row
 > => createKinListKeeper<Paged<Filter, Row>, KinPagedListState<Filter, Row>>(Date.now);
+
+const noTeamProfilesAtom = Atom.make(null);
 
 const NO_WORDS = { text: "" };
 
@@ -215,6 +218,28 @@ export function makeKinWorkHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinWorkUse
     const live = useAtomValue(allowed === "granted" ? kinWorkLiveAtom(target) : noLiveAtom);
     const host = useKinHostAt(target.environmentId);
     return kinWorkScreenState({ allowed, link: kinHostLink(host), live });
+  }
+
+  const followOpenCounts = kinOpenCountsFollower();
+
+  /** The open-task counts the profiles carry follow Work's task changes while Team is open. */
+  function useKinOpenCounts({ environmentId, orgId }: KinScreenTarget) {
+    const work = useKinWork({ environmentId, orgId });
+    const seq =
+      work._tag === "ready" && !work.stale ? kinWorkListsMoved(work.live, ["work"]) : null;
+    // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the profiles again when the host's Work stream says a task moved
+    useEffect(() => {
+      if (followOpenCounts(`${environmentId}:${orgId}`, seq))
+        registry.refresh(kinClient.profiles({ environmentId, input: { orgId } }));
+    }, [seq, environmentId, orgId]);
+  }
+
+  function useKinProfileResult(environmentId: EnvironmentId | null, orgId: KinOrgId | null) {
+    return useAtomValue(
+      environmentId === null || orgId === null
+        ? noTeamProfilesAtom
+        : kinClient.profiles({ environmentId, input: { orgId } }),
+    );
   }
 
   /**
@@ -657,6 +682,8 @@ export function makeKinWorkHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinWorkUse
   return {
     kinWorkLiveAtom,
     useKinWork,
+    useKinOpenCounts,
+    useKinProfileResult,
     useKinReinvited,
     useKinWorkZone,
     useKinWorkDirectory,

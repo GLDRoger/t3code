@@ -237,21 +237,26 @@ export const endpoint = <A, E, R>(registrations: Layer.Layer<A, E, R>) =>
     Layer.provide(auth),
   );
 
+const fenceT3Schedules = Layer.provide(ScheduledTaskFence.layer);
+
 /** `/mcp` is always `base`, T3's own; with Kin on, under Kin's policy for a lead's delegated tasks. */
 export const transport = (base: typeof McpHttpServer.layer) =>
   Layer.unwrap(
     Effect.gen(function* () {
       const kin = yield* KinServer;
-      if (Option.isNone(kin.services)) return base;
+      if (Option.isNone(kin.services)) return fenceT3Schedules(base);
       // T3's own tools are served here too, shown to a lead only as `AgentSession` allows:
       // never scheduling or thread-launch tools, which would start work outside Kin's chats.
       const host = yield* KinToolGate.helperModelHost;
       const boot = yield* KinBoot;
       return Layer.merge(
-        base.pipe(Layer.provide(layerPolicy(KinToolGate.workerPolicy(kin.services.value, host)))),
+        base.pipe(
+          fenceT3Schedules,
+          Layer.provide(layerPolicy(KinToolGate.workerPolicy(kin.services.value, host))),
+        ),
         endpoint(
           Layer.mergeAll(
-            McpHttpServer.layerTools,
+            fenceT3Schedules(McpHttpServer.layerTools),
             registration,
             KinLead.layerRuntimeWithConnections.pipe(
               Layer.provide(Layer.succeed(KinBoot, boot)),
@@ -270,7 +275,7 @@ export const transport = (base: typeof McpHttpServer.layer) =>
         ),
       );
     }),
-  ).pipe(Layer.provide(ScheduledTaskFence.layer));
+  );
 
 export const registry = <E, R>(base: Layer.Layer<McpSessionRegistry.McpSessionRegistry, E, R>) =>
   Layer.effectContext(

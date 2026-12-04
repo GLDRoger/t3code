@@ -16,6 +16,7 @@ import type * as SqlError from "effect/sql/SqlError";
 import type { PersonIdentity } from "../chat/KinIdentity.ts";
 import { ownsAgent } from "../people/KinAccess.ts";
 import * as KinSchedules from "../triggers/kinSchedules.ts";
+import { nativeTapPending } from "../triggers/nativeTap.ts";
 import { validZone } from "../triggers/quietHold.ts";
 import { setWeeklyPipeline, weeklyPipelineOf } from "../work/dealStages.ts";
 import { theOwner, viewerOf } from "../work/ownerWork.ts";
@@ -79,7 +80,7 @@ const read = Effect.fn("KinCheckIns.read")(function* (orgId: KinOrgId) {
       days: own.days,
       around: KinSchedules.isAround(task, row.looseAt),
       on,
-      runNowPending: row.runNowAt !== null,
+      runNowPending: yield* nativeTapPending(sql, row),
       ...(covered === undefined ? {} : { coveredToday: covered }),
       ...(row.scheduleId === WEEKLY ? { numbers: pipeline ? ["pipeline" as const] : [] } : {}),
     });
@@ -154,10 +155,10 @@ export const act = Effect.fn("KinCheckIns.act")(function* (
   const row = yield* KinSchedules.readSchedule(sql, input.orgId, input.scheduleId);
   if (row === undefined || row.deletedAt !== null || row.checkIn !== 1)
     return yield* invalid("That check-in is gone. Reopen Settings to see the current list.");
-  const where = sql`task_id = ${row.taskId} AND deleted_at IS NULL`;
+  const where = sql`org_id = ${input.orgId} AND task_id = ${row.taskId} AND deleted_at IS NULL`;
   switch (input.action) {
     case "run_now":
-      yield* sql`UPDATE kin_schedules SET run_now_at = ${now}, updated_at = ${now}
+      yield* sql`UPDATE kin_schedules SET run_now_at = ${now}
         WHERE ${where} AND run_now_at IS NULL`;
       break;
     case "turn_off":

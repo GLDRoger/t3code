@@ -84,27 +84,25 @@ export const notice = Effect.fn("KinHandler.noticeSkippedTask")(function* (
   audience: Repository.WriteAudience = "owner",
 ) {
   const repo = yield* Repository.KinChatRepository;
-  yield* repo
-    .insertMessage({
-      orgId,
-      chatId,
-      audience,
-      messageId: KinMessageId.make(`kin-run-skipped:${hex(runId)}`),
-      author: { _tag: "system" },
-      kind: "system",
-      body,
-      intent: null,
-      mentions: [],
-      replyTo: null,
-      widgetId: null,
-      floorRunId: null,
-      status: "posted",
-      sentBy: null,
-      clientMessageId: null,
-      createdAt: iso(now),
-      editedAt: null,
-    })
-    .pipe(Effect.asVoid);
+  return yield* repo.insertMessage({
+    orgId,
+    chatId,
+    audience,
+    messageId: KinMessageId.make(`kin-run-skipped:${hex(runId)}`),
+    author: { _tag: "system" },
+    kind: "system",
+    body,
+    intent: null,
+    mentions: [],
+    replyTo: null,
+    widgetId: null,
+    floorRunId: null,
+    status: "posted",
+    sentBy: null,
+    clientMessageId: null,
+    createdAt: iso(now),
+    editedAt: null,
+  });
 });
 
 export const makeTask = Effect.gen(function* () {
