@@ -36,8 +36,10 @@ export const contactAll = (
 };
 
 export const contactEmailsOk = (stored: FieldValues, wanted: ContactFields) => {
-  const before = contactAll(stored, "email");
-  return contactAll(wanted, "email").every((email) => kinEmailOk(email) || before.includes(email));
+  const before = new Set(contactAll(stored, "email").map((email) => email.trim().toLowerCase()));
+  return contactAll(wanted, "email").every(
+    (email) => kinEmailOk(email) || before.has(email.toLowerCase()),
+  );
 };
 
 /**

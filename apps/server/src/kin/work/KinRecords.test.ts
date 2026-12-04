@@ -6145,15 +6145,15 @@ const emailContact = Effect.gen(function* () {
   };
 });
 
-const savedEmailContact = Effect.gen(function* () {
-  const { records, input } = yield* emailContact;
-  const { row } = yield* records.create(orgId, ownerWrites, input);
-  const sql = yield* SqlClient.SqlClient;
-  const email = "rhea at team";
-  yield* sql`UPDATE kin_records SET fields_json = ${JSON.stringify({ email })}
-    WHERE org_id = ${orgId} AND record_id = ${row.recordId}`;
-  return { records, key: row.key, email };
-});
+const savedEmailContact = (email = "rhea at team") =>
+  Effect.gen(function* () {
+    const { records, input } = yield* emailContact;
+    const { row } = yield* records.create(orgId, ownerWrites, input);
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE kin_records SET fields_json = ${JSON.stringify({ email })}
+      WHERE org_id = ${orgId} AND record_id = ${row.recordId}`;
+    return { records, key: row.key, email };
+  });
 
 it.effect("contact email save refuses a new malformed address", () =>
   Effect.gen(function* () {
@@ -6172,7 +6172,7 @@ it.effect("contact email save refuses a new malformed address", () =>
 
 it.effect("contact email save keeps an old malformed address when editing the contact", () =>
   Effect.gen(function* () {
-    const { records, key, email } = yield* savedEmailContact;
+    const { records, key, email } = yield* savedEmailContact();
     const unchanged = yield* records.update(orgId, ownerWrites, key, { fields: { email } });
     assert.deepStrictEqual(JSON.parse(unchanged.fieldsJson), { email });
     const edited = yield* records.update(orgId, ownerWrites, key, {
@@ -6188,20 +6188,52 @@ it.effect("contact email save keeps an old malformed address when editing the co
   }).pipe(Effect.provide(layer)),
 );
 
-it.effect("contact email save refuses to replace an old malformed address with another", () =>
+const legacyEmail = " Rhea;ops@Team.example";
+const trimmedLegacyEmail = legacyEmail.trim();
+it.effect.each([
+  {
+    edit: "resent unchanged",
+    fields: { email: legacyEmail },
+    saved: { email: trimmedLegacyEmail },
+  },
+  { edit: "trimmed", fields: { email: trimmedLegacyEmail }, saved: { email: trimmedLegacyEmail } },
+  {
+    edit: "lower-cased",
+    fields: { email: "rhea;ops@team.example" },
+    saved: { email: "rhea;ops@team.example" },
+  },
+  {
+    edit: "with another address added",
+    fields: { emails: [trimmedLegacyEmail, "meera@team.example"] },
+    saved: { email: trimmedLegacyEmail, emails: [trimmedLegacyEmail, "meera@team.example"] },
+  },
+])("contact email save keeps an old untrimmed malformed address ($edit)", ({ fields, saved }) =>
   Effect.gen(function* () {
-    const { records, key, email } = yield* savedEmailContact;
-    const result = yield* Effect.result(
-      records.update(orgId, ownerWrites, key, { fields: { email: "rhea;ops@team.example" } }),
-    );
-    assert.strictEqual(result._tag, "Failure");
-    assert.deepStrictEqual(JSON.parse((yield* records.get(orgId, key))!.fieldsJson), { email });
+    const { records, key } = yield* savedEmailContact(legacyEmail);
+    const updated = yield* records.update(orgId, ownerWrites, key, { fields });
+    assert.deepStrictEqual(JSON.parse(updated.fieldsJson), saved);
   }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
+  { previous: "rhea at team", replacement: "rhea;ops@team.example" },
+  { previous: legacyEmail, replacement: "meera;ops@team.example" },
+])(
+  "contact email save refuses to replace $previous with $replacement",
+  ({ previous, replacement }) =>
+    Effect.gen(function* () {
+      const { records, key, email } = yield* savedEmailContact(previous);
+      const result = yield* Effect.result(
+        records.update(orgId, ownerWrites, key, { fields: { email: replacement } }),
+      );
+      assert.strictEqual(result._tag, "Failure");
+      assert.deepStrictEqual(JSON.parse((yield* records.get(orgId, key))!.fieldsJson), { email });
+    }).pipe(Effect.provide(layer)),
 );
 
 it.effect("contact email save accepts dotless addresses for new and existing contacts", () =>
   Effect.gen(function* () {
-    const { records, key } = yield* savedEmailContact;
+    const { records, key } = yield* savedEmailContact();
     const email = "rhea@team";
     const edited = yield* records.update(orgId, ownerWrites, key, { fields: { email } });
     assert.deepStrictEqual(JSON.parse(edited.fieldsJson), { email });
