@@ -44,6 +44,7 @@ import {
   type KinActivityLine,
   type KinNextStepAct,
   type KinRecordChipTone,
+  kinActivityTail,
 } from "@t3tools/client-runtime/kin/kinTaskRecord";
 import {
   KIN_WORK_HAND_BACK,
@@ -1535,7 +1536,7 @@ function KinActivity(props: {
                 {line.who === null ? null : (
                   <Text className="font-t3-medium text-foreground">{line.who} </Text>
                 )}
-                {activityTail(line)}
+                {kinActivityTail(line)}
               </Text>
               {line.comment === null || line.comment.removed ? null : (
                 <KinCommentBody
@@ -1560,14 +1561,6 @@ function KinActivity(props: {
     </View>
   );
 }
-
-/** What follows the name: "gave it to Zoya, via Chief of staff · 2h", or a note's time alone. */
-const activityTail = (line: KinActivityLine) => {
-  const said = [line.text, line.via === null ? "" : `via ${line.via}`]
-    .filter((part) => part !== "")
-    .join(", ");
-  return said === "" ? `· ${line.when}` : `${said} · ${line.when}`;
-};
 
 /** A note's words and files, and the way to take it back for whoever may. */
 function KinCommentBody(props: {
