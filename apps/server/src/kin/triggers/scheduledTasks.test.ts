@@ -1,3 +1,4 @@
+import * as NodeUtil from "node:util";
 import * as Handler from "../handler/KinHandler.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -18,6 +19,7 @@ import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -609,6 +611,16 @@ it.effect("a failed save leaves no task that can launch, and an orphaned task is
 
 it.effect("an interrupted native settlement rolls back and a fresh consumer runs it once", () => {
   const { layer, workers } = harness();
+  const warnings: unknown[] = [];
+  const logger = Logger.layer(
+    [
+      Logger.make(({ message, logLevel }) => {
+        if (logLevel === "Warn" && String(message).startsWith("Kin scheduled run failed"))
+          warnings.push(message);
+      }),
+    ],
+    { mergeWithExisting: false },
+  );
   return Effect.gen(function* () {
     yield* nativeSetup();
     const sql = yield* SqlClient.SqlClient;
@@ -625,7 +637,12 @@ it.effect("an interrupted native settlement rolls back and a fresh consumer runs
     const pending = [{ consumedAt: null, attempts: 0, retryAt: null, outcome: null }];
     yield* sql`CREATE TEMP TRIGGER abort_native_settle BEFORE UPDATE OF consumed_at ON kin_trigger_inbox
       BEGIN SELECT RAISE(ABORT, 'cut between dispatch and settlement'); END`;
-    yield* drain;
+    yield* drain.pipe(Effect.provide(logger));
+    assert.lengthOf(warnings, 1);
+    assert.include(
+      NodeUtil.inspect(warnings[0], { depth: 5 }),
+      "cut between dispatch and settlement",
+    );
     assert.deepStrictEqual(yield* fire, pending);
     assert.isEmpty(yield* nativeRuns());
     assert.isNull((yield* nativeCard()).state.lastRun);
