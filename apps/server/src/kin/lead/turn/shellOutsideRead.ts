@@ -235,6 +235,7 @@ function fetchRead(
   args: ReadonlyArray<string>,
   routedByEnv: boolean,
   dynamicTargets: boolean,
+  bareStar: boolean,
 ) {
   let options = true;
   let uncertain = routedByEnv;
@@ -268,6 +269,8 @@ function fetchRead(
           const outside = target(url);
           if (outside !== undefined) return outside;
         }
+      } else if (program === "curl" && word === "--noproxy" && args[i + 1] === "*" && !bareStar) {
+        i++;
       } else if (flag === "--max-redirect" && program === "wget") {
         redirects = value() !== "0";
       } else if (localFetchValues.has(flag)) {
@@ -373,6 +376,7 @@ function readFrom(
   words: ReadonlyArray<string>,
   nested: number,
   routedByEnv = words.some(isProxyAssignment),
+  bareStar = false,
 ) {
   let index = 0;
   let dynamicTargets = false;
@@ -427,7 +431,7 @@ function readFrom(
     return flag < 0 ? undefined : scanShell(script, nested - 1, routedByEnv);
   }
   if (program === "curl" || program === "wget")
-    return fetchRead(program, args, routedByEnv, dynamicTargets);
+    return fetchRead(program, args, routedByEnv, dynamicTargets, bareStar);
   if (program === "gh") {
     const envHost = words.slice(0, index).findLast((word) => word.startsWith("GH_HOST="));
     return ghRead(args, hostName(unquoteShellWord(envHost?.slice(8) ?? "")));
@@ -470,13 +474,15 @@ function scanShell(
   if (command === undefined) return;
   let words: Array<string> = [];
   let redirectTarget = false;
+  let bareStar = false;
   for (const [word] of shellCommandWords(command)) {
     if (word === "\\\n") continue;
     if (isShellCommandBreak(word)) {
       redirectTarget = false;
-      const read = readFrom(words, nested, routedByEnv);
+      const read = readFrom(words, nested, routedByEnv, bareStar);
       if (read !== undefined) return read;
       words = [];
+      bareStar = false;
     } else {
       if (nested > 0) {
         for (const script of doubleQuotedShellSubstitutions(word)) {
@@ -489,10 +495,11 @@ function scanShell(
       if (consumesRedirectTarget || /^\d*(?:>>?|<)(?![<>])/.test(word)) continue;
       const value = singleQuotedShellScript(word) ?? unquoteShellWord(word);
       routedByEnv ||= isProxyAssignment(value);
+      bareStar ||= word === "*";
       words.push(value);
     }
   }
-  return readFrom(words, nested, routedByEnv);
+  return readFrom(words, nested, routedByEnv, bareStar);
 }
 
 export function shellOutsideRead(

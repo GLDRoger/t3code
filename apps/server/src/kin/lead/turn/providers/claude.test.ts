@@ -1303,6 +1303,13 @@ it.effect(
         ["curl localhost:3000 2>&1", false],
         ["curl --retry 5 http://localhost/a", false],
         ["curl --compressed http://localhost/a", false],
+        ["curl --noproxy '*' http://localhost:3000/health", false],
+        ["curl --noproxy * http://localhost:3000/health", true],
+        ["curl --noproxy '*' https://example.invalid/health", true],
+        [
+          "curl --noproxy '*' --connect-to localhost:80:example.invalid:80 http://localhost/a",
+          true,
+        ],
         ["curl --json '{}' http://localhost/a", false],
         ["curl -T fixture.txt http://localhost/a", false],
         ["curl -s http://localhost/a > /dev/null && curl https://example.com/a", true],
