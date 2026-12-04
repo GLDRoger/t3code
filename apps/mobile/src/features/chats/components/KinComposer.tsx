@@ -92,6 +92,7 @@ import type { ActiveTurnComposerAction } from "@t3tools/client-runtime/state/com
 import { SymbolView } from "../../../components/ui/AppSymbol";
 import { Chip } from "../../../components/ui/Chip";
 import { kinDraftKey } from "../state/kinDraftKey";
+import { useKinDraftFilesBesideText } from "../state/useKinDraftFilesBesideText";
 import { deliverKinOutbox, kinOutbox } from "../state/kinOutboxDelivery";
 import { kinAttachmentFailure } from "../state/kinAttachmentFailure";
 import { fitKinChatPhotos } from "../kinChatPhotoFit";
@@ -194,6 +195,7 @@ export function KinComposer({
 }) {
   const draftKey = kinDraftKey(props.environmentId, props.orgId, props.chatId);
   const draft = useComposerDraft(draftKey);
+  useKinDraftFilesBesideText(draftKey, draft);
   const { editorRef } = props;
   const full = useAtomValue(kinOutbox.fullAtom(props.environmentId));
   const pendingAtom = kinPendingRefAtom(kinPendingRefKey(props.environmentId, props.chatId));

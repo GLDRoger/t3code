@@ -44,6 +44,7 @@ import { SendActionButton } from "../../threads/ThreadComposer";
 import { kinClient } from "../state/kinClient";
 import { kinAttachmentFailure } from "../state/kinAttachmentFailure";
 import { kinDraftKey } from "../state/kinDraftKey";
+import { useKinDraftFilesBesideText } from "../state/useKinDraftFilesBesideText";
 
 /** The note box's text scale cap: "Add a note…" stays whole beside its two buttons. */
 const NOTE_MAX_FONT_SCALE = 2;
@@ -70,6 +71,7 @@ export function KinTaskNoteComposer(props: {
   const { environmentId, orgId, itemKey } = props;
   const draftKey = kinDraftKey(environmentId, orgId, `task-${itemKey}`);
   const draft = useComposerDraft(draftKey);
+  useKinDraftFilesBesideText(draftKey, draft);
   const serverConfig = useServerConfigs().get(environmentId) ?? null;
   const comment = useAtomCommand(kinClient.workComment, { reportFailure: false });
   const [sending, setSending] = useState(false);
