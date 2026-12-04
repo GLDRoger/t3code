@@ -28,6 +28,29 @@ describe("a join link pasted into Add environment", () => {
     }
   });
 
+  it("hands a pasted join link to the connect input with its link and new-only guard", async () => {
+    vi.stubEnv("VITE_KIN_WEB_ONLY", "1");
+    const href = "https://app.example.test/settings/connections";
+    vi.stubGlobal("window", { location: { origin: "https://app.example.test", href } });
+    vi.resetModules();
+    try {
+      const logic = await import("../components/settings/ConnectionsSettings.logic");
+      const parsed = logic.parseRemotePairingFields({
+        host: `Join here: <${pairingUrl}>`,
+        pairingCode: "",
+      });
+      // The dialog spreads the parsed fields into the connect input, as here.
+      expect({ ...parsed, expectedEnvironmentId: "environment-team" }).toMatchObject({
+        pairingUrl,
+        newEnvironmentOnly: true,
+        expectedEnvironmentId: "environment-team",
+      });
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("refuses a join link when the client cannot keep it out of coding screens", () => {
     expect(() => parseRemotePairingFields({ host: pairingUrl, pairingCode: "" })).toThrow(
       "Open your team's join link in your browser instead.",
