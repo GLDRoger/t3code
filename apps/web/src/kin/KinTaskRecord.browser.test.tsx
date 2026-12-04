@@ -83,7 +83,7 @@ vi.mock(import("./KinComposerAttachments"), () => ({
 }));
 
 import "~/index.css";
-import { render } from "../../test/render";
+import { act, render } from "../../test/render";
 import { AppAtomRegistryProvider } from "../rpc/atomRegistry";
 import { KinProjectNoteSection } from "./KinProjectNote";
 import { KinTaskActivity, KinTaskNoteComposer } from "./KinTaskRecord";
@@ -109,6 +109,27 @@ function setup(answers: Array<boolean>) {
 }
 
 describe("a note on a task", () => {
+  it("keeps the draft when Safari uses Enter to confirm an IME candidate", async () => {
+    setup([]);
+    await using _screen = await render(
+      <AppAtomRegistryProvider>
+        <KinTaskNoteComposer {...target} itemKey={KinRecordKey.make("T-42")} />
+      </AppAtomRegistryProvider>,
+    );
+    const box = page.getByRole("textbox", { name: "Add a note…" });
+    await box.fill("計画");
+
+    const composition = { key: "Enter", isComposing: false, keyCode: 229 };
+    const event = new KeyboardEvent("keydown", { ...composition, bubbles: true, cancelable: true });
+    await act(() => box.element().dispatchEvent(event));
+
+    expect(event.defaultPrevented).toBe(false);
+    await expect.element(box).toHaveValue("計画");
+
+    await userEvent.keyboard("{Enter}");
+    await expect.element(box).toHaveValue("");
+  });
+
   it("shows in Activity once added, and a failed send is retried under the same id", async () => {
     setup([false, true]);
     await using _screen = await render(

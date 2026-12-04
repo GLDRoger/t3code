@@ -26,11 +26,11 @@ import { KinServer } from "../KinServer.ts";
 import { OWNER_FORK_THREAD_PREFIX } from "../lead/sessionAudience.ts";
 import { instructionVersion } from "../lead/instructions.ts";
 import { sdkCostOf, totalsOf, type SessionUsage } from "./sessionUsage.ts";
+import { sha256Hex as hash } from "../shortHash.ts";
 import { storedRoster } from "./sessionRoster.ts";
 import { recordUse, type CachePart, type CacheUsage } from "./cacheParts.ts";
 
 export const CACHE_LIFETIME_MS = 60 * 60_000;
-const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 const hashJson = (value: unknown) => hash(JSON.stringify(value));
 
 export interface LeadingBlock {

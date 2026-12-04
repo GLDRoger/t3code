@@ -20,6 +20,10 @@ import * as Effect from "effect/Effect";
 
 import { kinChoiceActInput, kinChoiceCardState } from "./kinChoicePresentation.ts";
 
+// Only a card that carries blocks is decoded again as an ask; every other card draws as before.
+export const kinHasAskBlocks = (widget: KinWidget | undefined): widget is KinWidget =>
+  typeof widget?.state === "object" && widget.state !== null && "blocks" in widget.state;
+
 /** Who looks at the card, as the session knows them; the host decides at the tap. */
 export interface KinAskViewer {
   readonly personId: KinPersonId | null;

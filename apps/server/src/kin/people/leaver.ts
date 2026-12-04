@@ -1,4 +1,4 @@
-import { cutText } from "../text.ts";
+import { cutText, plural } from "../text.ts";
 import { pauseMailRulesFor } from "../arrivals/ruleLifecycle.ts";
 import {
   KinCardAsker,
@@ -42,8 +42,6 @@ const LABEL_MAX = 80;
 const LEAVE = "Leave them as they are";
 /** The longest a host ask may live (`KinAsks.open`); one that runs out comes back (`leaverCardsAgain`). */
 const ASK_LIFE_MS = 30 * DAY_MS;
-
-const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
 
 /** "4 open deals, 7 prospects, 2 clients and 5 follow-ups": only the kinds there are. */
 const heldText = (held: LeaverHeld) => {
