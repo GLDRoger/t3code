@@ -292,7 +292,10 @@ function ContactDetails(props: {
             <Input
               id={at === 0 ? props.id : undefined}
               aria-label={at === 0 ? undefined : `${label} ${at + 1}`}
-              type={email ? "email" : "tel"}
+              // The shared rule decides, so a stored address the browser rejects can still be saved unchanged.
+              {...(email
+                ? { type: "text", inputMode: "email", autoCapitalize: "none", spellCheck: false }
+                : { type: "tel" })}
               value={value}
               maxLength={KIN_WORK_FORM_LIMITS.short}
               autoComplete="off"
