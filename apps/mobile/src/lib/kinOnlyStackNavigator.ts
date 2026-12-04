@@ -36,7 +36,11 @@ export const createWorkspaceStackNavigator = <const Config extends StackConfig>(
   createPlatformStackNavigator(withKin(config));
 
 function withKin<Config extends StackConfig>(config: Config) {
-  const screens: Record<string, unknown> = { ...config.screens, ...KIN_SCREENS };
+  const screens: Record<string, unknown> = {};
+  for (const [name, screen] of Object.entries(config.screens)) {
+    if (name === "SettingsLegal") Object.assign(screens, KIN_SCREENS);
+    screens[name] = screen;
+  }
   screens.Home = { ...(screens.Home as object), screen: AppHomeScreen };
   if (KIN_ONLY)
     for (const name of ["SettingsEnvironmentNew", "ConnectionsNew"]) {
@@ -56,5 +60,6 @@ function withKin<Config extends StackConfig>(config: Config) {
 export const AdaptiveWorkspaceLayout =
   KIN_ONLY && Platform.OS === "android"
     ? (props: ComponentProps<typeof PlatformWorkspaceLayout>) =>
+        // RootStackLayout passes `[stack, overlay]`; index 0 is the stack.
         Array.isArray(props.children) ? props.children[0] : props.children
     : PlatformWorkspaceLayout;
