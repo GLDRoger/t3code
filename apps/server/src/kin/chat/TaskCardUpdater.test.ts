@@ -37,6 +37,7 @@ import {
   KinPersonId,
   ThreadId,
   RuntimeRequestId,
+  TurnItemId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
@@ -54,6 +55,7 @@ import {
   OrchestratorV2,
   OrchestratorDomainEventStreamError,
 } from "../../orchestration-v2/Orchestrator.ts";
+import { EventSinkV2 } from "../../orchestration-v2/EventSink.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as Chat from "./layer.ts";
 import { KinIdentity } from "./KinIdentity.ts";
@@ -142,6 +144,7 @@ const seed = Effect.gen(function* () {
 it.effect("maps authoritative thread state, including pending decisions", () =>
   Effect.sync(() => {
     const shell = liveThreadShell(threadId);
+    const pendingSubagent = [{ kind: "subagent" as const, taskId: "review" }];
     const rows: ReadonlyArray<[Partial<OrchestrationV2ThreadShell>, string]> = [
       [{ status: "running" }, "working"],
       [{ status: "queued" }, "working"],
@@ -164,6 +167,23 @@ it.effect("maps authoritative thread state, including pending decisions", () =>
       [{ status: "waiting" }, "waiting"],
       [{ status: "idle" }, "waiting"],
       [{ status: "completed" }, "done"],
+      [{ status: "completed", pendingBackgroundTasks: pendingSubagent }, "waiting"],
+      [
+        {
+          status: "completed",
+          pendingBackgroundTasks: [{ kind: "command", taskId: "dev-server" }],
+        },
+        "done",
+      ],
+      [{ status: "failed", pendingBackgroundTasks: pendingSubagent }, "failed"],
+      [
+        {
+          status: "completed",
+          activityRunStatus: "running",
+          pendingBackgroundTasks: pendingSubagent,
+        },
+        "working",
+      ],
       [{ status: "failed", lastError: "error" }, "failed"],
       [{ status: "interrupted" }, "cancelled"],
       [{ status: "cancelled" }, "cancelled"],
@@ -635,6 +655,94 @@ it.effect("streams a real delegated child state change through kin.chat.subscrib
       );
     }).pipe(Effect.provide(base.pipe(Layer.provideMerge(runtime))));
   }),
+);
+
+it.effect("publishes Done when background work ends after the run completes", () =>
+  Effect.gen(function* () {
+    const { service, person, chat } = yield* seed;
+    const orchestrator = yield* OrchestratorV2;
+    const sink = yield* EventSinkV2;
+    const run = yield* startWakeupRun(threadId, "background-review");
+    const now = yield* DateTime.now;
+    const item = {
+      id: TurnItemId.make("review"),
+      threadId,
+      runId: run.id,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 10,
+      title: "Review",
+      startedAt: now,
+      completedAt: null,
+      updatedAt: now,
+      type: "dynamic_tool",
+      toolName: "review",
+      input: {},
+      status: "running",
+    } as const;
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make("review-started"),
+          type: "turn-item.updated",
+          threadId,
+          occurredAt: now,
+          payload: item,
+        },
+        {
+          id: EventId.make("review-run-completed"),
+          type: "run.updated",
+          threadId,
+          occurredAt: now,
+          payload: { ...run, status: "completed", completedAt: now },
+        },
+      ],
+    });
+    const waitingShell = yield* orchestrator.getThreadShell(threadId);
+    assert.strictEqual(waitingShell?.status, "completed");
+    assert.strictEqual(waitingShell?.pendingBackgroundTasks?.[0]?.taskId, item.id);
+    const widget = yield* service.createTaskCard({
+      audience: "chat",
+      orgId: person.orgId,
+      chatId: chat.chatId,
+      authorAgentId: agentIdForCards,
+      threadId,
+      title: state.title,
+      model: state.model,
+    });
+    assert.strictEqual(TaskCard.decodeTaskCard(widget.state).status, "waiting");
+    const stream = yield* Stream.toQueue(service.subscribe([person], { chatId: chat.chatId }), {
+      capacity: "unbounded",
+    });
+    assert.strictEqual((yield* Queue.take(stream))._tag, "backlog");
+    yield* Layer.build(Updater.layer);
+    yield* TestClock.adjust("1 second");
+
+    const ended = yield* DateTime.now;
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make("review-completed"),
+          type: "turn-item.updated",
+          threadId,
+          occurredAt: ended,
+          payload: { ...item, status: "completed", completedAt: ended, updatedAt: ended },
+        },
+      ],
+    });
+    const shell = yield* orchestrator.getThreadShell(threadId);
+    assert.strictEqual(shell?.status, "completed");
+    assert.deepEqual(shell?.pendingBackgroundTasks ?? [], []);
+    yield* TestClock.adjust("1 second");
+    const update = yield* Queue.take(stream);
+    if (update._tag !== "widget") return assert.fail("Expected a task card update");
+    assert.strictEqual(update.widget.widgetId, widget.widgetId);
+    assert.strictEqual(update.widget.revision, widget.revision + 1);
+    assert.strictEqual(TaskCard.decodeTaskCard(update.widget.state).status, "done");
+  }).pipe(Effect.provide(base.pipe(Layer.provideMerge(authorityLayer)))),
 );
 
 it.effect("refreshes during continuous events and resumes when a closed card reopens", () =>
