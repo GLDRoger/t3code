@@ -107,7 +107,7 @@ const COPY = KIN_WORK_FORM_COPY;
 
 // The problem line is last in a scrolling form: on a short screen it appears below the fold.
 // Module-level so React calls it once per mount, not on every render.
-const bringIntoView = (node: HTMLDivElement | null) => node?.scrollIntoView({ block: "nearest" });
+const bringIntoView = (node: HTMLElement | null) => node?.scrollIntoView({ block: "nearest" });
 
 export function FormShell(props: {
   readonly title: string;
@@ -547,6 +547,7 @@ export function KinClientDialog(
                 <p
                   id={`${ids.contactName}-problem`}
                   role="alert"
+                  ref={bringIntoView}
                   className="text-xs text-destructive-foreground"
                 >
                   {COPY.party.contactNameMissing}
