@@ -262,7 +262,7 @@ type HarnessOptions = {
   readonly entered?: Deferred.Deferred<void>;
   readonly failed?: boolean;
   readonly beforeTurn?: ProviderAdapter.ProviderAdapterV2SessionRuntime["startTurn"];
-  readonly replyText?: string;
+  readonly replyText?: string | ((runOrdinal: number) => string | undefined);
   readonly toolOutputs?:
     | ReadonlyArray<{ readonly tool: string; readonly output: string }>
     | ((threadId: ThreadId) => ReadonlyArray<{ readonly tool: string; readonly output: string }>);
@@ -604,7 +604,11 @@ function parts(options: HarnessOptions, database: Database) {
                 };
                 yield* Queue.offer(events, { type: "turn_item.updated", driver, turnItem });
               }
-              if (options.replyText !== undefined)
+              const replyText =
+                typeof options.replyText === "function"
+                  ? options.replyText(input.runOrdinal)
+                  : options.replyText;
+              if (replyText !== undefined)
                 yield* Queue.offer(events, {
                   type: "turn_item.updated",
                   driver,
@@ -625,7 +629,7 @@ function parts(options: HarnessOptions, database: Database) {
                     updatedAt: time,
                     type: "assistant_message",
                     messageId: MessageId.make(`reply:${id}`),
-                    text: options.replyText,
+                    text: replyText,
                     streaming: false,
                   },
                 });
@@ -718,9 +722,9 @@ function parts(options: HarnessOptions, database: Database) {
               ),
             ),
           interruptTurn: Effect.fn("test.interruptTurn")(function* ({ providerTurnId }) {
+            if (options.holdInterrupt !== undefined) yield* Deferred.await(options.holdInterrupt);
             const turn = open.get(providerTurnId);
             if (turn === undefined) return;
-            if (options.holdInterrupt !== undefined) yield* Deferred.await(options.holdInterrupt);
             open.delete(providerTurnId);
             const time = yield* DateTime.now;
             yield* Queue.offer(events, {

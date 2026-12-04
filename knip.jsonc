@@ -72,6 +72,7 @@
         "scripts/kin-fake-social.ts",
         "scripts/kin-feature-map.ts",
         "scripts/kin-push-test.ts",
+        "scripts/kin-update-test-shard-weights.ts",
         "scripts/kin-week-measure.ts",
         "scripts/kin-wire-scaled.ts",
         "scripts/probe-claude-fork-local-rollback-replay.ts",
