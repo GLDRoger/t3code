@@ -469,13 +469,24 @@ const install = <E, R>(base: Layer.Layer<CodexAdapterV2.CodexAppServerClientFact
           const placed = Effect.fn("KinCodex.place")(function* (params: Params) {
             const thread = t3Thread(params);
             const cwd = typeof params.cwd === "string" ? params.cwd : input.runtimePolicy.cwd;
-            const plan = yield* sessions.plan({
-              threadId: thread,
-              cwd: cwd ?? undefined,
-              driver: DRIVER,
-              path: input.environment.PATH,
-              toolLookup: typeof params.model === "string" && (yield* catalog).has(params.model),
-            });
+            const plan = yield* sessions
+              .plan({
+                threadId: thread,
+                cwd: cwd ?? undefined,
+                driver: DRIVER,
+                path: input.environment.PATH,
+                toolLookup: typeof params.model === "string" && (yield* catalog).has(params.model),
+              })
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new CodexErrors.CodexAppServerRequestError({
+                      code: -32603,
+                      errorMessage: cause.message,
+                      cause,
+                    }),
+                ),
+              );
             if (plan === undefined || plan.seat === "dream") return null;
             starting.set(thread, plan);
             if (typeof params.threadId === "string") seats.set(params.threadId, plan);

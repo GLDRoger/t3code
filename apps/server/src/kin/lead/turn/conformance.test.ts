@@ -14,8 +14,10 @@ import {
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../../../config.ts";
@@ -37,6 +39,7 @@ import {
   BILLS_SEAT_INSTRUCTIONS,
   CONFINED_WEB_SEARCH,
   kinInstructions,
+  KinSessions,
   leadThreadInstructions,
 } from "./session.ts";
 
@@ -113,6 +116,54 @@ const signed = (stateDir: string) => `${stateDir}/kin/gh-sign:${PINNED}:/usr/bin
 const asked = (answer: Effect.Effect<Answer>) => answer;
 const layer = (prefix: string) =>
   ServerConfig.layerTest(process.cwd(), { prefix }).pipe(Layer.provideMerge(NodeServices.layer));
+
+it.effect.each([false, true])(
+  "starts a shell seat only when GitHub's guard was installed (write fails: %s)",
+  (writeFails) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const guard = `${stateDir}/kin/gh-sign/gh`;
+      if (writeFails) yield* fs.makeDirectory(guard, { recursive: true });
+      const plan = yield* Effect.gen(function* () {
+        const sessions = yield* KinSessions;
+        const inputs = { driver: "codex", path: "/usr/bin", toolLookup: true };
+        const unrelated = yield* sessions.plan({
+          ...inputs,
+          threadId: ThreadId.make("unrelated"),
+          cwd: stateDir,
+        });
+        assert.isUndefined(unrelated);
+        return yield* sessions
+          .plan({
+            ...inputs,
+            threadId: ThreadId.make("kin:tech"),
+            cwd: `${stateDir}/kin/memory`,
+          })
+          .pipe(Effect.result);
+      }).pipe(
+        Effect.provide(
+          KinSessions.layer.pipe(
+            Layer.provide(
+              Layer.merge(
+                kin(() => undefined),
+                ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true })),
+              ),
+            ),
+          ),
+        ),
+      );
+      if (writeFails) {
+        assert.isTrue(Result.isFailure(plan), "an unguarded shell seat must not start");
+        if (Result.isFailure(plan)) assert.match(String(plan.failure), /GitHub command guard/);
+      } else {
+        assert.isTrue(Result.isSuccess(plan));
+        if (Result.isSuccess(plan)) assert.strictEqual(plan.success?.shell?.path, signed(stateDir));
+        assert.match(yield* fs.readFileString(guard), /^#!\/bin\/sh/);
+        assert.strictEqual((yield* fs.stat(guard)).mode & 0o111, 0o111);
+      }
+    }).pipe(Effect.provide(layer("kin-conformance-gh-guard-"))),
+);
 
 it.each([
   ["codex", "ab3f0f941ffab68607ae676d300e2965a427bf88a8b1b67ae0452ed6145de48c"],

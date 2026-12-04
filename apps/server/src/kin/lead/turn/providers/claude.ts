@@ -376,15 +376,22 @@ const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunn
           const forkThread = input.threadId.startsWith(OWNER_FORK_THREAD_PREFIX);
           const disposable = forkThread ? context?.disposable(input.threadId) : undefined;
           const environment = yield* HostProcess.Environment;
-          const plan = yield* sessions.plan({
-            threadId: input.threadId,
-            cwd: input.options.cwd,
-            driver: DRIVER,
-            path: (input.options.env ?? environment).PATH,
-            // Claude Code turns its ToolSearch off for a model without tool_reference blocks and
-            // then lists every tool up front, so a deferred tool stays reachable on any model.
-            toolLookup: true,
-          });
+          const plan = yield* sessions
+            .plan({
+              threadId: input.threadId,
+              cwd: input.options.cwd,
+              driver: DRIVER,
+              path: (input.options.env ?? environment).PATH,
+              // Claude Code turns its ToolSearch off for a model without tool_reference blocks and
+              // then lists every tool up front, so a deferred tool stays reachable on any model.
+              toolLookup: true,
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({ method: "open", cause }),
+              ),
+            );
           if (forkThread && (disposable === undefined || plan?.seat !== "owner"))
             return yield* new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
               method: "open",

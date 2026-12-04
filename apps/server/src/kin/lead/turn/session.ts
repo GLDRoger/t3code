@@ -13,6 +13,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 
 import { ServerConfig } from "../../../config.ts";
 import { ServerSettingsService } from "../../../serverSettings.ts";
@@ -167,6 +169,15 @@ export const leadThreadInstructions = (
   return placement === "system" ? text : JSON.stringify([placement, instructionVersion, text]);
 };
 
+class GitHubGuardUnavailable extends Schema.TaggedError<GitHubGuardUnavailable>()(
+  "GitHubGuardUnavailable",
+  { cause: Schema.Defect() },
+) {
+  override get message() {
+    return "Could not start the agent: the GitHub command guard could not be installed. Check server storage and permissions, then restart the server.";
+  }
+}
+
 /**
  * Decides, once and for every provider, what a Kin session is: which turn it serves, what it may
  * use and what it is told. A provider's descriptor only applies the plan to its own session.
@@ -184,7 +195,7 @@ export class KinSessions extends Context.Service<
       readonly path: string | undefined;
       /** The provider says the model in use can look a deferred tool up. */
       readonly toolLookup: boolean;
-    }) => Effect.Effect<KinSessionPlan | undefined>;
+    }) => Effect.Effect<KinSessionPlan | undefined, GitHubGuardUnavailable>;
   }
 >()("t3/kin/lead/turn/session/KinSessions") {
   static readonly layer = Layer.effect(
@@ -221,36 +232,37 @@ export class KinSessions extends Context.Service<
           Context.getOption(services, KinAgentSessionPolicy),
         ),
       );
-      // The agent's gh and git, in front of the pinned gh; a failed write leaves the plain ones.
-      if (Option.isSome(policy))
-        yield* Effect.gen(function* () {
-          yield* fs.makeDirectory(signDirectory, { recursive: true });
-          // The pinned gh's folder comes first (AgentSession.sessionPolicyLayer).
-          const pinned = policy.value.toolDirectories[0] ?? "";
-          // Without a Node to run its policy, the agent's gh refuses every command.
-          const node = yield* resolveNodeExecutable("Kin's GitHub guard").pipe(
-            Effect.orElseSucceed(() => ""),
-          );
-          for (const script of agentShellScripts({
-            shims: signDirectory,
-            app: path.join(kinDirectory, GH_APP_FOLDER),
-            realGh: path.join(pinned, "gh"),
-            node,
-          })) {
-            const file = path.join(signDirectory, script.name);
-            yield* fs.writeFileString(file, script.text);
-            yield* fs.chmod(file, 0o755);
-          }
-        }).pipe(
-          Effect.catchCause((cause) =>
-            Effect.logWarning("Kin couldn't write its agents' gh and git", { cause }),
-          ),
+      const installGuard = Effect.fn("KinSessions.installGitHubGuard")(function* (
+        sessions: KinAgentSessionPolicy["Service"],
+      ) {
+        yield* fs.makeDirectory(signDirectory, { recursive: true });
+        // The pinned gh's folder comes first (AgentSession.sessionPolicyLayer).
+        const pinned = sessions.toolDirectories[0] ?? "";
+        // Without a Node to run its policy, the agent's gh refuses every command.
+        const node = yield* resolveNodeExecutable("Kin's GitHub guard").pipe(
+          Effect.orElseSucceed(() => ""),
         );
+        for (const script of agentShellScripts({
+          shims: signDirectory,
+          app: path.join(kinDirectory, GH_APP_FOLDER),
+          realGh: path.join(pinned, "gh"),
+          node,
+        })) {
+          const file = path.join(signDirectory, script.name);
+          yield* fs.writeFileString(file, script.text);
+          yield* fs.chmod(file, 0o755);
+        }
+      });
+      const guard = Option.isSome(policy)
+        ? yield* installGuard(policy.value).pipe(Effect.result)
+        : Result.succeed(undefined);
       const shellOf = Effect.fn("KinSessions.shell")(function* (
         sessions: KinAgentSessionPolicy["Service"],
         thread: ThreadId,
         hostPath: string | undefined,
       ) {
+        if (Result.isFailure(guard))
+          return yield* new GitHubGuardUnavailable({ cause: guard.failure });
         return {
           path: [signDirectory, ...sessions.toolDirectories, hostPath].filter(Boolean).join(":"),
           agentName: yield* sessions.agentName(thread),

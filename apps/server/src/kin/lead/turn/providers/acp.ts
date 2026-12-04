@@ -127,14 +127,22 @@ const install = <E, R>(base: Layer.Layer<never, E, R>) =>
             const plan =
               thread === undefined
                 ? undefined
-                : yield* sessions.plan({
-                    threadId: ThreadId.make(thread),
-                    cwd: input.cwd,
-                    driver: kinProviderFacts(driver)?.driver ?? "acpRegistry",
-                    path: input.processEnvironment?.PATH ?? environment.PATH,
-                    // ACP lists every MCP tool up front: there is no search to find one by.
-                    toolLookup: false,
-                  });
+                : yield* sessions
+                    .plan({
+                      threadId: ThreadId.make(thread),
+                      cwd: input.cwd,
+                      driver: kinProviderFacts(driver)?.driver ?? "acpRegistry",
+                      path: input.processEnvironment?.PATH ?? environment.PATH,
+                      // ACP lists every MCP tool up front: there is no search to find one by.
+                      toolLookup: false,
+                    })
+                    .pipe(
+                      Effect.mapError((cause) =>
+                        AcpErrors.AcpRequestError.invalidRequest(cause.message, {
+                          method: "session/new",
+                        }),
+                      ),
+                    );
             if (plan === undefined || plan.seat === "dream") return yield* make(input);
             const confined = plan.seat === "confined";
             const runtime = yield* make({
