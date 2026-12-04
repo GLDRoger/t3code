@@ -3401,6 +3401,47 @@ it.effect("closing a task with work left files that work as a linked follow-up, 
   }).pipe(Effect.provide(layer)),
 );
 
+it.effect.each([
+  { name: "a surrogate pair", prefix: "a".repeat(159), tail: "😀 more", ending: "" },
+  { name: "a flag", prefix: "a".repeat(158), tail: "🇮🇳 more", ending: "" },
+  { name: "a skin tone", prefix: "a".repeat(158), tail: "👍🏽 more", ending: "" },
+  { name: "a ZWJ family", prefix: "a".repeat(155), tail: "👨‍👩‍👧‍👦 more", ending: "" },
+  { name: "a whole emoji", prefix: "a".repeat(158), tail: "😀 more", ending: "😀" },
+  {
+    name: "one character longer than the limit",
+    prefix: "a" + "́".repeat(159),
+    tail: "́ more",
+    ending: "",
+  },
+  { name: "Latin below the limit", prefix: "é".repeat(159), tail: "", ending: "" },
+  { name: "ASCII at the limit", prefix: "a".repeat(160), tail: "", ending: "" },
+  { name: "Latin above the limit", prefix: "é".repeat(160), tail: "b", ending: "" },
+] as const)(
+  "a leftover follow-up title keeps whole characters for $name",
+  ({ prefix, tail, ending }) =>
+    Effect.gen(function* () {
+      yield* seed;
+      const records = yield* KinRecords.KinRecords;
+      const sql = yield* SqlClient.SqlClient;
+      const { row: task } = yield* records.create(orgId, ownerWrites, {
+        originKey: "invoices",
+        title: "Invented: link the old invoices",
+        owner: toLead,
+      });
+      const leftover = prefix + tail;
+      yield* records.update(orgId, { actor: toLead, via: "lead" }, task.key, {
+        state: "done",
+        leftover,
+      });
+      const [followUp] = yield* sql<{ title: string; notes: string }>`
+      SELECT r.title, r.notes FROM kin_records r
+      JOIN kin_record_links l ON l.org_id = r.org_id AND l.record_id = r.record_id
+      WHERE r.org_id = ${orgId} AND l.target = ${task.recordId}`;
+      assert.strictEqual(followUp?.title, prefix + ending);
+      assert.strictEqual(followUp?.notes, leftover.length > 160 ? leftover : "");
+    }).pipe(Effect.provide(layer)),
+);
+
 it.effect(
   "the list filters on not late, due after, category and side, and pages keep their time",
   () =>

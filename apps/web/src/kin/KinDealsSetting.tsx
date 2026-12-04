@@ -24,7 +24,6 @@ import {
   SelectValue,
 } from "../components/ui/select";
 import { KinConfirm } from "./KinConfirm";
-import { kinNewLeadTarget } from "./KinNewLeadButton";
 import {
   KinSettingsChoice,
   KinSettingsField,
@@ -39,15 +38,8 @@ import {
 } from "./settings/KinSettingsLayout";
 import { KinSectionInactive, KinSectionSwitch } from "./settings/KinSectionSwitch";
 import { useKinDealQuietDaysSet, useKinDealStages, useKinDealStagesSet } from "./useKinDeals";
-import { useKinHost } from "./useKinHost";
 import { useKinSectionNamed } from "./useKinShell";
 import type { KinWorkTarget } from "./useKinWork";
-
-/** Settings → Deals: the company's stages, with Won and Lost as fixed ends. */
-export function KinDealsSetting() {
-  const target = kinNewLeadTarget(useKinHost());
-  return target === null ? null : <KinDealStagesSettings {...target} />;
-}
 
 export function KinDealStagesSettings(props: KinWorkTarget) {
   const { state, refresh } = useKinDealStages(props);

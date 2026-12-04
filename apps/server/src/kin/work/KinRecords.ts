@@ -3579,13 +3579,16 @@ const make = Effect.gen(function* () {
         if (!isClosed(row.state) && isClosed(updated.state))
           yield* spawnNext(orgId, writer, updated);
         const left = patch.leftover?.trim() ?? "";
-        if (list === "work" && left !== "" && updated.state === "done" && row.state !== "done")
+        if (list === "work" && left !== "" && updated.state === "done" && row.state !== "done") {
+          const firstLine = left.split("\n")[0]!;
           yield* insert(
             orgId,
             writer,
             {
               originKey: `leftover:${row.recordId}:${rev}`,
-              title: left.split("\n")[0]!.slice(0, LEFTOVER_TITLE),
+              title:
+                cutText(firstLine, LEFTOVER_TITLE, { mark: "" }) ||
+                firstLine.slice(0, LEFTOVER_TITLE),
               ...(left.length > LEFTOVER_TITLE || left.includes("\n") ? { notes: left } : {}),
               owner: before.owner,
               partyId: row.partyId,
@@ -3597,6 +3600,7 @@ const make = Effect.gen(function* () {
             },
             { wake: true },
           );
+        }
         if (
           list === "expenses" &&
           (row.confirmed === 0 ||

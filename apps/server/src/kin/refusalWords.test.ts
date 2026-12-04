@@ -15,5 +15,6 @@ it("keeps shared Kin refusals byte-identical", () => {
     cardChanged: "This card changed or was answered. Look at it again.",
     expenseOnly: "Only money out can be recorded as an expense.",
     unsupportedPhoto: "Avalon Flow can't read this kind of photo: add it as a JPEG or PNG.",
+    billPageUncut: "Avalon Flow couldn't cut this page",
   });
 });

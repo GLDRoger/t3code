@@ -8,6 +8,7 @@ import {
   KinWorkerId,
   type KinWorkPrincipal,
 } from "@t3tools/contracts";
+import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -43,17 +44,6 @@ import { KinWorkspace, type StoredRecipe } from "./workspace.ts";
 
 const sha256 = (value: string | Uint8Array) =>
   NodeCrypto.createHash("sha256").update(value).digest("hex");
-/** Stable JSON: the same inputs hash the same whatever order they were built in. */
-export const canonical = (value: unknown): string =>
-  Array.isArray(value)
-    ? `[${value.map(canonical).join(",")}]`
-    : typeof value === "object" && value !== null
-      ? `{${Object.keys(value)
-          .toSorted()
-          .map((key) => `${JSON.stringify(key)}:${canonical(Reflect.get(value, key))}`)
-          .join(",")}}`
-      : JSON.stringify(value);
-
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 const isChatError = Schema.is(KinChatError);
 const NOTHING = "Nothing was made.";
@@ -247,7 +237,7 @@ const plan = Effect.fn("KinDocMaker.plan")(function* (request: MakeRequest, reci
   // India's GST leaves the hash as it was before other taxes, so its documents read as unchanged.
   const plainGst = gathered.tax._tag === "gst" && gathered.tax.notRegistered === undefined;
   const inputsHash = sha256(
-    canonical(
+    stableStringify(
       gathered.logo === null && plainGst
         ? assembled.inputs
         : {
@@ -302,16 +292,27 @@ const timeRender = Effect.fn("KinDocMaker.timeRender")(function* <A, E, R>(
   );
 });
 
+// In a source document, an explicit blank replaces the source text rather than inheriting it.
+export const givenForKey = (given: MakeRequest["given"], doc: MakeRequest["doc"]) =>
+  doc === undefined
+    ? given
+    : {
+        ...given,
+        ...(Object.hasOwn(given, "body") && given.body === undefined ? { body: null } : {}),
+        ...(Object.hasOwn(given, "title") && given.title === undefined ? { title: null } : {}),
+      };
+
 export const makeDocument = Effect.fn("KinDocMaker.make")(function* (request: MakeRequest) {
   const sql = yield* SqlClient.SqlClient;
   const workspace = yield* KinWorkspace;
   const renderer = yield* KinDocRenderer;
   const jobId = KinWorkerId.make(`rd-${sha256(`${request.orgId}:${request.jobKey}`).slice(0, 32)}`);
+  const given = givenForKey(request.given, request.doc);
   const fingerprint = sha256(
-    canonical({
+    stableStringify({
       recipe: request.recipe,
       entry: request.entry ?? null,
-      given: request.given,
+      given,
       // Only when set, so a request made before docs could be named keeps its fingerprint.
       ...(request.doc === undefined ? {} : { doc: request.doc }),
       title: request.title,
@@ -419,7 +420,7 @@ export const makeDocument = Effect.fn("KinDocMaker.make")(function* (request: Ma
           ${requester._tag === "agent" ? (requester.answered?.messageId ?? null) : null},
           ${requester._tag === "agent" && requester.answered !== null ? "person" : null},
           ${requester._tag === "agent" ? (requester.answered?.personId ?? null) : null},
-          ${now}, ${now}, ${canonical(request.given)}, ${request.title},
+          ${now}, ${now}, ${stableStringify(given)}, ${request.title},
           ${requester._tag === "owner" ? requester.personId : null}, ${fingerprint})
         ON CONFLICT (org_id, worker_id) DO NOTHING RETURNING worker_id`;
       if (inserted.length === 0)
@@ -429,7 +430,7 @@ export const makeDocument = Effect.fn("KinDocMaker.make")(function* (request: Ma
             total_minor, tax_minor, currency, taxes_json, rendered_at)
           VALUES (${request.orgId}, ${jobId}, ${final.entry!.recordId}, ${final.number},
             ${figures.total.minor}, ${figures.tax.minor}, ${figures.total.currency},
-            ${canonical(figures.taxes)}, ${now})`;
+            ${stableStringify(figures.taxes)}, ${now})`;
       const owner: KinWorkPrincipal =
         requester._tag === "agent"
           ? { _tag: "agent", agentId: requester.agentId }

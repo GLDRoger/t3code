@@ -16,7 +16,7 @@ import { startKinOutbox } from "./kinOutbox";
 import { KinPicturesHost } from "./kinPictures";
 import { KinProfileSheetHost } from "./KinProfileSheet";
 import { KinPeoplePickerHost } from "./KinPeopleChat";
-import { KinMessageAlerts } from "./KinNotifications";
+import { KinAlertNotice, KinMessageAlerts } from "./KinNotifications";
 import { KinToday } from "./KinToday";
 import { KinUpdatedLine } from "./KinUpdatedLine";
 import { KinSettingsButton, KinSettingsModalHost } from "./KinSettingsView";
@@ -30,7 +30,7 @@ export function KinPage() {
   kinWaitingWatcher.start();
   return (
     <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
-      <KinUpdatedLine />
+      <KinUpdatedLine otherwise={<KinAlertNotice />} />
       <Outlet />
       <KinLeadDialogHost />
       <KinAgentPageHost />
