@@ -4043,7 +4043,7 @@ const main = Effect.gen(function* () {
       ),
     );
   });
-  // Without --samples, a case whose 2 samples disagree gets a 3rd to settle it.
+  // Without --samples or --top-up, a case whose 2 samples disagree gets a 3rd to settle it.
   const runCase = Effect.fn("evaluateMcpToolUse.runCase")(function* (testCase: McpToolUseCase) {
     const runMany = (count: number) =>
       Effect.forEach(
