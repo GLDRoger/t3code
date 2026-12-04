@@ -105,6 +105,10 @@ import { useKinSectionNamed, useKinSectionWords, useKinShell } from "./useKinShe
 
 const COPY = KIN_WORK_FORM_COPY;
 
+// The problem line is last in a scrolling form: on a short screen it appears below the fold.
+// Module-level so React calls it once per mount, not on every render.
+const bringIntoView = (node: HTMLDivElement | null) => node?.scrollIntoView({ block: "nearest" });
+
 export function FormShell(props: {
   readonly title: string;
   readonly submit: string;
@@ -145,7 +149,9 @@ export function FormShell(props: {
             <div className="flex flex-col gap-4">
               {props.children}
               {props.problem === null ? null : (
-                <KinWorkProblem problem={props.problem} onOpenExisting={props.onOpenExisting} />
+                <div key={props.problem.text} ref={bringIntoView}>
+                  <KinWorkProblem problem={props.problem} onOpenExisting={props.onOpenExisting} />
+                </div>
               )}
             </div>
           </DialogPanel>

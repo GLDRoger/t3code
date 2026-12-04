@@ -60,6 +60,7 @@ const dialog = (editing: KinContact | null) => (
 
 describe("a contact's email on the web form", () => {
   it("refuses with the app's sentence, keeps the text, and clears once corrected", async () => {
+    await page.viewport(390, 600);
     await using _screen = await render(dialog(null), { router: "/kin/work" });
     await userEvent.fill(page.getByRole("textbox", { name: COPY.name }), "Rhea");
     const email = page.getByRole("textbox", { name: COPY.email, exact: true });
@@ -67,7 +68,7 @@ describe("a contact's email on the web form", () => {
     await userEvent.click(page.getByRole("button", { name: COPY.add }));
     await expect
       .element(page.getByText(`Enter an email like name@example.com. ${COPY.secondEmail}`))
-      .toBeVisible();
+      .toBeInViewport({ ratio: 1 });
     await expect.element(email).toHaveValue("rhea, meera@team.example");
     await userEvent.fill(email, "rhea@team.example");
     await expect
