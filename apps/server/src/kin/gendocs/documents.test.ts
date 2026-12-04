@@ -62,6 +62,7 @@ import { gatherFacts, jobSensitive } from "./facts.ts";
 import { ensureBankList } from "../work/statements/bankList.ts";
 import { codingAgentSource } from "../lead/OutsideContent.ts";
 import * as LeadDocuments from "./leadDocuments.ts";
+import { makeDocument } from "./make.ts";
 import { answerReceiptCard } from "./receiptProposals.ts";
 import { createsMoney, makeReceipt, recordReceipt, unsetAgainst } from "./receipts.ts";
 import { assembleInputs, needsEntry, parseRecipe } from "./recipe.ts";
@@ -739,6 +740,76 @@ const writeQuote = (n: number, sensitive = 0, own: Parameters<typeof editQuote>[
   });
 
 describe("recipe documents", () => {
+  it.effect("reuses document jobs across missing and undefined optional inputs", () =>
+    Effect.gen(function* () {
+      yield* seed;
+      const given = { body: "A sample with :undefined in its text.", title: "Sample" };
+      const legacyGiven =
+        '{"body":"A sample with :undefined in its text.","subtitle":undefined,"title":"Sample"}';
+      const saved = yield* makeDocument({
+        orgId,
+        recipe: "report",
+        entry: undefined,
+        given,
+        title: "Saved report",
+        requester: {
+          _tag: "agent",
+          agentId: lead,
+          wakeupId: "wake-3",
+          writer: { actor: { _tag: "agent", agentId: lead }, via: "lead", wakeupId: "wake-3" },
+          answered: null,
+          chatId: null,
+        },
+        jobKey: `agent:wake-3:event-3:report::Saved report:${legacyGiven}`,
+        admit: Effect.void,
+      });
+      const legacyRequest = NodeCrypto.createHash("sha256")
+        .update(
+          `{"entry":null,"given":${legacyGiven},"preview":false,"recipe":"report","title":"Saved report"}`,
+        )
+        .digest("hex");
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE kin_doc_jobs SET given_json = ${legacyGiven}, request_sha256 = ${legacyRequest}
+        WHERE org_id = ${orgId} AND worker_id = ${saved.jobId}`;
+      const request = { recipe: "report", title: "Saved report", sourceEventId: "event-3" };
+      const renders = rendered.length;
+      for (const inputs of [given, { ...given, subtitle: undefined }]) {
+        const result = yield* LeadDocuments.make(scope, { ...request, inputs });
+        assert.deepStrictEqual(
+          result.documents.map(({ key, version }) => [key, version]),
+          saved.documents.map(({ key, version }) => [key, version]),
+        );
+      }
+      assert.strictEqual(rendered.length, renders);
+      const second = { ...request, title: "New report" };
+      const made = yield* LeadDocuments.make(scope, {
+        ...second,
+        inputs: { ...given, subtitle: undefined },
+      });
+      const retry = yield* LeadDocuments.make(scope, { ...second, inputs: given });
+      assert.deepStrictEqual(retry.documents, made.documents);
+      assert.strictEqual(rendered.length, renders + 1);
+
+      const ownerRequest = {
+        orgId,
+        recipe: "report",
+        title: "Saved report",
+        clientRequestId: "saved",
+      };
+      const ownerRequestWith = (inputs: Record<string, unknown>) => ({ ...ownerRequest, inputs });
+      const ownerMade = yield* OwnerDocs.render(people, { ...ownerRequest, inputs: given });
+      yield* sql`UPDATE kin_doc_jobs SET given_json = ${legacyGiven}, request_sha256 = ${legacyRequest}
+        WHERE org_id = ${orgId} AND asked_by_person_id = ${ownerId} AND title = 'Saved report'`;
+      const ownerRetry = yield* OwnerDocs.render(people, ownerRequestWith(given));
+      assert.deepStrictEqual(ownerRetry.documents, ownerMade.documents);
+      const changed = yield* Effect.flip(
+        OwnerDocs.render(people, ownerRequestWith({ ...given, subtitle: "Different" })),
+      );
+      assert.strictEqual(changed.reason, "not_allowed");
+      assert.strictEqual(rendered.length, renders + 2);
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("are made in the call from the recipe's declared inputs, read from stored rows", () =>
     Effect.gen(function* () {
       yield* seed;
