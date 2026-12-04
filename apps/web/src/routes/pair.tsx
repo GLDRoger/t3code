@@ -5,7 +5,7 @@ import {
   PairingPendingSurface,
   PairingRouteSurface,
 } from "../components/auth/PairingRouteSurface";
-import { KinAccessEndedGate } from "../kin/KinAccessEndedGate";
+import { withKinAccessEndedGate } from "../kin/KinAccessEndedGate";
 
 export const Route = createFileRoute("/pair")({
   beforeLoad: async ({ context }) => {
@@ -27,11 +27,12 @@ export const Route = createFileRoute("/pair")({
       authGateState,
     };
   },
-  component: PairRouteView,
+  component: withKinAccessEndedGate(PairRouteView),
   pendingComponent: PairRoutePendingView,
 });
 
 function PairRouteView() {
+  const router = useRouter();
   const { authGateState } = Route.useRouteContext();
 
   if (!authGateState) {
@@ -42,17 +43,6 @@ function PairRouteView() {
     return <HostedPairingRouteSurface />;
   }
 
-  return (
-    <KinAccessEndedGate>
-      <PairingForm />
-    </KinAccessEndedGate>
-  );
-}
-
-function PairingForm() {
-  const router = useRouter();
-  const { authGateState } = Route.useRouteContext();
-  if (authGateState?.status !== "requires-auth") return null;
   return (
     <PairingRouteSurface
       auth={authGateState.auth}
