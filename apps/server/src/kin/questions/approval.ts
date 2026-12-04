@@ -14,8 +14,7 @@ import { kinDocCopyText } from "@t3tools/shared/kinDocCopyText";
 import * as NodeCrypto from "node:crypto";
 
 import { ownerLevelSql } from "../people/KinAccess.ts";
-import { PLATFORM_RULES } from "../social/rows.ts";
-import { MAIL_BODY_MAX, NOTES_MAX } from "../textLimits.ts";
+import { MAIL_BODY_MAX, NOTES_MAX, PLATFORM_RULES } from "../textLimits.ts";
 
 /** What a teammate's draft sent up to the owner is (`askPerson`'s `draft`). */
 export const DRAFT_KINDS = ["proposal", "quote", "invoice", "terms", "mail", "post"] as const;

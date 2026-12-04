@@ -34,6 +34,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
 import { sha256Hex } from "../shortHash.ts";
+import { PLATFORM_RULES } from "../textLimits.ts";
 import { boundPost, madeUnderApproval, recordPostCard } from "../questions/approval.ts";
 import { POST_ALONE, POST_FIRST } from "../lead/approvedDraft.ts";
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
@@ -71,7 +72,6 @@ import {
   ownerLevelClients,
   ownerLevelGroup,
   ownerLevelGroups,
-  PLATFORM_RULES,
   postById,
   postsOfCard,
   whenLabel,
