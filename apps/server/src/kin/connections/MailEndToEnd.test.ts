@@ -54,7 +54,7 @@ import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
 import { Scheduler } from "../../scheduling/Scheduler.ts";
 import * as ArrivalFeed from "../arrivals/ArrivalFeed.ts";
 import * as ArrivalStore from "../arrivals/ArrivalStore.ts";
-import { catchUpMailGap } from "../arrivals/mailGapCatchUp.ts";
+import { catchUpMailGap, mailGapCatchUpOf } from "../arrivals/mailGapCatchUp.ts";
 import * as MailRules from "../arrivals/KinMailRules.ts";
 import * as Chat from "../chat/KinChatRepository.ts";
 import * as ChatHub from "../chat/KinChatHub.ts";
@@ -3945,6 +3945,12 @@ describe("Kin mail end to end, on a fake mailbox", () => {
             1,
           );
           assert.deepStrictEqual(yield* caughtIds, [mail.id]);
+          const [gap] = yield* (yield* SqlClient.SqlClient)<{
+            retryAt: number | null;
+            refsJson: string | null;
+          }>`SELECT retry_at AS "retryAt", refs_json AS "refsJson" FROM kin_arrivals
+            WHERE class = 'gap'`;
+          assert.deepStrictEqual(mailGapCatchUpOf(gap!), { state: "done", bills: 1 });
         }),
       ),
     );
@@ -5744,7 +5750,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           assert.lengthOf((yield* readMail(accounts)).recorded, 0);
           const gaps = (yield* arrivalRows).filter((row) => row.class === "gap");
           assert.lengthOf(gaps, 1);
-          assert.match(gaps[0]!.reason ?? "", /^Avalon Flow couldn't see mail between /);
+          assert.match(gaps[0]!.reason ?? "", /^Avalon Flow couldn't read accounts@\S+ (on|from) /);
           fake.deliver({
             to: ACCOUNTS,
             from: CLIENT,

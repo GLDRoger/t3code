@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 import { AuthKinChatScope, EnvironmentAuthorizationError } from "./auth.ts";
 import { IsoDateTime, KinTrimmedText, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { KinAgentId, KinChatError, KinChatId, KinOrgId, KinPersonId } from "./kinChat.ts";
+import { KinMailGapCatchUp } from "./kinMailGap.ts";
 
 const id = TrimmedNonEmptyString.check(Schema.isMaxLength(160));
 const sender = TrimmedNonEmptyString.check(Schema.isMaxLength(320));
@@ -293,7 +294,14 @@ const historyRow = Schema.Union([
     settledAt: Schema.NullOr(time),
     refs: Schema.NullOr(Schema.Json),
   }),
-  Schema.Struct({ kind: Schema.Literal("gap"), arrivalId: id, from: time, to: time }),
+  Schema.Struct({
+    kind: Schema.Literal("gap"),
+    arrivalId: id,
+    from: time,
+    to: time,
+    mailbox: Schema.optional(Schema.String),
+    catchUp: Schema.optional(KinMailGapCatchUp),
+  }),
 ]);
 export const KinMailRuleHistory = Schema.Struct({ entries: Schema.Array(historyRow) });
 export type KinMailRuleHistory = typeof KinMailRuleHistory.Type;

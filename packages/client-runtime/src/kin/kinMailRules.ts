@@ -4,6 +4,7 @@ import {
   KIN_MAIL_RULE_CARD_ACTIONS,
   KinChatError,
   KinMailRuleCardState,
+  kinMailGapText,
   KIN_MAIL_RULE_CLASS_NAMES,
   kinMailRuleMatchLine,
   kinMailRuleSenderWords,
@@ -187,7 +188,8 @@ export const KIN_MAIL_RULES = {
     raised_card: "Ran: a card waits for a tap",
     nothing: "Nothing needed doing",
   },
-  gap: (from: string, to: string) => `Avalon Flow couldn't see mail between ${from} and ${to}`,
+  /** A gap from a host that doesn't name the mailbox. */
+  gapMailbox: "this mailbox",
   previewTitle: "What would have matched in the last 30 days",
   previewDescription: "Checks recent mail against this rule. Nothing runs and nothing is sent.",
   preview: "Preview",
@@ -662,7 +664,10 @@ export function kinMailRuleHistoryRows(
     if (entry.kind === "gap")
       return {
         key: entry.arrivalId,
-        title: KIN_MAIL_RULES.gap(when(entry.from, words), when(entry.to, words)),
+        title: kinMailGapText(
+          { ...entry, mailbox: entry.mailbox ?? KIN_MAIL_RULES.gapMailbox },
+          { zone: zoneOf(words), locale: words.locale },
+        ),
         detail: null,
         tone: "attention",
       };

@@ -34,6 +34,7 @@ import { DAY_MS } from "../durations.ts";
 import { KinEventQueue } from "../lead/KinEventQueue.ts";
 import { ownerLevelSql } from "../people/KinAccess.ts";
 import { readOwnerZone } from "../work/recordRows.ts";
+import { mailGapCatchUpOf } from "./mailGapCatchUp.ts";
 import { mailRuleContentHash } from "./ruleContent.ts";
 import { holdRuleMail, stopQueuedRuleMail } from "./ruleLifecycle.ts";
 import { monthlyMailRuleLimit } from "./ruleLimit.ts";
@@ -376,6 +377,9 @@ const make = Effect.gen(function* () {
         class: string;
         refsJson: string | null;
         manual: 0 | 1;
+        gapRefs: string | null;
+        retryAt: number | null;
+        mailbox: string | null;
       }
     >`
       WITH recent AS (
@@ -394,7 +398,7 @@ const make = Effect.gen(function* () {
           a.rule_state, CASE WHEN a.rule_hold_reason IS NULL AND a.event_id IS NOT NULL THEN a.outcome END,
           CASE WHEN a.rule_hold_reason IS NULL AND a.event_id IS NOT NULL THEN a.refs_json END,
           a.rule_hold_reason, CASE WHEN a.rule_hold_reason IS NOT NULL THEN 'held' END, 0
-        FROM recent a WHERE a.class = 'gap' OR (a.rule_id = ${row.ruleId}
+        FROM recent a WHERE (a.class = 'gap' AND a.noticed_at > ${row.createdAt}) OR (a.rule_id = ${row.ruleId}
           AND a.rule_state IS NOT NULL AND NOT EXISTS (
             SELECT 1 FROM kin_mail_rule_runs r WHERE r.org_id = a.org_id
               AND r.event_id = a.event_id AND r.arrival_id = a.arrival_id AND r.manual = 0
@@ -403,23 +407,31 @@ const make = Effect.gen(function* () {
       SELECT a.arrival_id AS "arrivalId", a.from_address AS "fromAddress",
         a.received_at AS "receivedAt", a.noticed_at AS "noticedAt", a.class, r.state, r.outcome,
         r.event_id AS "eventId", r.wakeup_id AS "wakeupId", r.settled_at AS "settledAt",
-        r.refs_json AS "refsJson", r.hold_reason AS "holdReason", r.run_outcome AS "runOutcome", r.manual
+        r.refs_json AS "refsJson", r.hold_reason AS "holdReason", r.run_outcome AS "runOutcome", r.manual,
+        CASE WHEN a.class = 'gap' THEN a.refs_json END AS "gapRefs", a.retry_at AS "retryAt",
+        COALESCE(c.account_label, c.label) AS mailbox
       FROM attempts r JOIN recent a ON a.arrival_id = r.arrival_id
+        LEFT JOIN kin_connections c ON c.org_id = a.org_id AND c.connection_id = a.connection_id
       ORDER BY a.noticed_at DESC, a.arrival_id DESC, r.settled_at DESC, r.event_id DESC`;
-    const entries = rows.map(({ class: kind, refsJson, manual, ...entry }): Entry =>
-      kind === "gap"
-        ? {
-            kind: "gap",
-            arrivalId: entry.arrivalId,
-            from: entry.receivedAt ?? entry.noticedAt,
-            to: entry.noticedAt,
-          }
-        : {
+    const entries = rows.map(
+      ({ class: kind, refsJson, manual, gapRefs, retryAt, mailbox, ...entry }): Entry => {
+        if (kind !== "gap")
+          return {
             kind: "mail",
             ...entry,
             ...(manual === 1 ? { manual: true as const } : {}),
             refs: Option.getOrNull(decodeRefs(refsJson)),
-          },
+          };
+        const catchUp = mailGapCatchUpOf({ retryAt, refsJson: gapRefs });
+        return {
+          kind: "gap",
+          arrivalId: entry.arrivalId,
+          from: entry.receivedAt ?? entry.noticedAt,
+          to: entry.noticedAt,
+          ...(mailbox === null ? {} : { mailbox }),
+          ...(catchUp === undefined ? {} : { catchUp }),
+        };
+      },
     );
     return { entries };
   }, transaction);

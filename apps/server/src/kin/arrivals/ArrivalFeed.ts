@@ -1,4 +1,4 @@
-import { KinOrgId } from "@t3tools/contracts";
+import { KIN_TEXT_LOCALE, kinMailGapText, KinOrgId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -29,6 +29,7 @@ import { billsOnMail, pruneHeldBillMail } from "../work/billMail/billSenderArriv
 import { offer } from "../work/billMail/billSenderCards.ts";
 import { readBillMail } from "../work/billMail/billMailReads.ts";
 import { KinRecords } from "../work/KinRecords.ts";
+import { ownerZone } from "../work/recordRows.ts";
 import { quietBankSenderAddresses } from "../work/statements/bankSenderRows.ts";
 import * as ArrivalStore from "./ArrivalStore.ts";
 import { catchUpMailGap, finishExpiredMailGaps, gapErrorKind } from "./mailGapCatchUp.ts";
@@ -49,7 +50,6 @@ import {
   flushRuleMail,
   matchingRules,
 } from "./ruleWake.ts";
-import { iso } from "../dayText.ts";
 
 /** Each mailbox is read once a minute; a host with no public address can't be told sooner. */
 const FEED_EVERY_MS = MINUTE_MS;
@@ -348,7 +348,10 @@ const make = Effect.gen(function* () {
                 orgId,
                 connectionId,
                 found.gap,
-                `Avalon Flow couldn't see mail between ${iso(found.gap.from)} and ${iso(found.gap.to)}`,
+                kinMailGapText(
+                  { mailbox: connection.account ?? connection.label, ...found.gap },
+                  { zone: yield* ownerZone(orgId), locale: KIN_TEXT_LOCALE },
+                ),
               );
             yield* connections.changesSeen(orgId, connectionId, found.cursor);
           }

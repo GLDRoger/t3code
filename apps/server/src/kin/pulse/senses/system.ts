@@ -1,12 +1,13 @@
-import { KinAgentId, KinPersonId } from "@t3tools/contracts";
+import { KIN_TEXT_LOCALE, KinAgentId, kinMailGapText, KinPersonId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import { cappedRows } from "./capped.ts";
 
+import { mailGapCatchUpOf } from "../../arrivals/mailGapCatchUp.ts";
 import { heldWork } from "../../lead/KinBudget.ts";
 import { DAY_MS } from "../thresholds.ts";
-import { agentOrOwner, iso, whenOf, type SenseContext, type SensedFact } from "./shared.ts";
+import { agentOrOwner, iso, type SenseContext, type SensedFact } from "./shared.ts";
 
 export const systemSenses = Effect.fn("KinPulse.systemSenses")(function* (ctx: SenseContext) {
   const sql = yield* SqlClient.SqlClient;
@@ -89,12 +90,15 @@ export const systemSenses = Effect.fn("KinPulse.systemSenses")(function* (ctx: S
     mailbox: string;
     from: number;
     to: number;
+    retryAt: number | null;
+    refsJson: string | null;
   }>(
     ctx,
     facts,
     { sense: "mail_gap", plural: "mail gaps", access: "system" },
     sql`SELECT a.arrival_id AS "arrivalId", c.person_id AS "personId",
-      COALESCE(c.account_label, c.label) AS mailbox, a.received_at AS "from", a.noticed_at AS "to"
+      COALESCE(c.account_label, c.label) AS mailbox, a.received_at AS "from", a.noticed_at AS "to",
+      a.retry_at AS "retryAt", a.refs_json AS "refsJson"
     FROM kin_arrivals a
     JOIN kin_connections c ON c.org_id = a.org_id AND c.connection_id = a.connection_id
       AND c.removed_at IS NULL
@@ -111,7 +115,10 @@ export const systemSenses = Effect.fn("KinPulse.systemSenses")(function* (ctx: S
       subject: { kind: "mailbox", key: mailbox, title: mailbox },
       scope: {},
       since: iso(row.to),
-      consequence: `Avalon Flow couldn't read mail for ${mailbox} between ${whenOf(ctx, row.from)} and ${whenOf(ctx, row.to)}; anything that arrived then hasn't been looked at.`,
+      consequence: kinMailGapText(
+        { mailbox, from: row.from, to: row.to, catchUp: mailGapCatchUpOf(row) },
+        { zone: ctx.zone, locale: KIN_TEXT_LOCALE },
+      ),
       actor:
         row.personId === null
           ? { _tag: "owner" }
