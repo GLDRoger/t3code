@@ -1,6 +1,5 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { T, useGT } from "gt-react-native";
-import { KIN_ONLY } from "../../lib/kinOnly";
 import { ListRow } from "../../components/ui/ListRow";
 import * as Dialog from "../../components/ui/Dialog";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
@@ -26,8 +25,7 @@ import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { AppText as Text, AppTextInput, type AppTextInputProps } from "../../components/ui/AppText";
 import { FrostedCutout } from "../../components/ui/FrostedCutout";
 import { buildPairingUrl, extractPairingUrlFromQrPayload, parsePairingUrl } from "./pairing";
-import { inspectKinJoinLink } from "@t3tools/shared/kinJoinLink";
-import { kinJoinReadProblem } from "@t3tools/client-runtime/kin/kinJoin";
+import * as KinConnect from "../chats/kinConnectScreen";
 import { useRemoteConnections } from "../../state/use-remote-environment-registry";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { hasCloudPublicConfig } from "../cloud/publicConfig";
@@ -147,19 +145,6 @@ function PairingForm({
     );
   };
 
-  const reportQrScanError = (error: unknown) => {
-    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-    Dialog.alert(
-      gt`Invalid QR code`,
-      error instanceof Error
-        ? (errorDisplayMessage(error, m) ?? error.message)
-        : gt`Scanned QR code was not recognized.`,
-    );
-    setTimeout(() => {
-      setScannerLocked(false);
-    }, 600);
-  };
-
   const handleQrScan = ({ data }: { readonly data: string }) => {
     if (scannerLocked) {
       return;
@@ -169,15 +154,8 @@ function PairingForm({
 
     try {
       const pairingUrl = extractPairingUrlFromQrPayload(data);
-      const joinLink = inspectKinJoinLink(pairingUrl);
-      if (joinLink._tag === "Link") {
-        // A teammate's link has its own screen, which says what joining does before it is spent.
+      if (KinConnect.openJoinLink(navigation, pairingUrl)) {
         setScannerLocked(false);
-        navigation.dispatch(StackActions.replace("KinJoin", { link: joinLink.url }));
-        return;
-      }
-      if (joinLink._tag !== "NotALink") {
-        reportQrScanError(new Error(m(kinJoinReadProblem(joinLink._tag))));
         return;
       }
       const { host, code } = parsePairingUrl(pairingUrl);
@@ -187,21 +165,25 @@ function PairingForm({
       setScanComplete(true);
       setScannerLocked(false);
     } catch (error) {
-      reportQrScanError(error);
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+      Dialog.alert(
+        gt`Invalid QR code`,
+        error instanceof Error
+          ? (errorDisplayMessage(error, m) ?? error.message)
+          : gt`Scanned QR code was not recognized.`,
+      );
+      setTimeout(() => {
+        setScannerLocked(false);
+      }, 600);
     }
   };
 
   const handleSubmit = async () => {
-    const joinLink = inspectKinJoinLink(hostInput);
-    if (joinLink._tag === "Link") {
-      navigation.dispatch(StackActions.replace("KinJoin", { link: joinLink.url }));
-      return;
-    }
-    if (joinLink._tag !== "NotALink") {
+    const refuseJoinLink = (problem: string) => {
       setOwnAttempt(true);
-      setSubmitError(m(kinJoinReadProblem(joinLink._tag)));
-      return;
-    }
+      setSubmitError(problem);
+    };
+    if (KinConnect.openJoinLink(navigation, hostInput, refuseJoinLink)) return;
     const pairingUrl = buildPairingUrl(hostInput, codeInput);
     setOwnAttempt(true);
     setSubmitError(null);
@@ -216,14 +198,13 @@ function PairingForm({
         : Haptics.NotificationFeedbackType.Error,
     );
     if (outcome.ok) {
+      if (KinConnect.kinOnly && navigation.canGoBack()) return navigation.goBack();
       // Replacing with Home would nest it inside any sheet below; return to the opener.
       if (!navigation.canGoBack()) {
         navigation.dispatch(StackActions.replace("Home"));
       } else {
         // Added from the Settings list, the new environment shows on Environments.
-        // A Kin-only app has no Environments page to land on.
-        if (KIN_ONLY) navigation.goBack();
-        else leaveSettingsPage(navigation, workspaceHasColumns(), "SettingsEnvironments");
+        leaveSettingsPage(navigation, workspaceHasColumns(), "SettingsEnvironments");
       }
     }
   };
@@ -231,21 +212,14 @@ function PairingForm({
   return (
     <SettingsScreen
       title={
-        KIN_ONLY
-          ? // oxlint-disable-next-line t3code/no-untranslated-copy -- Kin's copy stays English until Kin is translated
-            "Connect to your team"
-          : linked
-            ? gt`Connect to ${{ environment: linked.label }}`
-            : gt`Add environment`
+        KinConnect.kinOnly?.title ??
+        (linked ? gt`Connect to ${{ environment: linked.label }}` : gt`Add environment`)
       }
       actions={[
         {
           accessibilityLabel: connecting
             ? gt({ context: "connection status" })`Connecting`
-            : KIN_ONLY
-              ? // oxlint-disable-next-line t3code/no-untranslated-copy -- Kin's copy stays English until Kin is translated
-                "Connect"
-              : gt`Add environment`,
+            : (KinConnect.kinOnly?.action ?? gt`Add environment`),
           loading: connecting,
           icon: "checkmark",
           tintColor: headerIconColor,
@@ -271,7 +245,7 @@ function PairingForm({
       >
         <View collapsable={false} className="gap-6.5">
           <PairingScanCard
-            {...(KIN_ONLY
+            {...(KinConnect.kinOnly
               ? { caption: gt`Scan the code the computer running your Avalon Flow shows` }
               : {})}
             cameraActive={cameraPermission?.granted === true && screenFocused && !scanComplete}
@@ -319,16 +293,14 @@ function PairingForm({
               )}
             >
               {pairingConnectionError ??
-                (KIN_ONLY
-                  ? // oxlint-disable-next-line t3code/no-untranslated-copy -- Kin's copy stays English until Kin is translated
-                    "The address and code come from the computer your Avalon Flow runs on."
-                  : linked
-                    ? gt`Create a pairing code on ${{ environment: linked.label }}, in its Settings → Sharing & access or with \`t3 auth pairing create\`, and enter it here.`
-                    : gt`For machines on your local network or tailnet. The machine keeps its own provider credentials.`)}
+                KinConnect.kinOnly?.footer ??
+                (linked
+                  ? gt`Create a pairing code on ${{ environment: linked.label }}, in its Settings → Sharing & access or with \`t3 auth pairing create\`, and enter it here.`
+                  : gt`For machines on your local network or tailnet. The machine keeps its own provider credentials.`)}
             </Text>
           </View>
 
-          {hasCloudPublicConfig() && !KIN_ONLY ? <T3ConnectSection /> : null}
+          {hasCloudPublicConfig() && !KinConnect.kinOnly ? <T3ConnectSection /> : null}
         </View>
       </ScrollView>
     </SettingsScreen>
@@ -340,7 +312,7 @@ const SCAN_RETICLE_SIZE = 150;
 const SCAN_RETICLE_TOP = 36;
 const SCAN_RETICLE_RADIUS = 28;
 
-export function PairingScanCard(props: {
+function PairingScanCard(props: {
   readonly caption?: string;
   readonly cameraActive: boolean;
   readonly onScan: (result: { readonly data: string }) => void;
@@ -492,3 +464,5 @@ function PairingInputRow({
     </View>
   );
 }
+
+export { PairingScanCard };

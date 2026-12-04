@@ -6,8 +6,8 @@ const PAIRING_TOKEN_PARAM = "token";
 const HOSTED_PAIRING_HOST_PARAM = "host";
 const HOSTED_PAIRING_LABEL_PARAM = "label";
 const PAIRING_APP_LINK_PARAM = "pairingUrl";
-export const isAppLinkProtocol = (protocol: string): boolean =>
-  /^t3code(?:-[a-z]+)?:$/.test(protocol);
+const APP_LINK_PROTOCOL = /^t3code(?:-[a-z]+)?:$/;
+export const isAppLinkProtocol = (protocol: string) => APP_LINK_PROTOCOL.test(protocol);
 const SUPPORTED_REMOTE_BACKEND_PROTOCOLS = new Set(["http:", "https:", "ws:", "wss:"]);
 
 export const readHashParams = (url: URL): URLSearchParams =>
@@ -108,13 +108,7 @@ const normalizeRemoteBaseUrl = (
   return url;
 };
 
-export interface ResolvedRemotePairingTarget {
-  readonly credential: string;
-  readonly httpBaseUrl: string;
-  readonly wsBaseUrl: string;
-}
-
-export const toHttpBaseUrl = (url: URL): string => {
+const toHttpBaseUrl = (url: URL): string => {
   const next = new URL(url.toString());
   if (next.protocol === "ws:") {
     next.protocol = "http:";
@@ -127,7 +121,7 @@ export const toHttpBaseUrl = (url: URL): string => {
   return next.toString();
 };
 
-export const toWsBaseUrl = (url: URL): string => {
+const toWsBaseUrl = (url: URL): string => {
   const next = new URL(url.toString());
   if (next.protocol === "http:") {
     next.protocol = "ws:";
@@ -139,6 +133,12 @@ export const toWsBaseUrl = (url: URL): string => {
   next.hash = "";
   return next.toString();
 };
+
+export interface ResolvedRemotePairingTarget {
+  readonly credential: string;
+  readonly httpBaseUrl: string;
+  readonly wsBaseUrl: string;
+}
 
 export interface HostedPairingRequest {
   readonly host: string;
@@ -198,7 +198,7 @@ export const buildPairingAppLink = (pairingUrl: string): string =>
 export const readPairingAppLink = (value: string): string | null => {
   const url = parseUrl(value);
   if (!url) return null;
-  if (!isAppLinkProtocol(url.protocol) || url.host !== "pair") return null;
+  if (!APP_LINK_PROTOCOL.test(url.protocol) || url.host !== "pair") return null;
   if (url.pathname !== "" && url.pathname !== "/") return null;
   return url.searchParams.get(PAIRING_APP_LINK_PARAM)?.trim() || null;
 };
