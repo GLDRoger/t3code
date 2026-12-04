@@ -21,6 +21,7 @@ import {
   ProviderInstanceId,
   ProviderDriverKind,
   ProviderThreadId,
+  type OrchestrationV2ProviderFailure,
   ProviderTurnId,
   RuntimeRequestId,
   TurnItemId,
@@ -269,6 +270,7 @@ type HarnessOptions = {
   readonly recentChat?: boolean;
   /** The failed turn's failure code, as an adapter names it. */
   readonly failureCode?: string;
+  readonly failureClass?: OrchestrationV2ProviderFailure["class"];
   /** The failed turn's failure text; a full disk names itself here. */
   readonly failureMessage?: string;
   readonly writer?: Layer.Layer<Writer.MemoryWriter, never, SqlClient.SqlClient>;
@@ -677,7 +679,7 @@ function parts(options: HarnessOptions, database: Database) {
                       status: "failed" as const,
                       failureItemOrdinal: 1,
                       failure: {
-                        class: "provider_error" as const,
+                        class: options.failureClass ?? "provider_error",
                         message: options.failureMessage ?? "Fixture provider failure",
                         code: options.failureCode ?? null,
                         retryable: false,
