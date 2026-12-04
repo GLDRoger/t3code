@@ -415,6 +415,10 @@
       "types": "./src/video.ts",
       "import": "./src/video.ts"
     },
+    "./attachmentKind": {
+      "types": "./src/attachmentKind.ts",
+      "import": "./src/attachmentKind.ts"
+    },
     "./image": {
       "types": "./src/image.ts",
       "import": "./src/image.ts"

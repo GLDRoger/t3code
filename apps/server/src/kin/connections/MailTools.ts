@@ -4,7 +4,7 @@ import * as Mime from "effect/http/Mime";
 import {
   classifyComposerAttachmentFile,
   unsupportedImageAttachmentMessage,
-} from "@t3tools/shared/image";
+} from "@t3tools/shared/attachmentKind";
 import { KIN_SIGN_IN_CLIENTS, PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts";
 import { McpSchema } from "effect/ai";
 import * as DateTime from "effect/DateTime";
