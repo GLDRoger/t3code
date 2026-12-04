@@ -1083,7 +1083,7 @@ it.effect("a check-in the host slept through fires once when Kin is back that da
         FROM kin_trigger_inbox WHERE fire_id LIKE ${`ns:${evening.id}:%`}`,
       [{ fireId: `ns:${evening.id}:${opens}:scheduled`, done: 1 }],
     );
-    // The next evening it wakes past the catch-up window: that slot alone is recorded, once.
+    // At exactly three hours the slot is skipped, even across repeated passes.
     const next = opens + 24 * 60 * 60_000;
     yield* TestClock.setTime(next + 3 * 60 * 60_000);
     yield* workers.get("scheduled-tasks")!;
@@ -1097,6 +1097,17 @@ it.effect("a check-in the host slept through fires once when Kin is back that da
     assert.isEmpty(
       yield* sql`SELECT fire_id FROM kin_trigger_inbox WHERE org_id = ${orgId}
       AND fire_id = ${`ns:${evening.id}:${next}:scheduled`}`,
+    );
+    const third = next + 24 * 60 * 60_000;
+    yield* TestClock.setTime(third + 3 * 60 * 60_000 - 60_000);
+    yield* workers.get("scheduled-tasks")!;
+    yield* tick;
+    yield* tick;
+    const thirdFire = `ns:${evening.id}:${third}:scheduled`;
+    assert.deepStrictEqual(
+      yield* sql`SELECT fire_id AS "fireId", consumed_at IS NOT NULL AS done
+        FROM kin_trigger_inbox WHERE org_id = ${orgId} AND fire_id = ${thirdFire}`,
+      [{ fireId: thirdFire, done: 1 }],
     );
   }).pipe(Effect.provide(Layer.merge(layer, identity)));
 });
