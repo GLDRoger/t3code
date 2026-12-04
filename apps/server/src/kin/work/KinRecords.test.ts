@@ -3407,6 +3407,12 @@ it.effect.each([
   { name: "a skin tone", prefix: "a".repeat(158), tail: "👍🏽 more", ending: "" },
   { name: "a ZWJ family", prefix: "a".repeat(155), tail: "👨‍👩‍👧‍👦 more", ending: "" },
   { name: "a whole emoji", prefix: "a".repeat(158), tail: "😀 more", ending: "😀" },
+  {
+    name: "one character longer than the limit",
+    prefix: "a" + "́".repeat(159),
+    tail: "́ more",
+    ending: "",
+  },
   { name: "Latin below the limit", prefix: "é".repeat(159), tail: "", ending: "" },
   { name: "ASCII at the limit", prefix: "a".repeat(160), tail: "", ending: "" },
   { name: "Latin above the limit", prefix: "é".repeat(160), tail: "b", ending: "" },
