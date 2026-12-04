@@ -93,7 +93,9 @@ function ghRead(args: ReadonlyArray<string>, envHost: string | undefined) {
   let clone = false;
   let template = false;
   let help = false;
-  let readDevelopmentBranch = false;
+  let listBranches = false;
+  let checkoutBranch = false;
+  let worktreeOrBundledFlag = false;
   const parts: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const word = args[i]!;
@@ -103,7 +105,21 @@ function ghRead(args: ReadonlyArray<string>, envHost: string | undefined) {
     if (word === "--silent=false") silent = false;
     if (word === "--clone" || word === "--clone=true" || word === "-c") clone = true;
     if (word === "--clone=false") clone = false;
-    if (/^(?:--(?:list|checkout|worktree)(?:=|$)|-[lc]$)/.test(word)) readDevelopmentBranch = true;
+    const develop = parts[0] === "issue" && parts[1] === "develop";
+    if (develop && /^(?:--(?:base|branch-repo|issue-repo|name)|-[bin])$/.test(word)) {
+      i++;
+      continue;
+    }
+    const branchFlag = /^(--list|--checkout|-l|-c)(?:=(.*))?$/s.exec(word);
+    if (branchFlag !== null) {
+      const [, flag, value] = branchFlag;
+      const enabled = !/^(?:false|0|f)$/i.test(value ?? "");
+      if (flag === "--list" || flag === "-l") listBranches = enabled;
+      else checkoutBranch = enabled;
+      if (develop) continue;
+    } else if (/^(?:--worktree(?:=|$)|-[lc][^=])/.test(word)) {
+      worktreeOrBundledFlag = true;
+    }
     const match =
       /^(--(?:repo|hostname|method|field|raw-field|input|header|jq|template|preview|cache|json|limit)|-[RXfFHqtpl])(?:(?:=|(?<=^-[A-Za-z]))(.*))?$/s.exec(
         word,
@@ -139,7 +155,11 @@ function ghRead(args: ReadonlyArray<string>, envHost: string | undefined) {
       sub === "artifact" &&
       ["list", "ls", "download", "view"].includes(action ?? "")
     ) &&
-    !(group === "issue" && sub === "develop" && readDevelopmentBranch) &&
+    !(
+      group === "issue" &&
+      sub === "develop" &&
+      (listBranches || checkoutBranch || worktreeOrBundledFlag)
+    ) &&
     !(group === "repo" && clone && (sub === "fork" || (sub === "create" && template))) &&
     !(
       group === "repo" &&
