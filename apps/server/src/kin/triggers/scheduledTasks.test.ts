@@ -1059,7 +1059,7 @@ it.effect("a check-in the host slept through fires once when Kin is back that da
 });
 
 it.effect(
-  "seeds all four check-ins with only morning on; the weekly switch restores its run",
+  "startup seeds four default check-ins, follows the owner's time zone, and applies all Settings actions",
   () => {
     const projects = new Set<string>();
     const { layer, kinTicks, workers } = harness(projects);
@@ -1089,7 +1089,7 @@ it.effect(
       const drain = (yield* ScheduledTasks.KinScheduledTasks).drain(orgId);
       const runNative = workers.get("scheduled-tasks")!;
       const fires = sql`SELECT fire_id AS id FROM kin_trigger_inbox
-        WHERE org_id = ${orgId} AND fire_id LIKE ${`ns:${taskId}:%`}`;
+        WHERE org_id = ${orgId} AND fire_id LIKE ${`ns:${taskId}:%`} ORDER BY fire_id`;
       const weeklyPulse = sql`SELECT dedupe_key AS key FROM kin_events WHERE org_id = ${orgId}
         AND tag = 'pulse' AND json_extract(json, '$.checkIn.scheduleId') = ${weekly}`;
       yield* TestClock.setTime(opens);
@@ -1138,6 +1138,30 @@ it.effect(
       yield* drain;
       assert.deepStrictEqual(yield* fires, [{ id: `ns:${taskId}:${due}:scheduled` }]);
       assert.deepStrictEqual(yield* weeklyPulse, [{ key: "checkin:checkin-weekly:2026-11-16" }]);
+
+      yield* TestClock.adjust(1);
+      const requested = yield* CheckIns.act(people, {
+        orgId,
+        scheduleId: weekly,
+        action: "run_now",
+      });
+      assert.isTrue(requested.checkIns.find((row) => row.scheduleId === weekly)?.runNowPending);
+      yield* drain;
+      yield* drain;
+      assert.deepStrictEqual(yield* fires, [
+        { id: `ns:${taskId}:${due}:scheduled` },
+        { id: `ns:${taskId}:${due + 1}:manual` },
+      ]);
+      assert.isFalse(
+        (yield* CheckIns.list(people, orgId)).checkIns.find((row) => row.scheduleId === weekly)
+          ?.runNowPending,
+      );
+      yield* CheckIns.act(people, { orgId, scheduleId: weekly, action: "turn_off" });
+      yield* drain;
+      assert.equal((yield* KinSchedules.readNativeTask(sql, taskId))?.enabled, 0);
+      yield* CheckIns.act(people, { orgId, scheduleId: weekly, action: "remove" });
+      yield* drain;
+      assert.isUndefined(yield* KinSchedules.readNativeTask(sql, taskId));
     }).pipe(Effect.provide(Layer.merge(layer, identity)));
   },
 );
