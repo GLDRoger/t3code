@@ -356,6 +356,12 @@ const decisionHook = (plan: KinSessionPlan): HookCallbackMatcher => ({
   ],
 });
 
+class ClaudeGitHubGuardUnavailable extends ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError {
+  override get message() {
+    return this.cause instanceof Error ? this.cause.message : super.message;
+  }
+}
+
 const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunner, E, R>) =>
   Layer.effect(
     ClaudeAdapterV2.ClaudeAgentSdkQueryRunner,
@@ -390,8 +396,7 @@ const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunn
             })
             .pipe(
               Effect.mapError(
-                (cause) =>
-                  new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({ method: "open", cause }),
+                (cause) => new ClaudeGitHubGuardUnavailable({ method: "open", cause }),
               ),
             );
           if (forkThread && (disposable === undefined || plan?.seat !== "owner"))

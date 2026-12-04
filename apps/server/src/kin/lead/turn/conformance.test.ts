@@ -7,6 +7,8 @@ import {
   KIN_CAPABILITY_WORDS,
   KinAgentId,
   KinOrgId,
+  ProviderInstanceId,
+  ProviderSessionId,
   kinProviderFacts,
   type KinProviderLimit,
   ThreadId,
@@ -21,6 +23,7 @@ import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../../../config.ts";
+import * as ClaudeAdapterV2 from "../../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { kinSecretVariables } from "../../claudeConfinement.testkit.ts";
 import { KinServer, type Services as KinServices } from "../../KinServer.ts";
 import * as Sqlite from "../../../persistence/Sqlite.ts";
@@ -34,6 +37,7 @@ import type { Answer, Observed, ProviderFake } from "./conformance.testkit.ts";
 import { KIN_PROVIDERS } from "./providers.ts";
 import { acpFake, antigravityFake, makeAcpFake } from "./providers/acp.testkit.ts";
 import { claudeFake } from "./providers/claude.testkit.ts";
+import { claude } from "./providers/claude.ts";
 import { codexFake } from "./providers/codex.testkit.ts";
 import {
   BILLS_SEAT_INSTRUCTIONS,
@@ -158,6 +162,38 @@ it.effect.each([false, true])(
       if (writeFails) {
         assert.isTrue(Result.isFailure(plan), "an unguarded shell seat must not start");
         if (Result.isFailure(plan)) assert.match(String(plan.failure), /GitHub command guard/);
+        const Runner = ClaudeAdapterV2.ClaudeAgentSdkQueryRunner;
+        const failure = yield* Effect.gen(function* () {
+          const runner = yield* Runner;
+          return yield* runner
+            .open({
+              threadId: ThreadId.make("kin:tech"),
+              providerSessionId: ProviderSessionId.make("session-fixture"),
+              options: ClaudeAdapterV2.makeClaudeQueryOptions({
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("claudeAgent"),
+                  model: "fixture",
+                },
+                nativeThreadId: "thread-fixture",
+                resume: false,
+                cwd: `${stateDir}/kin/memory`,
+                attachmentsDir: stateDir,
+                environment: host,
+              }),
+            })
+            .pipe(Effect.flip);
+        }).pipe(
+          Effect.provide(
+            claude.install(
+              Layer.mock(Runner)({
+                open: () => Effect.die("an unguarded query must not open"),
+              }),
+            ),
+          ),
+          Effect.provide(kin(() => undefined)),
+          Effect.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
+        );
+        assert.match(failure.message, /GitHub command guard could not be installed/);
       } else {
         assert.isTrue(Result.isSuccess(plan));
         if (Result.isSuccess(plan)) assert.strictEqual(plan.success?.shell?.path, signed(stateDir));
