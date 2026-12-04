@@ -131,7 +131,9 @@ export function KinAttentionItem(
         <span className="truncate text-sm text-foreground">{row.title}</span>
         <span
           className={cn(
-            "line-clamp-2 text-xs wrap-break-word",
+            // A row that opens nothing has nowhere else to read the rest.
+            opens && "line-clamp-2",
+            "text-xs wrap-break-word",
             row.urgent ? "text-destructive-foreground" : "text-muted-foreground",
           )}
         >

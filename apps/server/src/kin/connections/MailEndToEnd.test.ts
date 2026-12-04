@@ -54,7 +54,7 @@ import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
 import { Scheduler } from "../../scheduling/Scheduler.ts";
 import * as ArrivalFeed from "../arrivals/ArrivalFeed.ts";
 import * as ArrivalStore from "../arrivals/ArrivalStore.ts";
-import { catchUpMailGap } from "../arrivals/mailGapCatchUp.ts";
+import { catchUpMailGap, mailGapCatchUpOf } from "../arrivals/mailGapCatchUp.ts";
 import * as MailRules from "../arrivals/KinMailRules.ts";
 import * as Chat from "../chat/KinChatRepository.ts";
 import * as ChatHub from "../chat/KinChatHub.ts";
@@ -948,7 +948,9 @@ const arrivalSources = Effect.fn("test.arrivalSources")(function* () {
           );
         }),
     }),
-    Effect.provideService(KinRefreshObserver, { touch: () => Effect.void }),
+    Effect.provideService(KinRefreshObserver, {
+      touch: (_orgId, topic) => Effect.sync(() => void touched.push(topic)),
+    }),
   );
   return sources;
 });
@@ -3939,12 +3941,53 @@ describe("Kin mail end to end, on a fake mailbox", () => {
             at: NOW + 60_000,
             authResults: billAuth(to),
           });
-          yield* createAndReadGap();
+          // Finishing tells open Needs attention and Tasks screens, which would otherwise wait for a tick.
+          assert.include(yield* readTouches(createAndReadGap()), "pulse");
           assert.lengthOf(
             (yield* arrivalRows).filter((row) => row.class === "gap"),
             1,
           );
           assert.deepStrictEqual(yield* caughtIds, [mail.id]);
+          const [gap] = yield* (yield* SqlClient.SqlClient)<{
+            retryAt: number | null;
+            refsJson: string | null;
+          }>`SELECT retry_at AS "retryAt", refs_json AS "refsJson" FROM kin_arrivals
+            WHERE class = 'gap'`;
+          assert.deepStrictEqual(mailGapCatchUpOf(gap!), { state: "done", bills: 1 });
+        }),
+      ),
+    );
+
+    it.effect("reads a gap as still trying while its mailbox can't be searched", () =>
+      setUp((fake) =>
+        Effect.gen(function* () {
+          const connectionId = yield* connect(fake, vendor, to);
+          const connections = yield* KinConnections;
+          const search = (mode: "off" | "read") =>
+            Effect.gen(function* () {
+              const { tools } = yield* connections.get(people(owner), { orgId, connectionId });
+              const tool = tools.find((one) => one.name === "mail_search")!;
+              yield* connections.setToolModes(people(owner), {
+                orgId,
+                connectionId,
+                modes: [{ tool: tool.name, mode, digest: tool.pinDigest }],
+              });
+            });
+          const catchUpOf = (yield* SqlClient.SqlClient)<{
+            retryAt: number | null;
+            refsJson: string | null;
+          }>`SELECT retry_at AS "retryAt", refs_json AS "refsJson" FROM kin_arrivals
+            WHERE class = 'gap'`.pipe(Effect.map(([gap]) => mailGapCatchUpOf(gap!)));
+          yield* approved();
+          yield* readMail(connectionId);
+          yield* TestClock.adjust("8 days");
+          fake.deliver({ ...pdfMail, to, at: NOW + 60_000, authResults: billAuth(to) });
+          yield* search("off");
+          yield* createAndReadGap();
+          assert.deepStrictEqual(yield* catchUpOf, { state: "retrying" });
+          yield* search("read");
+          yield* yield* gapTick();
+          assert.deepStrictEqual(yield* catchUpOf, { state: "done", bills: 1 });
         }),
       ),
     );
@@ -4365,13 +4408,16 @@ describe("Kin mail end to end, on a fake mailbox", () => {
             yield* yield* gapTick();
             assert.isNumber((yield* retry)[0]?.retry, "the deadline is strictly greater");
             yield* TestClock.adjust("1 minute");
-            yield* yield* gapTick();
+            assert.deepStrictEqual(yield* readTouches(yield* gapTick()), ["pulse"]);
             assert.deepStrictEqual(yield* retry, [{ retry: null }]);
             assert.deepStrictEqual(
               yield* sql`SELECT json_extract(refs_json, '$.gaveUpAt') AS at,
                 json_extract(refs_json, '$.errorKind') AS kind FROM kin_arrivals WHERE class = 'gap'`,
               [{ at: yield* Clock.currentTimeMillis, kind: "throttled" }],
             );
+            const [gap] = yield* sql<{ retryAt: number | null; refsJson: string | null }>`SELECT
+                retry_at AS "retryAt", refs_json AS "refsJson" FROM kin_arrivals WHERE class = 'gap'`;
+            assert.deepStrictEqual(mailGapCatchUpOf(gap!), { state: "stopped" });
             yield* sql`UPDATE kin_connections SET paused_at = NULL WHERE connection_id = ${box}`;
             yield* yield* gapTick();
             assert.lengthOf(searches, 1);
@@ -5744,7 +5790,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           assert.lengthOf((yield* readMail(accounts)).recorded, 0);
           const gaps = (yield* arrivalRows).filter((row) => row.class === "gap");
           assert.lengthOf(gaps, 1);
-          assert.match(gaps[0]!.reason ?? "", /^Avalon Flow couldn't see mail between /);
+          assert.match(gaps[0]!.reason ?? "", /^Couldn't read accounts@\S+ \d/);
           fake.deliver({
             to: ACCOUNTS,
             from: CLIENT,

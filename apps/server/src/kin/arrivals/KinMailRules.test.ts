@@ -861,9 +861,13 @@ it.effect(
         received_at, noticed_at, class, state, has_file, sender_check, rule_state, rule_id)
       SELECT 'org', 'a-' || i, 'mail', 'm-' || i, 'bill@juniper.example', i, i, 'known_biller',
         'settled', 1, CASE WHEN i = 202 THEN 'failed' ELSE 'passed' END, NULL, NULL FROM n`;
-      yield* sql`INSERT INTO kin_arrivals (org_id, arrival_id, connection_id, message_id, received_at,
-      noticed_at, class, state) VALUES ('org', 'gap', 'mail', 'gap:20', 20, 40, 'gap', 'settled')`;
       const rule = yield* rules.createFromTap(owners, { ...tap, monthlyCap: 1 });
+      // Only a gap that ended after the rule was made is one of its runs.
+      yield* sql`INSERT INTO kin_arrivals (org_id, arrival_id, connection_id, message_id, received_at,
+      noticed_at, class, state, refs_json) VALUES
+        ('org', 'gap', 'mail', 'gap:20', 20, ${rule.createdAt + 40}, 'gap', 'settled',
+          '{"billsFrom":20,"bills":2,"finishedAt":41}'),
+        ('org', 'gap-before', 'mail', 'gap:-20', -20, ${rule.createdAt}, 'gap', 'settled', NULL)`;
       const ref = { orgId, ruleId: rule.ruleId };
       const stored = yield* rules.preview(owners, ref);
       assert.isNull(stored.subjectCheckLimit);
@@ -931,7 +935,14 @@ it.effect(
             runOutcome: null,
             manual: true,
           },
-          { kind: "gap", arrivalId: "gap", from: 20, to: 40 },
+          {
+            kind: "gap",
+            arrivalId: "gap",
+            from: 20,
+            to: rule.createdAt + 40,
+            mailbox: "Mail",
+            catchUp: { state: "done", bills: 2 },
+          },
         ],
       );
       assert.deepStrictEqual(
