@@ -2746,10 +2746,12 @@ export const replyMock = (
   return { mock, error };
 };
 
-export const unloadedToolError = (name: string, deferred: boolean) =>
-  deferred
+export const unloadedToolError = (name: string, deferred: boolean) => {
+  const error = deferred
     ? `This tool's schema was not sent to the API. To use it, call ToolSearch with query "select:${name}", then retry.`
     : `No such tool available: ${name}`;
+  return `<tool_use_error>${error}</tool_use_error>`;
+};
 
 const unmocked = (testCase: McpToolUseCase, tool: string) => {
   const mock = testCase.setup.mocks?.[tool];

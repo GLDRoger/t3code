@@ -2450,10 +2450,10 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
   const refusal = Kin.kinSeatRefusal(testCase, name);
   if (refusal !== undefined) return failed(refusal);
   if (!base.codex && !hasTool(tools, call.name)) {
+    if (base.kinClaude)
+      return failed(Kin.unloadedToolError(call.name, hasTool(base.deferred, call.name)));
     const error = `InputValidationError: ${call.name} is deferred. Load it with ToolSearch first.`;
-    return failed(
-      `<tool_use_error>${base.kinClaude ? Kin.unloadedToolError(call.name, hasTool(base.deferred, call.name)) : error}</tool_use_error>`,
-    );
+    return failed(`<tool_use_error>${error}</tool_use_error>`);
   }
   const noop = Kin.nativeNoop(name, input);
   if (noop !== undefined) return toolResult(call.id, noop);
