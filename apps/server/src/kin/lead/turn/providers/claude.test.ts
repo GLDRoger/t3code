@@ -1136,7 +1136,7 @@ it.effect(
       });
       const allows = (tool: string, input: unknown) =>
         Effect.promise(() => hookAllows(full, tool, input));
-      const shell = { command: "gh pr list" };
+      const shell = { command: "gh auth status" };
       // No running turn on the thread, such as a run Kin hasn't adopted: Kin's tools only.
       assert.isFalse(yield* allows("Bash", shell));
       assert.isFalse(yield* allows("Read", { file_path: "notes.md" }));
@@ -1153,19 +1153,71 @@ it.effect(
         yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = 'wake-full'`;
         return row === undefined ? undefined : stampReads(row.source);
       });
-      for (const command of [
-        "curl -s https://example.com/pricing?x=1",
-        "pwd && /usr/bin/wget 'https://example.com/a' -O /tmp/fixture",
-        "git clone https://example.com/group/repo.git",
-        "git -C /work/repo fetch --depth 1 git@example.com:group/repo.git",
-      ]) {
-        assert.isTrue(yield* allows("Bash", { command }), command);
-        assert.isFalse(yield* allows("Bash", { command: "cat /tmp/fixture" }), command);
-        assert.deepStrictEqual(yield* read, [{ k: "web", host: "example.com" }], command);
+      for (const [command, host] of [
+        ["curl -s https://example.com/pricing?x=1", "example.com"],
+        ["pwd && /usr/bin/wget 'https://example.com/a' -O /tmp/fixture", "example.com"],
+        ["git clone https://example.com/group/repo.git", "example.com"],
+        ["git -C /work/repo fetch --depth 1 git@example.com:group/repo.git", "example.com"],
+        ...[
+          "api repos/fixture/site/issues/1/comments",
+          "api -X GET search/issues -f q=fixture",
+          "api graphql -f 'query={viewer{login}}'",
+          "issue view 12 --comments",
+          "issue list",
+          "issue status",
+          "issue artifact list 12",
+          "pr -R fixture/site view 3 --comments",
+          "pr diff 3",
+          "pr ls",
+          "pr checks 3",
+          "pr status",
+          "pr checkout 3",
+          "co 3",
+          "repo clone fixture/site",
+          "repo view",
+          "repo list fixture",
+          "repo read-file README.md",
+          "repo read-dir",
+          "search code fixture",
+          "gist view",
+          "gist clone fixture",
+          "gist list",
+          "release view",
+          "release list",
+          "release download",
+          "run view --log",
+          "run download",
+          "run watch 123",
+          "workflow view --yaml",
+          "discussion view 2",
+          "project item-list 2",
+          "agent view 2",
+          "status",
+        ].map((command) => [`gh ${command}`, "github.com"] as const),
+        ["GH_HOST=forge.example gh repo view", "forge.example"],
+        ["gh api --hostname forge.example user", "forge.example"],
+        ["gh -R forge.example/fixture/site issue view 12", "forge.example"],
+      ] as const) {
+        expect.soft(yield* allows("Bash", { command }), command).toBe(true);
+        expect.soft(yield* allows("Bash", { command: "cat /tmp/fixture" }), command).toBe(false);
+        expect.soft(yield* read, command).toEqual([{ k: "web", host }]);
       }
-      for (const command of ["git fetch origin", "git clone ../repo", "npm fetch", "echo curl"]) {
-        assert.isTrue(yield* allows("Bash", { command }), command);
-        assert.isUndefined(yield* read, command);
+      for (const command of [
+        "git fetch origin",
+        "git clone ../repo",
+        "npm fetch",
+        "echo curl",
+        "gh auth status",
+        "gh config list",
+        "gh issue comment 1 --body fixture",
+        "gh pr merge 1",
+        "gh api repos/fixture/site/issues -f title=fixture",
+        "gh api -XDELETE repos/fixture/site/issues/1",
+        "gh api graphql -f 'query=mutation { fixture }'",
+        "gh issue view --help",
+      ]) {
+        expect.soft(yield* allows("Bash", { command }), command).toBe(true);
+        expect.soft(yield* read, command).toBeUndefined();
       }
       assert.isTrue(yield* allows("WebFetch", { url: "https://example.com/pricing?x=1" }));
       assert.isFalse(yield* allows("Bash", shell));
