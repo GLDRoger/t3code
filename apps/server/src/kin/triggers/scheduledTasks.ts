@@ -39,6 +39,7 @@ import { missedCheckIns } from "../pulse/checkInCatchUp.ts";
 import { followOwnerZone, seedCheckIns } from "../pulse/checkInSeeds.ts";
 import { askerOf, cardChatFor, sharedChatOf, wordsReadable } from "./deferralOrigin.ts";
 import * as KinTriggerInbox from "./KinTriggerInbox.ts";
+import { makeNativeTap } from "./nativeTap.ts";
 import * as KinSchedules from "./kinSchedules.ts";
 import { makeFeeds } from "../numbers/feeds.ts";
 import { pauseTriggers } from "./KinTriggerStore.ts";
@@ -244,6 +245,7 @@ const make = Effect.gen(function* () {
   const ticks = yield* Scheduler.Scheduler;
   const schedules = yield* KinSchedules.KinSchedules;
   const handler = yield* KinHandler.KinHandler;
+  const stageManualFires = yield* makeNativeTap();
   const projects = yield* ProjectService.ProjectService;
   /**
    * Keeps each native schedule's card a view of its task: posted once, in its chat or, once that
@@ -263,10 +265,13 @@ const make = Effect.gen(function* () {
         ? Option.getOrUndefined(yield* decodeCard(widget.value.state).pipe(Effect.option))
         : undefined;
       if (task === undefined || row.deletedAt !== null) {
+        if (row.runNowAt !== null) continue;
         yield* sql.withTransaction(
           Effect.gen(function* () {
-            yield* sql`DELETE FROM kin_schedules WHERE task_id = ${row.taskId}`;
-            if (card !== undefined)
+            const removed = yield* sql`DELETE FROM kin_schedules
+              WHERE org_id = ${orgId} AND task_id = ${row.taskId} AND run_now_at IS NULL
+              RETURNING task_id`;
+            if (removed.length > 0 && card !== undefined)
               yield* write({
                 orgId,
                 itemId: row.scheduleId,
@@ -326,12 +331,13 @@ const make = Effect.gen(function* () {
         Effect.provideService(SqlClient.SqlClient, sql),
         Effect.catch((cause) => Effect.logWarning("Kin numbers feeds not made", { orgId, cause })),
       );
-      // Card taps reach the native tasks first, so a Run now fires in this same pass.
+      // Pause, resume and delete take effect before Run now is handed to the handler.
       yield* schedules
         .applyTaps(orgId)
         .pipe(
           Effect.catch((cause) => Effect.logWarning("Kin schedule taps failed", { orgId, cause })),
         );
+      yield* stageManualFires(orgId);
       yield* handler.drainNative(orgId);
       yield* syncNative(orgId);
     },
@@ -466,5 +472,7 @@ export const layer = Layer.effect(KinScheduledTasks, make).pipe(
   Layer.provide(MemoryCache.layer),
   Layer.provideMerge(KinSchedules.layer),
 );
+
+export const layerWithHandler = layer.pipe(Layer.provideMerge(KinHandler.layer));
 
 export { isScheduledTask, scheduledTaskWidgetId };

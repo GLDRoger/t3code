@@ -22,6 +22,7 @@ import {
 } from "../../persistence/Errors.ts";
 import { DAY_MS } from "../durations.ts";
 import { scheduleTaskId } from "./kinSchedules.ts";
+import { KIN_SCHEDULE_TASK_PREFIX } from "./taskIds.ts";
 
 const encodeFire = Schema.encodeEffect(Schema.fromJsonString(KinTriggerFired));
 const decodeMillis = Schema.decodeEffect(NonNegativeInt);
@@ -215,21 +216,25 @@ const make = Effect.gen(function* () {
               VALUES (${event.fireId}, ${event.orgId}, ${payload}, ${at})
               ON CONFLICT (org_id, fire_id) DO NOTHING RETURNING fire_id
             `.pipe(Effect.map((rows) => rows.length === 1));
-            // A native schedule's run, which only the sink writes, for a schedule Kin has a row for.
+            // Native schedule fires need a matching authority row in this org.
             if (
               event.payload.kind === "time" &&
               event.payload.subject.type === "scheduled_task" &&
               event.payload.triggerId === `native:${event.payload.subject.itemId}`
             ) {
-              const taskId = scheduleTaskId(event.orgId, event.payload.subject.itemId);
-              if (!event.fireId.startsWith(`ns:${taskId}:`))
+              const itemId = event.payload.subject.itemId;
+              const [schedule] = yield* sql<{ taskId: string }>`SELECT task_id AS "taskId"
+                FROM kin_schedules WHERE org_id = ${event.orgId} AND schedule_id = ${itemId}`;
+              const taskId = schedule?.taskId ?? scheduleTaskId(event.orgId, itemId);
+              if (
+                !taskId.startsWith(KIN_SCHEDULE_TASK_PREFIX) ||
+                !event.fireId.startsWith(`ns:${taskId}:`)
+              )
                 return yield* new KinTriggerInboxConflict({
                   orgId: event.orgId,
                   reason: "invalid_fire_id",
                 });
-              const schedule = yield* sql`SELECT 1 FROM kin_schedules
-                WHERE org_id = ${event.orgId} AND task_id = ${taskId}`;
-              if (schedule.length === 0)
+              if (schedule === undefined)
                 return yield* new KinTriggerInboxConflict({
                   orgId: event.orgId,
                   reason: "unknown_source",

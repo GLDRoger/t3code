@@ -1,12 +1,14 @@
 import * as Crypto from "@effect/platform-node/NodeCrypto";
 import { Project, ThreadId } from "@t3tools/contracts";
 import * as ConfigProvider from "effect/ConfigProvider";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
 import { OrchestratorCommandRejectedError } from "../../orchestration-v2/Orchestrator.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
@@ -110,14 +112,18 @@ export const nativeScheduler = (
   workers: Map<string, Effect.Effect<void>>,
   /** The projects that exist; a launch into any other fails as T3's does. */
   projects = new Set<string>([leadProjectId(orgId, agentId)]),
+  inboxFields?: Partial<
+    Pick<ReturnType<typeof leadInbox>["thread"], "projectId" | "archivedAt" | "deletedAt">
+  >,
 ) => {
-  const inbox = leadInbox(orgId, agentId);
+  const base = leadInbox(orgId, agentId);
+  const inbox = { ...base, thread: { ...base.thread, ...inboxFields } };
   const inner = Layer.mock(ThreadLaunchService.ThreadLaunchService)({
     launch: (input) =>
       projects.has(input.projectId)
         ? Effect.sync(() => {
             recorded.launches.push(input);
-            return { threadId: inbox.thread.id, projection: inbox, resumed: false };
+            return { threadId: base.thread.id, projection: base, resumed: false };
           })
         : Effect.fail(
             new ThreadLaunchService.ThreadLaunchError({
@@ -130,6 +136,23 @@ export const nativeScheduler = (
   });
   const management = Layer.mock(ThreadManagementService.ThreadManagementService)({
     getThreadProjection: () => Effect.succeed(inbox),
+    getThreadShell: (id) =>
+      Effect.succeed(
+        id === inbox.thread.id
+          ? {
+              ...liveThreadShell(id, { activeRunId: null }),
+              projectId: inbox.thread.projectId,
+              archivedAt:
+                inbox.thread.archivedAt === null
+                  ? null
+                  : DateTime.makeUnsafe(inbox.thread.archivedAt),
+              deletedAt:
+                inbox.thread.deletedAt === null
+                  ? null
+                  : DateTime.makeUnsafe(inbox.thread.deletedAt),
+            }
+          : null,
+      ),
     sendToThread: (input) =>
       Effect.gen(function* () {
         recorded.sends.push(input.scheduledTaskId ?? "unscheduled");

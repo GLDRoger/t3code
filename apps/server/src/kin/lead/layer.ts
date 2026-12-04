@@ -4,7 +4,6 @@ import * as SalesMcp from "../sales/mcp.ts";
 import * as ConnectionsMcp from "../connections/mcp.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as Routines from "../triggers/routines.ts";
-import * as KinHandler from "../handler/KinHandler.ts";
 import * as DeferralFlow from "../triggers/deferralFlow.ts";
 import * as ScheduledTasks from "../triggers/scheduledTasks.ts";
 import * as KinSchedules from "../triggers/kinSchedules.ts";
@@ -122,7 +121,7 @@ export function containStartup<A, E, R>(layer: Layer.Layer<A, E, R>) {
 const routineRuntime = Layer.mergeAll(
   Routines.layer,
   DeferralFlow.layer,
-  ScheduledTasks.layer.pipe(Layer.provideMerge(KinHandler.layer)),
+  ScheduledTasks.layerWithHandler,
   GitHubWatch.liveLayer,
   Watchdogs.layer,
   HostBackupCheck.layer,
