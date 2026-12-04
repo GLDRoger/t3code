@@ -12,7 +12,6 @@ import {
   type KinBankSenderFieldId,
   type KinBankSenderRowView,
 } from "@t3tools/client-runtime/kin/kinBankSenders";
-import { kinListSend } from "@t3tools/client-runtime/kin/kinLists";
 import { kinNow } from "@t3tools/client-runtime/kin/kinNow";
 import { kinFormTyped } from "@t3tools/client-runtime/kin/kinWorkForms";
 import * as Option from "effect/Option";
@@ -23,13 +22,17 @@ import { useSearchableSetting } from "../../components/settings/settingsSearch";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
-import { useAtomCommand } from "../../state/use-atom-command";
 import { KinConfirm } from "../KinConfirm";
 import { kinClient } from "../kinClient";
 import { useKinProfiles } from "../kinPictures";
 import { KinGateFailed } from "../KinWorkParts";
-import { kinHostConnected, useKinGate } from "../useKinHost";
-import { useKinBankSenders, useKinCompanyProfile } from "../useKinMoney";
+import { useKinGate } from "../useKinHost";
+import {
+  useKinBankSenders,
+  useKinBankSenderAdd,
+  useKinBankSenderRemove,
+  useKinCompanyProfile,
+} from "../useKinMoney";
 import type { KinWorkTarget } from "../useKinWork";
 import { KinSettingsField, KinSettingsFormDialog } from "./KinSettingsControls";
 import {
@@ -64,7 +67,7 @@ export function KinBankSendersSection(props: KinWorkTarget) {
   useRefreshWhenShown(refresh, gate === null, state._tag === "ready");
   const companyProfile = useKinCompanyProfile(props, gate === null);
   const profilesResult = useKinProfiles(environmentId, orgId);
-  const removeCommand = useAtomCommand(kinClient.bankSendersRemove, { reportFailure: false });
+  const removeSender = useKinBankSenderRemove(props);
 
   const [adding, setAdding] = useState<KinBankSenderDraft | null>(null);
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
@@ -144,10 +147,7 @@ export function KinBankSendersSection(props: KinWorkTarget) {
   const remove = async (address: string) => {
     setRemoving(address);
     setProblem(null);
-    const outcome = await kinListSend({
-      online: () => kinHostConnected(environmentId),
-      send: () => removeCommand({ environmentId, input: { orgId, address } }),
-    });
+    const outcome = await removeSender(address);
     setRemoving(null);
     refresh();
     if (!outcome.ok) setProblem(outcome.problem || KIN_BANK_SENDERS.removeFailed);
@@ -300,8 +300,8 @@ function AddBankSenderDialog(
     readonly onClose: () => void;
   },
 ) {
-  const { environmentId, orgId, initial, knownBanks } = props;
-  const addCommand = useAtomCommand(kinClient.bankSendersAdd, { reportFailure: false });
+  const { orgId, initial, knownBanks } = props;
+  const addSender = useKinBankSenderAdd(props);
   const [draft, setDraft] = useState<KinBankSenderDraft>(initial);
   const [problems, setProblems] = useState<Readonly<Partial<Record<KinBankSenderFieldId, string>>>>(
     {},
@@ -327,10 +327,7 @@ function AddBankSenderDialog(
     if (!checked.ok) return setProblems(checked.problems);
     setProblems({});
     setSaving(true);
-    const outcome = await kinListSend({
-      online: () => kinHostConnected(environmentId),
-      send: () => addCommand({ environmentId, input: checked.input }),
-    });
+    const outcome = await addSender(checked.input);
     setSaving(false);
     props.onAdded();
     if (!outcome.ok) return setProblem(outcome.problem || KIN_BANK_SENDERS.addFailed);
