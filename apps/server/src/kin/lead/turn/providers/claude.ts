@@ -342,7 +342,8 @@ const decisionHook = (plan: KinSessionPlan): HookCallbackMatcher => ({
       }
       const toolInput = input.tool_input as { command?: unknown; url?: unknown } | undefined;
       const shellRead =
-        capabilities.shell.some((tool) => tool === input.tool_name) &&
+        (input.tool_name === "Monitor" ||
+          capabilities.shell.some((tool) => tool === input.tool_name)) &&
         typeof toolInput?.command === "string"
           ? shellOutsideRead(toolInput.command)
           : undefined;

@@ -1683,17 +1683,24 @@ it.effect(
       // The asking turn finished: an owner-only turn's rule still holds for its task.
       yield* sql`UPDATE kin_wakeups SET status = 'completed' WHERE wakeup_id = 'wake-owner'`;
       assert.isUndefined(yield* denial(child, "Bash", shell));
-      assert.isUndefined(
-        yield* denial(grandchild, "Bash", { command: "git clone https://example.com/demo/repo" }),
-      );
-      for (const session of [child, grandchild]) {
-        assert.strictEqual(yield* denial(session, "Bash", shell), SESSION_REFUSAL.outside);
-        assert.strictEqual(
-          yield* denial(session, "mcp__t3__delegate_task", { task: "x" }),
-          SESSION_REFUSAL.outside,
-        );
+      for (const [tool, command] of [
+        ["Bash", "git clone https://example.com/demo/repo"],
+        ["Monitor", "curl https://example.com/feed"],
+      ] as const) {
+        expect.soft(yield* denial(grandchild, tool, { command }), tool).toBeUndefined();
+        const [marked] = yield* sql<{ source: string }>`SELECT source FROM kin_wakeup_outside_reads
+          WHERE wakeup_id = 'wake-owner'`;
+        expect
+          .soft(stampReads(marked?.source ?? ""), tool)
+          .toEqual([{ k: "web", host: "example.com" }]);
+        for (const session of [child, grandchild]) {
+          expect.soft(yield* denial(session, "Bash", shell), tool).toBe(SESSION_REFUSAL.outside);
+          expect
+            .soft(yield* denial(session, "mcp__t3__delegate_task", { task: "x" }), tool)
+            .toBe(SESSION_REFUSAL.outside);
+        }
+        yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = 'wake-owner'`;
       }
-      yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = 'wake-owner'`;
       // Someone else joined the chat: the turn is shared now, and so are its tasks.
       yield* sql`UPDATE kin_wakeups SET aborted_at = 1 WHERE wakeup_id = 'wake-owner'`;
       assert.strictEqual(yield* denial(grandchild, "Bash", shell), SESSION_REFUSAL.aborted);

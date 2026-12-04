@@ -58,6 +58,16 @@ describe("redactToolInputSecrets", () => {
         ],
       },
     });
+    const monitor = {
+      ...item,
+      toolName: "Monitor",
+      input: { command: "curl -u tester:fixture https://example.invalid", timeout_ms: 120_000 },
+    };
+    expect(redactToolInputSecrets(monitor)).toEqual({
+      ...monitor,
+      input: { ...monitor.input, command: "curl -u tester:[REDACTED] https://example.invalid" },
+    });
+    expect(monitor.input.command).toBe("curl -u tester:fixture https://example.invalid");
     const plain = { ...item, input: { attachment: "statement.pdf" } };
     expect(redactToolInputSecrets(plain)).toBe(plain);
   });

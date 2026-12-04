@@ -1,4 +1,5 @@
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
+import * as Predicate from "effect/Predicate";
 
 import {
   isShellCommand,
@@ -202,5 +203,9 @@ export function redactToolInputSecrets(item: OrchestrationV2TurnItem): Orchestra
   }
   if (item.type !== "dynamic_tool") return item;
   const input = redactSecretArguments(item.input);
+  if (Predicate.isObject(input) && typeof input.command === "string") {
+    const command = redactCommandSecrets(input.command);
+    if (command !== input.command) return { ...item, input: { ...input, command } };
+  }
   return input === item.input ? item : { ...item, input };
 }
