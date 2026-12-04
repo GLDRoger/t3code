@@ -46,7 +46,8 @@ function withKin<Config extends StackConfig>(config: Config) {
   screens.Home = { ...(screens.Home as object), screen: AppHomeScreen };
   if (KIN_ONLY)
     for (const name of ["SettingsEnvironmentNew", "ConnectionsNew"]) {
-      const screen = screens[name] as { readonly options?: object };
+      const screen = screens[name] as { readonly options?: object } | undefined;
+      if (screen === undefined) continue;
       screens[name] = { ...screen, options: { ...screen.options, title: CONNECT_TO_TEAM } };
     }
   return {
