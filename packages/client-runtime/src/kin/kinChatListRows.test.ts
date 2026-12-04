@@ -235,10 +235,10 @@ describe("kinChatListRows", () => {
   });
 
   it("never says agents are working over a closed notice while a newer one is open", () => {
-    const notice = (chatId: string, messageId: string) =>
+    const notice = (chatId: string, messageId: string, orgId = "org") =>
       row(chatId, {
         messageId,
-        orgId: "org",
+        orgId,
         author: { _tag: "system" },
         kind: "system",
         body: "No agent is running\n\nNobody is watching for you right now.",
@@ -255,6 +255,11 @@ describe("kinChatListRows", () => {
     const elsewhere = [{ orgId: "other", messageId: "kin-no-lead:other:since:2" }];
     expect(
       list([notice("notices", "kin-no-lead:org:since:1")], elsewhere as never)[0]?.preview,
+    ).toBe("Agents are working.");
+    // Companies match by their ids, not by reading them out of a notice's id.
+    const colon = [{ orgId: "a:b", messageId: "kin-no-lead:a:b:since:2" }];
+    expect(
+      list([notice("notices", "kin-no-lead:a:since:1", "a")], colon as never)[0]?.preview,
     ).toBe("Agents are working.");
   });
 

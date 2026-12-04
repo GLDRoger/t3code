@@ -409,16 +409,9 @@ const noticeHeading = (body: string) => {
 };
 // `hostBackup.ts` posts it while no agent is awake.
 const NO_AGENT_NOTICE = "kin-no-lead:";
-// Its id names the company after the prefix: `kin-no-lead:<org>:since:<ms>`.
-const noticeOrg = (messageId: string | null) =>
-  messageId?.startsWith(NO_AGENT_NOTICE) === true
-    ? messageId.slice(0, messageId.indexOf(":", NO_AGENT_NOTICE.length) + 1)
-    : null;
 /**
  * A no-agent notice the host has closed because an agent is awake again, so its present tense
  * is false. `waiting` is the viewer's open items from the inbox; null while unread keeps it.
- * The host keeps one notice open while no agent is awake, so any open one, this or a newer one
- * in another chat, means none is.
  */
 export const kinNoAgentNoticeOver = (
   message: Pick<KinMessage, "messageId">,
@@ -426,7 +419,7 @@ export const kinNoAgentNoticeOver = (
 ) =>
   message.messageId.startsWith(NO_AGENT_NOTICE) &&
   waiting !== null &&
-  !waiting.some((item) => noticeOrg(item.messageId) === noticeOrg(message.messageId));
+  !waiting.some((item) => item.messageId === message.messageId);
 
 // The host's notices for a reply that never came (KinReplyBridge); their ids carry the wake-up.
 const FAILED_NOTICES = ["kin-no-reply:", "kin-partway:", "kin-failed:"];

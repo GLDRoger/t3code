@@ -65,7 +65,14 @@ function previewOf(
 ): string {
   const last = chat.lastMessage;
   if (last === null) return "No messages yet";
-  if (kinNoAgentNoticeOver(last, waiting)) return KIN_STOP.running;
+  // The host keeps one notice open per company, maybe in another chat: while it is, none is awake.
+  if (
+    kinNoAgentNoticeOver(last, waiting) &&
+    !waiting.some(
+      (item) => item.orgId === last.orgId && item.messageId?.startsWith("kin-no-lead:") === true,
+    )
+  )
+    return KIN_STOP.running;
   if (last.withdrawn !== undefined) return "Withdrew a message";
   if (last.status === "deleted") return view.preview;
   if (last.body.trim() === "" && last.widgetId !== null) {
