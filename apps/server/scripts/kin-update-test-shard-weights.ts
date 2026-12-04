@@ -41,6 +41,11 @@ const command = Command.make(
       spawner.string(ChildProcess.make("git", args, { cwd: serverDir }));
     // Needs both git remotes fetched: `upstream` (T3's repository) and `mine` (ours).
     const upstream = (yield* git(["merge-base", "upstream/main", "mine/main"])).trim();
+    if (!/^[0-9a-f]{40,64}$/.test(upstream)) {
+      return yield* new NoKinShardWeights({
+        message: "Fetch the `upstream` and `mine` git remotes first: no shared commit was found.",
+      });
+    }
     const upstreamPaths = new Set(
       (yield* git(["ls-tree", "-r", "--name-only", "-z", upstream, "--", "."])).split("\0"),
     );
