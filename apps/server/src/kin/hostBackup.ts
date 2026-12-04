@@ -22,7 +22,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { dreamRetryPending } from "./dreaming/retryWindow.ts";
 import { ownerPrivateChat } from "./chat/ownerPrivateChat.ts";
 import * as Repository from "./chat/KinChatRepository.ts";
-import * as Chat from "./chat/KinChatService.ts";
+import * as Chat from "./chat/KinChatServiceKey.ts";
 import { CHIEF_OF_STAFF_DOMAIN, liveLead } from "./lead/orgLeads.ts";
 import { DAY_MS, HOUR_MS } from "./durations.ts";
 import { accessSql } from "./people/KinAccess.ts";

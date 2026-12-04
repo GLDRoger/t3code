@@ -24,7 +24,7 @@ import { isSqlError } from "effect/sql/SqlError";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { shortHash } from "../shortHash.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
-import * as Chat from "../chat/KinChatService.ts";
+import * as Chat from "../chat/KinChatServiceKey.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
 import { CHIEF_OF_STAFF_DOMAIN, ENGINEERING_DOMAIN, liveLead } from "../lead/orgLeads.ts";
 import { indexIsStale } from "../memory/buildIndex.ts";

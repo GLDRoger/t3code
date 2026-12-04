@@ -57,7 +57,7 @@ import { reconnect } from "../followDomainEvents.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { ownerPrivateChat } from "../chat/ownerPrivateChat.ts";
 import {
   isContinuation,

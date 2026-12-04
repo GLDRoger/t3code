@@ -16,7 +16,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { cutText, quoteLine } from "../text.ts";
-import type { KinChatService } from "../chat/KinChatService.ts";
+import type { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { SHARED_REFUSAL } from "../lead/Audience.ts";
 import { routeShown, runRoute } from "../lead/routeCard.ts";
 import { recommendShown, runRecommend } from "../recommend/card.ts";

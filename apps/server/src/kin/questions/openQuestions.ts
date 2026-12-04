@@ -28,7 +28,7 @@ import * as NodeCrypto from "node:crypto";
 
 import { WEEK_MS as DISMISSAL_WINDOW_MS } from "../durations.ts";
 import { cutLine, quoteLine } from "../text.ts";
-import type { KinChatService } from "../chat/KinChatService.ts";
+import type { KinChatService } from "../chat/KinChatServiceKey.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
 import { effectiveAudience, turnAsker, turnChat } from "../lead/Audience.ts";
 import { isOrgPaused } from "../lead/orgState.ts";

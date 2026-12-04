@@ -25,7 +25,7 @@ import { ThreadManagementService } from "../../orchestration-v2/ThreadManagement
 import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
 import { KinServer } from "../KinServer.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { KinLevelGate } from "../lead/LevelGate.ts";
 
 export const enabled = McpToolAccess.threadBoundGate(() => {

@@ -30,7 +30,7 @@ import { ownerZone, recordName } from "../work/recordRows.ts";
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
 import {
   SHARED_REFUSAL,

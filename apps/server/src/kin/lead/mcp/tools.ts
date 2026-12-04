@@ -40,7 +40,7 @@ import * as VisualCard from "../../widgets/visualCard.ts";
 import * as Handoff from "../Handoff.ts";
 import { KinEventQueue } from "../KinEventQueue.ts";
 import { KinAsks } from "../../questions/KinAsks.ts";
-import { KinChatService } from "../../chat/KinChatService.ts";
+import { KinChatService } from "../../chat/KinChatServiceKey.ts";
 import * as Team from "../../team/KinTeam.ts";
 import * as PeopleRead from "../peopleRead.ts";
 import * as AgentRead from "../../host/agentRead.ts";

@@ -28,7 +28,7 @@ import * as ThreadManagement from "../../orchestration-v2/ThreadManagementServic
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import * as Hub from "../chat/KinChatHub.ts";
 import * as Repository from "../chat/KinChatRepository.ts";
-import * as Chat from "../chat/KinChatService.ts";
+import * as Chat from "../chat/KinChatServiceKey.ts";
 import { dreamRetryPending } from "../dreaming/retryWindow.ts";
 import { memoryDateMillis, openBy, reviewOverdueBy } from "../memory/frontMatter.ts";
 import * as Memory from "../memory/Memory.ts";

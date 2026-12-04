@@ -42,7 +42,7 @@ import * as ProcessRunner from "../../processRunner.ts";
 import { ownerPrivateChat } from "../chat/ownerPrivateChat.ts";
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import * as Repository from "../chat/KinChatRepository.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { chatShared } from "../chat/sharing.ts";
 import { DAY_MS } from "../durations.ts";
 import * as HostBackup from "../hostBackup.ts";

@@ -24,7 +24,7 @@ import { triggerBackoffMs } from "../durations.ts";
 import { GIVE_UP_MS } from "../handler/stale.ts";
 import { PersistenceDecodeError, toPersistenceSqlError } from "../../persistence/Errors.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
-import * as Chat from "../chat/KinChatService.ts";
+import * as Chat from "../chat/KinChatServiceKey.ts";
 import { textLocale, type TextClock } from "../work/companyProfile.ts";
 import { KinRecords } from "../work/KinRecords.ts";
 import * as Memory from "../memory/Memory.ts";

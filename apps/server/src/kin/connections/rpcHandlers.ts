@@ -15,7 +15,7 @@ import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as Schema from "effect/Schema";
 
 import type { AuthenticatedSession } from "../../auth/EnvironmentAuth.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { KinIdentity, type PersonIdentity } from "../chat/KinIdentity.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { KinServer } from "../KinServer.ts";

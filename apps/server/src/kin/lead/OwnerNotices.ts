@@ -12,7 +12,7 @@ import {
   MEMORY_WRITE_OPERATION_WORDS,
   type WriteEpisode,
 } from "../memory/writeFailure.ts";
-import * as Chat from "../chat/KinChatService.ts";
+import * as Chat from "../chat/KinChatServiceKey.ts";
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import * as KinChatRepository from "../chat/KinChatRepository.ts";
 import * as Memory from "../memory/Memory.ts";

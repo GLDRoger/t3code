@@ -14,7 +14,7 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import type * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { ownerLevel } from "../people/KinAccess.ts";
 import { classifySegment, isToolItem } from "../reply/classify.ts";
 import { isClaudeThinkingItem } from "../reply/claudeThinkingItem.ts";

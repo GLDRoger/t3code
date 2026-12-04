@@ -13,7 +13,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { KinChatService } from "../../chat/KinChatService.ts";
+import { KinChatService } from "../../chat/KinChatServiceKey.ts";
 import { KinRefreshObserver } from "../../chat/KinRefreshHub.ts";
 import { normalizeAddress } from "../../connections/MailSignals.ts";
 import { onlyOwnerLevel } from "../mailSenderAccess.ts";

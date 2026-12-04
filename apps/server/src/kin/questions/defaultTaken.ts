@@ -22,7 +22,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { quoteLine, cutText } from "../text.ts";
-import type { KinChatService } from "../chat/KinChatService.ts";
+import type { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { KinEventQueue } from "../lead/KinEventQueue.ts";
 import { putBack, reversal } from "../lead/changeRows.ts";
 import { ownerLevel } from "../people/KinAccess.ts";

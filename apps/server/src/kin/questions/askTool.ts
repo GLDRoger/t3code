@@ -14,7 +14,7 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { privateTo } from "../connections/privateTurn.ts";
 import { mayReadChat, SHARED_REFUSAL, turnAsker } from "../lead/Audience.ts";
 import { KinEventQueue } from "../lead/KinEventQueue.ts";

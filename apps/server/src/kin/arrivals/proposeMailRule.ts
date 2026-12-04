@@ -18,7 +18,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { keySentSql } from "../chat/keySent.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { effectiveAudience, SHARED_THREAD_PREFIX, turnChat } from "../lead/Audience.ts";
 import { agentsNamed, describeAgents } from "../lead/Handoff.ts";
 import { outsideRead } from "../lead/OutsideContent.ts";

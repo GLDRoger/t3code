@@ -24,7 +24,7 @@ import { KinRecords } from "../KinRecords.ts";
 import * as Money from "../leadMoney.ts";
 import { MoneyProposeInput } from "../moneyPropose.ts";
 import { KinAsks } from "../../questions/KinAsks.ts";
-import { KinChatService } from "../../chat/KinChatService.ts";
+import { KinChatService } from "../../chat/KinChatServiceKey.ts";
 import { AskResult } from "../../widgets/choiceCard.ts";
 import * as MoneyIn from "../statements/moneyInCheck.ts";
 import { KinChatHub } from "../../chat/KinChatHub.ts";

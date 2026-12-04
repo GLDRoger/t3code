@@ -2,7 +2,7 @@ import { type KinOrgId, KinWidgetId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import type { KinChatService } from "../chat/KinChatService.ts";
+import type { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { staleAsksAbout } from "../connections/ConnectionRows.ts";
 import { closeQuestionsAbout } from "../questions/openQuestions.ts";
 import { isBankRegister, listDef, stateLabel } from "../work/registers.ts";

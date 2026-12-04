@@ -11,7 +11,7 @@ import { ServerEnvironment } from "../../environment/ServerEnvironment.ts";
 import { OrchestratorV2 } from "../../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../../serverActivation.ts";
-import * as Chat from "../chat/KinChatService.ts";
+import * as Chat from "../chat/KinChatServiceKey.ts";
 import { KinBudget } from "./KinBudget.ts";
 import { modelNotOffered } from "./leadModels.ts";
 import { KinRefusedModels } from "./refusedModels.ts";

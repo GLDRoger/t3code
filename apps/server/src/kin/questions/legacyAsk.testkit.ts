@@ -11,7 +11,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { KinServer } from "../KinServer.ts";
 import { KinEventQueue } from "../lead/KinEventQueue.ts";
 import { resolveLead } from "../lead/LeadMemory.ts";

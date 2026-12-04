@@ -36,7 +36,7 @@ import * as Bills from "./work/bills.ts";
 import * as KinRecords from "./work/KinRecords.ts";
 import * as ReferenceRates from "./work/referenceRates.ts";
 import { KinChatHub } from "./chat/KinChatHub.ts";
-import { KinChatService } from "./chat/KinChatService.ts";
+import { KinChatService } from "./chat/KinChatServiceKey.ts";
 import * as FileSystem from "effect/FileSystem";
 import { ServerConfig } from "../config.ts";
 import {

@@ -2,7 +2,7 @@ import { formatKinWhen, KIN_TEXT_LOCALE, type KinOrgId } from "@t3tools/contract
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { KinChatService } from "../../chat/KinChatService.ts";
+import { KinChatService } from "../../chat/KinChatServiceKey.ts";
 import { KinRefreshObserver } from "../../chat/KinRefreshHub.ts";
 import { chatShared } from "../../chat/sharing.ts";
 import { isOrgPaused } from "../../lead/orgState.ts";

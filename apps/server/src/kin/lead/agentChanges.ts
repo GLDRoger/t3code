@@ -13,7 +13,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { takenBy, undoTaken } from "../questions/defaultTaken.ts";
 import { KinRecords } from "../work/KinRecords.ts";
 import { tellMoved } from "../work/ownerWork.ts";
