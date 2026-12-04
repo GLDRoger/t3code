@@ -2,6 +2,7 @@ import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
 
 import {
   isShellCommand,
+  isShellCommandBreak,
   isShellCommandFlag,
   shellCommandWords,
   singleQuotedShellScript,
@@ -84,7 +85,7 @@ function redactCommandSecrets(command: string, allowWrapper = true): string {
     const word = match[0];
     if (word === "\\\n") continue;
     let safe = word;
-    if (/^[;&|()\n]$/.test(word)) {
+    if (isShellCommandBreak(word)) {
       program = undefined;
       pending = undefined;
     } else if (pending !== undefined) {

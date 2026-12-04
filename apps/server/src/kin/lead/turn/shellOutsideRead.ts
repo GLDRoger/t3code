@@ -1,7 +1,9 @@
 import { kinIsLocalOnlyHost } from "@t3tools/contracts";
 
 import {
+  doubleQuotedShellSubstitutions,
   isShellCommand,
+  isShellCommandBreak,
   isShellCommandFlag,
   shellCommandWords,
   singleQuotedShellScript,
@@ -16,7 +18,6 @@ const remoteHost = (word: string) => {
   return /^(?:[\w.-]+@)?([\w.-]+):[^:]/.exec(word)?.[1];
 };
 
-const prefixes = new Set(["env", "command", "exec", "sudo"]);
 const executable = (word: string) => word.split("/").at(-1) ?? word;
 
 const ghReads = new Map<string, ReadonlyArray<string>>([
@@ -165,7 +166,12 @@ const localFetchValues = new Set([
   "--write-out",
 ]);
 
-function fetchRead(program: "curl" | "wget", args: ReadonlyArray<string>, routedByEnv: boolean) {
+function fetchRead(
+  program: "curl" | "wget",
+  args: ReadonlyArray<string>,
+  routedByEnv: boolean,
+  dynamicTargets: boolean,
+) {
   let options = true;
   let uncertain = routedByEnv;
   let redirects = program === "wget";
@@ -234,29 +240,113 @@ function fetchRead(program: "curl" | "wget", args: ReadonlyArray<string>, routed
       }
     }
   }
-  return unclearTarget || (localHost !== undefined && (uncertain || redirects))
+  return dynamicTargets || unclearTarget || (localHost !== undefined && (uncertain || redirects))
     ? { host: undefined }
     : undefined;
 }
 
-function readFrom(words: ReadonlyArray<string>, allowShellWrapper: boolean) {
-  const index = words.findIndex(
-    (word) => !/^[a-z_][a-z0-9_]*=/i.test(word) && !prefixes.has(executable(word)),
-  );
+const shellPrefixes = new Set(["then", "do", "else", "elif", "if", "while", "until", "{", "!"]);
+const wrapperValues = new Map<string, ReadonlyArray<string>>([
+  ["timeout", ["-k", "-s", "--kill-after", "--signal"]],
+  [
+    "sudo",
+    [
+      "-u",
+      "-g",
+      "-h",
+      "-p",
+      "-C",
+      "-D",
+      "-R",
+      "-T",
+      "--user",
+      "--group",
+      "--host",
+      "--prompt",
+      "--close-from",
+      "--chdir",
+      "--chroot",
+      "--command-timeout",
+    ],
+  ],
+  ["env", ["-u", "-C", "-P", "--unset", "--chdir"]],
+  ["nice", ["-n", "--adjustment"]],
+  ["nohup", []],
+  ["time", ["-f", "-o", "--format", "--output"]],
+  ["stdbuf", ["-i", "-o", "-e", "--input", "--output", "--error"]],
+  [
+    "xargs",
+    [
+      "-a",
+      "-E",
+      "-I",
+      "-L",
+      "-n",
+      "-P",
+      "-s",
+      "-d",
+      "--arg-file",
+      "--eof",
+      "--replace",
+      "--max-lines",
+      "--max-args",
+      "--max-procs",
+      "--max-chars",
+      "--delimiter",
+      "--process-slot-var",
+    ],
+  ],
+  ["command", []],
+  ["exec", ["-a"]],
+  ["busybox", []],
+]);
+
+const MAX_NESTED_SHELLS = 3;
+
+function readFrom(words: ReadonlyArray<string>, nested: number) {
+  let index = 0;
+  let dynamicTargets = false;
+  while (words[index] !== undefined) {
+    const word = words[index]!;
+    if (/^[a-z_][a-z0-9_]*=/i.test(word) || shellPrefixes.has(word)) {
+      index++;
+      continue;
+    }
+    const wrapper = executable(word);
+    const values = wrapperValues.get(wrapper);
+    if (values === undefined) break;
+    if (wrapper === "xargs") dynamicTargets = true;
+    index++;
+    while (words[index]?.startsWith("-")) {
+      const flag = words[index++]!;
+      if (flag === "--") break;
+      if (
+        flag === "--help" ||
+        flag === "--version" ||
+        (wrapper === "command" && /^-[a-z]*[vV]/.test(flag)) ||
+        (wrapper === "sudo" && /^-[lvVkK]$/.test(flag))
+      )
+        return;
+      if (wrapper === "env" && (flag === "-S" || flag === "--split-string") && nested > 0)
+        return scanShell(words[index], nested - 1);
+      if (values.includes(flag)) index++;
+    }
+    if (wrapper === "timeout") index++;
+  }
   const command = words[index];
   if (command === undefined) return;
   const program = executable(command);
   const args = words.slice(index + 1);
-  if (allowShellWrapper && isShellCommand(program)) {
+  if (nested > 0 && isShellCommand(program)) {
     const flag = args.findIndex(isShellCommandFlag);
-    const script = flag < 0 ? undefined : args[flag + 1];
-    return script === undefined ? undefined : shellOutsideRead(script, false);
+    return flag < 0 ? undefined : scanShell(args[flag + 1], nested - 1);
   }
   if (program === "curl" || program === "wget")
     return fetchRead(
       program,
       args,
       words.slice(0, index).some((word) => /^(?:http|https|all|ftp)_proxy=/i.test(word)),
+      dynamicTargets,
     );
   if (program === "gh") {
     const envHost = words.slice(0, index).findLast((word) => word.startsWith("GH_HOST="));
@@ -280,22 +370,35 @@ function readFrom(words: ReadonlyArray<string>, allowShellWrapper: boolean) {
   return host === undefined ? undefined : { host };
 }
 
-export function shellOutsideRead(
-  command: string | ReadonlyArray<string> | null | undefined,
-  allowShellWrapper = true,
-): { readonly host: string | undefined } | undefined {
-  if (typeof command !== "string")
-    return command == null ? undefined : readFrom(command, allowShellWrapper);
+type OutsideRead = { readonly host: string | undefined };
+
+function scanShell(command: string | undefined, nested: number): OutsideRead | undefined {
+  if (command === undefined) return;
   let words: Array<string> = [];
   for (const [word] of shellCommandWords(command)) {
     if (word === "\\\n") continue;
-    if (/^[;&|()\n]$/.test(word)) {
-      const read = readFrom(words, allowShellWrapper);
+    if (isShellCommandBreak(word)) {
+      const read = readFrom(words, nested);
       if (read !== undefined) return read;
       words = [];
     } else {
+      if (nested > 0) {
+        for (const script of doubleQuotedShellSubstitutions(word)) {
+          const read = scanShell(script, nested - 1);
+          if (read !== undefined) return read;
+        }
+      }
       words.push(singleQuotedShellScript(word) ?? unquoteShellWord(word));
     }
   }
-  return readFrom(words, allowShellWrapper);
+  return readFrom(words, nested);
+}
+
+export function shellOutsideRead(
+  command: string | ReadonlyArray<string> | null | undefined,
+): OutsideRead | undefined {
+  if (command == null) return;
+  return typeof command === "string"
+    ? scanShell(command, MAX_NESTED_SHELLS)
+    : readFrom(command, MAX_NESTED_SHELLS);
 }
