@@ -56,43 +56,8 @@ function redactCommandSecrets(
   allowWrapper = true,
   doubleQuoted?: { readonly raw: string; readonly offsets: ReadonlyArray<number> },
 ): string {
-  if (allowWrapper) {
-    const [program, flag, argument] = shellCommandWords(command);
-    if (
-      program !== undefined &&
-      isShellCommand(unquoteShellWord(program[0])) &&
-      flag !== undefined &&
-      isShellCommandFlag(flag[0]) &&
-      argument !== undefined
-    ) {
-      const word = argument[0];
-      if (/^"(?:[^"\\]|\\[\s\S])*"$/.test(word)) {
-        const raw = word.slice(1, -1);
-        const safe = redactDoubleQuotedScript(raw);
-        if (safe !== raw)
-          return (
-            command.slice(0, argument.index + 1) +
-            safe +
-            command.slice(argument.index + word.length - 1)
-          );
-      } else {
-        const script = singleQuotedShellScript(word);
-        if (script !== undefined) {
-          const safe = redactCommandSecrets(script, false);
-          if (safe !== script)
-            return (
-              command.slice(0, argument.index) +
-              "'" +
-              safe.replaceAll("'", "'\\''") +
-              "'" +
-              command.slice(argument.index + word.length)
-            );
-        }
-      }
-    }
-  }
-
   let program: string | undefined;
+  let wrapper: "flag" | "script" | undefined;
   let pending: "secret" | "user" | "sudo-option" | undefined;
   let declaration = false;
   let sudo = false;
@@ -105,6 +70,10 @@ function redactCommandSecrets(
           doubleQuoted.offsets[from],
           to === undefined ? undefined : doubleQuoted.offsets[to],
         );
+  const splice = (from: number, to: number, replacement: string) => {
+    chunks.push(original(end, from), replacement);
+    end = to;
+  };
   for (const match of shellCommandWords(command)) {
     const word = match[0];
     if (word === "\\\n") continue;
@@ -122,8 +91,7 @@ function redactCommandSecrets(
       }
       const start = match.index + from;
       if (start < end || from === to) return;
-      chunks.push(original(end, start), REDACTED);
-      end = match.index + to;
+      splice(start, match.index + to, REDACTED);
     };
     const redactUserPassword = (from: number) => {
       const value = word.slice(from);
@@ -135,6 +103,7 @@ function redactCommandSecrets(
     };
     if (isShellCommandBreak(word)) {
       program = undefined;
+      wrapper = undefined;
       pending = undefined;
       declaration = false;
       sudo = false;
@@ -143,6 +112,28 @@ function redactCommandSecrets(
       else if (pending === "user") redactUserPassword(0);
       pending = undefined;
     } else {
+      if (wrapper === "script") {
+        wrapper = undefined;
+        if (/^"(?:[^"\\]|\\[\s\S])*"$/.test(word)) {
+          const raw = word.slice(1, -1);
+          const safe = redactDoubleQuotedScript(raw);
+          if (safe !== raw) splice(match.index + 1, match.index + word.length - 1, safe);
+          continue;
+        }
+        const script = singleQuotedShellScript(word);
+        if (script !== undefined) {
+          const safe = redactCommandSecrets(script, false);
+          if (safe !== script)
+            splice(
+              match.index,
+              match.index + word.length,
+              "'" + safe.replaceAll("'", "'\\''") + "'",
+            );
+          continue;
+        }
+      } else if (wrapper === "flag") {
+        wrapper = isShellCommandFlag(word) ? "script" : undefined;
+      }
       const assignment = /^([a-z_][a-z0-9_]*)=(.+)$/is.exec(word);
       const flag = /^(--(?:password|token))(?:=(.*))?$/s.exec(word);
       if (program === undefined && assignment !== null && isSecretKey(assignment[1]!)) {
@@ -177,6 +168,7 @@ function redactCommandSecrets(
           declaration = true;
         } else if (name !== "env" && name !== "command" && name !== "exec") {
           program = name;
+          if (allowWrapper && name !== undefined && isShellCommand(name)) wrapper = "flag";
         }
       }
       for (const { index, 1: header, 2: credential, 3: url, 4: password } of word.matchAll(

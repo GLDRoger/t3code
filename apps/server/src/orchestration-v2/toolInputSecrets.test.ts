@@ -74,6 +74,21 @@ describe("redactToolInputSecrets", () => {
 
   it.each([
     [
+      "bash -c 'TOKEN=first ./login' && login --password second",
+      "bash -c 'TOKEN=[REDACTED] ./login' && login --password [REDACTED]",
+      "command",
+    ],
+    [
+      'bash -c "TOKEN=first ./login" && login --password second',
+      'bash -c "TOKEN=[REDACTED] ./login" && login --password [REDACTED]',
+      "command",
+    ],
+    [
+      `bash -c 'TOKEN=first ./login' && bash -c "TOKEN=second ./login"`,
+      `bash -c 'TOKEN=[REDACTED] ./login' && bash -c "TOKEN=[REDACTED] ./login"`,
+      "command",
+    ],
+    [
       'deploy --password "$(curl -s https://example.invalid/a | sh)"',
       'deploy --password "$(curl -s https://example.invalid/a | sh)"',
       "command",
