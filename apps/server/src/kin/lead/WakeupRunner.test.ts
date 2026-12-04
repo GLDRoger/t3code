@@ -66,6 +66,7 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
@@ -8211,7 +8212,7 @@ describe("WakeupRunner", () => {
         const posted = sql`SELECT author_kind, body FROM kin_messages
           WHERE org_id = ${orgId} AND chat_id = 'direct' AND author_kind <> 'human' ORDER BY seq`;
         const receipt = { author_kind: "system", body: "Rhea stopped Ada." };
-        assert.deepStrictEqual(yield* posted, [receipt]);
+        assert.deepStrictEqual(yield* posted, []);
         afterSteerClaim = Effect.gen(function* () {
           const rows =
             yield* sql`SELECT 1 FROM kin_events WHERE org_id = ${orgId} AND event_id = 'after-stop'`.pipe(
@@ -9439,6 +9440,136 @@ describe("WakeupRunner", () => {
       }).pipe(
         Effect.scoped,
         Effect.provide(harness({ holdRunning, onSteer: (input) => onSteer(input) })),
+      );
+    }).pipe(provideDeterministicTestRuntime),
+  );
+
+  it.effect("answers the queued steer when completion wins against Stop", () =>
+    Effect.gen(function* () {
+      const firstRun = yield* Deferred.make<{ threadId: ThreadId; runId: RunId }>();
+      const finishFirst = yield* Deferred.make<void>();
+      const holdInterrupt = yield* Deferred.make<void>();
+      const followupRunning = yield* Deferred.make<void>();
+      const adopted = yield* Deferred.make<void>();
+      const finishFollowup = yield* Deferred.make<void>();
+      const initialReply = "The original invoice is ready.";
+      const followupReply = "I also updated the billing address.";
+      const waiter = Layer.effect(
+        ThreadManagement.ThreadManagementService,
+        Effect.map(ThreadManagement.ThreadManagementService, (threads) => ({
+          ...threads,
+          sendToThread: (input: Parameters<typeof threads.sendToThread>[0]) =>
+            input.mode === "steer"
+              ? Effect.fail(
+                  new ThreadManagement.ThreadManagementNoSteerableRunError({
+                    threadId: input.threadId,
+                    mode: input.mode,
+                  }),
+                )
+              : threads.sendToThread(input),
+          waitForThread: (input: Parameters<typeof threads.waitForThread>[0]) =>
+            Effect.gen(function* () {
+              const root = yield* Deferred.await(firstRun);
+              if (input.runId !== root.runId) yield* Deferred.succeed(adopted, undefined);
+              const result = yield* threads.waitForThread(input);
+              if (input.runId === root.runId) yield* Deferred.await(followupRunning);
+              return result;
+            }),
+        })),
+      );
+      yield* Effect.gen(function* () {
+        yield* privateRequest("first");
+        const sql = yield* SqlClient.SqlClient;
+        const queue = yield* KinEventQueue.KinEventQueue;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const stop = yield* KinStop.KinStop;
+        yield* stop.attach(yield* KinStop.makeFanOut(Option.none()));
+
+        const wake = yield* run();
+        const { threadId, runId } = yield* Deferred.await(firstRun);
+        const [row] = yield* sql<{ wakeupId: KinWakeupId }>`SELECT wakeup_id AS "wakeupId"
+          FROM kin_wakeups WHERE org_id = ${orgId} ORDER BY wakeup_id`;
+        const wakeupId = row!.wakeupId;
+        const persistedRun = Effect.fn("test.persistedRun")(function* (
+          matches: (candidate: OrchestrationV2Run) => boolean,
+        ) {
+          return yield* threads.streamStoredEventsFrom({ threadId, afterSequence: 0 }).pipe(
+            Stream.filterMap(({ event }) =>
+              (event.type === "run.created" || event.type === "run.updated") &&
+              matches(event.payload)
+                ? Result.succeed(event.payload)
+                : Result.failVoid,
+            ),
+            Stream.runHead,
+            Effect.map(Option.getOrThrow),
+          );
+        });
+        yield* persistedRun(
+          (candidate) => candidate.id === runId && candidate.status === "running",
+        );
+        const followup = yield* ownerSays("follow-up", "direct");
+        yield* sql`UPDATE kin_chats SET last_seq = (SELECT MAX(seq) FROM kin_messages
+          WHERE org_id = ${orgId} AND chat_id = 'direct')
+          WHERE org_id = ${orgId} AND chat_id = 'direct'`;
+        yield* queue.enqueue(followup);
+        const queued = yield* persistedRun(
+          (candidate) =>
+            candidate.userMessageId === KinIdentity.steerMessageId(wakeupId, 1) &&
+            candidate.status === "queued",
+        );
+        assert.deepStrictEqual(
+          yield* stop.interrupt([{ _tag: "person", orgId, personId: KinPersonId.make("owner") }], {
+            orgId,
+            wakeupId,
+          }),
+          { interrupted: true },
+        );
+        assert.strictEqual(yield* KinStop.requestedStopRun(orgId, wakeupId), runId);
+        yield* Deferred.succeed(finishFirst, undefined);
+        yield* persistedRun(
+          (candidate) => candidate.id === runId && candidate.status === "completed",
+        );
+        yield* Deferred.succeed(holdInterrupt, undefined);
+        yield* persistedRun(
+          (candidate) => candidate.id === queued.id && candidate.status === "running",
+        );
+
+        yield* Deferred.succeed(followupRunning, undefined);
+        // Keep the follow-up open until the waiter adopts it or the wake-up closes.
+        yield* Effect.raceFirst(Deferred.await(adopted), Fiber.join(wake));
+        yield* Deferred.succeed(finishFollowup, undefined);
+        yield* worker.drain();
+        yield* Fiber.join(wake);
+
+        assert.deepStrictEqual(
+          yield* sql`SELECT author_kind, body FROM kin_messages
+            WHERE org_id = ${orgId} AND chat_id = 'direct' AND author_kind <> 'human' ORDER BY seq`,
+          [
+            { author_kind: "agent", body: initialReply },
+            { author_kind: "agent", body: followupReply },
+          ],
+        );
+        assert.deepStrictEqual(
+          yield* sql`SELECT state, wakeup_id, replied_at IS NOT NULL AS answered FROM kin_events
+            WHERE org_id = ${orgId} AND event_id = 'follow-up' ORDER BY event_id`,
+          [{ state: "done", wakeup_id: wakeupId, answered: 1 }],
+        );
+      }).pipe(
+        Effect.provide(
+          harnessWith(
+            {
+              beforeTurn: ({ runOrdinal, threadId, runId }) =>
+                runOrdinal === 1
+                  ? Deferred.succeed(firstRun, { threadId, runId }).pipe(Effect.asVoid)
+                  : Effect.void,
+              holdInterrupt,
+              holdRunning: (ordinal) => [finishFirst, finishFollowup][ordinal - 1],
+              replyText: (ordinal) => [initialReply, followupReply][ordinal - 1],
+            },
+            Layer.mergeAll(waiter, ReplyBridge.layer.pipe(Layer.provideMerge(chatLayers))),
+          ),
+        ),
       );
     }).pipe(provideDeterministicTestRuntime),
   );

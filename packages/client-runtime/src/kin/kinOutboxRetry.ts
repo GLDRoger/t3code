@@ -45,10 +45,7 @@ export function createKinOutboxRetry(options: {
   return {
     /** Sends now, then retries with the current wait if anything is left. */
     run: () => attempt(false),
-    /**
-     * The connected sessions, one key per environment and session. A key not seen before is a
-     * host that came back, so sends go out at once with the wait reset.
-     */
+    /** A newly connected session or available identity restarts delivery immediately. */
     sessionsChanged: (next: ReadonlySet<string>): Promise<void> => {
       const fresh = [...next].some((key) => !sessions.has(key));
       sessions = next;
