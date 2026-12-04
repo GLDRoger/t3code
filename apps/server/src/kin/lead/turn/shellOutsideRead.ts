@@ -137,6 +137,7 @@ const fetchTarget = (word: string) => {
 
 const localFetchFlags = new Set([
   "--silent",
+  "--compressed",
   "--show-error",
   "--fail",
   "--fail-with-body",
@@ -155,6 +156,9 @@ const localFetchFlags = new Set([
 ]);
 const localFetchValues = new Set([
   "--output",
+  "--retry",
+  "--json",
+  "--upload-file",
   "--output-document",
   "--output-file",
   "--header",
@@ -232,7 +236,7 @@ function fetchRead(
           return { host: undefined };
         if (program === "wget" && "hV".includes(flag)) return;
         if (program === "curl" && (flag === "h" || flag === "V")) return;
-        if ((program === "curl" ? "oHuAedXmw" : "OoUT").includes(flag)) {
+        if ((program === "curl" ? "oHuAedXmwT" : "OoUT").includes(flag)) {
           const argument = word.slice(j + 1) || args[++i];
           if (flag === "H" && /^\s*(?:host|:authority)\s*:/i.test(argument ?? "")) uncertain = true;
           break;
@@ -308,7 +312,13 @@ const wrapperValues = new Map<string, ReadonlyArray<string>>([
 
 const MAX_NESTED_SHELLS = 3;
 
-function readFrom(words: ReadonlyArray<string>, nested: number) {
+const isProxyAssignment = (word: string) => /^(?:http|https|all|ftp)_proxy=/i.test(word);
+
+function readFrom(
+  words: ReadonlyArray<string>,
+  nested: number,
+  routedByEnv = words.some(isProxyAssignment),
+) {
   let index = 0;
   let dynamicTargets = false;
   while (words[index] !== undefined) {
@@ -333,7 +343,7 @@ function readFrom(words: ReadonlyArray<string>, nested: number) {
       )
         return;
       if (wrapper === "env" && (flag === "-S" || flag === "--split-string") && nested > 0)
-        return scanShell(words[index], nested - 1);
+        return scanShell(words[index], nested - 1, routedByEnv);
       if (values.includes(flag)) index++;
     }
     if (wrapper === "timeout") index++;
@@ -344,15 +354,10 @@ function readFrom(words: ReadonlyArray<string>, nested: number) {
   const args = words.slice(index + 1);
   if (nested > 0 && isShellCommand(program)) {
     const flag = args.findIndex(isShellCommandFlag);
-    return flag < 0 ? undefined : scanShell(args[flag + 1], nested - 1);
+    return flag < 0 ? undefined : scanShell(args[flag + 1], nested - 1, routedByEnv);
   }
   if (program === "curl" || program === "wget")
-    return fetchRead(
-      program,
-      args,
-      words.slice(0, index).some((word) => /^(?:http|https|all|ftp)_proxy=/i.test(word)),
-      dynamicTargets,
-    );
+    return fetchRead(program, args, routedByEnv, dynamicTargets);
   if (program === "gh") {
     const envHost = words.slice(0, index).findLast((word) => word.startsWith("GH_HOST="));
     return ghRead(args, hostName(unquoteShellWord(envHost?.slice(8) ?? "")));
@@ -387,26 +392,37 @@ function readFrom(words: ReadonlyArray<string>, nested: number) {
 
 type OutsideRead = { readonly host: string | undefined };
 
-function scanShell(command: string | undefined, nested: number): OutsideRead | undefined {
+function scanShell(
+  command: string | undefined,
+  nested: number,
+  routedByEnv = false,
+): OutsideRead | undefined {
   if (command === undefined) return;
   let words: Array<string> = [];
+  let redirectTarget = false;
   for (const [word] of shellCommandWords(command)) {
     if (word === "\\\n") continue;
     if (isShellCommandBreak(word)) {
-      const read = readFrom(words, nested);
+      redirectTarget = false;
+      const read = readFrom(words, nested, routedByEnv);
       if (read !== undefined) return read;
       words = [];
     } else {
       if (nested > 0) {
         for (const script of doubleQuotedShellSubstitutions(word)) {
-          const read = scanShell(script, nested - 1);
+          const read = scanShell(script, nested - 1, routedByEnv);
           if (read !== undefined) return read;
         }
       }
-      words.push(singleQuotedShellScript(word) ?? unquoteShellWord(word));
+      const consumesRedirectTarget = redirectTarget;
+      redirectTarget = /^\d*(?:>>?|<)$/.test(word);
+      if (consumesRedirectTarget || /^\d*(?:>>?|<)(?![<>])/.test(word)) continue;
+      const value = singleQuotedShellScript(word) ?? unquoteShellWord(word);
+      routedByEnv ||= isProxyAssignment(value);
+      words.push(value);
     }
   }
-  return readFrom(words, nested);
+  return readFrom(words, nested, routedByEnv);
 }
 
 export function shellOutsideRead(

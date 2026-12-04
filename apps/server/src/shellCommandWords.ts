@@ -1,6 +1,6 @@
 // Literal shell words, without evaluating expansions. Keep offsets for display-only edits.
 const PART =
-  /(?:[^\s'"\\;&|()\x60]+|'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[\s\S])+|[;&|()\x60\n]|[^\s]/g;
+  /\d*[<>]&(?:\d+|-)(?=$|[\s;&|()<>])|(?:[^\s'"\\;&|()\x60]+|'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[\s\S])+|[;&|()\x60\n]|[^\s]/g;
 
 export function shellCommandWords(command: string) {
   return command.matchAll(PART);

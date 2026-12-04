@@ -1264,6 +1264,15 @@ it.effect(
       }
       for (const [command, outside] of [
         ["curl localhost:3000/health", false],
+        ["export http_proxy=http://proxy.example; curl http://localhost/a", true],
+        ["export http_proxy=http://proxy.example; sh -c 'curl http://localhost/a'", true],
+        ["curl -s http://localhost/a > /dev/null", false],
+        ["curl localhost:3000 2>&1", false],
+        ["curl --retry 5 http://localhost/a", false],
+        ["curl --compressed http://localhost/a", false],
+        ["curl --json '{}' http://localhost/a", false],
+        ["curl -T fixture.txt http://localhost/a", false],
+        ["curl -s http://localhost/a > /dev/null && curl https://example.com/a", true],
         ["git submodule update --remote", true],
         ["curl -fsS http://127.4.3.2:8080/", false],
         ["curl --url=http://[::1]:3000/a http://0.0.0.0/a https://fixture.localhost/a", false],
