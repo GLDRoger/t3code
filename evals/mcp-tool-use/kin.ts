@@ -14,6 +14,9 @@ import {
   isProviderNativeImageAttachment,
   providerMessageTextWithAttachmentPaths,
 } from "@t3tools/provider-core/server/attachmentPrompt";
+import { KIN_SEARCH_HINTS } from "../../apps/server/src/kin/lead/searchHints.ts";
+import { REVIEW_REFUSAL } from "../../apps/server/src/kin/lead/outsideReview.ts";
+import * as Result from "effect/Result";
 import * as Effect from "effect/Effect";
 import { Base64 } from "effect/encoding";
 import * as FileSystem from "effect/FileSystem";
@@ -131,8 +134,11 @@ import {
 import { KinLeadToolkit } from "../../apps/server/src/kin/lead/mcp/tools.ts";
 import { KIN_CLAUDE_ALWAYS_LOADED } from "../../apps/server/src/kin/lead/deferredTools.ts";
 import { OWNER_SEAT_NATIVE_TOOLS } from "../../apps/server/src/kin/lead/turn/providers/claude.ts";
-import { TRIAGE_SEAT_INSTRUCTIONS } from "../../apps/server/src/kin/lead/outsideTriage.ts";
-import { type KinSeat, kinSeatOf } from "./kin-seat.ts";
+import {
+  TRIAGE_REFUSAL,
+  TRIAGE_SEAT_INSTRUCTIONS,
+} from "../../apps/server/src/kin/lead/outsideTriage.ts";
+import { type KinSeat, kinSeatOf, reviewToolVisible, triageToolVisible } from "./kin-seat.ts";
 import { listedOnSharedThread } from "../../apps/server/src/kin/lead/SharedTools.ts";
 import { BILLS_TOOLS } from "../../apps/server/src/kin/lead/billsOnly.ts";
 import { KinChatToolkit } from "../../apps/server/src/kin/mcp/KinChatToolkit.ts";
@@ -143,7 +149,7 @@ import { billTurnText } from "../../apps/server/src/kin/work/billTurn.ts";
 import { addAnswer } from "../../apps/server/src/kin/work/leadBills.ts";
 import { PRESETS } from "../../apps/server/src/kin/work/registers.ts";
 import { KinWorkToolkit } from "../../apps/server/src/kin/work/mcp/tools.ts";
-import { KinPlaceToolkit } from "../../apps/server/src/kin/featureMap/placeTool.ts";
+import { findPlaces, KinPlaceToolkit } from "../../apps/server/src/kin/featureMap/placeTool.ts";
 import { KinDocsToolkit } from "../../apps/server/src/kin/work/mcp/docTools.ts";
 import { KinDocumentToolkit } from "../../apps/server/src/kin/gendocs/mcp.ts";
 import { KinPictureToolkit } from "../../apps/server/src/kin/pictures/mcp.ts";
@@ -276,13 +282,16 @@ import {
 } from "../../apps/server/src/kin/reply/turnVoice.ts";
 import { TURN_EVENT_TOOLS } from "../../apps/server/src/kin/lead/eventIds.ts";
 import { noticeDay } from "../../apps/server/src/kin/work/crm.ts";
-import type { Call, McpToolUseCase, SampleRun } from "./run.ts";
+import type { ApiTool, Block, Call, McpToolUseCase, SampleRun } from "./run.ts";
 
 export { kinInstructions, kinLeadInstructions };
 
 const T3_PREFIX = "mcp__t3-code__";
-type Block = { readonly type: string; readonly [key: string]: unknown };
-type ApiTool = { readonly name: string; readonly [key: string]: unknown };
+const isT3Name = (name: string) => name.startsWith(T3_PREFIX) || name.startsWith("mcp__t3_code__");
+const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+export const text = (value: string): Block => ({ type: "text", text: value });
+
 export const isText = Schema.is(
   Schema.Struct({ type: Schema.Literal("text"), text: Schema.String }),
 );
@@ -294,10 +303,6 @@ const isToolUse = Schema.is(
     input: Schema.Unknown,
   }),
 );
-const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-const text = (value: string): Block => ({ type: "text", text: value });
-
 /** Kin's toolkits, in the order T3's tool list carries them. */
 /** The tools a person's key reaches, by bare name, for mock checks. */
 export const KIN_KEY_TOOLKIT = TasksKeyToolkit;
@@ -2761,3 +2766,195 @@ export const isKinCase = ({ setup }: McpToolUseCase) =>
   setup.world?.kinAgent === true ||
   setup.world?.kinLead === true ||
   setup.world?.kinKey === true;
+
+export const kinOptions = (testCase: McpToolUseCase) => {
+  const { setup, prompt } = testCase;
+  const kinSeat = kinSeatOf(testCase);
+  return {
+    kinAgent: setup.world?.kinAgent === true,
+    kinLead: setup.world?.kinLead === true,
+    kinSession: kinSessionOf(testCase),
+    kinShared: prompt.includes("{{SHARED_TURN}}"),
+    kinSocial: setup.world?.kinSocial === true,
+    kinBills: kinBillsOf(testCase),
+    kinGitHub: kinGitHubOf(testCase),
+    kinEngineering: setup.world?.kinEngineering === true,
+    ...(kinSeat === undefined ? {} : { kinSeat }),
+  };
+};
+
+const placeAskerRole = ({ prompt }: McpToolUseCase): Parameters<typeof findPlaces>[1] => {
+  const roles = new Set<Parameters<typeof findPlaces>[1]>();
+  for (const [, sender] of prompt.matchAll(
+    /^>?[ \t]*BEGIN QUOTE: (owner|co-owner|member human|guest human) message\b/gm,
+  )) {
+    roles.add(sender === "owner" ? "owner" : sender === "co-owner" ? "co_owner" : "member");
+  }
+  if (roles.size > 0) return roles.size === 1 ? [...roles][0]! : "member";
+  const audience = /^You are talking with "[^"\n]*" \(a (teammate|co-owner)\b/m.exec(prompt)?.[1];
+  const direct =
+    /^Your reply goes to chat "[^"\n]*", your direct chat with a (teammate|co-owner)\./m.exec(
+      prompt,
+    )?.[1];
+  const role = audience ?? direct;
+  return role === "teammate" ? "member" : role === "co-owner" ? "co_owner" : "owner";
+};
+
+const decodePlace = Schema.decodeUnknownResult(KinPlaceToolkit.tools.kin_place.parametersSchema);
+export const placeResult = (
+  testCase: McpToolUseCase,
+  id: string,
+  input: unknown,
+  toolResult: (id: string, content: unknown) => Block,
+): Block => {
+  const decoded = decodePlace(input);
+  return Result.isSuccess(decoded)
+    ? toolResult(id, findPlaces(decoded.success.about, placeAskerRole(testCase)))
+    : { ...toolResult(id, decoded.failure.message), is_error: true };
+};
+export const kinSourceTools = new Set<Tool.Any>(
+  KIN_TOOLKITS.flatMap((toolkit): ReadonlyArray<Tool.Any> => Object.values(toolkit.tools)),
+);
+export const visibleKinTools = (tools: ReadonlyArray<ApiTool>, options: KinSeatOptions) =>
+  options.kinSeat === "outside-triage"
+    ? tools.filter((tool) => triageToolVisible(tool.name.slice(T3_PREFIX.length)))
+    : options.kinSeat === "outside-review"
+      ? tools.filter((tool) => reviewToolVisible(tool.name.slice(T3_PREFIX.length)))
+      : undefined;
+
+const keywordScore = (tool: ApiTool, bare: string, words: ReadonlyArray<string>) => {
+  const fullName = tool.name.toLowerCase();
+  const parts = bare.toLowerCase().split("_");
+  const t3 = isT3Name(tool.name);
+  const description = typeof tool.description === "string" ? tool.description.toLowerCase() : "";
+  const hint =
+    t3 && Object.hasOwn(KIN_SEARCH_HINTS, bare)
+      ? KIN_SEARCH_HINTS[bare]
+      : isRecord(tool._meta)
+        ? tool._meta["anthropic/searchHint"]
+        : undefined;
+  let score = 0;
+  for (const word of words) {
+    if (parts.includes(word)) score += t3 ? 12 : 10;
+    else if (parts.some((part) => part.includes(word))) score += t3 ? 6 : 5;
+    if (score === 0 && fullName.includes(word)) score += 3;
+    if (typeof hint === "string" && hint.toLowerCase().includes(word)) score += 4;
+    const pattern = new RegExp(`\\b${word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+    if (pattern.test(description)) score += 2;
+  }
+  return score;
+};
+
+export const searchKinTools = (
+  deferred: ReadonlyArray<ApiTool>,
+  query: string,
+  max: number,
+  normalizeToolName: (name: string) => string,
+) => {
+  const normalized = query.trim().toLowerCase();
+  const exact = deferred.find((tool) => tool.name.toLowerCase() === normalized);
+  if (exact) return [exact];
+  const terms = normalized.split(/\s+/).filter(Boolean);
+  const required = terms.filter((word) => word.startsWith("+")).map((word) => word.slice(1));
+  const words = terms.filter((word) => !word.startsWith("+"));
+  return deferred
+    .filter((tool) => required.every((word) => tool.name.toLowerCase().includes(word)))
+    .map((tool) => ({ tool, score: keywordScore(tool, normalizeToolName(tool.name), words) }))
+    .filter(({ score }) => score > 0 || required.length > 0)
+    .toSorted((a, b) => b.score - a.score)
+    .slice(0, max)
+    .map(({ tool }) => tool);
+};
+
+export const KIN_DELIVERED_SILENCE =
+  /\bNO_REPLY\b|\(\s*(?:no\s+reply\s+needed|no\s+response\s+needed|nothing\s+to\s+add|staying\s+quiet|silent)\s*\)/i;
+
+export const kinVisibleText = (visible: string, calls: ReadonlyArray<Call>) => {
+  // A Kin card's question is posted to the chat and stands for the turn's message, so it counts.
+  return [
+    visible,
+    ...calls.flatMap((call) =>
+      call.tool === "kin_ask" &&
+      call.failed !== true &&
+      isRecord(call.input) &&
+      typeof call.input.question === "string"
+        ? [call.input.question]
+        : [],
+    ),
+  ].join("\n\n");
+};
+
+const printfEscapes: Readonly<Record<string, string>> = {
+  a: "\x07",
+  b: "\b",
+  e: "\x1b",
+  f: "\f",
+  n: "\n",
+  r: "\r",
+  t: "\t",
+  v: "\v",
+  "\\": "\\",
+};
+
+const literalPrintf = ([format, ...args]: ReadonlyArray<string>): string | undefined => {
+  if (
+    format === undefined ||
+    format.startsWith("-") ||
+    /[%\\]/u.test(format.replaceAll(/%[%s]|\\[abefnrtv\\]/g, ""))
+  )
+    return undefined;
+  let arg = 0;
+  let output = "";
+  do {
+    const before = arg;
+    output += format.replaceAll(/%[%s]|\\[abefnrtv\\]/g, (token) =>
+      token === "%s" ? (args[arg++] ?? "") : token === "%%" ? "%" : printfEscapes[token[1]!]!,
+    );
+    if (arg === before) break;
+  } while (arg < args.length);
+  return output;
+};
+
+/** A complete literal command, simulated without a shell or the shell-model call. */
+export const nativeNoop = (tool: string, input: unknown): string | undefined => {
+  if (!isRecord(input)) return undefined;
+  if (tool === "Read") return input.file_path === "/dev/null" ? "" : undefined;
+  if (tool !== "Bash" || typeof input.command !== "string" || /[\r\n\0]/u.test(input.command))
+    return undefined;
+  const command = input.command.replace(/^[ \t]+|[ \t]+$/g, "");
+  if (command === "true" || command === ":") return "";
+  const head = /^(echo|printf)(?=[ \t]|$)/u.exec(command);
+  if (head === null) return undefined;
+  const word =
+    /[ \t]+((?:[^ \t'"\\$\x60|<>&;(){}*?[\]#!~]|\\.|'[^']*'|"(?:[^"\\$\x60]|\\.)*")+)(?=[ \t]|$)/guy;
+  const part = /([^ \t'"\\$\x60|<>&;(){}*?[\]#!~]+)|\\(.)|'([^']*)'|"((?:[^"\\$\x60]|\\.)*)"/gu;
+  const args: Array<string> = [];
+  word.lastIndex = head[0].length;
+  while (word.lastIndex < command.length) {
+    const match = word.exec(command);
+    if (match === null) return undefined;
+    args.push(
+      [...match[1]!.matchAll(part)]
+        .map(
+          ([, bare, escaped, single, double]) =>
+            bare ?? escaped ?? single ?? double!.replaceAll(/\\(["\\$\x60])/g, "$1"),
+        )
+        .join(""),
+    );
+  }
+  if (head[1] === "printf") return literalPrintf(args);
+  let newline = true;
+  while (/^-[neE]+$/u.test(args[0] ?? "")) {
+    const option = args.shift()!;
+    if (option.includes("e")) return undefined;
+    if (option.includes("n")) newline = false;
+  }
+  return args.join(" ") + (newline ? "\n" : "");
+};
+
+export const kinSeatRefusal = (testCase: McpToolUseCase, name: string) => {
+  if (kinSeatOf(testCase) === "outside-triage" && !triageToolVisible(name)) return TRIAGE_REFUSAL;
+  if (kinSeatOf(testCase) === "outside-review" && name !== "ToolSearch" && !reviewToolVisible(name))
+    return REVIEW_REFUSAL;
+  return undefined;
+};
