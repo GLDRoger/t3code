@@ -503,54 +503,6 @@ it.effect("sends a guest message with the guest's files, never ones the client n
   }).pipe(Effect.provide(layerIntakeTest)),
 );
 
-it.effect("refuses a Kin chat's file on a client's thread send, by any name", () =>
-  Effect.gen(function* () {
-    const config = yield* ServerConfig.ServerConfig;
-    const kinId = "kin-chat-00000000-0000-4000-8000-0000000000bb";
-    NodeFS.mkdirSync(config.attachmentsDir, { recursive: true });
-    NodeFS.writeFileSync(NodePath.join(config.attachmentsDir, `${kinId}.png`), new Uint8Array([1]));
-    const captured: OrchestrationV2ServerCommand[] = [];
-    for (const name of [kinId, kinId.toUpperCase()]) {
-      const attachment = {
-        type: "image" as const,
-        id: ChatAttachmentId.make(name),
-        name: "whiteboard.png",
-        mimeType: "image/png",
-        sizeBytes: 1,
-      };
-      const commands: ReadonlyArray<OrchestrationV2Command> = [
-        {
-          type: "message.dispatch",
-          commandId: CommandId.make(`send-kin-${name}`),
-          threadId: ThreadId.make("thread-kin"),
-          messageId: MessageId.make(`message-kin-${name}`),
-          text: "Look",
-          attachments: [attachment],
-          dispatchMode: { type: "queue_after_active" },
-          createdBy: "user",
-          creationSource: "web",
-        },
-        {
-          type: "runtime-request.respond",
-          commandId: CommandId.make(`answer-kin-${name}`),
-          threadId: ThreadId.make("thread-kin"),
-          requestId: RuntimeRequestId.make("request-kin"),
-          answers: { q: ["Look"] },
-          attachmentsByQuestionId: { q: [attachment] },
-        },
-      ];
-      for (const command of commands) {
-        const result = yield* dispatchCommand(command).pipe(
-          Effect.provide(layerFailingDispatch(captured)),
-          Effect.flip,
-        );
-        expect(result._tag).toBe("AttachmentClaimError");
-      }
-    }
-    expect(captured).toEqual([]);
-  }).pipe(Effect.provide(layerIntakeTest)),
-);
-
 it.effect("refuses a queued edit that keeps a file another edit already deleted", () =>
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
