@@ -41,12 +41,7 @@ import {
 import { NO_LINK, targetOf } from "./KinWorkFormScreens";
 import { kinClient, retryKinAccess } from "./state/kinClient";
 import { useKinGate } from "./state/useKinHost";
-import {
-  useKinBankSenders,
-  useKinBankSenderAdd,
-  useKinBankSenderRemove,
-  useKinCompanyProfile,
-} from "./state/useKinMoney";
+import { useKinBankSenders, useKinCompanyProfile } from "./state/useKinMoney";
 import { useKinProfiles } from "./state/useKinProfiles";
 import type { KinWorkTarget } from "./state/useKinWork";
 
@@ -73,10 +68,9 @@ export function KinBankSendersSection(props: KinWorkTarget) {
     kinClient.bankSendersList.permissionStateAtom(environmentId),
     environmentId,
   );
-  const { state, refresh } = useKinBankSenders(props, gate === null);
+  const { state, refresh, remove: removeSender } = useKinBankSenders(props, gate === null);
   useRefreshWhenShown(refresh, gate === null, state._tag === "ready");
   const { held: profiles } = useKinProfiles(environmentId, orgId);
-  const removeSender = useKinBankSenderRemove(props);
   const [removing, setRemoving] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [now] = useState(() => kinNow().getTime());
@@ -329,7 +323,6 @@ function AddForm(
 ) {
   const { environmentId, orgId } = props;
   const navigation = useNavigation();
-  const addSender = useKinBankSenderAdd(props);
   const companyProfile = useKinCompanyProfile(props, true);
   const senders = useKinBankSenders(props, true);
   const { held: profiles } = useKinProfiles(environmentId, orgId);
@@ -373,7 +366,7 @@ function AddForm(
     if (!checked.ok) return setProblems(checked.problems);
     setProblems({});
     setSaving(true);
-    const outcome = await addSender(checked.input);
+    const outcome = await senders.add(checked.input);
     setSaving(false);
     appAtomRegistry.refresh(kinClient.bankSenders({ environmentId, input: { orgId } }));
     if (!outcome.ok) return setProblem(outcome.problem || KIN_BANK_SENDERS.addFailed);

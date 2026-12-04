@@ -27,12 +27,7 @@ import { kinClient } from "../kinClient";
 import { useKinProfiles } from "../kinPictures";
 import { KinGateFailed } from "../KinWorkParts";
 import { useKinGate } from "../useKinHost";
-import {
-  useKinBankSenders,
-  useKinBankSenderAdd,
-  useKinBankSenderRemove,
-  useKinCompanyProfile,
-} from "../useKinMoney";
+import { useKinBankSenders, useKinCompanyProfile } from "../useKinMoney";
 import type { KinWorkTarget } from "../useKinWork";
 import { KinSettingsField, KinSettingsFormDialog } from "./KinSettingsControls";
 import {
@@ -63,11 +58,10 @@ export function KinBankSendersSection(props: KinWorkTarget) {
     environmentId,
   );
 
-  const { state, refresh } = useKinBankSenders(props, gate === null);
+  const { state, refresh, add, remove: removeSender } = useKinBankSenders(props, gate === null);
   useRefreshWhenShown(refresh, gate === null, state._tag === "ready");
   const companyProfile = useKinCompanyProfile(props, gate === null);
   const profilesResult = useKinProfiles(environmentId, orgId);
-  const removeSender = useKinBankSenderRemove(props);
 
   const [adding, setAdding] = useState<KinBankSenderDraft | null>(null);
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
@@ -214,8 +208,8 @@ export function KinBankSendersSection(props: KinWorkTarget) {
       />
       {adding === null ? null : (
         <AddBankSenderDialog
-          environmentId={environmentId}
           orgId={orgId}
+          add={add}
           initial={adding}
           knownBanks={knownBanks}
           rows={state.value.rows}
@@ -291,7 +285,8 @@ function BankSenderRow(props: {
 }
 
 function AddBankSenderDialog(
-  props: KinWorkTarget & {
+  props: Pick<KinWorkTarget, "orgId"> & {
+    readonly add: ReturnType<typeof useKinBankSenders>["add"];
     readonly initial: KinBankSenderDraft;
     readonly knownBanks: ReadonlyArray<string>;
     readonly rows: Parameters<typeof kinBankSenderAddNotice>[1];
@@ -301,7 +296,6 @@ function AddBankSenderDialog(
   },
 ) {
   const { orgId, initial, knownBanks } = props;
-  const addSender = useKinBankSenderAdd(props);
   const [draft, setDraft] = useState<KinBankSenderDraft>(initial);
   const [problems, setProblems] = useState<Readonly<Partial<Record<KinBankSenderFieldId, string>>>>(
     {},
@@ -327,7 +321,7 @@ function AddBankSenderDialog(
     if (!checked.ok) return setProblems(checked.problems);
     setProblems({});
     setSaving(true);
-    const outcome = await addSender(checked.input);
+    const outcome = await props.add(checked.input);
     setSaving(false);
     props.onAdded();
     if (!outcome.ok) return setProblem(outcome.problem || KIN_BANK_SENDERS.addFailed);

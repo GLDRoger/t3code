@@ -23,8 +23,6 @@ export const {
   useKinAskAgent,
   useKinCompanyProfile,
   useKinBankSenders,
-  useKinBankSenderAdd,
-  useKinBankSenderRemove,
   useKinBillSenders,
   useKinRates,
   useKinHomeCurrency,

@@ -543,31 +543,20 @@ export function makeKinMoneyHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinMoneyU
   }
 
   /** Bank alert addresses for the company. `enabled` is off where the host would refuse. */
-  function useKinBankSenders(target: KinScreenTarget, enabled: boolean) {
-    const atom = kinClient.bankSenders({
-      environmentId: target.environmentId,
-      input: { orgId: target.orgId },
-    });
+  function useKinBankSenders({ environmentId, orgId }: KinScreenTarget, enabled: boolean) {
+    const atom = kinClient.bankSenders({ environmentId, input: { orgId } });
     const state = kinWorkReadState(useAtomValue(enabled ? atom : noBankSendersAtom));
-    return { state, refresh: () => registry.refresh(atom) };
-  }
-
-  function useKinBankSenderAdd({ environmentId }: KinScreenTarget) {
     const add = useAtomCommand(kinClient.bankSendersAdd, { reportFailure: false });
-    return (input: Parameters<typeof add>[0]["input"]) =>
-      kinListSend({
-        online: () => kinHostConnected(environmentId),
-        send: () => add({ environmentId, input }),
-      });
-  }
-
-  function useKinBankSenderRemove({ environmentId, orgId }: KinScreenTarget) {
     const remove = useAtomCommand(kinClient.bankSendersRemove, { reportFailure: false });
-    return (address: string) =>
-      kinListSend({
-        online: () => kinHostConnected(environmentId),
-        send: () => remove({ environmentId, input: { orgId, address } }),
-      });
+    const online = () => kinHostConnected(environmentId);
+    return {
+      state,
+      refresh: () => registry.refresh(atom),
+      add: (input: Parameters<typeof add>[0]["input"]) =>
+        kinListSend({ online, send: () => add({ environmentId, input }) }),
+      remove: (address: string) =>
+        kinListSend({ online, send: () => remove({ environmentId, input: { orgId, address } }) }),
+    };
   }
 
   /** Billing senders for the company. `enabled` is off where the host would refuse. */
@@ -806,8 +795,6 @@ export function makeKinMoneyHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinMoneyU
     useKinAskAgent,
     useKinCompanyProfile,
     useKinBankSenders,
-    useKinBankSenderAdd,
-    useKinBankSenderRemove,
     useKinBillSenders,
     useKinRates,
     useKinHomeCurrency,
