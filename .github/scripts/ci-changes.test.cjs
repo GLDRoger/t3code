@@ -14,15 +14,9 @@ const pr = {
 };
 const core = ["changes", "lint", "check"];
 const build = [...core, "build", "test"];
-const full = [
-  ...build,
-  "test_mobile",
-  "test_web",
-  "test_server",
-  "rust",
-  "mobile_native_static_analysis",
-  "release_smoke",
-];
+const fullLinux = [...build, "test_mobile", "test_web", "test_server", "rust"];
+const full = [...fullLinux, "release_smoke"];
+const fullWithNative = [...fullLinux, "mobile_native_static_analysis", "release_smoke"];
 
 for (const [name, files, event, tier, jobs] of [
   ["docs only", ["docs/user/install.md"], pr, "fast", core],
@@ -59,8 +53,8 @@ for (const [name, files, event, tier, jobs] of [
   ["lock file", ["pnpm-lock.yaml"], pr, "full", full],
   ["manifest", ["apps/server/package.json"], pr, "full", full],
   ["dependency patch", ["patches/example.patch"], pr, "full", full],
-  ["workflow file", [".github/workflows/ci.yml"], pr, "full", full],
-  ["change detector", [".github/scripts/ci-changes.cjs"], pr, "full", full],
+  ["workflow file", [".github/workflows/ci.yml"], pr, "full", fullWithNative],
+  ["change detector", [".github/scripts/ci-changes.cjs"], pr, "full", fullWithNative],
   [
     "train branch",
     ["docs/user/install.md"],
@@ -89,13 +83,20 @@ for (const [name, files, event, tier, jobs] of [
     "full",
     full,
   ],
-  ["manual dispatch", null, { name: "workflow_dispatch" }, "full", full],
+  ["manual dispatch", null, { name: "workflow_dispatch" }, "full", fullWithNative],
   [
     "mobile native file",
     ["apps/mobile/modules/t3-composer-editor/ios/T3ComposerEditorModule.swift"],
     pr,
     "fast",
     [...build, "test_mobile", "mobile_native_static_analysis"],
+  ],
+  [
+    "mobile native analysis script",
+    ["scripts/mobile-native-static-check.ts"],
+    pr,
+    "fast",
+    [...build, "mobile_native_static_analysis"],
   ],
   ["Rust file", ["native/hyprland-snap-shot/src/main.rs"], pr, "fast", [...build, "rust"]],
   ["release smoke input", ["scripts/release-smoke.ts"], pr, "fast", [...build, "release_smoke"]],
@@ -113,8 +114,8 @@ for (const [name, files, event, tier, jobs] of [
     "fast",
     [...build, "test_mobile", "test_web", "test_server"],
   ],
-  ["missing diff", null, pr, "full", full],
-  ["quoted git path", ['"a\\npath"'], pr, "full", full],
+  ["missing diff", null, pr, "full", fullWithNative],
+  ["quoted git path", ['"a\\npath"'], pr, "full", fullWithNative],
   ["missing PR event", [], { name: "pull_request" }, "full", full],
 ]) {
   test(name, () => {
@@ -176,7 +177,9 @@ test("the labeled event promotes the same revision and writes the full-tier summ
       );
     };
     assert.match(run("labeled", "documentation"), /^tier=fast$/m);
-    assert.match(run("labeled", "full-ci"), /^tier=full$/m);
+    const output = run("labeled", "full-ci");
+    assert.match(output, /^tier=full$/m);
+    assert.match(output, /^mobile_native=false$/m);
     assert.match(
       readFileSync(summaryFile, "utf8"),
       /^Full tier: the pull request has the full-ci label\./m,
