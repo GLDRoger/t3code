@@ -126,6 +126,7 @@ describe("redactToolInputSecrets", () => {
     ],
     ['deploy --password="`printf fixture`"', 'deploy --password="`printf fixture`"', "command"],
     ["deploy --password <(printf fixture)", "deploy --password <(printf fixture)", "command"],
+    ['login --password=ab"cd"', "login --password=[REDACTED]", "command"],
     [
       '/bin/zsh -lc "curl https://tester:fixture@example.invalid/$(printf fixture)"',
       '/bin/zsh -lc "curl https://tester:[REDACTED]@example.invalid/$(printf fixture)"',
