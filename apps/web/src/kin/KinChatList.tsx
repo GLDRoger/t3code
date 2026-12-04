@@ -79,6 +79,7 @@ import { KinStandInLine } from "./KinStandInLine";
 import { KinConnectServer } from "./KinConnectServer";
 import { kinDeadEndCopy } from "./kinTeammateMark";
 import { useKinInboxShown } from "./useKinAttention";
+import { useKinPausedAgents } from "./useKinStop";
 import { kinHostKeptTarget, useKinInbox } from "./useKinHost";
 import { useKinOpenAgentChat } from "./useKinOpenChat";
 import { kinAgentAvatar } from "@t3tools/client-runtime/kin/kinScreenState";
@@ -96,6 +97,7 @@ export function KinChatList() {
   const { host, retry, reread } = held;
   const keptTarget = kinHostKeptTarget(host);
   const state = useKinInboxShown(held.state, keptTarget);
+  const paused = useKinPausedAgents(keptTarget);
   const nowMs = useNowMinuteMs();
   const { isMobile, setOpenMobile } = useSidebar();
   if (state._tag === "loading") {
@@ -143,7 +145,7 @@ export function KinChatList() {
   const directory = kinDirectory(host);
   const inbox = state.inbox.value;
   const view = selectKinInboxView(inbox);
-  const rows = kinChatListRows(view, directory);
+  const rows = kinChatListRows(view, directory, paused);
   const liveRows = rows.filter((row) => !row.retired);
   const retiredRows = rows.filter((row) => row.retired);
   const stale = state.offline;

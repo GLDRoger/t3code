@@ -737,8 +737,14 @@ function KinTaskRow(props: {
                 className="size-3 shrink-0 fill-current text-warning-foreground"
               />
             ) : null}
-            <KinAvatar avatar={row.ownerAvatar} size="xs" />
-            <span className="max-w-[60%] shrink-0 truncate text-foreground/80">{line.holder}</span>
+            {line.holder === null ? null : (
+              <>
+                <KinAvatar avatar={row.ownerAvatar} size="xs" />
+                <span className="max-w-[60%] shrink-0 truncate text-foreground/80">
+                  {line.holder}
+                </span>
+              </>
+            )}
             {line.with === null ? null : (
               <span className="shrink-0">
                 {line.holder === null ? null : <span aria-hidden>· </span>}
@@ -747,7 +753,7 @@ function KinTaskRow(props: {
             )}
             {tail ? (
               <span className="min-w-0 truncate">
-                <span aria-hidden>· </span>
+                {line.holder === null && line.with === null ? null : <span aria-hidden>· </span>}
                 {line.lead === null ? null : (
                   <span className={cn("font-medium", LEAD_TONE[line.lead.tone])}>
                     {line.lead.text}

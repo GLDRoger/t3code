@@ -13,7 +13,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { getTranslationsSnapshot, GTProvider, T, useMessages } from "gt-react";
-import { useState } from "react";
+import { Suspense, use, useState } from "react";
 
 import { readBrowserClientSettings } from "../clientPersistenceStorage";
 import { Button } from "../components/ui/button";
@@ -77,52 +77,48 @@ function inviteLocale(): string | null {
   return kinInviteLocale(hasSavedSettings, navigator.languages);
 }
 
+interface InviteStart {
+  readonly step: InviteStep;
+  readonly appScheme: string | null;
+}
+
 export const Route = createFileRoute("/kin/invite")({
+  // Decides nothing slow: the app draws only once this settles, and the page carries the wait.
   beforeLoad: async (): Promise<{
     readonly link: string;
-    readonly step: InviteStep;
-    readonly appScheme: string | null;
+    readonly start: Promise<InviteStart>;
     readonly locale: string | null;
   }> => {
     const link = window.location.href;
     const locale = inviteLocale();
     // Loaded before the page draws, so it opens in that language rather than switching from English.
     if (locale !== null) await getTranslationsSnapshot(locale).catch(() => undefined);
-    const read = inspectKinJoinLink(link, { exact: true });
-    if (read._tag !== "Link") {
-      // Read exactly, the page's own address is never ambiguous; any other refusal is a damaged link.
-      return {
-        link,
-        step: read._tag === "Insecure" ? "insecure" : "broken",
-        appScheme: null,
-        locale,
-      };
-    }
-    // The phone app may be installed, and opening the link here would spend it before it got there.
-    if (kinJoinOffersApp(navigator.userAgent)) {
-      return { link, step: "choose", appScheme: await hostAppScheme(), locale };
-    }
-    return { link, step: await joinHere(link), appScheme: null, locale };
+    return { link, start: startInvite(link), locale };
   },
   component: KinInviteRoute,
-  // The join runs in `beforeLoad`: without this the page is empty until the host answers.
-  pendingComponent: KinInvitePending,
-  pendingMs: 0,
-  pendingMinMs: 0,
 });
+
+async function startInvite(link: string): Promise<InviteStart> {
+  const read = inspectKinJoinLink(link, { exact: true });
+  if (read._tag !== "Link") {
+    // Read exactly, the page's own address is never ambiguous; any other refusal is a damaged link.
+    return { step: read._tag === "Insecure" ? "insecure" : "broken", appScheme: null };
+  }
+  // The phone app may be installed, and opening the link here would spend it before it got there.
+  if (kinJoinOffersApp(navigator.userAgent)) {
+    return { step: "choose", appScheme: await hostAppScheme() };
+  }
+  return { step: await joinHere(link), appScheme: null };
+}
 
 // In the page's language: GT shows the line once that catalog has loaded, never English first.
 // A phone browser hasn't joined yet: it is still finding out whether to offer the app.
 function KinInvitePending() {
-  const locale = inviteLocale();
-  const line = (
-    <p className="text-sm text-muted-foreground">
-      {kinJoinOffersApp(navigator.userAgent) ? <T>One moment.</T> : <T>Joining your team…</T>}
-    </p>
-  );
   return (
     <StandalonePage>
-      {locale === null ? line : <GTProvider locale={locale}>{line}</GTProvider>}
+      <p className="text-sm text-muted-foreground">
+        {kinJoinOffersApp(navigator.userAgent) ? <T>One moment.</T> : <T>Joining your team…</T>}
+      </p>
     </StandalonePage>
   );
 }
@@ -131,14 +127,19 @@ function KinInvitePending() {
 // A visitor who never chose a language sees this page in the browser's; nothing is saved.
 function KinInviteRoute() {
   const { link, locale } = Route.useRouteContext();
-  const view = <KinInviteView key={link} />;
+  const view = (
+    <Suspense fallback={<KinInvitePending />}>
+      <KinInviteView key={link} />
+    </Suspense>
+  );
   return locale === null ? view : <GTProvider locale={locale}>{view}</GTProvider>;
 }
 
 function KinInviteView() {
   const context = Route.useRouteContext();
+  const start = use(context.start);
   const m = useMessages();
-  const [step, setStep] = useState(context.step);
+  const [step, setStep] = useState(start.step);
   const [joining, setJoining] = useState(false);
   const [triedApp, setTriedApp] = useState(false);
   return (
@@ -199,7 +200,7 @@ function KinInviteView() {
           <StandalonePageHeader
             title={<T>Join your team</T>}
             description={
-              context.appScheme === null ? (
+              start.appScheme === null ? (
                 <T>This link works once.</T>
               ) : (
                 <T>
@@ -210,11 +211,11 @@ function KinInviteView() {
             }
           />
           <div className="mt-6 flex flex-wrap gap-2">
-            {context.appScheme === null ? null : (
+            {start.appScheme === null ? null : (
               <Button
                 render={
                   <a
-                    href={buildKinJoinAppLink(context.appScheme, window.location.href)}
+                    href={buildKinJoinAppLink(start.appScheme, window.location.href)}
                     onClick={() => setTriedApp(true)}
                   />
                 }

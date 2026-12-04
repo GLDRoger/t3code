@@ -11,7 +11,7 @@ import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 import * as Schema from "effect/Schema";
 
-import { compare, report, RunManifest } from "./gate.ts";
+import { compare, report, decodeManifest } from "./gate.ts";
 import { compareChanged, reportChanged, Selection } from "./changed/select.ts";
 
 const { values } = NodeUtil.parseArgs({
@@ -23,7 +23,6 @@ if (values.baseline === undefined || values.candidate === undefined) {
   );
   process.exit(2);
 }
-const decodeManifest = Schema.decodeUnknownSync(Schema.fromJsonString(RunManifest));
 const Row = Schema.Struct({
   id: Schema.String,
   pass: Schema.Boolean,
