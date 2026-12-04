@@ -5,6 +5,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import { assert, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
+import { vi } from "vitest";
 
 import {
   CARRIED_TURN_NOTE,
@@ -12,6 +13,7 @@ import {
   renderSessionChanges,
   TURN_DIVIDER,
 } from "../../apps/server/src/kin/lead/LeadPrompt.ts";
+import * as Kin from "./kin.ts";
 import { fillKinRules, kinInstructions, kinLegacyHeaderPlace, kinSessionSplit } from "./kin.ts";
 import { buildBase, buildMessages, makeSample, McpToolUseCase, requestBody } from "./run.ts";
 import {
@@ -412,6 +414,23 @@ const compactAt = (compactedBefore: number) => ({
     ...carryCase.setup,
     carry: { earlier, compactedBefore, summary },
   },
+});
+
+it("keeps the final session reminder when the replay prompt is empty", () => {
+  // Replay normally selects and splits wakes with a turn divider. Supply their results
+  // to exercise the final message assembly with an empty wake.
+  const emptyWake = kinSessionSplit(TURN_DIVIDER);
+  using _layout = vi.spyOn(Kin, "hasKinSessionLayout").mockReturnValueOnce(true);
+  using _split = vi.spyOn(Kin, "kinSessionSplit").mockReturnValueOnce(emptyWake);
+  const sample = makeSample(
+    { ...compactAt(earlier.length), prompt: "" },
+    { ...caseBase(), reminders: [date] },
+  );
+
+  assert.deepEqual(buildMessages(sample, "session").at(-1), {
+    role: "user",
+    content: [summaryBlock, compactReminder(date.text)],
+  });
 });
 
 it("the eval replays the captured compaction shape as user content", () => {
