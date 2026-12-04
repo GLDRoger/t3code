@@ -1319,10 +1319,8 @@ const loadTools = (tools: Array<ApiTool>, id: string, found: ReadonlyArray<ApiTo
   return { type: "tool_result", tool_use_id: id, content };
 };
 
-/**
- * Messages for a case: reminders, context, prior turns with real tool blocks, then the prompt.
- * `appServer`: Codex sends its own environment, so the request leaves out Claude Code's.
- */
+/** Messages for a case: reminders, context, prior turns with real tool blocks, then the prompt. */
+/** `appServer`: Codex sends its own environment, so the request leaves out Claude Code's. */
 export const buildMessages = (sample: Sample, layout: KinLayout = "legacy", appServer = false) => {
   const { testCase, base, tools } = sample;
   const messages: Array<ApiMessage> = [];
