@@ -24,14 +24,33 @@ const ghReads = new Map<string, ReadonlyArray<string>>([
   ["agent-task", ["list", "view"]],
   ["attestation", ["download", "verify", "trusted-root"]],
   ["cache", ["list"]],
-  ["codespace", ["list", "logs", "view"]],
+  ["codespace", ["cp", "list", "logs", "ssh", "view"]],
   ["discussion", ["list", "view"]],
-  ["extension", ["browse", "install", "search", "upgrade"]],
+  ["extension", ["browse", "exec", "install", "search", "upgrade"]],
   ["gist", ["clone", "list", "view"]],
-  ["issue", ["list", "status", "view"]],
+  [
+    "issue",
+    ["close", "delete", "list", "lock", "pin", "reopen", "status", "unlock", "unpin", "view"],
+  ],
   ["label", ["list"]],
   ["org", ["list"]],
-  ["pr", ["checkout", "checks", "diff", "list", "status", "view"]],
+  [
+    "pr",
+    [
+      "checkout",
+      "checks",
+      "close",
+      "diff",
+      "list",
+      "lock",
+      "merge",
+      "ready",
+      "reopen",
+      "status",
+      "unlock",
+      "view",
+    ],
+  ],
   ["project", ["field-list", "item-list", "list", "view"]],
   ["release", ["download", "list", "verify", "verify-asset", "view"]],
   ["repo", ["clone", "list", "read-dir", "read-file", "sync", "view"]],
@@ -48,8 +67,18 @@ const ghReadAliases = new Map([
   ["agent", "agent-task"],
   ["agents", "agent-task"],
   ["cs", "codespace"],
+  ["at", "attestation"],
+  ["ext", "extension"],
+  ["extensions", "extension"],
+  ["rs", "ruleset"],
   ["skills", "skill"],
 ]);
+
+const otherGhBuiltins = new Set(
+  "alias api auth browse co completion config copilot gpg-key help licenses preview secret ssh-key status".split(
+    " ",
+  ),
+);
 
 const hostName = (host: string | undefined) =>
   host !== undefined && /^[a-z0-9.-]+$/i.test(host) ? host.toLowerCase() : undefined;
@@ -61,17 +90,19 @@ function ghRead(args: ReadonlyArray<string>, envHost: string | undefined) {
   let host: string | undefined;
   let repoHost: string | undefined;
   let silent = false;
-  let cloneFork = false;
+  let clone = false;
+  let template = false;
+  let help = false;
   let readDevelopmentBranch = false;
   const parts: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const word = args[i]!;
     if (word === "--") break;
-    if (word === "--help" || word === "-h") return;
+    if (word === "--help" || word === "-h") help = true;
     if (word === "--silent" || word === "--silent=true") silent = true;
     if (word === "--silent=false") silent = false;
-    if (word === "--clone" || word === "--clone=true") cloneFork = true;
-    if (word === "--clone=false") cloneFork = false;
+    if (word === "--clone" || word === "--clone=true" || word === "-c") clone = true;
+    if (word === "--clone=false") clone = false;
     if (/^(?:--(?:list|checkout|worktree)(?:=|$)|-[lc]$)/.test(word)) readDevelopmentBranch = true;
     const match =
       /^(--(?:repo|hostname|method|field|raw-field|input|header|jq|template|preview|cache|json|limit)|-[RXfFHqtpl])(?:(?:=|(?<=^-[A-Za-z]))(.*))?$/s.exec(
@@ -84,28 +115,32 @@ function ghRead(args: ReadonlyArray<string>, envHost: string | undefined) {
         repoHost = ghRepoHost(value);
       } else if (flag === "--hostname") {
         host = hostName(value);
+      } else if (flag === "--template" || flag === "-p") {
+        template = value !== undefined && value !== "";
       }
     } else if (!word.startsWith("-") && parts.length < 3) {
       parts.push(word);
     }
   }
-  const [group, sub, action] = parts;
-  if (group === undefined) return;
+  const [root, sub, action] = parts;
+  if (root === undefined) return;
+  const group = ghReadAliases.get(root) ?? root;
+  const unknown = !ghReads.has(group) && !otherGhBuiltins.has(group);
+  if (help && !unknown && !(group === "extension" && sub === "exec")) return;
   if (group === "api") {
     if (silent) return;
   } else if (
+    !unknown &&
     group !== "co" &&
     group !== "status" &&
-    !ghReads
-      .get(ghReadAliases.get(group) ?? group)
-      ?.includes(sub === "ls" ? "list" : (sub ?? "")) &&
+    !ghReads.get(group)?.includes(sub === "ls" ? "list" : (sub ?? "")) &&
     !(
       group === "issue" &&
       sub === "artifact" &&
       ["list", "ls", "download", "view"].includes(action ?? "")
     ) &&
     !(group === "issue" && sub === "develop" && readDevelopmentBranch) &&
-    !(group === "repo" && sub === "fork" && cloneFork) &&
+    !(group === "repo" && clone && (sub === "fork" || (sub === "create" && template))) &&
     !(
       group === "repo" &&
       ["autolink", "deploy-key", "gitignore", "license"].includes(sub ?? "") &&
