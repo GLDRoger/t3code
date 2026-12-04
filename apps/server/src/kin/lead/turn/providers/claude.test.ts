@@ -1193,6 +1193,9 @@ it.effect(
           "issue list",
           "issue status",
           "issue artifact list 12",
+          "issue artifact view 12 fixture",
+          "issue develop 12 --list",
+          "issue develop 12 --checkout",
           "pr -R fixture/site view 3 --comments",
           "pr diff 3",
           "pr ls",
@@ -1201,6 +1204,7 @@ it.effect(
           "pr checkout 3",
           "co 3",
           "repo clone fixture/site",
+          "repo fork fixture/site --clone",
           "repo view",
           "repo list fixture",
           "repo read-file README.md",
@@ -1224,6 +1228,7 @@ it.effect(
         ["GH_HOST=forge.example gh repo view", "forge.example"],
         ["gh api --hostname forge.example user", "forge.example"],
         ["gh -R forge.example/fixture/site issue view 12", "forge.example"],
+        ["gh repo clone forge.example/fixture/site", "forge.example"],
       ] as const) {
         expect.soft(yield* allows("Bash", { command }), command).toBe(true);
         expect.soft(yield* allows("Bash", { command: "cat /tmp/fixture" }), command).toBe(false);
@@ -1237,6 +1242,9 @@ it.effect(
         "gh auth status",
         "gh config list",
         "gh issue comment 1 --body fixture",
+        "gh issue develop 12",
+        "gh repo fork fixture/site --clone=false",
+        "gh search",
         "gh pr merge 1",
         "gh api repos/fixture/site/issues -f title=fixture",
         "gh api -XDELETE repos/fixture/site/issues/1",

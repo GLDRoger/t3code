@@ -37,6 +37,7 @@ const ghReads = new Map<string, ReadonlyArray<string>>([
   ["repo", ["clone", "list", "read-dir", "read-file", "sync", "view"]],
   ["ruleset", ["check", "list", "view"]],
   ["run", ["download", "list", "view", "watch"]],
+  ["search", ["code", "commits", "issues", "prs", "repos"]],
   ["skill", ["install", "preview", "search", "update"]],
   ["variable", ["get", "list"]],
   ["workflow", ["list", "view"]],
@@ -53,17 +54,25 @@ const ghReadAliases = new Map([
 const hostName = (host: string | undefined) =>
   host !== undefined && /^[a-z0-9.-]+$/i.test(host) ? host.toLowerCase() : undefined;
 
+const ghRepoHost = (repo: string | undefined) =>
+  hostName(/^(.*?)\/[^/]+\/[^/]+$/.exec(repo ?? "")?.[1]);
+
 function ghRead(args: ReadonlyArray<string>, envHost: string | undefined) {
   let host: string | undefined;
   let repoHost: string | undefined;
   let method: string | undefined;
   let hasFields = false;
+  let cloneFork = false;
+  let readDevelopmentBranch = false;
   let query: string | undefined;
   const parts: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const word = args[i]!;
     if (word === "--") break;
-    if (word === "--help") return;
+    if (word === "--help" || word === "-h") return;
+    if (word === "--clone" || word === "--clone=true") cloneFork = true;
+    if (word === "--clone=false") cloneFork = false;
+    if (/^(?:--(?:list|checkout|worktree)(?:=|$)|-[lc]$)/.test(word)) readDevelopmentBranch = true;
     const match =
       /^(--(?:repo|hostname|method|field|raw-field|input|header|jq|template|preview|cache|json|limit)|-[RXfFHqtpl])(?:(?:=|(?<=^-[A-Za-z]))(.*))?$/s.exec(
         word,
@@ -72,7 +81,7 @@ function ghRead(args: ReadonlyArray<string>, envHost: string | undefined) {
       const [, flag, attached] = match;
       const value = attached ?? args[++i];
       if (flag === "-R" || flag === "--repo") {
-        repoHost = hostName(/^(.*?)\/[^/]+\/[^/]+$/.exec(value ?? "")?.[1]);
+        repoHost = ghRepoHost(value);
       } else if (flag === "--hostname") {
         host = hostName(value);
       } else if (flag === "-X" || flag === "--method") {
@@ -100,7 +109,6 @@ function ghRead(args: ReadonlyArray<string>, envHost: string | undefined) {
       return;
   } else if (
     group !== "co" &&
-    group !== "search" &&
     group !== "status" &&
     !ghReads
       .get(ghReadAliases.get(group) ?? group)
@@ -108,8 +116,10 @@ function ghRead(args: ReadonlyArray<string>, envHost: string | undefined) {
     !(
       group === "issue" &&
       sub === "artifact" &&
-      (action === "list" || action === "ls" || action === "download")
+      ["list", "ls", "download", "view"].includes(action ?? "")
     ) &&
+    !(group === "issue" && sub === "develop" && readDevelopmentBranch) &&
+    !(group === "repo" && sub === "fork" && cloneFork) &&
     !(
       group === "repo" &&
       ["autolink", "deploy-key", "gitignore", "license"].includes(sub ?? "") &&
@@ -118,7 +128,16 @@ function ghRead(args: ReadonlyArray<string>, envHost: string | undefined) {
   ) {
     return;
   }
-  return { host: host ?? repoHost ?? webHost(sub) ?? webHost(action) ?? envHost ?? "github.com" };
+  return {
+    host:
+      host ??
+      repoHost ??
+      webHost(sub) ??
+      webHost(action) ??
+      (group === "repo" ? ghRepoHost(action) : undefined) ??
+      envHost ??
+      "github.com",
+  };
 }
 
 const fetchTarget = (word: string) => {
