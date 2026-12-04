@@ -24,6 +24,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlStatement from "effect/sql/Statement";
 
+import { sha256Hex as hash } from "../../shortHash.ts";
 import { oneLine } from "../../text.ts";
 import { resolveAttachmentPathById } from "../../../attachmentStore.ts";
 import { billedParty } from "../billTo.ts";
@@ -74,7 +75,6 @@ import { DAY_MS } from "../../durations.ts";
  */
 
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
-const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
 
 export const statementIdFor = (orgId: string, attachmentId: string) =>
   `st_${hash(`${orgId.length}:${orgId}${attachmentId}`).slice(0, 20)}`;
