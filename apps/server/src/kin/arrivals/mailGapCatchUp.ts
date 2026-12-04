@@ -53,6 +53,19 @@ export const catchUpMailGap = Effect.fn("KinArrivalFeed.catchUpGap")(function* (
     yield* finishExpiredMailGaps(now);
     return;
   }
+  const completed = yield* runPage(orgId, connectionId, gap, now).pipe(
+    Effect.timeoutOption(gap.to + ALERT_RETRY_WINDOW - now + 1),
+  );
+  if (Option.isNone(completed)) yield* finishExpiredMailGaps(yield* Clock.currentTimeMillis);
+});
+
+const runPage = Effect.fn("KinArrivalFeed.readGapPage")(function* (
+  orgId: KinOrgId,
+  connectionId: string,
+  gap: { id: string; from: number; to: number; progress: string | null },
+  now: number,
+) {
+  const sql = yield* SqlClient.SqlClient;
   const connections = yield* KinConnections;
   const readable = connections
     .billMailboxes(orgId, connectionId)
@@ -152,7 +165,7 @@ export const catchUpMailGap = Effect.fn("KinArrivalFeed.catchUpGap")(function* (
   yield* sql.withTransaction(
     Effect.gen(function* () {
       if (!(yield* readable)) return;
-      const advanced = yield* checkpoint(next, pending ? now : null);
+      const advanced = yield* checkpoint(next, pending ? now + MINUTE_MS : null);
       if (advanced.length === 0 || sender?.bill !== 1 || !(yield* sectionOnFor(orgId, "money")))
         return;
       const [approved] = yield* sql`SELECT 1 FROM kin_bill_senders

@@ -414,11 +414,39 @@ const runtimeLayer = Layer.effectDiscard(
     >();
     let moneyWasOff = new Set<KinOrgId>();
     let pruned = Number.NEGATIVE_INFINITY;
+    // A person's own mailbox is theirs alone (`turnMailbox.ts`): never read for the company.
+    const watched = sql`preset IN ${sql.in(MAIL_PRESETS)} AND removed_at IS NULL
+      AND paused_at IS NULL AND person_id IS NULL`;
+    let nextGapPass = Number.NEGATIVE_INFINITY;
+    yield* ticks.register(
+      "kin-mail-gaps",
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
+        if (now < nextGapPass) return;
+        nextGapPass = now + FEED_EVERY_MS;
+        yield* finishExpiredMailGaps(now);
+        const rows = yield* sql<{ orgId: KinOrgId; connectionId: string }>`SELECT
+            c.org_id AS "orgId", c.connection_id AS "connectionId"
+          FROM kin_connections c WHERE ${watched} AND c.state = 'active' AND EXISTS (
+            SELECT 1 FROM kin_arrivals g WHERE g.org_id = c.org_id
+              AND g.connection_id = c.connection_id AND g.class = 'gap'
+              AND g.state = 'settled' AND g.retry_at <= ${now})
+          ORDER BY c.org_id, c.created_at, c.connection_id`.pipe(NodeSqliteClient.readOnly);
+        for (const { orgId, connectionId } of rows) {
+          yield* feed
+            .catchUpGap(orgId, connectionId, yield* Clock.currentTimeMillis)
+            .pipe(
+              Effect.catch(() =>
+                Effect.logWarning("Kin couldn't catch up a mailbox gap", { orgId, connectionId }),
+              ),
+            );
+        }
+      }).pipe(Effect.catch(() => Effect.logWarning("Kin couldn't catch up a mailbox gap"))),
+    );
     yield* ticks.register(
       "kin-arrivals",
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
-        yield* finishExpiredMailGaps(now);
         if (now - pruned >= PRUNE_EVERY_MS) {
           pruned = now;
           yield* Effect.andThen(ArrivalStore.prune(now), pruneHeldBillMail(now)).pipe(
@@ -430,9 +458,6 @@ const runtimeLayer = Layer.effectDiscard(
           Effect.catch((cause) => Effect.logWarning("Kin couldn't route held mail", { cause })),
         );
         // Scheduler maintenance: every org's live mail connections; each read is org-scoped.
-        // A person's own mailbox is theirs alone (`turnMailbox.ts`): never read for the company.
-        const watched = sql`preset IN ${sql.in(MAIL_PRESETS)} AND removed_at IS NULL
-          AND paused_at IS NULL AND person_id IS NULL`;
         const rows = yield* sql<{ orgId: KinOrgId; connectionId: string; since: number }>`SELECT
             org_id AS "orgId", connection_id AS "connectionId", COALESCE(last_ok_at, created_at) AS since
           FROM kin_connections WHERE ${watched} AND state = 'active'
@@ -475,15 +500,6 @@ const runtimeLayer = Layer.effectDiscard(
                     orgId: company,
                     connectionId,
                     cause,
-                  }),
-                ),
-              );
-            if (!exit.value.off)
-              yield* feed.catchUpGap(company, connectionId, now).pipe(
-                Effect.catch(() =>
-                  Effect.logWarning("Kin couldn't catch up a mailbox gap", {
-                    orgId: company,
-                    connectionId,
                   }),
                 ),
               );

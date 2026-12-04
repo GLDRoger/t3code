@@ -41,6 +41,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -243,6 +244,7 @@ type Gates = {
   send?: () => Promise<void>;
   calendarDelete?: (url: URL) => void;
   fakeNow?: () => number;
+  alertRead?: Effect.Effect<void>;
   /** Where a look in Sent holds, before its list request reaches the mailbox. */
   sentRead?: () => Promise<void>;
   mailResponse?: (request: URL, method: string | undefined, response: Response) => Response;
@@ -322,7 +324,12 @@ const keptAsks = (cards: Array<Card>) =>
   );
 const layerFor = <R>(fake: FakeMail, gates: Gates, gate: GateLayer<R>, cards: Array<Card> = []) =>
   ArrivalFeed.layer.pipe(
-    Layer.provideMerge(Layer.succeed(BankAlertReader.BankAlertReader, fixtureBankAlertReader)),
+    Layer.provideMerge(
+      Layer.succeed(BankAlertReader.BankAlertReader, {
+        read: (mail) =>
+          (gates.alertRead ?? Effect.void).pipe(Effect.andThen(fixtureBankAlertReader.read(mail))),
+      }),
+    ),
     Layer.provideMerge(Layer.merge(Connections.layer, KinRecords.layer)),
     Layer.provideMerge(gate),
     Layer.provideMerge(gatedSecrets(gates)),
@@ -920,20 +927,37 @@ const watchMail = Effect.fn("test.watchMail")(function* () {
   );
   yield* sources.get("kin-pulse-outside") ?? Effect.void;
 }, Effect.scoped);
-const arrivalTick = Effect.fn("test.arrivalTick")(function* () {
-  let tick = Effect.void;
+const arrivalSources = Effect.fn("test.arrivalSources")(function* () {
+  const sources = new Map<string, Effect.Effect<void>>();
   yield* Layer.build(ArrivalFeed.liveLayer).pipe(
     Effect.provideService(Scheduler, {
-      register: <E, R>(_name: string, run: Effect.Effect<void, E, R>) =>
-        Effect.context<R>().pipe(
-          Effect.map((context) => {
-            tick = run.pipe(Effect.provideContext(context), Effect.orDie);
-          }),
-        ),
+      register: <E, R>(name: string, run: Effect.Effect<void, E, R>) =>
+        Effect.gen(function* () {
+          const context = yield* Effect.context<R>();
+          const permit = yield* Semaphore.make(1);
+          sources.set(
+            name,
+            run.pipe(
+              Effect.provideContext(context),
+              Effect.orDie,
+              permit.withPermitsIfAvailable(1),
+              Effect.asVoid,
+            ),
+          );
+        }),
     }),
     Effect.provideService(KinRefreshObserver, { touch: () => Effect.void }),
   );
-  return tick;
+  return sources;
+});
+const arrivalTick = () =>
+  arrivalSources().pipe(Effect.map((sources) => sources.get("kin-arrivals")!));
+
+const gapTick = () => arrivalSources().pipe(Effect.map((sources) => sources.get("kin-mail-gaps")!));
+const createAndReadGap = Effect.fn("test.createAndReadGap")(function* () {
+  const sources = yield* arrivalSources();
+  yield* sources.get("kin-arrivals")!;
+  yield* sources.get("kin-mail-gaps")!;
 });
 
 const setMoney = Effect.fn("test.setMoney")(function* (on: boolean) {
@@ -3737,6 +3761,54 @@ describe("Kin mail end to end, on a fake mailbox", () => {
       }),
     );
 
+  it.effect("reads new mail in both mailboxes while a bank gap read is still running", () =>
+    setUp((fake, _cards, gates) =>
+      Effect.gen(function* () {
+        const google = yield* connect(fake, "google", ACCOUNTS);
+        const microsoft = yield* connect(fake, "microsoft", HELLO);
+        yield* approveFixtureAlertSender(orgId, owner);
+        yield* readMail(google);
+        yield* TestClock.adjust("8 days");
+        yield* readMail(microsoft);
+        fake.deliver({
+          to: ACCOUNTS,
+          from: "Harbor Bank alerts <alerts@harborbank.example>",
+          subject: "UPI debit",
+          body: "Rs.19.00 has been debited from account **4821 on 16-11-26. Your UPI transaction reference number is 632211110019.",
+          at: NOW + 60_000,
+          authResults: ["mx.google.com; dmarc=pass (p=REJECT) header.from=harborbank.example"],
+        });
+        yield* readMail(google);
+
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        gates.alertRead = Deferred.succeed(entered, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+        );
+        const sources = yield* arrivalSources();
+        const arrivals = sources.get("kin-arrivals")!;
+        const running = yield* Effect.forkChild(sources.get("kin-mail-gaps")!);
+        yield* Effect.raceFirst(Deferred.await(entered), Fiber.join(running));
+        assert.isTrue(yield* Deferred.isDone(entered));
+
+        const now = yield* Clock.currentTimeMillis;
+        const fresh = [ACCOUNTS, HELLO].map((to) =>
+          fake.deliver({ ...pdfMail, to, at: now + 1, authResults: billAuth(to) }),
+        );
+        yield* TestClock.adjust("1 minute");
+        yield* arrivals;
+        const seen = (yield* arrivalRows).map(({ messageId }) => messageId);
+        assert.includeMembers(
+          seen,
+          fresh.map(({ id }) => id),
+        );
+        assert.isFalse(yield* Deferred.isDone(release));
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(running);
+      }),
+    ),
+  );
+
   describe.each([
     ["google", ACCOUNTS],
     ["microsoft", HELLO],
@@ -3833,7 +3905,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
             at: NOW + 60_000,
             authResults: billAuth(to),
           });
-          yield* yield* arrivalTick();
+          yield* createAndReadGap();
           assert.lengthOf(
             (yield* arrivalRows).filter((row) => row.class === "gap"),
             1,
@@ -3912,6 +3984,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
               searches.length = 0;
 
               // Rebuild the scheduler and feed with the persisted cursor and gap, no in-memory work.
+              yield* yield* gapTick();
               yield* yield* arrivalTick();
               assert.deepStrictEqual(yield* caughtIds, [copy.id, known.id]);
               assert.deepStrictEqual(yield* billLedger, [
@@ -3923,7 +3996,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
               assert.deepStrictEqual(yield* expenses, paid);
               assert.lengthOf(searches, 1);
 
-              yield* yield* arrivalTick();
+              yield* yield* gapTick();
               assert.lengthOf(searches, 1);
               assert.deepStrictEqual(
                 (yield* arrivalRows).filter((row) => row.class === "gap"),
@@ -3961,14 +4034,14 @@ describe("Kin mail end to end, on a fake mailbox", () => {
                     ? sql`removed_at = ${NOW}`
                     : sql`state = 'needs_sign_in'`;
               yield* sql`UPDATE kin_connections SET ${hold} WHERE connection_id = ${box}`;
-              yield* yield* arrivalTick();
+              yield* yield* gapTick();
               assert.deepStrictEqual(searches, []);
               assert.deepStrictEqual(yield* caughtIds, []);
 
               if (state !== "removed") {
                 yield* sql`UPDATE kin_connections SET paused_at = NULL, state = 'active'
                   WHERE connection_id = ${box}`;
-                yield* yield* arrivalTick();
+                yield* yield* gapTick();
                 assert.deepStrictEqual(yield* caughtIds, [mail.id]);
                 assert.lengthOf(searches, 1);
               }
@@ -3994,19 +4067,20 @@ describe("Kin mail end to end, on a fake mailbox", () => {
             const mail = Array.from({ length: 76 }, (_, index) =>
               fake.deliver({ ...pdfMail, to, at: NOW + 76 - index, authResults: billAuth(to) }),
             );
-            yield* yield* arrivalTick();
+            yield* createAndReadGap();
             assert.deepStrictEqual(
               yield* caughtIds,
               mail.slice(0, 75).map(({ id }) => id),
             );
             assert.deepStrictEqual(later, [false]);
-            yield* yield* arrivalTick();
+            yield* TestClock.adjust("1 minute");
+            yield* yield* gapTick();
             assert.deepStrictEqual(
               yield* caughtIds,
               mail.map(({ id }) => id),
             );
             assert.deepStrictEqual(later, [false, true]);
-            yield* yield* arrivalTick();
+            yield* yield* gapTick();
             assert.deepStrictEqual(later, [false, true]);
           }),
         {
@@ -4037,31 +4111,31 @@ describe("Kin mail end to end, on a fake mailbox", () => {
                   authResults: billAuth(to),
                 }),
               );
-              yield* yield* arrivalTick();
+              yield* createAndReadGap();
               yield* TestClock.adjust("1 minute");
-              yield* yield* arrivalTick();
+              yield* yield* gapTick();
               assert.deepStrictEqual(later, [false, true]);
               yield* TestClock.adjust("1 minute");
-              yield* yield* arrivalTick();
+              yield* yield* gapTick();
               assert.deepStrictEqual(later, [false, true], "the next minute is too soon");
               yield* TestClock.adjust("1 minute");
-              yield* yield* arrivalTick();
+              yield* yield* gapTick();
               assert.deepStrictEqual(later, [false, true, false], "restart without the token");
               assert.deepStrictEqual(
                 yield* caughtIds,
                 mail.slice(0, 75).map(({ id }) => id),
               );
               yield* TestClock.adjust("1 minute");
-              yield* yield* arrivalTick();
+              yield* yield* gapTick();
               assert.deepStrictEqual(later, [false, true, false, true]);
               yield* TestClock.adjust("3 minutes");
-              yield* yield* arrivalTick();
+              yield* yield* gapTick();
               assert.lengthOf(later, 4, "re-listing page one did not reset the backoff");
               reject = false;
               yield* TestClock.adjust("1 minute");
-              yield* yield* arrivalTick();
+              yield* yield* gapTick();
               yield* TestClock.adjust("1 minute");
-              yield* yield* arrivalTick();
+              yield* yield* gapTick();
               assert.deepStrictEqual(later, [false, true, false, true, false, true]);
               assert.deepStrictEqual(
                 yield* caughtIds,
@@ -4091,7 +4165,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
             yield* readMail(box);
             yield* TestClock.adjust("8 days");
             yield* readMail(box);
-            const running = yield* Effect.forkChild(yield* arrivalTick());
+            const running = yield* Effect.forkChild(yield* gapTick());
             yield* Effect.raceFirst(
               Effect.promise(() => entered.promise),
               Fiber.join(running),
@@ -4100,10 +4174,10 @@ describe("Kin mail end to end, on a fake mailbox", () => {
             yield* Fiber.join(running);
             release.resolve();
             yield* TestClock.adjust("1 minute");
-            yield* yield* arrivalTick();
+            yield* yield* gapTick();
             assert.strictEqual(calls, 1);
             yield* TestClock.adjust("1 minute");
-            yield* yield* arrivalTick();
+            yield* yield* gapTick();
             assert.strictEqual(calls, 2);
           }),
         {
@@ -4131,13 +4205,13 @@ describe("Kin mail end to end, on a fake mailbox", () => {
               FROM kin_arrivals WHERE class = 'gap'`;
             yield* TestClock.adjust("14 days");
             assert.isNumber((yield* retry)[0]?.retry);
-            yield* yield* arrivalTick();
+            yield* yield* gapTick();
             assert.isNumber((yield* retry)[0]?.retry, "the deadline is strictly greater");
             yield* TestClock.adjust("1 minute");
-            yield* yield* arrivalTick();
+            yield* yield* gapTick();
             assert.deepStrictEqual(yield* retry, [{ retry: null }]);
             yield* sql`UPDATE kin_connections SET paused_at = NULL WHERE connection_id = ${box}`;
-            yield* yield* arrivalTick();
+            yield* yield* gapTick();
             assert.deepStrictEqual(searches, []);
           }),
         {
@@ -4202,7 +4276,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           deliver(end + 1);
           yield* readMail(box);
           yield* TestClock.adjust("1 day");
-          yield* yield* arrivalTick();
+          yield* yield* gapTick();
           assert.deepStrictEqual(yield* caughtIds, [last.id, first.id]);
           assert.deepStrictEqual(
             yield* sql`SELECT json_extract(refs_json, '$.unreadBefore') AS cutoff
@@ -4239,7 +4313,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
               yield* readMail(box);
               yield* sql`CREATE TEMP TRIGGER stop_gap_page BEFORE UPDATE OF retry_at ON kin_arrivals
               WHEN OLD.class = 'gap' BEGIN SELECT RAISE(ABORT, 'interrupted page'); END`;
-              yield* yield* arrivalTick();
+              yield* yield* gapTick();
               const alertRows = sql`SELECT outcome, record_id AS id FROM kin_bank_alerts`;
               const filed = yield* alertRows;
               assert.lengthOf(filed, 1);
@@ -4247,10 +4321,10 @@ describe("Kin mail end to end, on a fake mailbox", () => {
               assert.lengthOf(searches, 1);
 
               yield* sql`DROP TRIGGER stop_gap_page`;
-              yield* yield* arrivalTick();
+              yield* yield* gapTick();
               assert.deepStrictEqual(yield* alertRows, filed);
               assert.lengthOf(searches, 2);
-              yield* yield* arrivalTick();
+              yield* yield* gapTick();
               assert.lengthOf(searches, 2);
               assert.deepStrictEqual(fake.sent(), []);
             }),
