@@ -3580,7 +3580,7 @@ const make = Effect.gen(function* () {
             writer,
             {
               originKey: `leftover:${row.recordId}:${rev}`,
-              title: left.split("\n")[0]!.slice(0, LEFTOVER_TITLE),
+              title: cutText(left.split("\n")[0]!, LEFTOVER_TITLE, { mark: "" }),
               ...(left.length > LEFTOVER_TITLE || left.includes("\n") ? { notes: left } : {}),
               owner: before.owner,
               partyId: row.partyId,
