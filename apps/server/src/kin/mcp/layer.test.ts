@@ -2109,6 +2109,29 @@ it.effect.each([true, false])(
           }
         }
         yield* sql`UPDATE kin_leads SET domain = 'engineering' WHERE agent_id = ${agentId}`;
+        yield* sql`UPDATE kin_leads SET domain = 'finance' WHERE agent_id = ${agentId}`;
+        for (const issuedTo of [workerIssued, yield* issueFor("nested-thread")]) {
+          const token = issuedTo.config.authorizationHeader;
+          const helper = yield* open("/mcp", token);
+          assert.notInclude(yield* helper.list, "t3_project_delete");
+          assert.include(yield* helper.list, "delegate_task");
+          const helperProxy = yield* open("/mcp", token, {
+            "t3-tool-exposure": "deferred-proxy",
+          });
+          assert.notInclude(
+            yield* helperProxy.call(TOOL_SEARCH, { query: "t3_project_delete" }),
+            '"t3_project_delete"',
+          );
+          const name = "t3_project_delete";
+          const args = { projectId: "invented-project" };
+          const refusal = yield* helperProxy.call(name, args);
+          assert.include(refusal, WORKER_REFUSAL);
+          assert.strictEqual(
+            yield* helperProxy.call(TOOL_CALL, { name, arguments: args }),
+            refusal,
+          );
+        }
+        yield* sql`UPDATE kin_leads SET domain = 'engineering' WHERE agent_id = ${agentId}`;
         // Its own tasks count against the owner's daily limit, as the lead's do.
         const budget = Context.get(kin.services.value, KinBudget);
         yield* budget.set([person], {

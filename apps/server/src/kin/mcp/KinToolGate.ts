@@ -1,4 +1,4 @@
-import { LEAD_T3_TOOLS } from "../lead/t3Tools.ts";
+import { isEngineeringDomain, LEAD_T3_TOOLS } from "../lead/t3Tools.ts";
 import { BILL_TO_FIELDS } from "../work/billTo.ts";
 import { KIN_OWNER_LEVEL, viewerOfPeople } from "../work/teamView.ts";
 import * as Context from "effect/Context";
@@ -38,7 +38,7 @@ import { BILLS_REFUSAL, billToolAllowed } from "../lead/billsOnly.ts";
 import { APPROVED_REFUSAL, approvedRefusal, approvedToolAllowed } from "../lead/approvedDraft.ts";
 import { TURN_EVENT_TOOLS, TURN_ONLY_EVENT_TOOLS } from "../lead/eventIds.ts";
 import { KinBudget } from "../lead/KinBudget.ts";
-import { delegatedTurn, workerMayReach } from "../lead/AgentSession.ts";
+import { delegatedTurn, workerToolScope } from "../lead/AgentSession.ts";
 import { helperModelRefusal, isDevServer, kinHelperProviders } from "../lead/leadModels.ts";
 import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
@@ -467,37 +467,49 @@ const kinChecks = [
  */
 export const workerPolicy = (services: Context.Context<Services>, host: HelperModelHost) => {
   const sql = Context.get(services, SqlClient.SqlClient);
-  // Per token: a thread's lineage is written before its session's token is issued.
-  const known = new WeakMap<object, boolean>();
+  // The HTTP scope is fresh per request. Only discovery reuses this answer.
+  const rosters = new WeakMap<object, "ordinary" | "engineering" | "helper">();
   const lineage = (thread: McpThreadCaller | undefined) =>
     thread === undefined
       ? Effect.succeed({ lineage: "ordinary", delegated: false, turn: undefined } as const)
       : delegatedTurn(thread.threadId).pipe(Effect.provideService(SqlClient.SqlClient, sql));
   const caller = Effect.map(Effect.serviceOption(McpInvocationContext), Option.getOrUndefined);
-  const isWorker = Effect.gen(function* () {
+  const asking = Effect.flatMap(caller, (scope) => lineage(scope?.thread));
+  const engineering = Effect.fn("KinToolGate.workerEngineeringSeat")(
+    function* (turn: Parameters<Check>[0] | undefined) {
+      if (turn === undefined) return false;
+      const [lead] = yield* sql<{ domain: string }>`SELECT l.domain FROM kin_leads l
+      JOIN kin_agents a ON a.org_id = l.org_id AND a.agent_id = l.agent_id AND a.retired_at IS NULL
+      WHERE l.org_id = ${turn.orgId} AND l.agent_id = ${turn.agentId}`;
+      return lead !== undefined && isEngineeringDomain(lead.domain);
+    },
+    Effect.orElseSucceed(() => false),
+  );
+  const roster = Effect.gen(function* () {
     const scope = yield* caller;
-    const cached = scope === undefined ? undefined : known.get(scope);
+    const cached = scope === undefined ? undefined : rosters.get(scope);
     if (cached !== undefined) return cached;
-    const found = yield* lineage(scope?.thread);
-    // A lookup that failed may succeed next time.
-    if (scope !== undefined && found.lineage !== "unresolved") known.set(scope, found.delegated);
-    return found.delegated;
+    const { delegated, turn } = yield* lineage(scope?.thread);
+    const seat = !delegated ? "ordinary" : (yield* engineering(turn)) ? "engineering" : "helper";
+    if (scope !== undefined) rosters.set(scope, seat);
+    return seat;
   });
   return {
-    visible: (name: string) =>
-      name === TOOL_CALL || workerMayReach(name)
-        ? Effect.succeed(true)
-        : Effect.map(isWorker, (worker) => !worker),
+    visible: (name: string) => {
+      const reach = workerToolScope(name);
+      if (name === TOOL_CALL || reach === "any") return Effect.succeed(true);
+      return Effect.map(roster, (seat) => seat === "ordinary" || seat === reach);
+    },
     offered: (
       settings: Parameters<typeof kinHelperProviders>[0],
       providers: Parameters<typeof kinHelperProviders>[1],
     ) =>
-      Effect.map(isWorker, (worker) =>
-        worker ? kinHelperProviders(settings, providers) : providers,
+      Effect.map(asking, ({ delegated }) =>
+        delegated ? kinHelperProviders(settings, providers) : providers,
       ),
     refusal: Effect.fn("KinToolGate.workerRefusal")(
       function* (name: string, input: unknown) {
-        const { delegated, turn } = yield* lineage((yield* caller)?.thread);
+        const { delegated, turn } = yield* asking;
         if (!delegated) return undefined;
         let tool = name;
         let args = input;
@@ -514,7 +526,8 @@ export const workerPolicy = (services: Context.Context<Services>, host: HelperMo
             return WORKER_REFUSAL;
           args ??= {};
         }
-        if (!workerMayReach(tool)) return WORKER_REFUSAL;
+        const reach = workerToolScope(tool);
+        if (reach === "none") return WORKER_REFUSAL;
         if (yield* namesOtherMachine(args)) return REMOTE_REFUSAL;
         if (turn === undefined) return SHARED_REFUSAL;
         const triage = yield* triageRefusal(turn, tool).pipe(Effect.provideContext(services));
@@ -522,6 +535,7 @@ export const workerPolicy = (services: Context.Context<Services>, host: HelperMo
         for (const [check, refusal] of kinChecks)
           if (!(yield* check(turn, tool, args).pipe(Effect.provideContext(services))))
             return refusal;
+        if (reach === "engineering" && !(yield* engineering(turn))) return WORKER_REFUSAL;
         return yield* helperModelRefused(tool, args, host);
       },
       Effect.catchCause((cause) =>

@@ -91,7 +91,9 @@ export const layerPolicy = (policy: {
   Layer.succeed(McpToolPolicy, {
     visible: policy.visible,
     layer: Layer.mergeAll(
-      toolVisibility(policy.visible),
+      toolVisibility((name, method) =>
+        method === "tools/call" ? Effect.succeed(true) : policy.visible(name),
+      ),
       providersOffered(policy.offered),
       toolCallRefusal(Effect.succeed(policy.refusal)),
     ),
