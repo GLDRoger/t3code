@@ -117,6 +117,35 @@ export function makeKinMoneyHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinMoneyU
   const { kinClient, kinReads, registry, runtime, useAtomCommand, kinHostConnected, newId } = app;
   const { useNowMinuteMs, useKinOpenChat, useKinMoneyLive, kinWorkLiveAtom, kinWorkChoicesAtom } =
     uses;
+  /**
+   * Keep or decline money an agent suggested, with the same Keep and Not needed a suggested task
+   * has. The host refuses anyone below a co-owner; `allowed` hides the taps where it would.
+   */
+  function useKinKeepSuggestion(target: KinScreenTarget, onChanged: () => void) {
+    const { environmentId, orgId } = target;
+    const allowed = useAtomValue(kinClient.workConfirm.permissionAtom(environmentId));
+    const confirm = useAtomCommand(kinClient.workConfirm, { reportFailure: false });
+    const decline = useAtomCommand(kinClient.workDecline, { reportFailure: false });
+    const [busy, setBusy] = useState(false);
+    const [problem, setProblem] = useState<{ key: KinRecordKey; text: string } | null>(null);
+    const act = async (
+      row: { readonly key: KinRecordKey; readonly rev: number },
+      keep: boolean,
+    ) => {
+      setBusy(true);
+      setProblem(null);
+      const input = { orgId, key: row.key, rev: row.rev };
+      const sent = await kinListSend({
+        online: () => kinHostConnected(environmentId),
+        send: () => (keep ? confirm : decline)({ environmentId, input }),
+      });
+      setBusy(false);
+      if (sent.ok) onChanged();
+      else setProblem({ key: row.key, text: sent.problem });
+    };
+    return { allowed, busy, problem, act };
+  }
+
   /** Every list there is, as its definition. `enabled` is off for a viewer the host would refuse. */
   function useKinLists(
     target: KinScreenTarget,
@@ -745,6 +774,7 @@ export function makeKinMoneyHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinMoneyU
   }
 
   return {
+    useKinKeepSuggestion,
     useKinLists,
     useKinMoneySummary,
     useKinListContext,
