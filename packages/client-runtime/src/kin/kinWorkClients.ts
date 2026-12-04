@@ -6,6 +6,7 @@ import {
   KIN_CAMPAIGN_SOURCE,
   KIN_TEXT_LOCALE,
   kinOwnerLevel,
+  kinEmailOk,
   formatKinWhen,
 } from "@t3tools/contracts";
 import type {
@@ -917,12 +918,10 @@ export interface KinContactView {
   readonly accessibilityLabel: string;
 }
 
-/** The bar a contact's email must clear before a row offers to mail it; forms check the same. */
-export const kinContactEmailOk = (email: string) => /^[^\s@]+@[^\s@]+$/.test(email);
 /** Anything with a digit can be dialled: short internal lines and extensions included. */
 export const kinContactPhoneOk = (phone: string) => /\d/.test(phone);
 
-const emailHref = (email: string) => (kinContactEmailOk(email) ? `mailto:${email}` : null);
+const emailHref = (email: string) => (kinEmailOk(email) ? `mailto:${email}` : null);
 const phoneHref = (phone: string) => {
   const [line = "", extension] = phone.split(/\s*(?:ext\.?|x|#)\s*/i);
   const number = line.replace(/[^\d+]/g, "");

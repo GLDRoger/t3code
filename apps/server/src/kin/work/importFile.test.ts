@@ -438,6 +438,76 @@ describe("bringing a file in", () => {
       }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("imports dotless and punctuated addresses while reporting a refused address", () =>
+    Effect.gen(function* () {
+      yield* seed;
+      const input = {
+        orgId,
+        file: fileOf(
+          "Company,Contact name,E-mail\nTidewater Freight,Rhea, rhea@team ;rhea(ops)@team.example;rhea:ops@team.example;rhea at team\n",
+        ),
+        mapping: { columns: ["client.name", "contact.name", "contact.email"] as const },
+      };
+      const checked = yield* ImportFile.check([rhea], input);
+      assert.deepStrictEqual(checked.leftOut, [
+        {
+          line: 2,
+          reason:
+            "rhea at team isn't an email address, so it stays out; the rest of the row comes in.",
+        },
+      ]);
+      const applied = yield* ImportFile.apply([rhea], { ...input, batch: checked.batch });
+      assert.strictEqual(applied.added.contacts, 1);
+      assert.deepStrictEqual(applied.leftOut, checked.leftOut);
+      const sql = yield* SqlClient.SqlClient;
+      const [contact] = yield* sql<{ fields: string }>`SELECT fields_json AS fields FROM kin_records
+        WHERE org_id = ${orgId} AND register_id = 'contacts' AND title = 'Rhea'`;
+      assert.deepStrictEqual(JSON.parse(contact!.fields), {
+        email: "rhea@team",
+        emails: ["rhea@team", "rhea(ops)@team.example", "rhea:ops@team.example"],
+      });
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect.each([
+    { stored: "zoya@team", incoming: "meera@team", match: false },
+    { stored: "arjun@gmail", incoming: "ravi@gmail", match: false },
+    { stored: "zoya@team", incoming: "zoya@team", match: true },
+  ])(
+    "checks unnamed CSV rows with dotless emails ($incoming, stored $stored)",
+    ({ stored, incoming, match }) =>
+      Effect.gen(function* () {
+        const { kestrel } = yield* seed;
+        yield* Clients.createContact([rhea], {
+          orgId,
+          party: kestrel,
+          name: "Contact at Invented Kestrel Freight",
+          email: stored,
+          clientRequestId: stored,
+        });
+        const checked = yield* ImportFile.check([rhea], {
+          orgId,
+          file: fileOf(`Company,Contact name,E-mail\n,Contact,${incoming}\n`),
+          mapping: { columns: ["client.name", "contact.name", "contact.email"] },
+        });
+        assert.deepStrictEqual(
+          checked.matches.map(({ key, by }) => [key, by]),
+          match ? [[kestrel, "email"]] : [],
+        );
+        assert.deepStrictEqual(
+          checked.leftOut,
+          match
+            ? []
+            : [
+                {
+                  line: 2,
+                  reason: "This row names no client, and no client Avalon Flow has uses its email.",
+                },
+              ],
+        );
+      }).pipe(Effect.provide(layer)),
+  );
+
   it.effect(
     "imports as checked: in-file duplicates collapse, several emails and phones, deals through Deals, and a rerun changes nothing",
     () =>
