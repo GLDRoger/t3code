@@ -1,4 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
+import { KIN_OFFLINE_PAGE } from "@t3tools/client-runtime/kin/kinAnswers";
+import { kinHostLink, type KinHost } from "@t3tools/client-runtime/kin/kinHost";
 import {
   KIN_SETTINGS_MOVED,
   KIN_SETTINGS_PAGE_TITLES,
@@ -50,6 +52,7 @@ import {
 import { isChatOnlySession } from "./kinChatOnlySession";
 import { cn } from "../lib/utils";
 import { KinCheckInsPage } from "./KinCheckIns";
+import { KinConnectServer } from "./KinConnectServer";
 import { kinClient } from "./kinClient";
 import { KinSettingsNotifications } from "./KinNotifications";
 import { kinNewLeadTarget } from "./KinNewLeadButton";
@@ -57,11 +60,11 @@ import { kinSettingsShown } from "./kinNoCode";
 import { KinRecommendationsSettings } from "./KinRecommendations";
 import {
   closeKinSettings,
+  kinMovedSettingsSearch,
   kinSettingsSectionIn,
   openKinSettings,
   useKinSettingLanding,
 } from "./kinSettingsAddress";
-import { kinSettingsPageHolding } from "./kinSettingsSearch";
 import { KinTeamView } from "./KinTeamView";
 import { kinHostKeptTarget, useKinHost } from "./useKinHost";
 import { useKinSectionOn } from "./useKinShell";
@@ -74,6 +77,12 @@ import { KinDealsPage } from "./settings/KinDealsPage";
 import { KinSectionsPage } from "./settings/KinSectionsPage";
 import { KinHostPage } from "./settings/KinHostPage";
 import { KinMemoryPage } from "./settings/KinMemoryPage";
+import {
+  KinSettingsEmpty,
+  KinSettingsLoading,
+  KinSettingsPage as KinSettingsLayout,
+  KinSettingsSection,
+} from "./settings/KinSettingsLayout";
 import { KinRulesPage } from "./settings/KinRulesPage";
 import { KinProfilePage } from "./settings/KinProfilePage";
 import { KinWatchLogPage } from "./settings/KinWatchLogPage";
@@ -156,23 +165,19 @@ export function KinSettingsButton() {
 }
 
 /**
- * An old address of a page that moved into Kin's Settings (the app's Company details, Check-ins,
- * and Connections): opens Settings on it once Kin's host is known.
+ * An old settings address opens the current Settings page once the host has named a company.
  */
 export function KinSettingsMoved(props: {
   readonly page: KinSettingsPage;
-  readonly fallback: React.ReactNode;
+  readonly fallback?: React.ReactNode;
 }) {
-  const target = kinNewLeadTarget(useKinHost());
+  const host = useKinHost();
   const hash = useLocation({ select: (location) => location.hash.replace(/^#/, "") });
   // As the address named it on arrival; the redirect itself takes the hash away.
   const [found] = useState(hash);
-  if (target === null) return props.fallback;
-  // The hash is the setting a settings search found, so Settings opens at it.
-  const settings = kinSettingsPageHolding(props.page, found);
-  return (
-    <Navigate to="/kin" search={found === "" ? { settings } : { settings, at: found }} replace />
-  );
+  const search = kinMovedSettingsSearch(host, props.page, found);
+  if (search !== null) return <Navigate to="/kin" search={search} replace />;
+  return props.fallback === undefined ? <KinSettingsHostUnavailable host={host} /> : props.fallback;
 }
 
 // A still ring, not the focus outline, so a click marks the row as Enter does; no motion.
@@ -186,9 +191,45 @@ const KIN_FOUND_MARK =
  */
 export function KinSettingsModalHost() {
   const section = useLocation({ select: (location) => kinSettingsSectionIn(location.searchStr) });
-  const target = kinHostKeptTarget(useKinHost());
-  if (section === null || target === null) return null;
-  return <KinSettingsModal target={target} section={section} />;
+  const router = useRouter();
+  const host = useKinHost();
+  const target = kinHostKeptTarget(host);
+  if (section === null) return null;
+  if (target !== null) return <KinSettingsModal target={target} section={section} />;
+  return (
+    <AppRouteModal label={KIN_SETTINGS_TITLE} onClose={() => closeKinSettings(router.history)}>
+      <header className="flex h-12 shrink-0 items-center justify-between border-b ps-5 pe-2">
+        <h1 className="text-sm font-medium">{KIN_SETTINGS_TITLE}</h1>
+        <AppRouteModalClose />
+      </header>
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <KinSettingsHostUnavailable host={host} />
+      </div>
+    </AppRouteModal>
+  );
+}
+
+function KinSettingsHostUnavailable({ host }: { readonly host: KinHost }) {
+  const link = kinHostLink(host);
+  const waiting =
+    link === "connecting" ||
+    (link === "connected" && host._tag === "host" && host.probe._tag === "pending");
+  const offline = link === "offline" && host._tag === "host";
+  return (
+    <KinSettingsLayout>
+      {waiting ? (
+        <KinSettingsSection>
+          <KinSettingsLoading />
+        </KinSettingsSection>
+      ) : offline ? (
+        <KinSettingsSection title={KIN_OFFLINE_PAGE.title}>
+          <KinSettingsEmpty>{KIN_OFFLINE_PAGE.detail}</KinSettingsEmpty>
+        </KinSettingsSection>
+      ) : (
+        <KinConnectServer />
+      )}
+    </KinSettingsLayout>
+  );
 }
 
 /**

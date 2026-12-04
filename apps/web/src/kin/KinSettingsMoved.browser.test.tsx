@@ -2,9 +2,15 @@ import type { KinSettingsPage } from "@t3tools/client-runtime/kin/kinNavigation"
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
-vi.mock(import("./KinNewLeadButton"), async (importOriginal) => ({
+vi.mock(import("./useKinHost"), async (importOriginal) => ({
   ...(await importOriginal()),
-  kinNewLeadTarget: () => ({ environmentId: "env-1", orgId: "org-1", lead: null }) as never,
+  useKinHost: () =>
+    ({
+      _tag: "host",
+      environmentId: "env-1",
+      connected: true,
+      probe: { _tag: "ready", orgs: { me: [{ orgId: "org-1", personId: "owner" }] } },
+    }) as never,
 }));
 
 import { render } from "../../test/render";
