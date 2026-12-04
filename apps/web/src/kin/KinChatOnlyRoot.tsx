@@ -2,23 +2,20 @@ import { Outlet, redirect } from "@tanstack/react-router";
 
 import { AppSidebarLayout } from "../components/AppSidebarLayout";
 import { CommandPalette } from "../components/CommandPalette";
-import { enterKinSession, isChatOnlySession } from "./kinChatOnlySession";
+import type { resolveInitialServerAuthGateState } from "../environments/primary";
 import { kinListAt } from "./kinListSwitch";
+import { isKinTeammateGate } from "./kinTeammateGate";
 import { rememberKinTeammate } from "./kinTeammateMark";
 
-type AuthGateState = { readonly status: string };
+export { isKinTeammateGate };
 
-/** The root gate let a teammate's session in. */
-export function kinChatOnlyGate(authGateState: AuthGateState) {
-  return authGateState.status === "authenticated" && isChatOnlySession();
-}
+type AuthGateState = Awaited<ReturnType<typeof resolveInitialServerAuthGateState>>;
 
 /** Marks a teammate's browser and lands its session on Kin's list, any settings page over it. */
 export function routeKinSession(authGateState: AuthGateState, pathname: string) {
-  if (authGateState.status !== "authenticated") return;
-  enterKinSession();
-  rememberKinTeammate(isChatOnlySession());
-  if (isChatOnlySession() && kinListAt(pathname) !== "kin") {
+  if (authGateState.status === "authenticated")
+    rememberKinTeammate(isKinTeammateGate(authGateState));
+  if (isKinTeammateGate(authGateState) && kinListAt(pathname) !== "kin") {
     throw redirect({
       to: "/kin",
       search: pathname.startsWith("/settings")

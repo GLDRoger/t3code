@@ -23,7 +23,7 @@ import { PrimaryEnvironmentHttpClient } from "./httpClient";
 import { runPrimaryHttp } from "../../lib/runtime";
 import { msg } from "gt-react";
 import { m } from "../../i18n/messages";
-import { noteKinBootstrapSession } from "../../kin/kinChatOnlySession";
+import { isKinTeammateSession, kinTeammateGate } from "../../kin/kinTeammateGate";
 
 const PrimaryEnvironmentRequestOperation = Schema.Literals([
   "fetch-session-state",
@@ -35,6 +35,7 @@ const PrimaryEnvironmentRequestOperation = Schema.Literals([
   "list-client-sessions",
   "revoke-client-session",
   "revoke-other-client-sessions",
+  "sign-out",
 ]);
 type PrimaryEnvironmentRequestOperation = typeof PrimaryEnvironmentRequestOperation.Type;
 
@@ -143,6 +144,8 @@ type ServerAuthGateState =
 
 let bootstrapPromise: Promise<ServerAuthGateState> | null = null;
 let resolvedAuthenticatedGateState: ServerAuthGateState | null = null;
+export const currentServerAuthGateState = () => resolvedAuthenticatedGateState;
+export const forgetServerAuthGateState = () => void (resolvedAuthenticatedGateState = null);
 let explicitPairingRequested = false;
 const AUTH_SESSION_ESTABLISH_TIMEOUT_MS = 2_000;
 const AUTH_SESSION_ESTABLISH_STEP_MS = 100;
@@ -316,8 +319,8 @@ function isTransportError(error: unknown): boolean {
 
 async function bootstrapServerAuth(urlCredential: string | null): Promise<ServerAuthGateState> {
   const currentSession = await fetchSessionState();
-  noteKinBootstrapSession(currentSession, urlCredential);
   if (currentSession.authenticated && !urlCredential) {
+    if (isKinTeammateSession(currentSession)) return kinTeammateGate();
     return { status: "authenticated" };
   }
 

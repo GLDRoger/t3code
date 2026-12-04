@@ -3,7 +3,6 @@ import {
   type AuthEnvironmentScope,
   type AuthSessionState,
 } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -12,8 +11,9 @@ import {
   __resetServerAuthBootstrapForTests,
   resolveInitialServerAuthGateState,
 } from "../environments/primary";
-import { __setPrimaryHttpRunnerForTests } from "../lib/runtime";
-import { enterKinSession, isChatOnlySession, signOutThisBrowser } from "./kinChatOnlySession";
+import { PrimaryEnvironmentRequestError } from "../environments/primary/auth";
+import { isChatOnlySession, signOutThisBrowser } from "./kinChatOnlySession";
+import { isKinTeammateGate } from "./kinTeammateGate";
 
 const AUTH = {
   policy: "loopback-browser",
@@ -33,89 +33,88 @@ let session: AuthSessionState = { authenticated: false, auth: AUTH };
 const disposers: Array<() => Promise<void>> = [];
 const serveSession = async (
   extra: Omit<Parameters<typeof installEnvironmentHttpTest>[0], "session"> = {},
-) =>
-  disposers.push(
-    (await installEnvironmentHttpTest({ ...extra, session: () => Effect.succeed(session) }))
-      .dispose,
-  );
+) => {
+  const server = await installEnvironmentHttpTest({
+    ...extra,
+    session: () => Effect.succeed(session),
+  });
+  disposers.push(server.dispose);
+  return server;
+};
 
-beforeEach(async () => {
+beforeEach(() => {
   vi.stubGlobal("window", { location: new URL("http://localhost/kin") });
-  await serveSession();
 });
 
 afterEach(async () => {
   for (const dispose of disposers.splice(0)) await dispose();
   __resetServerAuthBootstrapForTests();
-  __setPrimaryHttpRunnerForTests();
   vi.unstubAllGlobals();
 });
 
-describe("a chat-only session", () => {
-  it("is a teammate's: Kin chat and none of the coding app", async () => {
-    session = signedIn(["kin:chat"]);
-    expect(isChatOnlySession()).toBe(false);
-    await expect(resolveInitialServerAuthGateState()).resolves.toMatchObject({
-      status: "authenticated",
-    });
-    enterKinSession();
-    expect(isChatOnlySession()).toBe(true);
-  });
-
-  it("is never an owner's", async () => {
-    session = signedIn(AuthStandardClientScopes);
-    await expect(resolveInitialServerAuthGateState()).resolves.toMatchObject({
-      status: "authenticated",
-    });
-    enterKinSession();
-    expect(isChatOnlySession()).toBe(false);
-  });
-
-  it("ends when this browser signs out, and the next load asks the server again", async () => {
-    session = signedIn(["kin:chat"]);
-    await resolveInitialServerAuthGateState();
-    enterKinSession();
-    expect(isChatOnlySession()).toBe(true);
-
-    const signOut = vi.fn(() => Promise.resolve());
-    __setPrimaryHttpRunnerForTests(signOut as never);
-    await signOutThisBrowser();
-    expect(signOut).toHaveBeenCalledTimes(1);
-    expect(isChatOnlySession()).toBe(false);
-
+describe("a teammate's sign-in gate", () => {
+  it("is chat-only for a teammate's session", async () => {
     await serveSession();
+    session = signedIn(["kin:chat"]);
+    await expect(resolveInitialServerAuthGateState()).resolves.toStrictEqual({
+      status: "authenticated",
+      chatOnly: true,
+    });
+    expect(isChatOnlySession()).toBe(true);
+  });
+
+  it("is never chat-only for an owner's session", async () => {
+    await serveSession();
+    session = signedIn(AuthStandardClientScopes);
+    await expect(resolveInitialServerAuthGateState()).resolves.toStrictEqual({
+      status: "authenticated",
+    });
+    expect(isChatOnlySession()).toBe(false);
+  });
+
+  it("stays chat-only on the route that holds it after this browser signs out", async () => {
+    const server = await serveSession({ signOut: () => Effect.succeed({ revoked: true }) });
+    session = signedIn(["kin:chat"]);
+    const routeGate = await resolveInitialServerAuthGateState();
+
+    await signOutThisBrowser();
+    expect(server.calls.signOut).toBe(1);
+    expect(isChatOnlySession()).toBe(false);
+    expect(routeGate).toStrictEqual({ status: "authenticated", chatOnly: true });
+
     session = { authenticated: false, auth: AUTH };
     await expect(resolveInitialServerAuthGateState()).resolves.toMatchObject({
       status: "requires-auth",
     });
-    expect(isChatOnlySession()).toBe(false);
+    expect(server.calls.session).toBe(2);
   });
 
-  it("holds until the root route takes a sign-in a pairing link makes in the same tab", async () => {
+  it("changes nothing when the server refuses to sign this browser out", async () => {
+    const server = await serveSession();
     session = signedIn(["kin:chat"]);
-    await resolveInitialServerAuthGateState();
-    enterKinSession();
+    const routeGate = await resolveInitialServerAuthGateState();
 
-    session = signedIn(AuthStandardClientScopes);
-    await serveSession({
-      browserSession: () =>
-        Effect.succeed({
-          authenticated: true,
-          scopes: [],
-          sessionMethod: "browser-session-cookie",
-          expiresAt: DateTime.makeUnsafe("2026-05-01T00:00:00.000Z"),
-        }),
-    });
-    vi.stubGlobal("window", {
-      location: new URL("http://localhost/kin#token=owner-link"),
-      history: { state: null, replaceState: () => {} },
-    });
-    vi.stubGlobal("document", { title: "T3 Code" });
-    await expect(resolveInitialServerAuthGateState()).resolves.toMatchObject({
-      status: "authenticated",
-    });
+    const failure = await signOutThisBrowser().then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(failure).toBeInstanceOf(PrimaryEnvironmentRequestError);
+    expect(failure).toMatchObject({ operation: "sign-out" });
     expect(isChatOnlySession()).toBe(true);
-    enterKinSession();
-    expect(isChatOnlySession()).toBe(false);
+    await expect(resolveInitialServerAuthGateState()).resolves.toBe(routeGate);
+    expect(server.calls.session).toBe(1);
+  });
+});
+
+describe("isKinTeammateGate", () => {
+  it("reads the teammate mark on a gate and nothing else", async () => {
+    await serveSession();
+    session = signedIn(["kin:chat"]);
+    expect(isKinTeammateGate(await resolveInitialServerAuthGateState())).toBe(true);
+    __resetServerAuthBootstrapForTests();
+    session = signedIn(AuthStandardClientScopes);
+    expect(isKinTeammateGate(await resolveInitialServerAuthGateState())).toBe(false);
+    expect(isKinTeammateGate({ status: "requires-auth", auth: AUTH })).toBe(false);
+    expect(isKinTeammateGate(null)).toBe(false);
   });
 });
