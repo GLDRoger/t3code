@@ -6239,7 +6239,10 @@ it.effect("the Work RPC and MCP tools share the contact email save rule", () =>
       }),
     );
     const email = "rhea;ops@team.example";
-    const problem = { reason: "invalid_state", message: "Enter an email like name@example.com." };
+    const problem = {
+      reason: "invalid_state",
+      message: "Enter an email like name@example.com.",
+    } as const;
     assert.include(
       yield* Effect.flip(
         rpc["kin.work.createContact"]({
