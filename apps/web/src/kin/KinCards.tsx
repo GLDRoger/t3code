@@ -70,6 +70,7 @@ import {
   type KinSendEditing,
 } from "@t3tools/client-runtime/kin/kinChoicePresentation";
 import {
+  kinHasAskBlocks,
   kinAskEnded,
   kinAskTapInput,
   kinAskWidgetView,
@@ -241,10 +242,6 @@ export function useKinModelName(environmentId: EnvironmentId) {
   return (model: string) => kinListedModelName(model, providers);
 }
 
-// Only a card that carries blocks is decoded again as an ask; every other card draws as before.
-const hasAskBlocks = (widget: KinWidget | undefined): widget is KinWidget =>
-  typeof widget?.state === "object" && widget.state !== null && "blocks" in widget.state;
-
 /**
  * The card for a message's widget, drawn from the shared presentation. Never renders HTML of
  * its own: a visual's page stays in a sealed frame (`KinVisual`).
@@ -282,7 +279,7 @@ export const KinCard = memo(function KinCard(props: {
       return (
         <KinChoiceCard
           choice={view.choice}
-          ask={hasAskBlocks(props.widget) ? kinAskWidgetView(props.widget, askViewer) : null}
+          ask={kinHasAskBlocks(props.widget) ? kinAskWidgetView(props.widget, askViewer) : null}
           environmentId={props.environmentId}
           viewerPersonId={props.viewerPersonId}
           ownerLevel={ownerLevel}
