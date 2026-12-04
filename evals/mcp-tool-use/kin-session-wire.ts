@@ -199,15 +199,13 @@ const fullWakeWithChanges = (full: string, changes: string | undefined) => {
   ].join("\n\n");
 };
 
-export const kinSessionReplay = (
-  testCase: McpToolUseCase,
+const kinSessionReplay = (
+  { testCase, base: { codex, leadingInstructions } }: Sample,
   layout: KinLayout,
-  codex: boolean,
   reminders: ApiMessage["content"],
-  leadingInstructions: string | undefined,
 ) => {
   checkCarry(testCase);
-  if (!sessionLayout(testCase, layout, codex)) return undefined;
+  if (!sessionLayout(testCase, layout, codex !== undefined)) return undefined;
   const { carry, world } = testCase.setup;
   const summary =
     carry?.compactedBefore !== undefined && carry.summary !== undefined
@@ -269,11 +267,36 @@ export const kinSessionReplay = (
   };
 };
 
+type PushMessage = (role: ApiMessage["role"], ...blocks: ReadonlyArray<Block>) => void;
+
+export const replayOpening = (
+  sample: Sample,
+  layout: KinLayout,
+  reminders: ReadonlyArray<Block>,
+  notes: ReadonlyArray<string | undefined>,
+  push: PushMessage,
+) => {
+  const session = kinSessionReplay(sample, layout, reminders);
+  const { leadingInstructions } = sample.base;
+  const compacted = session?.summary !== undefined;
+  const initial = [
+    ...(leadingInstructions === undefined || compacted
+      ? []
+      : [{ ...text(leadingInstructions), cache_control: KIN_SESSION_CACHE }]),
+    ...(session?.reminders ?? reminders),
+    ...notes.flatMap((note) => (note ? [reminder(note)] : [])),
+  ];
+  if (session?.summary !== undefined) push("user", text(session.summary));
+  if (initial.length > 0 || (leadingInstructions === undefined && !compacted))
+    push("user", ...initial);
+  return session;
+};
+
 export const replayKinWakes = (
   { base, testCase }: Sample,
   session: ReturnType<typeof kinSessionReplay>,
   appServer: boolean,
-  push: (role: ApiMessage["role"], ...blocks: ReadonlyArray<Block>) => void,
+  push: PushMessage,
   replayCalls: (calls: ReadonlyArray<Call> | undefined) => void,
 ) => {
   let firstWake = true;

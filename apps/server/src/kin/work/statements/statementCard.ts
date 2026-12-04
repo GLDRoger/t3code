@@ -1,5 +1,3 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous review hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import {
   KIN_STATEMENT_CARD_ROWS,
   type KinStatementReviewCard,
@@ -11,6 +9,7 @@ import {
   kinWhenFormat,
 } from "@t3tools/contracts";
 
+import { sha256Hex as hash } from "../../shortHash.ts";
 import { oneLine } from "../../text.ts";
 import { REFUSAL_WORDS } from "../../refusalWords.ts";
 import { formatMoney } from "../money.ts";
@@ -45,7 +44,6 @@ export type Review = {
   readonly alerts?: AlertCheck;
 };
 
-const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
 const clamp = (text: string, max: number) => {
   const chars = Array.from(oneLine(text));
   return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : chars.join("");

@@ -9,6 +9,31 @@ import type { KinFaceState } from "./kinFaces.ts";
 /** What the face shows: its state, or asleep after a long quiet. */
 export type KinFacePose = KinFaceState | "dozing";
 
+export function kinFaceExpressions<Expression extends { readonly p: object }>(presets: {
+  readonly happy: Expression;
+  readonly idle: Expression;
+  readonly sad: Expression;
+  readonly sleepy: Expression;
+  readonly smug: Expression;
+  readonly surprised: Expression;
+  readonly thinking: Expression;
+  readonly unsure: Expression;
+}): Readonly<Record<KinFacePose, Expression>> {
+  const { happy, idle, sad, sleepy, smug, surprised, thinking, unsure } = presets;
+  return {
+    idle,
+    dozing: sleepy,
+    thinking,
+    reading: { ...idle, p: { ...idle.p, edy: 8, esy: 0.85 } },
+    writing: smug,
+    tool: { ...idle, p: { ...idle.p, esx: 1.2, esy: 0.7, tilt: -6 } },
+    waiting: unsure,
+    failed: sad,
+    done: happy,
+    noticed: surprised,
+  };
+}
+
 /**
  * Gestures and resting poses move a face in fractions of this many boxes, the square a typical
  * pebble fills its box from, so a narrow pebble drawn larger doesn't jump higher than a wide one.

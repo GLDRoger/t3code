@@ -19,6 +19,7 @@ import { episodeNotice } from "../hostBackup.ts";
 import { unitsOf, USUAL_LIMITS, type Usage } from "../lead/KinBudget.ts";
 import { runsFrom } from "../lead/wakeupRuns.ts";
 import { ownerLevelSql } from "../people/KinAccess.ts";
+import { plural } from "../text.ts";
 
 const EVERY_MS = 5 * 60_000;
 const STEPS = [
@@ -36,7 +37,6 @@ export type ReadUsage = (input: {
 
 const unitsValue = (text: string) =>
   Number.parseFloat(text) * (text.endsWith("M") ? 1_000_000 : text.endsWith("k") ? 1_000 : 1);
-const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 const lasted = (ms: number) => {
   const minutes = Math.max(1, Math.round(ms / 60_000));
   if (minutes < 60) return plural(minutes, "minute");
