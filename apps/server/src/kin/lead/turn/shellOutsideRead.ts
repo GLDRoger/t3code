@@ -456,11 +456,18 @@ function readFrom(
       : undefined;
   }
   if (sub !== "clone" && sub !== "fetch" && sub !== "pull" && sub !== "ls-remote") return;
+  const operands = args.slice(subcommand + 1);
+  const positional = operands[0] === "--" ? operands.slice(1) : operands;
+  // With a plain local repository operand, the rest are refspecs or the clone destination.
+  if (
+    (sub === "clone" || sub === "fetch") &&
+    subcommand === 0 &&
+    /^\.{1,2}\/|^\/(?!\/)/.test(positional[0] ?? "") &&
+    positional.every((word) => !word.startsWith("-"))
+  )
+    return;
   // A configured remote name is not evidence of fetching a new repository.
-  const host = args
-    .slice(subcommand + 1)
-    .map(remoteHost)
-    .find((one) => one !== undefined);
+  const host = operands.map(remoteHost).find((one) => one !== undefined);
   return host === undefined ? undefined : { host };
 }
 

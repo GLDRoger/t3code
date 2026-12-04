@@ -1194,6 +1194,8 @@ it.effect(
         [`sh -c 'bash -c "curl https://example.com/a"'`, "example.com"],
 
         ["git -C /work/repo fetch --depth 1 git@example.com:group/repo.git", "example.com"],
+        ["git fetch --multiple ./repo git@example.invalid:repo.git", "example.invalid"],
+        ["git clone https://example.invalid/repo clone:fixture", "example.invalid"],
         ...[
           "api repos/fixture/site/issues/1/comments",
           "api -X PATCH repos/fixture/site/issues/1 -f state=closed",
@@ -1275,6 +1277,8 @@ it.effect(
         "git submodule update",
         "git submodule update -- --remote",
         "git clone ../repo",
+        "git fetch ./repo main:local-main",
+        "git clone ./repo clone:fixture",
         "npm fetch",
         "echo curl",
         "gh auth status",
