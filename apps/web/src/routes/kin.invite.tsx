@@ -1,5 +1,3 @@
-import { KIN_RETRY } from "@t3tools/client-runtime/kin/kinAnswers";
-import { KIN_JOIN_DEVICE_LIMIT_TITLE } from "@t3tools/client-runtime/kin/kinInviteOnboarding";
 import {
   KIN_JOIN_LINK_BROKEN,
   kinJoinOffersApp,
@@ -101,11 +99,13 @@ function KinInviteView() {
   return (
     <StandalonePage>
       {step === "accepted" ? (
-        <StandalonePageHeader title="Opening your chats" description="One moment." />
+        <StandalonePageHeader title={<T>Opening your chats</T>} description={<T>One moment.</T>} />
       ) : step === "limit" ? (
         <StandalonePageHeader
-          title={KIN_JOIN_DEVICE_LIMIT_TITLE}
-          description="Remove one you no longer use in Your devices, then make a new link for this one."
+          title={<T>You already have 10 devices signed in</T>}
+          description={
+            <T>Remove one you no longer use in Your devices, then make a new link for this one.</T>
+          }
         />
       ) : step === "insecure" ||
         step === "broken" ||
@@ -134,24 +134,34 @@ function KinInviteView() {
                   setJoining(false);
                 }}
               >
-                {KIN_RETRY}
+                <T>Try again</T>
               </Button>
             </div>
           ) : null}
         </>
       ) : step === "spent" ? (
         <StandalonePageHeader
-          title="This invite link no longer works"
-          description="Invite links open once and stop working after a while. Ask the person who sent it for a new one."
+          title={<T>This invite link no longer works</T>}
+          description={
+            <T>
+              Invite links open once and stop working after a while. Ask the person who sent it for
+              a new one.
+            </T>
+          }
         />
       ) : (
         <>
           <StandalonePageHeader
-            title="Join your team"
+            title={<T>Join your team</T>}
             description={
-              context.appScheme === null
-                ? "This link works once."
-                : "This link works once. Open it in the app if it's on this phone, or carry on here in the browser."
+              context.appScheme === null ? (
+                <T>This link works once.</T>
+              ) : (
+                <T>
+                  This link works once. Open it in the app if it's on this phone, or carry on here
+                  in the browser.
+                </T>
+              )
             }
           />
           <div className="mt-6 flex flex-wrap gap-2">
@@ -164,7 +174,7 @@ function KinInviteView() {
                   />
                 }
               >
-                Open in the app
+                <T>Open in the app</T>
               </Button>
             )}
             <Button
@@ -175,13 +185,15 @@ function KinInviteView() {
                 setStep(await joinHere(window.location.href));
               }}
             >
-              Continue in the browser
+              <T>Continue in the browser</T>
             </Button>
           </div>
           {triedApp ? (
             <p className="mt-4 text-sm text-muted-foreground">
-              Don't have the app? Ask whoever invited you for it, or continue in the browser. This
-              link still works.
+              <T>
+                Don't have the app? Ask whoever invited you for it, or continue in the browser. This
+                link still works.
+              </T>
             </p>
           ) : null}
         </>

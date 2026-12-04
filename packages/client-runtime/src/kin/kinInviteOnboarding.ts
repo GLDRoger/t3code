@@ -11,7 +11,7 @@ import { executeEnvironmentHttpRequest, type RemoteEnvironmentRequestError } fro
 export const KIN_JOIN_LINK_SPENT =
   "This link has already been used or has expired. Ask your team for a new one.";
 
-export const KIN_JOIN_DEVICE_LIMIT_TITLE = "You already have 10 devices signed in";
+const KIN_JOIN_DEVICE_LIMIT_TITLE = "You already have 10 devices signed in";
 export const KIN_JOIN_DEVICE_LIMIT = `${KIN_JOIN_DEVICE_LIMIT_TITLE}. Remove one in Your devices, then ask for a new link.`;
 
 /** The host answers 400 for a used, expired or revoked invite alike, so one sentence covers them. */
