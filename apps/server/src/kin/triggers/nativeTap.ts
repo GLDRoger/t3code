@@ -1,5 +1,7 @@
 import { KinChatId, KinScheduledTaskCard, type KinOrgId } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -28,7 +30,7 @@ export const nativeTapPending = Effect.fn("KinSchedules.nativeTapPending")(funct
   const [pending] = yield* sql`SELECT 1 FROM kin_trigger_inbox
     WHERE org_id = ${row.orgId} AND consumed_at IS NULL
       AND fire_id >= ${`${prefix}:`} AND fire_id < ${`${prefix};`}
-    ORDER BY fire_id LIMIT 1`;
+    ORDER BY fire_id LIMIT 1`.pipe(NodeSqliteClient.readOnly);
   return pending !== undefined;
 });
 
@@ -90,7 +92,7 @@ export const makeNativeTap = Effect.fn("KinSchedules.makeNativeTap")(function* (
     const pressedAt = row.runNowAt;
     if (row.deletedAt === null) {
       const now = yield* Clock.currentTimeMillis;
-      const run = `tap:${crypto.randomUUID()}:manual`;
+      const run = `tap:${SecureRandom.uuidV4Unsafe()}:manual`;
       const task = yield* readNativeTask(sql, row.taskId);
       const thread =
         task === undefined || !matchesNativeTask(row, task)
@@ -120,7 +122,7 @@ export const makeNativeTap = Effect.fn("KinSchedules.makeNativeTap")(function* (
   return Effect.fn("KinSchedules.stageNativeTaps")(function* (orgId: KinOrgId) {
     const taps = yield* sql<{ scheduleId: string }>`SELECT schedule_id AS "scheduleId"
       FROM kin_schedules WHERE org_id = ${orgId} AND run_now_at IS NOT NULL
-      ORDER BY run_now_at, schedule_id`;
+      ORDER BY run_now_at, schedule_id`.pipe(NodeSqliteClient.readOnly);
     for (const { scheduleId } of taps)
       yield* stage(orgId, scheduleId).pipe(
         Effect.catch((cause) =>
