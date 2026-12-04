@@ -26,7 +26,6 @@ import { serverEnvironment } from "../state/server";
 import { useAtomCommand } from "../state/use-atom-command";
 import { KinAgentModelPicker, useKinAgentModels } from "./KinAgentModelPicker";
 import { kinClient } from "./kinClient";
-import { kinNewLeadTarget } from "./KinNewLeadButton";
 import { KinSettingsField, KinSettingsFormDialog } from "./settings/KinSettingsControls";
 import {
   KinManagedDetail,
@@ -38,15 +37,8 @@ import {
   KinSettingsSection,
   KinSettingsStatus,
 } from "./settings/KinSettingsLayout";
-import { useKinHost } from "./useKinHost";
 import { useKinOwnerLevel } from "./useKinOwnerLevel";
 import type { KinWorkTarget } from "./useKinWork";
-
-/** The old Company settings address's agents block, before Kin's Settings take it over. */
-export function KinAgentsSetting() {
-  const target = kinNewLeadTarget(useKinHost());
-  return target === null ? null : <KinAgentDefaultsSections {...target} />;
-}
 
 /**
  * Settings → Agents, below the list: what new agents start on, how their chats read, then the
