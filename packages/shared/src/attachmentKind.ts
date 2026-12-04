@@ -35,22 +35,22 @@ export function inferComposerImageMimeType(file: {
   const dotIndex = file.name.lastIndexOf(".");
   const extension = file.name.slice(dotIndex + 1);
   if (dotIndex <= 0 || extension.trim() !== extension) return null;
-  return image.imageMimeType?.({ name: file.name, mimeType: "" }) ?? null;
+  return image.imageMimeType({ name: file.name, mimeType: "" });
 }
 
 export function classifyComposerAttachmentFile(file: {
   readonly name: string;
   readonly type: string;
 }): ComposerAttachmentFileKind {
-  if (image.isSvgAttachment?.({ name: file.name, mimeType: file.type }) || isDngFile(file))
+  if (image.isSvgAttachment({ name: file.name, mimeType: file.type }) || isDngFile(file))
     return "file";
   if (isHeicImageFile(file) || inferComposerImageMimeType(file)) return "image";
 
   const mimeType = file.type.toLowerCase();
   if (!mimeType.startsWith("image/")) return "file";
-  if (image.imageMimeType?.({ name: file.name, mimeType }) === mimeType) return "image";
+  if (image.imageMimeType({ name: file.name, mimeType }) === mimeType) return "image";
   // These can be previewed as files, but providers must not receive them as images.
-  return mediaPreview.isWorkspaceImagePreviewPath?.(file.name) ? "file" : "unsupported-image";
+  return mediaPreview.isWorkspaceImagePreviewPath(file.name) ? "file" : "unsupported-image";
 }
 
 export const unsupportedImageAttachmentMessage = (name: string) =>
