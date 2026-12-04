@@ -64,7 +64,6 @@ import { KinSeat, kinSeatOf } from "./kin-seat.ts";
 import { rubricJudge, Rubric } from "./rubric.ts";
 import { type AppServer, openAppServer } from "./appServer.ts";
 import * as Kin from "./kin.ts";
-import { nativeNoop, filledEvent, kinOptions } from "./kin.ts";
 import * as SessionWire from "./kin-session-wire.ts";
 import {
   kinSessionReplay,
@@ -135,7 +134,6 @@ import {
 const MODELS = {
   "claude-sonnet-5-5": "Sonnet 5.5",
   "claude-opus-5-5": "Opus 5.5",
-  // Kin's cheap model.
   "claude-haiku-5-5": "Haiku 5.5",
   "gpt-6.1-sol": "GPT-6.1 Sol",
   "gpt-6-astra": "GPT-6 Astra",
@@ -463,14 +461,7 @@ export const McpToolUseCase = Schema.Struct({
   source: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
   notes: Schema.optional(Schema.String),
 }).check(
-  Schema.makeFilter((testCase) => {
-    if (kinSeatOf(testCase) === undefined) return;
-    const { setup, prompt } = testCase;
-    if (setup.world?.kinShared === true || Kin.KIN_SHARED_PROMPT.test(prompt))
-      return `${testCase.id}: kinSeat cannot be combined with kinShared.`;
-    if (setup.world?.kinBills === true || Kin.kinBillsOf(testCase))
-      return `${testCase.id}: kinSeat cannot be combined with kinBills.`;
-  }),
+  Schema.makeFilter(({ id, prompt, setup }) => Kin.caseSeatProblem(id, prompt, setup.world)),
 );
 export type McpToolUseCase = typeof McpToolUseCase.Type;
 
@@ -2080,7 +2071,7 @@ const capabilities = ({ base }: Sample, value: unknown) =>
       }
     : value;
 
-/** ToolSearch: `select:a,b` loads exact names; Kin's SDK also ranks keyword matches. */
+/** ToolSearch: `select:a,b` loads those tools. Other queries load tools whose name has a word. */
 const searchTools = (base: Base, query: string, max: number) => {
   if (query.startsWith("select:")) {
     const wanted = query.slice("select:".length).split(",");
@@ -2485,7 +2476,7 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
       : `InputValidationError: ${call.name} is deferred. Load it with ToolSearch first.`;
     return failed(`<tool_use_error>${error}</tool_use_error>`);
   }
-  const noop = nativeNoop(name, input);
+  const noop = Kin.nativeNoop(name, input);
   if (noop !== undefined) return toolResult(call.id, noop);
   const kin = Kin.kinCallRead(name, input);
   if (kin.refused !== undefined) return failed(kin.refused);
@@ -2824,7 +2815,7 @@ export const gradeSample = (
   }));
   const calls = attempted.filter((call) => !(call.failed && isPageTool(call.tool)));
   const nonNoopAttempts = attempted.filter(
-    (call) => nativeNoop(call.tool, call.input) === undefined,
+    (call) => Kin.nativeNoop(call.tool, call.input) === undefined,
   );
   const nonNoopSet = new Set(nonNoopAttempts);
   const nonNoopCalls = calls.filter((call) => nonNoopSet.has(call));
@@ -3254,7 +3245,7 @@ export const ranCalls = (
       (use) =>
         kinSeatOf(testCase) !== undefined || base.codex !== undefined || hasTool(tools, use.name),
     )
-    .map((use) => recordedCall(step, filledEvent(testCase, use, normalizeToolName)));
+    .map((use) => recordedCall(step, Kin.filledEvent(testCase, use, normalizeToolName)));
 
 /**
  * Runs one sample until the model ends its turn, uses up its steps, or fails a check that no
@@ -3290,7 +3281,7 @@ export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
     calls.push(...next);
     spent.noopCalls =
       (spent.noopCalls ?? 0) +
-      next.filter((call) => nativeNoop(call.tool, call.input) !== undefined).length;
+      next.filter((call) => Kin.nativeNoop(call.tool, call.input) !== undefined).length;
   };
   const { usage } = spent;
   let stopReason = "max_steps";
@@ -3882,7 +3873,7 @@ const main = Effect.gen(function* () {
   // Codex has no native subagents; its cases with that role run as top-level threads.
   const baseKey = (testCase: McpToolUseCase) => {
     const { setup } = testCase;
-    return `${replay && setup.role === "native-subagent" ? "top" : setup.role}:${setup.world?.deviceAgentAccess !== false}:${setup.world?.browserAgentAccess !== false}:${setup.linkedEnvironments === true}:${setup.forge !== false}:${setup.world?.agentFeedback ?? "off"}:${Object.values(kinOptions(testCase)).join(",")}`;
+    return `${replay && setup.role === "native-subagent" ? "top" : setup.role}:${setup.world?.deviceAgentAccess !== false}:${setup.world?.browserAgentAccess !== false}:${setup.linkedEnvironments === true}:${setup.forge !== false}:${setup.world?.agentFeedback ?? "off"}:${Object.values(Kin.kinOptions(testCase)).join(",")}`;
   };
   const base = yield* buildFor("top", true, true, false, true);
   const bases = new Map<string, Base>([
@@ -3908,7 +3899,7 @@ const main = Effect.gen(function* () {
         links === "true",
         forge === "true",
         feedback as Contracts.AgentFeedbackMode,
-        kinOptions(testCase),
+        Kin.kinOptions(testCase),
       ),
     );
   }

@@ -394,6 +394,19 @@ export const KIN_SHARED_PROMPT = /\{\{(SHARED_TURN|GROUP_RULES)\}\}/;
 /** A bills turn's section (`work/billTurn.ts`): the turn runs on the confined bills thread. */
 export const KIN_BILLS_PROMPT = /\{\{BILLS_TURN:/;
 export const kinBillsOf = ({ prompt }: McpToolUseCase) => KIN_BILLS_PROMPT.test(prompt);
+
+export const caseSeatProblem = (
+  id: string,
+  prompt: string,
+  world?: Readonly<Record<string, unknown>>,
+) => {
+  if (world?.kinSeat === undefined) return;
+  if (world.kinShared === true || KIN_SHARED_PROMPT.test(prompt))
+    return `${id}: kinSeat cannot be combined with kinShared.`;
+  if (world.kinBills === true || KIN_BILLS_PROMPT.test(prompt))
+    return `${id}: kinSeat cannot be combined with kinBills.`;
+};
+
 /**
  * A Kin lead's turn on a thread nobody else reads has the owner's seat, as `lead/turn/session.ts`
  * plans it; a case says `kinSession: false` only to model a turn without it on purpose.
