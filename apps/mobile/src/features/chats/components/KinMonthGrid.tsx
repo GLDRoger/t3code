@@ -16,11 +16,11 @@ import { useKinTextGrows } from "./kinTextGrows";
 const GRID_MAX_FONT_SCALE = 1.3;
 
 /**
- * The day a month grid's week starts on, from the phone's own region as the web reads the
- * computer's; not the app's language, which stays "en" for a phone set to en-GB.
+ * The day a month grid's week starts on, from the phone's own region, not the app's language.
+ * Monday, as before, where the phone's JavaScript engine carries no week data.
  */
 export const kinPhoneWeekStartsOn = () =>
-  kinWeekStartsOn(getNativeLocales()[0]?.replaceAll("_", "-") ?? "");
+  kinWeekStartsOn(getNativeLocales()[0]?.replaceAll("_", "-") ?? "") ?? 1;
 
 /** A month as whole weeks: every day can be tapped, and a day with something on it says so. */
 export function KinMonthGrid(props: {
