@@ -101,7 +101,21 @@ export const Route = createFileRoute("/kin/invite")({
     return { link, step: await joinHere(link), appScheme: null, locale };
   },
   component: KinInviteRoute,
+  // The join runs in `beforeLoad`: without this the page is empty until the host answers.
+  pendingComponent: KinInvitePending,
+  pendingMs: 0,
+  pendingMinMs: 0,
 });
+
+function KinInvitePending() {
+  return (
+    <StandalonePage>
+      <p className="text-sm text-muted-foreground">
+        <T>Joining your team…</T>
+      </p>
+    </StandalonePage>
+  );
+}
 
 // A new link pasted into this tab changes only the fragment: it starts over, not with the old result.
 // A visitor who never chose a language sees this page in the browser's; nothing is saved.
