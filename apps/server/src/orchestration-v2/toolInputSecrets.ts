@@ -134,7 +134,7 @@ function redactCommandSecrets(
       } else if (wrapper === "flag") {
         wrapper = isShellCommandFlag(word) ? "script" : undefined;
       }
-      const assignment = /^([a-z_][a-z0-9_]*)=(.+)$/is.exec(word);
+      const assignment = /^([a-z_][a-z0-9_]*)=(.*)$/is.exec(word);
       const flag = /^(--(?:password|token))(?:=(.*))?$/s.exec(word);
       if (program === undefined && assignment !== null && isSecretKey(assignment[1]!)) {
         redact(assignment[1]!.length + 1, word.length, true);

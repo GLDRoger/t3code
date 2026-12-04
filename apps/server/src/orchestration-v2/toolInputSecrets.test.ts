@@ -224,6 +224,8 @@ describe("redactToolInputSecrets", () => {
       "sudo -u tester GH_TOKEN=[REDACTED] gh api user",
     ],
     ["echo PASSWORD=fixture", "echo PASSWORD=fixture"],
+    ["EMPTY= API_TOKEN=fixture ./login", "EMPTY= API_TOKEN=[REDACTED] ./login"],
+    ["API_TOKEN= ./login", "API_TOKEN= ./login"],
     [
       'curl -H "Authorization: Bearer " https://example.invalid',
       'curl -H "Authorization: Bearer " https://example.invalid',
