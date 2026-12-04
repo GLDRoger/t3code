@@ -2,11 +2,19 @@ export function executedFileSeconds(log: string) {
   const executed = new Set<string>();
   const seconds = new Map<string, number>();
   const finished: string[] = [];
+  let auditing = false;
   for (const rawLine of log.split("\n")) {
     const line = rawLine
       .replace(/^\uFEFF?\d{4}-\d\d-\d\dT\S+Z /, "")
       .replaceAll(/\u001b\[[0-9;]*m/g, "");
-    if (/^Verifying cached result without cache:/.test(line)) break;
+    if (/^Cached tests: \d+ files, \d+ per task, concurrency \d+/.test(line)) {
+      executed.clear();
+      finished.length = 0;
+      auditing = false;
+      continue;
+    }
+    if (line.startsWith("Verifying cached result without cache:")) auditing = true;
+    if (auditing) continue;
     const task = /\bvp test run '([^']+)' (◉|○|⊘) /.exec(line);
     if (task) {
       if (task[2] !== "◉") executed.add(task[1]!);
