@@ -40,6 +40,38 @@ describe("kinStopsClock", () => {
     leave();
   });
 
+  it("runs out 10 seconds after the press, however late it is first watched", () => {
+    vi.useFakeTimers({ now: START + 100 });
+    const stops = new Map([["w1", "stopping" as const]]);
+    const pressedAt = new Map([["w1", START]]);
+    const clock = kinStopsClock(stops, pressedAt);
+    const shown = () => kinStopsNow(stops, pressedAt, clock.getSnapshot()).stops.get("w1");
+    const listener = vi.fn();
+    vi.advanceTimersByTime(400);
+    const leave = clock.subscribe(listener);
+
+    vi.advanceTimersByTime(KIN_STOP_PENDING_MAX_MS - 500 - 1);
+    expect(shown()).toBe("stopping");
+    vi.advanceTimersByTime(1);
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(shown()).toBe("idle");
+    leave();
+  });
+
+  it("moves on at once when the Stop ran out before it was watched", () => {
+    vi.useFakeTimers({ now: START + 100 });
+    const stops = new Map([["w1", "stopping" as const]]);
+    const pressedAt = new Map([["w1", START]]);
+    const clock = kinStopsClock(stops, pressedAt);
+    vi.advanceTimersByTime(KIN_STOP_PENDING_MAX_MS);
+    const listener = vi.fn();
+    const leave = clock.subscribe(listener);
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(kinStopsNow(stops, pressedAt, clock.getSnapshot()).stops.get("w1")).toBe("idle");
+    expect(vi.getTimerCount()).toBe(0);
+    leave();
+  });
+
   it("stops its timer when left", () => {
     vi.useFakeTimers({ now: START });
     const clock = kinStopsClock(new Map([["w1", "stopping"]]), new Map([["w1", START]]));
