@@ -48,6 +48,12 @@ export class SessionHooks extends Context.Reference<{
   }),
 }) {}
 
+// The operator configured this credential, so Kin treats it like a paired one.
+export const recordReusableDevSession = (sessionId: AuthSessionId) =>
+  Effect.flatMap(SessionHooks, (hooks) =>
+    hooks.recordPairedSession(sessionId, { method: "reusable-dev-token" }),
+  );
+
 /**
  * Kin's session hooks for a host CLI's auth. Here, not in authHooks.ts, because T3's auth module
  * reads it while loading; ProofKeySessions imports T3's auth, so it loads when built.
