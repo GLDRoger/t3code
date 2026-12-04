@@ -1902,8 +1902,6 @@ function OpenCommandPaletteDialog(props: {
     },
   });
 
-  actionItems.push(...kin.actionItems);
-
   for (const direction of [1, -1] as const) {
     const title =
       direction === 1 ? gt`Focus Next Workspace Area` : gt`Focus Previous Workspace Area`;
@@ -1927,7 +1925,7 @@ function OpenCommandPaletteDialog(props: {
     title: gt`Open settings`,
     icon: <SettingsIcon className={ITEM_ICON_CLASS} />,
     run: async () => {
-      await (kin.openSettings?.() ?? navigate({ to: "/settings" }));
+      await navigate({ to: "/settings" });
     },
   });
 
@@ -1987,11 +1985,8 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
-  const rootInput = kin.rootInput({ actionItems, recentThreadItems }, [
-    changeThemeItem,
-    changeAppearanceItem,
-  ]);
-  const rootGroups = buildRootGroups(rootInput, messages);
+  kin.addTo(actionItems, recentThreadItems);
+  const rootGroups = buildRootGroups({ actionItems, recentThreadItems }, messages);
   const sourceSelectionViewValue =
     addProjectEnvironmentId === null ? null : `sources:${addProjectEnvironmentId}`;
   const activeGroups =
@@ -2032,7 +2027,7 @@ function OpenCommandPaletteDialog(props: {
         ? {
             allOptions: {
               rootGroups,
-              nestedItems: buildNestedSearchItems(rootInput.actionItems, deferredQuery),
+              nestedItems: buildNestedSearchItems(actionItems, deferredQuery),
             },
           }
         : {}),

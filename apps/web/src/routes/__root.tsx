@@ -55,9 +55,8 @@ import { useUiStateStore } from "../uiStateStore";
 import { configureClientTracing } from "../observability/clientTracing";
 import { resolveInitialServerAuthGateState } from "../environments/primary";
 import { GUEST_PAGE_PATH } from "../guestPage";
-import { KIN_INVITE_LINK_PATH } from "@t3tools/shared/kinJoinLink";
 import { KinChatOnlyRoot, routeKinSession } from "../kin/KinChatOnlyRoot";
-import { redirectCodingToKin } from "../kin/kinNoCode";
+import { kinRootLanding } from "../kin/kinNoCode";
 import { hasHostedPairingRequest, isHostedStaticApp } from "../hostedPairing";
 import { useHostedPromptLinkLanding } from "../components/promptLinks/HostedPromptLinkLanding";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
@@ -67,23 +66,22 @@ import { readProject } from "../state/entities";
 
 import { getDesktopSnapShotBridge } from "../lib/desktopSnapShot";
 import { isChunkLoadError } from "../lib/chunkReloadGuard";
-import { KinUpdatedPage } from "../kin/KinUpdatedLine";
-import { KIN_WEB_ONLY } from "../kin/kinWebOnly";
+import { KinUpdatedPage, kinShowsUpdatedPage } from "../kin/KinUpdatedLine";
 import { shouldResumeSnapShotSetupOnStartup } from "../lib/snapShotSetupResume";
 
 export const Route = createRootRoute({
   beforeLoad: async ({ location }) => {
     // Guest links open on the owner's tunnel host in a browser with no T3 session, and must
     // not trigger pairing or an environment connection.
-    // An invite link is the same: its page signs the teammate in itself.
-    if (location.pathname === GUEST_PAGE_PATH || location.pathname === KIN_INVITE_LINK_PATH) {
+    if (location.pathname === GUEST_PAGE_PATH) {
       return {
         authGateState: {
           status: "guest",
         } as const,
       };
     }
-    redirectCodingToKin(location.pathname);
+    const kinLanding = kinRootLanding(location.pathname);
+    if (kinLanding) return kinLanding;
 
     if (location.pathname === "/pair" && hasHostedPairingRequest(new URL(window.location.href))) {
       return {
@@ -177,7 +175,7 @@ function RootRouteBranch() {
     authGateState.status === "hosted-static",
   );
 
-  if (pathname === GUEST_PAGE_PATH || pathname === KIN_INVITE_LINK_PATH) return <Outlet />;
+  if (pathname === GUEST_PAGE_PATH) return <Outlet />;
 
   if (
     pathname === "/pair" ||
@@ -272,7 +270,7 @@ function RootRouteErrorView({ error }: ErrorComponentProps) {
   const pathname = useLocation({ select: (location) => location.pathname });
   const report = errorReport(error, pathname);
 
-  if (KIN_WEB_ONLY && isChunkLoadError(error)) return <KinUpdatedPage />;
+  if (kinShowsUpdatedPage(error)) return <KinUpdatedPage />;
   return (
     <StandalonePage>
       <StandalonePageHeader title={gt`Something went wrong.`} description={message} />
