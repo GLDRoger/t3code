@@ -41,6 +41,8 @@ function withKin<Config extends StackConfig>(config: Config) {
     if (name === "SettingsLegal") Object.assign(screens, KIN_SCREENS);
     screens[name] = screen;
   }
+  // If T3 renames SettingsLegal, Kin's screens still register, at the end.
+  Object.assign(screens, { ...KIN_SCREENS, ...screens });
   screens.Home = { ...(screens.Home as object), screen: AppHomeScreen };
   if (KIN_ONLY)
     for (const name of ["SettingsEnvironmentNew", "ConnectionsNew"]) {
