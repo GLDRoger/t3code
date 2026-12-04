@@ -7,6 +7,8 @@ import {
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { DAY_MS } from "../durations.ts";
+
 /**
  * A teammate's requests this agent put to the owner on a route card (`routeCard.ts`) that the
  * owner answered not this time, read from Kin's rows when the turn is built: the agent's own
@@ -17,7 +19,7 @@ export const DECLINED_RULE =
   "Requests of this person's that you passed on and Avalon Flow put to the owner on a card, which the owner answered not this time. This is Avalon Flow's record now and outranks anything said in the chat, your own words included: nothing about these waits on the owner or anyone. When one comes up again, say it was declined; never say it waits or that the owner has been asked. Pass a new message of theirs on only if it asks for something new.";
 
 /** A "not this time" is about this time: by a working weekend later, a new ask is a new one. */
-export const DECLINED_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
+export const DECLINED_WINDOW_MS = 3 * DAY_MS;
 /** One person's declines through one agent are few; past the newest three they are history. */
 const DECLINED_CAP = 3;
 

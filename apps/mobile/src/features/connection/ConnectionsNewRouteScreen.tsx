@@ -25,7 +25,7 @@ import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { AppText as Text, AppTextInput, type AppTextInputProps } from "../../components/ui/AppText";
 import { FrostedCutout } from "../../components/ui/FrostedCutout";
 import { buildPairingUrl, extractPairingUrlFromQrPayload, parsePairingUrl } from "./pairing";
-import * as KinConnect from "../chats/kinConnectScreen";
+import { kinOnlyConnectCopy, openJoinLink } from "../chats/kinConnectScreen";
 import { useRemoteConnections } from "../../state/use-remote-environment-registry";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { hasCloudPublicConfig } from "../cloud/publicConfig";
@@ -79,6 +79,7 @@ function PairingForm({
   readonly linked: { readonly label: string; readonly host: string | null } | null;
 }) {
   const gt = useGT();
+  const kinOnly = kinOnlyConnectCopy(gt);
   const { connectionPairingUrl, onChangeConnectionPairingUrl, onConnectPress } =
     useRemoteConnections();
   const navigation = useNavigation();
@@ -154,7 +155,7 @@ function PairingForm({
 
     try {
       const pairingUrl = extractPairingUrlFromQrPayload(data);
-      if (KinConnect.openJoinLink(navigation, pairingUrl)) {
+      if (openJoinLink(navigation, pairingUrl)) {
         setScannerLocked(false);
         return;
       }
@@ -183,7 +184,7 @@ function PairingForm({
       setOwnAttempt(true);
       setSubmitError(problem);
     };
-    if (KinConnect.openJoinLink(navigation, hostInput, refuseJoinLink)) return;
+    if (openJoinLink(navigation, hostInput, refuseJoinLink)) return;
     const pairingUrl = buildPairingUrl(hostInput, codeInput);
     setOwnAttempt(true);
     setSubmitError(null);
@@ -198,7 +199,7 @@ function PairingForm({
         : Haptics.NotificationFeedbackType.Error,
     );
     if (outcome.ok) {
-      if (KinConnect.kinOnly && navigation.canGoBack()) return navigation.goBack();
+      if (kinOnly && navigation.canGoBack()) return navigation.goBack();
       // Replacing with Home would nest it inside any sheet below; return to the opener.
       if (!navigation.canGoBack()) {
         navigation.dispatch(StackActions.replace("Home"));
@@ -212,14 +213,14 @@ function PairingForm({
   return (
     <SettingsScreen
       title={
-        KinConnect.kinOnly?.title ??
+        kinOnly?.title ??
         (linked ? gt`Connect to ${{ environment: linked.label }}` : gt`Add environment`)
       }
       actions={[
         {
           accessibilityLabel: connecting
             ? gt({ context: "connection status" })`Connecting`
-            : (KinConnect.kinOnly?.action ?? gt`Add environment`),
+            : (kinOnly?.action ?? gt`Add environment`),
           loading: connecting,
           icon: "checkmark",
           tintColor: headerIconColor,
@@ -245,9 +246,7 @@ function PairingForm({
       >
         <View collapsable={false} className="gap-6.5">
           <PairingScanCard
-            {...(KinConnect.kinOnly
-              ? { caption: gt`Scan the code the computer running your Avalon Flow shows` }
-              : {})}
+            caption={kinOnly?.caption}
             cameraActive={cameraPermission?.granted === true && screenFocused && !scanComplete}
             onScan={handleQrScan}
             onScanPress={() => {
@@ -293,14 +292,14 @@ function PairingForm({
               )}
             >
               {pairingConnectionError ??
-                KinConnect.kinOnly?.footer ??
+                kinOnly?.footer ??
                 (linked
                   ? gt`Create a pairing code on ${{ environment: linked.label }}, in its Settings → Sharing & access or with \`t3 auth pairing create\`, and enter it here.`
                   : gt`For machines on your local network or tailnet. The machine keeps its own provider credentials.`)}
             </Text>
           </View>
 
-          {hasCloudPublicConfig() && !KinConnect.kinOnly ? <T3ConnectSection /> : null}
+          {hasCloudPublicConfig() && !kinOnly ? <T3ConnectSection /> : null}
         </View>
       </ScrollView>
     </SettingsScreen>
@@ -313,7 +312,7 @@ const SCAN_RETICLE_TOP = 36;
 const SCAN_RETICLE_RADIUS = 28;
 
 function PairingScanCard(props: {
-  readonly caption?: string;
+  readonly caption?: string | undefined;
   readonly cameraActive: boolean;
   readonly onScan: (result: { readonly data: string }) => void;
   readonly onScanPress: () => void;

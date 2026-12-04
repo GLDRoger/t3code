@@ -62,6 +62,7 @@ import {
 } from "../../lib/composerImages";
 import { useAssetUrl } from "../../state/assets";
 import { KinAddressSentence } from "./components/KinSenderAddress";
+import { kinWholeWords } from "./components/kinTextGrows";
 import { KinWorkFrame, KinWorkLoading } from "./components/KinWorkPieces";
 import { forgetKinSharedFile } from "./kinSharedFileInbox";
 import type { KinSharedFile } from "./state/kinSharedFile";
@@ -526,7 +527,6 @@ const TONE: Record<KinBillTone, string> = {
 // From this text size a field's label goes above its value, so neither breaks mid-word.
 const LARGE_TEXT_SCALE = 1.5;
 const WHOLE_FIELDS: ReadonlySet<KinBillField["key"]> = new Set(["number", "amount"]);
-const wordCount = (text: string | null) => Math.max(1, (text ?? "").trim().split(/\s+/).length);
 
 const CHANGES: ReadonlySet<KinBillAction> = new Set([
   "keep",
@@ -668,7 +668,7 @@ const BillRow = memo(function BillRow(props: {
                   ? { numberOfLines: 1 }
                   : WHOLE_FIELDS.has(field.key)
                     ? // A bill number or amount shrinks to fit rather than breaking mid-number.
-                      { numberOfLines: wordCount(field.value), adjustsFontSizeToFit: true }
+                      kinWholeWords(field.value ?? "", true)
                     : {})}
                 className={stacked ? "text-foreground" : "flex-1 text-foreground"}
               >

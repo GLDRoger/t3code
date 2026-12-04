@@ -104,6 +104,7 @@ function parse(argv: ReadonlyArray<string>): Args {
     "fresh",
     "wipe",
     "full",
+    "full-app",
     "enter",
     "gone",
     "raw",

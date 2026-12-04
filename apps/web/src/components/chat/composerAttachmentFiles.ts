@@ -12,9 +12,9 @@ import {
   classifyComposerAttachmentFile,
   inferComposerImageMimeType,
   isDngFile,
-  isSvgAttachment,
-} from "@t3tools/shared/image";
-export { classifyComposerAttachmentFile } from "@t3tools/shared/image";
+} from "@t3tools/shared/attachmentKind";
+import { isSvgAttachment } from "@t3tools/shared/image";
+export { classifyComposerAttachmentFile };
 
 interface FileAttachmentCapabilityState {
   readonly attachmentUploadsCapabilityKnown: boolean;
