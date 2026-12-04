@@ -71,7 +71,7 @@ export type MakeRequest = {
   readonly title: string;
   readonly requester: Requester;
   /** Names the job: the same key again returns what it made. */
-  readonly jobKey: string | ((givenText: string) => string);
+  readonly jobKey: string;
   /** Checked again in the transaction that files the result: still allowed to make it. */
   readonly admit: Effect.Effect<void, KinChatError, SqlClient.SqlClient>;
   /** Render without filing: the owner's preview. */
@@ -293,96 +293,46 @@ const timeRender = Effect.fn("KinDocMaker.timeRender")(function* <A, E, R>(
 });
 
 // In a source document, an explicit blank replaces the source text rather than inheriting it.
-const givenForKey = (
-  given: MakeRequest["given"],
-  doc: MakeRequest["doc"],
-  empty: unknown = undefined,
-) =>
+export const givenForKey = (given: MakeRequest["given"], doc: MakeRequest["doc"]) =>
   doc === undefined
     ? given
     : {
         ...given,
-        ...(Object.hasOwn(given, "body") && given.body === empty ? { body: null } : {}),
-        ...(Object.hasOwn(given, "title") && given.title === empty ? { title: null } : {}),
+        ...(Object.hasOwn(given, "body") && given.body === undefined ? { body: null } : {}),
+        ...(Object.hasOwn(given, "title") && given.title === undefined ? { title: null } : {}),
       };
-
-// The old writer emitted bare undefined tokens in objects, never inside a quoted string.
-const readLegacyGiven = (text: string, doc: MakeRequest["doc"]) => {
-  let marker = "\0";
-  while (text.includes(JSON.stringify(marker))) marker += "\0";
-  const decoded = decodeGiven(
-    text.replace(/"(?:[^"\\]|\\.)*"|undefined/g, (token) =>
-      token === "undefined" ? JSON.stringify(marker) : token,
-    ),
-  );
-  if (decoded._tag === "Some")
-    return stableStringify(
-      JSON.parse(
-        JSON.stringify(givenForKey(decoded.value, doc, marker), (_, value: unknown) =>
-          value === marker ? undefined : value,
-        ),
-      ),
-    );
-};
-
-type Done = {
-  workerId: string;
-  outcomeJson: string | null;
-  recipe: string;
-  number: string | null;
-  sensitive: number;
-  request: string | null;
-  givenJson: string | null;
-};
 
 export const makeDocument = Effect.fn("KinDocMaker.make")(function* (request: MakeRequest) {
   const sql = yield* SqlClient.SqlClient;
   const workspace = yield* KinWorkspace;
   const renderer = yield* KinDocRenderer;
-  const givenText = stableStringify(givenForKey(request.given, request.doc));
-  const jobKey = request.jobKey;
-  const idFor = (text: string) =>
-    KinWorkerId.make(
-      `rd-${sha256(`${request.orgId}:${typeof jobKey === "string" ? jobKey : jobKey(text)}`).slice(0, 32)}`,
-    );
-  const fingerprintBase = stableStringify({
-    recipe: request.recipe,
-    entry: request.entry ?? null,
-    given: null,
-    // Only when set, so a request made before docs could be named keeps its fingerprint.
-    ...(request.doc === undefined ? {} : { doc: request.doc }),
-    title: request.title,
-    preview: request.preview === true,
-  });
-  const fingerprintFor = (text: string) =>
-    sha256(fingerprintBase.replace('"given":null', () => `"given":${text}`));
-  const fingerprint = fingerprintFor(givenText);
-  const matchesLegacy = (row: Done) =>
-    row.givenJson !== null &&
-    row.givenJson.includes(":undefined") &&
-    row.request === fingerprintFor(row.givenJson) &&
-    row.workerId === idFor(row.givenJson) &&
-    readLegacyGiven(row.givenJson, request.doc) === givenText;
-
+  const jobId = KinWorkerId.make(`rd-${sha256(`${request.orgId}:${request.jobKey}`).slice(0, 32)}`);
+  const given = givenForKey(request.given, request.doc);
+  const fingerprint = sha256(
+    stableStringify({
+      recipe: request.recipe,
+      entry: request.entry ?? null,
+      given,
+      // Only when set, so a request made before docs could be named keeps its fingerprint.
+      ...(request.doc === undefined ? {} : { doc: request.doc }),
+      title: request.title,
+      preview: request.preview === true,
+    }),
+  );
   // A preview files nothing, so it neither takes a request id nor finds what one made.
-  const jobId = idFor(givenText);
-  const select = sql`SELECT worker_id AS "workerId", outcome_json AS "outcomeJson", recipe,
-    number, sensitive, request_sha256 AS request, given_json AS "givenJson"
-    FROM kin_doc_jobs WHERE org_id = ${request.orgId}`;
-  let [done] = request.preview === true ? [] : yield* sql<Done>`${select} AND worker_id = ${jobId}`;
-  if (
-    done === undefined &&
-    request.preview !== true &&
-    typeof jobKey !== "string" &&
-    request.requester._tag === "agent"
-  ) {
-    const prior = yield* sql<Done>`${select} AND agent_id = ${request.requester.agentId}
-      AND wakeup_id = ${request.requester.wakeupId} AND recipe = ${request.recipe}
-      AND title = ${request.title} AND outcome_json IS NOT NULL AND NOT json_valid(given_json)
-      ORDER BY created_at, worker_id`;
-    done = prior.find(matchesLegacy);
-  }
-  if (done?.request != null && done.request !== fingerprint && !matchesLegacy(done))
+  const [done] =
+    request.preview === true
+      ? []
+      : yield* sql<{
+          outcomeJson: string | null;
+          recipe: string;
+          number: string | null;
+          sensitive: number;
+          request: string | null;
+        }>`
+    SELECT outcome_json AS "outcomeJson", recipe, number, sensitive, request_sha256 AS request
+    FROM kin_doc_jobs WHERE org_id = ${request.orgId} AND worker_id = ${jobId} ORDER BY worker_id`;
+  if (done?.request != null && done.request !== fingerprint)
     return yield* new KinChatError({
       reason: "not_allowed",
       message: `${NOTHING} This request id was already used to ask for a different document; ask with a new one.`,
@@ -390,7 +340,7 @@ export const makeDocument = Effect.fn("KinDocMaker.make")(function* (request: Ma
   const stored = done?.outcomeJson == null ? undefined : decodeStored(done.outcomeJson);
   if (done !== undefined && stored?._tag === "Some")
     return {
-      jobId: KinWorkerId.make(done.workerId),
+      jobId,
       recipe: done.recipe,
       number: done.number,
       draft: stored.value.draft,
@@ -470,7 +420,7 @@ export const makeDocument = Effect.fn("KinDocMaker.make")(function* (request: Ma
           ${requester._tag === "agent" ? (requester.answered?.messageId ?? null) : null},
           ${requester._tag === "agent" && requester.answered !== null ? "person" : null},
           ${requester._tag === "agent" ? (requester.answered?.personId ?? null) : null},
-          ${now}, ${now}, ${givenText}, ${request.title},
+          ${now}, ${now}, ${stableStringify(given)}, ${request.title},
           ${requester._tag === "owner" ? requester.personId : null}, ${fingerprint})
         ON CONFLICT (org_id, worker_id) DO NOTHING RETURNING worker_id`;
       if (inserted.length === 0)
