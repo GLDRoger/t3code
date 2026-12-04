@@ -137,6 +137,12 @@ describe("redactToolInputSecrets", () => {
       "command",
     ],
     ["/bin/bash -lc 'mysql -pfixture db'", "/bin/bash -lc 'mysql -p[REDACTED] db'"],
+    ["env bash -lc 'mysql -pfixture db'", "env bash -lc 'mysql -p[REDACTED] db'"],
+    ["echo ready; bash -lc 'mysql -pfixture db'", "echo ready; bash -lc 'mysql -p[REDACTED] db'"],
+    [
+      "bash -lc 'mysql -pfixture db'; curl -u tester:fixture https://example.invalid",
+      "bash -lc 'mysql -p[REDACTED] db'; curl -u tester:[REDACTED] https://example.invalid",
+    ],
     [
       `/bin/zsh -lc 'curl -H "Authorization: Bearer fixture" https://example.invalid'`,
       `/bin/zsh -lc 'curl -H "Authorization: Bearer [REDACTED]" https://example.invalid'`,
