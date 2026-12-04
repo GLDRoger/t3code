@@ -46,6 +46,7 @@ import { KinChatRow, KinChatRowSkeletons } from "./components/KinChatRow";
 import { KinInboxNotice, KinScreenState } from "./components/KinScreenState";
 import { KinWaitingBanner } from "./components/KinWaitingBanner";
 import { selectKinInboxView } from "@t3tools/client-runtime/kin/kinInboxModel";
+import { kinPausedAgents, type KinPausedAgents } from "@t3tools/client-runtime/kin/kinStop";
 import {
   kinChatListAgents,
   kinChatListFold,
@@ -202,6 +203,7 @@ function KinChatsForHost({
           {...(empty === undefined ? {} : { empty })}
           mainAgentId={leads?.teamAgentId ?? null}
           settleAfterHours={settleAfterHours}
+          paused={leads === null ? null : kinPausedAgents(leads.leads)}
           agents={agents}
           onOpenAgent={(agentId) => {
             if (newLeadAt === null) return;
@@ -421,6 +423,8 @@ export function KinChatsView(props: {
   readonly mainAgentId?: KinAgentId | null;
   /** Hours after a chat's newest message before a read chat settles; defaults to 12. */
   readonly settleAfterHours?: KinChatsSettleAfterHours;
+  /** Which agents are paused; null until the agents list is read. */
+  readonly paused?: KinPausedAgents | null;
 }) {
   const { state, onOpenChat } = props;
   const inbox = state._tag === "ready" ? state.inbox.value : null;
@@ -481,7 +485,7 @@ export function KinChatsView(props: {
   return (
     <KinChatsFoldedList
       state={state}
-      rows={kinChatListRows(view, props.directory)}
+      rows={kinChatListRows(view, props.directory, props.paused ?? null)}
       directory={props.directory}
       mainAgentId={props.mainAgentId ?? null}
       settleAfterHours={props.settleAfterHours ?? KIN_CHATS_SETTLE_AFTER_DEFAULT_HOURS}

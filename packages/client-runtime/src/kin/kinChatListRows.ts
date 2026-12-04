@@ -23,7 +23,8 @@ import {
   type KinChatRowView,
   type KinDirectory,
 } from "./kinScreenState.ts";
-import { KIN_STOP } from "./kinStop.ts";
+import { KIN_AGENTS_PAGE } from "./kinLeadPresentation.ts";
+import { KIN_STOP, type KinPausedAgents } from "./kinStop.ts";
 
 export interface KinChatListRow {
   readonly chat: KinChatSummary;
@@ -62,6 +63,7 @@ function previewOf(
   chat: KinChatSummary,
   view: KinChatRowView,
   waiting: KinInboxView["waiting"],
+  paused: KinPausedAgents | null,
 ): string {
   const last = chat.lastMessage;
   if (last === null) return "No messages yet";
@@ -72,7 +74,7 @@ function previewOf(
       (item) => item.orgId === last.orgId && item.messageId?.startsWith("kin-no-lead:") === true,
     )
   )
-    return KIN_STOP.running;
+    return paused?.every === true ? KIN_AGENTS_PAGE.paused : KIN_STOP.running;
   if (last.withdrawn !== undefined) return "Withdrew a message";
   if (last.status === "deleted") return view.preview;
   if (last.body.trim() === "" && last.widgetId !== null) {
@@ -82,6 +84,19 @@ function previewOf(
   if (last.body.trim() === "" && last.attachments !== undefined)
     return kinAttachmentSummary(last.attachments);
   return view.preview;
+}
+
+/** A paused agent's run can't go on, whatever its last presence line said. */
+function workingIn(chat: KinChatSummary, paused: KinPausedAgents | null): boolean {
+  if (chat.working !== true) return false;
+  if (paused === null || paused.agents.size === 0) return true;
+  if (paused.every) return false;
+  const agents =
+    chat.activeWakeups?.map((wakeup) => wakeup.agentId) ??
+    chat.members.flatMap((member) =>
+      member.leftAt === null && member.principal._tag === "agent" ? [member.principal.agentId] : [],
+    );
+  return agents.length === 0 || agents.some((agentId) => !paused.agents.has(agentId));
 }
 
 /**
@@ -106,20 +121,25 @@ function endedPeopleChat(chat: KinChatSummary, me: ReadonlySet<string>): boolean
 export function kinChatListRows(
   inbox: KinInboxView,
   directory: KinDirectory,
+  /** From the agents list (`kinPausedAgents`); null where it isn't read. */
+  paused: KinPausedAgents | null = null,
 ): ReadonlyArray<KinChatListRow> {
   const shown = inbox.rows.filter((row) => !endedPeopleChat(row.chat, directory.me));
   const rows = shown.map((row): KinChatListRow => {
     const view = kinChatRowView(row, directory);
     const retired = kinRetiredDirectAgentId(row.chat, directory.retiredAgents) !== null;
     const fresh = row.chat.lastMessage === null;
+    // A host can hold several companies: one company's pauses say nothing about another's chats.
+    const here = paused?.orgId === undefined || paused.orgId === row.chat.orgId ? paused : null;
     return {
       chat: row.chat,
       view,
       author: view.author === "You" || row.chat.kind !== "direct" ? view.author : null,
       // Nobody is there to say hello to.
-      preview: retired && fresh ? KIN_RETIRED_LABEL : previewOf(row.chat, view, inbox.waiting),
+      preview:
+        retired && fresh ? KIN_RETIRED_LABEL : previewOf(row.chat, view, inbox.waiting, here),
       needsYou: row.fold === "needsYou",
-      working: row.chat.working === true,
+      working: workingIn(row.chat, here),
       fresh,
       retired,
       company: row.chat.teamId === KIN_COMPANY_CHAT_TEAM_ID,
