@@ -25,7 +25,7 @@ describe("kinInviteOutcome", () => {
 });
 
 describe("acceptKinInvite", () => {
-  it("asks the host once per link, and again for a new link or after no definite answer", async () => {
+  it("asks the host once per link, and again only for a new link or Try again after no definite answer", async () => {
     const statuses = [400, 204, 502, 400];
     const fetchMock = vi.fn(
       async (_input: RequestInfo | URL, _init?: RequestInit) =>
@@ -39,8 +39,10 @@ describe("acceptKinInvite", () => {
       expect(await acceptKinInvite("first")).toBe("spent");
       expect(await acceptKinInvite("second")).toBe("joined");
       expect(await acceptKinInvite("third")).toBe("unreachable");
-      expect(await acceptKinInvite("third")).toBe("spent");
-      expect(await acceptKinInvite("third")).toBe("spent");
+      // The router runs the page's load twice on open; the second run reuses the failure.
+      expect(await acceptKinInvite("third")).toBe("unreachable");
+      expect(await acceptKinInvite("third", { again: true })).toBe("spent");
+      expect(await acceptKinInvite("third", { again: true })).toBe("spent");
       expect(asked()).toEqual(["first", "second", "third", "third"]);
     } finally {
       vi.unstubAllGlobals();

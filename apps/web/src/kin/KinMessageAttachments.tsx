@@ -6,6 +6,8 @@ import { useEffect, useSyncExternalStore } from "react";
 import { useAssetUrls } from "../assets/assetUrls";
 import { openExpandedImagePreview } from "../components/chat/ExpandedImageDialog";
 import { GuestMessageAttachments } from "../components/chat/GuestMessageAttachments";
+import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
+import { cn } from "../lib/utils";
 import { loadedHandoffMessageIdsAtom } from "../components/chat/optimisticUserMessages";
 import { kinLocalPreviews } from "./kinOutbox";
 
@@ -82,15 +84,32 @@ export function KinMessageAttachments(props: {
       index,
     });
   };
-  const drawn = (
+  const draw = (shown: ReadonlyArray<KinAttachment>) => (
     <GuestMessageAttachments
-      attachments={attachments}
+      attachments={shown}
       imageUrl={(attachment) => url(attachment.id)}
       onOpenImage={(attachment) => openImage(attachment.id)}
       {...(filesReady ? { fileHref: (file) => url(file.id) ?? "" } : {})}
     />
   );
-  // T3's strip aligns each row to the right edge, as a sent message's; elsewhere rows of different
-  // widths would start at different points.
-  return props.own === true ? drawn : <div className="[&>div]:items-start">{drawn}</div>;
+  const images = attachments.filter((attachment) => attachment.type !== "file");
+  // T3's strip aligns rows of different widths to the right edge, as a sent message's. One strip
+  // per file lets everyone else's rows share the left edge, and a long name truncate in the column
+  // with the whole name in a tooltip.
+  return (
+    <div className={cn("flex flex-col gap-2", props.own === true ? "items-end" : "items-start")}>
+      {images.length > 0 ? draw(images) : null}
+      {attachments.map((file) =>
+        file.type !== "file" ? null : (
+          <SharedTooltipTrigger
+            key={file.id}
+            label={file.name}
+            render={<div className="max-w-full [&>div>*]:max-w-full" />}
+          >
+            {draw([file])}
+          </SharedTooltipTrigger>
+        ),
+      )}
+    </div>
+  );
 }

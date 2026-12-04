@@ -465,6 +465,7 @@ export function ComposerAttachmentFileList({
   canOperateThread,
   onPreviewFile,
   onRemoveFile,
+  removeLabel,
 }: {
   readonly files: ReadonlyArray<ComposerFileAttachment>;
   readonly resolvedTheme: "light" | "dark";
@@ -476,6 +477,7 @@ export function ComposerAttachmentFileList({
   readonly canOperateThread: boolean;
   readonly onPreviewFile: (fileId: string) => void;
   readonly onRemoveFile: (fileId: string) => void;
+  readonly removeLabel?: (file: ComposerFileAttachment) => string;
 }) {
   const gt = useGT();
   const messages = useMessages();
@@ -548,6 +550,7 @@ export function ComposerAttachmentFileList({
               size="icon-xs"
               onClick={() => onRemoveFile(file.id)}
               aria-label={gt`Remove ${{ name: file.name }}`}
+              {...(removeLabel && { "aria-label": removeLabel(file) })}
             >
               <XIcon />
             </Button>
