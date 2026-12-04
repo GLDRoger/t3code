@@ -121,6 +121,8 @@ import { KinAgentSessionPolicy } from "./sessionPolicy.ts";
 import { KinWorkspace, type StoredRecipe } from "../gendocs/workspace.ts";
 import { PRESETS, encodeDefinition } from "../work/registers.ts";
 import * as RunSilence from "./runSilence.ts";
+import { Scheduler } from "../../scheduling/Scheduler.ts";
+import * as RunningSpend from "../host/runningSpend.ts";
 import * as SessionCompaction from "../host/sessionCompaction.ts";
 import { WARM_SESSION_MS, KinBoot, carryFacts, decideCarry } from "./sessionCarry.ts";
 import { postQuietRunCard } from "./quietRunCard.ts";
@@ -8765,6 +8767,30 @@ describe("WakeupRunner", () => {
         ),
       );
     }).pipe(provideDeterministicTestRuntime),
+  );
+
+  it.effect("reads running spend from the wake-up's projected T3 attempts", () =>
+    Effect.gen(function* () {
+      yield* seed;
+      const chatId = "owner-chat";
+      const message = yield* ownerSays("spend", chatId);
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE kin_chats SET last_seq = 1 WHERE org_id = ${orgId} AND chat_id = ${chatId}`;
+      yield* (yield* KinEventQueue.KinEventQueue).enqueue(message);
+      yield* Fiber.join(yield* run());
+      // T3 has persisted the last usage, but Kin has not yet settled its wake-up.
+      yield* sql`UPDATE kin_wakeups SET status = 'running', ended_at = NULL WHERE org_id = ${orgId}`;
+      yield* sql`INSERT INTO kin_budget_limits (org_id, limits_json)
+        VALUES (${orgId}, '{"leadUnits":100,"workerUnits":null}')`;
+      yield* Layer.build(
+        RunningSpend.layer.pipe(
+          Layer.provide(Layer.succeed(Scheduler, { register: (_name, job) => Effect.orDie(job) })),
+        ),
+      );
+      const notices = yield* sql`SELECT 1 FROM kin_messages
+        WHERE org_id = ${orgId} AND message_id LIKE 'kin-running-spend:%:quarter'`;
+      assert.lengthOf(notices, 1);
+    }).pipe(Effect.provide(harnessWith({}, chatLayers)), provideDeterministicTestRuntime),
   );
 
   it.effect("steers a second message in the lane into the running turn, in the same wake-up", () =>
