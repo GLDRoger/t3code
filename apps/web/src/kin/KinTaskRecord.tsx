@@ -6,7 +6,6 @@ import {
   KIN_TASK_RECORD,
   KIN_TASK_WITH,
   type KinActivityIcon,
-  type KinActivityLine,
   type KinNextStepView,
   type KinRecordChipTone,
   type kinTaskWith,
@@ -16,6 +15,7 @@ import {
   kinTaskEarlier,
   type KinTaskEarlier,
   kinTaskLinkProblem,
+  kinActivityTail,
 } from "@t3tools/client-runtime/kin/kinTaskRecord";
 import {
   kinWorkActorName,
@@ -255,14 +255,6 @@ const ACTIVITY_ICON: Record<KinActivityIcon, typeof ClockIcon> = {
   change: PencilIcon,
 };
 
-/** What follows the name: "gave it to Zoya, via Chief of staff · 3 Nov", or a note's time alone. */
-const activityTail = (line: KinActivityLine) => {
-  const said = [line.text, line.via === null ? "" : `via ${line.via}`]
-    .filter((part) => part !== "")
-    .join(", ");
-  return said === "" ? `· ${line.when}` : `${said} · ${line.when}`;
-};
-
 /**
  * A task's Activity: changes and notes in one thread, oldest first, with earlier notes read on
  * asking, notes still sending or that failed, and Remove where the host allows it. It reads its
@@ -415,7 +407,7 @@ export function KinTaskActivity(
                     {line.who === null ? null : (
                       <span className="font-medium text-foreground">{line.who} </span>
                     )}
-                    {activityTail(line)}
+                    {kinActivityTail(line)}
                   </p>
                   {line.quote === null ? null : (
                     <p className="wrap-break-word text-foreground/80">“{line.quote}”</p>
@@ -776,7 +768,13 @@ export function KinTaskNoteComposer(props: TaskTarget) {
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+    if (
+      event.key !== "Enter" ||
+      event.shiftKey ||
+      event.nativeEvent.isComposing ||
+      event.keyCode === 229
+    )
+      return;
     event.preventDefault();
     if (canSend) void send();
   };
