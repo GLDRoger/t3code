@@ -1,5 +1,6 @@
 import { KIN_PEOPLE_CHAT } from "@t3tools/client-runtime/kin/kinPeopleChat";
 import { kinAwayLine } from "@t3tools/client-runtime/kin/kinAway";
+import { KinComposerNotice } from "./KinComposerNotice";
 import { openKinProfile } from "./KinProfileSheet";
 import { KIN_HOST_OFFLINE } from "@t3tools/client-runtime/kin/kinAnswers";
 import { kinOwnsDirectChat } from "@t3tools/client-runtime/kin/kinClearChat";
@@ -1780,11 +1781,7 @@ function KinComposer(props: {
 
   return (
     <div className="flex flex-col gap-1">
-      {notice === null ? null : (
-        <p role="alert" className="px-1 text-xs text-destructive-foreground">
-          {notice}
-        </p>
-      )}
+      <KinComposerNotice notice={notice} />
       {mention === null ? null : (
         <div
           id={mentionListId}
