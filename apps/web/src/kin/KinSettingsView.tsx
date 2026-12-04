@@ -47,7 +47,7 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
 } from "../components/ui/sidebar";
-import { isChatOnlySession } from "../environments/primary";
+import { isChatOnlySession } from "./kinChatOnlySession";
 import { cn } from "../lib/utils";
 import { KinCheckInsPage } from "./KinCheckIns";
 import { kinClient } from "./kinClient";

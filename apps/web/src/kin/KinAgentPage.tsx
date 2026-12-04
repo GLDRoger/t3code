@@ -52,7 +52,7 @@ import {
 } from "../components/ui/sheet";
 import { Textarea } from "../components/ui/textarea";
 import { connectionAtomRuntime } from "../connection/runtime";
-import { isChatOnlySession } from "../environments/primary";
+import { isChatOnlySession } from "./kinChatOnlySession";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { useAtomCommand } from "../state/use-atom-command";
 import { KinRestoreAgent, KinRetireAgent } from "./KinAgentRetire";

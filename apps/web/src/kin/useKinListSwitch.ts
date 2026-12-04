@@ -13,7 +13,7 @@ import {
   kinReturnHref,
   noAttentionAtom,
 } from "./kinListSwitch";
-import { isChatOnlySession } from "../environments/primary";
+import { isChatOnlySession } from "./kinChatOnlySession";
 import { useKinHost } from "./useKinHost";
 import { KIN_WEB_ONLY } from "./kinWebOnly";
 
