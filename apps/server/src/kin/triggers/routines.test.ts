@@ -3,6 +3,7 @@ import { KinOrgId, KinPersonId, KinTriggerId, type KinTriggerSettings } from "@t
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -98,6 +99,31 @@ it.effect("the owner's time zone reschedules the company's triggers; only he set
       morning_brief: "08:30",
       quiet_hours_json: '{"from":"21:00","to":"08:00"}',
     });
+  }).pipe(Effect.provide(OwnerTimeZone.layer.pipe(Layer.provideMerge(fixture())))),
+);
+
+it.effect("an invalid saved company zone reads as unset and the owner can replace it", () =>
+  Effect.gen(function* () {
+    yield* seed();
+    const routines = yield* Routines.KinRoutines;
+    const zones = yield* OwnerTimeZone.KinOwnerTimeZone;
+    const sql = yield* SqlClient.SqlClient;
+    yield* zones.attach(routines);
+    const owner = [{ _tag: "person", orgId: orgA, personId: KinPersonId.make("owner-a") }] as const;
+    const input = { orgId: orgA, timeZone: "Asia/Kolkata" };
+    const unset = yield* zones.get(owner, input);
+    yield* sql`INSERT INTO kin_trigger_settings (org_id, time_zone, morning_brief, evening_summary,
+      dream, full_rebuild_weekday, owner_check_weekday, owner_check, quiet_hours_json)
+    VALUES (${orgA}, 'Mars/Olympus', '08:30', '18:30', '03:00', 0, 1, '09:00',
+      '{"from":"22:00","to":"07:00"}')`;
+
+    const read = yield* zones.get(owner, input).pipe(Effect.result);
+    const save = yield* zones.set(owner, input).pipe(Effect.result);
+    assert.deepEqual({ read, save }, { read: Result.succeed(unset), save: Result.succeed(input) });
+    assert.deepEqual(
+      yield* sql`SELECT time_zone, quiet_hours_json FROM kin_trigger_settings WHERE org_id = ${orgA}`,
+      [{ time_zone: "Asia/Kolkata", quiet_hours_json: '{"from":"22:00","to":"07:00"}' }],
+    );
   }).pipe(Effect.provide(OwnerTimeZone.layer.pipe(Layer.provideMerge(fixture())))),
 );
 

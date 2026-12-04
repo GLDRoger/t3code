@@ -7,6 +7,7 @@ import {
   type AuthSessionState,
   type KinWorkEvent,
   type KinOrgsListResult,
+  type KinOwnerTimeZoneRead,
 } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -302,11 +303,14 @@ describe("makeKinClient", () => {
 
 describe("createKinOwnerTimeZoneSync", () => {
   const device = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const zoneHost = (access: () => Effect.Effect<unknown, HostRefused>) =>
+  const zoneHost = (
+    access: () => Effect.Effect<unknown, HostRefused>,
+    stored: Omit<KinOwnerTimeZoneRead, "orgId"> = { timeZone: "Etc/GMT+13" },
+  ) =>
     Effect.gen(function* () {
       const host = yield* fakeHost({
         "kin.access.me": access,
-        "kin.triggers.getTimeZone": () => Effect.succeed({ orgId: org, timeZone: "Etc/GMT+13" }),
+        "kin.triggers.getTimeZone": () => Effect.succeed({ orgId: org, ...stored }),
         "kin.triggers.setTimeZone": (input: { readonly timeZone: string }) =>
           Effect.succeed({ orgId: org, timeZone: input.timeZone }),
       });
@@ -324,6 +328,19 @@ describe("createKinOwnerTimeZoneSync", () => {
         );
       return { ...host, registry, sync, run, setTo };
     });
+
+  it.effect("saves the owner's device zone even when it matches the host stand-in", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { run, setTo } = yield* zoneHost(() => Effect.succeed({ access: "owner" }), {
+          timeZone: device,
+          fromHost: true,
+        });
+        yield* run;
+        expect(setTo()).toEqual([device]);
+      }),
+    ),
+  );
 
   it.effect("sets the owner's zone after a first read that failed, then stops asking", () =>
     Effect.scoped(

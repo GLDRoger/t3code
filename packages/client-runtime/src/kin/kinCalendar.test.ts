@@ -173,7 +173,7 @@ describe("calendar events beside Work dates", () => {
       "2026-11-30",
     ]);
     // December's grid opens on Monday 30 November; the end day, 1 December, isn't covered.
-    expect(eventDays(kinDatesMonth("2026-12", [], names, now, calendarOf(trip)).weeks)).toEqual([
+    expect(eventDays(kinDatesMonth("2026-12", [], names, now, calendarOf(trip), 1).weeks)).toEqual([
       "2026-11-30",
     ]);
     const agenda = kinDatesAgenda([], names, now, calendarOf(trip));

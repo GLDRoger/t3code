@@ -9,10 +9,10 @@ import {
 } from "@t3tools/client-runtime/kin/kinCalendar";
 import {
   KIN_DATES,
-  KIN_WEEKDAYS,
   kinAgendaWindow,
   kinDatesAgenda,
   kinDatesMonth,
+  kinMonthWeekdays,
   kinMonthWindow,
   kinOwnerToday,
   kinShiftMonth,
@@ -31,6 +31,7 @@ import { Label } from "../components/ui/label";
 import { Switch } from "../components/ui/switch";
 import { Toggle, ToggleGroup } from "../components/ui/toggle-group";
 import { cn } from "../lib/utils";
+import { weekStartsOn } from "../timestampFormat";
 import {
   KinWorkNotice,
   KinWorkRowSkeletons,
@@ -279,7 +280,7 @@ export function KinWorkDates(
             ) : null}
             {mode === "month" ? (
               <MonthGrid
-                weeks={kinDatesMonth(month, state.rows, names, now, events).weeks}
+                weeks={kinDatesMonth(month, state.rows, names, now, events, weekStartsOn).weeks}
                 eventsDim={eventsDim}
                 onOpenKey={props.onOpenKey}
               />
@@ -402,7 +403,7 @@ function MonthGrid(props: {
   return (
     <div className="overflow-hidden rounded-lg border border-border">
       <div className="grid grid-cols-7 border-b border-border bg-muted/40">
-        {KIN_WEEKDAYS.map((weekday) => (
+        {kinMonthWeekdays(props.weeks).map((weekday) => (
           <div key={weekday} className="px-2 py-1.5 text-xs font-medium text-muted-foreground">
             {weekday}
           </div>
