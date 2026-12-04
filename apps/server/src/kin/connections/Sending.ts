@@ -214,7 +214,7 @@ const addressError = (
 const checkAddresses = (values: ReadonlyArray<string>, what: string, max: number) =>
   values.length > max
     ? refused(`At most ${max} addresses in ${what}.`)
-    : addressError(values, what, (value) => ADDRESS.test(value));
+    : addressError(values, what, (value) => ADDRESS.test(value) && isMimeAddress(value));
 
 const docLabels: Readonly<Record<string, string>> = {
   invoices: "Invoice",
