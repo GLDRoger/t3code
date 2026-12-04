@@ -1,26 +1,28 @@
 import {
   kinMonthCellLabel,
   kinMonthWeekdays,
-  kinWeekStartsOn,
   type KinMonthCell,
 } from "@t3tools/client-runtime/kin/kinDates";
 import { getNativeLocales } from "gt-react-native";
-import { Pressable, useWindowDimensions, View } from "react-native";
+import { Platform, Pressable, Settings, useWindowDimensions, View } from "react-native";
 
 import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import { cn } from "../../../lib/cn";
+import { kinSystemWeekStartsOn } from "./kinPhoneWeekStart";
 import { useKinTextGrows } from "./kinTextGrows";
 
 /** Cap cell text scaling so 7 columns stay readable without clipping digits or splitting letters. */
 const GRID_MAX_FONT_SCALE = 1.3;
 
-/**
- * The day a month grid's week starts on, from the phone's own region, not the app's language.
- * Monday, as before, where the phone's JavaScript engine carries no week data.
- */
+/** The day a month grid's week starts on, from the phone's calendar setting and region, not its language. */
 export const kinPhoneWeekStartsOn = () =>
-  kinWeekStartsOn(getNativeLocales()[0]?.replaceAll("_", "-") ?? "") ?? 1;
+  Platform.OS === "ios"
+    ? kinSystemWeekStartsOn({
+        firstWeekday: Settings.get("AppleFirstWeekday"),
+        locale: Settings.get("AppleLocale") ?? getNativeLocales()[0],
+      })
+    : kinSystemWeekStartsOn({ locale: getNativeLocales()[0] });
 
 /** A month as whole weeks: every day can be tapped, and a day with something on it says so. */
 export function KinMonthGrid(props: {
