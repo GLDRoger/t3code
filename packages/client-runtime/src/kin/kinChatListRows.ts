@@ -90,6 +90,7 @@ function previewOf(
 function workingIn(chat: KinChatSummary, paused: KinPausedAgents | null): boolean {
   if (chat.working !== true) return false;
   if (paused === null || paused.agents.size === 0) return true;
+  if (paused.every) return false;
   const agents =
     chat.activeWakeups?.map((wakeup) => wakeup.agentId) ??
     chat.members.flatMap((member) =>

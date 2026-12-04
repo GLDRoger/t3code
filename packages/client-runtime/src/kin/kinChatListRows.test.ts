@@ -272,9 +272,11 @@ describe("kinChatListRows", () => {
     });
     const chief = row("chief", { body: "On it." }, { agentId: "lead", working: true });
     const books = row("books", { body: "Done." }, { agentId: "books", working: true });
+    const quiet = row("group", { body: "Soon." }, { kind: "team_group", working: true });
+    const group = { ...quiet, chat: { ...quiet.chat, activeWakeups: [] } };
     const paused = (agents: ReadonlyArray<string>, every: boolean) =>
       kinChatListRows(
-        { rows: [closed, chief, books], waiting: [] } as unknown as KinInboxView,
+        { rows: [closed, chief, books, group], waiting: [] } as unknown as KinInboxView,
         directory,
         { agents: new Set(agents), every },
       );
@@ -285,7 +287,10 @@ describe("kinChatListRows", () => {
     expect(some.find((item) => item.chat.chatId === "notices")?.preview).toBe(
       "Agents are working.",
     );
-    expect(some.filter((item) => item.working).map((item) => item.chat.chatId)).toEqual(["books"]);
+    expect(some.filter((item) => item.working).map((item) => item.chat.chatId)).toEqual([
+      "books",
+      "group",
+    ]);
   });
 
   it("names the author in a group, where more than one lead can write", () => {
