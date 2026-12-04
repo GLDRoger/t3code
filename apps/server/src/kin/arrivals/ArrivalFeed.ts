@@ -1,5 +1,6 @@
 import { KinOrgId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -30,7 +31,7 @@ import { readBillMail } from "../work/billMail/billMailReads.ts";
 import { KinRecords } from "../work/KinRecords.ts";
 import { quietBankSenderAddresses } from "../work/statements/bankSenderRows.ts";
 import * as ArrivalStore from "./ArrivalStore.ts";
-import { catchUpMailGap, finishExpiredMailGaps } from "./mailGapCatchUp.ts";
+import { catchUpMailGap, finishExpiredMailGaps, gapErrorKind } from "./mailGapCatchUp.ts";
 import { type ArrivalRows, classify } from "./classify.ts";
 import { companyRuleMailbox } from "./ruleAccess.ts";
 import { mailRuleHeaderFacts, matchMailRule } from "./ruleMatch.ts";
@@ -74,6 +75,8 @@ class KinArrivalFeedError extends Schema.TaggedError<KinArrivalFeedError>()("Kin
     return "Avalon Flow couldn't read a mailbox's new mail.";
   }
 }
+
+const isArrivalFeedError = Schema.is(KinArrivalFeedError);
 
 export class KinArrivalFeed extends Context.Service<
   KinArrivalFeed,
@@ -433,15 +436,27 @@ const runtimeLayer = Layer.effectDiscard(
               AND g.state = 'settled' AND g.retry_at <= ${now})
           ORDER BY c.org_id, c.created_at, c.connection_id`.pipe(NodeSqliteClient.readOnly);
         for (const { orgId, connectionId } of rows) {
-          yield* feed
-            .catchUpGap(orgId, connectionId, yield* Clock.currentTimeMillis)
-            .pipe(
-              Effect.catch(() =>
-                Effect.logWarning("Kin couldn't catch up a mailbox gap", { orgId, connectionId }),
-              ),
-            );
+          yield* feed.catchUpGap(orgId, connectionId, yield* Clock.currentTimeMillis).pipe(
+            Effect.catchCause((cause) => {
+              if (Cause.hasInterruptsOnly(cause)) return Effect.void;
+              const error = Cause.squash(cause);
+              return Effect.logWarning("Kin couldn't catch up a mailbox gap", {
+                orgId,
+                connectionId,
+                failed: gapErrorKind(isArrivalFeedError(error) ? error.cause : error),
+              });
+            }),
+          );
         }
-      }).pipe(Effect.catch(() => Effect.logWarning("Kin couldn't catch up a mailbox gap"))),
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.void
+            : Effect.logWarning("Kin couldn't catch up a mailbox gap", {
+                failed: gapErrorKind(Cause.squash(cause)),
+              }),
+        ),
+      ),
     );
     yield* ticks.register(
       "kin-arrivals",

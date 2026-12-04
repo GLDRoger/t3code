@@ -4129,6 +4129,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
       "backs off a rejected gap page (%s) and safely restarts the sender",
       (status) => {
         const later: boolean[] = [];
+        const logs: unknown[] = [];
         let reject = true;
         return setUp(
           (fake) =>
@@ -4149,6 +4150,16 @@ describe("Kin mail end to end, on a fake mailbox", () => {
               yield* TestClock.adjust("1 minute");
               yield* yield* gapTick();
               assert.deepStrictEqual(later, [false, true]);
+              assert.deepStrictEqual(logs, [
+                [
+                  "Kin couldn't catch up a mailbox gap",
+                  {
+                    orgId,
+                    connectionId: box,
+                    failed: status === 400 ? "unavailable" : "throttled",
+                  },
+                ],
+              ]);
               yield* TestClock.adjust("1 minute");
               yield* yield* gapTick();
               assert.deepStrictEqual(later, [false, true], "the next minute is too soon");
@@ -4183,6 +4194,15 @@ describe("Kin mail end to end, on a fake mailbox", () => {
               if (reject && laterPage(url)) return new Response(null, { status });
             },
           },
+        ).pipe(
+          Effect.provide(
+            Logger.layer([
+              Logger.make(({ message }) => {
+                if (Array.isArray(message) && message[0] === "Kin couldn't catch up a mailbox gap")
+                  logs.push(message);
+              }),
+            ]),
+          ),
         );
       },
     );
@@ -4231,9 +4251,12 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
             const box = yield* connect(fake, vendor, to);
+            yield* approved();
             yield* readMail(box);
             yield* TestClock.adjust("8 days");
             yield* readMail(box);
+            yield* yield* gapTick();
+            assert.lengthOf(searches, 1);
             yield* sql`UPDATE kin_connections SET paused_at = ${NOW} WHERE connection_id = ${box}`;
             const retry = sql<{ retry: number | null }>`SELECT retry_at AS retry
               FROM kin_arrivals WHERE class = 'gap'`;
@@ -4244,13 +4267,20 @@ describe("Kin mail end to end, on a fake mailbox", () => {
             yield* TestClock.adjust("1 minute");
             yield* yield* gapTick();
             assert.deepStrictEqual(yield* retry, [{ retry: null }]);
+            assert.deepStrictEqual(
+              yield* sql`SELECT json_extract(refs_json, '$.gaveUpAt') AS at,
+                json_extract(refs_json, '$.errorKind') AS kind FROM kin_arrivals WHERE class = 'gap'`,
+              [{ at: yield* Clock.currentTimeMillis, kind: "throttled" }],
+            );
             yield* sql`UPDATE kin_connections SET paused_at = NULL WHERE connection_id = ${box}`;
             yield* yield* gapTick();
-            assert.deepStrictEqual(searches, []);
+            assert.lengthOf(searches, 1);
           }),
         {
           mailRead: (url) => {
-            if (searchList(url)) searches.push(url);
+            if (!searchList(url)) return;
+            searches.push(url);
+            return new Response(null, { status: 429 });
           },
         },
       );
@@ -4277,8 +4307,8 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           });
           yield* readMail(box);
           yield* catchUpMailGap(orgId, box, yield* Clock.currentTimeMillis).pipe(
-            Effect.updateContext(
-              Context.omit(KinRecords.KinRecords, BankAlertReader.BankAlertReader),
+            Effect.updateContext((context: Context.Context<KinConnections | SqlClient.SqlClient>) =>
+              Context.omit(KinRecords.KinRecords, BankAlertReader.BankAlertReader)(context),
             ),
           );
           assert.deepStrictEqual(yield* sql`SELECT outcome FROM kin_bank_alerts`, [
@@ -4312,7 +4342,10 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           deliver(end + 1);
 
           const bank = (at: number) => {
-            const day = new Date(at).toISOString().slice(0, 10).split("-").reverse().join("-");
+            const day = DateTime.formatIsoDate(DateTime.makeUnsafe(at))
+              .split("-")
+              .reverse()
+              .join("-");
             fake.deliver({
               to,
               from: "Harbor Bank alerts <alerts@harborbank.example>",
@@ -4343,6 +4376,23 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           assert.deepStrictEqual(yield* sql`SELECT outcome, sent_at FROM kin_bank_alerts`, [
             { outcome: "recorded", sent_at: end - 14 * DAY_MS },
           ]);
+          assert.deepStrictEqual(
+            yield* sql`SELECT
+              json_extract(refs_json, '$.billsFrom') AS bills,
+              json_extract(refs_json, '$.bankAlertsFrom') AS bank,
+              json_extract(refs_json, '$.finishedAt') AS finished,
+              json_extract(refs_json, '$.gaveUpAt') AS abandoned,
+              retry_at AS retry FROM kin_arrivals WHERE class = 'gap'`,
+            [
+              {
+                bills: end - 90 * DAY_MS,
+                bank: end - 14 * DAY_MS,
+                finished: yield* Clock.currentTimeMillis,
+                abandoned: null,
+                retry: null,
+              },
+            ],
+          );
         }),
       ),
     );
