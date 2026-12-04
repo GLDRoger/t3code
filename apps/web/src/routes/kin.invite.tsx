@@ -1,8 +1,7 @@
+import { KIN_RETRY } from "@t3tools/client-runtime/kin/kinAnswers";
 import { KIN_JOIN_DEVICE_LIMIT_TITLE } from "@t3tools/client-runtime/kin/kinInviteOnboarding";
 import {
-  KIN_JOIN_FAILED,
   KIN_JOIN_LINK_BROKEN,
-  KIN_JOIN_UNREACHABLE,
   kinJoinOffersApp,
   kinJoinReadProblem,
 } from "@t3tools/client-runtime/kin/kinJoin";
@@ -20,7 +19,7 @@ import { useState } from "react";
 
 import { Button } from "../components/ui/button";
 import { StandalonePage, StandalonePageHeader } from "../components/ui/standalone-page";
-import { acceptKinInvite } from "../kin/kinInviteAccept";
+import { acceptKinInvite, kinInviteMayRetry } from "../kin/kinInviteAccept";
 
 async function joinHere(link: string): Promise<InviteStep> {
   const target = resolveKinInviteTarget(link);
@@ -44,6 +43,18 @@ async function hostAppScheme(): Promise<string | null> {
     return null;
   }
 }
+
+// The web's own copies of `KIN_JOIN_UNREACHABLE` and `KIN_JOIN_FAILED`: those are plain strings
+// that the phone app also shows, and wrapping them would change the phone app's catalogs too.
+const kinJoinUnreachable = (
+  <T>
+    Couldn't reach your team's Avalon Flow. Check your connection and try again. If it still won't
+    open, ask your team for a new link.
+  </T>
+);
+const kinJoinFailed = (
+  <T>Couldn't join. Try again, or ask your team for a new link if it keeps happening.</T>
+);
 
 type InviteStep =
   | "choose"
@@ -100,18 +111,34 @@ function KinInviteView() {
         step === "broken" ||
         step === "unreachable" ||
         step === "failed" ? (
-        <StandalonePageHeader
-          title={<T>Can't open this join link</T>}
-          description={
-            step === "insecure"
-              ? m(kinJoinReadProblem("Insecure"))
-              : step === "broken"
-                ? m(KIN_JOIN_LINK_BROKEN)
-                : step === "unreachable"
-                  ? KIN_JOIN_UNREACHABLE
-                  : KIN_JOIN_FAILED
-          }
-        />
+        <>
+          <StandalonePageHeader
+            title={<T>Can't open this join link</T>}
+            description={
+              step === "insecure"
+                ? m(kinJoinReadProblem("Insecure"))
+                : step === "broken"
+                  ? m(KIN_JOIN_LINK_BROKEN)
+                  : step === "unreachable"
+                    ? kinJoinUnreachable
+                    : kinJoinFailed
+            }
+          />
+          {kinInviteMayRetry(step) ? (
+            <div className="mt-6 flex flex-wrap gap-2">
+              <Button
+                disabled={joining}
+                onClick={async () => {
+                  setJoining(true);
+                  setStep(await joinHere(window.location.href));
+                  setJoining(false);
+                }}
+              >
+                {KIN_RETRY}
+              </Button>
+            </div>
+          ) : null}
+        </>
       ) : step === "spent" ? (
         <StandalonePageHeader
           title="This invite link no longer works"

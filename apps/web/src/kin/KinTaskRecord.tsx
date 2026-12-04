@@ -69,6 +69,7 @@ import { Menu, MenuPopup, MenuTrigger } from "../components/ui/menu";
 import { randomUUID } from "../lib/utils";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { useAtomCommand } from "../state/use-atom-command";
+import { KinComposerNotice } from "./KinComposerNotice";
 import { KinAvatar } from "./KinAvatar";
 import {
   KinComposerAttachmentStrip,
@@ -791,11 +792,7 @@ export function KinTaskNoteComposer(props: TaskTarget) {
 
   return (
     <div className="flex flex-col gap-1">
-      {notice === null ? null : (
-        <p role="alert" className="px-1 text-xs text-destructive-foreground">
-          {notice}
-        </p>
-      )}
+      <KinComposerNotice notice={notice} />
       <ComposerSurface.Shell>
         <ComposerSurface.Host>
           <ComposerSurface.Main>

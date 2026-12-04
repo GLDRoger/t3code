@@ -65,9 +65,8 @@ export const decodeJsonReply = <S extends Schema.Top>(
   text: string,
 ) => {
   const decodeOutput = Schema.decodeEffect(Schema.fromJsonString(request.outputSchema));
-  return decodeOutput(
-    request.operation === "generateStructuredText" ? text : extractJsonObject(text),
-  ).pipe(
+  const json = request.operation === "generateStructuredText" ? text : extractJsonObject(text);
+  return decodeOutput(json).pipe(
     Effect.mapError(
       (cause) =>
         new TextGenerationError({

@@ -22035,5 +22035,7 @@
   "c406c37af4f11a8f": "This link will be refused because it starts with http://. Open Avalon Flow at an https:// address, then make the link there.",
   "e56184b482c4f5d6": "Paste your team's join link into Host and leave the pairing code blank.",
   "08596bbe4247c667": "Can't open this join link",
+  "46738edd9b835bb2": "Couldn't reach your team's Avalon Flow. Check your connection and try again. If it still won't open, ask your team for a new link.",
+  "d7c9745fb8394234": "Couldn't join. Try again, or ask your team for a new link if it keeps happening.",
   "3ba70ed9c790993c": "This link is cut short or has been changed. Open the whole link your team sent you, or ask them for a new one."
 }

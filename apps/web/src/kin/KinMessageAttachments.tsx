@@ -24,6 +24,8 @@ export function KinMessageAttachments(props: {
   readonly clientMessageId?: string | undefined;
   /** Not posted yet: the host serves no upload before its message claims it, so none is asked. */
   readonly unposted?: boolean;
+  /** The viewer's own message, which sits right; everyone else's files line up on the left. */
+  readonly own?: boolean;
 }) {
   const { attachments, clientMessageId } = props;
   const local = kinLocalImageUrls(
@@ -80,7 +82,7 @@ export function KinMessageAttachments(props: {
       index,
     });
   };
-  return (
+  const drawn = (
     <GuestMessageAttachments
       attachments={attachments}
       imageUrl={(attachment) => url(attachment.id)}
@@ -88,4 +90,7 @@ export function KinMessageAttachments(props: {
       {...(filesReady ? { fileHref: (file) => url(file.id) ?? "" } : {})}
     />
   );
+  // T3's strip aligns each row to the right edge, as a sent message's; elsewhere rows of different
+  // widths would start at different points.
+  return props.own === true ? drawn : <div className="[&>div]:items-start">{drawn}</div>;
 }

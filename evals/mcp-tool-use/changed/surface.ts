@@ -23,18 +23,9 @@ import { PreviewControlsToolkit } from "../../../apps/server/src/mcp/toolkits/pr
 import { PreviewToolkit } from "../../../apps/server/src/mcp/toolkits/preview/tools.ts";
 import { TURN_EVENT_TOOLS } from "../../../apps/server/src/kin/lead/eventIds.ts";
 import { CAPTION_PROMPT, RESCUE_PROMPT } from "../../../apps/server/src/kin/reply/classify.ts";
-import {
-  fillKinRules,
-  KIN_CALL_REFUSAL,
-  kinBillsOf,
-  kinDated,
-  kinSessionOf,
-  kinGitHubOf,
-  kinTurnFiles,
-  kinRunPlacement,
-} from "../kin.ts";
+import { KIN_CALL_REFUSAL, kinOptions, kinDated, kinRunPlacement } from "../kin.ts";
 import { KIN_PLACEMENTS, type KinLayout, type KinPlacement } from "../kin-session-wire.ts";
-import { kinSeatOf } from "../kin-seat.ts";
+import { graderSourcesForRun } from "../gate.ts";
 import { filledKinMocks } from "../kin-checks.ts";
 import { rubricRequest } from "../rubric.ts";
 import {
@@ -45,16 +36,13 @@ import {
   Capture,
   CodexCapture,
   firstRequestBody,
-  makeSample,
   McpToolUseCase,
   normalizeToolName,
+  prepareDrySample,
   prepareEvalCase,
   requestEffort,
-  NOT_GRADER,
   type RunConfig,
   t3SubagentContext,
-  withBackgroundWait,
-  withDevices,
 } from "../run.ts";
 
 const RUNNER_DIR = NodePath.join(import.meta.dirname, "..");
@@ -64,21 +52,10 @@ const hash = (value: string | Uint8Array) =>
 const hashJson = (value: unknown) => hash(JSON.stringify(value) ?? "undefined");
 
 /** The runner and graders as run.ts's `grader` hash reads them, without the shell model. */
-export const runnerHash = () =>
-  hash(
-    NodeFS.readdirSync(RUNNER_DIR)
-      .filter(
-        (name) =>
-          (name.endsWith(".ts") && !name.endsWith(".test.ts") && !NOT_GRADER.has(name)) ||
-          name.endsWith(".txt"),
-      )
-      .toSorted()
-      .map((name) => NodeFS.readFileSync(NodePath.join(RUNNER_DIR, name), "utf8"))
-      .join("\0"),
-  );
+export const runnerHash = () => hash(graderSourcesForRun().join("\0"));
 
 /** The runner this file's part list was checked against. */
-export const REVIEWED_RUNNER = "8f6328cd5f7074ac";
+export const REVIEWED_RUNNER = "a87ac69bbe4d5ba3";
 
 export const CaseSurface = Schema.Struct({
   /** The case as run.json hashes it, and its first request as run.json hashes it. */
@@ -291,27 +268,15 @@ export const surfaceOf = Effect.fn("changedCases.surfaceOf")(function* (input: {
         request: (yield* decodeClaudeCapture(readTemplate("claude"))).request.provider_native,
       };
   // run.ts `baseKey` for a Claude model.
-  const options = (testCase: McpToolUseCase) => {
-    const { setup, prompt } = testCase;
-    const kinSeat = kinSeatOf(testCase);
-    return {
-      role: setup.role,
-      deviceAccess: setup.world?.deviceAgentAccess !== false,
-      browserAccess: setup.world?.browserAgentAccess !== false,
-      links: setup.linkedEnvironments === true,
-      forge: setup.forge !== false,
-      agentFeedback: setup.world?.agentFeedback ?? "off",
-      kinAgent: setup.world?.kinAgent === true,
-      kinLead: setup.world?.kinLead === true,
-      kinSession: kinSessionOf(testCase),
-      kinShared: prompt.includes("{{SHARED_TURN}}"),
-      kinSocial: setup.world?.kinSocial === true,
-      kinBills: kinBillsOf(testCase),
-      kinGitHub: kinGitHubOf(testCase),
-      kinEngineering: setup.world?.kinEngineering === true,
-      ...(kinSeat === undefined ? {} : { kinSeat }),
-    };
-  };
+  const options = (testCase: McpToolUseCase) => ({
+    role: testCase.setup.role,
+    deviceAccess: testCase.setup.world?.deviceAgentAccess !== false,
+    browserAccess: testCase.setup.world?.browserAgentAccess !== false,
+    links: testCase.setup.linkedEnvironments === true,
+    forge: testCase.setup.forge !== false,
+    agentFeedback: testCase.setup.world?.agentFeedback ?? "off",
+    ...kinOptions(testCase),
+  });
   const bases = new Map<string, Base>();
   const baseFor = Effect.fnUntraced(function* (testCase: McpToolUseCase) {
     const { role, ...seat } = options(testCase);
@@ -351,9 +316,7 @@ export const surfaceOf = Effect.fn("changedCases.surfaceOf")(function* (input: {
   const efforts = new Set<string>();
   for (const fixture of input.cases) {
     const testCase = yield* prepareEvalCase(fixture, arm);
-    const sample = makeSample(testCase, yield* baseFor(testCase));
-    yield* Effect.scoped(Effect.andThen(withDevices(sample), withBackgroundWait(sample)));
-    sample.kinFiles = yield* kinTurnFiles(testCase);
+    const sample = yield* prepareDrySample(testCase, yield* baseFor(testCase));
     const { base, tools } = sample;
     const wireEffort = requestEffort(base, effort === "mixed" ? undefined : effort);
     efforts.add(wireEffort);
@@ -365,15 +328,7 @@ export const surfaceOf = Effect.fn("changedCases.surfaceOf")(function* (input: {
     const judge =
       rubric === undefined
         ? ""
-        : hashJson(
-            rubricRequest(
-              input.shellModel,
-              rubric.context === undefined
-                ? rubric
-                : { ...rubric, context: fillKinRules(rubric.context) },
-              { text: "", calls: [] },
-            ),
-          );
+        : hashJson(rubricRequest(input.shellModel, rubric, { text: "", calls: [] }));
     cases[testCase.id] = {
       case: hashJson(testCase),
       request: hashJson(body),
