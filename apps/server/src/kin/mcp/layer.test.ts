@@ -2108,7 +2108,10 @@ it.effect.each([true, false])(
               assert.deepStrictEqual(carrier, direct, `${domain}: ${name}`);
           }
         }
-        yield* sql`UPDATE kin_leads SET domain = 'engineering' WHERE agent_id = ${agentId}`;
+        // An engineering colleague in the company lends this lead's helpers nothing.
+        yield* sql`INSERT INTO kin_agents (agent_id, org_id, display_name, role, owner_person_id, created_at) VALUES ('lead-engineer', ${person.orgId}, 'Engineer', 'lead', ${person.personId}, '1970-01-01T00:00:00.000Z')`;
+        yield* sql`INSERT INTO kin_leads (agent_id, org_id, name, level, level_since, models_json, worker_projects_json, owner_chat_id, domain)
+          VALUES ('lead-engineer', ${person.orgId}, 'Engineer', 'L1', 0, '{}', '[]', ${chat.chatId}, 'engineering')`;
         yield* sql`UPDATE kin_leads SET domain = 'finance' WHERE agent_id = ${agentId}`;
         for (const issuedTo of [workerIssued, yield* issueFor("nested-thread")]) {
           const token = issuedTo.config.authorizationHeader;
@@ -2131,6 +2134,8 @@ it.effect.each([true, false])(
             refusal,
           );
         }
+        yield* sql`DELETE FROM kin_leads WHERE agent_id = 'lead-engineer'`;
+        yield* sql`DELETE FROM kin_agents WHERE agent_id = 'lead-engineer'`;
         yield* sql`UPDATE kin_leads SET domain = 'engineering' WHERE agent_id = ${agentId}`;
         // Its own tasks count against the owner's daily limit, as the lead's do.
         const budget = Context.get(kin.services.value, KinBudget);
