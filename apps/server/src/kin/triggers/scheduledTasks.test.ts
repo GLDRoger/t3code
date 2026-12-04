@@ -1118,8 +1118,14 @@ it.effect("the weekly check-in follows the owner's clock across daylight saving"
     const pulses = sql`SELECT 1 FROM kin_events WHERE org_id = ${orgId} AND tag = 'pulse'
       AND json_extract(json, '$.checkIn.scheduleId') = ${weekly} ORDER BY received_at, event_id`;
     const expected = [];
-    for (const opens of ["2026-10-26T12:55:00.000Z", "2026-11-02T13:55:00.000Z"]) {
-      const at = Date.parse(opens);
+    for (const nine of ["2026-10-26T13:00:00.000Z", "2026-11-02T14:00:00.000Z"]) {
+      const nominal = Date.parse(nine);
+      const host = DateTime.toParts(
+        DateTime.makeZonedUnsafe(nominal, { timeZone: KinSchedules.hostTimeZone() }),
+      );
+      // The five-minute lead-in cannot extend into the previous host day.
+      const at = nominal - Math.min(5, host.hour * 60 + host.minute) * 60_000;
+      const opens = DateTime.formatIso(DateTime.makeUnsafe(at));
       yield* TestClock.setTime(at - 60_000);
       yield* tick;
       assert.equal((yield* KinSchedules.readNativeTask(sql, id))?.nextRunAt, opens);
