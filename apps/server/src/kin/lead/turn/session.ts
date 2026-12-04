@@ -82,8 +82,8 @@ export interface KinSessionPlan {
   /** False where the provider's own web search isn't offered at all: an outside review, bills. */
   readonly nativeSearch: boolean;
   /**
-   * An owner or delegated seat's own web search or page fetch, once `refusal` admitted it: marks
-   * the turn outside-read first, naming the page's host when known; why not, or none when marked.
+   * Marks an owner or delegated turn on a provider web event or a recognized shell fetch. For
+   * calls with a pre-run hook, check refusal first and await this mark before allowing the call.
    */
   readonly webRead: (host: string | undefined) => Effect.Effect<string | undefined>;
 }
@@ -169,10 +169,10 @@ export const leadThreadInstructions = (
   return placement === "system" ? text : JSON.stringify([placement, instructionVersion, text]);
 };
 
-class GitHubGuardUnavailable extends Schema.TaggedError<GitHubGuardUnavailable>()(
-  "GitHubGuardUnavailable",
-  { cause: Schema.Defect() },
-) {
+class GitHubGuardUnavailable extends Schema.TaggedError<
+  GitHubGuardUnavailable,
+  { readonly brand: unique symbol }
+>()("GitHubGuardUnavailable", { cause: Schema.Defect() }) {
   override get message() {
     return "Could not start the agent: the GitHub command guard could not be installed. Check server storage and permissions, then restart the server.";
   }

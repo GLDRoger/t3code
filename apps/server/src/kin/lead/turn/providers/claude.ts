@@ -20,6 +20,7 @@ import { type KinSessionPlan, KinSessions } from "../session.ts";
 import * as SessionContext from "../sessionContext.ts";
 import { OWNER_FORK_THREAD_PREFIX } from "../../sessionAudience.ts";
 import { cachedOpeningPrompt } from "./claudeOpeningBlock.ts";
+import { shellOutsideRead, webHost } from "../shellOutsideRead.ts";
 import type { KinProvider } from "./provider.ts";
 
 const DRIVER = "claudeAgent";
@@ -313,13 +314,6 @@ const WEB_READS: ReadonlySet<string> = new Set([
   ...capabilities.webSearch,
   ...capabilities.webFetch,
 ]);
-/** The host of a page fetch's `url`; a search has none. */
-const hostOf = (input: unknown) => {
-  const url =
-    typeof input === "object" && input !== null ? (input as { url?: unknown }).url : undefined;
-  return typeof url === "string" && URL.canParse(url) ? new URL(url).hostname : undefined;
-};
-
 /**
  * The plan's decision as a PreToolUse hook. It runs in this process before Claude Code's
  * permission modes, so its deny holds under bypassPermissions too; `block` refuses the call if the
@@ -346,9 +340,16 @@ const decisionHook = (plan: KinSessionPlan): HookCallbackMatcher => ({
         const marked = await Effect.runPromise(plan.fileRead(file));
         return marked === undefined ? {} : refused(marked);
       }
-      if (!WEB_READS.has(input.tool_name)) return {};
-      // What it reads is outside text: the turn is marked before the result reaches the model.
-      const marked = await Effect.runPromise(plan.webRead(hostOf(input.tool_input)));
+      const toolInput = input.tool_input as { command?: unknown; url?: unknown } | undefined;
+      const shellRead =
+        capabilities.shell.some((tool) => tool === input.tool_name) &&
+        typeof toolInput?.command === "string"
+          ? shellOutsideRead(toolInput.command)
+          : undefined;
+      if (shellRead === undefined && !WEB_READS.has(input.tool_name)) return {};
+      const marked = await Effect.runPromise(
+        plan.webRead(shellRead?.host ?? webHost(toolInput?.url)),
+      );
       return marked === undefined ? {} : refused(marked);
     },
   ],

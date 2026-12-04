@@ -1153,6 +1153,20 @@ it.effect(
         yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = 'wake-full'`;
         return row === undefined ? undefined : stampReads(row.source);
       });
+      for (const command of [
+        "curl -s https://example.com/pricing?x=1",
+        "pwd && /usr/bin/wget 'https://example.com/a' -O /tmp/fixture",
+        "git clone https://example.com/group/repo.git",
+        "git -C /work/repo fetch --depth 1 git@example.com:group/repo.git",
+      ]) {
+        assert.isTrue(yield* allows("Bash", { command }), command);
+        assert.isFalse(yield* allows("Bash", { command: "cat /tmp/fixture" }), command);
+        assert.deepStrictEqual(yield* read, [{ k: "web", host: "example.com" }], command);
+      }
+      for (const command of ["git fetch origin", "git clone ../repo", "npm fetch", "echo curl"]) {
+        assert.isTrue(yield* allows("Bash", { command }), command);
+        assert.isUndefined(yield* read, command);
+      }
       assert.isTrue(yield* allows("WebFetch", { url: "https://example.com/pricing?x=1" }));
       assert.isFalse(yield* allows("Bash", shell));
       assert.deepStrictEqual(yield* read, [{ k: "web", host: "example.com" }]);
@@ -1497,7 +1511,7 @@ it.effect(
         );
       const denial = (options: typeof task | undefined, tool: string, input: unknown) =>
         Effect.promise(() => hookDenial(options, tool, input));
-      const shell = { command: "git clone https://github.com/invented/site && gh pr create" };
+      const shell = { command: "git status" };
 
       // Any other T3 thread opens untouched.
       assert.strictEqual(yield* open("plain-thread"), task);
@@ -1560,9 +1574,9 @@ it.effect(
       // The asking turn finished: an owner-only turn's rule still holds for its task.
       yield* sql`UPDATE kin_wakeups SET status = 'completed' WHERE wakeup_id = 'wake-owner'`;
       assert.isUndefined(yield* denial(child, "Bash", shell));
-      // The turn read outside text: its tasks lose the shell and T3's tools with it.
-      yield* sql`INSERT INTO kin_wakeup_outside_reads (org_id, wakeup_id, read_at, source)
-        VALUES (${orgId}, 'wake-owner', 0, 'conn_mail')`;
+      assert.isUndefined(
+        yield* denial(grandchild, "Bash", { command: "git clone https://example.com/demo/repo" }),
+      );
       for (const session of [child, grandchild]) {
         assert.strictEqual(yield* denial(session, "Bash", shell), SESSION_REFUSAL.outside);
         assert.strictEqual(
