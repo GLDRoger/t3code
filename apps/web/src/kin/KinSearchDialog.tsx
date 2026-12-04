@@ -44,14 +44,23 @@ export function KinSearchDialog(
     if (event.nativeEvent.isComposing) return;
     const fromBox = event.target === inputRef.current;
     const first = state.hits?.[0];
-    if (event.key === "Enter" && fromBox && first !== undefined && state.text.trim() !== "") {
+    const text = state.text.trim();
+    if (event.key === "Enter" && fromBox && text !== "") {
       event.preventDefault();
-      props.onOpen(kinSearchHit(first, shell));
+      // Results still on screen from the words before these are not what Enter was pressed on.
+      if (first !== undefined && state.answered === text) props.onOpen(kinSearchHit(first, shell));
       return;
     }
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     const rows = Array.from(resultsRef.current?.querySelectorAll("button") ?? []);
     const at = rows.findIndex((row) => row === event.target);
+    const typing =
+      (event.key.length === 1 || event.key === "Backspace") &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey;
+    // Typing on a result goes on in the box: focus moves before the browser enters the key.
+    if (typing && at !== -1) return inputRef.current?.focus();
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     if (!fromBox && at === -1) return;
     event.preventDefault();
     const next = event.key === "ArrowDown" ? Math.min(at + 1, rows.length - 1) : at - 1;

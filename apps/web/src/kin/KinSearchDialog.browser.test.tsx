@@ -106,5 +106,35 @@ describe("KinSearchDialog", () => {
     await userEvent.keyboard("{ArrowDown}{ArrowDown}{Enter}");
     await userEvent.keyboard("{ArrowUp}{ArrowUp}{ArrowDown}{Enter}");
     expect(onOpen.mock.calls.map(([opened]) => opened.identifier)).toEqual(["W-5", "W-6", "W-5"]);
+
+    // A letter typed on a result goes into the box instead of being lost, and Space opens nothing.
+    await userEvent.keyboard("{ArrowDown}");
+    await userEvent.keyboard("x ");
+    await expect.element(screen.getByRole("searchbox")).toHaveFocus();
+    expect(onOpen).toHaveBeenCalledTimes(3);
+  });
+
+  it("opens nothing on Enter while the results still answer the words before", async () => {
+    setup({
+      text: "booking app",
+      answered: "sms",
+      hits: [
+        {
+          recordId: KinRecordId.make("r-W-5"),
+          key: KinRecordKey.make("W-5"),
+          kind: "work",
+          title: "SMS reminder integration",
+          snippet: "SMS reminder integration",
+          sensitive: false,
+          closed: false,
+          updatedAt: at,
+        },
+      ],
+    });
+    const onOpen = vi.fn();
+    await using screen = await render(dialog(onOpen));
+    await userEvent.click(screen.getByRole("searchbox"));
+    await userEvent.keyboard("{Enter}");
+    expect(onOpen).not.toHaveBeenCalled();
   });
 });
