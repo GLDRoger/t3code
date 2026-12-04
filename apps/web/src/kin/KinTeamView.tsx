@@ -26,7 +26,6 @@ import {
   kinTeammateAgentsLine,
   kinTeammateKind,
   kinTeammateKindEditable,
-  kinOpenCountsFollower,
   type KinMadeInvite,
   type KinTeamActions,
   type KinTeamList,
@@ -35,7 +34,6 @@ import {
   KIN_TEAM_GROUPS as GROUPS,
   kinTeamGroups,
 } from "@t3tools/client-runtime/kin/kinTeam";
-import { kinWorkListsMoved } from "@t3tools/client-runtime/kin/kinWorkStream";
 import { executeAtomQuery, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { kinAccessAtom } from "@t3tools/client-runtime/kin/kinAccess";
 import type {
@@ -79,7 +77,7 @@ import { KinPersonReach, KinReachList } from "./KinReach";
 import { KIN_REACH_COPY } from "@t3tools/client-runtime/kin/kinReach";
 import { useKinHostAt } from "./useKinHost";
 import { useKinSectionNamed, useKinShell } from "./useKinShell";
-import { useKinWork, useKinWorkDirectory } from "./useKinWork";
+import { useKinOpenCounts, useKinWorkDirectory } from "./useKinWork";
 import { useKinGate } from "./useKinHost";
 import { KinGateView } from "./KinWorkParts";
 import { KinSettingsChoice, useKinSettingsSave } from "./settings/KinSettingsControls";
@@ -103,7 +101,6 @@ interface KinTeamTarget {
 const teamAtoms = ({ environmentId, orgId }: KinTeamTarget) => ({
   peopleAtom: kinClient.people({ environmentId, input: { orgId } }),
   invitesAtom: kinClient.invites({ environmentId, input: { orgId } }),
-  profilesAtom: kinClient.profiles({ environmentId, input: { orgId } }),
 });
 
 async function refreshKinTeam(target: KinTeamTarget) {
@@ -116,27 +113,17 @@ async function refreshKinTeam(target: KinTeamTarget) {
   ]);
 }
 
-const followOpenCounts = kinOpenCountsFollower();
-
-/** The open-task counts the profiles carry follow Work's task changes while Team is open. */
-function useKinOpenCounts({ environmentId, orgId }: KinTeamTarget) {
-  const work = useKinWork({ environmentId, orgId });
-  const seq = work._tag === "ready" && !work.stale ? kinWorkListsMoved(work.live, ["work"]) : null;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the profiles again when the host's Work stream says a task moved
-  useEffect(() => {
-    if (followOpenCounts(`${environmentId}:${orgId}`, seq))
-      appAtomRegistry.refresh(kinClient.profiles({ environmentId, input: { orgId } }));
-  }, [seq, environmentId, orgId]);
-}
-
 /** The people and unopened links, once both have been read; what was last read stays up. */
 function useKinTeam(target: KinTeamTarget) {
   const { environmentId, orgId } = target;
   useKinOpenCounts(target);
-  const { peopleAtom, invitesAtom, profilesAtom } = teamAtoms(target);
+  const { peopleAtom, invitesAtom } = teamAtoms(target);
   const people = useAtomValue(peopleAtom);
   const invites = useAtomValue(invitesAtom);
-  const profiles = Option.getOrNull(AsyncResult.value(useAtomValue(profilesAtom)))?.profiles;
+  const profiles = useKinProfiles(environmentId, orgId)?.pipe(
+    AsyncResult.value,
+    Option.getOrNull,
+  )?.profiles;
   const host = useKinHostAt(environmentId);
   const { personId } = kinFeedViewer(
     host._tag === "host" && host.probe._tag === "ready" ? host.probe.orgs : null,

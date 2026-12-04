@@ -5,6 +5,7 @@ import { useKinOpenChat } from "./useKinOpenChat";
 import { useKinPagedList } from "./useKinWork";
 
 export const {
+  useKinDocLabelAction,
   useKinDocsLive,
   useKinDocsList,
   useKinDocsUnder,

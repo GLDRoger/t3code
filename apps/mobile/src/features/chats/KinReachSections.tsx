@@ -1,16 +1,13 @@
-import { useAtomValue } from "@effect/atom-react";
 import { useNavigation } from "@react-navigation/native";
 import { KIN_AGENTS_COPY } from "@t3tools/client-runtime/kin/kinLeadPresentation";
 import {
   KIN_REACH_COPY,
   kinAgentReach,
   kinPersonReach,
-  kinReachProblem,
   kinReachRows,
   kinReachShared,
-  type KinReachInput,
 } from "@t3tools/client-runtime/kin/kinReach";
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { makeKinReachHooks } from "@t3tools/client-runtime/kin/react/kinReachHooks";
 import type {
   EnvironmentId,
   KinLeadProfile,
@@ -18,9 +15,6 @@ import type {
   KinPersonId,
   KinReachParty,
 } from "@t3tools/contracts";
-import * as Option from "effect/Option";
-import { AsyncResult } from "effect/reactivity";
-import { useState } from "react";
 import { View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
@@ -30,10 +24,8 @@ import { ListRow } from "../../components/ui/ListRow";
 import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { ListSection } from "../../components/ui/ListSection";
 import { Menu } from "../../components/ui/Menu";
-import { appAtomRegistry } from "../../state/atom-registry";
-import { useAtomCommand } from "../../state/use-atom-command";
 import { KinAvatar } from "./components/KinAvatar";
-import { kinClient } from "./state/kinClient";
+import { kinHookApp } from "./state/kinHookApp";
 
 interface KinReachTarget {
   readonly environmentId: EnvironmentId;
@@ -47,55 +39,15 @@ interface KinReachChange {
   readonly agent: boolean;
 }
 
-/** Owners and co-owners only, as the host's `kin.reach.*` are; anyone else is shown nothing. */
-const useMayRestrict = (environmentId: EnvironmentId) =>
-  useAtomValue(kinClient.reachSet.permissionAtom(environmentId));
+const { useMayRestrict, useKinReachData } = makeKinReachHooks(kinHookApp);
 
-function useKinReach({ environmentId, orgId }: KinReachTarget) {
-  const reachAtom = kinClient.reach({ environmentId, input: { orgId } });
-  const reach = useAtomValue(reachAtom);
-  const people = useAtomValue(kinClient.people({ environmentId, input: { orgId } }));
-  const leads = useAtomValue(kinClient.leads({ environmentId, input: { orgId } }));
-  const heldReach = Option.getOrNull(AsyncResult.value(reach));
-  const heldPeople = Option.getOrNull(AsyncResult.value(people));
-  const heldLeads = Option.getOrNull(AsyncResult.value(leads));
-  const input: KinReachInput | null =
-    heldReach === null || heldPeople === null || heldLeads === null
-      ? null
-      : { reach: heldReach, people: heldPeople.people, agents: heldLeads.leads };
-  const set = useAtomCommand(kinClient.reachSet, { reportFailure: false });
-  const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState<string | null>(null);
-
-  const change = async (pair: KinReachChange, restricted: boolean) => {
-    if (busy) return;
-    setBusy(true);
-    setNote(null);
-    const result = await set({
-      environmentId,
-      input: { orgId, a: pair.a, b: pair.b, restricted },
-    });
-    setBusy(false);
-    if (AsyncResult.isSuccess(result)) {
-      appAtomRegistry.refresh(reachAtom);
-      const [a, b] = pair.names;
-      setNote(restricted ? KIN_REACH_COPY.done(a, b) : KIN_REACH_COPY.lifted(a, b));
-      return;
-    }
-    setNote(
-      kinReachProblem(AsyncResult.isFailure(result) ? squashAtomCommandFailure(result) : null),
-    );
-  };
-
+function useKinReach(target: KinReachTarget) {
+  const { change, input, failed, busy, note } = useKinReachData(target);
   return {
     input,
-    failed:
-      input === null &&
-      (AsyncResult.isFailure(reach) ||
-        AsyncResult.isFailure(people) ||
-        AsyncResult.isFailure(leads)),
+    failed,
     busy,
-    note,
+    note: note?.text ?? null,
     /** Restricting asks first; lifting needs no confirm. */
     restrict: (pair: KinReachChange) => {
       const [a, b] = pair.names;

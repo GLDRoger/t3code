@@ -1,10 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
-import { kinListSend } from "@t3tools/client-runtime/kin/kinLists";
-import {
-  KIN_NOTES,
-  kinDocLabelAction,
-  kinNotesVersions,
-} from "@t3tools/client-runtime/kin/kinTemplates";
+import { KIN_NOTES, kinNotesVersions } from "@t3tools/client-runtime/kin/kinTemplates";
 import type { KinWorkNames } from "@t3tools/client-runtime/kin/kinWork";
 import { KIN_WORK_COPY } from "@t3tools/client-runtime/kin/kinWorkChanges";
 import type { KinDocDetail, KinRecordDetail } from "@t3tools/contracts";
@@ -21,9 +15,7 @@ import {
   AlertDialogTitle,
 } from "../components/ui/alert-dialog";
 import { Button } from "../components/ui/button";
-import { useAtomCommand } from "../state/use-atom-command";
-import { kinClient } from "./kinClient";
-import { kinHostConnected } from "./useKinHost";
+import { useKinDocLabelAction } from "./useKinDocs";
 import type { KinWorkTarget } from "./useKinWork";
 
 /** A yes-or-cancel question before a change the owner should mean. */
@@ -79,33 +71,17 @@ export function KinConfirm(props: {
 
 /** Raising or lowering a doc's private label from its menu: the item, its question, and any refusal. */
 export function useKinDocLabel(target: KinWorkTarget, doc: KinDocDetail) {
-  const allowed = useAtomValue(kinClient.docLabel.permissionAtom(target.environmentId));
-  const send = useAtomCommand(kinClient.docLabel, { reportFailure: false });
+  const { action, problem, dismiss, apply } = useKinDocLabelAction(target, doc);
   const [asking, setAsking] = useState(false);
-  const [problem, setProblem] = useState<string | null>(null);
-  const action = allowed ? kinDocLabelAction(doc) : null;
-  const confirm = async () => {
-    if (action === null) return;
-    setProblem(null);
-    const sent = await kinListSend({
-      online: () => kinHostConnected(target.environmentId),
-      send: () =>
-        send({
-          environmentId: target.environmentId,
-          input: { orgId: target.orgId, key: doc.key, sensitive: action.sensitive },
-        }),
-    });
-    if (!sent.ok) setProblem(sent.problem);
-  };
   return {
     action,
     problem,
-    dismiss: () => setProblem(null),
+    dismiss,
     ask: () => setAsking(true),
     dialog: (
       <KinConfirm
         ask={asking && action !== null ? { ...action, action: action.label } : null}
-        onConfirm={() => void confirm()}
+        onConfirm={() => void apply()}
         onClose={() => setAsking(false)}
       />
     ),

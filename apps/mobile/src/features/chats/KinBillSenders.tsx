@@ -87,13 +87,7 @@ export function KinBillSendersSection(props: KinWorkTarget) {
     kinClient.billSendersList.permissionStateAtom(environmentId),
     environmentId,
   );
-  const { state, refresh } = useKinBillSenders(props, gate === null);
-  const commands = {
-    approve: useAtomCommand(kinClient.billSendersApprove, { reportFailure: false }),
-    decline: useAtomCommand(kinClient.billSendersDecline, { reportFailure: false }),
-    remove: useAtomCommand(kinClient.billSendersRemove, { reportFailure: false }),
-    addBack: useAtomCommand(kinClient.billSendersAdd, { reportFailure: false }),
-  };
+  const { state, refresh, change } = useKinBillSenders(props, gate === null);
   const [busy, setBusy] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [said, setSaid] = useState<string | null>(null);
@@ -153,11 +147,7 @@ export function KinBillSendersSection(props: KinWorkTarget) {
     setBusy(address);
     setProblem(null);
     setSaid(null);
-    const command = commands[action];
-    const outcome = await kinListSend({
-      online: () => kinHostConnected(environmentId),
-      send: () => command({ environmentId, input: { orgId, address } }),
-    });
+    const outcome = await change(action, address);
     setBusy(null);
     refresh();
     if (!outcome.ok) return setProblem(outcome.problem || KIN_BILL_SENDERS.failed[action]);
@@ -455,7 +445,7 @@ function AddPermitted(props: KinWorkTarget) {
 function AddForm(props: KinWorkTarget) {
   const { environmentId, orgId } = props;
   const navigation = useNavigation();
-  const addCommand = useAtomCommand(kinClient.billSendersAdd, { reportFailure: false });
+  const { change } = useKinBillSenders(props, false);
   const [draft, setDraft] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -464,10 +454,7 @@ function AddForm(props: KinWorkTarget) {
 
   const send = async (address: string) => {
     setSaving(true);
-    const outcome = await kinListSend({
-      online: () => kinHostConnected(environmentId),
-      send: () => addCommand({ environmentId, input: { orgId, address } }),
-    });
+    const outcome = await change("add", address);
     setSaving(false);
     appAtomRegistry.refresh(kinClient.billSenders({ environmentId, input: { orgId } }));
     if (!outcome.ok) return setProblem(outcome.problem || KIN_BILL_SENDERS.addFailed);

@@ -19,6 +19,8 @@ export {
 export const {
   kinWorkLiveAtom,
   useKinWork,
+  useKinOpenCounts,
+  useKinProfileResult,
   useKinReinvited,
   useKinWorkDirectory,
   useKinWorkItemWatch,

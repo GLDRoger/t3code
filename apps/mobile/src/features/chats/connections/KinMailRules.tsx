@@ -9,9 +9,7 @@ import {
   kinMailRuleActions,
   kinMailRuleHistoryRows,
   kinMailRulePageView,
-  kinMailRulePermissions,
   kinMailRulePreviewView,
-  kinMailRuleResumeSend,
   kinMailRuleRowView,
   kinMailRuleRunNowAnswer,
   kinMailRuleSetLimitSend,
@@ -21,16 +19,16 @@ import {
   kinMailRuleList,
   KIN_MAIL_RULE_LIST as LIST,
 } from "@t3tools/client-runtime/kin/kinMailRules";
+import { makeKinMailRulesHooks } from "@t3tools/client-runtime/kin/react/kinMailRulesHooks";
 import type {
   EnvironmentId,
   KinAgentId,
   KinConnectionId,
-  KinLeadsListResult,
   KinMailRule,
   KinOrgId,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
-import { AsyncResult, Atom } from "effect/reactivity";
+import { AsyncResult } from "effect/reactivity";
 import { useState, type ReactNode } from "react";
 import { View } from "react-native";
 
@@ -47,11 +45,11 @@ import { ListSection } from "../../../components/ui/ListSection";
 import { ScreenContent } from "../../../components/ui/ScreenContent";
 import { ScreenScrollView } from "../../../components/ui/ScreenScrollView";
 import { useNowMinuteMs } from "../../../lib/clock";
-import { uuidv4 } from "../../../lib/uuid";
 import { useAtomCommand } from "../../../state/use-atom-command";
 import { SettingsRow } from "../../settings/components/SettingsRow";
 import { KinFoldSection, KinWorkLoading } from "../components/KinWorkPieces";
 import { kinClient, retryKinAccess } from "../state/kinClient";
+import { kinHookApp } from "../state/kinHookApp";
 import { kinHostConnected } from "../state/useKinHost";
 import { kinMailRulePhoneLines, kinPhoneBreakable } from "./kinMailRuleText";
 import {
@@ -70,31 +68,10 @@ export type KinMailRuleParams = KinConnectionsParams & {
 };
 
 const HISTORY_FIRST = 20;
-const NO_LEADS: Atom.Atom<AsyncResult.AsyncResult<KinLeadsListResult, unknown>> = Atom.make(
-  AsyncResult.initial(),
-);
+const { useMailRulePermissions, useMailRuleLeads, useMailRuleSends } =
+  makeKinMailRulesHooks(kinHookApp);
 
 const breakable = kinPhoneBreakable;
-
-function useMailRulePermissions(environmentId: EnvironmentId) {
-  const list = useAtomValue(kinClient.mailRulesList.permissionStateAtom(environmentId));
-  const can = kinMailRulePermissions({
-    list,
-    pause: useAtomValue(kinClient.mailRulePause.permissionAtom(environmentId)),
-    resume: useAtomValue(kinClient.mailRuleResume.permissionAtom(environmentId)),
-    remove: useAtomValue(kinClient.mailRuleRemove.permissionAtom(environmentId)),
-    history: useAtomValue(kinClient.mailRuleHistoryRead.permissionAtom(environmentId)),
-    preview: useAtomValue(kinClient.mailRulePreview.permissionAtom(environmentId)),
-    runNow: useAtomValue(kinClient.mailRuleRunNow.permissionAtom(environmentId)),
-    setLimit: useAtomValue(kinClient.mailRuleSetLimit.permissionAtom(environmentId)),
-  });
-  return { list, can };
-}
-
-function useMailRuleLeads(target: Target, ready: boolean): ReadonlyArray<KinMailRuleLead> {
-  const result = useAtomValue(ready ? kinClient.agents(target) : NO_LEADS);
-  return Option.getOrNull(AsyncResult.value(result))?.leads ?? [];
-}
 
 /**
  * One company's rules, or one mailbox's, with the block's state. `removed` reads the ones removed
@@ -425,10 +402,7 @@ function RulePage(props: {
       useAtomValue(kinClient.connection({ environmentId, input: { orgId, connectionId } })),
     ),
   );
-  const pauseCommand = useAtomCommand(kinClient.mailRulePause, { reportFailure: false });
-  const removeCommand = useAtomCommand(kinClient.mailRuleRemove, { reportFailure: false });
-  const resumeCommand = useAtomCommand(kinClient.mailRuleResume, { reportFailure: false });
-  const openChat = useAtomCommand(kinClient.chatWithAgent, { reportFailure: false });
+  const sends = useMailRuleSends(target);
   const previewCommand = useAtomCommand(kinClient.mailRulePreview, { reportFailure: false });
   const runNowCommand = useAtomCommand(kinClient.mailRuleRunNow, { reportFailure: false });
   const setLimitCommand = useAtomCommand(kinClient.mailRuleSetLimit, { reportFailure: false });
@@ -498,13 +472,7 @@ function RulePage(props: {
     if (!outcome.ok) setProblem(outcome.problem || failed);
     return outcome.ok;
   };
-  const pause = () =>
-    void settle("pause", COPY.pauseFailed, () =>
-      kinListSend({
-        online,
-        send: () => pauseCommand({ environmentId, input: { orgId, ruleId } }),
-      }),
-    );
+  const pause = () => void settle("pause", COPY.pauseFailed, () => sends.pause(ruleId));
   const resume = () => {
     if (lead === null) return;
     const agentId = lead.agentId as KinAgentId;
@@ -512,17 +480,7 @@ function RulePage(props: {
       title: COPY.resumeTitle,
       message: COPY.resumeDetail(lead.name),
       confirmText: COPY.resume,
-      onConfirm: () =>
-        void settle("resume", COPY.resumeFailed, () =>
-          kinMailRuleResumeSend({
-            rule,
-            agentId,
-            newId: uuidv4,
-            online,
-            openChat: (input) => openChat({ environmentId, input }),
-            resume: (input) => resumeCommand({ environmentId, input }),
-          }),
-        ),
+      onConfirm: () => void settle("resume", COPY.resumeFailed, () => sends.resume(rule, agentId)),
     });
   };
   const remove = () =>
@@ -532,12 +490,7 @@ function RulePage(props: {
       confirmText: COPY.removeConfirm,
       destructive: true,
       onConfirm: () =>
-        void settle("remove", COPY.removeFailed, () =>
-          kinListSend({
-            online,
-            send: () => removeCommand({ environmentId, input: { orgId, ruleId } }),
-          }),
-        ).then((ok) => {
+        void settle("remove", COPY.removeFailed, () => sends.remove(ruleId)).then((ok) => {
           if (ok === true) navigation.goBack();
         }),
     });
