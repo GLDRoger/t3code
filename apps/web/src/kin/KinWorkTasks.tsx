@@ -63,6 +63,7 @@ import {
   kinWorkNoticeLine,
   type KinWorkAction,
   type KinWorkNotice as KinWorkNoticeState,
+  KIN_UNDO_MS,
 } from "@t3tools/client-runtime/kin/kinWorkChanges";
 import {
   KIN_WORK_LIST_INITIAL,
@@ -138,9 +139,6 @@ const kinTaskLists = createKinListKeeper<KinWorkList, KinWorkListState>(Date.now
 /** How Tasks groups, kept on this device as the phone keeps it. */
 const GROUP_BY_KEY = "kin:tasks:groupBy";
 const GroupBySchema = Schema.Literals(["me", "project", "person", "due", "status"]);
-
-/** Marked done or reopened from a row: the way back stays this long, as on the phone. */
-const UNDO_MS = 8_000;
 
 /** A project's heading in Tasks, which opens the project. */
 function ProjectHeading(props: {
@@ -631,7 +629,7 @@ export function KinTasksUndoToast(props: {
     const toast = toastManager.add({
       type: "success",
       title: text,
-      timeout: UNDO_MS,
+      timeout: KIN_UNDO_MS,
       data: { onClose: onDismiss },
       actionProps: {
         children: KIN_WORK_COPY.undo,
@@ -641,7 +639,7 @@ export function KinTasksUndoToast(props: {
         },
       },
     });
-    const timer = setTimeout(onDismiss, UNDO_MS);
+    const timer = setTimeout(onDismiss, KIN_UNDO_MS);
     return () => {
       clearTimeout(timer);
       toastManager.close(toast);
