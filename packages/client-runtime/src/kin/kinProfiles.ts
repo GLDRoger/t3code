@@ -14,7 +14,7 @@ import {
 import * as Schema from "effect/Schema";
 
 import { kinFailure } from "./kinAnswers.ts";
-import { kinClockSpan, kinClockText, kinZoneName } from "./kinTimeZone.ts";
+import { kinClockSpan, kinClockText, kinZoneName, kinZoneSearchText } from "./kinTimeZone.ts";
 
 export { KIN_PROFILE_NAME_MAX, KIN_PROFILE_SKILLS_MAX, KIN_PROFILE_TALK_MAX };
 
@@ -321,7 +321,8 @@ const COMMON_TIME_ZONES = [
 const platformTimeZones = (): ReadonlyArray<string> => {
   try {
     const listed = Intl.supportedValuesOf("timeZone");
-    return listed.length > 0 ? listed : COMMON_TIME_ZONES;
+    // Browsers list no UTC; the fallback list ends with it, so every platform offers it.
+    return listed.length > 0 ? [...listed, "UTC"] : COMMON_TIME_ZONES;
   } catch {
     return COMMON_TIME_ZONES;
   }
@@ -342,7 +343,7 @@ export function kinTimeZoneChoices(held: string, query: string): ReadonlyArray<s
     ...new Set([deviceTimeZone(), held, ...platformTimeZones()].map(kinZoneName)),
   ].filter((zone) => zone.trim() !== "");
   return all
-    .filter((zone) => words === "" || zone.toLowerCase().replace(/[_/]+/g, " ").includes(words))
+    .filter((zone) => words === "" || kinZoneSearchText(zone).includes(words))
     .slice(0, KIN_TIME_ZONES_SHOWN);
 }
 
