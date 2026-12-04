@@ -1566,11 +1566,14 @@ describe("WakeupRunner", () => {
     ["missing approved draft", "approved", true],
     ["missing lapsed question", "lapsed", true],
     ["missing chat answer", "answered", true],
+    ["missing chat answer with an owed reply", "answered", false, "owed"],
+    ["missing chat answer in a reply lane", "answered", false, "reply"],
+    ["review taken back while a morning brief is due", "review", false, "brief"],
     ["bill already read", "bill", true],
     ["review taken back", "review", true],
     ["head start already handled", "prepare", true],
     ["follow-up no longer due", "draft", true],
-  ] as const)("settles %s at the final admission check", ([, kind, silent]) => {
+  ] as const)("handles %s at the final admission check", ([, kind, silent, guard]) => {
     let change = Effect.void;
     let memoryPresent = kind === "legacy" || kind === "withheld-legacy";
     const native =
@@ -1747,6 +1750,25 @@ describe("WakeupRunner", () => {
                   },
         ),
       );
+      // Both quotes must be silent to isolate the brief guard from the mixed-wake guard.
+      if (guard === "brief")
+        yield* (yield* KinEventQueue.KinEventQueue).enqueue(
+          decodeEvent({
+            ...base,
+            eventId: "brief",
+            dedupeKey: "brief",
+            _tag: "pulse",
+            chatId: "owner-chat",
+            review: true,
+            factKeys: [],
+            checkIn: {
+              scheduleId: "checkin-morning",
+              title: "Morning check-in",
+              what: "Look.",
+              slot: "morning",
+            },
+          }),
+        );
       if (kind === "mixed")
         yield* (yield* KinEventQueue.KinEventQueue).enqueue(
           decodeEvent({
@@ -1772,7 +1794,7 @@ describe("WakeupRunner", () => {
       assert.deepEqual(
         yield* sql`SELECT state, attempts, replied_at FROM kin_events
         WHERE org_id = ${orgId} ORDER BY event_id`,
-        Array.from({ length: kind === "mixed" ? 2 : 1 }, () => ({
+        Array.from({ length: kind === "mixed" || guard === "brief" ? 2 : 1 }, () => ({
           state: "done",
           attempts: 0,
           replied_at: null,
@@ -1838,6 +1860,22 @@ describe("WakeupRunner", () => {
             KinLeadPrompt.layer,
             Layer.mock(ChatService.KinChatService)({}),
             Layer.mock(KinRecords.KinRecords)({}),
+            guard === "owed" || guard === "reply"
+              ? Layer.mock(KinReplyBridge)({
+                  lane: () =>
+                    Effect.succeedSome({
+                      chatId: KinChatId.make("owner-chat"),
+                      mode: guard === "reply" ? "reply" : "notice",
+                      owed: guard === "owed",
+                      voice: "text",
+                      leadName: "Lead",
+                    }),
+                  preparing: () => Effect.void,
+                  begin: () => Effect.void,
+                  complete: () => Effect.void,
+                  end: () => Effect.void,
+                })
+              : Layer.empty,
           ),
         ),
       ),
@@ -9204,6 +9242,7 @@ describe("WakeupRunner", () => {
 
   it.effect.each([
     ["takes over T3's run for a finished task instead of starting its own", true, false, false],
+    ["keeps an adopted run when a silent notice is batched with it", true, false, false, "silent"],
     [
       "a finished task's run on a session that read outside text starts outside-read",
       true,
@@ -9243,6 +9282,7 @@ describe("WakeupRunner", () => {
       const started = yield* Deferred.make<void>();
       const release = yield* Deferred.make<void>();
       const registered = yield* Deferred.make<void>();
+      const steered = yield* Deferred.make<string>();
       let turns = 0;
       let prepares = 0;
       const calls: Array<string> = [];
@@ -9273,6 +9313,7 @@ describe("WakeupRunner", () => {
       const onTurn = ({ threadId }: { readonly threadId: ThreadId }) =>
         Effect.suspend(() => {
           if (++turns === 1) return mark;
+          if (timing === "silent") return Deferred.succeed(started, undefined).pipe(Effect.asVoid);
           if ((live && turns === 2) || (!live && turns === 3))
             return Deferred.succeed(started, undefined).pipe(
               Effect.andThen(Deferred.await(release)),
@@ -9338,7 +9379,24 @@ describe("WakeupRunner", () => {
           assert.isNotNull(parent.providerThreadId);
           assert.strictEqual(noticeRun.providerThreadId, parent.providerThreadId);
           noticeRunId = noticeRun.id;
-          if (live) yield* Deferred.await(started);
+          if (timing === "silent")
+            yield* threads
+              .streamStoredEventsFrom({
+                threadId,
+                afterSequence: 0,
+                eventType: "provider-turn.updated",
+              })
+              .pipe(
+                Stream.filter(
+                  ({ event }) =>
+                    event.type === "provider-turn.updated" &&
+                    event.payload.ordinal === noticeRun.ordinal &&
+                    event.payload.status === "running",
+                ),
+                Stream.take(1),
+                Stream.runDrain,
+              );
+          else if (live) yield* Deferred.await(started);
           else
             yield* threads.waitForThread({
               projectId,
@@ -9382,6 +9440,17 @@ describe("WakeupRunner", () => {
           const taskWake = yield* TaskWake.make;
           yield* taskWake.enqueue(yield* dispatch);
           if (timing === "ends") yield* queue.enqueue(yield* ownerSays("batched-request"));
+          if (timing === "silent")
+            yield* queue.enqueue(
+              decodeEvent({
+                ...event("silent-notice"),
+                receivedAt: DateTime.formatIso(yield* DateTime.now),
+                _tag: "deferral.due",
+                chatId: "owner-chat",
+                subject: { type: "question", questionId: "missing-question", lapsed: true },
+                lateByMs: 0,
+              }),
+            );
           if (timing === "exhausted")
             yield* sql`UPDATE kin_events SET attempts = 3 WHERE tag = 'task.finished'`;
           inspectEarly = readClaim;
@@ -9407,8 +9476,17 @@ describe("WakeupRunner", () => {
         const fiber = yield* run();
         if (!live) yield* Deferred.await(started);
         if (startsDuringPreparation) yield* Deferred.await(registered);
+        const steerRunId =
+          timing === "silent"
+            ? yield* Effect.raceFirst(
+                Deferred.await(steered),
+                Fiber.await(fiber).pipe(Effect.as(null)),
+              )
+            : null;
+        if (timing === "silent" && steerRunId === noticeRunId) yield* check(threadId);
         if (!endsDuringPreparation) yield* Deferred.succeed(release, undefined);
         yield* Fiber.join(fiber);
+        if (timing === "silent") assert.strictEqual(steerRunId, noticeRunId);
         assert.strictEqual(wholeThreadReads.length, readsBefore, "no whole-history read");
         const wakeupRows = sql<{
           wakeupId: string;
@@ -9524,18 +9602,53 @@ describe("WakeupRunner", () => {
           yield* sql`SELECT state FROM kin_events WHERE tag = 'task.finished'`,
           [{ state: "done" }],
         );
+        if (timing === "silent")
+          assert.deepStrictEqual(
+            yield* sql`SELECT ending, launched_at IS NOT NULL AS launched FROM kin_wakeups
+              WHERE wakeup_id = ${wakeups[1]!.wakeupId}`,
+            [{ ending: null, launched: 1 }],
+          );
       }).pipe(
         Effect.scoped,
         Effect.provide(
           harnessWith(
             {
               onTurn,
+              ...(timing === "silent"
+                ? {
+                    holdRunning: (ordinal: number) => (ordinal === 2 ? release : undefined),
+                    onSteer: ({ runId }: { runId: string }) =>
+                      Deferred.succeed(steered, runId).pipe(Effect.asVoid),
+                  }
+                : {}),
               prepare,
               wholeThreadReads,
               ...(timing === "ends" ? { replyText: "Completed the request." } : {}),
             },
-            Layer.merge(
+            Layer.mergeAll(
               failureBridge,
+              timing === "silent"
+                ? Layer.effect(
+                    KinLeadPrompt,
+                    Effect.map(KinLeadPrompt, (prompt) => {
+                      // The task notice is actionable in the real prompt, so isolate the runner's guard.
+                      const silent = (input: KinLeadPromptInput) =>
+                        input.skipSilent &&
+                        input.events.some((event) => event.eventId === "silent-notice")
+                          ? new KinLeadPromptError({
+                              orgId,
+                              reason: "Silent fixture",
+                              silent: true,
+                            })
+                          : undefined;
+                      return {
+                        ...prompt,
+                        build: (input) => silent(input) ?? prompt.build(input),
+                        buildSession: (input) => silent(input) ?? prompt.buildSession(input),
+                      };
+                    }),
+                  )
+                : Layer.empty,
               Layer.effect(
                 KinLeadRegistry.KinLeadRegistry,
                 Effect.map(KinLeadRegistry.KinLeadRegistry, (registry) => ({
