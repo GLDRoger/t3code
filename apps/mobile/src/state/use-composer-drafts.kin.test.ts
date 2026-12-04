@@ -406,4 +406,71 @@ describe("a chat's Send keeps the box until the outbox has the message on disk",
     await releaseUnusedComposerAttachmentFiles([quote, late]);
     expect(storage.remove.mock.calls.flat()).not.toContain(late.fileUri);
   });
+
+  it("a message a delivery already took is sent: the box lets it go, though the first save failed", async () => {
+    setup();
+    await reopen({ text: " Paid March ", attachments: [quote], inlineReferences: false });
+    const sent = getComposerDraftSnapshot(key);
+    const registry = AtomRegistry.make();
+    const chatId = KinChatId.make("chat-1");
+    const olderInFlight = Promise.withResolvers<void>();
+    const olderReply = Promise.withResolvers<void>();
+    const newSaveHeld = Promise.withResolvers<void>();
+    const newSaveFails = Promise.withResolvers<void>();
+    const newTaken = Promise.withResolvers<void>();
+    const posted: Array<string> = [];
+    let held = false;
+    let id = 0;
+    const outbox = createKinOutbox({
+      registry,
+      identity: () => "person-rhea",
+      makeId: () => `client-${++id}`,
+      warn: () => undefined,
+      storage: {
+        load: async () => null,
+        save: async (value) => {
+          if (held || !value.includes("client-2")) return;
+          held = true;
+          newSaveHeld.resolve();
+          await newSaveFails.promise;
+          throw new Error("disk full");
+        },
+      },
+      send: async (entry) => {
+        posted.push(entry.clientMessageId);
+        if (entry.clientMessageId === "client-1") {
+          olderInFlight.resolve();
+          await olderReply.promise;
+        }
+        return { _tag: "offline" };
+      },
+    });
+    onTestFinished(
+      registry.subscribe(outbox.chatAtom(host, chatId), (rows) => {
+        if (rows.some((row) => row.clientMessageId === "client-2" && row.state === "sending"))
+          newTaken.resolve();
+      }),
+    );
+    await outbox.enqueue({ environmentId: host, chatId, body: "Older" });
+    const delivering = outbox.deliver(host);
+    await olderInFlight.promise;
+    const sending = sendKinDraft(
+      key,
+      sent,
+      () => outbox.enqueue({ environmentId: host, chatId, body: sent.text.trim() }),
+      outbox.discard,
+    );
+    await newSaveHeld.promise;
+    // The chat's stream already carried the older message, so the loop moves on to the new one.
+    outbox.forgetEchoed(new Set(["client-1"]));
+    olderReply.resolve();
+    await newTaken.promise;
+    newSaveFails.resolve();
+    expect(await sending).toBe("sent");
+    await delivering;
+    expect(posted).toEqual(["client-1", "client-2"]);
+    expect(getComposerDraftSnapshot(key)).toEqual({ text: "", attachments: [] });
+    await releaseUnusedComposerAttachmentFiles([quote]);
+    expect(storage.remove.mock.calls.flat()).toContain(quote.fileUri);
+  });
 });

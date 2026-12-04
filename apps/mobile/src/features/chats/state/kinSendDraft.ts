@@ -18,22 +18,20 @@ type Enqueued =
 
 /**
  * Hands what a chat's box held at Send (`sent`) to the outbox. The box keeps its words and files
- * until the outbox has the message on disk; then only what was sent leaves it, and what came in
- * meanwhile stays. A box that changed any other way is left as it is.
+ * until the outbox has the message on disk or a delivery took it; then only what was sent leaves
+ * it, and what came in meanwhile stays. A box that changed any other way is left as it is.
  */
 export async function sendKinDraft(
   draftKey: string,
   sent: ComposerDraft,
   enqueue: () => Promise<Enqueued>,
-  discard: (clientMessageId: string) => Promise<unknown>,
+  discard: (clientMessageId: string) => Promise<string | null>,
 ): Promise<"sent" | "refused" | "notSaved"> {
   const queued = await enqueue();
   if (queued._tag !== "queued") return "refused";
-  if (!queued.saved) {
-    // A restart would lose it, so it stays here instead; if it is already going out, both show.
-    await discard(queued.entry.clientMessageId);
-    return "notSaved";
-  }
+  // Unsaved, a restart would lose it, so it is withdrawn and stays here; one a delivery already
+  // took can't be, so it is sent as any other.
+  if (!queued.saved && (await discard(queued.entry.clientMessageId)) !== null) return "notSaved";
   const now = getComposerDraftSnapshot(draftKey);
   const ids = sent.attachments.map((attachment) => attachment.id);
   if (!now.text.startsWith(sent.text) || ids.some((id, at) => now.attachments[at]?.id !== id))
