@@ -426,7 +426,8 @@ describe("a draft with files, read back after a reload", () => {
         ]),
       );
       expect(hook?.images).toEqual([]);
-      const blocked = "Attach the marked files again, or remove them to send.";
+      const blocked =
+        "Remove the rows marked “Remove to send”. Those photos were not kept, so add them again if you need them.";
       expect(hook?.blockReason).toBe(blocked);
       // Picking it again never clears this row, so the row asks only to be removed.
       await expect.element(screen.getByText("Remove to send")).toBeVisible();

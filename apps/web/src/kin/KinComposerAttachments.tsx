@@ -106,11 +106,18 @@ export function useKinComposerAttachments(input: {
 
   const attachments: ReadonlyArray<DraftAttachment> = [...draft.images, ...draft.files];
   const count = attachments.length + preparing.length;
-  const needsReattach = draft.files.some(composerFileNeedsReattach);
+  const marked = draft.files.filter(composerFileNeedsReattach);
+  // A lost photo's row cannot be filled again, so its sentence asks only for the row to go.
+  const reattachReason =
+    marked.length === 0
+      ? null
+      : marked.every(isLostPhoto)
+        ? KIN_LOST_PHOTOS_BLOCK
+        : "Attach the marked files again, or remove them to send.";
   const failed = attachments.find((attachment) => uploads[attachment.id]?.status === "failed");
   const blockReason =
     fileAttachmentCapabilityBlockReason({ ...capability, files: draft.files }) ??
-    (needsReattach ? "Attach the marked files again, or remove them to send." : null) ??
+    reattachReason ??
     (failed === undefined ? null : `'${failed.name}' did not upload. Retry it or remove it.`);
 
   const store = () => useComposerDraftStore.getState();
@@ -497,6 +504,9 @@ export function KinComposerAttachmentStrip(props: {
     </div>
   );
 }
+
+const KIN_LOST_PHOTOS_BLOCK =
+  "Remove the rows marked “Remove to send”. Those photos were not kept, so add them again if you need them.";
 
 /** A photo storage refused: picking it again goes in as a new photo, never into this row. */
 function isLostPhoto(file: ComposerFileAttachment): boolean {
