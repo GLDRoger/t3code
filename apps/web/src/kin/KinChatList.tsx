@@ -16,6 +16,7 @@ import {
   kinRoomLine,
   KIN_CHATS_EMPTY,
   KIN_CHATS_PIN,
+  kinChatListRowPinnable,
 } from "@t3tools/client-runtime/kin/kinChatListRows";
 import {
   KIN_WAITING_TITLE,
@@ -287,7 +288,8 @@ function KinFoldedChats(props: {
       me={props.me}
       environmentId={props.environmentId}
       active={row.chat.chatId === props.openChatId}
-      {...(fold.fixed.has(row.chat.chatId) ? {} : { pinned: row.pinnedAt !== null })}
+      pinned={!fold.fixed.has(row.chat.chatId) && row.pinnedAt !== null}
+      pinnable={kinChatListRowPinnable(row, fold.fixed, props.me)}
       now={props.now}
       onOpen={props.onOpen}
     />
@@ -519,8 +521,10 @@ function KinChatListItem(props: {
   readonly me?: ReadonlySet<string>;
   readonly environmentId: EnvironmentId;
   readonly active: boolean;
-  /** Pinned to the top by this person; absent on rows that can't be pinned (always on top). */
+  /** Pinned to the top by this person; the rows always on top show no pin. */
   readonly pinned?: boolean;
+  /** Offers Pin or Unpin on a right click. */
+  readonly pinnable?: boolean;
   readonly now: Date;
   readonly onOpen: () => void;
 }) {
@@ -541,7 +545,7 @@ function KinChatListItem(props: {
   });
   const canPin = useAtomValue(kinClient.pin.permissionAtom(props.environmentId));
   const runPin = useAtomCommand(kinClient.pin, KIN_CHATS_PIN.failed);
-  const { pinned } = props;
+  const pinned = props.pinned === true;
   const api = readLocalApi();
   const togglePin = async (current: boolean, at: ReactMouseEvent) => {
     const clicked = await api?.contextMenu.show(
@@ -560,7 +564,7 @@ function KinChatListItem(props: {
     });
   };
   const openPinMenu =
-    !canPin || pinned === undefined || api === undefined
+    !canPin || props.pinnable !== true || api === undefined
       ? undefined
       : (event: ReactMouseEvent) => {
           event.preventDefault();

@@ -16,7 +16,7 @@ import { KIN_RETIRED_LABEL, kinRetiredDirectAgentId } from "./kinAgentRetire.ts"
 import { kinAttachmentSummary } from "./kinAttachments.ts";
 import { kinNoAgentNoticeOver } from "./kinChatFeed.ts";
 import type { KinInboxView } from "./kinInboxModel.ts";
-import { kinMessageableAgents, type KinNewChatAgent } from "./kinPeopleChat.ts";
+import { kinMessageableAgents, kinPeopleChatWith, type KinNewChatAgent } from "./kinPeopleChat.ts";
 import {
   kinChatRowLabel,
   kinChatRowView,
@@ -277,6 +277,18 @@ export function kinChatsKeptUp(
   return up.every((row) => kept.has(row.chat.chatId))
     ? kept
     : new Set([...kept, ...up.map((row) => row.chat.chatId)]);
+}
+
+/**
+ * Whether a row offers Pin: where the chat's details have the pin switch. Not the rows always on
+ * top, a retired agent's chat, or a chat between two people (its header opens the other person).
+ */
+export function kinChatListRowPinnable(
+  row: KinChatListRow,
+  fixed: ReadonlySet<KinChatId>,
+  me: ReadonlySet<string>,
+): boolean {
+  return !fixed.has(row.chat.chatId) && !row.retired && kinPeopleChatWith(row.chat, me) === null;
 }
 
 /** The line over the settled chats on web; T3's shelf header on the phone draws its own. */
