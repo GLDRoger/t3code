@@ -36,6 +36,8 @@ import {
 import { kinZonedDayStart } from "./kinDates.ts";
 import type { KinWorkLive } from "./kinWorkStream.ts";
 
+export const KIN_UNDO_MS = 8_000;
+
 const HOUR_MS = 3_600_000;
 
 /** One thing the owner does to a task. */
