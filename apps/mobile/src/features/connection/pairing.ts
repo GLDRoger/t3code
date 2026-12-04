@@ -1,4 +1,4 @@
-import { inspectKinJoinLink } from "@t3tools/shared/kinJoinLink";
+import { kinJoinAddressFields } from "@t3tools/shared/kinJoinLink";
 import { readHostedPairingRequest } from "@t3tools/shared/remote";
 import * as Schema from "effect/Schema";
 import { msg } from "gt-react-native";
@@ -52,10 +52,8 @@ export function parsePairingUrl(url: string): { host: string; code: string } {
   const trimmed = url.trim();
   if (!trimmed) return { host: "", code: "" };
 
-  // A teammate's join link carries its secret as the whole fragment; splitting it would drop it.
-  const joinLink = inspectKinJoinLink(trimmed);
-  if (joinLink._tag === "Link") return { host: joinLink.url, code: "" };
-  if (joinLink._tag !== "NotALink") return { host: trimmed, code: "" };
+  const kinJoin = kinJoinAddressFields(trimmed);
+  if (kinJoin !== null) return kinJoin;
 
   try {
     const parsed = new URL(trimmed);
@@ -87,7 +85,7 @@ export function extractPairingUrlFromQrPayload(payload: string): string {
     throw new PairingQrPayloadEmptyError({});
   }
 
-  if (URL.canParse(trimmed)) {
+  try {
     const url = new URL(trimmed);
     if (url.protocol === "t3code:" && url.host === "pair") {
       const pairingUrl = url.searchParams.get(MOBILE_PAIRING_URL_PARAM)?.trim() ?? "";
@@ -95,7 +93,7 @@ export function extractPairingUrlFromQrPayload(payload: string): string {
         return pairingUrl;
       }
     }
-  }
+  } catch {}
 
   return trimmed;
 }

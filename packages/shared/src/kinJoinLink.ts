@@ -78,6 +78,13 @@ export function inspectKinJoinLink(
   return invite;
 }
 
+/** A join link stays whole in an address field: its secret is the whole fragment. */
+export function kinJoinAddressFields(text: string) {
+  const read = inspectKinJoinLink(text);
+  if (read._tag === "NotALink") return null;
+  return { host: read._tag === "Link" ? read.url : text, code: "" };
+}
+
 export function readKinJoinLink(text: string): string | null {
   const read = inspectKinJoinLink(text);
   return read._tag === "Link" ? read.url : null;
