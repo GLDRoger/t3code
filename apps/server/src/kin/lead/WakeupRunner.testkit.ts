@@ -716,9 +716,9 @@ function parts(options: HarnessOptions, database: Database) {
               ),
             ),
           interruptTurn: Effect.fn("test.interruptTurn")(function* ({ providerTurnId }) {
+            if (options.holdInterrupt !== undefined) yield* Deferred.await(options.holdInterrupt);
             const turn = open.get(providerTurnId);
             if (turn === undefined) return;
-            if (options.holdInterrupt !== undefined) yield* Deferred.await(options.holdInterrupt);
             open.delete(providerTurnId);
             const time = yield* DateTime.now;
             yield* Queue.offer(events, {

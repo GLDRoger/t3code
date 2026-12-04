@@ -24,6 +24,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as DateTime from "effect/DateTime";
+import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -190,11 +191,16 @@ describe("KinStop", () => {
 
   // QA: Stop pressed twice answered true both times, so a client couldn't tell it was done.
   it.effect.each([
-    ["an owner's stop answers true once, then false while the wake-up winds down", false],
-    ["a card stop force-stops the run after the interrupt is ignored for 30 seconds", true],
-  ] as const)("%s", ([, asked]) =>
+    ["an owner's stop answers true once, then says who stopped it only when it ends", "stop"],
+    ["a card stop force-stops the run after the interrupt is ignored for 30 seconds", "card"],
+    ["a reply that completes before the interrupt takes effect is not called stopped", "complete"],
+  ] as const)("%s", ([, mode]) =>
     Effect.gen(function* () {
       const entered = yield* Queue.unbounded<ThreadId>();
+      const finish = yield* Deferred.make<void>();
+      const interrupt = yield* Deferred.make<void>();
+      const cardWaitStarted = yield* Deferred.make<void>();
+      const asked = mode === "card";
       // Whatever a failure would set off: a trouble's notice, or a line in the chat.
       const failures: Array<string> = [];
       const care = Layer.succeed(
@@ -249,7 +255,10 @@ describe("KinStop", () => {
             asked
               ? {
                   ...threads,
-                  interruptThread: () => Effect.succeed({ type: "no_active_run" as const }),
+                  waitForThread: (input) =>
+                    Deferred.succeed(cardWaitStarted, undefined).pipe(
+                      Effect.andThen(threads.waitForThread(input)),
+                    ),
                   stopDelegatedTasks: (input) =>
                     Effect.sync(() => void forceStops.push("tasks")).pipe(
                       Effect.andThen(threads.stopDelegatedTasks(input)),
@@ -268,6 +277,20 @@ describe("KinStop", () => {
         const run = yield* runner.runOnce(orgId, agentId).pipe(Effect.forkChild);
         yield* TestClock.adjust("20 seconds");
         const threadId = yield* Queue.take(entered);
+        yield* threads
+          .streamStoredEventsFrom({
+            threadId,
+            afterSequence: 0,
+            eventType: "provider-turn.updated",
+          })
+          .pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "provider-turn.updated" && event.payload.status === "running",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+          );
         const [running] = yield* sql<{ wakeupId: KinWakeupId }>`SELECT wakeup_id AS "wakeupId"
           FROM kin_wakeups WHERE org_id = ${orgId} AND status = 'running' ORDER BY wakeup_id`;
         const input = { orgId, wakeupId: running!.wakeupId };
@@ -311,6 +334,7 @@ describe("KinStop", () => {
           });
           yield* stop.stopAsked(orgId, input.wakeupId, owner[0]!.personId);
           yield* stop.stopAsked(orgId, input.wakeupId, owner[0]!.personId);
+          yield* Deferred.await(cardWaitStarted);
           yield* TestClock.adjust("29 seconds");
           assert.deepStrictEqual(forceStops, []);
           assert.deepStrictEqual(
@@ -319,12 +343,52 @@ describe("KinStop", () => {
           );
           yield* TestClock.adjust("1 second");
           assert.deepStrictEqual(forceStops, ["tasks", "agent"]);
+          yield* Deferred.succeed(interrupt, undefined);
         } else {
           assert.deepStrictEqual(yield* stop.interrupt(owner, input), { interrupted: true });
           assert.deepStrictEqual(yield* stop.interrupt(owner, input), { interrupted: false });
+          if (mode === "stop") {
+            assert.deepStrictEqual(
+              yield* sql`SELECT status FROM kin_wakeups WHERE org_id = ${orgId} ORDER BY wakeup_id`,
+              [{ status: "running" }],
+            );
+            assert.deepStrictEqual(
+              yield* sql`SELECT body FROM kin_messages WHERE org_id = ${orgId} ORDER BY seq`,
+              [],
+            );
+          }
+          yield* Deferred.succeed(finish, undefined);
+          if (mode === "complete")
+            yield* threads
+              .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "run.updated" })
+              .pipe(
+                Stream.filter(
+                  ({ event }) =>
+                    event.type === "run.updated" && event.payload.status === "completed",
+                ),
+                Stream.take(1),
+                Stream.runDrain,
+              );
+          if (mode !== "complete") yield* Deferred.succeed(interrupt, undefined);
+        }
+        if (mode === "complete") {
+          yield* Fiber.join(run);
+          assert.strictEqual(yield* lastRunStatus(threadId), "completed");
+          assert.deepStrictEqual(
+            yield* sql`SELECT body FROM kin_messages WHERE org_id = ${orgId} ORDER BY seq`,
+            [],
+          );
+          assert.deepStrictEqual(
+            yield* sql`SELECT status FROM kin_wakeups WHERE org_id = ${orgId} ORDER BY wakeup_id`,
+            [{ status: "completed" }],
+          );
+          yield* Deferred.succeed(interrupt, undefined);
+          yield* worker.drain();
+          return;
         }
         yield* worker.drain();
         yield* Fiber.join(run);
+        if (mode === "stop") yield* TestClock.adjust("15 seconds");
         assert.deepStrictEqual(yield* stop.interrupt(owner, input), { interrupted: false });
         // A deliberate stop is no failure, and the chat says who stopped it, once.
         assert.deepStrictEqual(
@@ -362,12 +426,70 @@ describe("KinStop", () => {
       }).pipe(
         Effect.provide(
           harness({
-            untilInterrupted: true,
+            untilInterrupted: mode !== "complete",
+            ...(mode === "complete" ? { holdRunning: finish } : {}),
+            holdInterrupt: interrupt,
             onTurn: ({ threadId }) => Queue.offer(entered, threadId).pipe(Effect.asVoid),
           }).pipe(Layer.provide(Layer.mergeAll(care, bridge))),
         ),
       );
     }).pipe(provideDeterministicTestRuntime),
+  );
+
+  it.effect("startup posts a missed stopped line exactly once at the run's recorded end", () =>
+    Effect.gen(function* () {
+      yield* seed;
+      const sql = yield* SqlClient.SqlClient;
+      const stop = yield* KinStop.KinStop;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const queue = yield* KinEventQueue.KinEventQueue;
+      const input = { orgId, wakeupId: KinWakeupId.make("wake-before-restart") };
+      const threadId = ThreadId.make("thread-before-restart");
+      yield* queue.enqueue(event("work"));
+      const claim = yield* Effect.scoped(
+        queue.claim({ ...input, agentId, model: "test-model" }),
+      ).pipe(Effect.forkChild);
+      yield* TestClock.adjust("20 seconds");
+      assert.lengthOf(yield* Fiber.join(claim), 1);
+      yield* launchThread(threadId);
+      yield* threads
+        .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "provider-turn.updated" })
+        .pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "provider-turn.updated" && event.payload.status === "running",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+        );
+      const run = (yield* threads.getThreadProjection(threadId)).runs[0]!;
+      yield* sql`UPDATE kin_wakeups SET thread_id = ${threadId}, run_id = ${run.id}
+        WHERE org_id = ${orgId} AND wakeup_id = ${input.wakeupId}`;
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* stop.attach(yield* KinStop.makeFanOut(Option.none()));
+          assert.deepStrictEqual(yield* stop.interrupt(owner, input), { interrupted: true });
+        }),
+      );
+      yield* worker.drain();
+      const [ended] = (yield* threads.getThreadProjection(threadId)).runs;
+      assert.strictEqual(ended?.status, "interrupted");
+      const notices = sql`SELECT seq, author_kind AS "author", body, created_at AS "at"
+        FROM kin_messages WHERE org_id = ${orgId} ORDER BY seq`;
+      assert.deepStrictEqual(yield* notices, []);
+      yield* TestClock.adjust("1 minute");
+      yield* Effect.scoped(stop.attach(yield* KinStop.makeFanOut(Option.none())));
+      yield* Effect.scoped(stop.attach(yield* KinStop.makeFanOut(Option.none())));
+      assert.deepStrictEqual(yield* notices, [
+        {
+          seq: 1,
+          author: "system",
+          body: "Owner stopped Lead.",
+          at: DateTime.formatIso(ended!.completedAt!),
+        },
+      ]);
+    }).pipe(Effect.provide(harness({ untilInterrupted: true })), provideDeterministicTestRuntime),
   );
 
   it.effect("a stop on a turn a trouble holds drops it and says so once", () =>

@@ -8158,7 +8158,7 @@ describe("WakeupRunner", () => {
         const posted = sql`SELECT author_kind, body FROM kin_messages
           WHERE org_id = ${orgId} AND chat_id = 'direct' AND author_kind <> 'human' ORDER BY seq`;
         const receipt = { author_kind: "system", body: "Rhea stopped Ada." };
-        assert.deepStrictEqual(yield* posted, [receipt]);
+        assert.deepStrictEqual(yield* posted, []);
         afterSteerClaim = Effect.gen(function* () {
           const rows =
             yield* sql`SELECT 1 FROM kin_events WHERE org_id = ${orgId} AND event_id = 'after-stop'`.pipe(

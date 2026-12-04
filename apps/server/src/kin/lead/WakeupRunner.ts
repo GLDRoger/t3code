@@ -132,7 +132,7 @@ import { bootstrapLeadProject } from "./leadProject.ts";
 import * as RoutineContent from "./RoutineContent.ts";
 import * as LeadDelivery from "./LeadDelivery.ts";
 import { trackedCardTapIds } from "./cardTapDeliveries.ts";
-import { PAUSE_POLL_INTERVAL_MS } from "./KinStop.ts";
+import { clearStopRequest, KinStop, PAUSE_POLL_INTERVAL_MS, requestedStopRun } from "./KinStop.ts";
 import { isOrgPaused } from "./orgState.ts";
 import { RoutineHasNowState } from "../pulse/nowState.ts";
 import { isEveningCheckIn, isMorningCheckIn } from "../pulse/weekly.ts";
@@ -308,6 +308,7 @@ const make = Effect.gen(function* () {
     ).map((id) => KinEventId.make(id));
   });
   const bridge = yield* Effect.serviceOption(KinReplyBridge);
+  const stop = yield* KinStop;
   const team = yield* Effect.serviceOption(KinTeam);
   const handoff = yield* Effect.serviceOption(KinHandoff);
   const deliveries = yield* Effect.serviceOption(LeadDelivery.KinLeadDelivery);
@@ -1577,11 +1578,17 @@ const make = Effect.gen(function* () {
           // Under the steer lock, so no steer lands once the wake-up stops waiting.
           const next = yield* steering.lock.withPermits(1)(
             Effect.gen(function* () {
+              const personStopped = yield* wasStopped(row);
+              // A Stop may reach an adopted run before this waiter has followed it.
+              if (personStopped && !result.timedOut) {
+                const target = yield* requestedStopRun(orgId, wakeupId).pipe(provideSql);
+                if (target !== undefined && target !== current) return target;
+              }
               const after =
                 (yield* threads.getThreadRecords(threadId, ["runs"], { runIds: [current] })).runs[0]
                   ?.ordinal ?? 0;
               const adopted =
-                result.timedOut || (yield* isAborted(row)) || (yield* wasStopped(row))
+                result.timedOut || (yield* isAborted(row)) || personStopped
                   ? undefined
                   : (yield* threads.getThreadRecords(threadId, ["runs"], {
                       runStatuses: ["queued", ...ThreadManagementService.ACTIVE_RUN_STATUSES],
@@ -1596,11 +1603,11 @@ const make = Effect.gen(function* () {
                       )
                       .toSorted((a, b) => a.ordinal - b.ordinal)[0];
               if (adopted === undefined) steering.open = false;
-              return adopted;
+              return adopted?.id;
             }),
           );
           if (next === undefined) return result;
-          current = next.id;
+          current = next;
         }
       });
       yield* Fiber.interrupt(steerer);
@@ -1630,12 +1637,13 @@ const make = Effect.gen(function* () {
         : result.run?.status === "completed"
           ? "completed"
           : "failed";
-      // The stop switch interrupted this run: hand its events back without spending an attempt.
-      const stopped = ended === "failed" && (yield* paused(row.orgId));
-      // A person's Stop survives provider completion, adoption, and recovery.
+      if (ended === "completed" && result.run !== null)
+        yield* clearStopRequest(row.orgId, row.wakeupId, result.run.id).pipe(provideSql);
+      const personStopped = yield* wasStopped(row);
+      // The org stop switch hands back events not already ended by a person's Stop.
+      const stopped = ended === "failed" && !personStopped && (yield* paused(row.orgId));
       const status =
-        !stopped &&
-        ((yield* wasStopped(row)) || (ended === "failed" && result.run?.status === "interrupted"))
+        !stopped && (personStopped || (ended === "failed" && result.run?.status === "interrupted"))
           ? "interrupted"
           : ended;
       const setup = status === "failed" ? setupFailureIn(final, runId) : null;
@@ -1754,7 +1762,10 @@ const make = Effect.gen(function* () {
             countAttempt: false,
             notBefore: (yield* Clock.currentTimeMillis) + PAUSE_POLL_INTERVAL_MS,
           });
-        else yield* finishWakeup(row, status, setup, failure, forced);
+        else {
+          yield* finishWakeup(row, status, setup, failure, forced);
+          if (personStopped) yield* stop.settleStopped(row.orgId, row.wakeupId);
+        }
       }).pipe(
         Effect.onExit((exit) =>
           result.timedOut && Exit.isFailure(exit)
