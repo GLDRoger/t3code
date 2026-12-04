@@ -10,7 +10,7 @@ import shardWeights from "./shardWeights.json" with { type: "json" };
 // Use the recorded median for new files.
 const UNRECORDED_FILE_SECONDS = 0.6;
 
-const recordedSeconds: Readonly<Record<string, number>> = { ...kinShardWeights, ...shardWeights };
+const recordedSeconds: Readonly<Record<string, number>> = { ...shardWeights, ...kinShardWeights };
 
 // Include import time (~1/3 of CI shards) in weights; derive identical splits so each file runs once.
 export class WeightedShardSequencer extends BaseSequencer {
