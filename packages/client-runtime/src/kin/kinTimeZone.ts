@@ -16,6 +16,7 @@ import { createKinRpcCommand } from "./kinAccess.ts";
 import { kinNowMs } from "./kinNow.ts";
 
 export const KIN_TIME_ZONE_PLACEHOLDER = "City or region";
+export const KIN_TIME_ZONE_NO_MATCH = "No time zone matches that.";
 
 const WALL_CLOCK = /^(\d{2}):(\d{2})$/;
 

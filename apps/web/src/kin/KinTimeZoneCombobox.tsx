@@ -1,9 +1,13 @@
-import { KIN_TIME_ZONE_PLACEHOLDER } from "@t3tools/client-runtime/kin/kinTimeZone";
+import {
+  KIN_TIME_ZONE_NO_MATCH,
+  KIN_TIME_ZONE_PLACEHOLDER,
+} from "@t3tools/client-runtime/kin/kinTimeZone";
 import { kinTimeZoneChoices } from "@t3tools/client-runtime/kin/kinProfiles";
 import { useState } from "react";
 
 import {
   Combobox,
+  ComboboxEmpty,
   ComboboxInput,
   ComboboxItem,
   ComboboxList,
@@ -45,6 +49,7 @@ export function KinTimeZoneCombobox(props: {
         showClear={props.value !== ""}
       />
       <ComboboxPopup>
+        <ComboboxEmpty>{KIN_TIME_ZONE_NO_MATCH}</ComboboxEmpty>
         <ComboboxList>
           {(zone: string) => (
             <ComboboxItem key={zone} value={zone}>
