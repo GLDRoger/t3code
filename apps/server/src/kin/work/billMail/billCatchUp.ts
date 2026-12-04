@@ -50,6 +50,52 @@ const isDay = Schema.is(KinDay);
 const encodeStrings = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 const newestFirst = (a: BillSearchMessage, b: BillSearchMessage) => b.receivedAt - a.receivedAt;
 
+export const listCatchUpPage = Effect.fn("KinBillSenders.listCatchUpPage")(function* (
+  orgId: KinOrgId,
+  connectionId: string,
+  address: string,
+  since: number,
+  pageToken: string | undefined,
+  options?: { readonly remainingMs?: number; readonly through?: number },
+) {
+  const remaining = options?.remainingMs ?? LISTING_MS;
+  if (remaining <= 0) return Option.none();
+  const connections = yield* KinConnections;
+  return yield* connections
+    .billSearch(orgId, connectionId, address, since, pageToken, options?.through)
+    .pipe(Effect.timeoutOption(remaining));
+});
+
+export const queueCatchUpBills = Effect.fn("KinBillSenders.queueCatchUpBills")(function* (
+  orgId: KinOrgId,
+  address: string,
+  batch: ReadonlyArray<BillSearchMessage>,
+  askedBy: KinPersonId | null,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const at = yield* Clock.currentTimeMillis;
+  const rows = batch.map((message) => ({
+    org_id: orgId,
+    connection_id: message.connectionId,
+    message_id: message.messageId,
+    thread_id: message.threadId,
+    address,
+    received_at: message.receivedAt,
+    state: "waiting",
+    next_at: at,
+    queued_at: at,
+    asked_by_person_id: askedBy,
+  }));
+  if (!Arr.isArrayNonEmpty(rows)) return 0;
+  const inserted = yield* sql`INSERT INTO kin_bill_mail ${sql.insert(rows)}
+    ON CONFLICT (org_id, connection_id, message_id) DO UPDATE SET state = 'waiting',
+      reason = NULL, done_at = NULL, next_at = excluded.next_at,
+      queued_at = excluded.queued_at, asked_by_person_id = excluded.asked_by_person_id
+    WHERE kin_bill_mail.state = 'skipped' AND kin_bill_mail.reason IN ${sql.in(SKIPS_LIFTED)}
+    RETURNING message_id`;
+  return inserted.length;
+});
+
 export const readSince = Effect.fn("KinBillSenders.readSince")(function* (
   orgId: KinOrgId,
   personId: KinPersonId,
@@ -109,29 +155,10 @@ export const readSince = Effect.fn("KinBillSenders.readSince")(function* (
         Effect.gen(function* () {
           yield* onlyOwnerLevel(orgId, personId, BILL_SENDERS_OWNER_ONLY);
           yield* requireReadable;
-          const at = yield* Clock.currentTimeMillis;
-          const rows = batch.map((message) => ({
-            org_id: orgId,
-            connection_id: message.connectionId,
-            message_id: message.messageId,
-            thread_id: message.threadId,
-            address,
-            received_at: message.receivedAt,
-            state: "waiting",
-            next_at: at,
-            queued_at: at,
-            asked_by_person_id: personId,
-          }));
-          if (!Arr.isArrayNonEmpty(rows)) return [];
-          return yield* sql`INSERT INTO kin_bill_mail ${sql.insert(rows)}
-            ON CONFLICT (org_id, connection_id, message_id) DO UPDATE SET state = 'waiting',
-              reason = NULL, done_at = NULL, next_at = excluded.next_at,
-              queued_at = excluded.queued_at, asked_by_person_id = excluded.asked_by_person_id
-            WHERE kin_bill_mail.state = 'skipped' AND kin_bill_mail.reason IN ${sql.in(SKIPS_LIFTED)}
-            RETURNING message_id`;
+          return yield* queueCatchUpBills(orgId, address, batch, personId);
         }),
       );
-      queued += inserted.length;
+      queued += inserted;
     }
     return queued;
   });
@@ -143,13 +170,16 @@ export const readSince = Effect.fn("KinBillSenders.readSince")(function* (
     const cursor = cursors[0]!;
     yield* onlyOwnerLevel(orgId, personId, BILL_SENDERS_OWNER_ONLY);
     yield* requireReadable;
-    const remaining = deadline - (yield* Clock.currentTimeMillis);
-    const found =
-      remaining <= 0
-        ? Option.none()
-        : yield* connections
-            .billSearch(orgId, cursor.connectionId, address, sinceMs, cursor.pageToken)
-            .pipe(Effect.timeoutOption(remaining));
+    const found = yield* listCatchUpPage(
+      orgId,
+      cursor.connectionId,
+      address,
+      sinceMs,
+      cursor.pageToken,
+      {
+        remainingMs: deadline - (yield* Clock.currentTimeMillis),
+      },
+    );
     if (Option.isNone(found)) {
       stopped = "Avalon Flow stopped looking after 20 seconds. Run this again to continue.";
       break;

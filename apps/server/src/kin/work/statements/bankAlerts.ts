@@ -332,6 +332,7 @@ export const takeAlerts = Effect.fn("KinBankAlerts.take")(function* (
     readonly threadId: string;
     readonly messages: ReadonlyArray<AlertMessage>;
     readonly now: number;
+    readonly gapTo?: number;
     readonly senders?: ReadonlyMap<string, ApprovedSender>;
     readonly candidate?: { readonly address: string; readonly hint: CandidateHint | "removed" };
     readonly replayAddress?: string;
@@ -392,7 +393,7 @@ export const takeAlerts = Effect.fn("KinBankAlerts.take")(function* (
         : undefined;
     const mayHold = hint !== undefined && Number.isFinite(sentAt) && sentAt <= input.now;
     const window = seen?.retry === 1 || mayHold ? HELD_ALERT_WINDOW : ALERT_RETRY_WINDOW;
-    if (sentAt < input.now - window) continue;
+    if (sentAt < (input.gapTo ?? input.now) - window) continue;
     if (address !== undefined && sender !== undefined) {
       const reading = yield* readApprovedAlert(
         message,

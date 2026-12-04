@@ -30,6 +30,7 @@ import { readBillMail } from "../work/billMail/billMailReads.ts";
 import { KinRecords } from "../work/KinRecords.ts";
 import { quietBankSenderAddresses } from "../work/statements/bankSenderRows.ts";
 import * as ArrivalStore from "./ArrivalStore.ts";
+import { catchUpMailGap } from "./mailGapCatchUp.ts";
 import { type ArrivalRows, classify } from "./classify.ts";
 import { companyRuleMailbox } from "./ruleAccess.ts";
 import { mailRuleHeaderFacts, matchMailRule } from "./ruleMatch.ts";
@@ -86,6 +87,11 @@ export class KinArrivalFeed extends Context.Service<
       connectionId: string,
       moneyOn?: boolean,
     ) => Effect.Effect<FeedRead, KinArrivalFeedError>;
+    readonly catchUpGap: (
+      orgId: KinOrgId,
+      connectionId: string,
+      now: number,
+    ) => Effect.Effect<void, KinArrivalFeedError>;
   }
 >()("t3/kin/arrivals/ArrivalFeed/KinArrivalFeed") {}
 
@@ -359,7 +365,13 @@ const make = Effect.gen(function* () {
       ),
   );
 
-  return KinArrivalFeed.of({ read });
+  const context = yield* Effect.context<KinConnections | SqlClient.SqlClient>();
+  const catchUpGap: KinArrivalFeed["Service"]["catchUpGap"] = (orgId, connectionId, now) =>
+    catchUpMailGap(orgId, connectionId, now).pipe(
+      Effect.provideContext(context),
+      Effect.mapError((cause) => new KinArrivalFeedError({ connectionId, cause })),
+    );
+  return KinArrivalFeed.of({ read, catchUpGap });
 });
 
 export const layer = Layer.effect(KinArrivalFeed, make);
@@ -462,6 +474,15 @@ const runtimeLayer = Layer.effectDiscard(
                     orgId: company,
                     connectionId,
                     cause,
+                  }),
+                ),
+              );
+            if (!exit.value.off)
+              yield* feed.catchUpGap(company, connectionId, now).pipe(
+                Effect.catch(() =>
+                  Effect.logWarning("Kin couldn't catch up a mailbox gap", {
+                    orgId: company,
+                    connectionId,
                   }),
                 ),
               );

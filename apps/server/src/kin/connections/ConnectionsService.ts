@@ -973,6 +973,7 @@ export class KinConnections extends Context.Service<
     /** Company mailboxes Kin may search for bills. Server use only, never an agent tool. */
     readonly billMailboxes: (
       orgId: KinOrgId,
+      connectionId?: string,
     ) => Effect.Effect<
       ReadonlyArray<{ readonly connectionId: string; readonly service: string }>,
       KinChatError
@@ -984,6 +985,7 @@ export class KinConnections extends Context.Service<
       address: string,
       sinceMs: number,
       pageToken?: string,
+      throughMs?: number,
     ) => Effect.Effect<BillSearchPage, KinChatError>;
     /** Fresh bill metadata with the owner's Read a thread setting. */
     readonly billHeaders: (
@@ -3114,10 +3116,14 @@ const make = Effect.gen(function* () {
     return { row, provider };
   });
 
-  const billMailboxes = Effect.fn("KinConnections.billMailboxes")(function* (orgId: KinOrgId) {
+  const billMailboxes = Effect.fn("KinConnections.billMailboxes")(function* (
+    orgId: KinOrgId,
+    connectionId?: string,
+  ) {
     const rows = yield* liveConnections(orgId).pipe(provideSql);
     const mailboxes = [];
     for (const row of rows) {
+      if (connectionId !== undefined && row.connectionId !== connectionId) continue;
       const provider = yield* billProvider(orgId, row, true);
       if (provider !== undefined)
         mailboxes.push({ connectionId: row.connectionId, service: provider.mailService });
@@ -3131,6 +3137,7 @@ const make = Effect.gen(function* () {
     address: string,
     sinceMs: number,
     pageToken?: string,
+    throughMs?: number,
   ) {
     const { row, provider } = yield* billMailbox(orgId, connectionId, true);
     const floor = yield* ownUntil(orgId, row.accountLabel).pipe(provideSql);
@@ -3139,10 +3146,16 @@ const make = Effect.gen(function* () {
     const query = gmail
       ? `from:${address} after:${Math.floor(previous / 1_000)}`
       : `from:${address} received>=${DateTime.formatIsoDate(DateTime.makeUnsafe(previous))}`;
+    const upper =
+      throughMs === undefined
+        ? ""
+        : gmail
+          ? ` before:${Math.floor(throughMs / 1_000) + 1}`
+          : ` received<=${DateTime.formatIsoDate(DateTime.makeUnsafe(throughMs + DAY_MS))}`;
     return yield* withSignIn(orgId, row, (force) =>
       tokenOf(orgId, row, force).pipe(
         Effect.flatMap((token) =>
-          provider.search(http, token, mailboxOf(row), query, BILL_SEARCH_PAGE, pageToken),
+          provider.search(http, token, mailboxOf(row), query + upper, BILL_SEARCH_PAGE, pageToken),
         ),
       ),
     ).pipe(
@@ -3160,6 +3173,7 @@ const make = Effect.gen(function* () {
               messageId &&
               normalizeAddress(message.fromAddress) === address &&
               receivedAt >= sinceMs &&
+              (throughMs === undefined || receivedAt <= throughMs) &&
               receivedAfter(receivedAt, floor)
             )
               messages.push({ connectionId, messageId, threadId, receivedAt });
