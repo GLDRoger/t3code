@@ -10,3 +10,12 @@ export const isKinOnlyBuild = (devFlag: string | undefined) =>
  * is built, so it never changes under a running app. `EXPO_PUBLIC_KIN_ONLY=1` turns it on for dev.
  */
 export const KIN_ONLY = isKinOnlyBuild(process.env.EXPO_PUBLIC_KIN_ONLY);
+
+export const kinOnlyThemeIds = (ids: ReadonlyArray<string>) =>
+  KIN_ONLY ? ids.filter((id) => id !== "t3-chat") : ids;
+export const kinOnlyThemeOptions = <T extends { id: string; label: string }>(themes: T[]) =>
+  KIN_ONLY
+    ? themes
+        .filter((theme) => theme.id !== "t3-chat")
+        .map((theme) => ({ ...theme, label: theme.id === "t3-code" ? "Avalon Flow" : theme.label }))
+    : themes;
