@@ -32,6 +32,7 @@ import { appAtomRegistry } from "../../state/atom-registry";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { KinLoadFailedRow } from "./components/KinLoadFailed";
 import { KinSenderAddress } from "./components/KinSenderAddress";
+import { KinStatusChip } from "./components/KinStatusChip";
 import {
   KinGateView,
   KinWorkFrame,
@@ -230,7 +231,7 @@ function BankSenderMobileRow(props: {
     <View className="gap-1.5 px-4 py-3">
       <KinSenderAddress address={row.address} segments={row.addressSegments} />
       <View className="flex-row flex-wrap items-center gap-2">
-        <Chip size="small" tone={stateTone} label={row.stateLabel} />
+        <KinStatusChip tone={stateTone} label={row.stateLabel} />
       </View>
       <Text textRole="footnote" className="text-foreground-muted">
         {bankSummary}

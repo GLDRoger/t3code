@@ -23,7 +23,7 @@ import { Pressable, View } from "react-native";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
-import { Chip } from "../../components/ui/Chip";
+import { KinStatusChip } from "./components/KinStatusChip";
 import { ListSection } from "../../components/ui/ListSection";
 import { RowPressable } from "../../components/ui/RowPressable";
 import { useNowMinuteMs } from "../../lib/clock";
@@ -208,7 +208,7 @@ export function KinMoneyBank(
       <Text textRole="footnote" className="font-t3-medium text-foreground-muted">
         {KIN_MONEY_HOME.bank}
       </Text>
-      {estimate ? <Chip label={KIN_MONEY_HOME.estimate} tone="warning" size="small" /> : null}
+      {estimate ? <KinStatusChip tone="warning" label={KIN_MONEY_HOME.estimate} /> : null}
     </View>
   );
   if (state._tag !== "ready")
