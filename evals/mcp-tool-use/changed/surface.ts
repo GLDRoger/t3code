@@ -4,7 +4,6 @@
  * whose input changed (`select.ts`). The part list was read off the runner at `REVIEWED_RUNNER`;
  * selection refuses another runner until this file is checked again.
  */
-import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeZlib from "node:zlib";
@@ -25,7 +24,7 @@ import { TURN_EVENT_TOOLS } from "../../../apps/server/src/kin/lead/eventIds.ts"
 import { CAPTION_PROMPT, RESCUE_PROMPT } from "../../../apps/server/src/kin/reply/classify.ts";
 import { KIN_CALL_REFUSAL, kinOptions, kinDated, kinRunPlacement } from "../kin.ts";
 import { KIN_PLACEMENTS, type KinLayout, type KinPlacement } from "../kin-session-wire.ts";
-import { graderSourcesForRun } from "../gate.ts";
+import { graderSourcesForRun, hash } from "../gate.ts";
 import { filledKinMocks } from "../kin-checks.ts";
 import { rubricRequest } from "../rubric.ts";
 import {
@@ -47,15 +46,13 @@ import {
 
 const RUNNER_DIR = NodePath.join(import.meta.dirname, "..");
 
-const hash = (value: string | Uint8Array) =>
-  NodeCrypto.createHash("sha256").update(value).digest("hex").slice(0, 16);
 const hashJson = (value: unknown) => hash(JSON.stringify(value) ?? "undefined");
 
 /** The runner and graders as run.ts's `grader` hash reads them, without the shell model. */
 export const runnerHash = () => hash(graderSourcesForRun().join("\0"));
 
 /** The runner this file's part list was checked against. */
-export const REVIEWED_RUNNER = "a87ac69bbe4d5ba3";
+export const REVIEWED_RUNNER = "49b1757e3cd01077";
 
 export const CaseSurface = Schema.Struct({
   /** The case as run.json hashes it, and its first request as run.json hashes it. */

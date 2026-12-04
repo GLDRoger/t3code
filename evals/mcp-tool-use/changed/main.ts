@@ -16,7 +16,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
-import { RunManifest } from "../gate.ts";
+import { decodeManifest } from "../gate.ts";
 import { compareChanged, reportChanged, select, surfaceRefusals } from "./select.ts";
 import { readCases, REVIEWED_RUNNER, Surface, surfaceOf } from "./surface.ts";
 
@@ -52,9 +52,7 @@ if (!Number.isInteger(tripwire) || tripwire < 1) {
   process.exit(2);
 }
 const read = (file: string) => NodeFS.readFileSync(file, "utf8");
-const manifest = Schema.decodeSync(Schema.fromJsonString(RunManifest))(
-  read(NodePath.join(baseline, "run.json")),
-);
+const manifest = decodeManifest(read(NodePath.join(baseline, "run.json")));
 if (manifest.harness !== "claude" || values.model.startsWith("gpt-")) {
   console.error("Changed-case selection supports only Claude models.");
   process.exit(2);
@@ -160,7 +158,6 @@ if (run.status !== 0) {
   console.error(`run.ts exited ${run.status ?? run.signal}.`);
   process.exit(2);
 }
-const decodeManifest = Schema.decodeSync(Schema.fromJsonString(RunManifest));
 const candidateRows = read(NodePath.join(out, "results.jsonl"))
   .split("\n")
   .filter((line) => line.trim() !== "")

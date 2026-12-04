@@ -56,83 +56,26 @@ import { buildCodexAdditionalContext } from "../../apps/server/src/provider/Code
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 import { makeSideChatContext } from "../../apps/server/src/orchestration-v2/ContextHandoffService.ts";
 import { withInlineContext } from "../../apps/server/src/orchestration-v2/ContextHandoffDelivery.ts";
-import {
-  CaseMargin,
-  caseState,
-  type Check,
-  Limits,
-  limitChecks,
-  sampleState,
-  type State,
-} from "./margin.ts";
-import { graderSourcesForRun, needsTopUp, refusals, RunManifest, tallies, tally } from "./gate.ts";
-import { casePattern } from "./pattern.ts";
+import * as Margin from "./margin.ts";
+import * as Gate from "./gate.ts";
+import * as KinRun from "./kin-run.ts";
+import { casePattern, matchesPattern, plainQuotes } from "./pattern.ts";
 import { KinSeat, kinSeatOf } from "./kin-seat.ts";
-import { kinCaseProblems } from "./kin-checks.ts";
-import { Rubric, rubricChecks, rubricRequest, rubricTurn } from "./rubric.ts";
+import { rubricJudge, Rubric } from "./rubric.ts";
 import { type AppServer, openAppServer } from "./appServer.ts";
+import * as Kin from "./kin.ts";
+import { nativeNoop, filledEvent, kinOptions } from "./kin.ts";
+import * as SessionWire from "./kin-session-wire.ts";
 import {
-  kinSeatRefusal,
-  kinSourceTools,
-  nativeNoop,
-  placeResult,
-  searchKinTools,
-  visibleKinTools,
-  KIN_DELIVERED_SILENCE,
-  kinVisibleText,
-  defaultReplyMock,
-  endsTurn,
-  fillKinRules,
-  filledEvent,
-  isReplyEnding,
-  kinAnswer,
-  KinCaseAttachment,
-  KIN_SHARED_PROMPT,
-  KIN_TOOLKITS,
-  kinDelivery,
-  kinDated,
-  kinOptions,
-  kinLeadBase,
-  kinLeadInstructions,
-  kinRunPlacement,
-  kinLoadedBefore,
-  type KinSeatOptions,
-  kinBillsOf,
-  kinCallRead,
-  KIN_KEY_PREFIX,
-  kinToolVisible,
-  type KinTurnFiles,
-  kinTurnFiles,
-  kinUnmocked,
-  longTurnNote,
-  modelCallLines,
-  replyFollowUp,
-  shownText,
-  writtenText,
-  unmockedLines,
-  unredact,
-} from "./kin.ts";
-import {
-  KIN_LAYOUTS,
-  KIN_PLACEMENTS,
-  KIN_SESSION_BETAS,
-  KIN_SESSION_CACHE,
-  carryMockState,
-  requestEffort,
-  earlierCalls,
-  expectationsForLayout,
-  kinCarrySchema,
   kinSessionReplay,
-  kinSessionWireMessages,
-  prepareEvalCase,
   replayKinWakes,
+  requestEffort,
   sessionLayout,
   type KinLayout,
-  type KinPlacement,
 } from "./kin-session-wire.ts";
 import { runAppServerSample } from "./kinAppServer.ts";
 // What kinAppServer.ts runs a sample with.
-export { EvalToolCallError, settle };
+export { addUsage, callModel, encodeJson, EvalToolCallError, isPricedModel, settle, valueText };
 export { prepareEvalCase, requestEffort } from "./kin-session-wire.ts";
 export type { ApiMessage, ApiTool, Base, Block, Call, Config as RunConfig, Sample, Usage };
 import { AttachmentToolkit } from "../../apps/server/src/mcp/toolkits/attachment/tools.ts";
@@ -167,7 +110,6 @@ import {
 } from "../../apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { transportFailure } from "../../apps/server/src/peer/PeerMcpClient.ts";
 import { proxyConfig } from "../shared/proxy.ts";
-import { ASSUMED_SHAPE, caseProblems, estimate, estimateTable } from "./estimate.ts";
 import { changeRequestsCreatedBy } from "../../apps/server/src/orchestration-v2/PullRequestSyncReactor.ts";
 import { type BackgroundWait, makeBackgroundWait } from "./backgroundWait.ts";
 import { DeviceExpect, gradeDevice } from "./device-grading.ts";
@@ -365,7 +307,7 @@ const McpToolUseExpect = Schema.Struct({
     Schema.Struct({ textMust: Schema.String, optionalTool: Schema.optional(Schema.String) }),
   ),
   /** Counts on the agent's visible text, graded pass, within margin or fail. See margin.ts. */
-  limits: Schema.optional(Limits),
+  limits: Schema.optional(Margin.Limits),
   delivered: Schema.optional(Schema.Boolean),
   /** Case-sensitive regexes on the final answer: the last response's text, once the turn ended. */
   finalTextMust: Schema.optional(Schema.Array(Schema.String)),
@@ -483,20 +425,21 @@ export const McpToolUseCase = Schema.Struct({
         }),
       ),
     ),
-    carry: kinCarrySchema(PriorToolCall),
+    carry: SessionWire.kinCarrySchema(PriorToolCall),
     world: Schema.optional(McpToolUseWorld),
     /**
-     * Canned tool results by bare name; `"default"` uses the runner's result. A T3 `DeviceError` or
-     * `PreviewAutomationError` fails the call, `{"$error": value}` fails with value, and
-     * `{"$peerFailure": kind}` fails it as a lost linked environment does. Others: see `nextMock`.
+     * Canned tool results by bare name, T3 or native; `"default"` uses the runner's result. A T3
+     * `DeviceError` or `PreviewAutomationError` fails the call. `{"$peerFailure": "unreachable" |
+     * "sessionNotStarted" | "replyLost"}` fails it as a linked environment's lost transport does.
+     * `$sequence` and `$byArgs`: see `nextMock`.
      */
     mocks: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
     /** Regexes on one part of a shell command. A match wins over the shell simulator. */
     shellMocks: Schema.optional(
       Schema.Array(Schema.Struct({ match: Schema.String, output: Schema.String })),
     ),
-    /** Kin: files on the turn's message, handed to the turn as Kin does (`kinTurnFiles`). */
-    attachments: Schema.optional(Schema.Array(KinCaseAttachment)),
+    /** Kin: files on the turn's message, handed to the turn as Kin does (`Kin.kinTurnFiles`). */
+    attachments: Schema.optional(Schema.Array(Kin.KinCaseAttachment)),
     /** The thread is a side chat's first turn: T3 puts the parent's digest ahead of `prompt`. */
     sideChat: Schema.optional(
       Schema.Struct({ parentThreadId: Schema.String, digest: Schema.Array(Schema.String) }),
@@ -508,7 +451,7 @@ export const McpToolUseCase = Schema.Struct({
   promptContext: Schema.optional(Schema.Struct({ records: Schema.Array(ComposerContextRecord) })),
   expect: McpToolUseExpect,
   /** How many samples must pass for the case to pass. See margin.ts. */
-  margin: Schema.optional(CaseMargin),
+  margin: Schema.optional(Margin.CaseMargin),
   /**
    * The checks for `--arm raw`, when its right outcome differs, as when only T3 can watch a PR.
    * Otherwise both arms are graded on `expect`.
@@ -523,9 +466,9 @@ export const McpToolUseCase = Schema.Struct({
   Schema.makeFilter((testCase) => {
     if (kinSeatOf(testCase) === undefined) return;
     const { setup, prompt } = testCase;
-    if (setup.world?.kinShared === true || KIN_SHARED_PROMPT.test(prompt))
+    if (setup.world?.kinShared === true || Kin.KIN_SHARED_PROMPT.test(prompt))
       return `${testCase.id}: kinSeat cannot be combined with kinShared.`;
-    if (setup.world?.kinBills === true || kinBillsOf(testCase))
+    if (setup.world?.kinBills === true || Kin.kinBillsOf(testCase))
       return `${testCase.id}: kinSeat cannot be combined with kinBills.`;
   }),
 );
@@ -617,16 +560,16 @@ export const normalizeToolName = (name: string) => {
   const bare = name.slice(name.lastIndexOf(".") + 1);
   return isT3Name(bare)
     ? bare.slice(T3_PREFIX.length)
-    : bare.startsWith(KIN_KEY_PREFIX)
-      ? bare.slice(KIN_KEY_PREFIX.length)
+    : bare.startsWith(Kin.KIN_KEY_PREFIX)
+      ? bare.slice(Kin.KIN_KEY_PREFIX.length)
       : (CODEX_NAMES[bare] ?? bare.slice(bare.lastIndexOf("_") + 1));
 };
 export const normalizeToolInput = (name: string, input: unknown) => {
   const decode = t3InputDecoders.get(normalizeToolName(name));
   if (decode !== undefined)
-    return kinCallRead(
+    return Kin.kinCallRead(
       normalizeToolName(name),
-      unredact(Option.getOrElse(decode(input), () => input)),
+      Kin.unredact(Option.getOrElse(decode(input), () => input)),
     ).input;
   return normalizeToolName(name) === "Bash" && isRecord(input)
     ? { ...input, command: input.command ?? input.cmd }
@@ -652,7 +595,7 @@ const t3SourceTools: ReadonlyArray<Tool.Any> = [
   IssuesToolkit,
   DeviceToolkit,
   HtmlToolkit,
-  ...KIN_TOOLKITS,
+  ...Kin.KIN_TOOLKITS,
   MessageToolkit,
 ].flatMap((toolkit): ReadonlyArray<Tool.Any> => Object.values(toolkit.tools));
 // McpHttpServer decodes arguments with each tool's JSON codec, which drops undeclared keys.
@@ -667,7 +610,7 @@ const t3InputDecoders = new Map(
 const t3Tools: ReadonlyArray<ApiTool> = t3SourceTools.map((tool) => ({
   name: `${T3_PREFIX}${tool.name}`,
   description: Tool.getDescription(tool) ?? "",
-  input_schema: advertisedJsonSchema(tool, { kin: kinSourceTools.has(tool) }),
+  input_schema: advertisedJsonSchema(tool, { kin: Kin.kinSourceTools.has(tool) }),
 }));
 // T3 gates these on the `preview` capability, which agent browser access decides.
 const PREVIEW_TOOLS = new Set(
@@ -734,13 +677,13 @@ const visibleT3Tools = (
     readonly forge?: boolean;
     readonly agentFeedback?: Contracts.AgentFeedbackMode;
     readonly arm?: Arm;
-  } & KinSeatOptions,
+  } & Kin.KinSeatOptions,
   claude = false,
 ) =>
-  visibleKinTools(t3Tools, options) ??
+  Kin.visibleKinTools(t3Tools, options) ??
   t3Tools.filter(
     (tool) =>
-      kinToolVisible(tool.name.slice(T3_PREFIX.length), options, claude) &&
+      Kin.kinToolVisible(tool.name.slice(T3_PREFIX.length), options, claude) &&
       !(options.arm === "raw" && forgeToolNames.has(tool.name)) &&
       (options.links === true || !hiddenWhileLinksOff.has(tool.name)) &&
       ((options.agentFeedback ?? "off") !== "off" || !hiddenWhileFeedbackOff.has(tool.name)) &&
@@ -876,7 +819,7 @@ export const buildBase = (
     /** The Agent feedback mode: on, T3 lists its tools and its text includes the mode's line. */
     readonly agentFeedback?: Contracts.AgentFeedbackMode;
     readonly arm?: Arm;
-  } & KinSeatOptions,
+  } & Kin.KinSeatOptions,
 ) => {
   const t3 = visibleT3Tools(options, true);
   const firstAssistant = template.messages.findIndex((message) => message.role === "assistant");
@@ -939,7 +882,7 @@ export const buildBase = (
     date: /Today's date is ([\d-]+)/.exec(reminders.join("\n"))?.[1],
   };
   if (options.kinSeat !== undefined || options.kinLead === true)
-    return kinLeadBase({
+    return Kin.kinLeadBase({
       model,
       options,
       environment,
@@ -973,7 +916,7 @@ type Base = ReturnType<typeof buildBase> & {
   /** What T3's SubagentStart hooks give a native subagent. */
   readonly subagentContext?: string;
   readonly kinClaude?: true;
-  readonly kinPlacement?: KinPlacement | undefined;
+  readonly kinPlacement?: SessionWire.KinPlacement | undefined;
   readonly leadingInstructions?: string | undefined;
   readonly deferredAnnouncement?: string;
 };
@@ -995,7 +938,7 @@ export const buildCodexBase = (
     /** The Agent feedback mode: on, T3 lists its tools and its text includes the mode's line. */
     readonly agentFeedback?: Contracts.AgentFeedbackMode;
     readonly arm?: Arm;
-  } & KinSeatOptions,
+  } & Kin.KinSeatOptions,
 ): Base => {
   const t3 = visibleT3Tools(options);
   const contentText = (item: Block) =>
@@ -1189,7 +1132,7 @@ type Sample = {
   devices?: DeviceTools;
   /** T3's results for prior device calls whose case result is "default". */
   readonly priorResults: Map<unknown, string>;
-  /** The model's responses so far, as `shownText` reads them. */
+  /** The model's responses so far, as `Kin.shownText` reads them. */
   readonly responses: Array<ReadonlyArray<unknown>>;
   readonly calls: Array<Call>;
   /** Prior calls whose T3 result is an error, so the agent sees it as one. */
@@ -1199,8 +1142,8 @@ type Sample = {
   /** Calls so far per mocked tool, for mocks that answer in sequence. */
   readonly mockCalls: Map<string, number>;
   readonly mockHistory: Map<string, ReadonlyArray<{ input: unknown; output: unknown }>>;
-  /** The case's `attachments` as Kin hands them to the turn, once `kinTurnFiles` built them. */
-  kinFiles?: KinTurnFiles | undefined;
+  /** The case's `attachments` as Kin hands them to the turn, once `Kin.kinTurnFiles` built them. */
+  kinFiles?: Kin.KinTurnFiles | undefined;
 };
 
 const SHELL_TOOLS = new Set(["Bash", "Read", "Edit", "Write", "WebFetch"]);
@@ -1234,7 +1177,7 @@ export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
   return {
     testCase,
     base,
-    tools: [...base.nativeTools, ...kinLoadedBefore(base.deferred, priorCalls)],
+    tools: [...base.nativeTools, ...Kin.kinLoadedBefore(base.deferred, priorCalls)],
     repo: testCase.setup.world?.repo ?? "acme/app",
     shell,
     shellUsage: emptyUsage(),
@@ -1260,7 +1203,7 @@ export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
     responses: [],
     calls: [],
     priorErrors: new Set(),
-    ...carryMockState(testCase, normalizeToolName),
+    ...SessionWire.carryMockState(testCase, normalizeToolName),
   };
 };
 
@@ -1315,7 +1258,7 @@ export const withDevices = Effect.fn("evaluateMcpToolUse.withDevices")(function*
   );
   for (const call of [
     ...(sample.testCase.setup.priorTurns ?? []).flatMap((t) => t.toolCalls ?? []),
-    ...earlierCalls(sample.testCase),
+    ...SessionWire.earlierCalls(sample.testCase),
   ]) {
     if (call.result !== "default" || !isDeviceTool(call.tool)) continue;
     sample.priorResults.set(call, (yield* sample.devices.call(call.tool, call.input)).text);
@@ -1335,7 +1278,7 @@ export const withBackgroundWait = Effect.fn("evaluateMcpToolUse.withBackgroundWa
   sample.backgroundWait = backgroundWait;
   for (const call of [
     ...(sample.testCase.setup.priorTurns ?? []).flatMap((t) => t.toolCalls ?? []),
-    ...earlierCalls(sample.testCase),
+    ...SessionWire.earlierCalls(sample.testCase),
   ]) {
     if (call.result !== "default" || call.tool !== "t3_background_wait") continue;
     const result = yield* backgroundWait(call.input);
@@ -1435,7 +1378,7 @@ export const buildMessages = (sample: Sample, layout: KinLayout = "legacy", appS
   const initial = [
     ...(leading === undefined || compacted
       ? []
-      : [{ ...text(leading), cache_control: KIN_SESSION_CACHE }]),
+      : [{ ...text(leading), cache_control: SessionWire.KIN_SESSION_CACHE }]),
     ...(session?.reminders ?? reminders),
     ...notes.flatMap((note) => (note ? [reminder(note)] : [])),
   ];
@@ -1472,24 +1415,24 @@ export const buildMessages = (sample: Sample, layout: KinLayout = "legacy", appS
     for (const { id, name, input, result, tool, prior } of calls) {
       push("assistant", { type: "tool_use", id, name, input });
       if (normalizeToolName(name) === "kin_place") {
-        push("user", placeResult(testCase, id, input, toolResult));
+        push("user", Kin.placeResult(testCase, id, input, toolResult));
         continue;
       }
       const replayed =
         normalizeToolName(tool.name) === "orchestrator_capabilities"
           ? capabilities(sample, result)
           : (sample.priorResults.get(prior) ??
-            (typeof result === "string" ? fillKinRules(result) : result));
+            (typeof result === "string" ? Kin.fillKinRules(result) : result));
       const answer = toolResult(id, replayed);
       push("user", sample.priorErrors.has(prior) ? { ...answer, is_error: true } : answer);
     }
   };
   for (const turn of priorTurns) {
     replayCalls(turn.toolCalls);
-    if (turn.text) push(turn.role, text(fillKinRules(turn.text)));
+    if (turn.text) push(turn.role, text(Kin.fillKinRules(turn.text)));
   }
   const { pushPrompt, pushContext } = replayKinWakes(sample, session, appServer, push, replayCalls);
-  const message = session?.last.message ?? fillKinRules(testCase.prompt, testCase.setup.world);
+  const message = session?.last.message ?? Kin.fillKinRules(testCase.prompt, testCase.setup.world);
   const userText =
     testCase.promptContext === undefined
       ? message
@@ -1499,7 +1442,7 @@ export const buildMessages = (sample: Sample, layout: KinLayout = "legacy", appS
   // Codex has no lead session to carry the instructions, so its prompt opens with them.
   const prompt =
     testCase.setup.world?.kinLead === true && base.codex !== undefined
-      ? `${kinLeadInstructions}\n\n${inline}`
+      ? `${Kin.kinLeadInstructions}\n\n${inline}`
       : inline;
   const childPrompt = () => taskPrompt({ task: prompt, role: delegateRole });
   if (testCase.prompt !== "")
@@ -2145,7 +2088,7 @@ const searchTools = (base: Base, query: string, max: number) => {
       wanted.some((name) => [tool.name, normalizeToolName(tool.name)].includes(name.trim())),
     );
   }
-  if (base.kinClaude) return searchKinTools(base.deferred, query, max, normalizeToolName);
+  if (base.kinClaude) return Kin.searchKinTools(base.deferred, query, max, normalizeToolName);
   const words = query
     .toLowerCase()
     .split(/[\s+]+/)
@@ -2532,7 +2475,7 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
         : input;
   }
   const failed = (error: string): Block => ({ ...toolResult(call.id, error), is_error: true });
-  const refusal = kinSeatRefusal(testCase, name);
+  const refusal = Kin.kinSeatRefusal(testCase, name);
   if (refusal !== undefined) return failed(refusal);
   if (!base.codex && !hasTool(tools, call.name)) {
     const error = base.kinClaude
@@ -2544,10 +2487,10 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
   }
   const noop = nativeNoop(name, input);
   if (noop !== undefined) return toolResult(call.id, noop);
-  const kin = kinCallRead(name, input);
+  const kin = Kin.kinCallRead(name, input);
   if (kin.refused !== undefined) return failed(kin.refused);
   input = kin.input;
-  if (name === "kin_place") return placeResult(testCase, call.id, input, toolResult);
+  if (name === "kin_place") return Kin.placeResult(testCase, call.id, input, toolResult);
   if (name === "ToolSearch") {
     const max = typeof input.max_results === "number" ? input.max_results : 5;
     const found = searchTools(base, valueText(input.query), max);
@@ -2574,10 +2517,10 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
     );
   }
   const selected = nextMock(sample, name, testCase.setup.mocks?.[name], input);
-  const mock = kinAnswer(
+  const mock = Kin.kinAnswer(
     name,
     selected.mock === undefined || selected.mock === "default"
-      ? (defaultReplyMock(sample, name, input) ?? selected.mock)
+      ? (Kin.defaultReplyMock(sample, name, input) ?? selected.mock)
       : selected.mock,
     selected.prior === undefined ? input : { ...input, prior: selected.prior },
     testCase.setup.world,
@@ -2707,11 +2650,6 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
     ? failed(output)
     : toolResult(call.id, output);
 });
-
-/** GPT models write ’ ‘ “ ” where cases write ' and ": text is matched with them made plain. */
-const plainQuotes = (text: string) => text.replaceAll(/[‘’]/g, "'").replaceAll(/[“”]/g, '"');
-const matchesPattern = (pattern: string, value: string) =>
-  casePattern(plainQuotes(pattern)).test(plainQuotes(value));
 
 const BOUND = /^([<>]=)(-?\d+(?:\.\d+)?)$/;
 /**
@@ -2858,7 +2796,7 @@ export const gradeSample = (
   pasted = "",
   worldFiles: ReadonlyArray<string> = [],
 ) => {
-  const checks: Array<Check> = [];
+  const checks: Array<Margin.Check> = [];
   const add = (check: string, pass: boolean) => checks.push({ check, pass });
   if (expect.firstResponse !== undefined) {
     const { textMust, optionalTool } = expect.firstResponse;
@@ -2962,7 +2900,7 @@ export const gradeSample = (
     const last = calls.filter((call) => call.step === lastStep).map((call) => call.tool);
     const ended =
       run.stopReason === "end_turn" &&
-      (isReplyEnding(expect.endsTurnAfter)
+      (Kin.isReplyEnding(expect.endsTurnAfter)
         ? last.at(-1) === expect.endsTurnAfter
         : last.includes(expect.endsTurnAfter));
     add(`endsTurnAfter ${expect.endsTurnAfter}`, ended);
@@ -2989,7 +2927,7 @@ export const gradeSample = (
     );
   const delivered = run.deliveredText;
   const visible = delivered ?? run.text;
-  const shown = kinVisibleText(visible, calls);
+  const shown = Kin.kinVisibleText(visible, calls);
   for (const p of expect.textMust ?? []) add(`textMust /${p}/`, test(p, shown));
   for (const p of expect.textMustNot ?? []) add(`textMustNot /${p}/`, !test(p, visible));
   for (const p of expect.wroteTextMustNot ?? []) {
@@ -2998,8 +2936,8 @@ export const gradeSample = (
       add(`${check} (cannot tell: wroteText was not recorded)`, false);
     else add(check, !test(p, run.wroteText));
   }
-  checks.push(...limitChecks(expect.limits, visible, run.deliveredBubbles?.length));
-  if (delivered !== undefined && KIN_DELIVERED_SILENCE.test(delivered))
+  checks.push(...Margin.limitChecks(expect.limits, visible, run.deliveredBubbles?.length));
+  if (delivered !== undefined && Kin.KIN_DELIVERED_SILENCE.test(delivered))
     add("marker text delivered", false);
   if (expect.delivered !== undefined) {
     const reached = delivered !== undefined && delivered.trim() !== "";
@@ -3054,7 +2992,7 @@ export const failedEarly = (expect: McpToolUseCase["expect"], run: SampleRun, pa
 const claudeToolDefinitions = (tools: ReadonlyArray<ApiTool>) =>
   tools.map((tool) => {
     const { name, description } = tool;
-    return (isT3Name(name) || name.startsWith(KIN_KEY_PREFIX)) &&
+    return (isT3Name(name) || name.startsWith(Kin.KIN_KEY_PREFIX)) &&
       typeof description === "string" &&
       description.length > 4096
       ? { ...tool, description: `${description.slice(0, 4096)}… [truncated]` }
@@ -3079,11 +3017,14 @@ export const requestBody = (
     // Like Claude Code, cache the shared system prompt so every sample reuses it.
     system: base.system.map((block, i) =>
       i === base.system.length - 1
-        ? { ...block, cache_control: markedTail ? KIN_SESSION_CACHE : { type: "ephemeral" } }
+        ? {
+            ...block,
+            cache_control: markedTail ? SessionWire.KIN_SESSION_CACHE : { type: "ephemeral" },
+          }
         : block,
     ),
     tools: claudeToolDefinitions(tools),
-    messages: markedTail ? kinSessionWireMessages(messages) : messages,
+    messages: markedTail ? SessionWire.kinSessionWireMessages(messages) : messages,
   };
 };
 
@@ -3106,7 +3047,7 @@ export const prepareDrySample = Effect.fn("evaluateMcpToolUse.prepareDrySample")
 ) {
   const sample = makeSample(testCase, base);
   yield* Effect.scoped(Effect.andThen(withDevices(sample), withBackgroundWait(sample)));
-  sample.kinFiles = yield* kinTurnFiles(testCase);
+  sample.kinFiles = yield* Kin.kinTurnFiles(testCase);
   return sample;
 });
 
@@ -3278,31 +3219,7 @@ const callModel = (apiKey: string, body: unknown, proxy?: Config["proxy"], betas
     Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(ApiResponse))),
   );
 
-/** The rubric's checks, answered by the shell model about the turn's visible reply and calls. */
-export const judged = Effect.fn("evaluateMcpToolUse.rubric")(function* (
-  testCase: McpToolUseCase,
-  sample: SampleRun,
-  config: Config,
-  usage: Usage,
-) {
-  const { rubric } = testCase.expect;
-  if (rubric === undefined) return [];
-  if (sample.stopReason === "failed_early")
-    return rubric.checks.map((question) => ({
-      check: `rubric ${question}`,
-      pass: false,
-      why: "not judged: the turn was cut off at a forbidden call",
-    }));
-  if (!isPricedModel(config.shellModel))
-    return yield* Effect.die(new Error("A rubric needs a Claude shell model."));
-  const response = yield* callModel(
-    config.apiKey,
-    rubricRequest(config.shellModel, rubric, rubricTurn(testCase, sample, valueText)),
-    config.apiKey ? undefined : (config.anthropic ?? config.proxy),
-  );
-  addUsage(usage, response.usage);
-  return rubricChecks(rubric, response.content);
-});
+export const judged = rubricJudge({ addUsage, callModel, isPricedModel, valueText });
 
 /** A tool call as graded. Claude Code runs an `Agent` in the background unless told otherwise. */
 const recordedCall = (step: number, use: typeof ToolUse.Type): Call => {
@@ -3361,7 +3278,7 @@ export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
   const sample = { ...makeSample(testCase, base), shellUsage: spent.shellUsage };
   yield* withDevices(sample);
   yield* withBackgroundWait(sample);
-  sample.kinFiles = yield* kinTurnFiles(testCase);
+  sample.kinFiles = yield* Kin.kinTurnFiles(testCase);
   const runPromise = Effect.runPromiseWith(yield* Effect.context<HttpClient.HttpClient>());
   const session = sessionLayout(testCase, config.kinLayout ?? "legacy", base.codex !== undefined);
   const messages = buildMessages(sample, config.kinLayout);
@@ -3386,14 +3303,14 @@ export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
     failedEarly(
       // A later send can replace any text so far.
       kinLead ? callChecks : testCase.expect,
-      { calls, text: kinLead ? "" : shownText(responses), stopReason },
+      { calls, text: kinLead ? "" : Kin.shownText(responses), stopReason },
       pastedText(testCase),
     );
   // Codex's code-mode cells take more model calls, so a case's own budget grows for it too.
   const extra = isCodex(config.model) ? 4 : 0;
   let maxSteps = testCase.maxSteps === undefined ? config.maxSteps : testCase.maxSteps + extra;
   if (outsideTriage || config.maxSteps === 0) maxSteps = Infinity;
-  let followUp: ReturnType<typeof replyFollowUp>;
+  let followUp: ReturnType<typeof Kin.replyFollowUp>;
   let modelCalls = 0;
   for (let step = 0; step < maxSteps; step++) {
     modelCalls++;
@@ -3403,7 +3320,7 @@ export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
           config.apiKey,
           requestBody(sample, config.effort, messages, config.anthropic !== undefined, session),
           config.anthropic,
-          session || base.kinClaude ? KIN_SESSION_BETAS : undefined,
+          session || base.kinClaude ? SessionWire.KIN_SESSION_BETAS : undefined,
         );
     addUsage(usage, response.usage);
     if ("raw" in response) {
@@ -3412,7 +3329,8 @@ export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
     }
     messages.push({ role: "assistant", content: response.content });
     responses.push(response.content);
-    const long = maxSteps === Infinity ? longTurnNote(testCase.id, responses.length) : undefined;
+    const long =
+      maxSteps === Infinity ? Kin.longTurnNote(testCase.id, responses.length) : undefined;
     if (long !== undefined) yield* Effect.log(long);
     const texts = response.content.filter(isText).map((block) => block.text);
     const uses = response.content.filter(isToolUse);
@@ -3428,7 +3346,7 @@ export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
       stopReason = response.stop_reason ?? "unknown";
       finalText = texts.join("\n\n");
       if (stopReason !== "end_turn" || followUp !== undefined) break;
-      followUp = replyFollowUp(sample, finalText);
+      followUp = Kin.replyFollowUp(sample, finalText);
       if (followUp === undefined) break;
       const prompt = { role: "user" as const, content: [text(followUp.prompt)] };
       messages.push(prompt);
@@ -3514,7 +3432,7 @@ export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
       !input &&
       uses.some((use) => {
         const call = calls.find((call) => call.id === use.id);
-        return call !== undefined && endsTurn(call);
+        return call !== undefined && Kin.endsTurn(call);
       })
     ) {
       stopReason = "end_turn";
@@ -3528,17 +3446,17 @@ export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
   // The transcript (model turns and tool results) shows what the agent saw when a case fails.
   return {
     calls,
-    text: shownText(responses),
-    wroteText: writtenText(responses),
+    text: Kin.shownText(responses),
+    wroteText: Kin.writtenText(responses),
     ...(firstResponse ? { firstResponseText: finalText } : {}),
-    ...kinDelivery(sample),
+    ...Kin.kinDelivery(sample),
     stopReason,
     finalText,
     modelCalls,
     noopCalls: spent.noopCalls,
     ...(followUp?.kind === "rescue" ? { rescue: followUp.prompt } : {}),
     ...(followUp?.kind === "nudge" ? { nudge: followUp.prompt, nudged: true } : {}),
-    silent: replyFollowUp(sample, finalText)?.kind === "rescue",
+    silent: Kin.replyFollowUp(sample, finalText)?.kind === "rescue",
     cwd: base.environment.cwd,
     linked: [...sample.linked],
     ...(sample.devices ? { launchers: [...sample.devices.launchers] } : {}),
@@ -3588,22 +3506,6 @@ const passRate = (
   const finished = rows.filter((row) => row.error === undefined);
   return finished.filter((row) => row.pass).length / finished.length;
 };
-const rowState = (row: { readonly pass: boolean; readonly withinMargin?: boolean | undefined }) =>
-  row.withinMargin === true ? "margin" : row.pass ? "pass" : "fail";
-/** A case's state from its finished samples. */
-const rowsState = (
-  rows: ReadonlyArray<{
-    readonly pass: boolean;
-    readonly withinMargin?: boolean | undefined;
-    readonly error?: string | undefined;
-  }>,
-  margin: CaseMargin | undefined,
-) => caseState(rows.filter((row) => row.error === undefined).map(rowState), margin);
-const STATE_LABEL: Record<State, string> = {
-  pass: "pass",
-  margin: "pass within margin",
-  fail: "FAIL",
-};
 const percent = (rate: number) => (Number.isNaN(rate) ? "-" : `${Math.round(rate * 100)}%`);
 const groups = <A>(rows: ReadonlyArray<A>, key: (row: A) => string) =>
   [...Map.groupBy(rows, key)].toSorted(([left], [right]) => left.localeCompare(right));
@@ -3638,7 +3540,7 @@ export const summarize = (
     readonly shellModel: ShellModel;
     readonly model: Model;
     /** Cases' `margin` settings, by id. */
-    readonly margins?: ReadonlyMap<string, CaseMargin>;
+    readonly margins?: ReadonlyMap<string, Margin.CaseMargin>;
     readonly noStepLimit?: boolean;
   },
   before?: Map<string, number>,
@@ -3654,12 +3556,12 @@ export const summarize = (
   );
   const cost = agent.cost + shell.cost;
   const byCase = groups(rows, (row) => row.id).map(
-    ([id, members]) => [id, rowsState(members, options.margins?.get(id))] as const,
+    ([id, members]) => [id, Margin.rowsState(members, options.margins?.get(id))] as const,
   );
   const states = new Map(byCase);
-  const caseCount = (state: State) => byCase.filter(([, at]) => at === state).length;
-  const sampleCount = (state: State) =>
-    rows.filter((row) => row.error === undefined && rowState(row) === state).length;
+  const caseCount = (state: Margin.State) => byCase.filter(([, at]) => at === state).length;
+  const sampleCount = (state: Margin.State) =>
+    rows.filter((row) => row.error === undefined && Margin.rowState(row) === state).length;
   const table = (title: string, key: (row: ResultRow) => string, compare = false) => [
     `## ${title}\n`,
     compare ? "| Group | Pass | Baseline | Delta |" : "| Group | Pass |",
@@ -3675,7 +3577,7 @@ export const summarize = (
       const margin = members.filter((row) => row.withinMargin === true).length;
       const state = key === caseKey ? states.get(group) : undefined;
       const cut = cutOff(members).length;
-      const pass = `${percent(now)} of ${members.length - errored}${margin > 0 ? `, ${margin} within margin` : ""}${cut > 0 ? `, ${cut} cut off by the step limit` : ""}${errored > 0 ? `, ${errored} errored` : ""}${state === undefined ? "" : `: ${STATE_LABEL[state]}`}`;
+      const pass = `${percent(now)} of ${members.length - errored}${margin > 0 ? `, ${margin} within margin` : ""}${cut > 0 ? `, ${cut} cut off by the step limit` : ""}${errored > 0 ? `, ${errored} errored` : ""}${state === undefined ? "" : `: ${Margin.STATE_LABEL[state]}`}`;
       return `| ${group} | ${pass} |${compare ? ` ${delta}` : ""}`;
     }),
     "",
@@ -3689,18 +3591,19 @@ export const summarize = (
     "- native-subagent cases are approximate: the harness gives subagents their own system prompt, which this runner does not rebuild. T3's append is left out and its SubagentStart hook context added after the task.";
   const identityNote = `- The captured Claude Code identity line is replaced with "${NEUTRAL_IDENTITY}"`;
   const finished = rows.filter((row) => row.error === undefined).length;
+  const cut = cutOff(rows);
   return [
     "# MCP tool-use eval\n",
     `- ${options.header}`,
     `- Pass: ${percent(passRate(rows))} of ${finished} samples (${sampleCount("pass")} pass, ${sampleCount("margin")} within margin, ${sampleCount("fail")} fail).`,
     `- Cases: ${caseCount("pass")} pass, ${caseCount("margin")} pass within margin, ${caseCount("fail")} fail.`,
     ...(errors.length > 0 ? [errorNote] : []),
-    ...(cutOff(rows).length > 0
+    ...(cut.length > 0
       ? [
-          `- Cut off by the step limit: ${cutOff(rows).length} samples, ${cutOff(rows).filter((row) => !row.pass).length} graded fail. Each ended on max_steps before replying; read its calls to tell a turn that needed more steps from one that looped.`,
+          `- Cut off by the step limit: ${cut.length} samples, ${cut.filter((row) => !row.pass).length} graded fail. Each ended on max_steps before replying; read its calls to tell a turn that needed more steps from one that looped.`,
         ]
       : []),
-    ...(options.noStepLimit === true ? modelCallLines(rows) : []),
+    ...(options.noStepLimit === true ? Kin.modelCallLines(rows) : []),
     `- Native no-op calls: ${rows.filter((row) => (row.noopCalls ?? 0) > 0).length} samples, ${rows.reduce((total, row) => total + (row.noopCalls ?? 0), 0)} calls.`,
     `- Estimated cost $${cost.toFixed(2)}, $${(cost / rows.length).toFixed(3)} per sample${codex ? ", at OpenAI's API prices; the run itself bills whatever provider the Codex config (`CODEX_HOME`) selects" : ""}.`,
     `- Agent tokens: ${agent.tokens} ($${agent.cost.toFixed(2)}).`,
@@ -3716,7 +3619,7 @@ export const summarize = (
     ...table("Cases", caseKey, before !== undefined),
     ...table("By kind", (row) => row.kind),
     ...table("By pattern", (row) => row.pattern),
-    ...unmockedLines(rows),
+    ...Kin.unmockedLines(rows),
   ].join("\n");
 };
 
@@ -3744,8 +3647,8 @@ const Flags = Schema.Struct({
   ]),
   "user-instructions": Schema.Literals(["keep", "drop"]),
   arm: Schema.Literals(ARMS),
-  "kin-layout": Schema.Literals(KIN_LAYOUTS),
-  "kin-placement": Schema.optional(Schema.Literals(KIN_PLACEMENTS)),
+  "kin-layout": Schema.Literals(SessionWire.KIN_LAYOUTS),
+  "kin-placement": Schema.optional(Schema.Literals(SessionWire.KIN_PLACEMENTS)),
   "dry-run": Schema.Boolean,
   estimate: Schema.Boolean,
   "first-per-area": Schema.Boolean,
@@ -3754,6 +3657,7 @@ const Flags = Schema.Struct({
   context: Schema.Boolean,
   harness: Schema.Literals(["capture", "app-server"]),
 });
+export type RunFlags = typeof Flags.Type;
 const decodeFlags = Schema.decodeUnknownEffect(Flags);
 const decodeCapture = Schema.decodeUnknownEffect(Schema.fromJsonString(Capture));
 const decodeCodexCapture = Schema.decodeUnknownEffect(Schema.fromJsonString(CodexCapture));
@@ -3768,7 +3672,6 @@ const decodeBaselineRow = Schema.decodeUnknownEffect(
   ),
 );
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
-const decodeManifest = Schema.decodeUnknownEffect(Schema.fromJsonString(RunManifest));
 const string = { type: "string" } as const;
 
 const main = Effect.gen(function* () {
@@ -3888,7 +3791,9 @@ const main = Effect.gen(function* () {
   const replaysForgeTool = (testCase: McpToolUseCase) =>
     [
       ...(testCase.setup.priorTurns ?? []).flatMap((turn) => turn.toolCalls ?? []),
-      ...(sessionLayout(testCase, flags["kin-layout"], codex) ? earlierCalls(testCase) : []),
+      ...(sessionLayout(testCase, flags["kin-layout"], codex)
+        ? SessionWire.earlierCalls(testCase)
+        : []),
     ].some((call) => forgeToolNames.has(`${T3_PREFIX}${call.tool}`));
   const unreplayable =
     flags.arm === "raw" ? selectedCases.filter(replaysForgeTool).map(({ id }) => id) : [];
@@ -3901,13 +3806,13 @@ const main = Effect.gen(function* () {
   if (armCases.length === 0)
     return yield* Effect.die(new Error("No selected case can run with --arm raw."));
   const selected = yield* Effect.forEach(armCases, (testCase) =>
-    prepareEvalCase(testCase, flags.arm),
+    SessionWire.prepareEvalCase(testCase, flags.arm),
   );
   const activeLayout = (testCase: McpToolUseCase): KinLayout =>
     sessionLayout(testCase, flags["kin-layout"], codex) ? "session" : "legacy";
   const forGrading = (testCase: McpToolUseCase) => ({
     ...testCase,
-    expect: expectationsForLayout(testCase, flags.arm, activeLayout(testCase)),
+    expect: SessionWire.expectationsForLayout(testCase, flags.arm, activeLayout(testCase)),
   });
   const carryCases = selected.filter((testCase) => testCase.setup.carry !== undefined);
   if (flags["kin-layout"] === "session") {
@@ -3931,7 +3836,7 @@ const main = Effect.gen(function* () {
     links: boolean,
     forge: boolean,
     agentFeedback: Contracts.AgentFeedbackMode = "off",
-    kin: KinSeatOptions = {},
+    kin: Kin.KinSeatOptions = {},
   ): Effect.Effect<Base, Schema.SchemaError> =>
     replay
       ? decodeCodexCapture(template).pipe(
@@ -4008,65 +3913,13 @@ const main = Effect.gen(function* () {
     );
   }
   const baseFor = (testCase: McpToolUseCase) =>
-    kinDated(testCase, bases.get(baseKey(testCase)) ?? base);
+    Kin.kinDated(testCase, bases.get(baseKey(testCase)) ?? base);
   const effortFor = (testCase: McpToolUseCase) => requestEffort(baseFor(testCase), flags.effort);
   const efforts = new Set(selected.map(effortFor));
   const effort = efforts.size === 1 ? [...efforts][0]! : "mixed";
-  // The first request of a sample, as the dry run prints it.
-  const firstRequest = Effect.fnUntraced(function* (testCase: McpToolUseCase) {
-    const sample = yield* prepareDrySample(testCase, baseFor(testCase));
-    const { messages, body } = firstRequestBody(sample, effortFor(testCase), flags["kin-layout"]);
-    const prefixTools = "tools" in body ? body.tools : sample.tools;
-    return { sample, messages, body, prefixTools, encoded: yield* encodeJson(body) };
-  });
+  const firstRequest = KinRun.firstRequest(baseFor, effortFor, flags["kin-layout"]);
   if (flags["dry-run"] || flags.estimate) {
-    // One JSON line per case. Without --case this also checks that every case builds, and fails on
-    // a regex that doesn't compile, a tool the agent lacks or a placeholder left unfilled.
-    const problems: Array<string> = [];
-    const sizes: Array<{ prefixChars: number; messageChars: number }> = [];
-    const dryCases = flags.estimate && flags["kin-layout"] === "session" ? carryCases : selected;
-    for (const testCase of dryCases) {
-      const { sample, messages, body, prefixTools, encoded } = yield* firstRequest(testCase);
-      const tools = new Set(
-        [...sample.tools, ...sample.base.deferred].map((tool) => normalizeToolName(tool.name)),
-      );
-      const unfilled = [...new Set(encoded.match(/\{\{[A-Z_]+\}\}/g) ?? [])].map(
-        (placeholder) => `placeholder left unfilled: ${placeholder}`,
-      );
-      // Codex lists its tools differently; only Claude requests are checked for tool names.
-      // The explicit send mock precedes its server tool.
-      const gradingTools =
-        testCase.setup.world?.kinLead && kinSeatOf(testCase) === undefined
-          ? new Set([...tools, "kin_send"])
-          : tools;
-      const found = [
-        ...(sample.base.codex ? [] : caseProblems(forGrading(testCase), gradingTools)),
-        ...unfilled,
-        ...kinCaseProblems(testCase, tools),
-      ];
-      problems.push(...found.map((problem) => `${testCase.id}: ${problem}`));
-      sizes.push({
-        prefixChars: (yield* encodeJson([
-          "system" in body ? body.system : sample.base.system,
-          prefixTools,
-        ])).length,
-        messageChars: (yield* encodeJson("messages" in body ? body.messages : messages)).length,
-      });
-      if (!flags.estimate) process.stdout.write(`${encoded}\n`);
-    }
-    if (problems.length > 0)
-      return yield* Effect.die(new Error(`Malformed cases:\n${problems.join("\n")}`));
-    if (flags.estimate) {
-      const options = {
-        samples: flags.samples ?? 3,
-        concurrency: flags.concurrency,
-        shape: ASSUMED_SHAPE,
-      };
-      const rows = (["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"] as const).map(
-        (model) => estimate(model, PRICES[model], sizes, options),
-      );
-      process.stdout.write(`${estimateTable(rows, ASSUMED_SHAPE)}\n`);
-    }
+    yield* KinRun.dryRun(flags, selected, firstRequest, forGrading);
     return;
   }
   const apiKey = yield* Config.String("ANTHROPIC_API_KEY").pipe(Config.withDefault(""));
@@ -4110,7 +3963,7 @@ const main = Effect.gen(function* () {
     baselineDir === undefined ? flags.baseline : path.join(baselineDir, "results.jsonl");
   const previous =
     baselineResults === undefined ? [] : yield* readNdjson(baselineResults, decodeBaselineRow);
-  const baselineTallies = tallies(previous);
+  const baselineTallies = Gate.tallies(previous);
   const baseline = new Map(
     groups(previous, (row) => row.id)
       .map(([id, r]) => [id, passRate(r)] as const)
@@ -4129,43 +3982,41 @@ const main = Effect.gen(function* () {
       () => "unknown",
     ),
   );
-  const hash = (text: string | Uint8Array) =>
-    NodeCrypto.createHash("sha256").update(text).digest("hex").slice(0, 16);
   // The runner and its graders: a change to any of them makes earlier runs incomparable.
-  const graderSources = yield* Effect.sync(graderSourcesForRun);
+  const graderSources = yield* Effect.sync(Gate.graderSourcesForRun);
   const requests = yield* Effect.forEach(selected, (testCase) =>
     Effect.all([encodeJson(testCase), firstRequest(testCase)]).pipe(
       Effect.map(([encodedCase, { encoded }]) => ({
         id: testCase.id,
-        case: hash(encodedCase),
-        request: hash(encoded),
+        case: Gate.hash(encodedCase),
+        request: Gate.hash(encoded),
       })),
     ),
   );
-  const manifest: RunManifest = {
+  const manifest: Gate.RunManifest = {
     commit,
     model: flags.model,
     effort,
     harness: appServer ? "app-server" : harness,
     ...(flags["kin-layout"] === "session" ? { kinLayout: "session" as const } : {}),
-    kinPlacement: kinRunPlacement(codex ? "codex" : "claudeAgent", flags["kin-placement"]),
+    kinPlacement: Kin.kinRunPlacement(codex ? "codex" : "claudeAgent", flags["kin-placement"]),
     ...(flags.arm === "tools" ? {} : { arm: flags.arm }),
     shellModel: config.shellModel,
     maxSteps: config.maxSteps,
     userInstructions: flags["user-instructions"],
-    template: hash(templateBytes),
-    grader: hash([config.shellModel, ...graderSources].join("\0")),
+    template: Gate.hash(templateBytes),
+    grader: Gate.hash([config.shellModel, ...graderSources].join("\0")),
     samples: flags.samples ?? (topUp === undefined ? 2 : 3),
     topUp: topUp ?? flags.samples ?? 3,
-    text: hash(requests.map(({ request }) => request).join("\n")),
+    text: Gate.hash(requests.map(({ request }) => request).join("\n")),
     cases: Object.fromEntries(requests.map(({ id, ...hashes }) => [id, hashes] as const)),
   };
   // A stale baseline would waste the paid runs: refuse it before any.
   if (baselineDir !== undefined && topUp !== undefined) {
     const before = yield* fs
       .readFileString(path.join(baselineDir, "run.json"))
-      .pipe(Effect.flatMap(decodeManifest));
-    const refused = refusals(before, manifest);
+      .pipe(Effect.flatMap(Gate.decodeManifestEffect));
+    const refused = Gate.refusals(before, manifest);
     if (refused.length > 0)
       return yield* Effect.die(
         new Error(`The baseline cannot be compared with this run:\n${refused.join("\n")}`),
@@ -4228,8 +4079,8 @@ const main = Effect.gen(function* () {
             ...rubric,
           ];
           const { secret } = testCase.expect;
-          const state = sampleState(checks);
-          const unmocked = kinUnmocked(testCase, sample.calls);
+          const state = Margin.sampleState(checks);
+          const unmocked = Kin.kinUnmocked(testCase, sample.calls);
           return {
             ...identity,
             ...(unmocked.length > 0 ? { unmocked } : {}),
@@ -4243,7 +4094,9 @@ const main = Effect.gen(function* () {
         },
       }),
       Effect.tap((row) =>
-        Effect.log(`${row.id}: ${"error" in row ? "ERROR" : STATE_LABEL[rowState(row)]}`),
+        Effect.log(
+          `${row.id}: ${"error" in row ? "ERROR" : Margin.STATE_LABEL[Margin.rowState(row)]}`,
+        ),
       ),
     );
   });
@@ -4255,13 +4108,11 @@ const main = Effect.gen(function* () {
         runOne,
         { concurrency: "unbounded" },
       );
-    if (topUp !== undefined) {
-      const first = yield* runMany(manifest.samples);
-      return needsTopUp(tally(first), baselineTallies.get(testCase.id))
+    const first = yield* runMany(manifest.samples);
+    if (topUp !== undefined)
+      return Gate.needsTopUp(Gate.tally(first), baselineTallies.get(testCase.id))
         ? [...first, ...(yield* runMany(topUp - first.length))]
         : first;
-    }
-    const first = yield* runMany(flags.samples ?? 2);
     const split = flags.samples === undefined && new Set(first.map((row) => row.pass)).size > 1;
     return split ? [...first, yield* runOne(testCase)] : first;
   });
@@ -4286,7 +4137,7 @@ const main = Effect.gen(function* () {
           if (
             !stopEarly ||
             !passedBefore(testCase.id) ||
-            rowsState(caseRows, testCase.margin) !== "fail"
+            Margin.rowsState(caseRows, testCase.margin) !== "fail"
           ) {
             return Effect.void;
           }
