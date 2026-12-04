@@ -1,3 +1,4 @@
+import { registerToolkit } from "../mcp/registerToolkit.ts";
 import * as KinShell from "../shell/KinShell.ts";
 import type { SectionId } from "../shell/sections.ts";
 import { MATERIAL } from "../you/projection.ts";
@@ -1662,10 +1663,7 @@ const keyAsClient = Layer.mergeAll(
 
 /** `/kin/you/mcp`: these tools and nothing else, for a person's own coding agent. */
 const endpoint = McpHttpServer.layerMcpTransport(
-  Layer.mergeAll(
-    McpHttpServer.toolkitRegistration(TasksKeyToolkit, handlers, { kin: true }),
-    listed,
-  ),
+  Layer.mergeAll(registerToolkit(TasksKeyToolkit, handlers), listed),
   { instructions: TASKS_KEY_INSTRUCTIONS },
 ).pipe(
   Layer.provide(keyAsClient),

@@ -1,4 +1,4 @@
-import { formatWorkingTimer } from "@t3tools/client-runtime/clock";
+import { formatWorkingTimer } from "@t3tools/client-runtime/kin/kinWorkingTimer";
 import { kinFailureText } from "@t3tools/client-runtime/kin/kinAnswers";
 import {
   KIN_WORKING_COPY,
