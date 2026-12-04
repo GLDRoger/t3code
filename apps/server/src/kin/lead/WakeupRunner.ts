@@ -1764,7 +1764,8 @@ const make = Effect.gen(function* () {
           });
         else {
           yield* finishWakeup(row, status, setup, failure, forced);
-          if (personStopped) yield* stop.settleStopped(row.orgId, row.wakeupId);
+          // Not only when stopped above: Stop can land during the bridge's follow-up run.
+          yield* stop.settleStopped(row.orgId, row.wakeupId);
         }
       }).pipe(
         Effect.onExit((exit) =>
