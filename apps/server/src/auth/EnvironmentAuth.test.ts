@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import * as ServerConfig from "../config.ts";
 import { makeDpopKey } from "./dpop.testkit.ts";
@@ -1106,19 +1107,18 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
             requestMetadata,
           );
           const bearer = yield* serverAuth.issueSession();
-          const request = (headers: Record<string, string>, extra: Record<string, string> = {}) =>
-            ({
-              url: "/ws",
-              cookies: { [sessions.cookieName]: exchanged.sessionToken },
-              headers: { host: "192.168.1.50:3773", ...headers, ...extra },
-            }) as never;
+          const host = "192.168.1.50:3773";
+          const cookie = `${sessions.cookieName}=${exchanged.sessionToken}`;
+          const request = (headers: Record<string, string>) =>
+            HttpServerRequest.fromWeb(
+              new Request(`http://${host}/ws`, { headers: { host, cookie, ...headers } }),
+            );
           const cross = (mode: string, dest: string, origin?: string) => ({
             "sec-fetch-site": "cross-site",
             "sec-fetch-mode": mode,
             "sec-fetch-dest": dest,
             ...(origin === undefined ? {} : { origin }),
           });
-          // What WebKit sends from a sandboxed visual: its frame, a picture, a font, a video track.
           for (const headers of [
             cross("navigate", "iframe"),
             cross("no-cors", "image"),
@@ -1133,12 +1133,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
             expect(refused._tag, JSON.stringify(headers)).toBe("ServerAuthMissingCredentialError");
             expect((yield* serverAuth.getSessionState(request(headers))).authenticated).toBe(false);
             // A bearer token beside the ignored cookie still counts.
-            const withBearer = request(headers, { authorization: `Bearer ${bearer.token}` });
+            const withBearer = request({ ...headers, authorization: `Bearer ${bearer.token}` });
             expect((yield* serverAuth.authenticateHttpRequest(withBearer)).sessionId).toBe(
               bearer.sessionId,
             );
           }
-          // The browser app, desktop and dev clients, top-level page loads and non-browser clients.
           for (const headers of [
             {},
             cross("navigate", "document"),

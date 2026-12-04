@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import { layerAuth } from "../../server.ts";
 import * as CliAuth from "./EnvironmentAuthRuntime.ts";
 import * as Queue from "effect/Queue";
@@ -22,13 +23,14 @@ import * as Redacted from "effect/Redacted";
 import { Command } from "effect/cli";
 import * as RepairPairing from "./repairPairing.ts";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpRouter, HttpServer } from "effect/http";
+import { HttpRouter, HttpServer, HttpServerRequest } from "effect/http";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as ServerConfig from "../../config.ts";
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as AuthHttp from "../../auth/http.ts";
+import { makeDpopKey } from "../../auth/dpop.testkit.ts";
 import * as SessionStore from "../../auth/SessionStore.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
@@ -199,6 +201,89 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("Kin proof key se
         });
         expect((yield* sessions.verify(other.token)).sessionId).toBe(other.sessionId);
       }).pipe(Effect.scoped, Effect.provide(makeLayer(enabled, { mode: "web", host: "0.0.0.0" }))),
+  );
+
+  it.effect.each([true, false])(
+    "enforces browser origins on HTTP and socket authentication (Kin %s)",
+    (enabled) => {
+      const devToken = "reusable-dev-auth-token-that-is-long-enough";
+      const app = "http://avalon.example:3773";
+      const dev = "http://localhost:5173";
+      return Effect.gen(function* () {
+        const auth = yield* EnvironmentAuth.EnvironmentAuth;
+        const sessions = yield* SessionStore.SessionStore;
+        const browser = yield* sessions.issue({ method: "browser-session-cookie" });
+        const devBrowser = yield* auth.createBrowserSession(devToken, metadata);
+        const bearer = yield* auth.issueSession();
+        const key = makeDpopKey();
+        const dpop = yield* sessions.issue({
+          method: "dpop-access-token",
+          proofKeyThumbprint: key.thumbprint,
+        });
+        const request = (path: string, headers: Record<string, string>) =>
+          HttpServerRequest.fromWeb(
+            new Request(`${app}${path}`, {
+              headers: { host: new URL(app).host, ...headers },
+            }),
+          );
+        const otherPort = { origin: "http://avalon.example:8080", "sec-fetch-site": "same-site" };
+        const otherSite = { origin: "http://other.example", "sec-fetch-site": "cross-site" };
+        const check = Effect.fnUntraced(function* (
+          headers: Record<string, string>,
+          accepted: boolean,
+        ) {
+          const operations = [
+            auth.authenticateHttpRequest(request("/api/auth/session", headers)),
+            auth.authenticateWebSocketUpgrade(request("/ws", headers), "rpc"),
+          ];
+          for (const operation of operations) {
+            expect(Exit.isSuccess(yield* Effect.exit(operation))).toBe(accepted);
+          }
+        });
+        for (const cookie of [
+          `${sessions.cookieName}=${browser.token}`,
+          `${devBrowser.cookieName}=${devToken}`,
+        ]) {
+          yield* check({ cookie, origin: app }, true);
+          yield* check({ cookie, ...otherPort }, false);
+          yield* check({ cookie, ...otherSite }, false);
+          yield* check({ cookie, ...otherSite, origin: dev }, true);
+          yield* check({ cookie, ...otherSite, authorization: `Bearer ${bearer.token}` }, true);
+        }
+        yield* check({ ...otherPort, authorization: `Bearer ${bearer.token}` }, true);
+
+        const path = "/api/auth/session";
+        const iat = Math.floor((yield* DateTime.now).epochMilliseconds / 1_000);
+        const authenticated = yield* auth.authenticateHttpRequest(
+          request(path, {
+            ...otherSite,
+            cookie: `${sessions.cookieName}=${browser.token}`,
+            authorization: `DPoP ${dpop.token}`,
+            dpop: key.sign({ method: "GET", url: `${app}${path}`, token: dpop.token, iat }),
+          }),
+        );
+        expect(authenticated.sessionId).toBe(dpop.sessionId);
+        const { ticket } = yield* auth.issueWebSocketTicket(authenticated);
+        const token = Redacted.value(ticket);
+        const socket = yield* auth.authenticateWebSocketUpgrade(
+          request(`/ws?wsTicket=${token}`, {
+            ...otherSite,
+            dpop: key.sign({ method: "GET", url: `${app}/ws`, token, iat }),
+          }),
+          "rpc",
+        );
+        expect(socket.sessionId).toBe(dpop.sessionId);
+      }).pipe(
+        Effect.provide(
+          makeLayer(enabled, {
+            mode: "web",
+            host: "0.0.0.0",
+            devUrl: new URL(dev),
+            devAuthToken: Redacted.make(devToken),
+          }),
+        ),
+      );
+    },
   );
 
   it.effect("enabled store initialization failure cannot select allow-all hooks", () =>

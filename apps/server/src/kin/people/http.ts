@@ -14,10 +14,9 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
-import { isBrowserOriginAllowed, trustedBrowserOrigins } from "../../auth/EnvironmentAuth.ts";
+import { EnvironmentAuth } from "../../auth/EnvironmentAuth.ts";
 import { SessionStore } from "../../auth/SessionStore.ts";
 import { deriveAuthClientMetadata } from "../../auth/utils.ts";
-import * as ServerConfig from "../../config.ts";
 import { requestUrl } from "../../requestUrl.ts";
 import { KinServer } from "../KinServer.ts";
 import * as People from "./KinPeople.ts";
@@ -32,7 +31,7 @@ const atDeviceLimit = Effect.catchIf(
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
     const router = yield* HttpRouter.HttpRouter;
-    const origins = trustedBrowserOrigins(yield* ServerConfig.ServerConfig);
+    const auth = yield* EnvironmentAuth;
     // A fork that brands its app differently sets its own scheme; Kin's app registers `kin://`.
     const appScheme = yield* Config.schema(KinAppScheme, "KIN_APP_SCHEME").pipe(
       Config.withDefault("kin"),
@@ -82,8 +81,7 @@ export const layer = Layer.effectDiscard(
         const request = yield* HttpServerRequest.HttpServerRequest;
         // The cookie this sets is a session, so the request gets the checks a cookie request
         // does; a JSON body also keeps plain cross-site forms out.
-        if (!isBrowserOriginAllowed(request, origins))
-          return HttpServerResponse.empty({ status: 403 });
+        if (!auth.isBrowserOriginAllowed(request)) return HttpServerResponse.empty({ status: 403 });
         if (
           request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !==
           "application/json"
