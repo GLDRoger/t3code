@@ -302,6 +302,7 @@ export function KinMessageRow(props: {
         <div
           role={hasBubble ? undefined : "article"}
           aria-label={hasBubble ? undefined : kinMessageLabel(row, formatTime(message.createdAt))}
+          className="max-w-full"
         >
           <KinMessageAttachments
             environmentId={props.environmentId}
@@ -948,7 +949,7 @@ export function KinPendingRow(props: {
         <div
           role={hasBody ? undefined : "article"}
           aria-label={hasBody ? undefined : label}
-          className={cn(!failed && "opacity-70")}
+          className={cn("max-w-full", !failed && "opacity-70")}
         >
           <KinMessageAttachments
             environmentId={props.environmentId}
