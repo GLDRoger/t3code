@@ -842,9 +842,11 @@ it.effect("refuses a prepared Outlook reply with a malformed recipient before se
       );
     }).pipe(
       Effect.provide(
-        ServerConfig.layerTest(process.cwd(), { prefix: "kin-send-test-" }).pipe(Layer.orDie),
+        ServerConfig.layerTest(process.cwd(), { prefix: "kin-send-test-" }).pipe(
+          Layer.orDie,
+          Layer.provideMerge(NodeServices.layer),
+        ),
       ),
-      Effect.provide(NodeServices.layer),
     ),
   ),
 );
