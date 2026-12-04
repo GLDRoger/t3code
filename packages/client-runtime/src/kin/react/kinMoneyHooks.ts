@@ -19,6 +19,7 @@ import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { useEffect, useState } from "react";
 
+import type { KinBillSenderAction } from "../kinBillSenders.ts";
 import { kinAccessMeAtom } from "../kinAccess.ts";
 import type { KinClient } from "../kinClient.ts";
 import { kinRatesOf, type KinRates } from "../kinCurrency.ts";
@@ -560,13 +561,23 @@ export function makeKinMoneyHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinMoneyU
   }
 
   /** Billing senders for the company. `enabled` is off where the host would refuse. */
-  function useKinBillSenders(target: KinScreenTarget, enabled: boolean) {
-    const atom = kinClient.billSenders({
-      environmentId: target.environmentId,
-      input: { orgId: target.orgId },
-    });
+  function useKinBillSenders({ environmentId, orgId }: KinScreenTarget, enabled: boolean) {
+    const atom = kinClient.billSenders({ environmentId, input: { orgId } });
     const state = kinWorkReadState(useAtomValue(enabled ? atom : noBillSendersAtom));
-    return { state, refresh: () => registry.refresh(atom) };
+    const commands = {
+      approve: useAtomCommand(kinClient.billSendersApprove, { reportFailure: false }),
+      decline: useAtomCommand(kinClient.billSendersDecline, { reportFailure: false }),
+      remove: useAtomCommand(kinClient.billSendersRemove, { reportFailure: false }),
+      add: useAtomCommand(kinClient.billSendersAdd, { reportFailure: false }),
+    };
+    const change = (action: KinBillSenderAction | "add", address: string) => {
+      const command = commands[action === "addBack" ? "add" : action];
+      return kinListSend({
+        online: () => kinHostConnected(environmentId),
+        send: () => command({ environmentId, input: { orgId, address } }),
+      });
+    };
+    return { state, change, refresh: () => registry.refresh(atom) };
   }
 
   /** The owner's home currency and rates, for the estimates beside foreign amounts. Null for a teammate. */
