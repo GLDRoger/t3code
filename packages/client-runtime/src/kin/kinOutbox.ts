@@ -250,7 +250,7 @@ export function createKinOutbox(options: KinOutboxOptions) {
   };
 
   // Acked entries stay in memory only: the host holds them, so a restart must not resend them.
-  const persist = (): Promise<void> => {
+  const persist = (): Promise<boolean> => {
     const save = async () => {
       const others = await othersIn();
       const records = [...entries.values()]
@@ -259,7 +259,13 @@ export function createKinOutbox(options: KinOutboxOptions) {
       await options.storage.save(JSON.stringify({ version: 1, entries: [...others, ...records] }));
     };
     writes = writes.then(save, save);
-    return writes.catch((error) => warn("[kin-outbox] save failed", error));
+    return writes.then(
+      () => true,
+      (error) => {
+        warn("[kin-outbox] save failed", error);
+        return false;
+      },
+    );
   };
 
   const load = (): Promise<void> =>
@@ -363,7 +369,8 @@ export function createKinOutbox(options: KinOutboxOptions) {
     /** Starts its `clientMessageId`, such as `KIN_SET_UP_MESSAGE_PREFIX` for the host to know it. */
     readonly idPrefix?: string;
   }): Promise<
-    | { readonly _tag: "queued"; readonly entry: KinOutboxEntry }
+    /** `saved` false: this device couldn't write it, so it goes out from here but not after a restart. */
+    | { readonly _tag: "queued"; readonly entry: KinOutboxEntry; readonly saved: boolean }
     | { readonly _tag: "full" }
     | { readonly _tag: "too_long" }
   > => {
@@ -391,8 +398,7 @@ export function createKinOutbox(options: KinOutboxOptions) {
       sent: null,
     };
     set(entry);
-    await persist();
-    return { _tag: "queued", entry };
+    return { _tag: "queued", entry, saved: await persist() };
   };
 
   /** Drops an unsent message for good; the same id is never sent again. Returns its body. */
@@ -520,5 +526,6 @@ export function splitKinOutbox(
 export const KIN_COMPOSER_COPY = {
   tooLong: (length: string, max: string) => `Too long to send: ${length} of ${max} characters.`,
   tooMany: "Too many unsent messages. Wait for them to go out.",
+  notSaved: "Not sent: this device couldn't save it, so it's still here.",
   agentsYouCanAsk: "Agents you can ask",
 } as const;

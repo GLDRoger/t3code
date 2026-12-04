@@ -52,7 +52,11 @@ vi.mock("./attachments", () => ({ attachmentEnvironment: {} }));
 vi.mock("./session", () => ({ environmentSession: {} }));
 vi.mock("../lib/uuid", () => ({ uuidv4: () => "uuid", randomHex: () => "0000" }));
 
+import { createKinOutbox } from "@t3tools/client-runtime/kin/kinOutbox";
+import { KinChatId } from "@t3tools/contracts";
+import { AtomRegistry } from "effect/reactivity";
 import { kinDraftKey } from "../features/chats/state/kinDraftKey";
+import { sendKinDraft } from "../features/chats/state/kinSendDraft";
 import { appAtomRegistry } from "./atom-registry";
 import { queuedEditDraftKey } from "./queued-edit-draft-key";
 import { threadOutboxManager } from "./thread-outbox";
@@ -290,6 +294,81 @@ describe("a draft no box marked is read back as T3 reads it", () => {
     setComposerDraftText(key, "Read");
     expect(getComposerDraftSnapshot(key).attachments).toEqual([]);
     await releaseUnusedComposerAttachmentFiles([quote]);
+    expect(new Set(storage.remove.mock.calls.flat())).toEqual(new Set([quote.fileUri]));
+  });
+});
+
+describe("a chat's Send keeps the box until the outbox has the message on disk", () => {
+  const typed = "  Rent for March \n";
+  const late = pdf("late", "april-receipt.pdf");
+  /** The real outbox over a disk that may be full, and a Send of what the box holds now. */
+  const send = (disk: { full: boolean }, maxEntries = 200) => {
+    let saved = JSON.stringify({ version: 1, entries: [] });
+    const registry = AtomRegistry.make();
+    const outbox = createKinOutbox({
+      registry,
+      storage: {
+        load: async () => saved,
+        save: async (next) => {
+          if (disk.full) throw new Error("disk full");
+          saved = next;
+        },
+      },
+      send: async () => ({ _tag: "offline" }),
+      identity: () => "person-rhea",
+      makeId: () => "client-1",
+      maxEntries,
+      warn: () => undefined,
+    });
+    const chatId = KinChatId.make("chat-1");
+    const unsent = () => registry.get(outbox.chatAtom(host, chatId)).length;
+    return {
+      unsent,
+      run: (sent: ReturnType<typeof getComposerDraftSnapshot>) =>
+        sendKinDraft(
+          key,
+          sent,
+          () => outbox.enqueue({ environmentId: host, chatId, body: sent.text.trim() }),
+          outbox.discard,
+        ),
+    };
+  };
+  const fill = async () => {
+    setup();
+    await waitForComposerDraftsLoaded();
+    setComposerDraftText(key, typed);
+    appendComposerDraftAttachments(key, [quote]);
+    updateComposerDraftSettings(key, { inlineReferences: false });
+    return getComposerDraftSnapshot(key);
+  };
+
+  it.each([
+    ["the disk is full", { full: true }, 200, "notSaved"],
+    ["the outbox is full", { full: false }, 0, "refused"],
+  ] as const)("%s: every word and file stays, none swept", async (_name, disk, cap, outcome) => {
+    const sent = await fill();
+    const outbox = send(disk, cap);
+    expect(await outbox.run(sent)).toBe(outcome);
+    expect(outbox.unsent()).toBe(0);
+    expect(getComposerDraftSnapshot(key)).toEqual(sent);
+    await releaseUnusedComposerAttachmentFiles([quote]);
+    expect(storage.remove).not.toHaveBeenCalled();
+  });
+
+  it("once kept, takes only what was sent: words and a file added while it uploaded stay", async () => {
+    const sent = await fill();
+    // Readied by an Ask while the upload ran.
+    setComposerDraftText(key, `${typed}And April?`);
+    appendComposerDraftAttachments(key, [late]);
+    const outbox = send({ full: false });
+    expect(await outbox.run(sent)).toBe("sent");
+    expect(outbox.unsent()).toBe(1);
+    expect(getComposerDraftSnapshot(key)).toMatchObject({
+      text: "And April?",
+      attachments: [late],
+    });
+    // The send's own scheduled sweep and this one may both get there; only `quote` goes.
+    await releaseUnusedComposerAttachmentFiles([quote, late]);
     expect(new Set(storage.remove.mock.calls.flat())).toEqual(new Set([quote.fileUri]));
   });
 });
