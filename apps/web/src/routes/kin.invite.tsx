@@ -66,6 +66,17 @@ type InviteStep =
   | "unreachable"
   | "failed";
 
+function inviteLocale(): string | null {
+  // Unreadable settings count as saved: the page keeps its language and the join still runs.
+  let hasSavedSettings = true;
+  try {
+    hasSavedSettings = readBrowserClientSettings() !== null;
+  } catch {
+    // Storage is blocked or holds something that no longer decodes.
+  }
+  return kinInviteLocale(hasSavedSettings, navigator.languages);
+}
+
 export const Route = createFileRoute("/kin/invite")({
   beforeLoad: async (): Promise<{
     readonly link: string;
@@ -74,14 +85,7 @@ export const Route = createFileRoute("/kin/invite")({
     readonly locale: string | null;
   }> => {
     const link = window.location.href;
-    // Unreadable settings count as saved: the page keeps its language and the join still runs.
-    let hasSavedSettings = true;
-    try {
-      hasSavedSettings = readBrowserClientSettings() !== null;
-    } catch {
-      // Storage is blocked or holds something that no longer decodes.
-    }
-    const locale = kinInviteLocale(hasSavedSettings, navigator.languages);
+    const locale = inviteLocale();
     // Loaded before the page draws, so it opens in that language rather than switching from English.
     if (locale !== null) await getTranslationsSnapshot(locale).catch(() => undefined);
     const read = inspectKinJoinLink(link, { exact: true });
@@ -107,12 +111,18 @@ export const Route = createFileRoute("/kin/invite")({
   pendingMinMs: 0,
 });
 
+// In the page's language: GT shows the line once that catalog has loaded, never English first.
+// A phone browser hasn't joined yet: it is still finding out whether to offer the app.
 function KinInvitePending() {
+  const locale = inviteLocale();
+  const line = (
+    <p className="text-sm text-muted-foreground">
+      {kinJoinOffersApp(navigator.userAgent) ? <T>One moment.</T> : <T>Joining your team…</T>}
+    </p>
+  );
   return (
     <StandalonePage>
-      <p className="text-sm text-muted-foreground">
-        <T>Joining your team…</T>
-      </p>
+      {locale === null ? line : <GTProvider locale={locale}>{line}</GTProvider>}
     </StandalonePage>
   );
 }
