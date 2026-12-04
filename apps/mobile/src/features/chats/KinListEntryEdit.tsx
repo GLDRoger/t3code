@@ -40,7 +40,7 @@ import { Notice } from "../../components/ui/Notice";
 import { SearchField } from "../../components/ui/SearchField";
 import { useNowMinuteMs } from "../../lib/clock";
 import { KinCountryFirstField } from "./components/KinCountryFirst";
-import { KinMonthGrid } from "./components/KinMonthGrid";
+import { KinMonthGrid, kinPhoneWeekStartsOn } from "./components/KinMonthGrid";
 import { KinWorkFrame, KinWorkLoading, KinWorkTextField } from "./components/KinWorkPieces";
 import { kinClient } from "./state/kinClient";
 import {
@@ -293,7 +293,7 @@ function DayEdit(
   const changes = useKinEntryChanges(props, props.itemKey);
   const now = new Date(useNowMinuteMs());
   const [month, setMonth] = useState((props.day ?? kinWorkDayOf(now)).slice(0, 7));
-  const grid = kinDatesMonth(month, [], names, now);
+  const grid = kinDatesMonth(month, [], names, now, undefined, kinPhoneWeekStartsOn());
   const keep = async (day: string | null) => {
     const saved = await changes.update(
       item.rev,

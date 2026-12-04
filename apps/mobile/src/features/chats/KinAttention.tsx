@@ -30,7 +30,7 @@ import { ListSection } from "../../components/ui/ListSection";
 import { Menu } from "../../components/ui/Menu";
 import { RowPressable } from "../../components/ui/RowPressable";
 import { useNowMinuteMs } from "../../lib/clock";
-import { KinMonthGrid } from "./components/KinMonthGrid";
+import { KinMonthGrid, kinPhoneWeekStartsOn } from "./components/KinMonthGrid";
 import { useKinAskAbout, useKinAttention, useKinAttentionHandle } from "./state/useKinAttention";
 import type { KinWorkTarget } from "./state/useKinWork";
 
@@ -57,7 +57,7 @@ function KinSetAsidePicker(props: {
   const days = kinSetAsideDays(now, props.names.zone);
   const copy = kinPickDayCopy(props.allowUntilLifted);
   const [month, setMonth] = useState(days.initial.slice(0, 7));
-  const grid = kinDatesMonth(month, [], props.names, now);
+  const grid = kinDatesMonth(month, [], props.names, now, undefined, kinPhoneWeekStartsOn());
   return (
     <View className="gap-3 bg-grouped-card px-2 py-3">
       <Text className="px-2 text-sm text-foreground-muted">{copy.title}</Text>

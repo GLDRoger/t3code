@@ -106,7 +106,7 @@ import { useNowMinuteMs } from "../../lib/clock";
 import { cn } from "../../lib/cn";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
-import { KinMonthGrid } from "./components/KinMonthGrid";
+import { KinMonthGrid, kinPhoneWeekStartsOn } from "./components/KinMonthGrid";
 import { KinWorkPlacePicker } from "./components/KinWorkPlacePicker";
 import {
   KinMissingLink,
@@ -1316,7 +1316,14 @@ function KinDatesBody(props: KinWorkTarget) {
   );
   // A month keeps its grid while its entries are read, so stepping through months never blanks.
   if (mode === "month" && ready && !failed) {
-    const grid = kinDatesMonth(month, state._tag === "ready" ? state.rows : [], names, now, events);
+    const grid = kinDatesMonth(
+      month,
+      state._tag === "ready" ? state.rows : [],
+      names,
+      now,
+      events,
+      kinPhoneWeekStartsOn(),
+    );
     const day = picked !== null && picked.startsWith(month) ? picked : null;
     const shown = day ?? (today.startsWith(month) ? today : null);
     const entries = grid.weeks.flat().find((cell) => cell.day === shown)?.entries ?? [];

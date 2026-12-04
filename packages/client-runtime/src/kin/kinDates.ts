@@ -315,7 +315,31 @@ export interface KinMonthCell {
   readonly entries: ReadonlyArray<KinDatesEntry>;
 }
 
-export const KIN_WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/** A month's column heads, read off its first week so they always match the grid. */
+export const kinMonthWeekdays = (weeks: ReadonlyArray<ReadonlyArray<KinMonthCell>>) =>
+  (weeks[0] ?? []).map((cell) => WEEKDAY_NAMES[new Date(`${cell.day}T00:00:00.000Z`).getUTCDay()]!);
+
+type KinLocaleWeek = Intl.Locale & {
+  readonly weekInfo?: { readonly firstDay: number };
+  getWeekInfo?: () => { readonly firstDay: number };
+};
+
+/**
+ * A locale's first weekday as a `Date#getDay` index (0 is Sunday), read the way T3's web
+ * `weekStartsOn` reads it, for the phone, which can't import that; undefined without week data.
+ */
+export function kinWeekStartsOn(locale: string): number | undefined {
+  try {
+    const resolved: KinLocaleWeek = new Intl.Locale(locale);
+    // Week info counts Monday as 1 and Sunday as 7.
+    const firstDay = resolved.getWeekInfo?.().firstDay ?? resolved.weekInfo?.firstDay;
+    return firstDay === undefined ? undefined : firstDay % 7;
+  } catch {
+    return undefined;
+  }
+}
 
 // A cell's day is a calendar day: written in UTC so no device zone moves it.
 const cellDayFormat = kinWhenFormat("longDay", { zone: "UTC" });
@@ -332,19 +356,23 @@ export function kinMonthCellLabel(cell: KinMonthCell): string {
     .join(", ");
 }
 
-/** A month as whole weeks from Monday, each day holding what falls on it. */
+/**
+ * A month as whole weeks from `weekStartsOn` (a `Date#getDay` index; Sunday when unknown, as the
+ * web's date pickers), each day holding what falls on it.
+ */
 export function kinDatesMonth(
   month: string,
   rows: ReadonlyArray<KinDateRow>,
   names: KinWorkNames,
   now: Date,
   calendar?: KinDatesCalendar,
+  weekStartsOn = 0,
 ): { readonly label: string; readonly weeks: ReadonlyArray<ReadonlyArray<KinMonthCell>> } {
   const today = kinReaderToday(now, names);
   const work = workByDay(rows, names, now);
   const events = placeEvents(calendar, names, today);
   const first = new Date(Number(month.slice(0, 4)), Number(month.slice(5, 7)) - 1, 1);
-  const lead = (first.getDay() + 6) % 7;
+  const lead = (first.getDay() - weekStartsOn + 7) % 7;
   const weeks: Array<Array<KinMonthCell>> = [];
   for (let index = 0; index < 42; index += 1) {
     const date = new Date(first.getFullYear(), first.getMonth(), 1 - lead + index);
