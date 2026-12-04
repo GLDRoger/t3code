@@ -3308,6 +3308,29 @@ describe("Kin migrations", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("K254 adds the notice ledger and preserves its rows on rerun", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`DROP TABLE kin_provider_plan_notices`;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id = 254`;
+      yield* sql`INSERT INTO kin_orgs (org_id, name, created_at) VALUES ('tidewater', 'Tidewater Freight', 1)`;
+      const schema = yield* kinSchema;
+      assert.deepStrictEqual(yield* runKinMigrations(), [[254, "ProviderPlanNotices"]]);
+      assert.deepStrictEqual(
+        (yield* kinSchema).filter(({ name }) => name !== "kin_provider_plan_notices"),
+        schema,
+      );
+      const notices = sql`SELECT * FROM kin_provider_plan_notices`;
+      assert.isEmpty(yield* notices);
+      yield* sql`INSERT INTO kin_provider_plan_notices VALUES ('tidewater', 'codex', 'opaque', 'weekly', 100, 42)`;
+      const before = yield* notices;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id = 254`;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(254));
+      assert.deepStrictEqual(yield* notices, before);
+      assert.deepStrictEqual(yield* runKinMigrations(), []);
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect(
     "K244 through K246 add cache clocks, parts and snapshots without reinterpreting old requests",
     () =>
