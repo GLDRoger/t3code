@@ -10,8 +10,10 @@ import { useEffect, useState } from "react";
 import { Button } from "../components/ui/button";
 import { StandalonePage, StandalonePageHeader } from "../components/ui/standalone-page";
 import { useAttachmentUploadStore } from "../lib/attachmentUploadQueue";
+import { isChunkLoadError } from "../lib/chunkReloadGuard";
 import { hasUnsentKinDraft } from "./kinDraft";
 import { devBundle, pageBuild, reloadPage, serverBuildAtom } from "./kinPageBuild";
+import { KIN_WEB_ONLY } from "./kinWebOnly";
 
 /** Marks a form whose contents a reload would lose. */
 export const KIN_UNSENT_ATTRIBUTE = "data-kin-unsent";
@@ -102,6 +104,9 @@ export function KinUpdatedLine() {
     </p>
   );
 }
+
+/** Whether the app's error page gives way to `KinUpdatedPage`: the Avalon Flow web app's scripts failed to load. */
+export const kinShowsUpdatedPage = (error: unknown) => KIN_WEB_ONLY && isChunkLoadError(error);
 
 /** A page whose code an update replaced, after the one automatic reload didn't bring it back. */
 export function KinUpdatedPage() {

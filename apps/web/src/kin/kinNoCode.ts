@@ -227,3 +227,10 @@ export function redirectCodingToKin(pathname: string, kinOnly = KIN_WEB_ONLY) {
         }),
   });
 }
+
+/** The root route's first step: an invite link opens as a guest link does; coding addresses go home. */
+export function kinRootLanding(pathname: string) {
+  if (pathname === KIN_INVITE_LINK_PATH) return { authGateState: { status: "guest" as const } };
+  redirectCodingToKin(pathname);
+  return null;
+}
