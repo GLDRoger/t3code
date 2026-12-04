@@ -599,7 +599,7 @@ function setupDelivery() {
         permissionStateAtom: () => Atom.make<"granted">("granted"),
         run: (_, { environmentId, input: { chatId, clientMessageId, body } }) =>
           Effect.gen(function* () {
-            // Bound the broken loop on BASE so the clock can reach the assertion.
+            // Bounds a resend loop so a regression still reaches the assertion.
             if (host.calls.length === 10) host.setDropReplies(false);
             const outcome = yield* Effect.promise(() =>
               host.send({

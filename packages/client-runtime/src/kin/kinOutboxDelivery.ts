@@ -64,7 +64,8 @@ export function createKinOutboxDelivery<R, ER>(platform: {
     return connected;
   });
 
-  // Keep the last identity for this session while a send is in flight.
+  // One key per connected environment and session (a reconnect is new even if the presentation
+  // stayed connected). While nothing waits the last key stays, so a send in flight is not new.
   const connectedSessionsAtom = Atom.make((get) => {
     const sessions = new Map<string, string>();
     const previous = Option.getOrUndefined(get.self<typeof sessions>());
@@ -72,8 +73,8 @@ export function createKinOutboxDelivery<R, ER>(platform: {
       const generation = get(environmentSessionGenerationAtom(platform.runtime, environmentId));
       const session = `${environmentId}\u0000${generation}\u0000`;
       const key = get(kinOutbox.waitingAtom(environmentId))
-        ? `${session}${JSON.stringify(identityFor(get, environmentId)) ?? ""}`
-        : (previous?.get(session) ?? session);
+        ? `${session}${JSON.stringify(identityFor(get, environmentId) ?? "")}`
+        : (previous?.get(session) ?? `${session}""`);
       sessions.set(session, key);
     }
     return sessions;
