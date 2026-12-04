@@ -441,6 +441,9 @@ describe("kinChatFeedView", () => {
     expect(noticeShown({ waiting: null })).toBe(true);
     expect(noticeShown({ waiting: [{ messageId: noAgent.messageId }] })).toBe(true);
     expect(noticeShown({ waiting: [] })).toBe(false);
+    // A newer notice open in another chat leaves this closed one, and its button, hidden.
+    const newer = { orgId: "fixture-org", messageId: "kin-no-lead:fixture-org:since:9" };
+    expect(noticeShown({ waiting: [newer] } as never)).toBe(false);
   });
 
   it("finds the row a notification opened on, once it has loaded", () => {
