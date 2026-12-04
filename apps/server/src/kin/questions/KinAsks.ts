@@ -41,6 +41,7 @@ import { hashedEventId } from "../lead/eventIds.ts";
 import { mayReadChat, turnAsker } from "../lead/Audience.ts";
 import { OUTSIDE_ASK, outsideStamp, stampEvent, storedStamp } from "../lead/OutsideContent.ts";
 import { retell } from "../pulse/retell.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { answerFromWords } from "./answerFromWords.ts";
 import { ownerLevel } from "../people/KinAccess.ts";
 import { holdFor } from "../triggers/quietHold.ts";
@@ -192,10 +193,7 @@ const OUTSIDE_ESCALATION =
   "This came from a turn that read outside text, so it goes only to someone already in the chat it came from. Nothing was asked.";
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 const notAllowed = new KinChatError({ reason: "not_allowed", message: "This ask is not for you." });
-const changed = new KinChatError({
-  reason: "widget_changed",
-  message: "This card changed or was answered. Look at it again.",
-});
+const changed = new KinChatError({ reason: "widget_changed", message: REFUSAL_WORDS.cardChanged });
 const unavailable = new KinChatError({
   reason: "unavailable",
   message: "Avalon Flow is unavailable.",
