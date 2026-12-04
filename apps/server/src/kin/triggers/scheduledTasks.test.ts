@@ -1057,31 +1057,33 @@ it.effect("a check-in the host slept through fires once when Kin is back that da
     yield* sql`UPDATE kin_leads SET models_json = ${MODELS} WHERE org_id = ${orgId}`;
     const tick = kinTicks.get("kin-scheduled-tasks")!;
     yield* tick;
+    // Keep the three-hour boundary on the same host day, including in Brisbane.
     yield* CheckIns.save([owner], {
       orgId,
       agentId: KinAgentId.make("lead-a"),
-      title: "Evening check-in",
+      title: "Catch-up check-in",
       what: "Look over the day.",
-      at: "18:00",
+      at: "16:00",
       days: [0, 1, 2, 3, 4, 5, 6],
     });
     const tasks = yield* ScheduledTaskService.ScheduledTaskService;
-    const evening = (yield* tasks.list()).tasks.find((row) => row.title === "Evening check-in")!;
-    const opens = Date.parse(evening.nextRunAt!);
+    const checkIn = (yield* tasks.list()).tasks.find((row) => row.title === "Catch-up check-in")!;
+    assert.isNotNull(checkIn.nextRunAt);
+    const opens = Date.parse(checkIn.nextRunAt!);
     // Kin's pass runs just before T3's scheduler sees the slot, so its minutely work is done.
     yield* TestClock.setTime(opens + 12 * 60_000 - 5_000);
     yield* tick;
     // The host sleeps through the slot and wakes twelve minutes in: T3 skips the run as missed.
     yield* TestClock.setTime(opens + 12 * 60_000);
     yield* workers.get("scheduled-tasks")!;
-    const skipped = (yield* tasks.list()).tasks.find((row) => row.id === evening.id)!;
+    const skipped = (yield* tasks.list()).tasks.find((row) => row.id === checkIn.id)!;
     assert.isAbove(Date.parse(skipped.nextRunAt!), opens + 12 * 60_000);
     // It fires in the next pass, five seconds on, not a minute.
     yield* tick;
     assert.deepStrictEqual(
       yield* sql`SELECT fire_id AS "fireId", consumed_at IS NOT NULL AS done
-        FROM kin_trigger_inbox WHERE fire_id LIKE ${`ns:${evening.id}:%`}`,
-      [{ fireId: `ns:${evening.id}:${opens}:scheduled`, done: 1 }],
+        FROM kin_trigger_inbox WHERE fire_id LIKE ${`ns:${checkIn.id}:%`}`,
+      [{ fireId: `ns:${checkIn.id}:${opens}:scheduled`, done: 1 }],
     );
     // At exactly three hours the slot is skipped, even across repeated passes.
     const next = opens + 24 * 60 * 60_000;
@@ -1091,19 +1093,19 @@ it.effect("a check-in the host slept through fires once when Kin is back that da
     yield* tick;
     assert.deepStrictEqual(
       yield* sql`SELECT kind, ref, reason, at FROM kin_offline_skips
-        WHERE ref LIKE ${`ns:${evening.id}:%`} ORDER BY at`,
-      [{ kind: "check_in", ref: `ns:${evening.id}:${next}`, reason: "time_passed", at: next }],
+        WHERE ref LIKE ${`ns:${checkIn.id}:%`} ORDER BY at`,
+      [{ kind: "check_in", ref: `ns:${checkIn.id}:${next}`, reason: "time_passed", at: next }],
     );
     assert.isEmpty(
       yield* sql`SELECT fire_id FROM kin_trigger_inbox WHERE org_id = ${orgId}
-      AND fire_id = ${`ns:${evening.id}:${next}:scheduled`}`,
+      AND fire_id = ${`ns:${checkIn.id}:${next}:scheduled`}`,
     );
     const third = next + 24 * 60 * 60_000;
     yield* TestClock.setTime(third + 3 * 60 * 60_000 - 60_000);
     yield* workers.get("scheduled-tasks")!;
     yield* tick;
     yield* tick;
-    const thirdFire = `ns:${evening.id}:${third}:scheduled`;
+    const thirdFire = `ns:${checkIn.id}:${third}:scheduled`;
     assert.deepStrictEqual(
       yield* sql`SELECT fire_id AS "fireId", consumed_at IS NOT NULL AS done
         FROM kin_trigger_inbox WHERE org_id = ${orgId} AND fire_id = ${thirdFire}`,
