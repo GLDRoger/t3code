@@ -150,13 +150,6 @@ export const PRICES = {
   "claude-opus-5-5": { input: 4, output: 20, cacheWrite: 5, cacheRead: 0.2 },
 };
 type PricedModel = keyof typeof PRICES;
-// OpenAI's standard API prices (developers.openai.com/api/docs/pricing, November 2026); output
-// includes reasoning. GPT runs bill a ChatGPT sign-in instead: this is what the API would charge.
-const AGENT_PRICES = {
-  ...PRICES,
-  "gpt-6.1-sol": { input: 2, output: 10, cacheWrite: 0, cacheRead: 0.1 },
-  "gpt-6-astra": { input: 10, output: 50, cacheWrite: 0, cacheRead: 1 },
-};
 /** GPT models that can play the shell through CLIProxyAPI, when no Anthropic key is at hand. */
 const PROXY_SHELL_MODELS = ["gpt-6-luna", "gpt-6.1-terra"] as const;
 type ShellModel = PricedModel | (typeof PROXY_SHELL_MODELS)[number];
@@ -3485,7 +3478,7 @@ const USAGE_KEYS = ["input", "output", "cacheWrite", "cacheRead"] as const;
 /** Token totals and their cost in USD at one model's prices. Proxy shell models have no price. */
 const spend = (usages: ReadonlyArray<Usage>, model: ShellModel | Model) => {
   const total = (key: keyof Usage) => usages.reduce((sum, usage) => sum + usage[key], 0);
-  const prices = model in AGENT_PRICES ? AGENT_PRICES[model as keyof typeof AGENT_PRICES] : null;
+  const prices = KinRun.pricesFor(model);
   const price = (key: keyof Usage) => prices?.[key] ?? 0;
   const cost = USAGE_KEYS.reduce((sum, key) => sum + total(key) * price(key), 0) / 1e6;
   return { cost, tokens: USAGE_KEYS.map((key) => `${key} ${total(key)}`).join(", ") };
