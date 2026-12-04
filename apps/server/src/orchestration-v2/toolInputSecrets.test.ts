@@ -1,4 +1,4 @@
-import { NodeId, ThreadId, TurnItemId } from "@t3tools/contracts";
+import { NodeId, RuntimeRequestId, ThreadId, TurnItemId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -113,8 +113,14 @@ describe("redactToolInputSecrets", () => {
     ["cat ./PASSWORD=local ./--token=notes", "cat ./PASSWORD=local ./--token=notes"],
     ["curl https://example.invalid:8443/path", "curl https://example.invalid:8443/path"],
     ["printf '%s' \"mysql -pmanual\"", "printf '%s' \"mysql -pmanual\""],
-  ])("stores a safe copy of command %s", (input, expected) => {
-    const item = {
+    [
+      "curl -u tester:fixture https://example.invalid",
+      "curl -u tester:[REDACTED] https://example.invalid",
+      "command",
+    ],
+    ["grep --password fixture", "grep --password fixture", "file-change"],
+  ] as const)("stores a safe copy of command %s", (input, expected, requestKind?) => {
+    const base = {
       id: TurnItemId.make("turn-item:command"),
       threadId: ThreadId.make("thread:lead"),
       runId: null,
@@ -129,13 +135,25 @@ describe("redactToolInputSecrets", () => {
       startedAt: now,
       completedAt: now,
       updatedAt: now,
-      type: "command_execution",
-      input,
-      output: "done",
     } as const;
+    const item =
+      requestKind === undefined
+        ? { ...base, type: "command_execution" as const, input, output: "done" }
+        : {
+            ...base,
+            type: "approval_request" as const,
+            requestKind,
+            requestId: RuntimeRequestId.make("request:command"),
+            prompt: input,
+          };
     const redacted = redactToolInputSecrets(item);
-    expect(redacted).toEqual({ ...item, input: expected });
-    expect(item.input).toBe(input);
+    if (item.type === "command_execution") {
+      expect(redacted).toEqual({ ...item, input: expected });
+      expect(item.input).toBe(input);
+    } else {
+      expect(redacted).toEqual({ ...item, prompt: expected });
+      expect(item.prompt).toBe(input);
+    }
     if (input === expected) expect(redacted).toBe(item);
   });
 

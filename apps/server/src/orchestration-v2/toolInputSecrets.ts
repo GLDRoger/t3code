@@ -132,6 +132,14 @@ export function redactToolInputSecrets(item: OrchestrationV2TurnItem): Orchestra
     const input = redactCommandSecrets(item.input);
     return input === item.input ? item : { ...item, input };
   }
+  if (
+    item.type === "approval_request" &&
+    item.requestKind === "command" &&
+    item.prompt !== undefined
+  ) {
+    const prompt = redactCommandSecrets(item.prompt);
+    return prompt === item.prompt ? item : { ...item, prompt };
+  }
   if (item.type !== "dynamic_tool") return item;
   const input = redactSecretArguments(item.input);
   return input === item.input ? item : { ...item, input };
