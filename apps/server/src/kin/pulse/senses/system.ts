@@ -116,7 +116,7 @@ export const systemSenses = Effect.fn("KinPulse.systemSenses")(function* (ctx: S
       scope: {},
       since: iso(row.to),
       consequence: kinMailGapText(
-        { mailbox, from: row.from, to: row.to, catchUp: mailGapCatchUpOf(row) },
+        { from: row.from, to: row.to, catchUp: mailGapCatchUpOf(row) },
         { zone: ctx.zone, locale: KIN_TEXT_LOCALE },
       ),
       actor:

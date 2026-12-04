@@ -5787,7 +5787,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           assert.lengthOf((yield* readMail(accounts)).recorded, 0);
           const gaps = (yield* arrivalRows).filter((row) => row.class === "gap");
           assert.lengthOf(gaps, 1);
-          assert.match(gaps[0]!.reason ?? "", /^Avalon Flow couldn't read accounts@\S+ (on|from) /);
+          assert.match(gaps[0]!.reason ?? "", /^Couldn't read accounts@\S+ \d/);
           fake.deliver({
             to: ACCOUNTS,
             from: CLIENT,

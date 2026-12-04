@@ -494,7 +494,7 @@ describe("KinPulse", () => {
       const ownerGaps = yield* gaps();
       assert.lengthOf(ownerGaps, 2);
       const line =
-        "Avalon Flow couldn't read rhea@tidewater.example on 25 Nov from 09:00 to 14:00. It's now looking for bills and bank alerts from then; other mail from that time hasn't been looked at.";
+        "Not read 25 Nov, 09:00–14:00. Checking approved senders' mail now; other mail from then hasn't been looked at.";
       const company = ownerGaps.find((fact) => fact.key === `mail_gap:${stored!.id}`)!;
       assert.include(company, {
         sense: "mail_gap",
@@ -508,7 +508,7 @@ describe("KinPulse", () => {
       const personal = yield* gaps({ _tag: "people", people: [mate] });
       assert.lengthOf(personal, 1);
       assert.deepStrictEqual(personal[0]!.actor, { _tag: "person", personId: mate });
-      assert.include(personal[0]!.consequence, "couldn't read Own mail on 25 Nov");
+      assert.strictEqual(personal[0]!.subject.title, "Own mail");
       assert.includeDeepMembers(ownerGaps, personal);
       assert.isEmpty(yield* gaps({ _tag: "people", people: [KinPersonId.make("zoya")] }));
       assert.isEmpty(yield* gaps({ _tag: "people", people: [mate, owner] }));

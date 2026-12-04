@@ -876,70 +876,96 @@ describe("kinMailRuleHistoryRows: what matched, when, and what happened", () => 
   });
 
   const HOURS_5 = 5 * 3_600_000;
-  const read = "Avalon Flow couldn't read accounts@ambermill.example from 24 Nov to 26 Nov.";
+  const DEC_2_1042 = Date.UTC(2026, 11, 2, 10, 42);
+  const read = "Couldn't read accounts@ambermill.example 24–26 Nov.";
+  const rest = "other mail from then wasn't looked at.";
+  const unread = "other mail from then hasn't been looked at.";
   it.each([
-    [{}, `${read} Mail from those days hasn't been looked at.`],
-    [
-      { catchUp: { state: "looking" } },
-      `${read} It's now looking for bills and bank alerts from then; other mail from those days hasn't been looked at.`,
-    ],
+    [{}, `${read} Nothing from then has been looked at.`],
+    [{ catchUp: { state: "looking" } }, `${read} Checking approved senders' mail now; ${unread}`],
     [
       { catchUp: { state: "retrying" } },
-      `${read} It's still trying to look for bills and bank alerts from then; other mail from those days hasn't been looked at.`,
+      `${read} Still trying to check approved senders' mail; ${unread}`,
     ],
     [
       { catchUp: { state: "done", bills: 2, bankAlerts: 0 } },
-      `${read} It has since found 2 bill emails from then; other mail from those days wasn't looked at.`,
+      `${read} Found 2 bill emails since; ${rest}`,
     ],
     [
       { catchUp: { state: "done", bills: 1, bankAlerts: 3 } },
-      `${read} It has since found 1 bill email and 3 bank alerts from then; other mail from those days wasn't looked at.`,
+      `${read} Found 1 bill email and 3 bank alerts since; ${rest}`,
     ],
     [
       { catchUp: { state: "done", bills: 0, bankAlerts: 0 } },
-      `${read} It has since looked for bills and bank alerts from then and found none; other mail from those days wasn't looked at.`,
+      `${read} Looked for bills and bank alerts since, found none; ${rest}`,
     ],
     [
       { catchUp: { state: "done", bankAlerts: 0 } },
-      `${read} It has since looked for bank alerts from then and found none; other mail from those days wasn't looked at.`,
+      `${read} Looked for bank alerts since, found none; ${rest}`,
     ],
     [
       { catchUp: { state: "done", bills: null, bankAlerts: null } },
-      `${read} It has since looked for bills and bank alerts from then; other mail from those days wasn't looked at.`,
+      `${read} Looked for bills and bank alerts since; ${rest}`,
     ],
-    [{ catchUp: { state: "done" } }, `${read} Mail from those days hasn't been looked at.`],
+    [{ catchUp: { state: "done" } }, `${read} Nothing from then has been looked at.`],
+    [
+      { catchUp: { state: "stopped" } },
+      `${read} Couldn't check approved senders' mail; nothing from then has been looked at.`,
+    ],
     [
       { catchUp: { state: "stopped", bills: 0 } },
-      `${read} It couldn't finish looking for bills and bank alerts from then, so mail from those days hasn't been looked at.`,
+      `${read} Couldn't finish looking for bills; nothing else from then has been looked at.`,
     ],
     [
       { catchUp: { state: "stopped", bills: 1 } },
-      `${read} It found 1 bill email from then but couldn't finish looking, so some mail from those days hasn't been looked at.`,
+      `${read} Found 1 bill email but couldn't finish, so more may be missed; nothing else from then has been looked at.`,
     ],
     [
       { to: NOV_24_0942 + HOURS_5 },
-      "Avalon Flow couldn't read accounts@ambermill.example on 24 Nov from 09:42 to 14:42. Mail from that time hasn't been looked at.",
+      "Couldn't read accounts@ambermill.example 24 Nov, 09:42–14:42. Nothing from then has been looked at.",
     ],
     [
       { from: NOV_26_1042 - HOURS_5 * 3, to: NOV_26_1042 },
-      "Avalon Flow couldn't read accounts@ambermill.example from 25 Nov, 19:42 to 26 Nov, 10:42. Mail from that time hasn't been looked at.",
+      "Couldn't read accounts@ambermill.example 25 Nov, 19:42 – 26 Nov, 10:42. Nothing from then has been looked at.",
+    ],
+    [
+      { to: DEC_2_1042 },
+      "Couldn't read accounts@ambermill.example 24 Nov – 2 Dec. Nothing from then has been looked at.",
     ],
     [
       { mailbox: undefined },
-      "Avalon Flow couldn't read this mailbox from 24 Nov to 26 Nov. Mail from those days hasn't been looked at.",
+      "Couldn't read this mailbox 24–26 Nov. Nothing from then has been looked at.",
     ],
-  ] as const)("shows a blind stretch so it isn't passed off as quiet: %j", (overrides, title) => {
-    expect(
-      row({
-        kind: "gap",
-        arrivalId: "arr_gap01JDCXF",
-        from: NOV_24_0942,
-        to: NOV_26_1042,
-        mailbox: "accounts@ambermill.example",
-        ...overrides,
-      }),
-    ).toEqual({ key: "arr_gap01JDCXF", title, detail: null, tone: "attention" });
-  });
+    [
+      {},
+      "Couldn't read accounts@ambermill.example Nov 24–26. Nothing from then has been looked at.",
+      "en-US",
+    ],
+    [
+      { from: NOV_26_1042 - HOURS_5 * 3, to: NOV_26_1042 },
+      "Couldn't read accounts@ambermill.example Nov 25, 7:42 PM – Nov 26, 10:42 AM. Nothing from then has been looked at.",
+      "en-US",
+    ],
+  ] as const)(
+    "shows a blind stretch so it isn't passed off as quiet: %j",
+    (overrides, title, locale: string = "en-GB") => {
+      expect(
+        kinMailRuleHistoryRows(
+          [
+            {
+              kind: "gap",
+              arrivalId: "arr_gap01JDCXF",
+              from: NOV_24_0942,
+              to: NOV_26_1042,
+              mailbox: "accounts@ambermill.example",
+              ...overrides,
+            },
+          ],
+          { now: NOW, words: { zone: "UTC", locale } },
+        )[0],
+      ).toEqual({ key: "arr_gap01JDCXF", title, detail: null, tone: "attention" });
+    },
+  );
 });
 
 describe("kinMailRulePreviewView: which recent mail would have matched", () => {

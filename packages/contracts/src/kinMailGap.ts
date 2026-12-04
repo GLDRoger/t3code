@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 
-import { formatKinWhen, kinWhenParts, type KinWhenOptions } from "./kinWhen.ts";
+import { formatKinWhen, kinWhenFormat, kinWhenParts, type KinWhenOptions } from "./kinWhen.ts";
 
 const found = Schema.NullOr(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)));
 
@@ -18,28 +18,42 @@ export const KinMailGapCatchUp = Schema.Struct({
 export type KinMailGapCatchUp = typeof KinMailGapCatchUp.Type;
 
 export interface KinMailGap {
-  readonly mailbox: string;
+  readonly mailbox?: string | undefined;
   readonly from: number;
   readonly to: number;
   readonly catchUp?: KinMailGapCatchUp | undefined;
 }
-
 const DAY_MS = 86_400_000;
 const counted = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 const both = (parts: ReadonlyArray<string>) => parts.join(" and ");
 
-/** When a gap was: days for a day or longer, else times as well. */
-function span(gap: KinMailGap, options: KinWhenOptions) {
-  if (gap.to - gap.from >= DAY_MS)
-    return `from ${formatKinWhen(gap.from, "date", options)} to ${formatKinWhen(gap.to, "date", options)}`;
+/**
+ * When a gap was, one way everywhere: "26–28 Nov", "28 Nov – 2 Dec", "26 Nov, 09:40–11:10" or
+ * "17 Dec, 19:42 – 18 Dec, 10:42". Joined here, not by Intl, whose date-time joiner differs by engine.
+ */
+function kinMailGapWhen(from: number, to: number, options: KinWhenOptions = {}): string {
   const zone = options.zone ?? new Intl.DateTimeFormat().resolvedOptions().timeZone;
-  if (kinWhenParts(gap.from, zone).isoDay === kinWhenParts(gap.to, zone).isoDay)
-    return `on ${formatKinWhen(gap.from, "date", options)} from ${formatKinWhen(gap.from, "time", options)} to ${formatKinWhen(gap.to, "time", options)}`;
-  return `from ${formatKinWhen(gap.from, "dateTime", options)} to ${formatKinWhen(gap.to, "dateTime", options)}`;
+  const day = (at: number) => formatKinWhen(at, "date", options);
+  const time = (at: number) => formatKinWhen(at, "time", options);
+  const [start, end] = [kinWhenParts(from, zone), kinWhenParts(to, zone)];
+  if (to - from < DAY_MS)
+    return start.isoDay === end.isoDay
+      ? `${day(from)}, ${time(from)}–${time(to)}`
+      : `${day(from)}, ${time(from)} – ${day(to)}, ${time(to)}`;
+  if (start.year !== end.year || start.month !== end.month) return `${day(from)} – ${day(to)}`;
+  const parts = kinWhenFormat("date", options).formatToParts(from);
+  const dayOf = (at: number) =>
+    kinWhenFormat("date", options)
+      .formatToParts(at)
+      .find((part) => part.type === "day")?.value ?? "";
+  return parts.findIndex((part) => part.type === "day") <
+    parts.findIndex((part) => part.type === "month")
+    ? `${dayOf(from)}–${day(to)}`
+    : `${day(from)}–${dayOf(to)}`;
 }
 
-/** What became of a gap's mail, as true as the catch-up's state lets it say. */
-function after(catchUp: KinMailGapCatchUp | undefined, period: string) {
+/** What became of a gap's mail, as true as the catch-up's state lets it say, most telling first. */
+function after(catchUp: KinMailGapCatchUp | undefined) {
   const sought = both([
     ...(catchUp?.bills === undefined ? [] : ["bills"]),
     ...(catchUp?.bankAlerts === undefined ? [] : ["bank alerts"]),
@@ -48,33 +62,38 @@ function after(catchUp: KinMailGapCatchUp | undefined, period: string) {
     ...(catchUp?.bills ? [counted(catchUp.bills, "bill email", "bill emails")] : []),
     ...(catchUp?.bankAlerts ? [counted(catchUp.bankAlerts, "bank alert", "bank alerts")] : []),
   ]);
+  // Before it reads each sender it can't know which kinds it will look for, so these name none.
   switch (catchUp?.state) {
     case "looking":
-      return `It's now looking for bills and bank alerts from then; other mail from ${period} hasn't been looked at.`;
+      return "Checking approved senders' mail now; other mail from then hasn't been looked at.";
     case "retrying":
-      return `It's still trying to look for bills and bank alerts from then; other mail from ${period} hasn't been looked at.`;
+      return "Still trying to check approved senders' mail; other mail from then hasn't been looked at.";
     case "done":
       if (catchUp.bills === null || catchUp.bankAlerts === null)
-        return `It has since looked for ${sought} from then; other mail from ${period} wasn't looked at.`;
-      if (picked !== "")
-        return `It has since found ${picked} from then; other mail from ${period} wasn't looked at.`;
+        return `Looked for ${sought} since; other mail from then wasn't looked at.`;
+      if (picked !== "") return `Found ${picked} since; other mail from then wasn't looked at.`;
       if (sought !== "")
-        return `It has since looked for ${sought} from then and found none; other mail from ${period} wasn't looked at.`;
+        return `Looked for ${sought} since, found none; other mail from then wasn't looked at.`;
       break;
     case "stopped":
-      return picked === ""
-        ? `It couldn't finish looking for bills and bank alerts from then, so mail from ${period} hasn't been looked at.`
-        : `It found ${picked} from then but couldn't finish looking, so some mail from ${period} hasn't been looked at.`;
+      if (picked !== "")
+        return `Found ${picked} but couldn't finish, so more may be missed; nothing else from then has been looked at.`;
+      return sought === ""
+        ? "Couldn't check approved senders' mail; nothing from then has been looked at."
+        : `Couldn't finish looking for ${sought}; nothing else from then has been looked at.`;
   }
-  return `Mail from ${period} hasn't been looked at.`;
+  return "Nothing from then has been looked at.";
 }
 
 /**
- * The one sentence for a stretch Avalon Flow couldn't read a mailbox, wherever it shows: the
- * mailbox, when, and what has been done about its mail since.
+ * The one sentence for a stretch Avalon Flow couldn't read a mailbox, wherever it shows. Leave
+ * `mailbox` out where the row already names it (Home, Tasks, the brief's `about`).
  */
 export function kinMailGapText(gap: KinMailGap, options: KinWhenOptions = {}): string {
-  const mailbox = gap.mailbox.replace(/\s+/g, " ").trim().slice(0, 280);
-  const period = gap.to - gap.from >= DAY_MS ? "those days" : "that time";
-  return `Avalon Flow couldn't read ${mailbox} ${span(gap, options)}. ${after(gap.catchUp, period)}`;
+  const when = kinMailGapWhen(gap.from, gap.to, options);
+  const lead =
+    gap.mailbox === undefined
+      ? `Not read ${when}.`
+      : `Couldn't read ${gap.mailbox.replace(/\s+/g, " ").trim().slice(0, 280)} ${when}.`;
+  return `${lead} ${after(gap.catchUp)}`;
 }
