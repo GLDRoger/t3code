@@ -1,5 +1,13 @@
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
 
+import {
+  isShellCommand,
+  isShellCommandFlag,
+  shellCommandWords,
+  singleQuotedShellScript,
+  unquoteShellWord,
+} from "../shellCommandWords.ts";
+
 const REDACTED = "[REDACTED]";
 const isSecretKey = (key: string) => {
   const normalized = key.replace(/[^a-z0-9]/gi, "").toLowerCase();
@@ -26,7 +34,103 @@ export const redactSecretArguments = (value: unknown, depth = 0): unknown => {
   return changed ? next : value;
 };
 
+const secretValue = (value: string) => {
+  const quote = value[0];
+  return value.length > 1 && (quote === "'" || quote === '"') && value.endsWith(quote)
+    ? quote + REDACTED + quote
+    : REDACTED;
+};
+
+const redactUserPassword = (word: string) => {
+  const value = unquoteShellWord(word);
+  const colon = value.indexOf(":");
+  if (colon < 0 || colon === value.length - 1) return word;
+  const prefix = value.slice(0, colon + 1);
+  return value === word
+    ? prefix + secretValue(value.slice(colon + 1))
+    : word[0] + prefix + REDACTED + word.at(-1);
+};
+
+function redactCommandSecrets(command: string, allowWrapper = true): string {
+  if (allowWrapper) {
+    const [program, flag, argument] = shellCommandWords(command);
+    if (
+      program !== undefined &&
+      isShellCommand(unquoteShellWord(program[0])) &&
+      flag !== undefined &&
+      isShellCommandFlag(flag[0]) &&
+      argument !== undefined
+    ) {
+      const script = singleQuotedShellScript(argument[0]);
+      if (script !== undefined) {
+        const safe = redactCommandSecrets(script, false);
+        if (safe !== script)
+          return (
+            command.slice(0, argument.index) +
+            "'" +
+            safe.replaceAll("'", "'\\''") +
+            "'" +
+            command.slice(argument.index + argument[0].length)
+          );
+      }
+    }
+  }
+
+  let program: string | undefined;
+  let pending: "secret" | "user" | undefined;
+  let end = 0;
+  const chunks: string[] = [];
+  for (const match of shellCommandWords(command)) {
+    const word = match[0];
+    if (word === "\\\n") continue;
+    let safe = word;
+    if (/^[;&|()\n]$/.test(word)) {
+      program = undefined;
+      pending = undefined;
+    } else if (pending !== undefined) {
+      safe = pending === "secret" ? secretValue(word) : redactUserPassword(word);
+      pending = undefined;
+    } else {
+      const assignment = /^([a-z_][a-z0-9_]*)=(.+)$/is.exec(word);
+      const flag = /^(--(?:password|token))(?:=(.*))?$/s.exec(word);
+      if (program === undefined && assignment !== null && isSecretKey(assignment[1]!)) {
+        safe = assignment[1] + "=" + secretValue(assignment[2]!);
+      } else if (flag !== null) {
+        if (flag[2] === undefined) pending = "secret";
+        else if (flag[2] !== "") safe = flag[1] + "=" + secretValue(flag[2]);
+      } else if (program === "mysql" && word.startsWith("-p") && word.length > 2) {
+        safe = "-p" + secretValue(word.slice(2));
+      } else if (program === "curl") {
+        if (word === "-u" || word === "--user") pending = "user";
+        else if (word.startsWith("-u")) safe = "-u" + redactUserPassword(word.slice(2));
+        else if (word.startsWith("--user=")) safe = "--user=" + redactUserPassword(word.slice(7));
+      }
+      if (program === undefined && assignment === null) {
+        const name = unquoteShellWord(word).split("/").at(-1);
+        if (name !== "env" && name !== "command" && name !== "exec") program = name;
+      }
+      safe = safe
+        .replace(
+          /(authorization:(?:[ \t]|\\[ \t])+bearer(?:[ \t]|\\[ \t])+)[^"'\s]+/gi,
+          "$1" + REDACTED,
+        )
+        .replace(
+          /([a-z][a-z0-9+.-]{0,20}:\/\/[^:/@"'\s]+:)[^/@"'\s]+(@)/gi,
+          "$1" + REDACTED + "$2",
+        );
+    }
+    if (safe === word) continue;
+    chunks.push(command.slice(end, match.index), safe);
+    end = match.index + word.length;
+  }
+  return end === 0 ? command : chunks.join("") + command.slice(end);
+}
+
 export function redactToolInputSecrets(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
+  if (item.type === "command_execution") {
+    const input = redactCommandSecrets(item.input);
+    return input === item.input ? item : { ...item, input };
+  }
   if (item.type !== "dynamic_tool") return item;
   const input = redactSecretArguments(item.input);
   return input === item.input ? item : { ...item, input };

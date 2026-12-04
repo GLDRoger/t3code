@@ -62,6 +62,83 @@ describe("redactToolInputSecrets", () => {
     expect(redactToolInputSecrets(plain)).toBe(plain);
   });
 
+  it.each([
+    ["/bin/bash -lc 'mysql -pfixture db'", "/bin/bash -lc 'mysql -p[REDACTED] db'"],
+    [
+      `/bin/zsh -lc 'curl -H "Authorization: Bearer fixture" https://example.invalid'`,
+      `/bin/zsh -lc 'curl -H "Authorization: Bearer [REDACTED]" https://example.invalid'`,
+    ],
+    ["/bin/bash -lc 'git log -p'", "/bin/bash -lc 'git log -p'"],
+    ["login --password \\\n fixture", "login --password \\\n [REDACTED]"],
+    [
+      "curl -H Authorization:\\ Bearer\\ fixture https://example.invalid",
+      "curl -H Authorization:\\ Bearer\\ [REDACTED] https://example.invalid",
+    ],
+    ["mysql -pfixture db", "mysql -p[REDACTED] db"],
+    ['/usr/bin/mysql -p"fixture words" db', '/usr/bin/mysql -p"[REDACTED]" db'],
+    [
+      "curl -u tester:fixture https://example.invalid",
+      "curl -u tester:[REDACTED] https://example.invalid",
+    ],
+    [
+      "curl --user 'tester:fixture words' https://example.invalid",
+      "curl --user 'tester:[REDACTED]' https://example.invalid",
+    ],
+    [
+      "curl -utester:fixture https://example.invalid",
+      "curl -utester:[REDACTED] https://example.invalid",
+    ],
+    [
+      "login --password fixture --config ./settings.json",
+      "login --password [REDACTED] --config ./settings.json",
+    ],
+    ['login --password "fixture words"', 'login --password "[REDACTED]"'],
+    ["login --token=fixture", "login --token=[REDACTED]"],
+    ["login --token=fixture\\ words && pwd", "login --token=[REDACTED] && pwd"],
+    [
+      'curl -H "Authorization: Bearer fixture" https://example.invalid',
+      'curl -H "Authorization: Bearer [REDACTED]" https://example.invalid',
+    ],
+    ["PASSWORD='fixture words' ./login --quiet", "PASSWORD='[REDACTED]' ./login --quiet"],
+    ["echo ok; PASSWORD=fixture ./login", "echo ok; PASSWORD=[REDACTED] ./login"],
+    [
+      'curl "https://tester:fixture%20words@example.invalid/path"',
+      'curl "https://tester:[REDACTED]@example.invalid/path"',
+    ],
+    ["git log -p", "git log -p"],
+    ["ssh -p 2222 host", "ssh -p 2222 host"],
+    ["mysql -P3306 -p", "mysql -P3306 -p"],
+    ["grep -u tester ./log", "grep -u tester ./log"],
+    ["curl -u tester https://example.invalid", "curl -u tester https://example.invalid"],
+    ["cat ./PASSWORD=local ./--token=notes", "cat ./PASSWORD=local ./--token=notes"],
+    ["curl https://example.invalid:8443/path", "curl https://example.invalid:8443/path"],
+    ["printf '%s' \"mysql -pmanual\"", "printf '%s' \"mysql -pmanual\""],
+  ])("stores a safe copy of command %s", (input, expected) => {
+    const item = {
+      id: TurnItemId.make("turn-item:command"),
+      threadId: ThreadId.make("thread:lead"),
+      runId: null,
+      nodeId: NodeId.make("node:lead"),
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "completed",
+      title: null,
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+      type: "command_execution",
+      input,
+      output: "done",
+    } as const;
+    const redacted = redactToolInputSecrets(item);
+    expect(redacted).toEqual({ ...item, input: expected });
+    expect(item.input).toBe(input);
+    if (input === expected) expect(redacted).toBe(item);
+  });
+
   it("keeps a true/false flag and the tool's answer, which carry no credential", () => {
     const item = {
       id: TurnItemId.make("turn-item:ask"),
