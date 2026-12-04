@@ -8,12 +8,11 @@ import { createWorkspaceStackNavigator as createPlatformStackNavigator } from ".
 import { AdaptiveWorkspaceLayout as PlatformWorkspaceLayout } from "../features/layout/AdaptiveWorkspaceLayout";
 import { AppHomeScreen } from "../features/layout/workspace/AppHomeScreen";
 import { KIN_SCREENS } from "../features/chats/routes";
+import { CONNECT_TO_TEAM } from "../features/chats/kinOnlyCopy";
 import { KIN_ONLY } from "./kinOnly";
 import * as kinRoutes from "./kinOnlyRoutes";
 
 const KIN_ONLY_ROUTES = KIN_ONLY ? kinRoutes.kinOnlyRouteNames(Object.keys(KIN_SCREENS)) : null;
-
-const KIN_PAIRING_TITLE = { title: "Connect to your team" };
 
 export function kinOnlyStateFromPath(...args: Parameters<typeof getStateFromPath>) {
   if (KIN_ONLY_ROUTES === null) return undefined;
@@ -42,7 +41,7 @@ function withKin<Config extends StackConfig>(config: Config) {
   if (KIN_ONLY)
     for (const name of ["SettingsEnvironmentNew", "ConnectionsNew"]) {
       const screen = screens[name] as { readonly options?: object };
-      screens[name] = { ...screen, options: { ...screen.options, ...KIN_PAIRING_TITLE } };
+      screens[name] = { ...screen, options: { ...screen.options, title: CONNECT_TO_TEAM } };
     }
   return {
     ...(config as StackConfig),

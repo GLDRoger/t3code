@@ -1,4 +1,4 @@
-const CONNECT_TO_TEAM = "Connect to your team";
+export const CONNECT_TO_TEAM = "Connect to your team";
 
 /** What the owner reads at a dead end in a Kin-only app, where there are no environments to manage. */
 export const KIN_ONLY_NO_HOST = {
