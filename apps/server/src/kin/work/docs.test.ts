@@ -15,6 +15,7 @@ import {
   KinPersonId,
   KinRecordKey,
   KinWidgetId,
+  KinWorkerId,
   ProviderInstanceId,
   ThreadId,
   kinRpcAccess,
@@ -2591,6 +2592,85 @@ it.effect("the Docs list filters by words in a title or the latest text, on the 
     );
     assert.deepStrictEqual(yield* titles("starter costs"), [[], 0]);
     assert.deepStrictEqual(yield* titles("100%_"), [[], 0]);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("the Docs shelf lists a saved mail attachment, not a made file", () =>
+  Effect.gen(function* () {
+    yield* seed;
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE kin_people SET sees_docs = 1 WHERE person_id = ${mateId}`;
+    const partnerId = KinPersonId.make("partner");
+    yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, access, created_at)
+      VALUES (${partnerId}, ${orgId}, 'partner', 'Partner', 'co_owner', ${at})`;
+    const save = (origin: string, name: string, mail: boolean) =>
+      Docs.fileVersion(
+        orgId,
+        agentWriter(lead),
+        { audience: "owner_only" },
+        {
+          docOrigin: origin,
+          originKey: origin,
+          title: name,
+          summary: "Saved",
+          owner,
+          sensitive: true,
+          file: {
+            ...(mail
+              ? { source: { kind: "mail", from: null, date: null, untrusted: true } as const }
+              : {}),
+            attachmentId: origin,
+            name,
+            mimeType: mail ? "text/html" : "application/pdf",
+            bytes: 10,
+            sha256: "sha",
+            pages: null,
+            recipe: null,
+            inputsHash: "sha",
+            workerId: KinWorkerId.make("fixture"),
+            number: null,
+            draft: false,
+          },
+        },
+      );
+    const mail = yield* save("mail-attachment:fixture", "invented-mail.html", true);
+    const made = yield* save("made:fixture", "invented-report.pdf", false);
+    const as = (personId: KinPersonId) => [{ ...owner, personId }];
+    const shelf = { orgId, archived: false, files: false } as const;
+    const mailKey = mail.row.key;
+    const found = yield* OwnerDocs.search([owner], { orgId, text: mailKey, kinds: ["docs"] });
+    assert.deepStrictEqual(
+      found.hits.map((hit) => hit.key),
+      [mailKey],
+    );
+    assert.strictEqual((yield* OwnerDocs.get([owner], { orgId, key: mailKey })).key, mailKey);
+
+    for (const reader of [ownerId, partnerId]) {
+      const people = as(reader);
+      const current = yield* OwnerDocs.list(people, shelf);
+      assert.strictEqual(current.total, 1);
+      assert.deepStrictEqual(
+        current.docs.map((doc) => doc.key),
+        [mailKey],
+      );
+      assert.isTrue(current.docs[0]!.sensitive);
+      const unfiled = yield* OwnerDocs.list(people, { ...shelf, home: "unfiled", kind: "other" });
+      assert.deepStrictEqual(
+        unfiled.docs.map((doc) => doc.key),
+        [mailKey],
+      );
+      const files = yield* OwnerDocs.list(people, { ...shelf, files: true });
+      assert.deepStrictEqual(
+        files.docs.map((doc) => doc.key),
+        [made.row.key],
+      );
+    }
+    const teammate = as(mateId);
+    assert.strictEqual((yield* OwnerDocs.list(teammate, shelf)).total, 0);
+    assert.strictEqual(
+      reasonOf(yield* Effect.flip(OwnerDocs.get(teammate, { orgId, key: mailKey }))),
+      "not_found",
+    );
   }).pipe(Effect.provide(layer)),
 );
 
