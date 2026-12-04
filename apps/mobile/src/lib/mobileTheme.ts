@@ -14,8 +14,7 @@ import {
   STANDARD_THEME_PREVIEW_COLORS,
   type ThemePreviewColors,
 } from "@t3tools/shared/themePreview";
-
-import { KIN_ONLY } from "./kinOnly";
+import { kinOnlyThemeIds, kinOnlyThemeOptions } from "./kinOnlyTheme";
 
 export const DEFAULT_MOBILE_THEME_ID = MOBILE_DEFAULT_THEME_ID;
 export const MOBILE_THEME_IDS = [...SHARED_MOBILE_THEME_IDS, "material-you"] as const;
@@ -24,28 +23,20 @@ export type MobileThemeAppearance = ThemeAppearance;
 export type MobileThemeMode = MobileThemeAppearance | "system";
 export type MobileThemeIds = Readonly<Record<MobileThemeAppearance, MobileThemeId>>;
 
-const allowsMobileTheme = (id: string) => !KIN_ONLY || id !== "t3-chat";
-
 export const MOBILE_THEME_OPTIONS: ReadonlyArray<{
   readonly id: MobileThemeId;
   readonly label: string;
-}> = [
-  // oxlint-disable-next-line t3code/no-untranslated-copy -- Kin's copy stays English until Kin is translated
-  { id: DEFAULT_MOBILE_THEME_ID, label: KIN_ONLY ? "Avalon Flow" : "T3 Code" },
+}> = kinOnlyThemeOptions([
+  { id: DEFAULT_MOBILE_THEME_ID, label: "T3 Code" },
   { id: "material-you", label: "Material You" },
-  ...BUILT_IN_THEMES.filter((theme) => allowsMobileTheme(theme.id)).map((theme) => ({
-    id: theme.id as MobileThemeId,
-    label: theme.label,
-  })),
-];
+  ...BUILT_IN_THEMES.map((theme) => ({ id: theme.id as MobileThemeId, label: theme.label })),
+]);
 
 export type MobileThemeVariable = keyof ReturnType<typeof createMobileThemeVariables>;
 export type MobileThemeVariables = Readonly<Record<MobileThemeVariable, string>>;
 
 function normalizeMobileThemeId(value: unknown): MobileThemeId {
-  return typeof value === "string" &&
-    (MOBILE_THEME_IDS as readonly string[]).includes(value) &&
-    allowsMobileTheme(value)
+  return typeof value === "string" && kinOnlyThemeIds(MOBILE_THEME_IDS).includes(value)
     ? (value as MobileThemeId)
     : DEFAULT_MOBILE_THEME_ID;
 }

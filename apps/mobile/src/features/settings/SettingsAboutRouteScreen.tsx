@@ -130,7 +130,6 @@ function AppSettingsSection() {
 
   return (
     <SettingsSection title={gt({ context: "settings section about this mobile app" })`App`}>
-      {/* Cache sizes and connection logs are for someone debugging the coding app. */}
       {KIN_ONLY ? null : (
         <>
           <SettingsRow
