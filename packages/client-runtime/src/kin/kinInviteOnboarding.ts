@@ -4,6 +4,7 @@ import {
   KinInviteAcceptResult,
 } from "@t3tools/contracts";
 import { resolveKinInviteTarget } from "@t3tools/shared/kinJoinLink";
+import { msg } from "gt-i18n";
 import * as Effect from "effect/Effect";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
@@ -12,6 +13,7 @@ import { mapRemoteEnvironmentError } from "../connection/errors.ts";
 import { ConnectionBlockedError, type ConnectionAttemptError } from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import { environmentEndpointUrl } from "../environment/endpoint.ts";
+import { detailFromError, translatableDetail } from "../errors/translatable.ts";
 import { executeEnvironmentHttpRequest, type RemoteEnvironmentRequestError } from "../rpc/http.ts";
 
 export const KIN_JOIN_LINK_SPENT =
@@ -51,7 +53,19 @@ export const refuseSavedEnvironment = Effect.fn("kin.refuseSavedEnvironment")(fu
 });
 
 /** A teammate's invite link, redeemed for a chat-only session instead of a device code. */
-export function readTarget(pairingUrl: string | undefined) {
+export const readTarget = (pairingUrl: string | undefined) =>
+  Effect.try({
+    try: () => inviteTarget(pairingUrl),
+    catch: (cause) =>
+      new ConnectionBlockedError({
+        reason: "configuration",
+        ...(cause instanceof Error
+          ? detailFromError(cause)
+          : translatableDetail(msg("The pairing details are invalid."))),
+      }),
+  });
+
+function inviteTarget(pairingUrl: string | undefined) {
   const target = resolveKinInviteTarget(pairingUrl);
   if (target === null) return null;
   const requestUrl = environmentEndpointUrl(target.httpBaseUrl, KIN_INVITE_ACCEPT_ROUTE);
@@ -81,5 +95,5 @@ export function readTarget(pairingUrl: string | undefined) {
   };
 }
 
-type KinInviteTarget = NonNullable<ReturnType<typeof readTarget>>;
+type KinInviteTarget = NonNullable<ReturnType<typeof inviteTarget>>;
 export const isTarget = (target: object): target is KinInviteTarget => "redeem" in target;

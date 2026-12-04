@@ -129,6 +129,27 @@ describe("redeeming a teammate's invite while connecting", () => {
     }),
   );
 
+  it.effect("keeps a link reader exception a typed failure and sends nothing", () => {
+    const calls: Array<{ readonly url: string; readonly init: RequestInit }> = [];
+    const canParse = URL.canParse;
+    return Effect.gen(function* () {
+      Reflect.deleteProperty(URL, "canParse");
+      const exit = yield* Onboarding.preparePairingRegistration({
+        pairingUrl: INVITE_LINK,
+        newEnvironmentOnly: true,
+      }).pipe(Effect.provide(layerInviteOnboarding(calls)), Effect.exit);
+
+      expect(exit).toMatchObject({
+        _tag: "Failure",
+        cause: { reasons: [{ _tag: "Fail", error: { _tag: "ConnectionBlockedError" } }] },
+      });
+      expect(exit).toMatchObject({
+        cause: { reasons: [{ error: { reason: "configuration" } }] },
+      });
+      expect(calls).toEqual([]);
+    }).pipe(Effect.ensuring(Effect.sync(() => Object.assign(URL, { canParse }))));
+  });
+
   it.effect("refuses to replace a saved environment before redeeming the invite", () => {
     const calls: Array<{ readonly url: string; readonly init: RequestInit }> = [];
     return Effect.gen(function* () {

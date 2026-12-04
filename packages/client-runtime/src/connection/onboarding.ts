@@ -96,7 +96,7 @@ export class ConnectionOnboarding extends Context.Service<
 
 const resolvePairingTarget = Effect.fn("clientRuntime.connection.onboarding.resolvePairingTarget")(
   function* (input: PairingConnectionInput) {
-    const kinInvite = KinInvite.readTarget(input.pairingUrl);
+    const kinInvite = yield* KinInvite.readTarget(input.pairingUrl);
     if (kinInvite !== null) return kinInvite;
     return yield* Effect.try({
       try: () => resolveRemotePairingTarget(input),
