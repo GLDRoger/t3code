@@ -333,8 +333,8 @@ const make = Effect.gen(function* () {
       yield* sql.withTransaction(
         Effect.gen(function* () {
           const [request] = yield* sql<{
-            chatId: string;
-            body: string;
+            chatId: string | null;
+            body: string | null;
             endedAt: string;
             runId: RunId;
             runStatus: "interrupted" | "cancelled" | "completed" | "failed";
@@ -362,13 +362,14 @@ const make = Effect.gen(function* () {
             );
             return;
           }
-          yield* tellStopped(
-            orgId,
-            wakeupId,
-            KinChatId.make(request.chatId),
-            request.body,
-            request.endedAt,
-          );
+          if (request.chatId !== null && request.body !== null)
+            yield* tellStopped(
+              orgId,
+              wakeupId,
+              KinChatId.make(request.chatId),
+              request.body,
+              request.endedAt,
+            );
           yield* sql`UPDATE kin_events SET json = json_remove(json, '$._stopRequest')
             WHERE org_id = ${orgId} AND wakeup_id = ${wakeupId} AND state = 'done'
               AND json_type(json, '$._stopRequest') = 'object'`;
@@ -862,15 +863,19 @@ export const makeFanOut = Effect.fn("KinStop.makeFanOut")(function* (
           Effect.gen(function* () {
             if (!quietCard && !(yield* isOrgOwner(orgId, personId))) return false;
             if (yield* Queue.wasPersonStopped({ orgId, wakeupId })) return false;
-            const lane = yield* laneFor({ orgId, agentId: row.agentId, wakeupId });
-            if (Option.isNone(lane)) return false;
-            const body = yield* stoppedBody(sql, orgId, personId, lane.value.leadName);
-            if (body === undefined) return false;
+            // A run with nowhere to say so is still stopped; it only gets no line.
+            const lane = Option.getOrUndefined(
+              yield* laneFor({ orgId, agentId: row.agentId, wakeupId }),
+            );
+            const body =
+              lane === undefined
+                ? undefined
+                : yield* stoppedBody(sql, orgId, personId, lane.leadName);
             // Persist attribution with the reply fence, before the provider can settle.
             const released = yield* sql`UPDATE kin_events
               SET state = 'done', json = json_set(json, '$._personStopped', 1, '$._stopRequest',
                 json_object('runId', ${run.id}, 'commandId', ${commandId}, 'personId', ${personId},
-                  'chatId', ${lane.value.chatId}, 'body', ${body}))
+                  'chatId', ${lane?.chatId ?? null}, 'body', ${body ?? null}))
               WHERE org_id = ${orgId} AND wakeup_id = ${wakeupId} AND state = 'claimed'
                 AND EXISTS (SELECT 1 FROM kin_wakeups w JOIN orchestration_v2_projection_runs r
                   ON r.thread_id = w.thread_id AND r.run_id = ${run.id}
