@@ -38,7 +38,12 @@ describe("the invite page", () => {
     const rootRoute = createRootRoute({ component: Outlet });
     const router = createRouter({
       routeTree: rootRoute.addChildren([
-        Route.update({ id: "/kin/invite", path: "/kin/invite", getParentRoute: () => rootRoute }),
+        // As the generated route tree places it; its options type knows only the app's tree.
+        Route.update({
+          id: "/kin/invite",
+          path: "/kin/invite",
+          getParentRoute: () => rootRoute,
+        } as never),
       ]),
       history: createMemoryHistory({ initialEntries: ["/kin/invite"] }),
     });
