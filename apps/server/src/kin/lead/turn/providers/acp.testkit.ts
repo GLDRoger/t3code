@@ -44,10 +44,12 @@ export const makeAcpFake = (driver: string, appendAdvertised = false) =>
         };
         const original = {
           cwd,
+          runtimePolicy: { cwd },
           clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
         } as unknown as AcpAdapterV2RuntimeInput;
         let given = original;
         const prompts: Array<string> = [];
+        let drivePrompt = Effect.void;
         const handlers = new Map<string, Handler>();
         const register = (name: string) => (handler: Handler) =>
           Effect.sync(() => void handlers.set(name, handler));
@@ -56,8 +58,10 @@ export const makeAcpFake = (driver: string, appendAdvertised = false) =>
           prompt: (payload: { readonly prompt: ReadonlyArray<{ type: string; text?: string }> }) =>
             Effect.sync(() => {
               prompts.push(payload.prompt.map((block) => block.text ?? "").join(""));
-              return { stopReason: "end_turn" };
-            }),
+            }).pipe(
+              Effect.andThen(Effect.suspend(() => drivePrompt)),
+              Effect.as({ stopReason: "end_turn" }),
+            ),
           handleRequestPermission: register("permission"),
           handleReadTextFile: register("read"),
           handleWriteTextFile: register("write"),
@@ -165,6 +169,19 @@ export const makeAcpFake = (driver: string, appendAdvertised = false) =>
                   variables: Object.keys(environment),
                 },
           askShell: served$("terminal", { command: "gh", args: ["pr", "list"] }),
+          runTurn: (steps: Effect.Effect<void>) =>
+            Effect.suspend(() => {
+              drivePrompt = steps;
+              return runtime.prompt({ prompt: [] }).pipe(
+                Effect.orDie,
+                Effect.asVoid,
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    drivePrompt = Effect.void;
+                  }),
+                ),
+              );
+            }),
           terminal: (request: AcpSchema.CreateTerminalRequest) => served$("terminal", request),
           permission: (
             request: Omit<AcpSchema.RequestPermissionRequest, "sessionId" | "options">,

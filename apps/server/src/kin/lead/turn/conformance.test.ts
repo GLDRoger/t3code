@@ -339,6 +339,10 @@ it.effect.each([
 it.effect.each([
   ["acpRegistry", "kin:tech", "terminal", "outside.example"],
   ["acpRegistry", "kin:tech", "script terminal", "outside.example"],
+  ["acpRegistry", "kin:tech", "fetch then terminal", "outside.example"],
+  ["acpRegistry", "kin:tech", "fetch then aborted terminal", "outside.example"],
+  ["acpRegistry", "kin:tech", "fetch then expired terminal", "outside.example"],
+  ["acpRegistry", "kin:tech", "fetch then unclassified terminal", "outside.example"],
   ["antigravity", "task-from-lead", "fetch", "outside.example"],
   ["acpRegistry", "kin:tech", "raw shell", "outside.example"],
   ["acpRegistry", "kin:tech", "command subject", "outside.example"],
@@ -351,11 +355,13 @@ it.effect.each([
     const failed = request.startsWith("failed");
     const isTerminal = request.endsWith("terminal") || request === "failed terminal mark";
     let outside = false;
+    let aborted = false;
     const reads: Array<[string, string | undefined]> = [];
     const { stateDir } = yield* ServerConfig.ServerConfig;
     const session = yield* open(makeAcpFake(driver), thread, {
       ...(thread === "task-from-lead" ? { cwd: () => `${stateDir}/scratch` } : {}),
-      refusal: () => (outside ? SESSION_REFUSAL.outside : undefined),
+      refusal: () =>
+        aborted ? SESSION_REFUSAL.aborted : outside ? SESSION_REFUSAL.outside : undefined,
       webRead: (threadId, fromHost) =>
         Effect.sync(() => {
           reads.push([threadId, fromHost]);
@@ -365,7 +371,60 @@ it.effect.each([
         }),
     });
     const url = host === undefined ? "http://localhost:3000/" : `https://${host}/fixture`;
-    if (isTerminal) {
+    if (request.startsWith("fetch then ")) {
+      const command =
+        request === "fetch then unclassified terminal" ? "cat /tmp/fixture" : `curl -s ${url}`;
+      const terminal = { sessionId: "session-fixture", command };
+      const approve = Effect.gen(function* () {
+        assert.deepStrictEqual(
+          yield* session.permission({
+            toolCall: { toolCallId: "tool-fixture", kind: "fetch", rawInput: { url, command } },
+          }),
+          { outcome: { outcome: "selected", optionId: "fixture-allow" } },
+        );
+      });
+      const denied = { refused: SESSION_REFUSAL.outside };
+      if (request === "fetch then expired terminal") {
+        yield* session.runTurn(approve);
+        yield* session.runTurn(
+          Effect.gen(function* () {
+            assert.deepStrictEqual(yield* session.terminal(terminal), denied);
+          }),
+        );
+      } else {
+        yield* session.runTurn(
+          Effect.gen(function* () {
+            yield* approve;
+            assert.deepStrictEqual(
+              yield* session.terminal({ ...terminal, command: "pwd" }),
+              denied,
+            );
+            assert.deepStrictEqual(
+              yield* session.terminal({ ...terminal, sessionId: "another" }),
+              denied,
+            );
+            assert.deepStrictEqual(yield* session.terminal({ ...terminal, cwd: "/tmp" }), denied);
+            assert.deepStrictEqual(
+              yield* session.terminal({ ...terminal, env: [{ name: "PATH", value: "/tmp" }] }),
+              denied,
+            );
+            if (request === "fetch then aborted terminal") {
+              aborted = true;
+              assert.deepStrictEqual(yield* session.terminal(terminal), {
+                refused: SESSION_REFUSAL.aborted,
+              });
+              aborted = false;
+            } else {
+              assert.deepStrictEqual(
+                yield* session.terminal(terminal),
+                request === "fetch then terminal" ? "allowed" : denied,
+              );
+              assert.deepStrictEqual(yield* session.terminal(terminal), denied);
+            }
+          }),
+        );
+      }
+    } else if (isTerminal) {
       assert.deepStrictEqual(
         yield* session.terminal({
           sessionId: "session-fixture",

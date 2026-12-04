@@ -159,9 +159,9 @@ export const fullSessionRefusal = Effect.fn("KinAgentSession.fullSessionRefusal"
     if ((yield* approvalOf(turn))._tag !== "none") return SESSION_REFUSAL.approved;
     if (yield* aborted(turn)) return SESSION_REFUSAL.aborted;
     if ((yield* effectiveAudience(turn)) !== "owner_only") return SESSION_REFUSAL.shared;
-    if (yield* outsideRead(turn)) return SESSION_REFUSAL.outside;
     if (yield* followsOthersAnswer(turn))
       return "Blocked. This turn carries a question answer from outside the owner's own conversation. Ask the owner to start the work in a fresh turn.";
+    if (yield* outsideRead(turn)) return SESSION_REFUSAL.outside;
     return undefined;
   },
   Effect.catchCause((cause) =>
