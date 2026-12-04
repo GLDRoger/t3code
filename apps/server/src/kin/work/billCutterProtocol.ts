@@ -35,12 +35,12 @@ export type BillPage = (
 export type BillPageInput = BillPage & { readonly bytes: Uint8Array };
 
 const problems = {
-  box: "Avalon Flow couldn't cut this page",
-  damaged: "Avalon Flow couldn't cut this page",
+  box: REFUSAL_WORDS.billPageUncut,
+  damaged: REFUSAL_WORDS.billPageUncut,
   heic: REFUSAL_WORDS.unsupportedPhoto,
   photo_pixels: "This photo is too large to cut: take it under 50 megapixels.",
   pdf_pages: "Too many pages to read as bills: split the PDF.",
-  time: "Avalon Flow couldn't cut this page",
+  time: REFUSAL_WORDS.billPageUncut,
 } as const;
 
 export const refuseBillPage = (reason: keyof typeof problems) =>
