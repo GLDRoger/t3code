@@ -1,4 +1,4 @@
-import { KinChatError, type KinOrgId } from "@t3tools/contracts";
+import { KinChatError, type KinMailGapCatchUp, type KinOrgId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -10,6 +10,7 @@ import { KinConnections, type BillSearchMessage } from "../connections/Connectio
 import { receivedAfter } from "../connections/MailProvider.ts";
 import { normalizeAddress } from "../connections/MailSignals.ts";
 import { cappedBackoffMs, DAY_MS, MINUTE_MS } from "../durations.ts";
+import { senseAfresh } from "../pulse/lastTick.ts";
 import { sectionOnFor } from "../shell/KinShell.ts";
 import {
   CATCH_UP_MAIL_LIMIT,
@@ -31,7 +32,10 @@ const Progress = Schema.fromJsonString(
     ),
     billsFrom: Schema.optional(Schema.Number),
     bankAlertsFrom: Schema.optional(Schema.Number),
+    bills: Schema.optional(Schema.Number),
+    bankAlerts: Schema.optional(Schema.Number),
     finishedAt: Schema.optional(Schema.Number),
+    gaveUpAt: Schema.optional(Schema.Number),
     since: Schema.optional(Schema.Number),
     pageAfter: Schema.optional(
       Schema.Struct({ receivedAt: Schema.Number, messageId: Schema.String }),
@@ -39,6 +43,7 @@ const Progress = Schema.fromJsonString(
   }),
 );
 const decodeProgress = Schema.decodeUnknownEffect(Progress);
+const readProgress = Schema.decodeUnknownOption(Progress);
 const encodeProgress = Schema.encodeEffect(Progress);
 
 const BILL_GAP_WINDOW = 90 * DAY_MS;
@@ -49,6 +54,28 @@ const byPageOrder = (
 ) =>
   b.receivedAt - a.receivedAt ||
   (a.messageId < b.messageId ? -1 : a.messageId > b.messageId ? 1 : 0);
+
+/** What a gap row's catch-up has come to, for the people shown the gap; none for an older row. */
+export const mailGapCatchUpOf = (row: {
+  readonly retryAt: number | null;
+  readonly refsJson: string | null;
+}): KinMailGapCatchUp | undefined => {
+  const progress = row.refsJson === null ? {} : Option.getOrUndefined(readProgress(row.refsJson));
+  if (progress === undefined) return undefined;
+  // A catch-up from before counts were kept has a window but no count: null, not zero.
+  const found = {
+    ...(progress.billsFrom === undefined ? {} : { bills: progress.bills ?? null }),
+    ...(progress.bankAlertsFrom === undefined ? {} : { bankAlerts: progress.bankAlerts ?? null }),
+  };
+  if (progress.gaveUpAt !== undefined || (progress.finishedAt !== undefined && progress.skipped))
+    return { state: "stopped", ...found };
+  if (progress.finishedAt !== undefined) return { state: "done", ...found };
+  if (row.retryAt === null) return undefined;
+  return {
+    state:
+      progress.failures !== undefined || progress.errorKind !== undefined ? "retrying" : "looking",
+  };
+};
 
 const isChatError = Schema.is(KinChatError);
 export const gapErrorKind = (error: unknown) => {
@@ -68,9 +95,12 @@ export const finishExpiredMailGaps = Effect.fn("KinArrivalFeed.finishExpiredMail
 ) {
   const sql = yield* SqlClient.SqlClient;
   const refs = sql`CASE WHEN json_valid(refs_json) THEN refs_json ELSE '{}' END`;
-  yield* sql`UPDATE kin_arrivals SET retry_at = NULL, refs_json = json_set(
-      ${refs}, '$.gaveUpAt', ${now}, '$.errorKind', COALESCE(json_extract(${refs}, '$.errorKind'), 'deadline'))
-    WHERE class = 'gap' AND retry_at IS NOT NULL AND noticed_at < ${now - ALERT_RETRY_WINDOW}`;
+  const ended = yield* sql<{ orgId: KinOrgId }>`UPDATE kin_arrivals SET retry_at = NULL,
+      refs_json = json_set(${refs}, '$.gaveUpAt', ${now},
+        '$.errorKind', COALESCE(json_extract(${refs}, '$.errorKind'), 'deadline'))
+    WHERE class = 'gap' AND retry_at IS NOT NULL AND noticed_at < ${now - ALERT_RETRY_WINDOW}
+    RETURNING org_id AS "orgId"`;
+  for (const orgId of new Set(ended.map((row) => row.orgId))) yield* senseAfresh(orgId);
 });
 
 // The scheduler serializes this sweep. A gap's retry_at is its pending marker; refs_json
@@ -114,7 +144,14 @@ const runPage = Effect.fn("KinArrivalFeed.readGapPage")(function* (
   const connections = yield* KinConnections;
   const mailboxes = connections.billMailboxes(orgId, connectionId);
   const [mailbox] = yield* mailboxes;
-  if (mailbox === undefined) return;
+  if (mailbox === undefined) {
+    // Until the mailbox can be searched again (its Search setting), the gap reads as retrying.
+    yield* sql`UPDATE kin_arrivals SET refs_json = json_set(
+        CASE WHEN json_valid(refs_json) THEN refs_json ELSE '{}' END, '$.errorKind', 'not_searchable')
+      WHERE org_id = ${orgId} AND arrival_id = ${gap.id}
+        AND retry_at IS NOT NULL AND refs_json IS ${gap.progress}`;
+    return;
+  }
 
   const progress = gap.progress === null ? {} : yield* decodeProgress(gap.progress);
   const lastSender = progress.sender ?? "";
@@ -146,7 +183,15 @@ const runPage = Effect.fn("KinArrivalFeed.readGapPage")(function* (
     ...(progress.billsFrom === undefined ? {} : { billsFrom: progress.billsFrom }),
     ...(progress.bankAlertsFrom === undefined ? {} : { bankAlertsFrom: progress.bankAlertsFrom }),
     ...(progress.skipped === undefined ? {} : { skipped: progress.skipped }),
+    ...(progress.billsFrom !== undefined && progress.bills === undefined
+      ? {}
+      : { bills: progress.bills ?? 0 }),
   };
+  let alertsTaken = 0;
+  const alertsFound = () =>
+    progress.bankAlertsFrom !== undefined && progress.bankAlerts === undefined
+      ? {}
+      : { bankAlerts: (progress.bankAlerts ?? 0) + alertsTaken };
   const backOff = Effect.fn("KinArrivalFeed.backOffMailGap")(function* (
     address: string,
     errorKind: string,
@@ -157,6 +202,7 @@ const runPage = Effect.fn("KinArrivalFeed.readGapPage")(function* (
     const at = yield* Clock.currentTimeMillis;
     const next = yield* encodeProgress({
       ...coverage,
+      ...alertsFound(),
       sender: address,
       ...(skipped
         ? { skipped: [...(progress.skipped ?? []), { sender: address, errorKind }] }
@@ -215,13 +261,14 @@ const runPage = Effect.fn("KinArrivalFeed.readGapPage")(function* (
         normalizeAddress(message.fromAddress) !== sender.address
       )
         continue;
-      yield* takeAlerts(orgId, {
+      const taken = yield* takeAlerts(orgId, {
         connectionId,
         threadId: message.threadId,
         messages: alertMessage(message),
         now,
         gapTo: gap.to,
       });
+      alertsTaken += taken.recorded;
     }
   }
 
@@ -243,6 +290,7 @@ const runPage = Effect.fn("KinArrivalFeed.readGapPage")(function* (
         sender?.bank === 1 && (yield* sendersOf(orgId, sender.address)).has(sender.address);
       const windows = {
         ...coverage,
+        ...alertsFound(),
         ...(found !== undefined && billApproved ? { billsFrom } : {}),
         ...(found !== undefined && bankApproved && bankFrom <= gap.to
           ? { bankAlertsFrom: bankFrom }
@@ -268,13 +316,19 @@ const runPage = Effect.fn("KinArrivalFeed.readGapPage")(function* (
           : { ...windows, finishedAt: yield* Clock.currentTimeMillis },
       );
       const advanced = yield* checkpoint(next, pending ? now + MINUTE_MS : null);
-      if (advanced.length > 0 && billApproved)
-        yield* queueCatchUpBills(
-          orgId,
-          sender.address,
-          messages.filter((message) => receivedAfter(message.receivedAt, current.ownUntil)),
-          null,
-        );
+      if (advanced.length > 0 && !pending) yield* senseAfresh(orgId);
+      if (advanced.length === 0 || !billApproved) return;
+      const queued = yield* queueCatchUpBills(
+        orgId,
+        sender.address,
+        messages.filter((message) => receivedAfter(message.receivedAt, current.ownUntil)),
+        null,
+      );
+      if (queued > 0)
+        yield* sql`UPDATE kin_arrivals SET refs_json = json_set(refs_json, '$.bills',
+            json_extract(refs_json, '$.bills') + ${queued})
+          WHERE org_id = ${orgId} AND arrival_id = ${gap.id}
+            AND json_extract(refs_json, '$.bills') IS NOT NULL`;
     }),
   );
 });

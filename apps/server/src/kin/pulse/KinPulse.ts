@@ -49,6 +49,7 @@ import { numberSenses } from "./senses/numbers.ts";
 import { projectSenses } from "./senses/projects.ts";
 import { iso, type SenseContext, type SensedFact } from "./senses/shared.ts";
 import { systemSenses } from "./senses/system.ts";
+import { keepTick, senseAfresh } from "./lastTick.ts";
 import { workSenses } from "./senses/work.ts";
 import { fromConnections, noOutside, poll } from "./outside.ts";
 import { alertsOnMail } from "../work/statements/alertMail.ts";
@@ -193,6 +194,7 @@ const withStored = (
   const {
     yours,
     quietForMs: _quietForMs,
+    endsAt: _endsAt,
     section: _section,
     overflow: _overflow,
     extraSection: _extraSection,
@@ -537,15 +539,6 @@ export const read = Effect.fn("KinPulse.read")(function* (input: {
 
 /** What each org's last tick sensed, hashed: the server's own memory, gone on restart. */
 const lastSensed = new Map<KinOrgId, string>();
-const lastFacts = new Map<
-  KinOrgId,
-  { readonly at: number; readonly facts: ReadonlyArray<SensedFact> }
->();
-/**
- * What the org's last tick sensed and when, for screens it moves; none once a person's handling
- * moved Needs attention since, so their next read senses afresh.
- */
-export const lastTick = (orgId: KinOrgId) => lastFacts.get(orgId);
 const ENTRY_SENSES = new Set<string>(["entry_late", "entry_check"]);
 
 /**
@@ -1068,7 +1061,7 @@ export const tick = Effect.fn("KinPulse.tick")(function* (orgId: KinOrgId, at: n
       yield* sql.afterCommit(
         Effect.sync(() => {
           lastSensed.set(orgId, sensedNow);
-          lastFacts.set(orgId, { at, facts });
+          keepTick(orgId, at, facts);
         }),
       );
       gone = cleared.map((row) => row.fact_key);
@@ -1143,8 +1136,7 @@ const holdOn = Effect.fn("KinPulse.holdOn")(function* (input: {
           forPersonId: holding.forPersonId,
           by: input.by,
         });
-  lastFacts.delete(input.orgId);
-  yield* (yield* KinRefreshObserver).touch(input.orgId, "pulse");
+  yield* senseAfresh(input.orgId);
   return input.action === "set" ? hold : null;
 });
 
@@ -1231,7 +1223,10 @@ export const handle = Effect.fn("KinPulse.handle")(function* (input: {
   }
   const byKind = input.by._tag;
   const byId = input.by._tag === "agent" ? input.by.agentId : input.by.personId;
-  const until = input.action === "not_a_problem" ? null : (input.until ?? at + GOT_IT_MS);
+  const until =
+    input.action === "not_a_problem"
+      ? null
+      : (input.until ?? Math.max(at + GOT_IT_MS, raw.endsAt ?? 0));
   yield* sql.withTransaction(
     Effect.gen(function* () {
       yield* sql`INSERT INTO kin_pulse_facts (org_id, fact_key, sense, subject_record_id,
@@ -1264,8 +1259,7 @@ export const handle = Effect.fn("KinPulse.handle")(function* (input: {
             input.viewer._tag === "owner" ? [""] : input.viewer.people,
           )})`;
       }
-      lastFacts.delete(orgId);
-      yield* (yield* KinRefreshObserver).touch(orgId, "pulse");
+      yield* senseAfresh(orgId);
     }),
   );
   if (input.action !== "undo") yield* settleNotices(orgId, [fact.key]);
@@ -1414,5 +1408,6 @@ export const layer = Layer.effectDiscard(
   }),
 );
 
-// A leaf module, so the Ask handler can re-arm a fact without importing the pulse.
+// Leaf modules, so the Ask handler and the mail gap catch-up reach these without importing the pulse.
 export { retell } from "./retell.ts";
+export { lastTick } from "./lastTick.ts";

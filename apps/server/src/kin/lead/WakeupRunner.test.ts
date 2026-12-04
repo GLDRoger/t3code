@@ -1319,6 +1319,59 @@ describe("WakeupRunner", () => {
     joinAndTimeout(false),
   );
 
+  it.effect("retries when Claude fails before Kin's quiet-run deadline", () =>
+    Effect.gen(function* () {
+      const holdRunning = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        yield* privateRequest("unanswered");
+        const sql = yield* SqlClient.SqlClient;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const running = yield* threads.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+        const fiber = yield* run();
+        yield* Fiber.join(running);
+        yield* TestClock.adjust("10 minutes");
+        yield* Deferred.succeed(holdRunning, undefined);
+        yield* Fiber.join(fiber);
+        assert.deepStrictEqual(yield* sql`SELECT status, quiet_since FROM kin_wakeups`, [
+          { status: "failed", quiet_since: null },
+        ]);
+        assert.deepStrictEqual(yield* sql`SELECT state, attempts FROM kin_events`, [
+          { state: "queued", attempts: 1 },
+        ]);
+        assert.deepStrictEqual(
+          yield* sql`SELECT body FROM kin_messages
+            WHERE org_id = ${orgId} AND chat_id = 'direct' AND author_kind = 'system' ORDER BY seq`,
+          [
+            {
+              body: "Lead couldn't start: Avalon Flow couldn't reach the AI provider. Trying again in a moment.",
+            },
+          ],
+        );
+      }).pipe(
+        Effect.provide(
+          harnessWith(
+            {
+              holdRunning,
+              failed: true,
+              failureClass: "transport_error",
+              failureCode: "claude_request_unanswered",
+              failureMessage:
+                "Claude sent nothing for 10 minutes. The API or a gateway in front of it is not responding.",
+            },
+            ReplyBridge.layer.pipe(Layer.provideMerge(hostCare)),
+          ),
+        ),
+      );
+    }).pipe(provideDeterministicTestRuntime),
+  );
+
   it.effect("hands the files on the messages it answers to the provider turn", () => {
     const photo = {
       type: "image" as const,

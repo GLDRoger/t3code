@@ -1,4 +1,4 @@
-import { KinOrgId } from "@t3tools/contracts";
+import { KIN_TEXT_LOCALE, kinMailGapText, KinOrgId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -29,6 +29,7 @@ import { billsOnMail, pruneHeldBillMail } from "../work/billMail/billSenderArriv
 import { offer } from "../work/billMail/billSenderCards.ts";
 import { readBillMail } from "../work/billMail/billMailReads.ts";
 import { KinRecords } from "../work/KinRecords.ts";
+import { ownerZone } from "../work/recordRows.ts";
 import { quietBankSenderAddresses } from "../work/statements/bankSenderRows.ts";
 import * as ArrivalStore from "./ArrivalStore.ts";
 import { catchUpMailGap, finishExpiredMailGaps, gapErrorKind } from "./mailGapCatchUp.ts";
@@ -49,7 +50,6 @@ import {
   flushRuleMail,
   matchingRules,
 } from "./ruleWake.ts";
-import { iso } from "../dayText.ts";
 
 /** Each mailbox is read once a minute; a host with no public address can't be told sooner. */
 const FEED_EVERY_MS = MINUTE_MS;
@@ -348,7 +348,10 @@ const make = Effect.gen(function* () {
                 orgId,
                 connectionId,
                 found.gap,
-                `Avalon Flow couldn't see mail between ${iso(found.gap.from)} and ${iso(found.gap.to)}`,
+                kinMailGapText(
+                  { mailbox: connection.account ?? connection.label, ...found.gap },
+                  { zone: yield* ownerZone(orgId), locale: KIN_TEXT_LOCALE },
+                ),
               );
             yield* connections.changesSeen(orgId, connectionId, found.cursor);
           }
@@ -372,6 +375,7 @@ const make = Effect.gen(function* () {
   const catchUpGap: KinArrivalFeed["Service"]["catchUpGap"] = (orgId, connectionId, now) =>
     catchUpMailGap(orgId, connectionId, now).pipe(
       Effect.provideContext(context),
+      Effect.provideService(KinRefreshObserver, refresh),
       Effect.mapError((cause) => new KinArrivalFeedError({ connectionId, cause })),
     );
   return KinArrivalFeed.of({ read, catchUpGap });
@@ -392,6 +396,7 @@ const runtimeLayer = Layer.effectDiscard(
     const chat = yield* KinChatService;
     const connections = yield* KinConnections;
     const queue = yield* KinEventQueue;
+    const refresh = yield* KinRefreshObserver;
     const store = yield* Effect.serviceOption(KinAttachmentStore);
     const repo = yield* Effect.serviceOption(KinChatRepository);
     const hub = yield* Effect.serviceOption(KinChatHub);
@@ -427,7 +432,7 @@ const runtimeLayer = Layer.effectDiscard(
         const now = yield* Clock.currentTimeMillis;
         if (now < nextGapPass) return;
         nextGapPass = now + FEED_EVERY_MS;
-        yield* finishExpiredMailGaps(now);
+        yield* finishExpiredMailGaps(now).pipe(Effect.provideService(KinRefreshObserver, refresh));
         const rows = yield* sql<{ orgId: KinOrgId; connectionId: string }>`SELECT
             c.org_id AS "orgId", c.connection_id AS "connectionId"
           FROM kin_connections c WHERE ${watched} AND c.state = 'active' AND EXISTS (

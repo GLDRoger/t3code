@@ -494,7 +494,7 @@ describe("KinPulse", () => {
       const ownerGaps = yield* gaps();
       assert.lengthOf(ownerGaps, 2);
       const line =
-        "Avalon Flow couldn't read mail for rhea@tidewater.example between Wed 25 Nov, 09:00 and Wed 25 Nov, 14:00; anything that arrived then hasn't been looked at.";
+        "Not read 25 Nov, 09:00–14:00. Checking approved senders' mail now; other mail from then hasn't been looked at.";
       const company = ownerGaps.find((fact) => fact.key === `mail_gap:${stored!.id}`)!;
       assert.include(company, {
         sense: "mail_gap",
@@ -508,7 +508,7 @@ describe("KinPulse", () => {
       const personal = yield* gaps({ _tag: "people", people: [mate] });
       assert.lengthOf(personal, 1);
       assert.deepStrictEqual(personal[0]!.actor, { _tag: "person", personId: mate });
-      assert.include(personal[0]!.consequence, "for Own mail between");
+      assert.strictEqual(personal[0]!.subject.title, "Own mail");
       assert.includeDeepMembers(ownerGaps, personal);
       assert.isEmpty(yield* gaps({ _tag: "people", people: [KinPersonId.make("zoya")] }));
       assert.isEmpty(yield* gaps({ _tag: "people", people: [mate, owner] }));
@@ -530,6 +530,21 @@ describe("KinPulse", () => {
       const next = (yield* read(at + DAY)).facts.filter((fact) => fact.key === company.key);
       assert.lengthOf(next, 1);
       assert.isEmpty(yield* untold({ ...told, at: at + DAY, facts: next }));
+
+      // "I've got it" holds for as long as the gap is shown, not the usual 3 days.
+      const handled = yield* KinPulse.handle({
+        orgId,
+        at,
+        viewer: { _tag: "owner" },
+        by: { _tag: "person", personId: owner },
+        factKey: company.key,
+        action: "got_it",
+      });
+      assert.strictEqual(DateTime.toEpochMillis(handled.handled!.until!), to + 7 * DAY);
+      const later = (yield* read(at + KinPulse.GOT_IT_MS)).facts.find(
+        (fact) => fact.key === company.key,
+      );
+      assert.isNotNull(later?.handled);
     }).pipe(Effect.provide(layer)),
   );
 

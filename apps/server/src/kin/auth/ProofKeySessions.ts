@@ -204,6 +204,7 @@ const enabled = (options: { readonly recordsPairings: boolean }) =>
         Effect.mapError(toPersistenceSqlError("ProofKeySessions.revokesSessionOnly")),
       );
       return SessionHooks.of({
+        ...SessionHooks.defaultValue(),
         recordRepair: hooks.recordRepair,
         checkExchange: hooks.checkExchange,
         revokesSessionOnly,

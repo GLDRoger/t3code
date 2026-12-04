@@ -42,6 +42,8 @@ export interface SenseContext {
 export type SensedFact = Omit<KinPulseFact, "handled"> & {
   readonly yours?: (personId: string) => string | undefined;
   readonly quietForMs?: number;
+  /** When it stops being sensed on its own; "I've got it" holds at least until then. */
+  readonly endsAt?: number;
   /** The section whose switch silences it, when its sense alone doesn't say: a list's own too. */
   readonly section?: SectionId | `list:${string}`;
   readonly overflow?: Overflow;

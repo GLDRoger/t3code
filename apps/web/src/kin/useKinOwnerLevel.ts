@@ -21,7 +21,7 @@ import { kinOwnerLevel, type EnvironmentId } from "@t3tools/contracts";
 import { useEffect } from "react";
 
 import { connectionAtomRuntime } from "../connection/runtime";
-import { isChatOnlySession } from "../environments/primary";
+import { isChatOnlySession } from "./kinChatOnlySession";
 import { refreshKinAccessMe } from "./kinClient";
 import { kinOwnerLevelHereAtom } from "./kinPlacesAtom";
 

@@ -646,9 +646,9 @@ function pushTasks<R extends KinRecord>(
 }
 
 /**
- * The open deal and prospect facts that are the reader's to answer: their own, and for the owner
- * and a co-owner also those that fall to the owner. From the pulse's read, as Clients reads them.
- * A fact that clears leaves it, so its row goes with it.
+ * The open deal, prospect and mailbox gap facts that are the reader's to answer: their own, and for
+ * the owner and a co-owner also those that fall to the owner. From the pulse's read, as Clients
+ * reads them. A fact that clears leaves it, so its row goes with it.
  */
 export function kinTasksDealFactsOf(
   pulse: KinPulseScreenRead | null | undefined,
@@ -657,7 +657,9 @@ export function kinTasksDealFactsOf(
   const all = (pulse?.facts ?? []).filter((fact) => fact.handled === null);
   return all.filter(
     (fact) =>
-      (KIN_DEAL_SENSES.has(fact.sense) || KIN_ENTRY_SENSES.has(fact.sense)) &&
+      (KIN_DEAL_SENSES.has(fact.sense) ||
+        KIN_ENTRY_SENSES.has(fact.sense) ||
+        fact.sense === "mail_gap") &&
       ((fact.actor._tag === "person" && fact.actor.personId === input.me) ||
         (fact.actor._tag === "owner" && input.ownerLevel)),
   );

@@ -4,19 +4,18 @@ import { AppSidebarLayout } from "../components/AppSidebarLayout";
 import { CommandPalette } from "../components/CommandPalette";
 import type { resolveInitialServerAuthGateState } from "../environments/primary";
 import { kinListAt } from "./kinListSwitch";
+import { isKinTeammateGate } from "./kinTeammateGate";
 import { rememberKinTeammate } from "./kinTeammateMark";
+
+export { isKinTeammateGate };
 
 type AuthGateState = Awaited<ReturnType<typeof resolveInitialServerAuthGateState>>;
 
 /** Marks a teammate's browser and lands its session on Kin's list, any settings page over it. */
 export function routeKinSession(authGateState: AuthGateState, pathname: string) {
   if (authGateState.status === "authenticated")
-    rememberKinTeammate(authGateState.chatOnly === true);
-  if (
-    authGateState.status === "authenticated" &&
-    authGateState.chatOnly &&
-    kinListAt(pathname) !== "kin"
-  ) {
+    rememberKinTeammate(isKinTeammateGate(authGateState));
+  if (isKinTeammateGate(authGateState) && kinListAt(pathname) !== "kin") {
     throw redirect({
       to: "/kin",
       search: pathname.startsWith("/settings")

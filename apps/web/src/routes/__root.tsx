@@ -55,7 +55,7 @@ import { useUiStateStore } from "../uiStateStore";
 import { configureClientTracing } from "../observability/clientTracing";
 import { resolveInitialServerAuthGateState } from "../environments/primary";
 import { GUEST_PAGE_PATH } from "../guestPage";
-import { KinChatOnlyRoot, routeKinSession } from "../kin/KinChatOnlyRoot";
+import { KinChatOnlyRoot, isKinTeammateGate, routeKinSession } from "../kin/KinChatOnlyRoot";
 import { kinRootLanding } from "../kin/kinNoCode";
 import { hasHostedPairingRequest, isHostedStaticApp } from "../hostedPairing";
 import { useHostedPromptLinkLanding } from "../components/promptLinks/HostedPromptLinkLanding";
@@ -195,8 +195,7 @@ function RootRouteBranch() {
   if (authGateState.status !== "authenticated" && authGateState.status !== "hosted-static") {
     return <Outlet />;
   }
-  if (authGateState.status === "authenticated" && authGateState.chatOnly)
-    return <KinChatOnlyRoot />;
+  if (isKinTeammateGate(authGateState)) return <KinChatOnlyRoot />;
 
   // Settings can reopen /welcome mid-session, so it mounts everything the app does except the
   // first-run gate and the event router, whose first navigation would leave the page.

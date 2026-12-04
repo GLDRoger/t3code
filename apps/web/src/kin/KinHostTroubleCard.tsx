@@ -22,7 +22,7 @@ import { AsyncResult } from "effect/reactivity";
 import { memo, useState } from "react";
 
 import { Button } from "../components/ui/button";
-import { isChatOnlySession } from "../environments/primary";
+import { isChatOnlySession } from "./kinChatOnlySession";
 import { namedClipboardTarget, useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useAtomCommand } from "../state/use-atom-command";
 import { CardFrame } from "./KinCards";

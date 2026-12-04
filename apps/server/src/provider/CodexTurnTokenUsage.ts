@@ -101,6 +101,7 @@ export function accumulateCodexTurnTokenUsage(
   turnId: string,
   usage: EffectCodexSchema.V2ThreadTokenUsageUpdatedNotification["tokenUsage"],
 ): void {
+  // Each turn keeps its own baseline, so a late frame from a finished turn cannot seed the live one.
   if (state.activeTurnId !== turnId) return;
 
   const accumulator = getCodexTurnAccumulator(state, turnId);
