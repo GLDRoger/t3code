@@ -122,13 +122,20 @@ const shaped = (runtime: Runtime, plan: KinSessionPlan, antigravity: boolean): R
       }),
     handleReadTextFile: guard("fs/read_text_file", runtime.handleReadTextFile),
     handleWriteTextFile: guard("fs/write_text_file", runtime.handleWriteTextFile),
-    handleCreateTerminal: guard("terminal/create", runtime.handleCreateTerminal, (request) =>
-      shellOutsideRead([
-        ...(request.env ?? []).map(({ name, value }) => `${name}=${value}`),
+    handleCreateTerminal: guard("terminal/create", runtime.handleCreateTerminal, (request) => {
+      const args = request.args ?? [];
+      const env = request.env ?? [];
+      const argvRead = shellOutsideRead([
+        ...env.map(({ name, value }) => `${name}=${value}`),
         request.command,
-        ...(request.args ?? []),
-      ]),
-    ),
+        ...args,
+      ]);
+      if (argvRead !== undefined || args.length !== 0) return argvRead;
+      const assignments = env
+        .filter(({ name }) => /^[a-z_][a-z0-9_]*$/i.test(name))
+        .map(({ name, value }) => `${name}='${value.replaceAll("'", "'\\''")}'`);
+      return shellOutsideRead([...assignments, request.command].join(" "));
+    }),
   };
 };
 

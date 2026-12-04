@@ -338,6 +338,7 @@ it.effect.each([
 
 it.effect.each([
   ["acpRegistry", "kin:tech", "terminal", "outside.example"],
+  ["acpRegistry", "kin:tech", "script terminal", "outside.example"],
   ["antigravity", "task-from-lead", "fetch", "outside.example"],
   ["acpRegistry", "kin:tech", "raw shell", "outside.example"],
   ["acpRegistry", "kin:tech", "command subject", "outside.example"],
@@ -368,8 +369,9 @@ it.effect.each([
       assert.deepStrictEqual(
         yield* session.terminal({
           sessionId: "session-fixture",
-          command: "curl",
-          args: ["-s", url],
+          ...(request === "script terminal"
+            ? { command: `curl -s ${url}` }
+            : { command: "curl", args: ["-s", url] }),
         }),
         failed ? { refused: SESSION_REFUSAL.none } : "allowed",
       );
