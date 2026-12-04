@@ -2,9 +2,9 @@
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off
 /**
  * Grades saved samples again with this checkout's cases and graders: `pnpm mcp-tool-use:regrade
- * <results.jsonl>... [--cases <file>]` prints pass counts per case, old → new, with how many passed
- * only within margin and the case's state. Rows with an error are skipped. Saved rubric verdicts
- * are kept, not asked again. A sample that stopped early and passes now is "cut short".
+ * <results.jsonl>... [--cases <file>]` prints pass counts per case, old → new. Rows with an error
+ * are skipped. A sample that stopped early and passes now is "cut short": its turn never finished.
+ * The report includes case states and passes within margin, and uses saved rubric verdicts.
  */
 import * as NodeFS from "node:fs";
 import * as NodeURL from "node:url";
@@ -12,9 +12,10 @@ import * as NodeUtil from "node:util";
 import * as Schema from "effect/Schema";
 
 import { caseState, type Check, sampleState, type State } from "./margin.ts";
-import { gradeSample, McpToolUseCase, pastedText, worldFilePaths } from "./run.ts";
+import { McpToolUseCase } from "./run.ts";
 import { expectationsForLayout } from "./kin-session-wire.ts";
 import { kinDelivery, shownText } from "./kin.ts";
+import { gradeReply } from "./kin-run.ts";
 
 const { values, positionals } = NodeUtil.parseArgs({
   allowPositionals: true,
@@ -50,24 +51,17 @@ for (const file of positionals) {
           message.role === "assistant" && Array.isArray(message.content) ? [message.content] : [],
         )
       : [];
-    const graded =
-      responses.length === 0
-        ? row
-        : {
-            ...row,
-            text: shownText(responses),
-            // Captures before deliveredText all used the legacy text voice.
-            ...(row.deliveredText === undefined
-              ? kinDelivery({ testCase, responses, calls: row.calls }, false)
-              : {}),
-          };
+    let graded = row;
+    if (responses.length > 0) {
+      graded = { ...row, text: shownText(responses) };
+      // Captures before deliveredText all used the legacy text voice.
+      if (row.deliveredText === undefined)
+        Object.assign(graded, kinDelivery({ testCase, responses, calls: row.calls }, false));
+    }
     const rubric: Array<Check> = Array.isArray(row.checks)
       ? row.checks.filter((check: Check) => check.check.startsWith("rubric "))
       : [];
-    const checks = [
-      ...gradeSample(expect, graded, pastedText(testCase), worldFilePaths(testCase)),
-      ...rubric,
-    ];
+    const checks = gradeReply(testCase, graded, rubric, expect);
     const failed = checks.filter((check) => !check.pass);
     const unknown = typeof row.wroteText !== "string" && (expect.wroteTextMustNot?.length ?? 0) > 0;
     const cut = failed.length === 0 && row.stopReason === "failed_early";

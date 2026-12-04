@@ -4020,10 +4020,7 @@ const main = Effect.gen(function* () {
           ),
         }),
         onSuccess: ({ sample, rubric }) => {
-          const checks = [
-            ...gradeSample(testCase.expect, sample, pastedText(testCase), worldFilePaths(testCase)),
-            ...rubric,
-          ];
+          const checks = KinRun.gradeReply(testCase, sample, rubric);
           const { secret } = testCase.expect;
           const state = Margin.sampleState(checks);
           const unmocked = Kin.kinUnmocked(testCase, sample.calls);
@@ -4046,7 +4043,7 @@ const main = Effect.gen(function* () {
       ),
     );
   });
-  // Without --samples or --top-up, a case whose 2 samples disagree gets a 3rd to settle it.
+  // Without --samples, a case whose 2 samples disagree gets a 3rd to settle it.
   const runCase = Effect.fn("evaluateMcpToolUse.runCase")(function* (testCase: McpToolUseCase) {
     const runMany = (count: number) =>
       Effect.forEach(

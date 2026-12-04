@@ -3,6 +3,7 @@ import { ASSUMED_SHAPE, caseProblems, estimate, estimateTable } from "./estimate
 import { kinCaseProblems } from "./kin-checks.ts";
 import { kinSeatOf } from "./kin-seat.ts";
 import type { KinLayout } from "./kin-session-wire.ts";
+import type { Check } from "./margin.ts";
 // These runner bindings are only read when its CLI calls the hook.
 import * as Runner from "./run.ts";
 
@@ -16,6 +17,16 @@ export const pricesFor = (model: string) =>
   Object.hasOwn(codexApiPrices, model)
     ? codexApiPrices[model as keyof typeof codexApiPrices]
     : Runner.PRICES[model as keyof typeof Runner.PRICES];
+
+export const gradeReply = (
+  testCase: Runner.McpToolUseCase,
+  run: Runner.SampleRun,
+  rubric: ReadonlyArray<Check>,
+  expect = testCase.expect,
+) => [
+  ...Runner.gradeSample(expect, run, Runner.pastedText(testCase), Runner.worldFilePaths(testCase)),
+  ...rubric,
+];
 
 type Cases = ReadonlyArray<Runner.McpToolUseCase>;
 
