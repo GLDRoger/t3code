@@ -3,15 +3,7 @@ import { m } from "~/i18n/messages";
 import { pipe } from "effect/Function";
 import { ChevronsLeftRightEllipsisIcon, PlusIcon, TerminalIcon } from "lucide-react";
 import { useAtomValue } from "@effect/atom-react";
-import { useRouter } from "@tanstack/react-router";
-import {
-  type KeyboardEvent,
-  type ReactElement,
-  type ReactNode,
-  useEffect,
-  useRef,
-  useState,
-} from "react";
+import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { T, useGT, useMessages, Var } from "gt-react";
 import {
   type DesktopDiscoveredSshHost,
@@ -75,9 +67,8 @@ import {
   parseRemotePairingFields,
   formatDesktopSshConnectionError,
 } from "./ConnectionsSettings.logic";
-import { kinWebAcceptsPastedJoinLinks } from "../../kin/kinWebOnly";
-import { chooseKinHost } from "../../kin/useKinHost";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import * as KinAddEnvironment from "../../kin/KinAddEnvironment";
 
 const SSH_PROTOCOL_NAME = "SSH";
 const EMPTY_DISCOVERED_SSH_HOSTS: ReadonlyArray<DesktopDiscoveredSshHost> = [];
@@ -104,14 +95,14 @@ export function AddEnvironmentDialog({
   /** An address already known for the machine being added, such as one a link uses. */
   readonly initialHost?: string;
   /** Replaces the default Add environment button. */
-  readonly trigger?: ReactElement;
+  readonly trigger?: KinAddEnvironment.TriggerElement;
   readonly error: string | null;
   readonly savedEnvironments: ReadonlyArray<EnvironmentPresentation>;
   readonly onOpenChange: (open: boolean) => void;
   readonly onErrorChange: (error: string | null) => void;
 }) {
   const gt = useGT();
-  const router = useRouter();
+  const openJoinedTeam = KinAddEnvironment.useOpenJoinedTeam();
   const desktopBridge = window.desktopBridge;
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const connectPairing = useAtomCommand(connectPairingAtom, { reportFailure: false });
@@ -248,7 +239,6 @@ export function AddEnvironmentDialog({
       remotePairingInput = parseRemotePairingFields({
         host: savedBackendHost,
         pairingCode: savedBackendPairingCode,
-        allowKinJoin: kinWebAcceptsPastedJoinLinks(),
       });
     } catch (error) {
       const message =
@@ -311,10 +301,7 @@ export function AddEnvironmentDialog({
           },
     );
     setIsAddingSavedBackend(false);
-    if ("pairingUrl" in remotePairingInput) {
-      chooseKinHost(result.value);
-      void router.navigate({ to: "/kin" });
-    }
+    openJoinedTeam(remotePairingInput, result.value);
   };
 
   const handleSavedBackendSshFieldKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
@@ -475,11 +462,7 @@ export function AddEnvironmentDialog({
         <span className="mt-1 block text-2xs text-muted-foreground">
           <T>Paste a full pairing URL here to fill both fields automatically.</T>
         </span>
-        {routeTarget === null && kinWebAcceptsPastedJoinLinks() ? (
-          <span className="mt-1 block text-2xs text-muted-foreground">
-            <T>Paste your team's join link into Host and leave the pairing code blank.</T>
-          </span>
-        ) : null}
+        <KinAddEnvironment.KinJoinLinkHint routeTarget={routeTarget} />
       </div>
     </div>
   );
@@ -684,29 +667,26 @@ export function AddEnvironmentDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      {trigger ? (
-        <DialogTrigger render={trigger} />
-      ) : (
-        <SharedTooltipTrigger
-          render={
-            <DialogTrigger
-              render={
-                <Button size="xs" variant="ghost-muted" aria-label={gt`Add environment`}>
-                  <PlusIcon className="size-3" />
-                  <span>
-                    <T>Add environment</T>
-                  </span>
-                </Button>
-              }
-            />
-          }
-          label={
-            <>
-              <T>Add environment</T>
-            </>
-          }
-        />
-      )}
+      <SharedTooltipTrigger
+        render={
+          <DialogTrigger
+            render={
+              <Button size="xs" variant="ghost-muted" aria-label={gt`Add environment`}>
+                <PlusIcon className="size-3" />
+                <span>
+                  <T>Add environment</T>
+                </span>
+              </Button>
+            }
+          />
+        }
+        label={
+          <>
+            <T>Add environment</T>
+          </>
+        }
+        {...KinAddEnvironment.triggerInPlace(trigger)}
+      />
       <DialogPopup className="max-h-[80dvh] sm:max-w-3xl">
         <DialogHeader>
           <DialogTitle>
