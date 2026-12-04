@@ -180,6 +180,18 @@ describe("AntigravityAdapterV2 session system prompt", () => {
         assert.strictEqual(yield* Ref.get(driverSeen), "antigravity");
         assert.strictEqual(seen.sessionSystemPromptAppend, sessionInstructions);
         assert.isFalse(seen.clientFileReads);
+
+        const sent = JSON.stringify((yield* Deferred.await(promptReceived)).prompt);
+        const sessionNew = (yield* fileSystem.readFileString(requestLog))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { method?: string; params?: { _meta?: unknown } })
+          .find((request) => request.method === "session/new");
+        assert.isDefined(sessionNew);
+        const append = JSON.stringify(sessionNew?.params?._meta ?? null);
+        assert.notInclude(append, "systemPrompt");
+        assert.include(sent, "<pull_request_linking>");
+        assert.include(sent, "through the Antigravity harness, as gemini-test-low");
       }).pipe(Effect.provide(layerSession)),
   );
 });

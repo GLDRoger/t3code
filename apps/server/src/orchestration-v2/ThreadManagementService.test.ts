@@ -325,7 +325,7 @@ it.effect.each([
   }).pipe(Effect.provide(layerTest));
 });
 
-it.effect("waitForThread follows restartContinuationOfRunId instead of the cut run", () =>
+it.effect("waitForThread follows a restart continuation instead of the cut run", () =>
   Effect.gen(function* () {
     const projectId = ProjectId.make("project:thread-management:wait-restart");
     const threadId = ThreadId.make("thread:thread-management:wait-restart");

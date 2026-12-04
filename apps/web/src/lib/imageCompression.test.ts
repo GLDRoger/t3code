@@ -298,7 +298,7 @@ describe("composer image thumbnails", () => {
 });
 
 describe("HEIC attachment preparation", () => {
-  it("shares the native decode with its thumbnail in a thread, before JPEG encoding finishes", async () => {
+  it("shares the native decode and shows its thumbnail before JPEG encoding finishes", async () => {
     const { close } = stubCanvasPipeline(() => 3);
     let finishEncoding!: (blob: Blob) => void;
     const jpeg = new Promise<Blob>((resolve) => {
@@ -357,7 +357,7 @@ describe("HEIC attachment preparation", () => {
     expect(result.ok && result.recompressed).toBe(true);
   });
 
-  it("resizes decoded HEIC pixels to a thread's 2000px before encoding the JPEG", async () => {
+  it("resizes decoded HEIC pixels before encoding the JPEG", async () => {
     const original = makeHeicFile({
       name: "large.heic",
       type: "image/heic",
@@ -491,7 +491,7 @@ describe("attachment max edge", () => {
     expect(result.ok && result.file.type).toBe("image/png");
   });
 
-  it("scales a rotated JPEG by its displayed size to a thread's 2000px and keeps it a JPEG", async () => {
+  it("scales a rotated JPEG by its displayed size and keeps it a JPEG", async () => {
     const { canvases, encodes } = stubDecoder({ width: 3024, height: 4032 });
     const original = image(jpegHeader(4032, 3024), "photo.jpg", "image/jpeg");
 
