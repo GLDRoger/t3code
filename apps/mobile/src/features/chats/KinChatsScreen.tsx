@@ -673,8 +673,8 @@ function KinAgentsToMessage(props: {
   );
 }
 
-/** The row's time as its RelativeTime shows it, re-read when that text changes, for the spoken label. */
-function useKinRowTime(sentAt: string | null): () => string {
+/** A row's time as T3's RelativeTime words it ("5m"), shown and spoken; one timer per row. */
+function useKinRowTime(sentAt: string | null): string | null {
   const messages = useMessages();
   const subscribe = (onChange: () => void) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -689,9 +689,8 @@ function useKinRowTime(sentAt: string | null): () => string {
     schedule();
     return () => clearTimeout(timer);
   };
-  const read = () => (sentAt === null ? "" : relativeTime(sentAt, Date.now(), messages));
-  const shown = useSyncExternalStore(subscribe, read, read);
-  return () => shown;
+  const read = () => (sentAt === null ? null : relativeTime(sentAt, Date.now(), messages));
+  return useSyncExternalStore(subscribe, read, read);
 }
 
 /** A chat's row; what this phone keeps waiting to send there stands in for its last line. */
@@ -706,10 +705,11 @@ function KinListChatRow(props: {
     chatId: props.row.chat.chatId,
   });
   const time = useKinRowTime(props.row.view.sentAt);
-  const label = kinChatListRowLabel(props.row, time);
+  const label = kinChatListRowLabel(props.row, () => time ?? "");
   return (
     <KinChatRow
       row={props.row}
+      time={time}
       waiting={waiting}
       accessibilityLabel={waiting === null ? label : `${label}, ${waiting}`}
       onPress={props.onPress}
@@ -740,8 +740,9 @@ function KinCompanyChatRow(props: {
   return (
     <KinChatRow
       row={props.row}
+      time={time}
       roomLine={roomLine}
-      accessibilityLabel={[kinChatListRowLabel(props.row, time), roomLine]
+      accessibilityLabel={[kinChatListRowLabel(props.row, () => time ?? ""), roomLine]
         .filter((part) => part !== null)
         .join(" ")}
       onPress={props.onPress}
