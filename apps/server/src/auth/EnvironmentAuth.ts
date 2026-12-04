@@ -1,5 +1,4 @@
 import { authHooks } from "../kin/auth/authHooks.ts";
-import { ignoresBrowserCookie } from "../kin/auth/browserCookie.ts";
 import { cliAuthHooks } from "../kin/auth/sessionHooks.ts";
 import {
   AuthAccessTokenType,
@@ -506,6 +505,9 @@ export class EnvironmentAuth extends Context.Service<
   EnvironmentAuth,
   {
     readonly getDescriptor: () => Effect.Effect<ServerAuthDescriptor>;
+    readonly isBrowserOriginAllowed: (
+      request: HttpServerRequest.HttpServerRequest,
+    ) => Effect.Effect<boolean>;
     readonly getSessionState: (
       request: HttpServerRequest.HttpServerRequest,
     ) => Effect.Effect<AuthSessionState, ServerAuthInternalError>;
@@ -762,10 +764,10 @@ function parseDpopToken(request: HttpServerRequest.HttpServerRequest): string | 
 
 export function selectRequestCredential(
   request: HttpServerRequest.HttpServerRequest,
-  cookieName: string | undefined,
+  cookieName: string,
   legacyCookieName: string | undefined,
 ) {
-  const cookieToken = cookieName ? request.cookies[cookieName] : undefined;
+  const cookieToken = request.cookies[cookieName];
   if (cookieToken) {
     return { token: cookieToken, source: "cookie" } as const;
   }
@@ -798,21 +800,9 @@ function firstHeaderValue(value: string | undefined): string | undefined {
   return first && first.length > 0 ? first : undefined;
 }
 
-/** Origins besides this server's own host whose browser cookies it accepts. */
-export const trustedBrowserOrigins = (
-  config: Pick<ServerConfig.ServerConfig["Service"], "devUrl" | "devAllowedOrigins">,
-): ReadonlySet<string> =>
-  new Set<string>([
-    ...(config.devUrl ? [config.devUrl.origin] : []),
-    ...DESKTOP_RENDERER_ORIGINS,
-    ...config.devAllowedOrigins,
-  ]);
-
-export { ignoresBrowserCookie };
-
 // Missing Origin allows same-origin reads and non-browser clients; otherwise require
 // same-origin Sec-Fetch-Site, this server's host (including X-Forwarded-Host), or a trusted app origin.
-export function isBrowserOriginAllowed(
+function isBrowserOriginAllowed(
   request: HttpServerRequest.HttpServerRequest,
   trustedOrigins: ReadonlySet<string>,
 ): boolean {
@@ -874,18 +864,15 @@ export const make = Effect.gen(function* () {
       })),
     );
 
-  // Cookies span ports; reject cookie-authenticated requests and sockets from other same-site origins.
-  const browserOrigins = trustedBrowserOrigins(config);
-
   const resolveRequestCredential = (request: HttpServerRequest.HttpServerRequest) => {
-    const cookies = !ignoresBrowserCookie(request.headers, browserOrigins);
+    request = kinHooks.filterBrowserCookies(request, trustedBrowserOrigins);
     const selectedCredential = selectRequestCredential(
       request,
-      cookies ? sessions.cookieName : undefined,
-      cookies ? sessions.legacyCookieName : undefined,
+      sessions.cookieName,
+      sessions.legacyCookieName,
     );
     const hasAuthorization = request.headers.authorization !== undefined;
-    const devCookieToken = devAuth && cookies ? request.cookies[devAuth.cookieName] : undefined;
+    const devCookieToken = devAuth ? request.cookies[devAuth.cookieName] : undefined;
     return (
       selectedCredential ??
       (!hasAuthorization && devCookieToken !== undefined
@@ -893,6 +880,13 @@ export const make = Effect.gen(function* () {
         : undefined)
     );
   };
+
+  // Cookies span ports; reject cookie-authenticated requests and sockets from other same-site origins.
+  const trustedBrowserOrigins = new Set<string>([
+    ...(config.devUrl ? [config.devUrl.origin] : []),
+    ...DESKTOP_RENDERER_ORIGINS,
+    ...config.devAllowedOrigins,
+  ]);
 
   const authenticateRequest = (
     request: HttpServerRequest.HttpServerRequest,
@@ -904,7 +898,7 @@ export const make = Effect.gen(function* () {
     }
     if (
       isBrowserCookieCredential(credential.source) &&
-      !isBrowserOriginAllowed(request, browserOrigins)
+      !isBrowserOriginAllowed(request, trustedBrowserOrigins)
     ) {
       return Effect.fail(
         new ServerAuthInvalidCredentialError({
@@ -1792,6 +1786,9 @@ export const make = Effect.gen(function* () {
   return EnvironmentAuth.of({
     getDescriptor: Effect.fn("EnvironmentAuth.getDescriptor")(function () {
       return Effect.succeed(descriptor);
+    }),
+    isBrowserOriginAllowed: Effect.fnUntraced(function* (request) {
+      return yield* Effect.succeed(isBrowserOriginAllowed(request, trustedBrowserOrigins));
     }),
     getSessionState,
     createBrowserSession,

@@ -1,4 +1,3 @@
-import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   AuthSessionId,
@@ -17,8 +16,8 @@ import type * as SqlClient from "effect/sql/SqlClient";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
 
+import { EnvironmentAuth } from "../../auth/EnvironmentAuth.ts";
 import type { SessionStore } from "../../auth/SessionStore.ts";
-import * as ServerConfig from "../../config.ts";
 import { layerKinAuthTest, pairSession } from "../auth/ProofKeySessions.testkit.ts";
 import * as Hub from "../chat/KinChatHub.ts";
 import * as Repository from "../chat/KinChatRepository.ts";
@@ -79,13 +78,10 @@ it.effect("guards cookie invites and identifies the device that redeems a bearer
         Layer.succeedContext(context),
       ),
     );
+    const auth = yield* EnvironmentAuth;
     const { handler, dispose } = HttpRouter.toWebHandler(
       KinPeopleHttp.layer.pipe(
-        Layer.provide(
-          ServerConfig.layerTest(process.cwd(), { prefix: "kin-people-http-" }).pipe(
-            Layer.provide(NodeServices.layer),
-          ),
-        ),
+        Layer.provide(Layer.succeed(EnvironmentAuth, auth)),
         Layer.provide(HttpServer.layerServices),
       ),
       { disableLogger: true },

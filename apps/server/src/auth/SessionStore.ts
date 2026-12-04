@@ -1,5 +1,4 @@
-import { recordReusableDevSession, SessionHooks } from "../kin/auth/sessionHooks.ts";
-import { allowsGeneralSession, allowsSessionToken } from "../kin/tasksKey/audience.ts";
+import { type GetActiveSession, SessionHooks } from "../kin/auth/sessionHooks.ts";
 import {
   AuthSessionId,
   AuthAdministrativeClientScopes,
@@ -299,8 +298,6 @@ export class SessionCredentialIssueError extends Schema.TaggedError<SessionCrede
   }
 }
 
-type ActiveSession = Pick<AuthClientSession, "sessionId" | "subject" | "method" | "scopes">;
-
 export class SessionCredentialVerificationError extends Schema.TaggedError<SessionCredentialVerificationError>()(
   "SessionCredentialVerificationError",
   {
@@ -469,10 +466,7 @@ export class SessionStore extends Context.Service<
       ReadonlyArray<AuthClientSession>,
       SessionCredentialInternalError
     >;
-    /** The session by id while it is neither revoked nor past its deadline, connected or not. */
-    readonly getActive: (
-      sessionId: AuthSessionId,
-    ) => Effect.Effect<Option.Option<ActiveSession>, SessionCredentialVerificationError>;
+    readonly getActive: GetActiveSession;
     readonly streamChanges: Stream.Stream<SessionCredentialChange>;
     /** Completes when a live socket's session is revoked or expires without a renewal for its DPoP key. */
     readonly awaitInvalidation: (
@@ -573,6 +567,7 @@ const make = Effect.gen(function* () {
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
   const authSessions = yield* AuthSessions.AuthSessionRepository;
   const sql = yield* SqlClient.SqlClient;
+  const { wrap, audience, recordPairedSession } = yield* SessionHooks;
   const signer = yield* PayloadSigner.fromSecret(
     yield* secretStore.getOrCreateRandom(SIGNING_SECRET_NAME, 32),
   );
@@ -593,6 +588,7 @@ const make = Effect.gen(function* () {
   const legacyCookieName = resolveLegacySessionCookieName(cookieInput);
   const devAuth = resolveReusableDevAuth(serverConfig);
   if (devAuth) {
+    const { sessionId } = devAuth;
     yield* authSessions
       .createIfAbsent({
         sessionId: devAuth.sessionId,
@@ -611,7 +607,7 @@ const make = Effect.gen(function* () {
         expiresAt: REUSABLE_DEV_SESSION_EXPIRES_AT,
       })
       .pipe(
-        Effect.andThen(recordReusableDevSession(devAuth.sessionId)),
+        Effect.andThen(() => recordPairedSession(sessionId, { method: "reusable-dev-token" })),
         Effect.mapError(
           (cause) => new SessionCredentialIssueError({ sessionId: devAuth.sessionId, cause }),
         ),
@@ -658,19 +654,6 @@ const make = Effect.gen(function* () {
       }),
     );
   });
-
-  // Strict: a connected socket outlives its deadline only until it renews, and a URL is not one.
-  const getActive: SessionStore["Service"]["getActive"] = (sessionId) =>
-    Effect.all([loadActiveSession(sessionId), DateTime.now]).pipe(
-      Effect.map(([found, now]) =>
-        Option.flatMap(found, ({ expiresAt, sessionId, subject, method, scopes }) =>
-          expiresAt.epochMilliseconds > now.epochMilliseconds && allowsGeneralSession(scopes)
-            ? Option.some({ sessionId, subject, method, scopes })
-            : Option.none(),
-        ),
-      ),
-      Effect.mapError((cause) => new SessionCredentialVerificationError({ sessionId, cause })),
-    );
 
   const markConnected: SessionStore["Service"]["markConnected"] = (sessionId) =>
     Ref.modify(connectedSessionsRef, (current) => {
@@ -940,7 +923,7 @@ const make = Effect.gen(function* () {
           revokedAt: row.value.revokedAt,
         });
       }
-      if (!(yield* allowsSessionToken(row.value.scopes))) {
+      if (!(yield* audience.allowsSessionToken(row.value.scopes))) {
         return yield* new UnknownSessionTokenError({ sessionId: claims.sid });
       }
       if (
@@ -1175,7 +1158,7 @@ const make = Effect.gen(function* () {
         revokedAt: row.value.revokedAt,
       });
     }
-    if (!allowsGeneralSession(row.value.scopes)) {
+    if (!audience.allowsGeneralSession(row.value.scopes)) {
       return yield* new UnknownWebSocketSessionError({ sessionId: claims.sid });
     }
 
@@ -1379,7 +1362,7 @@ const make = Effect.gen(function* () {
     );
   });
 
-  return (yield* SessionHooks).wrap({ connectedSessionsRef, emitRemoved })({
+  return wrap({ connectedSessionsRef, emitRemoved })({
     cookieName,
     legacyCookieName,
     issue,
@@ -1389,7 +1372,7 @@ const make = Effect.gen(function* () {
     issueWebSocketToken,
     verifyWebSocketToken,
     listActive,
-    getActive,
+    getActive: audience.activeSessionLookup(loadActiveSession),
     awaitInvalidation,
     get streamChanges() {
       return Stream.fromPubSub(changesPubSub);
