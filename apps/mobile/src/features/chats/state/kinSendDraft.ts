@@ -4,6 +4,7 @@ import {
   getComposerDraftSnapshot,
   scheduleUnusedComposerAttachmentCleanup,
   setComposerDraftText,
+  updateComposerDraftSettings,
   type ComposerDraft,
 } from "../../../state/use-composer-drafts";
 
@@ -42,6 +43,9 @@ export async function sendKinDraft(
   clearComposerDraftContent(draftKey, { deferAttachmentCleanup: true });
   if (typed.length > 0) setComposerDraftText(draftKey, typed);
   appendComposerDraftAttachments(draftKey, added, { restore: true });
+  // The clear drops an emptied draft's mark; back before any save, or a reload links its files.
+  if (now.inlineReferences === false)
+    updateComposerDraftSettings(draftKey, { inlineReferences: false });
   // The outbox entry owns the uploads now; only this device's copies are swept.
   scheduleUnusedComposerAttachmentCleanup(
     sent.attachments.map(

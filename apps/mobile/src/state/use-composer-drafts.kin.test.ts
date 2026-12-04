@@ -323,6 +323,7 @@ describe("a chat's Send keeps the box until the outbox has the message on disk",
     const chatId = KinChatId.make("chat-1");
     const unsent = () => registry.get(outbox.chatAtom(host, chatId)).length;
     return {
+      outbox,
       unsent,
       run: (sent: ReturnType<typeof getComposerDraftSnapshot>) =>
         sendKinDraft(
@@ -370,5 +371,39 @@ describe("a chat's Send keeps the box until the outbox has the message on disk",
     // The send's own scheduled sweep and this one may both get there; only `quote` goes.
     await releaseUnusedComposerAttachmentFiles([quote, late]);
     expect(new Set(storage.remove.mock.calls.flat())).toEqual(new Set([quote.fileUri]));
+  });
+
+  it("what stays after a Send keeps the mark, so a reopen and new words keep its file", async () => {
+    setup();
+    await reopen({ text: "March", attachments: [quote], inlineReferences: false });
+    const sent = getComposerDraftSnapshot(key);
+    const { outbox } = send({ full: false });
+    const outcome = await sendKinDraft(
+      key,
+      sent,
+      () => {
+        // A Bills share lands while the outbox writes.
+        setComposerDraftText(key, "March then April");
+        appendComposerDraftAttachments(key, [late]);
+        return outbox.enqueue({
+          environmentId: host,
+          chatId: KinChatId.make("chat-1"),
+          body: "March",
+        });
+      },
+      async () => null,
+    );
+    expect(outcome).toBe("sent");
+    // Saved before the box's own hook could mark it again, then the app reopens on what was saved.
+    await flushComposerDrafts();
+    resetComposerDraftsLoadState();
+    appAtomRegistry.set(composerDraftsAtom, {});
+    await waitForComposerDraftsLoaded();
+    const remainder = { text: " then April", attachments: [late], inlineReferences: false };
+    expect(getComposerDraftSnapshot(key)).toEqual(remainder);
+    setComposerDraftText(key, "April revised");
+    expect(getComposerDraftSnapshot(key)).toEqual({ ...remainder, text: "April revised" });
+    await releaseUnusedComposerAttachmentFiles([quote, late]);
+    expect(storage.remove.mock.calls.flat()).not.toContain(late.fileUri);
   });
 });
