@@ -16,6 +16,10 @@ export function kinInviteOutcome(status: number | null): KinInviteOutcome {
   return "failed";
 }
 
+/** No definite answer came, so the link may still work and asking again is worth it. */
+export const kinInviteMayRetry = (outcome: string) =>
+  outcome === "unreachable" || outcome === "failed";
+
 /** Each link is single use, so asking again for the same link reuses the host's first answer. */
 const answers = new Map<string, Promise<KinInviteOutcome>>();
 
@@ -34,7 +38,7 @@ export function acceptKinInvite(secret: string): Promise<KinInviteOutcome> {
   answers.set(secret, answer);
   // Without a definite answer, trying again asks the host again; it alone enforces single use.
   void answer.then((outcome) => {
-    if (outcome === "unreachable" || outcome === "failed") answers.delete(secret);
+    if (kinInviteMayRetry(outcome)) answers.delete(secret);
   });
   return answer;
 }

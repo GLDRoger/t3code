@@ -22393,5 +22393,7 @@
   "c406c37af4f11a8f": "Dieser Link wird abgelehnt, weil er mit http:// beginnt. Öffne Avalon Flow unter einer https://-Adresse und erstelle den Link dort.",
   "e56184b482c4f5d6": "Füge den Einladungslink deines Teams in das Feld „Host“ ein und lass den Kopplungscode leer.",
   "08596bbe4247c667": "Dieser Einladungslink lässt sich nicht öffnen",
+  "46738edd9b835bb2": "Das Avalon Flow deines Teams ist nicht erreichbar. Prüfe deine Verbindung und versuche es erneut. Wenn es sich weiterhin nicht öffnet, bitte dein Team um einen neuen Link.",
+  "d7c9745fb8394234": "Beitreten fehlgeschlagen. Versuche es erneut oder bitte dein Team um einen neuen Link, wenn das immer wieder passiert.",
   "3ba70ed9c790993c": "Dieser Link ist abgeschnitten oder wurde verändert. Öffne den vollständigen Link, den dein Team dir geschickt hat, oder bitte um einen neuen."
 }
