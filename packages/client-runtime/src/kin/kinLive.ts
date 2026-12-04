@@ -632,6 +632,38 @@ export interface KinStopTarget {
   readonly wakeupId: NonNullable<KinPresence["wakeupId"]>;
 }
 
+// T3's thread composer gives up on a Stop after this long: STOP_PENDING_MAX_MS in its web-only ComposerPrimaryActions.tsx, not exported.
+export const KIN_STOP_PENDING_MAX_MS = 10_000;
+
+/** Whether a Stop pressed at `pressedAt` still counts as pending at `now`; after that it can be pressed again. */
+export const kinStopPending = (pressedAt: number, now: number): boolean =>
+  now < pressedAt + KIN_STOP_PENDING_MAX_MS;
+
+/**
+ * The stops as the composer reads them at `now`: one stopping since its last press (`pressedAt`)
+ * past the limit is idle again. `ends`: when the next pending one runs out, null when none will.
+ */
+export function kinStopsNow(
+  stops: ReadonlyMap<string, KinStopState>,
+  pressedAt: ReadonlyMap<string, number>,
+  now: number,
+): { readonly stops: ReadonlyMap<string, KinStopState>; readonly ends: number | null } {
+  let ends: number | null = null;
+  let given: Map<string, KinStopState> | null = null;
+  for (const [wakeupId, state] of stops) {
+    const at = pressedAt.get(wakeupId);
+    if (state !== "stopping" || at === undefined) continue;
+    if (kinStopPending(at, now)) {
+      const end = at + KIN_STOP_PENDING_MAX_MS;
+      if (ends === null || end < ends) ends = end;
+    } else {
+      given ??= new Map(stops);
+      given.set(wakeupId, "idle");
+    }
+  }
+  return { stops: given ?? stops, ends };
+}
+
 /** After this person sends here, the Send spot stays Send this long: a double tap never stops the run it started. */
 export const KIN_SEND_HOLD_MS = 600;
 
