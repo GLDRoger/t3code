@@ -64,10 +64,8 @@ import { KinSeat, kinSeatOf } from "./kin-seat.ts";
 import { rubricJudge, Rubric } from "./rubric.ts";
 import { type AppServer, openAppServer } from "./appServer.ts";
 import * as Kin from "./kin.ts";
-import { nativeNoop, filledEvent, kinOptions } from "./kin.ts";
 import * as SessionWire from "./kin-session-wire.ts";
 import {
-  kinSessionReplay,
   replayKinWakes,
   requestEffort,
   sessionLayout,
@@ -135,7 +133,6 @@ import {
 const MODELS = {
   "claude-sonnet-5-5": "Sonnet 5.5",
   "claude-opus-5-5": "Opus 5.5",
-  // Kin's cheap model.
   "claude-haiku-5-5": "Haiku 5.5",
   "gpt-6.1-sol": "GPT-6.1 Sol",
   "gpt-6-astra": "GPT-6 Astra",
@@ -153,13 +150,6 @@ export const PRICES = {
   "claude-opus-5-5": { input: 4, output: 20, cacheWrite: 5, cacheRead: 0.2 },
 };
 type PricedModel = keyof typeof PRICES;
-// OpenAI's standard API prices (developers.openai.com/api/docs/pricing, November 2026); output
-// includes reasoning. GPT runs bill a ChatGPT sign-in instead: this is what the API would charge.
-const AGENT_PRICES = {
-  ...PRICES,
-  "gpt-6.1-sol": { input: 2, output: 10, cacheWrite: 0, cacheRead: 0.1 },
-  "gpt-6-astra": { input: 10, output: 50, cacheWrite: 0, cacheRead: 1 },
-};
 /** GPT models that can play the shell through CLIProxyAPI, when no Anthropic key is at hand. */
 const PROXY_SHELL_MODELS = ["gpt-6-luna", "gpt-6.1-terra"] as const;
 type ShellModel = PricedModel | (typeof PROXY_SHELL_MODELS)[number];
@@ -463,14 +453,7 @@ export const McpToolUseCase = Schema.Struct({
   source: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
   notes: Schema.optional(Schema.String),
 }).check(
-  Schema.makeFilter((testCase) => {
-    if (kinSeatOf(testCase) === undefined) return;
-    const { setup, prompt } = testCase;
-    if (setup.world?.kinShared === true || Kin.KIN_SHARED_PROMPT.test(prompt))
-      return `${testCase.id}: kinSeat cannot be combined with kinShared.`;
-    if (setup.world?.kinBills === true || Kin.kinBillsOf(testCase))
-      return `${testCase.id}: kinSeat cannot be combined with kinBills.`;
-  }),
+  Schema.makeFilter(({ id, prompt, setup }) => Kin.caseSeatProblem(id, prompt, setup.world)),
 );
 export type McpToolUseCase = typeof McpToolUseCase.Type;
 
@@ -1372,18 +1355,7 @@ export const buildMessages = (sample: Sample, layout: KinLayout = "legacy", appS
     base.gitStatusAt === undefined
       ? base.reminders
       : base.reminders.toSpliced(base.gitStatusAt, 0, reminder(gitStatus(testCase)));
-  const leading = base.leadingInstructions;
-  const session = kinSessionReplay(testCase, layout, base.codex !== undefined, reminders, leading);
-  const compacted = session?.summary !== undefined;
-  const initial = [
-    ...(leading === undefined || compacted
-      ? []
-      : [{ ...text(leading), cache_control: SessionWire.KIN_SESSION_CACHE }]),
-    ...(session?.reminders ?? reminders),
-    ...notes.flatMap((note) => (note ? [reminder(note)] : [])),
-  ];
-  if (session?.summary !== undefined) push("user", text(session.summary));
-  if (initial.length > 0 || (leading === undefined && !compacted)) push("user", ...initial);
+  const session = SessionWire.replayOpening(sample, layout, reminders, notes, push);
   const toolSearch = findTool(base, "ToolSearch")?.name ?? "ToolSearch";
   let nextId = 0;
   const replayCalls = (toolCalls: ReadonlyArray<typeof PriorToolCall.Type> = []) => {
@@ -2080,7 +2052,7 @@ const capabilities = ({ base }: Sample, value: unknown) =>
       }
     : value;
 
-/** ToolSearch: `select:a,b` loads exact names; Kin's SDK also ranks keyword matches. */
+/** ToolSearch: `select:a,b` loads those tools. Other queries load tools whose name has a word. */
 const searchTools = (base: Base, query: string, max: number) => {
   if (query.startsWith("select:")) {
     const wanted = query.slice("select:".length).split(",");
@@ -2478,14 +2450,12 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
   const refusal = Kin.kinSeatRefusal(testCase, name);
   if (refusal !== undefined) return failed(refusal);
   if (!base.codex && !hasTool(tools, call.name)) {
-    const error = base.kinClaude
-      ? hasTool(base.deferred, call.name)
-        ? `This tool's schema was not sent to the API. To use it, call ToolSearch with query "select:${call.name}", then retry.`
-        : `No such tool available: ${call.name}`
-      : `InputValidationError: ${call.name} is deferred. Load it with ToolSearch first.`;
+    if (base.kinClaude)
+      return failed(Kin.unloadedToolError(call.name, hasTool(base.deferred, call.name)));
+    const error = `InputValidationError: ${call.name} is deferred. Load it with ToolSearch first.`;
     return failed(`<tool_use_error>${error}</tool_use_error>`);
   }
-  const noop = nativeNoop(name, input);
+  const noop = Kin.nativeNoop(name, input);
   if (noop !== undefined) return toolResult(call.id, noop);
   const kin = Kin.kinCallRead(name, input);
   if (kin.refused !== undefined) return failed(kin.refused);
@@ -2516,21 +2486,13 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
       '`fields` values are saved as files. Leave out `value` and `delivery: "secretRef"`.',
     );
   }
-  const selected = nextMock(sample, name, testCase.setup.mocks?.[name], input);
-  const mock = Kin.kinAnswer(
+  const { mock, error } = Kin.replyMock(
+    sample,
     name,
-    selected.mock === undefined || selected.mock === "default"
-      ? (Kin.defaultReplyMock(sample, name, input) ?? selected.mock)
-      : selected.mock,
-    selected.prior === undefined ? input : { ...input, prior: selected.prior },
-    testCase.setup.world,
+    input,
+    nextMock(sample, name, testCase.setup.mocks?.[name], input),
   );
-  if (isRecord(mock) && mock.$error !== undefined) return failed(valueText(mock.$error));
-  if (mock !== undefined && mock !== "default")
-    sample.mockHistory.set(name, [
-      ...(sample.mockHistory.get(name) ?? []),
-      { input, output: mock },
-    ]);
+  if (error !== undefined) return failed(valueText(error));
   if (isT3Name(call.name) && PREVIEW_TOOLS.has(name)) {
     if (testCase.setup.world?.browserAgentAccess === false)
       return failed(
@@ -2824,7 +2786,7 @@ export const gradeSample = (
   }));
   const calls = attempted.filter((call) => !(call.failed && isPageTool(call.tool)));
   const nonNoopAttempts = attempted.filter(
-    (call) => nativeNoop(call.tool, call.input) === undefined,
+    (call) => Kin.nativeNoop(call.tool, call.input) === undefined,
   );
   const nonNoopSet = new Set(nonNoopAttempts);
   const nonNoopCalls = calls.filter((call) => nonNoopSet.has(call));
@@ -3254,7 +3216,7 @@ export const ranCalls = (
       (use) =>
         kinSeatOf(testCase) !== undefined || base.codex !== undefined || hasTool(tools, use.name),
     )
-    .map((use) => recordedCall(step, filledEvent(testCase, use, normalizeToolName)));
+    .map((use) => recordedCall(step, Kin.filledEvent(testCase, use, normalizeToolName)));
 
 /**
  * Runs one sample until the model ends its turn, uses up its steps, or fails a check that no
@@ -3290,7 +3252,7 @@ export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
     calls.push(...next);
     spent.noopCalls =
       (spent.noopCalls ?? 0) +
-      next.filter((call) => nativeNoop(call.tool, call.input) !== undefined).length;
+      next.filter((call) => Kin.nativeNoop(call.tool, call.input) !== undefined).length;
   };
   const { usage } = spent;
   let stopReason = "max_steps";
@@ -3514,7 +3476,7 @@ const USAGE_KEYS = ["input", "output", "cacheWrite", "cacheRead"] as const;
 /** Token totals and their cost in USD at one model's prices. Proxy shell models have no price. */
 const spend = (usages: ReadonlyArray<Usage>, model: ShellModel | Model) => {
   const total = (key: keyof Usage) => usages.reduce((sum, usage) => sum + usage[key], 0);
-  const prices = model in AGENT_PRICES ? AGENT_PRICES[model as keyof typeof AGENT_PRICES] : null;
+  const prices = KinRun.pricesFor(model);
   const price = (key: keyof Usage) => prices?.[key] ?? 0;
   const cost = USAGE_KEYS.reduce((sum, key) => sum + total(key) * price(key), 0) / 1e6;
   return { cost, tokens: USAGE_KEYS.map((key) => `${key} ${total(key)}`).join(", ") };
@@ -3882,7 +3844,7 @@ const main = Effect.gen(function* () {
   // Codex has no native subagents; its cases with that role run as top-level threads.
   const baseKey = (testCase: McpToolUseCase) => {
     const { setup } = testCase;
-    return `${replay && setup.role === "native-subagent" ? "top" : setup.role}:${setup.world?.deviceAgentAccess !== false}:${setup.world?.browserAgentAccess !== false}:${setup.linkedEnvironments === true}:${setup.forge !== false}:${setup.world?.agentFeedback ?? "off"}:${Object.values(kinOptions(testCase)).join(",")}`;
+    return `${replay && setup.role === "native-subagent" ? "top" : setup.role}:${setup.world?.deviceAgentAccess !== false}:${setup.world?.browserAgentAccess !== false}:${setup.linkedEnvironments === true}:${setup.forge !== false}:${setup.world?.agentFeedback ?? "off"}:${Object.values(Kin.kinOptions(testCase)).join(",")}`;
   };
   const base = yield* buildFor("top", true, true, false, true);
   const bases = new Map<string, Base>([
@@ -3908,7 +3870,7 @@ const main = Effect.gen(function* () {
         links === "true",
         forge === "true",
         feedback as Contracts.AgentFeedbackMode,
-        kinOptions(testCase),
+        Kin.kinOptions(testCase),
       ),
     );
   }

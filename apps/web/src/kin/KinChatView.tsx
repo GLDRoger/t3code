@@ -1764,7 +1764,8 @@ function KinComposer(props: {
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (mention !== null && !event.nativeEvent.isComposing) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (mention !== null) {
       if (event.key === "Escape") {
         event.preventDefault();
         setDismissed(text);
@@ -1785,14 +1786,13 @@ function KinComposer(props: {
     }
     if (
       props.waiting !== null &&
-      !event.nativeEvent.isComposing &&
       resolveShortcutCommand(event, keybindings, waitShortcut) === "composer.sendAlternate"
     ) {
       event.preventDefault();
       if (canSend) void send(KIN_WAITING_DEFAULT === "now" ? "wait" : "now");
       return;
     }
-    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+    if (event.key !== "Enter" || event.shiftKey) return;
     event.preventDefault();
     if (canSend) void send();
   };
