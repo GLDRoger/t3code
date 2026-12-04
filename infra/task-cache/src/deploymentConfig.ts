@@ -14,30 +14,30 @@ const encodeWriters = Schema.encodeEffect(
 );
 
 // An absent registry must fail deployment rather than revoke every existing writer.
-export const writerSecretsFor = (registry: string) =>
-  ConfigProvider.layerAdd(
-    Effect.gen(function* () {
-      const configured = yield* Config.Redacted("DEVELOPER_KEYS").pipe(Config.option);
-      const readers = yield* Config.Redacted("READER_KEYS").pipe(Config.option);
-      const fs = yield* FileSystem.FileSystem;
-      const readerKeys = Option.isSome(readers)
-        ? {}
-        : {
-            READER_KEYS: yield* fs.readFileString(
-              `${yield* WriterRegistry.stateDirectory(registry)}/readers.json`,
-            ),
-          };
-      if (Option.isSome(configured)) return ConfigProvider.fromUnknown(readerKeys);
-      return ConfigProvider.fromUnknown({
-        ...readerKeys,
-        DEVELOPER_KEYS: yield* encodeWriters(
-          yield* WriterRegistry.WriterRegistry.pipe(
-            Effect.flatMap((registry) => registry.read()),
-            Effect.provide(WriterRegistry.layerFor(registry).pipe(Layer.provide(NodeCrypto.layer))),
+export const writerSecretsFor = (registry: string) => {
+  const read = Effect.gen(function* () {
+    const configured = yield* Config.Redacted("DEVELOPER_KEYS").pipe(Config.option);
+    const readers = yield* Config.Redacted("READER_KEYS").pipe(Config.option);
+    const fs = yield* FileSystem.FileSystem;
+    const readerKeys = Option.isSome(readers)
+      ? {}
+      : {
+          READER_KEYS: yield* fs.readFileString(
+            `${yield* WriterRegistry.stateDirectory(registry)}/readers.json`,
           ),
+        };
+    if (Option.isSome(configured)) return ConfigProvider.fromUnknown(readerKeys);
+    return ConfigProvider.fromUnknown({
+      ...readerKeys,
+      DEVELOPER_KEYS: yield* encodeWriters(
+        yield* WriterRegistry.WriterRegistry.pipe(
+          Effect.flatMap((registry) => registry.read()),
+          Effect.provide(WriterRegistry.layerFor(registry).pipe(Layer.provide(NodeCrypto.layer))),
         ),
-      });
-    }),
-  );
+      ),
+    });
+  });
+  return ConfigProvider.layerAdd(read);
+};
 
 export const WriterSecrets = writerSecretsFor(upstreamCache.registry);
