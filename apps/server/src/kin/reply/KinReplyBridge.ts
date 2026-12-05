@@ -151,8 +151,6 @@ const MORNING_HEADROOM = 200;
 export const QUIET_PAGE = "## Needs you\n\nNothing new needs you this morning.";
 const NEEDS_YOU_HEADING = "## Needs you\n";
 const LINE_MAX = 200;
-const hasNeedsYou = (body: string) =>
-  kinPageSections(body).some(({ title }) => title?.trim().toLowerCase() === "needs you");
 /** The quiet line, unless cards from earlier turns still wait: then it counts them. */
 const quietPage = (before: number) =>
   before === 0
@@ -792,15 +790,11 @@ const make = Effect.gen(function* () {
       ordinal,
     );
 
-  // Kin's own section put before the page as stored (`settlePage`).
-  const lead = (wake: Wake, slot: Slot, body: string) =>
-    store(wake, slot, { body, lead: true }, -1);
   const store = Effect.fn("KinReplyBridge.store")(function* (
     wake: Wake,
     slot: Slot,
     input: {
       readonly body: string;
-      readonly lead?: true;
       readonly money?: ReadonlyArray<string>;
     },
     ordinal: number,
@@ -925,12 +919,9 @@ const make = Effect.gen(function* () {
       const brief = yield* briefIn(wake, ["checkin-morning", "checkin-weekly"]);
       if (brief === undefined) return;
       let slot = yield* pageOf(wake);
-      const waiting = slot !== undefined && hasNeedsYou(slot.body) ? [] : yield* waitingOn(wake);
-      const before =
-        waiting.length > 0 || (slot !== undefined && hasNeedsYou(slot.body))
-          ? 0
-          : yield* waitingBefore(wake);
       if (slot === undefined) {
+        const waiting = yield* waitingOn(wake);
+        const before = waiting.length > 0 ? 0 : yield* waitingBefore(wake);
         const page = needsYouSection(
           waiting,
           before,
@@ -945,20 +936,6 @@ const make = Effect.gen(function* () {
         wake.lastReply = slot;
         wake.answered = true;
         wake.replied = true;
-      } else if (
-        !hasNeedsYou(slot.body) &&
-        slot.body.length <= KIN_MESSAGE_BODY_MAX_LENGTH - MORNING_HEADROOM
-      ) {
-        const room = KIN_MESSAGE_BODY_MAX_LENGTH - slot.body.length - 2;
-        const result = yield* lead(
-          wake,
-          slot,
-          `${needsYouSection(waiting, before, room)}\n\n${slot.body}`,
-        );
-        if (result._tag === "withheld" && result.reason !== "not_found") {
-          wake.withheld = { ...result, auxiliary: true };
-          return;
-        }
       }
       // Each morning but the figures' day, which lists them, Kin's own Money lines go on the page.
       if (brief.figures !== 1) {
@@ -1063,19 +1040,7 @@ const make = Effect.gen(function* () {
   });
 
   const replyParts = Effect.fn("KinReplyBridge.replyParts")(function* (wake: Wake, text: string) {
-    const opening = yield* underMorningHeading(wake, text);
-    let body = opening;
-    if (
-      body.length > KIN_MESSAGE_BODY_MAX_LENGTH - MORNING_HEADROOM &&
-      !wake.replied &&
-      !hasNeedsYou(body) &&
-      (yield* briefIn(wake, ["checkin-morning", "checkin-weekly"])) !== undefined &&
-      (yield* pageOf(wake)) === undefined
-    ) {
-      const waiting = yield* waitingOn(wake);
-      const before = waiting.length > 0 ? 0 : yield* waitingBefore(wake);
-      body = `${needsYouSection(waiting, before, MORNING_HEADROOM)}\n\n${body}`;
-    }
+    const body = yield* underMorningHeading(wake, text);
     const bubbles = (yield* wholeReply(wake)) ? [body] : kinReplyBubbles(body);
     return bubbles.flatMap((bubble) => fitParts(bubble, KIN_MESSAGE_BODY_MAX_LENGTH));
   });

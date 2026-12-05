@@ -838,7 +838,6 @@ export class KinChatRepository extends Context.Service<
         readonly audience: WriteAudience;
         readonly body: string;
         /** The body ends with the page as stored: Kin's own section goes before it, unshaped. */
-        readonly lead?: true;
         /** The body is the page as stored with these lines in its Money section (`kinPageWithLines`). */
         readonly money?: ReadonlyArray<string>;
         /** Refused once anything but Kin's own lines follows it in its chat. */
@@ -2405,9 +2404,7 @@ const make = Effect.gen(function* () {
               (input.money !== undefined
                 ? message.form !== "brief" ||
                   input.body !== kinPageWithLines(message.body, KIN_MONEY_SECTION, input.money)
-                : input.lead === true
-                  ? message.form !== "brief" || !input.body.endsWith(message.body)
-                  : !input.body.startsWith(message.body)) ||
+                : !input.body.startsWith(message.body)) ||
               (message.widgetId !== null &&
                 message.body === "" &&
                 (yield* replyCard(input)) !== input.messageId) ||
@@ -2431,7 +2428,7 @@ const make = Effect.gen(function* () {
                 message: "Avalon Flow wake-up is not running.",
               });
             yield* ownerOnly(input.audience, input);
-            if (input.lead === true || input.money !== undefined) {
+            if (input.money !== undefined) {
               yield* sql`UPDATE kin_messages SET body = ${input.body}
                 WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId} AND message_id = ${input.messageId}`;
               return yield* requireRecord(messageOne(input));

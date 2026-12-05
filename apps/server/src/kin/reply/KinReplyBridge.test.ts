@@ -1127,12 +1127,10 @@ it.effect.each<{
   readonly overdue?: true;
 }>([
   {
-    name: "plain prose",
+    name: "plain prose that says something needs the reader",
     scheduleId: "checkin-morning",
-    written: ["One client has gone quiet. A reminder is drafted.", "Nothing else today."],
-    stored: [
-      `${ReplyBridge.QUIET_PAGE}\n\n## Today\n\nOne client has gone quiet. A reminder is drafted.\n\nNothing else today.`,
-    ],
+    written: ["The loading slot needs your approval.", "Nothing else today."],
+    stored: [`## Today\n\nThe loading slot needs your approval.\n\nNothing else today.`],
   },
   {
     name: "headed",
@@ -1144,7 +1142,7 @@ it.effect.each<{
     name: "a bare label",
     scheduleId: "checkin-morning",
     written: ["Today:\nNothing needs you."],
-    stored: [`${ReplyBridge.QUIET_PAGE}\n\n## Today\n\nToday:\nNothing needs you.`],
+    stored: [`## Today\n\nToday:\nNothing needs you.`],
   },
   {
     name: "a skipped morning",
@@ -1179,7 +1177,7 @@ it.effect.each<{
     posted: "Drafting the reminders now.",
     written: ["## Needs you\nTwo reminders wait on your Confirm."],
     stored: [
-      `${ReplyBridge.QUIET_PAGE}\n\n## Today\n\nDrafting the reminders now.`,
+      `## Today\n\nDrafting the reminders now.`,
       "## Needs you\nTwo reminders wait on your Confirm.",
     ],
   },
@@ -1188,24 +1186,20 @@ it.effect.each<{
     scheduleId: "checkin-morning",
     posted: "One client has gone quiet.",
     written: ["One client has gone quiet."],
-    stored: [`${ReplyBridge.QUIET_PAGE}\n\n## Today\n\nOne client has gone quiet.`],
+    stored: [`## Today\n\nOne client has gone quiet.`],
   },
   {
     name: "sections but no Needs you, and a card raised",
     scheduleId: "checkin-morning",
     asks: "Orbit Dental's retainer renews on 29 Nov. Where should it go?",
     written: ["## Clients\n- Orbit Dental has had no contact.\n\n## Coming up\n- M-1 on 5 Dec."],
-    stored: [
-      "## Needs you\n\n- Orbit Dental's retainer renews on 29 Nov. Where should it go?\n\n## Clients\n- Orbit Dental has had no contact.\n\n## Coming up\n- M-1 on 5 Dec.",
-    ],
+    stored: ["## Clients\n- Orbit Dental has had no contact.\n\n## Coming up\n- M-1 on 5 Dec."],
   },
   {
     name: "sections but no Needs you, and no card",
     scheduleId: "checkin-morning",
     written: ["## Clients\n- Orbit Dental has had no contact.\n\n## Coming up\n- M-1 on 5 Dec."],
-    stored: [
-      `${ReplyBridge.QUIET_PAGE}\n\n## Clients\n- Orbit Dental has had no contact.\n\n## Coming up\n- M-1 on 5 Dec.`,
-    ],
+    stored: [`## Clients\n- Orbit Dental has had no contact.\n\n## Coming up\n- M-1 on 5 Dec.`],
   },
   {
     name: "a card raised and nothing written",
