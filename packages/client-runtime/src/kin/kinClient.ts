@@ -1156,7 +1156,7 @@ export function makeKinClient<R, ER>(
       tag: KIN_PEOPLE_WS_METHODS.peopleSetPlaces,
       concurrency: { mode: "singleFlight", key: ({ input }) => input.personId },
     }),
-    /** A GitHub username, set by the owner level; null clears it, which anyone may do for their own. */
+    /** A person's GitHub username; null clears it. */
     personSetGithubLogin: createKinRpcCommand(runtime, {
       label: "kin:person:set-github-login",
       tag: KIN_PEOPLE_WS_METHODS.peopleSetGithubLogin,

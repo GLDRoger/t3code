@@ -95,6 +95,21 @@ vi.mock("./KinTasksKeys", () => ({ KinTasksKeysSection: () => null }));
 vi.mock("./KinDevices", () => ({ KinMyDevices: () => null }));
 vi.mock("./useKinOwnerLevel", () => ({ useKinOwnerLevelKnown: () => state.ownerLevel }));
 vi.mock("./KinPeopleChat", () => ({ useOpenKinPeopleChat: () => async () => null }));
+vi.mock("./kinClient", async (importOriginal) => {
+  const original = await importOriginal<typeof import("./kinClient")>();
+  const { Atom } = await import("effect/reactivity");
+  const allowed = Atom.make(true);
+  return {
+    ...original,
+    kinClient: {
+      ...original.kinClient,
+      personSetGithubLogin: {
+        ...original.kinClient.personSetGithubLogin,
+        permissionAtom: () => allowed,
+      },
+    },
+  };
+});
 vi.mock("../state/use-atom-command", async () => {
   const { Cause } = await import("effect");
   const { AsyncResult } = await import("effect/reactivity");
@@ -271,15 +286,15 @@ describe("a GitHub username on a profile", () => {
     expect(state.saved).toEqual([{ personId: zoya, githubLogin: "zoya-ambermill" }]);
   });
 
-  it("is read-only for a member on their own profile, saying who sets it", async () => {
-    setup({ rhea: "rhea-ambermill" }, "saved", false, false);
+  it("a member changes their own username", async () => {
+    setup({ rhea: "invented-old" }, "saved", false, false);
     await using _mine = await opened("/kin", rhea);
-    const row = () => document.getElementById("kin-github-username")?.textContent ?? "";
-    await vi.waitFor(() => expect(row()).toContain("rhea-ambermill"));
-    expect(row()).toContain("The owner or a co-owner sets this on your page in Team.");
-    await expect
-      .element(page.getByRole("button", { name: /^GitHub username/ }))
-      .not.toBeInTheDocument();
+    await page.getByRole("button", { name: "GitHub username: invented-old" }).click();
+    await userEvent.clear(field());
+    await userEvent.type(field(), "invented-new");
+    await save().click();
+    await expect.element(field()).not.toBeInTheDocument();
+    expect(state.saved).toEqual([{ personId: rhea, githubLogin: "invented-new" }]);
   });
 
   it("isn't on someone else's page when the host doesn't let the reader change it", async () => {

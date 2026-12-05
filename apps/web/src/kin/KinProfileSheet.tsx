@@ -514,7 +514,7 @@ function KinProfileRows(props: {
           orgId={props.orgId}
           profile={profile}
           mine={mine}
-          editable={props.ownerLevel}
+          editable={mayEdit}
           {...found("kin-github-username")}
         />
       )}
