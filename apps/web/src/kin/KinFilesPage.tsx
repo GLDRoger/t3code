@@ -183,6 +183,7 @@ export function KinFilesPage(
     readonly problem: string | null;
   } | null>(null);
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchRound = useRef(0);
   const fileInput = useRef<HTMLInputElement>(null);
   const [over, setOver] = useState(false);
 
@@ -362,11 +363,13 @@ export function KinFilesPage(
     setQuery(text);
     if (searchTimer.current !== null) clearTimeout(searchTimer.current);
     const wanted = text.trim();
+    const round = ++searchRound.current;
     if (wanted === "") return setHits(null);
     searchTimer.current = setTimeout(() => {
       void run
         .search({ environmentId, input: { orgId, query: wanted, limit: 50 } })
-        .then((answer) =>
+        .then((answer) => {
+          if (round !== searchRound.current) return;
           setHits(
             AsyncResult.isSuccess(answer)
               ? { query: wanted, items: answer.value.hits, problem: null }
@@ -378,8 +381,8 @@ export function KinFilesPage(
                     m(KIN_FILES.searchFailed),
                   ),
                 },
-          ),
-        );
+          );
+        });
     }, 250);
   };
 

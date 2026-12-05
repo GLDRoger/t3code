@@ -26,6 +26,7 @@ vi.mock(import("./useKinFiles"), async () => {
       Effect.suspend(() => {
         state.calls.push({ name, input: target.input });
         const answer = state.answer(name, target.input);
+        if (answer instanceof Promise) return Effect.promise(() => answer);
         return isRefusal(answer) ? Effect.fail(answer) : Effect.succeed(answer);
       }),
     permissionAtom: () => Atom.make(true),
@@ -140,5 +141,35 @@ describe("Files, rename", () => {
     await expect.element(page.getByText("Undone")).toBeVisible();
     expect(state.calls.map((call) => call.name)).toEqual(["rename", "rename", "undo"]);
     expect(state.calls.at(-1)?.input).toEqual({ orgId: "org-1", batchId: "b-1" });
+  });
+});
+
+describe("Files, search", () => {
+  it("keeps the newest search's results when an older one answers last", async () => {
+    let answerOlder = (_value: unknown) => {};
+    const older = new Promise((resolve) => {
+      answerOlder = resolve;
+    });
+    const hitsFor = (name: string) => ({ hits: [{ item: file("F-9", name), path: [] }] });
+    setup((name, input) => {
+      if (name !== "search") return null;
+      return (input as { readonly query: string }).query === "Brief" ? older : hitsFor("Plan.md");
+    });
+    await using _screen = await render(filesPage());
+    const field = page.getByRole("searchbox", { name: "Search files by name" });
+
+    await userEvent.fill(field, "Brief");
+    await expect.poll(() => state.calls.length).toBe(1);
+    await userEvent.fill(field, "Plan");
+    await expect.element(page.getByText("Plan.md")).toBeVisible();
+    answerOlder(hitsFor("Brief.txt"));
+    await older;
+
+    await userEvent.click(page.getByRole("button", { name: "More actions for Plan.md" }));
+    await expect.element(page.getByRole("menuitem", { name: "Rename" })).toBeVisible();
+    expect(state.calls.map((call) => call.input)).toEqual([
+      { orgId: "org-1", query: "Brief", limit: 50 },
+      { orgId: "org-1", query: "Plan", limit: 50 },
+    ]);
   });
 });
