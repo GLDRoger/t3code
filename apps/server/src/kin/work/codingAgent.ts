@@ -26,8 +26,6 @@ export interface CodingAgentConnection {
   readonly sessionId: AuthSessionId;
   /** What the calling tool works on: a Work task (the default), a promise, or a company list's entry. */
   readonly kind?: "task" | "promise" | "entry";
-  /** Other entries the call names, by key: each checked in the write's own transaction. */
-  readonly names?: ReadonlyArray<string>;
 }
 
 export const connectionOf = (
@@ -66,32 +64,33 @@ export const connectionLive = Effect.fn("KinCodingAgent.live")(function* (
 
 /**
  * In the caller's transaction: what the key adds to the screen's own check for one entry: it is
- * the calling tool's own kind (a Work task, a promise, a company list's entry), nobody dropped it,
- * and neither it nor its client or project is labelled now. Whether the person may read or change
- * it is their screen's rule, decided by the Work method as for their app.
+ * the calling tool's own kind. Task tools use the app's privacy rules; promise and entry tools
+ * still withhold private and dropped records.
  */
+// Work stores the default task category as NULL.
 const kindSql = (kind: NonNullable<CodingAgentConnection["kind"]>) =>
   kind === "entry"
     ? companyListSql("r")
     : kind === "promise"
       ? "(r.register_id = 'work' AND r.category = 'obligation')"
-      : "r.register_id = 'work'";
+      : "(r.register_id = 'work' AND COALESCE(r.category, 'task') = 'task')";
 
 export const connectionReaches = Effect.fn("KinCodingAgent.reaches")(function* (
   connection: CodingAgentConnection,
   recordId: string,
 ) {
   const sql = yield* SqlClient.SqlClient;
+  const kind = connection.kind ?? "task";
   const found = yield* sql`SELECT 1 FROM kin_records r
     WHERE r.org_id = ${connection.orgId} AND r.record_id = ${recordId}
-      AND ${sql.literal(kindSql(connection.kind ?? "task"))}
-      AND r.state <> 'dropped' AND NOT ${keyWithheld(sql)}`;
+      AND ${sql.literal(kindSql(kind))}
+      AND r.state <> 'dropped'
+      ${kind === "task" ? sql`` : sql`AND NOT ${keyWithheld(sql)}`}`;
   return found.length > 0;
 });
 
 /**
- * In the caller's transaction: which of these entries no key reaches, whoever holds it
- * (`keyWithheld`). Every read a key makes beyond its tasks passes its rows through this.
+ * In the caller's transaction: which of these entries the separate key privacy filter withholds.
  */
 export const keyHidden = Effect.fn("KinCodingAgent.hidden")(function* (
   orgId: KinOrgId,

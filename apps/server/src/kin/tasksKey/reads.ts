@@ -99,6 +99,7 @@ const myOpenTasks = (
     people,
     { orgId: holder.orgId, limit: KIN_RECORDS_PAGE_CAP, ...input },
     asPerson(holder).connection,
+    { withoutSensitive: true },
   ).pipe(
     Effect.flatMap((page) =>
       "records" in page

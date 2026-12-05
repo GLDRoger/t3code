@@ -113,6 +113,18 @@ const TaskSummary = Schema.Struct({
   project: Schema.NullOr(Schema.String),
   holder: Schema.optional(Schema.String),
 });
+const TaskPage = Schema.Struct({
+  tasks: Schema.Array(TaskSummary),
+  more: Schema.Boolean,
+  next: Schema.NullOr(Schema.String),
+  material: Schema.String,
+});
+const TaskPaging = "A page at a time: pass next back as cursor.";
+const TaskCursor = Schema.optional(
+  Schema.String.check(Schema.isMaxLength(200)).annotate({
+    description: "The next value of the page before, for the page after it.",
+  }),
+);
 const TaskDetail = Schema.Struct({
   ...TaskSummary.fields,
   brief: Schema.String,
@@ -353,24 +365,14 @@ export const TasksKeyToolkit = Toolkit.make(
     .annotate(Tool.OpenWorld, false),
   Tool.make("list_tasks", {
     ...shared,
-    description:
-      "List the tasks the person this key belongs to can see in Avalon Flow, everyone's, soonest due first: by holder (a name from list_people), project key, or state (open, doing, waiting or done; all but done when left out). Each row gives the task's key, and its holder when that is not the person. A page at a time: pass next back as cursor.",
+    description: `List the tasks the person this key belongs to can see in Avalon Flow, everyone's, soonest due first: by holder (a name from list_people), project key, or state (open, doing, waiting or done; all but done when left out). Each row gives the task's key, its project key when filed on a project, and its holder when that is not the person. ${TaskPaging}`,
     parameters: Schema.Struct({
       holder: Schema.optional(PersonName.annotate({ description: "Only tasks this one holds." })),
       project: Schema.optional(ProjectKey),
       state: Schema.optional(Schema.Literals(["open", "doing", "waiting", "done"])),
-      cursor: Schema.optional(
-        Schema.String.check(Schema.isMaxLength(200)).annotate({
-          description: "The next value of the page before, for the page after it.",
-        }),
-      ),
+      cursor: TaskCursor,
     }),
-    success: Schema.Struct({
-      tasks: Schema.Array(TaskSummary),
-      more: Schema.Boolean,
-      next: Schema.NullOr(Schema.String),
-      material: Schema.String,
-    }),
+    success: TaskPage,
   })
     .annotate(Tool.Readonly, true)
     .annotate(Tool.Destructive, false)
@@ -843,13 +845,9 @@ export const TasksKeyToolkit = Toolkit.make(
     .annotate(Tool.OpenWorld, false),
   Tool.make("list_my_tasks", {
     ...shared,
-    description:
-      "List the open Avalon Flow tasks the person this key belongs to holds or is on, soonest due first: key, title, state, due date, project, and holder when someone else holds it. For everyone's tasks, or by holder, project or state: list_tasks.",
-    success: Schema.Struct({
-      tasks: Schema.Array(TaskSummary),
-      more: Schema.Boolean,
-      material: Schema.String,
-    }),
+    description: `List the open Avalon Flow tasks the person this key belongs to holds or is on, soonest due first: key, title, state, due date, project key, and holder when someone else holds it. ${TaskPaging} For everyone's tasks, or by holder, project or state: list_tasks.`,
+    parameters: Schema.Struct({ cursor: TaskCursor }),
+    success: TaskPage,
   })
     .annotate(Tool.Readonly, true)
     .annotate(Tool.Destructive, false)
@@ -858,7 +856,7 @@ export const TasksKeyToolkit = Toolkit.make(
   Tool.make("get_task", {
     ...shared,
     description:
-      "Read one task the person this key belongs to can see in Avalon Flow, by its key: title, brief, state, due date, project, holder and the newest comments. One they can't see is not found.",
+      "Read one task the person this key belongs to can see in Avalon Flow, by its key: title, brief, state, due date, project key, holder and the newest comments. One they can't see is not found.",
     parameters: Schema.Struct({ key: TaskKey }),
     success: TaskDetail,
   })
@@ -1454,7 +1452,9 @@ const handlers = McpToolAccess.toLayer(TasksKeyToolkit, {
       ),
     ),
   ),
-  list_my_tasks: McpToolAccess.reads(Effect.fn("KinTasksKeyTools.list")(() => asHolder(listMine))),
+  list_my_tasks: McpToolAccess.reads(
+    Effect.fn("KinTasksKeyTools.list")((input) => asHolder((holder) => listMine(holder, input))),
+  ),
   get_task: McpToolAccess.reads(
     Effect.fn("KinTasksKeyTools.get")((input) => asHolder((holder) => getMine(holder, input.key))),
   ),

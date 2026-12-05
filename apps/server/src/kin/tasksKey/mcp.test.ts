@@ -1,6 +1,6 @@
 import * as KinShell from "../shell/KinShell.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
-import { assert, it } from "@effect/vitest";
+import { assert, expect, it } from "@effect/vitest";
 import { Tool } from "effect/ai";
 import {
   AuthKinTasksScope,
@@ -40,6 +40,7 @@ import { taskNewsBanner } from "../work/assignNotices.ts";
 import { setBudget } from "../work/budgets.ts";
 import * as Docs from "../work/docs.ts";
 import * as Goals from "../work/goals.ts";
+import * as Clients from "../work/ownerClients.ts";
 import * as OwnerDocs from "../work/ownerDocs.ts";
 import * as MoneyAnswers from "../work/ownerMoneyAnswers.ts";
 import * as Work from "../work/ownerWork.ts";
@@ -150,10 +151,9 @@ const reachEndpoint = Effect.gen(function* () {
     const opened = yield* call({ token, method: "initialize", params: initialize });
     assert.strictEqual(opened.status, 200);
     const session = opened.headers["mcp-session-id"];
+    if (session === undefined) return yield* Effect.die("MCP initialize returned no session id");
     return Effect.fnUntraced(function* (method: string, params: unknown) {
-      return yield* text(
-        yield* call({ token, method, params, ...(session === undefined ? {} : { session }) }),
-      );
+      return yield* text(yield* call({ token, method, params, session }));
     });
   });
 });
@@ -750,8 +750,8 @@ const agentWork = Effect.gen(function* () {
   yield* sql`INSERT INTO kin_leads (agent_id, org_id, name, level_since, models_json, worker_projects_json, owner_chat_id)
     VALUES (${agentId}, ${orgId}, 'Finance', 0, '{}', '[]', 'finance-chat')`;
   const connect = yield* reachEndpoint;
-  const connectKey = Effect.fnUntraced(function* (reach: "tasks" | "everything") {
-    const { secret } = yield* TasksKeys.issue(rhea.app, { orgId, reach });
+  const connectKey = Effect.fnUntraced(function* (reach: "tasks" | "everything", app = rhea.app) {
+    const { secret } = yield* TasksKeys.issue(app, { orgId, reach });
     const request = yield* connect(secret);
     return (name: string, args: object) =>
       request("tools/call", { name, arguments: args }).pipe(Effect.map(toolResult));
@@ -773,11 +773,461 @@ const agentWork = Effect.gen(function* () {
     writer,
     make,
     wakeReasons,
+    connectKey,
+    ownerApp: rhea.app,
+    memberApp: zoya.app,
     zoya: { _tag: "person", personId: zoya.personId } as const,
     tasks: yield* connectKey("tasks"),
     wide: yield* connectKey("everything"),
   };
 });
+
+const taskPage = Schema.decodeUnknownSync(
+  Schema.Struct({
+    tasks: Schema.Array(Schema.Struct({ key: KinRecordKey })),
+    more: Schema.Boolean,
+    next: Schema.NullOr(Schema.String),
+  }),
+);
+const taskKeyOf = Schema.decodeUnknownEffect(Schema.Struct({ key: KinRecordKey }));
+const keysOf = (page: { readonly tasks: ReadonlyArray<{ readonly key: KinRecordKey }> }) =>
+  page.tasks.map((row) => row.key);
+
+it.effect("open coding agent sessions see tasks given since they connected", () =>
+  Effect.gen(function* () {
+    const { orgId, records, make, writer, agent, owner, zoya, memberApp, connectKey } =
+      yield* agentWork;
+    const reader = [{ ...zoya, orgId }];
+    const from = [{ ...owner, orgId }];
+    const narrow = yield* connectKey("tasks", memberApp);
+    const wide = yield* connectKey("everything", memberApp);
+    const mine = { orgId, owner: zoya, open: true } as const;
+    const page = Effect.fnUntraced(function* (
+      read: typeof narrow,
+      name: string,
+      args: object = {},
+    ) {
+      const result = yield* read(name, args);
+      assert.isNotTrue(result.isError);
+      return taskPage(result.structuredContent);
+    });
+
+    assert.deepStrictEqual(keysOf(yield* page(wide, "list_my_tasks")), []);
+    assert.deepStrictEqual(keysOf(yield* page(narrow, "list_my_tasks")), []);
+    const project = yield* make("Invented rehearsal", { list: "projects" });
+    const projectRead = { orgId, project: project.key, open: true };
+    const unshared = yield* make("Invented rehearsal schedule", { projectId: project.recordId });
+    const moved = yield* make("Invented music");
+    const helper = yield* make("Invented invitations", {
+      fields: { alsoOn: [`person:${zoya.personId}`] },
+    });
+    const created = yield* Work.create(from, {
+      orgId,
+      clientRequestId: "invented-check-sound",
+      title: "Invented sound check",
+      owner: zoya,
+    });
+    yield* Work.assign(from, { orgId, key: moved.key, to: zoya });
+    const { row: agentTask } = yield* records.create(
+      orgId,
+      { actor: agent, via: "lead" },
+      {
+        originKey: "invented-check-lights",
+        title: "Invented lights",
+        owner: zoya,
+        state: "waiting",
+        waitingOn: owner,
+      },
+    );
+    assert.strictEqual(agentTask.assignedByAgent, agent.agentId);
+    const privateTask = yield* make("Invented private rehearsal", {
+      owner: zoya,
+      sensitive: true,
+    });
+    const screen = (yield* Work.list(reader, mine)).records.map((row) => row.key);
+    const fresh = [moved.key, helper.key, created.key, agentTask.key];
+    assert.sameMembers(screen, [...fresh, privateTask.key]);
+    for (const read of [narrow, wide]) {
+      assert.sameMembers(keysOf(yield* page(read, "list_my_tasks")), [...fresh, privateTask.key]);
+      assert.sameMembers(keysOf(yield* page(read, "list_tasks")), [...fresh, privateTask.key]);
+      assert.sameMembers(keysOf(yield* page(read, "list_tasks", { holder: "me" })), [
+        moved.key,
+        created.key,
+        agentTask.key,
+        privateTask.key,
+      ]);
+      for (const key of [...fresh, privateTask.key])
+        hasResult(yield* read("get_task", { key }), { key });
+      assert.deepStrictEqual(keysOf(yield* page(read, "list_tasks", { project: project.key })), []);
+      assert.isTrue((yield* read("get_task", { key: unshared.key })).isError);
+    }
+
+    yield* records.update(orgId, writer, project.key, {
+      fields: { members: [`person:${zoya.personId}`] },
+    });
+    assert.deepStrictEqual(
+      (yield* Work.list(reader, projectRead)).records.map((row) => row.key),
+      [unshared.key],
+    );
+    for (const read of [narrow, wide]) {
+      assert.deepStrictEqual(keysOf(yield* page(read, "list_tasks", { project: project.key })), [
+        unshared.key,
+      ]);
+      hasResult(yield* read("get_task", { key: unshared.key }), { key: unshared.key });
+    }
+
+    const waiting = yield* wide("list_waiting", {});
+    assert.isNotTrue(waiting.isError);
+    assert.notInclude(JSON.stringify(waiting.structuredContent), JSON.stringify(created.key));
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each(["private project", "private client", "helper"])(
+  "the coding agent can read a participant task on a %s fixture",
+  (kind) =>
+    Effect.gen(function* () {
+      const { orgId, make, zoya, memberApp, connectKey } = yield* agentWork;
+      const client = yield* make("Invented quiet client", { list: "clients", sensitive: true });
+      const project = yield* make("Invented quiet project", {
+        list: "projects",
+        ...(kind === "private client" ? { partyId: client.recordId } : { sensitive: true }),
+      });
+      const task = yield* make("Invented setup", {
+        projectId: project.recordId,
+        ...(kind === "helper"
+          ? { fields: { alsoOn: [`person:${zoya.personId}`] } }
+          : { owner: zoya }),
+      });
+      const screen = yield* Work.get([{ ...zoya, orgId }], { orgId, key: task.key });
+      assert.strictEqual(screen.key, task.key);
+
+      for (const reach of ["everything", "tasks"] as const) {
+        const read = yield* connectKey(reach, memberApp);
+        const mine = yield* read("list_my_tasks", {});
+        const all = yield* read("list_tasks", {});
+        const held = yield* read("list_tasks", { holder: "me" });
+        assert.deepStrictEqual(
+          {
+            mine: keysOf(taskPage(mine.structuredContent)),
+            all: keysOf(taskPage(all.structuredContent)),
+            held: keysOf(taskPage(held.structuredContent)),
+          },
+          { mine: [task.key], all: [task.key], held: kind === "helper" ? [] : [task.key] },
+        );
+        hasResult(yield* read("get_task", { key: task.key }), {
+          key: task.key,
+          project: project.key,
+        });
+      }
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect("task keys follow Work visibility and writes, not the project's directory access", () =>
+  Effect.gen(function* () {
+    const { orgId, make, writer, owner, ownerApp, agent, zoya, memberApp, connectKey, wide } =
+      yield* agentWork;
+    const reader = [{ ...zoya, orgId }];
+    const lead = [{ ...owner, orgId }];
+    const project = yield* make("Invented quiet venue", { list: "projects", sensitive: true });
+    const publicProject = yield* make("Invented public venue", { list: "projects" });
+    const task = yield* make("Invented private task", {
+      owner: zoya,
+      projectId: project.recordId,
+      notes: "Invented brief",
+      steps: [{ title: "Count the seats", done: false }],
+    });
+    const people = yield* People.KinPeople;
+    yield* people.setAccess(ownerApp, { orgId, personId: zoya.personId, access: "co_owner" });
+    yield* Work.update(reader, { orgId, key: task.key, sensitive: true });
+    yield* people.setAccess(ownerApp, { orgId, personId: zoya.personId, access: "member" });
+    const hidden = yield* make("Invented other private task", {
+      owner: agent,
+      projectId: project.recordId,
+      sensitive: true,
+    });
+    const visible = yield* make("Invented visible team task", {
+      projectId: project.recordId,
+      team: true,
+    });
+    const outside = yield* make("Invented work on public project", {
+      owner: zoya,
+      projectId: publicProject.recordId,
+      sensitive: true,
+    });
+    const { row: doc } = yield* Docs.create(
+      orgId,
+      writer,
+      {},
+      {
+        title: "Invented confidential doc",
+        body: "Invented confidential text.",
+        owner,
+        summary: "Made",
+        originKey: "invented-confidential-doc",
+        projectId: project.recordId,
+      },
+    );
+    assert.isTrue(
+      (yield* Work.get(reader, { orgId, key: hidden.key }).pipe(Effect.result))._tag === "Failure",
+    );
+    const screen = yield* Work.list(reader, { orgId, open: true });
+    assert.sameMembers(
+      screen.records.map((row) => row.key),
+      [task.key, visible.key, outside.key],
+    );
+    for (const reach of ["everything", "tasks"] as const) {
+      const read = yield* connectKey(reach, memberApp);
+      assert.sameMembers(keysOf(taskPage((yield* read("list_tasks", {})).structuredContent)), [
+        task.key,
+        visible.key,
+        outside.key,
+      ]);
+      assert.sameMembers(keysOf(taskPage((yield* read("list_my_tasks", {})).structuredContent)), [
+        task.key,
+        outside.key,
+      ]);
+      hasResult(yield* read("get_task", { key: task.key }), {
+        key: task.key,
+        brief: "Invented brief",
+        project: project.key,
+      });
+      for (const key of [hidden.key, "W-999"]) {
+        const denied = yield* read("get_task", { key });
+        refusedLike(denied, `No entry ${key} in Work.`);
+        assert.deepInclude(denied.structuredContent, { reason: "not_found" });
+      }
+      refusedLike(
+        yield* read("set_task_state", { key: hidden.key, state: "doing" }),
+        `No entry ${hidden.key} in Work.`,
+      );
+      hasResult(
+        yield* read("comment_on_task", { key: task.key, text: `Invented update, ${reach}` }),
+        {
+          key: task.key,
+          posted: true,
+        },
+      );
+      const done = reach === "tasks";
+      const state = done ? "doing" : "open";
+      hasResult(yield* read("set_task_state", { key: task.key, state }), { key: task.key, state });
+      hasResult(
+        yield* read("tick_task_step", { key: task.key, index: 0, title: "Count the seats", done }),
+        {
+          checklist: [{ title: "Count the seats", done }],
+        },
+      );
+    }
+    assert.sameMembers(
+      keysOf(taskPage((yield* wide("list_tasks", { project: project.key })).structuredContent)),
+      [task.key, hidden.key, visible.key],
+    );
+    const moved = yield* wide("create_task", {
+      title: "Invented new setup",
+      project: project.key,
+      holder: "Zoya",
+    });
+    assert.isNotTrue(moved.isError);
+    const { key } = yield* taskKeyOf(moved.structuredContent);
+    hasResult(moved, { project: project.key });
+    hasResult(yield* wide("update_task", { key, project: publicProject.key }), {
+      project: publicProject.key,
+    });
+    assert.strictEqual((yield* Work.get(lead, { orgId, key })).project?.key, publicProject.key);
+    hasResult(yield* wide("hand_over_tasks", { from: "Zoya", to: "me" }), {
+      keys: [task.key, outside.key, key],
+      kept: 0,
+    });
+    assert.deepStrictEqual((yield* Work.get(lead, { orgId, key: task.key })).owner, owner);
+    refusedLike(yield* wide("open_project", { key: project.key }), "Not found.");
+    refusedLike(yield* wide("read_doc", { key: doc.key }), "Not found.");
+    const opened = yield* wide("open_project", { key: publicProject.key });
+    assert.isNotTrue(opened.isError);
+    assert.notInclude(JSON.stringify(opened.structuredContent), JSON.stringify(outside.key));
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each(["obligation", "issue", "dropped task"] as const)(
+  "task-key tools leave a visible %s alone",
+  (kind) =>
+    Effect.gen(function* () {
+      const { orgId, make, records, sql, owner, zoya, memberApp, connectKey } = yield* agentWork;
+      const reader = [{ ...zoya, orgId }];
+      const author = [{ ...owner, orgId }];
+      const calls = [
+        ["get_task", {}],
+        ["set_task_state", { state: "doing" }],
+        ["comment_on_task", { text: "Invented progress" }],
+        ["tick_task_step", { index: 0, title: "Count chairs", done: true }],
+        ["update_task", { title: "Invented new title" }],
+        ["hand_task_back", { note: "Invented return" }],
+        ["nudge_task", {}],
+      ] as const;
+      for (const reach of ["tasks", "everything"] as const) {
+        const call = yield* connectKey(reach, memberApp);
+        for (const [name, args] of calls) {
+          const { key, recordId } = yield* make(`Invented ${kind} for ${reach}/${name}`, {
+            category: kind === "dropped task" ? "task" : kind,
+            owner: zoya,
+            steps: [{ title: "Count chairs", done: false }],
+          });
+          if (kind === "dropped task") yield* Work.update(author, { orgId, key, state: "dropped" });
+          else assert.strictEqual((yield* Work.get(reader, { orgId, key })).key, key);
+
+          const comments = sql`SELECT seq, body FROM kin_record_comments
+            WHERE org_id = ${orgId} AND record_id = ${recordId} ORDER BY seq`;
+          const before = { row: yield* records.get(orgId, key), comments: yield* comments };
+          const result = yield* call(name, { key, ...args });
+          const label = `${reach}/${name} on ${kind}`;
+          expect
+            .soft({ isError: result.isError, detail: result.structuredContent }, label)
+            .toMatchObject({ isError: true, detail: { reason: "not_found" } });
+          expect
+            .soft({ row: yield* records.get(orgId, key), comments: yield* comments }, label)
+            .toEqual(before);
+        }
+      }
+    }).pipe(Effect.provide(layer)),
+);
+
+const referenceDenial = Schema.decodeUnknownEffect(
+  Schema.Struct({ reason: Schema.String, message: Schema.String }),
+);
+
+it.effect.each(["unrelated project", "project they lead", "client"] as const)(
+  "task-key filing treats a hidden %s like a missing reference",
+  (kind) =>
+    Effect.gen(function* () {
+      const { orgId, make, records, sql, zoya, memberApp, connectKey } = yield* agentWork;
+      const reader = [{ ...zoya, orgId }];
+      const client = kind === "client";
+      const target = yield* make(`Invented private ${kind}`, {
+        list: client ? "clients" : "projects",
+        sensitive: true,
+        ...(kind === "project they lead" ? { owner: zoya } : {}),
+      });
+      const ref = { orgId, key: target.key };
+      const denied = client
+        ? yield* Clients.party(reader, ref).pipe(Effect.flip)
+        : yield* Clients.project(reader, ref).pipe(Effect.flip);
+      assert.strictEqual(denied.reason, "not_found");
+
+      const count = sql<{ total: number }>`SELECT count(*) AS total FROM kin_records
+        WHERE org_id = ${orgId} AND register_id = 'work'`;
+      const field = client ? "client" : "project";
+      const unknown = client ? "C-999" : "P-999";
+      const visibleProject = yield* make("Invented project to move from", {
+        list: "projects",
+        owner: zoya,
+      });
+      for (const reach of ["tasks", "everything"] as const) {
+        const call = yield* connectKey(reach, memberApp);
+        const original = yield* make(`Invented ${reach} task to move`, {
+          owner: zoya,
+          projectId: visibleProject.recordId,
+        });
+        assert.strictEqual(
+          (yield* Work.get(reader, { orgId, key: original.key })).key,
+          original.key,
+        );
+        for (const [name, args] of [
+          ["create_task", { title: `Invented ${reach} task to file` }],
+          ["update_task", { key: original.key }],
+        ] as const) {
+          const before = yield* records.get(orgId, original.key);
+          const total = yield* count;
+          const absent = yield* call(name, { ...args, [field]: unknown });
+          refusedLike(absent, `No ${field} ${unknown} in Work.`);
+          const missing = yield* referenceDenial(absent.structuredContent);
+          assert.strictEqual(missing.reason, "not_found");
+
+          const hidden = yield* call(name, { ...args, [field]: target.key });
+          expect
+            .soft(
+              { isError: hidden.isError, detail: hidden.structuredContent },
+              `${reach}/${name} under hidden ${kind}`,
+            )
+            .toMatchObject({
+              isError: true,
+              detail: { ...missing, message: missing.message.replace(unknown, target.key) },
+            });
+          expect.soft(yield* count, `${reach}/${name} task count`).toEqual(total);
+          expect
+            .soft(yield* records.get(orgId, original.key), `${reach}/${name} original task`)
+            .toEqual(before);
+        }
+      }
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect("a member's task key can file on a project they can open under a private client", () =>
+  Effect.gen(function* () {
+    const { orgId, make, records, zoya, memberApp, connectKey } = yield* agentWork;
+    const reader = [{ ...zoya, orgId }];
+    const client = yield* make("Invented private client", { list: "clients", sensitive: true });
+    const project = yield* make("Invented private client project", {
+      list: "projects",
+      owner: zoya,
+      partyId: client.recordId,
+    });
+    assert.strictEqual(
+      (yield* Clients.project(reader, { orgId, key: project.key })).project.key,
+      project.key,
+    );
+    for (const reach of ["tasks", "everything"] as const) {
+      const call = yield* connectKey(reach, memberApp);
+      const filed = yield* call("create_task", {
+        title: `Invented ${reach} task on a private client's project`,
+        project: project.key,
+      });
+      hasResult(filed, { project: project.key });
+      const { key } = yield* taskKeyOf(filed.structuredContent);
+      assert.strictEqual((yield* records.get(orgId, key))?.projectId, project.recordId);
+    }
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("both task lists continue past a full first page to a new assignment", () =>
+  Effect.gen(function* () {
+    const { orgId, make, owner, zoya, memberApp, connectKey } = yield* agentWork;
+    const reader = [{ ...zoya, orgId }];
+    const from = [{ ...owner, orgId }];
+    const read = yield* connectKey("everything", memberApp);
+    for (let i = 0; i < 100; i++) {
+      yield* make(`Invented scheduled job ${i}`, {
+        owner: zoya,
+        dueAt: Date.parse("2026-12-01T10:00:00Z"),
+      });
+    }
+    const first = taskPage((yield* read("list_my_tasks", {})).structuredContent);
+    assert.lengthOf(first.tasks, 100);
+    assert.isFalse(first.more);
+    const fresh = yield* Work.create(from, {
+      orgId,
+      clientRequestId: "invented-fill-vase",
+      title: "Invented fill vase",
+      owner: zoya,
+    });
+    const screen = yield* Work.list(reader, { orgId, open: true, byMove: true });
+    assert.include(
+      screen.records.map((row) => row.key),
+      fresh.key,
+    );
+    hasResult(yield* read("get_task", { key: fresh.key }), { key: fresh.key });
+    for (const [tool, args] of [
+      ["list_tasks", { holder: "me" }],
+      ["list_my_tasks", {}],
+    ] as const) {
+      const after = taskPage((yield* read(tool, args)).structuredContent);
+      assert.deepStrictEqual(keysOf(after), keysOf(first));
+      assert.isTrue(after.more);
+      assert.isString(after.next);
+      const next = taskPage((yield* read(tool, { ...args, cursor: after.next })).structuredContent);
+      assert.deepStrictEqual(keysOf(next), [fresh.key]);
+      assert.isNull(next.next);
+      assert.isFalse(next.more);
+    }
+  }).pipe(Effect.provide(layer)),
+);
 
 const agentTaskRefusal =
   "A tasks key can't give work to an agent. Use a key for everything, or do this in Avalon Flow.";
@@ -954,7 +1404,7 @@ it.effect(
         });
       const held = yield* task("Invented hallway");
       const appHeld = yield* task("Invented app hallway");
-      const privateTask = yield* task("Invented private job", { sensitive: true });
+      const closedTask = yield* task("Invented closed job", { state: "done" });
       const tick = { key: held.key, index: 0, title: "Book the room", done: true };
       const denied = yield* Work.tickStep(arjun.app, { orgId, ...tick }).pipe(Effect.flip);
       refusedLike(yield* arjun.use("tick_task_step", tick), denied.message);
@@ -985,11 +1435,9 @@ it.effect(
         ["hand_task_back", back],
         ["nudge_task", { key: held.key }],
       ] as const) {
-        for (const wrong of [project.key, privateTask.key]) {
-          const response = yield* rhea.use(name, { ...args, key: wrong });
-          assert.isTrue(response.isError);
-          assert.deepInclude(response.structuredContent, { reason: "not_found" });
-        }
+        const response = yield* rhea.use(name, { ...args, key: project.key });
+        assert.isTrue(response.isError);
+        assert.deepInclude(response.structuredContent, { reason: "not_found" });
       }
       const nudgeDenied = yield* Work.nudge(zoya.app, { orgId, key: held.key }).pipe(Effect.flip);
       refusedLike(yield* zoya.use("nudge_task", { key: held.key }), nudgeDenied.message);
@@ -1015,11 +1463,11 @@ it.effect(
       const deniedMove = yield* Work.handOver(arjun.app, { orgId, from, to }).pipe(Effect.flip);
       refusedLike(yield* arjun.use("hand_over_tasks", move), deniedMove.message);
       const byHand = yield* Work.handOver(meera.app, { orgId, from, to, dryRun: true });
-      const moved = byHand.keys.filter((key) => key !== privateTask.key);
+      const moved = byHand.keys;
       hasResult(yield* meera.use("hand_over_tasks", move), { keys: moved, kept: 0 });
       hasResult(yield* meera.use("hand_over_tasks", move), { keys: [], kept: 0 });
       assert.strictEqual((yield* records.get(orgId, held.key))?.ownerId, to.personId);
-      assert.strictEqual((yield* records.get(orgId, privateTask.key))?.ownerId, from.personId);
+      assert.strictEqual((yield* records.get(orgId, closedTask.key))?.ownerId, from.personId);
       yield* authored(appHeld, meera.sessionId);
 
       hasResult(yield* arjun.use("hand_over_tasks", { from: "me", to: "Zoya Sheikh" }), {

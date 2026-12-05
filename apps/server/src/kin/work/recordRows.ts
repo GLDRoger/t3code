@@ -271,8 +271,8 @@ const chosenLabel = (sql: SqlClient.SqlClient, alias: string) =>
       AND json_extract(g.definition_json, '$.sensitive') = 1)))`;
 
 /**
- * What a coding-agent key never carries, whoever holds it: a label a person chose for `r`, or for
- * the entry it was made from, or any label on its client, project or project's client (or theirs).
+ * For key tools with a separate privacy filter: a label a person chose for `r` or its source,
+ * or any label on its client, project or project's client (or theirs).
  * A list's own default label is no person's choice; Money's permission gates those lists.
  */
 export const keyWithheld = (sql: SqlClient.SqlClient) =>
