@@ -96,12 +96,15 @@ it.effect("keeps branch and model steps ordered when a model is skipped", () =>
 
     assert.deepStrictEqual(
       checks.steps.map(({ name }) => name),
-      ["kin branch", "kin model money"],
+      ["PR reminders", "kin branch", "kin model money"],
     );
-    assert.deepStrictEqual(yield* checks.steps[1]!.run, {
-      ok: true,
-      output: "exec node scripts/kin-model.ts money --if-java",
-    });
+    assert.deepStrictEqual(
+      yield* checks.steps.find(({ name }) => name === "kin model money")!.run,
+      {
+        ok: true,
+        output: "exec node scripts/kin-model.ts money --if-java",
+      },
+    );
     assert.isFalse(checks.cacheable);
     assert.include(checks.notes[0], "checkin: NOT RUN");
     assert.include(checks.notes[1], "reply: covered code changed");

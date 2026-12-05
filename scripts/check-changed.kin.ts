@@ -4,7 +4,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
-import { MIGRATIONS, kinBranchChecks } from "./kin-branch-checks.ts";
+import { MIGRATIONS, kinBranchChecks, kinTrunk } from "./kin-branch-checks.ts";
 import { modelsFor, modelsToReconfirm, splitSkippedModels } from "./kin-model.ts";
 import type { Step } from "./check-changed.ts";
 
@@ -49,6 +49,12 @@ export const kinTests = (files: ReadonlyArray<string>, code: RegExp, test: RegEx
   if (files.some((file) => /^evals\/mcp-tool-use\/[^/]+\.(ts|txt)$/.test(file) && !test.test(file)))
     tests.push("evals/mcp-tool-use/changed/surface.test.ts");
   if (files.includes("scripts/kin-model.ts")) tests.push("scripts/check-changed.kin.test.ts");
+  if (
+    files.some(
+      (file) => file === "scripts/kin-t3-footprint.json" || file === "scripts/kin-pr-reminders.mjs",
+    )
+  )
+    tests.push("scripts/kin-pr-reminders.test.mjs");
   return tests;
 };
 
@@ -75,6 +81,23 @@ export const kinChangedChecks = Effect.fn("checkChanged.kinChecks")(function* (
       ]
     : [];
 
+  const reminders =
+    kinBranch.length === 0
+      ? []
+      : [
+          {
+            name: "PR reminders",
+            run: kinTrunk(root, ref).pipe(
+              Effect.flatMap(
+                ({ ref }) =>
+                  command("PR reminders", ["exec", "node", "scripts/kin-pr-reminders.mjs", ref])
+                    .run,
+              ),
+              Effect.catch((message) => Effect.succeed({ ok: false, output: String(message) })),
+            ),
+          },
+        ];
+
   // Kin's TLA+ models, each only when a file it stands for changed; skipped without Java.
   // CHECK_CHANGED_SKIP_MODELS names models a local run leaves to the end of a stack; CI never sets it.
   const { run: modelsToRun, skipped } = splitSkippedModels(
@@ -96,7 +119,7 @@ export const kinChangedChecks = Effect.fn("checkChanged.kinChecks")(function* (
       `  kin model ${reconfirm.join(", ")}: covered code changed, the model didn't; re-confirm it against the change (verification/kin/<name>/README.md)`,
     );
   return {
-    steps: [...kinBranch, ...kinModels],
+    steps: [...reminders, ...kinBranch, ...kinModels],
     notes,
     cacheable: skipped.length === 0,
   };
