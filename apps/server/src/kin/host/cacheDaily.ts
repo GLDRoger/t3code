@@ -17,6 +17,7 @@ import type { SqlError } from "effect/sql/SqlError";
 import { ServerConfig } from "../../config.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as UsageService from "../../usage/UsageService.ts";
+import { HOUR_MS } from "../durations.ts";
 import { dayIn } from "../work/money.ts";
 import { ownerZone, startOfDay } from "../work/recordRows.ts";
 
@@ -97,8 +98,7 @@ const ledgerMetrics = `CASE WHEN json_array_length(u.value, '$.turnTokenUsage.mo
     - COALESCE(json_extract(u.value, '$.turnTokenUsage.cacheCreationTokens'), 0)) AS input,
   COALESCE(json_extract(u.value, '$.turnTokenUsage.cachedInputTokens'), 0) AS cached,
   COALESCE(json_extract(u.value, '$.turnTokenUsage.cacheCreationTokens'), 0) AS written,
-  -- The cache lifetime Claude's adapter saw written; Avalon Flow's owner seat asks for an hour.
-  CASE WHEN json_extract(u.value, '$.tokenUsage.promptCacheTtlMs') >= 3600000
+  CASE WHEN json_extract(u.value, '$.tokenUsage.promptCacheTtlMs') >= ${HOUR_MS}
     THEN COALESCE(json_extract(u.value, '$.turnTokenUsage.cacheCreationTokens'), 0)
     ELSE 0 END AS written1h,
   COALESCE(json_extract(u.value, '$.turnTokenUsage.outputTokens'), 0) AS output`;
