@@ -443,6 +443,26 @@ describe("kin-brand", () => {
     }).pipe(Effect.provide(TestLayer)),
   );
 
+  it.effect("the full brand used by desktop makes its bundled server's statistics opt-in", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const checkout = yield* path.fromFileUrl(new URL("..", import.meta.url));
+      const rules = yield* parseBrandRules(
+        yield* fs.readFileString(path.join(checkout, "branding/rules.yaml")),
+      );
+      const file = "apps/server/src/telemetry/AnalyticsService.ts";
+      const source = yield* fs.readFileString(path.join(checkout, file));
+      const { output, problems } = applyGuards(file, brandSource(rules, file, source).output);
+      assert.deepStrictEqual(problems, []);
+      assert.include(
+        output,
+        "const enabledByDefault = !isCiEnvironment(hostEnvironment) && false;",
+      );
+      assert.lengthOf([...output.matchAll(/Config\.withDefault\(""\)/g)], 2);
+    }).pipe(Effect.provide(TestLayer)),
+  );
+
   it.live("brands web and host together without changing host identities", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -468,6 +488,7 @@ describe("kin-brand", () => {
           "apps/server/src/persistence/DatabaseMaintenance.ts",
           "apps/server/src/serverOwnership.ts",
           "apps/server/src/startupAccess.ts",
+          "apps/server/src/telemetry/AnalyticsService.ts",
           "apps/web/src/browser/ServerBrowserSurface.tsx",
           "apps/web/src/components/HostedEmptyState.tsx",
           "apps/web/src/components/InstallT3Commands.tsx",
@@ -543,6 +564,12 @@ describe("kin-brand", () => {
       );
       const assertBranded = Effect.fn("assertBranded")(function* () {
         const read = (file: string) => fs.readFileString(path.join(repo, file));
+        const analytics = yield* read("apps/server/src/telemetry/AnalyticsService.ts");
+        assert.include(
+          analytics,
+          "const enabledByDefault = !isCiEnvironment(hostEnvironment) && false;",
+        );
+        assert.lengthOf([...analytics.matchAll(/Config\.withDefault\(""\)/g)], 2);
         const reachability = yield* read("apps/server/src/cloud/ConnectReachability.ts");
         assert.include(reachability, "yield* changedConnectReachabilityLog(result)");
         assert.notInclude(reachability, "run `t3 connect`");
