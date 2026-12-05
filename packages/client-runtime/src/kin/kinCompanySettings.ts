@@ -21,7 +21,6 @@ export const KIN_COMPANY_SETTINGS_ROWS = {
     choices,
     description: "Get a message when your agents use this percentage of today’s limit.",
   },
-} as const satisfies Record<
-  KinCompanySettingsKey,
-  { label: string; choices: typeof choices; description: string }
+} as const satisfies Partial<
+  Record<KinCompanySettingsKey, { label: string; choices: typeof choices; description: string }>
 >;

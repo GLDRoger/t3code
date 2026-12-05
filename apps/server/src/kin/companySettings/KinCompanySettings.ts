@@ -1,4 +1,5 @@
 import {
+  KIN_COMPANY_SETTINGS,
   KIN_COMPANY_SETTINGS_DEFAULTS,
   KinChatError,
   KinCompanySettingsValues,
@@ -33,6 +34,9 @@ export class KinCompanySettings extends Context.Service<
   KinCompanySettings,
   {
     readonly get: (orgId: KinOrgId) => Effect.Effect<KinCompanySettingsRead, SqlError>;
+    readonly scheduledRunCap: (
+      person: PersonIdentity,
+    ) => Effect.Effect<number, PersistenceSqlError | SqlError>;
     readonly view: (
       people: ReadonlyArray<PersonIdentity>,
       orgId: KinOrgId,
@@ -85,6 +89,17 @@ const make = Effect.gen(function* () {
 
   return KinCompanySettings.of({
     get,
+    scheduledRunCap: Effect.fn("KinCompanySettings.scheduledRunCap")(function* ({
+      orgId,
+      personId,
+    }: PersonIdentity) {
+      const isOwner = yield* ownerLevel(orgId, personId).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+      );
+      const { values } = yield* get(orgId);
+      const key = isOwner ? "scheduledRunOwnerDailyCap" : "scheduledRunMemberDailyCap";
+      return values[key] ?? KIN_COMPANY_SETTINGS[key].default;
+    }),
     view: Effect.fn("KinCompanySettings.view")(function* (
       people: ReadonlyArray<PersonIdentity>,
       orgId: KinOrgId,
