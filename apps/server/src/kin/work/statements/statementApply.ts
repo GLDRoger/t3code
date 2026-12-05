@@ -820,7 +820,7 @@ export const applyStatement = Effect.fn("KinStatements.apply")(function* (
       } satisfies KinStatementReviewCard;
       if (stored.reviewWidgetId !== null)
         yield* updateCard(input.orgId, stored.reviewWidgetId, next, true);
-      return { card: next, leadResult: result };
+      return { card: next, leadResult: next.result };
     }),
   );
 });
