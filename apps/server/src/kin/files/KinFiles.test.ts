@@ -399,13 +399,12 @@ describe("KinFiles", () => {
       const twin = yield* upload(owner, company, "Notes.txt", "one");
       itemOf(yield* files.trash(orgId, owner, [twin.id]));
       yield* upload(owner, company, "Notes.txt", "two");
-      // Its name stays the one it had; only its name on disk carries its own id beside the other.
-      const named = itemOf(yield* files.restore(orgId, owner, [twin.id]));
-      assert.strictEqual(named.name, "Notes.txt");
       assert.strictEqual(
-        NodeFS.readFileSync(onDisk("Company", `Notes (${twin.id}).txt`), "utf8"),
-        "one",
+        (yield* failure(files.restore(orgId, owner, [twin.id]))).reason,
+        "invalid_state",
       );
+      assert.strictEqual(NodeFS.readFileSync(onDisk("Company", "Notes.txt"), "utf8"), "two");
+      assert.isDefined((yield* files.get(orgId, owner, { id: twin.id })).item.trashed);
     }));
 
   test("no call reaches outside the files root: no .., no absolute path, no link out, no name that folds into another", () =>
@@ -446,22 +445,17 @@ describe("KinFiles", () => {
           "invalid_state",
           name,
         );
-      // People keep the names they give; on disk no two names in a folder fold into one, by
-      // case or by how a letter is composed.
-      for (const name of ["Café", "café", "CAFÉ", "Cafe\u0301"])
+      itemOf(yield* files.makeFolder(orgId, owner, company, "Café"));
+      for (const name of ["café", "CAFÉ", "Cafe\u0301"])
         assert.strictEqual(
-          itemOf(yield* files.makeFolder(orgId, owner, company, name)).name,
-          name.normalize("NFC"),
+          (yield* failure(files.makeFolder(orgId, owner, company, name))).reason,
+          "invalid_state",
         );
       const other = yield* upload(owner, company, "a.txt", "a");
       assert.strictEqual(
-        itemOf(yield* files.rename(orgId, owner, other.id, "BRIEF.txt")).name,
-        "BRIEF.txt",
+        (yield* failure(files.rename(orgId, owner, other.id, "BRIEF.txt"))).reason,
+        "invalid_state",
       );
-      const onDiskNow = NodeFS.readdirSync(onDisk("Company")).map((name) =>
-        name.normalize("NFKC").toLowerCase(),
-      );
-      assert.strictEqual(new Set(onDiskNow).size, onDiskNow.length);
       // A folder on disk that points outside the root is never followed, and the check says so.
       const outside = NodePath.join(stateDir, "elsewhere");
       NodeFS.mkdirSync(outside);

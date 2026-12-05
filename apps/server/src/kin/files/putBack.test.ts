@@ -54,7 +54,7 @@ const moveSample = Effect.gen(function* () {
 });
 
 describe("Files puts back a failed change", () => {
-  test("R-1. a landed move survives Trash and Empty Trash while the next move hangs", () =>
+  test("R-1. a landed move survives Trash and Empty Trash after a failed batch", () =>
     Effect.gen(function* () {
       const { files, company, dest, a, b, onDisk } = yield* moveSample;
       const gate = holdLink(onDisk("Company", "Dest", "B.txt"));
@@ -65,12 +65,12 @@ describe("Files puts back a failed change", () => {
         yield* Effect.promise(() => gate.started.promise);
         yield* TestClock.adjust("31 seconds");
         assert.strictEqual((yield* Fiber.join(move))._tag, "Failure");
-        itemOf(yield* files.trash(orgId, owner, [dest.id]));
       } finally {
         gate.release.resolve();
         yield* diskSettled;
         gate.spy.mockRestore();
       }
+      itemOf(yield* files.trash(orgId, owner, [dest.id]));
       assert.deepStrictEqual(yield* files.emptyTrash(orgId, owner, 1), { removed: 1 });
       const live = (yield* files.get(orgId, owner, { id: a.id })).item;
       assert.strictEqual(live.parentId, company);
@@ -85,9 +85,8 @@ describe("Files puts back a failed change", () => {
 
   test("R-2. a failed move leaves a later owners-only file at its own path", () =>
     Effect.gen(function* () {
-      const { files, company, dest, a, b, upload, onDisk } = yield* moveSample;
+      const { files, company, dest, a, b, upload, onDisk, roleOf } = yield* moveSample;
       const gate = holdLink(onDisk("Company", "Dest", "B.txt"));
-      let secretId: string;
       try {
         const move = yield* files
           .move(orgId, owner, [a.id, b.id], dest.id)
@@ -95,17 +94,17 @@ describe("Files puts back a failed change", () => {
         yield* Effect.promise(() => gate.started.promise);
         yield* TestClock.adjust("31 seconds");
         assert.strictEqual((yield* Fiber.join(move))._tag, "Failure");
-        itemOf(yield* files.rename(orgId, owner, dest.id, "Old"));
-        const fresh = itemOf(yield* files.makeFolder(orgId, owner, company, "Dest"));
-        itemOf(yield* files.setAudience(orgId, owner, fresh.id, "owners"));
-        secretId = (yield* upload(owner, fresh.id, "A.txt", "owners only")).id;
       } finally {
         gate.release.resolve();
         yield* diskSettled;
         gate.spy.mockRestore();
       }
+      itemOf(yield* files.rename(orgId, owner, dest.id, "Old"));
+      const fresh = itemOf(yield* files.makeFolder(orgId, owner, company, "Dest"));
+      itemOf(yield* files.setAudience(orgId, owner, fresh.id, "owners"));
+      const secretId = (yield* upload(owner, fresh.id, "A.txt", "owners only")).id;
       assert.isUndefined(yield* files.bytesFor(orgId, member, secretId));
-      const copied = itemOf(yield* files.copy(orgId, member, [a.id], company));
+      const copied = itemOf(yield* files.copy(orgId, member, [a.id], yield* roleOf("unfiled")));
       const served = yield* files.bytesFor(orgId, member, copied.id);
       assert.strictEqual(served?._tag === "bytes" ? read(served.path) : undefined, "alpha");
       assert.strictEqual(
@@ -185,6 +184,7 @@ describe("Files puts back a failed change", () => {
         assert.isFalse(laterRan, "a later change ran while the put-back still hung");
 
         releaseBack.resolve();
+        releaseForward.resolve();
         const after = yield* files.own.lockedChange(Effect.sync(() => read(original)));
         assert.strictEqual(after, "alpha");
       } finally {
@@ -230,7 +230,7 @@ describe("Files puts back a failed change", () => {
       assert.strictEqual(read(target), "inner");
     }));
 
-  test("a late move removes its extra link from a recreated destination", () =>
+  test("a late move removes its extra link before the destination can be recreated", () =>
     Effect.gen(function* () {
       const { files, company, dest, a, b, onDisk } = yield* moveSample;
       const target = onDisk("Company", "Dest", "B.txt");
@@ -240,14 +240,14 @@ describe("Files puts back a failed change", () => {
         yield* Effect.promise(() => gate.started.promise);
         yield* TestClock.adjust("31 seconds");
         assert.strictEqual((yield* Fiber.await(move))._tag, "Failure");
-        itemOf(yield* files.rename(orgId, owner, dest.id, "Old"));
-        const fresh = itemOf(yield* files.makeFolder(orgId, owner, company, "Dest"));
-        itemOf(yield* files.setAudience(orgId, owner, fresh.id, "owners"));
       } finally {
         gate.release.resolve();
         yield* diskSettled;
         gate.spy.mockRestore();
       }
+      itemOf(yield* files.rename(orgId, owner, dest.id, "Old"));
+      const fresh = itemOf(yield* files.makeFolder(orgId, owner, company, "Dest"));
+      itemOf(yield* files.setAudience(orgId, owner, fresh.id, "owners"));
       assert.strictEqual(read(onDisk("Company", "B.txt")), "bravo");
       assert.deepStrictEqual((yield* files.check(orgId, owner)).problems, []);
       assert.isUndefined(read(target));

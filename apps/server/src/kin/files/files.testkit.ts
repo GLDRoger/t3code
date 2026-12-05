@@ -14,11 +14,13 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import type * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { KinAttachmentStore } from "../chat/KinAttachmentStore.ts";
 import * as KinPersistence from "../persistence/KinPersistence.ts";
 import { makeMigratedSqliteLayer } from "../persistence/migratedSqlite.testkit.ts";
+import { diskSettled } from "./core.ts";
 import { type FilesActor, make } from "./KinFiles.ts";
 
 // Invented company, people and files only; every tree lives in a fresh temp folder.
@@ -102,7 +104,13 @@ export const failure = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.flip(effect).pipe(Effect.map((error) => error as unknown as KinChatError));
 
 export const setup = Effect.gen(function* () {
-  const stateDir = temp();
+  const stateDir = yield* Effect.acquireRelease(Effect.sync(temp), (dir) =>
+    diskSettled.pipe(
+      Effect.andThen(
+        Effect.promise(() => NodeFS.promises.rm(dir, { recursive: true, force: true })),
+      ),
+    ),
+  );
   const attachmentsDir = NodePath.join(stateDir, "attachments");
   const pendingDir = NodePath.join(stateDir, "pending");
   NodeFS.mkdirSync(pendingDir, { recursive: true });
@@ -147,6 +155,6 @@ export const setup = Effect.gen(function* () {
 /** A fresh migrated database per test; call it at the top of a test file. */
 export const filesTest = () => {
   const fresh = KinPersistence.layer.pipe(Layer.provideMerge(makeMigratedSqliteLayer()));
-  return <E>(name: string, body: () => Effect.Effect<void, E, SqlClient.SqlClient>) =>
+  return <E>(name: string, body: () => Effect.Effect<void, E, SqlClient.SqlClient | Scope.Scope>) =>
     it.effect(name, () => body().pipe(Effect.provide(fresh)));
 };

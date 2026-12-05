@@ -3,7 +3,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { readOwnerZone } from "../work/recordRows.ts";
+import { requireOwnerZone } from "../work/recordRows.ts";
 import { mailRuleContentHash } from "./ruleContent.ts";
 
 export const monthlyMailRuleLimit = (
@@ -37,7 +37,7 @@ export const recordMailRuleWake = Effect.fn("KinMailRules.recordWake")(function*
     WHERE org_id = ${orgId} AND rule_id = ${ruleId} AND state = 'on'`;
   if (rule === undefined || mailRuleContentHash(rule.matchJson, rule.what) !== rule.contentHash)
     return { status: "inactive" } as const;
-  const { month, fired, atLimit } = monthlyMailRuleLimit(rule, at, yield* readOwnerZone(orgId));
+  const { month, fired, atLimit } = monthlyMailRuleLimit(rule, at, yield* requireOwnerZone(orgId));
   if (atLimit) return { status: "held", month, fired } as const;
   const updated = yield* sql`UPDATE kin_mail_rules
     SET month = ${month}, fired = ${fired + 1}, last_wake_at = ${at},

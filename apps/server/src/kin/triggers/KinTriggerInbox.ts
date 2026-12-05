@@ -49,10 +49,7 @@ const PendingRequest = Schema.Struct({
   orgId: KinOrgId,
   limit: Schema.Int.check(Schema.isGreaterThan(0)),
   routines: Schema.optional(
-    Schema.Union([
-      Schema.Array(KinRoutine),
-      Schema.Literals(["deferral", "decision_deferral", "scheduled_task", "native_scheduled_task"]),
-    ]),
+    Schema.Union([Schema.Array(KinRoutine), Schema.Literals(["deferral", "scheduled_task"])]),
   ),
   kinds: Schema.optional(Schema.Array(FireKind)),
   after: Schema.optional(KinTriggerFireId),
@@ -85,15 +82,25 @@ export const listPendingHandlerRows = Effect.fn("KinTriggerInbox.listPendingHand
     now: number,
     limit: number,
     after: KinTriggerFireId | undefined,
+    native = false,
   ) =>
     sql<{ payload: string; fireId: KinTriggerFireId; receivedAt: number; attempts: number }>`
       SELECT i.payload_json AS payload, i.fire_id AS "fireId",
         i.received_at AS "receivedAt", i.attempts FROM kin_trigger_inbox i
       WHERE i.org_id = ${orgId} AND i.consumed_at IS NULL
         AND (i.retry_at IS NULL OR i.retry_at <= ${now})
-        AND CASE WHEN json_valid(i.payload_json)
-          THEN COALESCE(json_extract(i.payload_json, '$.payload.subject.type') IN ('deferral', 'scheduled_task'), 1)
-          ELSE 1 END
+        AND CASE WHEN json_valid(i.payload_json) THEN
+          ${
+            native
+              ? sql`json_extract(i.payload_json, '$.payload.subject.type') = 'scheduled_task'
+                AND NOT (${tapFire(sql, sql`i`)})
+                AND (json_extract(i.payload_json, '$.payload.triggerId') LIKE 'native:%'
+                  OR EXISTS (SELECT 1 FROM kin_schedules s
+                    WHERE s.org_id = i.org_id
+                      AND s.schedule_id = json_extract(i.payload_json, '$.payload.subject.itemId')))`
+              : sql`COALESCE(json_extract(i.payload_json, '$.payload.subject.type') IN ('deferral', 'scheduled_task'), 1)`
+          }
+          ELSE ${native ? 0 : 1} END
         AND NOT ${retirementHeld(sql, sql`i`)}
         ${
           after === undefined
@@ -118,12 +125,7 @@ export class KinTriggerInbox extends Context.Service<
     readonly listPending: (
       orgId: KinOrgId,
       limit?: number,
-      subjects?:
-        | ReadonlyArray<KinRoutine>
-        | "deferral"
-        | "decision_deferral"
-        | "scheduled_task"
-        | "native_scheduled_task",
+      subjects?: ReadonlyArray<KinRoutine> | "deferral" | "scheduled_task",
       kinds?: ReadonlyArray<FireKind>,
       after?: KinTriggerFireId,
     ) => Effect.Effect<ReadonlyArray<KinTriggerFired>, InboxError>;
@@ -156,21 +158,9 @@ const make = Effect.gen(function* () {
         ${
           routines === undefined
             ? sql``
-            : routines === "decision_deferral"
-              ? sql`AND json_extract(payload_json, '$.payload.subject.type') = 'deferral'
-                AND NOT EXISTS (SELECT 1 FROM kin_deferral_runs d
-                  WHERE d.org_id = kin_trigger_inbox.org_id AND d.on_due = 'remind'
-                    AND d.item_id = json_extract(payload_json, '$.payload.subject.itemId'))`
-              : routines === "native_scheduled_task"
-                ? sql`AND json_extract(payload_json, '$.payload.subject.type') = 'scheduled_task'
-                  AND NOT (${tapFire(sql, sql`kin_trigger_inbox`)})
-                  AND (json_extract(payload_json, '$.payload.triggerId') LIKE 'native:%'
-                    OR EXISTS (SELECT 1 FROM kin_schedules s
-                      WHERE s.org_id = kin_trigger_inbox.org_id
-                        AND s.schedule_id = json_extract(payload_json, '$.payload.subject.itemId')))`
-                : routines === "deferral" || routines === "scheduled_task"
-                  ? sql`AND json_extract(payload_json, '$.payload.subject.type') = ${routines}`
-                  : sql`AND json_extract(payload_json, '$.payload.subject.routine') IN (${sql.join(",", false)(routines.map((routine) => sql`${routine}`))})`
+            : routines === "deferral" || routines === "scheduled_task"
+              ? sql`AND json_extract(payload_json, '$.payload.subject.type') = ${routines}`
+              : sql`AND json_extract(payload_json, '$.payload.subject.routine') IN (${sql.join(",", false)(routines.map((routine) => sql`${routine}`))})`
         }
         ${
           kinds === undefined

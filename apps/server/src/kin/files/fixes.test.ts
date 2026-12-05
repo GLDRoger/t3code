@@ -182,7 +182,7 @@ describe("Files, the first review's fix round", () => {
       );
     }));
 
-  test("6. a rename never replaces bytes on disk, and a collision suffix never outgrows a name", () =>
+  test("6. renaming onto a taken name never replaces bytes, and numbered uploads fit", () =>
     Effect.gen(function* () {
       const { files, roleOf, upload, onDisk } = yield* setup;
       const company = yield* roleOf("company");
@@ -206,11 +206,16 @@ describe("Files, the first review's fix round", () => {
         "unindexed too",
       );
       assert.strictEqual(NodeFS.readFileSync(onDisk("Company", "Later.txt"), "utf8"), "indexed");
-      // A taken name of 255 bytes is numbered within 255 bytes.
       const long = `${"x".repeat(251)}.txt`;
       yield* upload(owner, company, long, "one");
+      assert.strictEqual(
+        (yield* failure(files.rename(orgId, owner, plan.id, long))).reason,
+        "invalid_state",
+      );
       const second = yield* upload(owner, company, long, "two");
-      assert.isAtMost(new TextEncoder().encode(second.name).length, 255);
+      assert.strictEqual(second.name, `${"x".repeat(247)} (2).txt`);
+      assert.strictEqual(NodeFS.readFileSync(onDisk("Company", long), "utf8"), "one");
+      assert.strictEqual(NodeFS.readFileSync(onDisk("Company", second.name), "utf8"), "two");
     }));
 
   test("6. the check never walks into a folder that is a link", () =>
@@ -278,6 +283,7 @@ describe("Files, the first review's fix round", () => {
       const hiddenBatch = batchOf(yield* files.rename(orgId, owner, pay.id, "Pay 2.txt"));
       const missing = yield* failure(files.undo(orgId, member, "fb-missing"));
       const hidden = yield* failure(files.undo(orgId, member, hiddenBatch));
+      yield* files.rename(orgId, member, mine.id, "Plans");
       yield* files.undo(orgId, owner, hiddenBatch);
       const undone = yield* failure(files.undo(orgId, member, hiddenBatch));
       assert.deepStrictEqual(

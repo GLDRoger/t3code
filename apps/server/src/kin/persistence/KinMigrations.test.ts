@@ -3559,6 +3559,39 @@ describe("Kin migrations", () => {
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
+  it.effect("refuses a database from a newer build without writing to it", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runKinMigrations();
+      const newest = kinMigrations.at(-1)![0];
+      const newer = newest + 1;
+      yield* sql`INSERT INTO kin_sql_migrations (migration_id, name) VALUES (${newer}, 'FutureMigration')`;
+      const history = yield* kinHistory;
+      const writes = sql`SELECT total_changes(), schema_version FROM pragma_schema_version`;
+
+      const before = yield* writes;
+      const exit = yield* Effect.exit(runKinMigrations());
+      assert.isTrue(Exit.isFailure(exit));
+      assert.include(
+        String(exit),
+        `This database was last used by a newer Avalon Flow (migration ${newer}). This build knows up to ${newest}. Update Avalon Flow, or restore the backup taken before the update.`,
+      );
+      assert.deepStrictEqual(yield* writes, before);
+      assert.deepStrictEqual(yield* kinHistory, history);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("accepts a database already at the newest registered migration", () =>
+    Effect.gen(function* () {
+      yield* runKinMigrations();
+      const history = yield* kinHistory;
+
+      assert.strictEqual(history.at(-1)?.migration_id, kinMigrations.at(-1)![0]);
+      assert.deepStrictEqual(yield* runKinMigrations(), []);
+      assert.deepStrictEqual(yield* kinHistory, history);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
   it.effect("refuses to start when a registered migration sits below the latest applied one", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;

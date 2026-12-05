@@ -8,7 +8,6 @@ import {
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -17,7 +16,7 @@ import { isSqlError } from "effect/sql/SqlError";
 import { PersistenceSqlError, toPersistenceSqlError } from "../../persistence/Errors.ts";
 import type { PersonIdentity } from "../chat/KinIdentity.ts";
 import { isOrgOwner } from "../lead/orgState.ts";
-import { unsetOwnerZone } from "../work/recordRows.ts";
+import { readOwnerZone } from "../work/recordRows.ts";
 import type * as Routines from "./routines.ts";
 
 type TimeZoneError = KinChatError | PersistenceSqlError;
@@ -93,16 +92,16 @@ const make = Effect.gen(function* () {
     if (!allowed) return yield* notAllowed;
   });
   const read = Effect.fn("KinOwnerTimeZone.read")(function* (orgId: KinOrgId) {
-    // oxlint-disable-next-line t3code/kin-zoned-time -- Settings shows whether the zone is the host stand-in
-    const [row] = yield* sql<{
-      time_zone: string;
-    }>`SELECT time_zone FROM kin_trigger_settings WHERE org_id = ${orgId} ORDER BY org_id`;
-    if (row !== undefined) {
-      const stored = yield* decode({ orgId, timeZone: row.time_zone }).pipe(Effect.option);
-      if (Option.isSome(stored)) return stored.value;
+    const { zone, source } = yield* readOwnerZone(orgId).pipe(
+      Effect.provideService(SqlClient.SqlClient, sql),
+    );
+    if (source === "invalid")
       yield* Effect.logWarning("Kin saved company time zone is invalid", { orgId });
-    }
-    return yield* decode({ orgId, timeZone: unsetOwnerZone(), fromHost: true });
+    return yield* decode({
+      orgId,
+      timeZone: zone,
+      ...(source === "stored" ? {} : { fromHost: true }),
+    });
   });
 
   return KinOwnerTimeZone.of({

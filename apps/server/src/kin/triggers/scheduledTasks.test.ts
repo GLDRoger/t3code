@@ -1,5 +1,6 @@
 import * as NodeUtil from "node:util";
 import * as Handler from "../handler/KinHandler.ts";
+import * as DeferralFlow from "./deferralFlow.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
@@ -42,6 +43,7 @@ import * as TriggerScheduler from "./KinTriggerScheduler.ts";
 import * as TriggerService from "./KinTriggerService.ts";
 import * as Retirement from "../lead/Retirement.ts";
 import { iso } from "../dayText.ts";
+import { DAY_MS, MINUTE_MS } from "../durations.ts";
 import { dayIn } from "../work/money.ts";
 import { withFixtureClock } from "../fixtureClock.testkit.ts";
 import { addLead, fixture, item, orgId, seed } from "./routines.testkit.ts";
@@ -94,6 +96,7 @@ const harness = (
   const kinTicks = new Map<string, Effect.Effect<void>>();
   const layer = ScheduledTasks.layer.pipe(
     Layer.provideMerge(Handler.layer),
+    Layer.provideMerge(DeferralFlow.layer),
     Layer.provideMerge(TriggerService.layer),
     Layer.provideMerge(LeadDelivery.layer),
     Layer.provideMerge(Budget.layer.pipe(Layer.provide(MemoryCache.layer))),
@@ -440,6 +443,7 @@ const save = Effect.fn("test.nativeSave")(function* (
     readonly prompt?: string;
     readonly existing?: boolean;
     readonly forChat?: boolean;
+    readonly days?: ReadonlyArray<number>;
   } = {},
 ) {
   yield* (yield* KinSchedules.KinSchedules).save({
@@ -453,7 +457,7 @@ const save = Effect.fn("test.nativeSave")(function* (
     saidBy: "owner-a",
     title: "Stuck PRs",
     prompt: overrides.prompt ?? prompt,
-    every: { at: "09:00", days: [1, 2, 3, 4, 5] },
+    every: { at: "09:00", days: overrides.days ?? [1, 2, 3, 4, 5] },
     now: yield* Clock.currentTimeMillis,
   });
 });
@@ -656,9 +660,107 @@ it.effect("an interrupted native settlement rolls back and a fresh consumer runs
     yield* drain;
     assert.lengthOf(yield* nativeRuns(), 1);
     assert.deepStrictEqual(yield* fire, [
-      { ...pending[0], consumedAt: yield* Clock.currentTimeMillis },
+      {
+        ...pending[0],
+        consumedAt: yield* Clock.currentTimeMillis,
+        outcome: '{"outcome":"queued"}',
+      },
     ]);
     assert.equal((yield* nativeCard()).state.lastRun?.status, "running");
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect.each([
+  { kind: "check-in", recovers: false },
+  { kind: "owner task", recovers: false },
+  { kind: "check-in", recovers: true },
+  { kind: "owner task", recovers: true },
+])("native retry: $kind, recovery=$recovers", ({ kind, recovers }) => {
+  const { layer, workers } = harness();
+  return Effect.gen(function* () {
+    yield* nativeSetup();
+    const checkIn = kind === "check-in";
+    const id = checkIn
+      ? KinSchedules.scheduleTaskId(orgId, KinMemoryItemId.make("checkin-weekly"))
+      : taskId;
+    if (checkIn) yield* legacyCheckIn("weekly");
+    else yield* save({ existing: true, days: [2] });
+    const tasks = yield* ScheduledTaskService.ScheduledTaskService;
+    const scheduled = Effect.map(tasks.list(), ({ tasks }) =>
+      tasks.find((task) => task.id === id)!,
+    );
+    yield* reconcileNative;
+    const opens = Date.parse((yield* scheduled).nextRunAt!);
+    yield* TestClock.setTime(opens);
+    yield* workers.get("scheduled-tasks")!;
+    const next = Date.parse((yield* scheduled).nextRunAt!);
+    assert.isAbove(next, opens + DAY_MS + 1);
+    const sql = yield* SqlClient.SqlClient;
+    const oldFire = `ns:${id}:${opens}:scheduled`;
+    const fire = sql<{ attempts: number; retryAt: number | null; outcome: string | null }>`
+      SELECT attempts, retry_at AS "retryAt", outcome_json AS outcome FROM kin_trigger_inbox
+      WHERE org_id = ${orgId} AND fire_id = ${oldFire}`;
+    const notices = sql`SELECT chat_id AS chat, body FROM kin_messages WHERE org_id = ${orgId}
+      AND message_id LIKE 'kin-run-skipped:%' ORDER BY seq`;
+    const runs = sql`SELECT event_id FROM kin_events WHERE org_id = ${orgId}
+      AND ${checkIn ? sql`tag = 'pulse'` : sql`tag = 'deferral.due'`} ORDER BY event_id`;
+    yield* sql`CREATE TEMP TRIGGER fail_native BEFORE INSERT ON kin_events
+      WHEN NEW.tag IN ('pulse', 'deferral.due')
+      BEGIN SELECT RAISE(ABORT, 'fixture dispatch failure'); END`;
+    let at = opens;
+    for (const [index, delay] of (recovers ? [1] : [1, 2, 4, 8, 15, 15]).entries()) {
+      yield* TestClock.setTime(at);
+      yield* reconcileNative;
+      at += delay * MINUTE_MS;
+      const retry = [{ attempts: index + 1, retryAt: at, outcome: null }];
+      assert.deepStrictEqual(yield* fire, retry);
+      yield* TestClock.setTime(at - 1);
+      yield* reconcileNative;
+      assert.deepStrictEqual(yield* fire, retry);
+      assert.isEmpty(yield* runs);
+      assert.isEmpty(yield* notices);
+    }
+    if (recovers) {
+      yield* sql`DROP TRIGGER fail_native`;
+      yield* TestClock.setTime(at);
+      yield* reconcileNative;
+      yield* reconcileNative;
+      assert.lengthOf(yield* runs, 1);
+      assert.isEmpty(yield* notices);
+      assert.deepStrictEqual(yield* fire, [
+        { attempts: 1, retryAt: null, outcome: '{"outcome":"queued"}' },
+      ]);
+      return;
+    }
+    yield* TestClock.setTime(opens + DAY_MS);
+    yield* reconcileNative;
+    assert.deepStrictEqual(yield* fire, [
+      { attempts: 7, retryAt: opens + DAY_MS + 1, outcome: null },
+    ]);
+    assert.isEmpty(yield* notices);
+    yield* TestClock.adjust(1);
+    yield* reconcileNative;
+    const final = [
+      { attempts: 8, retryAt: null, outcome: '{"outcome":"failed","reason":"time passed"}' },
+    ];
+    assert.deepStrictEqual(yield* fire, final);
+    yield* sql`DROP TRIGGER fail_native`;
+    yield* reconcileNative;
+    assert.isEmpty(yield* runs);
+    assert.deepStrictEqual(yield* fire, final);
+    const lines = yield* notices;
+    assert.lengthOf(lines, 1);
+    assert.deepStrictEqual(lines, [
+      {
+        chat: "chat-a",
+        body: `Lead couldn't finish "${checkIn ? "Weekly brief" : "Stuck PRs"}" this time.`,
+      },
+    ]);
+    yield* TestClock.setTime(next);
+    yield* workers.get("scheduled-tasks")!;
+    yield* reconcileNative;
+    assert.lengthOf(yield* runs, 1);
+    assert.deepStrictEqual(yield* notices, lines);
   }).pipe(Effect.provide(layer));
 });
 

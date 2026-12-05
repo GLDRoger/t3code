@@ -120,8 +120,7 @@ export function containStartup<A, E, R>(layer: Layer.Layer<A, E, R>) {
 
 const routineRuntime = Layer.mergeAll(
   Routines.layer,
-  DeferralFlow.layer,
-  ScheduledTasks.layerWithHandler,
+  ScheduledTasks.layerWithHandler.pipe(Layer.provide(DeferralFlow.layer)),
   GitHubWatch.liveLayer,
   Watchdogs.layer,
   HostBackupCheck.layer,

@@ -18,6 +18,10 @@ describe("Files names", () => {
     assert.strictEqual(nameKey("Café"), nameKey("CAFE\u0301"));
     assert.strictEqual(nameKey("Brief.md"), nameKey("brief.MD"));
     assert.strictEqual(nameKey("ﬁle"), nameKey("file"));
+    assert.strictEqual(nameKey("Straße"), nameKey("STRASSE"));
+    assert.strictEqual(nameKey("οδος"), nameKey("οδοσ"));
+    assert.strictEqual(nameKey("ẞ"), nameKey("ss"));
+    assert.notStrictEqual(nameKey("ı"), nameKey("I"));
     assert.notStrictEqual(nameKey("Brief"), nameKey("Brief2"));
   });
 

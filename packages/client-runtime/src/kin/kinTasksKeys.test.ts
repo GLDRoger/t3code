@@ -49,7 +49,13 @@ describe("kinTasksKeyRows", () => {
     ],
   ] as const)("%# reads its line", (held, line) => {
     expect(kinTasksKeyRows([held], now)).toEqual([
-      { sessionId: held.sessionId, label: "Work laptop", line, canRemove: true },
+      {
+        sessionId: held.sessionId,
+        label: "Work laptop",
+        line,
+        reach: "Everything you can do",
+        canRemove: true,
+      },
     ]);
   });
 
