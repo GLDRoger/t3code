@@ -16,6 +16,8 @@ import {
   type OrchestrationV2ProviderTurnTokenUsage,
   formatKinWhen,
   KIN_TEXT_LOCALE,
+  KIN_COMPANY_SETTINGS,
+  KIN_COMPANY_SETTINGS_DEFAULTS,
   canonicalTimeZone,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -34,6 +36,7 @@ import type { PersonIdentity } from "../chat/KinIdentity.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import * as Chat from "../chat/KinChatRepository.ts";
 import * as Hub from "../chat/KinChatHub.ts";
+import * as CompanySettings from "../companySettings/KinCompanySettings.ts";
 import * as MemoryCache from "../memory/MemoryCache.ts";
 import * as Queue from "./KinEventQueue.ts";
 import { CHIEF_OF_STAFF_DOMAIN, liveLead } from "./orgLeads.ts";
@@ -128,7 +131,6 @@ const usageJsonValue = (value: unknown): unknown => {
 // No limit until the owner sets one: a limit nobody chose must never hold the company back.
 const defaults: KinBudgetLimits = { leadUnits: null, workerUnits: null, teammateUnits: null };
 export const USUAL_LIMITS = { leadUnits: 5_000_000, workerUnits: 6_000_000 };
-const WARN_AT = 0.8;
 const RESET_JITTER_MINUTES = 6 * 60;
 const CHAT_TAGS = ["chat.message", "widget.action", "chat.reaction"];
 const decodeLimits = Schema.decodeUnknownEffect(KinBudgetLimits);
@@ -270,6 +272,16 @@ const make = Effect.gen(function* () {
   const queue = yield* Queue.KinEventQueue;
   const chat = yield* Chat.KinChatRepository;
   const hub = yield* Hub.KinChatHub;
+  const settings = yield* CompanySettings.KinCompanySettings;
+  const warningSettings = Effect.fn("KinBudget.warningSettings")(
+    (orgId: KinOrgId) => settings.get(orgId),
+    Effect.map(({ values }) => values),
+    Effect.catch(() =>
+      Effect.logWarning("Kin could not read company settings. Using defaults.").pipe(
+        Effect.as(KIN_COMPANY_SETTINGS_DEFAULTS),
+      ),
+    ),
+  );
   const period = Effect.fn("KinBudget.period")(function* (orgId: KinOrgId) {
     const now = yield* Clock.currentTimeMillis;
     const zone = yield* cache.ownerTimeZone(orgId);
@@ -451,16 +463,16 @@ const make = Effect.gen(function* () {
   /** One line per limit and day, in the chief of staff's chat when there is one. */
   const ownerNotice = Effect.fn("KinBudget.ownerNotice")(function* (
     orgId: KinOrgId,
-    heldBy: HeldBy | "warning",
+    notice: HeldBy | number,
   ) {
     const { day, nextReset, now } = yield* period(orgId);
     yield* ensure(orgId, day);
     const lead = yield* liveLead(sql, orgId, { prefer: CHIEF_OF_STAFF_DOMAIN });
     if (lead === undefined) return;
     const column =
-      heldBy === "org"
+      notice === "org"
         ? "exhausted_notified_at"
-        : heldBy === "teammates"
+        : notice === "teammates"
           ? "teammates_notified_at"
           : "warned_at";
     const [state] = yield* sql<{ sent: number | null }>`SELECT ${sql(column)} AS sent
@@ -488,9 +500,9 @@ const make = Effect.gen(function* () {
         ? ""
         : ` Used today: ${leads.map((row) => `${row.name} ${Math.round((row.leadUnits / total) * 100)}%`).join(", ")}.`;
     const body =
-      heldBy === "warning"
-        ? `Your agents have used 80% of today's limit. At the limit only your own messages run until ${at}. You can raise or remove the limit in Settings.`
-        : heldBy === "teammates"
+      typeof notice === "number"
+        ? `Your agents have used ${notice}% of today's limit. At the limit only your own messages run until ${at}. You can raise or remove the limit in Settings.`
+        : notice === "teammates"
           ? teammateLimit
             ? `Today's limit for teammates' requests is used up, so they wait until ${at}${list === "" ? "" : `: ${list}`}. Raise or remove it in Settings to run them now.`
             : `Teammates' requests have used what's left of today's limit, so they wait until ${at}${list === "" ? "" : `: ${list}`}. Your own messages still run. Raise or remove the limit in Settings to run them now.`
@@ -499,7 +511,7 @@ const make = Effect.gen(function* () {
       orgId,
       chatId: KinChatId.make(lead.ownerChatId),
       audience: "owner",
-      messageId: `kin-budget${heldBy === "org" ? "" : `-${heldBy}`}:${orgId}:${day}`,
+      messageId: `kin-budget${notice === "org" ? "" : typeof notice === "number" ? "-warning" : "-teammates"}:${orgId}:${day}`,
       body,
       now,
       when,
@@ -508,6 +520,21 @@ const make = Effect.gen(function* () {
     if (posted)
       yield* sql`UPDATE kin_budget SET ${sql(column)} = ${now}
         WHERE org_id = ${orgId} AND day = ${day} AND ${sql(column)} IS NULL`;
+  });
+  const dailyWarning = Effect.fn("KinBudget.dailyWarning")(function* (
+    orgId: KinOrgId,
+    ownerSpent: number,
+    limit: number | null,
+  ) {
+    if (
+      limit === null ||
+      limit <= 0 ||
+      ownerSpent < (KIN_COMPANY_SETTINGS.dailyLimitWarnAtPercent.floor / 100) * limit
+    )
+      return;
+    const { dailyLimitWarnAtPercent } = yield* warningSettings(orgId);
+    if (dailyLimitWarnAtPercent !== "off" && ownerSpent >= (dailyLimitWarnAtPercent / 100) * limit)
+      yield* ownerNotice(orgId, dailyLimitWarnAtPercent);
   });
   const planNotices = Effect.fn("KinBudget.planNotices")(
     function* (orgId: KinOrgId, route: PlanRoute) {
@@ -524,7 +551,17 @@ const make = Effect.gen(function* () {
       if (reading === undefined)
         return yield* Effect.logDebug("Kin provider plan reading unavailable");
       const { accountKey, providerName } = reading;
-      const warnings = reading.windows.filter(({ usedPercent }) => usedPercent >= WARN_AT * 100);
+      if (
+        reading.windows.every(
+          ({ usedPercent }) => usedPercent < KIN_COMPANY_SETTINGS.planWarnAtPercent.floor,
+        )
+      )
+        return;
+      const { planWarnAtPercent } = yield* warningSettings(orgId);
+      if (planWarnAtPercent === "off") return;
+      const warnings = reading.windows.filter(
+        ({ usedPercent }) => usedPercent >= planWarnAtPercent,
+      );
       const isMarked = ({ kind, resetMinute }: (typeof warnings)[number]) =>
         sql`SELECT 1 FROM kin_provider_plan_notices
           WHERE org_id = ${orgId} AND provider_instance_id = ${route.instanceId}
@@ -799,8 +836,7 @@ const make = Effect.gen(function* () {
           const limit = before.limits.leadUnits;
           const ownerSpent =
             Math.max(0, before.leadUnits - before.teammates) + delta * (1 - teammate);
-          if (limit !== null && limit > 0 && teammate === 0 && ownerSpent >= WARN_AT * limit)
-            yield* ownerNotice(input.orgId, "warning");
+          if (teammate === 0) yield* dailyWarning(input.orgId, ownerSpent, limit);
           // Upkeep keeps its raw SDK price sample; this charge owns the accounting ledger.
           yield* sql`UPDATE kin_wakeups SET tokens_json = ${tokensJson} WHERE org_id = ${input.orgId}
             AND wakeup_id = ${input.wakeupId} AND kind = 'turn'`;
@@ -842,8 +878,7 @@ const make = Effect.gen(function* () {
           yield* sql`UPDATE kin_budget SET lead_units = lead_units + ${delta} WHERE org_id = ${input.orgId} AND day = ${charged}`;
           const limit = before.limits.leadUnits;
           const ownerSpent = Math.max(0, before.leadUnits - before.teammates) + delta;
-          if (limit !== null && limit > 0 && ownerSpent >= WARN_AT * limit)
-            yield* ownerNotice(input.orgId, "warning");
+          yield* dailyWarning(input.orgId, ownerSpent, limit);
           return { day: charged, units };
         }),
       );
@@ -881,4 +916,4 @@ const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(KinBudget, make);
+export const layer = Layer.effect(KinBudget, make).pipe(Layer.provideMerge(CompanySettings.layer));
