@@ -1,0 +1,86 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Tests inspect and remove real filesystem fixtures.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+
+import * as KinPersistence from "../../persistence/KinPersistence.ts";
+import { makeMigratedSqliteLayer } from "../../persistence/migratedSqlite.testkit.ts";
+import { make } from "../KinFiles.ts";
+import { member, meera, orgId, owner, rhea, setup } from "../files.testkit.ts";
+
+export const database = () =>
+  KinPersistence.layer.pipe(Layer.provideMerge(makeMigratedSqliteLayer()));
+
+export const fixture = Effect.gen(function* () {
+  const sample = yield* setup;
+  const { stateDir, sql } = sample;
+  const attachmentsDir = NodePath.join(stateDir, "attachments");
+  const restart = make({ stateDir, attachmentsDir });
+  const addDoc = Effect.gen(function* () {
+    yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, created_at)
+      VALUES (${orgId}, 'docs', 'Docs', 'D', 1)`;
+    yield* sql`INSERT INTO kin_records (org_id, record_id, register_id, key, title, owner_kind,
+        owner_id, created_by_kind, origin_key, created_at, updated_at, state, team_shared, fields_json)
+      VALUES (${orgId}, 'brief', 'docs', 'D-1', 'Brief', 'person', ${rhea}, 'person',
+        'seed:brief', 1, 1, 'open', 1, '{"home":"company"}')`;
+  });
+  const saveDoc = (actor: "owner" | "member", version: number, text: string) =>
+    sql`INSERT INTO kin_doc_versions (org_id, record_id, version, body_kind, body, title, kind,
+        summary, operations_json, actor_kind, actor_id, via, origin_key, created_at)
+      VALUES (${orgId}, 'brief', ${version}, 'markdown', ${text}, 'Brief', 'created', 'Draft',
+        '[]', 'person', ${actor === "owner" ? rhea : meera}, 'owner', ${`seed:brief:${version}`}, ${version})`;
+  return { ...sample, attachmentsDir, restart, addDoc, saveDoc };
+});
+
+export type Fixture = Effect.Success<typeof fixture>;
+
+export const actors = { owner, member } as const;
+
+const namePairs = [
+  ["Case.txt", "case.txt", "case (2).txt", "foldsCase"],
+  ["Café.txt", "Cafe\u0301.txt", "Café (2).txt", "foldsUnicodeForm"],
+  ["Straße.txt", "STRASSE.txt", "STRASSE (2).txt", "foldsSharpS"],
+  ["οδος.txt", "οδοσ.txt", "οδοσ (2).txt", undefined],
+] as const;
+
+export function probeNames(stateDir: string) {
+  const dir = NodeFS.mkdtempSync(NodePath.join(stateDir, "names-"));
+  try {
+    return namePairs.map(([first, other, numbered, capability]) => {
+      const path = NodePath.join(dir, first);
+      NodeFS.writeFileSync(path, "probe", { flag: "wx" });
+      const alternate = NodePath.join(dir, other);
+      const aliases = NodeFS.existsSync(alternate);
+      const listed = NodeFS.readdirSync(dir);
+      NodeFS.unlinkSync(path);
+      return { first, other, numbered, capability, aliases, listed };
+    });
+  } finally {
+    NodeFS.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+export type DiskEntry = readonly [path: string, type: string, text?: string];
+export function tree(root: string): Array<DiskEntry> {
+  const output: Array<DiskEntry> = [];
+  const scan = (dir: string, path: string) => {
+    for (const entry of NodeFS.readdirSync(dir, { withFileTypes: true })) {
+      const { name } = entry;
+      const child = NodePath.join(dir, name);
+      const relative = `${path}${name}`;
+      if (entry.isDirectory()) {
+        output.push([relative.normalize("NFC"), "folder"]);
+        scan(child, `${relative}/`);
+      } else if (entry.isFile())
+        output.push([relative.normalize("NFC"), "file", NodeFS.readFileSync(child, "utf8")]);
+      else output.push([relative.normalize("NFC"), "special"]);
+    }
+  };
+  if (NodeFS.existsSync(root)) scan(root, "");
+  return output.sort(
+    ([left], [right]) =>
+      left.localeCompare(right, "en") || (left < right ? -1 : Number(left > right)),
+  );
+}
