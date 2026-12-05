@@ -328,6 +328,7 @@ const askerSays = Effect.fn("KinDefaultTaken.askerSays")(function* (
       body,
       audience: "chat",
       at: held.at,
+      quiet: held.why,
       agentId: input.agentId,
     });
   yield* chat.notice({ orgId, chatId, messageId, audience: "chat", body, from: input.agentId });
