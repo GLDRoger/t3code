@@ -1,4 +1,4 @@
-import type { HookCallback, HookCallbackMatcher } from "@anthropic-ai/claude-agent-sdk";
+import type { HookCallback, HookCallbackMatcher, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -14,6 +14,8 @@ import {
   sessionEnvironment,
   withConfinementHook,
 } from "../../../claudeConfinement.ts";
+import { claudeQueryRunner } from "../../../dreaming/DreamIsolation.ts";
+import { claudePromptCache } from "./claudePromptCache.ts";
 import { cacheSessionsOf } from "../../../host/cacheSessions.ts";
 import { KinServer } from "../../../KinServer.ts";
 import { GITHUB_GUARD_UNAVAILABLE_MESSAGE, type KinSessionPlan, KinSessions } from "../session.ts";
@@ -325,20 +327,27 @@ const decisionHook = (plan: KinSessionPlan): HookCallbackMatcher => ({
   hooks: [
     async (input) => {
       if (input.hook_event_name !== "PreToolUse") return {};
+      const deny = async (reason?: string) => {
+        const attempted = builtinTools.some((tool) => tool === input.tool_name)
+          ? input.tool_name
+          : "other_tool";
+        await Effect.runPromise(plan.recordRefusal?.(attempted, reason) ?? Effect.void);
+        return refused(reason);
+      };
       const kinTool = input.tool_name.startsWith("mcp__") || input.tool_name === "ToolSearch";
       if (plan.seat === "confined") {
         if (kinTool) return {};
-        if (input.tool_name !== CONFINED_SEARCH) return refused();
+        if (input.tool_name !== CONFINED_SEARCH) return deny();
         const reason = await Effect.runPromise(plan.webSearch);
-        return reason === undefined ? {} : refused(reason);
+        return reason === undefined ? {} : deny(reason);
       }
       if (kinTool && plan.seat !== "delegated") return {};
       const reason = await Effect.runPromise(plan.refusal);
-      if (reason !== undefined) return refused(reason);
+      if (reason !== undefined) return deny(reason);
       if (input.tool_name === "Read" && plan.fileRead !== undefined) {
         const file = (input.tool_input as { file_path?: unknown } | undefined)?.file_path;
         const marked = await Effect.runPromise(plan.fileRead(file));
-        return marked === undefined ? {} : refused(marked);
+        return marked === undefined ? {} : deny(marked);
       }
       const toolInput = input.tool_input as { command?: unknown; url?: unknown } | undefined;
       const shellRead =
@@ -351,7 +360,7 @@ const decisionHook = (plan: KinSessionPlan): HookCallbackMatcher => ({
       const marked = await Effect.runPromise(
         plan.webRead(shellRead?.host ?? webHost(toolInput?.url)),
       );
-      return marked === undefined ? {} : refused(marked);
+      return marked === undefined ? {} : deny(marked);
     },
   ],
 });
@@ -529,6 +538,9 @@ export const claude = {
   driver: DRIVER,
   lookup: "provider",
   turnContextBeside: true,
+  instructionPlacement: "leadingBlock",
+  backgroundRun: claudeQueryRunner,
+  promptCache: claudePromptCache,
   capabilities,
   install,
-} satisfies KinProvider<ClaudeAdapterV2.ClaudeAgentSdkQueryRunner>;
+} satisfies KinProvider<ClaudeAdapterV2.ClaudeAgentSdkQueryRunner, SDKMessage>;

@@ -4,7 +4,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { KinRecords, type Writer } from "./KinRecords.ts";
 import { fieldText, parseFields } from "./lists.ts";
-import { listDef } from "./registers.ts";
+import { checkFields, listDef } from "./registers.ts";
 import { addUp, dayIn, formatMoney } from "./money.ts";
 import { countedEntry, moneyDay, ownerZone } from "./recordRows.ts";
 import {
@@ -16,6 +16,7 @@ import {
   partnerAddress,
   partnerFunded,
   REIMBURSEMENT,
+  REPAID_ON,
   unsaidImport,
 } from "./reimbursement.ts";
 import { findBankList } from "./statements/bankList.ts";
@@ -219,10 +220,38 @@ export const partnerPayees = Effect.fn("KinPartnersOwed.payees")(function* (orgI
   }));
 });
 
-/** Whether Expenses has Funded by to record a partner in. */
-export const fundable = Effect.fn("KinPartnersOwed.fundable")(function* (orgId: KinOrgId) {
+const expensesHas = Effect.fn("KinPartnersOwed.expensesHas")(function* (
+  orgId: KinOrgId,
+  ...keys: ReadonlyArray<string>
+) {
   const def = yield* listDef(orgId, "expenses");
-  return def?.fields.some((one) => one.key === FUNDED_BY && one.retired !== true) === true;
+  return keys.every((key) => def?.fields.some((field) => field.key === key && !field.retired));
+});
+
+export const fundable = (orgId: KinOrgId) => expensesHas(orgId, FUNDED_BY);
+export const repayable = (orgId: KinOrgId) => expensesHas(orgId, REIMBURSEMENT, REPAID_ON);
+
+export const checkRepaymentUndo = Effect.fn("KinPartnersOwed.checkRepaymentUndo")(function* (
+  orgId: KinOrgId,
+  prior: ReadonlyArray<{
+    readonly [REIMBURSEMENT]: string | null;
+    readonly [REPAID_ON]: string | null;
+  }>,
+) {
+  if (prior.length === 0) return;
+  const def = yield* listDef(orgId, "expenses");
+  const canRestore =
+    def !== undefined &&
+    prior.every(
+      (one) =>
+        checkFields(def, { [REIMBURSEMENT]: one.reimbursement, [REPAID_ON]: one.repaidOn }) ===
+        undefined,
+    );
+  if (!canRestore)
+    return yield* new KinChatError({
+      reason: "invalid_state",
+      message: "Nothing was undone. Restore the repayment fields in Expenses and try again.",
+    });
 });
 
 /** Paid expenses an import says a partner paid, by address, until the owner says who and whether owed. */

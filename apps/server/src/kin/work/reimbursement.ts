@@ -13,6 +13,8 @@ import { fieldText, type FieldValues } from "./lists.ts";
 export const FUNDED_BY = "fundedBy";
 export const REIMBURSEMENT = "reimbursement";
 export const REPAID_ON = "repaidOn";
+export const REPAYMENT_FIELDS_UNAVAILABLE =
+  "Reimbursement or Repaid on is retired or missing from Expenses";
 /** The address an import gave for who paid personally; read to show and match who it was. */
 export const IMPORTED_PARTNER = "paidPersonallyBy";
 

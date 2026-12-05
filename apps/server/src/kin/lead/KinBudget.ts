@@ -43,6 +43,7 @@ import { ownerLevelSql } from "../people/KinAccess.ts";
 import { shortHash } from "../shortHash.ts";
 import { type PlanRoute, providerPlanReading } from "./providerPlanWindows.ts";
 
+import * as KinBlocks from "../blocks/KinBlocks.ts";
 type Priority = "P0" | "P1" | "P2" | "P3" | "P4";
 export type Usage = {
   readonly providerTurnId: string;
@@ -753,7 +754,22 @@ const make = Effect.gen(function* () {
         }
         yield* ownerNotice(input.orgId, input.heldBy);
       },
-      (effect) => sql.withTransaction(effect).pipe(Effect.mapError(mapError)),
+      (effect, input) =>
+        sql.withTransaction(effect).pipe(
+          Effect.mapError(mapError),
+          Effect.tap(() =>
+            input.events.length === 0
+              ? Effect.void
+              : KinBlocks.record({
+                  orgId: input.orgId,
+                  agentId: input.agentId,
+                  wakeupId: input.wakeupId,
+                  rule: input.heldBy === "teammates" ? "cap.daily_teammates" : "cap.daily",
+                  attempted: "turn",
+                  place: input.heldBy === "teammates" ? "teammate" : "owner",
+                }).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+          ),
+        ),
     ),
     notifyOwner: Effect.fn("KinBudget.notifyOwner")(
       (orgId, heldBy) => ownerNotice(orgId, heldBy),

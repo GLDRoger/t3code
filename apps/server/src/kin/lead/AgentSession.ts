@@ -1,10 +1,11 @@
-import type { KinAgentId, KinOrgId, ThreadId } from "@t3tools/contracts";
+import { KinOrgId, type KinAgentId, type ThreadId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as KinBlocks from "../blocks/KinBlocks.ts";
 import * as KinShell from "../shell/KinShell.ts";
 import { sectionOfTool } from "../shell/sections.ts";
 import * as McpToolPolicy from "../mcp/toolPolicy.ts";
@@ -124,6 +125,9 @@ const governingTurn = Effect.fnUntraced(function* (threadId: ThreadId) {
   }
 });
 
+const ANSWER_REFUSAL =
+  "Blocked. This turn carries a question answer from outside the owner's own conversation. Ask the owner to start the work in a fresh turn.";
+
 const followsOthersAnswer = Effect.fn("KinAgentSession.followsOthersAnswer")(function* (
   turn: Turn,
 ) {
@@ -159,8 +163,7 @@ export const fullSessionRefusal = Effect.fn("KinAgentSession.fullSessionRefusal"
     if ((yield* approvalOf(turn))._tag !== "none") return SESSION_REFUSAL.approved;
     if (yield* aborted(turn)) return SESSION_REFUSAL.aborted;
     if ((yield* effectiveAudience(turn)) !== "owner_only") return SESSION_REFUSAL.shared;
-    if (yield* followsOthersAnswer(turn))
-      return "Blocked. This turn carries a question answer from outside the owner's own conversation. Ask the owner to start the work in a fresh turn.";
+    if (yield* followsOthersAnswer(turn)) return ANSWER_REFUSAL;
     if (yield* outsideRead(turn)) return SESSION_REFUSAL.outside;
     return undefined;
   },
@@ -346,6 +349,39 @@ export const endpointVisibility = McpToolPolicy.toolVisibility((name, method) =>
   }),
 );
 
+export const confinedPlace = (thread: ThreadId | undefined) => {
+  if (thread?.startsWith(BILLS_THREAD_PREFIX)) return "bills";
+  if (thread?.startsWith(REVIEW_THREAD_PREFIX)) return "review";
+  if (thread?.startsWith(TRIAGE_THREAD_PREFIX)) return "triage";
+  return undefined;
+};
+
+export const recordRefusal = Effect.fn("KinAgentSession.recordRefusal")(
+  function* (thread: ThreadId, attempted: string, why: string | undefined) {
+    const { turn, delegated } = yield* governingTurn(thread);
+    const confined = confinedPlace(thread);
+    const reason = Object.entries(SESSION_REFUSAL).find(([, message]) => message === why)?.[0];
+    // A refusal with words this table doesn't know is not a shared-chat block: count it apart.
+    const rule =
+      confined ??
+      (why === ANSWER_REFUSAL ? "answer" : (reason ?? (why === undefined ? "shared" : "other")));
+    const place = delegated
+      ? "delegated"
+      : (confined ??
+        (thread.startsWith(SHARED_THREAD_PREFIX) || rule === "shared" || rule === "aborted"
+          ? "shared"
+          : "owner"));
+    yield* KinBlocks.record({
+      orgId: KinOrgId.make("kin-default"),
+      ...turn,
+      rule: `session.${rule}`,
+      attempted,
+      place,
+    });
+  },
+  Effect.catchCause(() => Effect.logWarning("Avalon Flow couldn't identify a blocked session")),
+);
+
 export const sessionPolicyLayer = Layer.effect(
   KinAgentSessionPolicy,
   Effect.gen(function* () {
@@ -353,6 +389,10 @@ export const sessionPolicyLayer = Layer.effect(
     const sql = yield* SqlClient.SqlClient;
     const config = yield* ServerConfig;
     return KinAgentSessionPolicy.of({
+      recordRefusal: Effect.fn("KinAgentSessionPolicy.recordRefusal")(
+        recordRefusal,
+        Effect.provideService(SqlClient.SqlClient, sql),
+      ),
       refusal: Effect.fn("KinAgentSessionPolicy.refusal")((threadId: ThreadId) =>
         fullSessionRefusal(threadId).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
       ),

@@ -1,6 +1,7 @@
 import { kinImpliedRate } from "@t3tools/contracts";
 
 import { currencyDigits, dayIn, formatMinor } from "../money.ts";
+import { REPAYMENT_FIELDS_UNAVAILABLE } from "../reimbursement.ts";
 import { fixedPointRate } from "../rateText.ts";
 import { RAILS } from "./statementRegion.ts";
 import type { StatementRow } from "./statementTable.ts";
@@ -1044,6 +1045,7 @@ export const matchRows = (
     readonly expenses: ReadonlyArray<ExpenseCandidate>;
     /** Partners owed back; a debit to one repays their oldest expenses. */
     readonly partners?: ReadonlyArray<PartnerCandidate>;
+    readonly canRepay?: boolean;
     /** Everyone who has funded an expense: a line naming one is theirs to place, not a new expense. */
     readonly payees?: ReadonlyArray<PayeeCandidate>;
     readonly bankRows?: ReadonlyMap<number, { readonly recordId: string }>;
@@ -1131,6 +1133,7 @@ export const matchRows = (
     const bank = input.bankRows?.get(row.index);
     const filed = bank === undefined ? undefined : bankById.get(bank.recordId);
     if (
+      input.canRepay !== false &&
       repayment !== undefined &&
       first !== undefined &&
       suggestions[index]!.action !== "transfer" &&
@@ -1178,6 +1181,14 @@ export const matchRows = (
   const suggestFor = (row: StatementRow, index: number): Suggestion => {
     const plain = suggestions[index]!;
     if (plain.action === "transfer") return plain;
+    if (input.canRepay === false) {
+      const payee = payees.find(named(row));
+      if (payee !== undefined)
+        return {
+          action: "later",
+          why: `It names ${payee.name}, but a repayment can't be recorded: ${REPAYMENT_FIELDS_UNAVAILABLE}`,
+        };
+    }
     const repayment = marked.get(row);
     if (repayment !== undefined)
       return {

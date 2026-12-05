@@ -25,7 +25,9 @@ import { KinLevelGate } from "../../lead/LevelGate.ts";
 import { withFixtureClock } from "../../fixtureClock.testkit.ts";
 import * as KinPersistence from "../../persistence/KinPersistence.ts";
 import * as KinRecords from "../KinRecords.ts";
-import { presetDefinition } from "../registers.ts";
+import * as OwnerMoney from "../ownerMoney.ts";
+import { REIMBURSEMENT, REPAID_ON } from "../reimbursement.ts";
+import { defineList, listDef, PRESETS, presetDefinition } from "../registers.ts";
 import { takeAlerts } from "./bankAlerts.ts";
 import * as BankAlertReader from "./BankAlertReader.ts";
 import {
@@ -98,9 +100,16 @@ it.layer(layer)((it) => {
           yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at,
             access)
           VALUES (${id}, ${orgId}, ${id}, ${name}, '2026-11-01', ${access})`;
-        yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, built_in,
-          created_at)
-        VALUES (${orgId}, 'expenses', 'expenses', 'EXP', 1, 0)`;
+        yield* defineList(
+          orgId,
+          {
+            _tag: "new",
+            id: "expenses",
+            ...PRESETS.expenses,
+            definition: presetDefinition("expenses", "INR"),
+          },
+          NOW,
+        );
         const expense = (key: string, rupees: number, on: string, fields: object) =>
           sql`INSERT INTO kin_records (org_id, record_id, register_id, key, title, state,
             owner_kind, owner_id, date_at, amount_minor, currency, confirmed, created_by_kind,
@@ -1045,6 +1054,58 @@ it.layer(layer.pipe(withFixtureClock(NOW)))((it) => {
         const reopened = (yield* repaidMatches(org, at)).find((one) => one.debit.key === "BNK-9");
         assert.strictEqual(reopened?.marked, "2026-11-20");
         assert.deepStrictEqual(yield* kin.told(at), ["repaid_seen:BNK-12"]);
+      }),
+  );
+
+  it.effect.each(["draw", "mark", "undo"] as const)(
+    "a repaid card with an Expenses field retired before %s",
+    (when) =>
+      Effect.gen(function* () {
+        const org = KinOrgId.make(`ambermill-retired-${when}`);
+        const kin = yield* company(org);
+        const records = yield* KinRecords.KinRecords;
+        const personId = KinPersonId.make(`${org}-rhea`);
+        const actor = { _tag: "person" as const, orgId: org, personId };
+        const owner = { actor, via: "owner" as const };
+        const retire = Effect.gen(function* () {
+          const def = (yield* listDef(org, "expenses"))!;
+          yield* OwnerMoney.updateList([actor], {
+            orgId: org,
+            list: "expenses",
+            rev: def.rev,
+            retireFields: [when === "undo" ? REIMBURSEMENT : REPAID_ON],
+          }).pipe(Effect.updateService(KinIdentity, (identity) => ({ ...identity, owner: actor })));
+        });
+        yield* kin.expense("EXP-4", 5_000, "2026-10-01", { [REIMBURSEMENT]: "owed" });
+        yield* kin.debit("BNK-9", 5_000, "2026-11-20");
+        if (when === "draw") {
+          yield* retire;
+          const draw = yield* Effect.exit(kin.drawPlan("BNK-9"));
+          assert.strictEqual(draw._tag, "Failure");
+          return;
+        }
+        const plan = yield* kin.drawPlan("BNK-9");
+        const mark = kin.sql.withTransaction(markRepaid(org, plan, owner, records));
+        if (when === "mark") {
+          yield* kin.sql`INSERT INTO kin_pulse_told (org_id, person_id, fact_key, event_id, sig, told_at)
+            VALUES (${org}, ${personId}, 'repaid_seen:BNK-9', 'seen', 'sig', ${NOW})`;
+          yield* retire;
+          assert.isUndefined(yield* mark);
+          assert.deepStrictEqual(
+            yield* kin.sql`SELECT fact_key FROM kin_pulse_told WHERE org_id = ${org}`,
+            [],
+          );
+          assert.strictEqual((yield* records.get(org, "BNK-9"))?.state, "open");
+          return;
+        }
+        const done = yield* mark;
+        yield* retire;
+        const error = yield* Effect.flip(
+          kin.sql.withTransaction(undoRepaid(org, done!.undo!, owner, records)),
+        );
+        assert.match(error.message, /Nothing was undone.*Restore the repayment fields/);
+        assert.strictEqual((yield* records.get(org, "BNK-9"))?.state, "done");
+        assert.include(yield* fieldsOf(org, "EXP-4"), { [REIMBURSEMENT]: "repaid" });
       }),
   );
 

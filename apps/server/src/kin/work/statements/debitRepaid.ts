@@ -62,7 +62,7 @@ const matchAll = Effect.fn("KinDebitRepaid.matchAll")(function* (
   const sql = yield* SqlClient.SqlClient;
   const zone = yield* ownerZone(orgId);
   const today = dayIn(at, zone);
-  const partners = yield* partnerCandidates(orgId, yield* homeCurrency(orgId), zone);
+  const { partners } = yield* partnerCandidates(orgId, yield* homeCurrency(orgId), zone);
   if (partners.length === 0) return [];
   const { payees, debits, open, ownAccounts } = yield* Effect.gen(function* () {
     const payees = yield* partnerPayees(orgId);

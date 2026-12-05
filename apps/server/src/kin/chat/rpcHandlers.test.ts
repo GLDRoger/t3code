@@ -370,8 +370,17 @@ it.effect("refuses bad input plainly over the wire, and only after the access ch
       if (message === undefined) assert.notInclude(wellFormed, unreadable);
       else assert.include(wellFormed, { message });
     }
+    const hits = sql`SELECT rule, attempted, place, person_id FROM kin_gate_hits ORDER BY rowid`;
+    const expectedHit = {
+      rule: "role",
+      attempted: "kin.budget.get",
+      place: "member",
+      person_id: "meera",
+    };
+    assert.deepStrictEqual(yield* hits, [expectedHit, expectedHit]);
     // Valid calls answer as they always have.
     assert.isArray((yield* owner["kin.leads.list"]({ orgId: person.orgId })).leads);
+    assert.deepStrictEqual(yield* hits, [expectedHit, expectedHit]);
     const sent = yield* owner["kin.messages.send"]({
       chatId: direct.chatId,
       clientMessageId: "good",

@@ -23,7 +23,13 @@ import { REFUSAL_WORDS } from "../../refusalWords.ts";
 import { KinRecords, type Writer } from "../KinRecords.ts";
 import type { RecordRow } from "../recordRows.ts";
 import { type FieldValue, fieldText, parseFields } from "../lists.ts";
-import { fundingOf } from "../reimbursement.ts";
+import { checkRepaymentUndo, repayable } from "../partnersOwed.ts";
+import {
+  fundingOf,
+  REIMBURSEMENT,
+  REPAYMENT_FIELDS_UNAVAILABLE,
+  REPAID_ON,
+} from "../reimbursement.ts";
 import { dayIn } from "../money.ts";
 import { endOfDay, isSuggestion, ownerZone, stillSuggestion } from "../recordRows.ts";
 import { homeCurrency } from "../companyProfile.ts";
@@ -131,8 +137,8 @@ const snapshot = (row: RecordRow): typeof Snapshot.Type => {
     paidWith: fieldText(fields, "paidWith"),
     notes: row.notes,
     category: row.category,
-    reimbursement: fieldText(fields, "reimbursement"),
-    repaidOn: fieldText(fields, "repaidOn"),
+    reimbursement: fieldText(fields, REIMBURSEMENT),
+    repaidOn: fieldText(fields, REPAID_ON),
     fundedBy: fieldText(fields, "fundedBy"),
     currency: row.currency,
   };
@@ -423,6 +429,8 @@ export const applyStatement = Effect.fn("KinStatements.apply")(function* (
         for (const [index, bank] of bankRows) if (taken.has(bank.recordId)) elsewhere.add(index);
       }
       const applying = decisions.filter((one) => !elsewhere.has(one.row));
+      const skippedRepayments = new Set<number>();
+      let canRepay: boolean | undefined;
 
       let seq =
         (yield* sql<{ seq: number | null }>`SELECT MAX(seq) AS seq FROM kin_bank_statement_entries
@@ -505,6 +513,10 @@ export const applyStatement = Effect.fn("KinStatements.apply")(function* (
         const match = review.matches.get(index)!;
         if (decision.option !== undefined) {
           const candidate = match.candidates[decision.option]!;
+          if (candidate.repays !== undefined && !(canRepay ??= yield* repayable(input.orgId))) {
+            skippedRepayments.add(index);
+            continue;
+          }
           const targetRow = yield* records.getById(input.orgId, candidate.recordId);
           if (targetRow === undefined) return yield* changed;
           // A suggestion's line applies nothing: not its payment, not its bill, until it is kept.
@@ -557,13 +569,13 @@ export const applyStatement = Effect.fn("KinStatements.apply")(function* (
             const prior = yield* settleBank(row, states.explained, "expense");
             for (const expense of repayments) {
               const fields = parseFields(expense.fieldsJson);
-              const reimbursement = fieldText(fields, "reimbursement");
-              const repaidOn = fieldText(fields, "repaidOn");
+              const reimbursement = fieldText(fields, REIMBURSEMENT);
+              const repaidOn = fieldText(fields, REPAID_ON);
               if (!alreadyRepaid || repaidOn !== row.date)
                 yield* records.update(input.orgId, writer, expense.key, {
                   fields: alreadyRepaid
-                    ? { repaidOn: row.date }
-                    : { reimbursement: "repaid", repaidOn: row.date },
+                    ? { [REPAID_ON]: row.date }
+                    : { [REIMBURSEMENT]: "repaid", [REPAID_ON]: row.date },
                 });
               yield* entry(row, "expense_linked", expense.recordId, null, {
                 bank: prior,
@@ -725,6 +737,7 @@ export const applyStatement = Effect.fn("KinStatements.apply")(function* (
         [...bankRows.values()].map((one) => one.recordId),
         states.open,
       );
+      const applied = applying.length - skippedRepayments.size;
       const result = [
         ...(tally.payments === 0
           ? []
@@ -782,32 +795,32 @@ export const applyStatement = Effect.fn("KinStatements.apply")(function* (
         ...(held.size === 0
           ? []
           : [
-              `Undo takes back all ${held.size + applying.length} rows this statement recorded: ${held.size} from the earlier confirm and ${applying.length} from this one.`,
+              `Undo takes back all ${held.size + applied} rows this statement recorded: ${held.size} from the earlier confirm and ${applied} from this one.`,
             ]),
       ];
+      const rowNotes = new Map<number, string>();
+      for (const row of elsewhere) rowNotes.set(row, "Already recorded from another statement");
+      for (const row of skippedRepayments) rowNotes.set(row, REPAYMENT_FIELDS_UNAVAILABLE);
       const card =
-        elsewhere.size === 0
+        rowNotes.size === 0
           ? ((yield* cardState(input.orgId, stored.reviewWidgetId)) ??
             reviewCard(input.statementId, review, categories, selection, held))
-          : reviewCard(
-              input.statementId,
-              review,
-              categories,
-              selection,
-              held,
-              new Map(
-                [...elsewhere].map((row) => [row, "Already recorded from another statement"]),
-              ),
-            );
+          : reviewCard(input.statementId, review, categories, selection, held, rowNotes);
       const next = {
         ...card,
         status: "applied" as const,
-        result,
+        result:
+          skippedRepayments.size === 0
+            ? result
+            : [
+                ...result,
+                `Skipped ${plural(skippedRepayments.size, "partner repayment")}. ${REPAYMENT_FIELDS_UNAVAILABLE}.`,
+              ],
         unexplained,
       } satisfies KinStatementReviewCard;
       if (stored.reviewWidgetId !== null)
         yield* updateCard(input.orgId, stored.reviewWidgetId, next, true);
-      return { card: next };
+      return { card: next, leadResult: next.result };
     }),
   );
 });
@@ -918,16 +931,31 @@ export const undoStatement = Effect.fn("KinStatements.undo")(function* (input: {
       }
       const keptRows = new Set([...receipted.keys(), ...changed.keys()]);
 
+      const back = entries
+        .filter((entry) => !keptRows.has(entry.row))
+        .map((entry) => ({
+          ...entry,
+          prior: Option.getOrUndefined(decodePrior(entry.prior ?? "")),
+        }));
+      yield* checkRepaymentUndo(
+        input.orgId,
+        back.flatMap((entry) => {
+          const prior = entry.prior?.repaid;
+          return prior === undefined ||
+            entry.target === null ||
+            targets.get(entry.target) === undefined
+            ? []
+            : [prior];
+        }),
+      );
       const tally = { payments: 0, expenses: 0, others: 0 };
       // Unbound first: a repaid expense its entry binds refuses the very edits undo makes.
-      const reversed = entries.filter((one) => !keptRows.has(one.row)).map((one) => one.seq);
+      const reversed = back.map((one) => one.seq);
       for (let at = 0; at < reversed.length; at += 500)
         yield* sql`DELETE FROM kin_bank_statement_entries WHERE org_id = ${input.orgId}
           AND statement_id = ${input.statementId} AND seq IN ${sql.in(reversed.slice(at, at + 500))}`;
-      for (const entry of entries) {
-        if (keptRows.has(entry.row)) continue;
-        const prior =
-          entry.prior === null ? undefined : Option.getOrUndefined(decodePrior(entry.prior));
+      for (const entry of back) {
+        const { prior } = entry;
         const target = entry.target === null ? undefined : targets.get(entry.target);
         if ((entry.action === "payment" || entry.action === "tds") && entry.paymentId !== null) {
           if (target !== undefined)
@@ -938,10 +966,7 @@ export const undoStatement = Effect.fn("KinStatements.undo")(function* (input: {
             // A row whose expense was changed since (`asLeft`) is kept whole, above.
             if (prior?.repaid !== undefined)
               yield* records.update(input.orgId, writer, target.key, {
-                fields: {
-                  reimbursement: prior.repaid.reimbursement,
-                  repaidOn: prior.repaid.repaidOn,
-                },
+                fields: prior.repaid,
               });
             else if (entry.action === "expense_paid" && prior?.expense !== undefined)
               yield* records.update(input.orgId, writer, target.key, {
@@ -966,10 +991,9 @@ export const undoStatement = Effect.fn("KinStatements.undo")(function* (input: {
       }
       // Each bank row back to its state before this statement, unless it was changed since.
       const left: Array<string> = [];
-      const back = entries.filter((one) => !keptRows.has(one.row));
       for (const bankRecordId of new Set(back.map((one) => one.bankRecordId))) {
         const mine = back.filter((one) => one.bankRecordId === bankRecordId);
-        const first = Option.getOrUndefined(decodePrior(mine.at(-1)?.prior ?? ""));
+        const first = mine.at(-1)?.prior;
         const latest = Option.getOrUndefined(decodeAfter(mine[0]?.after ?? ""));
         const bank = yield* records.getById(input.orgId, bankRecordId);
         if (bank === undefined || first === undefined) continue;

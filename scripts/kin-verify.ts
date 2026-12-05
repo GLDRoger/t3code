@@ -58,6 +58,7 @@ import { Probe } from "./kin-bench/web.ts";
 
 const HELP = `kin-verify [--instance <name>] <command>
   up [--seed lifecycle|empty|bench|lookbook] [--fresh] start (or reuse) an isolated Kin, seeded; prints when ready
+  journeys                                run ten offline journeys through Kin's rules
   doctor                                  is this instance ours, on this commit, healthy?
   down [--wipe]                           stop exactly what up started (--wipe deletes its state)
   people                                  seeded people and agents
@@ -66,7 +67,7 @@ const HELP = `kin-verify [--instance <name>] <command>
   as <person> web back                    the browser's Back
   as <person> web click --name "<name>" [--role r] [--nth n] [--within "<card or section name>"]
   as <person> web type [--name "<field>"] "<text>" [--enter]
-  as <person> web attach <file> [<file>…]  files in the open chat's composer; then type --enter
+  as <person> web attach <file> [<file>…] [--button <name>]  files into the open chat's composer (or the named upload button); then type --enter
   as <person> web wait "<text>" [--gone] [--timeout <s>]
   as <person> web screenshot <path> [--full] [--width <px>] [--height <px>] [--light|--dark]
   as <person> rpc <method> ['<json>']     a client RPC as that person (orgId is filled in)
@@ -76,7 +77,7 @@ const HELP = `kin-verify [--instance <name>] <command>
                                           (found: frames in that carried the text)
   tool <agent> <tool> ['<json>'] [--as-turn-of <person>] [--say "<text>"] [--reply "<text>"] [--hold <s>] [--fail] [--raw]
                                           one real turn, no model: the agent calls the tool
-  tool <agent> --script <file.json>       the same with several calls (and "shell"/"sleep" steps)
+  tool <agent> --script <file.json>       the same with several calls (and shell, file_read, file_write or sleep steps)
   mail sent | mail deliver --to a --from "N <b>" --subject s --body t [--thread id] [--auth results]
   mail expire <address> [--back]          the account's sign-in stops working (or works again)
   mail signin <address>                   the owner signs that fake account in again, as Settings'
@@ -329,7 +330,7 @@ async function web(instance: Instance, person: string, args: Args) {
     }
     case "attach": {
       if (rest.length === 0) throw new VerifyError("attach needs one or more file paths");
-      await Web.attach(session, rest);
+      await Web.attach(session, rest, flag(args, "button"));
       console.log(`attached ${rest.length} file(s)`);
       return;
     }
@@ -755,6 +756,16 @@ async function main() {
   // node:sqlite is still flagged experimental; its one-line warning is noise in terse output.
   process.removeAllListeners("warning");
   const argv = process.argv.slice(2);
+  if (argv[0] === "journeys") {
+    const run = NodeChildProcess.spawnSync(
+      "vp",
+      ["test", "run", "--reporter=verbose", "src/kin/lead/turn/journeys.test.ts"],
+      { cwd: NodePath.join(ROOT, "apps", "server"), stdio: "inherit" },
+    );
+    if (run.error !== undefined) throw run.error;
+    process.exitCode = run.status ?? 1;
+    return;
+  }
   let instanceName = process.env.KIN_VERIFY_INSTANCE ?? "default";
   if (argv[0] === "--instance") {
     instanceName = argv[1] ?? "";
