@@ -69,6 +69,7 @@ import { requestEffort, sessionLayout, type KinLayout } from "./kin-session-wire
 import { runAppServerSample } from "./kinAppServer.ts";
 // What kinAppServer.ts runs a sample with.
 export { addUsage, callModel, encodeJson, EvalToolCallError, isPricedModel, settle, valueText };
+export { modelRequests } from "./kin.ts";
 export { prepareEvalCase, requestEffort } from "./kin-session-wire.ts";
 export type { ApiMessage, ApiTool, Base, Block, Call, Config as RunConfig, Sample, Usage };
 import { AttachmentToolkit } from "../../apps/server/src/mcp/toolkits/attachment/tools.ts";
@@ -3381,21 +3382,6 @@ export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
   };
 }, Effect.scoped);
 
-/**
- * Model requests a sample made. Rows from before `modelCalls` was recorded count up to the last
- * step with tool calls, plus the final answer's request when the turn ended.
- */
-export const modelRequests = (row: {
-  readonly modelCalls?: number | undefined;
-  readonly calls?: ReadonlyArray<{ readonly step: number }> | undefined;
-  readonly stopReason?: string | undefined;
-}) => {
-  if (row.modelCalls !== undefined) return row.modelCalls;
-  const calls = row.calls ?? [];
-  if (calls.length === 0) return 1;
-  return Math.max(...calls.map((call) => call.step)) + 1 + (row.stopReason === "end_turn" ? 1 : 0);
-};
-
 type ResultRow = Pick<McpToolUseCase, "id" | "kind" | "pattern"> & {
   readonly role: string;
   readonly pass: boolean;
@@ -3438,15 +3424,6 @@ const spend = (usages: ReadonlyArray<Usage>, model: ShellModel | Model) => {
 const caseKey = (row: ResultRow) => row.id;
 const cutOff = (rows: ReadonlyArray<ResultRow>) =>
   rows.filter((row) => row.error === undefined && row.stopReason === "max_steps");
-/** Each sample's wall time: the model's calls and the runner's tool answers, as one turn. */
-const latencyLine = (rows: ReadonlyArray<ResultRow>) => {
-  const times = rows.flatMap((row) => (row.latencyMs === undefined ? [] : [row.latencyMs]));
-  if (times.length === 0) return [];
-  const sorted = times.toSorted((a, b) => a - b);
-  const at = (q: number) =>
-    (sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]! / 1000).toFixed(1);
-  return [`- Turn latency: median ${at(0.5)} s, p90 ${at(0.9)} s, over ${times.length} turns.`];
-};
 /** Markdown report. With a baseline, each case shows its earlier pass rate and the change. */
 export const summarize = (
   rows: Array<ResultRow>,
@@ -3522,7 +3499,7 @@ export const summarize = (
     `- Native no-op calls: ${rows.filter((row) => (row.noopCalls ?? 0) > 0).length} samples, ${rows.reduce((total, row) => total + (row.noopCalls ?? 0), 0)} calls.`,
     `- Estimated cost $${cost.toFixed(2)}, $${(cost / rows.length).toFixed(3)} per sample${codex ? ", at OpenAI's API prices; the run itself bills whatever provider the Codex config (`CODEX_HOME`) selects" : ""}.`,
     `- Agent tokens: ${agent.tokens} ($${agent.cost.toFixed(2)}).`,
-    ...latencyLine(rows),
+    ...Kin.latencyLine(rows),
     `- Shell simulator (${options.shellModel}) tokens: ${shell.tokens} (API-price estimate $${shell.cost.toFixed(2)}).`,
     ...(codex
       ? [
