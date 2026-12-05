@@ -37,6 +37,7 @@ import {
   kinMailRuleResumeSend,
   kinMailRuleRunNowAnswer,
   kinMailRuleSetLimitSend,
+  kinMailRuleSettle,
   kinMailRulesRead,
   kinMailRuleState,
   kinMailRuleWhatShort,
@@ -1248,6 +1249,43 @@ describe("kinMailRuleResumeSend: the viewer's own chat with the lead, then Resum
     });
     expect(sent).toBe(false);
     expect(outcome).toEqual({ ok: false, problem: "You're offline. Try again when you're back." });
+  });
+});
+
+describe("kinMailRuleSettle: busy while it runs, the list read again, then any failure", () => {
+  const settle = async (
+    outcome: { readonly ok: true } | { readonly ok: false; readonly problem: string },
+  ) => {
+    const said: Array<unknown> = [];
+    const done = await kinMailRuleSettle({
+      key: RULE,
+      failed: KIN_MAIL_RULES.pauseFailed,
+      send: async () => {
+        said.push("send");
+        return outcome;
+      },
+      setBusy: (key) => said.push(["busy", key]),
+      setProblem: (problem) => said.push(["problem", problem]),
+      reload: () => said.push("reload"),
+    });
+    return { done, said };
+  };
+
+  it("clears the last failure, then reads the list again once it is done", async () => {
+    expect(await settle({ ok: true })).toEqual({
+      done: true,
+      said: [["busy", RULE], ["problem", null], "send", ["busy", null], "reload"],
+    });
+  });
+
+  it("says the host's reason after a refusal, or its own line when the host gave none", async () => {
+    expect((await settle({ ok: false, problem: "Not yours to pause." })).said.at(-1)).toEqual([
+      "problem",
+      "Not yours to pause.",
+    ]);
+    const silent = await settle({ ok: false, problem: "" });
+    expect(silent.done).toBe(false);
+    expect(silent.said.slice(-2)).toEqual(["reload", ["problem", KIN_MAIL_RULES.pauseFailed]]);
   });
 });
 

@@ -13,6 +13,7 @@ import {
   kinMailRuleRowView,
   kinMailRuleRunNowAnswer,
   kinMailRuleSetLimitSend,
+  kinMailRuleState,
   kinMailRuleList,
   kinMailRulesRead,
   KIN_MAIL_RULE_LIST as LIST,
@@ -57,7 +58,7 @@ import {
 type Target = { readonly environmentId: EnvironmentId; readonly orgId: KinOrgId };
 
 const HISTORY_FIRST = 20;
-const { useMailRulePermissions, useMailRuleLeads, useMailRuleSends } =
+const { useMailRulePermissions, useMailRuleLeads, useMailRuleSends, useMailRuleSettle } =
   makeKinMailRulesHooks(kinHookApp);
 
 /** Pause, Resume (asking which lead when it must) and Remove (asking once), for list and page. */
@@ -69,37 +70,21 @@ function useMailRuleControls(
   onRemoved?: () => void,
 ) {
   const sends = useMailRuleSends(target);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [problem, setProblem] = useState<string | null>(null);
+  const { busy, problem, settle } = useMailRuleSettle(reload);
   const [removing, setRemoving] = useState<KinMailRule | null>(null);
   const [resuming, setResuming] = useState<KinMailRule | null>(null);
   const [chosen, setChosen] = useState<KinAgentId | null>(null);
   const active = leads.filter((lead) => lead.retired === undefined);
 
-  const settle = async (
-    rule: KinMailRule,
-    failed: string,
-    send: () => Promise<{ readonly ok: true } | { readonly ok: false; readonly problem: string }>,
-  ) => {
-    setBusy(rule.ruleId);
-    setProblem(null);
-    const outcome = await send();
-    setBusy(null);
-    reload();
-    if (!outcome.ok) setProblem(outcome.problem || failed);
-    return outcome.ok;
-  };
+  const needsLead = (rule: KinMailRule) => kinMailRuleState(rule, { leads }).needsLead;
   const pause = (rule: KinMailRule) =>
-    void settle(rule, COPY.pauseFailed, () => sends.pause(rule.ruleId));
+    void settle(rule.ruleId, COPY.pauseFailed, () => sends.pause(rule.ruleId));
   const askResume = (rule: KinMailRule) => {
-    const own = active.find((lead) => lead.agentId === rule.agentId);
-    setChosen(rule.pausedWhy === "agent" || own === undefined ? null : rule.agentId);
+    setChosen(needsLead(rule) ? null : rule.agentId);
     setResuming(rule);
   };
   const resumingLead = resuming === null ? null : active.find((one) => one.agentId === chosen);
-  const mustChoose =
-    resuming !== null &&
-    (resuming.pausedWhy === "agent" || !active.some((lead) => lead.agentId === resuming.agentId));
+  const mustChoose = resuming !== null && needsLead(resuming);
 
   const dialogs = (
     <>
@@ -117,9 +102,11 @@ function useMailRuleControls(
         onConfirm={() => {
           if (removing === null) return;
           const rule = removing;
-          void settle(rule, COPY.removeFailed, () => sends.remove(rule.ruleId)).then((ok) => {
-            if (ok) onRemoved?.();
-          });
+          void settle(rule.ruleId, COPY.removeFailed, () => sends.remove(rule.ruleId)).then(
+            (ok) => {
+              if (ok) onRemoved?.();
+            },
+          );
         }}
         onClose={() => setRemoving(null)}
       />
@@ -142,7 +129,7 @@ function useMailRuleControls(
           if (resuming === null || resumingLead == null) return;
           const rule = resuming;
           const agentId = resumingLead.agentId as KinAgentId;
-          void settle(rule, COPY.resumeFailed, () => sends.resume(rule, agentId));
+          void settle(rule.ruleId, COPY.resumeFailed, () => sends.resume(rule, agentId));
         }}
         onClose={() => setResuming(null)}
       >
