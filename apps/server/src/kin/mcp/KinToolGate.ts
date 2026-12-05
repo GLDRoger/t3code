@@ -1,3 +1,4 @@
+import * as KinBlocks from "../blocks/KinBlocks.ts";
 import { capText } from "../text.ts";
 import { isEngineeringDomain, LEAD_T3_TOOLS } from "../lead/t3Tools.ts";
 import { BILL_TO_FIELDS } from "../work/billTo.ts";
@@ -21,10 +22,11 @@ import { effectiveAudience, SHARED_REFUSAL, turnPeople } from "../lead/Audience.
 import {
   OUTSIDE_REFUSAL,
   OUTSIDE_SCHEDULE_REFUSAL,
+  OUTSIDE_TOOLS,
   outsideToolAllowed,
   repoReadRefusal,
 } from "../lead/OutsideContent.ts";
-import { MONEY_IN_CHECK_REFUSAL, toolAdmitted } from "../lead/SharedTools.ts";
+import { MONEY_IN_CHECK_REFUSAL, SHARED_TOOLS, toolAdmitted } from "../lead/SharedTools.ts";
 import { readCallArguments } from "../connections/callArguments.ts";
 import { PRIVATE_WRITE, privateRefusal } from "../connections/privateTurn.ts";
 import { COMMENT_REFUSAL, boundIssue } from "../github/boundIssue.ts";
@@ -39,7 +41,7 @@ import { BILLS_REFUSAL, billToolAllowed } from "../lead/billsOnly.ts";
 import { APPROVED_REFUSAL, approvedRefusal, approvedToolAllowed } from "../lead/approvedDraft.ts";
 import { TURN_EVENT_TOOLS, TURN_ONLY_EVENT_TOOLS } from "../lead/eventIds.ts";
 import { KinBudget } from "../lead/KinBudget.ts";
-import { delegatedTurn, workerToolScope } from "../lead/AgentSession.ts";
+import { confinedPlace, delegatedTurn, isT3Tool, workerToolScope } from "../lead/AgentSession.ts";
 import { helperModelRefusal, isDevServer, kinHelperProviders } from "../lead/leadModels.ts";
 import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
@@ -148,6 +150,50 @@ const offeredToAgents = (
   providers: Parameters<typeof kinHelperProviders>[1],
 ) => Effect.succeed(kinHelperProviders(settings, providers));
 
+const recordTool = (rule: string) =>
+  Effect.fn("KinToolGate.record")(
+    function* (attempted: string) {
+      if (
+        !isT3Tool(attempted) &&
+        !Object.hasOwn(SHARED_TOOLS, attempted) &&
+        !Object.hasOwn(OUTSIDE_TOOLS, attempted)
+      )
+        return;
+      const services = Option.flatMap(
+        yield* Effect.serviceOption(KinServer),
+        (kin) => kin.services,
+      );
+      const caller = Option.getOrUndefined(yield* Effect.serviceOption(McpInvocationContext));
+      if (Option.isNone(services) || caller === undefined) return;
+      const identity = Context.get(services.value, KinIdentity);
+      const sql = Context.get(services.value, SqlClient.SqlClient);
+      const agent = Option.getOrUndefined(yield* identity.resolveAgent(caller).pipe(Effect.option));
+      const orgId = agent?.orgId ?? identity.owner.orgId;
+      const [turn] =
+        agent === undefined
+          ? []
+          : yield* sql<{ wakeupId: string; audience: string }>`
+      SELECT wakeup_id AS "wakeupId", audience FROM kin_wakeups WHERE org_id = ${orgId}
+        AND agent_id = ${agent.agentId} AND thread_id = ${agent.threadId} AND status = 'running'
+      ORDER BY started_at, wakeup_id LIMIT 1`;
+      const place =
+        confinedPlace(agent?.threadId) ??
+        (turn === undefined ? "unknown" : turn.audience === "owner_only" ? "owner" : "shared");
+      yield* KinBlocks.record({
+        rule:
+          turn === undefined && rule !== "tool.other_machine" && rule !== "tool.helper_model"
+            ? "tool.no_turn"
+            : rule,
+        attempted,
+        place,
+        orgId,
+        agentId: agent?.agentId,
+        wakeupId: turn?.wakeupId,
+      }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+    },
+    Effect.catchCause(() => Effect.logWarning("Avalon Flow couldn't identify a blocked tool call")),
+  );
+
 /** A Kin agent's helper tasks run only on what agents may, and it is offered only that. */
 export const helperModels = Layer.mergeAll(
   McpToolPolicy.toolCallRefusal(
@@ -155,6 +201,7 @@ export const helperModels = Layer.mergeAll(
       helperModelHost,
       (host) => (tool: string, args: unknown) => helperModelRefused(tool, args, host),
     ),
+    recordTool("tool.helper_model"),
   ),
   McpToolPolicy.providersOffered(offeredToAgents),
 );
@@ -205,7 +252,16 @@ const inRunningTurn = <A, B>(
     ),
   );
 
-const gate = (name: string, check: Check) => inRunningTurn(name, check, false);
+const gate = (
+  rule: string,
+  check: Check,
+  refusal: Parameters<typeof McpToolPolicy.toolCallGate>[1],
+) =>
+  McpToolPolicy.toolCallGate(
+    inRunningTurn(`KinToolGate.${rule}`, check, false),
+    refusal,
+    recordTool(rule),
+  );
 
 /**
  * The event a call acts on, from the lead's running turn: a left-out one is the turn's latest
@@ -413,6 +469,7 @@ const sectionAdmitted = McpToolPolicy.toolCallRefusal(
       unavailable,
     )(name, args);
   }),
+  recordTool("tool.section"),
 );
 const admitted = besideReview(toolAdmitted);
 
@@ -451,13 +508,13 @@ const privateAdmitted: Check = (turn, tool, args) =>
 const outside = besideReview(outsideToolAllowed);
 
 const kinChecks = [
-  [reviewOnly, REVIEW_REFUSAL],
-  [billsOnlyCheck, BILLS_REFUSAL],
-  [approvedOnly, APPROVED_REFUSAL],
-  [toolAdmitted, SHARED_REFUSAL],
-  [outsideToolAllowed, OUTSIDE_REFUSAL],
-  [privateAdmitted, PRIVATE_WRITE("this person")],
-  [taskAdmitted, TASK_LIMIT_REFUSAL],
+  [reviewOnly, REVIEW_REFUSAL, "tool.review"],
+  [billsOnlyCheck, BILLS_REFUSAL, "tool.bills"],
+  [approvedOnly, APPROVED_REFUSAL, "tool.approved"],
+  [toolAdmitted, SHARED_REFUSAL, "tool.shared"],
+  [outsideToolAllowed, OUTSIDE_REFUSAL, "tool.outside"],
+  [privateAdmitted, PRIVATE_WRITE("this person"), "tool.private"],
+  [taskAdmitted, TASK_LIMIT_REFUSAL, "cap.daily_task"],
 ] as const;
 
 /**
@@ -512,11 +569,19 @@ export const workerPolicy = (services: Context.Context<Services>, host: HelperMo
       function* (name: string, input: unknown) {
         const { delegated, turn } = yield* asking;
         if (!delegated) return undefined;
+        const deny = (rule: string, message: string, attempted = name) =>
+          KinBlocks.record({
+            orgId: Context.get(services, KinIdentity).owner.orgId,
+            ...turn,
+            rule,
+            attempted: isT3Tool(attempted) || attempted === TOOL_CALL ? attempted : "unknown_tool",
+            place: "delegated",
+          }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.as(message));
         let tool = name;
         let args = input;
         if (name === TOOL_CALL) {
           if (!Predicate.isReadonlyObject(input) || typeof input.name !== "string")
-            return WORKER_REFUSAL;
+            return yield* deny("tool.worker", WORKER_REFUSAL);
           tool = input.name.trim();
           args = input.arguments;
           if (
@@ -524,20 +589,24 @@ export const workerPolicy = (services: Context.Context<Services>, host: HelperMo
             tool === TOOL_SEARCH ||
             (args !== undefined && !Predicate.isReadonlyObject(args))
           )
-            return WORKER_REFUSAL;
+            return yield* deny("tool.worker", WORKER_REFUSAL);
           args ??= {};
         }
         const reach = workerToolScope(tool);
-        if (reach === "none") return WORKER_REFUSAL;
-        if (yield* namesOtherMachine(args)) return REMOTE_REFUSAL;
-        if (turn === undefined) return SHARED_REFUSAL;
+        const attempted = isT3Tool(tool) ? tool : name;
+        if (reach === "none") return yield* deny("tool.worker", WORKER_REFUSAL, attempted);
+        if (yield* namesOtherMachine(args))
+          return yield* deny("tool.other_machine", REMOTE_REFUSAL, attempted);
+        if (turn === undefined) return yield* deny("tool.no_turn", SHARED_REFUSAL, attempted);
         const triage = yield* triageRefusal(turn, tool).pipe(Effect.provideContext(services));
-        if (triage !== undefined) return triage;
-        for (const [check, refusal] of kinChecks)
+        if (triage !== undefined) return yield* deny("tool.triage", triage, attempted);
+        for (const [check, refusal, rule] of kinChecks)
           if (!(yield* check(turn, tool, args).pipe(Effect.provideContext(services))))
-            return refusal;
-        if (reach === "engineering" && !(yield* engineering(turn))) return WORKER_REFUSAL;
-        return yield* helperModelRefused(tool, args, host);
+            return yield* deny(rule, refusal, attempted);
+        if (reach === "engineering" && !(yield* engineering(turn)))
+          return yield* deny("tool.worker", WORKER_REFUSAL, attempted);
+        const model = yield* helperModelRefused(tool, args, host);
+        return model === undefined ? undefined : yield* deny("tool.helper_model", model, attempted);
       },
       Effect.catchCause((cause) =>
         Effect.logWarning("Kin worker tool gate failed; refusing", { cause }).pipe(
@@ -585,13 +654,15 @@ export const layer = ReadTools.layer.pipe(
       McpToolPolicy.toolCallGate(
         (_tool, args) => Effect.map(namesOtherMachine(args), (other) => !other),
         REMOTE_REFUSAL,
+        recordTool("tool.other_machine"),
       ),
-      McpToolPolicy.toolCallGate(gate("KinToolGate.review", reviewOnly), REVIEW_REFUSAL),
-      McpToolPolicy.toolCallGate(gate("KinToolGate.bills", billsOnlyCheck), BILLS_REFUSAL),
+      gate("tool.review", reviewOnly, REVIEW_REFUSAL),
+      gate("tool.bills", billsOnlyCheck, BILLS_REFUSAL),
       McpToolPolicy.toolCallRefusal(
         Effect.succeed(inRunningTurn("KinToolGate.approved", approvedRefusal, APPROVED_REFUSAL)),
+        recordTool("tool.approved"),
       ),
-      McpToolPolicy.toolCallGate(gate("KinToolGate.admitted", admitted), (_args, tool) =>
+      gate("tool.shared", admitted, (_args, tool) =>
         tool === "money_in_check" ? MONEY_IN_CHECK_REFUSAL : SHARED_REFUSAL,
       ),
       // Before the outside gate, whose refusal would offer the owner what was read.
@@ -603,20 +674,22 @@ export const layer = ReadTools.layer.pipe(
             undefined,
           ),
         ),
+        recordTool("tool.private_repo"),
       ),
-      McpToolPolicy.toolCallGate(gate("KinToolGate.outside", outside), (_args, tool) =>
+      gate("tool.outside", outside, (_args, tool) =>
         tool === "message_withdraw" || tool === "message_replace"
           ? OWN_MESSAGE_REFUSALS.outside
           : tool === "kin_schedule"
             ? OUTSIDE_SCHEDULE_REFUSAL
             : OUTSIDE_REFUSAL,
       ),
-      McpToolPolicy.toolCallRefusal(Effect.succeed(privateGate)),
-      McpToolPolicy.toolCallGate(gate("KinToolGate.taskLimit", taskAdmitted), TASK_LIMIT_REFUSAL),
+      McpToolPolicy.toolCallRefusal(Effect.succeed(privateGate), recordTool("tool.private")),
+      gate("cap.daily_task", taskAdmitted, TASK_LIMIT_REFUSAL),
       helperModels,
       sectionAdmitted,
       McpToolPolicy.toolCallRefusal(
         Effect.succeed(inRunningTurn("KinToolGate.triage", triageRefusal, TRIAGE_REFUSAL)),
+        recordTool("tool.triage"),
       ),
     ),
   ),

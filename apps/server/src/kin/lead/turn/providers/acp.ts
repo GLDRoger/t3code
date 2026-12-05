@@ -76,6 +76,8 @@ const shaped = (
         return read === undefined ? Effect.undefined : plan.webRead(read.host);
       }),
     );
+  const recordDenial = (attempted: string, why: string) =>
+    plan.recordRefusal?.(attempted, why) ?? Effect.void;
   const guard =
     <Request, Response>(
       method: string,
@@ -89,7 +91,11 @@ const shaped = (
           Effect.flatMap((why) =>
             why === undefined || (why === SESSION_REFUSAL.outside && consumeApproval?.(request))
               ? handler(request, context)
-              : Effect.fail(AcpErrors.AcpRequestError.invalidRequest(why, { method })),
+              : recordDenial(method, why).pipe(
+                  Effect.andThen(
+                    Effect.fail(AcpErrors.AcpRequestError.invalidRequest(why, { method })),
+                  ),
+                ),
           ),
         ),
       );
@@ -150,6 +156,9 @@ const shaped = (
             : (shellRead ??
               (toolCall.kind === "fetch" ? { host: webHost(input?.url) } : undefined)),
         ).pipe(
+          Effect.tap((why) =>
+            why === undefined ? Effect.void : recordDenial("session/request_permission", why),
+          ),
           Effect.map((why) => {
             const chosen = why === undefined ? allow : option(request, "reject");
             if (
@@ -272,6 +281,7 @@ export const acp = {
   driver: "acpRegistry",
   lookup: "none",
   turnContextBeside: false,
+  instructionPlacement: "system",
   capabilities: {},
   install,
 } satisfies KinProvider<never>;

@@ -9,6 +9,11 @@ import type * as Effect from "effect/Effect";
 export class KinAgentSessionPolicy extends Context.Service<
   KinAgentSessionPolicy,
   {
+    readonly recordRefusal?: (
+      thread: ThreadId,
+      attempted: string,
+      why: string | undefined,
+    ) => Effect.Effect<void>;
     /** Why the thread's turn refuses built-in tools now (the model reads it); none admits them. */
     readonly refusal: (threadId: ThreadId) => Effect.Effect<string | undefined>;
     /**
