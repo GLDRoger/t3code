@@ -310,16 +310,20 @@ the figures in the quote or the invoice.
 ### Your tasks in your own coding agent
 
 A coding agent key lets your own coding agent, such as Claude Code, Codex or Cursor, work in Avalon Flow as
-you. It sees what you can see in Avalon Flow and does what you can do there, under the same rules: it makes
-tasks and gives them to people or agents, changes them, comments on them and sets them going or
-done; adds and changes clients, contacts, deals, promises and entries on the team's lists; logs
-contact with a client; writes a new version of a doc; records a watched number; reads what waits on
-you; and sends your agents messages in your own chats with them, whose answers you read in Avalon Flow.
-It can also tick task steps, hand tasks back or over, nudge holders, add links to entries and restart
-watches. Owners and co-owners can also make projects, pin project notes, restore document versions,
+you. New keys default to **Tasks only**. They can read, create, update, and comment on tasks you can
+reach. They can also tick task steps, hand tasks back or over, and nudge holders under the same rules
+as you in Avalon Flow.
+
+**Everything you can do** has the reach of keys made before this choice was added. It also covers
+adding and changing clients, contacts, deals, promises and entries on the team's lists, logging
+contact with a client, adding links to entries, writing a new version of a doc, recording a watched
+number, restarting watches, reading what waits on you, and messaging your agents in your chats with
+them. Owners and co-owners can also make projects, pin project notes, restore document versions,
 undo changes to team-readable memory they manage, save goals, read budgets and draft invoices with
-Money. Everything it changes,
-and every message it sends, shows as from your coding agent. Some things stay a tap in Avalon Flow itself
+Money.
+
+Everything a key changes, and every message it sends, shows as from your coding agent. Some things
+stay a tap in Avalon Flow itself
 and have no way in through a key: answering cards (Confirm, choices, approvals), sending money or
 mail out of the company, recording or changing money (an invoice draft aside), people and their
 access, connections, sign-ins and keys, updates, backups and company settings, and deleting or

@@ -5,6 +5,7 @@ import {
   KIN_TASKS_KEY_PATH,
   kinIsLocalOnlyHost,
   type KinTasksKey,
+  type KinTasksKeyReach,
 } from "@t3tools/contracts";
 
 import { kinCount } from "./kinCount.ts";
@@ -18,6 +19,12 @@ export const KIN_TASKS_KEY_LABEL_MAX = 60;
 const SERVER_NAME = "avalon-flow";
 /** Where the key goes in the setup lines the section always shows. */
 export const KIN_TASKS_KEY_STAND_IN = "YOUR_KEY";
+/** @public Reach labels for the profile's key picker and key rows. */
+export const KIN_TASKS_KEY_REACH_LABELS = {
+  tasks: "Tasks only",
+  everything: "Everything you can do",
+} as const satisfies Record<KinTasksKeyReach, string>;
+
 const ADDRESS_UNKNOWN = "The connection dropped before the address could be shown.";
 
 /** Every sentence both clients say about a person's coding agent keys. */
