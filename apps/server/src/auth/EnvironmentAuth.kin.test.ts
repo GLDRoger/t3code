@@ -3,10 +3,12 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import * as ServerConfig from "../config.ts";
+import { filesRequestSession } from "../kin/files/http.ts";
 import { makeDpopKey } from "./dpop.testkit.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -103,6 +105,35 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           }),
         ),
       ),
+    );
+
+    it.effect("lets a token connection download a Kin file with a media ticket on the link", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const bearer = yield* serverAuth.issueSession();
+        const media = yield* serverAuth.issueWebSocketTicket(
+          { sessionId: bearer.sessionId },
+          { use: "media" },
+        );
+        const rpc = yield* serverAuth.issueWebSocketTicket(
+          { sessionId: bearer.sessionId },
+          { use: "rpc" },
+        );
+        const host = "192.168.1.50:3773";
+        const download = (ticket: string) =>
+          filesRequestSession(
+            serverAuth,
+            HttpServerRequest.fromWeb(
+              new Request(`http://${host}/api/kin/files/org-1/F-2?wsTicket=${ticket}`, {
+                headers: { host },
+              }),
+            ),
+          );
+        expect((yield* download(Redacted.value(media.ticket))).sessionId).toBe(bearer.sessionId);
+        expect((yield* Effect.flip(download(Redacted.value(rpc.ticket))))._tag).toBe(
+          "ServerAuthInvalidCredentialError",
+        );
+      }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
     );
 
     it.effect(

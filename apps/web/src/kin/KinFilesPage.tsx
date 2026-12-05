@@ -50,7 +50,6 @@ import {
 } from "lucide-react";
 import { useRef, useState, type DragEvent, type ReactNode } from "react";
 
-import { resolveAssetUrl } from "../assets/assetUrls";
 import { Alert, AlertDescription } from "../components/ui/alert";
 import {
   AlertDialog,
@@ -93,9 +92,9 @@ import {
 import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
 import { releaseAttachmentUpload } from "../lib/attachmentUploadQueue";
 import { cn } from "../lib/utils";
-import { readPreparedConnection } from "../state/session";
 import { useAtomCommand } from "../state/use-atom-command";
 import { KinConfirm } from "./KinConfirm";
+import { kinFileDownloadUrl } from "./kinFileDownload";
 import { hasDesktopWindowChrome } from "./kinDesktopWindow";
 import { KinLoadFailed, KinWorkNotice, KinWorkRowSkeletons } from "./KinWorkParts";
 import { KinSettingsFormDialog } from "./settings/KinSettingsControls";
@@ -317,12 +316,8 @@ export function KinFilesPage(
       return setProblem(
         refused(AsyncResult.isFailure(answer) ? squashAtomCommandFailure(answer) : null, failed),
       );
-    const connection = readPreparedConnection(environmentId);
     const opened = answer.value.open;
-    const url =
-      connection === null || opened === undefined
-        ? null
-        : resolveAssetUrl(connection.httpBaseUrl, opened.url);
+    const url = opened === undefined ? null : await kinFileDownloadUrl(environmentId, opened.url);
     if (url === null || opened === undefined) return setProblem(failed);
     const anchor = document.createElement("a");
     anchor.href = url;
