@@ -184,17 +184,18 @@ export const makeAcpFake = (driver: string, appendAdvertised = false) =>
             }),
           terminal: (request: AcpSchema.CreateTerminalRequest) => served$("terminal", request),
           permission: (
-            request: Omit<AcpSchema.RequestPermissionRequest, "sessionId" | "options">,
+            request: Omit<AcpSchema.RequestPermissionRequest, "sessionId" | "options"> &
+              Partial<Pick<AcpSchema.RequestPermissionRequest, "sessionId" | "options">>,
           ) =>
             handlers
               .get("permission")?.(
                 {
-                  ...request,
                   sessionId: "session-fixture",
                   options: [
                     { kind: "allow_once", name: "Allow", optionId: "fixture-allow" },
                     { kind: "reject_once", name: "Reject", optionId: "fixture-reject" },
                   ],
+                  ...request,
                 },
                 {},
               )

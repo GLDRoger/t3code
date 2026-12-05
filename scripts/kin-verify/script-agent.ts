@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off globalFetch:off globalDate:off globalTimers:off - an ACP agent process, spoken over stdio.
 /**
- * A Kin lead with no model: `[kv:<id>]` runs `<verify dir>/turns/<id>.json`'s calls (plus `shell`
- * guarded file steps and `sleep`) on the session's Kin MCP endpoint and replies with its `reply`. A T3 task notice
+ * A Kin lead with no model: `[kv:<id>]` runs `<verify dir>/turns/<id>.json` and posts its `reply`.
+ * Calls run through Kin MCP or, for shell and files, ACP permission requests. A T3 task notice
  * runs `turns/notice.json` ("$task" names it), an unanswered ask's day `turns/due.json`, and the
  * manual check-in its schedule's script, once.
  */
