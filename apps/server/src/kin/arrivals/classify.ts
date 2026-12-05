@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import type { KinMailRuleClass } from "@t3tools/contracts";
 
 import type { MailArrival, MailAutomation } from "../connections/MailProvider.ts";
@@ -119,8 +120,8 @@ export const isAutomatedNotice = (
 
 const contactLine = (contact: ArrivalContact) =>
   `contact ${contact.key} ${contact.title}${contact.clientKey === null ? "" : ` of client ${contact.clientKey} ${contact.clientTitle ?? ""}`.trimEnd()}`;
-const UNKNOWN_LINE = "a sender Kin doesn't know yet: maybe a new enquiry";
-const REPLY_LINE = "a reply to mail Kin sent in this thread";
+const UNKNOWN_LINE = "a sender Avalon Flow doesn't know yet: maybe a new enquiry";
+const REPLY_LINE = "a reply to mail Avalon Flow sent in this thread";
 const NOTICE_SUBJECT_REASON = "automated mail whose subject says “";
 
 export const checkInMailMark = (arrival: {
@@ -156,7 +157,7 @@ export const classify = (mail: ArrivalHeaders, rows: ArrivalRows): Classified =>
   if (from !== "" && rows.own.has(from))
     return { class: "own", reason: "from one of our addresses" };
   if (looksLikeSignInMail(mail.subject, "") || CODE_SUBJECT.test(mail.subject))
-    return { class: "sign_in", reason: "sign-in or security mail; Kin doesn't read these" };
+    return { class: "sign_in", reason: "sign-in or security mail; Avalon Flow doesn't read these" };
   const sender = rows.sentThreads.get(mail.threadId);
   if (sender !== undefined)
     return {
@@ -169,7 +170,7 @@ export const classify = (mail: ArrivalHeaders, rows: ArrivalRows): Classified =>
     contact !== undefined &&
     senderVerdictForAddress(mail.authResults, mail.fromAddress) === "failed"
   ) {
-    const reason = `This mail failed the sender checks for ${from}.`.slice(0, 200);
+    const reason = capText(`This mail failed the sender checks for ${from}.`, 200);
     return { class: "failed_checks", reason, look: { by: "chief", matched: reason } };
   }
   const client = contact?.clientId == null ? {} : { clientId: contact.clientId };
@@ -183,7 +184,7 @@ export const classify = (mail: ArrivalHeaders, rows: ArrivalRows): Classified =>
     const matched = `${named.list === "invoices" ? "invoice" : "quote"} ${recordName(named.key, named.number)}`;
     return {
       class: "names_money",
-      reason: `names ${matched}`.slice(0, 200),
+      reason: capText(`names ${matched}`, 200),
       look: { by: "finance", matched, ...client },
     };
   }
@@ -191,7 +192,7 @@ export const classify = (mail: ArrivalHeaders, rows: ArrivalRows): Classified =>
     const matched = contactLine(contact);
     return {
       class: "client",
-      reason: matched.slice(0, 200),
+      reason: capText(matched, 200),
       look: { by: "chief", matched, ...client },
     };
   }
@@ -199,7 +200,7 @@ export const classify = (mail: ArrivalHeaders, rows: ArrivalRows): Classified =>
   if (automation !== undefined) {
     const notice = NOTICE_SUBJECT.exec(mail.subject);
     if (notice !== null) {
-      const reason = `${NOTICE_SUBJECT_REASON}${notice[0]}”`.slice(0, 200);
+      const reason = capText(`${NOTICE_SUBJECT_REASON}${notice[0]}”`, 200);
       const by = notice.groups?.finance === undefined ? "chief" : "finance";
       return { class: "automated_notice", reason, look: { by, matched: reason } };
     }
@@ -217,7 +218,7 @@ export const classify = (mail: ArrivalHeaders, rows: ArrivalRows): Classified =>
   if (ours !== undefined && from !== "" && domainOf(from) !== domainOf(ours))
     return {
       class: "unknown_person",
-      reason: "someone Kin doesn't know yet",
+      reason: "someone Avalon Flow doesn't know yet",
       look: { by: "chief", matched: UNKNOWN_LINE },
     };
   return { class: "other", reason: "no rule matched" };

@@ -245,6 +245,8 @@ const makeTestRelay = Effect.fnUntraced(function* (
     getMessagesById: () => Effect.die("unused messages by id"),
     getTurnItem: () => Effect.die("unused turn item read"),
     getThreadRecords: options.readThreadRecords ?? unused,
+    getWorkspaceMoveBlocker: unused,
+    hasUnsettledCheckpointCapture: unused,
     getThreadProjection: unused,
     getCheckpointContext: unused,
     getThreadSnapshot: unused,
@@ -1308,7 +1310,12 @@ describe("AgentAwarenessRelay", () => {
       );
     }).pipe(
       Effect.scoped,
-      Effect.provide(ProjectionStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory))),
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(SqlitePersistence.layerMemory),
+        ),
+      ),
     ),
   );
 });

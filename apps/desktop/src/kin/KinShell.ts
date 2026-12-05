@@ -13,6 +13,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as Electron from "electron";
 
+import { kinJoinReadProblem } from "@t3tools/client-runtime/kin/kinJoin";
 import { KIN_INVITE_BROWSER_ACCEPT_ROUTE } from "@t3tools/contracts";
 
 import * as DesktopAssets from "../app/DesktopAssets.ts";
@@ -28,6 +29,7 @@ import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as DesktopIpc from "../ipc/DesktopIpc.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
+import { m } from "../i18n/messages.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
 import {
   kinShellAllowsPermission,
@@ -326,7 +328,7 @@ const make = Effect.gen(function* () {
     if (link._tag !== "Link") {
       const problem =
         link._tag === "Insecure"
-          ? KIN_SHELL_COPY.insecure
+          ? m(kinJoinReadProblem("Insecure"))
           : link._tag === "Ambiguous"
             ? KIN_SHELL_COPY.ambiguous
             : KIN_SHELL_COPY.notALink;
@@ -394,7 +396,7 @@ const make = Effect.gen(function* () {
     if (rule === "ask") {
       const open = yield* ask({
         message: "Open this address in your browser?",
-        detail: `Your team's Kin sent this window to ${url}`,
+        detail: `Your team's Avalon Flow sent this window to ${url}`,
         confirm: "Open",
         defaultToCancel: true,
       });
@@ -428,7 +430,14 @@ const make = Effect.gen(function* () {
         { role: "paste", enabled: params.editFlags.canPaste },
         { role: "selectAll", enabled: params.editFlags.canSelectAll },
       );
-      void runPromise(electronMenu.popupTemplate({ window, template }));
+      void runPromise(
+        electronMenu.popupTemplate({
+          window,
+          template,
+          ...(params.frame ? { frame: params.frame } : {}),
+          source: Option.some(params.menuSourceType),
+        }),
+      );
     });
   };
 

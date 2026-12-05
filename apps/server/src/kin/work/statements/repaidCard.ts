@@ -1,3 +1,4 @@
+import { cutText } from "../../text.ts";
 import {
   KIN_CHOICE_UNDO_ACTION,
   KinChatError,
@@ -53,26 +54,26 @@ export const drawRepaid = Effect.fn("KinRepaidCard.draw")(function* (
     });
   if (yield* agentWrote(orgId, bank.recordId))
     return yield* refuse(
-      `${bank.key} was written or changed by an agent, so Kin can't take it as the bank's word that money went out. ${NOTHING_ASKED} A person can mark the expenses repaid in Money.`,
+      `${bank.key} was written or changed by an agent, so Avalon Flow can't take it as the bank's word that money went out. ${NOTHING_ASKED} A person can mark the expenses repaid in Money.`,
     );
   const match = yield* repaidMatch(orgId, bank.recordId, yield* Clock.currentTimeMillis);
   if (match === undefined)
     return yield* refuse(
-      `${bank.key} isn't an unexplained debit that names one partner the company owes, so Kin offers no card for it. ${NOTHING_ASKED}`,
+      `${bank.key} isn't an unexplained debit that names one partner the company owes, so Avalon Flow offers no card for it. ${NOTHING_ASKED}`,
     );
   if (match.setBack)
     return yield* refuse(
-      `A person set ${bank.key} back to ${stateLabel(def, bankStates(def).open)} after a card marked it repaid, so Kin offers no card for it.`,
+      `A person set ${bank.key} back to ${stateLabel(def, bankStates(def).open)} after a card marked it repaid, so Avalon Flow offers no card for it.`,
     );
   if (match.ahead)
-    return yield* refuse(`${bank.key} is dated after today, so Kin offers no card for it.`);
+    return yield* refuse(`${bank.key} is dated after today, so Avalon Flow offers no card for it.`);
   if (match.marked !== undefined)
     return yield* refuse(
-      `${bank.key} may be the repayment already marked by hand for ${match.partner.name} on ${match.marked}, so Kin offers no card for it. ${NOTHING_ASKED}`,
+      `${bank.key} may be the repayment already marked by hand for ${match.partner.name} on ${match.marked}, so Avalon Flow offers no card for it. ${NOTHING_ASKED}`,
     );
   if (match.repays === undefined)
     return yield* refuse(
-      `${bank.key} names ${match.partner.name} but doesn't add up exactly to their oldest owed expenses, so Kin marks nothing and offers no card for it. ${NOTHING_ASKED}`,
+      `${bank.key} names ${match.partner.name} but doesn't add up exactly to their oldest owed expenses, so Avalon Flow marks nothing and offers no card for it. ${NOTHING_ASKED}`,
     );
   return planOf(match, match.repays, draw);
 });
@@ -189,7 +190,7 @@ export const repaidLine = (plan: RepaidPlan) => {
       LINE_MAX,
     );
   const text = [line(true), line(false)].find((one) => one.length <= LINE_MAX) ?? line(false);
-  return text.length <= LINE_MAX ? text : `${text.slice(0, LINE_MAX - 1)}…`;
+  return cutText(text, LINE_MAX);
 };
 
 /**

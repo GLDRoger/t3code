@@ -38,6 +38,8 @@ import {
   kinMessageLinks,
   kinNoteMarkdown,
   kinNoteParts,
+  kinFoldDecision,
+  kinFoldTalk,
   kinMarkReadRearms,
   kinRowSeq,
   kinSeqToMarkRead,
@@ -207,6 +209,10 @@ describe("rows", () => {
       open: false,
     });
     expect(fold.type === "fold" && fold.authors).toEqual(["Tech lead", "Agent"]);
+    expect(fold.type === "fold" && [kinFoldTalk(fold), kinFoldDecision(fold)]).toEqual([
+      "Tech lead and Agent talked it over",
+      "Settled on a fixed timeout.",
+    ]);
     expect(fold.key).toBe("fold:run-0");
     // On screen, a folded run counts as seen through its last message.
     expect(kinRowSeq(fold)).toBe(24);
@@ -383,6 +389,7 @@ describe("rows", () => {
             text: 'Tapped "Confirm" on statement st_1. Recorded 1 payment on invoices.',
           }),
         ),
+        tap("ask", JSON.stringify({ actionId: "submit", ask: true, answer: "Monday" })),
         tap("ship", JSON.stringify({ text: 'Chose "Ship it" on "Ship?"' })),
         tap(
           "reminder",
@@ -516,7 +523,7 @@ describe("rows", () => {
     });
     const rows = messageRows([agentMessage(1), page], viewer, new Set());
     const row = rows.find((one) => "message" in one && one.message.seq === 3);
-    expect(row).toMatchObject({ type: "message", authorLabel: "Kin" });
+    expect(row).toMatchObject({ type: "message", authorLabel: "Avalon Flow" });
     expect(kinMessageLayout(page)).toBe("page");
     expect(kinPageHead(page, "Zoya")?.greeting).toBe("Good morning, Zoya");
     expect(kinPageView(page.body, true).sections.map((section) => section.title)).toEqual([
@@ -710,7 +717,7 @@ describe("rows", () => {
     // An unexpected withheld reply reads as one short line beside Retry.
     const withheld = {
       ...notice(6, "kin-no-reply:w1"),
-      body: "Tech lead's reply couldn't be posted: Kin couldn't post it for a reason it didn't expect, and logged why. Ask again, and if this line comes back, tell whoever looks after Kin.",
+      body: "Tech lead's reply couldn't be posted: Avalon Flow couldn't post it for a reason it didn't expect, and logged why. Ask again, and if this line comes back, tell whoever looks after Avalon Flow.",
     };
     expect(systemRows([asked, withheld])).toMatchObject([
       { text: "Tech lead's reply didn't arrive.", retry: "Is the deploy green?" },
@@ -1777,12 +1784,12 @@ describe("kinChatScreenState", () => {
 
   it("keeps the loaded feed when its stream fails, with the error above it", () => {
     const loaded = synced(feed(all.slice(0, 3)));
-    const failed = AsyncResult.failure(Cause.fail(new Error("Kin went away")), {
+    const failed = AsyncResult.failure(Cause.fail(new Error("Avalon Flow went away")), {
       previousSuccess: Option.some(loaded),
     });
     expect(kinChatScreenState(host(true), failed)).toMatchObject({
       _tag: "ready",
-      error: "Kin went away",
+      error: "Avalon Flow went away",
     });
     expect(kinChatScreenState(host(false), failed)).toMatchObject({ _tag: "ready", error: null });
     expect(kinChatScreenState(host(true), synced(feed([])))).toMatchObject({ error: null });

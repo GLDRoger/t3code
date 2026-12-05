@@ -26,7 +26,14 @@ import {
   kinCountryCardRegion,
   kinCountryName,
 } from "./kinCompanyProfile.ts";
-import { kinDatesMonth, kinMonthWindow, kinReadDates, kinZonedDayStart } from "./kinDates.ts";
+import {
+  kinDatesMonth,
+  kinMonthWeekdays,
+  kinMonthWindow,
+  kinReadDates,
+  kinWeekStartsOn,
+  kinZonedDayStart,
+} from "./kinDates.ts";
 import { KIN_LIST_DEFAULT_FILTER, kinListFilterParam, kinListQuery } from "./kinLists.ts";
 import {
   KIN_MONEY_BLOCKS,
@@ -361,19 +368,36 @@ describe("dates", () => {
     });
   });
 
-  it("lays a month out in whole weeks from Monday", () => {
-    const names = { people: new Map(), agents: new Map(), me: null, zone: "Asia/Kolkata" };
-    // @effect-diagnostics-next-line globalDate:off
-    const { weeks } = kinDatesMonth("2026-11", [], names, new Date("2026-11-12T06:00:00.000Z"));
-    expect(weeks).toHaveLength(6);
-    expect(weeks[0]!.map((cell) => cell.number)).toEqual([26, 27, 28, 29, 30, 31, 1]);
-    expect(
-      weeks
-        .flat()
-        .filter((cell) => cell.today)
-        .map((cell) => cell.day),
-    ).toEqual(["2026-11-12"]);
-  });
+  it.each([
+    ["en-GB", "Mon", [26, 27, 28, 29, 30, 31, 1], 6, 3],
+    ["en-US", "Sun", [1, 2, 3, 4, 5, 6, 7], 5, 4],
+  ] as const)(
+    "lays a month out in whole weeks from %s's first day",
+    (locale, head, first, count, at) => {
+      const names = { people: new Map(), agents: new Map(), me: null, zone: "Asia/Kolkata" };
+      const { weeks } = kinDatesMonth(
+        "2026-11",
+        [],
+        names,
+        // @effect-diagnostics-next-line globalDate:off
+        new Date("2026-11-12T06:00:00.000Z"),
+        undefined,
+        kinWeekStartsOn(locale),
+      );
+      expect(weeks).toHaveLength(count);
+      expect(kinMonthWeekdays(weeks)[0]).toBe(head);
+      expect(weeks[0]!.map((cell) => cell.number)).toEqual(first);
+      // Thursday 12 November sits under Thursday either way.
+      expect(weeks.flat().findIndex((cell) => cell.day === "2026-11-12") % 7).toBe(at);
+      expect(kinMonthWeekdays(weeks)[at]).toBe("Thu");
+      expect(
+        weeks
+          .flat()
+          .filter((cell) => cell.today)
+          .map((cell) => cell.day),
+      ).toEqual(["2026-11-12"]);
+    },
+  );
 });
 
 describe("company details", () => {
@@ -593,10 +617,13 @@ describe("company details", () => {
     // A country card closes with one line per answer, the country named as Settings names it.
     for (const [answered, line] of [
       [{ _tag: "chose", by: "Meera", country: "US" }, "Meera chose United States."],
-      [{ _tag: "not_now", by: "Rhea", round: 1 }, "Rhea said not now. Kin asks again in 30 days."],
+      [
+        { _tag: "not_now", by: "Rhea", round: 1 },
+        "Rhea said not now. Avalon Flow asks again in 30 days.",
+      ],
       [
         { _tag: "not_now", by: "Meera", round: 2 },
-        "Meera said not now. Kin won't ask again; Settings, Company details has it.",
+        "Meera said not now. Avalon Flow won't ask again; Settings, Company details has it.",
       ],
       [{ _tag: "set", country: "GB" }, "Set to United Kingdom in Settings."],
     ] as const)

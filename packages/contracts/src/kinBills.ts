@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 
 import { AuthKinChatScope, EnvironmentAuthorizationError } from "./auth.ts";
 import { IsoDateTime, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { KinRequestId } from "./kinSchemas.ts";
 import {
   KinAttachment,
   KinChatError,
@@ -35,7 +36,6 @@ const KIN_BILLS_MAX_FILES = 100;
 
 const Text = Schema.String.check(Schema.isMaxLength(300));
 const Label = Schema.String.check(Schema.isMaxLength(200));
-const RequestId = TrimmedNonEmptyString.check(Schema.isMaxLength(120));
 
 /** A bill's file, by the sha256 of its bytes as Kin stored them. */
 export const KinBillSha256 = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
@@ -64,7 +64,7 @@ export const KinBillRead = Schema.Struct({
   date: Schema.optional(KinDay),
   /** The printed figures as plain numbers (`1200.50`), never converted, in `currency`. */
   amount: Schema.optional(Label),
-  currency: Schema.optional(Schema.String.check(Schema.isPattern(/^[A-Z]{3}$/))),
+  currency: Schema.optional(KinCurrency),
   /** The printed currency symbol or word, when the bill did not print a code. */
   currencyMark: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(8))),
   /** Set by Kin only when the bill did not print its currency. */
@@ -167,7 +167,7 @@ export const KinBillsAddInput = Schema.Struct({
     Schema.isMinLength(1),
     Schema.isMaxLength(KIN_BILLS_MAX_FILES),
   ),
-  clientRequestId: RequestId,
+  clientRequestId: KinRequestId,
 });
 export type KinBillsAddInput = typeof KinBillsAddInput.Type;
 
@@ -301,7 +301,7 @@ export type KinBillsListResult = typeof KinBillsListResult.Type;
 export const KinBillsKeepReadInput = Schema.Struct({
   orgId: KinOrgId,
   batchId: KinBillBatchId,
-  clientRequestId: RequestId,
+  clientRequestId: KinRequestId,
   /** If present, only the set drawn with this count and revision may be kept. */
   expect: Schema.optional(Keepable),
 });
@@ -327,7 +327,7 @@ export class KinBillsKeepReadChanged extends Schema.TaggedError<KinBillsKeepRead
 export const KinBillsAddAnywayInput = Schema.Struct({
   orgId: KinOrgId,
   sha256: KinBillSha256,
-  clientRequestId: RequestId,
+  clientRequestId: KinRequestId,
 });
 export type KinBillsAddAnywayInput = typeof KinBillsAddAnywayInput.Type;
 export const KinBillsAddAnywayResult = Schema.Struct({ expense: KinRecordKey });

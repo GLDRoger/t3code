@@ -1,6 +1,5 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a synchronous SHA-256 names an unusual lead's read checkout.
-import * as NodeCrypto from "node:crypto";
 import * as SecretScan from "./secretScan.ts";
+import { shortHash } from "../shortHash.ts";
 import {
   readTree,
   readObjects,
@@ -700,9 +699,7 @@ const make = Effect.gen(function* () {
   /** Each lead reads from its own checkout, a sibling of the shared one no-view prepare fills. */
   const readDirFor = (paths: { read: string }, view?: LeadView) => {
     if (view === undefined) return paths.read;
-    const name = /^[A-Za-z0-9_-]{1,80}$/.test(view.lead)
-      ? view.lead
-      : NodeCrypto.createHash("sha256").update(view.lead).digest("hex").slice(0, 32);
+    const name = /^[A-Za-z0-9_-]{1,80}$/.test(view.lead) ? view.lead : shortHash(view.lead, 32);
     return path.join(path.dirname(paths.read), `memory-read-${name}`);
   };
 
@@ -787,7 +784,7 @@ const make = Effect.gen(function* () {
           branch,
           reason: "Reset tampered branch to anchor; unpushed work at the replaced tip is lost",
           owner:
-            "Kin's memory was changed outside Kin, so Kin put back its last saved copy. The outside changes were dropped.",
+            "Avalon Flow's memory was changed outside it, so it put back its last saved copy. The outside changes were dropped.",
         });
       }
     }).pipe(
@@ -1352,7 +1349,7 @@ const make = Effect.gen(function* () {
       ...(writeEpisode === undefined
         ? {
             owner:
-              "Kin couldn’t combine the two copies of memory. The changes are still saved separately on this server and on GitHub. Review the differences before publishing again.",
+              "Avalon Flow couldn’t combine the two copies of memory. The changes are still saved separately on this server and on GitHub. Review the differences before publishing again.",
           }
         : {}),
     });
@@ -1600,7 +1597,8 @@ const make = Effect.gen(function* () {
         yield* notify({
           orgId,
           branch,
-          reason: "Kept this server's memory; Kin lands what GitHub lacks in the background",
+          reason:
+            "Kept this server's memory; Avalon Flow lands what GitHub lacks in the background",
         });
         continue;
       }
@@ -1822,7 +1820,7 @@ const make = Effect.gen(function* () {
                 yield* reportRemoteConflict(
                   orgId,
                   remote,
-                  "Memory write not merged: memory on GitHub changed in a way Kin could not combine with this server's.",
+                  "Memory write not merged: memory on GitHub changed in a way Avalon Flow could not combine with this server's.",
                 );
                 return undefined;
               } else {

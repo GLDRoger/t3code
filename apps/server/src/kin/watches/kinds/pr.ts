@@ -1,3 +1,4 @@
+import { capText } from "../../text.ts";
 import { KinAgentId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
@@ -37,10 +38,10 @@ export const pr: WatchKind = {
           sourceKey: key,
           recordId: null,
           subjectRef: url,
-          about: `PR #${ref.number} for ${card.title}`.slice(0, 200),
+          about: capText(`PR #${ref.number} for ${card.title}`, 200),
           closesWhen: "it is merged or closed",
           agentId: agent === undefined ? null : KinAgentId.make(agent),
-          why: "a task Kin handed out opened it",
+          why: "a task Avalon Flow handed out opened it",
         });
       }
     }

@@ -118,12 +118,12 @@ function setup(destinations: ReadonlyArray<KinDestination>) {
   });
 }
 
-async function renderPalette() {
+async function renderPalette(path = chatsPath) {
   const screen = await render(
     <AppAtomRegistryProvider>
       <CommandPalette>{null}</CommandPalette>
     </AppAtomRegistryProvider>,
-    { router: chatsPath },
+    { router: path },
   );
   openCommandPalette();
   await expect.element(page.getByRole("option", { name: /^Chats:/ })).toBeVisible();
@@ -208,6 +208,55 @@ describe("Kin's rows in the command palette", () => {
       expect(screen.router!.state.location.pathname).toBe(
         `/kin/${target.environmentId}/${target.orgId}/chat-team-room`,
       ),
+    );
+  });
+
+  it("over Kin lists only Kin's commands and the shared ones, and Open settings opens Kin's", async () => {
+    setup(["chats", "tasks"]);
+    await using screen = await renderPalette();
+
+    expect(groupsSeen.values.at(-1)).toEqual([
+      "action:change-theme",
+      "action:change-appearance",
+      "action:kin-chats",
+      "action:kin-tasks",
+      "action:kin-agent:agent-chief",
+      "action:workspace-focus:1",
+      "action:workspace-focus:-1",
+      "action:settings",
+    ]);
+    await userEvent.type(page.getByRole("combobox"), "Open settings");
+    await userEvent.click(page.getByRole("option", { name: /^Open settings/ }));
+    await vi.waitFor(() =>
+      expect(screen.router!.state.location.href).toBe(`${chatsPath}?settings=`),
+    );
+  });
+
+  it("over a coding page puts Kin's commands after Open usage and keeps the palette's own", async () => {
+    setup(["chats", "tasks"]);
+    await using screen = await renderPalette("/usage");
+
+    expect(groupsSeen.values.at(-1)).toEqual([
+      "action:open-file-picker",
+      "action:search-project-contents",
+      "action:add-project",
+      "action:change-theme",
+      "action:change-appearance",
+      "action:theme-editor",
+      "action:use-in-another-app",
+      "action:usage",
+      "action:kin-chats",
+      "action:kin-tasks",
+      "action:kin-switch-list",
+      "action:kin-agent:agent-chief",
+      "action:workspace-focus:1",
+      "action:workspace-focus:-1",
+      "action:settings",
+    ]);
+    await userEvent.type(page.getByRole("combobox"), "Open settings");
+    await userEvent.click(page.getByRole("option", { name: /^Open settings/ }));
+    await vi.waitFor(() =>
+      expect(screen.router!.state.location.pathname.startsWith("/settings")).toBe(true),
     );
   });
 });

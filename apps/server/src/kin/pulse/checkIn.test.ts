@@ -24,18 +24,20 @@ import { classify, type ArrivalHeaders } from "../arrivals/classify.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
 import { markOutside, snapshotSource, storedStamp } from "../lead/OutsideContent.ts";
-import * as KinPersistence from "../persistence/KinPersistence.ts";
+import { runKinMigrations } from "../persistence/KinMigrations.ts";
 import { coveredToday, looseOffsetMs, queueCheckIn } from "./checkIn.ts";
 import { toolAdmitted } from "../lead/SharedTools.ts";
 import { PulseHandleInput, runHandle } from "./mcp.ts";
-import { buildPulseSection } from "./prompt.ts";
+import { buildPulseSection, checkInIndex } from "./prompt.ts";
 import { toldBy } from "./told.ts";
-import { missedSlot } from "./checkInCatchUp.ts";
+import { missedCheckIns, missedSlot } from "./checkInCatchUp.ts";
+import { nextCheckIn } from "./leftForCheckIn.ts";
 import * as KinSchedules from "../triggers/kinSchedules.ts";
 import { followOwnerZone, onHostClock } from "./checkInSeeds.ts";
 import * as KinPulse from "./KinPulse.ts";
 import { deliverHeld } from "../triggers/heldDelivery.ts";
 import { holdIfQuiet } from "../triggers/quietHold.ts";
+import { raiseAt } from "../questions/rules.ts";
 import { inHoursAt, nudge } from "./nudge.ts";
 import {
   mailLine,
@@ -63,7 +65,7 @@ const afternoon = KinMemoryItemId.make("checkin-afternoon");
 const decodeEventJson = Schema.decodeUnknownSync(Schema.fromJsonString(KinEvent));
 
 const layer = KinEventQueue.layer.pipe(
-  Layer.provideMerge(KinPersistence.layer),
+  Layer.provideMerge(Layer.effectDiscard(runKinMigrations())),
   Layer.provideMerge(Sqlite.layerMemory),
 );
 
@@ -761,6 +763,50 @@ describe("pulse check-ins", () => {
     );
     assert.strictEqual(opens, row.fires ? SLOT : undefined);
   });
+
+  const nextAfternoon = Effect.gen(function* () {
+    yield* seed;
+    const sql = yield* SqlClient.SqlClient;
+    yield* scheduleRow({ slug: "afternoon", at: "15:25", days: [0, 1, 2, 3, 4, 5, 6] });
+    yield* sql`UPDATE scheduled_tasks SET next_run_at = ${DateTime.formatIso(DateTime.makeUnsafe(SLOT + DAY))}`;
+    yield* TestClock.setTime(SLOT);
+    return sql;
+  });
+
+  it.effect("does not promise a next check-in while the company is stopped", () =>
+    Effect.gen(function* () {
+      const sql = yield* nextAfternoon;
+      assert.equal((yield* nextCheckIn(orgId, chief))?.title, "afternoon");
+      yield* sql`INSERT INTO kin_org_state (org_id, paused, paused_at, paused_by)
+        VALUES (${orgId}, 1, ${SLOT}, ${owner})`;
+      assert.isUndefined(yield* nextCheckIn(orgId, chief));
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("the schedule index marks a stopped check-in paused without changing its wording", () =>
+    Effect.gen(function* () {
+      const sql = yield* nextAfternoon;
+      const before = yield* checkInIndex(orgId, chief);
+      assert.lengthOf(before, 1);
+      yield* sql`INSERT INTO kin_org_state (org_id, paused, paused_at, paused_by)
+        VALUES (${orgId}, 1, ${SLOT}, ${owner})`;
+      assert.deepEqual(yield* checkInIndex(orgId, chief), [`${before[0]} (paused)`]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("catch-up skips a retired lead's check-in even if its native switch is on", () =>
+    Effect.gen(function* () {
+      const sql = yield* nextAfternoon;
+      const zone = KinSchedules.hostTimeZone();
+      const opens = KinSchedules.timeOnDayOf(SLOT, zone, "15:25");
+      yield* sql`UPDATE scheduled_tasks SET next_run_at = ${DateTime.formatIso(DateTime.makeUnsafe(opens + DAY))}`;
+      yield* sql`UPDATE kin_people SET work_hours_json =
+        '{"days":[0,1,2,3,4,5,6],"start":"00:00","end":"23:59"}' WHERE person_id = ${owner}`;
+      assert.lengthOf(yield* missedCheckIns(orgId, opens + MINUTE), 1);
+      yield* sql`UPDATE kin_agents SET retired_at = ${stamp} WHERE agent_id = ${chief}`;
+      assert.deepEqual(yield* missedCheckIns(orgId, opens + MINUTE), []);
+    }).pipe(Effect.provide(layer)),
+  );
 
   it.effect("a fact someone has in hand brings no check-in, and is told once when it is back", () =>
     Effect.gen(function* () {
@@ -1523,6 +1569,9 @@ describe("pulse check-ins", () => {
           ownerId: mate,
           dueAt: MONDAY - 2 * DAY,
         });
+        const hours = { days: [1, 2, 3, 4, 5], start: "09:02", end: "18:00" };
+        yield* sql`UPDATE kin_people SET work_hours_json = ${JSON.stringify(hours)}
+          WHERE org_id = ${orgId} AND person_id = ${mate}`;
         const posted: Array<readonly [string, number | undefined]> = [];
         const send = (at: number, factKey: string, person = "Meera") =>
           nudge({
@@ -1551,6 +1600,9 @@ describe("pulse check-ins", () => {
         // Before their hours it is taken and held until they start, as that day's nudge.
         assert.strictEqual(yield* send(MONDAY + 7 * HOUR, factKey), "sent");
         assert.isAbove(posted[0]![1]!, MONDAY + 7 * HOUR);
+        const questionRaisesAt = raiseAt(MONDAY + 7 * HOUR, "UTC", hours);
+        assert.strictEqual(questionRaisesAt, MONDAY + 9 * HOUR + 2 * MINUTE);
+        assert.strictEqual(posted[0]![1], questionRaisesAt);
         assert.include(yield* send(MONDAY + 10 * HOUR, "task_late:nope"), "can't see that fact");
         // Found as clients are: any case, a start of the name, a close spelling, the handle.
         for (const typed of ["meera", "Mee", "Meeru", "@mate"])

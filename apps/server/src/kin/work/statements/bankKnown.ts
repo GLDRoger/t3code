@@ -5,7 +5,6 @@ import {
   type KinOrgId,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -14,7 +13,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { dayIn } from "../money.ts";
 import { ownerZone } from "../recordRows.ts";
 import { openingOf, sameAccounts } from "./bankAccounts.ts";
-import { DAY_MS } from "../../durations.ts";
+import { addDays, daysBetween } from "../../dayText.ts";
 
 /**
  * How far Kin sees the bank, computed when read from the statements the owner confirmed. Kin
@@ -24,11 +23,6 @@ import { DAY_MS } from "../../durations.ts";
 
 /** An account whose lines end this long before another's no longer holds back the company's day. */
 const KEPT_UP_DAYS = 45;
-
-const nextDay = (day: string) =>
-  DateTime.formatIsoDate(DateTime.makeUnsafe(Date.parse(`${day}T00:00:00Z`) + DAY_MS));
-const daysBetween = (from: string, to: string) =>
-  Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / DAY_MS);
 
 /**
  * Days of one bank account whose every line Kin holds: a confirmed statement's period. A live
@@ -80,7 +74,7 @@ export const knownThrough = (coverage: ReadonlyArray<BankCoverage>, today: strin
     const first = sorted[0]!;
     let through = first.through;
     for (const span of sorted.slice(1)) {
-      if (span.from > nextDay(through)) break;
+      if (span.from > addDays(through, 1)) break;
       if (span.through > through) through = span.through;
     }
     return {
@@ -260,8 +254,8 @@ export const bankAnswer = (
           .map((one) => `${one.key}, ${one.amount} on ${shortDay(one.date)}`)
           .join("; ")}. The invoice isn't recorded as paid until the owner confirms.`
       : bank.through === null
-        ? "No bank statement is confirmed, so Kin can't see what reached the bank."
-        : `The confirmed bank statements cover every day to ${bank.through} on the accounts Kin has; Kin can't see the bank after that day.`,
+        ? "No bank statement is confirmed, so Avalon Flow can't see what reached the bank."
+        : `The confirmed bank statements cover every day to ${bank.through} on the accounts Avalon Flow has; it can't see the bank after that day.`,
   ...(accounts && bank.accounts.length > 0
     ? {
         accounts: bank.accounts.map((one) => ({

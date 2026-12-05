@@ -1,6 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
 
-import { buildKinJoinAppLink, buildPairingAppLink } from "@t3tools/shared/remote";
+import { buildKinJoinAppLink } from "@t3tools/shared/kinJoinLink";
+import { buildPairingAppLink } from "@t3tools/shared/remote";
 
 import {
   isKinOsLink,
@@ -31,7 +32,7 @@ describe("readKinDesktopLink", () => {
   it("accepts the links a Kin host makes and refuses the rest", () => {
     const cases: ReadonlyArray<readonly [string, string, string | null]> = [
       ["teammate's join link", INVITE, INVITE],
-      ["the same link twice", `${INVITE} (again: ${INVITE})`, INVITE],
+      ["the same link twice", `${INVITE} (again: ${INVITE})`, "Ambiguous"],
       ["two different links", `${INVITE} or ${OTHER}`, "Ambiguous"],
       ["a join link and a device link", `${INVITE} ${PAIR}`, "Ambiguous"],
       ["a wrapper inside a wrapper", joinWrapper(joinWrapper(INVITE)), "NotALink"],
@@ -49,12 +50,16 @@ describe("readKinDesktopLink", () => {
       ["a device token in the query moves to the fragment", `${HOST}/pair?token=PAIRCODE`, PAIR],
       ["a device link with two tokens", `${HOST}/pair?token=A#token=B`, "NotALink"],
       ["a device link with more in it", `${HOST}/pair?token=PAIRCODE&next=x`, "NotALink"],
-      ["join link inside a message", `Hi Arjun, here's Kin: ${INVITE} see you there`, INVITE],
+      [
+        "join link inside a message",
+        `Hi Arjun, here's Avalon Flow: ${INVITE} see you there`,
+        INVITE,
+      ],
       ["join link wrapped for the app", buildKinJoinAppLink(APP_SCHEME, INVITE), INVITE],
       ["link for another device", PAIR, PAIR],
       ["device link wrapped for the app", buildPairingAppLink(PAIR), PAIR],
       [
-        "a local host over http",
+        "a local join link over http",
         "http://127.0.0.1:3773/kin/invite#org.inv.s",
         "http://127.0.0.1:3773/kin/invite#org.inv.s",
       ],
@@ -95,7 +100,7 @@ describe("readKinDesktopLink", () => {
       ["device link", buildPairingAppLink(PAIR), PAIR],
       ["device token in the query", buildPairingAppLink(`${HOST}/pair?token=PAIRCODE`), PAIR],
       [
-        "local host over http",
+        "a local join link over http",
         joinWrapper("http://localhost:7521/kin/invite#o.i.s"),
         "http://localhost:7521/kin/invite#o.i.s",
       ],

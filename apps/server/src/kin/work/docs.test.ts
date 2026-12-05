@@ -1,6 +1,7 @@
 // Loaded first: the chat and trigger modules import each other.
 import "../chat/KinChatService.ts";
 import { assert, it } from "@effect/vitest";
+import { demoteBeforeSave } from "./ownerWork.testkit.ts";
 import {
   EnvironmentId,
   KinAgentId,
@@ -14,6 +15,7 @@ import {
   KinPersonId,
   KinRecordKey,
   KinWidgetId,
+  KinWorkerId,
   ProviderInstanceId,
   ThreadId,
   kinRpcAccess,
@@ -529,6 +531,34 @@ it.effect.each([
     assert.isDefined(latest.sinceLooked);
     check(latest.sinceLooked!);
   }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each(["restore", "label", "file", "start What we sell"] as const)(
+  "refuses a co-owner demoted before Docs can %s",
+  (save) =>
+    Effect.gen(function* () {
+      yield* seed;
+      const sql = yield* SqlClient.SqlClient;
+      const people = [{ ...owner, personId: mateId }];
+      yield* sql`UPDATE kin_people SET access = 'co_owner' WHERE org_id = ${orgId} AND person_id = ${mateId}`;
+      const {
+        row: { key, rev },
+      } = yield* newDoc();
+      const write = {
+        restore: OwnerDocs.restore(people, { orgId, key, version: 1, latest: 1 }),
+        label: OwnerDocs.label(people, { orgId, key, sensitive: true }),
+        file: OwnerDocs.file(people, { orgId, key, rev, company: true }),
+        "start What we sell": OwnerDocs.startWhatWeSell(people, { orgId }),
+      }[save];
+      using _beforeSave = demoteBeforeSave(sql, orgId, mateId);
+      const outcome = yield* Effect.result<
+        unknown,
+        Effect.Error<typeof write>,
+        Effect.Services<typeof write>
+      >(write);
+      assert.strictEqual(outcome._tag, "Failure");
+      if (outcome._tag === "Failure") assert.strictEqual(outcome.failure, Work.ownerOnly);
+    }).pipe(Effect.provide(layer)),
 );
 
 it.effect("a restore is a new version that brings the old text back, and is undoable", () =>
@@ -2565,6 +2595,85 @@ it.effect("the Docs list filters by words in a title or the latest text, on the 
   }).pipe(Effect.provide(layer)),
 );
 
+it.effect("the Docs shelf lists a saved mail attachment, not a made file", () =>
+  Effect.gen(function* () {
+    yield* seed;
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE kin_people SET sees_docs = 1 WHERE person_id = ${mateId}`;
+    const partnerId = KinPersonId.make("partner");
+    yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, access, created_at)
+      VALUES (${partnerId}, ${orgId}, 'partner', 'Partner', 'co_owner', ${at})`;
+    const save = (origin: string, name: string, mail: boolean) =>
+      Docs.fileVersion(
+        orgId,
+        agentWriter(lead),
+        { audience: "owner_only" },
+        {
+          docOrigin: origin,
+          originKey: origin,
+          title: name,
+          summary: "Saved",
+          owner,
+          sensitive: true,
+          file: {
+            ...(mail
+              ? { source: { kind: "mail", from: null, date: null, untrusted: true } as const }
+              : {}),
+            attachmentId: origin,
+            name,
+            mimeType: mail ? "text/html" : "application/pdf",
+            bytes: 10,
+            sha256: "sha",
+            pages: null,
+            recipe: null,
+            inputsHash: "sha",
+            workerId: KinWorkerId.make("fixture"),
+            number: null,
+            draft: false,
+          },
+        },
+      );
+    const mail = yield* save("mail-attachment:fixture", "invented-mail.html", true);
+    const made = yield* save("made:fixture", "invented-report.pdf", false);
+    const as = (personId: KinPersonId) => [{ ...owner, personId }];
+    const shelf = { orgId, archived: false, files: false } as const;
+    const mailKey = mail.row.key;
+    const found = yield* OwnerDocs.search([owner], { orgId, text: mailKey, kinds: ["docs"] });
+    assert.deepStrictEqual(
+      found.hits.map((hit) => hit.key),
+      [mailKey],
+    );
+    assert.strictEqual((yield* OwnerDocs.get([owner], { orgId, key: mailKey })).key, mailKey);
+
+    for (const reader of [ownerId, partnerId]) {
+      const people = as(reader);
+      const current = yield* OwnerDocs.list(people, shelf);
+      assert.strictEqual(current.total, 1);
+      assert.deepStrictEqual(
+        current.docs.map((doc) => doc.key),
+        [mailKey],
+      );
+      assert.isTrue(current.docs[0]!.sensitive);
+      const unfiled = yield* OwnerDocs.list(people, { ...shelf, home: "unfiled", kind: "other" });
+      assert.deepStrictEqual(
+        unfiled.docs.map((doc) => doc.key),
+        [mailKey],
+      );
+      const files = yield* OwnerDocs.list(people, { ...shelf, files: true });
+      assert.deepStrictEqual(
+        files.docs.map((doc) => doc.key),
+        [made.row.key],
+      );
+    }
+    const teammate = as(mateId);
+    assert.strictEqual((yield* OwnerDocs.list(teammate, shelf)).total, 0);
+    assert.strictEqual(
+      reasonOf(yield* Effect.flip(OwnerDocs.get(teammate, { orgId, key: mailKey }))),
+      "not_found",
+    );
+  }).pipe(Effect.provide(layer)),
+);
+
 it.effect(
   "a doc has a kind and one home, filed by its agent or the owner, and the list filters by both",
   () =>
@@ -3241,7 +3350,7 @@ it.effect(
       assert.strictEqual(reasonOf(refused), "not_allowed");
       assert.strictEqual(
         "message" in refused ? refused.message : "",
-        "Only the owner or a co-owner changes that. Nothing was written. Draft it for Owner instead: send it up with kin_ask to Owner, the draft as its detail and draft naming its kind and the client or deal key, keeping a price or term Mate gave, named as theirs, and leaving blank any other only Owner decides; Kin adds the buttons Approve and Changes first. Then tell Mate in one line that it is with Owner to approve.",
+        "Only the owner or a co-owner changes that. Nothing was written. Draft it for Owner instead: send it up with kin_ask to Owner, the draft as its detail and draft naming its kind and the client or deal key, keeping a price or term Mate gave, named as theirs, and leaving blank any other only Owner decides; Avalon Flow adds the buttons Approve and Changes first. Then tell Mate in one line that it is with Owner to approve.",
       );
       const docs = sql`SELECT 1 FROM kin_records WHERE org_id = ${orgId} AND register_id = 'docs'`;
       assert.lengthOf(yield* docs, 0);

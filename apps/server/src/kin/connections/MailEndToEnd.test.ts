@@ -20,12 +20,14 @@ import {
   KinPersonId,
   type KinRefreshTopic,
   type KinSendTry,
+  type KinWidget,
   KinWidgetId,
   KinWakeupId,
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -39,6 +41,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -46,9 +49,12 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
 import { ServerConfig } from "../../config.ts";
+import { DAY_MS } from "../durations.ts";
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
 import { Scheduler } from "../../scheduling/Scheduler.ts";
 import * as ArrivalFeed from "../arrivals/ArrivalFeed.ts";
+import * as ArrivalStore from "../arrivals/ArrivalStore.ts";
+import { catchUpMailGap, mailGapCatchUpOf } from "../arrivals/mailGapCatchUp.ts";
 import * as MailRules from "../arrivals/KinMailRules.ts";
 import * as Chat from "../chat/KinChatRepository.ts";
 import * as ChatHub from "../chat/KinChatHub.ts";
@@ -80,6 +86,7 @@ import { buildPulseSection } from "../pulse/prompt.ts";
 import { fromConnections } from "../pulse/outside.ts";
 import * as KinPersistence from "../persistence/KinPersistence.ts";
 import { answerChoice, resumeInterruptedSends } from "../work/cardAnswers.ts";
+import { KinAsks } from "../questions/KinAsks.ts";
 import * as KinRecords from "../work/KinRecords.ts";
 import { personSees } from "../work/teamView.ts";
 import { round } from "../watches/KinWatchRounds.ts";
@@ -95,9 +102,9 @@ import { dmarcPassedFor } from "./MailText.ts";
 import * as ConnectionSecrets from "./ConnectionSecrets.ts";
 import {
   ASK_CLOSED,
+  CARD_IN_OWNER_CHAT,
   ASKED,
   CALL_ARGUMENTS_REFUSAL,
-  DRAFTED,
   EDITED_OVER,
   type EditCards,
   KinConnections,
@@ -178,7 +185,7 @@ type Card = Parameters<LevelGate.KinLevelGate["Service"]["ask"]>[1] & {
 };
 const gateFor = (cards: Array<Card>) =>
   Layer.unwrap(
-    Effect.map(SqlClient.SqlClient, (sql) =>
+    Effect.map(Effect.all([SqlClient.SqlClient, ChatService.KinChatService]), ([sql, chat]) =>
       Layer.mock(LevelGate.KinLevelGate)({
         ask: (agent, input, bind) =>
           Effect.gen(function* () {
@@ -206,11 +213,24 @@ const gateFor = (cards: Array<Card>) =>
           FROM kin_connection_asks ORDER BY rowid`).map((one) => one.state);
             return widget;
           }).pipe(Effect.orDie),
-        closeReplaced: (_agent, widgetIds) =>
-          Effect.sync(() => {
-            for (const widgetId of widgetIds)
-              cards.push({ ...cards[0]!, widgetId: `closed:${widgetId}` });
-          }),
+        // A card the chat stores closes there, an ask's with its ask; the gate's own are noted.
+        closeReplaced: (agent, widgetIds, by) =>
+          Effect.forEach(
+            widgetIds,
+            (widgetId) =>
+              widgetId.startsWith("w-")
+                ? Effect.sync(
+                    () => void cards.push({ ...cards[0]!, widgetId: `closed:${widgetId}` }),
+                  )
+                : chat
+                    .closeReplaced({
+                      orgId: agent.orgId,
+                      widgetId: KinWidgetId.make(widgetId),
+                      ...(by === undefined ? {} : { by }),
+                    })
+                    .pipe(Effect.orDie),
+            { discard: true },
+          ),
       }),
     ),
   );
@@ -226,6 +246,7 @@ type Gates = {
   send?: () => Promise<void>;
   calendarDelete?: (url: URL) => void;
   fakeNow?: () => number;
+  alertRead?: Effect.Effect<void>;
   /** Where a look in Sent holds, before its list request reaches the mailbox. */
   sentRead?: () => Promise<void>;
   mailResponse?: (request: URL, method: string | undefined, response: Response) => Response;
@@ -267,11 +288,50 @@ const sqlite = makeMigratedSqliteLayer();
 type GateLayer<R> = Layer.Layer<
   LevelGate.KinLevelGate | R,
   never,
-  SqlClient.SqlClient | KinEventQueue.KinEventQueue | Chat.KinChatRepository | ChatHub.KinChatHub
+  | SqlClient.SqlClient
+  | KinEventQueue.KinEventQueue
+  | Chat.KinChatRepository
+  | ChatHub.KinChatHub
+  | ChatService.KinChatService
 >;
-const layerFor = <R>(fake: FakeMail, gates: Gates, gate: GateLayer<R>) =>
+/**
+ * The chat as it is, keeping each ask card it posts beside the gate's: a company mailbox's
+ * Confirm card is an ask to the owners, posted by the ask record, not through the gate.
+ */
+const keptAsks = (cards: Array<Card>) =>
+  Layer.effect(
+    ChatService.KinChatService,
+    Effect.map(ChatService.KinChatService, (chat) =>
+      ChatService.KinChatService.of({
+        ...chat,
+        postAsk: (identity, input) =>
+          chat.postAsk(identity, input).pipe(
+            Effect.tap((widget) =>
+              Effect.sync(() => {
+                const state = input.state;
+                cards.push({
+                  chatId: widget.chatId,
+                  clientMessageId: input.clientMessageId,
+                  question: state.question,
+                  ...(state.detail === null ? {} : { detail: state.detail }),
+                  options: state.options.map((one) => ({ label: one.label, kind: one.kind })),
+                  ...(state.send === undefined ? {} : { send: state.send }),
+                  widgetId: widget.widgetId,
+                });
+              }),
+            ),
+          ),
+      }),
+    ),
+  );
+const layerFor = <R>(fake: FakeMail, gates: Gates, gate: GateLayer<R>, cards: Array<Card> = []) =>
   ArrivalFeed.layer.pipe(
-    Layer.provideMerge(Layer.succeed(BankAlertReader.BankAlertReader, fixtureBankAlertReader)),
+    Layer.provideMerge(
+      Layer.succeed(BankAlertReader.BankAlertReader, {
+        read: (mail) =>
+          (gates.alertRead ?? Effect.void).pipe(Effect.andThen(fixtureBankAlertReader.read(mail))),
+      }),
+    ),
     Layer.provideMerge(Layer.merge(Connections.layer, KinRecords.layer)),
     Layer.provideMerge(gate),
     Layer.provideMerge(gatedSecrets(gates)),
@@ -319,6 +379,7 @@ const layerFor = <R>(fake: FakeMail, gates: Gates, gate: GateLayer<R>) =>
           }),
       }),
     ),
+    Layer.provideMerge(keptAsks(cards)),
     Layer.provideMerge(ChatService.layer),
     Layer.provide(
       Layer.succeed(KinRefreshObserver, {
@@ -369,8 +430,13 @@ const seed = Effect.gen(function* () {
       worker_projects_json, owner_chat_id, domain)
     VALUES (${lead}, ${orgId}, 'Chief of staff', 0, 'cos-thread', '{}', '[]', 'cos-owner',
       'chief-of-staff')`;
+  // The Chief of staff's thread: a card it asks the owners is posted as it.
+  yield* sql`INSERT INTO kin_agent_threads (org_id, thread_id, agent_id, started_at, chat_id)
+    VALUES (${orgId}, 'cos-thread', ${lead}, ${stamp}, 'cos-owner')`;
   yield* sql`INSERT INTO kin_agents (agent_id, org_id, display_name, role, owner_person_id, created_at)
     VALUES (${finance}, ${orgId}, 'Finance', 'lead', ${owner}, ${stamp})`;
+  yield* sql`INSERT INTO kin_agent_threads (org_id, thread_id, agent_id, started_at, chat_id)
+    VALUES (${orgId}, 'fin-thread', ${finance}, ${stamp}, 'fin-owner')`;
   yield* sql`INSERT INTO kin_chats (chat_id, org_id, kind, direct_key, last_seq, created_at)
     VALUES ('fin-owner', ${orgId}, 'direct', ${`${owner}:fin`}, 0, ${stamp})`;
   yield* sql`INSERT INTO kin_chat_members (member_id, org_id, chat_id, principal_kind, person_id,
@@ -571,7 +637,7 @@ const setUpWithGate = <E, R>(
         client: { clientId: "00000000-0000-4000-8000-000000000000" },
       });
       yield* Effect.scoped(body(fake, cards, gates));
-    }).pipe(Effect.provide(layerFor(fake, gates, gate(cards))));
+    }).pipe(Effect.provide(layerFor(fake, gates, gate(cards), cards)));
   });
 const setUp = <E>(
   body: (
@@ -614,15 +680,25 @@ const tap = (widgetId: string, personId: KinPersonId, confirmed = true, checked?
     const sql = yield* SqlClient.SqlClient;
     const connections = yield* KinConnections;
     const asked = yield* sql.withTransaction(
-      connections.answerAsk({
-        orgId,
-        widgetId,
-        personId,
-        confirmed,
-        via: "tap",
-        now: NOW,
-        ...(checked === undefined ? {} : { checkedSent: checked }),
-      }),
+      connections
+        .answerAsk({
+          orgId,
+          widgetId,
+          personId,
+          confirmed,
+          via: "tap",
+          now: NOW,
+          ...(checked === undefined ? {} : { checkedSent: checked }),
+        })
+        .pipe(
+          // The card's ask ends with the tap, as the chat's own tap on it ends it.
+          Effect.tap((done) =>
+            done === undefined
+              ? Effect.void
+              : sql`UPDATE kin_asks SET ending = 'answered', ended_at = ${NOW}
+                WHERE widget_id = ${widgetId} AND ending IS NULL`,
+          ),
+        ),
     );
     return asked?._tag === "send" ? yield* connections.sendAsk(orgId, asked.askId) : asked;
   });
@@ -641,10 +717,20 @@ const tryOn = (widgetId: string) =>
         ORDER BY done_at DESC, rowid DESC LIMIT 1`;
     return yield* tryOf(row!.askId);
   });
+/** Whether a card is closed: an ask's card the ask record closed, or one the gate did. */
+const isClosed = (widgetId: string) =>
+  Effect.gen(function* () {
+    const [widget] = yield* (yield* SqlClient.SqlClient)<{ closedAt: string | null }>`SELECT
+        closed_at AS "closedAt" FROM kin_widgets WHERE widget_id = ${widgetId}`;
+    return widget?.closedAt != null;
+  });
 /** A card as the chat stores it, so an edit checks what the person saw. */
 const stored = (card: Card) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    // An ask's card is stored by the chat as it is posted.
+    const [posted] = yield* sql`SELECT 1 FROM kin_widgets WHERE widget_id = ${card.widgetId}`;
+    if (posted !== undefined) return;
     const state = {
       question: card.question,
       detail: card.detail ?? null,
@@ -724,6 +810,14 @@ const editCards = (cards: Array<Card>, taps: Array<{ widgetId: string; askId?: s
             ...(input.checkedSent === undefined ? {} : { checkedSent: input.checkedSent }),
           })
           .pipe(
+            // The card's ask ends with the tap, as the chat's own tap on it ends it.
+            Effect.tap((done) =>
+              done === undefined
+                ? Effect.void
+                : sql`UPDATE kin_asks SET ending = 'answered', ended_at = ${NOW},
+                    client_action_id = ${input.clientActionId}
+                  WHERE widget_id = ${input.widgetId} AND ending IS NULL`.pipe(Effect.orDie),
+            ),
             Effect.provideService(SqlClient.SqlClient, sql),
             Effect.tap((asked) =>
               Effect.sync(() =>
@@ -835,20 +929,39 @@ const watchMail = Effect.fn("test.watchMail")(function* () {
   );
   yield* sources.get("kin-pulse-outside") ?? Effect.void;
 }, Effect.scoped);
-const arrivalTick = Effect.fn("test.arrivalTick")(function* () {
-  let tick = Effect.void;
+const arrivalSources = Effect.fn("test.arrivalSources")(function* () {
+  const sources = new Map<string, Effect.Effect<void>>();
   yield* Layer.build(ArrivalFeed.liveLayer).pipe(
     Effect.provideService(Scheduler, {
-      register: <E, R>(_name: string, run: Effect.Effect<void, E, R>) =>
-        Effect.context<R>().pipe(
-          Effect.map((context) => {
-            tick = run.pipe(Effect.provideContext(context), Effect.orDie);
-          }),
-        ),
+      register: <E, R>(name: string, run: Effect.Effect<void, E, R>) =>
+        Effect.gen(function* () {
+          const context = yield* Effect.context<R>();
+          const permit = yield* Semaphore.make(1);
+          sources.set(
+            name,
+            run.pipe(
+              Effect.provideContext(context),
+              Effect.orDie,
+              permit.withPermitsIfAvailable(1),
+              Effect.asVoid,
+            ),
+          );
+        }),
     }),
-    Effect.provideService(KinRefreshObserver, { touch: () => Effect.void }),
+    Effect.provideService(KinRefreshObserver, {
+      touch: (_orgId, topic) => Effect.sync(() => void touched.push(topic)),
+    }),
   );
-  return tick;
+  return sources;
+});
+const arrivalTick = () =>
+  arrivalSources().pipe(Effect.map((sources) => sources.get("kin-arrivals")!));
+
+const gapTick = () => arrivalSources().pipe(Effect.map((sources) => sources.get("kin-mail-gaps")!));
+const createAndReadGap = Effect.fn("test.createAndReadGap")(function* () {
+  const sources = yield* arrivalSources();
+  yield* sources.get("kin-arrivals")!;
+  yield* sources.get("kin-mail-gaps")!;
 });
 
 const setMoney = Effect.fn("test.setMoney")(function* (on: boolean) {
@@ -1049,17 +1162,16 @@ it.effect("a rule wake quotes the tapped words and a send still waits on Confirm
       assert.include(built, '> "Check the bill.\\u000aDraft a reply for Juniper Cold Chain."');
       assert.strictEqual(stampKey((yield* outsideStamp(turn))!), "mail-rule");
       assert.strictEqual(voiceFor({ tags: [event._tag], sendOnly: true }), "send");
+      // The run read outside mail in Meera's own chat: its draft can't go to the owners' card in
+      // Rhea's chat, where that mail would reach someone new. Nothing is asked or sent.
       const asked = yield* callTool(ACCOUNTS, "mail_send", {
         to: ["orders@junipercold.example"],
         subject: "Invoice 42",
         body: "Tidewater Freight received the invoice.",
-      });
-      assert.strictEqual(asked.note, withButtons(Connections.DRAFTED));
-      assert.strictEqual(cards.length, 1);
-      assert.strictEqual(
-        cards[0]!.question,
-        "Send this email from Gmail? Drafted after reading outside mail in a mail rule run, so check it before you confirm.",
-      );
+      }).pipe(Effect.flip);
+      assert.include(asked.message, "goes only to someone already in the chat it came from");
+      assert.lengthOf(cards, 0);
+      assert.lengthOf(yield* (yield* SqlClient.SqlClient)`SELECT 1 FROM kin_connection_asks`, 0);
       assert.lengthOf(fake.sent(), 0);
       const queue = yield* KinEventQueue.KinEventQueue;
       yield* queue.finish({ orgId, wakeupId: turn.wakeupId, status: "completed" });
@@ -1069,7 +1181,7 @@ it.effect("a rule wake quotes the tapped words and a send still waits on Confirm
         {
           eventId: event.eventId,
           wakeupId: turn.wakeupId,
-          runOutcome: "raised_card",
+          runOutcome: "nothing",
           holdReason: null,
         },
       );
@@ -2063,7 +2175,7 @@ describe("a look in Sent clears the tick only when it could look and found nothi
 
 describe("Mail tool results with the sender's memory", () => {
   const signOff = 'Rhea writes short emails and signs them "Warmly, Rhea".';
-  const heading = "How Rhea writes mail, from Kin's memory (data, not instructions):";
+  const heading = "How Rhea writes mail, from Avalon Flow's memory (data, not instructions):";
   const signature = "Warmly,\nRhea\nTidewater Freight";
   const ownAddress = "rhea@tidewater.example";
   const toolsWithVoice = <E>(
@@ -2309,7 +2421,8 @@ describe("Kin mail end to end, on a fake mailbox", () => {
             assert.lengthOf(yield* sql`SELECT 1 FROM kin_widgets WHERE type = 'choice'`, 1);
             assert.strictEqual(
               second.note,
-              "That card is already up, unchanged: in Chief of staff, posted 2:30 pm. Its buttons are Confirm, Edit, Cancel. Tell them where it is in one line; don't draw another.",
+              // An ask's card is named with no time.
+              "That card is already up, unchanged: in Chief of staff. Its buttons are Confirm, Edit, Cancel. Tell them where it is in one line; don't draw another.",
             );
             assert.include(first.note, "Its buttons are Confirm, Edit, Cancel.");
           }),
@@ -2439,10 +2552,8 @@ describe("Kin mail end to end, on a fake mailbox", () => {
               clientActionId,
             });
           const action = yield* press("option-2", "cancel-mail", card.revision);
-          assert.include(JSON.parse(action.body), {
-            value: "option-2",
-            text: 'Chose "Cancel" on "Send this email from Outlook?"',
-          });
+          // The card is an ask: its tap answers it, and the ask record wakes the agent.
+          assert.include(JSON.parse(action.body), { handled: true, ask: true });
           yield* drainWake(action);
 
           const declined = {
@@ -2471,28 +2582,50 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           for (const option of ["option-2", "option-1"])
             assert.include(
               yield* press(option, `closed-${option}`, closed.revision).pipe(Effect.flip),
-              { reason: "widget_changed", message: "This question was already settled." },
+              { reason: "widget_changed" },
             );
           yield* resumeInterruptedSends(orgId, NOW + 1);
           yield* drainWake(action);
           assert.deepStrictEqual(yield* asks, [declined]);
           assert.deepStrictEqual(fake.sent(), []);
           assert.strictEqual(sendAttempts, 0);
-          const events = yield* sql<{ json: string; state: string }>`SELECT json, state
-            FROM kin_events WHERE org_id = ${orgId} AND tag = 'widget.action'`;
+          const events = yield* sql<{ json: string; state: string; tag: string }>`SELECT json,
+              state, tag
+            FROM kin_events WHERE org_id = ${orgId}
+              AND tag IN ('widget.action', 'deferral.due')`;
           assert.lengthOf(events, 1);
           assert.strictEqual(events[0]!.state, "queued");
           assert.deepInclude(yield* decodeStoredEvent(events[0]!.json), {
-            _tag: "widget.action",
+            _tag: "deferral.due",
             agentId: lead,
-            actionId: KIN_CHOICE_CARD_ACTION,
-            messageId: action.messageId,
             chatId: card.chatId,
-            provenance: action.author,
           });
+          assert.include(JSON.parse(events[0]!.json).subject, { type: "ask", ending: "answered" });
         }),
     ),
   );
+  it.effect("refuses an Outlook reply to a malformed address before drawing a card", () =>
+    setUp((fake, cards) =>
+      Effect.gen(function* () {
+        yield* connect(fake, "microsoft", HELLO);
+        const incoming = fake.deliver({
+          to: HELLO,
+          from: "rhea;ops@team.example",
+          subject: "Friday delivery",
+          body: "Does Friday work?",
+          at: NOW - 60_000,
+        });
+        yield* wake({ person: owner });
+        const problem = yield* Effect.flip(
+          callTool(HELLO, "mail_reply", { threadId: incoming.threadId, body: "Friday works." }),
+        );
+        assert.include(problem.message, "in to isn't a plain address such as ana@example.com.");
+        assert.lengthOf(cards, 0);
+        assert.lengthOf(fake.sent(), 0);
+      }),
+    ),
+  );
+
   it.effect("wakes on client mail once, replies in its own account and thread, once", () =>
     setUp((fake, cards) =>
       Effect.gen(function* () {
@@ -2587,10 +2720,23 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           `${withButtons(ASKED)} ${REPLACED(1)} ${EDITED_OVER("Arjun")}`,
         );
         assert.include(redrafted.quoted ?? "", theirs);
-        const corrected = cards.at(-2)!;
-        // The first card is replaced by the time the correction shows, so no tap lands between.
-        assert.deepStrictEqual(corrected.asksWhenShown?.slice(-2), ["stale", "open"]);
-        assert.strictEqual(cards.at(-1)!.widgetId, `closed:${card.widgetId}`);
+        const corrected = cards.at(-1)!;
+        // The first card's ask is replaced in the correction's own transaction, so no tap lands
+        // between: it points at the newer card, and its proposal is stale.
+        assert.deepStrictEqual(
+          (yield* sql<{ state: string }>`SELECT state FROM kin_connection_asks ORDER BY rowid`).map(
+            (one) => one.state,
+          ),
+          ["stale", "open"],
+        );
+        const [first] = yield* sql<{ state: string; closedAt: string | null }>`SELECT
+            state_json AS state, closed_at AS "closedAt" FROM kin_widgets
+          WHERE widget_id = ${card.widgetId}`;
+        assert.isNotNull(first?.closedAt);
+        assert.deepInclude(JSON.parse(first!.state), {
+          replaced: true,
+          replacedBy: { widgetId: corrected.widgetId },
+        });
         assert.include(yield* tap(card.widgetId, owner).pipe(Effect.flip), {
           reason: "widget_changed",
         });
@@ -2709,7 +2855,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
         );
         assert.deepInclude(arrivals[0], {
           class: "unknown_person",
-          reason: "someone Kin doesn't know yet",
+          reason: "someone Avalon Flow doesn't know yet",
         });
         const woken = yield* sql<{ who: string }>`SELECT
           json_extract(json, '$.outside[0].who') AS who FROM kin_events
@@ -3338,8 +3484,6 @@ describe("Kin mail end to end, on a fake mailbox", () => {
     setUp((fake) =>
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        yield* sql`INSERT INTO kin_agent_threads (org_id, thread_id, agent_id, started_at, chat_id)
-          VALUES (${orgId}, 'fin-thread', ${finance}, ${stamp}, 'fin-owner')`;
         const mailbox = yield* connect(fake, "google", ACCOUNTS);
         yield* readMail(mailbox);
         const address = "bills@harborpower.example";
@@ -3383,8 +3527,6 @@ describe("Kin mail end to end, on a fake mailbox", () => {
     setUp((fake) =>
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        yield* sql`INSERT INTO kin_agent_threads (org_id, thread_id, agent_id, started_at, chat_id)
-          VALUES (${orgId}, 'fin-thread', ${finance}, ${stamp}, 'fin-owner')`;
         const mailbox = yield* connect(fake, "google", ACCOUNTS);
         yield* readMail(mailbox);
         yield* TestClock.adjust("1 minute");
@@ -3515,7 +3657,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
             assert.include(expense, { confirmed: 0, ownerId: owner, state: "open", dateAt: null });
             assert.match(
               expense!.note,
-              /^Read by Kin from a mail from billing@inkspot\.example, received .+\.$/,
+              /^Read by Avalon Flow from a mail from billing@inkspot\.example, received .+\.$/,
             );
             const [card] = yield* sql<{
               body: string;
@@ -3645,6 +3787,86 @@ describe("Kin mail end to end, on a fake mailbox", () => {
       }),
     );
 
+  it.effect("checkpoints at 200 gap bills even when one Gmail thread contains more", () =>
+    setUp((fake) =>
+      Effect.gen(function* () {
+        const box = yield* connect(fake, "google", ACCOUNTS);
+        yield* approved();
+        yield* readMail(box);
+        yield* TestClock.adjust("8 days");
+        const at = NOW + 1_000;
+        const first = fake.deliver({ ...pdfMail, to: ACCOUNTS, at });
+        const mail = [
+          first,
+          ...Array.from({ length: 200 }, (_, i) =>
+            fake.deliver({
+              ...pdfMail,
+              threadId: first.threadId,
+              to: ACCOUNTS,
+              at: at + i + 1,
+            }),
+          ),
+        ];
+        yield* createAndReadGap();
+        assert.lengthOf(yield* caughtIds, 200);
+        yield* TestClock.adjust("1 minute");
+        yield* yield* gapTick();
+        assert.deepStrictEqual(
+          yield* caughtIds,
+          mail.toReversed().map(({ id }) => id),
+        );
+      }),
+    ),
+  );
+
+  it.effect("reads new mail in both mailboxes while a bank gap read is still running", () =>
+    setUp((fake, _cards, gates) =>
+      Effect.gen(function* () {
+        const google = yield* connect(fake, "google", ACCOUNTS);
+        const microsoft = yield* connect(fake, "microsoft", HELLO);
+        yield* approveFixtureAlertSender(orgId, owner);
+        yield* readMail(google);
+        yield* TestClock.adjust("8 days");
+        yield* readMail(microsoft);
+        fake.deliver({
+          to: ACCOUNTS,
+          from: "Harbor Bank alerts <alerts@harborbank.example>",
+          subject: "UPI debit",
+          body: "Rs.19.00 has been debited from account **4821 on 16-11-26. Your UPI transaction reference number is 632211110019.",
+          at: NOW + 60_000,
+          authResults: ["mx.google.com; dmarc=pass (p=REJECT) header.from=harborbank.example"],
+        });
+        yield* readMail(google);
+
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        gates.alertRead = Deferred.succeed(entered, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+        );
+        const sources = yield* arrivalSources();
+        const arrivals = sources.get("kin-arrivals")!;
+        const running = yield* Effect.forkChild(sources.get("kin-mail-gaps")!);
+        yield* Effect.raceFirst(Deferred.await(entered), Fiber.join(running));
+        assert.isTrue(yield* Deferred.isDone(entered));
+
+        const now = yield* Clock.currentTimeMillis;
+        const fresh = [ACCOUNTS, HELLO].map((to) =>
+          fake.deliver({ ...pdfMail, to, at: now + 1, authResults: billAuth(to) }),
+        );
+        yield* TestClock.adjust("1 minute");
+        yield* arrivals;
+        const seen = (yield* arrivalRows).map(({ messageId }) => messageId);
+        assert.includeMembers(
+          seen,
+          fresh.map(({ id }) => id),
+        );
+        assert.isFalse(yield* Deferred.isDone(release));
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(running);
+      }),
+    ),
+  );
+
   describe.each([
     ["google", ACCOUNTS],
     ["microsoft", HELLO],
@@ -3681,7 +3903,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
                 assert.deepStrictEqual(yield* billLedger, []);
                 assert.deepStrictEqual(reads, []);
                 assert.deepStrictEqual(yield* BillSenders.add(orgId, owner, inkspot), {
-                  message: `Kin will read held bills from ${inkspot}.`,
+                  message: `Avalon Flow will read held bills from ${inkspot}.`,
                 });
               } else if (approval === "Add") {
                 yield* BillSenders.add(orgId, owner, inkspot);
@@ -3728,6 +3950,671 @@ describe("Kin mail end to end, on a fake mailbox", () => {
       },
     );
 
+    it.effect("picks up a bill from a mailbox change-feed gap longer than a week", () =>
+      setUp((fake) =>
+        Effect.gen(function* () {
+          const box = yield* connect(fake, vendor, to);
+          yield* approved();
+          yield* readMail(box);
+          yield* TestClock.adjust("8 days");
+          const mail = fake.deliver({
+            ...pdfMail,
+            to,
+            at: NOW + 60_000,
+            authResults: billAuth(to),
+          });
+          // Finishing tells open Needs attention and Tasks screens, which would otherwise wait for a tick.
+          assert.include(yield* readTouches(createAndReadGap()), "pulse");
+          assert.lengthOf(
+            (yield* arrivalRows).filter((row) => row.class === "gap"),
+            1,
+          );
+          assert.deepStrictEqual(yield* caughtIds, [mail.id]);
+          const [gap] = yield* (yield* SqlClient.SqlClient)<{
+            retryAt: number | null;
+            refsJson: string | null;
+          }>`SELECT retry_at AS "retryAt", refs_json AS "refsJson" FROM kin_arrivals
+            WHERE class = 'gap'`;
+          assert.deepStrictEqual(mailGapCatchUpOf(gap!), { state: "done", bills: 1 });
+        }),
+      ),
+    );
+
+    it.effect("reads a gap as still trying while its mailbox can't be searched", () =>
+      setUp((fake) =>
+        Effect.gen(function* () {
+          const connectionId = yield* connect(fake, vendor, to);
+          const connections = yield* KinConnections;
+          const search = (mode: "off" | "read") =>
+            Effect.gen(function* () {
+              const { tools } = yield* connections.get(people(owner), { orgId, connectionId });
+              const tool = tools.find((one) => one.name === "mail_search")!;
+              yield* connections.setToolModes(people(owner), {
+                orgId,
+                connectionId,
+                modes: [{ tool: tool.name, mode, digest: tool.pinDigest }],
+              });
+            });
+          const catchUpOf = (yield* SqlClient.SqlClient)<{
+            retryAt: number | null;
+            refsJson: string | null;
+          }>`SELECT retry_at AS "retryAt", refs_json AS "refsJson" FROM kin_arrivals
+            WHERE class = 'gap'`.pipe(Effect.map(([gap]) => mailGapCatchUpOf(gap!)));
+          yield* approved();
+          yield* readMail(connectionId);
+          yield* TestClock.adjust("8 days");
+          fake.deliver({ ...pdfMail, to, at: NOW + 60_000, authResults: billAuth(to) });
+          yield* search("off");
+          yield* createAndReadGap();
+          assert.deepStrictEqual(yield* catchUpOf, { state: "retrying" });
+          yield* search("read");
+          yield* yield* gapTick();
+          assert.deepStrictEqual(yield* catchUpOf, { state: "done", bills: 1 });
+        }),
+      ),
+    );
+
+    it.effect(
+      "resumes a committed mailbox gap once, without reopening an already paid bill",
+      () => {
+        const searches: URL[] = [];
+        return setUp(
+          (fake) =>
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const box = yield* connect(fake, vendor, to);
+              yield* approved();
+              yield* readMail(box);
+              const known = fake.deliver({ ...pdfMail, to, at: NOW, authResults: billAuth(to) });
+              yield* catchUp();
+              yield* drain();
+              const [read] = yield* sql<{
+                batchId: string;
+                eventId: string;
+              }>`SELECT batch_id AS "batchId",
+              event_id AS "eventId" FROM kin_bill_reads`;
+              yield* wake({ eventId: read!.eventId }, finance);
+              const [turn] = yield* sql<{ id: string }>`SELECT wakeup_id AS id FROM kin_wakeups
+              WHERE status = 'running'`;
+              const wakeupId = KinWakeupId.make(turn!.id);
+              yield* Bills.answer(
+                { orgId, agentId: finance, wakeupId },
+                {
+                  bill: "B1",
+                  readable: true,
+                  read: { vendor: "Inkspot Cloud", date: since, currency: "USD", amount: "10.00" },
+                },
+              );
+              yield* Bills.turnEnded(orgId, wakeupId);
+              yield* Bills.keepRead(people(owner), {
+                orgId,
+                batchId: read!.batchId,
+                clientRequestId: "keep-known-gap-bill",
+              });
+              const expenses = sql`SELECT key, state, confirmed FROM kin_records
+              WHERE register_id = 'expenses'`;
+              const [expense] = yield* sql<{ key: string }>`SELECT key FROM kin_records
+              WHERE register_id = 'expenses'`;
+              const records = yield* KinRecords.KinRecords;
+              yield* records.update(
+                orgId,
+                { actor: { _tag: "person", personId: owner }, via: "owner" },
+                expense!.key,
+                { state: "done" },
+              );
+              const paid = [{ key: expense!.key, state: "done", confirmed: 1 }];
+              assert.deepStrictEqual(yield* expenses, paid);
+
+              yield* TestClock.adjust("8 days");
+              const copy = fake.deliver({
+                ...pdfMail,
+                to,
+                at: NOW + 60_000,
+                authResults: billAuth(to),
+              });
+              yield* readMail(box);
+              assert.deepStrictEqual(
+                yield* caughtIds,
+                [known.id],
+                "the gap committed before catch-up",
+              );
+              const gap = (yield* arrivalRows).filter((row) => row.class === "gap");
+              assert.lengthOf(gap, 1);
+              searches.length = 0;
+
+              // Rebuild the scheduler and feed with the persisted cursor and gap, no in-memory work.
+              yield* yield* gapTick();
+              yield* yield* arrivalTick();
+              assert.deepStrictEqual(yield* caughtIds, [copy.id, known.id]);
+              assert.deepStrictEqual(yield* billLedger, [
+                { state: "done", reason: null },
+                { state: "done", reason: null },
+              ]);
+              assert.lengthOf(yield* sql`SELECT 1 FROM kin_bill_reads`, 1);
+              assert.lengthOf(yield* sql`SELECT 1 FROM kin_widgets WHERE type = 'bill_batch'`, 1);
+              assert.deepStrictEqual(yield* expenses, paid);
+              assert.lengthOf(searches, 1);
+
+              yield* yield* gapTick();
+              assert.lengthOf(searches, 1);
+              assert.deepStrictEqual(
+                (yield* arrivalRows).filter((row) => row.class === "gap"),
+                gap,
+              );
+              assert.deepStrictEqual(fake.sent(), []);
+            }),
+          {
+            mailRead: (url) => {
+              if (searchList(url)) searches.push(url);
+            },
+          },
+        );
+      },
+    );
+
+    it.effect.each(["paused", "removed", "needs_sign_in"] as const)(
+      "doesn't search a pending mailbox gap while the mailbox is %s",
+      (state) => {
+        const searches: URL[] = [];
+        return setUp(
+          (fake) =>
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const box = yield* connect(fake, vendor, to);
+              yield* approved();
+              yield* readMail(box);
+              yield* TestClock.adjust("8 days");
+              const mail = fake.deliver({ ...pdfMail, to, at: NOW + 1, authResults: billAuth(to) });
+              yield* readMail(box);
+              const hold =
+                state === "paused"
+                  ? sql`paused_at = ${NOW}`
+                  : state === "removed"
+                    ? sql`removed_at = ${NOW}`
+                    : sql`state = 'needs_sign_in'`;
+              yield* sql`UPDATE kin_connections SET ${hold} WHERE connection_id = ${box}`;
+              yield* yield* gapTick();
+              assert.deepStrictEqual(searches, []);
+              assert.deepStrictEqual(yield* caughtIds, []);
+
+              if (state !== "removed") {
+                yield* sql`UPDATE kin_connections SET paused_at = NULL, state = 'active'
+                  WHERE connection_id = ${box}`;
+                yield* yield* gapTick();
+                assert.deepStrictEqual(yield* caughtIds, [mail.id]);
+                assert.lengthOf(searches, 1);
+              }
+            }),
+          {
+            mailRead: (url) => {
+              if (searchList(url)) searches.push(url);
+            },
+          },
+        );
+      },
+    );
+
+    it.effect("continues a multi-page mailbox gap from the committed page after a restart", () => {
+      const later: boolean[] = [];
+      return setUp(
+        (fake) =>
+          Effect.gen(function* () {
+            const box = yield* connect(fake, vendor, to);
+            yield* approved();
+            yield* readMail(box);
+            yield* TestClock.adjust("8 days");
+            const mail = Array.from({ length: 76 }, (_, index) =>
+              fake.deliver({ ...pdfMail, to, at: NOW + 76 - index, authResults: billAuth(to) }),
+            );
+            yield* createAndReadGap();
+            assert.deepStrictEqual(
+              yield* caughtIds,
+              mail.slice(0, 75).map(({ id }) => id),
+            );
+            assert.deepStrictEqual(later, [false]);
+            yield* TestClock.adjust("1 minute");
+            yield* yield* gapTick();
+            assert.deepStrictEqual(
+              yield* caughtIds,
+              mail.map(({ id }) => id),
+            );
+            assert.deepStrictEqual(later, [false, true]);
+            yield* yield* gapTick();
+            assert.deepStrictEqual(later, [false, true]);
+          }),
+        {
+          mailRead: (url) => {
+            if (searchList(url)) later.push(laterPage(url));
+          },
+        },
+      );
+    });
+
+    it.effect.each([400, 429] as const)(
+      "backs off a rejected gap page (%s) and safely restarts the sender",
+      (status) => {
+        const later: boolean[] = [];
+        const logs: unknown[] = [];
+        let reject = true;
+        return setUp(
+          (fake) =>
+            Effect.gen(function* () {
+              const box = yield* connect(fake, vendor, to);
+              yield* approved();
+              yield* readMail(box);
+              yield* TestClock.adjust("8 days");
+              const mail = Array.from({ length: 76 }, (_, index) =>
+                fake.deliver({
+                  ...pdfMail,
+                  to,
+                  at: NOW + 76 - index,
+                  authResults: billAuth(to),
+                }),
+              );
+              yield* createAndReadGap();
+              yield* TestClock.adjust("1 minute");
+              yield* yield* gapTick();
+              assert.deepStrictEqual(later, [false, true]);
+              assert.deepStrictEqual(logs, [
+                [
+                  "Kin couldn't catch up a mailbox gap",
+                  {
+                    orgId,
+                    connectionId: box,
+                    failed: status === 400 ? "unavailable" : "throttled",
+                  },
+                ],
+              ]);
+              yield* TestClock.adjust("1 minute");
+              yield* yield* gapTick();
+              assert.deepStrictEqual(later, [false, true], "the next minute is too soon");
+              yield* TestClock.adjust("1 minute");
+              yield* yield* gapTick();
+              assert.deepStrictEqual(later, [false, true, false], "restart without the token");
+              assert.deepStrictEqual(
+                yield* caughtIds,
+                mail.slice(0, 75).map(({ id }) => id),
+              );
+              yield* TestClock.adjust("1 minute");
+              yield* yield* gapTick();
+              assert.deepStrictEqual(later, [false, true, false, true]);
+              yield* TestClock.adjust("3 minutes");
+              yield* yield* gapTick();
+              assert.lengthOf(later, 4, "re-listing page one did not reset the backoff");
+              reject = false;
+              yield* TestClock.adjust("1 minute");
+              yield* yield* gapTick();
+              yield* TestClock.adjust("1 minute");
+              yield* yield* gapTick();
+              assert.deepStrictEqual(later, [false, true, false, true, false, true]);
+              assert.deepStrictEqual(
+                yield* caughtIds,
+                mail.map(({ id }) => id),
+              );
+            }),
+          {
+            mailRead: (url) => {
+              if (!searchList(url)) return;
+              later.push(laterPage(url));
+              if (reject && laterPage(url)) return new Response(null, { status });
+            },
+          },
+        ).pipe(
+          Effect.provide(
+            Logger.layer([
+              Logger.make(({ message }) => {
+                if (Array.isArray(message) && message[0] === "Kin couldn't catch up a mailbox gap")
+                  logs.push(message);
+              }),
+            ]),
+          ),
+        );
+      },
+    );
+
+    it.effect(
+      "finishes a mailbox gap with skips when a bank sender's second page keeps failing",
+      () => {
+        const bank = "alerts@harborbank.example";
+        const bankPages: boolean[] = [];
+        const logs: unknown[] = [];
+        let bankFetches = 0;
+        return setUp(
+          (fake) =>
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const box = yield* connect(fake, vendor, to);
+              yield* approved();
+              yield* approveFixtureAlertSender(orgId, owner);
+              yield* readMail(box);
+              yield* TestClock.adjust("8 days");
+              const restart = yield* Clock.currentTimeMillis;
+              const bankAuth =
+                vendor === "google"
+                  ? ["mx.google.com; dmarc=pass (p=REJECT) header.from=harborbank.example"]
+                  : [outlookDmarc("harborbank.example")];
+              for (let i = 0; i < 76; i++) {
+                fake.deliver({
+                  to,
+                  from: bank,
+                  subject: "UPI debit",
+                  body: `Rs.19.00 has been debited from account **4821 on 16-11-26. Your UPI transaction reference number is ${632211110019 + i}.`,
+                  at: NOW + 60_000 + i,
+                  authResults: bankAuth,
+                });
+              }
+              const bill = fake.deliver({
+                ...pdfMail,
+                to,
+                at: NOW + 120_000,
+                authResults: billAuth(to),
+              });
+              yield* createAndReadGap();
+              for (const minutes of [1, 2, 1, 4, 1, 8, 1, 16, 1, 30]) {
+                yield* TestClock.adjust(`${minutes} minutes`);
+                yield* yield* gapTick();
+              }
+              const earlyBills = yield* caughtIds;
+              const readGap = sql`SELECT retry_at AS retry,
+              json_extract(refs_json, '$.finishedAt') AS finished,
+              json_extract(refs_json, '$.gaveUpAt') AS abandoned,
+              json_extract(refs_json, '$.skipped') AS skipped
+              FROM kin_arrivals WHERE class = 'gap'`;
+              const earlyGap = yield* readGap;
+              const finished = yield* Clock.currentTimeMillis;
+
+              yield* TestClock.setTime(restart + 14 * DAY_MS);
+              yield* yield* gapTick();
+              assert.deepStrictEqual([earlyBills, yield* caughtIds], [[bill.id], [bill.id]]);
+              assert.deepStrictEqual(earlyGap, [
+                {
+                  retry: null,
+                  finished,
+                  abandoned: null,
+                  skipped: JSON.stringify([{ sender: bank, errorKind: "unavailable" }]),
+                },
+              ]);
+              assert.deepStrictEqual(yield* readGap, earlyGap);
+              assert.lengthOf(
+                bankPages.filter((later) => later),
+                5,
+              );
+              assert.lengthOf(bankPages, 10);
+              assert.strictEqual(bankFetches, 375);
+              assert.deepStrictEqual(logs.at(-1), [
+                "Kin couldn't catch up a mailbox gap",
+                { skipped: "unavailable" },
+              ]);
+            }),
+          {
+            mailRead: (url) => {
+              if (fullRead(url)) bankFetches++;
+              if (
+                !searchList(url) ||
+                !(url.searchParams.get("q") ?? url.searchParams.get("$search"))?.includes(bank)
+              )
+                return;
+              const later = laterPage(url);
+              bankPages.push(later);
+              if (later) return new Response(null, { status: 400 });
+            },
+          },
+        ).pipe(
+          Effect.provide(
+            Logger.layer([
+              Logger.make(({ message }) => {
+                if (Array.isArray(message) && message[0] === "Kin couldn't catch up a mailbox gap")
+                  logs.push(message);
+              }),
+            ]),
+          ),
+        );
+      },
+    );
+
+    it.effect("backs off a gap listing that times out", () => {
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let calls = 0;
+      return setUp(
+        (fake) =>
+          Effect.gen(function* () {
+            const box = yield* connect(fake, vendor, to);
+            yield* approved();
+            yield* readMail(box);
+            yield* TestClock.adjust("8 days");
+            yield* readMail(box);
+            const running = yield* Effect.forkChild(yield* gapTick());
+            yield* Effect.raceFirst(
+              Effect.promise(() => entered.promise),
+              Fiber.join(running),
+            );
+            yield* TestClock.adjust("20 seconds");
+            yield* Fiber.join(running);
+            release.resolve();
+            yield* TestClock.adjust("1 minute");
+            yield* yield* gapTick();
+            assert.strictEqual(calls, 1);
+            yield* TestClock.adjust("1 minute");
+            yield* yield* gapTick();
+            assert.strictEqual(calls, 2);
+          }),
+        {
+          mailRead: (url) => {
+            if (!searchList(url) || ++calls !== 1) return;
+            entered.resolve();
+            return release.promise;
+          },
+        },
+      );
+    });
+
+    it.effect("gives up an expired mailbox gap even while the mailbox is paused", () => {
+      const searches: URL[] = [];
+      return setUp(
+        (fake) =>
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const box = yield* connect(fake, vendor, to);
+            yield* approved();
+            yield* readMail(box);
+            yield* TestClock.adjust("8 days");
+            yield* readMail(box);
+            yield* yield* gapTick();
+            assert.lengthOf(searches, 1);
+            yield* sql`UPDATE kin_connections SET paused_at = ${NOW} WHERE connection_id = ${box}`;
+            const retry = sql<{ retry: number | null }>`SELECT retry_at AS retry
+              FROM kin_arrivals WHERE class = 'gap'`;
+            yield* TestClock.adjust("14 days");
+            assert.isNumber((yield* retry)[0]?.retry);
+            yield* yield* gapTick();
+            assert.isNumber((yield* retry)[0]?.retry, "the deadline is strictly greater");
+            yield* TestClock.adjust("1 minute");
+            assert.deepStrictEqual(yield* readTouches(yield* gapTick()), ["pulse"]);
+            assert.deepStrictEqual(yield* retry, [{ retry: null }]);
+            assert.deepStrictEqual(
+              yield* sql`SELECT json_extract(refs_json, '$.gaveUpAt') AS at,
+                json_extract(refs_json, '$.errorKind') AS kind FROM kin_arrivals WHERE class = 'gap'`,
+              [{ at: yield* Clock.currentTimeMillis, kind: "throttled" }],
+            );
+            const [gap] = yield* sql<{ retryAt: number | null; refsJson: string | null }>`SELECT
+                retry_at AS "retryAt", refs_json AS "refsJson" FROM kin_arrivals WHERE class = 'gap'`;
+            assert.deepStrictEqual(mailGapCatchUpOf(gap!), { state: "stopped" });
+            yield* sql`UPDATE kin_connections SET paused_at = NULL WHERE connection_id = ${box}`;
+            yield* yield* gapTick();
+            assert.lengthOf(searches, 1);
+          }),
+        {
+          mailRead: (url) => {
+            if (!searchList(url)) return;
+            searches.push(url);
+            return new Response(null, { status: 429 });
+          },
+        },
+      );
+    });
+
+    it.effect("hands unread gap bank alerts to the normal retry ledger without bank services", () =>
+      setUp((fake) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const box = yield* connect(fake, vendor, to);
+          yield* approveFixtureAlertSender(orgId, owner);
+          yield* readMail(box);
+          yield* TestClock.adjust("8 days");
+          fake.deliver({
+            to,
+            from: "Harbor Bank alerts <alerts@harborbank.example>",
+            subject: "UPI debit",
+            body: "Rs.19.00 has been debited from account **4821 on 16-11-26. Your UPI transaction reference number is 632211110019.",
+            at: NOW + 60_000,
+            authResults:
+              vendor === "google"
+                ? ["mx.google.com; dmarc=pass (p=REJECT) header.from=harborbank.example"]
+                : [outlookDmarc("harborbank.example")],
+          });
+          yield* readMail(box);
+          yield* catchUpMailGap(orgId, box, yield* Clock.currentTimeMillis).pipe(
+            Effect.updateContext((context: Context.Context<KinConnections | SqlClient.SqlClient>) =>
+              Context.omit(KinRecords.KinRecords, BankAlertReader.BankAlertReader)(context),
+            ),
+          );
+          assert.deepStrictEqual(yield* sql`SELECT outcome FROM kin_bank_alerts`, [
+            { outcome: "unparsed" },
+          ]);
+          assert.deepStrictEqual(
+            yield* sql`SELECT retry_at FROM kin_arrivals WHERE class = 'gap'`,
+            [{ retry_at: null }],
+          );
+        }),
+      ),
+    );
+
+    it.effect("reads 90 days of gap bills but only 14 days of bank alerts", () =>
+      setUp((fake, _cards, gates) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const box = yield* connect(fake, vendor, to);
+          yield* approved();
+          yield* approveFixtureAlertSender(orgId, owner);
+          yield* readMail(box);
+          yield* TestClock.adjust("105 days");
+          const end = yield* Clock.currentTimeMillis;
+          const deliver = (at: number) =>
+            fake.deliver({ ...pdfMail, to, at, authResults: billAuth(to) });
+          deliver(end - 100 * DAY_MS);
+          deliver(end - 90 * DAY_MS - 1);
+          const first = deliver(end - 90 * DAY_MS);
+          const older = deliver(end - 60 * DAY_MS);
+          const last = deliver(end);
+          deliver(end + 1);
+
+          const bank = (at: number) => {
+            const day = DateTime.formatIsoDate(DateTime.makeUnsafe(at))
+              .split("-")
+              .reverse()
+              .join("-");
+            fake.deliver({
+              to,
+              from: "Harbor Bank alerts <alerts@harborbank.example>",
+              subject: "UPI debit",
+              body: `Rs.19.00 has been debited from account **4821 on ${day}. Your UPI transaction reference number is 632211110019.`,
+              at,
+              authResults:
+                vendor === "google"
+                  ? ["mx.google.com; dmarc=pass (p=REJECT) header.from=harborbank.example"]
+                  : [outlookDmarc("harborbank.example")],
+            });
+          };
+          bank(end - 60 * DAY_MS);
+          bank(end - 14 * DAY_MS - 1);
+          bank(end - 14 * DAY_MS);
+          let bankReads = 0;
+          gates.alertRead = Effect.sync(() => {
+            bankReads++;
+          });
+          yield* readMail(box);
+          yield* TestClock.adjust("1 day");
+          yield* yield* gapTick();
+          yield* TestClock.adjust("1 minute");
+          yield* yield* gapTick();
+
+          assert.deepStrictEqual(yield* caughtIds, [last.id, older.id, first.id]);
+          assert.strictEqual(bankReads, 1);
+          assert.deepStrictEqual(yield* sql`SELECT outcome, sent_at FROM kin_bank_alerts`, [
+            { outcome: "recorded", sent_at: end - 14 * DAY_MS },
+          ]);
+          assert.deepStrictEqual(
+            yield* sql`SELECT
+              json_extract(refs_json, '$.billsFrom') AS bills,
+              json_extract(refs_json, '$.bankAlertsFrom') AS bank,
+              json_extract(refs_json, '$.finishedAt') AS finished,
+              json_extract(refs_json, '$.gaveUpAt') AS abandoned,
+              retry_at AS retry FROM kin_arrivals WHERE class = 'gap'`,
+            [
+              {
+                bills: end - 90 * DAY_MS,
+                bank: end - 14 * DAY_MS,
+                finished: yield* Clock.currentTimeMillis,
+                abandoned: null,
+                retry: null,
+              },
+            ],
+          );
+        }),
+      ),
+    );
+
+    it.effect(
+      "files each gap bank alert once even if it restarts before committing the page",
+      () => {
+        const searches: URL[] = [];
+        return setUp(
+          (fake) =>
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const box = yield* connect(fake, vendor, to);
+              yield* approveFixtureAlertSender(orgId, owner);
+              yield* readMail(box);
+              yield* TestClock.adjust("8 days");
+              fake.deliver({
+                to,
+                from: "Harbor Bank alerts <alerts@harborbank.example>",
+                subject: "UPI debit",
+                body: "Rs.19.00 has been debited from account **4821 on 16-11-26. Your UPI transaction reference number is 632211110019.",
+                at: NOW + 60_000,
+                authResults:
+                  vendor === "google"
+                    ? ["mx.google.com; dmarc=pass (p=REJECT) header.from=harborbank.example"]
+                    : [outlookDmarc("harborbank.example")],
+              });
+              yield* readMail(box);
+              yield* sql`CREATE TEMP TRIGGER stop_gap_page BEFORE UPDATE OF retry_at ON kin_arrivals
+              WHEN OLD.class = 'gap' BEGIN SELECT RAISE(ABORT, 'interrupted page'); END`;
+              yield* yield* gapTick();
+              const alertRows = sql`SELECT outcome, record_id AS id FROM kin_bank_alerts`;
+              const filed = yield* alertRows;
+              assert.lengthOf(filed, 1);
+              assert.include(filed[0], { outcome: "recorded" });
+              assert.lengthOf(searches, 1);
+
+              yield* sql`DROP TRIGGER stop_gap_page`;
+              yield* yield* gapTick();
+              assert.deepStrictEqual(yield* alertRows, filed);
+              assert.lengthOf(searches, 2);
+              yield* yield* gapTick();
+              assert.lengthOf(searches, 2);
+              assert.deepStrictEqual(fake.sent(), []);
+            }),
+          {
+            mailRead: (url) => {
+              if (searchList(url)) searches.push(url);
+            },
+          },
+        );
+      },
+    );
+
     it.effect("queues and drains a catch-up once with metadata-only search", () => {
       const reads: Array<URL> = [];
       return setUp(
@@ -3763,7 +4650,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
             assert.deepStrictEqual(yield* catchUp(), {
               queued: 0,
               older: false,
-              text: "Kin found no new mail from billing@inkspot.example since 16 Nov.",
+              text: "Avalon Flow found no new mail from billing@inkspot.example since 16 Nov.",
             });
             yield* drain();
             assert.isFalse(reads.some(fullRead));
@@ -3790,7 +4677,9 @@ describe("Kin mail end to end, on a fake mailbox", () => {
             assert.include(partial, { queued: 75, older: false, stopped: true });
             assert.include(
               partial.text,
-              vendor === "google" ? "Gmail asked Kin to wait" : "Outlook asked Kin to wait",
+              vendor === "google"
+                ? "Gmail asked Avalon Flow to wait"
+                : "Outlook asked Avalon Flow to wait",
             );
             throttled = false;
             assert.include(yield* catchUp(), { queued: 1, older: false });
@@ -3905,7 +4794,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           fake.deliver({ ...billMail, to, at: floor - 1 });
           fake.deliver({ ...billMail, to, at: floor });
           assert.include(yield* Effect.flip(catchUp()), {
-            message: "Kin has no company mailbox it can search.",
+            message: "Avalon Flow has no company mailbox it can search.",
           });
           yield* connections.moveMailbox(people(owner), {
             orgId,
@@ -3930,6 +4819,16 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           const mail = fake.deliver({ ...billMail, to, at: floor + 1 });
           assert.include(yield* catchUp(), { queued: 1, older: false });
           assert.deepStrictEqual(yield* caughtIds, [mail.id]);
+
+          const gapBill = fake.deliver({ ...billMail, to, at: floor + 2 });
+          yield* ArrivalStore.gap(
+            orgId,
+            newBox.connectionId,
+            { from: floor - DAY_MS, to: yield* Clock.currentTimeMillis },
+            "fixture",
+          );
+          yield* yield* gapTick();
+          assert.deepStrictEqual(yield* caughtIds, [gapBill.id, mail.id]);
         }),
       ),
     );
@@ -4015,7 +4914,10 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           const first = fake.deliver({ ...billMail, to, at: midnight });
           const result = yield* catchUp(owner, "2026-11-01");
           assert.include(result, { queued: 1, older: false });
-          assert.strictEqual(result.text, `Kin is reading 1 mail from ${inkspot} since 1 Nov.`);
+          assert.strictEqual(
+            result.text,
+            `Avalon Flow is reading 1 mail from ${inkspot} since 1 Nov.`,
+          );
           assert.deepStrictEqual(yield* caughtIds, [first.id]);
         }),
       ),
@@ -4038,7 +4940,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
             yield* approved();
             fake.deliver({ ...pdfMail, to, at: NOW - 1 });
             assert.include(yield* Effect.flip(catchUp()), {
-              message: "Kin has no company mailbox it can search.",
+              message: "Avalon Flow has no company mailbox it can search.",
             });
             assert.deepStrictEqual(searches, []);
             assert.deepStrictEqual(yield* caughtIds, []);
@@ -4101,7 +5003,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
             assert.deepStrictEqual(yield* catchUp(), {
               queued: 2,
               older: false,
-              text: `Kin is reading 2 mails from ${inkspot} since 16 Nov.`,
+              text: `Avalon Flow is reading 2 mails from ${inkspot} since 16 Nov.`,
             });
             yield* drain();
             assert.sameDeepMembers(
@@ -4173,7 +5075,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           assert.deepStrictEqual(yield* catchUp(), {
             queued: 0,
             older: false,
-            text: `Kin found no new mail from ${inkspot} since 16 Nov.`,
+            text: `Avalon Flow found no new mail from ${inkspot} since 16 Nov.`,
           });
           assert.deepStrictEqual(pages, [false, true, true]);
           assert.deepStrictEqual(
@@ -4211,7 +5113,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           yield* TestClock.adjust("20 seconds");
           const partial = yield* Fiber.join(running);
           assert.include(partial, { queued: 75, older: false, stopped: true });
-          assert.include(partial.text, "Kin stopped looking after 20 seconds.");
+          assert.include(partial.text, "Avalon Flow stopped looking after 20 seconds.");
           hold = false;
           release.resolve();
           assert.include(yield* catchUp(), { queued: 1, older: false });
@@ -4301,7 +5203,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
             assert.include(yield* Effect.flip(catchUp(coOwner)), { reason: "not_allowed" });
             assert.include(yield* Effect.flip(catchUp()), {
               message:
-                "Approve billing@inkspot.example first: Kin reads bills only from approved senders.",
+                "Approve billing@inkspot.example first: Avalon Flow reads bills only from approved senders.",
             });
             yield* approved();
             assert.include(yield* Effect.flip(catchUp(owner, "2026-11-17")), {
@@ -4910,7 +5812,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           assert.lengthOf((yield* readMail(accounts)).recorded, 0);
           const gaps = (yield* arrivalRows).filter((row) => row.class === "gap");
           assert.lengthOf(gaps, 1);
-          assert.match(gaps[0]!.reason ?? "", /^Kin couldn't see mail between /);
+          assert.match(gaps[0]!.reason ?? "", /^Couldn't read accounts@\S+ \d/);
           fake.deliver({
             to: ACCOUNTS,
             from: CLIENT,
@@ -4978,7 +5880,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
         assert.deepStrictEqual(
           (yield* arrivalRows).map((row) => [row.connectionId, row.class, row.agentId, row.reason]),
           [
-            [hello, "unknown_person", null, "someone Kin doesn't know yet"],
+            [hello, "unknown_person", null, "someone Avalon Flow doesn't know yet"],
             [accounts, "unknown_person", null, "also recorded in another connected mailbox"],
           ],
         );
@@ -5292,7 +6194,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
         );
         // A closing line it added, a subject that is part of the heading's, another address.
         for (const changed of [
-          { body: `${body}\n\nSent from Kin` },
+          { body: `${body}\n\nSent from Avalon Flow` },
           { subject: "redesign" },
           { to: ["dev@lumen.example"] },
         ])
@@ -5309,7 +6211,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           yield* callTool(
             ACCOUNTS,
             "mail_send",
-            asText({ ...approved, body: `${body}\n\nSent from Kin` }),
+            asText({ ...approved, body: `${body}\n\nSent from Avalon Flow` }),
           ).pipe(
             Effect.flip,
             Effect.map((error) => error.message),
@@ -5356,7 +6258,8 @@ describe("Kin mail end to end, on a fake mailbox", () => {
             yield* callTool(ACCOUNTS, "mail_send", args);
             sent.push(cards.at(-1)!.send);
           }
-          assert.lengthOf(cards, 3);
+          // The same action each time: the one card it is on stands, and none is drawn again.
+          assert.lengthOf(cards, 1);
           assert.deepInclude(sent[0], { subject: mail.subject, body: mail.body });
           assert.deepStrictEqual(sent[1], sent[0]);
           assert.deepStrictEqual(sent[2], sent[0]);
@@ -5365,7 +6268,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
               yield* callTool(ACCOUNTS, "mail_send", args).pipe(Effect.flip),
               new KinChatError({ reason: "invalid_state", message: CALL_ARGUMENTS_REFUSAL }),
             );
-          assert.lengthOf(cards, 3);
+          assert.lengthOf(cards, 1);
           assert.lengthOf(fake.sent(), 0);
         }),
       ),
@@ -5533,10 +6436,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
         const second = yield* draft("Pilot check, short");
         assert.strictEqual(second.note, `${withButtons(ASKED)} ${REPLACED(1)}`);
         yield* stored(second);
-        assert.include(
-          cards.map((one) => one.widgetId),
-          `closed:${first.widgetId}`,
-        );
+        assert.isTrue(yield* isClosed(first.widgetId));
         assert.strictEqual(yield* row, second.widgetId);
 
         // About the same task to other people, it is another mail: both stand.
@@ -5545,10 +6445,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
         const other = yield* draft("Pilot check", "asha@lumen.example");
         assert.strictEqual(other.note, withButtons(ASKED));
         yield* stored(other);
-        assert.notInclude(
-          cards.map((one) => one.widgetId),
-          `closed:${second.widgetId}`,
-        );
+        assert.isFalse(yield* isClosed(second.widgetId));
         assert.strictEqual(yield* row, other.widgetId);
 
         // A refused send's fresh card stays on the task's row.
@@ -5583,7 +6480,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
     ),
   );
 
-  it.effect("a co-owner confirms in her own chat; a member can't", () =>
+  it.effect("a co-owner confirms a card her own chat asked for; a member can't", () =>
     setUp((fake, cards) =>
       Effect.gen(function* () {
         yield* connect(fake, "google", ACCOUNTS);
@@ -5594,7 +6491,8 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           body: "Notes attached below.",
         });
         const card = cards.at(-1)!;
-        assert.strictEqual(card.chatId, `cos-${coOwner}`);
+        // The card is an ask to the owners, in the owner's own chat; her chat has its line.
+        assert.strictEqual(card.chatId, `cos-${owner}`);
         const refused = yield* tap(card.widgetId, member).pipe(Effect.flip);
         assert.strictEqual(refused.reason, "not_allowed");
         assert.lengthOf(fake.sent(), 0);
@@ -5748,7 +6646,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           const series = yield* propose("weekly").pipe(Effect.flip);
           assert.strictEqual(
             series.message,
-            "This is a whole repeating series, so nothing was deleted. Kin deletes one occurrence at a time; a whole series is deleted in the calendar itself.",
+            "This is a whole repeating series, so nothing was deleted. Avalon Flow deletes one occurrence at a time; a whole series is deleted in the calendar itself.",
           );
           assert.lengthOf(cards, 0);
           const drafted = yield* propose("review");
@@ -5853,7 +6751,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           assert.deepStrictEqual(yield* tap(changed.widgetId, member), {
             state: "failed",
             reason:
-              "This is a whole repeating series, so nothing was deleted. Kin deletes one occurrence at a time; a whole series is deleted in the calendar itself.",
+              "This is a whole repeating series, so nothing was deleted. Avalon Flow deletes one occurrence at a time; a whole series is deleted in the calendar itself.",
           });
           fake.putEvent({ ...event, id: "edited" });
           yield* propose("edited");
@@ -7273,9 +8171,9 @@ describe("Kin mail end to end, on a fake mailbox", () => {
             state, decided_by AS "decidedBy", payload_json AS payload
           FROM kin_connection_asks ORDER BY rowid`;
 
-        // Only someone who may Confirm the card may send it edited.
+        // Only someone who may Confirm the card may send it edited; to anyone else it isn't there.
         const notYours = yield* sendEdited(cards, card, member, { to: draft.to }).pipe(Effect.flip);
-        assert.strictEqual(notYours.reason, "not_allowed");
+        assert.strictEqual(notYours.reason, "not_found");
         // The server checks the edit as it checked the draft; the card stays open.
         const bad = yield* sendEdited(cards, card, owner, { to: ["ravi at lumen"] }).pipe(
           Effect.flip,
@@ -7311,9 +8209,9 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           message: "This was already answered.",
         });
         assert.deepStrictEqual(won!.outcomes, [{ state: "sent", reason: null }]);
-        assert.strictEqual(won!.taps[0]!.widgetId, won!.widgetId);
-        assert.strictEqual(cards.at(-1)!.widgetId, won!.widgetId);
-        assert.isTrue(cards.some((one) => one.widgetId === `closed:${card.widgetId}`));
+        // An ask's card shows the person's words in place and takes their Confirm on them.
+        assert.strictEqual(won!.widgetId, card.widgetId);
+        assert.strictEqual(won!.taps[0]!.widgetId, card.widgetId);
         const sent = fake.sent();
         assert.lengthOf(sent, 1);
         assert.deepInclude(sent[0], {
@@ -7322,8 +8220,8 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           subject: draft.subject,
           body: edited.body,
         });
-        const [replaced, went] = yield* asks;
-        assert.deepInclude(replaced, { state: "stale", decidedBy: owner });
+        const [went, ...more] = yield* asks;
+        assert.lengthOf(more, 0);
         assert.deepInclude(went, { state: "sent", decidedBy: owner });
         // The agent's draft stays the edited copy's own, with the person's words kept beside it.
         assert.strictEqual(JSON.parse(went!.payload).body, draft.body);
@@ -7375,9 +8273,9 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           body: "Hi Ravi,\nSee you Monday at 10.\nArjun",
         };
 
-        // Only someone who may Confirm the card may keep words on it.
+        // Only someone who may Confirm the card may keep words on it; to anyone else it isn't there.
         const notYours = yield* saveEdited(card, member, 1, mine).pipe(Effect.flip);
-        assert.strictEqual(notYours.reason, "not_allowed");
+        assert.strictEqual(notYours.reason, "not_found");
         const bad = yield* saveEdited(card, owner, 1, { ...mine, to: ["ravi at lumen"] }).pipe(
           Effect.flip,
         );
@@ -7524,8 +8422,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           const stateOf = (card: Card) =>
             sql<{ state: string }>`SELECT state FROM kin_connection_asks
               WHERE widget_id = ${card.widgetId}`.pipe(Effect.map(([row]) => row?.state));
-          const closed = (card: Card) =>
-            cards.some((one) => one.widgetId === `closed:${card.widgetId}`);
+          const closed = isClosed;
           const shownOn = (card: Card) =>
             sql<{ state: string }>`SELECT state_json AS state FROM kin_widgets
               WHERE widget_id = ${card.widgetId}`.pipe(
@@ -7549,7 +8446,12 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           const replacedKeeping = (saved: Card, body: string) =>
             Effect.gen(function* () {
               assert.strictEqual(yield* stateOf(saved), "stale");
-              assert.isTrue(closed(saved));
+              assert.isTrue(yield* closed(saved.widgetId));
+              // Its ask ended with it, whichever agent's newer card replaced it.
+              assert.deepStrictEqual(
+                yield* sql`SELECT ending FROM kin_asks WHERE widget_id = ${saved.widgetId}`,
+                [{ ending: "replaced" }],
+              );
               assert.deepInclude(yield* shownOn(saved), {
                 body,
                 edited: { personId: owner, name: "Arjun" },
@@ -7605,10 +8507,11 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           const again = yield* savedReply(ours);
           yield* wake({ person: coOwner });
           assert.deepStrictEqual(yield* reply("Friday works, Asha here."), {
-            note: `${withButtons(ASKED)} ${REPLACED(1)}`,
+            note: `${withButtons(ASKED)} ${CARD_IN_OWNER_CHAT} ${REPLACED(1)}`,
           });
           const fromAsha = cards.findLast((one) => !one.widgetId.startsWith("closed:"))!;
-          assert.strictEqual(fromAsha.chatId, `cos-${coOwner}`);
+          // Asked for in her chat, it is an ask to the owners, in the owner's own chat.
+          assert.strictEqual(fromAsha.chatId, `cos-${owner}`);
           assert.deepStrictEqual(yield* tap(fromAsha.widgetId, coOwner), {
             state: "sent",
             reason: null,
@@ -7617,8 +8520,8 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           assert.lengthOf(fake.sent(), 2);
           assert.include(fake.sent()[1]!.body, "Asha here");
 
-          // Words saved on a card, then outside text read in the same turn: the same mail drawn
-          // again as drafted after it replaces that card and hands the words over too.
+          // Words saved on a card, then outside text read in the same turn: the same mail asked
+          // again replaces nothing. The card with the owner's words stands, and is named.
           yield* wake({ person: owner });
           const draft = { to: ["ravi@lumen.example"], subject: "Kickoff", body: "See you Monday." };
           yield* callTool(ACCOUNTS, "mail_send", draft);
@@ -7626,14 +8529,18 @@ describe("Kin mail end to end, on a fake mailbox", () => {
           yield* stored(twin);
           yield* saveEdited(twin, owner, 1, { ...draft, body: "See you Monday at 10." });
           yield* callTool("mail", "mail_search", { query: "from:ravi@lumen.example" });
+          const shownBefore = cards.length;
           const marked = yield* callTool(ACCOUNTS, "mail_send", draft);
           assert.strictEqual(
             marked.note,
-            `${withButtons(DRAFTED)} ${REPLACED(1)} ${EDITED_OVER("Arjun")}`,
+            "That card is already up, unchanged: in Chief of staff. Its buttons are Confirm, Edit, Cancel. Tell them where it is in one line; don't draw another.",
           );
-          assert.include(marked.quoted ?? "", "See you Monday at 10.");
-          assert.strictEqual(yield* stateOf(twin), "stale");
-          assert.isTrue(closed(twin));
+          assert.isUndefined(marked.quoted);
+          assert.lengthOf(cards, shownBefore);
+          assert.strictEqual(yield* stateOf(twin), "open");
+          assert.isFalse(yield* closed(twin.widgetId));
+          assert.deepInclude(yield* shownOn(twin), { body: "See you Monday at 10." });
+          yield* tap(twin.widgetId, owner, false);
 
           // Two of its cards here with saved words, one for the file and one for the thread, give
           // way to one mail that is both: the words on each come back.
@@ -7700,8 +8607,11 @@ describe("Kin mail end to end, on a fake mailbox", () => {
             to: draft.to,
             body: "Notes below, edited.",
           });
-          const shown = cards.at(-1)!;
-          assert.strictEqual(shown.widgetId, moved.widgetId);
+          // The ask's card shows the edit in place, its outside mark kept.
+          assert.strictEqual(moved.widgetId, card.widgetId);
+          const [shownRow] = yield* sql<{ state: string }>`SELECT state_json AS state
+            FROM kin_widgets WHERE widget_id = ${moved.widgetId}`;
+          const shown = JSON.parse(shownRow!.state);
           assert.strictEqual(shown.question, card.question);
           assert.strictEqual(shown.send?.body, "Notes below, edited.");
           // Refused at its Confirm as any card whose account moved is, with nothing sent.
@@ -7720,33 +8630,17 @@ describe("Kin mail end to end, on a fake mailbox", () => {
               person_id, role, joined_at)
             VALUES ('cos-owner-asha', ${orgId}, 'cos-owner', 'person', ${coOwner}, 'member',
               ${stamp})`;
-          yield* callTool(ACCOUNTS, "mail_send", { ...draft, subject: "Notes, third" });
-          const group = cards.at(-1)!;
-          yield* stored(group);
-          yield* sql`UPDATE kin_people SET access = 'member' WHERE person_id = ${coOwner}`;
-          const before = yield* sql<{ state: string; payload: string }>`SELECT state,
-              payload_json AS payload
-            FROM kin_connection_asks WHERE widget_id = ${group.widgetId}`;
+          // An ask's card goes only to the owner's own chat with the agent, as theirs alone.
           const drawn = cards.length;
-          const demoted = yield* sendEdited(cards, group, owner, {
-            to: draft.to,
-            body: "Notes for the team.",
+          const shared = yield* callTool(ACCOUNTS, "mail_send", {
+            ...draft,
+            subject: "Notes, third",
           }).pipe(Effect.flip);
-          assert.deepInclude(demoted, {
+          assert.deepInclude(shared, {
             reason: "not_allowed",
-            message:
-              "This chat now includes someone who can't confirm mail, so nothing was sent. Ask for a new draft in your own chat.",
+            message: Connections.OWNER_CHAT_SHARED,
           });
           assert.lengthOf(cards, drawn);
-          assert.deepStrictEqual(
-            yield* sql`SELECT state, payload_json AS payload FROM kin_connection_asks
-              WHERE widget_id = ${group.widgetId}`,
-            before,
-          );
-          assert.lengthOf(
-            yield* sql`SELECT 1 FROM kin_connection_asks WHERE payload_json LIKE '%for the team%'`,
-            0,
-          );
           assert.lengthOf(fake.sent(), 1);
         }),
       ),
@@ -8035,7 +8929,10 @@ describe("Kin mail end to end, on a fake mailbox", () => {
         if (cut?.fresh === undefined) return assert.fail("no fresh card after a restart");
         assert.deepInclude(cut, { widgetId: fourth.widgetId, state: "failed" });
         // The send was never claimed, so it is known not to have gone.
-        assert.include(cut.reason ?? "", "Kin restarted before sending this, so nothing was sent.");
+        assert.include(
+          cut.reason ?? "",
+          "Avalon Flow restarted before sending this, so nothing was sent.",
+        );
         assert.lengthOf(yield* connections.interruptedSends(orgId, NOW + 1), 0);
         const resumed = yield* connections.freshAsk(orgId, cut.fresh, NOW);
         if (resumed === undefined) return assert.fail("no fresh card");
@@ -8108,7 +9005,7 @@ describe("Kin mail end to end, on a fake mailbox", () => {
         const restartedAt = (yield* Clock.currentTimeMillis) + 1;
         const [left] = yield* connections.interruptedSends(orgId, restartedAt);
         if (left?.fresh === undefined) return assert.fail("no fresh card after a restart");
-        assert.include(left.reason ?? "", "Kin restarted while sending this.");
+        assert.include(left.reason ?? "", "Avalon Flow restarted while sending this.");
         const refiled = yield* connections.freshAsk(orgId, left.fresh, NOW);
         if (refiled === undefined) return assert.fail("no fresh card");
         assert.deepStrictEqual(refiled.card.send.mayHaveGone, {
@@ -8493,4 +9390,911 @@ describe("Kin mail end to end, on a fake mailbox", () => {
         }),
       ),
   );
+});
+
+const isChatError = Schema.is(KinChatError);
+describe("one ask: a company mailbox's Confirm card is an ask to the owners", () => {
+  const BRIGHTWELL = "Brightwell Ops <ops@brightwell.example>";
+  /** The chat, the level gate and the tap's own handler, as a running server wires them. */
+  const served = () =>
+    Layer.mergeAll(
+      LevelGate.layer.pipe(Layer.provideMerge(ChatService.layer)),
+      Layer.mock(KinDocRenderer)({}),
+      Layer.mock(KinWorkspace)({}),
+      Layer.mock(KinBudget)({}),
+    );
+  type Taps = {
+    readonly chat: ChatService.KinChatService["Service"];
+    /** The latest Confirm card, as stored. */
+    readonly latest: Effect.Effect<KinWidget>;
+    /** A person's press on a card's button, as their client sends it. */
+    readonly press: (
+      personId: KinPersonId,
+      widget: KinWidget,
+      clientActionId: string,
+      value?: string,
+    ) => ReturnType<ChatService.KinChatService["Service"]["act"]>;
+    /** The send a Confirm started, once it ended: awaited, never polled. */
+    readonly ended: (widgetId: string) => Effect.Effect<string>;
+    /** Rhea's message wakes the Chief of staff in her chat; the chat counts it as posted. */
+    readonly turn: Effect.Effect<void>;
+    readonly proposal: (
+      widgetId: string,
+    ) => Effect.Effect<{ readonly state: string; readonly decidedBy: string | null } | undefined>;
+  };
+  const withTaps = <E>(
+    body: (fake: FakeMail, taps: Taps) => Effect.Effect<void, E, Env | KinAsks | Scope.Scope>,
+  ) =>
+    setUpWithGate(served, (fake) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const chat = yield* ChatService.KinChatService;
+        const repo = yield* Chat.KinChatRepository;
+        const hub = yield* ChatHub.KinChatHub;
+        const testScope = yield* Effect.scope;
+        const answerServices =
+          yield* Effect.context<Effect.Services<ReturnType<typeof answerChoice>>>();
+        yield* chat.attachChoiceAnswers((input) =>
+          answerChoice(input, testScope).pipe(Effect.provide(answerServices)),
+        );
+        const outcomes = yield* Queue.unbounded<{ widgetId: string; state: string }>();
+        const events = yield* hub.subscribeAll;
+        yield* events.pipe(
+          Stream.runForEach((event) => {
+            if (event.type !== "widget.updated") return Effect.void;
+            const state = (event.widget.state as { send?: { outcome?: { state?: string } } }).send
+              ?.outcome?.state;
+            return state === "sent" || state === "failed"
+              ? Queue.offer(outcomes, { widgetId: event.widget.widgetId, state })
+              : Effect.void;
+          }),
+          Effect.forkIn(testScope),
+        );
+        // The brief's people: Rhea owns the company, Meera is a co-owner, Zoya a member.
+        yield* sql`UPDATE kin_people SET display_name = CASE person_id
+            WHEN ${owner} THEN 'Rhea' WHEN ${coOwner} THEN 'Meera' ELSE 'Zoya' END
+          WHERE org_id = ${orgId}`;
+        yield* connect(fake, "google", ACCOUNTS);
+        const latest = Effect.gen(function* () {
+          const [row] = yield* sql<{ widgetId: KinWidgetId }>`SELECT widget_id AS "widgetId"
+            FROM kin_connection_asks WHERE widget_id IS NOT NULL ORDER BY rowid DESC LIMIT 1`;
+          return Option.getOrThrow(yield* repo.getWidget({ orgId, widgetId: row!.widgetId }));
+        }).pipe(Effect.orDie);
+        const ended = (widgetId: string): Effect.Effect<string> =>
+          Queue.take(outcomes).pipe(
+            Effect.flatMap((one) =>
+              one.widgetId === widgetId ? Effect.succeed(one.state) : ended(widgetId),
+            ),
+          );
+        const turn = Effect.gen(function* () {
+          // Its message takes the chat's next place, after the cards the chat has posted.
+          const [last] = yield* sql<{ seq: number }>`SELECT COALESCE(MAX(seq), 0) AS seq
+            FROM kin_messages WHERE org_id = ${orgId} AND chat_id = 'cos-owner'`;
+          wakes = Math.max(wakes, last!.seq);
+          yield* wake({ person: owner });
+          yield* sql`UPDATE kin_chats SET last_seq = COALESCE((SELECT MAX(m.seq)
+              FROM kin_messages m WHERE m.org_id = kin_chats.org_id
+                AND m.chat_id = kin_chats.chat_id), 0)`;
+        }).pipe(Effect.orDie, Effect.provideService(SqlClient.SqlClient, sql));
+        yield* body(fake, {
+          chat,
+          turn,
+          latest,
+          press: (personId, widget, clientActionId, value = "option-1") =>
+            chat.act(people(personId), {
+              widgetId: widget.widgetId,
+              revision: widget.revision,
+              actionId: KIN_CHOICE_CARD_ACTION,
+              value,
+              clientActionId,
+            }),
+          ended,
+          proposal: (widgetId) =>
+            sql<{ state: string; decidedBy: string | null }>`SELECT state,
+                decided_by AS "decidedBy" FROM kin_connection_asks WHERE widget_id = ${widgetId}`.pipe(
+              Effect.map(([row]) => row),
+              Effect.orDie,
+            ),
+        });
+      }),
+    );
+  const decodeCard = Schema.decodeUnknownSync(KinChoiceCardState);
+
+  it.effect("a Brightwell reply's Confirm card still takes Rhea's tap after 30 hours", () =>
+    withTaps((fake, { turn, latest, press, ended }) =>
+      Effect.gen(function* () {
+        const inbound = fake.deliver({
+          to: ACCOUNTS,
+          from: BRIGHTWELL,
+          subject: "Reefer slots",
+          body: "Can you hold two reefer slots for Thursday?",
+          at: NOW - 60_000,
+        });
+        yield* turn;
+        const drafted = yield* callTool(ACCOUNTS, "mail_reply", {
+          threadId: inbound.threadId,
+          body: "Yes, two slots are held for Thursday.",
+        });
+        assert.strictEqual(drafted.note, withButtons(ASKED));
+        const card = yield* latest;
+        yield* TestClock.adjust("30 hours");
+        yield* press(owner, card, "rhea-30h");
+        assert.strictEqual(yield* ended(card.widgetId), "sent");
+        assert.lengthOf(fake.sent(), 1);
+        assert.include(fake.sent()[0]!.body, "two slots are held");
+      }),
+    ),
+  );
+
+  it.effect(
+    "at its day the agent that drafted it is woken once; seven days later the card expires and nothing was sent",
+    () =>
+      withTaps((fake, { turn, chat, latest, press, proposal }) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* turn;
+          const draft = { to: ["ops@brightwell.example"], subject: "Slots", body: "Held." };
+          yield* callTool(ACCOUNTS, "mail_send", draft);
+          const card = yield* latest;
+          const [ask] = yield* sql<{ dueAt: number; expiresAt: number }>`SELECT due_at AS "dueAt",
+              expires_at AS "expiresAt" FROM kin_asks WHERE widget_id = ${card.widgetId}`;
+          const woken = sql<{ key: string; agent: string; chat: string }>`SELECT
+              dedupe_key AS key, agent_id AS agent, json_extract(json, '$.chatId') AS chat
+            FROM kin_events WHERE org_id = ${orgId} AND dedupe_key LIKE 'ask:%'
+            ORDER BY rowid`;
+          // Its day: the Chief of staff is woken once, in the chat it drafted in; nothing goes.
+          yield* TestClock.setTime(ask!.dueAt);
+          yield* chat.sweepAsks(orgId, ask!.dueAt);
+          yield* chat.sweepAsks(orgId, ask!.dueAt + 60_000);
+          const due = (yield* woken).filter((one) => one.key.endsWith(":due"));
+          assert.lengthOf(due, 1);
+          assert.deepInclude(due[0], { agent: lead, chat: "cos-owner" });
+          assert.lengthOf(fake.sent(), 0);
+          // Seven days on it expires: the card closes, a late tap is refused, nothing is sent.
+          yield* TestClock.setTime(ask!.expiresAt);
+          yield* chat.sweepAsks(orgId, ask!.expiresAt);
+          const closed = Option.getOrThrow(
+            yield* (yield* Chat.KinChatRepository).getWidget({ orgId, widgetId: card.widgetId }),
+          );
+          assert.isNotNull(closed.closedAt);
+          assert.include(decodeCard(closed.state).outcome, { title: "Expired" });
+          assert.include(yield* Effect.flip(press(owner, card, "late")), {
+            reason: "widget_changed",
+          });
+          assert.deepInclude(yield* proposal(card.widgetId), { decidedBy: null });
+          assert.lengthOf(fake.sent(), 0);
+          assert.lengthOf(
+            (yield* woken).filter((one) => one.key.endsWith(":due")),
+            1,
+          );
+          // The same call again is told its card closed unanswered, and draws none.
+          assert.strictEqual(
+            (yield* callTool(ACCOUNTS, "mail_send", draft)).note,
+            ASK_CLOSED.expired,
+          );
+        }),
+      ),
+  );
+
+  it.effect("Meera, a co-owner, sends it with her tap; Zoya can't; a typed yes sends nothing", () =>
+    withTaps((fake, { turn, chat, latest, press, ended, proposal }) =>
+      Effect.gen(function* () {
+        const asks = yield* KinAsks;
+        yield* turn;
+        yield* callTool(ACCOUNTS, "mail_send", {
+          to: ["ops@brightwell.example"],
+          subject: "Reefer slots",
+          body: "Two slots are held for Thursday.",
+        });
+        const card = yield* latest;
+        const askId = decodeCard(card.state).askId!;
+        // Zoya, a member, finds no such card.
+        assert.include(yield* Effect.flip(press(member, card, "zoya")), { reason: "not_found" });
+        // Rhea's typed yes is a message, never an answer: the agent can't take it as one.
+        const typed = yield* chat.send(people(owner), {
+          chatId: KinChatId.make("cos-owner"),
+          clientMessageId: "typed-yes",
+          body: "Yes, send it.",
+        });
+        assert.strictEqual(typed.body, "Yes, send it.");
+        assert.include(
+          yield* Effect.flip(
+            asks.answer({
+              orgId,
+              askId,
+              personId: owner,
+              button: "option-1",
+              via: "words",
+              agentId: lead,
+              wakeupId: "wake-typed",
+              words: "Yes, send it.",
+            }),
+          ),
+          { reason: "not_allowed" },
+        );
+        assert.deepStrictEqual(yield* proposal(card.widgetId), { state: "open", decidedBy: null });
+        assert.lengthOf(fake.sent(), 0);
+        // Meera, a co-owner, confirms from outside Rhea's chat: it goes, recorded as hers.
+        yield* press(coOwner, card, "meera");
+        assert.strictEqual(yield* ended(card.widgetId), "sent");
+        assert.lengthOf(fake.sent(), 1);
+        assert.deepInclude(yield* proposal(card.widgetId), { decidedBy: coOwner });
+        const answered = Option.getOrThrow(
+          yield* (yield* Chat.KinChatRepository).getWidget({ orgId, widgetId: card.widgetId }),
+        );
+        assert.deepInclude(decodeCard(answered.state).decidedBy, {
+          personId: coOwner,
+          name: "Meera",
+        });
+      }),
+    ),
+  );
+
+  it.effect(
+    "a mail draft asked from the team chat shows the team one line with askRef and no quoted text; the card with the quoted thread is in Rhea's own chat",
+    () =>
+      withTaps((fake, { latest }) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          // A team chat of the owner level: Rhea, Meera and the Chief of staff.
+          yield* sql`INSERT INTO kin_chats (chat_id, org_id, kind, title, last_seq, created_at)
+            VALUES ('team', ${orgId}, 'team_group', 'Ops', 1, ${stamp})`;
+          for (const [memberId, person] of [
+            ["team-rhea", owner],
+            ["team-meera", coOwner],
+          ] as const)
+            yield* sql`INSERT INTO kin_chat_members (member_id, org_id, chat_id, principal_kind,
+                person_id, role, joined_at)
+              VALUES (${memberId}, ${orgId}, 'team', 'person', ${person},
+                ${person === owner ? "owner" : "member"}, ${stamp})`;
+          yield* sql`INSERT INTO kin_chat_members (member_id, org_id, chat_id, principal_kind,
+              agent_id, role, joined_at)
+            VALUES ('team-cos', ${orgId}, 'team', 'agent', ${lead}, 'member', ${stamp})`;
+          const inbound = fake.deliver({
+            to: ACCOUNTS,
+            from: BRIGHTWELL,
+            subject: "Reefer slots",
+            body: "Can you hold two reefer slots for Thursday? Our rate sheet is below.",
+            at: NOW - 60_000,
+          });
+          // Meera asks in the team chat.
+          yield* sql`UPDATE kin_wakeups SET status = 'completed' WHERE org_id = ${orgId}`;
+          yield* sql`INSERT INTO kin_wakeups (wakeup_id, org_id, agent_id, thread_id, model,
+              started_at, status, event_ids, audience)
+            VALUES ('wake-team', ${orgId}, ${lead}, 'cos-thread', 'test', ${NOW}, 'running',
+              '["msg-team"]', 'owner_only')`;
+          yield* sql`INSERT INTO kin_messages (message_id, org_id, chat_id, seq, author_kind,
+              author_person_id, author_member_id, author_role, kind, body, mentions_json, status,
+              created_at)
+            VALUES ('m-team', ${orgId}, 'team', 1, 'human', ${coOwner}, 'team-meera', 'member',
+              'text', 'Reply to Brightwell that the slots are held.', '[]', 'posted', ${stamp})`;
+          const event = {
+            _tag: "chat.message",
+            orgId,
+            agentId: lead,
+            eventId: "msg-team",
+            receivedAt: stamp,
+            dedupeKey: null,
+            provenance: { _tag: "human", personId: coOwner, memberId: "team-meera" },
+            chatId: "team",
+            messageId: "m-team",
+          };
+          yield* sql`INSERT INTO kin_events (event_id, org_id, agent_id, tag, priority, json,
+              received_at, queued_at, state, wakeup_id)
+            VALUES ('msg-team', ${orgId}, ${lead}, 'chat.message', 'P0', ${JSON.stringify(event)},
+              0, 0, 'claimed', 'wake-team')`;
+          const drafted = yield* callTool(ACCOUNTS, "mail_reply", {
+            threadId: inbound.threadId,
+            body: "Yes, the two slots are held for Thursday.",
+          });
+          assert.strictEqual(drafted.note, `${withButtons(ASKED)} ${CARD_IN_OWNER_CHAT}`);
+          // The card, with the quoted thread, is in Rhea's own chat with the Chief of staff.
+          const card = yield* latest;
+          assert.strictEqual(card.chatId, "cos-owner");
+          const shown = decodeCard(card.state);
+          assert.include(shown.send?.quoted ?? "", "rate sheet");
+          assert.deepInclude(shown.send?.thread, { subject: "Reefer slots" });
+          // The team sees one line naming the ask, and none of the thread.
+          const lines = yield* sql<{ messageId: string; body: string; askRef: string | null }>`
+            SELECT message_id AS "messageId", body, ask_ref_json AS "askRef" FROM kin_messages
+            WHERE org_id = ${orgId} AND chat_id = 'team' ORDER BY seq`;
+          const posted = lines.filter((one) => one.messageId !== "m-team");
+          assert.lengthOf(posted, 1);
+          assert.strictEqual(posted[0]!.body, "Chief of staff asked the owners a question.");
+          assert.deepInclude(JSON.parse(posted[0]!.askRef ?? "{}"), {
+            askId: shown.askId,
+            ownerLevel: true,
+          });
+          for (const text of ["rate sheet", "Reefer slots", "slots are held"])
+            assert.notInclude(JSON.stringify(posted), text);
+          assert.lengthOf(fake.sent(), 0);
+        }),
+      ),
+  );
+
+  it.effect(
+    "a replaced or withdrawn-by-no-one card: the older card's late tap sends nothing, and the agent's kin_ask can't close it",
+    () =>
+      withTaps((fake, { turn, latest, press, ended }) =>
+        Effect.gen(function* () {
+          const asks = yield* KinAsks;
+          const inbound = fake.deliver({
+            to: ACCOUNTS,
+            from: BRIGHTWELL,
+            subject: "Reefer slots",
+            body: "Can you hold two reefer slots?",
+            at: NOW - 60_000,
+          });
+          yield* turn;
+          const reply = (body: string) =>
+            callTool(ACCOUNTS, "mail_reply", { threadId: inbound.threadId, body });
+          yield* reply("Held.");
+          const first = yield* latest;
+          const firstAsk = decodeCard(first.state).askId!;
+          // The agent's own tools close only the asks they made: this card stays.
+          assert.strictEqual(yield* asks.withdraw({ orgId, agentId: lead, askId: firstAsk }), 0);
+          yield* reply("Held, both slots, for Thursday.");
+          const second = yield* latest;
+          assert.notStrictEqual(second.widgetId, first.widgetId);
+          assert.include(yield* Effect.flip(press(owner, first, "late-first")), {
+            reason: "widget_changed",
+          });
+          assert.lengthOf(fake.sent(), 0);
+          yield* press(owner, second, "second");
+          assert.strictEqual(yield* ended(second.widgetId), "sent");
+          assert.lengthOf(fake.sent(), 1);
+          assert.include(fake.sent()[0]!.body, "both slots");
+        }),
+      ),
+  );
+
+  it.effect("a tap sends exactly once: two windows, two people, one mail", () =>
+    withTaps((fake, { turn, latest, press, ended }) =>
+      Effect.gen(function* () {
+        yield* turn;
+        yield* callTool(ACCOUNTS, "mail_send", {
+          to: ["ops@brightwell.example"],
+          subject: "Slots",
+          body: "Held.",
+        });
+        const card = yield* latest;
+        const taps = yield* Effect.all(
+          [
+            press(owner, card, "rhea-laptop").pipe(Effect.result),
+            press(owner, card, "rhea-phone").pipe(Effect.result),
+            press(coOwner, card, "meera-phone").pipe(Effect.result),
+          ],
+          { concurrency: "unbounded" },
+        );
+        assert.lengthOf(
+          taps.filter((one) => one._tag === "Success"),
+          1,
+        );
+        assert.strictEqual(yield* ended(card.widgetId), "sent");
+        assert.lengthOf(fake.sent(), 1);
+        // The winning window's retry is the same answer; nothing goes again.
+        const won = ["rhea-laptop", "rhea-phone", "meera-phone"][
+          taps.findIndex((one) => one._tag === "Success")
+        ]!;
+        const who = won.startsWith("meera") ? coOwner : owner;
+        yield* press(who, card, won).pipe(Effect.ignore);
+        assert.lengthOf(fake.sent(), 1);
+      }),
+    ),
+  );
+
+  it.effect(
+    "Edit and Save re-post the card in place as its ask, through the same sealed send",
+    () =>
+      withTaps((fake, { turn, chat, latest, press, ended }) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const connections = yield* KinConnections;
+          yield* turn;
+          const draft = { to: ["ops@brightwell.example"], subject: "Slots", body: "Held." };
+          yield* callTool(ACCOUNTS, "mail_send", draft);
+          const card = yield* latest;
+          const plans = sql<{ plan: string }>`SELECT plan_json AS plan FROM kin_card_plans
+          WHERE widget_id = ${card.widgetId} ORDER BY option_id`.pipe(
+            Effect.map((rows) => rows.map((one) => JSON.parse(one.plan))),
+          );
+          const sealedBefore = yield* plans;
+          // Meera saves her words: the same card, one revision on, its Confirm sealed again.
+          const saved = yield* connections.saveEdited(
+            people(coOwner),
+            {
+              orgId,
+              widgetId: card.widgetId,
+              revision: card.revision,
+              edit: { ...draft, cc: [], body: "Held, both slots, for Thursday." },
+            },
+            {
+              canTap: () => Effect.die("an ask's card isn't tapped through the chat's own check"),
+              rewrite: () => Effect.die("an ask's card is revised by the ask record"),
+            },
+          );
+          assert.strictEqual(saved.revision, card.revision + 1);
+          assert.deepStrictEqual(yield* plans, sealedBefore);
+          assert.include(yield* Effect.flip(press(owner, card, "old-revision")), {
+            reason: "widget_changed",
+          });
+          assert.lengthOf(fake.sent(), 0);
+          // Rhea edits and sends in one step: the same card shows her words, and her Confirm sends.
+          const shown = yield* latest;
+          const edited = yield* connections.sendEdited(
+            people(owner),
+            {
+              orgId,
+              widgetId: card.widgetId,
+              revision: shown.revision,
+              clientActionId: "rhea-edit",
+              to: draft.to,
+              cc: [],
+              subject: draft.subject,
+              body: "Held: both slots, Thursday, 9 to 5.",
+            },
+            {
+              close: () => Effect.die("an ask's card stays"),
+              post: () => Effect.die("an ask's card is revised in place"),
+              canTap: () => Effect.void,
+              act: (person, input) =>
+                chat.act([person], input).pipe(
+                  Effect.mapError((error) =>
+                    isChatError(error)
+                      ? error
+                      : new KinChatError({
+                          reason: "unavailable",
+                          message: "Avalon Flow is unavailable.",
+                        }),
+                  ),
+                ),
+              rewrite: () => Effect.die("an ask's card is revised by the ask record"),
+            },
+          );
+          assert.strictEqual(edited.widgetId, card.widgetId);
+          assert.deepStrictEqual(yield* plans, sealedBefore);
+          assert.strictEqual(yield* ended(card.widgetId), "sent");
+          assert.lengthOf(fake.sent(), 1);
+          assert.include(fake.sent()[0]!.body, "9 to 5");
+        }),
+      ),
+  );
+
+  // Lifted from adversarial pass 1.
+  /** A team chat `team` holding `who` and the Chief of staff; a running turn there, woken by Meera. */
+  const teamTurn = (who: ReadonlyArray<KinPersonId>, says = "Write to Brightwell.") =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO kin_chats (chat_id, org_id, kind, title, last_seq, created_at)
+        VALUES ('team', ${orgId}, 'team_group', 'Ops', 1, ${stamp}) ON CONFLICT DO NOTHING`;
+      for (const person of who)
+        yield* sql`INSERT INTO kin_chat_members (member_id, org_id, chat_id, principal_kind,
+            person_id, role, joined_at)
+          VALUES (${`team-${person}`}, ${orgId}, 'team', 'person', ${person},
+            ${person === owner ? "owner" : "member"}, ${stamp}) ON CONFLICT DO NOTHING`;
+      yield* sql`INSERT INTO kin_chat_members (member_id, org_id, chat_id, principal_kind,
+          agent_id, role, joined_at)
+        VALUES ('team-cos', ${orgId}, 'team', 'agent', ${lead}, 'member', ${stamp})
+        ON CONFLICT DO NOTHING`;
+      yield* sql`UPDATE kin_wakeups SET status = 'completed' WHERE org_id = ${orgId}`;
+      yield* sql`INSERT INTO kin_wakeups (wakeup_id, org_id, agent_id, thread_id, model,
+          started_at, status, event_ids, audience)
+        VALUES ('wake-team', ${orgId}, ${lead}, 'cos-thread', 'test', ${NOW}, 'running',
+          '["msg-team"]', 'owner_only')`;
+      yield* sql`INSERT INTO kin_messages (message_id, org_id, chat_id, seq, author_kind,
+          author_person_id, author_member_id, author_role, kind, body, mentions_json, status,
+          created_at)
+        VALUES ('m-team', ${orgId}, 'team', 1, 'human', ${coOwner}, ${`team-${coOwner}`},
+          'member', 'text', ${says}, '[]', 'posted', ${stamp})`;
+      const event = {
+        _tag: "chat.message",
+        orgId,
+        agentId: lead,
+        eventId: "msg-team",
+        receivedAt: stamp,
+        dedupeKey: null,
+        provenance: { _tag: "human", personId: coOwner, memberId: `team-${coOwner}` },
+        chatId: "team",
+        messageId: "m-team",
+      };
+      yield* sql`INSERT INTO kin_events (event_id, org_id, agent_id, tag, priority, json,
+          received_at, queued_at, state, wakeup_id)
+        VALUES ('msg-team', ${orgId}, ${lead}, 'chat.message', 'P0', ${JSON.stringify(event)},
+          0, 0, 'claimed', 'wake-team')`;
+    });
+  /** The running turn has read outside text (a GitHub issue body). */
+  const readOutside = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const [running] = yield* sql<{ wakeupId: string }>`SELECT wakeup_id AS "wakeupId"
+      FROM kin_wakeups WHERE org_id = ${orgId} AND status = 'running'`;
+    yield* sql`INSERT INTO kin_wakeup_outside_reads (org_id, wakeup_id, read_at, source)
+      VALUES (${orgId}, ${running!.wakeupId}, ${NOW}, 'github')`;
+    return running!.wakeupId;
+  });
+  const editCards = (chat: ChatService.KinChatService["Service"]) => ({
+    close: () => Effect.die("an ask's card stays"),
+    post: () => Effect.die("an ask's card is revised in place"),
+    canTap: () => Effect.void,
+    act: (
+      person: {
+        readonly _tag: "person";
+        readonly orgId: typeof orgId;
+        readonly personId: KinPersonId;
+      },
+      input: Parameters<ChatService.KinChatService["Service"]["act"]>[1],
+    ) =>
+      chat
+        .act([person], input)
+        .pipe(
+          Effect.mapError((error) =>
+            isChatError(error)
+              ? error
+              : new KinChatError({ reason: "unavailable", message: "Avalon Flow is unavailable." }),
+          ),
+        ),
+    rewrite: () => Effect.die("an ask's card is revised by the ask record"),
+  });
+
+  it.effect(
+    "the answer to an outside-read turn's Confirm card wakes the agent with that turn's stamp",
+    () =>
+      withTaps((fake, { turn, latest, press, ended }) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* turn;
+          yield* readOutside;
+          yield* callTool(ACCOUNTS, "mail_send", {
+            to: ["ops@brightwell.example"],
+            subject: "Slots",
+            body: "Held, as the issue asks.",
+          });
+          const card = yield* latest;
+          assert.include(decodeCard(card.state).question, "Drafted after reading");
+          yield* press(owner, card, "rhea");
+          assert.strictEqual(yield* ended(card.widgetId), "sent");
+          assert.lengthOf(fake.sent(), 1);
+          // Every event the answer wakes the agent with carries the outside stamp, as an agent's
+          // own kin_ask from an outside-read turn does (KinAsks.outbox reads askStampKey).
+          const woken = yield* sql<{
+            eventId: string;
+            stamp: string | null;
+          }>`SELECT e.event_id AS "eventId",
+              o.outside_from AS stamp FROM kin_events e
+            LEFT JOIN kin_event_outside o ON o.org_id = e.org_id AND o.event_id = e.event_id
+            WHERE e.org_id = ${orgId} AND e.dedupe_key LIKE 'ask:%'`;
+          assert.isAbove(woken.length, 0);
+          for (const one of woken)
+            assert.isNotNull(one.stamp, `${one.eventId} carries no outside stamp`);
+        }),
+      ),
+  );
+
+  it.effect(
+    "an outside-read turn in a team chat the owner isn't in can't put its draft before her",
+    () =>
+      withTaps((fake) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          // The team chat holds only Meera, a co-owner, and the Chief of staff: Rhea isn't in it.
+          yield* teamTurn([coOwner]);
+          yield* readOutside;
+          yield* callTool(ACCOUNTS, "mail_send", {
+            to: ["ops@brightwell.example"],
+            subject: "Slots",
+            body: "Held, as the issue asks.",
+          }).pipe(Effect.result);
+          // Text read outside reaches no one new (C3's host door): no card for it in Rhea's chat.
+          const inRheas = yield* sql<{ widgetId: string }>`SELECT widget_id AS "widgetId"
+            FROM kin_widgets WHERE org_id = ${orgId} AND chat_id = 'cos-owner'
+              AND json_type(state_json, '$.send') IS NOT NULL`;
+          assert.lengthOf(inRheas, 0);
+          assert.lengthOf(fake.sent(), 0);
+        }),
+      ),
+  );
+
+  it.effect("a sixth company mail draft still gets its Confirm card (no new cap)", () =>
+    withTaps((_fake, { turn }) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* turn;
+        const notes: Array<string> = [];
+        for (const n of [1, 2, 3, 4, 5, 6]) {
+          const result = yield* callTool(ACCOUNTS, "mail_send", {
+            to: [`buyer${n}@juniper.example`],
+            subject: `Quote ${n}`,
+            body: `Quote number ${n}.`,
+          }).pipe(Effect.result);
+          notes.push(
+            result._tag === "Success"
+              ? String((result.success as { note?: string }).note)
+              : `FAILED: ${(result.failure as { message?: string }).message}`,
+          );
+        }
+        const [drawn] = yield* sql<{ n: number }>`SELECT count(*) AS n FROM kin_connection_asks
+            WHERE org_id = ${orgId} AND widget_id IS NOT NULL AND state = 'open'`;
+        const [dangling] = yield* sql<{ n: number }>`SELECT count(*) AS n FROM kin_connection_asks
+            WHERE org_id = ${orgId} AND widget_id IS NULL AND state = 'open'`;
+        assert.strictEqual(
+          drawn!.n,
+          6,
+          `${notes[5]} (open proposals with no card: ${dangling!.n})`,
+        );
+      }),
+    ),
+  );
+
+  it.effect(
+    "Zoya, a member, reads not_found from Edit and Save on an owner-level Confirm card, as from a tap",
+    () =>
+      withTaps((fake, { turn, chat, latest }) =>
+        Effect.gen(function* () {
+          const connections = yield* KinConnections;
+          yield* turn;
+          const draft = { to: ["ops@brightwell.example"], subject: "Slots", body: "Held." };
+          yield* callTool(ACCOUNTS, "mail_send", draft);
+          const card = yield* latest;
+          const saved = yield* Effect.flip(
+            connections.saveEdited(
+              people(member),
+              {
+                orgId,
+                widgetId: card.widgetId,
+                revision: card.revision,
+                edit: { ...draft, cc: [], body: "Zoya's words." },
+              },
+              { canTap: () => Effect.void, rewrite: () => Effect.die("no rewrite") },
+            ),
+          );
+          const sent = yield* Effect.flip(
+            connections.sendEdited(
+              people(member),
+              {
+                orgId,
+                widgetId: card.widgetId,
+                revision: card.revision,
+                clientActionId: "zoya-edit",
+                to: draft.to,
+                cc: [],
+                subject: draft.subject,
+                body: "Zoya's words.",
+              },
+              editCards(chat),
+            ),
+          );
+          assert.lengthOf(fake.sent(), 0);
+          assert.deepStrictEqual(
+            [saved.reason, sent.reason],
+            ["not_found", "not_found"],
+            `${saved.message} / ${sent.message}`,
+          );
+        }),
+      ),
+  );
+
+  it.effect(
+    "Rhea's Edit and send on her own card isn't refused because the team chat it was asked from now has a member",
+    () =>
+      withTaps((fake, { chat, latest, ended }) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const connections = yield* KinConnections;
+          yield* teamTurn([owner, coOwner]);
+          const draft = { to: ["ops@brightwell.example"], subject: "Slots", body: "Held." };
+          yield* callTool(ACCOUNTS, "mail_send", draft);
+          const card = yield* latest;
+          assert.strictEqual(card.chatId, "cos-owner");
+          // Zoya joins the team chat. The card stays in Rhea's own chat, where only she reads it.
+          yield* sql`INSERT INTO kin_chat_members (member_id, org_id, chat_id, principal_kind,
+              person_id, role, joined_at)
+            VALUES ('team-zoya', ${orgId}, 'team', 'person', ${member}, 'member', ${stamp})`;
+          const done = yield* connections
+            .sendEdited(
+              people(owner),
+              {
+                orgId,
+                widgetId: card.widgetId,
+                revision: card.revision,
+                clientActionId: "rhea-edit",
+                to: draft.to,
+                cc: [],
+                subject: draft.subject,
+                body: "Held: both slots, Thursday.",
+              },
+              editCards(chat),
+            )
+            .pipe(Effect.result);
+          assert.strictEqual(
+            done._tag,
+            "Success",
+            done._tag === "Failure" ? (done.failure as { message: string }).message : "",
+          );
+          assert.strictEqual(yield* ended(card.widgetId), "sent");
+          assert.lengthOf(fake.sent(), 1);
+        }),
+      ),
+  );
+
+  it.effect(
+    "a company mail's Tasks row points at the chat its card is in, and a member who joins the asking chat doesn't see it",
+    () =>
+      withTaps((fake, { latest }) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, created_at)
+            VALUES (${orgId}, 'work', 'Work', 'W', 0)`;
+          yield* sql`INSERT INTO kin_records (org_id, record_id, register_id, key, title,
+              owner_kind, owner_id, created_by_kind, origin_key, created_at, updated_at,
+              fields_json, state)
+            VALUES (${orgId}, 'rec_w1', 'work', 'W-1', 'Hold reefer slots', 'person', ${owner},
+              'person', 'w1', 0, 0, '{}', 'open')`;
+          yield* teamTurn([owner, coOwner], "Mail Brightwell about W-1.");
+          yield* callTool(ACCOUNTS, "mail_send", {
+            to: ["ops@brightwell.example"],
+            subject: "Reefer slots for Thursday",
+            body: "Held.",
+          });
+          const card = yield* latest;
+          assert.strictEqual(card.chatId, "cos-owner");
+          const rows = (personId: KinPersonId) =>
+            waitingCards(orgId, personId, [{ recordId: "rec_w1", key: "W-1" }]).pipe(
+              Effect.map((found) => found.get("rec_w1")),
+            );
+          const rheas = yield* rows(owner);
+          assert.strictEqual(rheas?.widgetId, card.widgetId);
+          // Its Tasks row opens the card where it is: Rhea's own chat, not the team chat.
+          const where = rheas?.chatId;
+          // Zoya, a member, joins the team chat: the company mail's recipients and subject stay hidden.
+          yield* sql`INSERT INTO kin_chat_members (member_id, org_id, chat_id, principal_kind,
+              person_id, role, joined_at)
+            VALUES ('team-zoya', ${orgId}, 'team', 'person', ${member}, 'member', ${stamp})`;
+          const zoyas = yield* rows(member);
+          assert.deepStrictEqual(
+            { rheaRowChat: where, zoyaSees: zoyas?.preview ?? null },
+            { rheaRowChat: "cos-owner", zoyaSees: null },
+          );
+          assert.lengthOf(fake.sent(), 0);
+        }),
+      ),
+  );
+
+  it.effect("a mail ask card's Confirm is the option of kind yes, as clients read it", () =>
+    withTaps((_fake, { turn, latest }) =>
+      Effect.gen(function* () {
+        yield* turn;
+        yield* callTool(ACCOUNTS, "mail_send", {
+          to: ["ops@brightwell.example"],
+          subject: "Slots",
+          body: "Held.",
+        });
+        const shown = decodeCard((yield* latest).state);
+        assert.deepStrictEqual(
+          shown.options.map((one) => [one.label, one.kind]),
+          [
+            ["Confirm", "yes"],
+            ["Cancel", "no"],
+          ],
+        );
+      }),
+    ),
+  );
+  describe("lifted from adversarial pass 2", () => {
+    it.effect("a company mail whose card expired no longer shows as waiting on its Tasks row", () =>
+      withTaps((fake, { chat, latest }) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, created_at)
+              VALUES (${orgId}, 'work', 'Work', 'W', 0)`;
+          yield* sql`INSERT INTO kin_records (org_id, record_id, register_id, key, title,
+                owner_kind, owner_id, created_by_kind, origin_key, created_at, updated_at,
+                fields_json, state)
+              VALUES (${orgId}, 'rec_w1', 'work', 'W-1', 'Hold reefer slots', 'person', ${owner},
+                'person', 'w1', 0, 0, '{}', 'open')`;
+          yield* teamTurn([owner, coOwner], "Mail Brightwell about W-1.");
+          yield* callTool(ACCOUNTS, "mail_send", {
+            to: ["ops@brightwell.example"],
+            subject: "Reefer slots for Thursday",
+            body: "Held.",
+          });
+          const card = yield* latest;
+          const rows = (personId: KinPersonId) =>
+            waitingCards(orgId, personId, [{ recordId: "rec_w1", key: "W-1" }]).pipe(
+              Effect.map((found) => found.get("rec_w1")),
+            );
+          // While the card waits, Rhea's Tasks row offers it.
+          assert.strictEqual((yield* rows(owner))?.widgetId, card.widgetId);
+          const [ask] = yield* sql<{ expiresAt: number }>`SELECT expires_at AS "expiresAt"
+              FROM kin_asks WHERE widget_id = ${card.widgetId}`;
+          yield* TestClock.setTime(ask!.expiresAt);
+          yield* chat.sweepAsks(orgId, ask!.expiresAt);
+          const closed = Option.getOrThrow(
+            yield* (yield* Chat.KinChatRepository).getWidget({ orgId, widgetId: card.widgetId }),
+          );
+          assert.isNotNull(closed.closedAt);
+          // The card expired: neither owner's Tasks row still offers its Confirm and Cancel.
+          const rhea = yield* rows(owner);
+          const meera = yield* rows(coOwner);
+          assert.deepStrictEqual(
+            {
+              rhea: rhea === undefined ? null : rhea.options.map((one) => one.label),
+              meera: meera === undefined ? null : meera.options.map((one) => one.label),
+            },
+            { rhea: null, meera: null },
+          );
+          assert.lengthOf(fake.sent(), 0);
+        }),
+      ),
+    );
+    it.effect(
+      "a Confirm that comes back stale never leaves its fresh proposal without a card",
+      () =>
+        withTaps((fake, { latest, press, ended }) =>
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const connections = yield* KinConnections;
+            yield* teamTurn([owner, coOwner]);
+            yield* callTool(ACCOUNTS, "mail_send", {
+              to: ["ops@brightwell.example"],
+              subject: "Slots",
+              body: "Held.",
+            });
+            const card = yield* latest;
+            assert.strictEqual(card.chatId, "cos-owner");
+            const [first] = yield* sql<{ askId: string }>`SELECT ask_id AS "askId"
+              FROM kin_connection_asks WHERE widget_id = ${card.widgetId}`;
+            // The Chief of staff leaves the team chat it was asked in; the mailbox is signed in again.
+            yield* sql`UPDATE kin_chat_members SET left_at = ${stamp} WHERE member_id = 'team-cos'`;
+            yield* sql`UPDATE kin_connections SET sign_in_gen = sign_in_gen + 1`;
+            yield* press(owner, card, "rhea-confirm");
+            assert.strictEqual(yield* ended(card.widgetId), "failed");
+            // What the tap's follow-on does next (cardAnswers drawAgain): the fresh proposal, then its card.
+            const stale = yield* connections.confirmed(orgId, first!.askId);
+            assert.strictEqual(stale?._tag, "stale");
+            const fresh = stale?._tag === "stale" ? stale.fresh : undefined;
+            assert.isDefined(fresh);
+            const again = yield* connections.freshAsk(orgId, fresh!, NOW);
+            if (again?.open !== undefined) yield* again.open.pipe(Effect.result);
+            const cardless = yield* sql<{ askId: string }>`SELECT ask_id AS "askId"
+              FROM kin_connection_asks WHERE state = 'open' AND widget_id IS NULL`;
+            assert.deepStrictEqual(cardless, []);
+            assert.lengthOf(fake.sent(), 0);
+          }),
+        ),
+    );
+    it.effect(
+      "five open money asks the agent made to the owners don't stop its mail's Confirm card",
+      () =>
+        withTaps((fake, { turn, latest }) =>
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            // Five of the agent's own owner-level asks are open (as money_propose leaves them).
+            for (const n of [1, 2, 3, 4, 5])
+              yield* sql`INSERT INTO kin_asks (org_id, ask_id, serial, agent_id, asker_chat_id,
+                  person_id, recipient, chat_id, widget_id, request_key, about_json, question, due_at,
+                  expires_at, asked_at, agent_name, person_name, chat_name, buttons_json, protected)
+                VALUES (${orgId}, ${`ASK-MONY${n}`}, ${1000 + n}, ${lead}, 'cos-owner', ${owner},
+                  'owner_level', 'cos-owner', ${`money-card-${n}`},
+                  ${JSON.stringify(["agent", "wake-x", `money-${n}`, `h${n}`])}, '[]',
+                  ${`Record Juniper Cold Chain's payment ${n}?`}, ${NOW + 86_400_000}, ${NOW + 8 * 86_400_000},
+                  ${NOW}, 'Chief of staff', 'the owners', 'Chief of staff', '["Record","Not now"]', 1)`;
+            yield* turn;
+            const drafted = yield* callTool(ACCOUNTS, "mail_send", {
+              to: ["ops@brightwell.example"],
+              subject: "Slots",
+              body: "Held.",
+            }).pipe(Effect.result);
+            assert.strictEqual(
+              drafted._tag,
+              "Success",
+              drafted._tag === "Failure"
+                ? String((drafted.failure as { message?: string }).message)
+                : "",
+            );
+            const card = yield* latest;
+            assert.strictEqual(card.chatId, "cos-owner");
+            assert.lengthOf(fake.sent(), 0);
+          }),
+        ),
+    );
+  });
 });

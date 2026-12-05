@@ -1,11 +1,14 @@
+import { sha256Hex } from "../shortHash.ts";
+import { capText } from "../text.ts";
 // @effect-diagnostics nodeBuiltinImport:off -- a file is opened with O_NOFOLLOW and read through that descriptor, which Effect's FileSystem can't express.
-import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
+import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import * as Effect from "effect/Effect";
 
 import { withArticle } from "../article.ts";
+import { hasPdfSignature } from "./fileSignatures.ts";
 import { officeProblem } from "./officeCheck.ts";
 import { svgProblem } from "./svgCheck.ts";
 
@@ -86,10 +89,6 @@ const outputName = (ref: string): string | undefined => {
   return name;
 };
 
-const startsWith = (bytes: Uint8Array, prefix: ReadonlyArray<number>, at = 0) =>
-  bytes.length >= at + prefix.length && prefix.every((byte, index) => bytes[at + index] === byte);
-const ascii = (text: string) => [...text].map((char) => char.charCodeAt(0));
-
 const utf8 = (bytes: Uint8Array): string | undefined => {
   if (bytes.includes(0)) return undefined;
   try {
@@ -101,10 +100,10 @@ const utf8 = (bytes: Uint8Array): string | undefined => {
 
 /** How the agent makes a refused file again so Kin takes it; never shown to the owner. */
 const RETRY_HINTS: Partial<Record<Extension, string>> = {
-  xlsx: "Kin takes back Office files with no macros, embedded objects or outside links, plain web and email hyperlinks aside: make it again without them, or return a PDF.",
-  docx: "Kin takes back Office files with no macros, embedded objects or outside links, plain web and email hyperlinks aside: make it again without them, or return a PDF.",
-  pptx: "Kin takes back Office files with no macros, embedded objects or outside links, plain web and email hyperlinks aside: make it again without them, or return a PDF.",
-  svg: "Kin takes back only plain drawings: return it as a PNG or a PDF, or show it in chat with kin_visual.",
+  xlsx: "Avalon Flow takes back Office files with no macros, embedded objects or outside links, plain web and email hyperlinks aside: make it again without them, or return a PDF.",
+  docx: "Avalon Flow takes back Office files with no macros, embedded objects or outside links, plain web and email hyperlinks aside: make it again without them, or return a PDF.",
+  pptx: "Avalon Flow takes back Office files with no macros, embedded objects or outside links, plain web and email hyperlinks aside: make it again without them, or return a PDF.",
+  svg: "Avalon Flow takes back only plain drawings: return it as a PNG or a PDF, or show it in chat with kin_visual.",
 };
 
 /** Why these bytes are not the type `extension` says, or `undefined` when they are. */
@@ -115,22 +114,16 @@ export const typeMismatch = async (
   const wrong = `its bytes aren't ${withArticle(extension.toUpperCase())} file`;
   switch (extension) {
     case "pdf":
-      return startsWith(bytes, ascii("%PDF-")) ? undefined : wrong;
+      return hasPdfSignature(bytes) ? undefined : wrong;
     case "png":
-      return startsWith(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
-        ? undefined
-        : wrong;
     case "jpg":
     case "jpeg":
-      return startsWith(bytes, [0xff, 0xd8, 0xff]) ? undefined : wrong;
     case "webp":
-      return startsWith(bytes, ascii("RIFF")) && startsWith(bytes, ascii("WEBP"), 8)
-        ? undefined
-        : wrong;
+      return imageMimeTypeFromBytes(bytes) === MIME_TYPES[extension] ? undefined : wrong;
     case "xlsx":
     case "docx":
     case "pptx": {
-      if (!startsWith(bytes, [0x50, 0x4b, 0x03, 0x04])) return wrong;
+      if (![0x50, 0x4b, 0x03, 0x04].every((byte, index) => bytes[index] === byte)) return wrong;
       const problem = await officeProblem(extension, bytes);
       return problem === undefined
         ? undefined
@@ -266,7 +259,7 @@ const readOne = (
             if (bytesRead === 0) break;
             offset += bytesRead;
           }
-          if (offset !== info.size) return { refused: "it changed while Kin read it" };
+          if (offset !== info.size) return { refused: "it changed while Avalon Flow read it" };
           return { bytes };
         } finally {
           await handle.close();
@@ -280,7 +273,7 @@ const readOne = (
               ? "it was named but isn't there"
               : code === "ELOOP" || code === "EMLINK"
                 ? "it's a link"
-                : "Kin couldn't read it",
+                : "Avalon Flow couldn't read it",
         };
       },
     );
@@ -309,7 +302,7 @@ const anchorOut = (worktree: string): Promise<Anchor | { readonly refused: strin
     const proc = await NodeFS.promises.stat(viaFd).catch(() => undefined);
     const anchored = proc !== undefined && proc.dev === info.dev && proc.ino === info.ino;
     return { handle, path, base: anchored ? viaFd : path, dev: info.dev, ino: info.ino };
-  })().catch(() => ({ refused: "Kin couldn't read the worktree" }));
+  })().catch(() => ({ refused: "Avalon Flow couldn't read the worktree" }));
 
 /** Whether out/'s path is still the directory Kin opened. */
 const stillThere = (anchor: Anchor) =>
@@ -341,7 +334,7 @@ export const takeOutputs = Effect.fn("KinGenDocs.takeOutputs")(function* (input:
     readonly extension: Extension;
   }> = [];
   for (const ref of input.named) {
-    const shown = ref.trim().slice(0, 120);
+    const shown = capText(ref.trim(), 120);
     const name = outputName(ref);
     if (name === undefined) {
       refused.push({ name: shown, reason: "it isn't a plain file name in out/" });
@@ -355,7 +348,10 @@ export const takeOutputs = Effect.fn("KinGenDocs.takeOutputs")(function* (input:
       continue;
     }
     if (!isExtension(extension)) {
-      refused.push({ name, reason: `.${extension || "(none)"} isn't a file type Kin takes back` });
+      refused.push({
+        name,
+        reason: `.${extension || "(none)"} isn't a file type Avalon Flow takes back`,
+      });
       continue;
     }
     if (wanted.length >= caps.files) {
@@ -397,13 +393,13 @@ export const takeOutputs = Effect.fn("KinGenDocs.takeOutputs")(function* (input:
       extension: one.extension,
       mimeType: MIME_TYPES[one.extension],
       bytes: read.bytes,
-      sha256: NodeCrypto.createHash("sha256").update(read.bytes).digest("hex"),
+      sha256: sha256Hex(read.bytes),
       pages: one.extension === "pdf" ? pdfPages(read.bytes) : null,
     });
   }
   if (!(yield* Effect.promise(() => stillThere(anchor)))) {
     for (const one of taken)
-      refused.push({ name: one.name, reason: "out/ changed while Kin read it" });
+      refused.push({ name: one.name, reason: "out/ changed while Avalon Flow read it" });
     return { taken: [], refused } satisfies Returned;
   }
   return { taken, refused } satisfies Returned;
@@ -419,7 +415,7 @@ export const takeFile = Effect.fn("KinGenDocs.takeFile")(function* (
 ) {
   const name = NodePath.basename(file.trim());
   const refuse = (reason: string, retry?: string): Refused => ({
-    name: name.slice(0, 120),
+    name: capText(name, 120),
     reason,
     ...(retry === undefined ? {} : { retry }),
   });
@@ -436,7 +432,7 @@ export const takeFile = Effect.fn("KinGenDocs.takeFile")(function* (
       "Make a PDF or a PNG of it, or show the page in chat with kin_visual.",
     );
   if (!isExtension(extension))
-    return refuse(`.${extension || "(none)"} isn't a file type Kin keeps`);
+    return refuse(`.${extension || "(none)"} isn't a file type Avalon Flow keeps`);
   const directory = NodePath.dirname(file.trim());
   const read = yield* Effect.promise(() =>
     readOne({ base: directory, dev: undefined }, name, fileBytes),
@@ -449,7 +445,7 @@ export const takeFile = Effect.fn("KinGenDocs.takeFile")(function* (
     extension,
     mimeType: MIME_TYPES[extension],
     bytes: read.bytes,
-    sha256: NodeCrypto.createHash("sha256").update(read.bytes).digest("hex"),
+    sha256: sha256Hex(read.bytes),
     pages: extension === "pdf" ? pdfPages(read.bytes) : null,
   } satisfies Taken;
 });

@@ -17,7 +17,8 @@ import {
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
-import { useState, type ReactElement, type ReactNode } from "react";
+import { useMessages } from "gt-react-native";
+import { useState, useSyncExternalStore, type ReactElement, type ReactNode } from "react";
 import { View } from "react-native";
 
 import { AppBar } from "../../components/ui/AppBar";
@@ -46,6 +47,7 @@ import { KinChatRow, KinChatRowSkeletons } from "./components/KinChatRow";
 import { KinInboxNotice, KinScreenState } from "./components/KinScreenState";
 import { KinWaitingBanner } from "./components/KinWaitingBanner";
 import { selectKinInboxView } from "@t3tools/client-runtime/kin/kinInboxModel";
+import { kinPausedAgents, type KinPausedAgents } from "@t3tools/client-runtime/kin/kinStop";
 import {
   kinChatListAgents,
   kinChatListFold,
@@ -62,13 +64,13 @@ import {
 } from "@t3tools/client-runtime/kin/kinChatListRows";
 import { kinNowMs } from "@t3tools/client-runtime/kin/kinNow";
 import {
-  formatKinTime,
   kinDirectory,
   kinWaitingBannerView,
   type KinChatRowView,
   type KinDirectory,
   type KinInboxScreenState,
 } from "@t3tools/client-runtime/kin/kinScreenState";
+import { msUntilRelativeTimeChange, relativeTime } from "../../lib/time";
 import { kinClient } from "./state/kinClient";
 import { kinWaiting } from "./state/kinWaiting";
 import { useKinWaitingCount } from "@t3tools/client-runtime/kin/react/kinWaitingHooks";
@@ -189,7 +191,7 @@ function KinChatsForHost({
   return (
     <View collapsable={false} className="flex-1 bg-screen">
       {newLeadAt === null ? (
-        <AppBar title="Kin" {...bar} />
+        <AppBar title="Avalon Flow" {...bar} />
       ) : (
         <KinChatsBar environmentId={newLeadAt.environmentId} orgId={newLeadAt.orgId} bar={bar} />
       )}
@@ -202,6 +204,7 @@ function KinChatsForHost({
           {...(empty === undefined ? {} : { empty })}
           mainAgentId={leads?.teamAgentId ?? null}
           settleAfterHours={settleAfterHours}
+          paused={leads === null ? null : kinPausedAgents(leads.leads)}
           agents={agents}
           onOpenAgent={(agentId) => {
             if (newLeadAt === null) return;
@@ -349,7 +352,7 @@ function KinChatsBar(props: {
   const target = { environmentId: props.environmentId, orgId: props.orgId };
   return (
     <AppBar
-      title="Kin"
+      title="Avalon Flow"
       {...props.bar}
       menus={[
         {
@@ -421,6 +424,8 @@ export function KinChatsView(props: {
   readonly mainAgentId?: KinAgentId | null;
   /** Hours after a chat's newest message before a read chat settles; defaults to 12. */
   readonly settleAfterHours?: KinChatsSettleAfterHours;
+  /** Which agents are paused; null until the agents list is read. */
+  readonly paused?: KinPausedAgents | null;
 }) {
   const { state, onOpenChat } = props;
   const inbox = state._tag === "ready" ? state.inbox.value : null;
@@ -481,7 +486,7 @@ export function KinChatsView(props: {
   return (
     <KinChatsFoldedList
       state={state}
-      rows={kinChatListRows(view, props.directory)}
+      rows={kinChatListRows(view, props.directory, props.paused ?? null)}
       directory={props.directory}
       mainAgentId={props.mainAgentId ?? null}
       settleAfterHours={props.settleAfterHours ?? KIN_CHATS_SETTLE_AFTER_DEFAULT_HOURS}
@@ -668,6 +673,26 @@ function KinAgentsToMessage(props: {
   );
 }
 
+/** A row's time as T3's RelativeTime words it ("5m"), shown and spoken; one timer per row. */
+function useKinRowTime(sentAt: string | null): string | null {
+  const messages = useMessages();
+  const subscribe = (onChange: () => void) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      const delayMs = sentAt === null ? null : msUntilRelativeTimeChange(sentAt);
+      if (delayMs === null) return;
+      timer = setTimeout(() => {
+        onChange();
+        schedule();
+      }, delayMs);
+    };
+    schedule();
+    return () => clearTimeout(timer);
+  };
+  const read = () => (sentAt === null ? null : relativeTime(sentAt, Date.now(), messages));
+  return useSyncExternalStore(subscribe, read, read);
+}
+
 /** A chat's row; what this phone keeps waiting to send there stands in for its last line. */
 function KinListChatRow(props: {
   readonly row: KinChatListRow;
@@ -679,10 +704,12 @@ function KinListChatRow(props: {
     environmentId: props.environmentId,
     chatId: props.row.chat.chatId,
   });
-  const label = kinChatListRowLabel(props.row, (date) => formatKinTime(date));
+  const time = useKinRowTime(props.row.view.sentAt);
+  const label = kinChatListRowLabel(props.row, () => time ?? "");
   return (
     <KinChatRow
       row={props.row}
+      time={time}
       waiting={waiting}
       accessibilityLabel={waiting === null ? label : `${label}, ${waiting}`}
       onPress={props.onPress}
@@ -709,11 +736,13 @@ function KinCompanyChatRow(props: {
     ),
   )?.members;
   const roomLine = members === undefined ? null : kinRoomLine(members, props.me);
+  const time = useKinRowTime(props.row.view.sentAt);
   return (
     <KinChatRow
       row={props.row}
+      time={time}
       roomLine={roomLine}
-      accessibilityLabel={[kinChatListRowLabel(props.row, (date) => formatKinTime(date)), roomLine]
+      accessibilityLabel={[kinChatListRowLabel(props.row, () => time ?? ""), roomLine]
         .filter((part) => part !== null)
         .join(" ")}
       onPress={props.onPress}

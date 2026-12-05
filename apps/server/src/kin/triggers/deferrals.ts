@@ -1,4 +1,6 @@
+import { sha256Hex } from "../shortHash.ts";
 import { KIN_OWNER_LEVEL } from "../work/teamView.ts";
+import { reminderLateNoteMs } from "../handler/stale.ts";
 import {
   type KinAuthor,
   KinChatId,
@@ -19,8 +21,6 @@ import {
 } from "@t3tools/contracts";
 import * as KinShell from "../shell/KinShell.ts";
 import { looksLikeRecordReference, resolveSections } from "../shell/sections.ts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous fingerprint hash.
-import * as NodeCrypto from "node:crypto";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -39,9 +39,10 @@ import { settleStandingReminder } from "./standingReminder.ts";
 import { CHIEF_OF_STAFF_DOMAIN, liveLead } from "../lead/orgLeads.ts";
 import { memoryDateMillis } from "../memory/frontMatter.ts";
 import { GithubLinkState, githubRef } from "./deferralGithub.ts";
+import { iso } from "../dayText.ts";
 
 export const HEADS_UP_MS = 30 * 60_000;
-const LATE_NOTE_MS = 10 * 60_000;
+
 export type OnDue = KinDeferralCard["onDue"];
 export type DeferralPhase = "heads_up" | "due";
 
@@ -113,21 +114,19 @@ export const deferralFingerprint = (item: {
   readonly head: MemoryItemHead;
   readonly body: string;
 }) =>
-  NodeCrypto.createHash("sha256")
-    .update(
-      JSON.stringify([
-        item.head.title,
-        item.head.what ?? null,
-        item.body,
-        item.head.links,
-        item.head.due,
-        item.head.on_due ?? null,
-        item.head.status,
-        item.head.invalid_at,
-        item.head.superseded_by,
-      ]),
-    )
-    .digest("hex");
+  sha256Hex(
+    JSON.stringify([
+      item.head.title,
+      item.head.what ?? null,
+      item.body,
+      item.head.links,
+      item.head.due,
+      item.head.on_due ?? null,
+      item.head.status,
+      item.head.invalid_at,
+      item.head.superseded_by,
+    ]),
+  );
 /** Whether a committed item still stands as an open deferral a tap may act on. */
 export const deferralOpen = (head: MemoryItemHead) =>
   head.kind === "deferral" &&
@@ -210,7 +209,7 @@ export function ownerTime(at: number, now: number, clock: TextClock): string {
     : ownerDateTime(at, clock);
 }
 
-const isLate = (dueAt: number, now: number) => now - dueAt > LATE_NOTE_MS;
+const isLate = (dueAt: number, now: number) => now - dueAt > reminderLateNoteMs;
 
 export const lateNote = (dueAt: number, now: number, clock: TextClock) =>
   isLate(dueAt, now) ? ` This was due at ${ownerTime(dueAt, now, clock)}.` : "";
@@ -229,8 +228,7 @@ export function nextMondayDue(now: number, timeZone: string): string {
   return DateTime.formatIsoOffset(monday);
 }
 
-// LEAD-11's stop switch isn't built; until it is every org reads as stopped, so an agent's own
-// start of deferred work is refused. A person's own [Start now] doesn't read this.
+// With no switch supplied, automatic starts fail closed. A person's [Start now] doesn't read this.
 export const KinDeferralStopSwitch = Context.Reference<{
   readonly isStopped: (orgId: KinOrgId) => Effect.Effect<boolean>;
 }>("t3/kin/triggers/deferrals/KinDeferralStopSwitch", {
@@ -242,7 +240,6 @@ export const startsAtLevel = (level: string) => level === "L2" || level === "L3"
 
 /** What a deferral's due work is traced back by: the chat it names and the event it came from. */
 
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const decodeEvent = Schema.decodeUnknownEffect(KinEvent);
 
 /**

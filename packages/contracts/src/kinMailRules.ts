@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 import { AuthKinChatScope, EnvironmentAuthorizationError } from "./auth.ts";
 import { IsoDateTime, KinTrimmedText, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { KinAgentId, KinChatError, KinChatId, KinOrgId, KinPersonId } from "./kinChat.ts";
+import { KinMailGapCatchUp } from "./kinMailGap.ts";
 
 const id = TrimmedNonEmptyString.check(Schema.isMaxLength(160));
 const sender = TrimmedNonEmptyString.check(Schema.isMaxLength(320));
@@ -50,7 +51,7 @@ export const KIN_MAIL_RULE_CLASS_NAMES: Readonly<Record<typeof KinMailRuleClass.
   automated_file: "automated mail with a file",
   automated: "newsletters and other automated mail",
   copied: "mail this mailbox was copied on",
-  unknown_person: "mail from someone Kin doesn't know yet",
+  unknown_person: "mail from someone Avalon Flow doesn't know yet",
   other: "mail no other kind fits",
 };
 
@@ -148,7 +149,7 @@ export function kinMailRuleMatchLine(
   /** The host's ASCII spelling of each From filter, in the same order (a proposal card's). */
   fromAscii?: ReadonlyArray<string>,
 ): string {
-  if (match === null) return "Changed outside Kin";
+  if (match === null) return "Changed outside Avalon Flow";
   const senders = match.from.map((sender, index) =>
     kinMailRuleSenderWords(sender, fromAscii?.[index]),
   );
@@ -293,7 +294,14 @@ const historyRow = Schema.Union([
     settledAt: Schema.NullOr(time),
     refs: Schema.NullOr(Schema.Json),
   }),
-  Schema.Struct({ kind: Schema.Literal("gap"), arrivalId: id, from: time, to: time }),
+  Schema.Struct({
+    kind: Schema.Literal("gap"),
+    arrivalId: id,
+    from: time,
+    to: time,
+    mailbox: Schema.optional(Schema.String),
+    catchUp: Schema.optional(KinMailGapCatchUp),
+  }),
 ]);
 export const KinMailRuleHistory = Schema.Struct({ entries: Schema.Array(historyRow) });
 export type KinMailRuleHistory = typeof KinMailRuleHistory.Type;

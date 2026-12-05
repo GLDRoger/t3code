@@ -5,6 +5,7 @@ import {
   type KinEvent,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import { isPdf, mimeOf } from "../../files/declaredType.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -55,10 +56,6 @@ export const pageImageId = (pdfId: string, page: number) => {
 };
 
 const extensionOf = (name: string) => name.split(".").at(-1)?.toLowerCase() ?? "";
-const mimeOf = (attachment: ChatAttachment) =>
-  attachment.mimeType.toLowerCase().split(";", 1)[0]?.trim() ?? "";
-const isPdf = (attachment: ChatAttachment) =>
-  mimeOf(attachment) === "application/pdf" || extensionOf(attachment.name) === "pdf";
 const PLAIN_TEXT = new Set(["csv", "tsv", "txt", "md", "json", "log"]);
 const isPlainText = (attachment: ChatAttachment) =>
   mimeOf(attachment).startsWith("text/") || PLAIN_TEXT.has(extensionOf(attachment.name));
@@ -225,7 +222,7 @@ export class KinTurnContent extends Context.Service<
             if (isPdf(attachment)) {
               const bytes = yield* fs.readFile(file).pipe(Effect.orElseSucceed(() => undefined));
               if (bytes === undefined) {
-                lines.push(`[Kin couldn't read the PDF "${name}".]`);
+                lines.push(`[Avalon Flow couldn't read the PDF "${name}".]`);
                 continue;
               }
               const read: PdfRead = yield* Effect.promise(() =>
@@ -262,7 +259,7 @@ export class KinTurnContent extends Context.Service<
                 lines.push(`[The PDF "${name}" has no text layer: read it from its pages.]`);
               else
                 lines.push(
-                  `[Kin couldn't read the PDF "${name}": ${
+                  `[Avalon Flow couldn't read the PDF "${name}": ${
                     read._tag === "scanned"
                       ? "it is scanned pages with no text layer, and they couldn't be drawn here. Ask for photos of the pages."
                       : read._tag === "unreadable"

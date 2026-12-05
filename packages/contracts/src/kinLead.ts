@@ -15,6 +15,7 @@ import {
   TrimmedNonEmptyString,
   TrimmedString,
 } from "./baseSchemas.ts";
+import { kinEntityId } from "./kinSchemas.ts";
 import { KIN_BILLS_PER_TURN, KinBillBox } from "./kinBills.ts";
 import {
   KinAgentId,
@@ -30,17 +31,17 @@ import {
   KinWidgetId,
 } from "./kinChat.ts";
 import { KinCountryCode } from "./kinFinance.ts";
-import { KinCurrency } from "./kinMoney.ts";
+import { KinCurrency, KinDayShape, KinFourDigitDay } from "./kinMoney.ts";
 import { TimeOfDay, TimeZone } from "./kinTime.ts";
 import { KinRecordId, KinRecordKey, KinRecordState, KinWorkPrincipal } from "./kinWork.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import { ScheduledTaskWebhookDeliveryId } from "./scheduledTask.ts";
 
-export const KinEventId = TrimmedNonEmptyString.pipe(Schema.brand("KinEventId"));
+export const KinEventId = kinEntityId("KinEventId");
 export type KinEventId = typeof KinEventId.Type;
-export const KinWorkerId = TrimmedNonEmptyString.pipe(Schema.brand("KinWorkerId"));
+export const KinWorkerId = kinEntityId("KinWorkerId");
 export type KinWorkerId = typeof KinWorkerId.Type;
-export const KinMemoryItemId = TrimmedNonEmptyString.pipe(Schema.brand("KinMemoryItemId"));
+export const KinMemoryItemId = kinEntityId("KinMemoryItemId");
 export type KinMemoryItemId = typeof KinMemoryItemId.Type;
 
 export const CanonicalUtcTimestamp = Schema.String.check(
@@ -697,7 +698,7 @@ export type KinRoutineSection = typeof KinRoutineSection.Type;
 /** The server-drawn card on a morning brief or evening summary; one row per listed fact. */
 export const KinRoutineCard = Schema.Struct({
   routine: Schema.Literals(["morning_brief", "evening_summary"]),
-  day: Schema.String.check(Schema.isPattern(/^\d{4}-\d{2}-\d{2}$/)),
+  day: KinDayShape,
   rows: Schema.Array(
     Schema.Struct({
       section: KinRoutineSection,
@@ -754,7 +755,7 @@ export type KinPulseOutsideLine = typeof KinPulseOutsideLine.Type;
 
 /**
  * What on GitHub starts an agent's work, decided by Kin's code from GitHub's own data: a PR to
- * review, a call in a comment or body, the `kin` label, a review asked of the owner, or failing
+ * review, a call in a comment or body, a wake label, a review asked of the owner, or failing
  * checks on a PR an agent opened. `inside` tracks write access, not shell authority.
  */
 export const KinGithubTrigger = Schema.Struct({
@@ -922,7 +923,16 @@ export const KinEvent = Schema.Union([
       Schema.Struct({
         type: Schema.Literal("ask"),
         askId: KinAskId,
-        ending: Schema.Literals(["answered", "withdrawn", "replaced", "expired", "moot", "due"]),
+        ending: Schema.Literals([
+          "answered",
+          "withdrawn",
+          "replaced",
+          "expired",
+          "moot",
+          "due",
+          // A tap whose record changed before it ran: nothing was done.
+          "stale",
+        ]),
         receipt: Schema.optionalKey(Schema.Literal(true)),
       }),
       // One run of a scheduled task; `runId` names the fire or Run now tap that started it.
@@ -1095,6 +1105,13 @@ export const KinBudgetLimits = Schema.Struct({
   teammateUnits: Schema.optional(Schema.NullOr(KinBudgetUnits)),
 });
 export type KinBudgetLimits = typeof KinBudgetLimits.Type;
+export const formatKinBudgetUnits = (n: number) =>
+  n >= 1_000_000
+    ? `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`
+    : n >= 1_000
+      ? `${Math.round(n / 1_000)}k`
+      : `${Math.round(n)}`;
+
 /** The daily limits Settings offers, smallest first, as multiples of the host's usual one. */
 export const KIN_DAILY_LIMIT_STEPS = [
   { times: 0.5, label: "Half the usual" },
@@ -1104,17 +1121,7 @@ export const KIN_DAILY_LIMIT_STEPS = [
 ] as const;
 export const KinBudget = Schema.Struct({
   orgId: KinOrgId,
-  day: Schema.String.check(
-    Schema.isPattern(/^\d{4}-\d{2}-\d{2}$/),
-    Schema.makeFilter(
-      (value) =>
-        Option.exists(
-          DateTime.make(`${value}T00:00:00.000Z`),
-          (dateTime) => DateTime.formatIsoDate(dateTime) === value,
-        ),
-      { expected: "a real YYYY-MM-DD calendar date" },
-    ),
-  ),
+  day: KinFourDigitDay,
   leadUnits: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
   workerUnits: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
   /** The owner's view: today's lead units on turns the owner asked for, within `leadUnits`. */

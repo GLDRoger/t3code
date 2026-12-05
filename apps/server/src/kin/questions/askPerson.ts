@@ -1,3 +1,4 @@
+import { sha256Hex } from "../shortHash.ts";
 import {
   type KinAgentId,
   KinChatError,
@@ -17,12 +18,11 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
+import { oneLine as flat } from "../text.ts";
 import { storedClientId } from "../chat/KinChatRepository.ts";
 import { keysIn } from "../chat/messageLinks.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import type { AgentIdentity } from "../chat/KinIdentity.ts";
 import {
   aborted,
@@ -99,7 +99,7 @@ export const AskPersonInput = Schema.Struct({
 
 /** What the agent is told when the person has never signed in: it waits, then lapses. */
 const notSignedIn = (name: string) =>
-  `${name} hasn't signed in to Kin yet: it waits in their chat with you, and if they haven't signed in by its day, it lapses and this chat is told. Their answer wakes you in their chat with you; Kin tells this chat when it is approved or made.`;
+  `${name} hasn't signed in to Avalon Flow yet: it waits in their chat with you, and if they haven't signed in by its day, it lapses and this chat is told. Their answer wakes you in their chat with you; Avalon Flow tells this chat when it is approved or made.`;
 
 /** At most this many questions asked for others wait on one person, from every agent together. */
 const ASKED_FOR_PER_PERSON = 3;
@@ -116,10 +116,9 @@ export const outsideAsk = new KinChatError({ reason: "invalid_state", message: O
 class KinOutsideRedraft extends Schema.TaggedError<KinOutsideRedraft>()("KinOutsideRedraft", {}) {}
 export const OUTSIDE_REDRAFT_NOTE =
   "Saved, but this turn read outside text, so nothing went up for approval and no card was answered: leave the card for them to tap.";
-const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
+const hash = sha256Hex;
 /** Draft kinds a teammate files as her own card, which she sends up herself. */
 const CARD_KINDS: ReadonlyArray<StoredDraft["kind"]> = ["mail", "post"];
-const flat = (text: string) => text.replace(/\s+/g, " ").trim();
 const count = (n: number) => n.toLocaleString("en-US");
 /**
  * Why a card can't carry the agent's words whole beside `header` characters of Kin's own, and the
@@ -223,7 +222,7 @@ const backFrom = (of: Redraft) =>
 /** What the agent is told of its redraft that went back up (`redo`). */
 export const redoRaised = (of: Redraft, off: OffAtPost) => {
   const { owner, asker } = of.draft.names;
-  return `${backFrom(of)}, so Kin put it to ${owner} again with Approve and Changes first and told ${asker}.${off === undefined ? "" : ` ${didntRing(off)}`} Say in one line that it is back with ${owner} to approve; don't repeat the draft.`;
+  return `${backFrom(of)}, so Avalon Flow put it to ${owner} again with Approve and Changes first and told ${asker}.${off === undefined ? "" : ` ${didntRing(off)}`} Say in one line that it is back with ${owner} to approve; don't repeat the draft.`;
 };
 /** Why a card to someone off posted quiet (`holdFor`, as `KinChatService` posts it): no time. */
 type OffAtPost = "quiet" | "off" | "away" | undefined;
@@ -231,7 +230,7 @@ const didntRing = (off: NonNullable<OffAtPost>) =>
   `It didn't ring, as they are ${off === "away" ? "away" : off === "quiet" ? "in quiet hours" : "outside their working hours"}.`;
 /** What the agent is told when its redraft couldn't go back up, and why. */
 export const redoRefused = (of: Redraft, error: KinChatError) =>
-  `This is ${backFrom(of)}, but Kin couldn't put it to ${of.draft.names.owner} again: ${error.message}`;
+  `This is ${backFrom(of)}, but Avalon Flow couldn't put it to ${of.draft.names.owner} again: ${error.message}`;
 
 /**
  * A teammate's own "Send to" on a draft card in their direct chat with the agent: the same ask,
@@ -552,7 +551,7 @@ const ask = Effect.fn("KinQuestions.ask")(function* (
         }
         if (input.options !== undefined)
           return yield* refuse(
-            "Kin writes this card's buttons, Approve and Changes first: leave out options when you send a draft up.",
+            "Avalon Flow writes this card's buttons, Approve and Changes first: leave out options when you send a draft up.",
           );
         const source =
           redone !== null
@@ -662,7 +661,7 @@ const ask = Effect.fn("KinQuestions.ask")(function* (
       const intent = normaliseIntent(input.intent);
       if (intent === "" && about.length === 0)
         return yield* refuse(
-          "Say what it is for (intent) or which records it is about (about), so Kin can tell it from any other question.",
+          "Say what it is for (intent) or which records it is about (about), so Avalon Flow can tell it from any other question.",
         );
       const no =
         turn === null || sentUp !== undefined
@@ -710,7 +709,7 @@ const ask = Effect.fn("KinQuestions.ask")(function* (
           off: undefined,
           dueAt: seen.dueAt,
           retry: true,
-          note: `Already asked: it waits on ${target.name}. Their answer wakes you in their chat with you; Kin tells this chat when it is approved or made.`,
+          note: `Already asked: it waits on ${target.name}. Their answer wakes you in their chat with you; Avalon Flow tells this chat when it is approved or made.`,
         };
       }
       const open = yield* openFor(orgId, target.id);
@@ -879,7 +878,7 @@ const ask = Effect.fn("KinQuestions.ask")(function* (
       const joined = yield* signedIn(orgId, target.id);
       const showed =
         redone === null && turn !== null && sentUp !== undefined
-          ? ` Kin showed ${askerName ?? "them"} the draft here; say in one line it is with ${target.name}.`
+          ? ` Avalon Flow showed ${askerName ?? "them"} the draft here; say in one line it is with ${target.name}.`
           : "";
       return {
         questionId,
@@ -891,7 +890,7 @@ const ask = Effect.fn("KinQuestions.ask")(function* (
         signedIn: joined,
         note: `${
           joined
-            ? `Posted in ${target.name}'s chat with you, waiting on them.${off === undefined ? "" : ` ${didntRing(off)}`} Their answer wakes you in their chat with you; Kin tells this chat when it is approved or made.`
+            ? `Posted in ${target.name}'s chat with you, waiting on them.${off === undefined ? "" : ` ${didntRing(off)}`} Their answer wakes you in their chat with you; Avalon Flow tells this chat when it is approved or made.`
             : notSignedIn(target.name)
         }${showed}`,
       };

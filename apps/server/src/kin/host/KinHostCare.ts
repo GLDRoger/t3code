@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   formatKinWhen,
   KIN_HOST_USAGE_PARTS,
@@ -25,7 +26,6 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
-import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -43,7 +43,7 @@ import * as ProcessRunner from "../../processRunner.ts";
 import { ownerPrivateChat } from "../chat/ownerPrivateChat.ts";
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import * as Repository from "../chat/KinChatRepository.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { chatShared } from "../chat/sharing.ts";
 import { DAY_MS } from "../durations.ts";
 import * as HostBackup from "../hostBackup.ts";
@@ -53,6 +53,7 @@ import { personHoldNow } from "../triggers/quietHold.ts";
 import { textLocale } from "../work/companyProfile.ts";
 import { ownerZone } from "../work/recordRows.ts";
 import { offlineCatchUpWords, type OfflineCounts } from "./offlineWords.ts";
+import { iso } from "../dayText.ts";
 
 /** How long a held turn waits before it tries again by itself, by cause. */
 export const HOLD_MS: Readonly<Partial<Record<KinTroubleCause, number>>> = {
@@ -71,7 +72,6 @@ const LOW_CLEAN_EVERY_MS = 10 * 60_000;
 const LOW_PERCENT = 20;
 const OUT_BYTES = 64 * 1024 * 1024;
 
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const decodeCardValue = Schema.decodeUnknownOption(KinHostTroubleCard);
 const decodeRunCard = Schema.decodeUnknownOption(KinScheduledTaskCard);
 const encodeRunCard = Schema.encodeSync(KinScheduledTaskCard);
@@ -135,7 +135,7 @@ export const usingText = (
   const temporary = usage.temporary ?? 0;
   const used = space === undefined ? undefined : space.totalBytes - space.freeBytes;
   const parts = [
-    { name: "Kin's data", bytes: kin },
+    { name: "Avalon Flow's data", bytes: kin },
     { name: "temporary files", bytes: temporary },
     ...(used === undefined
       ? []
@@ -148,7 +148,7 @@ export const usingText = (
   const clearable = sum(["temporary", "builds", "backups"]);
   return used === undefined || clearable * 10 >= used
     ? line
-    : `${line} Kin can't free this by itself: it can clear about ${kinBytesText(clearable)} of the ${kinBytesText(used)} in use. Whoever set up Kin's computer can make room.`;
+    : `${line} Avalon Flow can't free this by itself: it can clear about ${kinBytesText(clearable)} of the ${kinBytesText(used)} in use. Whoever set up Avalon Flow's computer can make room.`;
 };
 
 /** The clean script's summary line under `--now` (`ops/kin/host/clean-temp.sh`). */
@@ -253,7 +253,7 @@ export class KinHostCare extends Context.Service<
 
 const unavailable = new KinChatError({
   reason: "unavailable",
-  message: "Kin couldn't read its computer just now. Try again.",
+  message: "Avalon Flow couldn't read its computer just now. Try again.",
 });
 
 // Only finish's partway branch leaves a failed event attached to its wake-up.
@@ -897,7 +897,7 @@ const make = Effect.gen(function* () {
             const troubleId = yield* openOrGet(orgId, input.cause, now);
             yield* stopped(orgId, troubleId, input.agentId);
             yield* sql`UPDATE kin_troubles SET
-                detail = COALESCE(${input.detail?.slice(0, 600) ?? null}, detail),
+                detail = COALESCE(${input.detail === undefined ? null : capText(input.detail, 600)}, detail),
                 reset_at = COALESCE(${input.resetAt ?? null}, reset_at)
               WHERE org_id = ${orgId} AND trouble_id = ${troubleId}`;
             const held = yield* queue.hold(orgId, input.agentId, troubleId, input.eventIds);

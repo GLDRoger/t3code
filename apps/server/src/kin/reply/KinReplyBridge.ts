@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   CommandId,
@@ -46,17 +47,17 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { KIN_VISUAL_CARD_TYPE } from "@t3tools/shared/kinVisual";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 
+import { reconnect } from "../followDomainEvents.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { ownerPrivateChat } from "../chat/ownerPrivateChat.ts";
 import {
   isContinuation,
@@ -139,6 +140,7 @@ import { dayIn } from "../work/money.ts";
 import { ownerZone } from "../work/recordRows.ts";
 import { flagTextQuestion } from "../questions/openQuestions.ts";
 import { tellDraftMade } from "../questions/sentUpDraft.ts";
+import { iso } from "../dayText.ts";
 
 export { rescueMessageId };
 /** No turn-item or provider-turn update for this long shows the owner a stall and Stop. */
@@ -161,7 +163,7 @@ const needsYouSection = (lines: ReadonlyArray<string>, before: number, room: num
   if (lines.length === 0) return quietPage(before);
   let section = NEEDS_YOU_HEADING;
   for (const [index, text] of lines.entries()) {
-    const line = text.length <= LINE_MAX ? text : `${text.slice(0, LINE_MAX - 1).trimEnd()}…`;
+    const line = cutText(text, LINE_MAX, { trimEnd: true });
     const next = `${section}\n- ${line}`;
     if (next.length <= room) section = next;
     else if (index === 0) section = next.slice(0, Math.max(room, NEEDS_YOU_HEADING.length + 4));
@@ -261,10 +263,10 @@ const failedNotices: Record<
  */
 const heldNotice = (lead: string, cause: KinTroubleCause, ownerOnly: boolean, told: boolean) =>
   ownerOnly
-    ? `${couldnt(lead, cause)}. Kin is keeping this and will run it as soon as it can.`
+    ? `${couldnt(lead, cause)}. Avalon Flow is keeping this and will run it as soon as it can.`
     : told
-      ? `${lead} is unavailable right now. Kin has told the owner, and will run this as soon as it can.`
-      : `${lead} is unavailable right now. Kin will run this as soon as it can.`;
+      ? `${lead} is unavailable right now. Avalon Flow has told the owner, and will run this as soon as it can.`
+      : `${lead} is unavailable right now. Avalon Flow will run this as soon as it can.`;
 
 type UpdateInput = {
   readonly orgId: KinOrgId;
@@ -366,9 +368,9 @@ type Ending =
 type Outcome = "held" | "posted" | "note" | "empty" | "withheld" | "dropped";
 
 const WITHHELD_ANY =
-  "Kin couldn't post it for a reason it didn't expect, and logged why. Ask again, and if this line comes back, tell whoever looks after Kin.";
+  "Avalon Flow couldn't post it for a reason it didn't expect, and logged why. Ask again, and if this line comes back, tell whoever looks after Avalon Flow.";
 const UPDATE_WITHHELD_ANY =
-  "Not shown, for a reason Kin didn't give; your message stays as it was posted. Don't try the same update again.";
+  "Not shown, for a reason Avalon Flow didn't give; your message stays as it was posted. Don't try the same update again.";
 type Withheld = {
   readonly _tag: "withheld";
   readonly reason: KinChatError["reason"] | "wake-up ended" | "past_its_day";
@@ -590,7 +592,6 @@ const make = Effect.gen(function* () {
     { readonly orgId: KinOrgId; readonly agentId: KinAgentId; readonly chatId: KinChatId }
   >();
 
-  const iso = (millis: number) => DateTime.formatIso(DateTime.makeUnsafe(millis));
   const stamp = Effect.fn("KinReplyBridge.stamp")(
     function* (wake: Wake, column: "first_token_at" | "posted_at") {
       if (wake.stamped.has(column)) return;
@@ -2067,7 +2068,10 @@ const make = Effect.gen(function* () {
           AND r.agent_turns > 0 AND r.last_speaker <> ${agentId}) AS "answeredByAnother"
       FROM kin_chats c WHERE c.org_id = ${orgId} AND c.chat_id = ${chatId}`;
     if (state === undefined)
-      return yield* new KinChatError({ reason: "not_found", message: "Kin record not found." });
+      return yield* new KinChatError({
+        reason: "not_found",
+        message: "Avalon Flow record not found.",
+      });
     if (state.alreadyNoticed === 1) return;
     if (refusal?.auxiliary === true && refusal.reason !== "not_allowed" && state.deletedReply !== 1)
       return;
@@ -2099,7 +2103,7 @@ const make = Effect.gen(function* () {
     if (state.deletedReply === 1)
       return yield* explain(`someone deleted it while ${leadName} was still writing.`, plainId);
     if (refusal.reason === "unavailable")
-      return yield* explain("Kin couldn't save it just now. Send your message again.");
+      return yield* explain("Avalon Flow couldn't save it just now. Send your message again.");
     if (state.answeredByAnother === 1)
       return yield* explain("another agent had already answered here.", plainId);
     if (refusal.private === true && refusal.auxiliary !== true)
@@ -2762,8 +2766,7 @@ const make = Effect.gen(function* () {
 
   yield* threads.streamDomainEvents.pipe(
     Stream.runForEach(onEvent),
-    Effect.tapCause(() => Effect.logWarning("Kin reply bridge stream failed; reconnecting.")),
-    Effect.retry(Schedule.min([Schedule.exponential("1 second"), Schedule.spaced("30 seconds")])),
+    reconnect("reply bridge"),
     Effect.forkIn(scope),
   );
 

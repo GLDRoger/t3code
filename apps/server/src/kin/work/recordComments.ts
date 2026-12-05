@@ -1,5 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
+import { sha256Hex } from "../shortHash.ts";
 import {
   KIN_CODING_AGENT_UNNAMED,
   KIN_RECORD_COMMENTS_PAGE,
@@ -22,17 +21,20 @@ import {
   type KinRecordChange,
   type KinWorkPrincipal,
 } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { cutLine } from "../text.ts";
 import { markedKey } from "./keyCall.ts";
+import { proposalWaits } from "../connections/ConnectionRows.ts";
 import { PreparedJson, shownMail } from "../connections/Sending.ts";
 import { ownerLevel } from "../people/KinAccess.ts";
 import { CODING_AGENT_NAME } from "./recordRows.ts";
 import { teamVisible } from "./teamView.ts";
+import { iso } from "../dayText.ts";
 
 /** Who writes a comment: a person from their own screen, or an agent in a turn for `askedBy`. */
 export type CommentAuthor =
@@ -66,19 +68,13 @@ const FilesJson = Schema.fromJsonString(Schema.Array(KinAttachment));
 const decodeFiles = Schema.decodeUnknownOption(FilesJson);
 const encodeFiles = Schema.encodeEffect(FilesJson);
 const decodePrepared = Schema.decodeUnknownOption(PreparedJson);
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
-const hash = (parts: ReadonlyArray<string>) =>
-  NodeCrypto.createHash("sha256").update(parts.join("\n")).digest("hex");
+const hash = (parts: ReadonlyArray<string>) => sha256Hex(parts.join("\n"));
 const principalOf = (kind: "person" | "agent", id: string): KinWorkPrincipal =>
   kind === "agent"
     ? { _tag: "agent", agentId: KinAgentId.make(id) }
     : { _tag: "person", personId: KinPersonId.make(id) };
 const authorId = (author: CommentAuthor) =>
   author._tag === "agent" ? author.agentId : author.personId;
-const oneLine = (text: string, max: number) => {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
-};
 const notFound = (key: string) =>
   new KinChatError({ reason: "not_found", message: `No entry ${key.slice(0, 40)} in Work.` });
 
@@ -486,15 +482,21 @@ export const waitingCards = Effect.fn("KinRecordComments.waitingCards")(function
     state: string;
     at: number;
   };
+  // A proposal's card is where it opens and who reads it: the chat it is in, or, for an ask to
+  // the owners, any owner or co-owner.
+  const owner = yield* ownerLevel(orgId, personId);
+  const now = yield* Clock.currentTimeMillis;
   const asks = yield* sql<Found & { recordId: string; payload: string }>`SELECT
-      k.entry_record_id AS "recordId", k.chat_id AS "chatId", w.message_id AS "messageId",
+      k.entry_record_id AS "recordId", w.chat_id AS "chatId", w.message_id AS "messageId",
       k.widget_id AS "widgetId", w.revision, w.state_json AS state,
       k.payload_json AS payload, k.proposed_at AS at
     FROM kin_connection_asks k
     JOIN kin_widgets w ON w.org_id = k.org_id AND w.widget_id = k.widget_id
-    WHERE k.org_id = ${orgId} AND k.state = 'open'
+    WHERE k.org_id = ${orgId} AND ${proposalWaits(sql, "k", now)}
       AND k.entry_record_id IN ${sql.in(records.map((record) => record.recordId))}
-      AND ${reads("k")}
+      AND (${reads("w")} OR (${owner ? 1 : 0} = 1 AND EXISTS (SELECT 1 FROM kin_asks a
+        WHERE a.org_id = w.org_id AND a.widget_id = w.widget_id
+          AND a.recipient = 'owner_level' AND a.ending IS NULL)))
     ORDER BY k.proposed_at DESC, k.ask_id`;
   // Open card questions are few: read this person's once and match their keys here.
   const questions = yield* sql<Found & { about: string; question: string }>`SELECT
@@ -514,7 +516,7 @@ export const waitingCards = Effect.fn("KinRecordComments.waitingCards")(function
     chatId: KinChatId.make(row.chatId),
     messageId: KinMessageId.make(row.messageId),
     widgetId: KinWidgetId.make(row.widgetId),
-    preview: oneLine(preview, 200),
+    preview: cutLine(preview, 200),
     files,
     at: iso(row.at),
     revision: row.revision,

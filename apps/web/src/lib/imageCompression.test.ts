@@ -11,9 +11,9 @@ import {
   readComposerImageThumbnail,
 } from "./imageCompression";
 
-import { KIN_CHAT_PHOTO_MAX_EDGE } from "@t3tools/client-runtime/kin/kinPhotoFit";
 import type { SnapShotSource } from "@t3tools/contracts";
 import { hydrateImagesFromPersisted } from "../composerDraftStore";
+import { readImageColorSpace } from "./imageCanvas";
 import { resizeSnapShotSource } from "./snapShotSource";
 
 const mocks = vi.hoisted(() => ({
@@ -57,6 +57,7 @@ function makeHeicFile(options?: {
   width?: number;
   height?: number;
   lastModified?: number;
+  paddingBytes?: number;
 }): File {
   const encoder = new TextEncoder();
   const makeBox = (name: string, ...contents: Uint8Array[]) => {
@@ -80,6 +81,7 @@ function makeHeicFile(options?: {
   return new File(
     [
       makeBox("ftyp", encoder.encode("heic"), new Uint8Array(4)),
+      ...(options?.paddingBytes ? [makeBox("free", new Uint8Array(options.paddingBytes))] : []),
       makeBox("meta", new Uint8Array(4), properties),
     ],
     options?.name ?? "photo.heic",
@@ -169,6 +171,33 @@ describe("compressImageForStash", () => {
 
     expect(result.ok && result.image.recompressed).toBe(true);
     expect(read).not.toHaveBeenCalled();
+  });
+
+  it("encodes on the main thread when the image worker fails during the canvas snapshot", async () => {
+    stubCanvasPipeline(() => 120_000);
+    const workers: EventTarget[] = [];
+    const postMessage = vi.fn();
+    vi.stubGlobal(
+      "Worker",
+      class extends EventTarget {
+        postMessage = postMessage;
+        terminate() {}
+        constructor() {
+          super();
+          workers.push(this);
+        }
+      },
+    );
+    vi.mocked(createImageBitmap).mockImplementation(async (source) => {
+      if (source instanceof OffscreenCanvas) workers[0]?.dispatchEvent(new Event("error"));
+      return { width: 4000, height: 3000, close() {} } as ImageBitmap;
+    });
+
+    const result = await compressImageForStash(makeFile(4_000_000));
+
+    expect(result.ok && result.image.mimeType).toBe("image/webp");
+    expect(workers).toHaveLength(1);
+    expect(postMessage).not.toHaveBeenCalled();
   });
 
   it("re-encodes an oversized image to WebP within the budget", async () => {
@@ -269,47 +298,41 @@ describe("composer image thumbnails", () => {
 });
 
 describe("HEIC attachment preparation", () => {
-  it.each([
-    ["a thread", undefined],
-    ["a Kin chat", KIN_CHAT_PHOTO_MAX_EDGE],
-  ])(
-    "shares the native decode with its thumbnail in %s, before JPEG encoding finishes",
-    async (_, edge) => {
-      const { close } = stubCanvasPipeline(() => 3);
-      let finishEncoding!: (blob: Blob) => void;
-      const jpeg = new Promise<Blob>((resolve) => {
-        finishEncoding = resolve;
-      });
-      const Canvas = globalThis.OffscreenCanvas;
-      vi.stubGlobal(
-        "OffscreenCanvas",
-        class extends Canvas {
-          override convertToBlob(options?: ImageEncodeOptions) {
-            return options?.type === "image/jpeg" ? jpeg : super.convertToBlob(options);
-          }
-        },
-      );
-      const original = makeHeicFile();
-      const preparation = prepareImageForAttachment(original, 1024, edge);
-      const queued = prepareImageForAttachment(makeHeicFile({ name: "next.heic" }), 1024, edge);
-      const results = Promise.all([preparation, queued]);
-      try {
-        const thumbnail = await createComposerImageThumbnail(original);
-        expect(thumbnail).toMatch(/^data:image\/png;base64,/);
-        expect(mocks.heicTo).not.toHaveBeenCalled();
-        expect(createImageBitmap).toHaveBeenCalledTimes(1);
-        expect(close).not.toHaveBeenCalled();
-      } finally {
-        finishEncoding(new Blob([new Uint8Array(4)], { type: "image/jpeg" }));
-        await results;
-      }
-      const [result, next] = await results;
-      expect(result.ok && result.file.type).toBe("image/jpeg");
-      expect(result.ok && result.file.size).toBe(4);
-      expect(next.ok).toBe(true);
-      expect(close).toHaveBeenCalledTimes(2);
-    },
-  );
+  it("shares the native decode and shows its thumbnail before JPEG encoding finishes", async () => {
+    const { close } = stubCanvasPipeline(() => 3);
+    let finishEncoding!: (blob: Blob) => void;
+    const jpeg = new Promise<Blob>((resolve) => {
+      finishEncoding = resolve;
+    });
+    const Canvas = globalThis.OffscreenCanvas;
+    vi.stubGlobal(
+      "OffscreenCanvas",
+      class extends Canvas {
+        override convertToBlob(options?: ImageEncodeOptions) {
+          return options?.type === "image/jpeg" ? jpeg : super.convertToBlob(options);
+        }
+      },
+    );
+    const original = makeHeicFile();
+    const preparation = prepareImageForAttachment(original, 1024);
+    const queued = prepareImageForAttachment(makeHeicFile({ name: "next.heic" }), 1024);
+    const results = Promise.all([preparation, queued]);
+    try {
+      const thumbnail = await createComposerImageThumbnail(original);
+      expect(thumbnail).toMatch(/^data:image\/png;base64,/);
+      expect(mocks.heicTo).not.toHaveBeenCalled();
+      expect(createImageBitmap).toHaveBeenCalledTimes(1);
+      expect(close).not.toHaveBeenCalled();
+    } finally {
+      finishEncoding(new Blob([new Uint8Array(4)], { type: "image/jpeg" }));
+      await results;
+    }
+    const [result, next] = await results;
+    expect(result.ok && result.file.type).toBe("image/jpeg");
+    expect(result.ok && result.file.size).toBe(4);
+    expect(next.ok).toBe(true);
+    expect(close).toHaveBeenCalledTimes(2);
+  });
 
   it("converts a HEIC photo with a missing MIME type into a named JPEG", async () => {
     const original = makeHeicFile({
@@ -334,10 +357,7 @@ describe("HEIC attachment preparation", () => {
     expect(result.ok && result.recompressed).toBe(true);
   });
 
-  it.each([
-    ["a thread's 2000px", undefined, { width: 2000, height: 1500 }],
-    ["a Kin chat's 3200px", KIN_CHAT_PHOTO_MAX_EDGE, { width: 3200, height: 2400 }],
-  ])("resizes decoded HEIC pixels to %s before encoding the JPEG", async (_, edge, size) => {
+  it("resizes decoded HEIC pixels before encoding the JPEG", async () => {
     const original = makeHeicFile({
       name: "large.heic",
       type: "image/heic",
@@ -346,14 +366,17 @@ describe("HEIC attachment preparation", () => {
     vi.mocked(createImageBitmap).mockRejectedValue(new Error("HEIC is not supported natively"));
     mocks.heicTo.mockResolvedValueOnce({ width: 4000, height: 3000, close });
 
-    const result = await prepareImageForAttachment(original, 1_000_000, edge);
+    const result = await prepareImageForAttachment(original, 1_000_000);
 
     expect(result.ok && result.file.name).toBe("large.jpg");
     expect(result.ok && result.file.type).toBe("image/jpeg");
     expect(result.ok && result.file.size).toBeLessThanOrEqual(1_000_000);
     expect(close).toHaveBeenCalledTimes(1);
     expect(createImageBitmap).toHaveBeenCalledTimes(1);
-    expect(canvasSizes).toEqual([size, { width: 256, height: 256 }]);
+    expect(canvasSizes).toEqual([
+      { width: 2000, height: 1500 },
+      { width: 256, height: 256 },
+    ]);
   });
 
   it("rejects oversized HEIC dimensions before loading the decoder", async () => {
@@ -364,6 +387,18 @@ describe("HEIC attachment preparation", () => {
       reason: "too-large",
     });
     expect(mocks.heicTo).not.toHaveBeenCalled();
+  });
+
+  it("finds HEIC metadata after a top-level box larger than the metadata read limit", async () => {
+    const original = makeHeicFile({ paddingBytes: 2 * 1024 * 1024 });
+    const { close } = stubCanvasPipeline(() => 4);
+    vi.mocked(createImageBitmap).mockRejectedValue(new Error("HEIC is not supported natively"));
+    mocks.heicTo.mockResolvedValueOnce({ width: 4000, height: 3000, close });
+
+    const result = await prepareImageForAttachment(original, 1024);
+
+    expect(mocks.heicTo).toHaveBeenCalledTimes(1);
+    expect(result.ok && result.file.type).toBe("image/jpeg");
   });
 
   it("rejects unsafe HEIC sources before loading the decoder", async () => {
@@ -456,43 +491,30 @@ describe("attachment max edge", () => {
     expect(result.ok && result.file.type).toBe("image/png");
   });
 
-  it.each([
-    ["a thread's 2000px", undefined, { width: 1500, height: 2000 }],
-    ["a Kin chat's 3200px", KIN_CHAT_PHOTO_MAX_EDGE, { width: 2400, height: 3200 }],
-  ])(
-    "scales a rotated JPEG by its displayed size to %s and keeps it a JPEG",
-    async (_, edge, size) => {
-      const { canvases, encodes } = stubDecoder({ width: 3024, height: 4032 });
-      const original = image(jpegHeader(4032, 3024), "photo.jpg", "image/jpeg");
+  it("scales a rotated JPEG by its displayed size and keeps it a JPEG", async () => {
+    const { canvases, encodes } = stubDecoder({ width: 3024, height: 4032 });
+    const original = image(jpegHeader(4032, 3024), "photo.jpg", "image/jpeg");
 
-      const result = await prepareImageForAttachment(original, 10 * 1024 * 1024, edge);
+    const result = await prepareImageForAttachment(original, 10 * 1024 * 1024);
 
-      expect(canvases).toEqual([size]);
-      expect(encodes).toEqual([{ type: "image/jpeg", quality: 0.92 }]);
-      expect(result.ok && result.file.type).toBe("image/jpeg");
-      expect(result.ok && result.imageSize).toEqual(size);
-    },
-  );
+    expect(canvases).toEqual([{ width: 1500, height: 2000 }]);
+    expect(encodes).toEqual([{ type: "image/jpeg", quality: 0.92 }]);
+    expect(result.ok && result.file.type).toBe("image/jpeg");
+    expect(result.ok && result.imageSize).toEqual({ width: 1500, height: 2000 });
+  });
 
   it.each([
-    { label: "a 2000px PNG", header: pngHeader(2000, 1200), type: "image/png", edge: undefined },
+    { label: "a 2000px PNG", header: pngHeader(2000, 1200), type: "image/png" },
     {
       label: "a 3000px GIF",
       header: [0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0xb8, 0x0b, 0x10, 0x04],
       type: "image/gif",
-      edge: undefined,
     },
-    {
-      label: "a 3000px JPEG in a Kin chat",
-      header: jpegHeader(3000, 2250),
-      type: "image/jpeg",
-      edge: KIN_CHAT_PHOTO_MAX_EDGE,
-    },
-  ])("passes $label through without decoding it", async ({ header, type, edge }) => {
+  ])("passes $label through without decoding it", async ({ header, type }) => {
     const { decode } = stubDecoder({ width: 3000, height: 1040 });
     const original = image(header, "image", type);
 
-    const result = await prepareImageForAttachment(original, 10 * 1024 * 1024, edge);
+    const result = await prepareImageForAttachment(original, 10 * 1024 * 1024);
 
     expect(result.ok && result.file).toBe(original);
     expect(result.ok && result.recompressed).toBe(false);
@@ -573,4 +595,68 @@ describe("snapshot coordinates after compression", () => {
       expect(source.accessibility).toMatchObject({ imageSize: { width: 2560, height: 1600 } });
     },
   );
+});
+
+describe("readImageColorSpace", () => {
+  function displayP3IccProfile(): Uint8Array {
+    const primaries = [
+      [0x7258595a, 0.5151, 0.2412, -0.0011],
+      [0x6758595a, 0.292, 0.6922, 0.0419],
+      [0x6258595a, 0.1571, 0.0666, 0.7841],
+    ];
+    const profile = new DataView(new ArrayBuffer(132 + primaries.length * 32));
+    profile.setUint32(128, primaries.length);
+    primaries.forEach(([signature, ...xyz], index) => {
+      const tag = 132 + primaries.length * 12 + index * 20;
+      profile.setUint32(132 + index * 12, signature!);
+      profile.setUint32(136 + index * 12, tag);
+      profile.setUint32(140 + index * 12, 20);
+      profile.setUint32(tag, 0x58595a20);
+      xyz.forEach((value, axis) => profile.setInt32(tag + 8 + axis * 4, Math.round(value * 65536)));
+    });
+    return new Uint8Array(profile.buffer);
+  }
+
+  function jpegIccSegment(sequence: number, count: number, chunk: Uint8Array): number[] {
+    const payload = [
+      ..."ICC_PROFILE\0".split("").map((char) => char.charCodeAt(0)),
+      sequence,
+      count,
+      ...chunk,
+    ];
+    const length = payload.length + 2;
+    return [0xff, 0xe2, length >> 8, length & 0xff, ...payload];
+  }
+
+  const jpeg = (...prefix: number[]) =>
+    new Blob([
+      new Uint8Array([
+        0xff,
+        0xd8,
+        ...prefix,
+        ...jpegIccSegment(1, 1, displayP3IccProfile()),
+        0xff,
+        0xd9,
+      ]),
+    ]);
+
+  it("skips JPEG fill bytes and standalone markers before the ICC profile", async () => {
+    await expect(readImageColorSpace(jpeg())).resolves.toBe("display-p3");
+    await expect(readImageColorSpace(jpeg(0xff))).resolves.toBe("display-p3");
+    await expect(readImageColorSpace(jpeg(0xff, 0x01, 0xff, 0xd0))).resolves.toBe("display-p3");
+  });
+
+  it("assembles JPEG ICC profile chunks by sequence number, not file order", async () => {
+    const profile = displayP3IccProfile();
+    const first = jpegIccSegment(1, 2, profile.subarray(0, 120));
+    const second = jpegIccSegment(2, 2, profile.subarray(120));
+    const jpegFrom = (...segments: number[][]) =>
+      new Blob([new Uint8Array([0xff, 0xd8, ...segments.flat(), 0xff, 0xd9])]);
+
+    await expect(readImageColorSpace(jpegFrom(first, second))).resolves.toBe("display-p3");
+    await expect(readImageColorSpace(jpegFrom(second, first))).resolves.toBe("display-p3");
+    const stray = jpegIccSegment(0, 1, profile.subarray(0, 4));
+    await expect(readImageColorSpace(jpegFrom(stray, second, first))).resolves.toBe("display-p3");
+    await expect(readImageColorSpace(jpegFrom(second))).resolves.toBe("srgb");
+  });
 });

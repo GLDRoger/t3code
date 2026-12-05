@@ -159,9 +159,9 @@ export const fullSessionRefusal = Effect.fn("KinAgentSession.fullSessionRefusal"
     if ((yield* approvalOf(turn))._tag !== "none") return SESSION_REFUSAL.approved;
     if (yield* aborted(turn)) return SESSION_REFUSAL.aborted;
     if ((yield* effectiveAudience(turn)) !== "owner_only") return SESSION_REFUSAL.shared;
-    if (yield* outsideRead(turn)) return SESSION_REFUSAL.outside;
     if (yield* followsOthersAnswer(turn))
       return "Blocked. This turn carries a question answer from outside the owner's own conversation. Ask the owner to start the work in a fresh turn.";
+    if (yield* outsideRead(turn)) return SESSION_REFUSAL.outside;
     return undefined;
   },
   Effect.catchCause((cause) =>
@@ -209,9 +209,10 @@ export const delegatedFromLead = Effect.fn("KinAgentSession.delegatedFromLead")(
   return (yield* delegatedTurn(threadId)).delegated;
 });
 
-/** What a task delegated from a lead may reach on T3's own endpoint: its lead's T3 tools. */
-export const workerMayReach = (name: string) =>
-  leadT3Tools.has(name) || name === McpToolExposure.TOOL_SEARCH;
+export const workerToolScope = (name: string) => {
+  if (codingT3Tools.has(name)) return "engineering";
+  return leadT3Tools.has(name) || name === McpToolExposure.TOOL_SEARCH ? "any" : "none";
+};
 
 /** Social's tools show only in the own thread of the lead whose remit is social media. */
 const onSocialSeat = Effect.fn("KinAgentSession.onSocialSeat")(

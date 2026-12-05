@@ -16,6 +16,7 @@ import { AsyncResult } from "effect/reactivity";
 import { squashAtomCommandFailure, type AtomCommandResult } from "../state/runtime.ts";
 import { kinFailure, kinPersonWords } from "./kinAnswers.ts";
 import { KIN_DEVICE_COPY, type KinDevice } from "./kinDevice.ts";
+import { kinDaysBetween } from "./kinDays.ts";
 import { kinNow } from "./kinNow.ts";
 
 /** The host refuses a rulebook above this, in UTF-8 bytes. */
@@ -89,20 +90,20 @@ export const KIN_RULES_COPY = {
   device: "This device isn't allowed to open standing rules.",
   /** A device paired before the host recorded how, which the host asks to be paired again. */
   pairAgain: (device: KinDevice) =>
-    `This ${device} was paired before Kin recorded how, so it can't open standing rules. ${KIN_DEVICE_COPY.pairAgain}`,
+    `This ${device} was paired before Avalon Flow recorded how, so it can't open standing rules. ${KIN_DEVICE_COPY.pairAgain}`,
   /** Rules that arrived from outside larger than Kin shows: the owner may replace them unseen. */
   replace: {
     title: "These rules are too large to show",
     detail: (over: string, limit: string) =>
-      `The standing rules in your memory repository are ${over} over the ${limit} limit, so Kin can't show them. Your agents can't work until they're replaced. Write shorter rules below to replace them, or shorten them in the repository.`,
+      `The standing rules in your memory repository are ${over} over the ${limit} limit, so Avalon Flow can't show them. Your agents can't work until they're replaced. Write shorter rules below to replace them, or shorten them in the repository.`,
     editor: "Replacement rules",
     action: "Replace rules",
     confirmTitle: "Replace rules you can't see?",
     confirmDetail:
-      "Every current standing rule is replaced with what you wrote, and Kin can't show you the current ones first.",
+      "Every current standing rule is replaced with what you wrote, and Avalon Flow can't show you the current ones first.",
   },
-  disabled: "Kin is turned off on this computer, so standing rules can't be changed.",
-  unavailable: "Kin can't reach your memory repository right now.",
+  disabled: "Avalon Flow is turned off on this computer, so standing rules can't be changed.",
+  unavailable: "Avalon Flow can't reach your memory repository right now.",
   loadFailed: "Couldn't load your standing rules.",
   saveFailed: "Couldn't save your rules. Your text is kept.",
   ownerOnly: "Only owners can open this",
@@ -232,13 +233,10 @@ const kib = (bytes: number) => {
 const clockFormat = kinWhenFormat("time");
 const dayFormat = kinWhenFormat("date");
 const dayYearFormat = kinWhenFormat("dateYear");
-const DAY_MS = 86_400_000;
-const startOfDay = (date: Date) =>
-  new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
 
 /** "today 9:41", "yesterday 18:02", "9 Nov": as Docs says when a doc changed. */
 function changedWhen(at: Date, now: Date): string {
-  const days = Math.round((startOfDay(at) - startOfDay(now)) / DAY_MS);
+  const days = kinDaysBetween(now, at);
   if (days === 0) return `today ${clockFormat.format(at)}`;
   if (days === -1) return `yesterday ${clockFormat.format(at)}`;
   return at.getFullYear() === now.getFullYear() ? dayFormat.format(at) : dayYearFormat.format(at);

@@ -11,8 +11,6 @@ import {
   type KinPersonId,
   type KinReaction,
 } from "@t3tools/contracts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -24,6 +22,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
+import { shortHash } from "../shortHash.ts";
 import { forkParked } from "../../serverActivation.ts";
 import { KinChatHub, type KinChatHubEvent } from "../chat/KinChatHub.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
@@ -61,9 +60,7 @@ export const wakeEvent = (
   const prefix = message.kind === "widget_action" ? "widget-action" : "chat-message";
   const dedupeKey = `${prefix}:${message.messageId}:${agentId}`;
   // The memory writer accepts only [a-zA-Z0-9_-] in event ids, so hash the readable key.
-  const eventId = KinEventId.make(
-    `${prefix}-${NodeCrypto.createHash("sha256").update(dedupeKey).digest("hex").slice(0, 32)}`,
-  );
+  const eventId = KinEventId.make(`${prefix}-${shortHash(dedupeKey, 32)}`);
   const base = {
     orgId: message.orgId,
     eventId,
@@ -160,10 +157,7 @@ const make = Effect.gen(function* () {
       ORDER BY seq DESC LIMIT 1`;
     if (said !== undefined && now - Date.parse(said.at) < HOUR_MS) return false;
     const messageId = KinMessageId.make(
-      `${LIMIT_ID}${NodeCrypto.createHash("sha256")
-        .update(`${personId}:${message.chatId}:${used.oldestAt}:${now}`)
-        .digest("hex")
-        .slice(0, 32)}`,
+      `${LIMIT_ID}${shortHash(`${personId}:${message.chatId}:${used.oldestAt}:${now}`, 32)}`,
     );
     if (Option.isSome(yield* repo.getMessage({ orgId: message.orgId, messageId }))) return false;
     const notice = yield* repo.insertMessage({
@@ -477,9 +471,7 @@ const make = Effect.gen(function* () {
         .enqueue({
           _tag: "chat.reaction",
           orgId: reaction.orgId,
-          eventId: KinEventId.make(
-            `chat-reaction-${NodeCrypto.createHash("sha256").update(key).digest("hex").slice(0, 32)}`,
-          ),
+          eventId: KinEventId.make(`chat-reaction-${shortHash(key, 32)}`),
           agentId,
           receivedAt: DateTime.makeUnsafe(reaction.removedAt ?? reaction.createdAt),
           dedupeKey: key,
@@ -627,9 +619,7 @@ export const unconfiguredLayer = Layer.effectDiscard(
             AND m.principal_kind = 'agent' AND m.left_at IS NULL
           ORDER BY a.created_at, a.agent_id LIMIT 1`;
         if (lead === undefined) return;
-        const messageId = KinMessageId.make(
-          `kin-no-memory-${NodeCrypto.createHash("sha256").update(message.chatId).digest("hex").slice(0, 32)}`,
-        );
+        const messageId = KinMessageId.make(`kin-no-memory-${shortHash(message.chatId, 32)}`);
         if (Option.isSome(yield* repo.getMessage({ orgId: message.orgId, messageId }))) return;
         const notice = yield* repo.insertMessage({
           orgId: message.orgId,

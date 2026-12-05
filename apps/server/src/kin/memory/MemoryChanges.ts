@@ -44,6 +44,7 @@ import type * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
+import { cutText, oneLine } from "../text.ts";
 import type { AuthenticatedSession } from "../../auth/EnvironmentAuth.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
@@ -198,24 +199,22 @@ const decodeCard = Schema.decodeUnknownEffect(KinMemoryChangeCard);
 const encodeCard = Schema.encodeEffect(KinMemoryChangeCard);
 const refused = (reason: KinChatError["reason"], message: string) =>
   new KinChatError({ reason, message });
-const notFound = refused("not_found", "Kin record not found.");
+const notFound = refused("not_found", "Avalon Flow record not found.");
 const notAllowed = refused("not_allowed", "Only the agent's owner can undo its memory changes.");
 const rulesNotAllowed = refused(
   "not_allowed",
   "Only the owner or a co-owner can see or change standing rules.",
 );
 const ownerOnly = refused("not_allowed", "Only the owner can see or change this.");
-const unavailable = refused("unavailable", "Kin memory is unavailable. Try again.");
+const unavailable = refused("unavailable", "Avalon Flow memory is unavailable. Try again.");
 const stale = refused("conflict", "This changed again since, so it wasn't undone.");
 const changed = refused("conflict", "This item changed since it was listed. Look at it again.");
 const isKinChatError = Schema.is(KinChatError);
 const PREVIEW_MAX = 200;
 type Provenance = NonNullable<KinMemoryListItem["provenance"]>;
 /** The item's own one-line account, else the start of what it says. */
-const previewOf = ({ head, body }: MemoryItem) => {
-  const text = (head.what ?? body).replace(/\s+/g, " ").trim();
-  return text.length > PREVIEW_MAX ? `${text.slice(0, PREVIEW_MAX - 1).trimEnd()}…` : text;
-};
+const previewOf = ({ head, body }: MemoryItem) =>
+  cutText(oneLine(head.what ?? body), PREVIEW_MAX, { trimEnd: true });
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -317,12 +316,12 @@ const make = Effect.gen(function* () {
         if (session.scopes.includes(AuthKinChatScope))
           return yield* new KinMemoryRulesPairAgain({
             message:
-              "This device was linked before Kin recorded how devices join, so it can't open standing rules. Link it again with a new link. The owner can send you one.",
+              "This device was linked before Avalon Flow recorded how devices join, so it can't open standing rules. Link it again with a new link. The owner can send you one.",
           });
         return yield* person?.via === "migration"
           ? new KinMemoryRulesPairAgain({
               message:
-                "This device was signed in before Kin recorded how devices were paired; pair it again to see or change standing rules.",
+                "This device was signed in before Avalon Flow recorded how devices were paired; pair it again to see or change standing rules.",
             })
           : rulesNotAllowed;
       }
@@ -693,16 +692,13 @@ const make = Effect.gen(function* () {
           const text = `${item.head.title}\n${item.head.what ?? ""}\n${item.body}`;
           const lower = text.toLowerCase();
           if (!words.every((word) => lower.includes(word))) return [];
-          const body = (item.head.what ?? item.body).replace(/\s+/g, " ").trim();
+          const body = oneLine(item.head.what ?? item.body);
           const recordedAt = Date.parse(item.head.recorded_at);
           return [
             {
               itemId: item.head.id,
               title: item.head.title,
-              snippet:
-                body.length > SEARCH_SNIPPET
-                  ? `${body.slice(0, SEARCH_SNIPPET - 1).trimEnd()}…`
-                  : body,
+              snippet: cutText(body, SEARCH_SNIPPET, { trimEnd: true }),
               sensitive: item.head.sensitive !== false,
               recordedAt: Number.isFinite(recordedAt) ? recordedAt : 0,
               saidBy: item.head.said_by,

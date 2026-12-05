@@ -1,7 +1,9 @@
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import { kinChatListRows } from "@t3tools/client-runtime/kin/kinChatListRows";
 import { selectKinInboxView } from "@t3tools/client-runtime/kin/kinInboxModel";
 import {
   KIN_MESSAGE_ALERTS,
+  kinAlertNoticeShows,
   kinAlertSettingsNotice,
   kinArrivalNotices,
   kinArrivalText,
@@ -18,7 +20,10 @@ import { kinDirectory } from "@t3tools/client-runtime/kin/kinScreenState";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
-import { useMessages } from "gt-react";
+import * as Schema from "effect/Schema";
+import { Atom } from "effect/reactivity";
+import { msg, useMessages } from "gt-react";
+import { XIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { SettingsScopeProvider } from "../components/settings/SettingsScopeContext";
@@ -29,6 +34,7 @@ import {
 } from "../components/settings/useScopedSettings";
 import { Button } from "../components/ui/button";
 import { toastManager } from "../components/ui/toast";
+import { useLocalStorage } from "../hooks/useLocalStorage";
 import { useClientSettings } from "../hooks/useSettings";
 import {
   hasDesktopNotifications,
@@ -38,6 +44,7 @@ import {
   unlockNotificationAudio,
 } from "../threadNotifications";
 import { hasDesktopWindowChrome } from "./kinDesktopWindow";
+import { focusAfterPageLine, KinPageLine } from "./KinPageLine";
 import { KIN_PLACE_PATH, kinRecordPlace } from "./kinPlaces";
 import { KinSettingsChoice } from "./settings/KinSettingsControls";
 import {
@@ -52,9 +59,7 @@ import type { KinSettingsTarget } from "./settings/kinSettingsTarget";
 import { closeSettledKinAlerts, keepKinAlert, kinAlertTag } from "./kinSystemAlerts";
 import { useKinInbox } from "./useKinHost";
 
-const NOTIFICATION_PERMISSION_ASKED_KEY = "t3code:kin:notification-permission-asked:v1";
 const permissionListeners = new Set<() => void>();
-let askedNotificationPermissionInSession = false;
 
 function readNotificationPermission(): KinAlertPermission {
   if (
@@ -70,26 +75,7 @@ function notifyPermissionChange() {
   for (const listener of permissionListeners) listener();
 }
 
-function hasAskedNotificationPermission(): boolean {
-  if (askedNotificationPermissionInSession) return true;
-  try {
-    return window.localStorage.getItem(NOTIFICATION_PERMISSION_ASKED_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function markNotificationPermissionAsked(): void {
-  askedNotificationPermissionInSession = true;
-  try {
-    window.localStorage.setItem(NOTIFICATION_PERMISSION_ASKED_KEY, "1");
-  } catch {
-    // Storage can be blocked; the session flag still prevents repeated prompts.
-  }
-}
-
 async function requestKinNotificationPermission() {
-  markNotificationPermissionAsked();
   const result = await settlePromise(() => Notification.requestPermission());
   notifyPermissionChange();
   return result;
@@ -230,6 +216,85 @@ function MessageAlerts() {
   );
 }
 
+const KIN_ALERT_NOTICE = {
+  line: msg("Get a banner when a message arrives while this tab is in the background."),
+  allow: msg("Allow alerts"),
+  dismiss: msg("Dismiss"),
+};
+
+// Not the retired `notification-permission-asked` key: that meant "the browser was asked".
+const ALERT_NOTICE_DISMISSED_KEY = "t3code:kin:alert-notice-dismissed";
+
+/** A message came in this session where the person wasn't looking; the notice waits for one. */
+const kinMessageHeardAtom = Atom.make(false).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("kin:message-heard"),
+);
+
+/**
+ * Once, on the web: asks the browser for banners with Settings' own Allow alerts request, while
+ * the alert setting wants them and the browser hasn't been asked. Settings stays the way back.
+ */
+export function KinAlertNotice() {
+  const m = useMessages();
+  const mode = useClientSettings((settings) => settings.notificationMode);
+  const permission = useNotificationPermission();
+  const heardMessage = useAtomValue(kinMessageHeardAtom);
+  const [dismissed, setDismissed] = useLocalStorage(
+    ALERT_NOTICE_DISMISSED_KEY,
+    false,
+    Schema.Boolean,
+  );
+  const [asking, setAsking] = useState(false);
+  if (
+    !kinAlertNoticeShows({
+      mode,
+      permission,
+      desktop: hasDesktopWindowChrome,
+      heardMessage,
+      dismissed,
+    })
+  )
+    return null;
+  const allow = async (pressed: HTMLElement) => {
+    const keyboard = pressed.matches(":focus-visible");
+    if (hasNotificationSound(mode)) unlockNotificationAudio();
+    setAsking(true);
+    await requestKinNotificationPermission();
+    setAsking(false);
+    // Only a choice hides the line; a prompt closed without one leaves it, and focus, in place.
+    if (keyboard && readNotificationPermission() !== "default") focusAfterPageLine(pressed);
+  };
+  const dismiss = (pressed: HTMLElement) => {
+    setDismissed(true);
+    if (pressed.matches(":focus-visible")) focusAfterPageLine(pressed);
+  };
+  return (
+    <KinPageLine>
+      {m(KIN_ALERT_NOTICE.line)}{" "}
+      {/* One box, so the × centres on Allow alerts instead of sitting on the text baseline. */}
+      <span className="inline-flex items-center gap-1">
+        <Button
+          size="xs"
+          variant="link"
+          disabled={asking}
+          onClick={(event) => void allow(event.currentTarget)}
+        >
+          {m(KIN_ALERT_NOTICE.allow)}
+        </Button>
+        <Button
+          size="icon-micro"
+          variant="ghost"
+          aria-label={m(KIN_ALERT_NOTICE.dismiss)}
+          onClick={(event) => dismiss(event.currentTarget)}
+        >
+          <XIcon aria-hidden />
+        </Button>
+      </span>
+    </KinPageLine>
+  );
+}
+
 export const lookingAtKin = () => document.visibilityState === "visible" && document.hasFocus();
 
 /** Where a notice opens, as the phone's tap on the same push does: the entry, the card, the chat. */
@@ -259,6 +324,7 @@ export function KinMessageAlerts() {
   const navigate = useNavigate();
   const onScreenChatId = useParams({ strict: false }).chatId ?? null;
   const seen = useRef<KinUnreadSeen | null>(null);
+  const setHeard = useAtomSet(kinMessageHeardAtom);
   const environmentId = state._tag === "ready" ? state.environmentId : null;
   const rows =
     state._tag === "ready"
@@ -275,30 +341,6 @@ export function KinMessageAlerts() {
       document.removeEventListener("keydown", unlockNotificationAudio);
     };
   }, [mode]);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- asks the browser for notification permission once on the first interaction after signing into Kin
-  useEffect(() => {
-    if (environmentId === null || !hasDesktopNotifications(mode)) return;
-    if (
-      typeof Notification === "undefined" ||
-      !window.isSecureContext ||
-      Notification.permission !== "default" ||
-      hasAskedNotificationPermission()
-    ) {
-      return;
-    }
-    const askOnce = () => {
-      document.removeEventListener("pointerdown", askOnce);
-      document.removeEventListener("keydown", askOnce);
-      if (Notification.permission !== "default" || hasAskedNotificationPermission()) return;
-      void requestKinNotificationPermission();
-    };
-    document.addEventListener("pointerdown", askOnce);
-    document.addEventListener("keydown", askOnce);
-    return () => {
-      document.removeEventListener("pointerdown", askOnce);
-      document.removeEventListener("keydown", askOnce);
-    };
-  }, [environmentId, mode]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- raises the system's notification and sound, outside React, for a message that just arrived
   useEffect(() => {
     if (rows === null || environmentId === null) return;
@@ -310,6 +352,7 @@ export function KinMessageAlerts() {
       looking: lookingAtKin(),
       onScreenChatId,
     });
+    if (system.length > 0 || inApp.length > 0) setHeard(true);
     const open = (row: (typeof arrivals)[number]) =>
       void openDestination(
         navigate,
@@ -351,6 +394,6 @@ export function KinMessageAlerts() {
       };
     }
     // Runs again on every inbox change; `seen` makes a repeat look at the same counts a no-op.
-  }, [rows, mode, environmentId, navigate, onScreenChatId]);
+  }, [rows, mode, environmentId, navigate, onScreenChatId, setHeard]);
   return null;
 }

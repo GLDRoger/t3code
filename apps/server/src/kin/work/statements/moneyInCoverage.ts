@@ -1,19 +1,15 @@
 import type { KinOrgId } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { DAY_MS } from "../../durations.ts";
 import { dayIn } from "../money.ts";
 import { endOfDay, startOfDay } from "../recordRows.ts";
 import { confirmedCoverage, shortDay, type BankCoverage } from "./bankKnown.ts";
 import { last4 } from "./bankList.ts";
 import { companyAlertMailbox, list, liveHeldMail } from "./bankSenderRows.ts";
+import { daysBetween } from "../../dayText.ts";
 
-const epoch = (day: string) => Date.parse(`${day}T00:00:00Z`);
-export const checkDay = (day: string, offset: number) =>
-  DateTime.formatIsoDate(DateTime.makeUnsafe(epoch(day) + offset * DAY_MS));
-export const dayGap = (from: string, to: string) => (epoch(to) - epoch(from)) / DAY_MS;
+export { addDays as checkDay, daysBetween as dayGap } from "../../dayText.ts";
 export const niceRange = (from: string, through: string) =>
   `${shortDay(from)} to ${shortDay(through)}`;
 
@@ -36,7 +32,7 @@ const mergeSpans = (spans: ReadonlyArray<BankCoverage>) => {
     (a, b) => a.from.localeCompare(b.from) || a.through.localeCompare(b.through),
   )) {
     const previous = runs.at(-1);
-    if (previous === undefined || dayGap(previous.through, span.from) > 1) runs.push(span);
+    if (previous === undefined || daysBetween(previous.through, span.from) > 1) runs.push(span);
     else if (span.through > previous.through)
       runs[runs.length - 1] = { ...previous, through: span.through };
   }
@@ -172,7 +168,7 @@ export const coverageOf = Effect.fn("KinMoneyInCheck.coverage")(function* (
     );
     if (approvedOn > input.from && !replayedEarlier)
       covered.push(
-        `Kin reads ${bank}'s alerts only from ${shortDay(approvedOn)}, when they were approved; earlier days are not checked.`,
+        `Avalon Flow reads ${bank}'s alerts only from ${shortDay(approvedOn)}, when they were approved; earlier days are not checked.`,
       );
   }
   for (const [bank, one] of unread)
@@ -190,7 +186,7 @@ export const coverageOf = Effect.fn("KinMoneyInCheck.coverage")(function* (
     ORDER BY first, last`;
   for (const gap of gaps)
     covered.push(
-      `Kin couldn't read the company mailbox ${onRange(gap.first, gap.last, zone)}; alerts sent then haven't been looked at.`,
+      `Avalon Flow couldn't read the company mailbox ${onRange(gap.first, gap.last, zone)}; alerts sent then haven't been looked at.`,
     );
 
   const candidates = new Map(
@@ -205,7 +201,7 @@ export const coverageOf = Effect.fn("KinMoneyInCheck.coverage")(function* (
     if (bank === undefined) continue;
     const count = rows.reduce((acc, row) => acc + row.count, 0);
     covered.push(
-      `Kin is holding ${count} mail${count === 1 ? "" : "s"} from ${address} until you say whether it is ${bank}'s alert address.`,
+      `Avalon Flow is holding ${count} mail${count === 1 ? "" : "s"} from ${address} until you say whether it is ${bank}'s alert address.`,
     );
   }
   return { seen, covered, statements: relevantStatements };

@@ -19,21 +19,25 @@ import * as Stream from "effect/Stream";
 
 import type { McpThreadInvocationScope } from "../../mcp/McpInvocationContext.ts";
 import type {
-  ClaudeAgentSdkQueryOpenInput,
   ClaudeAgentSdkQueryOptions,
   ClaudeAgentSdkQuerySession,
 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { KinServer } from "../KinServer.ts";
+import { OWNER_FORK_THREAD_PREFIX } from "../lead/sessionAudience.ts";
 import { instructionVersion } from "../lead/instructions.ts";
 import { sdkCostOf, totalsOf, type SessionUsage } from "./sessionUsage.ts";
+import { sha256Hex as hash } from "../shortHash.ts";
 import { storedRoster } from "./sessionRoster.ts";
 import { recordUse, type CachePart, type CacheUsage } from "./cacheParts.ts";
 
 export const CACHE_LIFETIME_MS = 60 * 60_000;
-const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 const hashJson = (value: unknown) => hash(JSON.stringify(value));
 
-export type LeadingBlock = NonNullable<ClaudeAgentSdkQueryOpenInput["leadingCacheBlock"]>;
+export interface LeadingBlock {
+  readonly type: "text";
+  readonly text: string;
+  readonly cache_control: { readonly type: "ephemeral"; readonly ttl?: "5m" | "1h" };
+}
 
 interface ObservedList {
   readonly scope: McpThreadInvocationScope;
@@ -49,7 +53,7 @@ type SessionTotals = SessionUsage & { readonly sessionId: string };
 
 interface Prepared {
   readonly options: ClaudeAgentSdkQueryOptions;
-  readonly block: LeadingBlock;
+  readonly block: LeadingBlock | undefined;
   readonly seat: CachePart["seat"];
   readonly threadId: ThreadId;
   readonly authHash: string;
@@ -105,6 +109,14 @@ const make = () => {
   const prepared = new Map<ThreadId, Prepared>();
   const lists = new Map<ThreadId, ObservedList & { authHash: string; expiresAt: number }>();
   const sessions = new Map<string, WarmSession>();
+  // A copy's own launch, kept from its turn's record until its request counts on the parent part.
+  const copies = new Map<
+    ThreadId,
+    Omit<WarmSession, "part" | "modelsJson" | "totals" | keyof ObservedList> & {
+      /** A throwaway launched fresh wrote its own opening, under the tool list it listed. */
+      readonly own: { readonly part: CachePart; readonly sha: string } | undefined;
+    }
+  >();
   const leases = new Map<string, Lease>();
 
   const prune = (now: number) => {
@@ -114,6 +126,7 @@ const make = () => {
     expire(prepared);
     expire(lists);
     expire(sessions);
+    expire(copies);
   };
 
   return {
@@ -145,17 +158,18 @@ const make = () => {
         return query;
       const now = yield* Clock.currentTimeMillis;
       prune(now);
+      const disposable = input.threadId.startsWith(OWNER_FORK_THREAD_PREFIX);
       const entry: Prepared = {
         ...input,
         options: { ...input.options, mcpServers: { "t3-code": { ...server, headers: {} } } },
         authHash: hash(auth),
         configHash: configHash(settings),
         model: input.options.model,
-        replayable: true,
+        replayable: !disposable,
         expiresAt: now + CACHE_LIFETIME_MS,
-        observed: undefined,
+        observed: disposable ? prepared.get(input.threadId)?.observed : undefined,
         offeredAt: undefined,
-        fresh: input.options.resume === undefined,
+        fresh: input.options.resume === undefined || disposable,
       };
       prepared.set(input.threadId, entry);
       const invalidate = Effect.sync(() => {
@@ -181,9 +195,10 @@ const make = () => {
           Clock.currentTimeMillis.pipe(
             Effect.tap((at) =>
               Effect.sync(() => {
+                if (disposable && entry.offeredAt !== undefined) return;
                 entry.offeredAt = at;
                 entry.expiresAt = at + CACHE_LIFETIME_MS;
-                entry.observed = undefined;
+                if (!disposable) entry.observed = undefined;
                 prepared.set(input.threadId, entry);
               }),
             ),
@@ -231,10 +246,50 @@ const make = () => {
       readonly lastRequestAt: number | null;
     }) {
       const entry = prepared.get(row.threadId);
+      const partOf = (launch: Prepared, block: LeadingBlock, sha: string) =>
+        ({
+          orgId: row.orgId,
+          agentId: row.agentId,
+          seat: launch.seat,
+          model: launch.model,
+          fingerprint: hashJson([
+            row.orgId,
+            row.agentId,
+            launch.seat,
+            sha,
+            instructionVersion,
+            launch.model,
+            "leadingBlock",
+            block,
+          ]),
+        }) satisfies CachePart;
+      if (row.threadId.startsWith(OWNER_FORK_THREAD_PREFIX)) {
+        const roster = lists.get(row.threadId);
+        // The copy opened with its parent's opening: its launch can stand in for the parent's.
+        if (
+          row.lastRequestAt !== null &&
+          entry?.block !== undefined &&
+          roster !== undefined &&
+          roster.authHash === entry.authHash
+        )
+          copies.set(row.threadId, {
+            own:
+              entry.options.resume === undefined
+                ? { part: partOf(entry, entry.block, roster.sha), sha: roster.sha }
+                : undefined,
+            options: entry.options,
+            block: entry.block,
+            configHash: entry.configHash,
+            expiresAt: row.lastRequestAt + CACHE_LIFETIME_MS,
+          });
+        prepared.delete(row.threadId);
+        lists.delete(row.threadId);
+        return entry?.observed?.usage?.read;
+      }
       const roster = lists.get(row.threadId);
       if (
         row.lastRequestAt === null ||
-        entry === undefined ||
+        entry?.block === undefined ||
         entry.observed === undefined ||
         roster?.authHash !== entry.authHash
       )
@@ -246,22 +301,7 @@ const make = () => {
       const [lead] = yield* sql<{ modelsJson: string }>`SELECT models_json AS "modelsJson"
         FROM kin_leads WHERE org_id = ${row.orgId} AND agent_id = ${row.agentId}`;
       if (lead === undefined) return;
-      const part = {
-        orgId: row.orgId,
-        agentId: row.agentId,
-        seat: entry.seat,
-        model: entry.model,
-        fingerprint: hashJson([
-          row.orgId,
-          row.agentId,
-          entry.seat,
-          roster.sha,
-          instructionVersion,
-          entry.model,
-          "leadingBlock",
-          entry.block,
-        ]),
-      } satisfies CachePart;
+      const part = partOf(entry, entry.block, roster.sha);
       yield* recordUse(part, {
         wakeupId: row.wakeupId,
         startedAt: observation.startedAt,
@@ -300,6 +340,50 @@ const make = () => {
       if (sessions.get(key) === session)
         sessions.set(key, { ...session, expiresAt: at + CACHE_LIFETIME_MS });
     },
+    /**
+     * An answered copy read this part's opening, as the same wake on the parent would today. With
+     * no template, its launch stands in under the parent's saved roster: the copy's thread ends
+     * with its wake, so keep-warm could never lease it. A throwaway launched fresh wrote its own
+     * opening instead: that part is kept warm, under the parent's scope and its own tool list.
+     */
+    recordCopy: Effect.fn("KinCacheSessions.recordCopy")(function* (
+      part: CachePart,
+      turn: {
+        readonly wakeupId: KinWakeupId;
+        readonly startedAt: number;
+        readonly lastRequestAt: number;
+      },
+      copyThread: ThreadId,
+      parent: ObservedList | undefined,
+    ) {
+      const launch = copies.get(copyThread);
+      copies.delete(copyThread);
+      const own = parent === undefined ? undefined : launch?.own;
+      const read = own?.part ?? part;
+      yield* recordUse(read, turn);
+      const key = slot(read);
+      const current = sessions.get(key);
+      const expiresAt = turn.lastRequestAt + CACHE_LIFETIME_MS;
+      if (current?.part.fingerprint === read.fingerprint) {
+        sessions.set(key, { ...current, expiresAt: Math.max(current.expiresAt, expiresAt) });
+        return;
+      }
+      if (launch === undefined || parent === undefined) return;
+      const sql = yield* SqlClient.SqlClient;
+      const [lead] = yield* sql<{ modelsJson: string }>`SELECT models_json AS "modelsJson"
+        FROM kin_leads WHERE org_id = ${part.orgId} AND agent_id = ${part.agentId}`;
+      if (lead !== undefined)
+        sessions.set(key, {
+          options: launch.options,
+          block: launch.block,
+          configHash: launch.configHash,
+          scope: parent.scope,
+          sha: own?.sha ?? parent.sha,
+          part: read,
+          modelsJson: lead.modelsJson,
+          expiresAt,
+        });
+    }),
     lease: (session: ObservedList) =>
       Effect.acquireRelease(
         Effect.sync(() => {
@@ -337,6 +421,28 @@ export const cacheSessionsOf = (kin: KinServer["Service"] | undefined) =>
     ),
   );
 
+/**
+ * A copy's request that went out opened with its parent chat's opening, as the same wake on the
+ * parent would today: it counts on the parent's part and keeps that part's template warm as long.
+ */
+export const recordCopyRequest = Effect.fn("KinSessionUpkeep.recordCopyRequest")(function* (
+  part: CachePart,
+  turn: {
+    readonly wakeupId: KinWakeupId;
+    readonly startedAt: number;
+    readonly lastRequestAt: number;
+    /** The copy's first measured read; none means no frame came back, so it read nothing. */
+    readonly read: number | undefined;
+  },
+  copyThread: ThreadId,
+  parent: ObservedList | undefined,
+) {
+  if (turn.read === undefined) return;
+  const service = Option.getOrUndefined(yield* Effect.serviceOption(KinCacheSessions));
+  if (service === undefined) yield* recordUse(part, turn);
+  else yield* service.recordCopy(part, turn, copyThread, parent);
+});
+
 export const recordTurn = Effect.fn("KinSessionUpkeep.recordTurn")(
   function* (
     row: { readonly orgId: KinOrgId; readonly agentId: KinAgentId; readonly wakeupId: KinWakeupId },
@@ -344,7 +450,9 @@ export const recordTurn = Effect.fn("KinSessionUpkeep.recordTurn")(
     lastRequestAt: number | null,
   ) {
     const service = Option.getOrUndefined(yield* Effect.serviceOption(KinCacheSessions));
-    if (service !== undefined) yield* service.recordTurn({ ...row, threadId, lastRequestAt });
+    return yield* service?.recordTurn({ ...row, threadId, lastRequestAt }) ?? Effect.undefined;
   },
-  Effect.catch(() => Effect.logWarning("Kin could not record cache-part use")),
+  Effect.catch(() =>
+    Effect.logWarning("Kin could not record cache-part use").pipe(Effect.as(undefined)),
+  ),
 );

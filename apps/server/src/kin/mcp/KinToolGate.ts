@@ -1,4 +1,5 @@
-import { LEAD_T3_TOOLS } from "../lead/t3Tools.ts";
+import { capText } from "../text.ts";
+import { isEngineeringDomain, LEAD_T3_TOOLS } from "../lead/t3Tools.ts";
 import { BILL_TO_FIELDS } from "../work/billTo.ts";
 import { KIN_OWNER_LEVEL, viewerOfPeople } from "../work/teamView.ts";
 import * as Context from "effect/Context";
@@ -10,7 +11,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { OrchestratorMcpTarget } from "@t3tools/contracts";
 
-import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
+import { TOOL_CALL, TOOL_SEARCH } from "../../mcp/McpToolExposure.ts";
 import * as McpToolPolicy from "./toolPolicy.ts";
 import { McpInvocationContext, type McpThreadCaller } from "../../mcp/McpInvocationContext.ts";
 import { KinServer, type Services } from "../KinServer.ts";
@@ -38,7 +39,7 @@ import { BILLS_REFUSAL, billToolAllowed } from "../lead/billsOnly.ts";
 import { APPROVED_REFUSAL, approvedRefusal, approvedToolAllowed } from "../lead/approvedDraft.ts";
 import { TURN_EVENT_TOOLS, TURN_ONLY_EVENT_TOOLS } from "../lead/eventIds.ts";
 import { KinBudget } from "../lead/KinBudget.ts";
-import { delegatedTurn, workerMayReach } from "../lead/AgentSession.ts";
+import { delegatedTurn, workerToolScope } from "../lead/AgentSession.ts";
 import { helperModelRefusal, isDevServer, kinHelperProviders } from "../lead/leadModels.ts";
 import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
@@ -67,7 +68,7 @@ export const WORKER_REFUSAL = "That tool isn't part of this work.";
 
 /** What a lead, or a task it delegated, reads when a call names another machine. */
 export const REMOTE_REFUSAL =
-  "Kin's work stays on this server, so this call can't go to another machine; leave out environmentId to delegate or do it here.";
+  "Avalon Flow's work stays on this server, so this call can't go to another machine; leave out environmentId to delegate or do it here.";
 
 /** Whether a call names another machine: its `environmentId`, or `delegate_task`'s `target.environmentId`. */
 const namesOtherMachine = Effect.fnUntraced(function* (args: unknown) {
@@ -83,7 +84,7 @@ const namesOtherMachine = Effect.fnUntraced(function* (args: unknown) {
 
 /** What a Kin agent reads when the check itself failed. */
 const HELPER_MODEL_UNCHECKED =
-  "Kin can't check this task's model right now, so it didn't start it. Leave target.model and target.providerInstanceId out to run it on your own model.";
+  "Avalon Flow can't check this task's model right now, so it didn't start it. Leave target.model and target.providerInstanceId out to run it on your own model.";
 
 const decodeTarget = Schema.decodeUnknownOption(
   Schema.Union([OrchestratorMcpTarget, Schema.fromJsonString(OrchestratorMcpTarget)]),
@@ -339,7 +340,7 @@ const sectionRefusal = (
   const row: unknown = args.records[index];
   const named =
     Predicate.hasProperty(row, "title") && typeof row.title === "string"
-      ? ` (${JSON.stringify(row.title.slice(0, 60))})`
+      ? ` (${JSON.stringify(capText(row.title, 60))})`
       : "";
   return `Row ${index + 1}${named}: ${message} Nothing was saved.`;
 };
@@ -382,7 +383,7 @@ const sectionAdmitted = McpToolPolicy.toolCallRefusal(
     if (tool !== null) sections.add(tool);
     if (template !== null) sections.add(template);
     if (sections.size === 0 && references.size === 0) return Effect.undefined;
-    const unavailable = "Kin couldn't check this company's sections. Nothing was done.";
+    const unavailable = "Avalon Flow couldn't check this company's sections. Nothing was done.";
     return inRunningTurn(
       "KinToolGate.section",
       (turn) =>
@@ -440,7 +441,8 @@ const privateGate = Effect.fn("KinToolGate.private")(
     ),
   ),
 );
-const PRIVATE_FAILED = "Kin couldn't check this turn's mailbox privacy, so nothing was done.";
+const PRIVATE_FAILED =
+  "Avalon Flow couldn't check this turn's mailbox privacy, so nothing was done.";
 const privateAdmitted: Check = (turn, tool, args) =>
   privateRefusal(turn, tool, args).pipe(
     Effect.map((refused) => refused === undefined),
@@ -466,37 +468,67 @@ const kinChecks = [
  */
 export const workerPolicy = (services: Context.Context<Services>, host: HelperModelHost) => {
   const sql = Context.get(services, SqlClient.SqlClient);
-  // Per token: a thread's lineage is written before its session's token is issued.
-  const known = new WeakMap<object, boolean>();
+  // The HTTP scope is fresh per request. Only discovery reuses this answer.
+  const rosters = new WeakMap<object, "ordinary" | "engineering" | "helper">();
   const lineage = (thread: McpThreadCaller | undefined) =>
     thread === undefined
       ? Effect.succeed({ lineage: "ordinary", delegated: false, turn: undefined } as const)
       : delegatedTurn(thread.threadId).pipe(Effect.provideService(SqlClient.SqlClient, sql));
   const caller = Effect.map(Effect.serviceOption(McpInvocationContext), Option.getOrUndefined);
-  const isWorker = Effect.gen(function* () {
+  const asking = Effect.flatMap(caller, (scope) => lineage(scope?.thread));
+  const engineering = Effect.fn("KinToolGate.workerEngineeringSeat")(
+    function* (turn: Parameters<Check>[0] | undefined) {
+      if (turn === undefined) return false;
+      const [lead] = yield* sql<{ domain: string }>`SELECT l.domain FROM kin_leads l
+      JOIN kin_agents a ON a.org_id = l.org_id AND a.agent_id = l.agent_id AND a.retired_at IS NULL
+      WHERE l.org_id = ${turn.orgId} AND l.agent_id = ${turn.agentId}`;
+      return lead !== undefined && isEngineeringDomain(lead.domain);
+    },
+    Effect.orElseSucceed(() => false),
+  );
+  const roster = Effect.gen(function* () {
     const scope = yield* caller;
-    const cached = scope === undefined ? undefined : known.get(scope);
+    const cached = scope === undefined ? undefined : rosters.get(scope);
     if (cached !== undefined) return cached;
-    const found = yield* lineage(scope?.thread);
-    // A lookup that failed may succeed next time.
-    if (scope !== undefined && found.lineage !== "unresolved") known.set(scope, found.delegated);
-    return found.delegated;
+    const { delegated, turn } = yield* lineage(scope?.thread);
+    const seat = !delegated ? "ordinary" : (yield* engineering(turn)) ? "engineering" : "helper";
+    if (scope !== undefined) rosters.set(scope, seat);
+    return seat;
   });
   return {
-    visible: (name: string) =>
-      workerMayReach(name) ? Effect.succeed(true) : Effect.map(isWorker, (worker) => !worker),
+    visible: (name: string) => {
+      const reach = workerToolScope(name);
+      if (name === TOOL_CALL || reach === "any") return Effect.succeed(true);
+      return Effect.map(roster, (seat) => seat === "ordinary" || seat === reach);
+    },
     offered: (
       settings: Parameters<typeof kinHelperProviders>[0],
       providers: Parameters<typeof kinHelperProviders>[1],
     ) =>
-      Effect.map(isWorker, (worker) =>
-        worker ? kinHelperProviders(settings, providers) : providers,
+      Effect.map(asking, ({ delegated }) =>
+        delegated ? kinHelperProviders(settings, providers) : providers,
       ),
     refusal: Effect.fn("KinToolGate.workerRefusal")(
-      function* (tool: string, args: unknown) {
-        const { delegated, turn } = yield* lineage((yield* caller)?.thread);
+      function* (name: string, input: unknown) {
+        const { delegated, turn } = yield* asking;
         if (!delegated) return undefined;
-        if (!workerMayReach(tool)) return WORKER_REFUSAL;
+        let tool = name;
+        let args = input;
+        if (name === TOOL_CALL) {
+          if (!Predicate.isReadonlyObject(input) || typeof input.name !== "string")
+            return WORKER_REFUSAL;
+          tool = input.name.trim();
+          args = input.arguments;
+          if (
+            tool === TOOL_CALL ||
+            tool === TOOL_SEARCH ||
+            (args !== undefined && !Predicate.isReadonlyObject(args))
+          )
+            return WORKER_REFUSAL;
+          args ??= {};
+        }
+        const reach = workerToolScope(tool);
+        if (reach === "none") return WORKER_REFUSAL;
         if (yield* namesOtherMachine(args)) return REMOTE_REFUSAL;
         if (turn === undefined) return SHARED_REFUSAL;
         const triage = yield* triageRefusal(turn, tool).pipe(Effect.provideContext(services));
@@ -504,6 +536,7 @@ export const workerPolicy = (services: Context.Context<Services>, host: HelperMo
         for (const [check, refusal] of kinChecks)
           if (!(yield* check(turn, tool, args).pipe(Effect.provideContext(services))))
             return refusal;
+        if (reach === "engineering" && !(yield* engineering(turn))) return WORKER_REFUSAL;
         return yield* helperModelRefused(tool, args, host);
       },
       Effect.catchCause((cause) =>
@@ -530,7 +563,7 @@ export const callCounts = Layer.unwrap(
     });
     yield* Effect.addFinalizer(() => flush);
     yield* Effect.forkScoped(Effect.forever(Effect.delay(flush, "1 hour")));
-    return McpHttpServer.toolCallAround((effect, { target }) => {
+    return McpToolPolicy.toolCallAround((effect, { target }) => {
       counts.set(target, (counts.get(target) ?? 0) + 1);
       return effect;
     });

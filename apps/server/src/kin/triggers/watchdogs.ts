@@ -20,12 +20,11 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { isSqlError } from "effect/sql/SqlError";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
+import { shortHash } from "../shortHash.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
-import * as Chat from "../chat/KinChatService.ts";
+import * as Chat from "../chat/KinChatServiceKey.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
 import { CHIEF_OF_STAFF_DOMAIN, ENGINEERING_DOMAIN, liveLead } from "../lead/orgLeads.ts";
 import { indexIsStale } from "../memory/buildIndex.ts";
@@ -108,8 +107,6 @@ const githubUrl = (repo: string, state: GithubItemState) =>
   `https://github.com/${repo}/${state.kind === "issue" ? "issues" : "pull"}/${state.number}`;
 const isDone = (state: GithubItemState) =>
   state.state === (state.kind === "issue" ? "closed" : "merged");
-const shortHash = (text: string) =>
-  NodeCrypto.createHash("sha256").update(text).digest("hex").slice(0, 32);
 
 /** What a condition can test, from an issue or PR's current state rather than an event. */
 function conditionFactsFromState(repo: string, state: GithubItemState): GithubConditionFacts {
@@ -281,7 +278,7 @@ const make = Effect.gen(function* () {
         yield* decodeEvent({
           _tag: "watchdog",
           orgId,
-          eventId: KinEventId.make(`watchdog-${shortHash(`${orgId}\0${dedupeKey}`)}`),
+          eventId: KinEventId.make(`watchdog-${shortHash(`${orgId}\0${dedupeKey}`, 32)}`),
           agentId: lead.agentId,
           receivedAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
           dedupeKey,

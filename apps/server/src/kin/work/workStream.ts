@@ -1,5 +1,4 @@
 import {
-  KinChatError,
   type KinOrgId,
   type KinPersonId,
   type KinWorkEvent,
@@ -16,6 +15,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { bufferLatestLiveStream } from "../../orchestration-v2/LiveStreamBudget.ts";
+import { streamBehind } from "../streamBehind.ts";
 import type { PersonIdentity } from "../chat/KinIdentity.ts";
 import * as KinShell from "../shell/KinShell.ts";
 import { KinRecords, type Tick } from "./KinRecords.ts";
@@ -388,13 +388,7 @@ export const subscribeRows = (
         }),
         Stream.flattenIterable,
         Stream.catchTags({
-          LiveStreamBufferError: () =>
-            Stream.fail(
-              new KinChatError({
-                reason: "unavailable",
-                message: "Too many changes waiting. Resume from the last received number.",
-              }),
-            ),
+          LiveStreamBufferError: () => Stream.fail(streamBehind),
         }),
       );
     }),

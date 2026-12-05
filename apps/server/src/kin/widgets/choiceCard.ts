@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import {
   KIN_CHOICE_CARD_ACTION,
   KIN_CHOICE_CARD_TTL_MS,
@@ -134,7 +135,7 @@ export const detailRoom = (options: ReadonlyArray<KinChoiceOption>) => {
 };
 /** Why `kin_ask` made no card: its detail would have to be cut. */
 export const detailTooLong = (length: number, room: number) =>
-  `detail is ${length.toLocaleString("en-US")} characters, and with the lines Kin adds for options with an action this card holds ${room.toLocaleString("en-US")} of it: shorten detail and ask again.`;
+  `detail is ${length.toLocaleString("en-US")} characters, and with the lines Avalon Flow adds for options with an action this card holds ${room.toLocaleString("en-US")} of it: shorten detail and ask again.`;
 /**
  * An option that runs an action shows the server's button and line and has no yes/no kind, so no
  * reaction can pick it. The lines are in `detail` too, for clients that don't read `action`.
@@ -145,19 +146,18 @@ export const choiceCardState = (input: AskInput): KinChoiceCardState => {
     return {
       optionId: `option-${index + 1}`,
       label: action?.label ?? option.label,
-      ...(option.kind === undefined || action !== undefined ? {} : { kind: option.kind }),
+      // A send card's Confirm and Cancel keep theirs: clients find Confirm by it (no reaction
+      // answers an ask).
+      ...(option.kind === undefined || (action !== undefined && input.send === undefined)
+        ? {}
+        : { kind: option.kind }),
       ...(action === undefined ? {} : { action: { line: action.line } }),
     };
   });
   const note = kinChoiceActionNote(options);
   const own = input.detail === undefined || input.detail.trim() === "" ? null : input.detail;
   const room = detailRoom(options);
-  const detail =
-    note === ""
-      ? own
-      : own === null
-        ? note
-        : `${own.length <= room ? own : `${own.slice(0, room - 1)}…`}\n\n${note}`;
+  const detail = note === "" ? own : own === null ? note : `${cutText(own, room)}\n\n${note}`;
   return {
     question: input.question,
     detail,

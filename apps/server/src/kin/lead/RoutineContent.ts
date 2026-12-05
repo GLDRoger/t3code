@@ -28,7 +28,8 @@ import * as ThreadManagement from "../../orchestration-v2/ThreadManagementServic
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import * as Hub from "../chat/KinChatHub.ts";
 import * as Repository from "../chat/KinChatRepository.ts";
-import * as Chat from "../chat/KinChatService.ts";
+import * as Chat from "../chat/KinChatServiceKey.ts";
+import { dreamRetryPending } from "../dreaming/retryWindow.ts";
 import { memoryDateMillis, openBy, reviewOverdueBy } from "../memory/frontMatter.ts";
 import * as Memory from "../memory/Memory.ts";
 import * as MemoryCache from "../memory/MemoryCache.ts";
@@ -157,7 +158,7 @@ const OUTCOME_CHARS = 240;
 const outcomeNote = (starter: string | null, found: string | null | undefined) => {
   const who = starter === null ? "An agent's task" : `${starter}'s task`;
   if (found === undefined) return who;
-  if (found === null) return `${who}; Kin couldn't read what it found`;
+  if (found === null) return `${who}; Avalon Flow couldn't read what it found`;
   const whole = found.trim().replace(/\s+/g, " ");
   const opening = draftOpening(whole, OUTCOME_CHARS - 1);
   return opening.length === whole.length
@@ -505,9 +506,16 @@ const make = Effect.gen(function* () {
       WHERE org_id = ${orgId} AND status IN ('failed', 'timed_out') AND kind = 'turn'
         AND started_at >= ${dayStart}
       ORDER BY n`;
-    const [dreams] = yield* sql<{ n: number }>`
-      SELECT COUNT(*) AS n FROM kin_dream_runs
-      WHERE org_id = ${orgId} AND owner_date = ${day} AND status = 'failed' ORDER BY n`;
+    const [failedDream] = yield* sql<{ ownerDate: string; status: string }>`
+      SELECT owner_date AS "ownerDate", status FROM kin_dream_runs
+      WHERE org_id = ${orgId} AND owner_date = ${day} AND status = 'failed'`;
+    const failedDreams =
+      failedDream === undefined ||
+      (yield* dreamRetryPending(orgId, failedDream, now).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+      ))
+        ? 0
+        : 1;
     const charges = yield* sql<{ tokens: string }>`
       SELECT c.tokens_json AS tokens FROM kin_budget_charges c
       WHERE c.org_id = ${orgId} AND c.day = ${day}
@@ -537,7 +545,7 @@ const make = Effect.gen(function* () {
       units: yield* budgetUnits(day),
       cacheHitRate: input === 0 ? null : cached / input,
       failedWakeups: failed?.n ?? 0,
-      failedDreams: dreams?.n ?? 0,
+      failedDreams,
     };
     return { day, dayLabel, timeLabel, facts: yield* withNow(facts), dayStart, dayEnd };
   });

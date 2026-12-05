@@ -22,6 +22,7 @@ import {
   isSuggestion,
   keptEntry,
   notedReceiptNumbers,
+  isOwnerOnly,
   ownerZone,
   type RecordRow,
   stillSuggestion,
@@ -29,7 +30,7 @@ import {
 import { billedParty, billingClientId } from "../work/billTo.ts";
 import { parseFields } from "../work/lists.ts";
 import { defineList, isUnissuedDraft, listCurrency, listDef, PRESETS } from "../work/registers.ts";
-import { makeDocument, type Requester } from "./make.ts";
+import { makeDocument, type Requester, WriteTransactionRenderKind } from "./make.ts";
 import * as Numbers from "./numbering.ts";
 
 /**
@@ -117,7 +118,7 @@ export const receiptsList = Effect.fn("KinReceipts.list")(function* (orgId: KinO
     ),
   );
   const made = yield* listDef(orgId, RECEIPTS);
-  if (made === undefined) return yield* invalid("Kin couldn't make the receipts list.");
+  if (made === undefined) return yield* invalid("Avalon Flow couldn't make the receipts list.");
   return made;
 });
 
@@ -139,7 +140,7 @@ const numberReceipt = Effect.fn("KinReceipts.number")(function* (
     const fresh = yield* Numbers.issue(orgId, writer, key);
     return {
       ...fresh,
-      problem: `Kin couldn't keep ${noted} from the payment's note (${adopted.problem}), so it gave ${fresh.number}.`,
+      problem: `Avalon Flow couldn't keep ${noted} from the payment's note (${adopted.problem}), so it gave ${fresh.number}.`,
     };
   }
   return { ...(yield* Numbers.issue(orgId, writer, key)), problem: undefined };
@@ -668,7 +669,7 @@ type ReceiptAsk = {
 
 /** An agent's receipt judged to move no money finds that it would, in its own transaction. */
 const MOVED_SINCE =
-  "What this receipt stands on changed while Kin was making it, so nothing was made or recorded. Call kin_receipt again.";
+  "What this receipt stands on changed while Avalon Flow was making it, so nothing was made or recorded. Call kin_receipt again.";
 
 /** The receipt recorded and numbered, on the money it stands on; no PDF yet. */
 export const recordReceipt = Effect.fn("KinReceipts.record")(function* (input: ReceiptAsk) {
@@ -718,33 +719,49 @@ export const receiptDocument = Effect.fn("KinReceipts.document")(function* (inpu
 });
 
 /** The receipt and its PDF; a retry makes nothing more. */
-export const makeReceipt = Effect.fn("KinReceipts.make")(function* (
-  input: ReceiptAsk & {
-    readonly requester: Requester;
-    readonly admit: Effect.Effect<void, KinChatError, SqlClient.SqlClient>;
+export const makeReceipt = Effect.fn("KinReceipts.make")(
+  function* (
+    input: ReceiptAsk & {
+      readonly requester: Requester;
+      readonly admit: Effect.Effect<void, KinChatError, SqlClient.SqlClient>;
+    },
+  ) {
+    const numbered = yield* recordReceipt(input);
+    const problems = numbered.problem === undefined ? [] : [numbered.problem];
+    const made = yield* receiptDocument({
+      orgId: input.orgId,
+      key: numbered.key,
+      number: numbered.number,
+      requester: input.requester,
+      admit: input.admit,
+    }).pipe(
+      Effect.catchTags({
+        KinChatError: (error) =>
+          isOwnerOnly(error)
+            ? Effect.fail(error)
+            : Effect.sync(() => problems.push(error.message)).pipe(Effect.as(undefined)),
+      }),
+    );
+    return {
+      key: numbered.key,
+      number: numbered.number,
+      made,
+      problems,
+      receipt: (yield* listReceipts(input.orgId, { key: numbered.key }))[0],
+    };
   },
-) {
-  const numbered = yield* recordReceipt(input);
-  const problems = numbered.problem === undefined ? [] : [numbered.problem];
-  const made = yield* receiptDocument({
-    orgId: input.orgId,
-    key: numbered.key,
-    number: numbered.number,
-    requester: input.requester,
-    admit: input.admit,
-  }).pipe(
-    Effect.catchIf(isChatError, (error) =>
-      Effect.sync(() => problems.push(error.message)).pipe(Effect.as(undefined)),
-    ),
-  );
-  return {
-    key: numbered.key,
-    number: numbered.number,
-    made,
-    problems,
-    receipt: (yield* listReceipts(input.orgId, { key: numbered.key }))[0],
-  };
-});
+  (effect, input) =>
+    input.requester._tag === "agent"
+      ? effect
+      : Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          sql.withTransaction(
+            input.admit.pipe(
+              Effect.andThen(effect),
+              Effect.provideService(WriteTransactionRenderKind, "receipt"),
+            ),
+          ),
+        ),
+);
 
 type ReceiptRow = {
   readonly key: string;

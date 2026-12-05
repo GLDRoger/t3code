@@ -19,13 +19,15 @@ import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { useEffect, useState } from "react";
 
+import type { KinBillSenderAction } from "../kinBillSenders.ts";
 import { kinAccessMeAtom } from "../kinAccess.ts";
 import type { KinClient } from "../kinClient.ts";
-import { kinRatesOf } from "../kinCurrency.ts";
+import { kinRatesOf, type KinRates } from "../kinCurrency.ts";
 import { kinCalendarHeld, kinCalendarState, type KinCalendarHeld } from "../kinCalendar.ts";
 import { kinReadDates, type KinDatesRead, type KinDatesWindow } from "../kinDates.ts";
 import { KIN_INVOICES, kinIssueNotice, kinReceiptNotice } from "../kinInvoices.ts";
 import {
+  KIN_LIST_DEFAULT_FILTER,
   kinAmountConfirmed,
   kinListQuery,
   kinListSameFilter,
@@ -38,6 +40,7 @@ import { kinListBeside, kinListBesideFor, type KinListBeside } from "../kinMoney
 import type { KinMoneyUse, KinScreenTarget } from "../kinScreenReads.ts";
 import { kinWorkAgent, type KinWorkPlace } from "../kinWorkHome.ts";
 import { kinWorkReadState, type KinWorkReadState } from "../kinWorkForms.ts";
+import { kinFinancialYearStart, kinSubscriptionsView } from "../kinSubscriptions.ts";
 import {
   createKinListEntries,
   kinPagedListInitial,
@@ -45,6 +48,8 @@ import {
 } from "../kinWorkList.ts";
 import type { KinHookApp, KinUseMoneyLive, KinUseOpenChat } from "./kinHookApp.ts";
 import { runKinCommand } from "../kinRunCommand.ts";
+
+const ALL_ENTRIES = { ...KIN_LIST_DEFAULT_FILTER, show: "all" as const };
 
 /** The app's own hooks and atoms Money's hooks read through. */
 export interface KinMoneyUses {
@@ -113,6 +118,35 @@ export function makeKinMoneyHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinMoneyU
   const { kinClient, kinReads, registry, runtime, useAtomCommand, kinHostConnected, newId } = app;
   const { useNowMinuteMs, useKinOpenChat, useKinMoneyLive, kinWorkLiveAtom, kinWorkChoicesAtom } =
     uses;
+  /**
+   * Keep or decline money an agent suggested, with the same Keep and Not needed a suggested task
+   * has. The host refuses anyone below a co-owner; `allowed` hides the taps where it would.
+   */
+  function useKinKeepSuggestion(target: KinScreenTarget, onChanged: () => void) {
+    const { environmentId, orgId } = target;
+    const allowed = useAtomValue(kinClient.workConfirm.permissionAtom(environmentId));
+    const confirm = useAtomCommand(kinClient.workConfirm, { reportFailure: false });
+    const decline = useAtomCommand(kinClient.workDecline, { reportFailure: false });
+    const [busy, setBusy] = useState(false);
+    const [problem, setProblem] = useState<{ key: KinRecordKey; text: string } | null>(null);
+    const act = async (
+      row: { readonly key: KinRecordKey; readonly rev: number },
+      keep: boolean,
+    ) => {
+      setBusy(true);
+      setProblem(null);
+      const input = { orgId, key: row.key, rev: row.rev };
+      const sent = await kinListSend({
+        online: () => kinHostConnected(environmentId),
+        send: () => (keep ? confirm : decline)({ environmentId, input }),
+      });
+      setBusy(false);
+      if (sent.ok) onChanged();
+      else setProblem({ key: row.key, text: sent.problem });
+    };
+    return { allowed, busy, problem, act };
+  }
+
   /** Every list there is, as its definition. `enabled` is off for a viewer the host would refuse. */
   function useKinLists(
     target: KinScreenTarget,
@@ -246,6 +280,25 @@ export function makeKinMoneyHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinMoneyU
     };
   }
 
+  /** The subscriptions list's entries, read the way Money reads them, live, with its view. */
+  function useKinSubscriptions(
+    target: KinScreenTarget,
+    def: KinListDefinition,
+    directory: KinMoneyDirectory,
+    seq: number | null,
+    rates: KinRates | null,
+  ) {
+    const context = useKinListContext(target, directory);
+    const { state, entries } = useKinListEntries(target, def.list, ALL_ENTRIES, seq);
+    const view = kinSubscriptionsView(
+      def,
+      state.records,
+      context,
+      rates,
+      kinFinancialYearStart(context.now, context.yearStartMonth),
+    );
+    return { state, entries, view };
+  }
   /** Everything dated in a window, across lists, read again when the window or Work changes. */
   function useKinDates(
     { environmentId, orgId }: KinScreenTarget,
@@ -491,23 +544,40 @@ export function makeKinMoneyHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinMoneyU
   }
 
   /** Bank alert addresses for the company. `enabled` is off where the host would refuse. */
-  function useKinBankSenders(target: KinScreenTarget, enabled: boolean) {
-    const atom = kinClient.bankSenders({
-      environmentId: target.environmentId,
-      input: { orgId: target.orgId },
-    });
+  function useKinBankSenders({ environmentId, orgId }: KinScreenTarget, enabled: boolean) {
+    const atom = kinClient.bankSenders({ environmentId, input: { orgId } });
     const state = kinWorkReadState(useAtomValue(enabled ? atom : noBankSendersAtom));
-    return { state, refresh: () => registry.refresh(atom) };
+    const add = useAtomCommand(kinClient.bankSendersAdd, { reportFailure: false });
+    const remove = useAtomCommand(kinClient.bankSendersRemove, { reportFailure: false });
+    const online = () => kinHostConnected(environmentId);
+    return {
+      state,
+      refresh: () => registry.refresh(atom),
+      add: (input: Parameters<typeof add>[0]["input"]) =>
+        kinListSend({ online, send: () => add({ environmentId, input }) }),
+      remove: (address: string) =>
+        kinListSend({ online, send: () => remove({ environmentId, input: { orgId, address } }) }),
+    };
   }
 
   /** Billing senders for the company. `enabled` is off where the host would refuse. */
-  function useKinBillSenders(target: KinScreenTarget, enabled: boolean) {
-    const atom = kinClient.billSenders({
-      environmentId: target.environmentId,
-      input: { orgId: target.orgId },
-    });
+  function useKinBillSenders({ environmentId, orgId }: KinScreenTarget, enabled: boolean) {
+    const atom = kinClient.billSenders({ environmentId, input: { orgId } });
     const state = kinWorkReadState(useAtomValue(enabled ? atom : noBillSendersAtom));
-    return { state, refresh: () => registry.refresh(atom) };
+    const commands = {
+      approve: useAtomCommand(kinClient.billSendersApprove, { reportFailure: false }),
+      decline: useAtomCommand(kinClient.billSendersDecline, { reportFailure: false }),
+      remove: useAtomCommand(kinClient.billSendersRemove, { reportFailure: false }),
+      add: useAtomCommand(kinClient.billSendersAdd, { reportFailure: false }),
+    };
+    const change = (action: KinBillSenderAction | "add", address: string) => {
+      const command = commands[action === "addBack" ? "add" : action];
+      return kinListSend({
+        online: () => kinHostConnected(environmentId),
+        send: () => command({ environmentId, input: { orgId, address } }),
+      });
+    };
+    return { state, change, refresh: () => registry.refresh(atom) };
   }
 
   /** The owner's home currency and rates, for the estimates beside foreign amounts. Null for a teammate. */
@@ -722,10 +792,12 @@ export function makeKinMoneyHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinMoneyU
   }
 
   return {
+    useKinKeepSuggestion,
     useKinLists,
     useKinMoneySummary,
     useKinListContext,
     useKinListEntries,
+    useKinSubscriptions,
     useKinDates,
     useKinCalendar,
     useKinEntryChanges,

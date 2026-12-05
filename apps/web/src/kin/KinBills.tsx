@@ -60,7 +60,7 @@ import {
   releaseAttachmentUpload,
   startAttachmentUpload,
 } from "../lib/attachmentUploadQueue";
-import { prepareImageForBill } from "../lib/imageCompression";
+import { prepareImageForBill } from "./kinBillPhoto";
 import { cn, randomUUID } from "../lib/utils";
 import { KinBillFixDialog, KinNewExpenseDialog } from "./KinMoneyForms";
 import { KinLoadFailed, KinWorkNotice, KinWorkRowSkeletons } from "./KinWorkParts";
@@ -692,7 +692,7 @@ const BillRow = memo(function BillRow(props: {
       {view.asFile ? (
         <a
           {...(opens === null ? {} : { href: opens, download: file.name })}
-          aria-label={`Open ${name}`}
+          aria-label={`Download ${name}`}
           aria-disabled={opens === null}
           className={cn(
             "flex size-16 shrink-0 flex-col items-center justify-center gap-1 border border-border/80 px-1 text-muted-foreground",

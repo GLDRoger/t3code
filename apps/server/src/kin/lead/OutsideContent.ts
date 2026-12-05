@@ -1,3 +1,4 @@
+import { capText, cutText } from "../text.ts";
 import type { KinAgentId, KinOrgId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -311,7 +312,7 @@ const KINDS = new Set([
 ]);
 const part = (value: unknown) =>
   typeof value === "string" && value.trim() !== ""
-    ? value.replace(/\s+/g, " ").trim().slice(0, PART_MAX)
+    ? capText(value.replace(/\s+/g, " ").trim(), PART_MAX)
     : undefined;
 /** One read as stored, its parts bounded; anything else is dropped. */
 const cleanRead = (value: unknown): OutsideReadItem | undefined => {
@@ -448,7 +449,7 @@ export const renderSource = (stamp: string, detailed: boolean, reader?: string) 
       ),
     ),
   ].join("; ");
-  return text.length <= RENDERED_MAX ? text : `${text.slice(0, RENDERED_MAX - 1)}…`;
+  return cutText(text, RENDERED_MAX);
 };
 
 /** Why an ask from a turn that read outside text is refused, by every path that asks. */

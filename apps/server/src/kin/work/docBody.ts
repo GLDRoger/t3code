@@ -1,8 +1,9 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous section hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
+import { cutText } from "../text.ts";
 import { KinChatError, type KinDocOperation, type KinDocSection } from "@t3tools/contracts";
 import { diffLines, FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
 import * as Schema from "effect/Schema";
+
+import { shortHash } from "../shortHash.ts";
 
 /**
  * A doc's markdown as sections, and the operations agents edit it with. Pure: storage, authority
@@ -43,9 +44,6 @@ export const normalize = (body: string) => {
   const text = body.replace(/\r\n?/g, "\n").replace(/\s+$/, "");
   return text === "" ? "" : `${text}\n`;
 };
-
-const hashOf = (text: string) =>
-  NodeCrypto.createHash("sha256").update(text).digest("hex").slice(0, 12);
 
 export const slug = (title: string, empty = "section") =>
   title
@@ -93,7 +91,7 @@ export const sectionsOf = (body: string): ReadonlyArray<Section> => {
     title,
     level,
     chars: text.length,
-    hash: hashOf(text),
+    hash: shortHash(text, 12),
     text,
   });
   return [
@@ -151,9 +149,7 @@ const occurrences = (body: string, phrase: string) => {
 
 const SHOWN_TEXT = 4_000;
 const shownText = (text: string) =>
-  text.length <= SHOWN_TEXT
-    ? text
-    : `${text.slice(0, SHOWN_TEXT)}…[${text.length - SHOWN_TEXT} more chars]`;
+  cutText(text, SHOWN_TEXT, { mark: (omitted) => `…[${omitted} more chars]` });
 
 /**
  * Applies `operations` to the current body in order, all or nothing. Every expected hash is

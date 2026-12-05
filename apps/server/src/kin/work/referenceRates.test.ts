@@ -16,6 +16,7 @@ import * as Sqlite from "../../persistence/Sqlite.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
 import { KinEventQueue } from "../lead/KinEventQueue.ts";
 import * as EgressGuard from "../connections/EgressGuard.ts";
+import { withFixtureClock } from "../fixtureClock.testkit.ts";
 import * as KinPersistence from "../persistence/KinPersistence.ts";
 import { budgetsAnswer, budgetsView } from "./budgets.ts";
 import { readProfile, setProfile } from "./companyProfile.ts";
@@ -43,6 +44,7 @@ const ADDRESS = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml";
 const NOW = Date.parse("2026-11-26T09:00:00.000Z");
 const YESTERDAY = "2026-11-25";
 const AFTER_PUBLICATION = Date.parse("2026-11-26T15:30:00.000Z");
+const timerLayer = layer.pipe(withFixtureClock(AFTER_PUBLICATION));
 
 /** The daily file's shape: single-quoted attributes, one dated node, about 1.5 KB. */
 const ratesFile = (day: string, pairs: ReadonlyArray<readonly [string, string]>) =>
@@ -478,7 +480,6 @@ describe("reference rates", () => {
       });
       // October's last day, but fetched only in November: too late for October.
       yield* stored("2026-10-31", Date.parse("2026-11-02T15:10:00.000Z"), [["INR", "95.0000"]]);
-      yield* TestClock.setTime(AFTER_PUBLICATION);
       const server = fakeServer(() => new Response(TODAYS));
       yield* withTimer(server, (logged) => logged(STORED));
       assert.strictEqual(server.requests.length, 1);
@@ -495,14 +496,13 @@ describe("reference rates", () => {
           { day: "2026-11-26", per_eur: "91.2000" },
         ],
       );
-    }).pipe(Effect.provide(layer)),
+    }).pipe(Effect.provide(timerLayer)),
   );
 
   it.effect("a failed fetch keeps the last good rate with its day", () =>
     Effect.gen(function* () {
       yield* seed;
       yield* stored(YESTERDAY, FETCHED_YESTERDAY, YESTERDAYS);
-      yield* TestClock.setTime(AFTER_PUBLICATION);
       const server = fakeServer(() => new Response("unavailable", { status: 500 }));
       yield* withTimer(server, (logged) => logged(FAILED));
       assert.strictEqual(server.requests.length, 1);
@@ -521,13 +521,12 @@ describe("reference rates", () => {
         yield* ReferenceRates.effectiveRate(orgId, "USD", "INR", "2026-11-26"),
         { currency: "USD", rate: "86.190476", asOf: YESTERDAY, basis: "reference" },
       );
-    }).pipe(Effect.provide(layer)),
+    }).pipe(Effect.provide(timerLayer)),
   );
 
   it.effect("a redirect is refused and nothing is stored", () =>
     Effect.gen(function* () {
       yield* seed;
-      yield* TestClock.setTime(AFTER_PUBLICATION);
       const server = fakeServer(
         () =>
           new Response(TODAYS, {
@@ -549,14 +548,13 @@ describe("reference rates", () => {
         lastSuccessAt: null,
         failingSince: "2026-11-26T15:30:00.000Z",
       });
-    }).pipe(Effect.provide(layer)),
+    }).pipe(Effect.provide(timerLayer)),
   );
 
   it.effect("the fetch sends nothing about a company", () =>
     Effect.gen(function* () {
       yield* seed;
       yield* company(otherOrg);
-      yield* TestClock.setTime(AFTER_PUBLICATION);
       const server = fakeServer(() => new Response(TODAYS));
       yield* withTimer(server, (logged) =>
         Effect.gen(function* () {
@@ -578,7 +576,7 @@ describe("reference rates", () => {
         assert.isTrue(Option.isNone(request.hash));
         assert.strictEqual(request.body._tag, "Empty");
       }
-    }).pipe(Effect.provide(layer)),
+    }).pipe(Effect.provide(timerLayer)),
   );
 
   it("only the timer can fetch", async () => {
@@ -595,13 +593,12 @@ describe("reference rates", () => {
   it.effect("only the running server's timer runs at all", () =>
     Effect.gen(function* () {
       yield* seed;
-      yield* TestClock.setTime(AFTER_PUBLICATION);
       // As every test that builds Kin's layers has it: due, wanted, and still never asked.
       const server = fakeServer(() => new Response(TODAYS));
       yield* withTimer(server, () => TestClock.adjust("2 days"), false);
       assert.strictEqual(server.requests.length, 0);
       assert.isUndefined(yield* status);
-    }).pipe(Effect.provide(layer)),
+    }).pipe(Effect.provide(timerLayer)),
   );
 
   it.effect("turning rates off is an owner-level change and stops their use", () =>
@@ -633,7 +630,6 @@ describe("reference rates", () => {
       });
       assert.isUndefined(yield* ReferenceRates.effectiveRate(orgId, "EUR", "INR", "2026-11-26"));
       // The other company still has them on, so the host still fetches.
-      yield* TestClock.setTime(AFTER_PUBLICATION);
       const server = fakeServer(() => new Response(TODAYS));
       yield* withTimer(server, (logged) => logged(STORED));
       assert.strictEqual(server.requests.length, 1);
@@ -649,14 +645,13 @@ describe("reference rates", () => {
         (yield* moneySummary(orgId, NOW, KIN_OWNER_LEVEL)).about?.owed?.basis,
         "reference",
       );
-    }).pipe(Effect.provide(layer)),
+    }).pipe(Effect.provide(timerLayer)),
   );
 
   it.effect("the currency list is whatever the file publishes", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* seed;
-      yield* TestClock.setTime(AFTER_PUBLICATION);
       const server = fakeServer(
         () =>
           new Response(
@@ -695,13 +690,12 @@ describe("reference rates", () => {
       yield* withTimer(big, (logged) => logged(FAILED));
       assert.strictEqual((yield* status)?.lastError, "too_big");
       assert.strictEqual(yield* count, 31);
-    }).pipe(Effect.provide(layer)),
+    }).pipe(Effect.provide(timerLayer)),
   );
 
   it.effect("a download that stalls times out and the next hour's run still fetches", () =>
     Effect.gen(function* () {
       yield* seed;
-      yield* TestClock.setTime(AFTER_PUBLICATION);
       let cancelled = false;
       // Headers and the first bytes arrive, then nothing more, ever.
       const stalled = () =>
@@ -732,14 +726,13 @@ describe("reference rates", () => {
       );
       assert.strictEqual(server.requests.length, 2);
       assert.strictEqual(yield* count, 30);
-    }).pipe(Effect.provide(layer)),
+    }).pipe(Effect.provide(timerLayer)),
   );
 
   it.effect("only a whole file is stored, so a good one later that day still lands", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* seed;
-      yield* TestClock.setTime(AFTER_PUBLICATION);
       const day = "2026-11-26";
       const broken = [
         // Cut off after its first rate, as a dropped connection leaves it.
@@ -777,7 +770,7 @@ describe("reference rates", () => {
         [{ day, per_eur: "1.0400" }],
       );
       assert.deepStrictEqual(yield* status, { lastError: null, failingSince: null });
-    }).pipe(Effect.provide(layer)),
+    }).pipe(Effect.provide(timerLayer)),
   );
 
   it("works out cross rates to six places without floats", () => {
@@ -788,6 +781,7 @@ describe("reference rates", () => {
       ["1", "1.0400", "0.961538"],
       ["1", "1.0812", "0.924898"],
       ["2", "3", "0.666667"],
+      ["0.0000000001", "0.0000000003", "0.333333"],
       ["90.5", "90.5", "1"],
       // Half a millionth rounds up; a quarter rounds to zero, which is no rate.
       ["1", "2000000", "0.000001"],

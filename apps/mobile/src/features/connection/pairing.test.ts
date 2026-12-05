@@ -1,3 +1,4 @@
+import { resolveRemotePairingTarget } from "@t3tools/shared/remote";
 import { describe, expect, it } from "vite-plus/test";
 
 import { buildPairingUrl, extractPairingUrlFromQrPayload, parsePairingUrl } from "./pairing";
@@ -20,6 +21,20 @@ describe("buildPairingUrl", () => {
       "https://192.168.1.100:3773/#token=pairing-token",
     );
   });
+
+  it("pairs with the address's own origin when the address carries a query", () => {
+    const pairingUrl = buildPairingUrl(
+      "https://remote.example.com/?host=https%3A%2F%2Fother.example.com",
+      "pairing-token",
+    );
+
+    expect(pairingUrl).toBe("https://remote.example.com/#token=pairing-token");
+    expect(resolveRemotePairingTarget({ pairingUrl })).toEqual({
+      credential: "pairing-token",
+      httpBaseUrl: "https://remote.example.com/",
+      wsBaseUrl: "wss://remote.example.com/",
+    });
+  });
 });
 
 describe("extractPairingUrlFromQrPayload", () => {
@@ -29,6 +44,14 @@ describe("extractPairingUrlFromQrPayload", () => {
         "t3code://pair?pairingUrl=https%3A%2F%2Fremote.example.com%2Fpair%23token%3Dpairing-token",
       ),
     ).toBe("https://remote.example.com/pair#token=pairing-token");
+  });
+
+  it("unwraps a join link as it reads bare, so the join screen gets it", () => {
+    expect(
+      extractPairingUrlFromQrPayload(
+        "t3code://pair?pairingUrl=https%3A%2F%2Fteam.example%2Fkin%2Finvite%23s1",
+      ),
+    ).toBe("https://team.example/kin/invite#s1");
   });
 });
 

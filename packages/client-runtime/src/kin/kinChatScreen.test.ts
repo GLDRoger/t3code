@@ -425,6 +425,27 @@ describe("kinChatFeedView", () => {
     expect(view.feedRows.filter((row) => row.type === "system")).toHaveLength(2);
   });
 
+  it("drops the no-agent notice once the host has closed it, keeping it until the inbox is read", () => {
+    const noAgent = {
+      ...messages[1]!,
+      messageId: "kin-no-lead:fixture-org:since:0",
+      seq: 5,
+      kind: "system",
+      author: { _tag: "system" },
+      body: "No agent is running\n\nNobody is watching for you right now.",
+    } as KinMessage;
+    const live = { ...emptyKinChat, messages: [...messages, noAgent] };
+    const noticeShown = (inbox: Pick<Parameters<typeof kinChatFeedView>[0], "waiting">) =>
+      feed({ live, ...inbox }).rows.some((row) => row.key === noAgent.messageId);
+    expect(noticeShown({})).toBe(true);
+    expect(noticeShown({ waiting: null })).toBe(true);
+    expect(noticeShown({ waiting: [{ messageId: noAgent.messageId }] })).toBe(true);
+    expect(noticeShown({ waiting: [] })).toBe(false);
+    // A newer notice open in another chat leaves this closed one, and its button, hidden.
+    const newer = { orgId: "fixture-org", messageId: "kin-no-lead:fixture-org:since:9" };
+    expect(noticeShown({ waiting: [newer] } as never)).toBe(false);
+  });
+
   it("finds the row a notification opened on, once it has loaded", () => {
     expect(feed({ landOn: "fixture-3" }).landIndex).toBe(
       keys(feed()).findIndex((key) => key.includes("fixture-3")),

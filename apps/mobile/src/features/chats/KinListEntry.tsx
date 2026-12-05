@@ -108,7 +108,7 @@ import { KinAsideNote } from "./KinAttention";
 import { KinSuggestionKeep } from "./KinMoneySuggested";
 import { KinQuoteActions } from "./KinMoneyAnswers";
 import { KinNotesVersions } from "./KinNotesVersions";
-import { KinMonthGrid } from "./components/KinMonthGrid";
+import { KinMonthGrid, kinPhoneWeekStartsOn } from "./components/KinMonthGrid";
 import {
   KinWorkFrame,
   KinWorkLoading,
@@ -1321,7 +1321,9 @@ function KinPaymentForm(props: KinWorkTarget & { readonly itemKey: KinRecordKey 
       {month === null ? null : (
         <KinMonthGrid
           label={kinDatesMonth(month, [], directory.names, now).label}
-          weeks={kinDatesMonth(month, [], directory.names, now).weeks}
+          weeks={
+            kinDatesMonth(month, [], directory.names, now, undefined, kinPhoneWeekStartsOn()).weeks
+          }
           selected={draft.paidOn}
           disabled={changes.busy}
           onPick={(paidOn) => {

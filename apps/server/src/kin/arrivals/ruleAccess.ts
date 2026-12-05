@@ -5,7 +5,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { chatShared } from "../chat/sharing.ts";
 import { MAIL_PRESETS } from "../connections/mailProviders.ts";
 import { directKey } from "../lead/LeadAccess.ts";
-import { ownerLevelSql } from "../people/KinAccess.ts";
+import { isOwnerLevelSql } from "../people/KinAccess.ts";
 
 export const ruleSetter = Effect.fn("KinMailRules.setter")(function* (
   orgId: KinOrgId,
@@ -13,9 +13,8 @@ export const ruleSetter = Effect.fn("KinMailRules.setter")(function* (
 ) {
   const sql = yield* SqlClient.SqlClient;
   const [row] = yield* sql<{ owner: number; name: string }>`SELECT
-      ${sql.literal(ownerLevelSql("p.org_id", "p.person_id"))} AS owner, p.display_name AS name
-    FROM kin_people p WHERE p.org_id = ${orgId} AND p.person_id = ${personId}
-      AND p.removed_at IS NULL`;
+      ${sql.literal(isOwnerLevelSql("p"))} AS owner, p.display_name AS name FROM kin_people p
+    WHERE p.org_id = ${orgId} AND p.person_id = ${personId} AND p.removed_at IS NULL`;
   return row === undefined ? undefined : { name: row.name, owner: row.owner === 1 };
 });
 

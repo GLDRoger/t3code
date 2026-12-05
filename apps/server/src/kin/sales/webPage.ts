@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import * as NodeDns from "node:dns";
 import { KinChatError } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -130,7 +131,7 @@ const make = Effect.gen(function* () {
           const cut = text.length > PAGE_TEXT_CHARS;
           return {
             title: "",
-            text: cut ? text.slice(0, PAGE_TEXT_CHARS) : text,
+            text: cut ? capText(text, PAGE_TEXT_CHARS) : text,
             links: [],
             cut,
           };

@@ -15,7 +15,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { SqlError, UnknownError } from "effect/sql/SqlError";
 
 import { KinRefreshObserver, KinWorkRefresh } from "../chat/KinRefreshHub.ts";
-import { accessSql } from "../people/KinAccess.ts";
+import { isOwnerLevelSql } from "../people/KinAccess.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { listSectionRefused, type SectionId } from "./sections.ts";
 
 const BUILT_INS = [
@@ -230,7 +231,7 @@ export const listSectionsRefusal = Effect.fn("KinShell.listSectionsRefusal")(fun
     const list = defined.find((one) => one.id === id && one.archivedAt === null);
     if (list === undefined) return `There is no list ${id} to show as a section.`;
     if (listSectionRefused(list))
-      return `${list.name} has its place in Kin already, so it can't be a section of its own.`;
+      return `${list.name} has its place in Avalon Flow already, so it can't be a section of its own.`;
   }
   return dockRefusal(sections, held);
 });
@@ -349,13 +350,12 @@ export const set = Effect.fn("KinShell.set")(function* (
   return yield* sql
     .withTransaction(
       Effect.gen(function* () {
-        const [allowed] = yield* sql`SELECT 1 FROM kin_people p
-      WHERE p.org_id = ${orgId} AND p.person_id = ${personId} AND p.removed_at IS NULL
-      AND ${sql.literal(accessSql("p"))} IN ('owner', 'co_owner')`;
+        const [allowed] = yield* sql`SELECT 1 FROM kin_people p WHERE p.org_id = ${orgId}
+      AND p.person_id = ${personId} AND p.removed_at IS NULL AND ${sql.literal(isOwnerLevelSql("p"))}`;
         if (allowed === undefined)
           return yield* new KinChatError({
             reason: "not_allowed",
-            message: "Only the owner or a co-owner can do that.",
+            message: REFUSAL_WORDS.ownerOnly,
           });
         const [stored] = yield* sql<{
           rev: number;
@@ -380,7 +380,7 @@ export const set = Effect.fn("KinShell.set")(function* (
           Effect.fail(
             new KinChatError({
               reason: "unavailable",
-              message: "Kin couldn't save this company's sections.",
+              message: "Avalon Flow couldn't save this company's sections.",
             }),
           ),
         SchemaError: () =>

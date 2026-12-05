@@ -14,6 +14,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { EgressRefused } from "../connections/EgressGuard.ts";
 import { DAY_MS, HOUR_MS } from "../durations.ts";
 import { typedRates } from "./companyProfile.ts";
+import { fixedPointRate } from "./rateText.ts";
 import { iso } from "./recordRows.ts";
 
 /**
@@ -38,7 +39,7 @@ class RateFetchError extends Schema.TaggedError<RateFetchError>()("RateFetchErro
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message(): string {
-    return `Kin couldn't fetch the reference rates (${this.failure}).`;
+    return `Avalon Flow couldn't fetch the reference rates (${this.failure}).`;
   }
 }
 
@@ -284,22 +285,15 @@ export const layer = Layer.unwrap(
   }),
 );
 
-/** Fixed-point decimal strings as integers of ten-billionths. */
-const SCALE = 10n ** 10n;
-const scaled = (decimal: string) => {
-  const [whole = "0", part = ""] = decimal.split(".");
-  return BigInt(whole) * SCALE + BigInt(part.padEnd(10, "0").slice(0, 10));
-};
-
 /**
  * Home units for one unit of the other currency, from each one's units per euro: at most six
  * places, rounded half up, without floats. `undefined` when it rounds to zero or won't fit a
  * typed rate's seven whole digits.
  */
 export const crossRate = (perEurHome: string, perEurOther: string) => {
-  const home = scaled(perEurHome);
-  const other = scaled(perEurOther);
-  if (home <= 0n || other <= 0n) return undefined;
+  const home = fixedPointRate(perEurHome, 10);
+  const other = fixedPointRate(perEurOther, 10);
+  if (home === undefined || other === undefined || home === 0n || other === 0n) return undefined;
   const micros = (home * 2_000_000n + other) / (other * 2n);
   if (micros === 0n || micros >= 10_000_000n * 1_000_000n) return undefined;
   const part = (micros % 1_000_000n).toString().padStart(6, "0").replace(/0+$/, "");

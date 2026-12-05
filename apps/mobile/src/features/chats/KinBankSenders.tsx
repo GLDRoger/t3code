@@ -14,7 +14,6 @@ import {
   type KinBankSenderRowView,
 } from "@t3tools/client-runtime/kin/kinBankSenders";
 import { KIN_COMPANY } from "@t3tools/client-runtime/kin/kinCompanyProfile";
-import { kinListSend } from "@t3tools/client-runtime/kin/kinLists";
 import { kinNow } from "@t3tools/client-runtime/kin/kinNow";
 import { kinFormTyped } from "@t3tools/client-runtime/kin/kinWorkForms";
 import { useEffect, useEffectEvent, useState } from "react";
@@ -29,9 +28,9 @@ import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { ListSection } from "../../components/ui/ListSection";
 import { Notice } from "../../components/ui/Notice";
 import { appAtomRegistry } from "../../state/atom-registry";
-import { useAtomCommand } from "../../state/use-atom-command";
 import { KinLoadFailedRow } from "./components/KinLoadFailed";
 import { KinSenderAddress } from "./components/KinSenderAddress";
+import { KinStatusChip } from "./components/KinStatusChip";
 import {
   KinGateView,
   KinWorkFrame,
@@ -41,7 +40,7 @@ import {
 } from "./components/KinWorkPieces";
 import { NO_LINK, targetOf } from "./KinWorkFormScreens";
 import { kinClient, retryKinAccess } from "./state/kinClient";
-import { kinHostConnected, useKinGate } from "./state/useKinHost";
+import { useKinGate } from "./state/useKinHost";
 import { useKinBankSenders, useKinCompanyProfile } from "./state/useKinMoney";
 import { useKinProfiles } from "./state/useKinProfiles";
 import type { KinWorkTarget } from "./state/useKinWork";
@@ -69,10 +68,9 @@ export function KinBankSendersSection(props: KinWorkTarget) {
     kinClient.bankSendersList.permissionStateAtom(environmentId),
     environmentId,
   );
-  const { state, refresh } = useKinBankSenders(props, gate === null);
+  const { state, refresh, remove: removeSender } = useKinBankSenders(props, gate === null);
   useRefreshWhenShown(refresh, gate === null, state._tag === "ready");
   const { held: profiles } = useKinProfiles(environmentId, orgId);
-  const removeCommand = useAtomCommand(kinClient.bankSendersRemove, { reportFailure: false });
   const [removing, setRemoving] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [now] = useState(() => kinNow().getTime());
@@ -125,10 +123,7 @@ export function KinBankSendersSection(props: KinWorkTarget) {
   const remove = async (address: string) => {
     setRemoving(address);
     setProblem(null);
-    const outcome = await kinListSend({
-      online: () => kinHostConnected(environmentId),
-      send: () => removeCommand({ environmentId, input: { orgId, address } }),
-    });
+    const outcome = await removeSender(address);
     setRemoving(null);
     refresh();
     if (!outcome.ok) setProblem(outcome.problem || KIN_BANK_SENDERS.removeFailed);
@@ -230,7 +225,7 @@ function BankSenderMobileRow(props: {
     <View className="gap-1.5 px-4 py-3">
       <KinSenderAddress address={row.address} segments={row.addressSegments} />
       <View className="flex-row flex-wrap items-center gap-2">
-        <Chip size="small" tone={stateTone} label={row.stateLabel} />
+        <KinStatusChip tone={stateTone} label={row.stateLabel} />
       </View>
       <Text textRole="footnote" className="text-foreground-muted">
         {bankSummary}
@@ -328,7 +323,6 @@ function AddForm(
 ) {
   const { environmentId, orgId } = props;
   const navigation = useNavigation();
-  const addCommand = useAtomCommand(kinClient.bankSendersAdd, { reportFailure: false });
   const companyProfile = useKinCompanyProfile(props, true);
   const senders = useKinBankSenders(props, true);
   const { held: profiles } = useKinProfiles(environmentId, orgId);
@@ -372,10 +366,7 @@ function AddForm(
     if (!checked.ok) return setProblems(checked.problems);
     setProblems({});
     setSaving(true);
-    const outcome = await kinListSend({
-      online: () => kinHostConnected(environmentId),
-      send: () => addCommand({ environmentId, input: checked.input }),
-    });
+    const outcome = await senders.add(checked.input);
     setSaving(false);
     appAtomRegistry.refresh(kinClient.bankSenders({ environmentId, input: { orgId } }));
     if (!outcome.ok) return setProblem(outcome.problem || KIN_BANK_SENDERS.addFailed);

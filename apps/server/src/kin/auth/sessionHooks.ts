@@ -1,12 +1,38 @@
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import type * as SessionStore from "../../auth/SessionStore.ts";
+import * as Option from "effect/Option";
+import * as SessionStore from "../../auth/SessionStore.ts";
 import { PersistenceSqlError } from "../../persistence/Errors.ts";
 import type * as Ref from "effect/Ref";
-import type { AuthSessionId } from "@t3tools/contracts";
+import type { AuthClientSession, AuthSessionId } from "@t3tools/contracts";
+import { allowsGeneralSession, allowsSessionToken } from "../tasksKey/audience.ts";
+
+// Keep the store's connected-socket check and its clock sample before the strict cutoff.
+const activeSessionLookup =
+  <E>(load: (sessionId: AuthSessionId) => Effect.Effect<Option.Option<AuthClientSession>, E>) =>
+  (sessionId: AuthSessionId) =>
+    Effect.all([load(sessionId), DateTime.now]).pipe(
+      Effect.map(([found, now]) =>
+        Option.flatMap(found, ({ expiresAt, sessionId, subject, method, scopes }) =>
+          expiresAt.epochMilliseconds > now.epochMilliseconds && allowsGeneralSession(scopes)
+            ? Option.some({ sessionId, subject, method, scopes })
+            : Option.none(),
+        ),
+      ),
+      Effect.mapError(
+        (cause) => new SessionStore.SessionCredentialVerificationError({ sessionId, cause }),
+      ),
+    );
+
+export type GetActiveSession = ReturnType<typeof activeSessionLookup>;
+
+// Persisted keys stay endpoint-only even when Avalon Flow is off.
+const audience = { allowsGeneralSession, allowsSessionToken, activeSessionLookup };
 
 export class SessionHooks extends Context.Reference<{
+  readonly audience: typeof audience;
   readonly recordRepair: (
     thumbprint: string,
     linkId: string,
@@ -34,11 +60,12 @@ export class SessionHooks extends Context.Reference<{
   ) => Effect.Effect<boolean, PersistenceSqlError>;
 }>("kin/auth/SessionHooks", {
   defaultValue: () => ({
+    audience,
     recordRepair: () =>
       Effect.fail(
         new PersistenceSqlError({
           operation: "ProofKeySessions.recordRepair",
-          detail: "Kin is disabled",
+          detail: "Avalon Flow is disabled",
         }),
       ),
     wrap: () => (store) => store,

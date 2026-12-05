@@ -6,20 +6,27 @@ import {
   KinTriggerFired,
   KinTriggerFireId,
   KinTriggerId,
+  ProviderInstanceId,
+  RunAttemptId,
   ThreadId,
+  VcsProcessTimeoutError,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Clock from "effect/Clock";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as ProviderRegistryMock from "../../provider/testUtils/providerRegistryMock.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as Vcs from "../../vcs/VcsProcess.ts";
@@ -45,6 +52,13 @@ const timestamp = "2026-11-07T00:00:00.000Z";
 const encodeFire = Schema.encodeEffect(Schema.fromJsonString(KinTriggerFired));
 const gitLayer = Vcs.layer.pipe(Layer.provide(NodeServices.layer));
 const model = { instanceId: "codex", model: "gpt-5.1-codex" };
+
+const dreamAttempt = RunAttemptId.make("fixture-dream-attempt");
+const dreamRunRoute = {
+  instanceId: ProviderInstanceId.make("fixture-dream-account"),
+  model: "fixture-dream-model",
+};
+type DreamCharge = Parameters<KinBudget.KinBudget["Service"]["chargeDream"]>[0];
 
 const liveToken = `${"t".repeat(20)}_${"Q".repeat(22)}`;
 
@@ -104,8 +118,7 @@ const fixture = <A, E>(
     readonly notices: Array<string>;
     readonly refuseBudget: () => void;
     readonly hooks: RunnerHooks;
-    /** Each dream turn's thread as the budget was charged for it. */
-    readonly charged: Array<string>;
+    readonly charged: Array<DreamCharge>;
   }) => Effect.Effect<
     A,
     E,
@@ -117,6 +130,7 @@ const fixture = <A, E>(
   >,
   /** More item files on the default branch before the night starts. */
   seeded: Readonly<Record<string, string>> = {},
+  wrapGit?: (run: Vcs.VcsProcess["Service"]["run"]) => Vcs.VcsProcess["Service"]["run"],
 ) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -177,7 +191,7 @@ const fixture = <A, E>(
 
     let behavior: Behavior = "good";
     let budgetAllowed = true;
-    const charged: Array<string> = [];
+    const charged: Array<DreamCharge> = [];
     const hooks: RunnerHooks = {
       beforeDelete: Effect.void,
       beforeMaterial: Effect.void,
@@ -279,6 +293,7 @@ const fixture = <A, E>(
         }),
       ),
       Layer.provide(Layer.succeed(Writer.MemoryWriterHooks, { notify: () => Effect.void })),
+      Layer.provide(Layer.succeed(Vcs.VcsProcess, { run: wrapGit?.(vcs.run) ?? vcs.run })),
     );
     const writer = Layer.effect(
       Writer.MemoryWriter,
@@ -307,6 +322,7 @@ const fixture = <A, E>(
     });
     const runner = DreamRunner.layer.pipe(
       Layer.provide(files),
+      Layer.provide(ProviderRegistryMock.layer()),
       Layer.provide(Layer.succeed(KinIssuedTokens.KinIssuedTokens, tokens.service)),
       Layer.provideMerge(
         Layer.mergeAll(
@@ -326,7 +342,7 @@ const fixture = <A, E>(
               })),
             chargeDream: (input) =>
               Effect.sync(() => {
-                charged.push(`${input.threadId} ${input.usage.map((turn) => turn.usedTokens)}`);
+                charged.push(input);
                 return { day: "2026-11-08", units: 1 };
               }),
           }),
@@ -339,10 +355,39 @@ const fixture = <A, E>(
           recovery,
           Scan.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
-            getThreadRecords: () =>
-              Effect.succeed({
-                providerTurns: [{ id: "turn-1", tokenUsage: { usedTokens: 42 } }],
-              } as never),
+            getThreadRecords: (_threadId, sections) =>
+              Effect.succeed(
+                (sections.some((section) => section === "runs")
+                  ? {
+                      runs: [
+                        {
+                          activeAttemptId: dreamAttempt,
+                          providerInstanceId: dreamRunRoute.instanceId,
+                          modelSelection: dreamRunRoute,
+                        },
+                      ],
+                    }
+                  : {
+                      providerTurns: [
+                        {
+                          id: "turn-1",
+                          runAttemptId: dreamAttempt,
+                          startedAt:
+                            behavior === "failed-turn" ? null : DateTime.makeUnsafe(timestamp),
+                          tokenUsage: behavior === "failed-turn" ? undefined : { usedTokens: 42 },
+                        },
+                        ...(behavior === "failed-turn"
+                          ? [
+                              {
+                                id: "previous-turn",
+                                runAttemptId: "previous-attempt",
+                                startedAt: DateTime.makeUnsafe(timestamp),
+                              },
+                            ]
+                          : []),
+                      ],
+                    }) as never,
+              ),
           }),
         ),
       ),
@@ -478,7 +523,14 @@ it.live("a fixture dream lands its changes on the default branch and records dre
         ["extract", model.model],
       ]);
       // The night's model turn counts against the day's budget, under its own thread.
-      expect(charged).toEqual([`${DreamSession.dreamThreadId(outcome.dreamId, "extract")} 42`]);
+      expect(charged).toMatchObject([
+        {
+          orgId,
+          threadId: DreamSession.dreamThreadId(outcome.dreamId, "extract"),
+          usage: [{ providerTurnId: "turn-1", usedTokens: 42 }],
+          planRoute: dreamRunRoute,
+        },
+      ]);
       const [row] = yield* runRow();
       expect(row).toMatchObject({
         status: "succeeded",
@@ -602,7 +654,7 @@ it.live.each([
         expect(outcome._tag).toBe("failed");
         if (outcome._tag === "failed")
           expect(outcome.failures).toEqual([
-            "Kin couldn't save the nightly memory update because memory changed while it ran.",
+            "Avalon Flow couldn't save the nightly memory update because memory changed while it ran.",
           ]);
         expect(
           yield* git(root, ["--git-dir", remote, "ls-tree", "-r", "--name-only", moving]),
@@ -784,11 +836,11 @@ it.live.each([
   { behavior: "secret", failure: "The secret scan found" },
   { behavior: "token", failure: "a live T3 credential" },
   { behavior: "failed-turn", failure: "The dream session failed" },
-  { behavior: "paused", failure: "Kin was paused during the dream" },
+  { behavior: "paused", failure: "Avalon Flow was paused during the dream" },
 ] as const)(
   "a $behavior dream fails, pushes nothing and tells the owner nothing",
   ({ behavior, failure }) =>
-    fixture(({ git, remote, root, main, behave, notices, turns, turnThreads }) =>
+    fixture(({ git, remote, root, main, behave, notices, turns, turnThreads, charged }) =>
       Effect.gen(function* () {
         behave(behavior);
         const runner = yield* DreamRunner.DreamRunner;
@@ -803,6 +855,10 @@ it.live.each([
         expect(row?.head).toBeNull();
         expect(yield* (yield* FileSystem.FileSystem).exists(turns[0]!.workspaceRoot)).toBe(false);
         expect(notices).toEqual([]);
+        if (behavior === "failed-turn") {
+          expect(charged).toMatchObject([{ orgId, threadId: turnThreads[0] }]);
+          expect(charged[0]).not.toHaveProperty("planRoute");
+        }
         // The stop switch's fan-out finds the running turn's thread.
         expect(turnThreads).toEqual(
           turns.map((turn) => DreamSession.dreamThreadId(turn.dreamId, turn.turn)),
@@ -892,6 +948,116 @@ it.live(
     ),
 );
 
+const retryNight = Date.parse("2026-11-10T03:00:00Z");
+
+it.effect.each([false, true])(
+  "drain retries the same failed night after two hours (previous failures: %s)",
+  (previousFailures) =>
+    TestClock.setTime(retryNight).pipe(
+      Effect.andThen(
+        fixture(({ behave, turns, notices }) =>
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const runner = yield* DreamRunner.DreamRunner;
+            if (previousFailures)
+              for (const date of ["2026-11-08", "2026-11-09"])
+                yield* sql`INSERT INTO kin_dream_runs
+                  (org_id, owner_date, dream_id, full, status, branch, material_from, material_until, started_at, ended_at)
+                  VALUES (${orgId}, ${date}, ${date}, 0, 'failed', ${`dream/${date}`}, 0, 0, 0, 0)`;
+            yield* seedFires([["night", "dream_full", retryNight]]);
+            behave("failed-turn");
+            yield* runner.drain(orgId);
+            expect(yield* pending()).toEqual(["night"]);
+            expect(turns).toHaveLength(1);
+            expect((yield* runRow()).at(-1)).toMatchObject({
+              status: "failed",
+              endedAt: retryNight,
+            });
+            expect(notices).toEqual([]);
+
+            yield* TestClock.adjust("1 hour");
+            yield* runner.drain(orgId);
+            expect(yield* pending()).toEqual(["night"]);
+            expect(turns).toHaveLength(1);
+
+            behave("good");
+            yield* TestClock.adjust("1 hour");
+            yield* runner.drain(orgId);
+            expect(turns).toHaveLength(2);
+            const rows = yield* runRow();
+            expect(rows).toHaveLength(previousFailures ? 3 : 1);
+            expect(rows.at(-1)).toMatchObject({ status: "succeeded", failure: null });
+            expect(yield* pending()).toEqual([]);
+            expect(notices).toEqual([]);
+          }),
+        ),
+      ),
+    ),
+);
+
+it.effect("drain stops retries at 08:00 and counts three failed tries as one night", () =>
+  TestClock.setTime(retryNight).pipe(
+    Effect.andThen(
+      fixture(({ behave, turns, notices }) =>
+        Effect.gen(function* () {
+          const runner = yield* DreamRunner.DreamRunner;
+          yield* seedFires([["night", "dream_full", retryNight]]);
+          behave("failed-turn");
+          yield* runner.drain(orgId);
+          for (const tries of [2, 3]) {
+            yield* TestClock.adjust("2 hours");
+            yield* runner.drain(orgId);
+            expect(turns).toHaveLength(tries);
+            expect(yield* pending()).toEqual(["night"]);
+          }
+          yield* TestClock.adjust("1 hour");
+          yield* runner.drain(orgId);
+          expect(turns).toHaveLength(3);
+          expect(yield* pending()).toEqual([]);
+          const rows = yield* runRow();
+          expect(rows).toHaveLength(1);
+          expect(rows[0]).toMatchObject({ status: "failed" });
+          expect(notices).toEqual([]);
+        }),
+      ),
+    ),
+  ),
+);
+
+it.effect("a stale running night waits two hours from recovery before retrying", () =>
+  TestClock.setTime(retryNight).pipe(
+    Effect.andThen(
+      fixture(({ turns }) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const runner = yield* DreamRunner.DreamRunner;
+          const due = retryNight - 60 * 60 * 1_000;
+          yield* seedFires([["night", "dream_full", due]]);
+          yield* sql`INSERT INTO kin_dream_runs
+            (org_id, owner_date, dream_id, full, status, branch, material_from, material_until, started_at)
+            VALUES (${orgId}, '2026-11-10', 'stale', 1, 'running', 'dream/2026-11-10', 0, ${due}, ${due})`;
+          yield* runner.drain(orgId);
+          expect(turns).toEqual([]);
+          expect(yield* pending()).toEqual(["night"]);
+          expect((yield* runRow())[0]).toMatchObject({
+            status: "failed",
+            endedAt: retryNight,
+            failure: "The server restarted during the dream",
+          });
+          yield* TestClock.adjust("1 hour");
+          yield* runner.drain(orgId);
+          expect(turns).toEqual([]);
+          yield* TestClock.adjust("1 hour");
+          yield* runner.drain(orgId);
+          expect(turns).toHaveLength(1);
+          expect((yield* runRow())[0]?.status).toBe("succeeded");
+          expect(yield* pending()).toEqual([]);
+        }),
+      ),
+    ),
+  ),
+);
+
 it.live.each(["paused", "over budget"] as const)(
   "drain leaves a due dream fire pending while the org is %s",
   (reason) =>
@@ -949,6 +1115,90 @@ it.live.each([
       expect(yield* git(root, ["ls-remote", "--heads", remote])).not.toContain("dream/");
     }),
   ),
+);
+
+it.effect.each([
+  { name: "retries two failed pushes and publishes the commit", failures: 2 },
+  { name: "returns the last error after three failed pushes", failures: 3 },
+])("commitDream $name", ({ failures }) =>
+  Effect.gen(function* () {
+    const clock = yield* Clock.Clock;
+    const delays = yield* Queue.unbounded<number>();
+    let attempts = 0;
+    const branch = "dream/2026-11-08";
+    yield* fixture(
+      ({ git, remote, root }) =>
+        Effect.gen(function* () {
+          const writer = yield* Writer.MemoryWriter;
+          const { head } = yield* writer.dreamBase(orgId);
+          const push = yield* writer
+            .commitDream(orgId, {
+              branch,
+              base: head,
+              files: new Map([["claims/new.md", newClaim()]]),
+              message: "kin(dream): fixture",
+            })
+            .pipe(
+              Effect.provideService(Clock.Clock, {
+                ...clock,
+                sleep: (duration) =>
+                  Queue.offer(delays, Duration.toMillis(duration)).pipe(
+                    Effect.andThen(clock.sleep(duration)),
+                  ),
+              }),
+              Effect.result,
+              Effect.forkScoped,
+            );
+
+          for (const delay of [2_000, 8_000]) {
+            expect(yield* Effect.raceFirst(Queue.take(delays), Fiber.join(push))).toBe(delay);
+            yield* TestClock.adjust(delay);
+          }
+          const result = yield* Effect.raceFirst(
+            Fiber.join(push),
+            Queue.take(delays).pipe(
+              Effect.flatMap((delay) => Effect.die(`Unexpected retry delay: ${delay}`)),
+            ),
+          );
+          if (failures === 2) {
+            expect(result._tag).toBe("Success");
+            if (result._tag === "Success")
+              expect(yield* git(root, ["--git-dir", remote, "rev-parse", branch])).toBe(
+                result.success.commit,
+              );
+          } else {
+            expect(result).toMatchObject({
+              _tag: "Failure",
+              failure: {
+                _tag: "MemorySyncConflict",
+                operation: "push",
+                reason: "Dream branch push rejected",
+                cause: {
+                  _tag: "MemoryError",
+                  cause: { _tag: "VcsProcessTimeoutError", argumentCount: 3 },
+                },
+              },
+            });
+            expect(yield* git(root, ["ls-remote", "--heads", remote, branch])).toBe("");
+          }
+          expect(attempts).toBe(3);
+        }),
+      {},
+      (run) =>
+        Effect.fn("DreamRunnerTest.push")(function* (input) {
+          if (!input.args.includes("push") || !input.args.at(-1)?.endsWith(`:refs/heads/${branch}`))
+            return yield* TestClock.withLive(run(input));
+          if (++attempts > failures) return yield* TestClock.withLive(run(input));
+          return yield* new VcsProcessTimeoutError({
+            operation: input.operation,
+            command: input.command,
+            cwd: input.cwd,
+            argumentCount: attempts,
+            timeoutMs: 30_000,
+          });
+        }),
+    );
+  }),
 );
 
 it.live("while a dream runs, a second run is busy and drain fails only stale rows", () =>

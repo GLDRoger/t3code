@@ -119,9 +119,13 @@ export const KIN_TASK_FILTER = {
 
 export type KinTasksScope = "mine" | "team";
 
+/** A list's grouping, Me until one is chosen. */
+export const kinTasksGroupBy = (filter: Pick<KinWorkFilter, "groupBy">): KinTaskGroupBy =>
+  filter.groupBy ?? "me";
+
 /** Mine is Me first, by whose move it is; Team is everyone's, by person or another grouping. */
 export const kinTasksScope = (filter: KinWorkFilter): KinTasksScope =>
-  (filter.groupBy ?? "me") === "me" ? "mine" : "team";
+  kinTasksGroupBy(filter) === "me" ? "mine" : "team";
 
 const narrowedToRecord = (filter: KinWorkFilter) =>
   filter.party !== null || filter.project !== null;
@@ -642,9 +646,9 @@ function pushTasks<R extends KinRecord>(
 }
 
 /**
- * The open deal and prospect facts that are the reader's to answer: their own, and for the owner
- * and a co-owner also those that fall to the owner. From the pulse's read, as Clients reads them.
- * A fact that clears leaves it, so its row goes with it.
+ * The open deal, prospect and mailbox gap facts that are the reader's to answer: their own, and for
+ * the owner and a co-owner also those that fall to the owner. From the pulse's read, as Clients
+ * reads them. A fact that clears leaves it, so its row goes with it.
  */
 export function kinTasksDealFactsOf(
   pulse: KinPulseScreenRead | null | undefined,
@@ -653,7 +657,9 @@ export function kinTasksDealFactsOf(
   const all = (pulse?.facts ?? []).filter((fact) => fact.handled === null);
   return all.filter(
     (fact) =>
-      (KIN_DEAL_SENSES.has(fact.sense) || KIN_ENTRY_SENSES.has(fact.sense)) &&
+      (KIN_DEAL_SENSES.has(fact.sense) ||
+        KIN_ENTRY_SENSES.has(fact.sense) ||
+        fact.sense === "mail_gap") &&
       ((fact.actor._tag === "person" && fact.actor.personId === input.me) ||
         (fact.actor._tag === "owner" && input.ownerLevel)),
   );

@@ -4,9 +4,11 @@ import {
   KinChatError,
   KinOrgId,
   KinRecordKey,
+  KinWakeupId,
   type AuthSessionState,
   type KinWorkEvent,
   type KinOrgsListResult,
+  type KinOwnerTimeZoneRead,
 } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -34,6 +36,7 @@ import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type * as RpcSession from "../rpc/session.ts";
 import { makeKinClient, type KinClientPlatform } from "./kinClient.ts";
+import { kinLatestStop } from "./react/kinStopPending.ts";
 import { createKinOwnerTimeZoneSync } from "./kinTimeZone.ts";
 
 vi.mock("../state/session.ts", () => ({
@@ -87,6 +90,7 @@ const fakeHost = Effect.fn("TestKinHost.make")(function* (answers: Answers) {
     ready: Effect.void,
     probe: Effect.void,
     inboundFrames: Effect.succeed(0),
+    awaitingReply: Effect.succeed(false),
     closed: Effect.never,
   });
   const supervisorSession = yield* SubscriptionRef.make(Option.some(session()));
@@ -178,6 +182,85 @@ describe("makeKinClient", () => {
         yield* Fiber.join(all);
         expect(reached.toSorted()).toEqual([org, otherOrg].toSorted());
         expect(calls.filter((call) => call.tag === "kin.lead.create")).toHaveLength(2);
+      }),
+    ),
+  );
+
+  it.effect(
+    "asks the host to stop again when Stop is pressed past its window, first ask still out",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const gate = yield* Deferred.make<void>();
+          const asked = yield* Queue.unbounded<void>();
+          const { kinClient, registry, count } = yield* setup({
+            "kin.lead.interrupt": () =>
+              Queue.offer(asked, undefined).pipe(
+                Effect.andThen(Deferred.await(gate)),
+                Effect.as({ outcome: "interrupted" }),
+              ),
+          } as unknown as Answers);
+          const stop = (again: boolean) =>
+            Effect.forkChild(
+              Effect.promise(() =>
+                runKinCommand(
+                  registry,
+                  again ? kinClient.leadInterruptAgain : kinClient.leadInterrupt,
+                  {
+                    environmentId: env,
+                    input: { orgId: org, wakeupId: KinWakeupId.make("wakeup-ada") },
+                  },
+                ),
+              ),
+            );
+          // Rhea presses Stop; the host never answers, and 10 seconds later she presses it again.
+          const first = yield* stop(false);
+          yield* Queue.take(asked);
+          const again = yield* stop(true);
+          yield* Queue.take(asked);
+          expect(count("kin.lead.interrupt")).toBe(2);
+          yield* Deferred.succeed(gate, undefined);
+          yield* Fiber.joinAll([first, again]);
+        }),
+      ),
+  );
+
+  it.effect("lets only the latest Stop press's answer say the Stop failed", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const gate = yield* Deferred.make<void>();
+        const asked = yield* Queue.unbounded<void>();
+        let calls = 0;
+        const refused = Effect.fail(new HostRefused({ message: "not stopped" }));
+        // The first ask is refused late, the second lands, the third is refused at once.
+        const { kinClient, registry } = yield* setup({
+          "kin.lead.interrupt": () =>
+            Effect.suspend(() =>
+              ++calls === 1
+                ? Queue.offer(asked, undefined).pipe(
+                    Effect.andThen(Deferred.await(gate)),
+                    Effect.andThen(refused),
+                  )
+                : calls === 2
+                  ? Effect.succeed({ outcome: "interrupted" })
+                  : refused,
+            ),
+        } as unknown as Answers);
+        const latest = kinLatestStop();
+        const stop = (again: boolean) =>
+          latest(
+            "wakeup-ada",
+            runKinCommand(registry, kinClient[again ? "leadInterruptAgain" : "leadInterrupt"], {
+              environmentId: env,
+              input: { orgId: org, wakeupId: KinWakeupId.make("wakeup-ada") },
+            }).then((result) => result._tag === "Success"),
+          );
+        const first = yield* Effect.forkChild(Effect.promise(() => stop(false)));
+        yield* Queue.take(asked);
+        expect(yield* Effect.promise(() => stop(true))).toBe(true);
+        yield* Deferred.succeed(gate, undefined);
+        expect(yield* Fiber.join(first)).toBe(true);
+        expect(yield* Effect.promise(() => stop(true))).toBe(false);
       }),
     ),
   );
@@ -301,11 +384,14 @@ describe("makeKinClient", () => {
 
 describe("createKinOwnerTimeZoneSync", () => {
   const device = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const zoneHost = (access: () => Effect.Effect<unknown, HostRefused>) =>
+  const zoneHost = (
+    access: () => Effect.Effect<unknown, HostRefused>,
+    stored: Omit<KinOwnerTimeZoneRead, "orgId"> = { timeZone: "Etc/GMT+13" },
+  ) =>
     Effect.gen(function* () {
       const host = yield* fakeHost({
         "kin.access.me": access,
-        "kin.triggers.getTimeZone": () => Effect.succeed({ orgId: org, timeZone: "Etc/GMT+13" }),
+        "kin.triggers.getTimeZone": () => Effect.succeed({ orgId: org, ...stored }),
         "kin.triggers.setTimeZone": (input: { readonly timeZone: string }) =>
           Effect.succeed({ orgId: org, timeZone: input.timeZone }),
       });
@@ -323,6 +409,19 @@ describe("createKinOwnerTimeZoneSync", () => {
         );
       return { ...host, registry, sync, run, setTo };
     });
+
+  it.effect("saves the owner's device zone even when it matches the host stand-in", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { run, setTo } = yield* zoneHost(() => Effect.succeed({ access: "owner" }), {
+          timeZone: device,
+          fromHost: true,
+        });
+        yield* run;
+        expect(setTo()).toEqual([device]);
+      }),
+    ),
+  );
 
   it.effect("sets the owner's zone after a first read that failed, then stops asking", () =>
     Effect.scoped(

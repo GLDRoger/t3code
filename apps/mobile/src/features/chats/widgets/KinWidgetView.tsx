@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { kinAskWidgetView } from "@t3tools/client-runtime/kin/kinAskBlocks";
+import { kinAskWidgetView, kinHasAskBlocks } from "@t3tools/client-runtime/kin/kinAskBlocks";
 import type { KinChartView } from "@t3tools/client-runtime/kin/kinChart";
 import { kinAccessAtom } from "@t3tools/client-runtime/kin/kinAccess";
 import {
@@ -14,12 +14,11 @@ import { View } from "react-native";
 import { AppText as Text } from "../../../components/ui/AppText";
 import { environmentCatalog } from "../../../connection/catalog";
 import { connectionAtomRuntime } from "../../../connection/runtime";
-import { serverEnvironment } from "../../../state/server";
-import { kinListedModelName } from "@t3tools/client-runtime/kin/kinLeadPresentation";
 import {
   KIN_MISSING_CARD_TEXT,
   kinCardView,
 } from "@t3tools/client-runtime/kin/kinCardPresentation";
+import { useKinModelName } from "../state/useKinModelName";
 import { KinApprovalCard } from "./KinApprovalCard";
 import { KinBillBatchCard } from "./KinBillBatchCard";
 import { KinChart } from "./KinChart";
@@ -37,12 +36,6 @@ import { KinStatementPasswordCard, KinStatementReviewCard } from "./KinStatement
 import { KinTaskCard } from "./KinTaskCard";
 import { KinVisual } from "./KinVisual";
 
-/** A model id as Settings names it on this environment, or null where it has no name. */
-export function useKinModelName(environmentId: EnvironmentId) {
-  const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
-  return (model: string) => kinListedModelName(model, providers);
-}
-
 /** A chart in a card's frame, in a chat or a doc alike. */
 export function KinChartCard(props: { readonly view: KinChartView }) {
   return (
@@ -51,10 +44,6 @@ export function KinChartCard(props: { readonly view: KinChartView }) {
     </View>
   );
 }
-
-// Only a card that carries blocks is decoded again as an ask; every other card draws as before.
-const hasAskBlocks = (widget: KinWidget | undefined): widget is KinWidget =>
-  typeof widget?.state === "object" && widget.state !== null && "blocks" in widget.state;
 
 /** The native card for a message's widget. Only a `visual` card draws a page, in a sealed view. */
 export const KinWidgetView = memo(function KinWidgetView(props: {
@@ -98,7 +87,7 @@ export const KinWidgetView = memo(function KinWidgetView(props: {
         <KinChoiceCard
           choice={view.choice}
           ask={
-            hasAskBlocks(props.widget)
+            kinHasAskBlocks(props.widget)
               ? kinAskWidgetView(props.widget, { personId: props.viewerPersonId, access })
               : null
           }

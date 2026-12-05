@@ -1,5 +1,5 @@
+import { sha256Hex } from "../../shortHash.ts";
 // @effect-diagnostics nodeBuiltinImport:off -- hash the bytes already in hand, as Bills does.
-import * as NodeCrypto from "node:crypto";
 
 import {
   formatKinWhen,
@@ -23,7 +23,7 @@ import {
 } from "../../connections/MailProvider.ts";
 import { verifiedBillingAddress } from "../../connections/MailSignals.ts";
 import { httpsLink, mailFileType } from "../../connections/MailTools.ts";
-import { HOUR_MS, MINUTE_MS } from "../../durations.ts";
+import { cappedBackoffMs, HOUR_MS, MINUTE_MS } from "../../durations.ts";
 import { ownerLevelSql } from "../../people/KinAccess.ts";
 import { sectionOnFor } from "../../shell/KinShell.ts";
 import { addMailBills, mailBillsReady } from "../bills.ts";
@@ -124,7 +124,7 @@ const readOne = Effect.fn("KinBillMail.readOne")(function* (
       ),
       Effect.asVoid,
     );
-  const backoff = Math.min(CLAIM_MS, MINUTE_MS * 2 ** Math.min(tries - 1, 5));
+  const backoff = cappedBackoffMs(MINUTE_MS, tries - 1, CLAIM_MS);
   const wait = (delay: number) =>
     sql`UPDATE kin_bill_mail SET state = 'waiting', next_at = ${now + delay} WHERE ${claimed}`.pipe(
       Effect.asVoid,
@@ -227,7 +227,7 @@ const readOne = Effect.fn("KinBillMail.readOne")(function* (
         mimeType: extension === "pdf" ? "application/pdf" : "text/plain",
         sizeBytes: bytes.byteLength,
       },
-      sha256: NodeCrypto.createHash("sha256").update(bytes).digest("hex"),
+      sha256: sha256Hex(bytes),
     } satisfies File;
   }, Effect.uninterruptible);
 

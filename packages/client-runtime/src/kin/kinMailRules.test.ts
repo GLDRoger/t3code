@@ -37,6 +37,7 @@ import {
   kinMailRuleResumeSend,
   kinMailRuleRunNowAnswer,
   kinMailRuleSetLimitSend,
+  kinMailRuleSettle,
   kinMailRulesRead,
   kinMailRuleState,
   kinMailRuleWhatShort,
@@ -231,7 +232,7 @@ describe("kinMailRuleState: the state → sentence table", () => {
         label: "Won't run",
         tone: "error",
         detail:
-          "This mail rule was changed outside Kin, so it won't run. Remove it and set it up again.",
+          "This mail rule was changed outside Avalon Flow, so it won't run. Remove it and set it up again.",
         needsLead: false,
       },
     ],
@@ -681,13 +682,13 @@ describe("kinMailRulesRead: loading, empty, error and an older server", () => {
         Cause.fail(
           new KinChatError({
             reason: "unavailable",
-            message: "Kin couldn't load or save mail rules. Try again.",
+            message: "Avalon Flow couldn't load or save mail rules. Try again.",
           }),
         ),
       ),
       {
         _tag: "failed",
-        text: "Couldn't load mail rules. Kin isn't answering right now. Try again in a moment.",
+        text: "Couldn't load mail rules. Avalon Flow isn't answering right now. Try again in a moment.",
       },
     ],
     [
@@ -812,7 +813,7 @@ describe("kinMailRuleHistoryRows: what matched, when, and what happened", () => 
         holdReason: "wording_changed" as const,
         runOutcome: "held" as const,
       },
-      "Held: the rule was changed outside Kin",
+      "Held: the rule was changed outside Avalon Flow",
       "attention",
     ],
     [
@@ -875,21 +876,97 @@ describe("kinMailRuleHistoryRows: what matched, when, and what happened", () => 
     expect(new Set(rows.map((one) => one.key)).size).toBe(2);
   });
 
-  it("shows a blind stretch so it isn't passed off as quiet", () => {
-    expect(
-      row({
-        kind: "gap",
-        arrivalId: "arr_gap01JDCXF",
-        from: NOV_24_0942,
-        to: NOV_26_1042,
-      }),
-    ).toEqual({
-      key: "arr_gap01JDCXF",
-      title: "Kin couldn't see mail between 24 Nov, 09:42 and 26 Nov, 10:42",
-      detail: null,
-      tone: "attention",
-    });
-  });
+  const HOURS_5 = 5 * 3_600_000;
+  const DEC_2_1042 = Date.UTC(2026, 11, 2, 10, 42);
+  const read = "Couldn't read accounts@ambermill.example 24–26 Nov.";
+  const rest = "other mail from then wasn't looked at.";
+  const unread = "other mail from then hasn't been looked at.";
+  it.each([
+    [{}, `${read} Nothing from then has been looked at.`],
+    [{ catchUp: { state: "looking" } }, `${read} Checking approved senders' mail now; ${unread}`],
+    [
+      { catchUp: { state: "retrying" } },
+      `${read} Still trying to check approved senders' mail; ${unread}`,
+    ],
+    [
+      { catchUp: { state: "done", bills: 2, bankAlerts: 0 } },
+      `${read} Found 2 bill emails since; ${rest}`,
+    ],
+    [
+      { catchUp: { state: "done", bills: 1, bankAlerts: 3 } },
+      `${read} Found 1 bill email and 3 bank alerts since; ${rest}`,
+    ],
+    [
+      { catchUp: { state: "done", bills: 0, bankAlerts: 0 } },
+      `${read} Looked for bills and bank alerts since, found none; ${rest}`,
+    ],
+    [
+      { catchUp: { state: "done", bankAlerts: 0 } },
+      `${read} Looked for bank alerts since, found none; ${rest}`,
+    ],
+    [
+      { catchUp: { state: "done", bills: null, bankAlerts: null } },
+      `${read} Looked for bills and bank alerts since; ${rest}`,
+    ],
+    [{ catchUp: { state: "done" } }, `${read} Nothing from then has been looked at.`],
+    [
+      { catchUp: { state: "stopped" } },
+      `${read} Couldn't check approved senders' mail; nothing from then has been looked at.`,
+    ],
+    [
+      { catchUp: { state: "stopped", bills: 0 } },
+      `${read} Couldn't finish looking for bills; nothing else from then has been looked at.`,
+    ],
+    [
+      { catchUp: { state: "stopped", bills: 1 } },
+      `${read} Found 1 bill email but couldn't finish, so more may be missed; nothing else from then has been looked at.`,
+    ],
+    [
+      { to: NOV_24_0942 + HOURS_5 },
+      "Couldn't read accounts@ambermill.example 24 Nov, 09:42–14:42. Nothing from then has been looked at.",
+    ],
+    [
+      { from: NOV_26_1042 - HOURS_5 * 3, to: NOV_26_1042 },
+      "Couldn't read accounts@ambermill.example 25 Nov, 19:42 – 26 Nov, 10:42. Nothing from then has been looked at.",
+    ],
+    [
+      { to: DEC_2_1042 },
+      "Couldn't read accounts@ambermill.example 24 Nov – 2 Dec. Nothing from then has been looked at.",
+    ],
+    [
+      { mailbox: undefined },
+      "Couldn't read this mailbox 24–26 Nov. Nothing from then has been looked at.",
+    ],
+    [
+      {},
+      "Couldn't read accounts@ambermill.example Nov 24–26. Nothing from then has been looked at.",
+      "en-US",
+    ],
+    [
+      { from: NOV_26_1042 - HOURS_5 * 3, to: NOV_26_1042 },
+      "Couldn't read accounts@ambermill.example Nov 25, 7:42 PM – Nov 26, 10:42 AM. Nothing from then has been looked at.",
+      "en-US",
+    ],
+  ] as const)(
+    "shows a blind stretch so it isn't passed off as quiet: %j",
+    (overrides, title, locale: string = "en-GB") => {
+      expect(
+        kinMailRuleHistoryRows(
+          [
+            {
+              kind: "gap",
+              arrivalId: "arr_gap01JDCXF",
+              from: NOV_24_0942,
+              to: NOV_26_1042,
+              mailbox: "accounts@ambermill.example",
+              ...overrides,
+            },
+          ],
+          { now: NOW, words: { zone: "UTC", locale } },
+        )[0],
+      ).toEqual({ key: "arr_gap01JDCXF", title, detail: null, tone: "attention" });
+    },
+  );
 });
 
 describe("kinMailRulePreviewView: which recent mail would have matched", () => {
@@ -974,9 +1051,9 @@ describe("kinMailRuleRunNowAnswer", () => {
       kinMailRuleRunNowAnswer({
         status: "not_yet",
         arrivalId: "arr_01JDCXG1",
-        message: "Kin can't run mail rules yet. Nothing ran.",
+        message: "Avalon Flow can't run mail rules yet. Nothing ran.",
       }),
-    ).toEqual({ text: "Kin can't run mail rules yet. Nothing ran.", ran: false });
+    ).toEqual({ text: "Avalon Flow can't run mail rules yet. Nothing ran.", ran: false });
     expect(
       kinMailRuleRunNowAnswer({
         status: "no_match",
@@ -1172,6 +1249,43 @@ describe("kinMailRuleResumeSend: the viewer's own chat with the lead, then Resum
     });
     expect(sent).toBe(false);
     expect(outcome).toEqual({ ok: false, problem: "You're offline. Try again when you're back." });
+  });
+});
+
+describe("kinMailRuleSettle: busy while it runs, the list read again, then any failure", () => {
+  const settle = async (
+    outcome: { readonly ok: true } | { readonly ok: false; readonly problem: string },
+  ) => {
+    const said: Array<unknown> = [];
+    const done = await kinMailRuleSettle({
+      key: RULE,
+      failed: KIN_MAIL_RULES.pauseFailed,
+      send: async () => {
+        said.push("send");
+        return outcome;
+      },
+      setBusy: (key) => said.push(["busy", key]),
+      setProblem: (problem) => said.push(["problem", problem]),
+      reload: () => said.push("reload"),
+    });
+    return { done, said };
+  };
+
+  it("clears the last failure, then reads the list again once it is done", async () => {
+    expect(await settle({ ok: true })).toEqual({
+      done: true,
+      said: [["busy", RULE], ["problem", null], "send", ["busy", null], "reload"],
+    });
+  });
+
+  it("says the host's reason after a refusal, or its own line when the host gave none", async () => {
+    expect((await settle({ ok: false, problem: "Not yours to pause." })).said.at(-1)).toEqual([
+      "problem",
+      "Not yours to pause.",
+    ]);
+    const silent = await settle({ ok: false, problem: "" });
+    expect(silent.done).toBe(false);
+    expect(silent.said.slice(-2)).toEqual(["reload", ["problem", KIN_MAIL_RULES.pauseFailed]]);
   });
 });
 
@@ -1522,7 +1636,7 @@ describe("createKinMailRuleCardActions: a tap posts once, through the card's act
   it.each([
     [
       "widget_changed",
-      "This mail rule card no longer matches what Kin showed, so nothing was turned on.",
+      "This mail rule card no longer matches what Avalon Flow showed, so nothing was turned on.",
       { kind: "stale", holding: true },
     ],
     [

@@ -17,8 +17,7 @@ import {
   type KinOrgId,
   type KinPrincipal,
 } from "@t3tools/contracts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
+import { typedName } from "../work/nameMatch.ts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -30,17 +29,20 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
 import { isSqlError } from "effect/sql/SqlError";
 
+import { capText, cutText, oneLine } from "../text.ts";
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
+import { shortHash } from "../shortHash.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
 import { SHARED_REFUSAL, aborted } from "../lead/Audience.ts";
 import { KinEventQueue } from "../lead/KinEventQueue.ts";
 import { finishPersonJoin, onPersonJoined } from "../lead/ChatSharing.ts";
 import { KinStop } from "../lead/KinStop.ts";
-import { outsideStamp, stampEvent } from "../lead/OutsideContent.ts";
+import { outsideStamp, stampEvent, storedStamp } from "../lead/OutsideContent.ts";
+import { privateTo } from "../connections/privateTurn.ts";
 import { teamAgent } from "../lead/LeadAccess.ts";
 import { resolveLead } from "../lead/LeadMemory.ts";
 import { CHIEF_OF_STAFF_DOMAIN } from "../lead/orgLeads.ts";
@@ -51,10 +53,12 @@ import { personQuietUntil } from "../triggers/quietHold.ts";
 import { changesIn } from "../lead/undoSection.ts";
 import { discussionDecision } from "../memory/decisions.ts";
 import { KinMemoryChanges } from "../memory/MemoryChanges.ts";
+import { KinAsks } from "../questions/KinAsks.ts";
 import { stakeholders } from "./stakes.ts";
 import { TEAM_ROOM_MUTED, TEAM_ROOM_TITLE, namedAgents, teamRoomOf } from "./teamRoom.ts";
 import * as Turns from "./turns.ts";
 import { keySentSql } from "../chat/keySent.ts";
+import { scheduleState } from "../triggers/scheduleLive.ts";
 
 const Name = TrimmedNonEmptyString.check(Schema.isMaxLength(80));
 const Intent = Schema.Literals(["answer", "evidence", "objection", "decision", "question"]);
@@ -170,6 +174,8 @@ const HeldCard = Schema.Struct({
   question: Schema.String,
   detail: Schema.String,
   options: Schema.Array(Schema.String),
+  /** The bringing turn's outside stamp: the ask carries it to every turn its answer wakes. */
+  outside: Schema.optionalKey(Schema.String),
 });
 type HeldCard = typeof HeldCard.Type;
 const decodeCard = Schema.decodeUnknownOption(Schema.fromJsonString(HeldCard));
@@ -180,10 +186,10 @@ const encodeJson = Schema.encodeSync(Json);
 const NOTHING = "Nothing was posted.";
 const refuse = (message: string) =>
   new KinChatError({ reason: "not_allowed", message: `${message} ${NOTHING}` });
-const missing = (message = "Kin record not found.") =>
+const missing = (message = "Avalon Flow record not found.") =>
   new KinChatError({ reason: "not_found", message });
 const unavailable = () =>
-  new KinChatError({ reason: "unavailable", message: "Kin is unavailable." });
+  new KinChatError({ reason: "unavailable", message: "Avalon Flow is unavailable." });
 const isChatError = Schema.is(KinChatError);
 const guarded =
   (label: string) =>
@@ -198,10 +204,6 @@ const guarded =
           ).pipe(Effect.andThen(Effect.fail(unavailable()))),
       ),
     );
-const fold = (value: string) => value.trim().toLowerCase();
-const hash = (value: string) =>
-  NodeCrypto.createHash("sha256").update(value).digest("hex").slice(0, 32);
-const oneLine = (value: string) => value.replace(/\s+/g, " ").trim();
 
 /**
  * The Team room: where agents hold discussions with each other, the one place an agent's message
@@ -239,6 +241,7 @@ const make = Effect.gen(function* () {
   const identity = yield* KinIdentity;
   const repo = yield* KinChatRepository;
   const chat = yield* KinChatService;
+  const asks = yield* KinAsks;
   const memory = yield* Effect.serviceOption(KinMemoryChanges);
   const hub = yield* KinChatHub;
   const queue = yield* KinEventQueue;
@@ -434,7 +437,7 @@ const make = Effect.gen(function* () {
     const message = yield* latest(orgId, row);
     if (message === undefined) return null;
     const dedupeKey = `team:${row.discussionId}:${message.seq}:${turn.agentId}:${turn.kind}`;
-    const eventId = KinEventId.make(`team-${hash(dedupeKey)}`);
+    const eventId = KinEventId.make(`team-${shortHash(dedupeKey, 32)}`);
     yield* queue
       .enqueue({
         _tag: "chat.message",
@@ -539,25 +542,28 @@ const make = Effect.gen(function* () {
     if (d.final) yield* tell(orgId, row.discussionId);
   });
 
-  /** Posts a disagreement card in the bringer's chat with the owner: two taps. */
-  const postCard = (orgId: KinOrgId, discussionId: string, card: HeldCard) =>
-    chat.ask(
-      {
-        _tag: "agent",
+  /**
+   * Asks the owner on a disagreement card in the bringer's chat with him: two taps. The Team room,
+   * where it was brought, shows a line by reference; his answer wakes the bringer in his chat.
+   */
+  const postCard = (orgId: KinOrgId, row: Pick<Row, "chatId" | "discussionId">, card: HeldCard) =>
+    asks
+      .open({
         orgId,
         agentId: card.agentId,
-        ownerPersonId: card.ownerPersonId,
-        threadId: card.threadId,
-        hostPosted: true,
-      },
-      {
-        chatId: card.chatId,
-        clientMessageId: `kin-team-bring:${discussionId}`,
-        question: card.question,
-        detail: card.detail,
-        options: card.options.map((label) => ({ label, kind: undefined })),
-      },
-    );
+        askerChatId: row.chatId,
+        to: card.ownerPersonId,
+        about: [],
+        clientId: `kin-team-bring:${row.discussionId}`,
+        source: "host",
+        ...(card.outside === undefined ? {} : { outside: card.outside }),
+        render: () => ({
+          question: card.question,
+          detail: card.detail,
+          options: card.options.map((label) => ({ label, kind: undefined })),
+        }),
+      })
+      .pipe(Effect.provideService(KinChatService, chat));
 
   /**
    * The owner hears an ended discussion once. His own request hears it at once and rings, as one
@@ -581,7 +587,7 @@ const make = Effect.gen(function* () {
     if (claimed.length === 0) return;
     // His own request's card went out when it was brought; only a held one is stored.
     if (row.d.state === "escalated") {
-      if (row.card !== null) yield* postCard(orgId, discussionId, row.card);
+      if (row.card !== null) yield* postCard(orgId, row, row.card);
       return;
     }
     const last = yield* latest(orgId, row);
@@ -597,13 +603,13 @@ const make = Effect.gen(function* () {
       if (!changed.has(change.key) || change.kind === "created")
         changed.set(
           change.key,
-          `${change.title.replace(/\s+/g, " ").trim()} (${change.kind === "created" ? "new" : "changed"})`,
+          `${oneLine(change.title)} (${change.kind === "created" ? "new" : "changed"})`,
         );
     yield* chat.notice({
       orgId,
       chatId: row.askChatId,
       audience: "owner",
-      messageId: KinMessageId.make(`kin-team-back:${hash(`${orgId}:${discussionId}`)}`),
+      messageId: KinMessageId.make(`kin-team-back:${shortHash(`${orgId}:${discussionId}`, 32)}`),
       body: [
         oneLine(said),
         ...(changed.size > 0 ? [`Done: ${[...changed.values()].slice(0, 6).join("; ")}`] : []),
@@ -629,9 +635,11 @@ const make = Effect.gen(function* () {
     all.find((agent) => agent.agentId === agentId)?.name ?? null;
 
   const pick = (all: ReadonlyArray<Agent>, wanted: string) => {
-    const byName = all.filter((agent) => fold(agent.name) === fold(wanted));
+    const byName = all.filter((agent) => typedName(agent.name) === typedName(wanted));
     const matches =
-      byName.length > 0 ? byName : all.filter((agent) => fold(agent.domain) === fold(wanted));
+      byName.length > 0
+        ? byName
+        : all.filter((agent) => typedName(agent.domain) === typedName(wanted));
     if (matches.length === 1) return Effect.succeed(matches[0]!);
     return Effect.fail(
       new KinChatError({
@@ -815,7 +823,7 @@ const make = Effect.gen(function* () {
           ORDER BY created_at LIMIT 1`;
         if (mine !== undefined)
           return yield* refuse(
-            `Kin already opened ${mine.discussionId} for what was asked, and it is your turn in it. Answer there with team_say.`,
+            `Avalon Flow already opened ${mine.discussionId} for what was asked, and it is your turn in it. Answer there with team_say.`,
           );
         const room = yield* ensureRoom(ctx.orgId);
         const all = yield* agents(ctx.orgId);
@@ -834,7 +842,7 @@ const make = Effect.gen(function* () {
         const { row, again } = yield* create({
           orgId: ctx.orgId,
           roomId: room.chatId,
-          key: `${ctx.wakeupId}:${fold(input.topic)}`,
+          key: `${ctx.wakeupId}:${typedName(input.topic)}`,
           topic: input.topic,
           question: input.question,
           opener: self,
@@ -885,7 +893,9 @@ const make = Effect.gen(function* () {
             orgId: ctx.orgId,
             chatId: receiver.ownerChatId,
             audience: "owner",
-            messageId: KinMessageId.make(`kin-team-sent:${hash(`${ctx.orgId}:${discussionId}`)}`),
+            messageId: KinMessageId.make(
+              `kin-team-sent:${shortHash(`${ctx.orgId}:${discussionId}`, 32)}`,
+            ),
             body: `${oneLine(input.question)}\n${message.body}`,
             relay: { kind: "sent_by", agentId: ctx.agentId },
             discussionId,
@@ -898,7 +908,7 @@ const make = Effect.gen(function* () {
             chatId: self.ownerChatId,
             audience: "owner",
             messageId: KinMessageId.make(
-              `kin-team-started:${hash(`${ctx.orgId}:${discussionId}`)}`,
+              `kin-team-started:${shortHash(`${ctx.orgId}:${discussionId}`, 32)}`,
             ),
             body: `Started a Team room discussion: ${oneLine(input.topic)}`,
             discussionId,
@@ -974,7 +984,7 @@ const make = Effect.gen(function* () {
           orgId,
           roomId: message.chatId,
           key,
-          topic: question.length <= 120 ? question : `${question.slice(0, 119).trimEnd()}…`,
+          topic: cutText(question, 120, { trimEnd: true }),
           question,
           opener: first,
           decider,
@@ -1010,11 +1020,13 @@ const make = Effect.gen(function* () {
           return yield* refuse(
             open === undefined
               ? "No Team-room discussion is open. team_open starts one: the question, whose call it is and who joins."
-              : "It isn't your turn in any Team-room discussion. Kin wakes you when it is.",
+              : "It isn't your turn in any Team-room discussion. Avalon Flow wakes you when it is.",
           );
         }
         if (mine.length === 0)
-          return yield* refuse("It isn't your turn in that discussion. Kin wakes you when it is.");
+          return yield* refuse(
+            "It isn't your turn in that discussion. Avalon Flow wakes you when it is.",
+          );
         if (mine.length > 1)
           return yield* refuse(
             `You hold a turn in ${mine.map((m) => m.discussionId).join(" and ")}: say which in discussion.`,
@@ -1039,6 +1051,11 @@ const make = Effect.gen(function* () {
         if (refusal !== null) return yield* refuse(refusal);
         if (end !== null && input.outcome === undefined)
           return yield* refuse("Say the outcome: the one line the owner reads.");
+        // A private turn asks only its own person, in their chat: its card to the owner can't be.
+        if (end === "bring" && (yield* privateTo(ctx).pipe(access)) !== null)
+          return yield* refuse(
+            "This turn is private to one person, so it can't bring a question to the owner from the Team room. Nothing was posted.",
+          );
         if (
           end === "bring" &&
           (input.positions === undefined || input.lean === undefined || input.options === undefined)
@@ -1054,10 +1071,11 @@ const make = Effect.gen(function* () {
         });
         const now = yield* Clock.currentTimeMillis;
         const next = Turns.afterSay(row.d, said);
+        const outside = yield* outsideStamp(ctx).pipe(access);
         yield* settle(ctx.orgId, row, next, {
           said: true,
           lastAt: now,
-          outside: yield* outsideStamp(ctx).pipe(access),
+          outside,
           ...(input.widen === undefined ? {} : { question: oneLine(input.widen) }),
           ...(input.outcome === undefined ? {} : { outcome: oneLine(input.outcome) }),
         });
@@ -1072,16 +1090,16 @@ const make = Effect.gen(function* () {
                   agentId: ctx.agentId,
                   ownerPersonId: ctx.ownerPersonId,
                   threadId: ctx.threadId,
-                  question: (input.outcome ?? row.topic).slice(0, 240),
+                  question: capText(input.outcome ?? row.topic, 240),
                   detail: [
                     ...input.positions.map((p) => `${p.agent}: ${oneLine(p.position)}`),
                     `I lean: ${oneLine(input.lean ?? "")}`,
                   ].join("\n"),
                   options: input.options,
+                  ...(outside === undefined ? {} : { outside }),
                 };
           // His own request asks him now; one the agents started waits for his next note.
-          if (card !== undefined && row.origin === "owner")
-            yield* postCard(ctx.orgId, row.discussionId, card);
+          if (card !== undefined && row.origin === "owner") yield* postCard(ctx.orgId, row, card);
           else if (card !== undefined)
             yield* sql`UPDATE kin_discussions SET card_json = ${encodeCard(card)}
               WHERE org_id = ${ctx.orgId} AND discussion_id = ${row.discussionId}`;
@@ -1094,6 +1112,10 @@ const make = Effect.gen(function* () {
       }),
     );
   }, guarded("KinTeam.say"));
+
+  /** The outside stamp the turn's own wake carried, which its pass hands on. */
+  const turnStamp = (orgId: KinOrgId, turn: StoredTurn) =>
+    turn.eventId === null ? Effect.undefined : storedStamp(orgId, turn.eventId).pipe(access);
 
   const wakeupEnded = Effect.fn("KinTeam.wakeupEnded")(
     function* (input: {
@@ -1135,7 +1157,12 @@ const make = Effect.gen(function* () {
           Effect.gen(function* () {
             const row = yield* read(input.orgId, discussionId);
             if (row === undefined || row.turn === null || row.turn.said) return;
-            yield* settle(input.orgId, row, Turns.afterPass(row.d, input.agentId));
+            // A pass says nothing, but its turn read what woke it: the next speaker starts from it.
+            const outside =
+              (yield* outsideStamp({ orgId: input.orgId, wakeupId: input.wakeupId }).pipe(
+                access,
+              )) ?? (yield* turnStamp(input.orgId, row.turn));
+            yield* settle(input.orgId, row, Turns.afterPass(row.d, input.agentId), { outside });
           }),
         );
     },
@@ -1167,10 +1194,11 @@ const make = Effect.gen(function* () {
           d.org_id AS "orgId", a.owner_person_id AS owner FROM kin_discussions d
         JOIN kin_agents a ON a.org_id = d.org_id AND a.agent_id = d.opened_by_agent_id
         WHERE d.final = 1 AND d.told_at IS NULL AND d.origin = 'agent'
-          AND NOT EXISTS (SELECT 1 FROM kin_schedules s JOIN scheduled_tasks t ON t.task_id = s.task_id
-            JOIN kin_agents o ON o.org_id = s.org_id AND o.agent_id = s.agent_id
-            WHERE s.org_id = d.org_id AND o.owner_person_id = a.owner_person_id AND s.check_in = 1
-              AND s.deleted_at IS NULL AND t.enabled = 1)
+          AND NOT EXISTS (SELECT 1 FROM kin_org_state o WHERE o.org_id = d.org_id AND o.paused = 1)
+          AND NOT EXISTS (SELECT 1 FROM (${scheduleState(sql)}) s
+            WHERE s.org_id = d.org_id AND s.owner_person_id = a.owner_person_id
+              AND s.check_in = 1 AND s.live
+              AND (s.next_run_at IS NOT NULL OR s.pending_enabled = 1))
         ORDER BY d.org_id`;
       for (const { orgId, owner } of held)
         if ((yield* personQuietUntil(orgId, owner, now).pipe(access)) === undefined)
@@ -1202,7 +1230,9 @@ const make = Effect.gen(function* () {
               !row.turn.said &&
               (found.eventState === "expired" || found.eventState === "failed")
             )
-              yield* settle(found.orgId, row, Turns.afterPass(row.d, row.turn.agentId));
+              yield* settle(found.orgId, row, Turns.afterPass(row.d, row.turn.agentId), {
+                outside: yield* turnStamp(found.orgId, row.turn),
+              });
           }),
         );
     },

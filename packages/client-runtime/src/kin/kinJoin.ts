@@ -11,7 +11,8 @@ import {
 } from "@t3tools/contracts";
 import { kinDestinations, type KinDestination, type KinPlacesRefused } from "./kinNavigation.ts";
 import { kinSectionOn, type KinListSectionId } from "./kinShell.ts";
-import { readKinJoinLink } from "@t3tools/shared/remote";
+import { msg } from "gt-i18n";
+import { readKinJoinLink, type KinJoinLinkRead } from "@t3tools/shared/kinJoinLink";
 
 /** A join link a teammate gave the app, and the address it points at, shown before joining. */
 export interface KinJoinTarget {
@@ -65,10 +66,27 @@ export function kinJoinStanding(
   return match.connected ? { _tag: "member", environmentId: match.environmentId } : { _tag: "new" };
 }
 
-export const KIN_JOIN_NO_LINK =
-  "That doesn't look like a join link. Paste the whole link your team sent you.";
+const KIN_JOIN_NO_LINK = msg(
+  "That doesn't look like a join link. Paste the whole link your team sent you.",
+);
+const KIN_JOIN_AMBIGUOUS = msg("There is more than one link here. Paste just the join link.");
+const KIN_JOIN_INSECURE = msg(
+  "That link starts with http://, so it isn't safe to sign in with. Ask whoever sent it for a link that starts with https://.",
+);
+
+/** An opened join link that is cut short or changed, so there is nothing to paste instead. */
+export const KIN_JOIN_LINK_BROKEN = msg(
+  "This link is cut short or has been changed. Open the whole link your team sent you, or ask them for a new one.",
+);
+
+export function kinJoinReadProblem(tag: Exclude<KinJoinLinkRead["_tag"], "Link">): string {
+  if (tag === "Ambiguous") return KIN_JOIN_AMBIGUOUS;
+  if (tag === "Insecure") return KIN_JOIN_INSECURE;
+  return KIN_JOIN_NO_LINK;
+}
+
 export const KIN_JOIN_UNREACHABLE =
-  "Couldn't reach your team's Kin. Check your connection and try again. Your link hasn't been used.";
+  "Couldn't reach your team's Avalon Flow. Check your connection and try again. If it still won't open, ask your team for a new link.";
 /**
  * What a teammate's browser or phone says once their access ended, wherever Kin finds it out;
  * `left` when they left the team themselves from this device.
@@ -77,15 +95,16 @@ export const kinAccessEndedCopy = (device: "browser" | "phone", left = false) =>
   left
     ? ({
         title: "You left this team",
-        detail: `This ${device} is signed out of your team's Kin. To come back, ask whoever runs it for a new join link: opening it brings you back with your chats and tasks.`,
+        detail: `This ${device} is signed out of your team's Avalon Flow. To come back, ask whoever runs it for a new join link: opening it brings you back with your chats and tasks.`,
         action: "Join with a new link",
       } as const)
     : ({
-        title: "Your access to Kin has ended",
-        detail: `Whoever runs your team's Kin removed your access or signed this ${device} out. Ask them for a new join link: opening it brings you back with your chats and tasks.`,
+        title: "Your access to Avalon Flow has ended",
+        detail: `Whoever runs your team's Avalon Flow removed your access or signed this ${device} out. Ask them for a new join link: opening it brings you back with your chats and tasks.`,
         action: "Join with a new link",
       } as const);
-export const KIN_JOIN_UPDATE_APP = "Update this app to join your team's Kin, then try again.";
+export const KIN_JOIN_UPDATE_APP =
+  "Update this app to join your team's Avalon Flow, then try again.";
 
 /** After a join that the link itself refused (used or expired): the way back to pasting a new one. */
 export const KIN_JOIN_NEW_LINK = "I have a new link";
@@ -94,6 +113,8 @@ export const KIN_JOIN_NEW_LINK = "I have a new link";
 export const kinJoinNeedsNewLink = (problem: string | null) =>
   problem !== null &&
   problem !== KIN_JOIN_NO_LINK &&
+  problem !== KIN_JOIN_AMBIGUOUS &&
+  problem !== KIN_JOIN_INSECURE &&
   problem !== KIN_JOIN_UNREACHABLE &&
   problem !== KIN_JOIN_UPDATE_APP &&
   problem !== KIN_JOIN_FAILED;

@@ -1,11 +1,10 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Supersession fingerprints compare in-process strings synchronously.
-import * as NodeCrypto from "node:crypto";
+import { sha256Hex } from "../shortHash.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { toPersistenceSqlError, type PersistenceSqlError } from "../../persistence/Errors.ts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
-import { readFiles, readCommit, readTree, objectHash, verifyTree } from "./objects.ts";
+import { readFiles, readCommit, readTree, objectHash, commitMemoryIndex } from "./objects.ts";
 import { buildIndex } from "./buildIndex.ts";
 import { isCheckoutPath } from "./checkoutPaths.ts";
 import * as MemoryCache from "./MemoryCache.ts";
@@ -29,6 +28,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -68,15 +68,17 @@ import { retireLabels } from "./sensitivity.ts";
 import * as MemoryLander from "./MemoryLander.ts";
 import { MemoryPullRequests } from "./MemoryPullRequests.ts";
 import { asPersonWaits } from "../triggers/deferralGithub.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import {
   memoryWriteFailure,
   observeMemoryWrite,
   type MemoryWriteFailure,
   type MemoryWriteOperation,
 } from "./writeFailure.ts";
+import { DAY_MS } from "../durations.ts";
 
 export const RESTART_JOURNAL_LINE =
-  "Kin restarted during this turn; what was noted before the restart may not have been saved.";
+  "Avalon Flow restarted during this turn; what was noted before the restart may not have been saved.";
 
 /** A stored time as UTC ms: ISO with a zone, or SQLite's zoneless `YYYY-MM-DD HH:MM:SS`, which is UTC. */
 const utcMs = (at: string) =>
@@ -84,7 +86,7 @@ const utcMs = (at: string) =>
 
 const FINISHED_KEPT = 1_000;
 const RESTART_OWNER_NOTICE =
-  "Kin restarted while an agent was working, so something it said it saved may not have been kept. If it matters, tell it again.";
+  "Avalon Flow restarted while an agent was working, so something it said it saved may not have been kept. If it matters, tell it again.";
 
 export interface WakeupContext extends JournalContext {
   readonly orgId: KinOrgId;
@@ -360,12 +362,12 @@ export class MemoryWriter extends Context.Service<
 const shadowNoticeKind = (agentId: string) => `kin-memory:shadow-landed:${agentId}`;
 // Why a shadow note stayed off the default branch, in the owner's words.
 const heldWhy = {
-  different: "Memory had a different version, so Kin kept it.",
-  removed: "This note was removed from Memory, so Kin left it out.",
+  different: "Memory had a different version, so Avalon Flow kept it.",
+  removed: "This note was removed from Memory, so Avalon Flow left it out.",
   unreadable: "It couldn't be read.",
   secret: "It looked like it held a password or key.",
-  unverified: "Kin couldn't confirm where it came from, so it left it out.",
-  clash: "It clashes with another note in Memory, so Kin left it out.",
+  unverified: "Avalon Flow couldn't confirm where it came from, so it left it out.",
+  clash: "It clashes with another note in Memory, so Avalon Flow left it out.",
 };
 // What a landing kept back, as its owner notice names it (`null`: a name the scan flags).
 const HeldNotes = Schema.fromJsonString(
@@ -604,7 +606,7 @@ const make = Effect.gen(function* () {
   ) {
     const subject = wakeupSubject(ctx);
     // A day of slack for clock changes; the walk stops at older commits, so it stays short.
-    const since = Date.parse(ctx.startedAt) - 86_400_000;
+    const since = Date.parse(ctx.startedAt) - DAY_MS;
     const bound = since > 0 ? [`--since=${DateTime.formatIso(DateTime.makeUnsafe(since))}`] : [];
     const log = yield* git(orgId, writer, [
       "log",
@@ -838,7 +840,9 @@ const make = Effect.gen(function* () {
                 GIT_AUTHOR_EMAIL: "kin-owner@localhost",
               }),
         };
-        yield* git(orgId, writer, ["read-tree", "--empty"], env);
+        const indexedGit = (args: ReadonlyArray<string>, stdin?: string) =>
+          git(orgId, writer, args, env, stdin);
+        yield* indexedGit(["read-tree", "--empty"]);
         const entries = yield* treeAt(orgId, writer, parent);
         const metadata = new Map(entries.map((entry) => [entry.relative, entry]));
         const finalFiles = new Map(parentFiles);
@@ -854,24 +858,17 @@ const make = Effect.gen(function* () {
           const blob =
             mode === "160000"
               ? bytes.toString("ascii")
-              : yield* git(orgId, writer, ["hash-object", "-w", "--no-filters", input], env);
+              : yield* indexedGit(["hash-object", "-w", "--no-filters", input]);
           expected.set(file, {
             mode,
             sha: mode === "160000" ? bytes.toString("ascii") : objectHash(bytes, parent.length),
           });
-          yield* git(
-            orgId,
-            writer,
-            ["update-index", "--add", "--cacheinfo", `${mode},${blob},${file}`],
-            env,
-          );
+          yield* indexedGit(["update-index", "--add", "--cacheinfo", `${mode},${blob},${file}`]);
         }
-        const tree = yield* git(orgId, writer, ["write-tree"], env);
-        yield* verifyTree(orgId, writer, tree, expected).pipe(
+        return yield* commitMemoryIndex(orgId, writer, indexedGit, expected, parent, message).pipe(
           Effect.provideService(FileSystem.FileSystem, fs),
           Effect.provideService(VcsProcess, vcs),
         );
-        return yield* git(orgId, writer, ["commit-tree", tree, "-p", parent], env, message);
       }),
     );
   });
@@ -1076,16 +1073,14 @@ const make = Effect.gen(function* () {
       change.label !== "share"
     )
       return yield* new MemoryWriteRejected({
-        reason: "Only the owner lets the team know an item",
+        reason: REFUSAL_WORDS.shareItem,
       });
     const superseded =
       change.supersedes === undefined
         ? undefined
         : items.find((item) => item.id === change.supersedes);
     const supersessionHash =
-      change.supersedes === undefined
-        ? undefined
-        : NodeCrypto.createHash("sha256").update(stringify(change)).digest("hex");
+      change.supersedes === undefined ? undefined : sha256Hex(stringify(change));
     if (
       superseded?.status === "superseded" &&
       superseded.superseded_by === fm.id &&
@@ -1524,7 +1519,7 @@ const make = Effect.gen(function* () {
             head,
             yield* filesAt(orgId, writer, head),
             new Map([["rules.md", bytes]]),
-            "Update standing rules in Kin\n",
+            "Update standing rules in Avalon Flow\n",
             author,
           );
           const { book: result } = yield* memory.readRulesBook(orgId, commit);
@@ -1637,6 +1632,19 @@ const make = Effect.gen(function* () {
               repo.repoUrl,
               `+${commit}:refs/heads/${input.branch}`,
             ]).pipe(
+              Effect.retry(($) =>
+                $(Schedule.exponential("2 seconds", 4)).pipe(
+                  Schedule.upTo({ times: 2 }),
+                  Schedule.tap(({ attempt, input: error }) =>
+                    Effect.logWarning("Kin dream push failed; retrying", {
+                      orgId,
+                      branch: input.branch,
+                      attempt,
+                      errorTag: error._tag,
+                    }),
+                  ),
+                ),
+              ),
               Effect.mapError(
                 (cause) =>
                   new MemorySyncConflict({

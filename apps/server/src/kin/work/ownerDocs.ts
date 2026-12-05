@@ -1,4 +1,5 @@
 import { KEY_SENT } from "../chat/keySent.ts";
+import { shortHash } from "../shortHash.ts";
 import {
   KIN_DOC_CARD,
   KinChatError,
@@ -34,8 +35,6 @@ import {
   type KinSearchInput,
   kinSlimDocRow,
 } from "@t3tools/contracts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous retry key; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
@@ -63,7 +62,16 @@ import {
   startOfferings,
   withOfferings,
 } from "./offerings.ts";
-import { inList, millis, ownerWriter, placeRefusals, theOwner, viewerOf } from "./ownerWork.ts";
+import {
+  asViewer,
+  inList,
+  millis,
+  ownerAtSave,
+  ownerWriter,
+  placeRefusals,
+  theOwner,
+  viewerOf,
+} from "./ownerWork.ts";
 import {
   chatLinksFor,
   iso,
@@ -81,7 +89,8 @@ import { docKindWords, keysOfSearch, searchIndexed } from "./searchIndex.ts";
 import {
   clientDocMoneySeen,
   KIN_OWNER_LEVEL,
-  PICTURE_DOC_ORIGIN,
+  pictureOrigin,
+  stableBinding,
   seenBy,
   keyedViewer,
   teamSeq,
@@ -379,7 +388,7 @@ const listWhere = Effect.fn("KinDocs.listWhere")(function* (
   const text = input.text?.trim().toLowerCase() ?? "";
   const keys = keysOfSearch(text);
   return sql.and([
-    sql`r.org_id = ${input.orgId}`,
+    sql`r.org_id = ${stableBinding(sql, input.orgId)}`,
     sql`r.register_id = 'docs'`,
     seenBy(sql, viewer),
     input.archived === true ? sql`r.state = 'dropped'` : sql`r.state != 'dropped'`,
@@ -408,10 +417,12 @@ const listWhere = Effect.fn("KinDocs.listWhere")(function* (
     ...(input.files === undefined
       ? []
       : [
-          // A picture is a file with no other record to live on, so it stays on the shelf.
+          // Saved mail belongs on the Docs shelf, not under Made files. Pictures keep their existing shelf entry.
           sql`(${input.files ? sql`` : sql`NOT `}EXISTS (SELECT 1 FROM kin_doc_versions f
-              WHERE f.org_id = r.org_id AND f.record_id = r.record_id AND f.body_kind = 'file')
-            OR r.origin_key LIKE ${`${PICTURE_DOC_ORIGIN}%`})`,
+              WHERE f.org_id = r.org_id AND f.record_id = r.record_id AND f.body_kind = 'file'
+                AND (CASE WHEN json_valid(f.file_json) THEN json_extract(f.file_json, '$.source.kind') END)
+                  IS NOT 'mail')
+            OR ${pictureOrigin(sql)})`,
         ]),
     ...(text === ""
       ? []
@@ -452,7 +463,7 @@ export const list = Effect.fn("KinDocs.list")(
     const rows = yield* sql<
       Parameters<typeof Docs.toDocRow>[0]
     >`${selectRecords(sql)} WHERE ${where}
-    ORDER BY r.updated_at DESC, r.key LIMIT ${limit} OFFSET ${offset}`;
+    ORDER BY r.updated_at DESC, r.key LIMIT ${stableBinding(sql, limit)} OFFSET ${offset}`;
     const latest = yield* Docs.latestOf(
       input.orgId,
       rows.map((row) => row.recordId),
@@ -590,7 +601,7 @@ export const diff = Effect.fn("KinDocs.diff")(
 export const restore = Effect.fn("KinDocs.restore")(
   function* (people: ReadonlyArray<PersonIdentity>, input: KinDocRestoreInput, requestId?: string) {
     const person = yield* theOwner(people, input.orgId);
-    yield* Docs.restore(
+    const write = Docs.restore(
       input.orgId,
       ownerWriter(person),
       {},
@@ -603,6 +614,7 @@ export const restore = Effect.fn("KinDocs.restore")(
           `owner-restore:${person.personId}:${input.key}:${input.version}:${input.latest}`,
       },
     );
+    yield* asViewer(person, write);
     return yield* detailOf(input.orgId, { key: input.key }, KIN_OWNER_LEVEL, person.personId);
   },
   Effect.catchTags({ SqlError: () => unavailable }),
@@ -636,7 +648,7 @@ export const editSection = Effect.fn("KinDocs.editSection")(
           input.clientRequestId.startsWith(KEY_SENT)
             ? input.clientRequestId.split(":").slice(0, 2).join(":") + ":"
             : ""
-        }${NodeCrypto.createHash("sha256").update(asked).digest("hex").slice(0, 32)}`,
+        }${shortHash(asked, 32)}`,
       },
     );
     // The version this request wrote, a replay's included, in the view they read now.
@@ -673,7 +685,7 @@ export const remove = Effect.fn("KinDocs.remove")(
 export const startWhatWeSell = Effect.fn("KinDocs.startWhatWeSell")(
   function* (people: ReadonlyArray<PersonIdentity>, input: KinDocStartWhatWeSellInput) {
     const person = yield* theOwner(people, input.orgId);
-    const { row } = yield* startOfferings(
+    const write = startOfferings(
       input.orgId,
       ownerWriter(person),
       person.personId,
@@ -681,6 +693,7 @@ export const startWhatWeSell = Effect.fn("KinDocs.startWhatWeSell")(
         ? {}
         : { body: offeringsWithAnswer(input.sells), summary: "Started from the set-up question" },
     );
+    const { row } = yield* asViewer(person, write);
     return yield* detailOf(
       input.orgId,
       { recordId: row.recordId },
@@ -777,7 +790,7 @@ export const search = Effect.fn("KinDocs.search")(
 );
 
 const DOC_KEY = `${LISTS.docs.prefix}-`;
-/** The Docs list a screen opens on, which `acceptRows` keeps current: not archived, no files. */
+/** The Docs list a screen opens on, which `acceptRows` keeps current: not archived, no made files. */
 const DOCS_SHELF = { archived: false, files: false } as const;
 /** As Work's stream: a burst is read once, and past this many docs it is read again whole. */
 const DOCS_BATCH = 512;
@@ -793,7 +806,7 @@ const listedOf = Effect.fn("KinDocs.listedOf")(
       total: number;
     }>`SELECT COUNT(*) AS total FROM kin_records r WHERE ${where}`;
     const [row] = yield* sql<Parameters<typeof Docs.toDocRow>[0]>`${selectRecords(sql)}
-      WHERE ${sql.and([where, sql`r.key = ${key}`])}`;
+      WHERE ${sql.and([where, sql`r.key = ${stableBinding(sql, key)}`])}`;
     const version =
       row === undefined
         ? undefined
@@ -891,7 +904,10 @@ export const makeDocsStream = Effect.fn("KinDocs.makeStream")(function* (
     for (const tick of ticks) changes.push(...(yield* throughProjects(tick)));
     if (changes.length === 0) return [];
     if ((yield* reader(people, input.orgId)) !== team)
-      return yield* new KinChatError({ reason: "unavailable", message: "Kin is unavailable." });
+      return yield* new KinChatError({
+        reason: "unavailable",
+        message: "Avalon Flow is unavailable.",
+      });
     // A doc's own change goes out whatever it shows; one its project moved, only if that showed
     // or hid it.
     const keyed = new Map<string, { seq: number; moved: boolean }>();
@@ -983,6 +999,7 @@ export const render = Effect.fn("KinDocs.render")(function* (
   input: KinDocRenderInput,
 ) {
   const person = yield* theOwner(people, input.orgId);
+  const { owner } = yield* KinIdentity;
   const title =
     input.title ??
     (yield* (yield* KinWorkspace).recipes(input.orgId)).find((one) => one.name === input.recipe)
@@ -997,7 +1014,7 @@ export const render = Effect.fn("KinDocs.render")(function* (
     title,
     requester: { _tag: "owner", personId: person.personId, writer: ownerWriter(person) },
     jobKey: `owner:${person.personId}:${input.clientRequestId}`,
-    admit: Effect.void,
+    admit: ownerAtSave(person, owner),
     preview: input.preview === true,
   });
   const previewBytes = made.files.reduce((sum, file) => sum + file.bytes.length, 0);
@@ -1033,10 +1050,12 @@ export const undoRecipe = Effect.fn("KinDocs.undoRecipe")(function* (
   input: KinRecipeUndoInput,
 ) {
   const person = yield* theOwner(people, input.orgId);
-  const undone = yield* undoLabelled(input.orgId, input.recipe, {
-    _tag: "owner",
-    personId: person.personId,
-  });
+  const undone = yield* undoLabelled(
+    input.orgId,
+    input.recipe,
+    { _tag: "owner", personId: person.personId },
+    ownerAtSave(person, (yield* KinIdentity).owner),
+  );
   if (undone._tag === "refused")
     return yield* new KinChatError({
       reason: "invalid_state",
@@ -1108,17 +1127,10 @@ export const setReaders = Effect.fn("KinDocs.setReaders")(
 
 /** The owner's label on a doc: raising or lowering it, which only a person may do. */
 export const label = Effect.fn("KinDocs.label")(
-  function* (people: ReadonlyArray<PersonIdentity>, input: KinDocLabelInput) {
-    const person = yield* theOwner(people, input.orgId);
-    yield* Docs.move(
-      input.orgId,
-      ownerWriter(person),
-      { key: input.key },
-      {
-        sensitive: input.sensitive,
-      },
-    );
-    return yield* detailOf(input.orgId, { key: input.key }, KIN_OWNER_LEVEL, person.personId);
+  function* (people: ReadonlyArray<PersonIdentity>, { orgId, key, sensitive }: KinDocLabelInput) {
+    const person = yield* theOwner(people, orgId);
+    yield* asViewer(person, Docs.move(orgId, ownerWriter(person), { key }, { sensitive }));
+    return yield* detailOf(orgId, { key }, KIN_OWNER_LEVEL, person.personId);
   },
   Effect.catchTags({ SqlError: () => unavailable }),
 );
@@ -1135,7 +1147,7 @@ export const file = Effect.fn("KinDocs.file")(
       input.project === undefined || input.project === null
         ? input.project
         : (yield* inList(input.orgId, input.project, "projects")).recordId;
-    yield* Docs.move(
+    const write = Docs.move(
       input.orgId,
       ownerWriter(person),
       { key: input.key },
@@ -1147,6 +1159,7 @@ export const file = Effect.fn("KinDocs.file")(
       },
       input.rev,
     );
+    yield* asViewer(person, write);
     return yield* detailOf(input.orgId, { key: input.key }, KIN_OWNER_LEVEL, person.personId);
   },
   Effect.catchTags({ SqlError: () => unavailable }),
@@ -1164,6 +1177,7 @@ export const labelRecipe = Effect.fn("KinDocs.labelRecipe")(function* (
     person.personId,
     input.commit,
     input.sensitive,
+    ownerAtSave(person, (yield* KinIdentity).owner),
   )) satisfies KinRecipeClearLabelResult;
 }, workFailure);
 
@@ -1177,5 +1191,6 @@ export const setDefaultRecipe = Effect.fn("KinDocs.setDefaultRecipe")(function* 
     input.orgId,
     input.recipe,
     person.personId,
+    ownerAtSave(person, (yield* KinIdentity).owner),
   )) satisfies KinRecipeDefaultResult;
 }, workFailure);

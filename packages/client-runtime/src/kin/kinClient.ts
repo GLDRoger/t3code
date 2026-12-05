@@ -1291,6 +1291,11 @@ export function makeKinClient<R, ER>(
       tag: "kin.lead.interrupt",
       concurrency: { mode: "singleFlight", key: ({ input }) => input.wakeupId },
     }),
+    /** The composer's Stop pressed again past its window: asks again even while an earlier ask is out. */
+    leadInterruptAgain: createKinRpcCommand(runtime, {
+      label: "kin:lead:interrupt",
+      tag: "kin.lead.interrupt",
+    }),
     markRead: createKinRpcCommand(runtime, {
       label: "kin:mark-read",
       tag: KIN_CHAT_WS_METHODS.messagesMarkRead,

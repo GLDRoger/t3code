@@ -1,4 +1,5 @@
 import { keyRequestSql } from "../chat/keySent.ts";
+import { shortHash } from "../shortHash.ts";
 import {
   KinChatError,
   KinRecordId,
@@ -6,8 +7,6 @@ import {
   type KinOrgId,
   type KinTouchKind,
 } from "@t3tools/contracts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash, as `paymentIdFor`.
-import * as NodeCrypto from "node:crypto";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
@@ -244,7 +243,7 @@ export const logTouch = Effect.fn("KinTouches.log")(function* (
       reason: "invalid_state",
       message: "Contact is logged when it happened, not ahead of time.",
     });
-  const touchId = `tch_${NodeCrypto.createHash("sha256").update(`${orgId.length}:${orgId}${input.originKey}`).digest("hex").slice(0, 20)}`;
+  const touchId = `tch_${shortHash(`${orgId.length}:${orgId}${input.originKey}`, 20)}`;
   yield* sql`INSERT INTO kin_client_touches (org_id, touch_id, party_id, at, kind, person_id,
       note, logged_by_kind, logged_by_id, origin_key, created_at)
     VALUES (${orgId}, ${touchId}, ${input.partyId}, ${input.at}, ${input.kind},

@@ -34,19 +34,12 @@ import {
   pruneIncomingShareImports,
   startIncomingShareInbox,
 } from "./features/sharing/IncomingShareProvider";
-import { installKin } from "./features/chats/installKin";
-import { startKinSharedFileInbox } from "./features/chats/kinSharedFileInbox";
-import {
-  installForKinHome,
-  readKinIsHome,
-  whenKinIsHomeKnown,
-} from "./features/chats/state/kinHome";
+import { installKin, phoneHome } from "./features/chats/installKin";
 import {
   installAgentNotificationNavigation,
   setAgentNotificationPathname,
 } from "./features/agent-awareness/notificationNavigation";
 import {
-  clearAppShortcuts,
   installAppShortcuts,
   republishAppShortcuts,
   recordAppShortcutNavigationState,
@@ -57,9 +50,7 @@ import {
   useAppearancePreferences,
 } from "./features/settings/appearance/AppearancePreferencesProvider";
 import { RootStack, rootPathnameFromState, workspaceLocationFromState } from "./Stack";
-import { KIN_ONLY } from "./lib/kinOnly";
-import { KIN_ONLY_ROUTES } from "./lib/kinOnlyStackNavigator";
-import { isHomeLinkState, kinOnlyLinkState } from "./lib/kinOnlyRoutes";
+import { kinOnlyActionFromState, kinOnlyStateFromPath } from "./lib/kinOnlyStackNavigator";
 import { I18nProvider } from "./i18n/I18nProvider";
 import { DEFAULT_LOCALE } from "./i18n/locales";
 import { appAtomRegistry } from "./state/atom-registry";
@@ -68,6 +59,7 @@ import { environmentThreadShells, threadEnvironment } from "./state/threads";
 import { environmentShell, shellCachesReadAtom } from "./state/shell";
 import { OverlayPortalHost } from "./components/ui/OverlayPortal";
 import { shouldHandleAppLink, restoreDraftLinkState } from "./lib/appLinking";
+import { joinRefusals } from "./lib/kinJoinRefusals";
 import { hasCloudPublicConfig } from "./features/cloud/publicConfig";
 import { takeScheduledTaskNewLink } from "./features/settings/scheduled-task-editor-state";
 import {
@@ -120,6 +112,7 @@ import {
 import { pruneNewTaskFlowStates } from "./features/threads/new-task-flow-state";
 import { pruneNewTaskBranchCheckouts } from "./features/threads/NewTaskDraftRouteScreen";
 import { installAppUpdateChecks } from "./features/updates/app-updates";
+import { perfProbe } from "./features/development/perf-probe-hooks";
 
 import "../global.css";
 
@@ -136,15 +129,8 @@ const linkingConfig = {
 } as const;
 
 function getAppStateFromPath(path: string, options: Parameters<typeof getStateFromPath>[1]) {
-  if (KIN_ONLY_ROUTES !== null) {
-    // No thread, draft or task links here: whatever isn't a Kin screen opens the chat list.
-    return pipe(
-      kinOnlyLinkState(getStateFromPath(path, options), KIN_ONLY_ROUTES),
-      (state) => restoreSettingsLinkState(state, undefined),
-      withoutPairingTarget,
-      startDevAutoConnect,
-    );
-  }
+  const variantState = kinOnlyStateFromPath(path, options);
+  if (variantState) return variantState;
   return pipe(
     getStateFromPath(path, options),
     (state) => restoreDraftLinkState(state, path),
@@ -166,24 +152,20 @@ const appLinking = {
     DEFAULT_HOSTED_APP_URL,
   ],
   config: { initialRouteName: "Home" },
-  filter: (url: string) => shouldHandleAppLink(url, hasCloudPublicConfig()),
-  getInitialURL: async () => {
-    const link = await Linking.getInitialURL();
-    if (link !== null || KIN_ONLY) return link;
-    const restored = await launchWorkspaceURL();
-    // Where a host runs Kin, a launch opens Kin, never the last coding thread.
-    return restored !== null && (await whenKinIsHomeKnown()) ? null : restored;
-  },
+  filter: (url: string) =>
+    shouldHandleAppLink(url, hasCloudPublicConfig(), (problem) =>
+      joinRefusals.refused(url, problem),
+    ),
+  getInitialURL: async () =>
+    joinRefusals.launched(await Linking.getInitialURL()) ??
+    (await phoneHome.restoreLaunchURL(launchWorkspaceURL)),
   getActionFromState: (
     state: Parameters<typeof getActionFromState>[0],
     options: Parameters<typeof getActionFromState>[1],
   ): ReturnType<typeof getActionFromState> => {
     const current = rootNavigationRef.isReady() ? rootNavigationRef.getRootState() : undefined;
     return (
-      // In a Kin-only app a link that isn't for a Kin screen lands on the chat list, as the root.
-      (KIN_ONLY && isHomeLinkState(state)
-        ? CommonActions.reset({ index: 0, routes: [{ name: "Home" }] })
-        : undefined) ??
+      kinOnlyActionFromState(state) ??
       // Our router handles the selection; React Navigation's type only lists its own actions.
       (workspaceDetailLinkAction(state) as ReturnType<typeof getActionFromState>) ??
       pairingFormLinkAction(state, current) ??
@@ -208,7 +190,7 @@ const Navigation = createStaticNavigation(RootStack);
 
 function handleNavigationStateChange(state: NavigationState | undefined): void {
   recordWorkspaceSelections(state);
-  if (!readKinIsHome()) presentPendingIncomingShare();
+  phoneHome.presentPendingShare(presentPendingIncomingShare);
   resolvePendingNewTaskPromptLink(state);
   resolvePendingThreadPromptLink(state);
   if (!state) return;
@@ -242,11 +224,10 @@ const appServiceDisposers = [
   installPermissionUpdateNotice(),
   installThreadOutboxDelivery(),
   installComposerAttachmentUploads(),
-  // With Kin as Home a shared file opens a Kin import; otherwise shares start coding threads.
-  installForKinHome({ kin: startKinSharedFileInbox, coding: startIncomingShareInbox }),
+  phoneHome.installShareInbox(startIncomingShareInbox),
   installKin(linkToAppPath),
   installAgentNotificationNavigation(linkToAppPath),
-  installForKinHome({ kin: clearAppShortcuts, coding: () => installAppShortcuts(linkToAppPath) }),
+  phoneHome.installShortcuts(() => installAppShortcuts(linkToAppPath)),
   installAppUpdateChecks(),
   installShowcaseCapture(rootPathnameFromState),
 ];
@@ -335,7 +316,12 @@ function AppContent() {
       <QuickActionsLanguage />
       <SubscriptionUsageCoordinator />
       <ConnectDeviceApprovalCoordinator />
-      <GestureHandlerRootView className="flex-1">
+      <GestureHandlerRootView
+        className="flex-1"
+        onTouchStartCapture={perfProbe?.touchStart}
+        onTouchEndCapture={perfProbe?.touchEnd}
+        onTouchCancelCapture={perfProbe?.touchEnd}
+      >
         <KeyboardProvider statusBarTranslucent>
           <SafeAreaProvider>
             <StatusBar barStyle={themeAppearance === "dark" ? "light-content" : "dark-content"} />

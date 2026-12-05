@@ -8,9 +8,6 @@ import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import {
   AuthAccessReadScope,
-  AuthDiagnosticsReadScope,
-  AuthKinChatScope,
-  KIN_RPC_SCOPES,
   AuthAccessWriteScope,
   AuthEnvironmentMaintainScope,
   AuthOrchestrationOperateScope,
@@ -73,46 +70,6 @@ const setup = Effect.gen(function* () {
 });
 
 describe("command permissions", () => {
-  // Who may call a Kin method is Kin's rule (`KIN_RPC_ACCESS`), checked by kind on the host and in
-  // `createKinRpcCommand`. The connection also needs that method's scope.
-  it.effect.each(Object.entries(KIN_RPC_SCOPES))(
-    "requires the destination grant for %s",
-    ([method, scope]) =>
-      Effect.scoped(
-        Effect.gen(function* () {
-          const registry = yield* setup;
-          const permissions = createCommandPermissions(runtime, method);
-          const others = [
-            AuthKinChatScope,
-            AuthDiagnosticsReadScope,
-            AuthOrchestrationReadScope,
-            AuthOrchestrationOperateScope,
-            AuthSettingsWriteScope,
-            AuthAccessWriteScope,
-          ].filter((one) => one !== scope);
-          registry.set(
-            sessions(env),
-            AsyncResult.success({ ...grant(false), scopes: others, permissions: others }),
-          );
-          expect(registry.get(permissions.permissionAtom(env))).toBe(false);
-          expect((yield* permissions.authorize(registry, env).pipe(Effect.flip))._tag).toBe(
-            "EnvironmentAuthorizationError",
-          );
-          registry.set(
-            sessions(env),
-            AsyncResult.success({ ...grant(false), scopes: [scope], permissions: [scope] }),
-          );
-          expect(registry.get(permissions.permissionAtom(env))).toBe(true);
-          yield* permissions.authorize(registry, env);
-          // The grant belongs to the destination: another environment's session doesn't carry it.
-          registry.set(sessions(other), AsyncResult.success(grant(false)));
-          expect(registry.get(permissions.permissionAtom(other))).toBe(false);
-          expect((yield* permissions.authorize(registry, other).pipe(Effect.flip))._tag).toBe(
-            "EnvironmentAuthorizationError",
-          );
-        }),
-      ),
-  );
   it.effect("requires the destination read grant to refresh providers", () =>
     Effect.gen(function* () {
       const registry = yield* setup;
@@ -222,25 +179,31 @@ describe("command permissions", () => {
     }),
   );
 
-  it.effect.each([WS_METHODS.serverCheckOtlpEndpoint, WS_METHODS.serverCheckSecretSource])(
-    "requires the destination settings grant for %s",
-    (method) =>
-      Effect.gen(function* () {
-        const registry = yield* setup;
-        const check = createCommandPermissions(runtime, method);
-        registry.set(sessions(env), AsyncResult.success(grant(true)));
-        expect(registry.get(check.permissionAtom(env))).toBe(false);
+  it.effect.each([
+    { method: WS_METHODS.serverCheckOtlpEndpoint, scopes: [AuthSettingsWriteScope] },
+    {
+      method: WS_METHODS.serverCheckSecretSource,
+      scopes: [AuthSettingsWriteScope, AuthProvidersManageScope],
+    },
+  ])("requires every destination grant in $scopes for $method", ({ method, scopes }) =>
+    Effect.gen(function* () {
+      const registry = yield* setup;
+      const check = createCommandPermissions(runtime, method);
+      registry.set(sessions(env), AsyncResult.success(grant(true)));
+      expect(registry.get(check.permissionAtom(env))).toBe(false);
+      const hold = (held: typeof scopes) =>
         registry.set(
           sessions(env),
-          AsyncResult.success({
-            ...grant(false),
-            scopes: [AuthSettingsWriteScope],
-            permissions: [AuthSettingsWriteScope],
-          }),
+          AsyncResult.success({ ...grant(false), scopes: held, permissions: held }),
         );
-        expect(registry.get(check.permissionAtom(env))).toBe(true);
-        yield* check.authorize(registry, env);
-      }),
+      for (const missing of scopes) {
+        hold(scopes.filter((scope) => scope !== missing));
+        expect(registry.get(check.permissionAtom(env))).toBe(false);
+      }
+      hold(scopes);
+      expect(registry.get(check.permissionAtom(env))).toBe(true);
+      yield* check.authorize(registry, env);
+    }),
   );
 
   it.effect("requires the destination settings grant to connect or bind an issue tracker", () =>
@@ -607,11 +570,16 @@ it.effect("requires access management to answer a link request", () =>
   }),
 );
 
-it.effect("requires thread operation to answer a feedback card", () =>
+it.effect.each([
+  WS_METHODS.agentFeedbackAnswerRequest,
+  WS_METHODS.threadHandoffStart,
+  WS_METHODS.threadHandoffCancel,
+  WS_METHODS.threadHandoffAdopt,
+] as const)("requires thread operation for %s", (tag) =>
   Effect.gen(function* () {
     const registry = yield* setup;
     registry.set(sessions(env), AsyncResult.success(grant(false)));
-    const answer = createCommandPermissions(runtime, WS_METHODS.agentFeedbackAnswerRequest);
+    const answer = createCommandPermissions(runtime, tag);
     expect(registry.get(answer.permissionAtom(env))).toBe(false);
     expect((yield* answer.authorize(registry, env).pipe(Effect.flip)).requiredPermission).toBe(
       AuthOrchestrationOperateScope,

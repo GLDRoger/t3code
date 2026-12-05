@@ -92,9 +92,10 @@ import {
   quietFor,
   touchesCounted,
 } from "./touches.ts";
-import { WEEK_MS } from "../durations.ts";
+import { DAY_MS, WEEK_MS } from "../durations.ts";
 import { ownerLevelSql } from "../people/KinAccess.ts";
 import * as KinShell from "../shell/KinShell.ts";
+import { daysBetween } from "../dayText.ts";
 
 /**
  * The light CRM's read model: the client page, the project page and their history, computed on
@@ -1090,15 +1091,11 @@ const noticeDaysOf = (text: string | null) => {
   return Number.isInteger(days) && days >= 1 ? days : null;
 };
 
-/** Whole calendar days from one `YYYY-MM-DD` to another. */
-const daysBetween = (from: string, to: string) =>
-  Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000);
-
 /** The last day to give notice: `renewsOn` less `noticeDays` calendar days; none without them. */
 export const noticeDay = (renewsOn: string, noticeDays: string | null | undefined) => {
   const days = noticeDaysOf(noticeDays ?? null);
   if (days === null) return undefined;
-  const at = Date.parse(`${renewsOn}T00:00:00Z`) - days * 86_400_000;
+  const at = Date.parse(`${renewsOn}T00:00:00Z`) - days * DAY_MS;
   return DateTime.formatIsoDateUtc(DateTime.makeUnsafe(at));
 };
 

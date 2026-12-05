@@ -4,7 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
+import { toolCallAround } from "./toolPolicy.ts";
 import { KinServer } from "../KinServer.ts";
 import { heldOutsideMarks, markOutside, type OutsideMark } from "../lead/OutsideContent.ts";
 import { heldSensitiveMarks, sensitiveShown, type SensitiveMark } from "../work/sensitiveReads.ts";
@@ -35,7 +35,7 @@ const READS = [
 export const KIN_READ_TOOLS: ReadonlySet<string> = new Set(READS);
 
 /** Every Kin MCP call to a listed tool runs on a reader, its gates included. */
-export const layer = McpHttpServer.toolCallAround((effect, { target }) =>
+export const layer = toolCallAround((effect, { target }) =>
   !KIN_READ_TOOLS.has(target)
     ? effect
     : Effect.gen(function* () {
@@ -53,7 +53,7 @@ export const layer = McpHttpServer.toolCallAround((effect, { target }) =>
           const kin = yield* Effect.serviceOption(KinServer);
           const services = Option.flatMap(kin, (one) => one.services);
           // No answer without its mark: one that can't be written fails the call.
-          if (Option.isNone(services)) return yield* Effect.die("Kin is unavailable.");
+          if (Option.isNone(services)) return yield* Effect.die("Avalon Flow is unavailable.");
           yield* Effect.all([
             Effect.forEach(marks, sensitiveShown, { discard: true }),
             Effect.forEach(

@@ -4,6 +4,7 @@ import {
   KIN_MAIL_RULE_CARD_ACTIONS,
   KinChatError,
   KinMailRuleCardState,
+  kinMailGapText,
   KIN_MAIL_RULE_CLASS_NAMES,
   kinMailRuleMatchLine,
   kinMailRuleSenderWords,
@@ -99,7 +100,8 @@ export const KIN_MAIL_RULES = {
     "Choose the lead that runs it from now on. Its runs post in your chat with that lead.",
   resumeNoLeads: "There's no active lead to run it. Add or restore a lead first.",
   leadLabel: "Lead",
-  changedTitle: "Changed outside Kin",
+  leadChoose: "Choose a lead",
+  changedTitle: "Changed outside Avalon Flow",
   pageWhat: "What the lead is asked to do",
   facts: {
     mailbox: "Mailbox",
@@ -150,7 +152,7 @@ export const KIN_MAIL_RULES = {
     unknown: "Paused.",
   },
   changed:
-    "This mail rule was changed outside Kin, so it won't run. Remove it and set it up again.",
+    "This mail rule was changed outside Avalon Flow, so it won't run. Remove it and set it up again.",
   proposed: "It waits for a tap on Turn on in chat.",
   historyTitle: "Runs in the last 30 days",
   historyEmpty: "No mail has matched this rule in the last 30 days.",
@@ -177,7 +179,7 @@ export const KIN_MAIL_RULES = {
     setter_demoted: "Held: the person who set it up is no longer an owner or co-owner",
     mailbox_unavailable: "Held: the mailbox was no longer connected",
     destination_unavailable: "Held: its lead or chat was no longer available",
-    wording_changed: "Held: the rule was changed outside Kin",
+    wording_changed: "Held: the rule was changed outside Avalon Flow",
     monthly_limit: "Held: limit reached",
     sender_unverified: "Held: sender not verified",
   } satisfies Record<KinMailRuleHoldReason, string>,
@@ -187,7 +189,8 @@ export const KIN_MAIL_RULES = {
     raised_card: "Ran: a card waits for a tap",
     nothing: "Nothing needed doing",
   },
-  gap: (from: string, to: string) => `Kin couldn't see mail between ${from} and ${to}`,
+  /** A gap from a host that doesn't name the mailbox. */
+  gapMailbox: "this mailbox",
   previewTitle: "What would have matched in the last 30 days",
   previewDescription: "Checks recent mail against this rule. Nothing runs and nothing is sent.",
   preview: "Preview",
@@ -211,7 +214,7 @@ export const KIN_MAIL_RULES = {
   actionsTitle: "Pause or remove",
   pageTitle: "Mail rule",
   matchesTitle: "What it matches",
-  gone: "Kin can't find that mail rule. It may have been removed.",
+  gone: "Avalon Flow can't find that mail rule. It may have been removed.",
   backToMailbox: "Back to the mailbox",
   previewIdle: "Preview shows which mail would have matched.",
   pauseRow:
@@ -662,7 +665,10 @@ export function kinMailRuleHistoryRows(
     if (entry.kind === "gap")
       return {
         key: entry.arrivalId,
-        title: KIN_MAIL_RULES.gap(when(entry.from, words), when(entry.to, words)),
+        title: kinMailGapText(
+          { ...entry, mailbox: entry.mailbox ?? KIN_MAIL_RULES.gapMailbox },
+          { zone: zoneOf(words), locale: words.locale },
+        ),
         detail: null,
         tone: "attention",
       };
@@ -812,6 +818,29 @@ export async function kinMailRuleResumeSend(input: {
   return done.ok
     ? { ok: true }
     : { ok: false, problem: done.problem || KIN_MAIL_RULES.resumeFailed };
+}
+
+/**
+ * After a Pause, Resume, Remove or new limit: busy under `key` while it runs, then the list read
+ * again (rules aren't pushed), and on failure the host's reason or `failed`. True when it was done.
+ */
+export async function kinMailRuleSettle(input: {
+  readonly key: string;
+  readonly failed: string;
+  readonly send: () => Promise<
+    { readonly ok: true } | { readonly ok: false; readonly problem: string }
+  >;
+  readonly setBusy: (key: string | null) => void;
+  readonly setProblem: (problem: string | null) => void;
+  readonly reload: () => void;
+}): Promise<boolean> {
+  input.setBusy(input.key);
+  input.setProblem(null);
+  const outcome = await input.send();
+  input.setBusy(null);
+  input.reload();
+  if (!outcome.ok) input.setProblem(outcome.problem || input.failed);
+  return outcome.ok;
 }
 
 export type KinMailRuleCardAction = (typeof KIN_MAIL_RULE_CARD_ACTIONS)[number];

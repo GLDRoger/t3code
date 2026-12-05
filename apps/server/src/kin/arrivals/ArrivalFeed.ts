@@ -1,8 +1,8 @@
-import { KinOrgId } from "@t3tools/contracts";
+import { KIN_TEXT_LOCALE, kinMailGapText, KinOrgId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -15,12 +15,12 @@ import { KinAttachmentStore } from "../chat/KinAttachmentStore.ts";
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { KinConnections, MAIL_FEED_WINDOW } from "../connections/ConnectionsService.ts";
 import { type MailArrival, receivedAmong } from "../connections/MailProvider.ts";
 import { normalizeAddress } from "../connections/MailSignals.ts";
 import { MAIL_PRESETS } from "../connections/mailProviders.ts";
-import { DAY_MS, MINUTE_MS } from "../durations.ts";
+import { cappedBackoffMs, DAY_MS, MINUTE_MS } from "../durations.ts";
 import { KinHostCare } from "../host/KinHostCare.ts";
 import { KinEventQueue } from "../lead/KinEventQueue.ts";
 import { mailLine } from "../pulse/outside.ts";
@@ -29,8 +29,10 @@ import { billsOnMail, pruneHeldBillMail } from "../work/billMail/billSenderArriv
 import { offer } from "../work/billMail/billSenderCards.ts";
 import { readBillMail } from "../work/billMail/billMailReads.ts";
 import { KinRecords } from "../work/KinRecords.ts";
+import { ownerZone } from "../work/recordRows.ts";
 import { quietBankSenderAddresses } from "../work/statements/bankSenderRows.ts";
 import * as ArrivalStore from "./ArrivalStore.ts";
+import { catchUpMailGap, finishExpiredMailGaps, gapErrorKind } from "./mailGapCatchUp.ts";
 import { type ArrivalRows, classify } from "./classify.ts";
 import { companyRuleMailbox } from "./ruleAccess.ts";
 import { mailRuleHeaderFacts, matchMailRule } from "./ruleMatch.ts";
@@ -70,9 +72,11 @@ class KinArrivalFeedError extends Schema.TaggedError<KinArrivalFeedError>()("Kin
   cause: Schema.Defect(),
 }) {
   override get message(): string {
-    return "Kin couldn't read a mailbox's new mail.";
+    return "Avalon Flow couldn't read a mailbox's new mail.";
   }
 }
+
+const isArrivalFeedError = Schema.is(KinArrivalFeedError);
 
 export class KinArrivalFeed extends Context.Service<
   KinArrivalFeed,
@@ -86,10 +90,13 @@ export class KinArrivalFeed extends Context.Service<
       connectionId: string,
       moneyOn?: boolean,
     ) => Effect.Effect<FeedRead, KinArrivalFeedError>;
+    readonly catchUpGap: (
+      orgId: KinOrgId,
+      connectionId: string,
+      now: number,
+    ) => Effect.Effect<void, KinArrivalFeedError>;
   }
 >()("t3/kin/arrivals/ArrivalFeed/KinArrivalFeed") {}
-
-const isoOf = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 const make = Effect.gen(function* () {
   const connections = yield* KinConnections;
@@ -219,7 +226,7 @@ const make = Effect.gen(function* () {
                 yield* ArrivalStore.settleNothing(
                   orgId,
                   retried.arrivalId,
-                  "the mail was gone before Kin could read it",
+                  "the mail was gone before Avalon Flow could read it",
                   now,
                 );
               continue;
@@ -341,7 +348,10 @@ const make = Effect.gen(function* () {
                 orgId,
                 connectionId,
                 found.gap,
-                `Kin couldn't see mail between ${isoOf(found.gap.from)} and ${isoOf(found.gap.to)}`,
+                kinMailGapText(
+                  { mailbox: connection.account ?? connection.label, ...found.gap },
+                  { zone: yield* ownerZone(orgId), locale: KIN_TEXT_LOCALE },
+                ),
               );
             yield* connections.changesSeen(orgId, connectionId, found.cursor);
           }
@@ -361,7 +371,14 @@ const make = Effect.gen(function* () {
       ),
   );
 
-  return KinArrivalFeed.of({ read });
+  const context = yield* Effect.context<KinConnections | SqlClient.SqlClient>();
+  const catchUpGap: KinArrivalFeed["Service"]["catchUpGap"] = (orgId, connectionId, now) =>
+    catchUpMailGap(orgId, connectionId, now).pipe(
+      Effect.provideContext(context),
+      Effect.provideService(KinRefreshObserver, refresh),
+      Effect.mapError((cause) => new KinArrivalFeedError({ connectionId, cause })),
+    );
+  return KinArrivalFeed.of({ read, catchUpGap });
 });
 
 export const layer = Layer.effect(KinArrivalFeed, make);
@@ -379,6 +396,7 @@ const runtimeLayer = Layer.effectDiscard(
     const chat = yield* KinChatService;
     const connections = yield* KinConnections;
     const queue = yield* KinEventQueue;
+    const refresh = yield* KinRefreshObserver;
     const store = yield* Effect.serviceOption(KinAttachmentStore);
     const repo = yield* Effect.serviceOption(KinChatRepository);
     const hub = yield* Effect.serviceOption(KinChatHub);
@@ -404,6 +422,47 @@ const runtimeLayer = Layer.effectDiscard(
     >();
     let moneyWasOff = new Set<KinOrgId>();
     let pruned = Number.NEGATIVE_INFINITY;
+    // A person's own mailbox is theirs alone (`turnMailbox.ts`): never read for the company.
+    const watched = sql`preset IN ${sql.in(MAIL_PRESETS)} AND removed_at IS NULL
+      AND paused_at IS NULL AND person_id IS NULL`;
+    let nextGapPass = Number.NEGATIVE_INFINITY;
+    yield* ticks.register(
+      "kin-mail-gaps",
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
+        if (now < nextGapPass) return;
+        nextGapPass = now + FEED_EVERY_MS;
+        yield* finishExpiredMailGaps(now).pipe(Effect.provideService(KinRefreshObserver, refresh));
+        const rows = yield* sql<{ orgId: KinOrgId; connectionId: string }>`SELECT
+            c.org_id AS "orgId", c.connection_id AS "connectionId"
+          FROM kin_connections c WHERE ${watched} AND c.state = 'active' AND EXISTS (
+            SELECT 1 FROM kin_arrivals g WHERE g.org_id = c.org_id
+              AND g.connection_id = c.connection_id AND g.class = 'gap'
+              AND g.state = 'settled' AND g.retry_at <= ${now})
+          ORDER BY c.org_id, c.created_at, c.connection_id`.pipe(NodeSqliteClient.readOnly);
+        for (const { orgId, connectionId } of rows) {
+          yield* feed.catchUpGap(orgId, connectionId, yield* Clock.currentTimeMillis).pipe(
+            Effect.catchCause((cause) => {
+              if (Cause.hasInterruptsOnly(cause)) return Effect.void;
+              const error = Cause.squash(cause);
+              return Effect.logWarning("Kin couldn't catch up a mailbox gap", {
+                orgId,
+                connectionId,
+                failed: gapErrorKind(isArrivalFeedError(error) ? error.cause : error),
+              });
+            }),
+          );
+        }
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.void
+            : Effect.logWarning("Kin couldn't catch up a mailbox gap", {
+                failed: gapErrorKind(Cause.squash(cause)),
+              }),
+        ),
+      ),
+    );
     yield* ticks.register(
       "kin-arrivals",
       Effect.gen(function* () {
@@ -419,9 +478,6 @@ const runtimeLayer = Layer.effectDiscard(
           Effect.catch((cause) => Effect.logWarning("Kin couldn't route held mail", { cause })),
         );
         // Scheduler maintenance: every org's live mail connections; each read is org-scoped.
-        // A person's own mailbox is theirs alone (`turnMailbox.ts`): never read for the company.
-        const watched = sql`preset IN ${sql.in(MAIL_PRESETS)} AND removed_at IS NULL
-          AND paused_at IS NULL AND person_id IS NULL`;
         const rows = yield* sql<{ orgId: KinOrgId; connectionId: string; since: number }>`SELECT
             org_id AS "orgId", connection_id AS "connectionId", COALESCE(last_ok_at, created_at) AS since
           FROM kin_connections WHERE ${watched} AND state = 'active'
@@ -478,7 +534,7 @@ const runtimeLayer = Layer.effectDiscard(
           const stoppedSince =
             next?.stoppedSince ?? (now - since >= BACK_OFF_MAX_MS ? since : undefined);
           due.set(key, {
-            at: now + Math.min(BACK_OFF_MAX_MS, FEED_EVERY_MS * 2 ** failures),
+            at: now + cappedBackoffMs(FEED_EVERY_MS, failures, BACK_OFF_MAX_MS),
             failures,
             ...(stoppedSince === undefined ? {} : { stoppedSince }),
           });

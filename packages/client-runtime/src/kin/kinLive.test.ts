@@ -9,6 +9,9 @@ import {
   createKinLabelHold,
   kinComposerAction,
   kinMayStopAgent,
+  kinStopPending,
+  kinStopsNow,
+  KIN_STOP_PENDING_MAX_MS,
   kinWorkingLines,
   kinWaitingAskHeld,
 } from "./kinLive.ts";
@@ -230,6 +233,68 @@ describe("kinComposerAction", () => {
     expect(action(two, group, false, new Map([["w1", "failed"]]))).toMatchObject({
       targets: [{ agentId: ada }, { agentId: finance }],
     });
+  });
+});
+
+// As on a T3 thread: a Stop the run never answers reads "Stopping…" for 10 s, then is usable again.
+describe("a Stop that never lands", () => {
+  const pressed = START;
+  const stopping = new Map([["w1", "stopping" as const]]);
+  const pressedAt = new Map([["w1", pressed]]);
+  const composer = (entries: ReadonlyArray<KinPresence>, sincePress: number) =>
+    kinComposerAction({
+      presence: entries,
+      mayStop: owner,
+      hasContent: false,
+      stops: kinStopsNow(stopping, pressedAt, pressed + sincePress).stops,
+      sentAt: null,
+      now: pressed + sincePress,
+    });
+
+  it("is the same limit as T3's composer", () => {
+    expect(KIN_STOP_PENDING_MAX_MS).toBe(10_000);
+  });
+
+  it.each([
+    [0, true],
+    [9_999, true],
+    [10_000, false],
+    [60_000, false],
+  ] as const)("%i ms after the press, pending: %s", (sincePress, pending) => {
+    expect(kinStopPending(pressed, pressed + sincePress)).toBe(pending);
+    expect(composer([presence()], sincePress)).toEqual({
+      kind: "stop",
+      targets: pending ? [] : [{ agentId: ada, wakeupId: "w1" }],
+      stopping: pending,
+      several: false,
+    });
+  });
+
+  it("is Send once the run has cleared, before or after the limit", () => {
+    expect(composer([], 5_000)).toEqual({ kind: "send" });
+    expect(composer([], 10_000)).toEqual({ kind: "send" });
+  });
+
+  it("names when the next pending Stop runs out, and keeps other states", () => {
+    const stops = new Map([
+      ["w1", "stopping" as const],
+      ["w2", "stopping" as const],
+      ["w3", "failed" as const],
+    ]);
+    const at = new Map([
+      ["w1", pressed],
+      ["w2", pressed + 4_000],
+    ]);
+    expect(kinStopsNow(stops, at, pressed + 1_000)).toEqual({ stops, ends: pressed + 10_000 });
+    expect(kinStopsNow(stops, at, pressed + 10_000)).toEqual({
+      stops: new Map([
+        ["w1", "idle"],
+        ["w2", "stopping"],
+        ["w3", "failed"],
+      ]),
+      ends: pressed + 14_000,
+    });
+    expect(kinStopsNow(stops, at, pressed + 14_000).ends).toBeNull();
   });
 });
 

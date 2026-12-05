@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import { formatKinMoney, KIN_GST_STATES, kinCurrency, KinDocumentLine } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
@@ -31,7 +32,7 @@ const COMPUTE_BUDGET = {
 };
 const tooLarge = () =>
   fail(
-    "this recipe's computed fields grow too large for Kin to work out: keep each field to the rows and columns it needs",
+    "this recipe's computed fields grow too large for Avalon Flow to work out: keep each field to the rows and columns it needs",
   );
 // The evaluator is synchronous, so one set of counters per `computeData` call can't interleave.
 let operations = 0;
@@ -74,7 +75,7 @@ const fraction = (value: unknown): { readonly num: bigint; readonly den: bigint 
   const text = typeof value === "number" ? String(value) : value;
   const match =
     typeof text === "string" ? /^\s*(-?)(\d{1,15})(?:\.(\d{1,9}))?\s*$/.exec(text) : null;
-  if (match === null) return fail(`${String(text).slice(0, 40)} isn't a number`);
+  if (match === null) return fail(`${capText(String(text), 40)} isn't a number`);
   const digits = match[3] ?? "";
   return {
     num: BigInt(`${match[1]}${match[2]}${digits}`),

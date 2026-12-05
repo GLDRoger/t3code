@@ -1,3 +1,4 @@
+import { oneLine } from "../text.ts";
 import * as KinShell from "../shell/KinShell.ts";
 import { registerSectionColumns, sectionOfList, sectionOfRegister } from "../shell/sections.ts";
 import {
@@ -30,6 +31,7 @@ import {
   ownMoneyDraft,
   privateListField,
   seenBy,
+  stableBinding,
   teamLists,
   type KinViewer,
 } from "./teamView.ts";
@@ -128,10 +130,7 @@ const around = (text: string, words: ReadonlyArray<string>) => {
   // Only a doc's kind may have matched: then the text from its start.
   const at = found.length === 0 ? 0 : Math.min(...found);
   const start = Math.max(0, lower.lastIndexOf(" ", Math.max(0, at - 60)) + 1);
-  const shown = text
-    .slice(start, start + 160)
-    .replace(/\s+/g, " ")
-    .trim();
+  const shown = oneLine(text.slice(start, start + 160));
   return `${start > 0 ? "…" : ""}${shown}${start + 160 < text.length ? "…" : ""}`;
 };
 
@@ -187,7 +186,7 @@ export const search = Effect.fn("KinSearch.search")(function* (
   const allKeys = input.allKeys ?? (input.kinds === undefined || input.kinds.length === 0);
   const onTeamList = shared.length === 0 ? sql`0 = 1` : sql`r.register_id IN ${sql.in(shared)}`;
   const visible = [
-    sql`r.org_id = ${orgId}`,
+    sql`r.org_id = ${stableBinding(sql, orgId)}`,
     // The bank's rows only through the bank opt-in, whatever kind or key was asked for.
     bank === undefined
       ? sql`NOT ${bankRow(sql)}`
@@ -232,11 +231,11 @@ export const search = Effect.fn("KinSearch.search")(function* (
           snippet(kin_search, 1, '', '', '…', ${SNIPPET_WORDS}) AS snippet
         FROM kin_search s JOIN kin_search_rows m ON m.id = s.rowid
         JOIN kin_records r ON r.org_id = m.org_id AND r.record_id = m.record_id
-        WHERE kin_search MATCH ${ftsQuery(terms, any)} AND m.org_id = ${orgId}
+        WHERE kin_search MATCH ${ftsQuery(terms, any)} AND m.org_id = ${stableBinding(sql, orgId)}
           AND ${sql.and(team ? [...regular, readableIndex, sql`m.part = 'public'`] : regular)}
         ORDER BY ${team ? sql`` : sql`bm25(kin_search, 4.0, 1.0, 2.0),`}
           r.updated_at DESC, r.record_id
-        LIMIT ${limit}`
+        LIMIT ${stableBinding(sql, limit)}`
       : [];
     const scanned =
       !indexed || team
@@ -447,7 +446,7 @@ const scan = Effect.fnUntraced(function* (
     ), matched AS (
       SELECT org_id, record_id, contents FROM readable
       WHERE ${any ? sql.or(matches) : sql.and(matches)}
-      ORDER BY updated_at DESC, record_id LIMIT ${limit}
+      ORDER BY updated_at DESC, record_id LIMIT ${stableBinding(sql, limit)}
     )
     SELECT ${columns}, m.contents AS text FROM matched m
     JOIN kin_records r ON r.org_id = m.org_id AND r.record_id = m.record_id

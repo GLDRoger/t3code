@@ -21,6 +21,7 @@ import {
   type KinWorkSummary,
 } from "@t3tools/contracts";
 import * as Arbitrary from "effect/Arbitrary";
+import * as Arr from "effect/Array";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -35,6 +36,7 @@ import * as Tracer from "effect/Tracer";
 import { ServerConfig } from "../../config.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
+import { withFixtureClock } from "../fixtureClock.testkit.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
 import { KinLevelGate } from "../lead/LevelGate.ts";
 import * as KinPersistence from "../persistence/KinPersistence.ts";
@@ -122,6 +124,7 @@ const world = Arbitrary.all({
 type World = typeof world extends Arbitrary.Arbitrary<infer A> ? A : never;
 
 const at = 1_800_000_000_000;
+const streamStart = at + 3_600_000;
 const principal = (who: Who) =>
   who === "agent" ? (["agent", "lead"] as const) : (["person", who] as const);
 
@@ -261,17 +264,31 @@ const install = (w: World, extra: ReadonlyArray<Row> = []) =>
           sees_docs = ${p.docs ? 1 : 0}, sees_money = ${p.money ? 1 : 0}
         WHERE person_id = ${member}`;
     }
-    for (const row of [...rowsOf(w), ...extra]) {
+    const rows = [...rowsOf(w), ...extra].map((row) => {
       const [ownerKind, owner] = principal(row.owner);
       const [createdKind, createdBy] = principal(row.createdBy);
-      yield* sql`INSERT INTO kin_records (org_id, record_id, register_id, key, title, owner_kind,
-          owner_id, party_id, project_id, sensitive, team_shared, fields_json, created_by_kind,
-          created_by_id, assigned_by_person_id, origin_key, created_at, updated_at)
-        VALUES (${orgId}, ${row.id}, ${row.list}, ${keyOf(row.id)}, ${row.title},
-          ${ownerKind}, ${owner}, ${row.party}, ${row.project}, ${row.sensitive ? 1 : 0},
-          ${row.shared ? 1 : 0}, ${JSON.stringify(row.fields)}, ${createdKind}, ${createdBy},
-          ${row.assignedBy}, ${row.id}, ${at}, ${at})`;
-    }
+      return {
+        org_id: orgId,
+        record_id: row.id,
+        register_id: row.list,
+        key: keyOf(row.id),
+        title: row.title,
+        owner_kind: ownerKind,
+        owner_id: owner,
+        party_id: row.party,
+        project_id: row.project,
+        sensitive: row.sensitive,
+        team_shared: row.shared,
+        fields_json: JSON.stringify(row.fields),
+        created_by_kind: createdKind,
+        created_by_id: createdBy,
+        assigned_by_person_id: row.assignedBy,
+        origin_key: row.id,
+        created_at: at,
+        updated_at: at,
+      };
+    });
+    if (Arr.isArrayNonEmpty(rows)) yield* sql`INSERT INTO kin_records ${sql.insert(rows)}`;
     if (yield* searchIndexed()) yield* indexWhere(sql, sql`r.org_id = ${orgId}`);
   });
 
@@ -292,19 +309,31 @@ const holdsOrAttends = (row: Row, viewer: Member) =>
     ((row.fields["alsoOn"] ?? []) as Array<string>).includes(`person:${viewer}`));
 
 // Every entry carries an amount no other value has; one she may not see must appear nowhere.
-const canary = (index: number) => 98_765_400_017 + index * 10_301;
-const canaryTexts = (minor: number) => [
-  String(minor),
-  (minor / 100).toFixed(2),
-  formatMoney({ minor, currency: "INR" }),
-  formatMoneyPlain({ minor, currency: "INR" }),
-];
-const leaks = (payload: unknown, minor: number): boolean => {
-  if (typeof payload === "number") return payload === minor || payload === minor / 100;
-  if (typeof payload === "string") return canaryTexts(minor).some((text) => payload.includes(text));
-  if (Array.isArray(payload)) return payload.some((one) => leaks(one, minor));
+const canaryRows = (w: World) =>
+  rowsOf(w).map((row, index) => {
+    const minor = 98_765_400_017 + index * 10_301;
+    return {
+      row,
+      minor,
+      texts: [
+        String(minor),
+        (minor / 100).toFixed(2),
+        formatMoney({ minor, currency: "INR" }),
+        formatMoneyPlain({ minor, currency: "INR" }),
+      ],
+    };
+  });
+
+const leaks = (
+  payload: unknown,
+  canary: { minor: number; texts: ReadonlyArray<string> },
+): boolean => {
+  if (typeof payload === "number")
+    return payload === canary.minor || payload === canary.minor / 100;
+  if (typeof payload === "string") return canary.texts.some((text) => payload.includes(text));
+  if (Array.isArray(payload)) return payload.some((one) => leaks(one, canary));
   if (payload !== null && typeof payload === "object")
-    return Object.values(payload).some((one) => leaks(one, minor));
+    return Object.values(payload).some((one) => leaks(one, canary));
   return false;
 };
 
@@ -522,6 +551,7 @@ layer(testLayer)("what a teammate sees and is told", (it) => {
     ([w]) =>
       Effect.gen(function* () {
         yield* install(w);
+        const rowsOfWorld = rowsOf(w);
         const records = yield* KinRecords.KinRecords;
         for (const viewer of MEMBERS) {
           const team = KinPersonId.make(viewer);
@@ -533,7 +563,7 @@ layer(testLayer)("what a teammate sees and is told", (it) => {
               ids.every((id) => sees.has(id)),
               `${viewer} lists ${ids.join(",")} in ${list}`,
             );
-            const shown = rowsOf(w).filter((row) => row.list === list && sees.has(row.id));
+            const shown = rowsOfWorld.filter((row) => row.list === list && sees.has(row.id));
             assert.isAtMost(total, shown.length, `${viewer} counts ${list}`);
             const groups = yield* records.groups(orgId, { list, team }, "state");
             const counted = groups.reduce((sum, group) => sum + group.count, 0);
@@ -628,9 +658,9 @@ layer(testLayer)("what a teammate sees and is told", (it) => {
       Effect.gen(function* () {
         yield* install(w);
         const sql = yield* SqlClient.SqlClient;
-        const rows = rowsOf(w);
-        for (const [index, row] of rows.entries())
-          yield* sql`UPDATE kin_records SET amount_minor = ${canary(index)}, currency = 'INR'
+        const rows = canaryRows(w);
+        for (const { row, minor } of rows)
+          yield* sql`UPDATE kin_records SET amount_minor = ${minor}, currency = 'INR'
             WHERE org_id = ${orgId} AND record_id = ${row.id}`;
         for (const viewer of MEMBERS) {
           const personId = KinPersonId.make(viewer);
@@ -653,7 +683,7 @@ layer(testLayer)("what a teammate sees and is told", (it) => {
             yield* Effect.result(
               PulsePeople.read(people, { orgId, includeHandled: true, limit: 8 }),
             ),
-            ...(yield* Effect.forEach(rows, (row) =>
+            ...(yield* Effect.forEach(rows, ({ row }) =>
               Effect.result(OwnerWork.get(people, { orgId, recordId: KinRecordId.make(row.id) })),
             )),
           ];
@@ -667,11 +697,10 @@ layer(testLayer)("what a teammate sees and is told", (it) => {
                 closed: true,
               }),
             );
-          for (const [index, row] of rows.entries()) {
-            if (sees.has(row.id)) continue;
-            const minor = canary(index);
+          for (const canary of rows) {
+            if (sees.has(canary.row.id)) continue;
             for (const payload of payloads)
-              assert.isFalse(leaks(payload, minor), `${viewer} reads ${row.id}'s amount`);
+              assert.isFalse(leaks(payload, canary), `${viewer} reads ${canary.row.id}'s amount`);
           }
         }
       }),
@@ -1255,7 +1284,7 @@ type Step = { readonly op: Op; readonly away: Viewing | null };
 const streamCase = ([w, ops]: readonly [World, ReadonlyArray<Step>]) =>
   Effect.scoped(
     Effect.gen(function* () {
-      yield* TestClock.setTime(at + 3_600_000);
+      yield* TestClock.setTime(streamStart);
       yield* install(w, [
         {
           ...rowsOf(emptyWorld)[0]!,
@@ -1269,8 +1298,9 @@ const streamCase = ([w, ops]: readonly [World, ReadonlyArray<Step>]) =>
       const sql = yield* SqlClient.SqlClient;
       const records = yield* KinRecords.KinRecords;
       // Every entry carries an amount no other value has (`canary`).
-      for (const [index, row] of rowsOf(w).entries())
-        yield* sql`UPDATE kin_records SET amount_minor = ${canary(index)}, currency = 'INR'
+      const canaries = canaryRows(w);
+      for (const { row, minor } of canaries)
+        yield* sql`UPDATE kin_records SET amount_minor = ${minor}, currency = 'INR'
           WHERE org_id = ${orgId} AND record_id = ${row.id}`;
       const pull = yield* Stream.toPull(records.changes(orgId));
       const first = yield* pull;
@@ -1316,9 +1346,9 @@ const streamCase = ([w, ops]: readonly [World, ReadonlyArray<Step>]) =>
                 assert.isTrue(sees.has(event.record.key), `${who} told of ${event.record.key}`);
               if (event._tag === "removed")
                 assert.isTrue(screen.held.has(event.key), `${who} told ${event.key} went`);
-              for (const [index, row] of rowsOf(w).entries())
-                if (!sees.has(keyOf(row.id)))
-                  assert.isFalse(leaks(event, canary(index)), `${who} reads ${row.id}'s amount`);
+              for (const canary of canaries)
+                if (!sees.has(keyOf(canary.row.id)))
+                  assert.isFalse(leaks(event, canary), `${who} reads ${canary.row.id}'s amount`);
             }
             switch (event._tag) {
               case "upsert":
@@ -1615,7 +1645,7 @@ const streamCase = ([w, ops]: readonly [World, ReadonlyArray<Step>]) =>
     }),
   );
 
-layer(testLayer)("Work's live stream", (it) => {
+layer(testLayer.pipe(withFixtureClock(streamStart)))("Work's live stream", (it) => {
   it.effect.prop(
     "folding each viewer's stream equals a fresh read, and names nothing they may not see",
     [world, history],
@@ -1634,7 +1664,7 @@ layer(testLayer)("Work's live stream", (it) => {
   it.effect("a shared receipt follows its payment's invoice and client visibility", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        yield* TestClock.setTime(at + 3_600_000);
+        yield* TestClock.setTime(streamStart);
         const entry = {
           ...rowsOf(emptyWorld)[0]!,
           owner: "owner",
@@ -1698,7 +1728,7 @@ layer(testLayer)("Work's live stream", (it) => {
   it.effect("a late tick can't let a resume skip its change, or use up a removal", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        yield* TestClock.setTime(at + 3_600_000);
+        yield* TestClock.setTime(streamStart);
         yield* install(emptyWorld);
         const records = yield* KinRecords.KinRecords;
         const pull = yield* Stream.toPull(records.changes(orgId));
@@ -1777,7 +1807,7 @@ layer(testLayer)("Work's live stream", (it) => {
   it.effect("one change is counted once for every owner-level screen, and a member her own", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        yield* TestClock.setTime(at + 3_600_000);
+        yield* TestClock.setTime(streamStart);
         yield* install(emptyWorld);
         const records = yield* KinRecords.KinRecords;
         const pull = yield* Stream.toPull(records.changes(orgId));
@@ -1837,7 +1867,7 @@ layer(testLayer)("Work's live stream", (it) => {
   it.effect("a project she joins shows on her tasks, its ticks arriving one by one", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        yield* TestClock.setTime(at + 3_600_000);
+        yield* TestClock.setTime(streamStart);
         yield* install(emptyWorld);
         const records = yield* KinRecords.KinRecords;
         const sql = yield* SqlClient.SqlClient;

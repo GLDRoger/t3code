@@ -1,11 +1,11 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
+import { capText, cutText } from "../text.ts";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import {
   KIN_RECORDS_PAGE_CAP,
   KIN_TEXT_LOCALE,
   KIN_WORK_ALSO_ON_MAX,
   KinChatError,
+  KIN_CONTACT_EMAIL_ERROR,
   KinAgentId,
   KinChatId,
   type KinMessageId,
@@ -40,6 +40,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { isSqlError } from "effect/sql/SqlError";
 
 import { KinRefreshObserver, KinWorkRefresh } from "../chat/KinRefreshHub.ts";
+import { sha256Hex, shortHash } from "../shortHash.ts";
 import type { ClosedSubject } from "../open/closeSubject.ts";
 import { hashedEventId } from "../lead/eventIds.ts";
 import { KinEventQueue } from "../lead/KinEventQueue.ts";
@@ -163,7 +164,7 @@ import {
   unknownList,
   verifyRefs,
 } from "./registers.ts";
-import { contactFields } from "./contactDetails.ts";
+import { contactEmailsOk, contactFields } from "./contactDetails.ts";
 import {
   BANK_CREDIT_ORIGIN,
   bankStates,
@@ -201,6 +202,7 @@ import {
   legacySeenBy,
   listMoneySeenBy,
   notesSeenBy,
+  stableBinding,
   viewerOfPeople,
   ROOM_LISTS,
   teamSeesField,
@@ -591,7 +593,7 @@ export type PaymentInput = {
   readonly originKey: string;
 };
 export const CREDIT_NOTE_TAP =
-  "Kin issues and voids a credit note only on the owner's own tap on its page; offer the owner that there.";
+  "Avalon Flow issues and voids a credit note only on the owner's own tap on its page; offer the owner that there.";
 export const CREDIT_NOTE_VOID =
   "A void credit note can't be brought back. Make a new one from the invoice.";
 
@@ -626,11 +628,9 @@ const conflict = (key: string, rev: number) =>
   });
 /** What a person's create asked for, without the id it was sent under. */
 export const requestHashOf = ({ clientRequestId: _, ...request }: { clientRequestId: string }) =>
-  NodeCrypto.createHash("sha256").update(stableStringify(request)).digest("hex");
+  sha256Hex(stableStringify(request));
 const recordIdFor = (orgId: string, originKey: string) =>
-  KinRecordId.make(
-    `rec_${NodeCrypto.createHash("sha256").update(`${orgId.length}:${orgId}${originKey}`).digest("hex").slice(0, 24)}`,
-  );
+  KinRecordId.make(`rec_${shortHash(`${orgId.length}:${orgId}${originKey}`, 24)}`);
 const shown = (value: string | number | boolean | null | undefined) =>
   value === null || value === undefined ? null : String(value);
 const shownPrincipal = (who: KinWorkPrincipal | null | undefined) =>
@@ -731,7 +731,7 @@ export const takeBackBlocked = Effect.fn("KinRecords.takeBackBlocked")(function*
 export const paidWhileOwed = (key: string, owed: string, paid: string) =>
   `Nothing was changed: ${key} still has ${owed} owed. Put money received to the owner with payment_record; their tap on its card marks it ${paid}.`;
 export const REPAID_IS_THE_OWNERS =
-  "Nothing was changed: an agent doesn't mark an expense repaid. The owner marks it on the mark-repaid card when Kin has matched the bank debit, or on the expense in Money.";
+  "Nothing was changed: an agent doesn't mark an expense repaid. The owner marks it on the mark-repaid card when Avalon Flow has matched the bank debit, or on the expense in Money.";
 /** Whether these fields newly say a partner was paid back. */
 const marksRepaid = (
   before: Parameters<typeof fundingOf>[0],
@@ -783,11 +783,11 @@ const sameTax = (a: FieldValue | null | undefined, b: FieldValue | null | undefi
 const INVOICE_AMOUNT_ON_A_CARD =
   "An issued invoice's amount changes on a card: money_propose invoice_amount.";
 const NUMBERS_ARE_ISSUED =
-  "Kin gives this list's entries their numbers when they are issued, so nothing else sets one. Issue the entry instead; an invoice numbered elsewhere keeps that number in its notes.";
+  "Avalon Flow gives this list's entries their numbers when they are issued, so nothing else sets one. Issue the entry instead; an invoice numbered elsewhere keeps that number in its notes.";
 /** A receipt's payment, invoice and number are Kin's own (`gendocs/receipts.ts` writes them). */
 const RECEIPT_TIES = ["payment", "invoice", "number"];
 const RECEIPT_TIES_ARE_KINS =
-  "Kin writes a receipt's payment, invoice and number itself: make the receipt from its payment, or set an advance against an invoice, instead. Nothing changed.";
+  "Avalon Flow writes a receipt's payment, invoice and number itself: make the receipt from its payment, or set an advance against an invoice, instead. Nothing changed.";
 const actorIdOf = (writer: Writer) =>
   writer.actor._tag === "agent"
     ? writer.actor.agentId
@@ -804,7 +804,7 @@ export const clientsPinned = (sql: SqlClient.SqlClient, orgId: KinOrgId) =>
   );
 
 export const paymentIdFor = (orgId: string, originKey: string) =>
-  `pay_${NodeCrypto.createHash("sha256").update(`${orgId.length}:${orgId}${originKey}`).digest("hex").slice(0, 20)}`;
+  `pay_${shortHash(`${orgId.length}:${orgId}${originKey}`, 20)}`;
 
 /** What a write may set on a list: its states, kinds, fields, and an amount, date or repeat. */
 const dealsOnly = new KinChatError({
@@ -874,7 +874,7 @@ const checkInput = (
   const vendor = input.fields?.vendor;
   if (def.id === "expenses" && typeof vendor === "string" && notAVendor(vendor))
     return invalid(
-      `"${vendor.slice(0, 60)}" is not a vendor: give who was paid, as the receipt or bill names them, or leave vendor off.`,
+      `"${capText(vendor, 60)}" is not a vendor: give who was paid, as the receipt or bill names them, or leave vendor off.`,
     );
   return input.fields === undefined ? undefined : checkFields(def, input.fields);
 };
@@ -1628,7 +1628,7 @@ const make = Effect.gen(function* () {
                       (name === "due" ? row.dueAllDay : row.dateAllDay) === 1 ? "date" : "dateTime",
                       { zone, locale: KIN_TEXT_LOCALE },
                     )
-                  : `"${to.length > 120 ? `${to.slice(0, 119)}…` : to}"`;
+                  : `"${cutText(to, 120)}"`;
       const did =
         value === undefined
           ? `changed ${label} (value not shown)`
@@ -1836,7 +1836,7 @@ const make = Effect.gen(function* () {
         });
       const error = {
         reason: "conflict" as const,
-        message: `There is already ${withArticle(LISTS[list].noun)} named ${title.slice(0, 80)}: ${row.key}.`,
+        message: `There is already ${withArticle(LISTS[list].noun)} named ${capText(title, 80)}: ${row.key}.`,
       };
       return yield* row.sensitive === 1 ? new SensitiveRefusal(error) : new KinChatError(error);
     }
@@ -1968,6 +1968,8 @@ const make = Effect.gen(function* () {
     if (list === "deals" && writer.deal !== true) return yield* dealsOnly;
     const contact = list === "contacts" ? contactFields({}, input.fields ?? {}) : input.fields;
     if (isChatError(contact)) return yield* contact;
+    if (list === "contacts" && contact !== undefined && !contactEmailsOk({}, contact))
+      return yield* invalid(KIN_CONTACT_EMAIL_ERROR);
     const tagged = yield* cleanTags(orgId, list, contact).pipe(provideSql);
     const fields = Object.fromEntries(
       Object.entries(tagged ?? {}).filter(
@@ -2611,7 +2613,7 @@ const make = Effect.gen(function* () {
                 WHERE org_id = ${orgId} AND record_id = ${row.recordId} LIMIT 1`).length > 0);
           if (tied)
             return yield* invalid(
-              `${row.key} is a receipt Kin numbered or tied to a payment, so its amount stays what was received. Void it and make a new one instead.`,
+              `${row.key} is a receipt Avalon Flow numbered or tied to a payment, so its amount stays what was received. Void it and make a new one instead.`,
             );
         }
         if (
@@ -2703,6 +2705,8 @@ const make = Effect.gen(function* () {
             writer.namesSeenBy,
           );
         const stored = parseFields(row.fieldsJson);
+        if (contact !== undefined && !contactEmailsOk(stored, contact))
+          return yield* invalid(KIN_CONTACT_EMAIL_ERROR);
         const alsoOn =
           list === "work"
             ? yield* alsoOnFor(
@@ -3573,13 +3577,16 @@ const make = Effect.gen(function* () {
         if (!isClosed(row.state) && isClosed(updated.state))
           yield* spawnNext(orgId, writer, updated);
         const left = patch.leftover?.trim() ?? "";
-        if (list === "work" && left !== "" && updated.state === "done" && row.state !== "done")
+        if (list === "work" && left !== "" && updated.state === "done" && row.state !== "done") {
+          const firstLine = left.split("\n")[0]!;
           yield* insert(
             orgId,
             writer,
             {
               originKey: `leftover:${row.recordId}:${rev}`,
-              title: left.split("\n")[0]!.slice(0, LEFTOVER_TITLE),
+              title:
+                cutText(firstLine, LEFTOVER_TITLE, { mark: "" }) ||
+                firstLine.slice(0, LEFTOVER_TITLE),
               ...(left.length > LEFTOVER_TITLE || left.includes("\n") ? { notes: left } : {}),
               owner: before.owner,
               partyId: row.partyId,
@@ -3591,6 +3598,7 @@ const make = Effect.gen(function* () {
             },
             { wake: true },
           );
+        }
         if (
           list === "expenses" &&
           (row.confirmed === 0 ||
@@ -4253,17 +4261,21 @@ const make = Effect.gen(function* () {
   });
 
   const filterOf = (orgId: KinOrgId, input: QueryInput, now: number) => {
-    const where = [sql`r.org_id = ${orgId}`, sql`r.register_id = ${input.list ?? "work"}`];
+    const where = [
+      sql`r.org_id = ${stableBinding(sql, orgId)}`,
+      sql`r.register_id = ${stableBinding(sql, input.list ?? "work")}`,
+    ];
     if (input.team !== undefined) where.push(personSees(sql, input.team));
     if (input.view !== undefined) where.push(viewSees(sql, input.view));
     if (input.withoutSensitive === true) where.push(sql`NOT ${keyWithheld(sql)}`);
     if (input.partyId !== undefined) where.push(sql`r.party_id IS ${input.partyId}`);
-    if (input.projectId !== undefined) where.push(sql`r.project_id = ${input.projectId}`);
+    if (input.projectId !== undefined)
+      where.push(sql`r.project_id = ${stableBinding(sql, input.projectId)}`);
     if (input.repo !== undefined) where.push(sql`lower(r.repo) = lower(${input.repo})`);
     if (input.owner !== undefined)
       where.push(
         input.orAlsoOn === true && input.owner._tag === "person"
-          ? sql`((r.owner_kind = 'person' AND r.owner_id = ${input.owner.personId})
+          ? sql`((r.owner_kind = 'person' AND r.owner_id = ${stableBinding(sql, input.owner.personId)})
               OR ${alsoOnIt(sql, input.owner.personId)})`
           : sql`r.owner_kind = ${input.owner._tag} AND r.owner_id = ${principalId(input.owner)}`,
       );
@@ -4359,7 +4371,7 @@ const make = Effect.gen(function* () {
             : sql`${seen}${invoiceDayColumns(sql, input.invoiceDue === "terms")}`;
         const rows = yield* sql<RecordRow>`${selectRecords(sql, extra)} WHERE ${filter}
           ORDER BY ${order}
-          LIMIT ${limit} OFFSET ${Math.max(input.offset ?? 0, 0)}`;
+          LIMIT ${stableBinding(sql, limit)} OFFSET ${Math.max(input.offset ?? 0, 0)}`;
         return { rows, total: count?.total ?? 0, seq };
       }),
     );
@@ -4383,7 +4395,7 @@ const make = Effect.gen(function* () {
             CASE WHEN r.register_id = 'work' THEN json_extract(r.fields_json, '$.alsoOn') END
               AS "alsoOn"
           FROM kin_records r WHERE ${filterOf(orgId, input, now)}
-          ORDER BY r.record_id LIMIT ${MOVE_ROWS_CAP}`;
+          ORDER BY r.record_id LIMIT ${stableBinding(sql, MOVE_ROWS_CAP)}`;
       }),
     );
   });
@@ -4501,7 +4513,7 @@ const make = Effect.gen(function* () {
           commentSeq,
           now,
           "commented",
-          note.length > 280 ? `${note.slice(0, 279)}…` : note,
+          cutText(note, 280),
         ).pipe(
           // A teammate whose agent this no longer is still comments; the agent just isn't woken.
           Effect.catchTags({ KinChatError: () => Effect.succeed(false) }),

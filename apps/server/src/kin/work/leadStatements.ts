@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KinChatError,
   KinDay,
@@ -92,7 +93,7 @@ export const ReadInput = Schema.Struct({
   }),
   password: Schema.optional(KinStatementPassword).annotate({
     description:
-      "Exactly as the owner wrote it in this chat; Kin uses it once, doesn't store it, and hides it in their message.",
+      "Exactly as the owner wrote it in this chat; Avalon Flow uses it once, doesn't store it, and hides it in their message.",
   }),
   pages: Schema.optional(
     Schema.Array(
@@ -100,7 +101,7 @@ export const ReadInput = Schema.Struct({
         page: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(300)),
         part: Schema.optional(
           Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(20)),
-        ).annotate({ description: "Which part, when Kin shows a long page in parts." }),
+        ).annotate({ description: "Which part, when Avalon Flow shows a long page in parts." }),
         rows: Schema.Array(Row).check(Schema.isMaxLength(2_000)),
         notTransactions: Schema.optional(
           Schema.Array(
@@ -117,7 +118,7 @@ export const ReadInput = Schema.Struct({
     ).check(Schema.isMinLength(1), Schema.isMaxLength(50)),
   ).annotate({
     description:
-      "Only after Kin says it waits for you: each page (or part) with every transaction row as printed, rows [] for none; every line starting with a date is a row or in notTransactions. A page sent again replaces it.",
+      "Only after Avalon Flow says it waits for you: each page (or part) with every transaction row as printed, rows [] for none; every line starting with a date is a row or in notTransactions. A page sent again replaces it.",
   }),
   opening: Schema.optional(Amount),
   closing: Schema.optional(Amount),
@@ -201,7 +202,7 @@ const fileNamed = Effect.fn("KinStatements.fileNamed")(function* (
   if (row === undefined)
     return yield* new KinChatError({
       reason: "not_found",
-      message: `No file ${named.slice(0, 80)} from the owner in this chat. Use the file's name as its message shows it.`,
+      message: `No file ${capText(named, 80)} from the owner in this chat. Use the file's name as its message shows it.`,
     });
   return row;
 });
@@ -222,7 +223,7 @@ const describe = Effect.fn("KinStatements.describe")(function* (
     return {
       row: index,
       date: row.date,
-      text: bankSaid(row.description.slice(0, 120)),
+      text: bankSaid(capText(row.description, 120)),
       amount: formatMoney({ minor: row.amountMinor, currency }),
       direction: row.direction,
     };
@@ -287,7 +288,7 @@ const describe = Effect.fn("KinStatements.describe")(function* (
       : {}),
     next: applied
       ? "The owner already confirmed this statement on its card; Money and Invoices show it. Answer from it in a line or two."
-      : "Kin posted one review card to the owner with these matches. Nothing is recorded until they confirm on it, and you can't apply any of it yourself: never call payment_record or record_update for these rows. Say in one or two lines what Kin found (rows, how many matched, whether it adds up) and point them to the card.",
+      : "Avalon Flow posted one review card to the owner with these matches. Nothing is recorded until they confirm on it, and you can't apply any of it yourself: never call payment_record or record_update for these rows. Say in one or two lines what Avalon Flow found (rows, how many matched, whether it adds up) and point them to the card.",
     sensitive: true as const,
   };
 });
@@ -328,8 +329,8 @@ const readingResult = (base: Base, reading: Reading) => ({
     reading.pages.length === 0
       ? "Every page has its rows. Send any page again to change it."
       : reading.scanned
-        ? `This statement is a scan with no text: read pages ${reading.pages.map((one) => one.page).join(", ")} of ${reading.total} from the file's page images, then call statement_read again with pages: each page and every transaction row on it as printed (date, narration, reference, amount, debit or credit, and the running balance where printed), plus opening and closing if shown. Kin checks the arithmetic and posts the review card once every page has its rows.`
-        : `Kin's own table reading didn't prove out, so read these pages yourself: ${new Set(reading.pages.map((one) => one.page)).size} of ${reading.total} are here, ${reading.read} given so far. Call statement_read again with pages: each page above (with its part, when it comes in parts) and every transaction row on it as printed (date, narration, reference, amount, debit or credit by its column, and the balance printed on its line). A narration wrapped onto the next lines, or onto the next page, belongs to its row. Every line that starts with a date is one row, or goes in that page's notTransactions with its date and words when it isn't a transaction. rows [] for a page with none. Kin finds each row's numbers in the page's own text, returns the next pages until every page has its rows, then checks the arithmetic and posts the review card. Say nothing to the owner until then.`,
+        ? `This statement is a scan with no text: read pages ${reading.pages.map((one) => one.page).join(", ")} of ${reading.total} from the file's page images, then call statement_read again with pages: each page and every transaction row on it as printed (date, narration, reference, amount, debit or credit, and the running balance where printed), plus opening and closing if shown. Avalon Flow checks the arithmetic and posts the review card once every page has its rows.`
+        : `Avalon Flow's own table reading didn't prove out, so read these pages yourself: ${new Set(reading.pages.map((one) => one.page)).size} of ${reading.total} are here, ${reading.read} given so far. Call statement_read again with pages: each page above (with its part, when it comes in parts) and every transaction row on it as printed (date, narration, reference, amount, debit or credit by its column, and the balance printed on its line). A narration wrapped onto the next lines, or onto the next page, belongs to its row. Every line that starts with a date is one row, or goes in that page's notTransactions with its date and words when it isn't a transaction. rows [] for a page with none. Avalon Flow finds each row's numbers in the page's own text, returns the next pages until every page has its rows, then checks the arithmetic and posts the review card. Say nothing to the owner until then.`,
 });
 type Base = { readonly statement: string; readonly file: string; readonly sensitive: true };
 
@@ -404,7 +405,7 @@ const ownerWrote = Effect.fn("KinStatements.ownerWrote")(function* (
 });
 
 const CHAT_LIMIT =
-  "Kin stopped trying passwords from the chat for this file for now, after 5 that didn't open it. Nothing was opened; say in one line that the owner can type it on the statement's password card.";
+  "Avalon Flow stopped trying passwords from the chat for this file for now, after 5 that didn't open it. Nothing was opened; say in one line that the owner can type it on the statement's password card.";
 
 const runRead = Effect.fnUntraced(function* (lead: Lead, input: typeof ReadInput.Type) {
   yield* admitted(lead, "statement_read", input);
@@ -471,7 +472,7 @@ const runRead = Effect.fnUntraced(function* (lead: Lead, input: typeof ReadInput
         status: "check" as const,
         problems: done.problems.map((one) => one.line),
         ...shownPages(done.reading),
-        next: `Kin checked every row against the pages' own text and these don't hold. Look at the pages shown again, find the row that is missing, misread or not on the page, and send those pages again with all their rows. ${done.roundsLeft} more check${done.roundsLeft === 1 ? "" : "s"} before the card goes to the owner as it stands, marked as not checking out.`,
+        next: `Avalon Flow checked every row against the pages' own text and these don't hold. Look at the pages shown again, find the row that is missing, misread or not on the page, and send those pages again with all their rows. ${done.roundsLeft} more check${done.roundsLeft === 1 ? "" : "s"} before the card goes to the owner as it stands, marked as not checking out.`,
       };
     return yield* describe(lead.orgId, statementId, file.name, done.review, false);
   }
@@ -547,7 +548,7 @@ const runRead = Effect.fnUntraced(function* (lead: Lead, input: typeof ReadInput
           yield* notePasswordCard(
             lead.orgId,
             widgetId,
-            "Kin stopped trying passwords from the chat for this file for now. Type it here; it still opens.",
+            "Avalon Flow stopped trying passwords from the chat for this file for now. Type it here; it still opens.",
           );
       }),
     );
@@ -555,8 +556,8 @@ const runRead = Effect.fnUntraced(function* (lead: Lead, input: typeof ReadInput
       ...base,
       status: "needs_password" as const,
       next: wrong
-        ? "The password the owner wrote didn't open the file. Kin put a password card in the chat. Say in one line that it didn't open it and they can type the right one on the card; say nothing else about the password."
-        : "The file is password-protected. Kin put a password card in the chat for it. If the owner wrote the password in this chat, call statement_read again with it as password, exactly as they wrote it; otherwise say in one line that the statement is locked and they can open it on the card. Never ask them to type it a second time, and say nothing about the password itself.",
+        ? "The password the owner wrote didn't open the file. Avalon Flow put a password card in the chat. Say in one line that it didn't open it and they can type the right one on the card; say nothing else about the password."
+        : "The file is password-protected. Avalon Flow put a password card in the chat for it. If the owner wrote the password in this chat, call statement_read again with it as password, exactly as they wrote it; otherwise say in one line that the statement is locked and they can open it on the card. Never ask them to type it a second time, and say nothing about the password itself.",
     };
   }
   if (outcome._tag === "unreadable") {
@@ -567,7 +568,7 @@ const runRead = Effect.fnUntraced(function* (lead: Lead, input: typeof ReadInput
     return {
       ...base,
       status: "unreadable" as const,
-      next: `Kin couldn't read it: ${outcome.reason} Say so in one line and ask for the PDF, CSV or Excel download from their bank.`,
+      next: `Avalon Flow couldn't read it: ${outcome.reason} Say so in one line and ask for the PDF, CSV or Excel download from their bank.`,
     };
   }
   const settled = yield* settleOutcome({

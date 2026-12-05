@@ -14,8 +14,7 @@ import {
   STANDARD_THEME_PREVIEW_COLORS,
   type ThemePreviewColors,
 } from "@t3tools/shared/themePreview";
-
-import { KIN_ONLY } from "./kinOnly";
+import { kinOnlyThemeIds, kinOnlyThemeOptions } from "./kinOnly";
 
 export const DEFAULT_MOBILE_THEME_ID = MOBILE_DEFAULT_THEME_ID;
 export const MOBILE_THEME_IDS = [...SHARED_MOBILE_THEME_IDS, "material-you"] as const;
@@ -24,29 +23,20 @@ export type MobileThemeAppearance = ThemeAppearance;
 export type MobileThemeMode = MobileThemeAppearance | "system";
 export type MobileThemeIds = Readonly<Record<MobileThemeAppearance, MobileThemeId>>;
 
-// T3 Chat's palette is another product's brand; Kin people never chose it.
-const KIN_HIDDEN_THEME_ID = "t3-chat";
-
 export const MOBILE_THEME_OPTIONS: ReadonlyArray<{
   readonly id: MobileThemeId;
   readonly label: string;
-}> = [
-  // The app's own look, named for the app it is in.
-  // oxlint-disable-next-line t3code/no-untranslated-copy -- Kin's copy stays English until Kin is translated
-  { id: DEFAULT_MOBILE_THEME_ID, label: KIN_ONLY ? "Kin" : "T3 Code" },
+}> = kinOnlyThemeOptions([
+  { id: DEFAULT_MOBILE_THEME_ID, label: "T3 Code" },
   { id: "material-you", label: "Material You" },
-  ...BUILT_IN_THEMES.filter((theme) => !(KIN_ONLY && theme.id === KIN_HIDDEN_THEME_ID)).map(
-    (theme) => ({ id: theme.id as MobileThemeId, label: theme.label }),
-  ),
-];
+  ...BUILT_IN_THEMES.map((theme) => ({ id: theme.id as MobileThemeId, label: theme.label })),
+]);
 
 export type MobileThemeVariable = keyof ReturnType<typeof createMobileThemeVariables>;
 export type MobileThemeVariables = Readonly<Record<MobileThemeVariable, string>>;
 
 function normalizeMobileThemeId(value: unknown): MobileThemeId {
-  return typeof value === "string" &&
-    (MOBILE_THEME_IDS as readonly string[]).includes(value) &&
-    !(KIN_ONLY && value === KIN_HIDDEN_THEME_ID)
+  return typeof value === "string" && kinOnlyThemeIds(MOBILE_THEME_IDS).includes(value)
     ? (value as MobileThemeId)
     : DEFAULT_MOBILE_THEME_ID;
 }

@@ -1,4 +1,5 @@
 import {
+  formatKinBudgetUnits,
   KinBudgetLimits,
   KinOrgId,
   RunAttemptId,
@@ -18,6 +19,7 @@ import { episodeNotice } from "../hostBackup.ts";
 import { unitsOf, USUAL_LIMITS, type Usage } from "../lead/KinBudget.ts";
 import { runsFrom } from "../lead/wakeupRuns.ts";
 import { ownerLevelSql } from "../people/KinAccess.ts";
+import { plural } from "../text.ts";
 
 const EVERY_MS = 5 * 60_000;
 const STEPS = [
@@ -33,16 +35,8 @@ export type ReadUsage = (input: {
   readonly rootRunId: RunId | null;
 }) => Effect.Effect<ReadonlyArray<Usage>, never, SqlClient.SqlClient>;
 
-/** As the Budgets screen writes units: "520k", "1.2M". */
-const unitsText = (n: number) =>
-  n >= 1_000_000
-    ? `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`
-    : n >= 1_000
-      ? `${Math.round(n / 1_000)}k`
-      : `${Math.round(n)}`;
 const unitsValue = (text: string) =>
   Number.parseFloat(text) * (text.endsWith("M") ? 1_000_000 : text.endsWith("k") ? 1_000 : 1);
-const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 const lasted = (ms: number) => {
   const minutes = Math.max(1, Math.round(ms / 60_000));
   if (minutes < 60) return plural(minutes, "minute");
@@ -73,7 +67,7 @@ const runningSpendNotice = (input: {
     input.correctedFrom === undefined
       ? ""
       : `An earlier notice put it at ${input.correctedFrom} units; that count was too high. `;
-  return `${input.task ? `A task ${input.agent} started` : input.agent} has used ${share} ${day} in one go\n\n${what} has been running ${lasted(input.ranMs)} and has used at least ${input.units} units so far, ${input.step.words} ${day} for ${whose}${input.limitSet ? "" : " (you have set no daily limit)"}. ${correction}It is still running; Kin hasn't stopped or slowed it. To watch it or stop it, open ${input.task ? `its card in ${input.agent}'s chat` : `${input.agent}'s chat`}.`;
+  return `${input.task ? `A task ${input.agent} started` : input.agent} has used ${share} ${day} in one go\n\n${what} has been running ${lasted(input.ranMs)} and has used at least ${input.units} units so far, ${input.step.words} ${day} for ${whose}${input.limitSet ? "" : " (you have set no daily limit)"}. ${correction}It is still running; Avalon Flow hasn't stopped or slowed it. To watch it or stop it, open ${input.task ? `its card in ${input.agent}'s chat` : `${input.agent}'s chat`}.`;
 };
 
 /**
@@ -152,7 +146,7 @@ const checkOrg = Effect.fn("KinRunningSpend.checkOrg")(function* (
         ? []
         : yield* read({ threadId: turn.threadId, rootRunId: turn.rootRunId });
     const units = unitsOf(usage);
-    const shown = unitsText(units);
+    const shown = formatKinBudgetUnits(units);
     const turnPrefix = `${prefix}${turn.key}:`;
     const [earlier] =
       units < yardstick * STEPS[0].share

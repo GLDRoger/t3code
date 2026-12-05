@@ -1,10 +1,9 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous digest; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
+import { sha256Hex } from "../shortHash.ts";
 import type { KinConnectionToolDefinition, KinConnectionToolMode } from "@t3tools/contracts";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as Predicate from "effect/Predicate";
 
-const sha256 = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
+const sha256 = sha256Hex;
 
 /**
  * One tool as its server listed it: `definition` is the JSON as sent, nothing filled in, so a

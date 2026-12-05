@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 // @effect-diagnostics nodeBuiltinImport:off -- a process group is signalled by number, which Effect's process API can't name.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeDiagnosticsChannel from "node:diagnostics_channel";
@@ -6,7 +7,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Predicate from "effect/Predicate";
 
-import { runCapped } from "../gendocs/render.ts";
+import { runCapped } from "../runCapped.ts";
 
 // Linux, no root: setpriv's Landlock (read the system and the browser, write one folder, no home)
 // and seccomp (no socket, no leaving the group) hold every process, so Chrome's sandbox, which
@@ -176,7 +177,7 @@ export const probeConfinement = Effect.fn("KinPictureConfine.probe")(function* (
       reason:
         run._tag === "exited" && run.code === 3
           ? "this kernel doesn't enforce Landlock"
-          : `setpriv can't apply Landlock here${run._tag === "exited" && run.stderr !== "" ? ` (${run.stderr.trim().slice(0, 200)})` : ""}`,
+          : `setpriv can't apply Landlock here${run._tag === "exited" && run.stderr !== "" ? ` (${capText(run.stderr.trim(), 200)})` : ""}`,
     } satisfies Confinement;
   return { _tag: "confined", setpriv, system } satisfies Confinement;
 });

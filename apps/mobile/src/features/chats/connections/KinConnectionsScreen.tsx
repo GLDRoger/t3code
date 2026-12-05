@@ -11,6 +11,7 @@ import {
   kinMailNeedingSignIn,
   kinConnectionProvider,
   kinIsMailConnection,
+  kinConnectionAttentionRank,
   kinConnectionStatus,
 } from "@t3tools/client-runtime/kin/kinConnections";
 import type { KinConnection } from "@t3tools/contracts";
@@ -46,11 +47,6 @@ export function KinConnectionsScreen({ route }: StaticScreenProps<KinConnections
     <ConnectionsList params={route.params} target={target} />
   );
 }
-
-const needsLook = (connection: KinConnection) => {
-  const tone = kinConnectionStatus(connection).tone;
-  return tone === "error" || tone === "attention" ? 0 : 1;
-};
 
 function ConnectionRow(props: {
   readonly connection: KinConnection;
@@ -98,7 +94,9 @@ function ConnectionsList(props: {
   const add = () => navigation.navigate("KinConnectionAdd", route.params);
   // Mail leads, as on the web, and within each group whatever needs you comes first.
   const sorted = [...(view?.connections ?? [])].sort(
-    (a, b) => needsLook(a) - needsLook(b) || a.label.localeCompare(b.label),
+    (a, b) =>
+      kinConnectionAttentionRank(a) - kinConnectionAttentionRank(b) ||
+      a.label.localeCompare(b.label),
   );
   const mail = kinCompanyMail(sorted);
   const stopped = kinMailNeedingSignIn(mail);

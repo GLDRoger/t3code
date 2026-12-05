@@ -1833,8 +1833,8 @@ it.effect(
           ]),
         ],
         [
-          "Nothing was created: this company's country isn't chosen yet, and Kin records no money until an owner chooses it in Settings, Company details.",
-          "Nothing was saved: this company's country isn't chosen yet, and Kin records no money until an owner chooses it in Settings, Company details.",
+          "Nothing was created: this company's country isn't chosen yet, and Avalon Flow records no money until an owner chooses it in Settings, Company details.",
+          "Nothing was saved: this company's country isn't chosen yet, and Avalon Flow records no money until an owner chooses it in Settings, Company details.",
         ],
       );
       assert.deepStrictEqual(
@@ -2016,7 +2016,7 @@ it.effect("the Work section shows a change once: after the lead's reply it is no
     const first = yield* section;
     assert.deepStrictEqual(
       first.changed.map((change) => [change.key, change.state, change.changes]),
-      [["W-1", "done", ["state → done (Kin)"]]],
+      [["W-1", "done", ["state → done (Avalon Flow)"]]],
     );
     // A silent turn told nobody, so the change is still new.
     const reply = (seq: number, silent: number) =>
@@ -3401,6 +3401,47 @@ it.effect("closing a task with work left files that work as a linked follow-up, 
   }).pipe(Effect.provide(layer)),
 );
 
+it.effect.each([
+  { name: "a surrogate pair", prefix: "a".repeat(159), tail: "😀 more", ending: "" },
+  { name: "a flag", prefix: "a".repeat(158), tail: "🇮🇳 more", ending: "" },
+  { name: "a skin tone", prefix: "a".repeat(158), tail: "👍🏽 more", ending: "" },
+  { name: "a ZWJ family", prefix: "a".repeat(155), tail: "👨‍👩‍👧‍👦 more", ending: "" },
+  { name: "a whole emoji", prefix: "a".repeat(158), tail: "😀 more", ending: "😀" },
+  {
+    name: "one character longer than the limit",
+    prefix: "a" + "́".repeat(159),
+    tail: "́ more",
+    ending: "",
+  },
+  { name: "Latin below the limit", prefix: "é".repeat(159), tail: "", ending: "" },
+  { name: "ASCII at the limit", prefix: "a".repeat(160), tail: "", ending: "" },
+  { name: "Latin above the limit", prefix: "é".repeat(160), tail: "b", ending: "" },
+] as const)(
+  "a leftover follow-up title keeps whole characters for $name",
+  ({ prefix, tail, ending }) =>
+    Effect.gen(function* () {
+      yield* seed;
+      const records = yield* KinRecords.KinRecords;
+      const sql = yield* SqlClient.SqlClient;
+      const { row: task } = yield* records.create(orgId, ownerWrites, {
+        originKey: "invoices",
+        title: "Invented: link the old invoices",
+        owner: toLead,
+      });
+      const leftover = prefix + tail;
+      yield* records.update(orgId, { actor: toLead, via: "lead" }, task.key, {
+        state: "done",
+        leftover,
+      });
+      const [followUp] = yield* sql<{ title: string; notes: string }>`
+      SELECT r.title, r.notes FROM kin_records r
+      JOIN kin_record_links l ON l.org_id = r.org_id AND l.record_id = r.record_id
+      WHERE r.org_id = ${orgId} AND l.target = ${task.recordId}`;
+      assert.strictEqual(followUp?.title, prefix + ending);
+      assert.strictEqual(followUp?.notes, leftover.length > 160 ? leftover : "");
+    }).pipe(Effect.provide(layer)),
+);
+
 it.effect(
   "the list filters on not late, due after, category and side, and pages keep their time",
   () =>
@@ -3601,6 +3642,7 @@ it.effect("a fee saved by hand closes its Use-it card; a late tap changes nothin
     const fee = "Net 30, 1.5% late fee";
     const address = "Invented 9 Dock Lane";
     const decode = Schema.decodeUnknownEffect(KinChoiceCardState);
+    const longTerms = "x".repeat(558) + "word";
     for (const sample of [
       {
         label: "Juniper Cold Chain",
@@ -3613,6 +3655,12 @@ it.effect("a fee saved by hand closes its Use-it card; a late tap changes nothin
         partial: false,
         saved: "Net 45",
         outcome: "Changed by hand since: Terms is now Net 45.",
+      },
+      {
+        label: "Invented Long Terms",
+        partial: false,
+        saved: `${longTerms} and more terms`,
+        outcome: `Changed by hand since: Terms is now ${longTerms}…`,
       },
       {
         label: "Invented Tidewater",
@@ -3633,7 +3681,7 @@ it.effect("a fee saved by hand closes its Use-it card; a late tap changes nothin
         terms: fee,
         ...(sample.partial ? { address } : {}),
       });
-      assert.include(proposed.unconfirmed, `On the card Kin showed Owner: ${client.key}.`);
+      assert.include(proposed.unconfirmed, `On the card Avalon Flow showed Owner: ${client.key}.`);
       const [open, ...extra] = yield* sql<{ widgetId: string; revision: number }>`SELECT
           widget_id AS "widgetId", revision FROM kin_widgets
         WHERE org_id = ${orgId} AND type = 'choice' AND closed_at IS NULL`;
@@ -5923,7 +5971,7 @@ it.effect("a member without Money finds no bill suggestion, by any word, closed 
             amount: { minor: 425075, currency: "INR" },
             confirmed: false,
             sensitive: true,
-            notes: "Read by Kin from a photo Zoya added.",
+            notes: "Read by Avalon Flow from a photo Zoya added.",
             fields: { vendor: "Inkspot Cloud" },
             ...extra,
           },
@@ -6115,6 +6163,208 @@ it.effect(
       assert.isAbove(before.history.items.length, 4);
       assert.deepStrictEqual(after, before);
     }).pipe(Effect.provide(layer)),
+);
+
+const emailContact = Effect.gen(function* () {
+  yield* seed;
+  const records = yield* KinRecords.KinRecords;
+  const { row: client } = yield* records.create(orgId, ownerWrites, {
+    list: "clients",
+    originKey: "client",
+    title: "Tidewater Freight",
+    owner: { _tag: "person", personId: ownerId },
+  });
+  return {
+    records,
+    input: {
+      list: "contacts",
+      originKey: "contact",
+      title: "Rhea",
+      owner: { _tag: "person", personId: ownerId } as const,
+      partyId: client.recordId,
+    },
+  };
+});
+
+const savedEmailContact = (email = "rhea at team") =>
+  Effect.gen(function* () {
+    const { records, input } = yield* emailContact;
+    const { row } = yield* records.create(orgId, ownerWrites, input);
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE kin_records SET fields_json = ${JSON.stringify({ email })}
+      WHERE org_id = ${orgId} AND record_id = ${row.recordId}`;
+    return { records, key: row.key, email };
+  });
+
+it.effect("contact email save refuses a new malformed address", () =>
+  Effect.gen(function* () {
+    const { records, input } = yield* emailContact;
+    const result = yield* Effect.result(
+      records.create(orgId, ownerWrites, { ...input, fields: { email: "rhea at team" } }),
+    );
+    assert.strictEqual(result._tag, "Failure");
+    if (result._tag === "Failure")
+      assert.include(result.failure, {
+        reason: "invalid_state",
+        message: "Enter an email like name@example.com.",
+      });
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("contact email save keeps an old malformed address when editing the contact", () =>
+  Effect.gen(function* () {
+    const { records, key, email } = yield* savedEmailContact();
+    const unchanged = yield* records.update(orgId, ownerWrites, key, { fields: { email } });
+    assert.deepStrictEqual(JSON.parse(unchanged.fieldsJson), { email });
+    const edited = yield* records.update(orgId, ownerWrites, key, {
+      title: "Rhea Rao",
+      fields: { phone: "000", emails: [email, "rhea@team.example"] },
+    });
+    assert.strictEqual(edited.title, "Rhea Rao");
+    assert.deepStrictEqual(JSON.parse(edited.fieldsJson), {
+      email,
+      emails: [email, "rhea@team.example"],
+      phone: "000",
+    });
+  }).pipe(Effect.provide(layer)),
+);
+
+const legacyEmail = " Rhea;ops@Team.example";
+const trimmedLegacyEmail = legacyEmail.trim();
+it.effect.each([
+  {
+    edit: "resent unchanged",
+    fields: { email: legacyEmail },
+    saved: { email: trimmedLegacyEmail },
+  },
+  { edit: "trimmed", fields: { email: trimmedLegacyEmail }, saved: { email: trimmedLegacyEmail } },
+  {
+    edit: "lower-cased",
+    fields: { email: "rhea;ops@team.example" },
+    saved: { email: "rhea;ops@team.example" },
+  },
+  {
+    edit: "with another address added",
+    fields: { emails: [trimmedLegacyEmail, "meera@team.example"] },
+    saved: { email: trimmedLegacyEmail, emails: [trimmedLegacyEmail, "meera@team.example"] },
+  },
+])("contact email save keeps an old untrimmed malformed address ($edit)", ({ fields, saved }) =>
+  Effect.gen(function* () {
+    const { records, key } = yield* savedEmailContact(legacyEmail);
+    const updated = yield* records.update(orgId, ownerWrites, key, { fields });
+    assert.deepStrictEqual(JSON.parse(updated.fieldsJson), saved);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
+  { previous: "rhea at team", replacement: "rhea;ops@team.example" },
+  { previous: legacyEmail, replacement: "meera;ops@team.example" },
+])(
+  "contact email save refuses to replace $previous with $replacement",
+  ({ previous, replacement }) =>
+    Effect.gen(function* () {
+      const { records, key, email } = yield* savedEmailContact(previous);
+      const result = yield* Effect.result(
+        records.update(orgId, ownerWrites, key, { fields: { email: replacement } }),
+      );
+      assert.strictEqual(result._tag, "Failure");
+      assert.deepStrictEqual(JSON.parse((yield* records.get(orgId, key))!.fieldsJson), { email });
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect("contact email save accepts dotless addresses for new and existing contacts", () =>
+  Effect.gen(function* () {
+    const { records, key } = yield* savedEmailContact();
+    const email = "rhea@team";
+    const edited = yield* records.update(orgId, ownerWrites, key, { fields: { email } });
+    assert.deepStrictEqual(JSON.parse(edited.fieldsJson), { email });
+    const { row } = yield* records.create(orgId, ownerWrites, {
+      list: "contacts",
+      originKey: "another-contact",
+      title: "Meera",
+      owner: { _tag: "person", personId: ownerId },
+      partyId: edited.partyId!,
+      fields: { email: " meera@team " },
+    });
+    assert.deepStrictEqual(JSON.parse(row.fieldsJson), { email: "meera@team" });
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("the Work RPC and MCP tools share the contact email save rule", () =>
+  Effect.gen(function* () {
+    const { records, input } = yield* emailContact;
+    yield* turn();
+    const { row } = yield* records.create(orgId, ownerWrites, input);
+    const party = (yield* records.get(orgId, "C-1"))!.key;
+    const services = yield* Effect.context<
+      KinIdentity | SqlClient.SqlClient | KinRecords.KinRecords
+    >();
+    const rpc = yield* makeKinWorkHandlers({
+      sessionId: AuthSessionId.make("owner-session"),
+      subject: "browser",
+      method: "browser-session-cookie",
+      scopes: AuthStandardClientScopes,
+    }).pipe(
+      Effect.provideService(KinServer, {
+        services: Option.some(services as unknown as Context.Context<KinServices>),
+        subscribeForViewer: Option.none(),
+        taskCardUpdater: Layer.empty,
+      }),
+    );
+    const email = "rhea;ops@team.example";
+    const problem = {
+      reason: "invalid_state",
+      message: "Enter an email like name@example.com.",
+    } as const;
+    assert.include(
+      yield* Effect.flip(
+        rpc["kin.work.createContact"]({
+          orgId,
+          clientRequestId: "bad",
+          party,
+          name: "Meera",
+          email,
+        }),
+      ),
+      problem,
+    );
+    assert.include(
+      yield* Effect.flip(
+        rpc["kin.work.updateContact"]({ orgId, key: row.key, rev: row.rev, email }),
+      ),
+      problem,
+    );
+    const toolkit = yield* KinWorkToolkit.pipe(
+      Effect.provide(McpToolAccess.HandlersLayer.layer(workHandlers)),
+    );
+    const scope = scopeOf(lead);
+    const caller = {
+      ...scope,
+      thread: { ...scope.thread!, providerInstanceId: ProviderInstanceId.make("codex") },
+    };
+    const tools = Layer.mergeAll(
+      liveThreadsLayer,
+      Layer.mock(KinDocRenderer)({}),
+      Layer.mock(LeadMemory)({}),
+    );
+    for (const [tool, args] of [
+      ["record_create", { records: [{ list: "contacts", title: "Meera", client: party, email }] }],
+      ["record_update", { key: row.key, fields: { email } }],
+      ["record_update", { keys: [row.key], emails: [email] }],
+    ] as const) {
+      const refusal = (yield* toolkit
+        .handle(tool, { sourceEventId: "ask-event", ...args })
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.provideService(McpInvocationContext, caller),
+          Effect.provide(tools),
+        )).at(-1)!;
+      assert.include(refusal, { isFailure: true, failureOrigin: "handler" });
+      assert.include(refusal.encodedResult, problem);
+    }
+    assert.deepStrictEqual(JSON.parse((yield* records.get(orgId, row.key))!.fieldsJson), {});
+  }).pipe(Effect.provide(layer)),
 );
 
 it.effect("a member sees a place only while it is on, and nothing of it while it is off", () =>

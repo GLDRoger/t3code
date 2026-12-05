@@ -7,6 +7,7 @@ import {
   KinTrimmedText,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
+import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -25,7 +26,7 @@ import { isInvoiceDraft, listDef, stateLabel } from "../work/registers.ts";
 import { admitted, askedBy, type Lead, leadTool, sourceOf, writerFor } from "../work/leadWork.ts";
 import { issueEntry } from "./amounts.ts";
 import { entryInputs } from "./entryInputs.ts";
-import { canonical, makeDocument, remakeForEntry, type Requester } from "./make.ts";
+import { givenForKey, makeDocument, remakeForEntry, type Requester } from "./make.ts";
 import * as Numbers from "./numbering.ts";
 import { invoiceFromQuote } from "./quotes.ts";
 import { proposalOutcome, type ReceiptRequest } from "./receiptProposals.ts";
@@ -35,6 +36,7 @@ import { recipeLabelled, undoRecipe as undoLabelled } from "./recipeLabels.ts";
 import { REFERENCE_CAPS } from "./references.ts";
 import { KinWorkspace } from "./workspace.ts";
 import { TurnEvent } from "../lead/eventIds.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 
 /**
  * `kin_recipes`, `kin_issue`, `kin_recipe_undo`, `kin_receipt`, and `kin_document`: a recipe's
@@ -170,7 +172,7 @@ const AgentInputRow = RecipeInputRow.mapFields(({ from: _from, ...fields }) => f
 export const RecipesInput = Schema.Struct({
   recipe: Schema.optional(recipeName).annotate({
     description:
-      "One recipe to read in full: adds the inputs Kin reads itself (from is where), the fields Kin computes and its output files.",
+      "One recipe to read in full: adds the inputs Avalon Flow reads itself (from is where), the fields it computes and its output files.",
   }),
 });
 export const RecipesResult = Schema.Struct({
@@ -282,10 +284,7 @@ export const stillAdmitted = (lead: Lead, tool: string, args: unknown) =>
 export const make = leadTool("KinDocuments.make", (lead, input: DocumentInput) =>
   Effect.gen(function* () {
     yield* admitted(lead, "kin_document", input);
-    if (yield* isOrgPaused(lead.orgId))
-      return yield* denied(
-        "Kin is paused by the owner, so nothing new is made until they resume it.",
-      );
+    if (yield* isOrgPaused(lead.orgId)) return yield* denied(REFUSAL_WORDS.paused);
     const requester = yield* requesterOf(lead, input.sourceEventId);
     const quoted = input.from === undefined ? undefined : yield* fromQuote(lead, input, requester);
     const entry = quoted?.entry ?? input.entry;
@@ -298,7 +297,7 @@ export const make = leadTool("KinDocuments.make", (lead, input: DocumentInput) =
       doc: input.doc,
       title: input.title,
       requester,
-      jobKey: `agent:${lead.wakeupId}:${input.sourceEventId}:${input.recipe}:${entry ?? ""}:${input.title}:${canonical(given)}${input.doc === undefined ? "" : `:${input.doc}`}`,
+      jobKey: `agent:${lead.wakeupId}:${input.sourceEventId}:${input.recipe}:${entry ?? ""}:${input.title}:${stableStringify(givenForKey(given, input.doc))}${input.doc === undefined ? "" : `:${input.doc}`}`,
       admit: stillAdmitted(lead, "kin_document", input),
     });
     for (const written of made.written) yield* shown(lead, written, true);
@@ -547,18 +546,15 @@ const ReceiptProposed = Schema.Struct({
 export const ReceiptResult = Schema.Union([ReceiptMade, ReceiptProposed]);
 
 export const RECEIPT_PROPOSED_NEXT =
-  "Nothing is recorded or numbered yet. Kin showed the owner this money on a card; ask in one short line to check it and tap Confirm. Their tap records it and makes its receipt; in a later turn, call kin_receipt with this proposal to read what was made.";
+  "Nothing is recorded or numbered yet. Avalon Flow showed the owner this money on a card; ask in one short line to check it and tap Confirm. Their tap records it and makes its receipt; in a later turn, call kin_receipt with this proposal to read what was made.";
 const RECEIPT_NO_CARD_NEXT =
-  "Nothing was recorded. Kin couldn't show the owner a card to confirm this money, so ask them to record it themselves in Money.";
+  "Nothing was recorded. Avalon Flow couldn't show the owner a card to confirm this money, so ask them to record it themselves in Money.";
 
 /** `kin_receipt`: a numbered receipt and its PDF, shown as a card; asking again returns it. */
 export const receipt = leadTool("KinDocuments.receipt", (lead, input: typeof ReceiptInput.Type) =>
   Effect.gen(function* () {
     yield* admitted(lead, "kin_receipt", input);
-    if (yield* isOrgPaused(lead.orgId))
-      return yield* denied(
-        "Kin is paused by the owner, so nothing new is made until they resume it.",
-      );
+    if (yield* isOrgPaused(lead.orgId)) return yield* denied(REFUSAL_WORDS.paused);
     const requester = yield* requesterOf(lead, input.sourceEventId);
     let request: ReceiptRequest;
     if (input.proposal !== undefined)

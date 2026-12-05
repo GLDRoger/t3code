@@ -1,7 +1,6 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import type * as Schema from "effect/Schema";
 import type { ModelSelection, ProjectId, ProviderInstanceId } from "@t3tools/contracts";
 import {
   isProviderAvailable,
@@ -12,10 +11,7 @@ import * as DateTime from "effect/DateTime";
 import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
 import { fallbackTextGenerationModelSelection } from "@t3tools/shared/serverSettings";
 import * as ServerSettings from "../serverSettings.ts";
-import type {
-  ProviderTextGeneration,
-  StructuredTextGenerationInput,
-} from "@t3tools/provider-core/server/textGeneration";
+import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 import { TextGenerationError } from "@t3tools/contracts";
 
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
@@ -181,26 +177,25 @@ export const make = Effect.gen(function* () {
       ),
     );
   });
-  return TextGeneration.of({
-    generateStructuredText: Effect.fn("TextGeneration.generateStructuredText")(function* <
-      S extends Schema.Decoder<unknown>,
-    >(input: StructuredTextGenerationInput<S>) {
-      const operation = "generateStructuredText";
-      return yield* generate(
-        operation,
+  const generateStructuredText: NonNullable<ProviderTextGeneration["generateStructuredText"]> =
+    Effect.fn("TextGeneration.generateStructuredText")((input) =>
+      generate(
+        "generateStructuredText",
         input.modelSelection,
         null,
         (service, modelSelection) =>
           service.generateStructuredText?.({ ...input, modelSelection }) ??
           Effect.fail(
             new TextGenerationError({
-              operation,
+              operation: "generateStructuredText",
               detail:
                 "The selected provider cannot generate text without tools and session persistence.",
             }),
           ),
-      );
-    }),
+      ),
+    );
+  return TextGeneration.of({
+    generateStructuredText,
     generateCommitMessage: Effect.fn("TextGeneration.generateCommitMessage")(function (input) {
       return generate(
         "generateCommitMessage",

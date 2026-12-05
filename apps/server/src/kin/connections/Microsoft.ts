@@ -1,5 +1,5 @@
+import { capText } from "../text.ts";
 import type { KinMailAddress } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
@@ -42,6 +42,7 @@ import {
 } from "./MailTools.ts";
 import type { AuthServer } from "./OAuth.ts";
 import { DAY_MS } from "../durations.ts";
+import { iso } from "../dayText.ts";
 
 /**
  * Microsoft's sign-in for work or school accounts in any organization and personal accounts.
@@ -115,7 +116,7 @@ const api = Effect.fn("KinMicrosoft.api")(function* (
 ) {
   // A page link comes back through an agent: the token only ever goes to Graph itself.
   if (!url.startsWith(GRAPH_ROOT))
-    return yield* failure("protocol", "That page link isn't one Kin gave.");
+    return yield* failure("protocol", "That page link isn't one Avalon Flow gave.");
   const method = request.method ?? "GET";
   let built = HttpClientRequest.make(method)(url).pipe(
     HttpClientRequest.acceptJson,
@@ -217,14 +218,14 @@ const attachmentOf: MailVendor["attachment"] = Effect.fn("KinMicrosoft.attachmen
     const listed = graphFile(
       yield* api(context, fileUrl, {
         params: { $select: "id,name,contentType,size" },
-        limit: { bytes: 64 * 1024, message: "Kin couldn't read that mail attachment." },
+        limit: { bytes: 64 * 1024, message: "Avalon Flow couldn't read that mail attachment." },
       }),
     );
     const file = { ...listed, type: mailFileType(listed.name) };
     if (file.attachmentId !== attachmentId)
       return yield* failure(
         "protocol",
-        "Kin couldn't find that mail attachment. Read the thread again with mail_read_thread and use its messageId and attachmentId.",
+        "Avalon Flow couldn't find that mail attachment. Read the thread again with mail_read_thread and use its messageId and attachmentId.",
       );
     const problem = checkMailFile(file);
     if (problem !== undefined) return yield* problem;
@@ -365,7 +366,6 @@ const EVENT_FIELDS =
   "id,subject,start,end,isAllDay,location,organizer,attendees,isCancelled,bodyPreview";
 const UTC = 'outlook.timezone="UTC"';
 
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const calendarBase = (calendarId: string | undefined) =>
   calendarId === undefined || calendarId === "primary"
     ? GRAPH
@@ -575,7 +575,7 @@ const inboxChanges = Effect.fn("KinMicrosoft.inboxChanges")(function* (
   const delta = text(field(page.answer, "@odata.deltaLink"));
   const at = next ?? delta;
   if (at === undefined)
-    return yield* failure("protocol", "Microsoft sent an answer Kin couldn't read.");
+    return yield* failure("protocol", "Microsoft sent an answer Avalon Flow couldn't read.");
   return {
     _tag: "read",
     // A removed entry left the Inbox; a moved-in one comes back as created and is judged by date.
@@ -615,7 +615,7 @@ const arrivalOf = Effect.fn("KinMicrosoft.arrival")(function* (
     threadId === undefined ||
     Number.isNaN(receivedAt)
   )
-    return yield* failure("protocol", "Microsoft sent an answer Kin couldn't read.");
+    return yield* failure("protocol", "Microsoft sent an answer Avalon Flow couldn't read.");
   const from = field(message, "from");
   const fromAddress = addressOf(from);
   const arrival = {
@@ -666,7 +666,7 @@ const microsoftSendAs = Effect.fn("KinMicrosoft.sendAs")(function* (
   token: string,
 ) {
   const me = yield* profile(http, token);
-  const name = text(field(me, "displayName"))?.trim().slice(0, 200) || null;
+  const name = capText(text(field(me, "displayName"))?.trim() ?? "", 200) || null;
   const own = accountOf(me);
   const proxies = list(field(me, "proxyAddresses")).flatMap((entry) => {
     const match = /^smtp:(.+)$/i.exec(text(entry) ?? "");
@@ -766,7 +766,7 @@ const sendMessage = Effect.fn("KinMicrosoft.sendMessage")(function* (
   );
   const id = text(field(target, "id"));
   if (id === undefined)
-    return yield* failure("protocol", "Kin couldn't find the message this reply answers.");
+    return yield* failure("protocol", "Avalon Flow couldn't find the message this reply answers.");
   yield* api(context, `${GRAPH}/messages/${encodeURIComponent(id)}/reply`, {
     method: "POST",
     mime: message.raw,

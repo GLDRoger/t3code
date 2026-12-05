@@ -5,13 +5,16 @@ import {
   KIN_UPDATED_RELOAD,
   kinUpdatedAction,
 } from "@t3tools/client-runtime/kin/kinUpdated";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import { Button } from "../components/ui/button";
 import { StandalonePage, StandalonePageHeader } from "../components/ui/standalone-page";
 import { useAttachmentUploadStore } from "../lib/attachmentUploadQueue";
-import { carryKinDraftsAcrossReload, hasUnsentKinDraft, reloadKeepingKinDrafts } from "./kinDraft";
+import { isChunkLoadError } from "../lib/chunkReloadGuard";
+import { hasUnsentKinDraft } from "./kinDraft";
+import { KinPageLine } from "./KinPageLine";
 import { devBundle, pageBuild, reloadPage, serverBuildAtom } from "./kinPageBuild";
+import { KIN_WEB_ONLY } from "./kinWebOnly";
 
 /** Marks a form whose contents a reload would lose. */
 export const KIN_UNSENT_ATTRIBUTE = "data-kin-unsent";
@@ -61,8 +64,9 @@ function kinPageIsBusy(): boolean {
 /**
  * After a host update, a tab still running the old web build reloads onto the new one when
  * nothing would be lost; otherwise it says so here and reloads once it is hidden and idle.
+ * `otherwise` is the page's lesser line, shown only while this one isn't, so lines never stack.
  */
-export function KinUpdatedLine() {
+export function KinUpdatedLine(props: { readonly otherwise?: ReactNode }) {
   const serverBuild = useAtomValue(serverBuildAtom);
   const [noticeFor, setNoticeFor] = useState<string | null>(null);
   const noticeShown = serverBuild !== undefined && noticeFor === serverBuild;
@@ -89,26 +93,19 @@ export function KinUpdatedLine() {
     return () => document.removeEventListener("visibilitychange", decide);
   }, [serverBuild, noticeShown]);
 
-  if (!noticeShown) return null;
+  if (!noticeShown) return props.otherwise ?? null;
   return (
-    <p
-      role="status"
-      className="shrink-0 border-b border-border px-4 py-1.5 text-center text-xs text-muted-foreground"
-    >
+    <KinPageLine>
       {KIN_UPDATED_LINE}{" "}
-      <Button
-        size="xs"
-        variant="link"
-        onClick={() => {
-          carryKinDraftsAcrossReload();
-          reloadFor(serverBuild);
-        }}
-      >
+      <Button size="xs" variant="link" onClick={() => reloadFor(serverBuild)}>
         {KIN_UPDATED_RELOAD}
       </Button>
-    </p>
+    </KinPageLine>
   );
 }
+
+/** Whether the app's error page gives way to `KinUpdatedPage`: the Avalon Flow web app's scripts failed to load. */
+export const kinShowsUpdatedPage = (error: unknown) => KIN_WEB_ONLY && isChunkLoadError(error);
 
 /** A page whose code an update replaced, after the one automatic reload didn't bring it back. */
 export function KinUpdatedPage() {
@@ -119,7 +116,7 @@ export function KinUpdatedPage() {
         description={KIN_UPDATED_CONTINUE.detail}
       />
       <div className="mt-5">
-        <Button size="sm" onClick={reloadKeepingKinDrafts}>
+        <Button size="sm" onClick={reloadPage}>
           {KIN_UPDATED_RELOAD}
         </Button>
       </div>

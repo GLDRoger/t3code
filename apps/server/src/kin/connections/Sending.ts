@@ -1,3 +1,4 @@
+import { sha256Hex } from "../shortHash.ts";
 // @effect-diagnostics nodeBuiltinImport:off -- a stored file's hash, and a MIME boundary.
 import * as NodeCrypto from "node:crypto";
 
@@ -19,6 +20,7 @@ import type * as HttpClient from "effect/http/HttpClient";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
+import { capText, oneLine } from "../text.ts";
 import { chatReaders, keysIn } from "../chat/messageLinks.ts";
 import { readStoredFile } from "../gendocs/brand.ts";
 import { ownerLevel } from "../people/KinAccess.ts";
@@ -136,12 +138,11 @@ const decodeEvent = Schema.decodeUnknownOption(
 const refused = (message: string) => new KinGatewayError({ reason: "protocol", message });
 
 // A title or calendar name is outside text: one line, so it can't add lines to the card.
-const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
 const deleteTarget = (event: MailCalendarEvent, eventId: string) => {
   if (event.recurrence === "series")
     return Effect.fail(
       refused(
-        "This is a whole repeating series, so nothing was deleted. Kin deletes one occurrence at a time; a whole series is deleted in the calendar itself.",
+        "This is a whole repeating series, so nothing was deleted. Avalon Flow deletes one occurrence at a time; a whole series is deleted in the calendar itself.",
       ),
     );
   if (
@@ -154,7 +155,7 @@ const deleteTarget = (event: MailCalendarEvent, eventId: string) => {
   )
     return Effect.fail(
       refused(
-        "Kin couldn't check this event (it may be cancelled or gone), so nothing was deleted. Check it in the calendar itself.",
+        "Avalon Flow couldn't check this event (it may be cancelled or gone), so nothing was deleted. Check it in the calendar itself.",
       ),
     );
   if (event.guests.length > 0 && !event.notifiesGuests)
@@ -165,7 +166,7 @@ const deleteTarget = (event: MailCalendarEvent, eventId: string) => {
     );
   return Effect.succeed({
     eventId,
-    title: oneLine(event.summary ?? "").slice(0, 300) || "Untitled event",
+    title: capText(oneLine(event.summary ?? ""), 300) || "Untitled event",
     start: event.start,
     end: event.end,
     occurrence: event.recurrence === "occurrence",
@@ -183,6 +184,10 @@ const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
 // Plain ASCII addresses only: no names, no comments, nothing a header could hide.
 const ADDRESS =
   /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$/;
+// Bare MIME mailboxes have no quoting or SMTPUTF8 negotiation; keep dotless reply hosts.
+const MIME_ADDRESS =
+  /^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$/;
+const isMimeAddress = (value: string) => MIME_ADDRESS.test(value);
 const LINE_BREAK = /[\r\n]/;
 
 const strings = (value: unknown) =>
@@ -196,13 +201,21 @@ const optional = (args: Readonly<Record<string, unknown>>, name: string) => {
   return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
 };
 
-const checkAddresses = (values: ReadonlyArray<string>, what: string, max: number) => {
-  if (values.length > max) return refused(`At most ${max} addresses in ${what}.`);
-  const bad = values.find((value) => !ADDRESS.test(value));
+const addressError = (
+  values: ReadonlyArray<string>,
+  what: string,
+  accepts: (value: string) => boolean,
+) => {
+  const bad = values.find((value) => !accepts(value));
   return bad === undefined
     ? undefined
-    : refused(`${bad.slice(0, 80)} in ${what} isn't a plain address such as ana@example.com.`);
+    : refused(`${capText(bad, 80)} in ${what} isn't a plain address such as ana@example.com.`);
 };
+
+const checkAddresses = (values: ReadonlyArray<string>, what: string, max: number) =>
+  values.length > max
+    ? refused(`At most ${max} addresses in ${what}.`)
+    : addressError(values, what, (value) => ADDRESS.test(value) && isMimeAddress(value));
 
 const docLabels: Readonly<Record<string, string>> = {
   invoices: "Invoice",
@@ -223,7 +236,8 @@ export const attachmentOf = Effect.fn("KinSending.attachment")(function* (
   const [found] = yield* sql<{ recordId: string; registerId: string }>`SELECT record_id AS
       "recordId", register_id AS "registerId" FROM kin_records
     WHERE org_id = ${orgId} AND key = ${key} ORDER BY record_id LIMIT 1`;
-  if (found === undefined) return yield* refused(`Kin has no file or entry ${key.slice(0, 40)}.`);
+  if (found === undefined)
+    return yield* refused(`Avalon Flow has no file or entry ${key.slice(0, 40)}.`);
   const docId =
     found.registerId === "docs"
       ? found.recordId
@@ -248,7 +262,9 @@ export const attachmentOf = Effect.fn("KinSending.attachment")(function* (
   const file =
     version?.fileJson == null ? undefined : Option.getOrUndefined(decodeFile(version.fileJson));
   if (version === undefined || file === undefined)
-    return yield* refused(`${key.slice(0, 40)} is not a file Kin made, so it can't be attached.`);
+    return yield* refused(
+      `${key.slice(0, 40)} is not a file Avalon Flow made, so it can't be attached.`,
+    );
   if (file.source?.privateTo !== undefined)
     return yield* refused(
       "A file saved from a personal mailbox can't be attached to outgoing mail.",
@@ -460,7 +476,7 @@ export const prepareMail = Effect.fn("KinSending.prepareMail")(function* (input:
       );
     if (input.account === null)
       return yield* refused(
-        "Kin doesn't know which account this calendar is signed in as, so nothing was deleted. Signing in to it again in Settings › Connections fixes this.",
+        "Avalon Flow doesn't know which account this calendar is signed in as, so nothing was deleted. Signing in to it again in Settings › Connections fixes this.",
       );
     const calendarId = optional(args, "calendarId") ?? "primary";
     const token = yield* input.token;
@@ -512,7 +528,9 @@ export const prepareMail = Effect.fn("KinSending.prepareMail")(function* (input:
                     ? Option.getOrUndefined(decodeEvent(first.text))
                     : undefined;
                 return read === undefined
-                  ? Effect.fail(refused(`${input.provider.name} sent an answer Kin couldn't read.`))
+                  ? Effect.fail(
+                      refused(`${input.provider.name} sent an answer Avalon Flow couldn't read.`),
+                    )
                   : Effect.succeed({ title: read.summary, start: read.start, end: read.end });
               }),
             );
@@ -528,7 +546,7 @@ export const prepareMail = Effect.fn("KinSending.prepareMail")(function* (input:
       calendarName,
       eventId,
       current,
-      title: title.slice(0, 300),
+      title: capText(title, 300),
       start,
       end,
       timeZone: optional(args, "timeZone"),
@@ -555,6 +573,8 @@ export const prepareMail = Effect.fn("KinSending.prepareMail")(function* (input:
       mailbox,
       threadId,
     );
+    const badTo = addressError(target.to, "to", isMimeAddress);
+    if (badTo !== undefined) return yield* badTo;
     const from =
       fromOf(input.account, input.sendAs, target.receivedAt) ??
       fromOf(input.account, input.sendAs, null) ??
@@ -588,7 +608,7 @@ export const prepareMail = Effect.fn("KinSending.prepareMail")(function* (input:
   const from = fromOf(input.account, input.sendAs, wanted);
   if (from === undefined && wanted !== null)
     return yield* refused(
-      `${wanted.slice(0, 80)} isn't one of ${input.account ?? "this account"}'s addresses: ${
+      `${capText(wanted, 80)} isn't one of ${input.account ?? "this account"}'s addresses: ${
         input.sendAs.map((one) => one.address).join(", ") || input.account || "none known"
       }.`,
     );
@@ -735,7 +755,7 @@ const eventTarget = (prepared: Extract<Prepared, { _tag: "event" }>, clock: Text
               : `, ${whenOf({ start: current.start, end: current.end, timeZone: null }, clock)}`
           }`,
         ]),
-  ].map((line) => line.slice(0, 400));
+  ].map((line) => capText(line, 400));
 };
 
 /** One From the owner may switch a send card to; `id` names it in the switch. */
@@ -761,8 +781,8 @@ export const sendCard = (input: {
   const card = cardOf(input);
   if (input.outside === undefined) return card;
   // The question shows on every client, also beside the send details, so the mark goes there.
-  const mark = ` Drafted after reading ${input.outside.slice(0, 80)}, so check it before you confirm.`;
-  return { ...card, question: `${card.question.slice(0, 240 - mark.length)}${mark}` };
+  const mark = ` Drafted after reading ${capText(input.outside, 80)}, so check it before you confirm.`;
+  return { ...card, question: `${capText(card.question, 240 - mark.length)}${mark}` };
 };
 const cardOf = (
   input: Omit<Parameters<typeof sendCard>[0], "outside">,
@@ -775,16 +795,17 @@ const cardOf = (
     const quoted = prepared.quoted ?? null;
     return {
       question: `Send this ${reply ? "reply" : "email"} from ${input.mail?.mailService ?? input.service}?`,
-      detail: [
-        ...(from === null ? [] : [`From: ${fromLine(from)}`]),
-        ...(input.account === null ? [] : [`Account: ${input.account}`]),
-        `To: ${prepared.to.join(", ")}`,
-        ...(prepared.cc.length === 0 ? [] : [`Cc: ${prepared.cc.join(", ")}`]),
-        `Subject: ${prepared.subject}`,
-        ...prepared.attachments.map((one) => `Attached: ${one.name}`),
-      ]
-        .join("\n")
-        .slice(0, 2000),
+      detail: capText(
+        [
+          ...(from === null ? [] : [`From: ${fromLine(from)}`]),
+          ...(input.account === null ? [] : [`Account: ${input.account}`]),
+          `To: ${prepared.to.join(", ")}`,
+          ...(prepared.cc.length === 0 ? [] : [`Cc: ${prepared.cc.join(", ")}`]),
+          `Subject: ${prepared.subject}`,
+          ...prepared.attachments.map((one) => `Attached: ${one.name}`),
+        ].join("\n"),
+        2000,
+      ),
       send: {
         service: input.mail?.mailService ?? input.service,
         action: reply ? "reply" : "email",
@@ -818,7 +839,7 @@ const cardOf = (
       plainWhen({ ...prepared, timeZone: null }, input.clock),
       `Calendar account: ${input.account}`,
       ...(prepared.calendarName && oneLine(prepared.calendarName)
-        ? [`Calendar: ${oneLine(prepared.calendarName).slice(0, 300)}`]
+        ? [`Calendar: ${capText(oneLine(prepared.calendarName), 300)}`]
         : prepared.calendarId === "primary"
           ? []
           : [`Calendar: ${oneLine(prepared.calendarId).slice(0, 300)}`]),
@@ -830,7 +851,7 @@ const cardOf = (
     const body = lines.join("\n");
     return {
       question: `${subject}?`,
-      detail: body.slice(0, 2000),
+      detail: capText(body, 2000),
       send: {
         service,
         action: "call",
@@ -861,10 +882,11 @@ const cardOf = (
           ? "Add this event and send the invitations?"
           : changing === null
             ? "Change this event and tell the guests?"
-            : `Change “${changing.slice(0, 80)}” and tell the guests?`,
-      detail: [...target, `Event: ${prepared.title}`, plainWhen(prepared, input.clock)]
-        .join("\n")
-        .slice(0, 2000),
+            : `Change “${capText(changing, 80)}” and tell the guests?`,
+      detail: capText(
+        [...target, `Event: ${prepared.title}`, plainWhen(prepared, input.clock)].join("\n"),
+        2000,
+      ),
       send: {
         service: input.mail?.calendarService ?? input.service,
         action: "event",
@@ -881,8 +903,8 @@ const cardOf = (
   }
   const args = JSON.stringify(prepared.args, null, 2);
   return {
-    question: `Run ${input.tool} on ${input.service}?`.slice(0, 240),
-    detail: args.slice(0, 2000),
+    question: capText(`Run ${input.tool} on ${input.service}?`, 240),
+    detail: capText(args, 2000),
     send: {
       service: input.service.slice(0, 80),
       action: "call",
@@ -967,7 +989,7 @@ const filesOf = Effect.fn("KinSending.files")(function* (attachments: ReadonlyAr
         Effect.orElseSucceed(() => ({ error: "the file can't be read" }) as const),
       );
       if ("error" in stored) return yield* refused(`${attachment.name}: ${stored.error}.`);
-      const sha256 = NodeCrypto.createHash("sha256").update(stored.bytes).digest("hex");
+      const sha256 = sha256Hex(stored.bytes);
       if (sha256 !== attachment.sha256)
         return yield* refused(`${attachment.name} is not the file the card showed.`);
       return { attachment, bytes: stored.bytes };
@@ -1005,6 +1027,13 @@ export const sendMail = Effect.fn("KinSending.sendMail")(function* (
       );
     return yield* handOff(provider.deleteEvent(http, token, prepared));
   }
+  const badAddress =
+    addressError(prepared.to, "to", isMimeAddress) ??
+    addressError(prepared.cc, "cc", isMimeAddress) ??
+    (prepared.from == null
+      ? undefined
+      : addressError([prepared.from.address], "from", isMimeAddress));
+  if (badAddress !== undefined) return yield* badAddress;
   const raw = mime(prepared, yield* filesOf(prepared.attachments));
   return yield* handOff(provider.sendMessage(http, token, { raw, threadId: prepared.threadId }));
 });
@@ -1044,7 +1073,7 @@ export const sentToClient = Effect.fn("KinSending.sentToClient")(function* (sent
       at: sent.now,
       note:
         sent.own === undefined
-          ? sent.subject.slice(0, 300)
+          ? capText(sent.subject, 300)
           : sent.own.task === null
             ? OWN_MAIL_TOUCH
             : `${OWN_MAIL_TOUCH} (${sent.own.task})`,

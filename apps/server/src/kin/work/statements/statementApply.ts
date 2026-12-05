@@ -1,3 +1,4 @@
+import { plural, capText } from "../../text.ts";
 import * as KinShell from "../../shell/KinShell.ts";
 import {
   KinChatError,
@@ -18,6 +19,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { mayActForAgentOwner } from "../../people/KinAccess.ts";
 import { KinRefreshObserver } from "../../chat/KinRefreshHub.ts";
+import { REFUSAL_WORDS } from "../../refusalWords.ts";
 import { KinRecords, type Writer } from "../KinRecords.ts";
 import type { RecordRow } from "../recordRows.ts";
 import { type FieldValue, fieldText, parseFields } from "../lists.ts";
@@ -71,13 +73,13 @@ const invalid = (message: string) => new KinChatError({ reason: "invalid_state",
 const changed = new KinChatError({
   reason: "conflict",
   message:
-    "Something changed since this card was made, so nothing was applied. Ask Kin to read the statement again.",
+    "Something changed since this card was made, so nothing was applied. Ask Avalon Flow to read the statement again.",
 });
 /** What moved on one entry since its card was made, in the words Confirm refuses with. */
 const changedOn = (what: string) =>
   new KinChatError({
     reason: "conflict",
-    message: `Nothing was applied: ${what} since this card was made. Ask Kin to read the statement again.`,
+    message: `Nothing was applied: ${what} since this card was made. Ask Avalon Flow to read the statement again.`,
   });
 const Prior = Schema.Struct({
   bank: Schema.Struct({ state: Schema.String, category: Schema.NullOr(Schema.String) }),
@@ -670,8 +672,7 @@ export const applyStatement = Effect.fn("KinStatements.apply")(function* (
         const action = decision.action;
         if (action === undefined) return yield* changed;
         if (action.action === "expense") {
-          if (row.direction !== "debit")
-            return yield* invalid("Only money out can be recorded as an expense.");
+          if (row.direction !== "debit") return yield* invalid(REFUSAL_WORDS.expenseOnly);
           const vendor = action.vendor;
           const category =
             action.category !== undefined && categories.includes(action.category)
@@ -1042,8 +1043,6 @@ export const undoStatement = Effect.fn("KinStatements.undo")(function* (input: {
       if (card === undefined) return yield* invalid("This statement can no longer be read.");
       const { result: _result, unexplained: _unexplained, ...rest } = card;
       const rows = new Set(back.map((one) => one.row)).size;
-      const plural = (count: number, one: string, many = `${one}s`) =>
-        `${count} ${count === 1 ? one : many}`;
       const what = [
         ...(tally.payments === 0 ? [] : [plural(tally.payments, "payment")]),
         ...(tally.expenses === 0 ? [] : [plural(tally.expenses, "expense")]),
@@ -1073,7 +1072,7 @@ export const undoStatement = Effect.fn("KinStatements.undo")(function* (input: {
               ]),
           ...[...receipted.values()].slice(0, 5),
           ...(rows === 0 ? [] : ["Confirm again to apply the rows taken back."]),
-        ].map((line) => line.slice(0, 300)),
+        ].map((line) => capText(line, 300)),
       } satisfies KinStatementReviewCard;
       if (stored.reviewWidgetId !== null)
         yield* updateCard(input.orgId, stored.reviewWidgetId, next, false, [agentOwner]);

@@ -13,8 +13,7 @@ import {
   type KinWidgetId,
   type KinOrgId,
 } from "@t3tools/contracts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
+import { typedName } from "../work/nameMatch.ts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -25,12 +24,13 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { isSqlError } from "effect/sql/SqlError";
 import { textLocale } from "../work/companyProfile.ts";
+import { shortHash } from "../shortHash.ts";
 import { ownerZone, recordName } from "../work/recordRows.ts";
 
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
 import {
   SHARED_REFUSAL,
@@ -146,7 +146,7 @@ export const RelayInput = Schema.Struct({
   ),
   checkIn: Schema.optional(Schema.Boolean).annotate({
     description:
-      "true: not now but at the owner's next check-in with you, which Kin gives it to tell them once. Only to the owner.",
+      "true: not now but at the owner's next check-in with you, which Avalon Flow gives it to tell them once. Only to the owner.",
   }),
 });
 export const RelayResult = Schema.Struct({
@@ -162,7 +162,7 @@ export const leftNote = (
   next: { readonly title: string; readonly when: string },
   asker: string,
 ) =>
-  `Left for ${name}'s next check-in with you (${next.title}, ${next.when} on the company's clock), which Kin gives it to tell once; if none tells it by the day after, it is sent as a message. Tell ${asker} ${name} hears it then.`;
+  `Left for ${name}'s next check-in with you (${next.title}, ${next.when} on the company's clock), which Avalon Flow gives it to tell once; if none tells it by the day after, it is sent as a message. Tell ${asker} ${name} hears it then.`;
 /** What `relay` posts with: the gate's message to one person (`KinLevelGate.postTo`). */
 type PostTo = KinLevelGate["Service"]["postTo"];
 
@@ -176,7 +176,7 @@ export const passedFactBody = (input: {
 }) =>
   [
     input.request.replace(/\s+/g, " "),
-    `From ${input.from ?? "Kin's facts"}: ${input.about}: ${input.consequence} (${input.key})`,
+    `From ${input.from ?? "Avalon Flow's facts"}: ${input.about}: ${input.consequence} (${input.key})`,
   ]
     .join("\n")
     .slice(0, messageBodyLimit);
@@ -190,9 +190,10 @@ const replacedLine = (name: string, replaced: number | undefined) =>
     : ` This replaced your held ${replaced === 1 ? "message" : `${replaced} messages`} to ${name}.`;
 const refuse = (message: string) =>
   new KinChatError({ reason: "not_allowed", message: `${message} ${NOTHING}` });
-const missing = () => new KinChatError({ reason: "not_found", message: "Kin record not found." });
+const missing = () =>
+  new KinChatError({ reason: "not_found", message: "Avalon Flow record not found." });
 const unavailable = () =>
-  new KinChatError({ reason: "unavailable", message: "Kin is unavailable." });
+  new KinChatError({ reason: "unavailable", message: "Avalon Flow is unavailable." });
 const isChatError = Schema.is(KinChatError);
 const guarded =
   (label: string) =>
@@ -245,7 +246,6 @@ const fromOwnerAlone = (event: KinEvent, self: Colleague) => {
       return false;
   }
 };
-const fold = (value: string) => value.trim().toLowerCase();
 export const describeAgents = (
   leads: ReadonlyArray<{ readonly name: string; readonly domain: string }>,
 ) => leads.map((lead) => `${lead.name} (${lead.domain})`).join(", ");
@@ -254,9 +254,9 @@ export const agentsNamed = <T extends { readonly name: string; readonly domain: 
   agents: ReadonlyArray<T>,
   to: string,
 ) => {
-  const wanted = fold(to);
-  const byName = agents.filter((entry) => fold(entry.name) === wanted);
-  return byName.length > 0 ? byName : agents.filter((entry) => fold(entry.domain) === wanted);
+  const wanted = typedName(to);
+  const byName = agents.filter((entry) => typedName(entry.name) === wanted);
+  return byName.length > 0 ? byName : agents.filter((entry) => typedName(entry.domain) === wanted);
 };
 const ONE_HOP =
   "This was already passed on to you by another agent, so it stops with you. Answer it, or say in one line what you can't do.";
@@ -566,8 +566,8 @@ const make = Effect.gen(function* () {
     const directly = `${person} may message ${agent} now, so they can ask it directly.`;
     const cannot = `${person} and ${agent} can't message each other here now.`;
     const confirm = `Anything that would leave the company, such as a mail or a payment, still needs ${owner}'s own Confirm.`;
-    const alreadyShown = `Kin has posted a line in this chat telling ${person} it went to ${agent}, who answers them in their chat with it, so don't say that again. If you have nothing to add, end with kin_skip.${mayNow ? "" : ` ${person} may not message ${agent} now.`}`;
-    const asksOnCard = `The card asks ${owner} to let this request reach ${agent} and to let ${person} message ${agent} from then on. ${confirm} When a yes or a not this time takes effect, Kin posts it in this chat.`;
+    const alreadyShown = `Avalon Flow has posted a line in this chat telling ${person} it went to ${agent}, who answers them in their chat with it, so don't say that again. If you have nothing to add, end with kin_skip.${mayNow ? "" : ` ${person} may not message ${agent} now.`}`;
+    const asksOnCard = `The card asks ${owner} to let this request reach ${agent} and to let ${person} message ${agent} from then on. ${confirm} When a yes or a not this time takes effect, Avalon Flow posts it in this chat.`;
     const waits = {
       passed: false as const,
       note: mayNow
@@ -681,7 +681,7 @@ const make = Effect.gen(function* () {
               : `in ${person}'s chat with ${from}`;
         return {
           passed: false as const,
-          note: `${said}, ${notPassed}. Kin posted that answer ${where}. Tell ${person} it was declined; ${mayNow ? directly : cannot}`,
+          note: `${said}, ${notPassed}. Avalon Flow posted that answer ${where}. Tell ${person} it was declined; ${mayNow ? directly : cannot}`,
         };
       }
       if (state === "passed" && record.widgetId !== null) {
@@ -740,7 +740,7 @@ const make = Effect.gen(function* () {
     const note = input.request.trim().replace(/\s+/g, " ");
     if (
       note !== "" &&
-      fold(note) !== fold(ask.message.body.replace(/\s+/g, " ")) &&
+      typedName(note) !== typedName(ask.message.body.replace(/\s+/g, " ")) &&
       (yield* unreadableBy(ctx.orgId, ask.personId, note).pipe(access)) === undefined
     ) {
       const direct = yield* chat.createDirect(
@@ -819,10 +819,10 @@ const make = Effect.gen(function* () {
     agents: ReadonlyArray<T>,
     to: string,
   ) => {
-    const wanted = fold(to);
-    const byName = agents.filter((entry) => fold(entry.name) === wanted);
+    const wanted = typedName(to);
+    const byName = agents.filter((entry) => typedName(entry.name) === wanted);
     const matches =
-      byName.length > 0 ? byName : agents.filter((entry) => fold(entry.domain) === wanted);
+      byName.length > 0 ? byName : agents.filter((entry) => typedName(entry.domain) === wanted);
     if (matches.length === 1) return Effect.succeed(matches[0]!);
     return Effect.fail(
       new KinChatError({
@@ -945,9 +945,7 @@ const make = Effect.gen(function* () {
       orgId: ctx.orgId,
       chatId: direct.chatId,
       audience: "chat",
-      messageId: KinMessageId.make(
-        `kin-private-${NodeCrypto.createHash("sha256").update(key).digest("hex").slice(0, 32)}`,
-      ),
+      messageId: KinMessageId.make(`kin-private-${shortHash(key, 32)}`),
       body: `From ${ask.room}. ${target.name} answers you here.`,
     });
     yield* chat.send(asker, {
@@ -990,7 +988,7 @@ const make = Effect.gen(function* () {
       JOIN kin_agents a ON a.org_id = l.org_id AND a.agent_id = l.agent_id
       WHERE l.org_id = ${ctx.orgId} AND l.agent_id = ${ctx.agentId} ORDER BY l.agent_id`;
     if (self === undefined) return yield* missing();
-    const hash = NodeCrypto.createHash("sha256").update(to.personId).digest("hex").slice(0, 16);
+    const hash = shortHash(to.personId, 16);
     const next =
       input.checkIn === true ? yield* nextCheckIn(ctx.orgId, ctx.agentId).pipe(access) : undefined;
     if (input.checkIn === true && to.personId !== self.owner)
@@ -1061,7 +1059,7 @@ const make = Effect.gen(function* () {
     // Still sent: it waits in their chat for when they first sign in.
     const unseen = (yield* signedIn(ctx.orgId, to.personId).pipe(access))
       ? undefined
-      : `${to.name} hasn't signed in to Kin yet: it waits in their chat with you and reaches them when they do. Nobody was alerted.`;
+      : `${to.name} hasn't signed in to Avalon Flow yet: it waits in their chat with you and reaches them when they do. Nobody was alerted.`;
     // Words sent after the turn read outside text say so wherever they are drawn as someone's.
     // Each reader is named what they may see of it (`renderSource`): the recipient, and this turn.
     const read = yield* outsideStamp(ctx).pipe(access);
@@ -1131,7 +1129,7 @@ const make = Effect.gen(function* () {
         note: `${
           unseen ??
           (isHeld(posted)
-            ? `${heldUntil(to.name, posted)}; Kin delivers it in their chat with you then. Tell the asker they'll have it then; their answer arrives there.`
+            ? `${heldUntil(to.name, posted)}; Avalon Flow delivers it in their chat with you then. Tell the asker they'll have it then; their answer arrives there.`
             : `Sent in ${to.name}'s chat with you; their answer arrives there.`)
         }${isHeld(posted) ? "" : replacedLine(to.name, posted.replaced)}${sentAs}`,
         ...named,
@@ -1255,7 +1253,7 @@ const make = Effect.gen(function* () {
             sent: true as const,
             note: `${
               unseen ??
-              `${heldUntil(to.name, { ...held, at })}; Kin delivers it then, waiting on them in their chat with you. Tell ${who?.name ?? "the asker"} it reaches ${to.name} then; the answer comes back through you.`
+              `${heldUntil(to.name, { ...held, at })}; Avalon Flow delivers it then, waiting on them in their chat with you. Tell ${who?.name ?? "the asker"} it reaches ${to.name} then; the answer comes back through you.`
             }${sentAs}`,
             ...named,
           };
@@ -1354,10 +1352,10 @@ const make = Effect.gen(function* () {
     const others = all.filter((entry) => entry.agentId !== ctx.agentId);
     if (others.length === 0)
       return yield* refuse("There is no other agent to pass this to. Answer it yourself.");
-    const wanted = fold(to);
-    const byName = others.filter((entry) => fold(entry.name) === wanted);
+    const wanted = typedName(to);
+    const byName = others.filter((entry) => typedName(entry.name) === wanted);
     const matches =
-      byName.length > 0 ? byName : others.filter((entry) => fold(entry.domain) === wanted);
+      byName.length > 0 ? byName : others.filter((entry) => typedName(entry.domain) === wanted);
     const [target] = matches;
     if (matches.length !== 1 || target === undefined)
       return yield* new KinChatError({
@@ -1426,7 +1424,7 @@ const make = Effect.gen(function* () {
       );
     const target = yield* targetOf(ctx, all, input.to);
     const key = `handoff:fact:${ctx.wakeupId}:${fact.key}`;
-    const id = NodeCrypto.createHash("sha256").update(key).digest("hex").slice(0, 32);
+    const id = shortHash(key, 32);
     const messageId = KinMessageId.make(`kin-handoff:${id}`);
     const claimed = yield* sql`INSERT INTO kin_handoffs
         (org_id, message_id, from_agent_id, to_agent_id, event_id, created_at, to_chat_id, wants_answer)
@@ -1567,17 +1565,17 @@ const make = Effect.gen(function* () {
         const onIt = yield* putOnThisTurn(ctx, target);
         if (onIt !== undefined) return onIt;
         const dedupeKey = `handoff:${event.messageId}`;
-        const id = NodeCrypto.createHash("sha256").update(dedupeKey).digest("hex").slice(0, 32);
+        const id = shortHash(dedupeKey, 32);
         // The lead's own words, then the owner's whole, quoted, so neither passes for the other.
         const note = input.request.replace(/\s+/g, " ");
         const quoted = `The owner wrote: "${asked.body}"`;
-        const adds = fold(note) === fold(asked.body) ? [] : [note];
+        const adds = typedName(note) === typedName(asked.body) ? [] : [note];
         const body = [...adds, quoted].join("\n");
         // The other lead is shown no more than this of a message; Kin won't pass on part of one.
         if (body.length > messageBodyLimit)
           return yield* refuse(
             quoted.length > messageBodyLimit
-              ? "The owner's message is too long for another agent to be shown whole, and Kin won't pass on part of it. Say in one line which agent owns it, so the owner can send it there."
+              ? "The owner's message is too long for another agent to be shown whole, and Avalon Flow won't pass on part of it. Say in one line which agent owns it, so the owner can send it there."
               : "With what you add, this is too long for another agent to be shown whole. Add less and call again.",
           );
         // One hand-off per owner message, whatever words, lead name or wake-up a retry uses. The
@@ -1718,7 +1716,7 @@ const make = Effect.gen(function* () {
             const where = yield* cardElsewhere(input, handoff);
             // Keyed by the answer, not the hand-off: one reply to several hand-offs is one relay.
             const key = `handoff-back:${reply.messageId}:${asker.ownerChatId}`;
-            const id = NodeCrypto.createHash("sha256").update(key).digest("hex").slice(0, 32);
+            const id = shortHash(key, 32);
             // An answer written after its turn read outside text goes back marked, like a hand-off.
             const read = yield* outsideStamp(input).pipe(
               Effect.provideService(SqlClient.SqlClient, sql),
@@ -1817,10 +1815,7 @@ const make = Effect.gen(function* () {
           ).pipe(Effect.provideService(SqlClient.SqlClient, sql)))
         )
           continue;
-        const id = NodeCrypto.createHash("sha256")
-          .update(`${eventId}:${personId}`)
-          .digest("hex")
-          .slice(0, 32);
+        const id = shortHash(`${eventId}:${personId}`, 32);
         yield* chat.notice({
           orgId: input.orgId,
           chatId: direct.chatId,

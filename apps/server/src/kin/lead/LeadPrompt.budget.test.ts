@@ -16,10 +16,10 @@ import { KinLeadPrompt, type KinLeadPromptInput } from "./LeadPrompt.ts";
 import { voiceFor } from "../reply/turnVoice.ts";
 import {
   agentId,
+  makePromptFixture,
   chatId,
   decodeEvent,
   input,
-  layer,
   leadWithOwner,
   memberId,
   orgId,
@@ -29,6 +29,8 @@ import {
   teammateMember,
   timestamp,
 } from "./LeadPrompt.testkit.ts";
+
+const { layer } = makePromptFixture();
 
 const system = { orgId, agentId, receivedAt: timestamp, provenance: { _tag: "system" } } as const;
 const owner = { _tag: "human", personId, memberId } as const;

@@ -46,14 +46,15 @@ export function KinAskRecord(
       <Button size="sm" variant="outline" disabled={props.disabled} onClick={() => void ask(only)}>
         <MessageSquareIcon />
         {/* Agent names run to 80 characters; a long one must not push the header off the screen. */}
-        <span className="max-w-40 truncate">{KIN_ASK_RECORD.ask(only.name)}</span>
+        <span className="max-w-40 truncate max-sm:sr-only">{KIN_ASK_RECORD.ask(only.name)}</span>
       </Button>
     );
   return (
     <Menu>
       <MenuTrigger render={<Button size="sm" variant="outline" disabled={props.disabled} />}>
         <MessageSquareIcon />
-        {KIN_ASK_RECORD.askWho}
+        {/* On a phone the label would push the button onto a row of its own under the status. */}
+        <span className="max-sm:sr-only">{KIN_ASK_RECORD.askWho}</span>
         <ChevronDownIcon />
       </MenuTrigger>
       <MenuPopup align="end">

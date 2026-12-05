@@ -1,5 +1,4 @@
-import { SessionHooks } from "../kin/auth/sessionHooks.ts";
-import { isTasksKey, TasksKeyAudience } from "../kin/tasksKey/audience.ts";
+import { type GetActiveSession, SessionHooks } from "../kin/auth/sessionHooks.ts";
 import {
   AuthSessionId,
   AuthAdministrativeClientScopes,
@@ -299,13 +298,6 @@ export class SessionCredentialIssueError extends Schema.TaggedError<SessionCrede
   }
 }
 
-export interface ActiveSession {
-  readonly sessionId: AuthSessionId;
-  readonly subject: string;
-  readonly method: ServerAuthSessionMethod;
-  readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
-}
-
 export class SessionCredentialVerificationError extends Schema.TaggedError<SessionCredentialVerificationError>()(
   "SessionCredentialVerificationError",
   {
@@ -474,10 +466,7 @@ export class SessionStore extends Context.Service<
       ReadonlyArray<AuthClientSession>,
       SessionCredentialInternalError
     >;
-    /** The session by id while it is neither revoked nor past its deadline, connected or not. */
-    readonly getActive: (
-      sessionId: AuthSessionId,
-    ) => Effect.Effect<Option.Option<ActiveSession>, SessionCredentialVerificationError>;
+    readonly getActive: GetActiveSession;
     readonly streamChanges: Stream.Stream<SessionCredentialChange>;
     /** Completes when a live socket's session is revoked or expires without a renewal for its DPoP key. */
     readonly awaitInvalidation: (
@@ -578,6 +567,7 @@ const make = Effect.gen(function* () {
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
   const authSessions = yield* AuthSessions.AuthSessionRepository;
   const sql = yield* SqlClient.SqlClient;
+  const { wrap, audience, recordPairedSession } = yield* SessionHooks;
   const signer = yield* PayloadSigner.fromSecret(
     yield* secretStore.getOrCreateRandom(SIGNING_SECRET_NAME, 32),
   );
@@ -598,6 +588,7 @@ const make = Effect.gen(function* () {
   const legacyCookieName = resolveLegacySessionCookieName(cookieInput);
   const devAuth = resolveReusableDevAuth(serverConfig);
   if (devAuth) {
+    const { sessionId } = devAuth;
     yield* authSessions
       .createIfAbsent({
         sessionId: devAuth.sessionId,
@@ -616,14 +607,7 @@ const make = Effect.gen(function* () {
         expiresAt: REUSABLE_DEV_SESSION_EXPIRES_AT,
       })
       .pipe(
-        Effect.mapError(
-          (cause) => new SessionCredentialIssueError({ sessionId: devAuth.sessionId, cause }),
-        ),
-      );
-    // The operator configured this credential, so Kin treats it like a paired one.
-    yield* (yield* SessionHooks)
-      .recordPairedSession(devAuth.sessionId, { method: "reusable-dev-token" })
-      .pipe(
+        Effect.andThen(() => recordPairedSession(sessionId, { method: "reusable-dev-token" })),
         Effect.mapError(
           (cause) => new SessionCredentialIssueError({ sessionId: devAuth.sessionId, cause }),
         ),
@@ -670,27 +654,6 @@ const make = Effect.gen(function* () {
       }),
     );
   });
-
-  // Strict: a connected socket outlives its deadline only until it renews, and a URL is not one.
-  const getActive: SessionStore["Service"]["getActive"] = (sessionId) =>
-    Effect.all([loadActiveSession(sessionId), DateTime.now]).pipe(
-      Effect.map(([found, now]) =>
-        found.pipe(
-          Option.filter(
-            (active) =>
-              active.expiresAt.epochMilliseconds > now.epochMilliseconds &&
-              !isTasksKey(active.scopes),
-          ),
-          Option.map((active): ActiveSession => ({
-            sessionId: active.sessionId,
-            subject: active.subject,
-            method: active.method,
-            scopes: active.scopes,
-          })),
-        ),
-      ),
-      Effect.mapError((cause) => new SessionCredentialVerificationError({ sessionId, cause })),
-    );
 
   const markConnected: SessionStore["Service"]["markConnected"] = (sessionId) =>
     Ref.modify(connectedSessionsRef, (current) => {
@@ -960,8 +923,7 @@ const make = Effect.gen(function* () {
           revokedAt: row.value.revokedAt,
         });
       }
-      // A Kin coding-agent key is a session to its own endpoint only, whether Kin is on or off.
-      if (isTasksKey(row.value.scopes) && !(yield* TasksKeyAudience)) {
+      if (!(yield* audience.allowsSessionToken(row.value.scopes))) {
         return yield* new UnknownSessionTokenError({ sessionId: claims.sid });
       }
       if (
@@ -1196,7 +1158,7 @@ const make = Effect.gen(function* () {
         revokedAt: row.value.revokedAt,
       });
     }
-    if (isTasksKey(row.value.scopes)) {
+    if (!audience.allowsGeneralSession(row.value.scopes)) {
       return yield* new UnknownWebSocketSessionError({ sessionId: claims.sid });
     }
 
@@ -1400,7 +1362,7 @@ const make = Effect.gen(function* () {
     );
   });
 
-  return (yield* SessionHooks).wrap({ connectedSessionsRef, emitRemoved })({
+  return wrap({ connectedSessionsRef, emitRemoved })({
     cookieName,
     legacyCookieName,
     issue,
@@ -1410,7 +1372,7 @@ const make = Effect.gen(function* () {
     issueWebSocketToken,
     verifyWebSocketToken,
     listActive,
-    getActive,
+    getActive: audience.activeSessionLookup(loadActiveSession),
     awaitInvalidation,
     get streamChanges() {
       return Stream.fromPubSub(changesPubSub);

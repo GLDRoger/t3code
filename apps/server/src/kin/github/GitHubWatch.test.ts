@@ -301,6 +301,25 @@ describe("parseGhApi", () => {
   });
 });
 
+describe("GitHub refusal", () => {
+  it.each([
+    {
+      name: "a plain authorization 403 despite the proxy's retry-after",
+      response:
+        'HTTP/2 403 Forbidden\r\nRetry-After: 60\r\n\r\n{"message":"Resource not accessible by integration"}',
+      refused: undefined,
+    },
+    {
+      name: "a body-only secondary limit with an HTTP-date",
+      response:
+        'HTTP/2 403 Forbidden\r\nRetry-After: Thu, 01 Jan 1970 00:01:00 GMT\r\n\r\n{"message":"You have exceeded a secondary rate limit"}',
+      refused: { until: 60_000 },
+    },
+  ])("classifies $name", ({ response, refused }) => {
+    assert.deepStrictEqual(GitHubWatch.refusedFor(GitHubWatch.parseGhApi(response), 0), refused);
+  });
+});
+
 describe("KinGitHubWatch", () => {
   it.effect(
     "a question about a pull request closes when it is merged or closed; the rest stay open",
@@ -464,7 +483,7 @@ describe("KinGitHubWatch", () => {
       assert.strictEqual(posted?.status, "posted");
       assert.strictEqual(
         posted?.next,
-        `Posted on the PR. Tell the owner in one line with the link. Kin added this line to the review: "Checks at ${head.slice(0, 7)}: 0 passed, 1 failed (dispatch)." Say it as written; you ran no tests.`,
+        `Posted on the PR. Tell the owner in one line with the link. Avalon Flow added this line to the review: "Checks at ${head.slice(0, 7)}: 0 passed, 1 failed (dispatch)." Say it as written; you ran no tests.`,
       );
       assert.include(github.world.reviews[0], {
         commit_id: head,
@@ -982,59 +1001,81 @@ describe("KinGitHubWatch", () => {
     }).pipe(Effect.provide(layer));
   });
 
-  it.effect("the kin label works an issue once; a draft is reviewed when it is ready", () => {
-    const { github, layer } = setup();
-    return Effect.gen(function* () {
-      const issue = github.openItem({
-        repo: REPO,
-        pull: false,
-        author: "teammate-a",
-        association: "MEMBER",
-        title: "Add CI",
-      });
-      yield* start(github, { triage: false });
-      github.label({ repo: REPO, number: issue, label: "kin", actor: "invented-owner" });
-      // Someone with triage may label; it starts nothing, as no one who can write applied it.
-      github.world.repos[0]!.roles = { triager: "triage" };
-      const triaged = github.openItem({
-        repo: REPO,
-        pull: false,
-        author: "teammate-a",
-        association: "MEMBER",
-        title: "Labelled by triage",
-      });
-      github.label({ repo: REPO, number: triaged, label: "kin", actor: "triager" });
-      const draft = github.openItem({
-        repo: REPO,
-        pull: true,
-        author: "teammate-a",
-        association: "MEMBER",
-        title: "WIP",
-        draft: true,
-      });
-      yield* look(github);
-      assert.deepStrictEqual(
-        (yield* events).map((trigger) => trigger.kind),
-        ["label"],
-      );
-      github.comment({
-        repo: REPO,
-        number: issue,
-        author: "teammate-a",
-        association: "MEMBER",
-        body: "any news?",
-      });
-      github.ready({ repo: REPO, number: draft, actor: "teammate-a" });
-      yield* look(github);
-      assert.deepStrictEqual(
-        (yield* events).map((trigger) => [trigger.kind, trigger.number]).toSorted(),
-        [
-          ["label", issue],
-          ["review", draft],
-        ],
-      );
-    }).pipe(Effect.provide(layer));
-  });
+  it.effect.each([
+    { labels: ["kin"] },
+    { labels: ["avalon"] },
+    { labels: ["kin", "Avalon"] },
+    { labels: ["Avalon", "kin"], newestActor: "triager" },
+  ])(
+    "the %j labels work an issue once; a draft is reviewed when it is ready",
+    ({ labels, newestActor }) => {
+      const { github, layer } = setup();
+      return Effect.gen(function* () {
+        const issue = github.openItem({
+          repo: REPO,
+          pull: false,
+          author: "teammate-a",
+          association: "MEMBER",
+          title: "Add CI",
+        });
+        yield* start(github, { triage: false });
+        for (const [index, label] of labels.entries())
+          github.label({
+            repo: REPO,
+            number: issue,
+            label,
+            actor:
+              index === labels.length - 1 ? (newestActor ?? "invented-owner") : "invented-owner",
+          });
+        // Someone with triage may label; it starts nothing, as no one who can write applied it.
+        github.world.repos[0]!.roles = { triager: "triage" };
+        const triaged = github.openItem({
+          repo: REPO,
+          pull: false,
+          author: "teammate-a",
+          association: "MEMBER",
+          title: "Labelled by triage",
+        });
+        const triageLabel = labels.at(-1)!;
+        github.label({ repo: REPO, number: triaged, label: triageLabel, actor: "triager" });
+        const otherLabel = triageLabel === "kin" ? "avalon" : "kin";
+        github.label({ repo: REPO, number: triaged, label: otherLabel, actor: "invented-owner" });
+        const triagedItem = github.world.items.find((item) => item.number === triaged)!;
+        triagedItem.labels = [triageLabel];
+        const draft = github.openItem({
+          repo: REPO,
+          pull: true,
+          author: "teammate-a",
+          association: "MEMBER",
+          title: "WIP",
+          draft: true,
+        });
+        yield* look(github);
+        assert.deepStrictEqual(
+          (yield* events).map((trigger) => trigger.kind),
+          ["label"],
+        );
+        if (labels.length === 1)
+          github.label({ repo: REPO, number: issue, label: otherLabel, actor: "invented-owner" });
+        github.comment({
+          repo: REPO,
+          number: issue,
+          author: "teammate-a",
+          association: "MEMBER",
+          body: "any news?",
+        });
+        github.ready({ repo: REPO, number: draft, actor: "teammate-a" });
+        yield* look(github);
+        assert.deepStrictEqual(
+          (yield* events).map((trigger) => [trigger.kind, trigger.number]).toSorted(),
+          [
+            ["label", issue],
+            ["review", draft],
+          ],
+        );
+      }).pipe(Effect.provide(layer));
+    },
+  );
 
   it.effect(
     "an agent's PR with failing checks wakes it once per head; its own PR is never reviewed",
@@ -1059,7 +1100,7 @@ describe("KinGitHubWatch", () => {
           pull: true,
           author: "stranger",
           association: "NONE",
-          title: "Looks like Kin's",
+          title: "Looks like Avalon Flow's",
           body: signed("Closes #1", "Tech lead"),
           fork: true,
         });
@@ -2206,7 +2247,7 @@ describe("one look at one thread", () => {
 
 describe("a delivery from GitHub's webhook", () => {
   it.effect(
-    "a /kin comment delivered claims the poll's own key; nothing of the payload is kept or logged",
+    "a /avalon comment delivered claims the poll's own key; nothing of the payload is kept or logged",
     () => {
       const { github, layer } = setup({ app: true });
       const lines: Array<string> = [];
@@ -2268,13 +2309,13 @@ describe("a delivery from GitHub's webhook", () => {
           number: issue,
           author: "teammate-a",
           association: "MEMBER",
-          body: "/kin rename it",
+          body: "/avalon rename it",
         });
         const body = JSON.stringify({
           action: "created",
           repository: { full_name: REPO, description: INJECTED },
           issue: { number: issue, title: INJECTED, body: INJECTED, html_url: "https://x.test/1" },
-          comment: { body: `/kin ${INJECTED}`, user: { login: "someone-else" } },
+          comment: { body: `/avalon ${INJECTED}`, user: { login: "someone-else" } },
           sender: { login: INJECTED },
         });
         const mac = yield* Mac.Mac;
@@ -2766,9 +2807,9 @@ describe("protecting a watched repo's default branch from Kin's App", () => {
         const recorded = yield* sql<{ repo: string; command: string }>`SELECT repo, command
           FROM kin_github_owner_uses WHERE use_id LIKE 'guard-%' ORDER BY at, use_id`;
         assert.deepStrictEqual(recorded.map((entry) => entry.command).toSorted(), [
-          "Protected main from Kin's App in Settings",
-          "Protected main from Kin's App in Settings",
-          "Removed Kin's protection of main in Settings",
+          "Protected main from Avalon Flow's App in Settings",
+          "Protected main from Avalon Flow's App in Settings",
+          "Removed Avalon Flow's protection of main in Settings",
         ]);
       }).pipe(
         Effect.provide(layer),

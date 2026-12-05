@@ -31,7 +31,7 @@ import {
   OWNER_SEAT_NO_SUBAGENTS,
   OWNER_SEAT_OFF,
 } from "./claude.ts";
-import { captureClaudeOptions } from "./claude.testkit.ts";
+import { captureLeadingBlock, captureClaudeOptions } from "./claude.testkit.ts";
 import { BILLS_SEAT_INSTRUCTIONS, kinInstructions, REVIEW_SEAT_INSTRUCTIONS } from "../session.ts";
 import { KinSessionContext } from "../sessionContext.ts";
 import { ownerOnlyWakeup, wakeupRun } from "../../Audience.testkit.ts";
@@ -40,6 +40,7 @@ import {
   fullSessionRefusal,
   leadNameOf,
   webSearchRefusal,
+  visibleOnKinEndpoint,
 } from "../../AgentSession.ts";
 import { SESSION_REFUSAL } from "../../Audience.ts";
 import { BILLS_REFUSAL } from "../../billsOnly.ts";
@@ -195,8 +196,36 @@ it.effect("every seat's options match Kin byte for byte", () =>
         agentName: () => Effect.succeed("Tech lead"),
       }),
     ) as Context.Context<KinServices>;
+    const sql = yield* SqlClient.SqlClient;
+    const orgId = KinOrgId.make("tidewater");
+    const agentId = KinAgentId.make("dispatch");
+    yield* ownerOnlyWakeup({ orgId, agentId, wakeupId: "owner-roster" });
+    const parent = ThreadId.make("kin:owner-chat:tech");
+    const fork = ThreadId.make("kin:owner-fork:tech");
+    (yield* KinSessionContext).registerDisposable(fork);
+    yield* sql`INSERT INTO kin_agent_threads (thread_id, org_id, agent_id, chat_id, started_at)
+      VALUES (${parent}, ${orgId}, ${agentId}, ${orgId + ":owner-chat"}, '2026-11-30'),
+        (${fork}, ${orgId}, ${agentId}, ${orgId + ":owner-chat"}, '2026-11-30')`;
+    const kin = {
+      taskCardUpdater: Layer.empty,
+      services: Option.some(Context.add(services, SqlClient.SqlClient, sql)),
+      subscribeForViewer: Option.none(),
+    };
+    for (const [domain, tool] of [
+      ["marketing", "social_read"],
+      ["engineering", "delegate_task"],
+    ]) {
+      yield* sql`UPDATE kin_leads SET domain = ${domain} WHERE org_id = ${orgId}`;
+      for (const id of [parent, fork])
+        assert.isTrue(
+          yield* visibleOnKinEndpoint(tool!, id).pipe(Effect.provideService(KinServer, kin)),
+          id,
+        );
+    }
+    let ownerBytes: string | undefined;
     for (const [seat, thread, cwd, toolLookup] of [
-      ["owner with lookup", "kin:tech", memory, true],
+      ["owner with lookup", "kin:owner-chat:tech", memory, true],
+      ["owner fork", "kin:owner-fork:tech", memory, true],
       ["owner without lookup", "kin:tech", memory, false],
       ["shared", "kin-shared:tech", memory, true],
       ["review", "kin-shared:review:tech", memory, true],
@@ -281,6 +310,11 @@ it.effect("every seat's options match Kin byte for byte", () =>
         if (typeof value === "function") return "[Function]";
         return value;
       });
+      if (seat === "owner with lookup") ownerBytes = bytes;
+      if (seat === "owner fork") {
+        assert.strictEqual(bytes, ownerBytes);
+        continue;
+      }
       const hash = yield* Effect.promise(() =>
         crypto.subtle.digest("SHA-256", new TextEncoder().encode(bytes)),
       );
@@ -290,10 +324,136 @@ it.effect("every seat's options match Kin byte for byte", () =>
     Effect.provide(
       ServerConfig.layerTest(process.cwd(), { prefix: "kin-claude-options-" }).pipe(
         Layer.provideMerge(NodeServices.layer),
+        Layer.provideMerge(KinSessionContext.layer),
         Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
+        Layer.provideMerge(KinPersistence.layer.pipe(Layer.provideMerge(Sqlite.layerMemory))),
       ),
     ),
   ),
+);
+
+it.effect(
+  "a registered fork opens as a copy of the clean session once, then resumes its own session",
+  () =>
+    Effect.gen(function* () {
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const context = yield* KinSessionContext;
+      const thread = "kin:owner-fork:tech";
+      const id = ThreadId.make(thread);
+      context.registerDisposable(id, "clean");
+      const input = {
+        thread,
+        cwd: `${stateDir}/kin/memory-read`,
+        model: "claude-sonnet-4-6",
+        environment: { PATH: "/usr/bin", HOME: stateDir },
+      };
+      const first = yield* captureClaudeOptions(input);
+      assert.include(first.options, { sessionId: "native", resume: "clean", forkSession: true });
+      assert.isUndefined(first.leadingCacheBlock);
+      const original = ClaudeAdapterV2.makeClaudeUserMessage({ text: "Only the turn" });
+      const appNote = {
+        type: "text",
+        text: "<external_fixture>App note</external_fixture>",
+      } as const;
+      const image = {
+        type: "image",
+        source: { type: "base64", media_type: "image/png", data: "fixture" },
+      } as const;
+      const message = {
+        ...original,
+        message: {
+          ...original.message,
+          content: [appNote, image, { type: "text" as const, text: "Only the turn" }],
+        },
+      };
+      // Opened again for the same turn, it resumes the copy it made: the turn goes as sent, as
+      // it would to the owner chat's own warm session, never as a fresh full briefing.
+      const again = yield* captureClaudeOptions(input, true, { message });
+      assert.include(again.options, { resume: "native" });
+      assert.isUndefined(again.options.sessionId);
+      assert.isUndefined(again.options.forkSession);
+      assert.isUndefined(again.leadingCacheBlock);
+      assert.deepStrictEqual(again.offered[0]?.message.content, message.message.content);
+    }).pipe(Effect.provide(claudeForkFixture)),
+);
+
+it.effect(
+  "an occupied fork id resumes that copy with the turn as sent and never opens the parent for writes",
+  () =>
+    Effect.gen(function* () {
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const context = yield* KinSessionContext;
+      const thread = "kin:owner-fork:occupied";
+      context.registerDisposable(ThreadId.make(thread), "clean");
+      // A compacted session's refill: the briefing with its validated work updates.
+      const turn = "Wake up\n\nHarborview Cold Storage: payment terms changed to Net 15.";
+      const message = ClaudeAdapterV2.makeClaudeUserMessage({ text: turn });
+      const result = yield* captureClaudeOptions(
+        {
+          thread,
+          cwd: `${stateDir}/kin/memory-read`,
+          model: "claude-sonnet-4-6",
+          environment: { PATH: "/usr/bin", HOME: stateDir },
+        },
+        true,
+        { message, occupiedId: "native" },
+      );
+      assert.deepStrictEqual(
+        result.opened.map(({ options }) => [
+          options.sessionId,
+          options.resume,
+          options.forkSession,
+        ]),
+        [
+          ["native", "clean", true],
+          [undefined, "native", undefined],
+        ],
+      );
+      assert.deepStrictEqual(result.offered[0]?.message.content, turn);
+    }).pipe(Effect.provide(claudeForkFixture)),
+);
+
+it.effect.each([true, false])(
+  "the short-cache switch (%s) only sets the five-minute lifetime on forks",
+  (short) =>
+    Effect.gen(function* () {
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      (yield* KinSessionContext).registerDisposable(ThreadId.make("kin:owner-fork:tech"));
+      for (const thread of ["kin:owner-chat:tech", "kin:owner-fork:tech"]) {
+        const { options, leadingCacheBlock } = yield* captureClaudeOptions({
+          thread,
+          cwd: `${stateDir}/kin/memory-read`,
+          model: "claude-sonnet-4-6",
+          environment: { PATH: "/usr/bin", HOME: stateDir },
+        }).pipe(Effect.provide(ServerSettingsService.layerTest({ kinForkShortCache: short })));
+        const ttl = short && thread.startsWith("kin:owner-fork:") ? "5m" : "1h";
+        assert.strictEqual(options.env?.CLAUDE_CODE_PROMPT_CACHE_TTL, ttl);
+        assert.strictEqual(leadingCacheBlock?.cache_control?.ttl, ttl);
+      }
+    }).pipe(Effect.provide(claudeForkFixture)),
+);
+
+const ownerPolicyFixture = Layer.succeed(KinServer, {
+  taskCardUpdater: Layer.empty,
+  services: Option.some(
+    Context.make(KinAgentSessionPolicy, {
+      refusal: () => Effect.undefined,
+      webSearch: () => Effect.undefined,
+      delegated: () => Effect.succeed(false),
+      toolDirectories: [],
+      agentName: () => Effect.undefined,
+    }) as Context.Context<KinServices>,
+  ),
+  subscribeForViewer: Option.none(),
+});
+
+const claudeForkFixture = ServerConfig.layerTest(process.cwd(), {
+  prefix: "kin-claude-fork-",
+}).pipe(
+  Layer.provideMerge(NodeServices.layer),
+  Layer.provideMerge(KinSessionContext.layer),
+  Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
+  Layer.provideMerge(ownerPolicyFixture),
 );
 
 it.effect.each(["first_block", "system"] as const)(
@@ -341,21 +501,7 @@ it.effect.each(["first_block", "system"] as const)(
           Layer.provideMerge(
             ServerSettingsService.layerTest({ kinInstructionPlacement: placement }),
           ),
-          Layer.provideMerge(
-            Layer.succeed(KinServer, {
-              taskCardUpdater: Layer.empty,
-              services: Option.some(
-                Context.make(KinAgentSessionPolicy, {
-                  refusal: () => Effect.undefined,
-                  webSearch: () => Effect.undefined,
-                  delegated: () => Effect.succeed(false),
-                  toolDirectories: [],
-                  agentName: () => Effect.undefined,
-                }) as Context.Context<KinServices>,
-              ),
-              subscribeForViewer: Option.none(),
-            }),
-          ),
+          Layer.provideMerge(ownerPolicyFixture),
         ),
       ),
     ),
@@ -816,7 +962,6 @@ it.effect(
       const open = (
         threadId: string,
         options: ClaudeAdapterV2.ClaudeAgentSdkQueryOpenInput["options"] = lead,
-        refresh?: true,
       ) =>
         Effect.gen(function* () {
           const runner = yield* ClaudeAdapterV2.ClaudeAgentSdkQueryRunner;
@@ -825,7 +970,6 @@ it.effect(
               threadId: ThreadId.make(threadId),
               providerSessionId: ProviderSessionId.make("session"),
               options,
-              ...(refresh === undefined ? {} : { refresh }),
             })
             .pipe(Effect.exit);
           return opened.at(-1);
@@ -992,7 +1136,7 @@ it.effect(
       });
       const allows = (tool: string, input: unknown) =>
         Effect.promise(() => hookAllows(full, tool, input));
-      const shell = { command: "gh pr list" };
+      const shell = { command: "gh auth status" };
       // No running turn on the thread, such as a run Kin hasn't adopted: Kin's tools only.
       assert.isFalse(yield* allows("Bash", shell));
       assert.isFalse(yield* allows("Read", { file_path: "notes.md" }));
@@ -1009,38 +1153,201 @@ it.effect(
         yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = 'wake-full'`;
         return row === undefined ? undefined : stampReads(row.source);
       });
-      const refresh = yield* open(
-        "kin:tech",
-        {
-          ...lead,
-          hooks: {
-            PreToolUse: [
-              {
-                onFailure: "block",
-                hooks: [
-                  async () => ({
-                    hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny" },
-                  }),
-                ],
-              },
-            ],
-          },
-        },
-        true,
-      );
-      assert.isDefined(refresh);
-      if (refresh === undefined) return;
-      const decisions = yield* hookOutputs(refresh, {
-        ...hookBase,
-        hook_event_name: "PreToolUse",
-        tool_name: "WebSearch",
-        tool_input: { query: "invented vendor" },
-        tool_use_id: "refresh-tool",
-      });
-      assert.isUndefined(yield* read, "a refused refresh tool must not mark a wake-up");
-      assert.deepStrictEqual(decisions, [
-        { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny" } },
-      ]);
+      for (const [command, host] of [
+        ["curl -s https://example.com/pricing?x=1", "example.com"],
+        ["curl example.com/a", "example.com"],
+        ["curl --url=https://example.com/a", "example.com"],
+        ["curl localhost:3000/health https://example.com/a", "example.com"],
+        ["pwd && /usr/bin/wget 'https://example.com/a' -O /tmp/fixture", "example.com"],
+        ["git clone https://example.com/group/repo.git", "example.com"],
+        ["git pull https://example.com/group/repo.git", "example.com"],
+        ["git ls-remote git@example.com:group/repo.git", "example.com"],
+        ["for u in a; do curl https://example.com/$u; done", "example.com"],
+        ["if true; then curl https://example.com/a; else pwd; fi", "example.com"],
+        ["if false; then pwd; elif curl https://example.com/a; then pwd; fi", "example.com"],
+        ["while curl https://example.com/a; do pwd; done", "example.com"],
+        ["{ curl https://example.com/a; }", "example.com"],
+        ["(curl https://example.com/a)", "example.com"],
+        ["! curl https://example.com/a", "example.com"],
+        ["timeout --signal TERM -k2 10 curl https://example.com/a", "example.com"],
+        ["sudo -u tester curl https://example.com/a", "example.com"],
+        ["sudo -Eu tester curl https://example.com/a", "example.com"],
+        ["sudo -Eubob curl https://example.com/a", "example.com"],
+        ['eval "curl https://example.com/a"', "example.com"],
+        ["eval curl https://example.com/a", "example.com"],
+        ["env -S'curl https://example.com/a'", "example.com"],
+        ["env --split-string='curl https://example.com/a'", "example.com"],
+        ["sh -c -- 'curl https://example.com/a'", "example.com"],
+        ["env -i -u HOME curl https://example.com/a", "example.com"],
+        ["nice -n 5 curl https://example.com/a", "example.com"],
+        ["nohup -- curl https://example.com/a", "example.com"],
+        ["time -p curl https://example.com/a", "example.com"],
+        ["stdbuf -oL curl https://example.com/a", "example.com"],
+        ["command -- curl https://example.com/a", "example.com"],
+        ["exec -a alias curl https://example.com/a", "example.com"],
+        ["busybox wget https://example.com/a", "example.com"],
+        ["printf '%s' a | xargs -I{} curl https://example.com/{}", "example.com"],
+        ["echo `curl https://example.com/a`", "example.com"],
+        ["out=$(curl https://example.com/a)", "example.com"],
+        ['echo "$(curl https://example.com/a)"', "example.com"],
+        ['echo "`curl https://example.com/a`"', "example.com"],
+        [`sh -c 'bash -c "curl https://example.com/a"'`, "example.com"],
+
+        ["git -C /work/repo fetch --depth 1 git@example.com:group/repo.git", "example.com"],
+        ["git fetch --multiple ./repo git@example.invalid:repo.git", "example.invalid"],
+        ["git clone https://example.invalid/repo clone:fixture", "example.invalid"],
+        ...[
+          "api repos/fixture/site/issues/1/comments",
+          "api -X PATCH repos/fixture/site/issues/1 -f state=closed",
+          "api -X GET search/issues -f q=fixture",
+          "api graphql -f 'query={viewer{login}}'",
+          "api graphql -f 'query=mutation { fixture }'",
+          "api -XDELETE repos/fixture/site/issues/1",
+          "api repos/fixture/site/issues -f title=fixture",
+          "issue view 12 --comments",
+          "issue list",
+          "issue status",
+          "issue artifact list 12",
+          "issue artifact view 12 fixture",
+          "issue develop 12 --list",
+          "issue develop 12 --checkout",
+          "issue develop 12 --list=false --checkout=true",
+          "issue develop 12 --checkout=false -c",
+          "issue develop 12 --checkout --base --checkout=false",
+          "issue develop 12 --list=false --checkout=false -cbfixture",
+          "issue develop 12 --list=false --checkout=true --worktree /tmp/fixture",
+          "pr -R fixture/site view 3 --comments",
+          "pr diff 3",
+          "pr ls",
+          "pr checks 3",
+          "pr status",
+          "pr checkout 3",
+          "pr merge 1",
+          "pr close 3",
+          "pr reopen 3",
+          "pr ready 3",
+          "pr lock 3",
+          "issue close 1",
+          "issue reopen 1",
+          "issue lock 1",
+          "issue pin 1",
+          "issue delete 1",
+          "repo create new --template fixture/site --clone",
+          "repo create new -p fixture/site -c",
+          "codespace ssh -c fixture",
+          "cs cp fixture.txt remote:fixture.txt",
+          "alias set iv 'issue view'; gh iv 1",
+          "fixture-extension 1",
+          "ext exec fixture-extension --help",
+          "co 3",
+          "repo clone fixture/site",
+          "repo fork fixture/site --clone",
+          "repo view",
+          "repo list fixture",
+          "repo read-file README.md",
+          "repo read-dir",
+          "search code fixture",
+          "gist view",
+          "gist clone fixture",
+          "gist list",
+          "release view",
+          "release list",
+          "release download",
+          "run view --log",
+          "run download",
+          "run watch 123",
+          "workflow view --yaml",
+          "discussion view 2",
+          "project item-list 2",
+          "agent view 2",
+          "status",
+        ].map((command) => [`gh ${command}`, "github.com"] as const),
+        ["GH_HOST=forge.example gh repo view", "forge.example"],
+        ["gh api --hostname forge.example user", "forge.example"],
+        ["gh -R forge.example/fixture/site issue view 12", "forge.example"],
+        ["gh repo clone forge.example/fixture/site", "forge.example"],
+      ] as const) {
+        expect.soft(yield* allows("Bash", { command }), command).toBe(true);
+        expect.soft(yield* allows("Bash", { command: "cat /tmp/fixture" }), command).toBe(false);
+        expect.soft(yield* read, command).toEqual([{ k: "web", host }]);
+      }
+      for (const command of [
+        "git fetch origin",
+        "git pull origin",
+        "git submodule update",
+        "git submodule update -- --remote",
+        "git clone ../repo",
+        "git fetch ./repo main:local-main",
+        "git clone ./repo clone:fixture",
+        "npm fetch",
+        "echo curl",
+        "gh auth status",
+        "gh config list",
+        "gh issue comment 1 --body fixture",
+        "gh issue develop 12",
+        "gh issue develop 12 --list=false --checkout=false",
+        "gh issue develop 12 --list --list=false --checkout=false",
+        "gh issue develop 12 -l -l=false",
+        "gh repo fork fixture/site --clone=false",
+        "gh search",
+        "gh alias list",
+        "gh repo create new --template fixture/site --clone=false",
+        "gh api --silent -X PATCH repos/fixture/site/issues/1 -f state=closed",
+        "gh api --silent -XDELETE repos/fixture/site/issues/1",
+        "gh issue view --help",
+      ]) {
+        expect.soft(yield* allows("Bash", { command }), command).toBe(true);
+        expect.soft(yield* read, command).toBeUndefined();
+      }
+      for (const [command, outside] of [
+        ["curl localhost:3000/health", false],
+        ["export http_proxy=http://proxy.example; curl http://localhost/a", true],
+        ["export http_proxy=http://proxy.example; sh -c 'curl http://localhost/a'", true],
+        ["curl -s http://localhost/a > /dev/null", false],
+        ["curl localhost:3000 2>&1", false],
+        ["curl --retry 5 http://localhost/a", false],
+        ["curl --compressed http://localhost/a", false],
+        ["curl --noproxy '*' http://localhost:3000/health", false],
+        ["curl --noproxy * http://localhost:3000/health", true],
+        ["curl --noproxy '*' https://example.invalid/health", true],
+        [
+          "curl --noproxy '*' --connect-to localhost:80:example.invalid:80 http://localhost/a",
+          true,
+        ],
+        ["curl --json '{}' http://localhost/a", false],
+        ["curl -T fixture.txt http://localhost/a", false],
+        ["curl -s http://localhost/a > /dev/null && curl https://example.com/a", true],
+        ["git submodule update --remote", true],
+        ["curl -fsS http://127.4.3.2:8080/", false],
+        ["curl --url=http://[::1]:3000/a http://0.0.0.0/a https://fixture.localhost/a", false],
+        ["curl -H 'Accept: text/plain' -o /tmp/test http://localhost/a", false],
+        ["curl --version", false],
+        ["command -v curl", false],
+        ['printf "%s" "curl https://example.com/a"', false],
+        ["printf '%s' '$(curl https://example.com/a)'", false],
+        ['echo "$(pwd) curl https://example.com/a"', false],
+        ["timeout 10 curl localhost:3000/a", false],
+        ["echo https://example.com/a | xargs -n1 curl", true],
+        ["xargs -tI {} curl {} < urls", true],
+        ['eval "curl localhost:3000/a"', false],
+        ["curl --help all", false],
+        ["curl -o /tmp/test -H 'Accept: text/plain'", false],
+        ["wget --version", false],
+        ["wget --max-redirect=0 -q http://localhost/a", false],
+        ["curl -sSL localhost:3000/health", true],
+        ["curl --resolve localhost:80:192.0.2.4 http://localhost/a", true],
+        ["curl --connect-to localhost:80:example.com:80 http://localhost/a", true],
+        ["curl -x https://proxy.example http://localhost/a", true],
+        ["curl --proxy=https://proxy.example http://localhost/a", true],
+        ["curl -K /tmp/curl.fixture", true],
+        ["wget -i /tmp/urls.fixture", true],
+        ["wget http://localhost/a", true],
+      ] as const) {
+        expect.soft(yield* allows("Bash", { command }), command).toBe(true);
+        expect.soft(yield* allows("Bash", { command: "cat /tmp/fixture" }), command).toBe(!outside);
+        const mark = yield* read;
+        expect.soft(mark !== undefined, command).toBe(outside);
+      }
       assert.isTrue(yield* allows("WebFetch", { url: "https://example.com/pricing?x=1" }));
       assert.isFalse(yield* allows("Bash", shell));
       assert.deepStrictEqual(yield* read, [{ k: "web", host: "example.com" }]);
@@ -1185,7 +1492,7 @@ it.effect(
         const options = input?.options;
         return JSON.stringify({
           systemPrompt: options?.systemPrompt,
-          leadingCacheBlock: input?.leadingCacheBlock,
+          leadingCacheBlock: captureLeadingBlock(input),
           tools: options?.tools,
           disallowedTools: options?.disallowedTools,
           mcpServers: Object.entries(options?.mcpServers ?? {}).map(([name, server]) => {
@@ -1212,12 +1519,12 @@ it.effect(
         yield* fs.writeFileString(`${memory}/clients.md`, "Orbit Dental pays late.");
         yield* ownerOnlyWakeup({ orgId, agentId, wakeupId: `${threadId}:second` });
         const second = yield* wakeUp(threadId, `second-${threadId}`);
-        assert.isDefined(first?.leadingCacheBlock, threadId);
+        assert.isDefined(captureLeadingBlock(first), threadId);
         assert.strictEqual(prefix(second), prefix(first), threadId);
         // Kin's tools are listed before the first request goes out (ClaudeAdapterV2 does this for
         // resumed sessions only).
         assert.strictEqual(first?.options.env?.MCP_CONNECTION_NONBLOCKING, "0", threadId);
-        prompts.push(first?.leadingCacheBlock?.text ?? "");
+        prompts.push(captureLeadingBlock(first)?.text ?? "");
       }
       assert.deepStrictEqual(prompts, [
         kinInstructions("owner", "claudeAgent").text,
@@ -1385,7 +1692,7 @@ it.effect(
         );
       const denial = (options: typeof task | undefined, tool: string, input: unknown) =>
         Effect.promise(() => hookDenial(options, tool, input));
-      const shell = { command: "git clone https://github.com/invented/site && gh pr create" };
+      const shell = { command: "git status" };
 
       // Any other T3 thread opens untouched.
       assert.strictEqual(yield* open("plain-thread"), task);
@@ -1448,17 +1755,24 @@ it.effect(
       // The asking turn finished: an owner-only turn's rule still holds for its task.
       yield* sql`UPDATE kin_wakeups SET status = 'completed' WHERE wakeup_id = 'wake-owner'`;
       assert.isUndefined(yield* denial(child, "Bash", shell));
-      // The turn read outside text: its tasks lose the shell and T3's tools with it.
-      yield* sql`INSERT INTO kin_wakeup_outside_reads (org_id, wakeup_id, read_at, source)
-        VALUES (${orgId}, 'wake-owner', 0, 'conn_mail')`;
-      for (const session of [child, grandchild]) {
-        assert.strictEqual(yield* denial(session, "Bash", shell), SESSION_REFUSAL.outside);
-        assert.strictEqual(
-          yield* denial(session, "mcp__t3__delegate_task", { task: "x" }),
-          SESSION_REFUSAL.outside,
-        );
+      for (const [tool, command] of [
+        ["Bash", "git clone https://example.com/demo/repo"],
+        ["Monitor", "curl https://example.com/feed"],
+      ] as const) {
+        expect.soft(yield* denial(grandchild, tool, { command }), tool).toBeUndefined();
+        const [marked] = yield* sql<{ source: string }>`SELECT source FROM kin_wakeup_outside_reads
+          WHERE wakeup_id = 'wake-owner'`;
+        expect
+          .soft(stampReads(marked?.source ?? ""), tool)
+          .toEqual([{ k: "web", host: "example.com" }]);
+        for (const session of [child, grandchild]) {
+          expect.soft(yield* denial(session, "Bash", shell), tool).toBe(SESSION_REFUSAL.outside);
+          expect
+            .soft(yield* denial(session, "mcp__t3__delegate_task", { task: "x" }), tool)
+            .toBe(SESSION_REFUSAL.outside);
+        }
+        yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = 'wake-owner'`;
       }
-      yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = 'wake-owner'`;
       // Someone else joined the chat: the turn is shared now, and so are its tasks.
       yield* sql`UPDATE kin_wakeups SET aborted_at = 1 WHERE wakeup_id = 'wake-owner'`;
       assert.strictEqual(yield* denial(grandchild, "Bash", shell), SESSION_REFUSAL.aborted);

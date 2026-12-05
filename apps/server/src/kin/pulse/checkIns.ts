@@ -14,7 +14,9 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import type { PersonIdentity } from "../chat/KinIdentity.ts";
+import { ownsAgent } from "../people/KinAccess.ts";
 import * as KinSchedules from "../triggers/kinSchedules.ts";
+import { nativeTapPending } from "../triggers/nativeTap.ts";
 import { validZone } from "../triggers/quietHold.ts";
 import { setWeeklyPipeline, weeklyPipelineOf } from "../work/dealStages.ts";
 import { theOwner, viewerOf } from "../work/ownerWork.ts";
@@ -51,22 +53,20 @@ const read = Effect.fn("KinCheckIns.read")(function* (orgId: KinOrgId) {
   const now = yield* Clock.currentTimeMillis;
   const host = KinSchedules.hostTimeZone();
   const leads = yield* leadsOf(sql, orgId);
-  const rows = yield* KinSchedules.listSchedules(sql, orgId);
+  const rows = yield* KinSchedules.listScheduleStates(sql, orgId);
   const pipeline = yield* weeklyPipelineOf(orgId);
   const checkIns = [];
-  for (const row of rows) {
+  for (const { row, task, on, live, nextRunAt } of rows) {
     if (row.checkIn !== 1 || row.deletedAt !== null) continue;
-    const task = yield* KinSchedules.readNativeTask(sql, row.taskId);
     const every = task === undefined ? undefined : KinSchedules.everyOf(task, row.looseAt);
     if (task === undefined || every === undefined) continue;
     const own = onHostClock(every.at, every.days, host, zone, now);
-    const on = (row.pendingEnabled ?? task.enabled) === 1;
     const covered = yield* coveredToday({
       orgId,
       scheduleId: row.scheduleId,
       days: own.days,
-      on,
-      nextRunAt: task.nextRunAt,
+      on: live,
+      nextRunAt,
       zone,
       now,
     });
@@ -80,7 +80,7 @@ const read = Effect.fn("KinCheckIns.read")(function* (orgId: KinOrgId) {
       days: own.days,
       around: KinSchedules.isAround(task, row.looseAt),
       on,
-      runNowPending: row.runNowAt !== null,
+      runNowPending: yield* nativeTapPending(sql, row),
       ...(covered === undefined ? {} : { coveredToday: covered }),
       ...(row.scheduleId === WEEKLY ? { numbers: pipeline ? ["pipeline" as const] : [] } : {}),
     });
@@ -155,10 +155,10 @@ export const act = Effect.fn("KinCheckIns.act")(function* (
   const row = yield* KinSchedules.readSchedule(sql, input.orgId, input.scheduleId);
   if (row === undefined || row.deletedAt !== null || row.checkIn !== 1)
     return yield* invalid("That check-in is gone. Reopen Settings to see the current list.");
-  const where = sql`task_id = ${row.taskId} AND deleted_at IS NULL`;
+  const where = sql`org_id = ${input.orgId} AND task_id = ${row.taskId} AND deleted_at IS NULL`;
   switch (input.action) {
     case "run_now":
-      yield* sql`UPDATE kin_schedules SET run_now_at = ${now}, updated_at = ${now}
+      yield* sql`UPDATE kin_schedules SET run_now_at = ${now}
         WHERE ${where} AND run_now_at IS NULL`;
       break;
     case "turn_off":
@@ -201,17 +201,21 @@ const briefsOf = Effect.fn("KinBriefs.read")(function* (orgId: KinOrgId, personI
   const now = yield* Clock.currentTimeMillis;
   const host = KinSchedules.hostTimeZone();
   const briefs = [];
+  const schedules = yield* KinSchedules.listScheduleStates(sql, orgId);
   for (const kind of BRIEF_SLUGS) {
-    const row = yield* KinSchedules.readSchedule(sql, orgId, `checkin-${kind}`);
-    if (row === undefined || row.deletedAt !== null || row.checkIn !== 1) continue;
-    const [agent] = yield* sql<{ owner: string }>`SELECT owner_person_id AS owner FROM kin_agents
-      WHERE org_id = ${orgId} AND agent_id = ${row.agentId} AND retired_at IS NULL`;
-    if (agent?.owner !== personId) continue;
-    const task = yield* KinSchedules.readNativeTask(sql, row.taskId);
+    const schedule = schedules.find((entry) => entry.row.scheduleId === `checkin-${kind}`);
+    if (schedule === undefined) continue;
+    const { row, task, on, live, nextRunAt, ownerPersonId } = schedule;
+    if (
+      row.deletedAt !== null ||
+      row.checkIn !== 1 ||
+      ownerPersonId === null ||
+      !ownsAgent({ ownerPersonId }, personId)
+    )
+      continue;
     const every = task === undefined ? undefined : KinSchedules.everyOf(task, row.looseAt);
     if (task === undefined || every === undefined) continue;
     const own = onHostClock(every.at, every.days, host, zone, now);
-    const on = (row.pendingEnabled ?? task.enabled) === 1;
     briefs.push({
       kind,
       at: own.at,
@@ -222,8 +226,8 @@ const briefsOf = Effect.fn("KinBriefs.read")(function* (orgId: KinOrgId, personI
         orgId,
         scheduleId: row.scheduleId,
         days: own.days,
-        on,
-        nextRunAt: task.nextRunAt,
+        on: live,
+        nextRunAt,
         zone,
         now,
       }),

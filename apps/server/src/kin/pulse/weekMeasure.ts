@@ -7,9 +7,9 @@ import { turnAsks } from "../push/turnAsks.ts";
 import { CHANGES_FIRST } from "../questions/approval.ts";
 import { dayIn } from "../work/money.ts";
 import { ownerZone, startOfDay } from "../work/recordRows.ts";
+import { iso } from "../dayText.ts";
 
 const encodeWakeupIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
-const iso = (at: number) => DateTime.formatIso(DateTime.makeUnsafe(at));
 
 export const lastCompleteWeek = Effect.fn("KinWeekMeasure.window")(function* (
   orgId: KinOrgId,

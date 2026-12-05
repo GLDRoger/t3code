@@ -1,3 +1,4 @@
+import { capText, cutText } from "../text.ts";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import type { KinOrgId, KinAgentId, MemoryTrust } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -192,7 +193,7 @@ export const DeferInput = Schema.Struct({
   due: deferDue,
   onDue: Schema.Literals(["remind", "start", "ask", "chase"]).annotate({
     description:
-      "What happens when it comes due. remind: you are woken to remind them of it; nothing starts. start: Kin asks on a card whether to start it, move it or cancel it; nothing starts on its own. Work meant to begin then is start, never remind.",
+      "What happens when it comes due. remind: you are woken to remind them of it; nothing starts. start: Avalon Flow asks on a card whether to start it, move it or cancel it; nothing starts on its own. Work meant to begin then is start, never remind.",
   }),
   ask: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(200))).annotate({
     description:
@@ -304,7 +305,8 @@ const denied = () =>
   new KinChatError({ reason: "not_allowed", message: "Agent operation is not allowed." });
 /** A request the lead can fix: the message says what to change. */
 const invalid = (message: string) => new KinChatError({ reason: "not_allowed", message });
-const missing = () => new KinChatError({ reason: "not_found", message: "Kin record not found." });
+const missing = () =>
+  new KinChatError({ reason: "not_found", message: "Avalon Flow record not found." });
 const SECRET_REFUSAL =
   "That holds an actual password, key or token, which is never saved. Save where it is kept instead.";
 // The one refusal for anything a shared turn may not save, so it never tells what it can't see.
@@ -351,15 +353,15 @@ const authorityRejections = new Set([
 // Writer refusals a lead's write can meet, as words it can pass on; others keep the writer's.
 const WRITE_REFUSALS: Readonly<Record<string, string>> = {
   "Cannot overwrite malformed recorded item":
-    "Not saved: the note already saved under this id is damaged and can't be read, so Kin won't write over it. Save this as a new item instead, leaving out id, and tell the person the old note is still there, damaged, until whoever looks after Kin repairs it.",
+    "Not saved: the note already saved under this id is damaged and can't be read, so Avalon Flow won't write over it. Save this as a new item instead, leaving out id, and tell the person the old note is still there, damaged, until whoever looks after Avalon Flow repairs it.",
   "Supersession requires the same source and kind":
     "Not saved: the item it would replace is closed, of another kind or came from somewhere else, so that item still stands. Update it instead, or save this as a new item; then your reply says the old one still stands beside it.",
 };
-const UNAVAILABLE = "Kin memory is unavailable.";
+const UNAVAILABLE = "Avalon Flow memory is unavailable.";
 const WRITE_UNAVAILABLE =
-  "Not saved: Kin memory is unavailable right now, and nothing retries this on its own. Your reply opens by saying it isn't saved because memory isn't working just now; never say it is noted, kept or kept in mind, or that you will save it later, unless you set a reminder to try again.";
+  "Not saved: Avalon Flow memory is unavailable right now, and nothing retries this on its own. Your reply opens by saying it isn't saved because memory isn't working just now; never say it is noted, kept or kept in mind, or that you will save it later, unless you set a reminder to try again.";
 const WRITE_DENIED =
-  "Not saved: Kin doesn't let this turn change memory, and nothing retries it. Your reply opens by saying it isn't saved because Kin didn't let it be saved here; never say it is noted, kept or kept in mind.";
+  "Not saved: Avalon Flow doesn't let this turn change memory, and nothing retries it. Your reply opens by saying it isn't saved because Avalon Flow didn't let it be saved here; never say it is noted, kept or kept in mind.";
 const TITLES_SHOWN = 5;
 const isChatError = Schema.is(KinChatError);
 const isNotFound = Schema.is(Memory.MemoryNotFound);
@@ -380,7 +382,7 @@ const failure = (error: unknown) => {
     const more = error.shared.slice(TITLES_SHOWN).map((item) => item.id);
     const listed = error.shared
       .slice(0, TITLES_SHOWN)
-      .map((item) => `${item.id} ${JSON.stringify(item.title.slice(0, 80))}`)
+      .map((item) => `${item.id} ${JSON.stringify(capText(item.title, 80))}`)
       .join(", ");
     return new KinChatError({
       reason: "conflict",
@@ -1563,10 +1565,7 @@ const make = Effect.gen(function* () {
         ...(item.what === undefined
           ? {}
           : {
-              what:
-                item.what.length <= SEARCH_WHAT_CHARS
-                  ? item.what
-                  : `${item.what.slice(0, SEARCH_WHAT_CHARS - 1)}…`,
+              what: cutText(item.what, SEARCH_WHAT_CHARS),
             }),
         status: item.status,
         due: item.due,
@@ -1804,7 +1803,7 @@ const make = Effect.gen(function* () {
           return {
             itemId: id,
             scheduled,
-            note: `No question was posted. Planned for its due time: ${set}; Kin checks then who and what still stand.${
+            note: `No question was posted. Planned for its due time: ${set}; Avalon Flow checks then who and what still stand.${
               scheduled === "start" || scheduled === "due_card"
                 ? " Nothing starts on its own then, so confirm that they will be asked, not that it will start."
                 : ""
@@ -1837,7 +1836,9 @@ const make = Effect.gen(function* () {
               "That schedule fetches watched numbers. Change it with numbers_watch, or archive the number to stop it.",
             );
           if (input.itemId !== undefined && isFeedSchedule(input.itemId))
-            return yield* invalid("That id is a feed's. Leave itemId out and Kin picks one.");
+            return yield* invalid(
+              "That id is a feed's. Leave itemId out and Avalon Flow picks one.",
+            );
           yield* checkSource(ctx, input.sourceEventId);
           const source = (yield* writerAuthority.resolve(ctx.orgId, ctx.wakeupId)).sources.get(
             input.sourceEventId,
@@ -1890,7 +1891,7 @@ const make = Effect.gen(function* () {
                   ...(forChat ? { audience: "shared" as const } : {}),
                   sourceEvent: input.sourceEventId,
                   saidBy: owner.person,
-                  title: input.title ?? input.what.slice(0, 120),
+                  title: input.title ?? capText(input.what, 120),
                   prompt: input.what,
                   every: onHostClock(input.at, days, zone, KinSchedules.hostTimeZone(), now),
                   ownerTime: { at: input.at, days },

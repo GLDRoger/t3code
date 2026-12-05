@@ -7,6 +7,7 @@ import {
   kinChatListAgents,
   kinChatListFold,
   kinChatListRowLabel,
+  kinChatListRowPinnable,
   kinChatListRows,
   kinChatsKeptUp,
   kinChatsSettleAfterHours,
@@ -68,6 +69,7 @@ function row(
         lastMessage === null
           ? null
           : {
+              messageId: `${chatId}-last`,
               author: { _tag: "agent", agentId: "lead" },
               status: "posted",
               kind: "text",
@@ -83,8 +85,8 @@ function row(
   } as never;
 }
 
-const list = (rows: ReadonlyArray<KinInboxRow>) =>
-  kinChatListRows({ rows } as unknown as KinInboxView, directory);
+const list = (rows: ReadonlyArray<KinInboxRow>, waiting: KinInboxView["waiting"] = []) =>
+  kinChatListRows({ rows, waiting } as unknown as KinInboxView, directory);
 
 describe("kinChatListRows", () => {
   it("keeps the inbox order but ends with chats nobody has written in", () => {
@@ -217,6 +219,88 @@ describe("kinChatListRows", () => {
     ],
   ])("previews %s", (_name, lastMessage, author, preview) => {
     expect(list([row("chat", lastMessage)])[0]).toMatchObject({ author, preview });
+  });
+
+  it("previews the no-agent notice only while it still waits on the viewer", () => {
+    const messageId = "kin-no-lead:org:since:0";
+    const notices = [
+      row("notices", {
+        messageId,
+        author: { _tag: "system" },
+        kind: "system",
+        body: "No agent is running\n\nNobody is watching for you right now.",
+      }),
+    ];
+    expect(list(notices, [{ messageId }] as never)[0]?.preview).toMatch(/^No agent is running/);
+    expect(list(notices)[0]?.preview).toBe("Agents are working.");
+  });
+
+  it("never says agents are working over a closed notice while a newer one is open", () => {
+    const notice = (chatId: string, messageId: string, orgId = "org") =>
+      row(chatId, {
+        messageId,
+        orgId,
+        author: { _tag: "system" },
+        kind: "system",
+        body: "No agent is running\n\nNobody is watching for you right now.",
+      });
+    const open = { orgId: "org", messageId: "kin-no-lead:org:since:2" };
+    const rows = list(
+      [notice("notices", "kin-no-lead:org:since:1"), notice("lead", open.messageId)],
+      [open] as never,
+    );
+    expect(rows.map((item) => item.preview)).toEqual([
+      expect.stringMatching(/^No agent is running/),
+      expect.stringMatching(/^No agent is running/),
+    ]);
+    const elsewhere = [{ orgId: "other", messageId: "kin-no-lead:other:since:2" }];
+    expect(
+      list([notice("notices", "kin-no-lead:org:since:1")], elsewhere as never)[0]?.preview,
+    ).toBe("Agents are working.");
+    // Companies match by their ids, not by reading them out of a notice's id.
+    const colon = [{ orgId: "a:b", messageId: "kin-no-lead:a:b:since:2" }];
+    expect(
+      list([notice("notices", "kin-no-lead:a:since:1", "a")], colon as never)[0]?.preview,
+    ).toBe("Agents are working.");
+  });
+
+  it("says Paused, and shows no agent working, while every agent is paused", () => {
+    const closed = row("notices", {
+      messageId: "kin-no-lead:org:since:1",
+      author: { _tag: "system" },
+      kind: "system",
+      body: "No agent is running\n\nNobody is watching for you right now.",
+    });
+    const chief = row("chief", { body: "On it." }, { agentId: "lead", working: true });
+    const books = row("books", { body: "Done." }, { agentId: "books", working: true });
+    const quiet = row("group", { body: "Soon." }, { kind: "team_group", working: true });
+    const group = { ...quiet, chat: { ...quiet.chat, activeWakeups: [] } };
+    const paused = (agents: ReadonlyArray<string>, every: boolean) =>
+      kinChatListRows(
+        { rows: [closed, chief, books, group], waiting: [] } as unknown as KinInboxView,
+        directory,
+        { agents: new Set(agents), every },
+      );
+    const all = paused(["lead", "books"], true);
+    expect(all.find((item) => item.chat.chatId === "notices")?.preview).toBe("Paused");
+    expect(all.filter((item) => item.working)).toEqual([]);
+    const some = paused(["lead"], false);
+    expect(some.find((item) => item.chat.chatId === "notices")?.preview).toBe(
+      "Agents are working.",
+    );
+    expect(some.filter((item) => item.working).map((item) => item.chat.chatId)).toEqual([
+      "books",
+      "group",
+    ]);
+    const elsewhere = kinChatListRows(
+      { rows: [closed, chief, books, group], waiting: [] } as unknown as KinInboxView,
+      directory,
+      { orgId: "another-company", agents: new Set(["lead", "books"]), every: true },
+    );
+    expect(elsewhere.find((item) => item.chat.chatId === "notices")?.preview).toBe(
+      "Agents are working.",
+    );
+    expect(elsewhere.filter((item) => item.working)).toHaveLength(3);
   });
 
   it("names the author in a group, where more than one lead can write", () => {
@@ -513,6 +597,28 @@ describe("kinChatListFold", () => {
     const kept: ReadonlySet<KinChatId> = new Set([KinChatId.make("chief")]);
     expect(kinChatsKeptUp(kept, rows.slice(0, 1))).toBe(kept);
     expect([...kinChatsKeptUp(kept, rows)]).toEqual(["chief", "books"]);
+  });
+
+  it("offers a pin only where the chat's details have the pin switch", () => {
+    const group = row("group", said, { kind: "team_group", teamId: "sales" });
+    const pair = row("pair", said, { kind: "team_group", teamId: "people:owner:zoya" });
+    const pairChat = pair.chat as { members: ReadonlyArray<object> };
+    pairChat.members = [
+      member({ _tag: "person", personId: "owner" }),
+      member({ _tag: "person", personId: "zoya" }),
+    ];
+    const rows = list([company, chief, group, old("sales-lead"), pair, old("old")]);
+    const { fixed } = kinChatListFold(rows, { mainAgentId: "chief" as never, now: NOW });
+    expect(
+      rows.map((item) => [item.chat.chatId, kinChatListRowPinnable(item, fixed, directory.me)]),
+    ).toEqual([
+      ["company", false],
+      ["chief", false],
+      ["group", true],
+      ["sales-lead", true],
+      ["pair", false],
+      ["old", false],
+    ]);
   });
 
   it("says a pinned chat is pinned", () => {

@@ -5,6 +5,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { aboutTotal, dayIn } from "./money.ts";
 import { countedPayment, keyWithheld, ownerZone } from "./recordRows.ts";
 import { effectiveRates } from "./referenceRates.ts";
+import { DAY_MS } from "../durations.ts";
 
 export type RecordedRate = {
   readonly receivedCurrency: string;
@@ -35,7 +36,7 @@ export const recordedRate = Effect.fn("KinRecordedRate.read")(function* (
     WHERE p.org_id = ${orgId} AND ${countedPayment(sql)} AND p.withheld = 0
       AND r.register_id = 'invoices' AND p.currency = ${from}
       AND p.received_currency = ${to} AND p.rate IS NOT NULL
-      AND p.paid_on >= ${dayIn(asOf - RATE_DAYS * 86_400_000, zone)}
+      AND p.paid_on >= ${dayIn(asOf - RATE_DAYS * DAY_MS, zone)}
       AND p.paid_on <= ${dayIn(asOf, zone)}
       ${keyed ? sql`AND NOT ${keyWithheld(sql)}` : sql``}
     ORDER BY p.paid_on DESC, p.created_at DESC, p.payment_id DESC

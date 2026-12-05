@@ -1,5 +1,4 @@
 import type { KinOrgId } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -7,9 +6,9 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { dayIn } from "./money.ts";
 import { endOfDay, parseChanges } from "./recordRows.ts";
+import { iso } from "../dayText.ts";
 
 const PAGE = 1_000;
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 type Was = { readonly due: number | null; readonly date: number | null };
 type Json = Readonly<Record<string, unknown>>;
 const objectOf = (value: unknown): Json | undefined =>

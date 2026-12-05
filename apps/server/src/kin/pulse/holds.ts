@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KinAgentId,
   KinChatError,
@@ -13,10 +14,9 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import { outsideRead } from "../lead/OutsideContent.ts";
+import { shortHash } from "../shortHash.ts";
 import { ownerLevelSql } from "../people/KinAccess.ts";
 import { dayIn } from "../work/money.ts";
 import type { ToolNamer } from "../work/toolNames.ts";
@@ -128,7 +128,7 @@ export const holdsFor = (holds: ReadonlyArray<Hold>, reader: Reader) =>
 
 /** A hold as a screen or an agent reads it; `liftable` for this reader. */
 export const asideView = (hold: Hold, reader: Reader, readerId?: string): KinPulseAside => ({
-  record: { key: KinRecordKey.make(hold.recordKey), title: hold.title.slice(0, 280) },
+  record: { key: KinRecordKey.make(hold.recordKey), title: capText(hold.title, 280) },
   covers: COVERS_ALL.has(hold.register) ? "all" : "only",
   until: hold.until === null ? null : iso(hold.until),
   by:
@@ -239,10 +239,7 @@ export const wordOf = Effect.fn("KinHolds.wordOf")(function* (input: WordTurn) {
 });
 
 export const holdId = (parts: ReadonlyArray<string | number | null>) =>
-  `hold-${NodeCrypto.createHash("sha256")
-    .update(parts.map((part) => String(part ?? "")).join("\0"))
-    .digest("hex")
-    .slice(0, 24)}`;
+  `hold-${shortHash(parts.map((part) => String(part ?? "")).join("\0"), 24)}`;
 
 /**
  * Sets `recordKey` aside for the company (`forPersonId` null) or one teammate, replacing the live
@@ -354,7 +351,7 @@ export const liftHold = Effect.fn("KinHolds.lift")(function* (input: {
 
 /** A refusal to ask about a held record: the subject, the day and whose word it was. */
 export const refusalText = (hold: Hold, name: ToolNamer, zone: string) =>
-  `${asideLine(asideView(hold, { _tag: "owner" }), name, zone)}. Kin won't ask about it before then.`;
+  `${asideLine(asideView(hold, { _tag: "owner" }), name, zone)}. Avalon Flow won't ask about it before then.`;
 
 const encodeKeys = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 

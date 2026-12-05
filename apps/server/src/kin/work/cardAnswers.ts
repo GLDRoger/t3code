@@ -10,7 +10,6 @@ import {
 import { answerNumbersChange } from "../numbers/answer.ts";
 import { shellDecision } from "../shell/changes.ts";
 import * as Clock from "effect/Clock";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -23,7 +22,7 @@ import {
   type ChoiceDismissHandler,
   type ChoiceRefusedHandler,
   KinChatService,
-} from "../chat/KinChatService.ts";
+} from "../chat/KinChatServiceKey.ts";
 import { isNotChecked, KinConnections, type StaleAsk } from "../connections/ConnectionsService.ts";
 import { cardDecision } from "../memory/decisions.ts";
 import { KinMemoryChanges } from "../memory/MemoryChanges.ts";
@@ -37,6 +36,7 @@ import * as CardActions from "../widgets/cardActions.ts";
 import { isFactCard, isQuiet } from "../widgets/cardPlans.ts";
 import { KinRecords } from "./KinRecords.ts";
 import { answerUnconfirmed } from "./unconfirmedFacts.ts";
+import { iso } from "../dayText.ts";
 
 /**
  * The owner's answer on a choice card Kin asked for itself, run in the tap's transaction. Work
@@ -62,10 +62,15 @@ export const answerChoice = Effect.fn("KinCardAnswers.answer")(function* (
   ) {
     if (input.plan === undefined || input.via !== "tap")
       return yield* new KinChatError({ reason: "not_allowed", message: "Answer it on the card." });
-    return yield* CardActions.run(input, input.plan, {
+    const done = yield* CardActions.run(input, input.plan, {
       records: yield* KinRecords,
       chat: yield* KinChatService,
     });
+    // A connection's Confirm moved its proposal to sending, or stale: the send runs once it commits.
+    if (input.plan.kind === "mail_send")
+      yield* sql.afterCommit(afterTap(sendConfirmed(input, input.plan.connectionAskId), scope));
+    if (input.plan.kind === "mail_cancel") yield* sql.afterCommit(tasksReread(input.orgId));
+    return done;
   }
   // Kin's own route, suggestion, sender, leaver, quiet-run and fact cards: no decision to remember.
   if (
@@ -203,7 +208,7 @@ export const refusedChoice = Effect.fn("KinCardAnswers.refused")(function* (
         Effect.mapError((cause) =>
           isChatError(cause)
             ? cause
-            : new KinChatError({ reason: "unavailable", message: "Kin is unavailable." }),
+            : new KinChatError({ reason: "unavailable", message: "Avalon Flow is unavailable." }),
         ),
       ),
   );
@@ -363,13 +368,12 @@ const saveDecision = Effect.fn("KinCardAnswers.saveDecision")(function* (
   const decision =
     card === undefined || sections === undefined
       ? card
-      : { ...card, title: "How Kin is set up for the company", body: sections };
+      : { ...card, title: "How Avalon Flow is set up for the company", body: sections };
   if (decision !== undefined)
     yield* sql.afterCommit(afterTap(memory.value.recordDecision(input.orgId, decision), scope));
 });
 
 const isChatError = Schema.is(KinChatError);
-const at = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 /** A send card's outcome line, and the same mail on a fresh card when it came back. */
 const showOutcome = Effect.fn("KinCardAnswers.outcome")(function* (
@@ -383,7 +387,7 @@ const showOutcome = Effect.fn("KinCardAnswers.outcome")(function* (
   const chat = yield* KinChatService;
   const connections = yield* KinConnections;
   const card = { orgId, widgetId: KinWidgetId.make(widgetId) };
-  const outcome = { state, reason, at: at(yield* Clock.currentTimeMillis) };
+  const outcome = { state, reason, at: iso(yield* Clock.currentTimeMillis) };
   // A chat that turned shared since the Confirm refuses the owner-only write: the status still
   // lands, without its reason, and the mail is not drawn there again.
   const told = yield* chat.setSendOutcome({ ...card, outcome }).pipe(
@@ -416,20 +420,28 @@ const drawAgain = Effect.fn("KinCardAnswers.drawAgain")(function* (
 ) {
   if (fresh === undefined) return;
   const chat = yield* KinChatService;
-  const again = yield* (yield* KinConnections).freshAsk(orgId, fresh, now);
-  if (again === undefined) return;
-  const drawn = yield* chat.ask(again.agent, {
-    chatId: again.chatId,
-    clientMessageId: `kin-connection-ask:${again.askId}`,
-    question: again.card.question,
-    detail: again.card.detail,
-    options: [
-      { label: "Confirm", kind: "yes" },
-      { label: "Cancel", kind: "no" },
-    ],
-    send: again.card.send,
-  });
-  yield* again.bind(drawn.widgetId);
+  const connections = yield* KinConnections;
+  const sql = yield* SqlClient.SqlClient;
+  // The fresh proposal and its card commit together, or neither does.
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const again = yield* connections.freshAsk(orgId, fresh, now);
+      if (again === undefined) return;
+      if (again.open !== undefined) return yield* again.open;
+      const drawn = yield* chat.ask(again.agent, {
+        chatId: again.chatId,
+        clientMessageId: `kin-connection-ask:${again.askId}`,
+        question: again.card.question,
+        detail: again.card.detail,
+        options: [
+          { label: "Confirm", kind: "yes" },
+          { label: "Cancel", kind: "no" },
+        ],
+        send: again.card.send,
+      });
+      yield* again.bind(drawn.widgetId);
+    }),
+  );
 });
 
 /**
@@ -457,6 +469,15 @@ const sendAsked = Effect.fn("KinCardAnswers.send")(function* (
   yield* showOutcome(input.orgId, widgetId, "sending", null, undefined, input.now);
   const done = yield* connections.sendAsk(input.orgId, asked.askId);
   yield* showOutcome(input.orgId, widgetId, done.state, done.reason, done.fresh, input.now);
+});
+
+/** After a Confirm on an ask's card: what the tap left its proposal as, sent or shown failed. */
+const sendConfirmed = Effect.fn("KinCardAnswers.sendConfirmed")(function* (
+  input: Parameters<ChoiceAnswerHandler>[0],
+  connectionAskId: string,
+) {
+  const asked = yield* (yield* KinConnections).confirmed(input.orgId, connectionAskId);
+  if (asked !== undefined) yield* sendAsked(input, asked);
 });
 
 /** At start, before any new tap: sends a restart cut off end as failed, with the mail again. */

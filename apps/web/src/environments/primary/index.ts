@@ -9,8 +9,6 @@ export {
   type ServerClientSessionRecord,
   type ServerPairingLinkRecord,
   __resetServerAuthBootstrapForTests,
-  isChatOnlySession,
-  signOutThisBrowser,
 } from "./auth";
 
 export {

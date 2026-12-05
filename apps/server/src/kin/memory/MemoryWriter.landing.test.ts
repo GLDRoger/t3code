@@ -444,7 +444,7 @@ it.effect(
         assert.deepStrictEqual(
           (yield* toldOwner).map((row) => row.body),
           [
-            "Some of Lead's earlier notes weren't added to Memory:\n- people/gone.md: This note was removed from Memory, so Kin left it out.\n- people/sam.md: Memory had a different version, so Kin kept it.",
+            "Some of Lead's earlier notes weren't added to Memory:\n- people/gone.md: This note was removed from Memory, so Avalon Flow left it out.\n- people/sam.md: Memory had a different version, so Avalon Flow kept it.",
           ],
         );
       }),
@@ -536,7 +536,7 @@ it.effect("a held note whose name looks like a key is not named to the owner or 
       assert.deepStrictEqual(
         (yield* toldOwner).map((row) => row.body),
         [
-          "Some of Lead's earlier notes weren't added to Memory:\n- One note: Memory had a different version, so Kin kept it.",
+          "Some of Lead's earlier notes weren't added to Memory:\n- One note: Memory had a different version, so Avalon Flow kept it.",
         ],
       );
     }),
@@ -727,7 +727,7 @@ it.effect("a shadow note not from the owner in their own chat with the lead stay
       assert.deepStrictEqual(
         (yield* toldOwner).map((row) => row.body),
         [
-          "Some of Lead's earlier notes weren't added to Memory:\n- people/elsewhere.md: Kin couldn't confirm where it came from, so it left it out.\n- people/grouped.md: Kin couldn't confirm where it came from, so it left it out.\n- people/members.md: Kin couldn't confirm where it came from, so it left it out.\n- people/woken.md: Kin couldn't confirm where it came from, so it left it out.",
+          "Some of Lead's earlier notes weren't added to Memory:\n- people/elsewhere.md: Avalon Flow couldn't confirm where it came from, so it left it out.\n- people/grouped.md: Avalon Flow couldn't confirm where it came from, so it left it out.\n- people/members.md: Avalon Flow couldn't confirm where it came from, so it left it out.\n- people/woken.md: Avalon Flow couldn't confirm where it came from, so it left it out.",
         ],
       );
     }),
@@ -784,7 +784,7 @@ it.effect("a chat-cited shadow note lands only when its message was said before 
       assert.deepStrictEqual(
         (yield* toldOwner).map((row) => row.body),
         [
-          "Some of Lead's earlier notes weren't added to Memory:\n- people/after.md: Kin couldn't confirm where it came from, so it left it out.\n- people/missing.md: Kin couldn't confirm where it came from, so it left it out.\n- people/plain-after.md: Kin couldn't confirm where it came from, so it left it out.",
+          "Some of Lead's earlier notes weren't added to Memory:\n- people/after.md: Avalon Flow couldn't confirm where it came from, so it left it out.\n- people/missing.md: Avalon Flow couldn't confirm where it came from, so it left it out.\n- people/plain-after.md: Avalon Flow couldn't confirm where it came from, so it left it out.",
         ],
       );
     }),
@@ -910,7 +910,7 @@ it.effect("a shadow note with the id of another note on the default branch stays
       assert.deepStrictEqual(
         (yield* toldOwner).map((row) => row.body),
         [
-          "Some of Lead's earlier notes weren't added to Memory:\n- claims/onboarding.md: It clashes with another note in Memory, so Kin left it out.",
+          "Some of Lead's earlier notes weren't added to Memory:\n- claims/onboarding.md: It clashes with another note in Memory, so Avalon Flow left it out.",
         ],
       );
     }),
@@ -1169,7 +1169,7 @@ it.effect("a shadow note whose id only a held-back note would free stays behind 
       assert.deepStrictEqual(
         (yield* toldOwner).map((row) => row.body),
         [
-          "Some of Lead's earlier notes weren't added to Memory:\n- people/a.md: It clashes with another note in Memory, so Kin left it out.\n- people/c.md: It clashes with another note in Memory, so Kin left it out.",
+          "Some of Lead's earlier notes weren't added to Memory:\n- people/a.md: It clashes with another note in Memory, so Avalon Flow left it out.\n- people/c.md: It clashes with another note in Memory, so Avalon Flow left it out.",
         ],
       );
     }),
@@ -1372,7 +1372,7 @@ it.effect("a note held for a clash is still told as a clash after its source is 
       assert.deepStrictEqual(
         (yield* toldOwner).map((row) => row.body),
         [
-          "Some of Lead's earlier notes weren't added to Memory:\n- people/onboarding-copy.md: It clashes with another note in Memory, so Kin left it out.",
+          "Some of Lead's earlier notes weren't added to Memory:\n- people/onboarding-copy.md: It clashes with another note in Memory, so Avalon Flow left it out.",
         ],
       );
     }),

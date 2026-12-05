@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KinChatError,
   type KinNumberingRule,
@@ -5,7 +6,6 @@ import {
   type KinRecordState,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -33,6 +33,7 @@ import {
 } from "../work/recordRows.ts";
 import { playbookThreshold } from "../work/playbooks.ts";
 import { type ListDef, listDef, numberingOf, unknownList } from "../work/registers.ts";
+import { addDays } from "../dayText.ts";
 
 /**
  * Numbers a list issues (CGST Rule 46(b)): consecutive within a series, at most 16 characters of
@@ -156,9 +157,6 @@ const seriesToday = Effect.fn("KinNumbers.seriesToday")(function* (
   return { now, zone, day, year, series, floor };
 });
 
-const shiftDay = (day: string, days: number) =>
-  DateTime.formatIsoDate(DateTime.makeUnsafe(Date.parse(`${day}T00:00:00Z`) + days * 86_400_000));
-
 /**
  * Days an invoice issued with no due date is given to be paid: its client's terms when they
  * name days ("Net 30"), else the playbook's `payment_due_days`.
@@ -260,7 +258,7 @@ export const issue = Effect.fn("KinNumbers.issue")(function* (
           VALUES (${orgId}, ${def.id}, ${series}, 1)
           ON CONFLICT (org_id, register_id, series) DO UPDATE SET last_seq = last_seq + 1
           RETURNING last_seq AS seq`;
-      if (next === undefined) return yield* invalid("Kin couldn't issue a number.");
+      if (next === undefined) return yield* invalid("Avalon Flow couldn't issue a number.");
       const number = formatNumber(rule, year, next.seq);
       if (number.length > MAX_NUMBER_LENGTH)
         return yield* invalid(
@@ -313,7 +311,7 @@ export const issue = Effect.fn("KinNumbers.issue")(function* (
         {
           ...(dueDays === undefined
             ? {}
-            : { dueAt: endOfDay(shiftDay(issuedDay, dueDays), zone), dueAllDay: true }),
+            : { dueAt: endOfDay(addDays(issuedDay, dueDays), zone), dueAllDay: true }),
           ...(row.state === "open" && issuedOwes(def) ? { state: "waiting" as const } : {}),
           ...(row.dateAt === null && def.builtIn === null
             ? { dateAt: endOfDay(day, zone), dateAllDay: true }
@@ -440,7 +438,7 @@ export const adopt = Effect.fn("KinNumbers.adopt")(function* (
         return yield* invalid(`${row.key} already has the number ${had}.`);
       }
       if (!/^[A-Za-z0-9/-]{1,32}$/.test(number))
-        return yield* invalid(`${number.slice(0, 40)} isn't a number Kin can keep.`);
+        return yield* invalid(`${capText(number, 40)} isn't a number Avalon Flow can keep.`);
       const { series, seq } = seriesOf(
         rule,
         number,
@@ -456,7 +454,7 @@ export const adopt = Effect.fn("KinNumbers.adopt")(function* (
       const clash = yield* sql`SELECT 1 FROM kin_issued_numbers WHERE org_id = ${orgId}
         AND register_id = ${def.id}
         AND (number = ${number} OR (series = ${series} AND seq = ${seq})) LIMIT 1`;
-      if (clash.length > 0) return yield* invalid(`${number} is already issued in Kin.`);
+      if (clash.length > 0) return yield* invalid(`${number} is already issued in Avalon Flow.`);
       const by =
         writer.actor._tag === "person"
           ? { kind: "person", id: writer.actor.personId }
@@ -531,7 +529,7 @@ export const unvoidEntry = Effect.fn("KinNumbers.unvoid")(function* (
 const BY_THE_PERSON = new KinChatError({
   reason: "not_allowed",
   message:
-    "Words from a person's coding agent can't issue or void an entry: the person issues or voids it in Kin.",
+    "Words from a person's coding agent can't issue or void an entry: the person issues or voids it in Avalon Flow.",
 });
 /**
  * Issuing and voiding need a person: never a write through a coding agent's key, nor a turn that

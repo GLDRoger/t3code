@@ -1,3 +1,4 @@
+import { KIN_STREAM_METHODS } from "@t3tools/contracts";
 import {
   ORCHESTRATION_V2_WS_METHODS,
   type TerminalAttachStreamEvent,
@@ -31,13 +32,7 @@ const COUNT_WINDOWED_STREAMS: ReadonlySet<string> = new Set([
   WS_METHODS.subscribeServerConfig,
   ORCHESTRATION_V2_WS_METHODS.subscribeShell,
   ORCHESTRATION_V2_WS_METHODS.subscribeThread,
-  "kin.chat.subscribe",
-  "kin.chats.subscribe",
-  "kin.work.subscribe",
-  "kin.docs.subscribe",
-  "kin.refreshes.subscribe",
-  "kin.pulse.subscribe",
-  "kin.money.subscribe",
+  ...KIN_STREAM_METHODS,
 ]);
 
 const byteLengthOf = (value: unknown) => (typeof value === "string" ? Buffer.byteLength(value) : 0);
@@ -53,14 +48,16 @@ const queuedSize = (event: TerminalEvent | TerminalAttachStreamEvent) =>
       ? byteLengthOf(event.message)
       : event.type === "activity"
         ? byteLengthOf(event.label)
-        : "snapshot" in event
-          ? byteLengthOf(event.snapshot.threadId) +
-            byteLengthOf(event.snapshot.terminalId) +
-            byteLengthOf(event.snapshot.history) +
-            byteLengthOf(event.snapshot.cwd) +
-            byteLengthOf(event.snapshot.worktreePath) +
-            byteLengthOf(event.snapshot.label)
-          : 0);
+        : event.type === "cleared"
+          ? byteLengthOf(event.pendingControlSequence)
+          : "snapshot" in event
+            ? byteLengthOf(event.snapshot.threadId) +
+              byteLengthOf(event.snapshot.terminalId) +
+              byteLengthOf(event.snapshot.history) +
+              byteLengthOf(event.snapshot.cwd) +
+              byteLengthOf(event.snapshot.worktreePath) +
+              byteLengthOf(event.snapshot.label)
+            : 0);
 
 // Byte-windowed streams carry TerminalAttachStreamEvent, whose encoded form is the
 // event itself, so charge it like the output queue does instead of serializing twice.

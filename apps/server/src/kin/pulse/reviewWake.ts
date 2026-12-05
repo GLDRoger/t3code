@@ -1,5 +1,3 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous event-id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import {
   KinAgentId,
   KinChatId,
@@ -8,12 +6,12 @@ import {
   KinPersonId,
   type KinOrgId,
 } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { isContinuation } from "../chat/KinChatRepository.ts";
+import { shortHash } from "../shortHash.ts";
 import { amendable, someoneThere } from "../chat/ownMessages.ts";
 import { keysIn, numbersIn } from "../chat/messageLinks.ts";
 import { historyFloor } from "../chat/sharing.ts";
@@ -31,6 +29,7 @@ import {
   viewerOfPeople,
   type KinViewer,
 } from "../work/teamView.ts";
+import { iso } from "../dayText.ts";
 
 /** How long a person has had an agent's messages unread before Kin may wake it to look again. */
 export const REVIEW_UNREAD_MS = 2 * 60 * 60_000;
@@ -40,13 +39,10 @@ const TITLE_MIN = 12;
 const REVIEW_BEFORE_DAY_MS = 30 * 60_000;
 
 const decodeEvent = Schema.decodeUnknownEffect(KinEvent);
-const shortHash = (text: string) =>
-  NodeCrypto.createHash("sha256").update(text).digest("hex").slice(0, 24);
 const joined = (parts: ReadonlyArray<string>) =>
   parts.length <= 1
     ? (parts[0] ?? "")
     : `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 const decodeContinuations = Schema.decodeEffect(
   Schema.fromJsonString(Schema.Array(Schema.Struct({ id: Schema.String, body: Schema.String }))),
@@ -389,7 +385,7 @@ export const reviewWakes = Effect.fn("KinPulse.reviewWakes")(function* (ctx: {
         yield* decodeEvent({
           _tag: "pulse",
           orgId,
-          eventId: KinEventId.make(`pulse-${shortHash(`${orgId}\0${dedupeKey}`)}`),
+          eventId: KinEventId.make(`pulse-${shortHash(`${orgId}\0${dedupeKey}`, 24)}`),
           agentId,
           receivedAt: iso(at),
           dedupeKey,
@@ -420,10 +416,10 @@ export const REVIEW_WAKE_TEXT = (input: {
   readonly who: ReadonlyArray<string>;
   readonly count: number;
 }) =>
-  `Kin woke you to look again at what you said here. ${joined(input.who) || "No one"} ${input.who.length > 1 ? "haven't" : "hasn't"} answered or reacted to ${input.count === 1 ? "your message" : `your ${input.count} messages`} listed under Your messages no one has answered or reacted to yet, and since you wrote ${input.count === 1 ? "it" : "them"}, what the event data above lists as changed has moved. For each one: leave it if it still stands, take it back with message_withdraw if it no longer matters, or put the current version in its place with message_replace. Send nothing new unless something new needs them; otherwise end with kin_skip.`;
+  `Avalon Flow woke you to look again at what you said here. ${joined(input.who) || "No one"} ${input.who.length > 1 ? "haven't" : "hasn't"} answered or reacted to ${input.count === 1 ? "your message" : `your ${input.count} messages`} listed under Your messages no one has answered or reacted to yet, and since you wrote ${input.count === 1 ? "it" : "them"}, what the event data above lists as changed has moved. For each one: leave it if it still stands, take it back with message_withdraw if it no longer matters, or put the current version in its place with message_replace. Send nothing new unless something new needs them; otherwise end with kin_skip.`;
 /** The review wake found, as it started, nothing of the agent's here unread any more. */
 export const REVIEW_NOTHING_NOW =
-  "Kin woke you to look again at your unanswered messages here, but as this turn started everything you said here had been answered, reacted to or taken back.";
+  "Avalon Flow woke you to look again at your unanswered messages here, but as this turn started everything you said here had been answered, reacted to or taken back.";
 
 /**
  * A review wake's words, worked out again as its turn starts, for what that turn may read:

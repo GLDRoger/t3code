@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import { KIN_SOCIAL_PLATFORMS, type KinSocialPlatform } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
@@ -40,7 +41,7 @@ const fail = (kind: SocialProviderError["kind"], message: string) =>
 /** The service's own words for a refusal, cut short; never the request or a key. */
 const said = (body: unknown) => {
   const message = text(field(body, "error")) ?? text(field(body, "message"));
-  return message === null ? "" : ` Zernio said: "${message.slice(0, 200)}"`;
+  return message === null ? "" : ` Zernio said: "${capText(message, 200)}"`;
 };
 
 type Write = { readonly method: "POST" | "PUT" | "DELETE"; readonly json?: unknown };
@@ -78,7 +79,10 @@ const call = Effect.fn("KinZernio.call")(function* (
     .execute(request)
     .pipe(
       Effect.mapError(() =>
-        fail("unavailable", "Kin couldn't reach Zernio. Nothing is known to have changed there."),
+        fail(
+          "unavailable",
+          "Avalon Flow couldn't reach Zernio. Nothing is known to have changed there.",
+        ),
       ),
     );
   const body: unknown = yield* response.json.pipe(Effect.orElseSucceed(() => null));
@@ -96,7 +100,10 @@ const call = Effect.fn("KinZernio.call")(function* (
   if (status === 409)
     return yield* fail("conflict", `Zernio says this is already in hand.${said(body)}`);
   if (status === 429)
-    return yield* fail("rate_limit", "Zernio says Kin is asking too often. Try again in a minute.");
+    return yield* fail(
+      "rate_limit",
+      "Zernio says Avalon Flow is asking too often. Try again in a minute.",
+    );
   if (status === 400 || status === 422)
     return yield* fail(
       field(body, "type") === "platform_error" ? "platform" : "invalid",
@@ -149,7 +156,7 @@ const postOf = (post: unknown) => {
   return {
     state: stateOf(post),
     url: text(field(target, "platformPostUrl")),
-    reason: reason === null ? null : `The platform said: "${reason.slice(0, 300)}"`,
+    reason: reason === null ? null : `The platform said: "${capText(reason, 300)}"`,
   };
 };
 
@@ -299,7 +306,11 @@ export const zernio: SocialProvider = {
           HttpClientRequest.setBody(HttpBody.uint8Array(file.bytes, file.mimeType)),
         ),
       )
-      .pipe(Effect.mapError(() => fail("unavailable", "Kin couldn't upload the file to Zernio.")));
+      .pipe(
+        Effect.mapError(() =>
+          fail("unavailable", "Avalon Flow couldn't upload the file to Zernio."),
+        ),
+      );
     if (put.status < 200 || put.status >= 300)
       return yield* fail("unavailable", `Zernio's storage refused the file (HTTP ${put.status}).`);
     return { url: publicUrl };

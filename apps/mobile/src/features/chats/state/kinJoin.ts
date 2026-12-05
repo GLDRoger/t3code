@@ -5,8 +5,10 @@ import {
   type KinJoinStanding,
   type KinJoinTarget,
 } from "@t3tools/client-runtime/kin/kinJoin";
+import { sendInvitesWith } from "@t3tools/client-runtime/kin/kinInviteOnboarding";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import { fetch as expoFetch } from "expo/fetch";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import { Atom, AsyncResult } from "effect/reactivity";
@@ -17,6 +19,9 @@ import { appAtomRegistry } from "../../../state/atom-registry";
 import { environmentPresentations } from "../../../state/presentation";
 import { readEnvironmentChatOnly, whenEnvironmentSessionKnown } from "./kinChatOnly";
 import { kinClient } from "./kinClient";
+
+// Every phone join spends its link through joinKin below.
+sendInvitesWith((url, options) => expoFetch(String(url), options));
 
 /** The team just joined, until the person confirms the name it gave them there. */
 export const kinJoinedNameAtom = Atom.make<EnvironmentId | null>(null).pipe(Atom.keepAlive);
@@ -45,7 +50,10 @@ export function readKinJoinStanding(target: KinJoinTarget): KinJoinStanding {
 /** Spends the link for a teammate's session and waits until the app knows what that session is. */
 export async function joinKin(
   target: KinJoinTarget,
-): Promise<{ readonly ok: true } | { readonly ok: false; readonly problem: string }> {
+): Promise<
+  | { readonly ok: true; readonly environmentId: EnvironmentId }
+  | { readonly ok: false; readonly problem: string }
+> {
   const result = await runAtomCommand(
     appAtomRegistry,
     connectPairingUrl,
@@ -62,5 +70,5 @@ export async function joinKin(
   // The same computer may have been this phone's as someone else a moment ago: ask who we are now.
   appAtomRegistry.refresh(kinClient.orgs({ environmentId: result.value, input: {} }));
   appAtomRegistry.set(kinJoinedNameAtom, result.value);
-  return { ok: true };
+  return { ok: true, environmentId: result.value };
 }

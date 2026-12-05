@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KIN_ASK_BLOCKS_VERSION,
   KinChatError,
@@ -14,7 +15,7 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { privateTo } from "../connections/privateTurn.ts";
 import { mayReadChat, SHARED_REFUSAL, turnAsker } from "../lead/Audience.ts";
 import { KinEventQueue } from "../lead/KinEventQueue.ts";
@@ -83,7 +84,7 @@ export const inAskTurn = Effect.fn("KinAskTool.inTurn")(function* <A, E, R>(
       Effect.mapError((error) =>
         isChatError(error)
           ? error
-          : new KinChatError({ reason: "unavailable", message: "Kin is unavailable." }),
+          : new KinChatError({ reason: "unavailable", message: "Avalon Flow is unavailable." }),
       ),
       Effect.provideContext(services),
     ),
@@ -398,7 +399,9 @@ export const askQuestion = Effect.fn("KinAskTool.ask")(function* (
   const card = { question: input.question!, detail, options, actions: plans };
   const state = choiceCardState(card);
   if (new Set(state.options.map((option) => readAs(option.label))).size !== state.options.length)
-    return yield* refuseAsk("Give each button a different label after Kin names what it runs.");
+    return yield* refuseAsk(
+      "Give each button a different label after Avalon Flow names what it runs.",
+    );
   const room = detailRoom(state.options);
   if (detail.length > room) return yield* refuseAsk(detailTooLong(detail.length, room));
 
@@ -443,7 +446,7 @@ export const askQuestion = Effect.fn("KinAskTool.ask")(function* (
   const blocks: KinAskBlocks = {
     v: KIN_ASK_BLOCKS_VERSION,
     show: input.detail?.trim()
-      ? [{ type: "text", text: input.detail, fallback: input.detail.slice(0, 600) }]
+      ? [{ type: "text", text: input.detail, fallback: capText(input.detail, 600) }]
       : [],
     ask:
       input.fill?.map(({ label, value }, index) => ({

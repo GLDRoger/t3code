@@ -56,7 +56,11 @@ export function useComposerAttachmentActions(props: {
       return 0;
     }
     return inline
-      ? appendComposerDraftAttachments(key, attachments, { appendReference: true, insertion })
+      ? appendComposerDraftAttachments(key, attachments, {
+          appendReference: true,
+          skipImageReferencesWithoutText: true,
+          insertion,
+        })
       : appendComposerDraftAttachments(key, attachments);
   };
   // A picker may finish after its draft was discarded or the composer moved off it.
@@ -70,9 +74,7 @@ export function useComposerAttachmentActions(props: {
       ...(rejected
         ? [
             m(
-              msg("You can attach up to {max} attachments per message.", {
-                max: PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
-              }),
+              msg`You can attach up to ${{ max: PROVIDER_SEND_TURN_MAX_ATTACHMENTS }} attachments per message.`,
             ),
           ]
         : []),

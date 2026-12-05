@@ -27,10 +27,12 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { readSourceControlHostSettings } from "@t3tools/source-control-core/shared/definition";
 import * as GitHubClient from "@t3tools/source-control-github/shared/definition";
 
+import { capText, oneLine } from "../text.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { KinIdentity, type PersonIdentity } from "../chat/KinIdentity.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { ownerLevel } from "../people/KinAccess.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { KinGhTool } from "./ghTool.ts";
 
 /**
@@ -49,7 +51,7 @@ const ACCOUNT_TTL_MS = 60_000;
 const MAX_OUTPUT = 512 * 1024;
 /** What Kin keeps of one run's output, and whether it was cut. */
 export const cappedOutput = (out: string) =>
-  out.length > MAX_OUTPUT ? { out: out.slice(0, MAX_OUTPUT), truncated: true as const } : { out };
+  out.length > MAX_OUTPUT ? { out: capText(out, MAX_OUTPUT), truncated: true as const } : { out };
 const LOGIN_ARGS = ["auth", "login", "--hostname", HOST, "--git-protocol", "https"];
 /** `workflow` lets agents change CI files too; gh adds `repo`, `read:org` and `gist`. */
 const DEVICE_ARGS = [...LOGIN_ARGS, "--web", "--scopes", "workflow"];
@@ -58,8 +60,8 @@ type People = ReadonlyArray<PersonIdentity>;
 
 const fail = (reason: KinChatError["reason"], message: string) =>
   new KinChatError({ reason, message });
-const notFound = fail("not_found", "Kin couldn't find that connection.");
-const notOwner = fail("not_allowed", "Only the owner or a co-owner manages connections.");
+const notFound = fail("not_found", "Avalon Flow couldn't find that connection.");
+const notOwner = fail("not_allowed", REFUSAL_WORDS.manageConnections);
 const isChatError = Schema.is(KinChatError);
 
 /** The code and page in gh's sign-in output, in either way gh words it. */
@@ -72,11 +74,7 @@ export const deviceCodeOf = (output: string): { code: string; url: string } | nu
 
 /** Never repeat anything token-shaped, whatever gh printed. */
 const scrub = (text: string) =>
-  text
-    .replace(/\b(gh[opusr]_|github_pat_)[A-Za-z0-9_]+/g, "[token]")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 200);
+  capText(oneLine(text.replace(/\b(gh[opusr]_|github_pat_)[A-Za-z0-9_]+/g, "[token]")), 200);
 
 /** Why a sign-in didn't finish, in the owner's words, from what gh said. */
 export const signInFailure = (output: string): string => {
@@ -151,7 +149,9 @@ const settle = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
       (cause): cause is Exclude<E, KinChatError> => !isChatError(cause),
       (cause) =>
         Effect.logWarning("Kin's GitHub connection failed", { cause }).pipe(
-          Effect.andThen(Effect.fail(fail("unavailable", "Kin couldn't reach its GitHub login."))),
+          Effect.andThen(
+            Effect.fail(fail("unavailable", "Avalon Flow couldn't reach its GitHub login.")),
+          ),
         ),
     ),
   );
@@ -244,7 +244,7 @@ export const make = Effect.fn("KinGitHubLogin.make")(function* (
         scopes: [],
         problem: lost
           ? "GitHub no longer accepts this login: it was revoked or lost access. Reconnect to sign in again."
-          : "Kin couldn't reach GitHub to check this login just now.",
+          : "Avalon Flow couldn't reach GitHub to check this login just now.",
       } satisfies KinGitHubAccount;
     }
     const body = user.out.slice(user.out.indexOf("{"));
@@ -428,7 +428,7 @@ export const make = Effect.fn("KinGitHubLogin.make")(function* (
     );
     if (Option.isNone(shown)) {
       yield* Fiber.interrupt(fiber);
-      const reason = (yield* Ref.get(failed)) ?? "GitHub didn't give Kin a sign-in code.";
+      const reason = (yield* Ref.get(failed)) ?? "GitHub didn't give Avalon Flow a sign-in code.";
       yield* Ref.set(failed, reason);
       return yield* fail("unavailable", reason);
     }

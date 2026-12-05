@@ -22,7 +22,9 @@ const stopped = (reason: string | null): Extract<KinOrgState, { paused: true }> 
 const names: Readonly<Record<string, string>> = { rhea: "Rhea" };
 const row = (
   state: KinOrgState,
-  options: Partial<Pick<Parameters<typeof kinStopRow>[0], "canAct" | "busy" | "problem">> = {},
+  options: Partial<
+    Pick<Parameters<typeof kinStopRow>[0], "canAct" | "busy" | "problem" | "everyAgentPaused">
+  > = {},
 ) => {
   const view = kinStopRow({
     read: { _tag: "ready", value: state, stale: false },
@@ -53,6 +55,15 @@ describe("the company stop switch", () => {
     expect(row(running, { problem: "This device isn't allowed to change this." }).problem).toBe(
       "This device isn't allowed to change this.",
     );
+  });
+
+  it("says Paused, not working, while every agent is paused on its own", () => {
+    expect(row(running, { everyAgentPaused: true })).toMatchObject({
+      _tag: "running",
+      lines: ["Paused"],
+      action: { kind: "stop", label: "Stop all agents", busy: false },
+    });
+    expect(row(stopped(null), { everyAgentPaused: true }).lines[0]).toBe("All agents are stopped.");
   });
 
   it("says who stopped it, when, and why, and offers Resume", () => {

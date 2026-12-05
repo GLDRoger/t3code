@@ -1,5 +1,3 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- the synchronous digest uses bytes already read.
-import * as NodeCrypto from "node:crypto";
 import {
   EnvironmentId,
   KIN_MESSAGE_LINKS_CAP,
@@ -23,9 +21,11 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { oneLine } from "../text.ts";
 import { chips as fileChips } from "../files/visibility.ts";
+import { shortHash } from "../shortHash.ts";
 import { turnChanges } from "../lead/turnChanges.ts";
-import { accessSql, ownerLevel } from "../people/KinAccess.ts";
+import { accessSql, isOwnerLevelSql, ownerLevel } from "../people/KinAccess.ts";
 import {
   KIN_OWNER_LEVEL,
   linkRecordGrants,
@@ -181,7 +181,8 @@ export const linkAccessStamp = Effect.fn("KinMessageLinks.accessStamp")(function
   const sql = yield* SqlClient.SqlClient;
   const [row] = yield* sql<{ grants: string }>`
     WITH reader AS (
-      SELECT ${sql.literal(accessSql("p"))} AS access, sees_clients, sees_docs, sees_money
+      SELECT ${sql.literal(accessSql("p"))} AS access, ${sql.literal(isOwnerLevelSql("p"))} AS owner_level,
+        sees_clients, sees_docs, sees_money
         FROM kin_people p WHERE p.org_id = ${orgId} AND p.person_id = ${personId}
     ), openAgentChats AS (
       SELECT c.chat_id ${directAgentChats(sql, orgId, personId)}
@@ -205,7 +206,7 @@ export const linkAccessStamp = Effect.fn("KinMessageLinks.accessStamp")(function
         )
       )),
       (SELECT json_group_array(chat_id ORDER BY chat_id) FROM closedAgentChats),
-      CASE WHEN access NOT IN ('owner', 'co_owner') THEN (
+      CASE WHEN NOT owner_level THEN (
         SELECT json_group_array(json_array(kind, grant_id) ORDER BY kind, grant_id)
         FROM (
           ${linkRecordGrants(sql, orgId, personId)}
@@ -217,10 +218,7 @@ export const linkAccessStamp = Effect.fn("KinMessageLinks.accessStamp")(function
         )
       ) END
     ) AS grants FROM reader`;
-  return NodeCrypto.createHash("sha256")
-    .update(row?.grants ?? "null")
-    .digest("hex")
-    .slice(0, 16);
+  return shortHash(row?.grants ?? "null", 16);
 });
 
 /** What this viewer may open, read once for a batch of messages. */
@@ -326,9 +324,7 @@ const linkSources = Effect.fn("KinMessageLinks.sources")(function* (
     names: names.filter((one) => counts.get(one.name) === 1),
     keys: new Map(
       keyed.map((row) => {
-        const name = (typeof row.number === "string" ? row.number : row.title)
-          .replace(/\s+/g, " ")
-          .trim();
+        const name = oneLine(typeof row.number === "string" ? row.number : row.title);
         return [row.key, { ...record(row), ...(name === "" ? {} : { name }) }];
       }),
     ),
@@ -341,7 +337,6 @@ const BARE_THREAD =
 // Only a link's thread id matters here; a v1 link names no environment.
 const ANY_ENVIRONMENT = EnvironmentId.make("kin");
 const HELPER_TASK = "a helper task";
-const plainTitle = (title: string) => title.replace(/\s+/g, " ").trim();
 const bareThreadId = (token: string) =>
   token.startsWith("t3-thread:") ? (parseThreadLinkHref(token)?.threadId ?? null) : token;
 
@@ -387,8 +382,8 @@ export const nameThreads = Effect.fn("KinMessageLinks.nameThreads")(function* (
         ORDER BY t.thread_id`;
   const titles = new Map<string, string>();
   for (const row of [...agents, ...cards])
-    if (row.title !== null && plainTitle(row.title) !== "")
-      titles.set(row.threadId, plainTitle(row.title));
+    if (row.title !== null && oneLine(row.title) !== "")
+      titles.set(row.threadId, oneLine(row.title));
   const titleOf = (threadId: string) => {
     const title = titles.get(threadId);
     if (title !== undefined) return title;
@@ -469,7 +464,7 @@ export const nameKeys = Effect.fn("KinMessageLinks.nameKeys")(function* (
   // From the end, so earlier indexes stay put.
   for (const match of matches.toReversed()) {
     const row = byKey.get(match[1]!)!;
-    const name = row.number ?? row.title.replace(/\s+/g, " ").trim();
+    const name = row.number ?? oneLine(row.title);
     const from = match.index;
     const to = from + match[1]!.length;
     const before = out.slice(0, from);

@@ -18,8 +18,8 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as Persistence from "../persistence/KinPersistence.ts";
+import { makeMigratedSqliteLayer } from "../persistence/migratedSqlite.testkit.ts";
 import * as Repository from "../chat/KinChatRepository.ts";
 import * as Vcs from "../../vcs/VcsProcess.ts";
 import * as Memory from "./Memory.ts";
@@ -39,6 +39,7 @@ import {
 
 const orgId = KinOrgId.make("fixture-org");
 const agentId = KinAgentId.make("fixture-lead");
+const database = Persistence.layer.pipe(Layer.provideMerge(makeMigratedSqliteLayer()));
 const gitLayer = Vcs.layer.pipe(Layer.provide(NodeServices.layer));
 it.live.each([
   "supersede-retry",
@@ -1644,7 +1645,7 @@ it.live.each([
         );
         if (result._tag === "Success") expect(again.commit).toBe(result.success.commit);
         expect(yield* git(paths.writer, ["show", "--format=%an <%ae>", "--no-patch", branch])).toBe(
-          "Kin Memory Bot <kin-memory@localhost>",
+          "Avalon Flow Memory Bot <kin-memory@localhost>",
         );
         expect(
           (yield* git(paths.writer, ["cat-file", "-e", `${branch}:claims/new.md`]).pipe(
@@ -1656,16 +1657,7 @@ it.live.each([
         );
       }
     }).pipe(Effect.provide(layer.pipe(Layer.provide(interceptedGit))));
-  }).pipe(
-    Effect.provide(
-      Layer.mergeAll(
-        gitLayer,
-        NodeServices.layer,
-        Persistence.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
-      ),
-    ),
-    Effect.scoped,
-  ),
+  }).pipe(Effect.provide(Layer.mergeAll(gitLayer, NodeServices.layer, database)), Effect.scoped),
 );
 
 it.effect.each([
@@ -1816,7 +1808,7 @@ it.effect.each(["owner", "nightly", "lead"] as const)(
         Layer.mergeAll(
           gitLayer,
           NodeServices.layer,
-          Persistence.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+          database,
           ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_TEAM_MEMORY: "on" })),
         ),
       ),
@@ -1920,16 +1912,7 @@ it.effect(
         expect(yield* writer.restore(orgId, { itemId })).toEqual({ restored: true });
         expect((yield* memory.readItemQuietly(orgId, itemId)).head.invalid_at).toBeNull();
       }).pipe(Effect.provide(layer));
-    }).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          gitLayer,
-          NodeServices.layer,
-          Persistence.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
-        ),
-      ),
-      Effect.scoped,
-    ),
+    }).pipe(Effect.provide(Layer.mergeAll(gitLayer, NodeServices.layer, database)), Effect.scoped),
 );
 
 // Review 14: an item retired by a path that left its grant (an older build, an L0 lead's shadow
@@ -2104,7 +2087,7 @@ it.effect.each(["legacy", "shadow", "github"] as const)(
         Layer.mergeAll(
           gitLayer,
           NodeServices.layer,
-          Persistence.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+          database,
           ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_TEAM_MEMORY: "on" })),
         ),
       ),
@@ -2272,14 +2255,5 @@ it.effect(
         yield* writer.stripQuotes(orgId);
         assert.deepStrictEqual(yield* heads, done);
       }).pipe(Effect.provide(layer));
-    }).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          gitLayer,
-          NodeServices.layer,
-          Persistence.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
-        ),
-      ),
-      Effect.scoped,
-    ),
+    }).pipe(Effect.provide(Layer.mergeAll(gitLayer, NodeServices.layer, database)), Effect.scoped),
 );

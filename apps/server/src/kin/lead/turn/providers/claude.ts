@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
 
 import * as ClaudeAdapterV2 from "../../../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { ServerSettingsService } from "../../../../serverSettings.ts";
@@ -15,8 +16,11 @@ import {
 } from "../../../claudeConfinement.ts";
 import { cacheSessionsOf } from "../../../host/cacheSessions.ts";
 import { KinServer } from "../../../KinServer.ts";
-import { type KinSessionPlan, KinSessions } from "../session.ts";
+import { GITHUB_GUARD_UNAVAILABLE_MESSAGE, type KinSessionPlan, KinSessions } from "../session.ts";
 import * as SessionContext from "../sessionContext.ts";
+import { OWNER_FORK_THREAD_PREFIX } from "../../sessionAudience.ts";
+import { cachedOpeningPrompt } from "./claudeOpeningBlock.ts";
+import { shellOutsideRead, webHost } from "../shellOutsideRead.ts";
 import type { KinProvider } from "./provider.ts";
 
 const DRIVER = "claudeAgent";
@@ -195,6 +199,7 @@ const apply = (
     readonly context: SessionContext.KinSessionContext["Service"] | undefined;
     readonly logCompaction: (summaryLength: number) => Promise<void>;
     readonly leadingInstructions: string | undefined;
+    readonly forkShortCache: boolean;
   },
 ): Options => {
   // Narrow, never widen: a dream's `[]` stays `[]` whichever wrapper runs first.
@@ -286,9 +291,11 @@ const apply = (
           }),
       ENABLE_TOOL_SEARCH: loading.search,
       CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
-      ...(conversational && environment.CLAUDE_CODE_PROMPT_CACHE_TTL === undefined
-        ? { CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" }
-        : {}),
+      ...(session.forkShortCache && plan.thread.startsWith(OWNER_FORK_THREAD_PREFIX)
+        ? { CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" }
+        : conversational && environment.CLAUDE_CODE_PROMPT_CACHE_TTL === undefined
+          ? { CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" }
+          : {}),
       // Wait for Kin's tools before the first request; a different tool block misses the cache.
       ...(plan.seat === "delegated" ? {} : { MCP_CONNECTION_NONBLOCKING: "0" }),
     },
@@ -307,13 +314,6 @@ const WEB_READS: ReadonlySet<string> = new Set([
   ...capabilities.webSearch,
   ...capabilities.webFetch,
 ]);
-/** The host of a page fetch's `url`; a search has none. */
-const hostOf = (input: unknown) => {
-  const url =
-    typeof input === "object" && input !== null ? (input as { url?: unknown }).url : undefined;
-  return typeof url === "string" && URL.canParse(url) ? new URL(url).hostname : undefined;
-};
-
 /**
  * The plan's decision as a PreToolUse hook. It runs in this process before Claude Code's
  * permission modes, so its deny holds under bypassPermissions too; `block` refuses the call if the
@@ -340,13 +340,27 @@ const decisionHook = (plan: KinSessionPlan): HookCallbackMatcher => ({
         const marked = await Effect.runPromise(plan.fileRead(file));
         return marked === undefined ? {} : refused(marked);
       }
-      if (!WEB_READS.has(input.tool_name)) return {};
-      // What it reads is outside text: the turn is marked before the result reaches the model.
-      const marked = await Effect.runPromise(plan.webRead(hostOf(input.tool_input)));
+      const toolInput = input.tool_input as { command?: unknown; url?: unknown } | undefined;
+      const shellRead =
+        (input.tool_name === "Monitor" ||
+          capabilities.shell.some((tool) => tool === input.tool_name)) &&
+        typeof toolInput?.command === "string"
+          ? shellOutsideRead(toolInput.command)
+          : undefined;
+      if (shellRead === undefined && !WEB_READS.has(input.tool_name)) return {};
+      const marked = await Effect.runPromise(
+        plan.webRead(shellRead?.host ?? webHost(toolInput?.url)),
+      );
       return marked === undefined ? {} : refused(marked);
     },
   ],
 });
+
+class ClaudeGitHubGuardUnavailable extends ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError {
+  override get message() {
+    return GITHUB_GUARD_UNAVAILABLE_MESSAGE;
+  }
+}
 
 const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunner, E, R>) =>
   Layer.effect(
@@ -367,20 +381,32 @@ const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunn
       return ClaudeAdapterV2.ClaudeAgentSdkQueryRunner.of({
         ...runner,
         open: Effect.fn("KinClaude.open")(function* (input) {
+          const forkThread = input.threadId.startsWith(OWNER_FORK_THREAD_PREFIX);
+          const disposable = forkThread ? context?.disposable(input.threadId) : undefined;
           const environment = yield* HostProcess.Environment;
-          const plan = yield* sessions.plan({
-            threadId: input.threadId,
-            cwd: input.options.cwd,
-            driver: DRIVER,
-            path: (input.options.env ?? environment).PATH,
-            // Claude Code turns its ToolSearch off for a model without tool_reference blocks and
-            // then lists every tool up front, so a deferred tool stays reachable on any model.
-            toolLookup: true,
-          });
+          const plan = yield* sessions
+            .plan({
+              threadId: input.threadId,
+              cwd: input.options.cwd,
+              driver: DRIVER,
+              path: (input.options.env ?? environment).PATH,
+              // Claude Code turns its ToolSearch off for a model without tool_reference blocks and
+              // then lists every tool up front, so a deferred tool stays reachable on any model.
+              toolLookup: true,
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) => new ClaudeGitHubGuardUnavailable({ method: "open", cause }),
+              ),
+            );
+          if (forkThread && (disposable === undefined || plan?.seat !== "owner"))
+            return yield* new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
+              method: "open",
+              cause: { _tag: "KinDisposableWakeNotPrepared" },
+            });
           if (plan === undefined) return yield* runner.open(input);
           if (
             plan.seat === "owner" &&
-            !input.refresh &&
             context === undefined &&
             !reportedMissingContext &&
             Option.isSome(settings)
@@ -396,13 +422,22 @@ const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunn
           }
           const leadingInstructions =
             plan.instructions?.placement === "leadingBlock" ? plan.instructions.text : undefined;
+          const host =
+            forkThread && Option.isSome(settings)
+              ? yield* settings.value.getSettings.pipe(Effect.option)
+              : Option.none();
+          const forkSource =
+            forkThread && plan.seat === "owner" && input.options.sessionId !== undefined
+              ? context?.takeForkSource(input.threadId)
+              : undefined;
+          const chosenId = input.options.sessionId;
           const options = apply(input.options, plan, {
-            // The refresh already denies all tools; the normal policy hook could mark a wake-up.
-            hook: input.refresh ? undefined : decisionHook(plan),
+            hook: decisionHook(plan),
             auth: yield* confiner.ownerAuth(input.options.env),
             environment,
             context,
             leadingInstructions,
+            forkShortCache: Option.exists(host, (settings) => settings.kinForkShortCache),
             logCompaction: (summaryLength) =>
               runHook(
                 Effect.logDebug("kin.claude.compact_summary", {
@@ -413,8 +448,7 @@ const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunn
           });
           if (
             (plan.seat === "owner" || (plan.seat === "confined" && plan.abilities === "lookup")) &&
-            context !== undefined &&
-            !input.refresh
+            context !== undefined
           ) {
             const home = options.env?.HOME ?? (yield* HostProcess.HomeDirectory);
             const configured = options.env?.CLAUDE_CONFIG_DIR?.trim();
@@ -435,31 +469,55 @@ const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunn
                     ...(ttl === "5m" || ttl === "1h" ? { ttl } : {}),
                   },
                 };
-          const query = yield* runner.open({
-            ...input,
-            options,
-            ...(block === undefined || input.refresh || options.resume !== undefined
-              ? {}
-              : { leadingCacheBlock: block }),
-          });
+          const open = (options: Options) => {
+            const makePromptMapper = cachedOpeningPrompt(block, options.resume);
+            return runner
+              .open({
+                ...input,
+                options,
+                ...(makePromptMapper === undefined ? {} : { makePromptMapper }),
+              })
+              .pipe(Effect.map((query) => ({ query, options })));
+          };
+          // Opened again for the same turn, a copy resumes the session it made, so the turn goes as
+          // it would to the owner chat's warm session; it is never re-sent as a fresh briefing.
+          const resumeCopy = (copy: string) => {
+            const { sessionId: _sessionId, forkSession: _forkSession, ...rest } = options;
+            return open({ ...rest, resume: copy });
+          };
+          const opened = yield* chosenId !== undefined && disposable?.forked === true
+            ? forkSource === undefined || forkSource === chosenId
+              ? resumeCopy(chosenId)
+              : open({
+                  ...options,
+                  sessionId: chosenId,
+                  resume: forkSource,
+                  forkSession: true,
+                }).pipe(
+                  Effect.catchIf(
+                    (error) => Predicate.isTagged(error.cause, "ClaudeQueryStartupExitError"),
+                    () => resumeCopy(chosenId),
+                  ),
+                )
+            : open(options);
+          const { query } = opened;
           if (
             cache === undefined ||
-            input.refresh ||
-            block === undefined ||
+            (block === undefined && !forkThread) ||
             (plan.seat !== "owner" && plan.seat !== "confined") ||
             Option.isNone(settings)
           )
             return query;
-          const host = yield* settings.value.getSettings.pipe(Effect.option);
-          if (Option.isNone(host)) return query;
+          const current = forkThread ? host : yield* settings.value.getSettings.pipe(Effect.option);
+          if (Option.isNone(current)) return query;
           return yield* cache.observeQuery(
             {
-              options,
+              options: opened.options,
               block,
               threadId: plan.thread,
               seat: plan.seat,
             },
-            host.value,
+            current.value,
             query,
           );
         }),

@@ -1,8 +1,13 @@
-import { KIN_DAILY_LIMIT_STEPS, type KinBudget, type KinBudgetLimits } from "@t3tools/contracts";
+import {
+  formatKinBudgetUnits,
+  KIN_DAILY_LIMIT_STEPS,
+  type KinBudget,
+  type KinBudgetLimits,
+} from "@t3tools/contracts";
 import { kinCount } from "./kinCount.ts";
 
 // What a host that doesn't send its own usual limit means by it; choices scale both.
-const FALLBACK_USUAL = { leadUnits: 2_000_000, workerUnits: 6_000_000 };
+const FALLBACK_USUAL = { leadUnits: 5_000_000, workerUnits: 6_000_000 };
 
 export const KIN_DAILY_LIMIT = {
   title: "Daily limit",
@@ -12,7 +17,7 @@ export const KIN_DAILY_LIMIT = {
   noneAsk: {
     title: "Set no daily limit?",
     detail:
-      "With no limit, Kin never pauses agents for cost. You can see today's use here and set a limit again any time.",
+      "With no limit, Avalon Flow never pauses agents for cost. You can see today's use here and set a limit again any time.",
     confirm: "Set no limit",
   },
   custom: "Set elsewhere",
@@ -29,13 +34,6 @@ export interface KinDailyLimitChoice {
 }
 
 const NO_LIMIT = "none";
-
-const units = (n: number) =>
-  n >= 1_000_000
-    ? `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`
-    : n >= 1_000
-      ? `${Math.round(n / 1_000)}k`
-      : `${Math.round(n)}`;
 
 /** Choosing no limit is asked once first; any other choice is made at once. */
 export const kinDailyLimitAsks = (choice: KinDailyLimitChoice) => choice.value === NO_LIMIT;
@@ -59,7 +57,7 @@ export function kinDailyLimitChoices(budget: KinBudget | null): {
       const leadUnits = Math.round(usual.leadUnits * times);
       return {
         value: String(times),
-        label: `${label} (${units(leadUnits)} units a day)`,
+        label: `${label} (${formatKinBudgetUnits(leadUnits)} units a day)`,
         limits: { leadUnits, workerUnits: Math.round(usual.workerUnits * times), ...kept },
       };
     }),
@@ -69,11 +67,18 @@ export function kinDailyLimitChoices(budget: KinBudget | null): {
   const match = choices.find(
     (choice) =>
       choice.limits.leadUnits === leadUnits &&
-      (leadUnits !== null || choice.limits.workerUnits === workerUnits) &&
+      choice.limits.workerUnits === workerUnits &&
       (choice.value !== NO_LIMIT || (teammateUnits ?? null) === null),
   );
   if (match !== undefined) return { choices, current: match.value };
-  const custom = { value: "custom", label: KIN_DAILY_LIMIT.custom, limits: budget.limits };
+  const custom = {
+    value: "custom",
+    label:
+      leadUnits === null
+        ? KIN_DAILY_LIMIT.custom
+        : `${formatKinBudgetUnits(leadUnits)} units a day`,
+    limits: budget.limits,
+  };
   return { choices: [custom, ...choices], current: custom.value };
 }
 
@@ -97,7 +102,7 @@ export function kinDailyLimitWaiting(budget: KinBudget | null): ReadonlyArray<{
 
 const share = (used: number, limit: number | null) =>
   limit === null
-    ? `${units(used)} units`
+    ? `${formatKinBudgetUnits(used)} units`
     : `${Math.round((used / Math.max(limit, 1)) * 100)}% of the limit`;
 
 /** Today's spend against each limit: "agents 40% of the limit, tasks they started 1.2M units". */

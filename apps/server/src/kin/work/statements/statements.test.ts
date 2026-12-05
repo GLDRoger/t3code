@@ -6,6 +6,8 @@ import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it, vi } from "@effect/vitest";
+import { demoteBeforeSave } from "../ownerWork.testkit.ts";
+import { ownerOnly } from "../ownerWork.ts";
 import {
   AuthKinChatScope,
   AuthSessionId,
@@ -942,6 +944,17 @@ describe("bank statements", () => {
         yield* confirmAll((yield* reviewCardOf(first.statement)).card),
       );
       assert.lengthOf(yield* bankRows, 20);
+      const co = { ...people[0]!, personId: KinPersonId.make("co") };
+      yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+        VALUES (${co.personId}, ${orgId}, 'co', 'Co', ${at}, 'co_owner')`;
+      {
+        using _beforeSave = demoteBeforeSave(sql, orgId, co.personId);
+        const raced = yield* Effect.result(
+          OwnerStatements.reread([co], { orgId, statementId: first.statement }),
+        );
+        assert.strictEqual(raced._tag, "Failure");
+        if (raced._tag === "Failure") assert.strictEqual(raced.failure, ownerOnly);
+      }
       // Read again, it is still those rows: confirmed again, no row is added beside them.
       yield* OwnerStatements.reread(people, { orgId, statementId: first.statement });
       assert.strictEqual(
@@ -1131,6 +1144,124 @@ describe("bank statements", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect.each([
+    "unlock",
+    "unlock and remember",
+    "unlock unreadable",
+    "forget password",
+    "forget account",
+    "list kept passwords",
+  ] as const)("refuses a co-owner demoted before a statement can %s", (action) =>
+    Effect.gen(function* () {
+      yield* seed;
+      const unreadable = action === "unlock unreadable";
+      const locked = unreadable
+        ? inState(
+            yield* read(
+              1,
+              "unreadable.csv",
+              new TextEncoder().encode("Invented invalid statement"),
+            ),
+            "unreadable",
+          )
+        : inState(yield* read(1, "statement-layout-a-locked.pdf"), "needs_password");
+      const sql = yield* SqlClient.SqlClient;
+      const co = { ...people[0]!, personId: KinPersonId.make("co") };
+      yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+          VALUES (${co.personId}, ${orgId}, 'co', 'Co', ${at}, 'co_owner')`;
+      const ref = { orgId, statementId: locked.statement };
+      const unlock = { ...ref, password: Redacted.make(PASSWORD), remember: true };
+      if (unreadable)
+        yield* sql`UPDATE kin_bank_statements SET status = 'needs_password'
+          WHERE org_id = ${orgId} AND statement_id = ${locked.statement}`;
+      const unlocking = action === "unlock" || action === "unlock and remember" || unreadable;
+      if (!unlocking) yield* OwnerStatements.unlock(people, unlock);
+      const secrets = yield* ServerSecretStore.ServerSecretStore;
+      const storedSecrets = Effect.gen(function* () {
+        const names = yield* sql<{
+          name: string;
+        }>`SELECT secret_name AS name FROM kin_statement_passwords
+          WHERE org_id = ${orgId} ORDER BY secret_name`;
+        return yield* Effect.forEach(names, ({ name }) =>
+          secrets.get(name).pipe(Effect.map(Option.isSome)),
+        );
+      });
+      const beforeSecrets = yield* storedSecrets;
+      const passwords = yield* OwnerStatements.passwords(people, { orgId });
+      const write = {
+        unlock: OwnerStatements.unlock([co], { ...unlock, remember: false }),
+        "unlock and remember": OwnerStatements.unlock([co], unlock),
+        "unlock unreadable": OwnerStatements.unlock([co], { ...unlock, remember: false }),
+        "forget password": OwnerStatements.forgetPassword([co], ref),
+        "forget account": OwnerStatements.forgetAccount([co], {
+          orgId,
+          account: passwords.accounts[0]?.account ?? "",
+        }),
+        "list kept passwords": OwnerStatements.passwords([co], { orgId }),
+      }[action];
+      // Unlock takes a try and clears its budget before remembering or settling the result.
+      using _beforeSave = demoteBeforeSave(sql, orgId, co.personId, unlocking ? 2 : 0);
+      const outcome = yield* Effect.result<
+        unknown,
+        Effect.Error<typeof write>,
+        Effect.Services<typeof write>
+      >(write);
+      assert.strictEqual(outcome._tag, "Failure");
+      if (outcome._tag === "Failure") assert.strictEqual(outcome.failure, ownerOnly);
+      assert.deepStrictEqual(yield* OwnerStatements.passwords(people, { orgId }), passwords);
+      assert.deepStrictEqual(yield* storedSecrets, beforeSecrets);
+      const [stored] = yield* sql`SELECT status FROM kin_bank_statements
+          WHERE statement_id = ${locked.statement}`;
+      assert.strictEqual(stored?.status, unlocking ? "needs_password" : "read");
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("settles the unlock before a demotion after remembering the password can land", () =>
+    Effect.gen(function* () {
+      yield* seed;
+      const locked = inState(yield* read(1, "statement-layout-a-locked.pdf"), "needs_password");
+      const sql = yield* SqlClient.SqlClient;
+      const co = { ...people[0]!, personId: KinPersonId.make("co") };
+      yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+        VALUES (${co.personId}, ${orgId}, 'co', 'Co', ${at}, 'co_owner')`;
+      const secrets = yield* ServerSecretStore.ServerSecretStore;
+      const set = secrets.set;
+      const demote = sql`UPDATE kin_people SET access = 'member'
+        WHERE org_id = ${orgId} AND person_id = ${co.personId}`.pipe(Effect.asVoid, Effect.orDie);
+      using _afterRemember = vi
+        .spyOn(secrets, "set")
+        .mockImplementation((name, value) =>
+          name.startsWith("kin-statement-")
+            ? set(name, value).pipe(Effect.andThen(sql.afterCommit(demote)))
+            : set(name, value),
+        );
+      const outcome = yield* Effect.result(
+        OwnerStatements.unlock([co], {
+          orgId,
+          statementId: locked.statement,
+          password: Redacted.make(PASSWORD),
+          remember: true,
+        }),
+      );
+      const [statement] = yield* sql`SELECT status FROM kin_bank_statements
+        WHERE org_id = ${orgId} AND statement_id = ${locked.statement}`;
+      const [card] = yield* sql`SELECT json_extract(state_json, '$.status') AS status
+        FROM kin_widgets WHERE org_id = ${orgId} AND type = 'statement_password'`;
+      const [person] = yield* sql`SELECT access FROM kin_people WHERE person_id = ${co.personId}`;
+      const kept = yield* OwnerStatements.passwords(people, { orgId });
+      assert.deepStrictEqual(
+        {
+          unlock: outcome._tag,
+          kept: kept.accounts.length,
+          statement: statement?.status,
+          card: card?.status,
+          access: person?.access,
+        },
+        { unlock: "Success", kept: 1, statement: "read", card: "opened", access: "member" },
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect(
     "asks for a locked PDF's password on a card, and the password is stored nowhere else",
     () =>
@@ -1252,6 +1383,11 @@ describe("bank statements", () => {
           { concurrency: "unbounded" },
         );
         assert.isAtMost(statuses.filter((one) => one === "wrong").length, 4);
+        assert.deepStrictEqual(
+          yield* sql`SELECT budget_key AS "key" FROM kin_statement_password_budget
+            WHERE budget_key LIKE 'card:file:%'`,
+          [{ key: "card:file:ff8f4d693c0ef8a2748327d7a0d0b0e6:lead-chat" }],
+        );
         assert.deepStrictEqual(yield* unlock(first.statement, PASSWORD), "limit");
         // Read again, or the same file sent again in the chat, starts nothing over.
         yield* OwnerStatements.reread(people, { orgId, statementId: first.statement });
@@ -1427,10 +1563,7 @@ describe("bank statements", () => {
         const sql = yield* SqlClient.SqlClient;
         const first = inState(yield* read(1, NAME, threePageStatement().bytes), "reading");
         const before = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM kin_widgets`;
-        const done = yield* OwnerStatements.rereadStatement({
-          orgId,
-          statementId: first.statement,
-        });
+        const done = yield* OwnerStatements.rereadStatement(people[0]!, first.statement);
         assert.strictEqual(done.status, "reading");
         const tap = OwnerStatements.rereadTap(done, orgId)!;
         assert.isNull(tap.widgetId);
@@ -1529,10 +1662,7 @@ describe("bank statements", () => {
           assert.isTrue(shown.some((row) => row.matched === "transfer between own accounts"));
 
           // From the host, as `kin statement reread` does it: read again, tell the lead, queue it.
-          const done = yield* OwnerStatements.rereadStatement({
-            orgId,
-            statementId: first.statement,
-          });
+          const done = yield* OwnerStatements.rereadStatement(people[0]!, first.statement);
           assert.strictEqual(done.status, "reading");
           const tap = OwnerStatements.rereadTap(done, orgId)!;
           const told = yield* sql.withTransaction(tellLead(tap));
@@ -2573,7 +2703,7 @@ describe("bank statement safety", () => {
         });
         assert.deepStrictEqual(yield* refusal(confirm), [
           "conflict",
-          `Nothing was applied: the amount of ${second.key} changed since this card was made. Ask Kin to read the statement again.`,
+          `Nothing was applied: the amount of ${second.key} changed since this card was made. Ask Avalon Flow to read the statement again.`,
         ]);
         // Paid by someone else now, or put back as it was: the card still showed another entry.
         yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at)
@@ -2759,7 +2889,7 @@ describe("bank statement safety", () => {
           [refused.reason, refused.message],
           [
             "conflict",
-            `Nothing was applied: ${lamp.key} is now a partner's to be paid back since this card was made. Ask Kin to read the statement again.`,
+            `Nothing was applied: ${lamp.key} is now a partner's to be paid back since this card was made. Ask Avalon Flow to read the statement again.`,
           ],
         );
         yield* records.update(orgId, owner, lamp.key, { fields: { fundedBy: null } });

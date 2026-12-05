@@ -17,7 +17,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import type { AgentIdentity, PersonIdentity } from "../chat/KinIdentity.ts";
 import * as LeadAccess from "../lead/LeadAccess.ts";
 import * as Reach from "../lead/Reach.ts";
@@ -37,7 +37,10 @@ import { COUNTRY_CURRENCIES, countryCurrency } from "./countryCurrency.ts";
 import { theOwner } from "./ownerWork.ts";
 import { iso, workFailure } from "./recordRows.ts";
 
-const notFound = new KinChatError({ reason: "not_found", message: "Kin record not found." });
+const notFound = new KinChatError({
+  reason: "not_found",
+  message: "Avalon Flow record not found.",
+});
 const decodeState = Schema.decodeUnknownEffect(KinCountryCardState);
 const countryNames = new Intl.DisplayNames(["en"], { type: "region", fallback: "none" });
 const clientMessageId = (round: 1 | 2, personId: string) => `kin-country-ask:${round}:${personId}`;

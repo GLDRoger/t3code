@@ -587,10 +587,19 @@ describe("kinTasksDealFacts", () => {
     fact("client_quiet", "C-1", owner),
     fact("entry_late", "BK-1", zoya, { consequence: "Next delivery: Nov 16, passed 2 days ago." }),
     fact("entry_check", "STK-2", owner, { consequence: "On hand is 3, below Reorder point (10)." }),
+    fact("mail_gap", "arr_gap1", owner, {
+      family: "system",
+      subject: {
+        kind: "mailbox",
+        key: "accounts@corran.example",
+        title: "accounts@corran.example",
+      },
+      scope: {},
+    }),
   );
   const keys = (rows: ReturnType<typeof kinTasksDealFacts>) => rows.map((one) => one.factKey);
 
-  it("lists a person's own deal and prospect facts, and the owner's own and those that fall to him", () => {
+  it("lists a person's own deal and prospect facts, and the owner's own and those that fall to him, mailbox gaps too", () => {
     expect(
       keys(kinTasksDealFacts({ ownerLevel: false, names: asZoya, now, pulse: everything })),
     ).toEqual(["deal_no_next_step:DL-1", "deal_quiet:DL-2", "entry_late:BK-1"]);
@@ -598,6 +607,7 @@ describe("kinTasksDealFacts", () => {
       "deal_date_passed:DL-3",
       "deal_no_next_step:C-4",
       "entry_check:STK-2",
+      "mail_gap:arr_gap1",
     ]);
     // A list entry that is late or off its check is its holder's, as a late task is, and opens it.
     expect(

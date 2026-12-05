@@ -30,6 +30,84 @@ const orgId = KinOrgId.make("fixture-org");
 const agentId = KinAgentId.make("fixture-lead");
 const repo = "GLDRoger/kin-memory-fixture";
 const gitLayer = Vcs.layer.pipe(Layer.provide(NodeServices.layer));
+const gitDates = {
+  GIT_AUTHOR_DATE: "2026-11-08T00:00:00Z",
+  GIT_COMMITTER_DATE: "2026-11-08T00:00:00Z",
+};
+
+const expectedGitProcess = {
+  operation: "Memory.gitHardened",
+  command: "git",
+  cwd: "<fixture>/state/memory",
+};
+const expectedGitLimits = { maxOutputBytes: 67_108_864, timeoutMs: 120_000 };
+const expectedGitArgs = (directory: number, ...args: string[]) => [
+  "--no-replace-objects",
+  `--git-dir=<git-directory-${directory}>`,
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.attributesFile=/dev/null",
+  "-c",
+  "protocol.file.allow=user",
+  ...args,
+];
+const expectedGitEnv = [
+  ["GIT_CONFIG_NOSYSTEM", "1"],
+  ["GIT_CONFIG_GLOBAL", "/dev/null"],
+  ["GIT_TERMINAL_PROMPT", "0"],
+  ["GIT_ATTR_NOSYSTEM", "1"],
+  ["GIT_NO_REPLACE_OBJECTS", "1"],
+  ["GIT_ASKPASS", ""],
+  ["GCM_INTERACTIVE", "never"],
+];
+const expectedGitIdentity = [
+  ["GIT_AUTHOR_NAME", "Avalon Flow Memory Bot"],
+  ["GIT_AUTHOR_EMAIL", "kin-memory@localhost"],
+  ["GIT_COMMITTER_NAME", "Avalon Flow Memory Bot"],
+  ["GIT_COMMITTER_EMAIL", "kin-memory@localhost"],
+];
+const expectedIndexFile = ["GIT_INDEX_FILE", "<index-directory>/index"];
+const expectedLanderIndexEnv = [...expectedGitEnv, ...expectedGitIdentity, expectedIndexFile];
+const expectedWriterIndexEnv = [...expectedGitEnv, expectedIndexFile, ...expectedGitIdentity];
+
+function indexCommitTrace(
+  calls: ReadonlyArray<Vcs.VcsProcessInput>,
+  message: string,
+  root: string,
+  includeParentTree = false,
+) {
+  const end = calls.findIndex(
+    (input) => input.args.includes("commit-tree") && input.stdin === message,
+  );
+  const index = calls[end]?.env?.GIT_INDEX_FILE;
+  expect(index).toMatch(/\/index$/);
+  const start = calls.findIndex(
+    (input) => input.args.includes("read-tree") && input.env?.GIT_INDEX_FILE === index,
+  );
+  expect(start).toBeGreaterThanOrEqual(includeParentTree ? 1 : 0);
+  const temporary = index!.slice(0, -"/index".length);
+  const gitDirs = new Map<string, string>();
+  const normalize = (value: string) =>
+    value.replaceAll(root, "<fixture>").replaceAll(temporary, "<index-directory>");
+  return calls
+    .slice(start - Number(includeParentTree), end + 1)
+    .map(({ onStdoutChunk: _onStdoutChunk, ...input }) => ({
+      ...input,
+      cwd: normalize(input.cwd),
+      args: input.args.map((arg) => {
+        if (!arg.startsWith("--git-dir=")) return normalize(arg);
+        if (!gitDirs.has(arg)) gitDirs.set(arg, `--git-dir=<git-directory-${gitDirs.size}>`);
+        return gitDirs.get(arg);
+      }),
+      env: Object.entries(input.env ?? {}).map(([key, value]) => [
+        key,
+        value === undefined ? { unset: true } : normalize(value),
+      ]),
+    }));
+}
 
 interface RecordedRequest {
   readonly method: string;
@@ -142,9 +220,17 @@ it.effect.each(scenarios)("memory writes through PRs: %s", (scenario) =>
     const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
     const source = `${root}/seed`;
     const remote = `${root}/remote.git`;
+    const recordIndex = scenario === "guard-rails-upgrade" || scenario === "review-leftovers";
+    const indexCalls: Vcs.VcsProcessInput[] = [];
     const git = (cwd: string, args: ReadonlyArray<string>) =>
       vcs
-        .run({ operation: "test.memoryPullRequests", command: "git", cwd, args })
+        .run({
+          operation: "test.memoryPullRequests",
+          command: "git",
+          cwd,
+          args,
+          ...(recordIndex && args.includes("commit") ? { env: gitDates } : {}),
+        })
         .pipe(Effect.map((result) => result.stdout.trim()));
     const bare = (...args: ReadonlyArray<string>) => git(root, [`--git-dir=${remote}`, ...args]);
     const identity = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"];
@@ -271,7 +357,12 @@ it.effect.each(scenarios)("memory writes through PRs: %s", (scenario) =>
             yield* Deferred.await(attemptReleased);
             return yield* Effect.die("fixture: the disk is full");
           }
-          return yield* vcs.run(input);
+          if (recordIndex && input.operation === "Memory.gitHardened") indexCalls.push(input);
+          return yield* vcs.run(
+            recordIndex && input.args.includes("commit-tree")
+              ? { ...input, env: { ...input.env, ...gitDates } }
+              : input,
+          );
         }),
       }),
     );
@@ -803,11 +894,361 @@ it.effect.each(scenarios)("memory writes through PRs: %s", (scenario) =>
           yield* bare("show", `${upgrade.branch}:.github/workflows/memory-check.yml`),
         ).toContain(`T3CODE_REF: "${buildCommit}"`);
         expect(toldOwner()).toEqual([
-          `Approve one change to the memory repo's rules on GitHub: https://github.com/${repo}/pull/${number}. It lets Kin save every kind of memory there on its own; until then some of it stays on this server only. Kin merges it itself once you approve.`,
+          `Approve one change to the memory repo's rules on GitHub: https://github.com/${repo}/pull/${number}. It lets Avalon Flow save every kind of memory there on its own; until then some of it stays on this server only. Avalon Flow merges it itself once you approve.`,
+        ]);
+        expect(
+          indexCommitTrace(
+            indexCalls,
+            "kin: bring the memory repo's guard rails up to date\n",
+            root,
+            true,
+          ),
+        ).toStrictEqual([
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(0, "cat-file", "--batch"),
+            env: expectedGitEnv,
+            stdin: "4f8500408892dac974f6c47c89dc1d31206a4892\n",
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(1, "read-tree", "b416521a288c247dfc073ea9034f945ce6b1db9e"),
+            env: expectedLanderIndexEnv,
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(2, "hash-object", "-w", "--no-filters", "--stdin"),
+            env: expectedLanderIndexEnv,
+            stdin: `# Install as .github/CODEOWNERS in the memory repo and replace @OWNER with the owner's GitHub login.
+# Deny by default: the owner reviews every path, including rules.md, .github/ and a root CLAUDE.md,
+# AGENTS.md, .claude/, .mcp.json or .codex/ that the lead's read checkout would load. The last
+# matching line wins, so the owner-less lines below free only what Kin writes alone: every memory
+# item folder, the journal and the index. memory-check's lint enforces this shape.
+* @octo-owner
+/objectives/
+/commitments/
+/deferrals/
+/decisions/
+/people/
+/claims/
+/relationships/
+/journal/
+/INDEX.md
+`,
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(
+              3,
+              "update-index",
+              "--add",
+              "--cacheinfo",
+              "100644,c7b09fed849a121d76f89a1a11add9ac83b6a415,.github/CODEOWNERS",
+            ),
+            env: expectedLanderIndexEnv,
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(4, "hash-object", "-w", "--no-filters", "--stdin"),
+            env: expectedLanderIndexEnv,
+            stdin: `# Install as .github/workflows/memory-check.yml in the memory repo; see README.md beside this file.
+# Kin guard rails 2: Kin proposes this file again whenever its version or shape changes.
+# Memory files are only ever read as data. The lint code and gitleaks config come from a pinned
+# Questili/avalon-flow commit, so a pull request cannot change what checks it.
+name: memory-check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: memory-check-\${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  memory-check:
+    name: memory-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      # A Questili/avalon-flow commit on main that contains ops/kin/memory-repo. Kin's upgrade PR sets
+      # it to the commit its server runs; by hand, bump it deliberately.
+      T3CODE_REF: "2222222222222222222222222222222222222222"
+      GITLEAKS_VERSION: "8.30.1"
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+    steps:
+      - name: Check pins
+        run: |
+          [[ "$T3CODE_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "T3CODE_REF must be a full commit SHA"; exit 1; }
+
+      - name: Checkout memory
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: memory
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Plain git, not actions/checkout: its cleanup walks t3code's .repos gitlinks, which have no
+      # .gitmodules entry, and fails. Public repo, pinned SHA, no credentials.
+      - name: Checkout t3code
+        run: |
+          set -euo pipefail
+          git init -q t3code
+          git -C t3code sparse-checkout set --no-cone '/*' '!/.repos/'
+          git -C t3code fetch -q --depth 1 https://github.com/Questili/avalon-flow "$T3CODE_REF"
+          git -C t3code checkout -q FETCH_HEAD
+          [[ "$(git -C t3code rev-parse HEAD)" == "$T3CODE_REF" ]]
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
+        with:
+          working-directory: t3code
+          version-file: pnpm-workspace.yaml
+          node-version-file: package.json
+          cache: false
+          run-install: false
+
+      - name: Install lint dependencies
+        working-directory: t3code
+        run: vp install --frozen-lockfile --ignore-scripts --filter=t3...
+
+      - name: Schema lint
+        run: node t3code/apps/server/src/kin/memory/lintCli.ts memory
+
+      - name: Gitleaks
+        env:
+          BASE: \${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: \${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          # gitleaks honours a .gitleaksignore in the scanned tree whatever --gitleaks-ignore-path says.
+          if [[ -n "$(find memory -name .gitleaksignore -not -path 'memory/.git/*')" ]]; then
+            echo ".gitleaksignore is not allowed in the memory repo"; exit 1
+          fi
+          bin="$RUNNER_TEMP/gitleaks"
+          mkdir -p "$bin"
+          archive="gitleaks_\${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL --retry 3 -o "$bin/$archive" \\
+            "https://github.com/gitleaks/gitleaks/releases/download/v\${GITLEAKS_VERSION}/\${archive}"
+          echo "\${GITLEAKS_SHA256}  $bin/$archive" | sha256sum --check --strict
+          tar -xzf "$bin/$archive" -C "$bin" gitleaks
+          : > "$bin/no-ignores"
+          flags=(--config t3code/ops/kin/memory-repo/gitleaks.toml --gitleaks-ignore-path "$bin/no-ignores"
+            --ignore-gitleaks-allow --redact --no-banner --exit-code 1)
+          "$bin/gitleaks" dir "\${flags[@]}" memory
+          # New commits only; a missing or zero base (first push, rewritten history) scans everything.
+          # -m diffs merges against each parent, so a token only a merge resolution held is seen too.
+          if [[ "$BASE" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0+$ ]] && git -C memory cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            "$bin/gitleaks" git "\${flags[@]}" --log-opts="-m $BASE..$HEAD" memory
+          else
+            "$bin/gitleaks" git "\${flags[@]}" --log-opts="-m --all" memory
+          fi
+`,
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(
+              5,
+              "update-index",
+              "--add",
+              "--cacheinfo",
+              "100644,f7786495190efcbce80f60f7507af38f46791459,.github/workflows/memory-check.yml",
+            ),
+            env: expectedLanderIndexEnv,
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(6, "write-tree"),
+            env: expectedLanderIndexEnv,
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(7, "cat-file", "--batch"),
+            env: expectedGitEnv,
+            stdin: "0d1d422e6d86d5ba2683acf36ac4dd701c80037d\n",
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(8, "cat-file", "--batch"),
+            env: expectedGitEnv,
+            stdin: "10817235370d0e395f1e08552f6b8032ce4b2e21\n",
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(9, "cat-file", "--batch"),
+            env: expectedGitEnv,
+            stdin: "f1d567a34e1b1f7766ef470400a72cc7837bec52\n",
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(
+              10,
+              "commit-tree",
+              "0d1d422e6d86d5ba2683acf36ac4dd701c80037d",
+              "-p",
+              "b416521a288c247dfc073ea9034f945ce6b1db9e",
+            ),
+            env: expectedLanderIndexEnv,
+            stdin: "kin: bring the memory repo's guard rails up to date\n",
+            ...expectedGitLimits,
+          },
         ]);
         const head = yield* branchHead(upgrade.branch);
         // GitHub's old rules refuse a decision; Kin holds it and asks the owner nothing more.
         yield* writer.recordDecision(orgId, decision("decision-0001"));
+        expect(indexCommitTrace(indexCalls, "kin: decision decision-0001\n", root)).toStrictEqual([
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(0, "read-tree", "--empty"),
+            env: expectedWriterIndexEnv,
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(1, "hash-object", "-w", "--no-filters", "<index-directory>/blob"),
+            env: expectedWriterIndexEnv,
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(
+              2,
+              "update-index",
+              "--add",
+              "--cacheinfo",
+              "100644,1481356ddff3faa324d97056cedbbb67db8e64e3,INDEX.md",
+            ),
+            env: expectedWriterIndexEnv,
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(3, "hash-object", "-w", "--no-filters", "<index-directory>/blob"),
+            env: expectedWriterIndexEnv,
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(
+              4,
+              "update-index",
+              "--add",
+              "--cacheinfo",
+              "100644,4f7688873ad42696f61964be20d45201c538ea0a,rules.md",
+            ),
+            env: expectedWriterIndexEnv,
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(5, "hash-object", "-w", "--no-filters", "<index-directory>/blob"),
+            env: expectedWriterIndexEnv,
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(
+              6,
+              "update-index",
+              "--add",
+              "--cacheinfo",
+              "100644,0d1df53184e0e9efdccf47bda6f02ef5e5b4d004,.github/CODEOWNERS",
+            ),
+            env: expectedWriterIndexEnv,
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(7, "hash-object", "-w", "--no-filters", "<index-directory>/blob"),
+            env: expectedWriterIndexEnv,
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(
+              8,
+              "update-index",
+              "--add",
+              "--cacheinfo",
+              "100644,d649f92a706e8893f7a4ea1464da5be667ca791a,.github/workflows/memory-check.yml",
+            ),
+            env: expectedWriterIndexEnv,
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(9, "hash-object", "-w", "--no-filters", "<index-directory>/blob"),
+            env: expectedWriterIndexEnv,
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(
+              10,
+              "update-index",
+              "--add",
+              "--cacheinfo",
+              "100644,c0108038915c91baa999a099bac79e8af6a04284,decisions/decision-0001.md",
+            ),
+            env: expectedWriterIndexEnv,
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(11, "write-tree"),
+            env: expectedWriterIndexEnv,
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(12, "cat-file", "--batch"),
+            env: expectedGitEnv,
+            stdin: "47337391f81f8aaeaa461cc64590f0df5a810793\n",
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(13, "cat-file", "--batch"),
+            env: expectedGitEnv,
+            stdin:
+              "cf6c3669410f2ff24eecc1296ab92fb3c4d76e3a\n266b64821437ff0bf7bd416c2d10cbeeb62def81\n",
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(14, "cat-file", "--batch"),
+            env: expectedGitEnv,
+            stdin: "4f8500408892dac974f6c47c89dc1d31206a4892\n",
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(
+              15,
+              "commit-tree",
+              "47337391f81f8aaeaa461cc64590f0df5a810793",
+              "-p",
+              "b416521a288c247dfc073ea9034f945ce6b1db9e",
+            ),
+            env: expectedWriterIndexEnv,
+            stdin: "kin: decision decision-0001\n",
+            ...expectedGitLimits,
+          },
+        ]);
         expect(yield* landing).toMatchObject({
           _tag: "stuck",
           reason: expect.stringContaining("Waiting on code owner review"),
@@ -852,7 +1293,7 @@ it.effect.each(scenarios)("memory writes through PRs: %s", (scenario) =>
                   command: "git",
                   cwd,
                   args: [...identity, ...args],
-                  env: { GIT_INDEX_FILE: index },
+                  env: { GIT_INDEX_FILE: index, ...gitDates },
                   ...(stdin === undefined ? {} : { stdin }),
                 })
                 .pipe(Effect.map((result) => result.stdout.trim()));
@@ -1247,11 +1688,12 @@ it.effect.each(scenarios)("memory writes through PRs: %s", (scenario) =>
               "run-wrong-pr": foreign,
               "run-wrong-base": foreign,
               truncated: "GitHub listed more check runs than one page holds",
-              "second-pr": "another PR was opened from Kin's branch",
-              "pulls-truncated": "GitHub listed more PRs from Kin's branch than one page holds",
+              "second-pr": "another PR was opened from Avalon Flow's branch",
+              "pulls-truncated":
+                "GitHub listed more PRs from Avalon Flow's branch than one page holds",
               "base-changed": "the PR's base branch was changed",
               "events-truncated": "GitHub listed more PR events than one page holds",
-              "moved-head": "head is not the commit Kin pushed",
+              "moved-head": "head is not the commit Avalon Flow pushed",
               "check-failed": "memory-check failed",
               "check-pending": "did not finish in time",
               "merge-rejected":
@@ -1329,7 +1771,9 @@ it.effect.each(scenarios)("memory writes through PRs: %s", (scenario) =>
         expect.objectContaining({
           method: "POST",
           path: `/repos/${repo}/issues/${orphan}/comments`,
-          body: { body: "Kin closed this memory PR: no Kin memory write is waiting on it." },
+          body: {
+            body: "Avalon Flow closed this memory PR: no memory write is waiting on it.",
+          },
         }),
       );
     }).pipe(Effect.provide(writerLayer));
@@ -1415,6 +1859,58 @@ it.effect.each(scenarios)("memory writes through PRs: %s", (scenario) =>
         const memory = yield* Memory.Memory;
         expect(yield* landing).toMatchObject({ _tag: "merged" });
         yield* settled;
+        expect(
+          indexCommitTrace(indexCalls, "kin: keep memory changes that waited for review\n", root),
+        ).toStrictEqual([
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(0, "read-tree", "8038346ae23f67dc075d334bbeb856629b5a1dbb"),
+            env: expectedLanderIndexEnv,
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(1, "update-index", "--index-info"),
+            env: expectedLanderIndexEnv,
+            stdin:
+              "100644 7454fdc446b60baaab8ab3105c405e47c1aadaca\tdecisions/dec-left.md\n100644 6f97d114784e562560482dc07599310b015a37bb\tpeople/person-left.md\n",
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(2, "write-tree"),
+            env: expectedLanderIndexEnv,
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(3, "cat-file", "--batch"),
+            env: expectedGitEnv,
+            stdin: "00573311a986abe06f97a9be956e913211176fcc\n",
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(4, "cat-file", "--batch"),
+            env: expectedGitEnv,
+            stdin:
+              "9b1c2dc0a961bb0fff59a9c84c5dade428065a17\n58722342fbf4f7d6945ab23aceacb8efe2480105\n",
+            ...expectedGitLimits,
+          },
+          {
+            ...expectedGitProcess,
+            args: expectedGitArgs(
+              5,
+              "commit-tree",
+              "00573311a986abe06f97a9be956e913211176fcc",
+              "-p",
+              "8038346ae23f67dc075d334bbeb856629b5a1dbb",
+            ),
+            env: expectedLanderIndexEnv,
+            stdin: "kin: keep memory changes that waited for review\n",
+            ...expectedGitLimits,
+          },
+        ]);
         const writer = `${root}/state/memory`;
         expect(yield* git(writer, ["for-each-ref", "refs/kin/review/"])).toBe("");
         for (const id of ["dec-left", "person-left"])
@@ -1437,20 +1933,20 @@ it.effect.each(scenarios)("memory writes through PRs: %s", (scenario) =>
           {
             path: `/repos/${repo}/issues/1/comments`,
             body: {
-              body: "Kin closed this memory PR: Kin saves memory without review now, so it kept these changes on its server; its next memory PR brings them to main.",
+              body: "Avalon Flow closed this memory PR: it saves memory without review now, so it kept these changes on its server; its next memory PR brings them to main.",
             },
           },
           ...[2, 3].map((number) => ({
             path: `/repos/${repo}/issues/${number}/comments`,
             body: {
-              body: "Kin closed this memory PR: Kin saves memory without review now, and its server doesn't have this PR's commit, so nothing from it was kept.",
+              body: "Avalon Flow closed this memory PR: it saves memory without review now, and its server doesn't have this PR's commit, so nothing from it was kept.",
             },
           })),
         ]);
         expect(notices.flatMap((notice) => notice.owner ?? []).toSorted()).toEqual(
           [2, 3].map(
             (number) =>
-              `Kin closed an old memory review, https://github.com/${repo}/pull/${number}, without keeping its changes: this server no longer has them.`,
+              `Avalon Flow closed an old memory review, https://github.com/${repo}/pull/${number}, without keeping its changes: this server no longer has them.`,
           ),
         );
       }).pipe(Effect.provide(writerLayer));

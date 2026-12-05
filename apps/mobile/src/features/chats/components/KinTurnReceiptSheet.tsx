@@ -17,10 +17,10 @@ import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import { ListSection } from "../../../components/ui/ListSection";
 import { RowPressable } from "../../../components/ui/RowPressable";
-import { Sheet } from "../../../components/ui/Sheet";
 import { useAtomCommand } from "../../../state/use-atom-command";
 import { kinClient } from "../state/kinClient";
 import { useKinOpenTarget } from "./KinMessagePage";
+import { KinPlainSheet } from "./KinPlainSheet";
 
 /** The changes one agent reply's turn made, each opening its entry, with Undo where Kin can. */
 export function KinTurnReceiptSheet(props: {
@@ -55,7 +55,7 @@ export function KinTurnReceiptSheet(props: {
       });
   };
   return (
-    <Sheet variant="plain" title={KIN_TURN_RECEIPT_LABEL} onClose={onClose}>
+    <KinPlainSheet title={KIN_TURN_RECEIPT_LABEL} onClose={onClose}>
       <View className="gap-4 px-4 pt-7 pb-10">
         <ListSection title={KIN_TURN_RECEIPT_LABEL}>
           {rows.map((row, index) => {
@@ -127,6 +127,6 @@ export function KinTurnReceiptSheet(props: {
           )}
         </ListSection>
       </View>
-    </Sheet>
+    </KinPlainSheet>
   );
 }

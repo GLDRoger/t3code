@@ -24,7 +24,7 @@ import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import * as Memory from "../memory/Memory.ts";
 import * as MemoryWriter from "../memory/MemoryWriter.ts";
 import { memoryDateMillis, openBy } from "../memory/frontMatter.ts";
-import * as Chat from "../chat/KinChatService.ts";
+import * as Chat from "../chat/KinChatServiceKey.ts";
 import * as Repository from "../chat/KinChatRepository.ts";
 import * as Hub from "../chat/KinChatHub.ts";
 import { CHIEF_OF_STAFF_DOMAIN, liveLead } from "../lead/orgLeads.ts";

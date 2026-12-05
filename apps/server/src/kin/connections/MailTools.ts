@@ -1,10 +1,11 @@
+import { capText, cutText } from "../text.ts";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Mime from "effect/http/Mime";
 import {
   classifyComposerAttachmentFile,
   unsupportedImageAttachmentMessage,
-} from "@t3tools/shared/image";
+} from "@t3tools/shared/attachmentKind";
 import { KIN_SIGN_IN_CLIENTS, PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts";
 import { McpSchema } from "effect/ai";
 import * as DateTime from "effect/DateTime";
@@ -34,6 +35,7 @@ import { looksLikeSignInMail, senderVerdictForAddress, WITHHELD } from "./MailTe
 import type { ListedTool } from "./Pinning.ts";
 import { type MailFile } from "./MailProvider.ts";
 import { DAY_MS } from "../durations.ts";
+import { iso } from "../dayText.ts";
 
 /** Kin's mail tools, arguments, errors, cutting and limits: the same for every mail vendor. */
 
@@ -58,7 +60,7 @@ export const vendorAnswer = Effect.fn("KinMail.answer")(function* (
   if (response.status === 429)
     return yield* failure(
       "unreachable",
-      `${name} says Kin is asking too often (429); ${tryAgain(response.headers["retry-after"])}.`,
+      `${name} says Avalon Flow is asking too often (429); ${tryAgain(response.headers["retry-after"])}.`,
     );
   if (response.status === 202 || response.status === 204) return undefined;
   if (response.status !== 200 && response.status !== 201)
@@ -79,15 +81,17 @@ export const vendorAnswer = Effect.fn("KinMail.answer")(function* (
       },
     );
     return yield* decodeJson(Buffer.concat(chunks.chunks, chunks.bytes).toString("utf8")).pipe(
-      Effect.mapError(() => failure("protocol", `${name} sent an answer Kin couldn't read.`)),
+      Effect.mapError(() =>
+        failure("protocol", `${name} sent an answer Avalon Flow couldn't read.`),
+      ),
     );
   }
   return (yield* response.json.pipe(
-    Effect.mapError(() => failure("protocol", `${name} sent an answer Kin couldn't read.`)),
+    Effect.mapError(() => failure("protocol", `${name} sent an answer Avalon Flow couldn't read.`)),
   )) as unknown;
 });
 export const unreached = (vendor: Pick<MailVendor, "name">) =>
-  failure("unreachable", `Kin couldn't reach ${vendor.name}.`);
+  failure("unreachable", `Avalon Flow couldn't reach ${vendor.name}.`);
 /** Whether a call failed because the vendor answered this status. */
 export const answeredWith = (error: KinGatewayError, status: number) =>
   error.message.includes(`(${status})`) || error.message.includes(`(HTTP ${status})`);
@@ -139,12 +143,12 @@ export const attachmentBytes = Effect.fn("KinMail.attachmentBytes")(function* (
     encoded.length % 4 === 1 ||
     !(encoding === "base64" ? /^[A-Za-z0-9+/]*={0,2}$/ : /^[A-Za-z0-9_-]*={0,2}$/).test(encoded)
   )
-    return yield* failure("protocol", "Kin couldn't read that mail attachment.");
+    return yield* failure("protocol", "Avalon Flow couldn't read that mail attachment.");
   const size = Math.floor((encoded.replace(/=+$/, "").length * 3) / 4);
   const problem = checkMailFile({ ...file, bytes: size });
   if (problem !== undefined) return yield* problem;
   if (file.bytes !== null && size !== file.bytes)
-    return yield* failure("protocol", "Kin couldn't read that mail attachment.");
+    return yield* failure("protocol", "Avalon Flow couldn't read that mail attachment.");
   return Buffer.from(encoded, encoding);
 });
 export const mailDate = (date: string | null, fallback: number | null = null) => {
@@ -197,7 +201,6 @@ const MAX_RECIPIENTS = 10;
 const MESSAGE_CHARS = 12_000;
 const PREVIEW_CHARS = 300;
 const LINE_BREAK = /[\r\n]/;
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 const read = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const write = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
@@ -219,7 +222,7 @@ const attachments = {
   items: { type: "string" },
   maxItems: 5,
   description:
-    "Kin's own files to attach, by key: an invoice, quote, receipt or credit note entry (its latest PDF) or a doc key.",
+    "Avalon Flow's own files to attach, by key: an invoice, quote, receipt or credit note entry (its latest PDF) or a doc key.",
 };
 const listed = (
   annotations: typeof read,
@@ -236,7 +239,7 @@ const attachmentTools = listed(write, [
     name: MAIL_TOOL.saveAttachment,
     title: "Save a mail attachment to Docs",
     description:
-      "Copy one attachment from this mailbox into Docs, only when someone asks to save or keep the file. Kin never reads the file's text, so saving won't show what it says. Use messageId and attachmentId from mail_read_thread on this mailbox; returns the Doc's key and title, also when it was already saved.",
+      "Copy one attachment from this mailbox into Docs, only when someone asks to save or keep the file. Avalon Flow never reads the file's text, so saving won't show what it says. Use messageId and attachmentId from mail_read_thread on this mailbox; returns the Doc's key and title, also when it was already saved.",
     inputSchema: {
       type: "object",
       properties: { messageId: { type: "string" }, attachmentId: { type: "string" } },
@@ -377,7 +380,7 @@ const sendTools = (vendor: MailVendor) => {
     {
       name: MAIL_TOOL.deleteEvent,
       title: "Delete a calendar event",
-      description: `Propose deleting one event from this account's ${words.calendar}. Nothing is deleted until the calendar's owner taps Confirm on a card showing it. For a repeating event, give the id of one occurrence; Kin can't delete a whole series.`,
+      description: `Propose deleting one event from this account's ${words.calendar}. Nothing is deleted until the calendar's owner taps Confirm on a card showing it. For a repeating event, give the id of one occurrence; Avalon Flow can't delete a whole series.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -409,9 +412,10 @@ const receivedBy = (mailbox: Mailbox, message: MailMessage) =>
 const shownText = (subject: string, text: string) =>
   looksLikeSignInMail(subject, text)
     ? WITHHELD
-    : text.length > MESSAGE_CHARS
-      ? `${text.slice(0, MESSAGE_CHARS)}\n[cut: ${text.length - MESSAGE_CHARS} more characters]`
-      : text;
+    : cutText(text, MESSAGE_CHARS, {
+        boundary: "codeUnit",
+        mark: (omitted) => `\n[cut: ${omitted} more characters]`,
+      });
 
 /** A thread in one line: its first subject, its latest sender and preview. */
 const threadSummary = (mailbox: Mailbox) => (messages: ReadonlyArray<MailMessage>) => {
@@ -430,7 +434,7 @@ const threadSummary = (mailbox: Mailbox) => (messages: ReadonlyArray<MailMessage
     unread: messages.some((message) => message.unread),
     preview: looksLikeSignInMail(first.subject, last.preview)
       ? WITHHELD
-      : last.preview.slice(0, PREVIEW_CHARS),
+      : capText(last.preview, PREVIEW_CHARS),
   };
 };
 
@@ -573,7 +577,7 @@ const replyTarget = Effect.fn("KinMail.replyTarget")(function* (
     ? last.to
     : [last.replyTo[0] ?? last.fromAddress].flatMap((one) => one ?? []);
   if (to.length === 0)
-    return yield* failure("protocol", "Kin couldn't tell who to reply to in that thread.");
+    return yield* failure("protocol", "Avalon Flow couldn't tell who to reply to in that thread.");
   const subject = messages[0]!.subject.replace(LINE_BREAK, " ").trim();
   const references = [last.references, last.messageId].filter((one) => one !== null);
   const who = (last.from ?? "").replace(/[\r\n]+/g, " ").trim();
@@ -587,8 +591,8 @@ const replyTarget = Effect.fn("KinMail.replyTarget")(function* (
     // A follow-up to the account's own message goes from the address that sent it.
     receivedAt: mine(last) ? last.fromAddress : receivedBy(mailbox, last),
     thread: {
-      subject: subject.slice(0, 400),
-      replyingTo: who.slice(0, 400),
+      subject: capText(subject, 400),
+      replyingTo: capText(who, 400),
       date: last.date === null ? null : last.date.slice(0, 100),
       lines: withheld ? "" : firstLines(body),
     },

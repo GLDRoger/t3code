@@ -18,8 +18,8 @@ import { logoFile } from "../gendocs/brand.ts";
 import { KinServer } from "../KinServer.ts";
 import { readProfile } from "../work/companyProfile.ts";
 import { commentFileReadable } from "../work/recordComments.ts";
-import { KIN_ATTACHMENT_ID_PREFIX } from "./KinAttachmentStore.ts";
-import { KinChatService } from "./KinChatService.ts";
+import { KIN_ATTACHMENT_ID_PREFIX } from "./attachmentIds.ts";
+import { KinChatService } from "./KinChatServiceKey.ts";
 import { KinIdentity } from "./KinIdentity.ts";
 import { KinVisualHosts } from "./KinVisualHosts.ts";
 

@@ -2,21 +2,15 @@ import type { KinSinceLookedView } from "@t3tools/client-runtime/kin/kinSinceLoo
 import { HistoryIcon } from "lucide-react";
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 
+import { getDocumentActivity, subscribeDocumentActivity } from "../lib/documentActivity";
 import { observeResize } from "../lib/observeResize";
 import { cn } from "../lib/utils";
 
-const subscribeVisibility = (onChange: () => void) => {
-  if (typeof document === "undefined") return () => {};
-  document.addEventListener("visibilitychange", onChange);
-  return () => document.removeEventListener("visibilitychange", onChange);
-};
-
-const readVisibility = () =>
-  typeof document === "undefined" ? true : document.visibilityState === "visible";
+const readVisibility = () => getDocumentActivity().visible;
 
 /** True while this tab is visible to the person, never during a hidden background refresh. */
 export function useKinPageVisible(): boolean {
-  return useSyncExternalStore(subscribeVisibility, readVisibility, () => true);
+  return useSyncExternalStore(subscribeDocumentActivity, readVisibility, () => true);
 }
 
 /**

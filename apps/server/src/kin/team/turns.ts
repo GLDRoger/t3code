@@ -4,10 +4,12 @@
  * `verification/kin/discussion` model-checks the same rules.
  */
 
+import { DAY_MS } from "../durations.ts";
+
 export const TEAM_MAX_MESSAGES = 16;
 /** About 33,000 units per warm owner-seat turn, so the cap lets the designed messages run. */
 export const TEAM_UNITS_CAP = TEAM_MAX_MESSAGES * 33_000;
-export const TEAM_IDLE_MS = 24 * 60 * 60 * 1000;
+export const TEAM_IDLE_MS = DAY_MS;
 export const TEAM_MAX_NAMED = 2;
 /** How often one agent may be offered a pitch-in in one discussion, unless it is named. */
 const TEAM_PITCH_OFFERS = 2;
@@ -120,7 +122,7 @@ export const openRefusal = (input: {
 export const sayRefusal = (d: Discussion, said: Said): string | null => {
   if (d.final) return "This discussion has ended.";
   if (d.turn?.agentId !== said.agentId)
-    return "It isn't your turn in this discussion. Kin wakes you when it is.";
+    return "It isn't your turn in this discussion. Avalon Flow wakes you when it is.";
   const kind = d.turn.kind;
   if (kind === "closing" && said.end === null)
     return "This is the closing turn: decide, park it or bring it to the owner.";

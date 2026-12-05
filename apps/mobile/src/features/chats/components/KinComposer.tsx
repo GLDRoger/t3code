@@ -59,11 +59,9 @@ import {
 import { useVoiceInputController } from "../../voice-input/useVoiceInputController";
 import { resolveVoiceComposerPresentation } from "../../voice-input/voiceInputPresentation";
 import {
-  appendComposerDraftAttachments,
   clearComposerDraftContent,
   getComposerDraftSnapshot,
   removeComposerDraftAttachment,
-  scheduleUnusedComposerAttachmentCleanup,
   setComposerDraftText,
   useComposerDraft,
 } from "../../../state/use-composer-drafts";
@@ -83,6 +81,7 @@ import {
 import { KIN_MESSAGE_MAX_LENGTH, KIN_COMPOSER_COPY } from "@t3tools/client-runtime/kin/kinOutbox";
 import {
   KIN_WAITING_COPY,
+  kinWaitingRefusal,
   KIN_WAITING_DEFAULT,
   type KinSendChoice,
 } from "@t3tools/client-runtime/kin/kinWaiting";
@@ -91,7 +90,9 @@ import type { ActiveTurnComposerAction } from "@t3tools/client-runtime/state/com
 import { SymbolView } from "../../../components/ui/AppSymbol";
 import { Chip } from "../../../components/ui/Chip";
 import { kinDraftKey } from "../state/kinDraftKey";
+import { useKinDraftFilesBesideText } from "../state/useKinDraftFilesBesideText";
 import { deliverKinOutbox, kinOutbox } from "../state/kinOutboxDelivery";
+import { sendKinDraft } from "../state/kinSendDraft";
 import { kinAttachmentFailure } from "../state/kinAttachmentFailure";
 import { fitKinChatPhotos } from "../kinChatPhotoFit";
 import { kinPickPhotosAtom } from "@t3tools/client-runtime/kin/kinDraft";
@@ -193,6 +194,7 @@ export function KinComposer({
 }) {
   const draftKey = kinDraftKey(props.environmentId, props.orgId, props.chatId);
   const draft = useComposerDraft(draftKey);
+  useKinDraftFilesBesideText(draftKey, draft);
   const { editorRef } = props;
   const full = useAtomValue(kinOutbox.fullAtom(props.environmentId));
   const pendingAtom = kinPendingRefAtom(kinPendingRefKey(props.environmentId, props.chatId));
@@ -226,7 +228,7 @@ export function KinComposer({
   // T3's dictation: it writes into this chat's draft at the cursor, as in the thread composer.
   const voice = useVoiceInputController({
     ownerKey: draftKey,
-    label: props.recipient ?? "Kin chat",
+    label: props.recipient ?? "Avalon Flow chat",
     readDraftMessage: () => getComposerDraftSnapshot(draftKey).text,
     selection,
     onChangeDraftMessage: (text) => setComposerDraftText(draftKey, text),
@@ -397,14 +399,14 @@ export function KinComposer({
     if (body.length === 0 && snapshot.attachments.length === 0) return;
     if (body.length > KIN_MESSAGE_MAX_LENGTH) return;
     if (choice === "wait" && props.waiting !== null) {
-      // A kept message is text only: uploads and doc links are the host's, not this phone's.
-      if (snapshot.attachments.length > 0 || appAtomRegistry.get(pendingAtom) !== null)
-        return setRefused({ text: snapshot.text, why: KIN_WAITING_COPY.onlyText });
+      const onlyText = kinWaitingRefusal(
+        snapshot.attachments.length,
+        appAtomRegistry.get(pendingAtom) !== null,
+      );
+      if (onlyText !== null) return setRefused({ text: snapshot.text, why: onlyText });
       // The same guard as Send: a second press while this one saves does nothing.
       setSending(true);
-      const added = await (
-        body.length > 0 ? props.waiting.add(body) : Promise.resolve("notOffered" as const)
-      ).finally(() => setSending(false));
+      const added = await props.waiting.add(body).finally(() => setSending(false));
       // Not saved on this phone: the text stays as typed, and the hint line says so.
       if (added === "notSaved")
         return setRefused({ text: snapshot.text, why: KIN_WAITING_COPY.notKept });
@@ -420,30 +422,28 @@ export function KinComposer({
     }
     const attachments = await uploadedAttachments(snapshot.attachments);
     if (attachments === null) return;
-    // The outbox entry owns the uploads from here; only this device's copies are swept below.
     props.onSending();
-    clearComposerDraftContent(draftKey, { deferAttachmentCleanup: true });
     const held = appAtomRegistry.get(pendingAtom);
-    const queued = await kinOutbox.enqueue({
-      environmentId: props.environmentId,
-      chatId: props.chatId,
-      body,
-      attachments,
-      mentions: kinMentionsIn(body, mentionable),
-      ...(held === null ? {} : { refs: [held.ref] }),
-    });
-    if (queued._tag !== "queued") {
-      setComposerDraftText(draftKey, restoredDraft(draftKey, body));
-      appendComposerDraftAttachments(draftKey, snapshot.attachments);
-      return;
-    }
+    setSending(true);
+    const outcome = await sendKinDraft(
+      draftKey,
+      snapshot,
+      () =>
+        kinOutbox.enqueue({
+          environmentId: props.environmentId,
+          chatId: props.chatId,
+          body,
+          attachments,
+          mentions: kinMentionsIn(body, mentionable),
+          ...(held === null ? {} : { refs: [held.ref] }),
+        }),
+      kinOutbox.discard,
+    ).finally(() => setSending(false));
+    if (outcome === "notSaved")
+      return setRefused({ text: snapshot.text, why: KIN_COMPOSER_COPY.notSaved });
+    if (outcome === "refused") return;
     // Best effort: devices without a haptics engine reject.
     Haptics.selectionAsync().catch(() => undefined);
-    scheduleUnusedComposerAttachmentCleanup(
-      snapshot.attachments.map(
-        ({ uploadedAttachmentId: _id, uploadEnvironmentId: _environment, ...local }) => local,
-      ),
-    );
     if (appAtomRegistry.get(pendingAtom) === held) appAtomRegistry.set(pendingAtom, null);
     props.onSend();
     await deliverKinOutbox();

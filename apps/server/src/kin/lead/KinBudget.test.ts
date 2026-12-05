@@ -8,14 +8,25 @@ import {
   KinOrgId,
   KinPersonId,
   KinWakeupId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+  type ServerProviderUsageLimits,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as Ref from "effect/Ref";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
+import { vi } from "vite-plus/test";
+import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
+import { withFixtureClock } from "../fixtureClock.testkit.ts";
 import * as Persistence from "../persistence/KinPersistence.ts";
 import * as Chat from "../chat/KinChatRepository.ts";
 import * as Hub from "../chat/KinChatHub.ts";
@@ -109,16 +120,17 @@ describe("KinBudget", () => {
         );
       }).pipe(Effect.provide(layer)),
   );
-  it.effect("resets at owner-local midnight across both DST transitions", () =>
-    Effect.gen(function* () {
+  it.effect("resets at owner-local midnight across both DST transitions", () => {
+    const transitions = [
+      ["2026-03-08T05:00:00.000Z", "2026-03-09T04:00:00.000Z", 23],
+      ["2026-11-01T04:00:00.000Z", "2026-11-02T05:00:00.000Z", 25],
+    ] as const;
+    return Effect.gen(function* () {
       yield* seed;
       const budget = yield* Budget.KinBudget;
       const sql = yield* SqlClient.SqlClient;
       yield* sql`INSERT INTO kin_trigger_settings VALUES (${orgId}, 'America/New_York', '09:00', '18:00', '02:00', 0, 1, '10:00', '{}')`;
-      for (const [start, reset, hours] of [
-        ["2026-03-08T05:00:00.000Z", "2026-03-09T04:00:00.000Z", 23],
-        ["2026-11-01T04:00:00.000Z", "2026-11-02T05:00:00.000Z", 25],
-      ] as const) {
+      for (const [start, reset, hours] of transitions) {
         yield* TestClock.setTime(Date.parse(start));
         const before = yield* budget.get(orgId);
         yield* sql`UPDATE kin_budget SET lead_units = 2000000 WHERE org_id = ${orgId} AND day = ${before.day}`;
@@ -129,8 +141,8 @@ describe("KinBudget", () => {
         assert.strictEqual(after.leadUnits, 0);
         assert.isTrue((yield* budget.admit(orgId, "P3")).allowed);
       }
-    }).pipe(Effect.provide(layer)),
-  );
+    }).pipe(Effect.provide(layer.pipe(withFixtureClock(Date.parse(transitions[0][0])))));
+  });
   it.effect(
     "charges fractional cached usage atomically once, preserving identical retries across days",
     () =>
@@ -377,7 +389,6 @@ describe("KinBudget", () => {
       yield* seed;
       const budget = yield* Budget.KinBudget;
       const sql = yield* SqlClient.SqlClient;
-      // F52: the code default was 2,000,000 units, about 47 Opus turns for the whole company.
       yield* budget.get(orgId);
       yield* sql`UPDATE kin_budget SET lead_units = 50000000, worker_units = 50000000
         WHERE org_id = ${orgId}`;
@@ -402,7 +413,7 @@ describe("KinBudget", () => {
         assert.isFalse(yield* limited);
       });
       yield* unlimited;
-      assert.deepStrictEqual(fresh.usual, Budget.USUAL_LIMITS);
+      assert.deepStrictEqual(fresh.usual, { leadUnits: 5_000_000, workerUnits: 6_000_000 });
       // Use is still counted and shown, and no limit is ever said to be near.
       yield* sql`INSERT INTO kin_wakeups (org_id, wakeup_id, agent_id, model, started_at, status, event_ids) VALUES (${orgId}, 'unlimited', ${agentId}, 'cheap', 0, 'completed', '[]')`;
       yield* budget.charge({ orgId, wakeupId: KinWakeupId.make("unlimited"), usage });
@@ -748,5 +759,355 @@ describe("KinBudget", () => {
         { exhausted_notified_at: 0 },
       ]);
     }).pipe(Effect.provide(layer)),
+  );
+});
+
+const planRoute = {
+  instanceId: ProviderInstanceId.make("lead-claude"),
+  model: "claude-sonnet-4-6",
+};
+const planCheckedAt = "2026-12-04T12:00:00.000Z";
+const planNow = Date.parse(planCheckedAt);
+const planLayer = layer.pipe(withFixtureClock(planNow));
+const planReset = "2026-12-07T14:00:00Z";
+const planReading: ServerProviderUsageLimits = {
+  checkedAt: planCheckedAt,
+  windows: [
+    { id: "seven_day", kind: "weekly", label: "Weekly", usedPercent: 80, resetsAt: planReset },
+  ],
+};
+const planSnapshot: ServerProvider = {
+  instanceId: planRoute.instanceId,
+  driver: ProviderDriverKind.make("claudeAgent"),
+  displayName: "Claude",
+  enabled: true,
+  installed: true,
+  version: null,
+  status: "ready",
+  auth: { status: "authenticated", email: "first@example.invalid" },
+  checkedAt: planCheckedAt,
+  models: [],
+  skills: [],
+  slashCommands: [],
+};
+const planSetup = Effect.gen(function* () {
+  yield* seed;
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`INSERT INTO kin_trigger_settings VALUES (${orgId}, 'America/New_York', '09:00', '18:00', '02:00', 0, 1, '10:00', '{}')`;
+  const snapshots = yield* Ref.make<ReadonlyArray<ServerProvider>>([]);
+  const registry = Layer.mock(ProviderRegistry)({ getProviders: Ref.get(snapshots) });
+  const charge = Effect.fn("test.chargeLeadPlan")(function* (id: string, route = planRoute) {
+    const wakeupId = KinWakeupId.make(id);
+    yield* sql`INSERT INTO kin_wakeups (org_id, wakeup_id, agent_id, model, started_at, status, event_ids)
+      VALUES (${orgId}, ${wakeupId}, ${agentId}, 'not-the-run-model', ${planNow}, 'completed', '[]')`;
+    yield* (yield* Budget.KinBudget).charge({ orgId, wakeupId, usage, planRoute: route });
+  });
+  return {
+    registry,
+    charge,
+    set: (snapshot: ServerProvider) =>
+      Ref.set(snapshots, [
+        {
+          ...planSnapshot,
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          usageLimits: planReading,
+        },
+        snapshot,
+      ]),
+    notices: sql<{ body: string; chat_id: string; author_kind: string; when_json: string | null }>`
+      SELECT body, chat_id, author_kind, when_json FROM kin_messages WHERE org_id = ${orgId} ORDER BY seq`,
+  };
+});
+
+describe("KinBudget provider plan notices", () => {
+  it.effect(
+    "warns at 80% without daily limits and keeps the mark across a restart and chat clear",
+    () =>
+      Effect.gen(function* () {
+        const { charge, registry, set, notices } = yield* planSetup;
+        const post = (id: string) => charge(id).pipe(Effect.provide(registry));
+        const reading = (usedPercent: number, resetsAt = planReset): ServerProvider => ({
+          ...planSnapshot,
+          usageLimits: {
+            ...planReading,
+            windows: [{ ...planReading.windows[0]!, usedPercent, resetsAt }],
+          },
+        });
+        yield* set(reading(79));
+        yield* post("below");
+        assert.isEmpty(yield* notices);
+        yield* set(reading(80, "2026-12-07T13:59:59.800Z"));
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TRIGGER refuse_plan_mark BEFORE INSERT ON kin_provider_plan_notices
+          BEGIN SELECT RAISE(ABORT, 'notice ledger write failed'); END`;
+        yield* post("failed-mark");
+        assert.isEmpty(yield* notices);
+        assert.strictEqual((yield* (yield* Budget.KinBudget).get(orgId)).leadUnits, 111);
+        yield* sql`DROP TRIGGER refuse_plan_mark`;
+        const nearReset = Layer.mock(ProviderRegistry)({
+          getProviders: Effect.succeed([reading(80, planReset)]),
+        });
+        const budget = yield* Budget.KinBudget;
+        const withTransaction = sql.withTransaction;
+        const raceBeforeWrite: typeof withTransaction = (write) =>
+          post("at-concurrent").pipe(
+            Effect.provideService(Budget.KinBudget, budget),
+            Effect.orDie,
+            Effect.andThen(withTransaction(write)),
+          );
+        {
+          using transactions = vi.spyOn(sql, "withTransaction");
+          transactions
+            .mockImplementationOnce(withTransaction)
+            .mockImplementationOnce(raceBeforeWrite);
+          yield* charge("at").pipe(Effect.provide(nearReset));
+        }
+        assert.deepStrictEqual(
+          yield* sql`SELECT wakeup_id FROM kin_budget_charges WHERE org_id = ${orgId} ORDER BY wakeup_id`,
+          ["at", "at-concurrent", "below", "failed-mark"].map((wakeup_id) => ({ wakeup_id })),
+        );
+        assert.deepStrictEqual(yield* notices, [
+          {
+            body: "Claude has used 80% of this week's plan. It resets Mon 7 Dec, 09:00.",
+            chat_id: "owner-chat",
+            author_kind: "system",
+            when_json: JSON.stringify({
+              at: "2026-12-07T14:00:00.000Z",
+              zone: "America/New_York",
+              text: "Mon 7 Dec, 09:00",
+            }),
+          },
+        ]);
+        assert.deepStrictEqual(yield* sql`SELECT reset_minute FROM kin_provider_plan_notices`, [
+          { reset_minute: Date.parse(planReset) / 60_000 },
+        ]);
+        yield* set(reading(91, planReset));
+        {
+          using transactions = vi.spyOn(sql, "withTransaction");
+          yield* post("across-minute");
+          assert.strictEqual(transactions.mock.calls.length, 1);
+        }
+        assert.lengthOf(yield* notices, 1);
+        yield* post("after-restart").pipe(Effect.provide(Layer.fresh(Budget.layer)));
+        assert.lengthOf(yield* notices, 1);
+        const repo = yield* Chat.KinChatRepository;
+        yield* repo.clearChat({
+          orgId,
+          chatId: KinChatId.make("owner-chat"),
+          clearedAt: planCheckedAt,
+          clearedAtMs: planNow,
+        });
+        assert.isEmpty(yield* notices);
+        yield* post("after-clear");
+        assert.isEmpty(yield* notices);
+        const next = reading(94.9, "2026-12-14T14:00:00Z");
+        yield* set(next);
+        yield* post("new-reset");
+        assert.lengthOf(yield* notices, 1);
+        assert.lengthOf(yield* sql`SELECT 1 FROM kin_provider_plan_notices`, 2);
+        yield* set({ ...next, auth: { status: "authenticated", email: "second@example.invalid" } });
+        yield* post("new-account");
+        assert.deepStrictEqual(
+          (yield* notices).map(({ body }) => body),
+          [
+            "Claude has used 94% of this week's plan. It resets Mon 14 Dec, 09:00.",
+            "Claude has used 94% of this week's plan. It resets Mon 14 Dec, 09:00.",
+          ],
+        );
+      }).pipe(Effect.provide(planLayer)),
+  );
+
+  it.effect("keeps a successful charge when the plan warning dies", () =>
+    Effect.gen(function* () {
+      const { charge, notices } = yield* planSetup;
+      const brokenRegistry = Layer.mock(ProviderRegistry)({
+        getProviders: Effect.die("fixture warning defect"),
+      });
+      yield* charge("warning-defect").pipe(Effect.provide(brokenRegistry));
+      const sql = yield* SqlClient.SqlClient;
+      assert.deepStrictEqual(
+        yield* sql`SELECT wakeup_id, units FROM kin_budget_charges WHERE org_id = ${orgId}`,
+        [{ wakeup_id: "warning-defect", units: 55.5 }],
+      );
+      assert.isEmpty(yield* notices);
+    }).pipe(Effect.provide(planLayer)),
+  );
+
+  it.effect("propagates an interrupted plan warning without logging a failed post", () =>
+    Effect.gen(function* () {
+      const { charge } = yield* planSetup;
+      const cause = Cause.interrupt();
+      const registry = Layer.mock(ProviderRegistry)({ getProviders: Effect.failCause(cause) });
+      const warnings: string[] = [];
+      const logger = Logger.layer([
+        Logger.make(({ logLevel, message }) => {
+          if (logLevel === "Warn") warnings.push(String(message));
+        }),
+      ]);
+      const exit = yield* charge("warning-interrupt").pipe(
+        Effect.provide(Layer.mergeAll(registry, logger)),
+        Effect.exit,
+      );
+      assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause));
+      assert.isEmpty(warnings);
+    }).pipe(Effect.provide(planLayer)),
+  );
+
+  it.effect(
+    "skips unusable readings and unrelated scopes, but warns on an applicable monthly reading",
+    () =>
+      Effect.gen(function* () {
+        const { charge, registry, set, notices } = yield* planSetup;
+        const window = planReading.windows[0]!;
+        const warned: string[] = [];
+        for (const [id, snapshot, model] of [
+          ["missing", planSnapshot],
+          [
+            "unavailable",
+            {
+              ...planSnapshot,
+              usageLimits: { ...planReading, unavailable: { reason: "probeFailed" } },
+            },
+          ],
+          [
+            "stale",
+            {
+              ...planSnapshot,
+              usageLimits: { ...planReading, checkedAt: "2026-12-03T11:00:00.000Z" },
+            },
+          ],
+          [
+            "stale-fingerprint",
+            {
+              ...planSnapshot,
+              usageLimits: {
+                ...planReading,
+                checkedAt: "2026-12-03T11:00:00.000Z",
+                credentialFingerprint: "fixture-credential-fingerprint",
+              },
+            },
+          ],
+          [
+            "23-hour-old",
+            {
+              ...planSnapshot,
+              usageLimits: {
+                ...planReading,
+                checkedAt: "2026-12-03T13:00:00.000Z",
+                windows: [{ ...window, usedPercent: 85 }],
+              },
+            },
+          ],
+          [
+            "future-reading",
+            {
+              ...planSnapshot,
+              usageLimits: { ...planReading, checkedAt: "2026-12-04T12:00:00.001Z" },
+            },
+          ],
+          [
+            "identity",
+            { ...planSnapshot, usageLimits: planReading, auth: { status: "authenticated" } },
+          ],
+          [
+            "seat-based-credits",
+            {
+              ...planSnapshot,
+              driver: ProviderDriverKind.make("codex"),
+              usageLimits: {
+                ...planReading,
+                windows: [
+                  { ...window, id: "primary", usedPercent: 30 },
+                  { ...window, id: "individual", kind: "monthly", usedPercent: 85 },
+                ],
+              },
+            },
+          ],
+          ...(
+            [
+              ["cursor-auto-own-pool", "auto", 90, 10, 40],
+              ["cursor-composer-own-pool", "composer-1", 90, 10, 40],
+              ["cursor-grok-own-pool", "grok", 90, 10, 40],
+              ["cursor-auto-other-models", "auto", 30, 100, 40],
+              ["cursor-non-auto-other-models", "claude-sonnet-4-6", 10, 90, 40],
+              ["cursor-non-auto-own-pool", "claude-sonnet-4-6", 100, 10, 40],
+              ["cursor-auto-total", "auto", 10, 10, 90],
+              ["cursor-non-auto-total", "claude-sonnet-4-6", 10, 10, 90],
+            ] as const
+          ).map(
+            ([id, model, auto, api, total]) =>
+              [
+                id,
+                {
+                  ...planSnapshot,
+                  driver: ProviderDriverKind.make("cursor"),
+                  usageLimits: {
+                    ...planReading,
+                    credentialFingerprint: id,
+                    windows: [
+                      { ...window, id: "autoPercentUsed", kind: "monthly", usedPercent: auto },
+                      { ...window, id: "apiPercentUsed", kind: "monthly", usedPercent: api },
+                      { ...window, id: "totalPercentUsed", kind: "monthly", usedPercent: total },
+                    ],
+                  },
+                },
+                model,
+              ] as const,
+          ),
+          ...(
+            [
+              ["session", { ...window, kind: "session" }],
+              ["unknown", { ...window, kind: "other" }],
+              ["no-reset", { ...window, resetsAt: undefined }],
+              ["expired", { ...window, resetsAt: planCheckedAt }],
+              ["other-model", { ...window, modelIds: ["claude-opus-4-6"] }],
+              ["other-family", { ...window, id: "seven_day_opus" }],
+            ] as const
+          ).map(
+            ([id, window]) =>
+              [
+                id,
+                { ...planSnapshot, usageLimits: { ...planReading, windows: [window] } },
+              ] as const,
+          ),
+        ] as const) {
+          yield* set(snapshot);
+          yield* charge(id, { ...planRoute, model: model ?? planRoute.model }).pipe(
+            Effect.provide(registry),
+          );
+          if ((yield* notices).length > warned.length) warned.push(id);
+        }
+        assert.deepStrictEqual(warned, [
+          "23-hour-old",
+          "cursor-auto-own-pool",
+          "cursor-composer-own-pool",
+          "cursor-grok-own-pool",
+          "cursor-non-auto-other-models",
+          "cursor-auto-total",
+          "cursor-non-auto-total",
+        ]);
+        yield* set({
+          ...planSnapshot,
+          usageLimits: {
+            ...planReading,
+            checkedAt: "2026-12-03T12:00:00.000Z",
+            windows: [
+              { ...window, kind: "monthly", usedPercent: 88.7, modelIds: [planRoute.model] },
+            ],
+          },
+        });
+        yield* Effect.flatMap(Budget.KinBudget, (budget) =>
+          budget.chargeDream({
+            orgId,
+            threadId: ThreadId.make("plan-dream"),
+            usage,
+            planRoute,
+          }),
+        ).pipe(Effect.provide(registry));
+        assert.deepStrictEqual(
+          (yield* notices).slice(warned.length).map(({ body }) => body),
+          ["Claude has used 88% of this month's plan. It resets Mon 7 Dec, 09:00."],
+        );
+      }).pipe(Effect.provide(planLayer)),
   );
 });

@@ -1,6 +1,5 @@
 import { KIN_HOST_OFFLINE } from "@t3tools/client-runtime/kin/kinAnswers";
 import { KIN_CHAT_COPY } from "@t3tools/client-runtime/kin/kinChatFeed";
-import { KIN_DEVICE_COPY } from "@t3tools/client-runtime/kin/kinDevice";
 import { KIN_MONEY } from "@t3tools/client-runtime/kin/kinMoney";
 import { useKinWaitingCount } from "@t3tools/client-runtime/kin/react/kinWaitingHooks";
 import {
@@ -16,6 +15,8 @@ import {
   type KinChatListRow,
   kinRoomLine,
   KIN_CHATS_EMPTY,
+  KIN_CHATS_PIN,
+  kinChatListRowPinnable,
 } from "@t3tools/client-runtime/kin/kinChatListRows";
 import {
   KIN_WAITING_TITLE,
@@ -23,13 +24,11 @@ import {
   type KinWaitsForGroup,
 } from "@t3tools/client-runtime/kin/kinInboxModel";
 import {
-  formatKinTime,
   kinDirectory,
   kinMeIn,
   kinWaitingBannerView,
   kinWaitingRowView,
   type KinDirectory,
-  type KinInboxScreenState,
 } from "@t3tools/client-runtime/kin/kinScreenState";
 import {
   KIN_RETIRED_LABEL,
@@ -53,7 +52,8 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import { Link, useParams } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 import { BellOffIcon, ChevronDownIcon, ChevronRightIcon, BotIcon, PinIcon } from "lucide-react";
-import { useState, useSyncExternalStore } from "react";
+import { msg, useMessages } from "gt-react";
+import { type MouseEvent as ReactMouseEvent, useState } from "react";
 
 import { Alert, AlertDescription } from "../components/ui/alert";
 import { Badge } from "../components/ui/badge";
@@ -62,8 +62,17 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../components/
 import { useSidebar } from "../components/ui/sidebar";
 import { Skeleton } from "../components/ui/skeleton";
 import { toastManager } from "../components/ui/toast";
+import { contextMenuSourceOf } from "../contextMenuSource";
 import { useLocalStorage } from "../hooks/useLocalStorage";
+import { readLocalApi } from "../localApi";
+import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
+import { useRelativeTimeState } from "../hooks/useRelativeTimeState";
+import { useClientSettings } from "../hooks/useSettings";
+import { formatChatTimestampTooltip } from "../timestampFormat";
+import { useAtomCommand } from "../state/use-atom-command";
 import { cn } from "../lib/utils";
+import { kinChatRowWords } from "./kinChatRowTime";
+import { useKinPageVisible } from "./KinSinceLookedLine";
 import { ApproveOnPhone } from "./ApproveOnPhone";
 import { KinRestoreButton, useKinRestore } from "./KinAgentRetire";
 import { KinAvatar } from "./KinAvatar";
@@ -77,32 +86,17 @@ import { kinWaiting } from "./kinWaiting";
 import { KinWaitsForFolds } from "./KinWaitsFor";
 import { kinWaitingAskView } from "@t3tools/client-runtime/kin/kinWaitingAsk";
 import { KinStandInLine } from "./KinStandInLine";
-import { kinAccessCopy } from "./kinTeammateMark";
+import { KinConnectServer } from "./KinConnectServer";
+import { kinDeadEndCopy } from "./kinTeammateMark";
 import { useKinInboxShown } from "./useKinAttention";
+import { useKinPausedAgents } from "./useKinStop";
 import { kinHostKeptTarget, useKinInbox } from "./useKinHost";
 import { useKinOpenAgentChat } from "./useKinOpenChat";
 import { kinAgentAvatar } from "@t3tools/client-runtime/kin/kinScreenState";
 
-const STATE_COPY: Record<
-  Exclude<KinInboxScreenState["_tag"], "ready" | "loading" | "error">,
-  { readonly title: string; readonly detail: string }
-> = {
-  offline: {
-    title: KIN_HOST_OFFLINE,
-    detail: "Your chats come back when the connection does.",
-  },
-  noHost: {
-    title: "Kin isn't set up here",
-    detail: "Connect to a server that runs Kin to see your chats.",
-  },
-  unauthorized: {
-    title: KIN_DEVICE_COPY.cantReadChats("browser"),
-    detail: KIN_DEVICE_COPY.pairAgain,
-  },
-  noIdentity: {
-    title: "Kin doesn't know who you are on this server yet",
-    detail: "Ask whoever runs Kin here to add you, then come back.",
-  },
+const OFFLINE_COPY = {
+  title: KIN_HOST_OFFLINE,
+  detail: "Your chats come back when the connection does.",
 };
 
 /** Every Kin chat in one list. It is the sidebar in Kin, and the page itself on a narrow window. */
@@ -113,6 +107,7 @@ export function KinChatList() {
   const { host, retry, reread } = held;
   const keptTarget = kinHostKeptTarget(host);
   const state = useKinInboxShown(held.state, keptTarget);
+  const paused = useKinPausedAgents(keptTarget);
   const nowMs = useNowMinuteMs();
   const { isMobile, setOpenMobile } = useSidebar();
   if (state._tag === "loading") {
@@ -142,8 +137,12 @@ export function KinChatList() {
       </div>
     );
   }
+  // On a wide window the page beside this list carries the rest and the button.
+  if (state._tag === "noHost") {
+    return <KinConnectServer inList />;
+  }
   if (state._tag !== "ready") {
-    const copy = kinAccessCopy(state._tag, STATE_COPY[state._tag]);
+    const copy = state._tag === "offline" ? OFFLINE_COPY : kinDeadEndCopy(state._tag);
     return (
       <Empty size="compact">
         <EmptyHeader>
@@ -156,7 +155,7 @@ export function KinChatList() {
   const directory = kinDirectory(host);
   const inbox = state.inbox.value;
   const view = selectKinInboxView(inbox);
-  const rows = kinChatListRows(view, directory);
+  const rows = kinChatListRows(view, directory, paused);
   const liveRows = rows.filter((row) => !row.retired);
   const retiredRows = rows.filter((row) => row.retired);
   const stale = state.offline;
@@ -235,12 +234,6 @@ const NOBODY_KEPT: ReadonlySet<KinChatId> = new Set();
 type LeadsResult = AsyncResult.AsyncResult<KinLeadsListResult, unknown>;
 const noLeadsAtom: Atom.Atom<LeadsResult> = Atom.make<LeadsResult>(AsyncResult.initial());
 
-const subscribeVisibility = (onChange: () => void) => {
-  document.addEventListener("visibilitychange", onChange);
-  return () => document.removeEventListener("visibilitychange", onChange);
-};
-const pageVisible = () => document.visibilityState === "visible";
-
 /**
  * The chats on top, then "Settled (N)" over the rest, opened or closed as this browser last left
  * it. Who is up is worked out when the page comes back into view; while it is in view a row only
@@ -274,7 +267,7 @@ function KinFoldedChats(props: {
     profilesResult === null ? null : Option.getOrNull(AsyncResult.value(profilesResult));
   const myProfile = profiles?.profiles.find((one) => props.me.has(one.personId)) ?? null;
   const settleAfterHours = kinChatsSettleAfterHours(myProfile);
-  const inView = useSyncExternalStore(subscribeVisibility, pageVisible, () => true);
+  const inView = useKinPageVisible();
   const [kept, setKept] = useState({ inView: false, settleAfterHours, ids: NOBODY_KEPT });
   const entering = inView && !kept.inView;
   const refold = entering || kept.settleAfterHours !== settleAfterHours;
@@ -300,7 +293,7 @@ function KinFoldedChats(props: {
       environmentId={props.environmentId}
       active={row.chat.chatId === props.openChatId}
       pinned={!fold.fixed.has(row.chat.chatId) && row.pinnedAt !== null}
-      now={props.now}
+      pinnable={kinChatListRowPinnable(row, fold.fixed, props.me)}
       onOpen={props.onOpen}
     />
   );
@@ -425,7 +418,6 @@ function KinRetiredChats(props: {
             row={row}
             environmentId={environmentId}
             active={row.chat.chatId === props.openChatId}
-            now={props.now}
             onOpen={props.onOpen}
           />
         ))}
@@ -533,28 +525,66 @@ function KinChatListItem(props: {
   readonly active: boolean;
   /** Pinned to the top by this person; the rows always on top show no pin. */
   readonly pinned?: boolean;
-  readonly now: Date;
+  /** Offers Pin or Unpin on a right click. */
+  readonly pinnable?: boolean;
   readonly onOpen: () => void;
 }) {
   const { row } = props;
   const { view, chat } = row;
   const unread = view.unread > 0;
-  const time = (date: Date) => formatKinTime(date, props.now);
+  const messages = useMessages();
+  // Read at the exact instant, as the phone row is, and re-rendered only when the words change.
+  const relative = useRelativeTimeState(view.sentAt);
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
+  const time =
+    view.sentAt === null || relative.status !== "relative"
+      ? null
+      : {
+          words: kinChatRowWords(relative, messages),
+          date: formatChatTimestampTooltip(view.sentAt, timestampFormat, messages),
+        };
+  const label = kinChatListRowLabel(row, () =>
+    time === null ? "" : `${time.words}, ${time.date}`,
+  );
   // Messages this device keeps to send after the agent's reply: "2 waiting" or "2 held".
   const waiting = useKinWaitingCount(kinWaiting, {
     environmentId: props.environmentId,
     chatId: chat.chatId,
   });
+  const canPin = useAtomValue(kinClient.pin.permissionAtom(props.environmentId));
+  const runPin = useAtomCommand(kinClient.pin, KIN_CHATS_PIN.failed);
+  const pinned = props.pinned === true;
+  const api = readLocalApi();
+  const togglePin = async (current: boolean, at: ReactMouseEvent) => {
+    const clicked = await api?.contextMenu.show(
+      [
+        current
+          ? { id: "unpin" as const, label: messages(msg("Unpin")), icon: "pin-off" }
+          : { id: "pin" as const, label: messages(msg("Pin")), icon: "pin" },
+      ],
+      { x: at.clientX, y: at.clientY },
+      contextMenuSourceOf(at),
+    );
+    if (clicked === undefined || clicked === null) return;
+    await runPin({
+      environmentId: props.environmentId,
+      input: { chatId: chat.chatId, pinned: clicked === "pin" },
+    });
+  };
+  const openPinMenu =
+    !canPin || props.pinnable !== true || api === undefined
+      ? undefined
+      : (event: ReactMouseEvent) => {
+          event.preventDefault();
+          void togglePin(pinned, event);
+        };
   return (
     <li>
       <Link
         to="/kin/$environmentId/$orgId/$chatId"
         params={{ environmentId: props.environmentId, orgId: chat.orgId, chatId: chat.chatId }}
-        aria-label={
-          waiting === null
-            ? kinChatListRowLabel(row, time)
-            : `${kinChatListRowLabel(row, time)}, ${waiting}`
-        }
+        onContextMenu={openPinMenu}
+        aria-label={waiting === null ? label : `${label}, ${waiting}`}
         aria-current={props.active ? "page" : undefined}
         data-active={props.active}
         onClick={props.onOpen}
@@ -574,10 +604,15 @@ function KinChatListItem(props: {
             {props.pinned === true ? (
               <PinIcon aria-hidden className="size-3 shrink-0 text-sidebar-muted-foreground" />
             ) : null}
-            {view.sentAt === null ? null : (
-              <span className="shrink-0 text-xs text-sidebar-muted-foreground tabular-nums">
-                {time(new Date(view.sentAt))}
-              </span>
+            {time === null ? null : (
+              <SharedTooltipTrigger
+                render={
+                  <span className="shrink-0 text-xs text-sidebar-muted-foreground tabular-nums" />
+                }
+                label={time.date}
+              >
+                {time.words}
+              </SharedTooltipTrigger>
             )}
           </span>
           <span className="flex items-center gap-1.5">

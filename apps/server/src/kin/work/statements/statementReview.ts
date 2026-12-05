@@ -16,7 +16,6 @@ import {
 } from "@t3tools/contracts";
 import { readOnly } from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -25,6 +24,8 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlStatement from "effect/sql/Statement";
 
+import { sha256Hex as hash } from "../../shortHash.ts";
+import { oneLine } from "../../text.ts";
 import { resolveAttachmentPathById } from "../../../attachmentStore.ts";
 import { billedParty } from "../billTo.ts";
 import * as ServerSecretStore from "../../../auth/ServerSecretStore.ts";
@@ -64,6 +65,8 @@ import {
   STATEMENT_REVIEW_TEXT,
 } from "./statementCard.ts";
 import type { Statement } from "./statementTable.ts";
+import { iso } from "../../dayText.ts";
+import { DAY_MS } from "../../durations.ts";
 
 /**
  * A statement Kin was sent: read once per file, its rows matched against the open invoices and
@@ -72,8 +75,6 @@ import type { Statement } from "./statementTable.ts";
  */
 
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
-const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 export const statementIdFor = (orgId: string, attachmentId: string) =>
   `st_${hash(`${orgId.length}:${orgId}${attachmentId}`).slice(0, 20)}`;
@@ -423,11 +424,11 @@ const candidates = Effect.fn("KinStatements.candidates")(function* (
     FROM kin_records r
     WHERE r.org_id = ${orgId} AND r.register_id = 'expenses' AND r.state IN ('open', 'done')
       AND r.amount_minor IS NOT NULL AND ${keptEntry(sql)}
-      AND COALESCE(r.date_at, r.due_at, r.created_at) >= ${Date.parse(`${earliest}T00:00:00Z`) - 60 * 86_400_000}
+      AND COALESCE(r.date_at, r.due_at, r.created_at) >= ${Date.parse(`${earliest}T00:00:00Z`) - 60 * DAY_MS}
     ORDER BY r.key`;
   const payments = yield* recordedPayments(
     orgId,
-    dayIn(Date.parse(`${earliest}T00:00:00Z`) - 15 * 86_400_000, "UTC"),
+    dayIn(Date.parse(`${earliest}T00:00:00Z`) - 15 * DAY_MS, "UTC"),
   );
   const vendors = yield* sql<{ vendor: string | null; category: string | null }>`
     SELECT json_extract(fields_json, '$.vendor') AS vendor, category FROM kin_records
@@ -605,7 +606,7 @@ export const buildReview = Effect.fn("KinStatements.buildReview")(function* (
 });
 
 const clamp = (text: string, max: number) => {
-  const chars = Array.from(text.replace(/\s+/g, " ").trim());
+  const chars = Array.from(oneLine(text));
   return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : chars.join("");
 };
 
@@ -851,7 +852,9 @@ export const saveRead = Effect.fn("KinStatements.saveRead")(function* (input: {
         {
           ...old,
           status: "replaced" as const,
-          result: ["Kin read this statement again; the newer card below replaces this one."],
+          result: [
+            "Avalon Flow read this statement again; the newer card below replaces this one.",
+          ],
         },
         true,
       );
@@ -876,7 +879,7 @@ export const saveRead = Effect.fn("KinStatements.saveRead")(function* (input: {
       text: CURRENCY_QUESTION,
       state: choiceCardState({
         question: CURRENCY_QUESTION,
-        detail: `Kin couldn't tell from ${clamp(before?.fileName ?? "the file", 80)}. Kin's guess is ${choices[0]}.`,
+        detail: `Avalon Flow couldn't tell from ${clamp(before?.fileName ?? "the file", 80)}. Its guess is ${choices[0]}.`,
         options: choices.slice(0, 8).map((code) => ({ label: code })),
       }),
     });
@@ -1066,6 +1069,11 @@ const identified = Effect.fn("KinStatements.identified")(function* (outcome: Fil
   return { ...outcome, facts: { ...kept, accountId } };
 });
 
+export const passwordLabel = (statement: Pick<Statement, "bank" | "account">) =>
+  statement.account === null
+    ? (statement.bank ?? "this account")
+    : `${statement.bank ?? "account"} ••${statement.account}`;
+
 export const keepPassword = Effect.fn("KinStatements.keepPassword")(function* (
   orgId: KinOrgId,
   statement: Pick<Statement, "bank" | "account" | "kind">,
@@ -1076,15 +1084,10 @@ export const keepPassword = Effect.fn("KinStatements.keepPassword")(function* (
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const accountKey = accountKeyOf(statement);
   const name = secretName(orgId, accountKey);
-  yield* secrets.set(name, new TextEncoder().encode(Redacted.value(password)));
-  const label =
-    statement.account === null
-      ? (statement.bank ?? "this account")
-      : `${statement.bank ?? "account"} ••${statement.account}`;
   yield* sql`INSERT INTO kin_statement_passwords (org_id, account_key, label, secret_name, remembered_at)
-    VALUES (${orgId}, ${accountKey}, ${label}, ${name}, ${now})
+    VALUES (${orgId}, ${accountKey}, ${passwordLabel(statement)}, ${name}, ${now})
     ON CONFLICT (org_id, account_key) DO UPDATE SET remembered_at = excluded.remembered_at`;
-  return label;
+  yield* secrets.set(name, new TextEncoder().encode(Redacted.value(password)));
 });
 
 export const forgetPassword = (

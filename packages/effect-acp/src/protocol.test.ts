@@ -1,5 +1,4 @@
 import * as Path from "effect/Path";
-import * as PlatformError from "effect/PlatformError";
 import * as AcpError from "./errors.ts";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
@@ -395,6 +394,55 @@ it.layer(NodeServices.layer)("effect-acp protocol", (it) => {
         retained,
         Array.from({ length: 32 }, (_, index) => index),
       );
+    }),
+  );
+
+  it.effect("hands a notification that fails to decode to its handler before the next one", () =>
+    Effect.gen(function* () {
+      const { stdio, input } = yield* makeInMemoryStdio();
+      const seen: Array<unknown> = [];
+      const done = yield* Deferred.make<void>();
+      yield* AcpProtocol.makeAcpPatchedProtocol({
+        stdio,
+        serverRequestMethods: new Set(),
+        onUndecodableNotification: (method, payload) =>
+          Effect.sync(() => {
+            seen.push({ undecodable: method, payload });
+          }).pipe(
+            // A handler that dies is isolated like any other notification handler.
+            Effect.andThen(Effect.die("handler defect")),
+          ),
+        onNotification: (notification) =>
+          Effect.sync(() => {
+            seen.push({ decoded: notification.params });
+          }).pipe(Effect.andThen(Deferred.succeed(done, undefined))),
+      });
+      const send = (params: unknown) =>
+        Queue.offer(
+          input,
+          encoder.encode(
+            `${encodeUnknownJsonString({ jsonrpc: "2.0", method: "session/update", params })}\n`,
+          ),
+        );
+      const unreadable = {
+        sessionId: "session-1",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tool-1",
+          locations: [{ path: "/work/a.ts" }, { path: 7 }],
+        },
+      };
+      const readable = {
+        sessionId: "session-1",
+        update: { sessionUpdate: "tool_call_update", toolCallId: "tool-1", status: "completed" },
+      };
+      yield* send(unreadable);
+      yield* send(readable);
+      yield* TestClock.withLive(Deferred.await(done).pipe(Effect.timeout("2 seconds")));
+      assert.deepEqual(seen, [
+        { undecodable: "session/update", payload: unreadable },
+        { decoded: readable },
+      ]);
     }),
   );
 
@@ -1346,41 +1394,6 @@ it.layer(NodeServices.layer)("effect-acp protocol", (it) => {
       assert.equal(defect.message, "ACP protocol terminated.");
       assert.instanceOf(defect.cause, AcpError.AcpProcessExitedError);
       assert.equal((defect.cause as AcpError.AcpProcessExitedError).code, 7);
-    }),
-  );
-
-  it.effect("reports the process exit when a write fails before the input stream ends", () =>
-    Effect.gen(function* () {
-      const termination = yield* Deferred.make<AcpError.AcpError>();
-      const transport = yield* AcpProtocol.makeAcpPatchedProtocol({
-        stdio: Stdio.make({
-          args: Effect.succeed([]),
-          stdin: Stream.never,
-          stdout: () =>
-            Sink.forEach(() =>
-              Effect.fail(
-                PlatformError.systemError({
-                  _tag: "Unknown",
-                  module: "Stdio",
-                  method: "write",
-                  description: "write EPIPE",
-                }),
-              ),
-            ),
-          stderr: () => Sink.drain,
-        }),
-        terminationError: Effect.succeed(new AcpError.AcpProcessExitedError({ code: 134 })),
-        serverRequestMethods: new Set(),
-        onTermination: (error) => Deferred.succeed(termination, error).pipe(Effect.asVoid),
-      });
-
-      const failed = yield* transport
-        .request("x/test", { hello: "world" })
-        .pipe(Effect.flip, Effect.orDie);
-      const error = yield* Deferred.await(termination);
-      assert.instanceOf(error, AcpError.AcpProcessExitedError);
-      assert.equal((error as AcpError.AcpProcessExitedError).code, 134);
-      assert.strictEqual(failed, error);
     }),
   );
 

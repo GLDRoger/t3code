@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KIN_CHOICE_CARD_TTL_MS,
   KinAgentId,
@@ -11,8 +12,6 @@ import {
   KinWidgetId,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -21,8 +20,10 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as Scheduler from "../../scheduling/Scheduler.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { shortHash } from "../shortHash.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
+import { HOUR_MS } from "../durations.ts";
 import { CHIEF_OF_STAFF_DOMAIN, liveLead } from "../lead/orgLeads.ts";
 import { isOrgPaused } from "../lead/orgState.ts";
 import * as KinOpen from "../open/KinOpen.ts";
@@ -62,6 +63,7 @@ import {
   grantNow,
   limitNow,
 } from "./rules.ts";
+import { iso } from "../dayText.ts";
 
 /*
  * Kin's suggestions to the owner: the rules (`rules.ts`) over its own rows, at most one card a
@@ -146,8 +148,54 @@ const skipped = (why: Extract<TickResult, { _tag: "skipped" }>["why"]): TickResu
 });
 
 /**
- * One pass for an org: the gates, cheapest first, then at most one card. The card is a silent
- * choice card Kin draws in the owner's chat with Chief of staff, so it waits in Needs you.
+ * A bank address's suggestion says it all above its buttons, which carry no lines: an ask lists
+ * each action's line under its detail (`KinAsks` `draw`), so this one stays a plain choice card.
+ */
+const bankSenderCard = Effect.fn("KinRecommend.bankSenderCard")(function* (
+  chat: KinChatService["Service"],
+  orgId: KinOrgId,
+  lead: NonNullable<Effect.Success<ReturnType<typeof liveLead>>>,
+  threadId: string,
+  input: {
+    readonly recId: string;
+    readonly question: string;
+    readonly detail: string;
+    readonly labels: ReadonlyArray<string>;
+    readonly plans: ReadonlyArray<RecommendPlan>;
+    readonly at: number;
+  },
+) {
+  const card = yield* chat.ask(
+    {
+      _tag: "agent",
+      hostPosted: true,
+      orgId,
+      agentId: lead.agentId,
+      ownerPersonId: lead.ownerPersonId,
+      threadId: ThreadId.make(threadId),
+    },
+    {
+      chatId: lead.ownerChatId,
+      clientMessageId: `kin-recommend:${input.recId}`,
+      question: input.question,
+      detail: input.detail,
+      options: input.labels.map((label) => ({ label })),
+      silent: true,
+    },
+  );
+  yield* sealPlans({
+    orgId,
+    chatId: lead.ownerChatId,
+    widgetId: card.widgetId,
+    plans: input.plans.map((plan, index) => ({ optionId: `option-${index + 1}`, plan })),
+    now: input.at,
+  });
+  return card;
+});
+
+/**
+ * One pass for an org: the gates, cheapest first, then at most one card. The card is Kin's own
+ * ask to the owner in her chat with Chief of staff, so it waits in Needs you.
  */
 export const tick = Effect.fn("KinRecommend.tick")(function* (orgId: KinOrgId, at: number) {
   const sql = yield* SqlClient.SqlClient;
@@ -190,7 +238,7 @@ export const tick = Effect.fn("KinRecommend.tick")(function* (orgId: KinOrgId, a
       (item.dueAt === undefined || DateTime.toEpochMillis(item.dueAt) > todayEnds),
   ).length;
   if (open.counts.needsYou - nonPressingTasks > NEEDS_YOU_BUSY) return skipped("busy");
-  const recId = `rec-${NodeCrypto.createHash("sha256").update(`${best.rule}\0${best.subject}\0${day}`).digest("hex").slice(0, 32)}`;
+  const recId = `rec-${shortHash(`${best.rule}\0${best.subject}\0${day}`, 32)}`;
   const plans = (["do", "not_now"] as const).map(
     (answer) =>
       ({
@@ -207,36 +255,38 @@ export const tick = Effect.fn("KinRecommend.tick")(function* (orgId: KinOrgId, a
   return yield* sql.withTransaction(
     Effect.gen(function* () {
       if (yield* turnRunning(orgId, lead.agentId, thread.threadId)) return skipped("turn_running");
-      const card = yield* chat.ask(
-        {
-          _tag: "agent",
-          hostPosted: true,
-          orgId,
-          agentId: lead.agentId,
-          ownerPersonId: lead.ownerPersonId,
-          threadId: ThreadId.make(thread.threadId),
-        },
-        {
-          chatId: lead.ownerChatId,
-          clientMessageId: `kin-recommend:${recId}`,
-          question: best.ask.slice(0, 240),
-          detail:
-            `${best.noticed}${best.rule === BANK_SENDER_RULE ? "\n\n" : " "}${best.gives}`.slice(
-              0,
-              1500,
-            ),
-          options: shown.map((one) => ({ label: one.label })),
-          ...(best.rule === BANK_SENDER_RULE ? {} : { actions: shown }),
-          silent: true,
-        },
-      );
-      yield* sealPlans({
-        orgId,
-        chatId: lead.ownerChatId,
-        widgetId: card.widgetId,
-        plans: plans.map((plan, index) => ({ optionId: `option-${index + 1}`, plan })),
-        now: at,
-      });
+      const detail =
+        `${best.noticed}${best.rule === BANK_SENDER_RULE ? "\n\n" : " "}${best.gives}`.slice(
+          0,
+          1500,
+        );
+      const card =
+        best.rule === BANK_SENDER_RULE
+          ? yield* bankSenderCard(chat, orgId, lead, thread.threadId, {
+              recId,
+              question: capText(best.ask, 240),
+              detail,
+              labels: shown.map((one) => one.label),
+              plans,
+              at,
+            })
+          : // Kin's own ask to the owner, in her chat with the lead: it wakes no agent.
+            yield* chat.openHostAsk({
+              source: "host",
+              orgId,
+              agentId: lead.agentId,
+              to: lead.ownerPersonId,
+              about: [best.subject],
+              clientId: `kin-recommend:${recId}`,
+              // An hour past the run-out, so `closeRanOut` ends it in its own words; it only backs it.
+              expiresAt: at + KIN_CHOICE_CARD_TTL_MS + HOUR_MS,
+              render: () => ({
+                question: capText(best.ask, 240),
+                detail,
+                options: shown.map((one) => ({ label: one.label, kind: undefined })),
+                plans: plans.map((plan, index) => ({ plan, ...shown[index]! })),
+              }),
+            });
       const stored = yield* sql`INSERT INTO kin_recommendations (org_id, rec_id, rule, subject,
           widget_id, change_json, noticed, state, posted_at)
         VALUES (${orgId}, ${recId}, ${best.rule}, ${best.subject}, ${card.widgetId},
@@ -249,8 +299,6 @@ export const tick = Effect.fn("KinRecommend.tick")(function* (orgId: KinOrgId, a
     }),
   );
 });
-
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 /** One Settings row: what Kin noticed, what came of it, and its one button. */
 const rowOf = Effect.fn("KinRecommend.rowOf")(function* (ctx: RuleContext, row: StoredRow) {
@@ -272,18 +320,21 @@ const rowOf = Effect.fn("KinRecommend.rowOf")(function* (ctx: RuleContext, row: 
     case "open": {
       if (ranOutAt(row, at) === undefined) return shown("Waiting in Needs you.");
       return typeof quiet === "number"
-        ? shown(`Not answered. Kin may suggest it again after ${dayOf(ctx, quiet)}.`, askAgain)
-        : shown("Not answered. Kin may suggest it again.");
+        ? shown(
+            `Not answered. Avalon Flow may suggest it again after ${dayOf(ctx, quiet)}.`,
+            askAgain,
+          )
+        : shown("Not answered. Avalon Flow may suggest it again.");
     }
     case "declined":
       if (row.rule === BANK_SENDER_RULE)
-        return shown(`No on ${decided}. Kin won't ask about this address again.`);
+        return shown(`No on ${decided}. Avalon Flow won't ask about this address again.`);
       return quiet === null
-        ? shown(`Not now on ${decided}. Kin won't suggest this again.`, askAgain)
+        ? shown(`Not now on ${decided}. Avalon Flow won't suggest this again.`, askAgain)
         : quiet === undefined
-          ? shown(`Not now on ${decided}. Kin may suggest it again.`)
+          ? shown(`Not now on ${decided}. Avalon Flow may suggest it again.`)
           : shown(
-              `Not now on ${decided}. Kin won't suggest this before ${dayOf(ctx, quiet)}.`,
+              `Not now on ${decided}. Avalon Flow won't suggest this before ${dayOf(ctx, quiet)}.`,
               askAgain,
             );
     case "stale":
@@ -410,7 +461,7 @@ export const askAgain = Effect.fn("KinRecommend.askAgain")(function* (
       if (!quieted)
         return yield* new KinChatError({
           reason: "invalid_state",
-          message: "Kin may already suggest this again.",
+          message: "Avalon Flow may already suggest this again.",
         });
       yield* sql`UPDATE kin_recommendations SET quiet_until = ${at}
         WHERE org_id = ${orgId} AND rec_id = ${row.recId}`;

@@ -1,3 +1,4 @@
+import { sha256Hex } from "../shortHash.ts";
 import {
   KinEvent,
   KinEventId,
@@ -13,8 +14,6 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
 import { itemSource, stampEvent } from "../lead/OutsideContent.ts";
@@ -24,7 +23,7 @@ import {
   LOOSE_BEFORE_MINUTES,
   looseSpanMinutes,
   looseWindowStartAt,
-  readNativeTask,
+  listScheduleStates,
   readSchedule,
   timeOnDayOf,
 } from "../triggers/kinSchedules.ts";
@@ -41,7 +40,7 @@ import { sectionOfList } from "../shell/sections.ts";
 import { agentQuietUntil } from "../triggers/quietHold.ts";
 import { DAY_MS, MINUTE_MS } from "../durations.ts";
 
-const sha = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
+const sha = sha256Hex;
 
 /**
  * How far into its window a loose slot fires: fixed per schedule and day, so a restart that
@@ -78,11 +77,9 @@ const weeklyDue = Effect.fn("KinPulse.weeklyDue")(function* (
   zones: { readonly host: string; readonly company: string },
 ) {
   const sql = yield* SqlClient.SqlClient;
-  const row = yield* readSchedule(sql, orgId, WEEKLY);
-  if (row === undefined || row.deletedAt !== null || row.checkIn !== 1) return false;
-  const task = yield* readNativeTask(sql, row.taskId);
-  if (task === undefined || (row.pendingEnabled ?? task.enabled) !== 1) return false;
-  const every = everyOf(task, row.looseAt);
+  const [weekly] = yield* listScheduleStates(sql, orgId, WEEKLY);
+  if (weekly?.task === undefined || weekly.row.checkIn !== 1 || !weekly.on) return false;
+  const every = everyOf(weekly.task, weekly.row.looseAt);
   if (every === undefined) return false;
   return [-1, 0, 1].some((by) => {
     const slot = timeOnDayOf(at + by * DAY_MS, zones.host, every.at);

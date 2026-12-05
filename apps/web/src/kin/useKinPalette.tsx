@@ -13,8 +13,8 @@ import {
 } from "lucide-react";
 
 import {
-  buildRootGroups,
   type CommandPaletteActionItem,
+  type CommandPaletteGroup,
   type CommandPaletteSubmenuItem,
   ITEM_ICON_CLASS,
 } from "../components/CommandPalette.logic";
@@ -31,6 +31,12 @@ import { useKinListSwitch } from "./useKinListSwitch";
 import { useKinShell } from "./useKinShell";
 
 type PaletteItem = CommandPaletteActionItem | CommandPaletteSubmenuItem;
+// The palette's own commands Kin keeps; not its theme editor.
+const KEPT_OVER_KIN = new Set([
+  "action:settings",
+  "action:change-theme",
+  "action:change-appearance",
+]);
 
 /** What Kin is asked for: nothing for a command filter or a single letter. */
 const kinPaletteQuery = (query: string) => {
@@ -228,25 +234,35 @@ export function useKinPalette(input: {
           };
         });
 
+  // Kin's hits come ranked by the server, so they sit in their own group after the palette's.
+  const kinGroups = (inView: boolean): CommandPaletteGroup[] => {
+    const items = kinItems(inView);
+    if (items.length === 0) return [];
+    const label = kinNarrow ? `Work and docs · ${kinNarrow}` : "Work and docs";
+    return [{ value: "kin-search", label, items }];
+  };
+
   return {
-    actionItems,
-    /** Over Kin, Open settings opens Kin's own Settings; null elsewhere. */
-    openSettings: inKin ? async () => openKinSettings(router.history) : null,
-    /** The palette's root lists, narrowed over Kin to Kin's commands and the shared ones in `keep`. */
-    rootInput: (root: Parameters<typeof buildRootGroups>[0], keep: ReadonlyArray<PaletteItem>) =>
-      inKin
-        ? {
-            ...root,
-            actionItems: root.actionItems.filter(
-              (item) =>
-                (item.value.startsWith("action:kin-") && item.value !== "action:kin-switch-list") ||
-                item.value === "action:settings" ||
-                item.value.startsWith("action:workspace-focus:") ||
-                keep.includes(item),
-            ),
-            recentThreadItems: [],
-          }
-        : root,
+    /** Adds Kin's commands before workspace focus; over Kin, narrows both lists in place. */
+    addTo: (items: PaletteItem[], recentThreads: unknown[]) => {
+      const focus = items.findIndex((item) => item.value.startsWith("action:workspace-focus:"));
+      items.splice(focus === -1 ? items.length : focus, 0, ...actionItems);
+      if (!inKin) return;
+      const kept = items
+        .filter(
+          (item) =>
+            (item.value.startsWith("action:kin-") && item.value !== "action:kin-switch-list") ||
+            item.value.startsWith("action:workspace-focus:") ||
+            KEPT_OVER_KIN.has(item.value),
+        )
+        .map((item) =>
+          item.kind === "action" && item.value === "action:settings"
+            ? { ...item, run: async () => openKinSettings(router.history) }
+            : item,
+        );
+      items.splice(0, items.length, ...kept);
+      recentThreads.length = 0;
+    },
     /** Kin's search hits, and over Kin no coding threads, projects or app settings in search. */
     searchInput: (inView: boolean) =>
       inKin
@@ -255,9 +271,8 @@ export function useKinPalette(input: {
             settingsSearchItems: [],
             threadSearchItems: [],
             threadMessageItems: [],
-            kinItems: kinItems(inView),
-            kinNarrow,
+            extraGroups: kinGroups(inView),
           }
-        : { kinItems: kinItems(inView), kinNarrow },
+        : { extraGroups: kinGroups(inView) },
   };
 }

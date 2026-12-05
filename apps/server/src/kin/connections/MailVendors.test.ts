@@ -8,10 +8,12 @@ import * as Path from "effect/Path";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 
+import { ServerConfig } from "../../config.ts";
 import { type FakeMail, fileStore, makeFakeMail } from "./FakeMail.ts";
 import { MAIL_TOOL, type MailActivity, type Mailbox, type MailProvider } from "./MailProvider.ts";
 import type { KinGatewayError } from "./McpGateway.ts";
 import { MAIL_PROVIDERS } from "./mailProviders.ts";
+import { sendMail } from "./Sending.ts";
 
 /**
  * One table of cases, run through the fake mailbox against every mail vendor's mapping. A new
@@ -678,7 +680,7 @@ const CASES: ReadonlyArray<readonly [string, (run: Run) => Effect.Effect<void, K
             [
               429,
               "unreachable",
-              `${provider.name} says Kin is asking too often (429); try again in 30 seconds.`,
+              `${provider.name} says Avalon Flow is asking too often (429); try again in 30 seconds.`,
             ],
             [500, "unreachable", `${provider.name} answered with an error (HTTP 500).`],
           ] as const) {
@@ -794,6 +796,104 @@ describe.each(Object.values(MAIL_PROVIDERS))("$name mail, on the fake mailbox", 
           provider === MAIL_PROVIDERS.microsoft ? outlook : gmail,
         );
       }),
+    ),
+  );
+});
+
+describe.each(Object.values(MAIL_PROVIDERS))("$name outgoing MIME", (vendor) => {
+  it.effect.each(["new", "reply"] as const)("%s sends only unambiguous mailbox addresses", (kind) =>
+    run(vendor, ({ provider, fake, http, token, requests }) =>
+      Effect.gen(function* () {
+        const asked = fake.deliver({
+          to: BILLING,
+          from: CLIENT,
+          subject: "Quote Q-7",
+          body: "Can you send the quote?",
+          at: NOW - HOUR,
+        });
+        const outgoing: string[] = [];
+        const capturing: MailProvider = {
+          ...provider,
+          sendMessage: (client, accessToken, message) => {
+            outgoing.push(message.raw.split("\r\n\r\n", 1)[0] ?? "");
+            return provider.sendMessage(client, accessToken, message);
+          },
+        };
+        const prepared = {
+          _tag: "email",
+          to: ["quotes+west@team.example"],
+          cc: ["billing@team.example"],
+          from: { address: BILLING, name: null },
+          subject: "Quote Q-7",
+          body: "Attached.",
+          threadId: kind === "reply" ? asked.threadId : null,
+          inReplyTo: kind === "reply" ? asked.messageId : null,
+          references: null,
+          attachments: [],
+        } as const;
+        const send = (mail: Parameters<typeof sendMail>[3]) =>
+          sendMail(capturing, http, token, mail, OWNER, (request) => request);
+        const sent = yield* Effect.result(send(prepared));
+        assert.strictEqual(sent._tag, "Success");
+        const headers = outgoing.pop()?.split("\r\n");
+        assert.deepStrictEqual(
+          headers?.filter((line) => /^(From|To|Cc|Bcc|Reply-To):/.test(line)),
+          [`From: ${BILLING}`, `To: ${prepared.to[0]}`, `Cc: ${prepared.cc[0]}`],
+        );
+        const requestsBefore = requests.length;
+        const outcomes = [];
+        const expected = [];
+        for (const address of [
+          "sample;ops@team.example",
+          "sample:ops@team.example",
+          "sample(ops)@team.example",
+          "sample\\ops@team.example",
+          "sample[ops]@team.example",
+          "sämple@team.example",
+        ]) {
+          for (const field of ["to", "cc", "from"] as const) {
+            const result = yield* Effect.result(
+              send({
+                ...prepared,
+                [field]: field === "from" ? { address, name: "Sample" } : [address],
+              }),
+            );
+            outcomes.push({
+              address,
+              field,
+              refusal: result._tag === "Failure" ? result.failure.message : null,
+            });
+            expected.push({
+              address,
+              field,
+              refusal: `${address} in ${field} isn't a plain address such as ana@example.com.`,
+            });
+          }
+        }
+        assert.deepStrictEqual(
+          {
+            outcomes,
+            headers: outgoing.map((head) =>
+              head.split("\r\n").filter((line) => /^(From|To|Cc):/.test(line)),
+            ),
+            requests: requests.length - requestsBefore,
+            sent: fake.sent().map(({ to, cc }) => ({ to, cc })),
+          },
+          {
+            outcomes: expected,
+            headers: [],
+            requests: 0,
+            sent: [{ to: prepared.to, cc: prepared.cc }],
+          },
+        );
+      }).pipe(
+        Effect.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "kin-send-test-" }).pipe(
+            Layer.orDie,
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      ),
     ),
   );
 });

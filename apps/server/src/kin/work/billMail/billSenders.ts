@@ -13,7 +13,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { KinChatService } from "../../chat/KinChatService.ts";
+import { KinChatService } from "../../chat/KinChatServiceKey.ts";
 import { KinRefreshObserver } from "../../chat/KinRefreshHub.ts";
 import { normalizeAddress } from "../../connections/MailSignals.ts";
 import { onlyOwnerLevel } from "../mailSenderAccess.ts";
@@ -36,9 +36,12 @@ export const decisionOutcome = (
   state === "approved"
     ? {
         title: "Billing sender approved",
-        text: `Kin can suggest expenses from verified mail from ${address}.`,
+        text: `Avalon Flow can suggest expenses from verified mail from ${address}.`,
       }
-    : { title: "Billing sender declined", text: `Kin will not ask about ${address} again.` };
+    : {
+        title: "Billing sender declined",
+        text: `Avalon Flow will not ask about ${address} again.`,
+      };
 
 export const list = Effect.fn("KinBillSenders.list")(function* (
   orgId: KinOrgId,
@@ -77,7 +80,10 @@ const closeCard = Effect.fn("KinBillSenders.closeCard")(function* (
   address: string,
 ) {
   if (widgetId === null) return;
-  yield* (yield* KinChatService).closeReplaced({
+  const chat = yield* KinChatService;
+  // Its ask ends as moot on its address; a card from before asks closes with the decision.
+  yield* chat.mootAsks({ orgId, reason: { kind: "record", key: address, state } });
+  yield* chat.closeReplaced({
     orgId,
     widgetId: KinWidgetId.make(widgetId),
     outcome: decisionOutcome(state, address),
@@ -145,7 +151,7 @@ export const add = Effect.fn("KinBillSenders.add")(function* (
       const canReadHeld = yield* queueHeld(orgId, address, now);
       yield* (yield* KinRefreshObserver).touch(orgId, "billSenders");
       if (canReadHeld && before?.state === "declined")
-        return { message: `Kin will read held bills from ${address}.` };
+        return { message: `Avalon Flow will read held bills from ${address}.` };
     }),
   );
 });

@@ -9,6 +9,7 @@ import { KinStopSetting } from "./KinStopSetting";
 
 const host = vi.hoisted(() => ({
   paused: null as { readonly reason: string | null } | null,
+  leads: [] as ReadonlyArray<{ readonly agentId: string; readonly paused?: object }>,
   calls: [] as Array<string>,
   show: () => {},
 }));
@@ -44,8 +45,12 @@ vi.mock(import("./kinClient"), async (importOriginal) => {
   const people = A.make(() =>
     R.success({ profiles: [{ personId: "rhea", displayName: "Rhea" }] }),
   ).pipe(A.keepAlive);
+  const leads = A.make(() => R.success({ leads: host.leads })).pipe(A.keepAlive);
   const allowed = A.make(true);
-  host.show = () => registry.refresh(read);
+  host.show = () => {
+    registry.refresh(read);
+    registry.refresh(leads);
+  };
   const command = <C extends object>(
     real: C,
     name: string,
@@ -68,6 +73,7 @@ vi.mock(import("./kinClient"), async (importOriginal) => {
       ...real.kinClient,
       orgState: () => read,
       profiles: () => people as never,
+      leads: () => leads as never,
       orgPause: command(real.kinClient.orgPause, "pause", (input) => {
         host.paused = { reason: input.reason ?? null };
       }),
@@ -85,8 +91,9 @@ vi.mock("../state/use-atom-command", () => ({
       command.run(null, input),
 }));
 
-function setup() {
+function setup(leads: typeof host.leads = []) {
   host.paused = null;
+  host.leads = leads;
   host.calls.length = 0;
   host.show();
 }
@@ -122,5 +129,20 @@ describe("Settings → Stop all agents", () => {
     await expect.element(page.getByText("Agents are working.")).toBeVisible();
     expect(page.getByRole("alertdialog").elements()).toHaveLength(0);
     expect(host.calls).toEqual(["pause:Checking a wrong invoice", "resume:"]);
+  });
+
+  it("says Paused, not working, while every agent is paused on its own page", async () => {
+    setup([
+      { agentId: "tech", paused: { at: "2026-11-20T08:30:00.000Z" } },
+      { agentId: "money", paused: { at: "2026-11-20T08:31:00.000Z" } },
+    ]);
+    await using _screen = await render(
+      <AppAtomRegistryProvider>
+        <KinStopSetting />
+      </AppAtomRegistryProvider>,
+    );
+    await expect.element(page.getByText("Paused", { exact: true })).toBeVisible();
+    expect(page.getByText("Agents are working.").elements()).toHaveLength(0);
+    await expect.element(page.getByRole("button", { name: "Stop all agents" })).toBeVisible();
   });
 });

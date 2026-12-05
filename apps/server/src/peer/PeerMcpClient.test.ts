@@ -19,7 +19,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -49,7 +49,10 @@ const toolkit = Toolkit.make(
 );
 
 /** One `probe` call to a linked peer at a remote address, answered by `http`. */
-const probeThrough = Effect.fn(function* (http: HttpClient.HttpClient) {
+const probeThrough = Effect.fn(function* (
+  http: HttpClient.HttpClient,
+  links: Partial<PeerLinks.PeerLinks["Service"]> = {},
+) {
   const box = descriptorOf("environment-box", "Box");
   const context = yield* Layer.build(
     PeerMcpClient.layer.pipe(
@@ -74,6 +77,7 @@ const probeThrough = Effect.fn(function* (http: HttpClient.HttpClient) {
                 capabilities: box.capabilities,
               }),
             recordOutcome: () => Effect.void,
+            ...links,
           }),
         ),
       ),
@@ -436,7 +440,7 @@ it.effect("bounds the session handshake, not a tool call that waits longer", () 
       yield* TestClock.adjust(Duration.seconds(10));
       expect(yield* Fiber.join(stalled)).toMatchObject({
         code: "orchestration_error",
-        message: "The linked environment stopped answering.",
+        message: PeerMcpClient.transportFailure.sessionNotStarted.message,
       });
     }
 
@@ -448,90 +452,64 @@ it.effect("bounds the session handshake, not a tool call that waits longer", () 
   }),
 );
 
-it.effect.each(["initialize", "initialized", "answer"] as const)(
-  "cancels the %s body once it grows past its byte ceiling",
-  (endlessAt) =>
-    Effect.gen(function* () {
-      let calls = 0;
-      let sent = 0;
-      let cancelled = false;
-      const endless = () =>
-        new ReadableStream<Uint8Array>({
-          pull: (controller) => {
-            sent += 64 * 1024;
-            controller.enqueue(new Uint8Array(64 * 1024).fill(0x20));
-          },
-          cancel: () => {
-            cancelled = true;
-          },
-        });
-      const http = HttpClient.make((request) =>
-        Effect.sync(() => {
-          const index = calls++;
-          const endlessHere = ["initialize", "initialized", "answer"].indexOf(endlessAt) === index;
-          const body =
-            index === 2
-              ? JSON.stringify({ result: { content: [{ type: "text", text: '{"modes":"ok"}' }] } })
-              : "";
-          return HttpClientResponse.fromWeb(
+/** Answers each request in order with a status, or drops the connection for "drop". */
+const answering = (answers: ReadonlyArray<number | "drop">) => {
+  let requests = 0;
+  return HttpClient.make((request) => {
+    const answer = answers[requests++];
+    if (answer === undefined) return Effect.die("Unexpected retry");
+    return answer === "drop"
+      ? Effect.fail(
+          new HttpClientError.HttpClientError({
+            reason: new HttpClientError.TransportError({ request, cause: "ECONNRESET" }),
+          }),
+        )
+      : Effect.succeed(
+          HttpClientResponse.fromWeb(
             request,
-            new Response(endlessHere ? endless() : body, {
-              status: index === 1 ? 202 : 200,
-              headers: {
-                "content-type": "application/json",
-                ...(index === 0 ? { "mcp-session-id": "s" } : {}),
-              },
-            }),
-          );
-        }),
-      );
-      const box = descriptorOf("environment-box", "Box");
-      const context = yield* Layer.build(
-        PeerMcpClient.layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              Layer.succeed(HttpClient.HttpClient, http),
-              Layer.mock(PeerLinks.PeerLinks)({
-                resolve: () =>
-                  Effect.succeed({
-                    link: {
-                      environmentId: box.environmentId,
-                      label: box.label,
-                      urls: ["https://peer.example"],
-                      access: "auto",
-                      linkedAt: DateTime.makeUnsafe(0),
-                      expiresAt: DateTime.makeUnsafe(1),
-                      lastReachedAt: null,
-                      lastError: null,
-                    },
-                    url: "https://peer.example",
-                    token: "fixture",
-                    capabilities: box.capabilities,
-                  }),
-                recordOutcome: () => Effect.void,
-              }),
-            ),
+            new Response("", { status: answer, headers: { "mcp-session-id": "session" } }),
           ),
-        ),
-      );
-      const client = Context.get(context, PeerMcpClient.PeerMcpClient);
-      const answer = yield* client
-        .call({
-          environmentId: box.environmentId,
-          tool: "probe",
-          arguments: {},
-          limits: { runtimeMode: "approval-required", interactionMode: "plan" },
-          success: Result,
-          maxResponseBytes: 1024 * 1024,
-        })
-        .pipe(Effect.result);
-      // A session's opening bodies are read only up to a small cap; the session still opens.
-      if (endlessAt === "answer")
-        expect(answer).toMatchObject({
-          failure: { message: "The linked environment's answer was too large." },
-        });
-      else expect(answer).toMatchObject({ success: { modes: "ok" } });
-      expect(cancelled).toBe(true);
-      expect(sent).toBeLessThanOrEqual(endlessAt === "answer" ? 2 * 1024 * 1024 : 128 * 1024);
-    }).pipe(Effect.scoped),
+        );
+  });
+};
+
+it.effect.each([
+  {
+    name: "a session that never starts",
+    answers: ["drop"],
+    says: [/did not start a session/, /The call did not run there/, /Retry once/],
+  },
+  {
+    name: "a gateway error before the session starts",
+    answers: [502],
+    says: [/answered HTTP 502 instead of T3 Code/, /The call did not run there/, /Retry once/],
+  },
+  {
+    name: "a gateway error on the session's second request",
+    answers: [200, 502],
+    says: [/answered HTTP 502 instead of T3 Code/, /The call did not run there/, /Retry once/],
+  },
+  {
+    name: "a reply lost after the tool request left",
+    answers: [200, 202, "drop"],
+    says: [/dropped before its reply arrived/, /may still have run there/, /Retry a read once/],
+  },
+  {
+    name: "a tunnel timeout on the tool request",
+    answers: [200, 202, 524],
+    says: [/answered HTTP 524 instead of T3 Code/, /may still have run there/, /Retry a read once/],
+  },
+] as const)("tells the agent what failed and whether to retry: $name", (failure) =>
+  Effect.gen(function* () {
+    const outcomes: Array<string | null> = [];
+    const probe = yield* probeThrough(answering(failure.answers), {
+      recordOutcome: (_environmentId, outcome) => Effect.sync(() => outcomes.push(outcome.error)),
+    });
+    const failed = yield* Effect.flip(probe);
+    // Still the code RemoteDelegation follows again, unlike a revoked or expired link.
+    expect(failed.code).toBe("orchestration_error");
+    for (const said of failure.says) expect(failed.message).toMatch(said);
+    // A lost transport says nothing lasting about the link, so the listing stays clean.
+    expect(outcomes).toEqual([]);
+  }),
 );

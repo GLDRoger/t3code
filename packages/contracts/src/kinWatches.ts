@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 
 import { AuthKinChatScope, EnvironmentAuthorizationError } from "./auth.ts";
 import { IsoDateTime, KinText, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { KinDayShape } from "./kinMoney.ts";
 import { KinAgentId, KinChatError, KinOrgId } from "./kinChat.ts";
 import { KinCardAsker, KinDeferralCard, KinMemoryItemId } from "./kinLead.ts";
 import { TimeZone } from "./kinTime.ts";
@@ -105,7 +106,7 @@ export const KinWatchesLogInput = Schema.Struct({
   orgId: KinOrgId,
   timeZone: Schema.optional(TimeZone),
   /** `2026-11-25`. */
-  day: Schema.optional(Schema.String.check(Schema.isPattern(/^\d{4}-\d{2}-\d{2}$/))),
+  day: Schema.optional(KinDayShape),
   watchId: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(80))),
 });
 export type KinWatchesLogInput = typeof KinWatchesLogInput.Type;

@@ -10,10 +10,10 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as PubSub from "effect/PubSub";
 import * as Random from "effect/Random";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
+import { settledSignals } from "../hashedLive.ts";
 
 export type KinRevisions = Readonly<Record<KinRefreshTopic, number>>;
 
@@ -45,7 +45,7 @@ export const requireRefreshObserver = (services: Context.Context<never>) =>
   Context.getOrUndefined(services, KinRefreshObserver) === undefined
     ? Effect.die(
         new Error(
-          "Kin's services were built without the refresh hub (KinRefreshHub.layer), so no change would reach open screens.",
+          "Avalon Flow's services were built without the refresh hub (KinRefreshHub.layer), so no change would reach open screens.",
         ),
       )
     : Effect.void;
@@ -71,29 +71,17 @@ export class KinRefreshHub extends Context.Service<
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const revisions = new Map<KinOrgId, KinRevisions>();
-  const hubs = new Map<KinOrgId, PubSub.PubSub<void>>();
+  const signals = settledSignals<KinOrgId>(KIN_REFRESH_SETTLE);
   const touched = new WeakMap<object, Set<string>>();
   const boot = `${(yield* Clock.currentTimeMillis).toString(36)}-${(yield* Random.nextIntBetween(0, 2 ** 30)).toString(36).padStart(6, "0")}`;
   const views = new Map<string, { view: string | null; count: number }>();
-  yield* Effect.addFinalizer(() =>
-    Effect.forEach([...hubs.values()], PubSub.shutdown, { discard: true }),
-  );
+  yield* Effect.addFinalizer(() => signals.shutdown);
   const current = (orgId: KinOrgId) => revisions.get(orgId) ?? NONE;
-  const hubOf = Effect.fn("KinRefreshHub.hubOf")(function* (orgId: KinOrgId) {
-    const held = hubs.get(orgId);
-    if (held !== undefined) return held;
-    // A subscriber only needs to know it is behind, so one waiting signal is enough.
-    const created = yield* PubSub.sliding<void>(1);
-    const hub = hubs.get(orgId) ?? created;
-    hubs.set(orgId, hub);
-    return hub;
-  });
   const bump = (orgId: KinOrgId, topic: KinRefreshTopic) =>
     Effect.suspend(() => {
       const now = current(orgId);
       revisions.set(orgId, { ...now, [topic]: now[topic] + 1 });
-      const hub = hubs.get(orgId);
-      return hub === undefined ? Effect.void : PubSub.publish(hub, undefined).pipe(Effect.asVoid);
+      return signals.publish(orgId);
     });
 
   const touch = Effect.fn("KinRefreshHub.touch")(function* (
@@ -129,15 +117,9 @@ const make = Effect.gen(function* () {
     changes: (orgId) =>
       Stream.unwrap(
         Effect.gen(function* () {
-          const subscription = yield* PubSub.subscribe(yield* hubOf(orgId));
-          const settled = PubSub.take(subscription).pipe(
-            Effect.andThen(Effect.sleep(KIN_REFRESH_SETTLE)),
-            Effect.andThen(PubSub.takeUpTo(subscription, 1)),
-            Effect.map(() => current(orgId)),
-          );
-          return Stream.concat(
-            Stream.sync(() => current(orgId)),
-            Stream.fromEffectRepeat(settled),
+          const next = yield* signals.subscribe(orgId);
+          return Stream.concat(Stream.succeed(undefined), Stream.fromEffectRepeat(next)).pipe(
+            Stream.map(() => current(orgId)),
           );
         }),
       ),

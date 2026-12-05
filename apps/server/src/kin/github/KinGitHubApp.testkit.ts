@@ -43,7 +43,10 @@ export const installApp = (github: FakeGitHub, installations: FakeApp["installat
  * GitHub's REST API over the fake, as the App's HTTP client reaches it: a redirect is followed, as
  * `fetch` does, unless the request's `RequestInit` says `manual`.
  */
-export const fakeHttp = (github: FakeGitHub) =>
+export const fakeHttp = (
+  github: FakeGitHub,
+  onAuthorization?: (authorization: string | undefined) => void,
+) =>
   Layer.succeed(
     HttpClient.HttpClient,
     HttpClient.make((request, _url, _signal, fiber) =>
@@ -53,6 +56,7 @@ export const fakeHttp = (github: FakeGitHub) =>
         const headers = Object.fromEntries(
           Object.entries(request.headers).map(([name, value]) => [name.toLowerCase(), value]),
         );
+        onAuthorization?.(headers.authorization);
         const body =
           request.body._tag === "Uint8Array"
             ? (parse(new TextDecoder().decode(request.body.body)) as Record<string, unknown>)
@@ -86,20 +90,23 @@ export const fakeHttp = (github: FakeGitHub) =>
   );
 
 /** The App's key, or none, and the env lines that name the App. */
-export const appHost = (options: { readonly appId?: string; readonly key?: boolean }) =>
+export const appHost = (options: {
+  readonly appId?: string;
+  readonly key?: boolean;
+  readonly privateKeyPem?: string;
+}) =>
   Layer.mergeAll(
     Layer.succeed(KinGitHubAppKey, {
       get: () =>
         Effect.succeed(
           options.key === false
             ? Option.none()
-            : Option.some(Redacted.make(json({ privateKeyPem }))),
+            : Option.some(
+                Redacted.make(json({ privateKeyPem: options.privateKeyPem ?? privateKeyPem })),
+              ),
         ),
       set: () => Effect.void,
       remove: () => Effect.void,
     }),
-    Layer.succeed(KinGitHubAppConfig, {
-      appId: Option.fromNullishOr(options.appId),
-      botLogin: Option.none(),
-    }),
+    Layer.succeed(KinGitHubAppConfig, { appId: Option.fromNullishOr(options.appId) }),
   );

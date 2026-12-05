@@ -1,3 +1,9 @@
+export const typedName = (text: string) => text.trim().toLowerCase();
+
+export const spacedName = (text: string) => text.toLowerCase().replace(/\s+/g, " ");
+
+export const titleKey = (text: string) => spacedName(text.trim());
+
 /** A name as a person types it: case, spacing and punctuation don't count. */
 export const fold = (text: string) =>
   text

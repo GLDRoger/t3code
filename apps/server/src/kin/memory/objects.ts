@@ -212,6 +212,20 @@ export const verifyTree = Effect.fn("Memory.verifyTree")(function* (
     });
 });
 
+// Verification and commit share the caller's operation span.
+export const commitMemoryIndex = Effect.fnUntraced(function* <GitError>(
+  orgId: KinOrgId,
+  writer: string,
+  git: (args: ReadonlyArray<string>, stdin?: string) => Effect.Effect<string, GitError>,
+  expected: ReadonlyMap<string, { mode: string; sha: string }>,
+  parent: string,
+  message: string,
+) {
+  const tree = yield* git(["write-tree"]);
+  yield* verifyTree(orgId, writer, tree, expected);
+  return yield* git(["commit-tree", tree, "-p", parent], message);
+});
+
 export const ancestors = Effect.fn("Memory.ancestors")(function* (
   orgId: KinOrgId,
   writer: string,

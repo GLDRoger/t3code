@@ -2,7 +2,7 @@ import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } fr
 import type { ReactNode } from "react";
 import { T, useGT } from "gt-react";
 import { memo } from "react";
-import { Link, useLocation, useNavigate, useRouter } from "@tanstack/react-router";
+import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 
 import { useAtomValue } from "@effect/atom-react";
 import { useEnvironmentIdentificationMode } from "../../hooks/useSettings";
@@ -30,22 +30,21 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarTrigger,
-  useSidebar,
+  useSidebarMobile,
 } from "../ui/sidebar";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { readPullRequestListPreferences } from "../pullRequest/pullRequestListPreferences";
-import { kinListAt, kinListShownAt } from "../../kin/kinListSwitch";
-import { openKinSettings } from "../../kin/kinSettingsAddress";
-import { isChatOnlySession } from "../../environments/primary";
 import { useKinBrandProduct } from "../../kin/useKinListSwitch";
+import { KinSidebarBrand } from "../../kin/KinSidebarBrand";
 import { readIssueListPreferences } from "../issue/issueListPreferences";
 import { IssueGlyph } from "../issue/issuePresentation";
 import { isSidebarUtilityPage, useNavigateToMainApp } from "./mainAppLocation";
 import { SidebarThreadUndoNotice } from "./SidebarThreadUndoNotice";
+import { SidebarHostPressureWarning } from "./SidebarHostPressureWarning";
 import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
 import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { observeResize } from "~/lib/observeResize";
+import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 export const SidebarChromeHeader = memo(function SidebarChromeHeader({
   isElectron,
@@ -76,7 +75,7 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
         <SidebarTrigger
           variant={backdropVariant ? "media-navigation" : "ghost"}
           className="relative top-auto translate-y-0"
-          aria-label={gt("Toggle main sidebar")}
+          aria-label={gt`Toggle main sidebar`}
         />
       </div>
       <div className="relative z-10 flex h-8 min-w-0 flex-1 flex-wrap content-start items-center gap-x-2 overflow-hidden py-0.5">
@@ -138,55 +137,59 @@ function HistoryNavigationButton({
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const enabled = useCanNavigateHistory(direction);
   const gt = useGT();
-  const label = direction === "back" ? gt("Go back") : gt("Go forward");
+  const label = direction === "back" ? gt`Go back` : gt`Go forward`;
   const shortcutLabel = shortcutLabelForCommand(
     keybindings,
     direction === "back" ? "navigation.back" : "navigation.forward",
   );
   const Icon = direction === "back" ? ArrowLeftIcon : ArrowRightIcon;
   return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <Button
-            aria-label={label}
-            className={cn(
-              "[-webkit-app-region:no-drag]",
-              onBackdrop && "relative top-auto translate-y-0",
-            )}
-            disabled={!enabled}
-            onClick={() => navigateHistory(direction)}
-            size="icon-sm"
-            variant={onBackdrop ? "media-navigation" : "ghost"}
-          />
-        }
-      >
-        <Icon className="size-3.5" />
-      </TooltipTrigger>
-      <TooltipPopup side="bottom">
-        {label}
-        {shortcutLabel ? ` (${shortcutLabel})` : ""}
-      </TooltipPopup>
-    </Tooltip>
+    <SharedTooltipTrigger
+      render={
+        <Button
+          aria-label={label}
+          className={cn(
+            "[-webkit-app-region:no-drag]",
+            onBackdrop && "relative top-auto translate-y-0",
+          )}
+          disabled={!enabled}
+          onClick={() => navigateHistory(direction)}
+          size="icon-sm"
+          variant={onBackdrop ? "media-navigation" : "ghost"}
+        />
+      }
+      label={
+        <>
+          {label}
+          {shortcutLabel ? ` (${shortcutLabel})` : ""}
+        </>
+      }
+      side="bottom"
+    >
+      <Icon className="size-3.5" />
+    </SharedTooltipTrigger>
   );
 }
 
 function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
   const gt = useGT();
   const kinProduct = useKinBrandProduct();
-  const className = cn(
-    "relative z-10 ml-[var(--workspace-titlebar-content-left)] h-7 w-fit min-w-0 shrink-0 items-center overflow-hidden rounded-md outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset",
-    onBackdrop ? "text-white" : "text-foreground",
-  );
   if (kinProduct !== null) {
     return (
-      <span className={cn(className, "flex")}>
+      <KinSidebarBrand onBackdrop={onBackdrop}>
         <SidebarBrandMark onBackdrop={onBackdrop} product={kinProduct} />
-      </span>
+      </KinSidebarBrand>
     );
   }
   return (
-    <Link aria-label={gt("T3 Code home")} className={cn(className, "hidden md:flex")} to="/">
+    <Link
+      aria-label={gt`T3 Code home`}
+      className={cn(
+        "relative z-10 ml-[var(--workspace-titlebar-content-left)] hidden h-7 w-fit min-w-0 shrink-0 items-center overflow-hidden rounded-md outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset md:flex",
+        onBackdrop ? "text-white" : "text-foreground",
+      )}
+      to="/"
+    >
       <SidebarBrandMark onBackdrop={onBackdrop} />
     </Link>
   );
@@ -199,11 +202,15 @@ function SidebarBrandMark({
   onBackdrop: boolean;
   product?: string;
 }) {
-  // Kin is its own name: no T3 mark before it, and it takes the brand's own colour.
-  const ownName = product === "Kin";
+  // Branding makes the default product the own name too, so the home link takes this branch.
+  const ownName = product === "Avalon Flow";
   return (
     <span className="inline-flex min-w-0 items-baseline gap-1 text-sm font-medium tracking-tight">
-      {ownName ? null : <T3Wordmark aria-label="T3" className="h-[1cap] w-auto shrink-0" />}
+      <T3Wordmark
+        aria-hidden={ownName || undefined}
+        aria-label={ownName ? undefined : "T3"}
+        className="h-[1cap] w-auto shrink-0"
+      />
       <span
         className={cn(
           "truncate [text-box:trim-both_cap_alphabetic] supports-[text-box:trim-both_cap_alphabetic]:py-1",
@@ -227,34 +234,31 @@ function SidebarUtilityItem({
 }) {
   return (
     <SidebarMenuItem className="shrink-0">
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <SidebarMenuButton aria-label={label} onClick={onClick} size="icon">
-              {icon}
-            </SidebarMenuButton>
-          }
-        />
-        <TooltipPopup side="top">{label}</TooltipPopup>
-      </Tooltip>
+      <SharedTooltipTrigger
+        render={
+          <SidebarMenuButton aria-label={label} onClick={onClick} size="icon">
+            {icon}
+          </SidebarMenuButton>
+        }
+        label={label}
+      />
     </SidebarMenuItem>
   );
 }
 
-const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
+const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
+  openSettings,
+}: {
+  openSettings: (() => void) | undefined;
+}) {
   const navigate = useNavigate();
   const navigateToMainApp = useNavigateToMainApp();
   const gt = useGT();
-  const { isMobile, setOpenMobile } = useSidebar();
-  const router = useRouter();
-  // Kin is a list of its own, not a utility page, so it keeps the everyday footer.
+  const { isMobile, setOpenMobile } = useSidebarMobile();
+  // A list with its own Settings is a main list, not a utility page: it keeps the everyday footer.
+  const noCoding = openSettings !== undefined;
   const isOnUtilityPage = useLocation({
-    select: (location) =>
-      isSidebarUtilityPage(location.pathname) && kinListAt(location.pathname) !== "kin",
-  });
-  // Over Kin (and the app's settings opened from it) the corner holds only Kin's Settings.
-  const overKin = useLocation({
-    select: (location) => kinListShownAt(location.pathname) === "kin",
+    select: (location) => !noCoding && isSidebarUtilityPage(location.pathname),
   });
   const pullRequestsSupported = usePullRequestsSupported();
   const issuesSupported = useIssuesSupported();
@@ -276,8 +280,8 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
   };
   const handleSettingsClick = () => {
     closeMobileSidebar();
-    if (overKin) openKinSettings(router.history);
-    else void navigate({ to: "/settings" });
+    if (openSettings) return openSettings();
+    void navigate({ to: "/settings" });
   };
 
   const handleUsageClick = () => {
@@ -303,55 +307,64 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
             </span>
           </SidebarMenuButton>
         </SidebarMenuItem>
+      ) : noCoding ? (
+        <SidebarUtilityItem
+          icon={<SettingsIcon />}
+          label={gt`Settings`}
+          onClick={handleSettingsClick}
+        />
       ) : (
         <>
           <SidebarUtilityItem
             icon={<SettingsIcon />}
-            label={gt("Settings")}
+            label={gt`Settings`}
             onClick={handleSettingsClick}
           />
-          {/* Pull requests, issues and usage are about coding threads, which Kin doesn't offer. */}
-          {pullRequestsSupported && !overKin ? (
+          {pullRequestsSupported ? (
             <SidebarUtilityItem
               icon={<PullRequestGlyph.pullRequest />}
-              label={gt("Pull requests")}
+              label={gt`Pull requests`}
               onClick={handlePullRequestsClick}
             />
           ) : null}
-          {issuesSupported && !overKin ? (
+          {issuesSupported ? (
             <SidebarUtilityItem
               icon={<IssueGlyph.issue />}
-              label={gt("Issues", { $context: "sidebar link to the list of issues" })}
+              label={gt({ context: "sidebar link to the list of issues" })`Issues`}
               onClick={handleIssuesClick}
             />
           ) : null}
-          {overKin ? null : (
-            <SidebarUtilityItem
-              icon={<ChartNoAxesColumnIcon />}
-              label={gt("Usage")}
-              onClick={handleUsageClick}
-            />
-          )}
+          <SidebarUtilityItem
+            icon={<ChartNoAxesColumnIcon />}
+            label={gt`Usage`}
+            onClick={handleUsageClick}
+          />
         </>
       )}
       <SidebarThreadUndoNotice />
-      {/* Provider updates are for coding threads; over Kin they stay under This computer. */}
-      <SidebarUpdatePill appOnly={overKin} />
+      <SidebarUpdatePill appOnly={noCoding} />
     </SidebarMenu>
   );
 });
 
-export const SidebarChromeFooter = memo(function SidebarChromeFooter() {
-  // A teammate's session runs no providers and doesn't update the server.
-  const chatOnly = isChatOnlySession();
-  const overKin = useLocation({
-    select: (location) => kinListShownAt(location.pathname) === "kin",
-  });
+export const SidebarChromeFooter = memo(function SidebarChromeFooter({
+  openSettings,
+  hostWarnings = true,
+}: {
+  /** For a list without coding threads: its own Settings, no pull requests, issues or usage. */
+  openSettings?: () => void;
+  /** False for a session that runs nothing on this host and doesn't update it. */
+  hostWarnings?: boolean;
+}) {
   return (
     <SidebarFooter>
-      {chatOnly || overKin ? null : <SidebarProviderUpdatePill />}
-      {chatOnly ? null : <SidebarUpdateArchitectureWarning />}
-      <SidebarUtilityMenu />
+      {/* Half the footer's gap: the icon buttons below already have space above their icons. */}
+      <div className="-mb-1 flex flex-col gap-2 empty:hidden">
+        {hostWarnings ? <SidebarHostPressureWarning /> : null}
+        {hostWarnings && !openSettings ? <SidebarProviderUpdatePill /> : null}
+        {hostWarnings ? <SidebarUpdateArchitectureWarning /> : null}
+      </div>
+      <SidebarUtilityMenu openSettings={openSettings} />
     </SidebarFooter>
   );
 });

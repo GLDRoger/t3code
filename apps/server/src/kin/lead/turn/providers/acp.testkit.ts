@@ -12,6 +12,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as AcpErrors from "effect-acp/errors";
+import type * as AcpSchema from "effect-acp/compat";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 
 import type { Answer, ProviderFake } from "../conformance.testkit.ts";
@@ -43,10 +44,12 @@ export const makeAcpFake = (driver: string, appendAdvertised = false) =>
         };
         const original = {
           cwd,
+          runtimePolicy: { cwd },
           clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
         } as unknown as AcpAdapterV2RuntimeInput;
         let given = original;
         const prompts: Array<string> = [];
+        let drivePrompt = Effect.void;
         const handlers = new Map<string, Handler>();
         const register = (name: string) => (handler: Handler) =>
           Effect.sync(() => void handlers.set(name, handler));
@@ -55,8 +58,10 @@ export const makeAcpFake = (driver: string, appendAdvertised = false) =>
           prompt: (payload: { readonly prompt: ReadonlyArray<{ type: string; text?: string }> }) =>
             Effect.sync(() => {
               prompts.push(payload.prompt.map((block) => block.text ?? "").join(""));
-              return { stopReason: "end_turn" };
-            }),
+            }).pipe(
+              Effect.andThen(Effect.suspend(() => drivePrompt)),
+              Effect.as({ stopReason: "end_turn" }),
+            ),
           handleRequestPermission: register("permission"),
           handleReadTextFile: register("read"),
           handleWriteTextFile: register("write"),
@@ -164,6 +169,36 @@ export const makeAcpFake = (driver: string, appendAdvertised = false) =>
                   variables: Object.keys(environment),
                 },
           askShell: served$("terminal", { command: "gh", args: ["pr", "list"] }),
+          runTurn: (steps: Effect.Effect<void>) =>
+            Effect.suspend(() => {
+              drivePrompt = steps;
+              return runtime.prompt({ prompt: [] }).pipe(
+                Effect.orDie,
+                Effect.asVoid,
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    drivePrompt = Effect.void;
+                  }),
+                ),
+              );
+            }),
+          terminal: (request: AcpSchema.CreateTerminalRequest) => served$("terminal", request),
+          permission: (
+            request: Omit<AcpSchema.RequestPermissionRequest, "sessionId" | "options">,
+          ) =>
+            handlers
+              .get("permission")?.(
+                {
+                  ...request,
+                  sessionId: "session-fixture",
+                  options: [
+                    { kind: "allow_once", name: "Allow", optionId: "fixture-allow" },
+                    { kind: "reject_once", name: "Reject", optionId: "fixture-reject" },
+                  ],
+                },
+                {},
+              )
+              .pipe(Effect.orDie) ?? Effect.die("ACP did not install a permission handler"),
           askRead: served$("read", { path: `${cwd}/notes.md` }),
         };
       }),

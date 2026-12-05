@@ -15,6 +15,7 @@ import {
   PositiveInt,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
+import { kinEntityId } from "./kinSchemas.ts";
 import {
   KinAgentId,
   KinAttachment,
@@ -26,12 +27,12 @@ import {
   KinRoleTags,
   KinTrimmedText,
 } from "./kinChat.ts";
-import { KinMonthNumber } from "./kinFinance.ts";
+import { KinCountryCode, KinMonthNumber } from "./kinFinance.ts";
 import { KinCurrency, KinDay } from "./kinMoney.ts";
 import { TimeOfDay, TimeZone } from "./kinTime.ts";
 import { KinRecordRef } from "./kinWork.ts";
 
-export const KinInviteId = TrimmedNonEmptyString.pipe(Schema.brand("KinInviteId"));
+export const KinInviteId = kinEntityId("KinInviteId");
 export type KinInviteId = typeof KinInviteId.Type;
 
 /** Default invite lifetime; the owner can ask for between an hour and thirty days. */
@@ -181,7 +182,10 @@ export type KinPeopleLinkDeviceResult = typeof KinPeopleLinkDeviceResult.Type;
 export const KIN_DEVICE_LINK_TTL_MINUTES = 10;
 /** One wording wherever Kin says a device was linked: never the device's own, chosen name. */
 export const KIN_DEVICE_LINKED_NOTICE =
-  "A new device was just linked to your Kin. If it wasn't you, remove it in Your devices.";
+  "A new device was just linked to your Avalon Flow. If it wasn't you, remove it in Your devices.";
+export function kinDeviceLinkedOwnerNotice(displayName: string): string {
+  return `${displayName} linked a new device to Avalon Flow. If that's unexpected, remove their access in Settings → Team.`;
+}
 /** Devices one person may have signed in at once. */
 export const KIN_DEVICE_LIMIT = 10;
 
@@ -235,7 +239,7 @@ export const KinAccessMeResult = Schema.Struct({
   /** The company's home currency, which every member's forms start amounts in; absent from an older host. */
   homeCurrency: Schema.optional(KinCurrency),
   /** The company's country, ISO 3166 alpha-2, null for none; absent from an older host. */
-  country: Schema.optional(Schema.NullOr(Schema.String.check(Schema.isPattern(/^[A-Z]{2}$/)))),
+  country: Schema.optional(Schema.NullOr(KinCountryCode)),
   /** The month the company's financial year starts in, 1 for January; absent from an older host. */
   financialYearStartMonth: Schema.optional(KinMonthNumber),
   /** True while a company created new has no country chosen: nothing that records money is made until it is. */

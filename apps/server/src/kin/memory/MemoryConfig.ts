@@ -8,7 +8,6 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { ServerConfig } from "../../config.ts";
-import { isCredentialHelperReference, isSshCommandReference } from "./purgePush.ts";
 
 /** Every branch Kin pushes memory through; a PR from one is Kin's own and never wakes an agent. */
 export const WRITE_BRANCH_PREFIX = "kin/write/";
@@ -67,6 +66,18 @@ export const githubRepoOf = (repoUrl: string) => {
     return undefined;
   }
 };
+
+// A helper name or absolute path, never an inline `!` script that could carry the secret itself.
+const isCredentialHelperReference = (helper: string) =>
+  /^(?:[A-Za-z0-9][A-Za-z0-9._-]*|\/[A-Za-z0-9._/-]+)$/.test(helper);
+// Options that run commands, load another config or weaken host checks win over the hardening below.
+const sshOverride =
+  /(?:^|\s)-(?:[FJSEWw]|o\s*(?:ProxyCommand|ProxyJump|ProxyUseFdpass|LocalCommand|PermitLocalCommand|KnownHostsCommand|Include|StrictHostKeyChecking|UserKnownHostsFile|GlobalKnownHostsFile|IdentityAgent|ControlPath|ControlMaster|RemoteCommand|BatchMode)\b)/i;
+/** `ssh` (or an absolute path to it) with plain arguments, so the command names a key, never holds one. */
+const isSshCommandReference = (command: string) =>
+  /^[A-Za-z0-9 ._/=,:@+-]+$/.test(command) &&
+  /^(?:ssh|\/[A-Za-z0-9._/-]*\/ssh)(?:\s|$)/.test(command) &&
+  !sshOverride.test(command);
 
 const credential = Effect.fn("MemoryConfig.credential")(function* (
   variable: MemoryCredentialConfigError["variable"],

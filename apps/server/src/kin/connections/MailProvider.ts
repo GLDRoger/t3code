@@ -1,4 +1,5 @@
-import type { KinMailAddress, KinOwnerClientService } from "@t3tools/contracts";
+import { capText, cutText } from "../text.ts";
+import { kinEmailOk, type KinMailAddress, type KinOwnerClientService } from "@t3tools/contracts";
 import type { McpSchema } from "effect/ai";
 import type * as Effect from "effect/Effect";
 import type * as HttpClient from "effect/http/HttpClient";
@@ -526,14 +527,13 @@ export interface MailProvider {
   ) => Call<string | null>;
 }
 
-const PLAIN = /^[^\s<>@,;"]+@[^\s<>@,;"]+$/;
 /** Every address in a header such as `Ana <ana@example.com>, bo@example.com`. */
 export const addressesIn = (value: string | null): ReadonlyArray<string> =>
   (value ?? "").split(",").flatMap((one) => {
     const inside = (/<([^<>]+)>/.exec(one)?.[1] ?? one).trim();
-    return PLAIN.test(inside) ? [inside] : [];
+    return kinEmailOk(inside) ? [inside] : [];
   });
-export const isPlainAddress = (value: string) => PLAIN.test(value);
+export { kinEmailOk as isPlainAddress };
 export const ownAddress = (mailbox: Mailbox, address: string) =>
   mailbox.addresses.some((own) => own.toLowerCase() === address.toLowerCase()) ||
   mailbox.account?.toLowerCase() === address.toLowerCase();
@@ -548,16 +548,18 @@ export const receivedAmong = (mailbox: Mailbox, recipients: ReadonlyArray<string
 const QUOTE_CHARS = 4_000;
 /** The first few lines of a message, for the card's thread box. */
 export const firstLines = (body: string) =>
-  body
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line !== "" && !line.startsWith(">"))
-    .slice(0, 3)
-    .join(" ")
-    .slice(0, 300);
+  capText(
+    body
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line !== "" && !line.startsWith(">"))
+      .slice(0, 3)
+      .join(" "),
+    300,
+  );
 /** The last message quoted under a reply: "On <date>, <who> wrote:" and `> ` lines. */
 export const quoteOf = (date: string | null, who: string, body: string) => {
-  const cut = body.length > QUOTE_CHARS ? `${body.slice(0, QUOTE_CHARS)}\n[…]` : body;
+  const cut = cutText(body, QUOTE_CHARS, { boundary: "codeUnit", mark: () => "\n[…]" });
   const lines = cut
     .trimEnd()
     .split("\n")

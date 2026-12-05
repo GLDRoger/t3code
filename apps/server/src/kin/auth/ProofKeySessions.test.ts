@@ -1,7 +1,15 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import {
+  AuthAccessWriteScope,
+  AuthKinChatScope,
+  AuthStandardClientScopes,
+  EnvironmentHttpApi,
+} from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Digest from "effect/crypto/Digest";
 import { layerAuth } from "../../server.ts";
 import * as CliAuth from "./EnvironmentAuthRuntime.ts";
 import * as Queue from "effect/Queue";
@@ -12,29 +20,44 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
 import { Command } from "effect/cli";
 import * as RepairPairing from "./repairPairing.ts";
 import * as TestClock from "effect/testing/TestClock";
+import { HttpRouter, HttpServer, HttpServerRequest } from "effect/http";
+import * as HttpApi from "effect/http-api/HttpApi";
+import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as ServerConfig from "../../config.ts";
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
+import * as AuthHttp from "../../auth/http.ts";
+import { makeDpopKey } from "../../auth/dpop.testkit.ts";
 import * as SessionStore from "../../auth/SessionStore.ts";
+import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
 import { SessionHooks } from "./sessionHooks.ts";
 import * as ProofKeySessions from "./ProofKeySessions.ts";
 
-const makeLayer = (enabled: boolean) =>
+class AuthRoutes extends HttpApi.make("environment").add(EnvironmentHttpApi.groups.auth) {}
+
+const configProvider = (enabled: boolean) =>
+  Layer.succeed(
+    ConfigProvider.ConfigProvider,
+    ConfigProvider.fromEnv({ env: { KIN_ENABLED: String(enabled) } }),
+  );
+
+const makeLayer = (enabled: boolean, overrides?: Partial<ServerConfig.ServerConfig["Service"]>) =>
   layerAuth.pipe(
     Layer.provide(ManagedPolicy.layerTest()),
-    Layer.provide(
-      Layer.succeed(
-        ConfigProvider.ConfigProvider,
-        ConfigProvider.fromEnv({ env: { KIN_ENABLED: String(enabled) } }),
-      ),
-    ),
+    Layer.provide(configProvider(enabled)),
     Layer.provideMerge(Sqlite.layerConfig),
-    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "kin-auth-keys-" })),
+    Layer.provide(
+      Layer.effect(
+        ServerConfig.ServerConfig,
+        Effect.map(ServerConfig.ServerConfig, (config) => ({ ...config, ...overrides })),
+      ).pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "kin-auth-keys-" }))),
+    ),
   );
 const layer = makeLayer(true);
 const kinOffCli = <A, E, R>(runtime: Layer.Layer<A, E, R>) =>
@@ -74,6 +97,196 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("Kin proof key se
         expect(Exit.isSuccess(exit)).toBe(valid);
       }
     }),
+  );
+
+  it.effect(
+    "records the configured reusable dev session as paired during server auth setup",
+    () => {
+      const token = "reusable-dev-auth-token-that-is-long-enough";
+      return Effect.gen(function* () {
+        const sessions = yield* SessionStore.SessionStore;
+        const session = yield* sessions.verify(token);
+        const sql = yield* SqlClient.SqlClient;
+        const paired = yield* sql<{ via: string; pairing_link_id: string | null }>`
+        SELECT via, pairing_link_id FROM kin_auth_paired_sessions WHERE session_id = ${session.sessionId}
+      `;
+        expect(paired).toEqual([{ via: "reusable-dev-token", pairing_link_id: null }]);
+      }).pipe(
+        Effect.provide(
+          makeLayer(true, {
+            devUrl: new URL("http://127.0.0.1:5173"),
+            devAuthToken: Redacted.make(token),
+          }),
+        ),
+      );
+    },
+  );
+
+  it.effect.each([
+    { enabled: true, label: "teammate web", scopes: [AuthKinChatScope], cookie: true },
+    { enabled: true, label: "teammate phone", scopes: [AuthKinChatScope], cookie: false },
+    { enabled: true, label: "full owner", scopes: AuthStandardClientScopes, cookie: true },
+    { enabled: true, label: "scoped T3 client", scopes: ["orchestration:read"], cookie: false },
+    { enabled: false, label: "full T3 client", scopes: AuthStandardClientScopes, cookie: true },
+    { enabled: false, label: "retained chat grant", scopes: [AuthKinChatScope], cookie: false },
+  ] as const)(
+    "signs out only the caller through the served auth routes ($label)",
+    ({ enabled, scopes, cookie }) =>
+      Effect.gen(function* () {
+        const auth = yield* EnvironmentAuth.EnvironmentAuth;
+        const sessions = yield* SessionStore.SessionStore;
+        const caller = yield* sessions.issue({
+          scopes,
+          method: cookie ? "browser-session-cookie" : "bearer-access-token",
+          subject: scopes[0] === AuthKinChatScope ? "kin-member" : "paired-client",
+        });
+        const other = yield* auth.issueSession();
+        const services = yield* Effect.context<
+          EnvironmentAuth.EnvironmentAuth | SessionStore.SessionStore | Digest.Digest
+        >();
+        const routes = HttpApiBuilder.layer(AuthRoutes).pipe(
+          Layer.provide(AuthHttp.layer),
+          Layer.provide(AuthHttp.layerAuthenticatedAuth),
+          Layer.provideMerge(Layer.succeedContext(services)),
+          Layer.provideMerge(Layer.mock(ServerSecretStore.ServerSecretStore)({})),
+          Layer.provide(configProvider(enabled)),
+          Layer.provide(HttpServer.layerServices),
+        );
+        const { handler, dispose } = HttpRouter.toWebHandler(routes, { disableLogger: true });
+        yield* Effect.addFinalizer(() => Effect.promise(dispose));
+        const headers = cookie
+          ? { cookie: `${sessions.cookieName}=${caller.token}` }
+          : { authorization: `Bearer ${caller.token}` };
+        const post = (path: string) =>
+          handler(
+            new Request(`http://avalon.example${path}`, {
+              method: "POST",
+              headers: { ...headers, "content-type": "application/json" },
+              body: JSON.stringify({ sessionId: other.sessionId }),
+            }),
+          );
+
+        const revokeOther = !scopes.some((scope) => scope === AuthAccessWriteScope)
+          ? yield* Effect.promise(() => post("/api/auth/clients/revoke"))
+          : undefined;
+        if (revokeOther) {
+          expect(revokeOther.status).toBe(403);
+          expect(yield* Effect.promise(() => revokeOther.json())).toMatchObject({
+            code: "insufficient_scope",
+            requiredScope: "access:write",
+          });
+        }
+
+        const response = yield* Effect.promise(() => post("/api/auth/sign-out"));
+        if (revokeOther && !(enabled && scopes[0] === AuthKinChatScope)) {
+          expect(response.status).toBe(500);
+          expect(response.headers.getSetCookie()).toEqual([]);
+          expect(yield* Effect.promise(() => response.json())).toMatchObject({
+            code: "internal_error",
+            reason: "client_session_revoke_failed",
+            detail: expect.stringContaining("access:write"),
+          });
+          expect((yield* sessions.verify(caller.token)).sessionId).toBe(caller.sessionId);
+          expect((yield* sessions.verify(other.token)).sessionId).toBe(other.sessionId);
+          return;
+        }
+        expect(response.status).toBe(200);
+        expect(yield* Effect.promise(() => response.json())).toEqual({ revoked: true });
+        const expired = response.headers.getSetCookie();
+        expect(sessions.legacyCookieName).toBeDefined();
+        expect(expired.map((value) => value.split("=", 1)[0])).toEqual([
+          sessions.cookieName,
+          sessions.legacyCookieName,
+        ]);
+        for (const value of expired) expect(value).toMatch(/=;.*Max-Age=0/);
+        expect(yield* sessions.verify(caller.token).pipe(Effect.flip)).toMatchObject({
+          _tag: "SessionTokenRevokedError",
+        });
+        expect((yield* sessions.verify(other.token)).sessionId).toBe(other.sessionId);
+      }).pipe(Effect.scoped, Effect.provide(makeLayer(enabled, { mode: "web", host: "0.0.0.0" }))),
+  );
+
+  it.effect.each([true, false])(
+    "enforces browser origins on HTTP and socket authentication (Kin %s)",
+    (enabled) => {
+      const devToken = "reusable-dev-auth-token-that-is-long-enough";
+      const app = "http://avalon.example:3773";
+      const dev = "http://localhost:5173";
+      return Effect.gen(function* () {
+        const auth = yield* EnvironmentAuth.EnvironmentAuth;
+        const sessions = yield* SessionStore.SessionStore;
+        const browser = yield* sessions.issue({ method: "browser-session-cookie" });
+        const devBrowser = yield* auth.createBrowserSession(devToken, metadata);
+        const bearer = yield* auth.issueSession();
+        const key = makeDpopKey();
+        const dpop = yield* sessions.issue({
+          method: "dpop-access-token",
+          proofKeyThumbprint: key.thumbprint,
+        });
+        const request = (path: string, headers: Record<string, string>) =>
+          HttpServerRequest.fromWeb(
+            new Request(`${app}${path}`, {
+              headers: { host: new URL(app).host, ...headers },
+            }),
+          );
+        const otherPort = { origin: "http://avalon.example:8080", "sec-fetch-site": "same-site" };
+        const otherSite = { origin: "http://other.example", "sec-fetch-site": "cross-site" };
+        const check = Effect.fnUntraced(function* (
+          headers: Record<string, string>,
+          accepted: boolean,
+        ) {
+          const operations = [
+            auth.authenticateHttpRequest(request("/api/auth/session", headers)),
+            auth.authenticateWebSocketUpgrade(request("/ws", headers), "rpc"),
+          ];
+          for (const operation of operations) {
+            expect(Exit.isSuccess(yield* Effect.exit(operation))).toBe(accepted);
+          }
+        });
+        for (const cookie of [
+          `${sessions.cookieName}=${browser.token}`,
+          `${devBrowser.cookieName}=${devToken}`,
+        ]) {
+          yield* check({ cookie, origin: app }, true);
+          yield* check({ cookie, ...otherPort }, false);
+          yield* check({ cookie, ...otherSite }, false);
+          yield* check({ cookie, ...otherSite, origin: dev }, true);
+          yield* check({ cookie, ...otherSite, authorization: `Bearer ${bearer.token}` }, true);
+        }
+        yield* check({ ...otherPort, authorization: `Bearer ${bearer.token}` }, true);
+
+        const path = "/api/auth/session";
+        const iat = Math.floor((yield* DateTime.now).epochMilliseconds / 1_000);
+        const authenticated = yield* auth.authenticateHttpRequest(
+          request(path, {
+            ...otherSite,
+            cookie: `${sessions.cookieName}=${browser.token}`,
+            authorization: `DPoP ${dpop.token}`,
+            dpop: key.sign({ method: "GET", url: `${app}${path}`, token: dpop.token, iat }),
+          }),
+        );
+        expect(authenticated.sessionId).toBe(dpop.sessionId);
+        const { ticket } = yield* auth.issueWebSocketTicket(authenticated);
+        const token = Redacted.value(ticket);
+        const socket = yield* auth.authenticateWebSocketUpgrade(
+          request(`/ws?wsTicket=${token}`, {
+            ...otherSite,
+            dpop: key.sign({ method: "GET", url: `${app}/ws`, token, iat }),
+          }),
+          "rpc",
+        );
+        expect(socket.sessionId).toBe(dpop.sessionId);
+      }).pipe(
+        Effect.provide(
+          makeLayer(enabled, {
+            mode: "web",
+            host: "0.0.0.0",
+            devUrl: new URL(dev),
+            devAuthToken: Redacted.make(devToken),
+          }),
+        ),
+      );
+    },
   );
 
   it.effect("enabled store initialization failure cannot select allow-all hooks", () =>

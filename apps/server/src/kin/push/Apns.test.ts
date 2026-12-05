@@ -12,6 +12,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 
+import { assertSignedJwt } from "../signJwt.testkit.ts";
 import {
   apnsProviderToken,
   apnsRequestHeaders,
@@ -19,24 +20,24 @@ import {
   makeApnsTransport,
 } from "./Apns.ts";
 
-const keyFile = Effect.acquireRelease(
-  Effect.sync(() => {
-    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "kin-apns-"));
-    const pair = NodeCrypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-    const ec = NodePath.join(dir, "AuthKey_TEST.p8");
-    NodeFS.writeFileSync(ec, pair.privateKey.export({ type: "pkcs8", format: "pem" }));
-    const rsa = NodePath.join(dir, "rsa.pem");
-    NodeFS.writeFileSync(
-      rsa,
-      NodeCrypto.generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({
-        type: "pkcs8",
-        format: "pem",
-      }),
-    );
-    return { dir, ec, rsa, publicKey: pair.publicKey };
-  }),
-  ({ dir }) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
-);
+const keyFile = (key: NodeCrypto.KeyObject) =>
+  Effect.acquireRelease(
+    Effect.sync(() => {
+      const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "kin-apns-"));
+      const ec = NodePath.join(dir, "AuthKey_TEST.p8");
+      NodeFS.writeFileSync(ec, key.export({ type: "pkcs8", format: "pem" }));
+      const rsa = NodePath.join(dir, "rsa.pem");
+      NodeFS.writeFileSync(
+        rsa,
+        NodeCrypto.generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({
+          type: "pkcs8",
+          format: "pem",
+        }),
+      );
+      return { dir, ec, rsa };
+    }),
+    ({ dir }) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+  );
 
 const load = (env: Record<string, string>) =>
   Effect.result(loadApnsCredentials()).pipe(
@@ -45,7 +46,10 @@ const load = (env: Record<string, string>) =>
 
 it.effect("loads the .p8 only when fully configured, and signs a token APNs can verify", () =>
   Effect.gen(function* () {
-    const file = yield* keyFile;
+    const { privateKey, publicKey } = NodeCrypto.generateKeyPairSync("ec", {
+      namedCurve: "prime256v1",
+    });
+    const file = yield* keyFile(privateKey);
     const full = {
       KIN_APNS_KEY_FILE: file.ec,
       KIN_APNS_KEY_ID: "ABC123DEFG",
@@ -66,23 +70,13 @@ it.effect("loads the .p8 only when fully configured, and signs a token APNs can 
     const loaded = yield* load(full);
     assert.strictEqual(loaded._tag, "Success");
     if (loaded._tag !== "Success") return;
+    assert.isTrue(loaded.success.key.equals(privateKey));
     const jwt = apnsProviderToken(loaded.success, Date.parse("2026-11-08T00:00:00Z"));
-    const [header, claims, signature] = jwt.split(".") as [string, string, string];
-    assert.deepStrictEqual(JSON.parse(Buffer.from(header, "base64url").toString()), {
-      alg: "ES256",
-      kid: "ABC123DEFG",
-    });
-    assert.deepStrictEqual(JSON.parse(Buffer.from(claims, "base64url").toString()), {
-      iss: "TEAM123456",
-      iat: 1_794_096_000,
-    });
-    assert.isTrue(
-      NodeCrypto.verify(
-        "sha256",
-        Buffer.from(`${header}.${claims}`),
-        { key: file.publicKey, dsaEncoding: "ieee-p1363" },
-        Buffer.from(signature, "base64url"),
-      ),
+    assertSignedJwt(
+      jwt,
+      { key: publicKey, dsaEncoding: "ieee-p1363" },
+      { alg: "ES256", kid: "ABC123DEFG" },
+      { iss: "TEAM123456", iat: 1_794_096_000 },
     );
     const token = "a".repeat(64) as KinPushToken;
     assert.deepStrictEqual(

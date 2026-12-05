@@ -1,20 +1,9 @@
 import * as Context from "effect/Context";
 import * as Predicate from "effect/Predicate";
 import { Tool } from "effect/ai";
+import { AdvertisedDescriptions, isOpenRest, presentFields } from "./McpSchemaFields.ts";
 
-interface FieldSelection {
-  readonly path: ReadonlyArray<string>;
-  readonly keys: ReadonlyArray<string>;
-}
-
-export const AdvertisedDescriptions = Context.Service<ReadonlyArray<FieldSelection>>(
-  "t3/mcp/AdvertisedDescriptions",
-);
-
-/** Input keys to omit from tool discovery. Use `records[].key` for a key in array items. */
-export const AcceptedUnadvertisedArguments = Context.Service<ReadonlyArray<string>>(
-  "t3/mcp/AcceptedUnadvertisedArguments",
-);
+export { AcceptedUnadvertisedArguments, AdvertisedDescriptions } from "./McpSchemaFields.ts";
 
 type Json = unknown;
 type JsonObject = { [key: string]: Json };
@@ -86,22 +75,30 @@ const mergeTaggedObjects = (branches: ReadonlyArray<Json>): JsonObject | undefin
   return { type: "object", properties, required: [tag, ...requiredByAll] };
 };
 
-const isOpenRest = (value: Json) => {
-  if (!Array.isArray(value) || value.length !== 1) return false;
-  const [rest] = value;
-  return (
-    Predicate.isObject(rest) &&
-    rest.type === "object" &&
-    Object.keys(rest).length === 2 &&
-    Predicate.isObject(rest.additionalProperties) &&
-    Object.keys(rest.additionalProperties).length === 0
-  );
+const isObjectMap = (branch: Json): branch is JsonObject =>
+  Predicate.isObject(branch) &&
+  branch.type === "object" &&
+  (branch.properties === undefined ||
+    (Predicate.isObject(branch.properties) && Object.keys(branch.properties).length === 0));
+
+const isArrayOfObjects = (branch: Json) =>
+  Predicate.isObject(branch) &&
+  branch.type === "array" &&
+  Predicate.isObject(branch.items) &&
+  branch.items.type === "object";
+
+/** Cursor's CallDynamicTool strips or corrupts a nested array-or-object union. Advertise the object map. */
+const preferObjectMapOverItemArray = (branches: ReadonlyArray<Json>): JsonObject | undefined => {
+  if (branches.length !== 2) return undefined;
+  const objectMap = branches.find(isObjectMap);
+  const itemArray = branches.find(isArrayOfObjects);
+  return objectMap && itemArray ? objectMap : undefined;
 };
 
 const compact = (
   schema: Json,
   optional: boolean,
-  options: { readonly kin: boolean; readonly stripOpenRest: boolean },
+  options: { readonly concise: boolean; readonly stripOpenRest: boolean },
 ): Json => {
   if (Array.isArray(schema)) return schema.map((item) => compact(item, false, options));
   if (!Predicate.isObject(schema)) return schema;
@@ -115,7 +112,7 @@ const compact = (
     if (SAFE_INTEGER_BOUNDS[key] === value) continue;
     if (isNonStringEnum(key, value)) continue;
     if (
-      options.kin &&
+      options.concise &&
       ((key === "minLength" && value === 1) ||
         key === "maxLength" ||
         key === "maxItems" ||
@@ -131,7 +128,7 @@ const compact = (
               compact(property, !required.has(name), options),
             ]),
           )
-        : options.kin && key === "anyOf" && Array.isArray(value)
+        : options.concise && key === "anyOf" && Array.isArray(value)
           ? value.map((branch) => compact(branch, optional, options))
           : compact(value, false, options);
   }
@@ -140,90 +137,30 @@ const compact = (
       .flatMap((branch) => (isBareAnyOf(branch) ? branch.anyOf : [branch]))
       .filter((branch) => !(optional && isNullSchema(branch)) && !isJsonStringSchema(branch));
     const { anyOf: _anyOf, ...rest } = result;
-    const only = branches.length === 1 ? branches[0] : mergeTaggedObjects(branches);
+    const only =
+      branches.length === 1
+        ? branches[0]
+        : (mergeTaggedObjects(branches) ?? preferObjectMapOverItemArray(branches));
     result = Predicate.isObject(only) ? { ...only, ...rest } : { ...rest, anyOf: branches };
   }
   return result;
-};
-
-const shapeKeywords = new Set([
-  "type",
-  "enum",
-  "const",
-  "required",
-  "properties",
-  "items",
-  "anyOf",
-  "allOf",
-  "oneOf",
-  "additionalProperties",
-]);
-
-const bareShape = (schema: Json): Json => {
-  if (Array.isArray(schema)) return schema.map(bareShape);
-  if (!Predicate.isObject(schema)) return schema;
-  return Object.fromEntries(
-    Object.entries(schema)
-      .filter(([key]) => shapeKeywords.has(key))
-      .map(([key, value]) => [
-        key,
-        key === "properties" && Predicate.isObject(value)
-          ? Object.fromEntries(
-              Object.entries(value).map(([name, property]) => [name, bareShape(property)]),
-            )
-          : key === "enum" || key === "const"
-            ? value
-            : bareShape(value),
-      ]),
-  );
 };
 
 /**
  * The input schema T3 advertises for a tool. Drops JSON noise that every thread pays for:
  * `additionalProperties: true`, safe-integer bounds, nested `anyOf`, JSON-string fallbacks, and
  * the `null` branch of optional properties. A tagged union of objects becomes one object.
- * Decoding still uses the full schema, so each tag's own required fields still apply.
+ * An array-or-object map union advertises only the object map. Decoding still uses the full schema.
  */
-export const advertisedJsonSchema = (tool: Tool.Any, options?: { readonly kin?: boolean }) => {
+export const advertisedJsonSchema = (
+  tool: Tool.Any,
+  options?: { readonly concise?: boolean; readonly kin?: boolean },
+) => {
   const describedFields = Context.getOrUndefined(tool.annotations, AdvertisedDescriptions);
   const schema = compact(Tool.getJsonSchema(tool), false, {
-    kin: options?.kin === true,
+    concise: (options?.concise ?? options?.kin) === true,
     stripOpenRest: describedFields !== undefined,
   });
-  for (const { path, keys } of describedFields ?? []) {
-    const target = path.reduce<Json>(
-      (node, key) => (Predicate.isObject(node) ? node[key] : undefined),
-      schema,
-    );
-    if (!Predicate.isObject(target) || !Predicate.isObject(target.properties))
-      throw new Error(`No object for ${tool.name} at ${path.join(".")}.`);
-    const described = new Set(keys);
-    target.properties = Object.fromEntries(
-      Object.entries(target.properties).map(([key, property]) => [
-        key,
-        described.has(key) ? property : bareShape(property),
-      ]),
-    );
-  }
-  const unadvertised = Context.getOrUndefined(tool.annotations, AcceptedUnadvertisedArguments);
-  for (const path of unadvertised ?? []) {
-    const [root = "", child] = path.split("[].");
-    const target =
-      child === undefined
-        ? schema
-        : ["properties", root, "items"].reduce<Json>(
-            (node, key) => (Predicate.isObject(node) ? node[key] : undefined),
-            schema,
-          );
-    const key = child ?? root;
-    if (!Predicate.isObject(target) || !Predicate.isObject(target.properties))
-      throw new Error(`No object for ${tool.name} at ${path}.`);
-    delete target.properties[key];
-    if (Array.isArray(target.required)) {
-      const remaining = target.required.filter((name) => name !== key);
-      if (remaining.length === 0) delete target.required;
-      else target.required = remaining;
-    }
-  }
+  presentFields(tool, schema, describedFields);
   return schema as ReturnType<typeof Tool.getJsonSchema>;
 };

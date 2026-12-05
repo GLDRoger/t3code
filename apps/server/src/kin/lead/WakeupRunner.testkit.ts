@@ -21,6 +21,7 @@ import {
   ProviderInstanceId,
   ProviderDriverKind,
   ProviderThreadId,
+  type OrchestrationV2ProviderFailure,
   ProviderTurnId,
   RuntimeRequestId,
   TurnItemId,
@@ -60,15 +61,19 @@ import * as KinStop from "./KinStop.ts";
 import * as KinLeadRegistry from "./KinLeadRegistry.ts";
 import * as KinEventQueue from "./KinEventQueue.ts";
 import * as KinIssuedTokens from "../mcp/KinIssuedTokens.ts";
-import { recordAudience, turnAudience } from "./Audience.ts";
+import { recordAudience, turnAudience, turnChat } from "./Audience.ts";
+import { quoteLines } from "./quote.ts";
 import {
   CARRIED_TURN_NOTE,
   KinLeadPrompt,
   KinLeadPromptError,
+  PROMPT_HEADINGS,
+  QUOTE_LABELS,
   renderSessionDelta,
   type KinLeadPromptInput,
 } from "./LeadPrompt.ts";
 import { KinTurnContent } from "./turn/content.ts";
+import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ThreadLaunch from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as TaskFolders from "../../workspace/TaskFolders.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
@@ -106,7 +111,7 @@ export const selection = {
 };
 const project = {
   id: ProjectId.make("kin:org"),
-  title: "Kin · Org",
+  title: "Avalon Flow · Org",
   workspaceRoot: "/private/tmp",
   repositoryIdentity: null,
   faviconPath: null,
@@ -257,10 +262,15 @@ type HarnessOptions = {
   readonly entered?: Deferred.Deferred<void>;
   readonly failed?: boolean;
   readonly beforeTurn?: ProviderAdapter.ProviderAdapterV2SessionRuntime["startTurn"];
-  readonly replyText?: string;
-  readonly toolOutputs?: ReadonlyArray<{ readonly tool: string; readonly output: string }>;
+  readonly replyText?: string | ((runOrdinal: number) => string | undefined);
+  readonly toolOutputs?:
+    | ReadonlyArray<{ readonly tool: string; readonly output: string }>
+    | ((threadId: ThreadId) => ReadonlyArray<{ readonly tool: string; readonly output: string }>);
+  readonly turnText?: (input: KinLeadPromptInput) => string | undefined;
+  readonly recentChat?: boolean;
   /** The failed turn's failure code, as an adapter names it. */
   readonly failureCode?: string;
+  readonly failureClass?: OrchestrationV2ProviderFailure["class"];
   /** The failed turn's failure text; a full disk names itself here. */
   readonly failureMessage?: string;
   readonly writer?: Layer.Layer<Writer.MemoryWriter, never, SqlClient.SqlClient>;
@@ -328,13 +338,19 @@ type HarnessOptions = {
   readonly onDomainSubscribe?: () => void;
   /** More of T3's events the runner hears, as if a turn outside the fake provider made them. */
   readonly domainEvents?: Queue.Queue<OrchestrationV2DomainEvent>;
+  /** Replaces turn-content preparation, the last step before a wake is dispatched. */
+  readonly prepareContent?: KinTurnContent["Service"]["prepare"];
 };
 
-export function harness(options: HarnessOptions = {}) {
-  return harnessWith(options, Layer.empty);
+export function harness(options: HarnessOptions = {}, fixtureDatabase?: Database) {
+  return harnessWith(options, Layer.empty, fixtureDatabase);
 }
 
-export function harnessWith<A, E, R>(options: HarnessOptions, extra: Layer.Layer<A, E, R>) {
+export function harnessWith<A, E, R>(
+  options: HarnessOptions,
+  extra: Layer.Layer<A, E, R>,
+  fixtureDatabase?: Database,
+) {
   // Only the runner's own reads count: T3's launch reads the thread it just created.
   const counted = Layer.effect(
     ThreadManagement.ThreadManagementService,
@@ -357,18 +373,21 @@ export function harnessWith<A, E, R>(options: HarnessOptions, extra: Layer.Layer
   return WakeupRunner.layer.pipe(
     Layer.provide(counted),
     Layer.provideMerge(extra),
-    Layer.provideMerge(orchestrationHarness(options)),
+    Layer.provideMerge(orchestrationHarness(options, fixtureDatabase)),
   );
 }
 
 /** The fake-provider orchestration stack without the wake-up runner. */
-export function orchestrationHarness(options: HarnessOptions = {}) {
-  const { stack, kin, database } = parts(options);
-  return Layer.mergeAll(kin, stack).pipe(Layer.provideMerge(database));
+export function orchestrationHarness(options: HarnessOptions = {}, fixtureDatabase?: Database) {
+  const database = options.database ?? fixtureDatabase ?? defaultDatabase;
+  const { stack, kin } = parts(options, database);
+  return Layer.mergeAll(kin, stack).pipe(
+    Layer.provideMerge(database),
+    Layer.provide(NodeCrypto.layer),
+  );
 }
 
-function parts(options: HarnessOptions) {
-  const database: Database = options.database ?? defaultDatabase;
+function parts(options: HarnessOptions, database: Database) {
   let nativeOrdinal = 0;
   const claude = options.claude ?? true;
   const driver = ProviderDriverKind.make(claude ? "claudeAgent" : "codex");
@@ -535,7 +554,11 @@ function parts(options: HarnessOptions) {
                 },
               });
             const finish = Effect.gen(function* () {
-              for (const [offset, result] of (options.toolOutputs ?? []).entries())
+              const outputs =
+                typeof options.toolOutputs === "function"
+                  ? options.toolOutputs(input.threadId)
+                  : options.toolOutputs;
+              for (const [offset, result] of (outputs ?? []).entries())
                 yield* Queue.offer(events, {
                   type: "turn_item.updated",
                   driver,
@@ -581,7 +604,11 @@ function parts(options: HarnessOptions) {
                 };
                 yield* Queue.offer(events, { type: "turn_item.updated", driver, turnItem });
               }
-              if (options.replyText !== undefined)
+              const replyText =
+                typeof options.replyText === "function"
+                  ? options.replyText(input.runOrdinal)
+                  : options.replyText;
+              if (replyText !== undefined)
                 yield* Queue.offer(events, {
                   type: "turn_item.updated",
                   driver,
@@ -602,7 +629,7 @@ function parts(options: HarnessOptions) {
                     updatedAt: time,
                     type: "assistant_message",
                     messageId: MessageId.make(`reply:${id}`),
-                    text: options.replyText,
+                    text: replyText,
                     streaming: false,
                   },
                 });
@@ -656,7 +683,7 @@ function parts(options: HarnessOptions) {
                       status: "failed" as const,
                       failureItemOrdinal: 1,
                       failure: {
-                        class: "provider_error" as const,
+                        class: options.failureClass ?? "provider_error",
                         message: options.failureMessage ?? "Fixture provider failure",
                         code: options.failureCode ?? null,
                         retryable: false,
@@ -695,9 +722,9 @@ function parts(options: HarnessOptions) {
               ),
             ),
           interruptTurn: Effect.fn("test.interruptTurn")(function* ({ providerTurnId }) {
+            if (options.holdInterrupt !== undefined) yield* Deferred.await(options.holdInterrupt);
             const turn = open.get(providerTurnId);
             if (turn === undefined) return;
-            if (options.holdInterrupt !== undefined) yield* Deferred.await(options.holdInterrupt);
             open.delete(providerTurnId);
             const time = yield* DateTime.now;
             yield* Queue.offer(events, {
@@ -831,7 +858,17 @@ function parts(options: HarnessOptions) {
     settings,
   );
   const launch = ThreadLaunch.layer.pipe(
-    Layer.provide(Layer.mergeAll(external, management, receipts, orchestration, IdAllocator.layer)),
+    Layer.provide(
+      Layer.mergeAll(
+        external,
+        management,
+        receipts,
+        orchestration,
+        IdAllocator.layer,
+        ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layer), Layer.provide(database)),
+        NodeServices.layer,
+      ),
+    ),
   );
   const queueLayer =
     options.onReadyLeads === undefined && options.afterSteerClaim === undefined
@@ -912,7 +949,28 @@ function parts(options: HarnessOptions) {
             const index = yield* encodeJson(options.memoryIndex?.() ?? "invented index").pipe(
               Effect.orDie,
             );
-            const sections = { header: "Tidewater Freight" };
+            const recent = options.recentChat
+              ? yield* Effect.gen(function* () {
+                  const chatId = (yield* turnChat(input))?.chatId ?? null;
+                  return yield* sql<{ seq: number; changeSeq: number; body: string }>`
+                    SELECT seq, change_seq AS "changeSeq", body FROM kin_messages
+                    WHERE org_id = ${input.orgId} AND chat_id = ${chatId} AND (author_agent_id = ${input.agentId} OR author_kind = 'human')
+                      AND status = 'posted' ORDER BY seq`;
+                }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie)
+              : [];
+            const sections = {
+              header: "Tidewater Freight",
+              ...(recent.length === 0
+                ? {}
+                : {
+                    recentChat: `${PROMPT_HEADINGS.recentChat}
+
+${quoteLines(
+  QUOTE_LABELS.recentChat,
+  recent.map(({ body }) => body),
+)}`,
+                  }),
+            };
             return {
               full:
                 options.includeRulebook &&
@@ -922,7 +980,7 @@ function parts(options: HarnessOptions) {
                 )) === "owner_only"
                   ? `# Standing rules\n\n${options.standingRules?.() ?? "invented standing"}\n\n${full}`
                   : full,
-              message: "Tidewater message",
+              message: options.turnText?.(input) ?? "Tidewater message",
               confinedDelta: () => sections.header,
               standing: "Tidewater standing",
               standingRules: options.standingRules?.() ?? "invented standing",
@@ -933,9 +991,19 @@ function parts(options: HarnessOptions) {
               delta:
                 input.previous === undefined
                   ? "Tidewater Freight"
-                  : options.memoryIndex === undefined
-                    ? `${CARRIED_TURN_NOTE}\n\nTidewater Freight`
-                    : renderSessionDelta({ sections, index }, input.previous).delta,
+                  : options.memoryIndex === undefined && !options.recentChat
+                    ? `${CARRIED_TURN_NOTE}
+
+Tidewater Freight`
+                    : renderSessionDelta(
+                        {
+                          sections,
+                          index,
+                          recentChatSeqs: recent.map(({ seq }) => seq),
+                          recentChatChangeSeqs: recent.map(({ changeSeq }) => changeSeq),
+                        },
+                        input.previous,
+                      ).delta,
               indexChanged: 0,
               compactInstructions: "",
               workChanges: undefined,
@@ -962,7 +1030,10 @@ function parts(options: HarnessOptions) {
         });
       }),
     ),
-    Layer.succeed(KinTurnContent, KinTurnContent.of({ prepare: Effect.succeed })),
+    Layer.succeed(
+      KinTurnContent,
+      KinTurnContent.of({ prepare: options.prepareContent ?? Effect.succeed }),
+    ),
     Layer.mock(Memory.Memory)({
       prepareWakeup:
         options.prepare ??
@@ -983,6 +1054,7 @@ function parts(options: HarnessOptions) {
       ...(options.memoryChanges?.changedItems === undefined
         ? {}
         : { changedItems: options.memoryChanges.changedItems }),
+      query: () => Effect.succeed([]),
       readPromptSnapshot: () =>
         Effect.succeed({ rules: "rules", index: "index", items: [], bodies: new Map() }),
       readItemQuietly:

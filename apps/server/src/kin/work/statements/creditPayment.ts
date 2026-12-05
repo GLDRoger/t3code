@@ -1,3 +1,4 @@
+import { capText, cutText } from "../../text.ts";
 import {
   KinChatError,
   type KinChoiceOutcome,
@@ -13,6 +14,7 @@ import type { ApplyPlan, CardDraw, PaymentPlan, PaymentTerms } from "../../widge
 import { KinRecords, type Writer } from "../KinRecords.ts";
 import { formatMoney } from "../money.ts";
 import { backed, receiptsList, setAgainst } from "../../gendocs/receipts.ts";
+import { REFUSAL_WORDS } from "../../refusalWords.ts";
 import { invoiceCandidates } from "./statementReview.ts";
 import {
   byKey,
@@ -42,7 +44,6 @@ import {
  */
 
 const refuse = (message: string) => new KinChatError({ reason: "invalid_state", message });
-export const PAYMENT_TAP_REFUSAL = "Only the owner or a co-owner confirms money received.";
 export const paymentChanged = (bankKey: string, invoiceKey?: string): KinChoiceOutcome => ({
   title: "Nothing was done",
   text: `${invoiceKey === undefined ? bankKey : `${bankKey} or ${invoiceKey}`} changed since this was offered, so nothing was done.`,
@@ -73,7 +74,7 @@ const namedInvoice = Effect.fn("KinCreditPayment.namedInvoice")(function* (
   if (row?.registerId === "invoices") return row;
   return yield* new KinChatError({
     reason: "not_found",
-    message: `No invoice ${word.slice(0, 40)}.`,
+    message: `No invoice ${capText(word, 40)}.`,
   });
 });
 
@@ -133,7 +134,7 @@ const drawSameChoice = Effect.fn("KinCreditPayment.drawSameChoice")(function* (
 ) {
   if (words.length === 0 && choice.options.length > 1)
     return yield* refuse(
-      `Kin can't tell which invoice ${credit.key} pays: name one or more after it, such as ${credit.key} ${choice.options[0]!.invoice.key}.`,
+      `Avalon Flow can't tell which invoice ${credit.key} pays: name one or more after it, such as ${credit.key} ${choice.options[0]!.invoice.key}.`,
     );
   const chosen =
     words.length === 0
@@ -225,16 +226,16 @@ export const drawPayment = Effect.fn("KinCreditPayment.draw")(function* (
     });
   if (yield* agentWrote(orgId, bank.recordId))
     return yield* refuse(
-      `${bank.key} was written or changed by an agent, so Kin can't take it as the bank's word that money came in. ${NOTHING_ASKED} A person can record the payment on the invoice.`,
+      `${bank.key} was written or changed by an agent, so Avalon Flow can't take it as the bank's word that money came in. ${NOTHING_ASKED} A person can record the payment on the invoice.`,
     );
   const match = yield* creditMatch(orgId, bank.recordId);
   if (match === undefined || (match.first.length === 0 && match.choice?.kind !== "same"))
     return yield* refuse(
-      `${bank.key} isn't an unexplained credit that Kin's bank matching takes for an open invoice's payment. ${NOTHING_ASKED}`,
+      `${bank.key} isn't an unexplained credit that Avalon Flow's bank matching takes for an open invoice's payment. ${NOTHING_ASKED}`,
     );
   if (match.recorded !== undefined)
     return yield* refuse(
-      `${bank.key} may be the payment already recorded on ${match.recorded.key} on ${match.recorded.paidOn}, so Kin offers no card for it. ${NOTHING_ASKED}`,
+      `${bank.key} may be the payment already recorded on ${match.recorded.key} on ${match.recorded.paidOn}, so Avalon Flow offers no card for it. ${NOTHING_ASKED}`,
     );
   if (match.choice?.kind === "same")
     return yield* drawSameChoice(
@@ -249,7 +250,7 @@ export const drawPayment = Effect.fn("KinCreditPayment.draw")(function* (
   if (invoiceWord === undefined) {
     if (first.length > 1)
       return yield* refuse(
-        `${bank.key} fits ${names(first)} equally, so Kin can't pick one. Offer one option per invoice, with targets ${first.map((one) => targetOf(bank.key, one)).join(" and ")}.`,
+        `${bank.key} fits ${names(first)} equally, so Avalon Flow can't pick one. Offer one option per invoice, with targets ${first.map((one) => targetOf(bank.key, one)).join(" and ")}.`,
       );
     pair = first[0];
   } else {
@@ -257,7 +258,7 @@ export const drawPayment = Effect.fn("KinCreditPayment.draw")(function* (
     pair = first.find((one) => one.invoice.recordId === invoice.recordId);
     if (pair === undefined)
       return yield* refuse(
-        `Kin ranks ${names(first)} first for ${bank.key}, not ${invoice.key}. Offer ${first.map((one) => targetOf(bank.key, one)).join(" and ")} instead.`,
+        `Avalon Flow ranks ${names(first)} first for ${bank.key}, not ${invoice.key}. Offer ${first.map((one) => targetOf(bank.key, one)).join(" and ")} instead.`,
       );
   }
   const chosen = pair!;
@@ -367,7 +368,7 @@ export const paymentLabel = (plan: PaymentPlan) => {
   if (plan.invoiceRev !== undefined) {
     const numbers = plan.splits?.map(({ number }) => number) ?? [plan.number];
     const label = `Record ${money(plan, plan.amountMinor)} on ${numbers.join(", ")}`;
-    return label.length <= 80 ? label : `${label.slice(0, 79)}…`;
+    return cutText(label, 80);
   }
   return plan.splits !== undefined
     ? `Record ${money(plan, plan.amountMinor)} from ${plan.bankKey}`
@@ -451,7 +452,7 @@ export const recordPayment = Effect.fn("KinCreditPayment.record")(
     if (plan.splits !== undefined) {
       const client = plan.client;
       if (typeof client !== "object" || client === null || writer.actor._tag !== "person")
-        return yield* refuse(PAYMENT_TAP_REFUSAL);
+        return yield* refuse(REFUSAL_WORDS.confirmPayment);
       const invoices = yield* invoiceCandidates(orgId, undefined);
       if (
         plan.splits.some(
@@ -553,7 +554,7 @@ export const recordPayment = Effect.fn("KinCreditPayment.record")(
       label: plan.key,
     });
     if (choice?.kind === "same") {
-      if (writer.actor._tag !== "person") return yield* refuse(PAYMENT_TAP_REFUSAL);
+      if (writer.actor._tag !== "person") return yield* refuse(REFUSAL_WORDS.confirmPayment);
       yield* resolveInvoiceChoice(
         orgId,
         match.credit,

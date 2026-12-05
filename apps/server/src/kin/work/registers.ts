@@ -1,7 +1,7 @@
 import * as KinShell from "../shell/KinShell.ts";
+import { typedName } from "./nameMatch.ts";
+import { shortHash } from "../shortHash.ts";
 import { listSectionRefused, sectionOfList, sectionOfRegister } from "../shell/sections.ts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import {
   KinChatError,
   KinCurrency,
@@ -1025,7 +1025,7 @@ const checkDraft = (draft: Draft): KinChatError | undefined => {
     return invalid("A key prefix is one to six capital letters or digits, such as LV.");
   // Built-in registers are written on first use, so their prefixes are reserved before then.
   if (isBuiltIn(draft.id) || Object.values(LISTS).some((list) => list.prefix === draft.prefix))
-    return invalid(`The key prefix ${draft.prefix} is Kin's own. Propose another.`);
+    return invalid(`The key prefix ${draft.prefix} is Avalon Flow's own. Propose another.`);
   if (!isCurrency(def.currency)) return invalid(`${def.currency} is not a currency code.`);
   const taken = draft.id === "expenses" ? fundingKeyRefusal(def.fields) : undefined;
   if (taken !== undefined) return invalid(taken);
@@ -1079,7 +1079,7 @@ const fieldKey = (fields: ReadonlyArray<FieldDef>, named: string) =>
   fields.find(
     (one) =>
       one.key === named ||
-      one.label.toLowerCase() === named.trim().toLowerCase() ||
+      one.label.toLowerCase() === typedName(named) ||
       one.key === keyFor(named),
   )?.key ?? named.trim();
 
@@ -1097,7 +1097,7 @@ export const remindTarget = (
   labels: { readonly dateLabel?: string | undefined; readonly dueLabel?: string | undefined },
   named: string,
 ) => {
-  const word = named.trim().toLowerCase();
+  const word = typedName(named);
   const field = fieldKey(fields, named);
   if (fields.some((one) => one.key === field)) return field;
   if (word === OWN_DATE || word === labels.dateLabel?.trim().toLowerCase()) return OWN_DATE;
@@ -1155,7 +1155,7 @@ export const sectionOptionsRefusal = Effect.fn("KinRegisters.sectionOptionsRefus
   return shell.sections.some((one) => one.id === KinShell.listSectionId(id))
     ? undefined
     : invalid(
-        "Kin reminds and warns only for a list shown as a section: pass section true as well.",
+        "Avalon Flow reminds and warns only for a list shown as a section: pass section true as well.",
       );
 });
 
@@ -1228,7 +1228,7 @@ export const proposalFor = Effect.fn("KinRegisters.proposalFor")(function* (
       })
     )
       return yield* invalid(
-        `${def.name} has its place in Kin already, so it can't be a section of its own.`,
+        `${def.name} has its place in Avalon Flow already, so it can't be a section of its own.`,
       );
     const extension = {
       _tag: "extend",
@@ -1262,7 +1262,7 @@ export const proposalFor = Effect.fn("KinRegisters.proposalFor")(function* (
     ? presetFor(named as PresetId, money, pending)
     : undefined;
   if (preset === undefined && (isBuiltIn(named) || named === "docs"))
-    return yield* invalid(`${input.name ?? named} is one of Kin's own lists already.`);
+    return yield* invalid(`${input.name ?? named} is one of Avalon Flow's own lists already.`);
   const name = preset?.name ?? input.name ?? named;
   const amount = input.amount ?? preset?.amount ?? false;
   if (!amount && preset?.numbering !== undefined)
@@ -1311,7 +1311,7 @@ export const proposalFor = Effect.fn("KinRegisters.proposalFor")(function* (
   };
   if (input.section === true && preset !== undefined)
     return yield* invalid(
-      `${name} has its place in Kin already, so it can't be a section of its own.`,
+      `${name} has its place in Avalon Flow already, so it can't be a section of its own.`,
     );
   const sectionRefused = yield* sectionOptionsRefusal(orgId, named, input);
   if (sectionRefused !== undefined) return yield* sectionRefused;
@@ -1335,7 +1335,7 @@ export const proposalFor = Effect.fn("KinRegisters.proposalFor")(function* (
 });
 
 const proposalIdFor = (orgId: string, agentId: string, wakeupId: string, json: string) =>
-  `lp_${NodeCrypto.createHash("sha256").update(`${orgId.length}:${orgId}${agentId}:${wakeupId}:${json}`).digest("hex").slice(0, 16)}`;
+  `lp_${shortHash(`${orgId.length}:${orgId}${agentId}:${wakeupId}:${json}`, 16)}`;
 
 /** Records a lead's proposal in the chat its turn answers. The same one twice is one proposal. */
 export const propose = Effect.fn("KinRegisters.propose")(function* (input: {
@@ -1744,6 +1744,7 @@ export const presetList = Effect.fn("KinRegisters.presetList")(function* (
   orgId: KinOrgId,
   id: PresetId,
   now: number,
+  admit: Effect.Effect<void, KinChatError, SqlClient.SqlClient> = Effect.void,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const existing = yield* listDef(orgId, id);
@@ -1751,6 +1752,7 @@ export const presetList = Effect.fn("KinRegisters.presetList")(function* (
   // One transaction, so a country saved meanwhile either rewrites this list or comes after it.
   return yield* sql.withTransaction(
     Effect.gen(function* () {
+      yield* admit;
       const proposal = yield* proposalFor(orgId, { template: id });
       yield* defineList(orgId, proposal, now).pipe(
         // Two first quotes at once: the other made it, which is the same list.

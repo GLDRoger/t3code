@@ -1,3 +1,4 @@
+import { registerToolkit } from "../mcp/registerToolkit.ts";
 import { KinChatError, OrchestratorMcpFailure } from "@t3tools/contracts";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 import * as Context from "effect/Context";
@@ -7,7 +8,6 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import { McpInvocationContext } from "../../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
@@ -57,7 +57,10 @@ const isKinChatError = Schema.is(KinChatError);
 const failure = (error: unknown) =>
   isKinChatError(error)
     ? error
-    : new KinChatError({ reason: "unavailable", message: "Kin couldn't do that right now." });
+    : new KinChatError({
+        reason: "unavailable",
+        message: "Avalon Flow couldn't do that right now.",
+      });
 
 // Kin's services check the persisted lead and wake-up, rather than T3 thread-control grants.
 const handlers = McpToolAccess.toLayer(KinSalesToolkit, {
@@ -73,8 +76,6 @@ const handlers = McpToolAccess.toLayer(KinSalesToolkit, {
   ),
 });
 
-export const registration = McpHttpServer.toolkitRegistration(
-  withAlwaysLoaded(KinSalesToolkit),
-  handlers,
-  { kin: true },
-).pipe(Layer.provide(WebPages.layer));
+export const registration = registerToolkit(withAlwaysLoaded(KinSalesToolkit), handlers).pipe(
+  Layer.provide(WebPages.layer),
+);

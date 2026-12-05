@@ -26,6 +26,7 @@ import {
   kinTaskStepStatusShown,
   kinTasksByMove,
   kinTasksDealFacts,
+  kinTasksGroupBy,
   kinTasksGroupedBy,
   kinTasksTick,
   kinTasksTickedShown,
@@ -62,6 +63,7 @@ import {
   kinWorkNoticeLine,
   type KinWorkAction,
   type KinWorkNotice as KinWorkNoticeState,
+  KIN_UNDO_MS,
 } from "@t3tools/client-runtime/kin/kinWorkChanges";
 import {
   KIN_WORK_LIST_INITIAL,
@@ -138,9 +140,6 @@ const kinTaskLists = createKinListKeeper<KinWorkList, KinWorkListState>(Date.now
 const GROUP_BY_KEY = "kin:tasks:groupBy";
 const GroupBySchema = Schema.Literals(["me", "project", "person", "due", "status"]);
 
-/** Marked done or reopened from a row: the way back stays this long, as on the phone. */
-const UNDO_MS = 8_000;
-
 /** A project's heading in Tasks, which opens the project. */
 function ProjectHeading(props: {
   readonly title: string;
@@ -193,7 +192,7 @@ export function KinWorkTaskList(
   const now = new Date(useNowMinuteMs());
   const [savedGroupBy, saveGroupBy] = useLocalStorage<KinTaskGroupBy, KinTaskGroupBy>(
     GROUP_BY_KEY,
-    "me",
+    kinTasksGroupBy({}),
     GroupBySchema,
   );
   // All of Work groups; a project's own list stays one list.
@@ -291,7 +290,7 @@ export function KinWorkTaskList(
   const counts = list.counts();
   // The same number the nav's Tasks count shows (`useKinTasksNeedsYou`).
   const needsYou = kinNeedsYouCount({ counts, dealFacts: facts.length });
-  const groupBy = filter.groupBy ?? "me";
+  const groupBy = kinTasksGroupBy(filter);
   const searching = within === undefined && filter.text.trim() !== "";
   const notice = kinWorkListNotice(changed, props.openKey);
   const [ticked, setTicked] = useState<ReadonlyArray<KinTaskTicked<KinRecord>>>([]);
@@ -630,7 +629,7 @@ export function KinTasksUndoToast(props: {
     const toast = toastManager.add({
       type: "success",
       title: text,
-      timeout: UNDO_MS,
+      timeout: KIN_UNDO_MS,
       data: { onClose: onDismiss },
       actionProps: {
         children: KIN_WORK_COPY.undo,
@@ -640,7 +639,7 @@ export function KinTasksUndoToast(props: {
         },
       },
     });
-    const timer = setTimeout(onDismiss, UNDO_MS);
+    const timer = setTimeout(onDismiss, KIN_UNDO_MS);
     return () => {
       clearTimeout(timer);
       toastManager.close(toast);
@@ -736,8 +735,14 @@ function KinTaskRow(props: {
                 className="size-3 shrink-0 fill-current text-warning-foreground"
               />
             ) : null}
-            <KinAvatar avatar={row.ownerAvatar} size="xs" />
-            <span className="max-w-[60%] shrink-0 truncate text-foreground/80">{line.holder}</span>
+            {line.holder === null ? null : (
+              <>
+                <KinAvatar avatar={row.ownerAvatar} size="xs" />
+                <span className="max-w-[60%] shrink-0 truncate text-foreground/80">
+                  {line.holder}
+                </span>
+              </>
+            )}
             {line.with === null ? null : (
               <span className="shrink-0">
                 {line.holder === null ? null : <span aria-hidden>· </span>}
@@ -746,7 +751,7 @@ function KinTaskRow(props: {
             )}
             {tail ? (
               <span className="min-w-0 truncate">
-                <span aria-hidden>· </span>
+                {line.holder === null && line.with === null ? null : <span aria-hidden>· </span>}
                 {line.lead === null ? null : (
                   <span className={cn("font-medium", LEAD_TONE[line.lead.tone])}>
                     {line.lead.text}

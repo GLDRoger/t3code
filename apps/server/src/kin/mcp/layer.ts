@@ -1,6 +1,6 @@
+import { sha256Hex } from "../shortHash.ts";
+import { registerToolkit } from "./registerToolkit.ts";
 import type { ThreadId } from "@t3tools/contracts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous diagnostic hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import { McpProtocol } from "effect/ai";
@@ -12,7 +12,8 @@ import * as Schema from "effect/Schema";
 import { HttpEffect, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { parseBearerToken } from "../../auth/EnvironmentAuth.ts";
 import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
-import { McpToolPolicy } from "./toolPolicy.ts";
+import { layerPolicy } from "./toolPolicy.ts";
+import * as ScheduledTaskFence from "./ScheduledTaskFence.ts";
 import {
   type McpThreadInvocationScope,
   type McpThreadCaller,
@@ -37,7 +38,7 @@ import * as KinToolGate from "./KinToolGate.ts";
 import { KinAgentSessions } from "./KinAgentSessions.ts";
 import { KinBoot } from "../lead/sessionCarry.ts";
 
-const registration = McpHttpServer.toolkitRegistration(KinChatToolkit, handlers, { kin: true });
+const registration = registerToolkit(KinChatToolkit, handlers);
 
 const fromJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 const toJson = Schema.encodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
@@ -61,7 +62,7 @@ const toolList = Effect.fn("KinMcp.toolList")(function* (
   if (Option.isNone(encoded)) return;
   const served = encoded.value;
   return {
-    toolListSha256: NodeCrypto.createHash("sha256").update(served).digest("hex"),
+    toolListSha256: sha256Hex(served),
     toolListBytes: new TextEncoder().encode(served).length,
     tools: result.tools.length,
   };
@@ -235,25 +236,26 @@ export const endpoint = <A, E, R>(registrations: Layer.Layer<A, E, R>) =>
     Layer.provide(auth),
   );
 
+const fenceT3Schedules = Layer.provide(ScheduledTaskFence.layer);
+
 /** `/mcp` is always `base`, T3's own; with Kin on, under Kin's policy for a lead's delegated tasks. */
 export const transport = (base: typeof McpHttpServer.layer) =>
   Layer.unwrap(
     Effect.gen(function* () {
       const kin = yield* KinServer;
-      if (Option.isNone(kin.services)) return base;
+      if (Option.isNone(kin.services)) return fenceT3Schedules(base);
       // T3's own tools are served here too, shown to a lead only as `AgentSession` allows:
       // never scheduling or thread-launch tools, which would start work outside Kin's chats.
       const host = yield* KinToolGate.helperModelHost;
       const boot = yield* KinBoot;
       return Layer.merge(
         base.pipe(
-          Layer.provide(
-            Layer.succeed(McpToolPolicy, KinToolGate.workerPolicy(kin.services.value, host)),
-          ),
+          fenceT3Schedules,
+          Layer.provide(layerPolicy(KinToolGate.workerPolicy(kin.services.value, host))),
         ),
         endpoint(
           Layer.mergeAll(
-            McpHttpServer.layerTools,
+            fenceT3Schedules(McpHttpServer.layerTools),
             registration,
             KinLead.layerRuntimeWithConnections.pipe(
               Layer.provide(Layer.succeed(KinBoot, boot)),

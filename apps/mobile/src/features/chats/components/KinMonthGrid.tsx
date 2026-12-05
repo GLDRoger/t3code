@@ -1,17 +1,28 @@
 import {
-  KIN_WEEKDAYS,
   kinMonthCellLabel,
+  kinMonthWeekdays,
   type KinMonthCell,
 } from "@t3tools/client-runtime/kin/kinDates";
-import { Pressable, useWindowDimensions, View } from "react-native";
+import { getNativeLocales } from "gt-react-native";
+import { Platform, Pressable, Settings, useWindowDimensions, View } from "react-native";
 
 import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import { cn } from "../../../lib/cn";
+import { kinSystemWeekStartsOn } from "./kinPhoneWeekStart";
 import { useKinTextGrows } from "./kinTextGrows";
 
 /** Cap cell text scaling so 7 columns stay readable without clipping digits or splitting letters. */
 const GRID_MAX_FONT_SCALE = 1.3;
+
+/** The day a month grid's week starts on, from the phone's calendar setting and region, not its language. */
+export const kinPhoneWeekStartsOn = () =>
+  Platform.OS === "ios"
+    ? kinSystemWeekStartsOn({
+        firstWeekday: Settings.get("AppleFirstWeekday"),
+        locale: Settings.get("AppleLocale") ?? getNativeLocales()[0],
+      })
+    : kinSystemWeekStartsOn({ locale: getNativeLocales()[0] });
 
 /** A month as whole weeks: every day can be tapped, and a day with something on it says so. */
 export function KinMonthGrid(props: {
@@ -78,7 +89,7 @@ export function KinMonthGrid(props: {
         </View>
       )}
       <View className="flex-row">
-        {KIN_WEEKDAYS.map((weekday) => (
+        {kinMonthWeekdays(props.weeks).map((weekday) => (
           <View key={weekday} className="flex-1 items-center py-1">
             <Text
               textRole="footnote"

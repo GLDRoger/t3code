@@ -173,7 +173,9 @@ import ClientBuildLevel from "./migrations/K249_ClientBuildLevel.ts";
 import Asks from "./migrations/K250_Asks.ts";
 import BankRegister from "./migrations/K251_BankRegister.ts";
 import Files from "./migrations/K252_Files.ts";
-import ShadowLandings from "./migrations/K253_ShadowLandings.ts";
+import TriggerOutcomes from "./migrations/K253_TriggerOutcomes.ts";
+import ProviderPlanNotices from "./migrations/K254_ProviderPlanNotices.ts";
+import ShadowLandings from "./migrations/K255_ShadowLandings.ts";
 
 import * as Effect from "effect/Effect";
 import * as Migrator from "effect/sql/Migrator";
@@ -428,7 +430,9 @@ const migrations = {
   "250_Asks": Asks,
   "251_BankRegister": BankRegister,
   "252_Files": Files,
-  "253_ShadowLandings": ShadowLandings,
+  "253_TriggerOutcomes": TriggerOutcomes,
+  "254_ProviderPlanNotices": ProviderPlanNotices,
+  "255_ShadowLandings": ShadowLandings,
 };
 const loader = Migrator.fromRecord(migrations);
 
@@ -463,8 +467,8 @@ const refuseSkippedMigrations = Effect.fn("KinMigrations.refuseSkipped")(functio
     kind: "BadState",
     message:
       skipped.length > 0
-        ? `Kin migrations ${names(skipped)} are registered below the latest applied migration ${latest} but never ran. They merged out of order; renumber them above ${latest}.`
-        : `Kin migrations ${names(renamed)} share a number with a different migration this database already ran. Renumber them above ${latest}.`,
+        ? `Avalon Flow migrations ${names(skipped)} are registered below the latest applied migration ${latest} but never ran. They merged out of order; renumber them above ${latest}.`
+        : `Avalon Flow migrations ${names(renamed)} share a number with a different migration this database already ran. Renumber them above ${latest}.`,
   });
 });
 

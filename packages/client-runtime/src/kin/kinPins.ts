@@ -12,6 +12,7 @@ import * as Option from "effect/Option";
 
 import { kinFailureText } from "./kinAnswers.ts";
 import { kinChatListRows } from "./kinChatListRows.ts";
+import { kinCount } from "./kinCount.ts";
 import type { KinInboxView } from "./kinInboxModel.ts";
 import type { KinAvatarView, KinDirectory } from "./kinScreenState.ts";
 import { kinWorkDueDays, kinWorkDueZone, type KinWorkNames } from "./kinWork.ts";
@@ -68,7 +69,7 @@ export const KIN_PINS_COPY = {
     count === 1 ? "Show pinned item" : `Show all ${count} pinned items`,
 } as const;
 
-const daysText = (days: number) => `${days} ${days === 1 ? "day" : "days"}`;
+const daysText = (days: number) => kinCount(days, "day");
 const lateText = (days: number) => `${daysText(days)} late`;
 
 const taskDue = (days: number) =>
@@ -93,7 +94,7 @@ const figures = new Intl.NumberFormat("en", { maximumFractionDigits: 3 });
 
 export const kinPinView = (pin: KinChatPin, now: Date, names: KinPinZones): KinPinView => {
   if (pin._tag === "gone")
-    return { title: "No longer in Kin", line: null, tone: "muted", opens: null };
+    return { title: "No longer in Avalon Flow", line: null, tone: "muted", opens: null };
   if (pin._tag === "hidden")
     return { title: "A pin you can't open", line: null, tone: "muted", opens: null };
 

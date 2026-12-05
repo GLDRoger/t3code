@@ -12,7 +12,6 @@ import {
   type KinWidget,
   kinDeferralWidgetId,
 } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -45,6 +44,8 @@ export type DeferralCommitted = Option.Option<{
 }>;
 import type { GithubLinkState } from "../triggers/deferralGithub.ts";
 import { pauseTriggers } from "../triggers/KinTriggerStore.ts";
+import { iso } from "../dayText.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 
 const decodeCard = Schema.decodeUnknownEffect(KinDeferralCard);
 const encodeSchedule = Schema.encodeEffect(Schema.fromJsonString(KinTriggerSchedule));
@@ -52,11 +53,10 @@ const encodeSchedule = Schema.encodeEffect(Schema.fromJsonString(KinTriggerSched
 const SnapshotJson = Schema.fromJsonString(Schema.suspend(() => DeferralSnapshot));
 const decodeSnapshot = Schema.decodeUnknownEffect(SnapshotJson);
 const encodeSnapshot = Schema.encodeEffect(SnapshotJson);
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 const changed = new KinChatError({
   reason: "widget_changed",
-  message: "This card changed or was answered. Look at it again.",
+  message: REFUSAL_WORDS.cardChanged,
 });
 
 const isDeferralAction = (actionId: string): actionId is KinDeferralCardAction =>
@@ -122,7 +122,10 @@ export const applyDeferralTap = Effect.fn("KinDeferralCard.apply")(function* (
   if (run === undefined || run.dueAt !== dueAt || run.state !== "asked") return yield* changed;
   const snapshot = yield* decodeSnapshot(run.snapshot).pipe(Effect.mapError(() => changed));
   if (committed === undefined)
-    return yield* new KinChatError({ reason: "unavailable", message: "Kin is unavailable." });
+    return yield* new KinChatError({
+      reason: "unavailable",
+      message: "Avalon Flow is unavailable.",
+    });
   // The tap answers the card as drawn, on work that is still that work; otherwise the card is
   // drawn again from the item as it is now, and that redraw commits with the refusal.
   const item = Option.getOrUndefined(committed);
@@ -180,7 +183,8 @@ export const applyDeferralTap = Effect.fn("KinDeferralCard.apply")(function* (
           KinEventQueueUnknownEvent: () => Effect.succeed(false),
         }),
       );
-      if (!started) return yield* invalid("Kin couldn't start it now. Ask your agent in the chat.");
+      if (!started)
+        return yield* invalid("Avalon Flow couldn't start it now. Ask your agent in the chat.");
       return;
     }
     case "monday": {

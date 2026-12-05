@@ -29,6 +29,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as Scheduler from "../../scheduling/Scheduler.ts";
+import { ServerActivation } from "../../serverActivation.ts";
 import { KinChatService } from "../chat/KinChatService.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
 import { announceRefreshes, subscribeRefreshes } from "../chat/refreshes.ts";
@@ -36,6 +37,7 @@ import { environment } from "../chat/TaskCard.testkit.ts";
 import { authorityLayer, startWakeupRun } from "../chat/WakeupAuthority.testkit.ts";
 import * as Kin from "../layer.ts";
 import * as Handoff from "../lead/Handoff.ts";
+import { openAskLines } from "../questions/KinAsks.ts";
 import { makeKinHandlers } from "../rpcHandlers.ts";
 import { KinRecords } from "../work/KinRecords.ts";
 import { newCompanyProfileJson } from "../work/companyProfile.ts";
@@ -152,6 +154,8 @@ const run = <A, E, R>(
       Kin.layer.pipe(
         Layer.provide(kinSecretsTest),
         Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
+        // These cases drive recommendation sweeps; the server's five-second scheduler stays parked.
+        Layer.provide(Layer.succeed(ServerActivation, Effect.never)),
         Layer.provideMerge(environment),
         Layer.provideMerge(authorityLayer),
       ),
@@ -339,12 +343,54 @@ it.effect(
         assert.deepStrictEqual(yield* tick(ctx), { _tag: "skipped", why: "nothing" });
         assert.deepStrictEqual(yield* list(ctx), [
           {
-            outcome: "Not answered. Kin may suggest it again after 11 Jan.",
+            outcome: "Not answered. Avalon Flow may suggest it again after 11 Jan.",
             action: { kind: "ask_again", label: "Ask again" },
           },
         ]);
       }).pipe(Effect.scoped),
     ),
+);
+
+// Kin's own suggestion is an ask to the owner: it waits until answered, its own run-out or a
+// moot, ends once, and no agent hears of it or lists it as its own.
+it.effect("recommend: its card is an ask that lives until answered, expiry or moot", () =>
+  run(({ ctx }) =>
+    Effect.gen(function* () {
+      yield* techWaits(ctx);
+      yield* tick(ctx);
+      const [card] = yield* cards(ctx);
+      const askOf = ctx.sql<{ askId: string; ending: string | null }>`SELECT ask_id AS "askId",
+          ending FROM kin_asks WHERE org_id = ${ctx.orgId} AND widget_id = ${card!.widgetId}`;
+      const [ask] = yield* askOf;
+      assert.match(ask?.askId ?? "", /^ASK-[0-9A-Z]{5}$/);
+      assert.strictEqual(yield* waitingOn(ctx, card!), 1);
+      assert.deepStrictEqual(
+        yield* openAskLines({ orgId: ctx.orgId, agentId: chief, chatId: ctx.chiefChat }),
+        [],
+      );
+
+      // A day on, the ask's own life still holds it: only the suggestion's run-out ends it.
+      yield* TestClock.adjust("24 hours");
+      yield* ctx.chats.sweepAsks(ctx.orgId, yield* Clock.currentTimeMillis);
+      assert.deepStrictEqual(yield* askOf, [{ askId: ask!.askId, ending: null }]);
+      yield* KinRecommend.closeRanOut(yield* Clock.currentTimeMillis);
+      assert.deepStrictEqual(yield* askOf, [{ askId: ask!.askId, ending: "moot" }]);
+      assert.deepStrictEqual((yield* cards(ctx))[0]!.state.outcome, {
+        title: "Ran out",
+        text: "This suggestion ran out before you answered, so nothing changed. Settings, under Recommendations, can ask again.",
+      });
+      assert.strictEqual(yield* waitingOn(ctx, card!), 0);
+      // It ended once: the ask's own expiry after it finds nothing to end.
+      yield* TestClock.adjust("2 hours");
+      yield* ctx.chats.sweepAsks(ctx.orgId, yield* Clock.currentTimeMillis);
+      assert.deepStrictEqual(yield* askOf, [{ askId: ask!.askId, ending: "moot" }]);
+      assert.deepStrictEqual(
+        yield* ctx.sql`SELECT dedupe_key FROM kin_events
+          WHERE org_id = ${ctx.orgId} AND dedupe_key LIKE 'ask:%'`,
+        [],
+      );
+    }),
+  ),
 );
 
 it.effect(
@@ -360,7 +406,7 @@ it.effect(
         yield* ctx.chats.clear(owner, { chatId: ctx.chiefChat });
         assert.deepStrictEqual(yield* list(ctx), [
           {
-            outcome: "Not answered. Kin may suggest it again after 11 Jan.",
+            outcome: "Not answered. Avalon Flow may suggest it again after 11 Jan.",
             action: { kind: "ask_again", label: "Ask again" },
           },
         ]);
@@ -369,7 +415,7 @@ it.effect(
         assert.isNotNull(yield* techPausedAt(ctx));
         assert.strictEqual(
           (yield* KinRecommend.list(orgId, owner.personId)).rows[0]!.outcome,
-          "Not answered. Kin may suggest it again after 11 Jan.",
+          "Not answered. Avalon Flow may suggest it again after 11 Jan.",
         );
       }),
     ),
@@ -396,7 +442,7 @@ it.effect(
         });
         assert.isNotNull(yield* techPausedAt(ctx));
         assert.deepStrictEqual((yield* list(ctx))[0], {
-          outcome: "Not now on 3 Jan. Kin won't suggest this before 2 Feb.",
+          outcome: "Not now on 3 Jan. Avalon Flow won't suggest this before 2 Feb.",
           action: { kind: "ask_again", label: "Ask again" },
         });
         // Each step is a day on the clock, and the rest of the span for the stored rows.
@@ -420,9 +466,9 @@ it.effect(
         assert.deepStrictEqual(yield* tick(ctx), { _tag: "skipped", why: "nothing" });
         const [latest] = (yield* KinRecommend.list(orgId, owner.personId)).rows;
         assert.deepStrictEqual(latest!.action, { kind: "ask_again", label: "Ask again" });
-        assert.include(latest!.outcome, "Kin won't suggest this again.");
+        assert.include(latest!.outcome, "Avalon Flow won't suggest this again.");
         const after = yield* KinRecommend.askAgain(orgId, owner.personId, latest!.recId);
-        assert.include(after.rows[0]!.outcome, "Kin may suggest it again.");
+        assert.include(after.rows[0]!.outcome, "Avalon Flow may suggest it again.");
         assert.isNull(after.rows[0]!.action);
         assert.strictEqual((yield* tick(ctx))._tag, "posted");
       }),
@@ -534,7 +580,7 @@ it.effect(
           });
         const renamed = {
           title: "Nothing changed",
-          text: "Nothing changed: the names on this card have changed since Kin drew it.",
+          text: "Nothing changed: the names on this card have changed since Avalon Flow drew it.",
         };
         const rename = (name: string) =>
           sql`UPDATE kin_leads SET name = ${name} WHERE org_id = ${orgId} AND agent_id = ${tech}`;
@@ -695,15 +741,15 @@ const idle = (ctx: Ctx) =>
   ctx.sql`UPDATE kin_wakeups SET status = 'completed' WHERE org_id = ${ctx.orgId}`;
 const outcomeOf = (ctx: Ctx) => Effect.map(cards(ctx), (all) => all.at(-1)!.state.outcome);
 
-const USUAL = 2_000_000;
+const USUAL = 5_000_000;
 const limits = (ctx: Ctx) =>
   ctx.sql<{ json: string }>`SELECT limits_json AS json FROM kin_budget_limits
     WHERE org_id = ${ctx.orgId}`.pipe(Effect.map((rows) => JSON.parse(rows[0]!.json) as unknown));
-/** Settings' pair for `leadUnits` (workers three times it), unless `workerUnits` says otherwise. */
+/** Settings' pair for `leadUnits` unless `workerUnits` says otherwise. */
 const setLimit = (
   ctx: Ctx,
   leadUnits: number | null,
-  workerUnits = leadUnits === null ? null : leadUnits * 3,
+  workerUnits = leadUnits === null ? null : Math.round((leadUnits / USUAL) * 6_000_000),
 ) =>
   ctx.sql`INSERT INTO kin_budget_limits (org_id, limits_json)
     VALUES (${ctx.orgId}, ${JSON.stringify({ leadUnits, workerUnits, teammateUnits: 500_000 })})
@@ -715,7 +761,7 @@ const limitDay = (ctx: Ctx, day: string, units: number, told = true) =>
     ON CONFLICT (org_id, day) DO UPDATE SET lead_units = excluded.lead_units,
       exhausted_notified_at = excluded.exhausted_notified_at`;
 const LIMIT_NOTICED =
-  "Kin told you on 3 of the last 7 days that the daily limit was reached. It is The usual now.";
+  "Avalon Flow told you on 3 of the last 7 days that the daily limit was reached. It is The usual now.";
 /** At The usual, used up on three of the last seven days: the threshold, exactly. */
 const limitReached = (ctx: Ctx) =>
   Effect.gen(function* () {
@@ -913,7 +959,7 @@ it.effect(
           yield* tap(ctx, (yield* cards(ctx)).at(-1)!.widgetId, option);
           assert.deepStrictEqual(yield* outcomeOf(ctx), {
             title: "Nothing changed",
-            text: "Nothing changed: the daily limit was set to its own amount since Kin drew this card.",
+            text: "Nothing changed: the daily limit was set to its own amount since Avalon Flow drew this card.",
           });
           assert.deepInclude(yield* limits(ctx), { leadUnits: USUAL, workerUnits: 30_000_000 });
         }
@@ -1203,7 +1249,7 @@ it.effect(
           yield* tap(ctx, (yield* cards(ctx)).at(-1)!.widgetId, option);
           assert.deepStrictEqual(yield* outcomeOf(ctx), {
             title: "Nothing changed",
-            text: "Nothing changed: Zoho Books was resumed and paused again since Kin drew this card.",
+            text: "Nothing changed: Zoho Books was resumed and paused again since Avalon Flow drew this card.",
           });
           assert.strictEqual(yield* zohoPausedAt(ctx), repaused);
         }
@@ -1382,7 +1428,7 @@ it.effect(
           yield* tap(ctx, (yield* cards(ctx)).at(-1)!.widgetId, option);
           assert.deepStrictEqual(yield* outcomeOf(ctx), {
             title: "Nothing changed",
-            text: "Nothing changed: Tech lead was resumed and paused again since Kin drew this card.",
+            text: "Nothing changed: Tech lead was resumed and paused again since Avalon Flow drew this card.",
           });
           assert.strictEqual(yield* techPausedAt(ctx), repaused);
         }
@@ -1403,7 +1449,7 @@ it.effect(
           yield* tap(ctx, (yield* cards(ctx)).at(-1)!.widgetId, option);
           assert.deepStrictEqual(yield* outcomeOf(ctx), {
             title: "Nothing changed",
-            text: "Nothing changed: Kin is stopped for the whole company, so Tech lead wouldn't start.",
+            text: "Nothing changed: Avalon Flow is stopped for the whole company, so Tech lead wouldn't start.",
           });
           assert.strictEqual(yield* techPausedAt(ctx), paused);
           yield* sql`UPDATE kin_org_state SET paused = 0, paused_at = NULL, paused_by = NULL,
@@ -1554,17 +1600,17 @@ it.effect.each([
         card!.state.detail.replace(/\s+/g, " "),
         [
           copies === 3
-            ? `Kin has had 3 mails from ${harborAddress} in the Tidewater Freight mailbox ops@tidewater.example since 24 Nov. The mail server that received them confirmed they were sent by harborbank.example. Kin noticed this address because it matches Harbor Bank, the bank in Company details, and the mails mention the account ending 4821.`
-            : `Kin has had 1 mail from ${harborAddress} in the Tidewater Freight mailbox ops@tidewater.example since 24 Nov. The mail server that received it confirmed it was sent by harborbank.example. Kin noticed this address because it matches Harbor Bank, the bank in Company details, and the mail ${variant.phrase.replace("mention", "mentions")}.`,
+            ? `Avalon Flow has had 3 mails from ${harborAddress} in the Tidewater Freight mailbox ops@tidewater.example since 24 Nov. The mail server that received them confirmed they were sent by harborbank.example. Avalon Flow noticed this address because it matches Harbor Bank, the bank in Company details, and the mails mention the account ending 4821.`
+            : `Avalon Flow has had 1 mail from ${harborAddress} in the Tidewater Freight mailbox ops@tidewater.example since 24 Nov. The mail server that received it confirmed it was sent by harborbank.example. Avalon Flow noticed this address because it matches Harbor Bank, the bank in Company details, and the mail ${variant.phrase.replace("mention", "mentions")}.`,
           ...("sibling" in variant
             ? [
-                `Kin already counts Harbor Bank's alerts from ${siblingAddress}. This is a different address.`,
+                `Avalon Flow already counts Harbor Bank's alerts from ${siblingAddress}. This is a different address.`,
               ]
             : []),
           `If you say yes, each alert from this address ${variant.gives} becomes a Bank transaction, marked Unexplained, and the ${copies === 3 ? "3 mails already here are" : "1 mail already here is"} added. Nothing is marked paid without you.`,
           ...("multiple" in variant
             ? [
-                "Kin won't count alerts about accounts ending 7310 unless you add that account in Settings.",
+                "Avalon Flow won't count alerts about accounts ending 7310 unless you add that account in Settings.",
               ]
             : []),
           "Say yes only if you know Harbor Bank sends alerts from exactly this address. Anyone can set up an address that looks like a bank's.",
@@ -1581,7 +1627,7 @@ it.effect.each([
         yield* tap(ctx, posted.widgetId, "option-1");
         assert.deepStrictEqual(yield* outcomeOf(ctx), {
           title: "Done",
-          text: `Kin will count alerts from ${harborAddress} about the account ending 4821.`,
+          text: `Avalon Flow will count alerts from ${harborAddress} about the account ending 4821.`,
         });
         const [approved] = yield* BankSenders.list(ctx.orgId);
         assert.include(approved, { state: "approved" });
@@ -1611,7 +1657,7 @@ it.effect.each([
         yield* tap(ctx, posted.widgetId, "option-2");
         assert.deepStrictEqual(yield* outcomeOf(ctx), {
           title: "No",
-          text: "Kin won't ask about this address again. To count its alerts, add it in Settings under Bank alert addresses.",
+          text: "Avalon Flow won't ask about this address again. To count its alerts, add it in Settings under Bank alert addresses.",
         });
         assert.include(
           yield* Effect.flip(KinRecommend.askAgain(ctx.orgId, ctx.owner.personId, posted.recId)),
@@ -1659,7 +1705,7 @@ it.each([
     const domain = address.slice(address.indexOf("@") + 1);
     assert.include(
       noticed,
-      `confirmed it was sent by ${domain}. ${owns === undefined ? "Kin noticed" : `${owns} Kin noticed`}`,
+      `confirmed it was sent by ${domain}. ${owns === undefined ? "Avalon Flow noticed" : `${owns} Avalon Flow noticed`}`,
     );
   },
 );
@@ -1839,14 +1885,17 @@ it.effect(
           options: ReadonlyArray<{ label: string }>;
         };
         assert.strictEqual(state.question, "Read bills from billing@harbor.example?");
-        assert.include(state.detail, "Kin saw 2 mails from this address that look like bills");
+        assert.include(
+          state.detail,
+          "Avalon Flow saw 2 mails from this address that look like bills",
+        );
         assert.include(
           state.detail,
           "Approving lets mail from this exact address, when its mail server vouches for it, become suggested expenses.",
         );
         assert.include(
           state.detail,
-          "Approving also reads the mail Kin held from it in the last 30 days.",
+          "Approving also reads the mail Avalon Flow held from it in the last 30 days.",
         );
         assert.include(state.detail, "Nothing counts in Money until you keep it.");
         assert.deepStrictEqual(
@@ -1921,6 +1970,75 @@ const billingCards = (ctx: Ctx) => ctx.sql<{
 }>`SELECT b.address, w.widget_id AS "widgetId", w.chat_id AS "chatId", w.state_json AS state
   FROM kin_bill_senders b JOIN kin_widgets w ON w.org_id = b.org_id AND w.widget_id = b.widget_id
   WHERE b.org_id = ${ctx.orgId} ORDER BY b.address`;
+
+// Kin's own billing-sender card is an ask to the owner level: it waits until a tap, its expiry or
+// a decision made elsewhere ends it, once, and no agent is woken by any of it.
+it.effect("bill sender: its card is an ask that lives until answered, expiry or moot", () =>
+  run(({ ctx }) =>
+    Effect.gen(function* () {
+      yield* idle(ctx);
+      const now = yield* Clock.currentTimeMillis;
+      for (const address of ["bills@inkspot.example", "billing@harbor.example"])
+        yield* ctx.sql`INSERT INTO kin_bill_senders
+          (org_id, address, state, seen_count, first_seen_at, last_seen_at, created_at)
+          VALUES (${ctx.orgId}, ${address}, 'candidate', 2, ${now}, ${now}, ${now})`;
+      yield* BillSenderCards.offer(ctx.orgId, now);
+      const [harbor, inkspot] = yield* billingCards(ctx);
+      const askOf = (card: { readonly state: string }) =>
+        (JSON.parse(card.state) as { askId?: string }).askId ?? "";
+      assert.match(askOf(harbor!), /^ASK-[0-9A-Z]{5}$/);
+      assert.match(askOf(inkspot!), /^ASK-[0-9A-Z]{5}$/);
+      assert.deepStrictEqual(
+        yield* ctx.sql`SELECT (SELECT a.ask_id FROM kin_asks a WHERE a.org_id = w.org_id
+            AND a.widget_id = w.widget_id) AS "askId"
+          FROM kin_waiting w WHERE w.org_id = ${ctx.orgId} AND w.widget_id = ${harbor!.widgetId}
+            AND w.person_id = ${ctx.owner.personId} AND w.resolved_at IS NULL`,
+        [{ askId: askOf(harbor!) }],
+      );
+      // Kin's own card waits in Needs you without ringing.
+      assert.deepStrictEqual(
+        yield* ctx.sql`SELECT m.silent FROM kin_widgets w JOIN kin_messages m
+          ON m.org_id = w.org_id AND m.message_id = w.message_id
+          WHERE w.org_id = ${ctx.orgId} AND w.widget_id = ${harbor!.widgetId}`,
+        [{ silent: 1 }],
+      );
+      const endings = ctx.sql<{ ending: string | null }>`SELECT ending FROM kin_asks
+        WHERE org_id = ${ctx.orgId} ORDER BY serial`;
+
+      // A day on, nothing has answered or closed either card.
+      yield* TestClock.adjust("25 hours");
+      yield* ctx.chats.sweepAsks(ctx.orgId, yield* Clock.currentTimeMillis);
+      assert.deepStrictEqual(yield* endings, [{ ending: null }, { ending: null }]);
+      const widgets = ctx.sql<{ closedAt: string | null }>`SELECT w.closed_at AS "closedAt"
+        FROM kin_bill_senders b JOIN kin_widgets w ON w.org_id = b.org_id
+          AND w.widget_id = b.widget_id
+        WHERE b.org_id = ${ctx.orgId} ORDER BY b.address`;
+      assert.deepStrictEqual(yield* widgets, [{ closedAt: null }, { closedAt: null }]);
+
+      // Rhea's tap decides once, however often it arrives.
+      yield* tap(ctx, harbor!.widgetId, "option-2");
+      yield* tap(ctx, harbor!.widgetId, "option-2");
+      // Meera, a co-owner, declines the other in Settings: its card ends as no longer needed.
+      yield* BillSenders.decide(ctx.orgId, ctx.devId, "bills@inkspot.example", "declined");
+      assert.deepStrictEqual(yield* endings, [{ ending: "answered" }, { ending: "moot" }]);
+      assert.deepStrictEqual(
+        yield* ctx.sql`SELECT address, state FROM kin_bill_senders
+          WHERE org_id = ${ctx.orgId} ORDER BY address`,
+        [
+          { address: "billing@harbor.example", state: "declined" },
+          { address: "bills@inkspot.example", state: "declined" },
+        ],
+      );
+      assert.isTrue((yield* widgets).every((one) => one.closedAt !== null));
+      // Kin asked these itself: no agent hears of any ending.
+      assert.deepStrictEqual(
+        yield* ctx.sql`SELECT dedupe_key FROM kin_events
+          WHERE org_id = ${ctx.orgId} AND dedupe_key LIKE 'ask:%'`,
+        [],
+      );
+    }),
+  ),
+);
 
 it.effect(
   "billing sender Settings checks each role, resolves cards and reverses remove and decline",
@@ -2008,7 +2126,7 @@ it.effect(
           VALUES (${ctx.orgId}, 'hold', ${address}, 'mailbox', 'message', 'thread', ${now})`;
         assert.deepStrictEqual(
           yield* meera["kin.billSenders.add"]({ ...ref, address: " BILLS@INKSPOT.EXAMPLE " }),
-          { message: "Kin will read held bills from bills@inkspot.example." },
+          { message: "Avalon Flow will read held bills from bills@inkspot.example." },
         );
         assert.deepStrictEqual(
           yield* ctx.sql`SELECT address, message_id, state FROM kin_bill_mail WHERE org_id = ${ctx.orgId}`,
@@ -2119,14 +2237,14 @@ it.effect(
           .pipe(Effect.flip);
         assert.include(stale, { reason: "widget_changed" });
         assert.deepStrictEqual(yield* states(), waiting);
-        // Demoted between the draw and the tap: the tap meets the same gate as Settings.
+        // Demoted between the draw and the tap: the owner level's ask is no longer hers to find.
         const setAccess = (personId: KinPersonId, access: string) =>
           ctx.sql`UPDATE kin_people SET access = ${access}
             WHERE org_id = ${ctx.orgId} AND person_id = ${personId}`;
         yield* setAccess(ctx.owner.personId, "member");
         yield* setAccess(ctx.devId, "owner");
         assert.include(yield* Effect.flip(tap(ctx, harbor!.widgetId, "option-1", ":demoted")), {
-          reason: "not_allowed",
+          reason: "not_found",
         });
         assert.deepStrictEqual(yield* states(), waiting);
         yield* setAccess(ctx.devId, "co_owner");

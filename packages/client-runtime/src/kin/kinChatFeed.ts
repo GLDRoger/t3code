@@ -3,6 +3,7 @@ import { kinNow } from "./kinNow.ts";
 import { kinMessageText } from "./kinMessagePage.ts";
 import {
   EnvironmentAuthorizationError,
+  KIN_TEXT_LOCALE,
   KinTaskCardState,
   type EnvironmentId,
   type KinChatHistoryInput,
@@ -11,6 +12,7 @@ import {
   type KinOrgsListResult,
   type KinPersonId,
   type KinRecordKey,
+  type KinWaitingItem,
   type KinWidget,
   kinIsBrief,
   kinThreadLinksAsWords,
@@ -23,6 +25,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
 
+import { formatConjunctionList } from "../listFormat.ts";
 import { kinAttachmentSummary } from "./kinAttachments.ts";
 import { kinMessageOnMyClock } from "./kinAway.ts";
 import { kinHostLink, type KinRouteHost } from "./kinHost.ts";
@@ -82,7 +85,7 @@ export function kinChatScreenState(
   }
   const loaded = chat === null ? null : Option.getOrNull(AsyncResult.value(chat));
   if (host.probe._tag === "error" && loaded === null) {
-    return { _tag: "error", message: "Couldn't reach Kin.", retry: "orgs" };
+    return { _tag: "error", message: "Couldn't reach Avalon Flow.", retry: "orgs" };
   }
   const offline = kinHostLink(host) === "offline";
   if (chat === null || chat._tag === "Initial") {
@@ -93,7 +96,7 @@ export function kinChatScreenState(
     const error = Cause.squash(chat.cause);
     if (isAuthorizationError(error)) return { _tag: "unauthorized" };
     const text = error instanceof Error && error.message.length > 0 ? error.message : null;
-    message = text ?? "Kin didn't answer.";
+    message = text ?? "Avalon Flow didn't answer.";
   }
   if (loaded !== null) {
     const { value } = loaded;
@@ -111,7 +114,7 @@ export function kinChatScreenState(
   }
   if (offline) return { _tag: "offline" };
   if (!host.connected) return { _tag: "loading" };
-  return { _tag: "error", message: message ?? "Kin didn't answer.", retry: "chat" };
+  return { _tag: "error", message: message ?? "Avalon Flow didn't answer.", retry: "chat" };
 }
 
 /** Why a chat can't be shown, in words: never the host's reason code. */
@@ -127,8 +130,8 @@ export function kinChatGoneCopy(reason: "left" | KinChatClosedReason): {
       };
     case "disabled":
       return {
-        title: "Kin is turned off on this server",
-        detail: "Ask whoever runs Kin here to turn it back on, then come back.",
+        title: "Avalon Flow is turned off on this server",
+        detail: "Ask whoever runs Avalon Flow here to turn it back on, then come back.",
       };
     case "limit":
       return {
@@ -144,7 +147,7 @@ export function kinChatGoneCopy(reason: "left" | KinChatClosedReason): {
     default:
       return {
         title: "This chat isn't available",
-        detail: "Kin couldn't open this chat. Go back to your chats and open it again.",
+        detail: "Avalon Flow couldn't open this chat. Go back to your chats and open it again.",
       };
   }
 }
@@ -307,6 +310,22 @@ export type KinFeedRow =
       readonly lastSeq: number;
     };
 
+type KinFoldFeedRow = Extract<KinFeedRow, { readonly type: "fold" }>;
+
+/** "Tech lead and Agent talked it over": who a folded run's agents are, and whether they still are. */
+export const kinFoldTalk = (row: Pick<KinFoldFeedRow, "authors" | "open">) =>
+  `${row.authors.length === 0 ? "Agents" : formatConjunctionList(row.authors, KIN_TEXT_LOCALE)} ${row.open ? "are still talking it over" : "talked it over"}`;
+
+/** A folded run's decision, as its first line in plain text; the decision itself is markdown. */
+export const kinFoldDecision = (row: Pick<KinFoldFeedRow, "decision">) =>
+  row.decision === null
+    ? null
+    : (row.decision
+        .split("\n")
+        .find((line) => line.trim().length > 0)
+        ?.replace(/[*_`#>]/g, "")
+        .trim() ?? "");
+
 const ROLE_LABELS = { owner: "Owner", member: "Member", guest: "Guest" } as const;
 
 function kinAuthorLabel(message: KinMessage, viewer: KinFeedViewer): string {
@@ -314,7 +333,7 @@ function kinAuthorLabel(message: KinMessage, viewer: KinFeedViewer): string {
   if (author._tag === "agent") return viewer.agentNames.get(author.agentId) ?? "Agent";
   if (author._tag === "human")
     return viewer.memberNames?.get(author.memberId) ?? ROLE_LABELS[message.authorRole];
-  return "Kin";
+  return "Avalon Flow";
 }
 
 /**
@@ -390,6 +409,17 @@ const noticeHeading = (body: string) => {
 };
 // `hostBackup.ts` posts it while no agent is awake.
 const NO_AGENT_NOTICE = "kin-no-lead:";
+/**
+ * A no-agent notice the host has closed because an agent is awake again, so its present tense
+ * is false. `waiting` is the viewer's open items from the inbox; null while unread keeps it.
+ */
+export const kinNoAgentNoticeOver = (
+  message: Pick<KinMessage, "messageId">,
+  waiting: ReadonlyArray<Pick<KinWaitingItem, "messageId">> | null,
+) =>
+  message.messageId.startsWith(NO_AGENT_NOTICE) &&
+  waiting !== null &&
+  !waiting.some((item) => item.messageId === message.messageId);
 
 // The host's notices for a reply that never came (KinReplyBridge); their ids carry the wake-up.
 const FAILED_NOTICES = ["kin-no-reply:", "kin-partway:", "kin-failed:"];
@@ -425,7 +455,7 @@ const healedRetry = (message: KinMessage) =>
 const RETRY_HINT = /\s*Send your message again[^.]*\.\s*$/;
 // The host's reason for a reply it withheld unexpectedly says nothing the owner can act on but Retry.
 const WITHHELD_UNEXPECTED =
-  /'s reply couldn't be posted: Kin couldn't post it for a reason it didn't expect[\s\S]*$/;
+  /'s reply couldn't be posted: (?:Kin|Avalon Flow) couldn't post it for a reason it didn't expect[\s\S]*$/;
 const noticeText = (body: string) =>
   body.replace(RETRY_HINT, "").replace(WITHHELD_UNEXPECTED, "'s reply didn't arrive.");
 
@@ -1413,7 +1443,7 @@ export const KIN_CHAT_COPY = {
   earlierFailed: "Couldn't load earlier messages.",
   empty: "Everyone in this chat reads what you write here.",
   emptyDirect: "It reads every message here.",
-  awayHolds: (away: string) => `${away}. Kin holds what can wait until then.`,
+  awayHolds: (away: string) => `${away}. Avalon Flow holds what can wait until then.`,
   unseen: (count: number) =>
     `${count} new ${count === 1 ? "message" : "messages"}. Scroll to the latest.`,
   suggestion: "Suggestion, not sent yet",

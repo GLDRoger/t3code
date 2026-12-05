@@ -1,5 +1,3 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import type { KinOrgId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -7,6 +5,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { normalizeAddress } from "../../connections/MailSignals.ts";
+import { shortHash } from "../../shortHash.ts";
 import { MAIL_PRESETS } from "../../connections/mailProviders.ts";
 import { DAY_MS } from "../../durations.ts";
 
@@ -114,13 +113,7 @@ export const bankKeyOf = Effect.fn("KinBankSenders.bankKey")(function* (
   const [sameBank] = yield* sql<{ key: string }>`SELECT bank_key AS key FROM kin_bank_senders
     WHERE org_id = ${orgId} AND lower(bank_name) = lower(${bankName})
     ORDER BY matched_from = 'carried' DESC, created_at, address LIMIT 1`;
-  return (
-    sameBank?.key ??
-    `b${NodeCrypto.createHash("sha256")
-      .update(orgId + bankName.toLowerCase())
-      .digest("hex")
-      .slice(0, 8)}`
-  );
+  return sameBank?.key ?? `b${shortHash(orgId + bankName.toLowerCase(), 8)}`;
 });
 
 export const noteCandidate = Effect.fn("KinBankSenders.noteCandidate")(function* (

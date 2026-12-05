@@ -15,6 +15,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as Sqlite from "../../persistence/Sqlite.ts";
+import { withFixtureClock } from "../fixtureClock.testkit.ts";
 import * as Chat from "../chat/layer.ts";
 import * as KinSchedules from "../triggers/kinSchedules.ts";
 import { withQuietDays } from "../work/deals.ts";
@@ -43,7 +44,7 @@ const DAY = 24 * HOUR;
 const MONDAY = B + DAY + 8 * HOUR;
 const stamp = "2026-10-01T00:00:00.000Z";
 
-const chatLayer = Chat.layer.pipe(Layer.provideMerge(Sqlite.layerMemory));
+const chatLayer = Chat.layer.pipe(Layer.provideMerge(Sqlite.layerMemory), withFixtureClock(B));
 
 interface Entry {
   readonly id: string;
@@ -1075,8 +1076,8 @@ describe("the morning page's Money lines", () => {
       });
       assert.deepStrictEqual(yield* lines(), [
         // People read the numbers on the papers, never Kin's own keys.
-        "Corran Tiles owes NZ$1,200 on CT/101, 14 days overdue; no reminder sent through Kin yet.",
-        "Corran Tiles hasn't answered quote CQ/7 for NZ$3,540 in 6 days; no follow-up sent through Kin yet.",
+        "Corran Tiles owes NZ$1,200 on CT/101, 14 days overdue; no reminder sent through Avalon Flow yet.",
+        "Corran Tiles hasn't answered quote CQ/7 for NZ$3,540 in 6 days; no follow-up sent through Avalon Flow yet.",
       ]);
       const set = (rev: number, id: "money" | "invoices", on: boolean) =>
         KinShell.KinShell.use((shell) => shell.set(orgId, rhea, rev, [{ id, on }])).pipe(
@@ -1095,15 +1096,15 @@ describe("the morning page's Money lines", () => {
       assert.deepStrictEqual(
         yield* lines(KIN_OWNER_LEVEL, "Still chasing the Work for QT-1 quote."),
         [
-          "Corran Tiles owes NZ$1,200 on CT/101, 14 days overdue; no reminder sent through Kin yet.",
-          "Corran Tiles hasn't answered quote CQ/7 for NZ$3,540 in 6 days; no follow-up sent through Kin yet.",
+          "Corran Tiles owes NZ$1,200 on CT/101, 14 days overdue; no reminder sent through Avalon Flow yet.",
+          "Corran Tiles hasn't answered quote CQ/7 for NZ$3,540 in 6 days; no follow-up sent through Avalon Flow yet.",
         ],
       );
       yield* sql`UPDATE kin_records SET fields_json = '{}' WHERE record_id = 'r-QT-1'`;
       assert.deepStrictEqual(
         yield* lines(KIN_OWNER_LEVEL, "Still chasing the Work for QT-1 quote."),
         [
-          "Corran Tiles owes NZ$1,200 on CT/101, 14 days overdue; no reminder sent through Kin yet.",
+          "Corran Tiles owes NZ$1,200 on CT/101, 14 days overdue; no reminder sent through Avalon Flow yet.",
         ],
       );
       yield* sql`UPDATE kin_records SET fields_json = '{"number":"CQ/7"}' WHERE record_id = 'r-QT-1'`;
@@ -1187,8 +1188,8 @@ describe("the morning page's Money lines", () => {
       yield* ask({ entry: "r-INV-1", connection: "company", state: "sent", at: B });
       yield* ask({ entry: "r-QT-1", connection: "company", state: "sent", at: quoted - HOUR });
       assert.deepStrictEqual(yield* lines(), [
-        `${invoice}; no reminder sent through Kin yet.`,
-        `${quote}; no follow-up sent through Kin yet.`,
+        `${invoice}; no reminder sent through Avalon Flow yet.`,
+        `${quote}; no follow-up sent through Avalon Flow yet.`,
       ]);
       // Sunday evening in UTC is Monday morning in Auckland: the day is the company's.
       yield* ask({
@@ -1255,7 +1256,7 @@ describe("the morning page's Money lines", () => {
           assert.match(
             invoices[0] ?? "",
             new RegExp(
-              `on CT/${count}, ${count} days overdue; no reminder sent through Kin yet\\.$`,
+              `on CT/${count}, ${count} days overdue; no reminder sent through Avalon Flow yet\\.$`,
             ),
           );
           if (count > 10) {
@@ -1316,7 +1317,7 @@ describe("the morning page's Money lines", () => {
         holding: { _tag: "may", forPersonId: null, onWordOf: null },
       });
       const harbor =
-        "Harbor Foundry LLP owes €1,200 on HF/9, 14 days overdue; no reminder sent through Kin yet.";
+        "Harbor Foundry LLP owes €1,200 on HF/9, 14 days overdue; no reminder sent through Avalon Flow yet.";
       assert.deepStrictEqual(yield* lines(), [harbor]);
       // The agent's own Money section names a debt, by its client or its number: Kin adds none.
       assert.deepStrictEqual(
@@ -1329,8 +1330,8 @@ describe("the morning page's Money lines", () => {
       ]);
       // Each comes back by itself when its day passes.
       assert.deepStrictEqual(yield* lines(KIN_OWNER_LEVEL, undefined, NOW + 3 * DAY), [
-        "Corran Tiles owes €1,200 on CT/102, 17 days overdue; no reminder sent through Kin yet.",
-        "Harbor Foundry LLP owes €1,200 on HF/9, 17 days overdue; no reminder sent through Kin yet.",
+        "Corran Tiles owes €1,200 on CT/102, 17 days overdue; no reminder sent through Avalon Flow yet.",
+        "Harbor Foundry LLP owes €1,200 on HF/9, 17 days overdue; no reminder sent through Avalon Flow yet.",
       ]);
       assert.lengthOf(yield* lines(KIN_OWNER_LEVEL, undefined, NOW + 10 * DAY), 3);
     }).pipe(Effect.provide(chatLayer)),

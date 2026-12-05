@@ -83,6 +83,10 @@ const COMPANY_ROWS: Partial<
   host: { icon: "server.rack", route: "KinHost", title: KIN_SETTINGS_PAGE_TITLES.host },
 };
 
+export function useKinSettingsOverride() {
+  return useKinIsHome() ? <KinSettings /> : undefined;
+}
+
 export function KinSettings(props: {
   /** The coding app's Settings already holds environments, sign-out and the app's own pages. */
   readonly inCodingApp?: boolean;
@@ -135,7 +139,7 @@ export function KinSettings(props: {
   return (
     <View collapsable={false} className="flex-1 bg-screen">
       <AppBar
-        title={inCodingApp ? "Kin" : "Settings"}
+        title={inCodingApp ? "Avalon Flow" : "Settings"}
         {...(inCodingApp
           ? settingsBack === undefined
             ? {}

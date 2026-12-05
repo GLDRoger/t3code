@@ -38,6 +38,22 @@ export function kinAlertSettingsNotice(input: {
   return { status: null, problem: null, canAsk: true };
 }
 
+/**
+ * The one-time line on a web Kin page that asks the browser for banners: only where Settings
+ * would offer Allow alerts, only after a message came in where the person wasn't looking (so not
+ * on a new person's first screen), and never again once dismissed.
+ */
+export function kinAlertNoticeShows(input: {
+  readonly mode: ClientSettings["notificationMode"];
+  readonly permission: KinAlertPermission;
+  readonly desktop: boolean;
+  readonly heardMessage: boolean;
+  readonly dismissed: boolean;
+}): boolean {
+  if (input.desktop || input.dismissed || !input.heardMessage) return false;
+  return kinAlertSettingsNotice(input).canAsk;
+}
+
 export function kinDesktopNoticeShows(
   notice: Pick<KinDesktopNotice, "ring">,
   {
@@ -62,16 +78,16 @@ export const kinDesktopNoticeDestination = ({ data }: KinDesktopNotice) =>
 export const KIN_MESSAGE_ALERTS = {
   title: "Notifications",
   purpose:
-    "How Kin alerts you here, and when it keeps quiet. Your phone's alerts are set on the phone.",
+    "How Avalon Flow alerts you here, and when it keeps quiet. Your phone's alerts are set on the phone.",
   label: "Message alerts",
-  detail: "On this computer, when Kin isn't in front",
+  detail: "On this computer, when Avalon Flow isn't in front",
   needsSecure:
-    "Alerts need the desktop app, or Kin open at a secure (https) address. Sound only still works.",
+    "Alerts need the desktop app, or Avalon Flow open at a secure (https) address. Sound only still works.",
   unavailable: "This browser can't show alerts. Sound only still works.",
   blocked:
-    "Alerts from Kin are blocked in this browser. Allow alerts in browser settings. Sound only still works.",
+    "Alerts from Avalon Flow are blocked in this browser. Allow alerts in browser settings. Sound only still works.",
   blockedDesktop:
-    "Alerts from Kin are blocked on this computer. Allow alerts in system settings. Sound only still works.",
+    "Alerts from Avalon Flow are blocked on this computer. Allow alerts in system settings. Sound only still works.",
   blockedStatus: "Blocked",
   needsPermissionTitle: "Alerts need permission",
   needsPermissionDetail: "No alert banners show until allowed here.",
@@ -116,7 +132,7 @@ export function kinNewArrivals(
 
 /** One alert's words: the chat, and its last line with who wrote it. */
 export const kinArrivalText = (row: KinChatListRow) => ({
-  title: row.view.title ?? "Kin",
+  title: row.view.title ?? "Avalon Flow",
   body: row.author === null ? row.preview : `${row.author}: ${row.preview}`,
 });
 

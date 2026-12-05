@@ -6,6 +6,7 @@ import {
   KIN_CAMPAIGN_SOURCE,
   KIN_TEXT_LOCALE,
   kinOwnerLevel,
+  kinEmailOk,
   formatKinWhen,
 } from "@t3tools/contracts";
 import type {
@@ -56,11 +57,10 @@ import {
   type KinWorkRowView,
 } from "./kinWork.ts";
 import { kinCount } from "./kinCount.ts";
+import { kinDaysAgo, kinDaysBetween } from "./kinDays.ts";
 import { kinFold } from "./kinFold.ts";
 import { kinSectionNamed, kinSectionOn } from "./kinShell.ts";
 import { Atom } from "effect/reactivity";
-
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 export const KIN_PROJECT_LEAD = {
   title: "Project lead",
@@ -410,8 +410,8 @@ const TOUCH_TITLES: Record<KinClientTouch["kind"], string> = {
   payment: "Payment received",
 };
 
-const daysBetween = (at: string, now: Date) =>
-  Math.max(0, Math.floor((now.getTime() - new Date(at).getTime()) / DAY_MS));
+/** Calendar days on this device since `at`, as the "today / yesterday / N days ago" lines count. */
+const daysBetween = (at: string, now: Date) => Math.max(0, kinDaysBetween(new Date(at), now));
 
 /**
  * A client page's one line on contact, counted as the pulse counts it: the last one, when and what
@@ -441,11 +441,7 @@ export function kinLastContactLine(lastAt: string | null | undefined, now: Date)
   if (lastAt === null) return "No logged contact yet";
   const days = daysBetween(lastAt, now);
   if (days >= 7) return `No logged contact for ${days} days`;
-  return days === 0
-    ? "Last contact today"
-    : days === 1
-      ? "Last contact yesterday"
-      : `Last contact ${days} days ago`;
+  return `Last contact ${kinDaysAgo(days)}`;
 }
 
 /** The device's own day, as a date field holds it. */
@@ -798,7 +794,7 @@ export function kinClientRow(row: KinPartyRow, names: KinWorkNames, now: Date): 
           : kinOwedLine(row),
     row.active && row.kind === "client" && !prospect && tone !== "bad"
       ? tone === "warn"
-        ? `Last contact ${daysBetween(row.lastContactAt!, now)} days ago`
+        ? `Last contact ${kinDaysAgo(daysBetween(row.lastContactAt!, now))}`
         : kinLastContactLine(row.lastContactAt, now)
       : null,
   ]
@@ -922,12 +918,10 @@ export interface KinContactView {
   readonly accessibilityLabel: string;
 }
 
-/** The bar a contact's email must clear before a row offers to mail it; forms check the same. */
-export const kinContactEmailOk = (email: string) => /^[^\s@]+@[^\s@]+$/.test(email);
 /** Anything with a digit can be dialled: short internal lines and extensions included. */
 export const kinContactPhoneOk = (phone: string) => /\d/.test(phone);
 
-const emailHref = (email: string) => (kinContactEmailOk(email) ? `mailto:${email}` : null);
+const emailHref = (email: string) => (kinEmailOk(email) ? `mailto:${email}` : null);
 const phoneHref = (phone: string) => {
   const [line = "", extension] = phone.split(/\s*(?:ext\.?|x|#)\s*/i);
   const number = line.replace(/[^\d+]/g, "");
@@ -1208,8 +1202,7 @@ export const KIN_CLIENT_PAGE = {
   addFirst: "Add a first step",
   allOpen: (total: number) => `All ${kinCount(total, "open task")}`,
   waitingOnThem: "Waiting on them",
-  asked: (days: number) =>
-    days === 0 ? "asked today" : days === 1 ? "asked yesterday" : `asked ${days} days ago`,
+  asked: (days: number) => `asked ${kinDaysAgo(days)}`,
   owes: (amount: string) => `Owes ${amount}`,
   overdueBy: (amount: string, days: number) => `${amount} overdue by ${kinCount(days, "day")}`,
   nothingOwed: "Nothing owed",
@@ -1635,7 +1628,7 @@ export function kinWorkTimeline(
 
 /** "today", "1 day", "9 days": how long something has waited. */
 function waited(since: string, now: Date): string {
-  const days = Math.floor((now.getTime() - new Date(since).getTime()) / DAY_MS);
+  const days = daysBetween(since, now);
   return !Number.isFinite(days) || days < 1 ? "since today" : `for ${kinCount(days, "day")}`;
 }
 

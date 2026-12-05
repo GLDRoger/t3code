@@ -1,3 +1,4 @@
+import { registerToolkit } from "../mcp/registerToolkit.ts";
 import * as SocialMcp from "../social/mcp.ts";
 import * as SalesMcp from "../sales/mcp.ts";
 import * as ConnectionsMcp from "../connections/mcp.ts";
@@ -48,7 +49,6 @@ import * as Clock from "effect/Clock";
 import * as Scan from "../memory/secretScan.ts";
 import * as LeadMemory from "./LeadMemory.ts";
 import * as Cache from "../memory/MemoryCache.ts";
-import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import { KinLeadToolkit } from "./mcp/tools.ts";
 import { handlers } from "./mcp/handlers.ts";
 import { KinWorkToolkit } from "../work/mcp/tools.ts";
@@ -121,7 +121,7 @@ export function containStartup<A, E, R>(layer: Layer.Layer<A, E, R>) {
 const routineRuntime = Layer.mergeAll(
   Routines.layer,
   DeferralFlow.layer,
-  ScheduledTasks.layer,
+  ScheduledTasks.layerWithHandler,
   GitHubWatch.liveLayer,
   Watchdogs.layer,
   HostBackupCheck.layer,
@@ -378,25 +378,15 @@ const memoryPullRequests = Layer.unwrap(
 const registration = Layer.mergeAll(
   SocialMcp.registration,
   SalesMcp.registration,
-  McpHttpServer.toolkitRegistration(withAlwaysLoaded(KinLeadToolkit), handlers, { kin: true }),
-  McpHttpServer.toolkitRegistration(withAlwaysLoaded(KinWorkToolkit), workHandlers, { kin: true }),
-  McpHttpServer.toolkitRegistration(withAlwaysLoaded(KinPlaceToolkit), placeHandlers, {
-    kin: true,
-  }),
-  McpHttpServer.toolkitRegistration(withAlwaysLoaded(KinDocsToolkit), docHandlers, { kin: true }),
-  McpHttpServer.toolkitRegistration(KinStatementToolkit, statementHandlers, { kin: true }),
-  McpHttpServer.toolkitRegistration(KinBillToolkit, billHandlers, { kin: true }).pipe(
-    Layer.provide(KinAttachmentStore.layer),
-  ),
-  McpHttpServer.toolkitRegistration(withAlwaysLoaded(KinDocumentToolkit), documentHandlers, {
-    kin: true,
-  }),
-  McpHttpServer.toolkitRegistration(withAlwaysLoaded(KinPictureToolkit), pictureHandlers, {
-    kin: true,
-  }),
-  McpHttpServer.toolkitRegistration(withAlwaysLoaded(KinPulseToolkit), pulseHandlers, {
-    kin: true,
-  }),
+  registerToolkit(withAlwaysLoaded(KinLeadToolkit), handlers),
+  registerToolkit(withAlwaysLoaded(KinWorkToolkit), workHandlers),
+  registerToolkit(withAlwaysLoaded(KinPlaceToolkit), placeHandlers),
+  registerToolkit(withAlwaysLoaded(KinDocsToolkit), docHandlers),
+  registerToolkit(KinStatementToolkit, statementHandlers),
+  registerToolkit(KinBillToolkit, billHandlers).pipe(Layer.provide(KinAttachmentStore.layer)),
+  registerToolkit(withAlwaysLoaded(KinDocumentToolkit), documentHandlers),
+  registerToolkit(withAlwaysLoaded(KinPictureToolkit), pictureHandlers),
+  registerToolkit(withAlwaysLoaded(KinPulseToolkit), pulseHandlers),
 );
 const toolkit = LeadMemory.layer.pipe(
   Layer.provide(KinSchedules.layer),

@@ -18,12 +18,12 @@ const budget = (leadUnits: number | null, workerUnits: number | null): KinBudget
 
 describe("the daily limit", () => {
   it("names the host's limit among the choices, and keeps one set elsewhere choosable", () => {
-    expect(kinDailyLimitChoices(budget(4_000_000, 12_000_000)).current).toBe("2");
+    expect(kinDailyLimitChoices(budget(10_000_000, 12_000_000)).current).toBe("2");
     const custom = kinDailyLimitChoices(budget(3_000_000, 1_000_000));
     expect(custom.current).toBe("custom");
     expect(custom.choices[0]?.limits).toEqual({ leadUnits: 3_000_000, workerUnits: 1_000_000 });
     expect(custom.choices.find((choice) => choice.value === "0.5")?.limits).toEqual({
-      leadUnits: 1_000_000,
+      leadUnits: 2_500_000,
       workerUnits: 3_000_000,
     });
     // A host that sends its own usual scales the choices from it.
@@ -40,6 +40,19 @@ describe("the daily limit", () => {
       "Twice the usual (1M units a day)",
       "Five times the usual (2.5M units a day)",
     ]);
+  });
+
+  it.each([
+    [2_000_000, 6_000_000, "2M units a day"],
+    [5_000_000, 3_000_000, "5M units a day"],
+  ])("does not name a preset for the stored pair %i / %i", (leadUnits, workerUnits, label) => {
+    const { choices, current } = kinDailyLimitChoices(budget(leadUnits, workerUnits));
+    expect(current).toBe("custom");
+    expect(choices[0]).toEqual({
+      value: current,
+      label,
+      limits: { leadUnits, workerUnits },
+    });
   });
 
   it("says what today used against each limit, or in units where there is none", () => {
@@ -61,7 +74,7 @@ describe("the daily limit", () => {
     expect(
       kinDailyLimitChoices(shared).choices.find((choice) => choice.value === "1")?.limits,
     ).toEqual({
-      leadUnits: 2_000_000,
+      leadUnits: 5_000_000,
       workerUnits: 6_000_000,
       teammateUnits: 5,
     });

@@ -17,7 +17,8 @@ import { Button } from "../components/ui/button";
 import { PullRequestGlyph } from "../components/pullRequest/pullRequestIcons";
 import { environmentCatalog } from "../connection/catalog";
 import { cn } from "../lib/utils";
-import { CardFrame, TONE_CLASSES, useKinModelName } from "./KinCards";
+import { CardFrame, TONE_CLASSES } from "./KinCards";
+import { useKinModelName } from "./useKinModelName";
 import { useNowMinuteMs } from "./useKinClock";
 import { KIN_WEB_ONLY } from "./kinWebOnly";
 
@@ -121,11 +122,16 @@ const KinTaskRow = memo(function KinTaskRow(props: {
           {task.statusLabel}
         </span>
       </div>
-      {task.detail === null ? null : (
-        <p className="line-clamp-2 text-xs text-muted-foreground">{task.detail}</p>
-      )}
-      {task.detailNote === null ? null : (
-        <p className="line-clamp-4 text-2xs text-muted-foreground">{task.detailNote}</p>
+      {task.lines.map((line) =>
+        line.role === "detail" ? (
+          <p key={line.role} className="line-clamp-2 text-xs text-muted-foreground">
+            {line.text}
+          </p>
+        ) : (
+          <p key={line.role} className="line-clamp-4 text-2xs text-muted-foreground">
+            {line.text}
+          </p>
+        ),
       )}
       {task.unknownEnvironment ? (
         <p className="text-xs text-muted-foreground">

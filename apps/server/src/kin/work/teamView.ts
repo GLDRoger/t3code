@@ -15,6 +15,7 @@ import {
   type KinRecordState,
   type KinWorkPrincipal,
 } from "@t3tools/contracts";
+import { spacedName } from "./nameMatch.ts";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
@@ -38,6 +39,11 @@ import {
   wordsOf,
 } from "./recordRows.ts";
 import { keySentSql } from "../chat/keySent.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
+
+// SQLite 3.54 can replan on a bare comparison or LIMIT parameter. Unary + keeps the value bound
+// and unchanged, without letting the planner specialize on it.
+export const stableBinding = (sql: SqlClient.SqlClient, value: string | number) => sql`(+${value})`;
 
 /** Lists a project's lead writes in, inside that project; quotes and invoices only as drafts. */
 const LEAD_LISTS = ["work", "milestones", "docs", "quotes", "invoices"] as const;
@@ -68,7 +74,7 @@ const placeOn = (
   personId: KinPersonId | Statement.Fragment,
   place: "sees_clients" | "sees_docs" | "sees_money",
 ) =>
-  sql`EXISTS (SELECT 1 FROM kin_people sp WHERE sp.org_id = r.org_id AND sp.person_id = ${personId}
+  sql`EXISTS (SELECT 1 FROM kin_people sp WHERE sp.org_id = r.org_id AND sp.person_id = ${typeof personId === "string" ? stableBinding(sql, personId) : personId}
     AND sp.${sql.literal(place)} = 1)`;
 
 const listMoneyFor = (
@@ -142,6 +148,10 @@ const projectPerson = (
 
 /** Every picture's doc (`kin_picture`) has an origin key that starts with this. */
 export const PICTURE_DOC_ORIGIN = "picture:";
+const PICTURE_DOC_PATTERN = `'${PICTURE_DOC_ORIGIN.replaceAll("'", "''")}%'`;
+
+export const pictureOrigin = (sql: SqlClient.SqlClient) =>
+  sql`r.origin_key LIKE ${sql.literal(PICTURE_DOC_PATTERN)}`;
 
 /**
  * Version `pv` of a picture was made in a turn others read and posted on a reply this person reads
@@ -155,7 +165,7 @@ const pictureVersionReader = (
     JOIN kin_message_attachments pa ON pa.org_id = pi.org_id AND pa.attachment_id = pi.attachment_id
     JOIN kin_messages ON kin_messages.org_id = pa.org_id AND kin_messages.message_id = pa.message_id
     WHERE pi.org_id = pv.org_id AND pi.record_id = pv.record_id AND pi.version = pv.version
-      AND kin_messages.status <> 'deleted' AND ${personReads(sql, personId)}), 0)`;
+      AND kin_messages.status <> 'deleted' AND ${personReads(sql, typeof personId === "string" ? stableBinding(sql, personId) : personId)}), 0)`;
 
 /**
  * Version `pv` of picture doc `r`, for someone below the owner level: unlabelled, and its reply
@@ -171,7 +181,7 @@ export const pictureVersionSeen = (
 
 /** `r` is a picture whose latest version this person reads; a later owner-only one takes it back. */
 const pictureReader = (sql: SqlClient.SqlClient, personId: KinPersonId | Statement.Fragment) =>
-  sql`(r.origin_key LIKE ${`${PICTURE_DOC_ORIGIN}%`} AND EXISTS (SELECT 1 FROM kin_doc_versions pv
+  sql`(${pictureOrigin(sql)} AND EXISTS (SELECT 1 FROM kin_doc_versions pv
     WHERE pv.org_id = r.org_id AND pv.record_id = r.record_id
       AND pv.version = (SELECT MAX(lv.version) FROM kin_doc_versions lv
         WHERE lv.org_id = r.org_id AND lv.record_id = r.record_id)
@@ -184,7 +194,7 @@ export const pictureFileReader = (
 ) => sql`(${pictureReader(sql, personId)} AND ${pictureVersionSeen(sql, personId)})`;
 
 const isPicture = (sql: SqlClient.SqlClient) =>
-  sql`(r.register_id = 'docs' AND r.origin_key LIKE ${`${PICTURE_DOC_ORIGIN}%`})`;
+  sql`(r.register_id = 'docs' AND ${pictureOrigin(sql)})`;
 
 /** `r` is a meeting this person is one of the people at (`fields.attendees`). */
 const attends = (sql: SqlClient.SqlClient, personId: KinPersonId | Statement.Fragment) =>
@@ -453,7 +463,7 @@ export const teamClients = Effect.fn("KinTeamView.clients")(function* (
   if (recordIds.length === 0) return new Set<string>();
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<{ recordId: string }>`SELECT r.record_id AS "recordId" FROM kin_records r
-    WHERE r.org_id = ${orgId} AND r.record_id IN ${sql.in([...new Set(recordIds)])}
+    WHERE r.org_id = ${stableBinding(sql, orgId)} AND r.record_id IN ${sql.in([...new Set(recordIds)])}
       AND r.register_id = 'clients' AND ${placeOn(sql, personId, "sees_clients")}
       AND ${crmSees(sql, personId)}
     ORDER BY r.record_id`;
@@ -474,7 +484,7 @@ export const taskClients = Effect.fn("KinTeamView.taskClients")(function* (
   const asked = [...new Set(refs)];
   const rows = yield* sql<{ recordId: string; key: string }>`SELECT r.record_id AS "recordId",
       r.key FROM kin_records r
-    WHERE r.org_id = ${orgId} AND r.register_id = 'clients'
+    WHERE r.org_id = ${stableBinding(sql, orgId)} AND r.register_id = 'clients'
       AND (r.record_id IN ${sql.in(asked)} OR r.key IN ${sql.in(asked)})
       AND ${personSees(sql, personId)}
     ORDER BY r.record_id`;
@@ -940,7 +950,7 @@ export const teamVisible = Effect.fn("KinTeamView.visible")(function* (
   if (recordIds.length === 0) return new Set<string>();
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<{ recordId: string }>`SELECT r.record_id AS "recordId" FROM kin_records r
-    WHERE r.org_id = ${orgId} AND r.record_id IN ${sql.in([...new Set(recordIds)])}
+    WHERE r.org_id = ${stableBinding(sql, orgId)} AND r.record_id IN ${sql.in([...new Set(recordIds)])}
       AND ${personSees(sql, personId)}
     ORDER BY r.record_id`;
   return new Set(rows.map((row) => row.recordId));
@@ -969,12 +979,12 @@ export const linkedFromOf = Effect.fn("KinTeamView.linkedFrom")(function* (
         AS "number", COUNT(*) OVER () AS total
     FROM kin_record_links l
     JOIN kin_records r ON r.org_id = l.org_id AND r.record_id = l.record_id
-    WHERE l.org_id = ${orgId} AND l.kind = 'record' AND l.target = ${recordId}
+    WHERE l.org_id = ${stableBinding(sql, orgId)} AND l.kind = 'record' AND l.target = ${stableBinding(sql, recordId)}
       AND NOT EXISTS (SELECT 1 FROM kin_record_links b WHERE b.org_id = l.org_id
         AND b.record_id = l.target AND b.kind = 'record' AND b.target = l.record_id)
       AND ${seenBy(sql, viewer)}
     ORDER BY l.created_at DESC, r.key
-    LIMIT ${KIN_RECORD_LINKED_FROM_CAP}`;
+    LIMIT ${stableBinding(sql, KIN_RECORD_LINKED_FROM_CAP)}`;
   const more = (rows[0]?.total ?? 0) - rows.length;
   return {
     ...(rows.length === 0
@@ -1005,7 +1015,7 @@ const REPEAT_REFUSED = new KinChatError({
 });
 const noLongerTeam = new KinChatError({
   reason: "not_allowed",
-  message: "Only the owner or a co-owner can do that in Work.",
+  message: REFUSAL_WORDS.ownerOnlyWork,
 });
 
 /** What a teammate's write may never touch: labels, sharing, money, list detail, clients, projects. */
@@ -1103,7 +1113,7 @@ const teamFactsOf = Effect.fn("KinTeamView.facts")(function* (
             AND json_extract(r.fields_json, '$.draftFor') = ${personId}, 0) AS draft,
           ${leadWrites(sql, personId)} AS leads,
           COALESCE(r.marked_by_person_id = ${personId}, 0) AS marked, r.register_id AS "registerId"
-        FROM kin_records r WHERE r.org_id = ${orgId}
+        FROM kin_records r WHERE r.org_id = ${stableBinding(sql, orgId)}
           AND r.record_id IN ${sql.in([...new Set(recordIds)])} AND ${personSees(sql, personId)}
         ORDER BY r.record_id`;
   const byId = new Map(seen.map((row) => [row.recordId, row]));
@@ -1491,7 +1501,7 @@ export const teamPairs = Effect.fn("KinTeamView.pairs")(function* (
   return yield* sql<{ personId: string; recordId: string }>`
     SELECT p.person_id AS "personId", r.record_id AS "recordId"
     FROM kin_people p JOIN kin_records r ON r.org_id = p.org_id
-    WHERE p.org_id = ${orgId} AND r.record_id IN ${sql.in([...new Set(recordIds)])}
+    WHERE p.org_id = ${stableBinding(sql, orgId)} AND r.record_id IN ${sql.in([...new Set(recordIds)])}
       AND ${teammateSees(sql)}
     ORDER BY p.person_id, r.record_id`;
 });
@@ -1590,7 +1600,7 @@ export const teamKeyLists = Effect.fn("KinTeamView.keyLists")(function* (
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<{ key: string; registerId: string }>`SELECT r.key,
       r.register_id AS "registerId" FROM kin_records r
-    WHERE r.org_id = ${orgId} AND ${personSees(sql, personId)} ORDER BY r.key`;
+    WHERE r.org_id = ${stableBinding(sql, orgId)} AND ${personSees(sql, personId)} ORDER BY r.key`;
   return new Map(rows.map((row) => [row.key, row.registerId]));
 });
 
@@ -1890,7 +1900,6 @@ export const withoutOwnFigures = (text: string, own: string) => {
     mine.has(digitsOf(run)) && !/[A-Z]-$/.test(text.slice(0, at)) ? "" : run,
   );
 };
-const fold = (text: string) => text.toLowerCase().replace(/\s+/g, " ");
 
 /**
  * Why `text` can't go to this person, or undefined: no amount, money document number, client's
@@ -1948,7 +1957,7 @@ export const unreadableBy = Effect.fn("KinTeamView.unreadableBy")(function* (
       ORDER BY r.key LIMIT 1`;
     if (rows[0] !== undefined) return `${rows[0].key} is something they can't see`;
   }
-  const folded = fold(text);
+  const folded = spacedName(text);
   // Labelled entries they can't see, and every client's terms, by their words.
   // A doc Kin wrote from their own approved send-up is one they asked for and were told of.
   const hidden = yield* sql<{ words: string | null }>`SELECT r.title AS words FROM kin_records r
@@ -1961,7 +1970,7 @@ export const unreadableBy = Effect.fn("KinTeamView.unreadableBy")(function* (
       WHERE r.org_id = ${orgId} AND r.register_id = 'clients'
         AND length(json_extract(r.fields_json, '$.terms')) >= 10 AND ${known}
     LIMIT 2000`;
-  const named = hidden.find((row) => row.words !== null && folded.includes(fold(row.words)));
+  const named = hidden.find((row) => row.words !== null && folded.includes(spacedName(row.words)));
   if (named !== undefined) return "it repeats a private entry or a client's terms they can't see";
   const termsFigures = yield* sql<{ terms: string }>`SELECT json_extract(r.fields_json, '$.terms')
       AS terms FROM kin_records r

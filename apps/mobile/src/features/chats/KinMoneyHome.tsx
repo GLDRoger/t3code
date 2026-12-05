@@ -6,6 +6,7 @@ import type { KinListOpen } from "@t3tools/client-runtime/kin/kinMoney";
 import { kinOutlookView } from "@t3tools/client-runtime/kin/kinMoneyAnswers";
 import {
   KIN_MONEY_HOME,
+  kinMoneyLatePart,
   kinBankHero,
   kinMonthFold,
   kinNextDaysLine,
@@ -22,7 +23,7 @@ import { Pressable, View } from "react-native";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
-import { Chip } from "../../components/ui/Chip";
+import { KinStatusChip } from "./components/KinStatusChip";
 import { ListSection } from "../../components/ui/ListSection";
 import { RowPressable } from "../../components/ui/RowPressable";
 import { useNowMinuteMs } from "../../lib/clock";
@@ -66,9 +67,6 @@ const Chevron = () => (
     type="monochrome"
   />
 );
-
-/** Spaces that never break, so "₹1,07,200 overdue" moves to the next line whole. */
-const late = (text: string) => text.replaceAll(" ", "\u00A0");
 
 /**
  * A row with its name and line on the left and its exact amounts on the right. The amounts never
@@ -116,7 +114,7 @@ export function KinMoneyRow(props: {
             {line}
             {props.late == null ? null : (
               <Text textRole="footnote" className="text-danger-foreground">
-                {line === null ? late(props.late) : ` · ${late(props.late)}`}
+                {kinMoneyLatePart(line, props.late)}
               </Text>
             )}
           </Text>
@@ -210,7 +208,7 @@ export function KinMoneyBank(
       <Text textRole="footnote" className="font-t3-medium text-foreground-muted">
         {KIN_MONEY_HOME.bank}
       </Text>
-      {estimate ? <Chip label={KIN_MONEY_HOME.estimate} tone="warning" size="small" /> : null}
+      {estimate ? <KinStatusChip tone="warning" label={KIN_MONEY_HOME.estimate} /> : null}
     </View>
   );
   if (state._tag !== "ready")

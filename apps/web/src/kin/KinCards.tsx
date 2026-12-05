@@ -70,6 +70,7 @@ import {
   type KinSendEditing,
 } from "@t3tools/client-runtime/kin/kinChoicePresentation";
 import {
+  kinHasAskBlocks,
   kinAskEnded,
   kinAskTapInput,
   kinAskWidgetView,
@@ -108,7 +109,6 @@ import {
   type KinDocCardDraftView,
   type KinDocCardView,
 } from "@t3tools/client-runtime/kin/kinDocs";
-import { kinListedModelName } from "@t3tools/client-runtime/kin/kinLeadPresentation";
 import {
   createKinMailRuleCardActions,
   kinMailRuleCardView,
@@ -183,7 +183,7 @@ import { kinClient } from "./kinClient";
 import { kinHostConnected, useKinHostAt } from "./useKinHost";
 import { KIN_WEB_ONLY } from "./kinWebOnly";
 import { toastManager } from "../components/ui/toast";
-import { serverEnvironment } from "../state/server";
+import { useKinModelName } from "./useKinModelName";
 
 const CANT_ACT_TEXT = KIN_DEVICE_COPY.cantAct("browser", "answer");
 
@@ -235,16 +235,6 @@ function useWidgetPost(environmentId: EnvironmentId) {
   };
 }
 
-/** A model id as Settings names it on this environment, or null where it has no name. */
-export function useKinModelName(environmentId: EnvironmentId) {
-  const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
-  return (model: string) => kinListedModelName(model, providers);
-}
-
-// Only a card that carries blocks is decoded again as an ask; every other card draws as before.
-const hasAskBlocks = (widget: KinWidget | undefined): widget is KinWidget =>
-  typeof widget?.state === "object" && widget.state !== null && "blocks" in widget.state;
-
 /**
  * The card for a message's widget, drawn from the shared presentation. Never renders HTML of
  * its own: a visual's page stays in a sealed frame (`KinVisual`).
@@ -282,7 +272,7 @@ export const KinCard = memo(function KinCard(props: {
       return (
         <KinChoiceCard
           choice={view.choice}
-          ask={hasAskBlocks(props.widget) ? kinAskWidgetView(props.widget, askViewer) : null}
+          ask={kinHasAskBlocks(props.widget) ? kinAskWidgetView(props.widget, askViewer) : null}
           environmentId={props.environmentId}
           viewerPersonId={props.viewerPersonId}
           ownerLevel={ownerLevel}
@@ -379,12 +369,14 @@ function KinTaskCard(props: { readonly task: KinTaskCardView }) {
     <CardFrame eyebrow="Task" label={task.accessibilityLabel}>
       <p className="font-medium text-foreground">{task.title}</p>
       <p className={cn("text-xs font-medium", TONE_CLASSES[task.tone])}>{task.statusLabel}</p>
-      {task.detail === null ? null : (
-        <p className="line-clamp-4 text-xs text-muted-foreground">{task.detail}</p>
-      )}
-      {task.detailNote === null ? null : (
-        <p className="line-clamp-4 text-2xs text-muted-foreground">{task.detailNote}</p>
-      )}
+      {task.lines.map((line) => (
+        <p
+          key={line.role}
+          className={`line-clamp-4 text-muted-foreground ${line.role === "detail" ? "text-xs" : "text-2xs"}`}
+        >
+          {line.text}
+        </p>
+      ))}
       {task.unknownEnvironment ? (
         <p className="text-xs text-muted-foreground">
           {KIN_DEVICE_COPY.unknownEnvironment("browser")}

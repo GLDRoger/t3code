@@ -1,7 +1,7 @@
 import * as Axiom from "@alchemy.run/axiom";
 import * as Output from "alchemy/Output";
 import * as Effect from "effect/Effect";
-import { cacheName } from "./resources.ts";
+import { cacheName, deployment } from "./resources.ts";
 
 // Native summaries may be observed by nested launchers and retried after a lost response.
 // Deduplicate before summing; task runtime is a compute proxy, not measured CPU or critical-path time.
@@ -259,9 +259,10 @@ export const Observability = Effect.gen(function* () {
       aplQuery: Output.map(traces.name, chart.query),
     });
   }
+  const config = yield* deployment;
   const dashboard = yield* Axiom.Dashboard("CacheSavingsDashboard", {
     dashboard: {
-      name: "⚡ Task Cache · Time Back",
+      name: config.adopt ? "⚡ Task Cache · Time Back" : `⚡ ${name} · Time Back`,
       owner: "X-AXIOM-EVERYONE",
       schemaVersion: 2,
       refreshTime: 60,

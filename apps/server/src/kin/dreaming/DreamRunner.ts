@@ -1,8 +1,8 @@
+import { capText } from "../text.ts";
 import {
   KinOrgId,
   KinTriggerId,
   ModelSelection,
-  type KinRoutine,
   type KinTriggerFireId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -24,6 +24,7 @@ import { isSqlError } from "effect/sql/SqlError";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
+import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import { nextScheduledRunAt } from "../../scheduledTasks/Schedule.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import { VcsProcess } from "../../vcs/VcsProcess.ts";
@@ -52,6 +53,13 @@ import { checkDream, DreamJson } from "./checkDream.ts";
 import { keepLabels } from "./labels.ts";
 import * as DreamSession from "./DreamSession.ts";
 import { collectMaterial, type DreamMaterial } from "./material.ts";
+import {
+  DREAM_DRAIN_LIMIT,
+  dreamFireWindow,
+  dreamRetryPending,
+  dreamRoutines,
+  dreamSettings,
+} from "./retryWindow.ts";
 
 export class DreamRunnerError extends Schema.TaggedError<DreamRunnerError>()("DreamRunnerError", {
   orgId: KinOrgId,
@@ -92,7 +100,6 @@ export class DreamRunner extends Context.Service<
   }
 >()("t3/kin/dreaming/DreamRunner") {}
 
-const dreamRoutines: ReadonlyArray<KinRoutine> = ["dream", "dream_full"];
 const scratch = ".kin-dream";
 const decodeModel = Schema.decodeUnknownEffect(Schema.fromJsonString(ModelSelection));
 const decodeDream = Schema.decodeUnknownEffect(Schema.fromJsonString(DreamJson));
@@ -100,6 +107,7 @@ const encodeDream = Schema.encodeEffect(Schema.fromJsonString(DreamJson));
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const FAILED_NIGHTS_NOTICE = 3;
+const DREAM_RETRY_AFTER_MS = 2 * 60 * 60 * 1000;
 /**
  * The owner's choice: whether a night that read its material and landed nothing (no model ran,
  * or it changed nothing) counts that material as dreamed. Off, it is offered again next night.
@@ -110,11 +118,11 @@ const DREAM_RUNS_ON_A_SPENT_BUDGET = false;
 const emptyDream: DreamJson = { changes: [], merges: [], supersessions: [], contradictions: [] };
 /** Where a failed night says why, a night that landed says what it left out. */
 const leftOutLine = (leftOut: ReadonlyArray<string>) =>
-  leftOut.length === 0 ? null : leftOut.join("\n").slice(0, 4000);
+  leftOut.length === 0 ? null : capText(leftOut.join("\n"), 4000);
 const zoned = (ms: number, timeZone: string) => DateTime.makeZonedUnsafe(ms, { timeZone });
 
 const extractPrompt = (input: { orgId: string; head: string; full: boolean }) =>
-  `You are Kin's nightly dream for organization ${input.orgId}. Your working directory is a scratch copy of the memory repository at main ${input.head}.
+  `You are Avalon Flow's nightly dream for organization ${input.orgId}. Your working directory is a scratch copy of the memory repository at main ${input.head}. Older material and items that say "Kin" mean Avalon Flow, which was called Kin until December 2026; leave their wording as it is.
 
 Read ${scratch}/material.json. It lists every original since the last good dream${input.full ? ", plus every current item" : ""}. Cite entries by their "ref".
 
@@ -144,6 +152,7 @@ const make = Effect.gen(function* () {
   const cache = yield* MemoryCache.MemoryCache;
   const session = yield* DreamSession.DreamSession;
   const budget = yield* KinBudget.KinBudget;
+  const providerRegistry = yield* Effect.serviceOption(ProviderRegistry);
   const inbox = yield* KinTriggerInbox.KinTriggerInbox;
   const store = yield* KinTriggerStore.KinTriggerStore;
   const ticks = yield* Scheduler.Scheduler;
@@ -164,17 +173,11 @@ const make = Effect.gen(function* () {
         }),
     );
 
-  const settings = Effect.fn("DreamRunner.settings")(function* (orgId: KinOrgId) {
-    const [row] = yield* sql<{
-      fullRebuildWeekday: number;
-      dream: string;
-    }>`SELECT full_rebuild_weekday AS "fullRebuildWeekday", dream FROM kin_trigger_settings WHERE org_id = ${orgId} ORDER BY org_id`;
-    return {
-      timeZone: yield* cache.ownerTimeZone(orgId),
-      fullRebuildWeekday: row?.fullRebuildWeekday ?? 0,
-      dream: row?.dream ?? "03:00",
-    };
-  });
+  const settings = (orgId: KinOrgId) =>
+    dreamSettings(orgId).pipe(
+      Effect.provideService(SqlClient.SqlClient, sql),
+      Effect.provideService(MemoryCache.MemoryCache, cache),
+    );
 
   const newDreamId = Effect.fn("DreamRunner.newDreamId")(function* (ownerDate: string) {
     let suffix = "";
@@ -228,6 +231,23 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const reportFailedStreak = Effect.fn("DreamRunner.reportFailedStreak")(function* (
+    orgId: KinOrgId,
+    ownerDate: string,
+    branch: string,
+  ) {
+    const recent = yield* sql<{
+      status: string;
+      ownerDate: string;
+    }>`SELECT status, owner_date AS "ownerDate"
+      FROM kin_dream_runs WHERE org_id = ${orgId} AND status IN ('failed', 'succeeded')
+      ORDER BY owner_date DESC LIMIT ${FAILED_NIGHTS_NOTICE + 1}`;
+    if (recent[0]?.ownerDate !== ownerDate) return;
+    const streak = recent.findIndex((row) => row.status !== "failed");
+    if ((streak === -1 ? recent.length : streak) === FAILED_NIGHTS_NOTICE)
+      yield* notices.notify({ orgId, branch, reason: "Dream failed three nights in a row" });
+  });
+
   const settle = Effect.fn("DreamRunner.settle")(function* (
     orgId: KinOrgId,
     dreamId: string,
@@ -248,7 +268,7 @@ const make = Effect.gen(function* () {
       outcome._tag !== "failed"
         ? "Cancelled"
         : outcome.writeFailure === undefined
-          ? outcome.failures.join("\n").slice(0, 4000)
+          ? capText(outcome.failures.join("\n"), 4000)
           : saveMemoryWriteFailure(outcome.writeFailure);
     if (Option.isSome(writer))
       yield* writer.value
@@ -258,24 +278,25 @@ const make = Effect.gen(function* () {
             Effect.logError("Kin dream branch cleanup failed", { orgId, branch, cause }),
           ),
         );
-    yield* sql`UPDATE kin_dream_runs SET status = ${outcome._tag === "failed" ? "failed" : "cancelled"},
+    const [run] = yield* sql<{
+      ownerDate: string;
+    }>`UPDATE kin_dream_runs SET status = ${outcome._tag === "failed" ? "failed" : "cancelled"},
       failure = ${failure}, ended_at = ${now}
-      WHERE org_id = ${orgId} AND dream_id = ${dreamId} AND status = 'running' RETURNING dream_id`;
+      WHERE org_id = ${orgId} AND dream_id = ${dreamId} AND status = 'running'
+      RETURNING owner_date AS "ownerDate"`;
     if (outcome._tag !== "failed") return;
-    // A failed night retries itself with the same material, so the owner hears only of a streak.
-    yield* Effect.logWarning("Kin dream failed; the next one retries its material", {
+    yield* Effect.logWarning("Kin dream failed; it retries its material", {
       orgId,
       dreamId,
       failure,
     });
-    const recent = yield* sql<{ status: string }>`SELECT status FROM kin_dream_runs
-      WHERE org_id = ${orgId} AND status IN ('failed', 'succeeded')
-      ORDER BY owner_date DESC LIMIT ${FAILED_NIGHTS_NOTICE + 1}`;
-    const streak = recent.findIndex((row) => row.status !== "failed");
-    // Exactly the third failed night in a row: a longer streak was already told. This is the
-    // operator's log line; the owner's notice is the hourly `checkDreamNotice`.
-    if ((streak === -1 ? recent.length : streak) === FAILED_NIGHTS_NOTICE)
-      yield* notices.notify({ orgId, branch, reason: "Dream failed three nights in a row" });
+    if (
+      run !== undefined &&
+      !(yield* dreamRetryPending(orgId, { ...run, status: "failed" }, now).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+      ))
+    )
+      yield* reportFailedStreak(orgId, run.ownerDate, branch);
   });
 
   const checkScratchParent = Effect.fn("DreamRunner.checkScratchParent")(function* (
@@ -410,9 +431,31 @@ const make = Effect.gen(function* () {
   const charge = Effect.fn("DreamRunner.charge")(
     function* (orgId: KinOrgId, threadId: ThreadId) {
       const { providerTurns } = yield* threads.getThreadRecords(threadId, ["providerTurns"]);
-      yield* budget.chargeDream({
+      const ran = providerTurns.filter(
+        (turn) => turn.startedAt !== null && turn.runAttemptId !== null,
+      );
+      const run =
+        Option.isNone(providerRegistry) || ran.length === 0
+          ? undefined
+          : yield* threads.getThreadRecords(threadId, ["runs"], { latestRunLimit: 1 }).pipe(
+              Effect.map(({ runs }) => runs[0]),
+              Effect.catch(() =>
+                Effect.logDebug("Kin dream plan route unavailable").pipe(Effect.as(undefined)),
+              ),
+            );
+      const usedRun =
+        run && ran.some((turn) => turn.runAttemptId === run.activeAttemptId) ? run : undefined;
+      const chargeDream = budget.chargeDream({
         orgId,
         threadId,
+        ...(usedRun === undefined
+          ? {}
+          : {
+              planRoute: {
+                instanceId: usedRun.providerInstanceId,
+                model: usedRun.modelSelection.model,
+              },
+            }),
         usage: providerTurns.map((turn) => ({
           providerTurnId: turn.id,
           ...(turn.turnTokenUsage === undefined ? {} : { turnTokenUsage: turn.turnTokenUsage }),
@@ -420,6 +463,9 @@ const make = Effect.gen(function* () {
           usedTokens: turn.tokenUsage?.usedTokens,
         })),
       });
+      yield* Option.isSome(providerRegistry)
+        ? chargeDream.pipe(Effect.provideService(ProviderRegistry, providerRegistry.value))
+        : chargeDream;
     },
     (effect, orgId, threadId) =>
       effect.pipe(
@@ -445,7 +491,7 @@ const make = Effect.gen(function* () {
       failures,
     });
     const paused = isOrgPaused(orgId).pipe(Effect.provideService(SqlClient.SqlClient, sql));
-    const pausedFailure = "Kin was paused during the dream";
+    const pausedFailure = "Avalon Flow was paused during the dream";
     if (Option.isNone(writer)) return failed(["The memory writer is not available"]);
     yield* retireSpent(orgId, writer.value);
     const base = yield* writer.value.dreamBase(orgId);
@@ -810,40 +856,47 @@ const make = Effect.gen(function* () {
     function* (orgId: KinOrgId) {
       yield* recoverStale(orgId);
       const config = yield* settings(orgId);
-      const pending = yield* inbox.listPending(orgId, 100, dreamRoutines);
+      const pending = yield* inbox.listPending(orgId, DREAM_DRAIN_LIMIT, dreamRoutines);
       for (const fire of pending.toSorted(
         (a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt) || (a.fireId < b.fireId ? -1 : 1),
       )) {
-        if (fire.payload.kind !== "time" || fire.payload.subject.type !== "routine") continue;
-        const routine = fire.payload.subject.routine;
-        if (routine !== "dream" && routine !== "dream_full") continue;
+        const window = dreamFireWindow(fire, config);
+        if (window === undefined) continue;
         const consume = (fireId: KinTriggerFireId) => inbox.markConsumed(orgId, [fireId]);
-        const due = zoned(Date.parse(fire.dueAt), config.timeZone);
-        const parts = DateTime.toParts(due);
-        if (routine === "dream" && parts.weekDay === config.fullRebuildWeekday) {
+        if (window.suppressed) {
           yield* consume(fire.fireId);
           continue;
         }
-        let cutoff = DateTime.setParts(due, { hour: 8, minute: 0, second: 0, millisecond: 0 });
-        if (DateTime.toEpochMillis(cutoff) <= DateTime.toEpochMillis(due))
-          cutoff = DateTime.add(cutoff, { days: 1 });
-        if ((yield* Clock.currentTimeMillis) >= DateTime.toEpochMillis(cutoff)) {
+        const { ownerDate, cutoff, full } = window;
+        const now = yield* Clock.currentTimeMillis;
+        const [previous] = yield* sql<{ status: string; endedAt: number | null; branch: string }>`
+          SELECT status, ended_at AS "endedAt", branch FROM kin_dream_runs
+          WHERE org_id = ${orgId} AND owner_date = ${ownerDate}`;
+        if (now >= cutoff) {
           yield* Effect.logInfo("Kin dream skipped: past 08:00 owner time", {
             orgId,
             fireId: fire.fireId,
           });
           yield* consume(fire.fireId);
+          if (
+            previous?.status === "failed" &&
+            previous.endedAt !== null &&
+            previous.endedAt < cutoff
+          )
+            yield* reportFailedStreak(orgId, ownerDate, previous.branch);
           continue;
         }
-        const paused =
-          yield* sql`SELECT 1 FROM kin_org_state WHERE org_id = ${orgId} AND paused = 1 ORDER BY org_id`;
-        if (paused.length > 0) continue;
+        if (
+          previous?.status === "failed" &&
+          previous.endedAt !== null &&
+          now < previous.endedAt + DREAM_RETRY_AFTER_MS
+        )
+          continue;
+        if (yield* isOrgPaused(orgId).pipe(Effect.provideService(SqlClient.SqlClient, sql)))
+          continue;
         if (!DREAM_RUNS_ON_A_SPENT_BUDGET && !(yield* budget.admit(orgId, "P4")).allowed) continue;
-        const outcome = yield* run(orgId, {
-          full: routine === "dream_full",
-          ownerDate: DateTime.formatIsoDate(due),
-        });
-        if (outcome._tag === "busy") continue;
+        const outcome = yield* run(orgId, { full, ownerDate });
+        if (outcome._tag === "busy" || outcome._tag === "failed") continue;
         yield* consume(fire.fireId);
       }
     },

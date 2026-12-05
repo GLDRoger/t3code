@@ -7,6 +7,7 @@ import {
   kinKeyShown,
   kinCodingLanding,
   kinSettingHidden,
+  kinSettingsSearchHidden,
   kinSettingsShown,
 } from "./kinNoCode";
 import { KIN_SETTINGS_SEARCH_ITEMS } from "./kinSettingsSearch";
@@ -53,6 +54,23 @@ describe("the Kin web app's settings", () => {
     expect(listed).toEqual(
       expect.arrayContaining(["/settings/providers", "/settings/appearance", "/settings/about"]),
     );
+    expect(paths(groups).filter((path) => !listed.includes(path))).toMatchInlineSnapshot(`
+      [
+        "/settings/chat",
+        "/settings/diffs",
+        "/settings/voice",
+        "/settings/snap-shot",
+        "/settings/threads",
+        "/settings/browser",
+        "/settings/devices",
+        "/settings/scheduled-tasks",
+        "/settings/projects",
+        "/settings/source-control",
+        "/settings/worktrees",
+        "/settings/labs",
+        "/settings/archived",
+      ]
+    `);
     expect(
       kinSettingsShown([{ to: "/settings/threads" }, { to: "/settings/keybindings" }], true),
     ).toEqual([{ to: "/settings/keybindings" }]);
@@ -112,7 +130,6 @@ describe("the Kin web app's settings", () => {
           "word-wrap",
         ],
         "/settings/connections": [
-          "linked-environments",
           "local-environment",
           "remote-environments",
         ],
@@ -126,9 +143,6 @@ describe("the Kin web app's settings", () => {
         ],
         "/settings/keybindings": [
           "keybindings",
-        ],
-        "/settings/labs": [
-          "linked-environments-beta",
         ],
         "/settings/maintenance": [
           "background-activity",
@@ -153,27 +167,27 @@ describe("the Kin web app's settings", () => {
     `);
     expect(shown.filter((item) => item.id.startsWith("keybinding-")).map((item) => item.id))
       .toMatchInlineSnapshot(`
-      [
-        "keybinding-appearance.cycle",
-        "keybinding-commandPalette.toggle",
-        "keybinding-workspace.focusNext",
-        "keybinding-workspace.focusPrevious",
-        "keybinding-kin.switchList",
-        "keybinding-navigation.back",
-        "keybinding-navigation.forward",
-        "keybinding-sidebar.toggle",
-        "keybinding-themeEditor.toggle",
-        "keybinding-theme.select",
-        "keybinding-usage.cost",
-        "keybinding-usage.limits",
-        "keybinding-usage.open",
-        "keybinding-usage.period.month",
-        "keybinding-usage.period.week",
-        "keybinding-usage.period.quarter",
-        "keybinding-usage.period.day",
-        "keybinding-usage.tokens",
-      ]
-    `);
+        [
+          "keybinding-appearance.cycle",
+          "keybinding-commandPalette.toggle",
+          "keybinding-workspace.focusNext",
+          "keybinding-workspace.focusPrevious",
+          "keybinding-navigation.back",
+          "keybinding-navigation.forward",
+          "keybinding-sidebar.toggle",
+          "keybinding-kin.switchList",
+          "keybinding-themeEditor.toggle",
+          "keybinding-theme.select",
+          "keybinding-usage.cost",
+          "keybinding-usage.limits",
+          "keybinding-usage.period.month",
+          "keybinding-usage.period.week",
+          "keybinding-usage.period.quarter",
+          "keybinding-usage.period.day",
+          "keybinding-usage.open",
+          "keybinding-usage.tokens",
+        ]
+      `);
     for (const id of KIN_CODING_SETTING_ROWS) expect(kinSettingHidden(id, true)).toBe(true);
     expect(kinKeyShown("composer.previousWorktree", true)).toBe(false);
     expect(kinKeyShown("commandPalette.toggle", true)).toBe(true);
@@ -181,6 +195,8 @@ describe("the Kin web app's settings", () => {
 
   it("draws every row of every page in T3 Code's own build", () => {
     expect(kinSettingsShown(SETTINGS_SEARCH_ITEMS, false)).toBe(SETTINGS_SEARCH_ITEMS);
+    const hidden = kinSettingsSearchHidden({ host: true, dealsOn: true }, false);
+    expect(SETTINGS_SEARCH_ITEMS.filter(hidden)).toEqual([]);
     const anchors = [
       ...SETTINGS_SEARCH_ITEMS.map((item) => item.id),
       ...KIN_CODING_SETTING_ROWS,

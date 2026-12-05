@@ -14,23 +14,21 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { ownerLevel } from "../people/KinAccess.ts";
 import * as KinShell from "../shell/KinShell.ts";
 import { sectionOfKey, sectionOfSense } from "../shell/sections.ts";
-import type {
-  DuePlan,
-  FactCardPlan,
-  InvoiceChoicePlan,
-  NoticePlan,
-  StallPlan,
-  WaitedPlan,
+import {
+  type DuePlan,
+  type FactCardPlan,
+  type InvoiceChoicePlan,
+  markStalePlan,
+  type NoticePlan,
+  type StallPlan,
+  type WaitedPlan,
 } from "../widgets/cardPlans.ts";
 import type { KinRecords } from "../work/KinRecords.ts";
 import { insertComment, requestHashOf } from "../work/recordComments.ts";
 import { creditMatch, INVOICE_CHOICE_RESOLVED } from "../work/statements/invoiceCredits.ts";
-import {
-  PAYMENT_TAP_REFUSAL,
-  paymentChanged,
-  recordPayment,
-} from "../work/statements/creditPayment.ts";
+import { paymentChanged, recordPayment } from "../work/statements/creditPayment.ts";
 import { viewSees } from "../work/teamView.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { DID_NOTHING, milestoneProposal } from "./factCards.ts";
 import { noticeHolder } from "./holderNotice.ts";
 import * as KinPulse from "./KinPulse.ts";
@@ -46,10 +44,12 @@ type FactTap = {
   readonly now: number;
 };
 
-const nothingDone = (why: string): KinChoiceOutcome => ({
-  title: DID_NOTHING,
-  text: `${why.charAt(0).toUpperCase()}${why.slice(1)}, so nothing was done.`,
-});
+/** On an ask, a tap that did nothing is stale (`markStalePlan`): never asked, so asked again. */
+const nothingDone = (why: string): KinChoiceOutcome =>
+  markStalePlan({
+    title: DID_NOTHING,
+    text: `${why.charAt(0).toUpperCase()}${why.slice(1)}, so nothing was done.`,
+  });
 
 /**
  * Has the fact in hand on the tapper's word: `theirs` hides it from them alone, `company` also
@@ -150,7 +150,7 @@ const runWaited = Effect.fn("KinFactCards.runWaited")(function* (
   const told = `Told ${holder}`;
   const unreached = {
     title: `Couldn't reach ${holder}`,
-    text: `Kin couldn't reach ${holder} to pass this on.`,
+    text: `Avalon Flow couldn't reach ${holder} to pass this on.`,
   };
   switch (plan.answer) {
     case "done": {
@@ -177,7 +177,7 @@ const runWaited = Effect.fn("KinFactCards.runWaited")(function* (
         ? { title: told, text: `${plan.key} is back with ${holder}.` }
         : {
             title: unreached.title,
-            text: `${plan.key} is back with ${holder}, but Kin couldn't reach ${holder} to say so.`,
+            text: `${plan.key} is back with ${holder}, but Avalon Flow couldn't reach ${holder} to say so.`,
           };
     }
     case "by": {
@@ -216,7 +216,7 @@ const runWaited = Effect.fn("KinFactCards.runWaited")(function* (
       if (held === "gone") return notWaiting;
       if (held === "in_hand") return inHand;
       // The answer outlasts the hold: the owner reading the task sees who said it isn't theirs.
-      const body = `${plan.personName} answered Kin's card: ${plan.key} doesn't wait on ${plan.personName}.`;
+      const body = `${plan.personName} answered Avalon Flow's card: ${plan.key} doesn't wait on ${plan.personName}.`;
       yield* insertComment({
         orgId: tap.orgId,
         key: plan.key,
@@ -269,7 +269,10 @@ const runStall = Effect.fn("KinFactCards.runStall")(function* (
     });
     if (held === "gone") return nothingDone(`${plan.key} moved on`);
     if (held === "in_hand") return nothingDone(`${plan.key} is already in hand`);
-    return { title: "Noted", text: `Kin asks again on ${plan.day} if ${plan.key} hasn't moved.` };
+    return {
+      title: "Noted",
+      text: `Avalon Flow asks again on ${plan.day} if ${plan.key} hasn't moved.`,
+    };
   }
   // As the holder marks it done on their own task, under the same rule as their screens.
   const own = yield* ownerLevel(tap.orgId, tap.personId);
@@ -367,7 +370,10 @@ const runInvoiceChoice = Effect.fn("KinFactCards.runInvoiceChoice")(function* (
 ) {
   const { orgId, personId, widget } = tap;
   if (!(yield* ownerLevel(orgId, personId)))
-    return yield* new KinChatError({ reason: "not_allowed", message: PAYMENT_TAP_REFUSAL });
+    return yield* new KinChatError({
+      reason: "not_allowed",
+      message: REFUSAL_WORDS.confirmPayment,
+    });
   const shell = yield* KinShell.get(orgId);
   const off = (["money", "invoices"] as const).find(
     (section) => !KinShell.sectionOn(shell, section),

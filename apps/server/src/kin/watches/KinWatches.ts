@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   AuthSessionId,
   type KinAgentId,
@@ -12,10 +13,9 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import * as Audit from "../audit/Audit.ts";
+import { shortHash } from "../shortHash.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { DAY_MS, MINUTE_MS } from "../durations.ts";
 import type { CodeOutcome, Evidence, Found, WatchKind, WatchRow } from "./kinds/kind.ts";
@@ -35,10 +35,8 @@ const LONGEST_INTERVAL_MS = DAY_MS;
 const KEEP_LOOKS_MS = 30 * DAY_MS;
 const PRUNE_BATCH = 5_000;
 
-const shortHash = (text: string) =>
-  NodeCrypto.createHash("sha256").update(text).digest("hex").slice(0, 24);
 const watchIdOf = (orgId: string, kind: string, sourceKey: string) =>
-  `w-${shortHash(`${orgId}\0${kind}\0${sourceKey}`)}`;
+  `w-${shortHash(`${orgId}\0${kind}\0${sourceKey}`, 24)}`;
 
 const encodeEvidence = Schema.encodeEffect(
   Schema.fromJsonString(Schema.Array(Schema.Struct({ kind: Schema.String, id: Schema.String }))),
@@ -47,7 +45,10 @@ const encodeCounts = Schema.encodeEffect(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.Number)),
 );
 
-const notFound = new KinChatError({ reason: "not_found", message: "Kin isn't watching that." });
+const notFound = new KinChatError({
+  reason: "not_found",
+  message: "Avalon Flow isn't watching that.",
+});
 
 const watchColumns = (sql: SqlClient.SqlClient) => sql`w.watch_id AS "watchId", w.kind,
   w.source_key AS "sourceKey", w.record_id AS "recordId", w.subject_ref AS "subjectRef", w.about,
@@ -84,8 +85,8 @@ export const upsert = Effect.fn("KinWatches.upsert")(function* (input: {
             set_by_kind, latest_by, next_look_at, interval_ms, state, created_at, updated_at)
           SELECT ${orgId}, ${watchIdOf(orgId, input.kind.kind, found.sourceKey)}, ${input.kind.kind},
             ${input.kind.source}, ${found.sourceKey}, ${found.recordId}, ${found.subjectRef},
-            ${found.about.slice(0, 200)}, ${found.closesWhen.slice(0, 200)}, ${found.agentId},
-            'owner', ${found.why.slice(0, 200)}, 'code', ${found.latestBy ?? null}, ${at},
+            ${capText(found.about, 200)}, ${capText(found.closesWhen, 200)}, ${found.agentId},
+            'owner', ${capText(found.why, 200)}, 'code', ${found.latestBy ?? null}, ${at},
             ${FIRST_INTERVAL_MS}, 'open', ${at}, ${at}
           WHERE (${found.recordId} IS NULL OR EXISTS (SELECT 1 FROM kin_records
             WHERE org_id = ${orgId} AND record_id = ${found.recordId}))
@@ -140,7 +141,7 @@ export const closeRetired = Effect.fn("KinWatches.closeRetired")(function* (
     WHERE org_id = ${orgId} AND agent_id = ${agentId} AND state = 'open'
     RETURNING watch_id`;
   if (closed.length === 0) return;
-  const roundId = `retired-${shortHash(`${orgId}\0${agentId}\0${at}`)}`;
+  const roundId = `retired-${shortHash(`${orgId}\0${agentId}\0${at}`, 24)}`;
   yield* sql`INSERT INTO kin_watch_looks
       (org_id, look_id, round_id, watch_id, at, why, by, outcome, did, line)
     SELECT org_id, ${roundId} || ':' || watch_id, ${roundId}, watch_id, ${at}, 'routine', 'code',
@@ -266,17 +267,17 @@ export const recordRound = Effect.fn("KinWatches.recordRound")(function* (input:
   const sql = yield* SqlClient.SqlClient;
   const { orgId, at } = input;
   if (input.looks.length === 0) return undefined;
-  const roundId = `r-${shortHash(`${orgId}\0${at}`)}`;
+  const roundId = `r-${shortHash(`${orgId}\0${at}`, 24)}`;
   const counts: Record<string, number> = {};
   yield* sql.withTransaction(
     Effect.gen(function* () {
       for (const look of input.looks) {
         const { watch } = look;
         const outcome = outcomeOf(look.outcome);
-        const line = lineOf(look.outcome).slice(0, 300);
+        const line = capText(lineOf(look.outcome), 300);
         const recorded = yield* sql`INSERT INTO kin_watch_looks (org_id, look_id, round_id,
             watch_id, at, why, by, outcome, did, line, evidence_json)
-          SELECT ${orgId}, ${`l-${shortHash(`${roundId}\0${watch.watchId}`)}`}, ${roundId},
+          SELECT ${orgId}, ${`l-${shortHash(`${roundId}\0${watch.watchId}`, 24)}`}, ${roundId},
             ${watch.watchId}, ${at}, ${look.why}, 'code', ${outcome}, ${didOf(look)}, ${line},
             ${yield* encodeEvidence(evidenceOf(look.outcome))}
           FROM kin_watches WHERE org_id = ${orgId} AND watch_id = ${watch.watchId} AND state = 'open'
@@ -285,7 +286,7 @@ export const recordRound = Effect.fn("KinWatches.recordRound")(function* (input:
         counts[outcome] = (counts[outcome] ?? 0) + 1;
         if (look.outcome._tag === "closed")
           yield* sql`UPDATE kin_watches SET state = 'closed', closed_at = ${at},
-              closed_how = ${look.outcome.how.slice(0, 200)}, closed_by_kind = 'code',
+              closed_how = ${capText(look.outcome.how, 200)}, closed_by_kind = 'code',
               closed_by_id = NULL, looked_at = ${at}, last_outcome = 'closed', last_line = ${line},
               asked_look_at = NULL, updated_at = ${at}
             WHERE org_id = ${orgId} AND watch_id = ${watch.watchId} AND state = 'open'`;
@@ -358,7 +359,7 @@ export const look = Effect.fn("KinWatches.look")(function* (
       if (watch.state !== "open")
         return yield* new KinChatError({
           reason: "invalid_state",
-          message: "Kin isn't watching this now. Watch again first.",
+          message: "Avalon Flow isn't watching this now. Watch again first.",
         });
       const asked = yield* sql`UPDATE kin_watches SET asked_look_at = ${at}, updated_at = ${at}
         WHERE org_id = ${orgId} AND watch_id = ${watchId} AND asked_look_at IS NULL
@@ -386,7 +387,7 @@ export const stop = Effect.fn("KinWatches.stop")(function* (
       if (watch.state !== "open")
         return yield* new KinChatError({
           reason: "invalid_state",
-          message: "Kin isn't watching this now.",
+          message: "Avalon Flow isn't watching this now.",
         });
       if (
         reader.viewer._tag === "people" &&

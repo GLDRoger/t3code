@@ -1,6 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off - Effect's crypto has no RSA signing for the App JWT.
-import * as NodeCrypto from "node:crypto";
-
 import type { KinGitHubAgents, KinGitHubAppAccount, KinOrgId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
@@ -17,8 +14,11 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import type { HttpMethod } from "effect/http/HttpMethod";
 
 import { ServerConfig } from "../../config.ts";
+import { shortHash } from "../shortHash.ts";
+import { signJwt } from "../signJwt.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { KinServer } from "../KinServer.ts";
@@ -48,6 +48,22 @@ import { MINUTE_MS } from "../durations.ts";
  */
 
 const API = "https://api.github.com";
+
+export const githubRequest = (
+  method: HttpMethod,
+  path: string,
+  accept = "application/vnd.github+json",
+  headers?: ApiRequest["headers"],
+) =>
+  HttpClientRequest.make(method)(`${API}/${path.replace(/^\//, "")}`).pipe(
+    HttpClientRequest.setHeaders({
+      accept,
+      "x-github-api-version": "2022-11-28",
+      "user-agent": "kin",
+      ...headers,
+    }),
+  );
+
 /**
  * How often Kin looks again at the App and where it is installed: often enough that a choice the
  * owner saves on GitHub shows in Connections within a minute, without a reload.
@@ -78,21 +94,16 @@ const withheld = (permission: string) =>
 
 export class KinGitHubAppConfig extends Context.Service<
   KinGitHubAppConfig,
-  { readonly appId: Option.Option<string>; readonly botLogin: Option.Option<string> }
+  { readonly appId: Option.Option<string> }
 >()("t3/kin/github/KinGitHubApp/KinGitHubAppConfig") {
   static readonly layer = Layer.effect(
     KinGitHubAppConfig,
     Effect.gen(function* () {
       const appId = yield* Config.option(Config.String("KIN_GITHUB_APP_ID"));
-      const botLogin = yield* Config.option(Config.String("KIN_GITHUB_BOT_LOGIN"));
       return {
         appId: appId.pipe(
           Option.map((value) => value.trim()),
           Option.filter((value) => /^[1-9][0-9]{0,11}$/.test(value)),
-        ),
-        botLogin: botLogin.pipe(
-          Option.map((value) => value.trim()),
-          Option.filter((value) => value !== ""),
         ),
       };
     }),
@@ -186,8 +197,8 @@ interface Shortfall {
 
 const shortfallProblem = ({ asked, status }: Shortfall) =>
   status === 0
-    ? "Kin couldn't reach GitHub to check its GitHub App, so agents work as you meanwhile. Kin keeps trying."
-    : `GitHub refused Kin's GitHub App when Kin asked ${asked} (status ${status}), so agents work as you meanwhile. Kin keeps trying.`;
+    ? "Avalon Flow couldn't reach GitHub to check its GitHub App, so agents work as you meanwhile. Avalon Flow keeps trying."
+    : `GitHub refused Avalon Flow's GitHub App when it asked ${asked} (status ${status}), so agents work as you meanwhile. Avalon Flow keeps trying.`;
 
 /** What Kin knows of its App now: none set up, set up but unusable (and why), or working. */
 export type AppState =
@@ -276,22 +287,6 @@ const coverage = (state: AppState) =>
         ]),
       ]);
 
-const base64Url = (value: string | Buffer) => Buffer.from(value).toString("base64url");
-
-/** RS256 App JWT; GitHub accepts at most 10 minutes and recommends backdating `iat` a minute. */
-const signAppJwt = (appId: string, privateKeyPem: string, nowSeconds: number) => {
-  const header = base64Url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
-  const payload = base64Url(
-    JSON.stringify({ iat: nowSeconds - 60, exp: nowSeconds + 540, iss: appId }),
-  );
-  const signature = NodeCrypto.sign(
-    "sha256",
-    Buffer.from(`${header}.${payload}`),
-    privateKeyPem,
-  ).toString("base64url");
-  return Redacted.make(`${header}.${payload}.${signature}`);
-};
-
 /** Never repeat a credential an agent typed into a command, whatever its shape. */
 const scrubCommand = (text: string) =>
   text
@@ -312,7 +307,7 @@ export const parseOwnerUse = (line: string) => {
   const at = Number(seconds) * 1000;
   if (!Number.isFinite(at) || at <= 0 || pid === "") return undefined;
   return {
-    useId: NodeCrypto.createHash("sha256").update(line).digest("hex").slice(0, 32),
+    useId: shortHash(line, 32),
     at,
     agent: agent.trim() === "" ? null : agent.trim().slice(0, 120),
     repo: /^[\w.-]+\/[\w.-]+$/.test(repo) ? repo : null,
@@ -373,16 +368,7 @@ export const make = Effect.gen(function* () {
     token: Redacted.Redacted<string> | undefined,
     input: ApiRequest,
   ) {
-    let outgoing = HttpClientRequest.make(input.method ?? "GET")(
-      `${API}/${input.path.replace(/^\//, "")}`,
-    ).pipe(
-      HttpClientRequest.setHeaders({
-        accept: "application/vnd.github+json",
-        "x-github-api-version": "2022-11-28",
-        "user-agent": "kin",
-        ...input.headers,
-      }),
-    );
+    let outgoing = githubRequest(input.method ?? "GET", input.path, undefined, input.headers);
     if (token !== undefined) outgoing = HttpClientRequest.bearerToken(outgoing, token);
     if (input.body !== undefined)
       outgoing = HttpClientRequest.bodyText(outgoing, toJson(input.body), "application/json");
@@ -412,9 +398,10 @@ export const make = Effect.gen(function* () {
     const secrets = Option.flatMap(stored, (value) => decodeSecrets(Redacted.value(value)));
     if (Option.isNone(secrets)) return undefined;
     const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
-    // A key node can't read fails this look, never the loop that runs it.
+    // GitHub recommends backdating iat by a minute and caps the token at ten minutes.
+    const claims = { iat: now - 60, exp: now + 540, iss: appId };
     return yield* Effect.try({
-      try: () => signAppJwt(appId, secrets.value.privateKeyPem, now),
+      try: () => Redacted.make(signJwt({ alg: "RS256", key: secrets.value.privateKeyPem }, claims)),
       catch: () => "unreadable key" as const,
     }).pipe(Effect.orElseSucceed(() => undefined));
   });
@@ -443,15 +430,13 @@ export const make = Effect.gen(function* () {
   });
 
   /** What GitHub says of the App now, or where it fell short. */
-  const describe = Effect.fn("KinGitHubApp.describe")(function* (
-    appId: string,
-    namedBot: string | undefined,
-  ) {
+  const describe = Effect.fn("KinGitHubApp.describe")(function* (appId: string) {
     const appToken = yield* jwt(appId).pipe(Effect.orElseSucceed(() => undefined));
     if (appToken === undefined)
       return {
         _tag: "broken",
-        problem: "Kin can't read its GitHub App's key on this computer, so agents work as you.",
+        problem:
+          "Avalon Flow can't read its GitHub App's key on this computer, so agents work as you.",
       } as const;
     const short = (asked: Shortfall["asked"], status: number): Shortfall => ({
       _tag: "short",
@@ -461,7 +446,8 @@ export const make = Effect.gen(function* () {
     const app = yield* request(appToken, { path: "app" });
     const about = app.status === 200 ? decodeApp(app.body) : Option.none();
     if (Option.isNone(about)) return short("about the App", app.status);
-    const botLogin = namedBot ?? `${about.value.slug}[bot]`;
+    // Not a stored name: renaming the App on GitHub renames its bot, and the old login is gone.
+    const botLogin = `${about.value.slug}[bot]`;
     const installations: Array<Installation> = [];
     let coverageUnverified = false;
     for (let page = 1; page <= MAX_PAGES; page++) {
@@ -667,10 +653,7 @@ export const make = Effect.gen(function* () {
       else {
         const last = yield* Ref.get(describedAt);
         if (last === null || now - last >= DESCRIBE_EVERY_MS || before._tag !== "ok") {
-          const described = yield* describe(
-            appId.value,
-            app.stored === null ? Option.getOrUndefined(config.botLogin) : app.stored.botLogin,
-          );
+          const described = yield* describe(appId.value);
           if (described._tag === "short") {
             const problem = shortfallProblem(described);
             if (problem !== loggedProblem)
@@ -749,17 +732,10 @@ export const make = Effect.gen(function* () {
   const readGet = Effect.fn("KinGitHubApp.read")(function* (
     token: Redacted.Redacted<string>,
     path: string,
-    accept: string,
+    accept: string | undefined,
     limit: number,
   ) {
-    const outgoing = HttpClientRequest.get(`${API}/${path.replace(/^\//, "")}`).pipe(
-      HttpClientRequest.setHeaders({
-        accept,
-        "x-github-api-version": "2022-11-28",
-        "user-agent": "kin",
-      }),
-      HttpClientRequest.bearerToken(token),
-    );
+    const outgoing = githubRequest("GET", path, accept).pipe(HttpClientRequest.bearerToken(token));
     const none: KinGitHubAppRead = { status: 0, headers: {}, bytes: new Uint8Array(), cut: false };
     return yield* client.execute(outgoing).pipe(
       Effect.flatMap((response) => {
@@ -812,13 +788,7 @@ export const make = Effect.gen(function* () {
     const token = yield* tokenFor(repo);
     if (token === undefined) return undefined;
     return {
-      get: (path, options) =>
-        readGet(
-          token,
-          path,
-          options?.accept ?? "application/vnd.github+json",
-          options?.limit ?? READ_LIMIT,
-        ),
+      get: (path, options) => readGet(token, path, options?.accept, options?.limit ?? READ_LIMIT),
     } satisfies KinGitHubAppReader;
   });
 

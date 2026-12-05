@@ -1,12 +1,10 @@
-// @effect-diagnostics nodeBuiltinImport:off -- a file's tries are keyed by a hash of its bytes.
-import { formatKinWhen } from "@t3tools/contracts";
-import * as NodeCrypto from "node:crypto";
-
+import { formatKinWhen, type KinChatError } from "@t3tools/contracts";
 import type { KinOrgId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { shortHash } from "../../shortHash.ts";
 import { textLocale } from "../companyProfile.ts";
 import { ownerZone } from "../recordRows.ts";
 
@@ -23,12 +21,13 @@ const TRIES = 5;
 const COOL_OFF_MS = 15 * 60_000;
 
 export type PasswordWay = "card" | "chat";
-const fileOf = (bytes: Uint8Array) =>
-  NodeCrypto.createHash("sha256").update(bytes).digest("hex").slice(0, 32);
 const keysFor = (
   way: PasswordWay,
   input: { readonly statementId: string; readonly chatId: string; readonly bytes: Uint8Array },
-) => [`${way}:st:${input.statementId}`, `${way}:file:${fileOf(input.bytes)}:${input.chatId}`];
+) => [
+  `${way}:st:${input.statementId}`,
+  `${way}:file:${shortHash(input.bytes, 32)}:${input.chatId}`,
+];
 
 class Spent extends Schema.TaggedError<Spent>()("Spent", { refillAt: Schema.Number }) {}
 
@@ -41,12 +40,14 @@ export const takeTry = Effect.fn("KinStatements.takePasswordTry")(function* (
   way: PasswordWay,
   input: { readonly statementId: string; readonly chatId: string; readonly bytes: Uint8Array },
   now: number,
+  admit: Effect.Effect<void, KinChatError, SqlClient.SqlClient> = Effect.void,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const keys = keysFor(way, input);
   return yield* sql
     .withTransaction(
       Effect.gen(function* () {
+        yield* admit;
         for (const key of keys) {
           yield* sql`INSERT OR IGNORE INTO kin_statement_password_budget
               (org_id, budget_key, remaining, refill_at)
@@ -105,5 +106,5 @@ export const waitLine = Effect.fn("KinStatements.passwordWaitLine")(function* (
 ) {
   const zone = yield* ownerZone(orgId);
   const at = formatKinWhen(refillAt, "time", { zone, locale: yield* textLocale(orgId) });
-  return `Too many wrong passwords for this file. Kin takes another after ${at}; the right one clears them.`;
+  return `Too many wrong passwords for this file. Avalon Flow takes another after ${at}; the right one clears them.`;
 });

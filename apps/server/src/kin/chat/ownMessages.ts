@@ -6,11 +6,11 @@ import {
   type KinAgentId,
   type KinOrgId,
 } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { oneLine } from "../text.ts";
 import { effectiveAudience } from "../lead/Audience.ts";
 import { ownerLevelSql } from "../people/KinAccess.ts";
 import * as Questions from "../questions/openQuestions.ts";
@@ -19,6 +19,7 @@ import { KinChatHub } from "./KinChatHub.ts";
 import { isContinuation, KinChatRepository, replyGroupKey } from "./KinChatRepository.ts";
 import { encodeNames, nameKeys, nameThreads } from "./messageLinks.ts";
 import { historyFloor, visibleToPeople } from "./sharing.ts";
+import { iso } from "../dayText.ts";
 
 /** Unread messages of its own an agent's turn lists, newest first; older ones are counted. */
 export const OWN_UNREAD_SHOWN = 20;
@@ -309,7 +310,7 @@ const told = Effect.fnUntraced(function* (
   const repo = yield* KinChatRepository;
   const message = yield* repo
     .getMessage({ orgId, messageId })
-    .pipe(Effect.mapError(() => refuse("Kin is unavailable.")));
+    .pipe(Effect.mapError(() => refuse("Avalon Flow is unavailable.")));
   if (Option.isNone(hub) || Option.isNone(message)) return message;
   yield* sql.afterCommit(
     hub.value.publish({ type: "message.changed", orgId, message: message.value }),
@@ -325,8 +326,6 @@ const told = Effect.fnUntraced(function* (
   }
   return message;
 });
-
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 const removeContinuations = Effect.fnUntraced(function* (
   orgId: KinOrgId,
@@ -354,7 +353,7 @@ export const withdrawOwn = Effect.fn("KinOwnMessages.withdraw")(function* (
   queue: Pick<KinEventQueue["Service"], "enqueue">,
 ) {
   const sql = yield* SqlClient.SqlClient;
-  const why = input.why.replace(/\s+/g, " ").trim();
+  const why = oneLine(input.why);
   const { lead: row, leadId, continued, payload } = yield* ownReply(input);
   if (row.status !== "posted") {
     if (row.withdrawn === why) return { messageId: input.messageId, withdrawn: true } as const;

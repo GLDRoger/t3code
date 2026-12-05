@@ -38,6 +38,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { keySentSql } from "../chat/keySent.ts";
 import { ownerLevelPeople, ownerLevelSql } from "../people/KinAccess.ts";
 import { billedParty, billingClientFromProject } from "./billTo.ts";
@@ -53,6 +54,7 @@ import { isBuiltIn } from "./registers.ts";
 import { bankKnown } from "./statements/bankKnown.ts";
 import { DAY_MS } from "../durations.ts";
 import { entryAfterReading } from "../lead/OutsideContent.ts";
+import { iso } from "../dayText.ts";
 
 /** The plain rows behind `KinRecords`: reads and the shapes they decode into. No writes here. */
 
@@ -135,6 +137,14 @@ export type RecordRow = {
   readonly paidOn?: string | null;
 };
 
+export const ownerOnly = new KinChatError({
+  reason: "not_allowed",
+  message: REFUSAL_WORDS.ownerOnlyWork,
+});
+
+export const isOwnerOnly = (error: KinChatError) =>
+  error.reason === ownerOnly.reason && error.message === ownerOnly.message;
+
 export const unavailable = new KinChatError({
   reason: "unavailable",
   message: "Work is unavailable right now. Try again.",
@@ -155,7 +165,7 @@ export const workFailure = <A, E extends { readonly _tag: string }, R>(
     ),
     Effect.mapError((error) => (isChatError(error) ? error : unavailable)),
   );
-export const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+export { iso } from "../dayText.ts";
 export const isClosed = (state: KinRecordState) => state === "done" || state === "dropped";
 export const principal = (kind: string | null, id: string | null): Principal | null =>
   id === null

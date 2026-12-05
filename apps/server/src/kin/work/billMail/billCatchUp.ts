@@ -22,7 +22,7 @@ import { dayIn } from "../money.ts";
 import { ownerZone, startOfDay } from "../recordRows.ts";
 import { BILL_SENDERS_OWNER_ONLY } from "./billSenders.ts";
 
-const MAX_MAIL = 200;
+export const CATCH_UP_MAIL_LIMIT = 200;
 const LISTING_MS = 20_000;
 const RESUME_MS = 15 * MINUTE_MS;
 const MAX_SAVED_SEARCHES = 64;
@@ -50,6 +50,52 @@ const isDay = Schema.is(KinDay);
 const encodeStrings = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 const newestFirst = (a: BillSearchMessage, b: BillSearchMessage) => b.receivedAt - a.receivedAt;
 
+export const listCatchUpPage = Effect.fn("KinBillSenders.listCatchUpPage")(function* (
+  orgId: KinOrgId,
+  connectionId: string,
+  address: string,
+  since: number,
+  pageToken: string | undefined,
+  options?: { readonly remainingMs?: number; readonly through?: number },
+) {
+  const remaining = options?.remainingMs ?? LISTING_MS;
+  if (remaining <= 0) return Option.none();
+  const connections = yield* KinConnections;
+  return yield* connections
+    .billSearch(orgId, connectionId, address, since, pageToken, options?.through)
+    .pipe(Effect.timeoutOption(remaining));
+});
+
+export const queueCatchUpBills = Effect.fn("KinBillSenders.queueCatchUpBills")(function* (
+  orgId: KinOrgId,
+  address: string,
+  batch: ReadonlyArray<BillSearchMessage>,
+  askedBy: KinPersonId | null,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const at = yield* Clock.currentTimeMillis;
+  const rows = batch.map((message) => ({
+    org_id: orgId,
+    connection_id: message.connectionId,
+    message_id: message.messageId,
+    thread_id: message.threadId,
+    address,
+    received_at: message.receivedAt,
+    state: "waiting",
+    next_at: at,
+    queued_at: at,
+    asked_by_person_id: askedBy,
+  }));
+  if (!Arr.isArrayNonEmpty(rows)) return 0;
+  const inserted = yield* sql`INSERT INTO kin_bill_mail ${sql.insert(rows)}
+    ON CONFLICT (org_id, connection_id, message_id) DO UPDATE SET state = 'waiting',
+      reason = NULL, done_at = NULL, next_at = excluded.next_at,
+      queued_at = excluded.queued_at, asked_by_person_id = excluded.asked_by_person_id
+    WHERE kin_bill_mail.state = 'skipped' AND kin_bill_mail.reason IN ${sql.in(SKIPS_LIFTED)}
+    RETURNING message_id`;
+  return inserted.length;
+});
+
 export const readSince = Effect.fn("KinBillSenders.readSince")(function* (
   orgId: KinOrgId,
   personId: KinPersonId,
@@ -68,7 +114,7 @@ export const readSince = Effect.fn("KinBillSenders.readSince")(function* (
       WHERE org_id = ${orgId} AND address = ${address} AND state = 'approved'`;
     if (approved === undefined)
       return yield* invalid(
-        `Approve ${address} first: Kin reads bills only from approved senders.`,
+        `Approve ${address} first: Avalon Flow reads bills only from approved senders.`,
       );
   });
   yield* requireReadable;
@@ -80,7 +126,8 @@ export const readSince = Effect.fn("KinBillSenders.readSince")(function* (
   const sinceMs = startOfDay(since, zone);
   const connections = yield* KinConnections;
   const mailboxes = yield* connections.billMailboxes(orgId);
-  if (mailboxes.length === 0) return yield* invalid("Kin has no company mailbox it can search.");
+  if (mailboxes.length === 0)
+    return yield* invalid("Avalon Flow has no company mailbox it can search.");
 
   const saved = continuations.get(connections) ?? new Map<string, Continuation>();
   continuations.set(connections, saved);
@@ -108,54 +155,38 @@ export const readSince = Effect.fn("KinBillSenders.readSince")(function* (
         Effect.gen(function* () {
           yield* onlyOwnerLevel(orgId, personId, BILL_SENDERS_OWNER_ONLY);
           yield* requireReadable;
-          const at = yield* Clock.currentTimeMillis;
-          const rows = batch.map((message) => ({
-            org_id: orgId,
-            connection_id: message.connectionId,
-            message_id: message.messageId,
-            thread_id: message.threadId,
-            address,
-            received_at: message.receivedAt,
-            state: "waiting",
-            next_at: at,
-            queued_at: at,
-            asked_by_person_id: personId,
-          }));
-          if (!Arr.isArrayNonEmpty(rows)) return [];
-          return yield* sql`INSERT INTO kin_bill_mail ${sql.insert(rows)}
-            ON CONFLICT (org_id, connection_id, message_id) DO UPDATE SET state = 'waiting',
-              reason = NULL, done_at = NULL, next_at = excluded.next_at,
-              queued_at = excluded.queued_at, asked_by_person_id = excluded.asked_by_person_id
-            WHERE kin_bill_mail.state = 'skipped' AND kin_bill_mail.reason IN ${sql.in(SKIPS_LIFTED)}
-            RETURNING message_id`;
+          return yield* queueCatchUpBills(orgId, address, batch, personId);
         }),
       );
-      queued += inserted.length;
+      queued += inserted;
     }
     return queued;
   });
 
   const deadline = (yield* Clock.currentTimeMillis) + LISTING_MS;
-  let queued = yield* queueThrough(cursors[0]?.through ?? -Infinity, MAX_MAIL);
+  let queued = yield* queueThrough(cursors[0]?.through ?? -Infinity, CATCH_UP_MAIL_LIMIT);
   let stopped = "";
-  while (queued < MAX_MAIL && cursors.length > 0) {
+  while (queued < CATCH_UP_MAIL_LIMIT && cursors.length > 0) {
     const cursor = cursors[0]!;
     yield* onlyOwnerLevel(orgId, personId, BILL_SENDERS_OWNER_ONLY);
     yield* requireReadable;
-    const remaining = deadline - (yield* Clock.currentTimeMillis);
-    const found =
-      remaining <= 0
-        ? Option.none()
-        : yield* connections
-            .billSearch(orgId, cursor.connectionId, address, sinceMs, cursor.pageToken)
-            .pipe(Effect.timeoutOption(remaining));
+    const found = yield* listCatchUpPage(
+      orgId,
+      cursor.connectionId,
+      address,
+      sinceMs,
+      cursor.pageToken,
+      {
+        remainingMs: deadline - (yield* Clock.currentTimeMillis),
+      },
+    );
     if (Option.isNone(found)) {
-      stopped = "Kin stopped looking after 20 seconds. Run this again to continue.";
+      stopped = "Avalon Flow stopped looking after 20 seconds. Run this again to continue.";
       break;
     }
     const page = found.value;
     if ("_tag" in page) {
-      stopped = `${cursor.service} asked Kin to wait before looking further: run this again in a few minutes.`;
+      stopped = `${cursor.service} asked Avalon Flow to wait before looking further: run this again in a few minutes.`;
       break;
     }
     if (page.messages.length > 0) {
@@ -183,10 +214,10 @@ export const readSince = Effect.fn("KinBillSenders.readSince")(function* (
       cursors.sort((a, b) => b.through - a.through);
     }
     // A later page in any inbox can still have newer messages than the tail of this page.
-    queued += yield* queueThrough(cursors[0]?.through ?? -Infinity, MAX_MAIL - queued);
+    queued += yield* queueThrough(cursors[0]?.through ?? -Infinity, CATCH_UP_MAIL_LIMIT - queued);
   }
-  if (stopped !== "") queued += yield* queueThrough(-Infinity, MAX_MAIL - queued);
-  const older = queued === MAX_MAIL && (pending.length > 0 || cursors.length > 0);
+  if (stopped !== "") queued += yield* queueThrough(-Infinity, CATCH_UP_MAIL_LIMIT - queued);
+  const older = queued === CATCH_UP_MAIL_LIMIT && (pending.length > 0 || cursors.length > 0);
   if (older || stopped !== "") {
     const expiresAt = (yield* Clock.currentTimeMillis) + RESUME_MS;
     const first = saved.keys().next();
@@ -196,9 +227,9 @@ export const readSince = Effect.fn("KinBillSenders.readSince")(function* (
   const date = formatKinWhen(sinceMs, "date", { zone, locale: KIN_TEXT_LOCALE });
   const text =
     queued === 0 && stopped === ""
-      ? `Kin found no new mail from ${address} since ${date}.`
+      ? `Avalon Flow found no new mail from ${address} since ${date}.`
       : [
-          `Kin is reading ${queued} ${queued === 1 ? "mail" : "mails"} from ${address} since ${date}.`,
+          `Avalon Flow is reading ${queued} ${queued === 1 ? "mail" : "mails"} from ${address} since ${date}.`,
           ...(older ? ["There are older mails. Run this again to read the next 200."] : []),
           ...(stopped === "" ? [] : [stopped]),
         ].join(" ");

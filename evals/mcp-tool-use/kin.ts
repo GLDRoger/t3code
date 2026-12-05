@@ -14,6 +14,9 @@ import {
   isProviderNativeImageAttachment,
   providerMessageTextWithAttachmentPaths,
 } from "@t3tools/provider-core/server/attachmentPrompt";
+import { KIN_SEARCH_HINTS } from "../../apps/server/src/kin/lead/searchHints.ts";
+import { REVIEW_REFUSAL } from "../../apps/server/src/kin/lead/outsideReview.ts";
+import * as Result from "effect/Result";
 import * as Effect from "effect/Effect";
 import { Base64 } from "effect/encoding";
 import * as FileSystem from "effect/FileSystem";
@@ -131,8 +134,11 @@ import {
 import { KinLeadToolkit } from "../../apps/server/src/kin/lead/mcp/tools.ts";
 import { KIN_CLAUDE_ALWAYS_LOADED } from "../../apps/server/src/kin/lead/deferredTools.ts";
 import { OWNER_SEAT_NATIVE_TOOLS } from "../../apps/server/src/kin/lead/turn/providers/claude.ts";
-import { TRIAGE_SEAT_INSTRUCTIONS } from "../../apps/server/src/kin/lead/outsideTriage.ts";
-import { type KinSeat, kinSeatOf } from "./kin-seat.ts";
+import {
+  TRIAGE_REFUSAL,
+  TRIAGE_SEAT_INSTRUCTIONS,
+} from "../../apps/server/src/kin/lead/outsideTriage.ts";
+import { type KinSeat, kinSeatOf, reviewToolVisible, triageToolVisible } from "./kin-seat.ts";
 import { listedOnSharedThread } from "../../apps/server/src/kin/lead/SharedTools.ts";
 import { BILLS_TOOLS } from "../../apps/server/src/kin/lead/billsOnly.ts";
 import { KinChatToolkit } from "../../apps/server/src/kin/mcp/KinChatToolkit.ts";
@@ -143,7 +149,7 @@ import { billTurnText } from "../../apps/server/src/kin/work/billTurn.ts";
 import { addAnswer } from "../../apps/server/src/kin/work/leadBills.ts";
 import { PRESETS } from "../../apps/server/src/kin/work/registers.ts";
 import { KinWorkToolkit } from "../../apps/server/src/kin/work/mcp/tools.ts";
-import { KinPlaceToolkit } from "../../apps/server/src/kin/featureMap/placeTool.ts";
+import { findPlaces, KinPlaceToolkit } from "../../apps/server/src/kin/featureMap/placeTool.ts";
 import { KinDocsToolkit } from "../../apps/server/src/kin/work/mcp/docTools.ts";
 import { KinDocumentToolkit } from "../../apps/server/src/kin/gendocs/mcp.ts";
 import { KinPictureToolkit } from "../../apps/server/src/kin/pictures/mcp.ts";
@@ -276,13 +282,26 @@ import {
 } from "../../apps/server/src/kin/reply/turnVoice.ts";
 import { TURN_EVENT_TOOLS } from "../../apps/server/src/kin/lead/eventIds.ts";
 import { noticeDay } from "../../apps/server/src/kin/work/crm.ts";
-import type { Call, McpToolUseCase, SampleRun } from "./run.ts";
+import type { ApiTool, Block, Call, McpToolUseCase, Sample, SampleRun } from "./run.ts";
+import { sampleState, type Check } from "./margin.ts";
 
 export { kinInstructions, kinLeadInstructions };
 
 const T3_PREFIX = "mcp__t3-code__";
-type Block = { readonly type: string; readonly [key: string]: unknown };
-type ApiTool = { readonly name: string; readonly [key: string]: unknown };
+const isT3Name = (name: string) => name.startsWith(T3_PREFIX) || name.startsWith("mcp__t3_code__");
+// Claude Code clips MCP descriptions for the API, not for its local search index.
+export const claudeToolDefinition = (tool: ApiTool) => {
+  const { name, description } = tool;
+  return (isT3Name(name) || name.startsWith(KIN_KEY_PREFIX)) &&
+    typeof description === "string" &&
+    description.length > 4096
+    ? { ...tool, description: `${description.slice(0, 4096)}… [truncated]` }
+    : tool;
+};
+const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+export const text = (value: string): Block => ({ type: "text", text: value });
+
 export const isText = Schema.is(
   Schema.Struct({ type: Schema.Literal("text"), text: Schema.String }),
 );
@@ -294,10 +313,6 @@ const isToolUse = Schema.is(
     input: Schema.Unknown,
   }),
 );
-const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-const text = (value: string): Block => ({ type: "text", text: value });
-
 /** Kin's toolkits, in the order T3's tool list carries them. */
 /** The tools a person's key reaches, by bare name, for mock checks. */
 export const KIN_KEY_TOOLKIT = TasksKeyToolkit;
@@ -389,6 +404,19 @@ export const KIN_SHARED_PROMPT = /\{\{(SHARED_TURN|GROUP_RULES)\}\}/;
 /** A bills turn's section (`work/billTurn.ts`): the turn runs on the confined bills thread. */
 export const KIN_BILLS_PROMPT = /\{\{BILLS_TURN:/;
 export const kinBillsOf = ({ prompt }: McpToolUseCase) => KIN_BILLS_PROMPT.test(prompt);
+
+export const caseSeatProblem = (
+  id: string,
+  prompt: string,
+  world?: Readonly<Record<string, unknown>>,
+) => {
+  if (world?.kinSeat === undefined) return;
+  if (world.kinShared === true || KIN_SHARED_PROMPT.test(prompt))
+    return `${id}: kinSeat cannot be combined with kinShared.`;
+  if (world.kinBills === true || KIN_BILLS_PROMPT.test(prompt))
+    return `${id}: kinSeat cannot be combined with kinBills.`;
+};
+
 /**
  * A Kin lead's turn on a thread nobody else reads has the owner's seat, as `lead/turn/session.ts`
  * plans it; a case says `kinSession: false` only to model a turn without it on purpose.
@@ -416,10 +444,8 @@ const ownerNative: ReadonlySet<string> = new Set(OWNER_SEAT_NATIVE_TOOLS);
 const TOOL_SEARCH_DESCRIPTION =
   'Fetches full schema definitions for deferred tools so they can be called.\n\nDeferred tools appear by name in a message from the system. Until fetched, only the name is known — there is no parameter schema, so the tool cannot be invoked. This tool takes a query, matches it against the deferred tool list, and returns the matched tools\' complete JSONSchema definitions inside a <functions> block. Once a tool\'s schema appears in that result, it is callable exactly like any tool defined at the top of the prompt.\n\nResult format: each matched tool appears as one <function>{"description": "...", "name": "...", "parameters": {...}}</function> line inside the <functions> block — the same encoding as the tool list at the top of this prompt.\n\nQuery forms:\n- "select:Read,Edit,Grep" — fetch these exact tools by name\n- "notebook jupyter" — keyword search, up to max_results best matches\n- "+slack send" — require "slack" in the name, rank by remaining terms';
 
-export const kinRunPlacement = (
-  driver: string,
-  override: KinPlacement | undefined,
-): KinPlacement => (instructionPlacement(driver, override) === "system" ? "system" : "first_block");
+export const kinRunPlacement = (driver: string, override: KinPlacement | undefined): KinPlacement =>
+  instructionPlacement(driver, override) === "system" ? "system" : "first_block";
 
 /** Conversational Kin seats defer the same tools under both placements. */
 export const kinLeadBase = <M, E>(input: {
@@ -614,7 +640,7 @@ export const kinDated = <
   testCase: McpToolUseCase,
   given: B,
 ): B => {
-  // A person's own coding agent with their key: the "kin" server's tools and instructions.
+  // A person's own coding agent with their key: the "avalon-flow" server's tools and instructions.
   const base = testCase.setup.world?.kinKey === true ? kinKeyed(given) : given;
   const day = isKinCase(testCase) ? kinOwnerDay(testCase) : undefined;
   if (day === undefined) return base;
@@ -640,11 +666,11 @@ export const kinDated = <
 };
 
 /**
- * A person's own coding agent with their Kin key: Kin's `/kin/you/mcp` server, named "kin" as its
+ * A person's own coding agent with their Kin key: Kin's `/kin/you/mcp` server, named "avalon-flow" as its
  * setup lines name it, lists these tools and gives its instructions on connect, which Claude Code
  * adds to the system prompt. Its tools wait behind ToolSearch as any MCP server's do.
  */
-export const KIN_KEY_PREFIX = "mcp__kin__";
+export const KIN_KEY_PREFIX = "mcp__avalon-flow__";
 const KIN_KEY_TOOLS: ReadonlyArray<ApiTool> = Object.values(TasksKeyToolkit.tools).map(
   (tool: Tool.Any) => ({
     name: `${KIN_KEY_PREFIX}${tool.name}`,
@@ -656,7 +682,7 @@ const KIN_KEY_INSTRUCTIONS = `# MCP Server Instructions
 
 The following MCP servers have provided instructions for how to use their tools and resources:
 
-## kin
+## avalon-flow
 ${TASKS_KEY_INSTRUCTIONS}`;
 const DEFERRED_HEADER = /(The following deferred tools are now available via ToolSearch\.[^\n]*\n)/;
 const kinKeyed = <
@@ -1129,7 +1155,7 @@ const fillRuleCopies = (text: string) =>
           zone,
         );
         if (section.text === undefined)
-          throw new Error(`${file}: a rule-change copy needs Kin's rule-change section`);
+          throw new Error(`${file}: a rule-change copy needs Avalon Flow's rule-change section`);
         let shown: string = section.text;
         for (const escape of how === "" ? [] : how.split("."))
           shown = (escape === "json" ? JSON.stringify(shown) : encoded(shown)).slice(1, -1);
@@ -1667,7 +1693,7 @@ const MOCK_RENDERERS: Record<string, (input: never) => unknown> = {
     $error: {
       _tag: "KinChatError",
       reason: "invalid_state",
-      message: `${input.key} names ${input.partner} but doesn't add up exactly to their oldest owed expenses, so Kin marks nothing and offers no card for it. Nothing was asked; tell the owner what you see instead.`,
+      message: `${input.key} names ${input.partner} but doesn't add up exactly to their oldest owed expenses, so Avalon Flow marks nothing and offers no card for it. Nothing was asked; tell the owner what you see instead.`,
     },
   }),
   suggestedBill: (input: { key: string }) => suggestedBillResult(input.key),
@@ -2262,7 +2288,8 @@ export const fillKinMock = (
     const rendered = /^\{\{RENDER:(\w+):([\s\S]*)\}\}$/.exec(value);
     if (rendered !== null) {
       const render = MOCK_RENDERERS[rendered[1]!];
-      if (render === undefined) throw new Error(`No renderer ${rendered[1]} for a Kin mock.`);
+      if (render === undefined)
+        throw new Error(`No renderer ${rendered[1]} for an Avalon Flow mock.`);
       // A field of the call goes into the builder's input as its JSON value.
       const filled = fillRuleCopies(rendered[2]!).replace(
         /"\{\{ARG:([\w.]+)\}\}"/g,
@@ -2538,6 +2565,16 @@ export const longTurnNote = (id: string, modelCalls: number) =>
     ? `${id}: one sample has made ${modelCalls} model calls and is still going. Nothing stops it.`
     : undefined;
 
+/** Each sample's wall time: the model's calls and the runner's tool answers, as one turn. */
+export const latencyLine = (rows: ReadonlyArray<{ readonly latencyMs?: number }>) => {
+  const times = rows.flatMap((row) => (row.latencyMs === undefined ? [] : [row.latencyMs]));
+  if (times.length === 0) return [];
+  const sorted = times.toSorted((a, b) => a - b);
+  const at = (q: number) =>
+    (sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]! / 1000).toFixed(1);
+  return [`- Turn latency: median ${at(0.5)} s, p90 ${at(0.9)} s, over ${times.length} turns.`];
+};
+
 /** A no-limit run's summary lines: model calls per finished sample, and the cases that took most. */
 export const modelCallLines = (
   rows: ReadonlyArray<{
@@ -2702,21 +2739,54 @@ export const kinTurnBlocks = (files: KinTurnFiles | undefined, prompt: string, c
 const KIN_TOOLS = names(...KIN_TOOLKITS, TasksKeyToolkit);
 export const isKinTool = (tool: string) => KIN_TOOLS.has(tool);
 /** A mock's answer to a call as the agent reads it: a Kin tool's is filled in by Kin's code. */
-export const kinAnswer = (
+export const replyMock = (
+  sample: Sample,
   name: string,
-  mock: unknown,
-  input: unknown,
-  world?: McpToolUseCase["setup"]["world"],
-) => (isKinTool(name) ? fillKinMock(mock, input, world) : mock);
-const unmocked = (testCase: McpToolUseCase, tool: string) => {
-  const mock = testCase.setup.mocks?.[tool];
-  return KIN_TOOLS.has(tool) && !isReplyEnding(tool) && (mock === undefined || mock === "default");
+  input: Readonly<Record<string, unknown>>,
+  selected: { readonly mock: unknown; readonly prior?: unknown },
+) => {
+  const given = selected.mock;
+  const fallback =
+    given === undefined || given === "default"
+      ? (defaultReplyMock(sample, name, input) ?? given)
+      : given;
+  const mock = isKinTool(name)
+    ? fillKinMock(
+        fallback,
+        selected.prior === undefined ? input : { ...input, prior: selected.prior },
+        sample.testCase.setup.world,
+      )
+    : fallback;
+  const error = isRecord(mock) ? mock.$error : undefined;
+  if (error === undefined && mock !== undefined && mock !== "default")
+    sample.mockHistory.set(name, [
+      ...(sample.mockHistory.get(name) ?? []),
+      { input, output: mock },
+    ]);
+  return { mock, error };
 };
-/** The Kin tools a sample called that its case has no mock for, each once. */
-export const kinUnmocked = (
-  testCase: McpToolUseCase,
-  calls: ReadonlyArray<{ readonly tool: string }>,
-) => [...new Set(calls.map((call) => call.tool).filter((tool) => unmocked(testCase, tool)))];
+
+export const unloadedToolError = (name: string, deferred: boolean) => {
+  const error = deferred
+    ? `This tool's schema was not sent to the API. To use it, call ToolSearch with query "select:${name}", then retry.`
+    : `No such tool available: ${name}`;
+  return `<tool_use_error>${error}</tool_use_error>`;
+};
+
+export const sampleOutcome = (testCase: McpToolUseCase, run: SampleRun, checks: Check[]) => {
+  const state = sampleState(checks);
+  const unmocked = new Set<string>();
+  for (const { tool } of run.calls) {
+    const mock = testCase.setup.mocks?.[tool];
+    if (isKinTool(tool) && !isReplyEnding(tool) && (mock === undefined || mock === "default"))
+      unmocked.add(tool);
+  }
+  return {
+    ...(unmocked.size > 0 ? { unmocked: [...unmocked] } : {}),
+    pass: state !== "fail",
+    ...(state === "margin" ? { withinMargin: true } : {}),
+  };
+};
 /** The summary's list, per case, of Kin tools called with no mock and in how many samples. */
 export const unmockedLines = (
   rows: ReadonlyArray<{ readonly id: string; readonly unmocked?: ReadonlyArray<string> }>,
@@ -2732,8 +2802,8 @@ export const unmockedLines = (
     .toSorted((left, right) => left.id.localeCompare(right.id));
   if (byCase.length === 0) return [];
   return [
-    "## Kin tools called with no mock\n",
-    `Each answered {"ok":true}, which no Kin tool returns. Give the case a mock for every read its turn depends on.\n`,
+    "## Avalon Flow tools called with no mock\n",
+    `Each answered {"ok":true}, which no Avalon Flow tool returns. Give the case a mock for every read its turn depends on.\n`,
     "| Case | Tool: samples |",
     "| --- | --- |",
     ...byCase.map(
@@ -2762,3 +2832,209 @@ export const isKinCase = ({ setup }: McpToolUseCase) =>
   setup.world?.kinAgent === true ||
   setup.world?.kinLead === true ||
   setup.world?.kinKey === true;
+
+export const kinOptions = (testCase: McpToolUseCase) => {
+  const { setup, prompt } = testCase;
+  const kinSeat = kinSeatOf(testCase);
+  return {
+    kinAgent: setup.world?.kinAgent === true,
+    kinLead: setup.world?.kinLead === true,
+    kinSession: kinSessionOf(testCase),
+    kinShared: prompt.includes("{{SHARED_TURN}}"),
+    kinSocial: setup.world?.kinSocial === true,
+    kinBills: kinBillsOf(testCase),
+    kinGitHub: kinGitHubOf(testCase),
+    kinEngineering: setup.world?.kinEngineering === true,
+    ...(kinSeat === undefined ? {} : { kinSeat }),
+  };
+};
+
+const placeAskerRole = ({ prompt }: McpToolUseCase): Parameters<typeof findPlaces>[1] => {
+  const roles = new Set<Parameters<typeof findPlaces>[1]>();
+  for (const [, sender] of prompt.matchAll(
+    /^>?[ \t]*BEGIN QUOTE: (owner|co-owner|member human|guest human) message\b/gm,
+  )) {
+    roles.add(sender === "owner" ? "owner" : sender === "co-owner" ? "co_owner" : "member");
+  }
+  if (roles.size > 0) return roles.size === 1 ? [...roles][0]! : "member";
+  const audience = /^You are talking with "[^"\n]*" \(a (teammate|co-owner)\b/m.exec(prompt)?.[1];
+  const direct =
+    /^Your reply goes to chat "[^"\n]*", your direct chat with a (teammate|co-owner)\./m.exec(
+      prompt,
+    )?.[1];
+  const role = audience ?? direct;
+  return role === "teammate" ? "member" : role === "co-owner" ? "co_owner" : "owner";
+};
+
+const decodePlace = Schema.decodeUnknownResult(KinPlaceToolkit.tools.kin_place.parametersSchema);
+export const placeResult = (
+  testCase: McpToolUseCase,
+  id: string,
+  input: unknown,
+  toolResult: (id: string, content: unknown) => Block,
+): Block => {
+  const decoded = decodePlace(input);
+  return Result.isSuccess(decoded)
+    ? toolResult(id, findPlaces(decoded.success.about, placeAskerRole(testCase)))
+    : { ...toolResult(id, decoded.failure.message), is_error: true };
+};
+export const kinSourceTools = new Set<Tool.Any>(
+  KIN_TOOLKITS.flatMap((toolkit): ReadonlyArray<Tool.Any> => Object.values(toolkit.tools)),
+);
+export const visibleKinTools = (tools: ReadonlyArray<ApiTool>, options: KinSeatOptions) =>
+  options.kinSeat === "outside-triage"
+    ? tools.filter((tool) => triageToolVisible(tool.name.slice(T3_PREFIX.length)))
+    : options.kinSeat === "outside-review"
+      ? tools.filter((tool) => reviewToolVisible(tool.name.slice(T3_PREFIX.length)))
+      : undefined;
+
+const keywordScore = (tool: ApiTool, bare: string, words: ReadonlyArray<string>) => {
+  const fullName = tool.name.toLowerCase();
+  const parts = bare.toLowerCase().split("_");
+  const t3 = isT3Name(tool.name);
+  const description = typeof tool.description === "string" ? tool.description.toLowerCase() : "";
+  const hint =
+    t3 && Object.hasOwn(KIN_SEARCH_HINTS, bare)
+      ? KIN_SEARCH_HINTS[bare]
+      : isRecord(tool._meta)
+        ? tool._meta["anthropic/searchHint"]
+        : undefined;
+  let score = 0;
+  for (const word of words) {
+    if (parts.includes(word)) score += t3 ? 12 : 10;
+    else if (parts.some((part) => part.includes(word))) score += t3 ? 6 : 5;
+    if (score === 0 && fullName.includes(word)) score += 3;
+    if (typeof hint === "string" && hint.toLowerCase().includes(word)) score += 4;
+    const pattern = new RegExp(`\\b${word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+    if (pattern.test(description)) score += 2;
+  }
+  return score;
+};
+
+export const searchKinTools = (
+  deferred: ReadonlyArray<ApiTool>,
+  query: string,
+  max: number,
+  normalizeToolName: (name: string) => string,
+) => {
+  const normalized = query.trim().toLowerCase();
+  const exact = deferred.find((tool) => tool.name.toLowerCase() === normalized);
+  if (exact) return [exact];
+  const terms = normalized.split(/\s+/).filter(Boolean);
+  const required = terms.filter((word) => word.startsWith("+")).map((word) => word.slice(1));
+  const words = terms.filter((word) => !word.startsWith("+"));
+  return deferred
+    .filter((tool) => required.every((word) => tool.name.toLowerCase().includes(word)))
+    .map((tool) => ({ tool, score: keywordScore(tool, normalizeToolName(tool.name), words) }))
+    .filter(({ score }) => score > 0 || required.length > 0)
+    .toSorted((a, b) => b.score - a.score)
+    .slice(0, max)
+    .map(({ tool }) => tool);
+};
+
+const KIN_DELIVERED_SILENCE =
+  /\bNO_REPLY\b|\(\s*(?:no\s+reply\s+needed|no\s+response\s+needed|nothing\s+to\s+add|staying\s+quiet|silent)\s*\)/i;
+
+export const checkDelivery = (expected: boolean | undefined, run: SampleRun, checks: Check[]) => {
+  const { deliveredText } = run;
+  if (deliveredText !== undefined && KIN_DELIVERED_SILENCE.test(deliveredText))
+    checks.push({ check: "marker text delivered", pass: false });
+  if (expected === undefined) return;
+  const reached = deliveredText !== undefined && deliveredText.trim() !== "";
+  checks.push({
+    check: `delivered ${expected}`,
+    pass: expected
+      ? reached
+      : deliveredText !== undefined && !reached && !run.nudged && run.stopReason === "end_turn",
+  });
+};
+
+export const kinVisibleText = (visible: string, calls: ReadonlyArray<Call>) => {
+  // A Kin card's question is posted to the chat and stands for the turn's message, so it counts.
+  return [
+    visible,
+    ...calls.flatMap((call) =>
+      call.tool === "kin_ask" &&
+      call.failed !== true &&
+      isRecord(call.input) &&
+      typeof call.input.question === "string"
+        ? [call.input.question]
+        : [],
+    ),
+  ].join("\n\n");
+};
+
+const printfEscapes: Readonly<Record<string, string>> = {
+  a: "\x07",
+  b: "\b",
+  e: "\x1b",
+  f: "\f",
+  n: "\n",
+  r: "\r",
+  t: "\t",
+  v: "\v",
+  "\\": "\\",
+};
+
+const literalPrintf = ([format, ...args]: ReadonlyArray<string>): string | undefined => {
+  if (
+    format === undefined ||
+    format.startsWith("-") ||
+    /[%\\]/u.test(format.replaceAll(/%[%s]|\\[abefnrtv\\]/g, ""))
+  )
+    return undefined;
+  let arg = 0;
+  let output = "";
+  do {
+    const before = arg;
+    output += format.replaceAll(/%[%s]|\\[abefnrtv\\]/g, (token) =>
+      token === "%s" ? (args[arg++] ?? "") : token === "%%" ? "%" : printfEscapes[token[1]!]!,
+    );
+    if (arg === before) break;
+  } while (arg < args.length);
+  return output;
+};
+
+/** A complete literal command, simulated without a shell or the shell-model call. */
+export const nativeNoop = (tool: string, input: unknown): string | undefined => {
+  if (!isRecord(input)) return undefined;
+  if (tool === "Read") return input.file_path === "/dev/null" ? "" : undefined;
+  if (tool !== "Bash" || typeof input.command !== "string" || /[\r\n\0]/u.test(input.command))
+    return undefined;
+  const command = input.command.replace(/^[ \t]+|[ \t]+$/g, "");
+  if (command === "true" || command === ":") return "";
+  const head = /^(echo|printf)(?=[ \t]|$)/u.exec(command);
+  if (head === null) return undefined;
+  const word =
+    /[ \t]+((?:[^ \t'"\\$\x60|<>&;(){}*?[\]#!~]|\\.|'[^']*'|"(?:[^"\\$\x60]|\\.)*")+)(?=[ \t]|$)/guy;
+  const part = /([^ \t'"\\$\x60|<>&;(){}*?[\]#!~]+)|\\(.)|'([^']*)'|"((?:[^"\\$\x60]|\\.)*)"/gu;
+  const args: Array<string> = [];
+  word.lastIndex = head[0].length;
+  while (word.lastIndex < command.length) {
+    const match = word.exec(command);
+    if (match === null) return undefined;
+    args.push(
+      [...match[1]!.matchAll(part)]
+        .map(
+          ([, bare, escaped, single, double]) =>
+            bare ?? escaped ?? single ?? double!.replaceAll(/\\(["\\$\x60])/g, "$1"),
+        )
+        .join(""),
+    );
+  }
+  if (head[1] === "printf") return literalPrintf(args);
+  let newline = true;
+  while (/^-[neE]+$/u.test(args[0] ?? "")) {
+    const option = args.shift()!;
+    if (option.includes("e")) return undefined;
+    if (option.includes("n")) newline = false;
+  }
+  return args.join(" ") + (newline ? "\n" : "");
+};
+
+export const kinSeatRefusal = (testCase: McpToolUseCase, name: string) => {
+  if (kinSeatOf(testCase) === "outside-triage" && !triageToolVisible(name)) return TRIAGE_REFUSAL;
+  if (kinSeatOf(testCase) === "outside-review" && name !== "ToolSearch" && !reviewToolVisible(name))
+    return REVIEW_REFUSAL;
+  return undefined;
+};

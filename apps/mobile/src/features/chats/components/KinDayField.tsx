@@ -11,7 +11,7 @@ import type { AppSymbolName } from "../../../components/ui/AppSymbol";
 import { AppText as Text } from "../../../components/ui/AppText";
 import { Chip } from "../../../components/ui/Chip";
 import { ListRow } from "../../../components/ui/ListRow";
-import { KinMonthGrid } from "./KinMonthGrid";
+import { KinMonthGrid, kinPhoneWeekStartsOn } from "./KinMonthGrid";
 import { useKinTextGrows } from "./kinTextGrows";
 
 const NO_NAMES = new Map<string, string>();
@@ -49,6 +49,8 @@ export function KinDayField(props: {
     [],
     { people: NO_NAMES, agents: NO_NAMES, me: null, zone },
     now,
+    undefined,
+    kinPhoneWeekStartsOn(),
   );
   const pick = (next: string | null) => {
     props.onPick(next);

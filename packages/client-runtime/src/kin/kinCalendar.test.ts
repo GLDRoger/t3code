@@ -173,7 +173,7 @@ describe("calendar events beside Work dates", () => {
       "2026-11-30",
     ]);
     // December's grid opens on Monday 30 November; the end day, 1 December, isn't covered.
-    expect(eventDays(kinDatesMonth("2026-12", [], names, now, calendarOf(trip)).weeks)).toEqual([
+    expect(eventDays(kinDatesMonth("2026-12", [], names, now, calendarOf(trip), 1).weeks)).toEqual([
       "2026-11-30",
     ]);
     const agenda = kinDatesAgenda([], names, now, calendarOf(trip));
@@ -334,7 +334,7 @@ describe("calendar events beside Work dates", () => {
       calendarSources: [{ ...outlook!, status: "signed_out" as const }],
       connectionsInSettings: false,
       mailboxes: false,
-      text: "Sign in to office@tidewater.example again in Kin on your computer, under Settings → Connections.",
+      text: "Sign in to office@tidewater.example again in Avalon Flow on your computer, under Settings → Connections.",
     },
     {
       label: "web, company without calendar access",
@@ -348,7 +348,7 @@ describe("calendar events beside Work dates", () => {
       calendarSources: [{ ...outlook!, status: "no_calendar_permission" as const }],
       connectionsInSettings: false,
       mailboxes: false,
-      text: "office@tidewater.example was connected without calendar access. Connect it again in Kin on your computer, under Settings → Connections and allow Calendar.",
+      text: "office@tidewater.example was connected without calendar access. Connect it again in Avalon Flow on your computer, under Settings → Connections and allow Calendar.",
     },
     {
       label: "phone, own signed out stays under Your mailboxes",

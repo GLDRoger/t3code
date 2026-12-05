@@ -1,3 +1,5 @@
+import { REFUSAL_WORDS } from "../refusalWords.ts";
+
 export const CHAT_MODEL_IMAGE_BYTES = 1024 * 1024;
 export const BILL_MODEL_IMAGE_BYTES = 4 * 1024 * 1024;
 
@@ -33,12 +35,12 @@ export type BillPage = (
 export type BillPageInput = BillPage & { readonly bytes: Uint8Array };
 
 const problems = {
-  box: "Kin couldn't cut this page",
-  damaged: "Kin couldn't cut this page",
-  heic: "Kin can't read this kind of photo: add it as a JPEG or PNG.",
+  box: REFUSAL_WORDS.billPageUncut,
+  damaged: REFUSAL_WORDS.billPageUncut,
+  heic: REFUSAL_WORDS.unsupportedPhoto,
   photo_pixels: "This photo is too large to cut: take it under 50 megapixels.",
   pdf_pages: "Too many pages to read as bills: split the PDF.",
-  time: "Kin couldn't cut this page",
+  time: REFUSAL_WORDS.billPageUncut,
 } as const;
 
 export const refuseBillPage = (reason: keyof typeof problems) =>

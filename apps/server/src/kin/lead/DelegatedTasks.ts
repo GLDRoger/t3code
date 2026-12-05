@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import { type OrchestrationV2Subagent, ThreadId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -6,11 +7,12 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
+import { reconnect } from "../followDomainEvents.ts";
 import { ServerEnvironment } from "../../environment/ServerEnvironment.ts";
 import { OrchestratorV2 } from "../../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../../serverActivation.ts";
-import * as Chat from "../chat/KinChatService.ts";
+import * as Chat from "../chat/KinChatServiceKey.ts";
 import { KinBudget } from "./KinBudget.ts";
 import { modelNotOffered } from "./leadModels.ts";
 import { KinRefusedModels } from "./refusedModels.ts";
@@ -24,9 +26,10 @@ const ENDED: ReadonlySet<OrchestrationV2Subagent["status"]> = new Set([
 ]);
 
 const titleOf = (task: OrchestrationV2Subagent) =>
-  (task.title ?? task.prompt.split("\n").find((line) => line.trim() !== "") ?? "Task")
-    .trim()
-    .slice(0, 120);
+  capText(
+    (task.title ?? task.prompt.split("\n").find((line) => line.trim() !== "") ?? "Task").trim(),
+    120,
+  );
 
 /**
  * A task an agent hands to T3 (`delegate_task`) gets a card in the chat its reply lands in
@@ -124,6 +127,7 @@ export const layer = Layer.effectDiscard(
           ? tasks.observe(event.payload).pipe(Effect.ignoreCause({ log: true }))
           : Effect.void,
       ),
+      reconnect("delegated task"),
       forkParked,
     );
   }),

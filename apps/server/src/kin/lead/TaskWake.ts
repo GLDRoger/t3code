@@ -13,6 +13,7 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
+import { reconnect } from "../followDomainEvents.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../../serverActivation.ts";
 import { SHARED_THREAD_PREFIX } from "./Audience.ts";
@@ -174,6 +175,7 @@ export const layer = Layer.effectDiscard(
           ? wake.enqueue(event.payload).pipe(Effect.ignoreCause({ log: true }))
           : Effect.void,
       ),
+      reconnect("task notice"),
     );
     yield* Effect.all([watch, wake.scan.pipe(Effect.ignoreCause({ log: true }))], {
       concurrency: "unbounded",

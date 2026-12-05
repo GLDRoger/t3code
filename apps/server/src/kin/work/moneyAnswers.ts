@@ -6,7 +6,6 @@ import {
   type KinOrgId,
   KinPersonId,
 } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -45,7 +44,7 @@ import { fieldText, parseFields } from "./lists.ts";
 import type { ListDef } from "./registers.ts";
 import { reviewOf } from "./statements/statementReview.ts";
 import type { Statement } from "./statements/statementTable.ts";
-import { DAY_MS } from "../durations.ts";
+import { addDays, daysBetween } from "../dayText.ts";
 
 /**
  * The owner's money questions, answered by code from what Kin stores: cash from the statements
@@ -58,11 +57,6 @@ const STALE_DAYS = 7;
 const HORIZONS = [30, 60, 90] as const;
 const ITEMS_SHOWN = 50;
 const REPEATS_PER_ENTRY = 400;
-
-const shift = (day: string, days: number) =>
-  DateTime.formatIsoDate(DateTime.makeUnsafe(Date.parse(`${day}T00:00:00Z`) + days * DAY_MS));
-const daysBetween = (from: string, to: string) =>
-  Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / DAY_MS);
 
 const shown = (totals: ReadonlyArray<KinMoney>) =>
   totals.length === 0 ? "none" : totals.map(formatMoney).join(" + ");
@@ -517,7 +511,7 @@ export const cashAnswer = (cash: CashPosition) => {
   if (!cash.known && cash.alertAccounts.length === 0)
     return {
       known: false as const,
-      note: "Kin has no balance of record: no bank statement the owner confirmed gives one, so the cash balance is unknown. The owner can send one in this chat and confirm it on its card.",
+      note: "Avalon Flow has no balance of record: no bank statement the owner confirmed gives one, so the cash balance is unknown. The owner can send one in this chat and confirm it on its card.",
       ...notOfRecord,
       ...fromAlerts,
     };
@@ -568,10 +562,10 @@ export const cashAnswer = (cash: CashPosition) => {
             ? { totalOfTheseAccounts: formatMinor(figures.balance.minor, currency) }
             : named?.withheld !== undefined
               ? {
-                  totalWithheld: `Kin can't tell whether the bank alert of ${named.unsure.join(" or ")} is of an account a statement already gives, so ${currency} has no total. A statement with that account's last four digits would tell.`,
+                  totalWithheld: `Avalon Flow can't tell whether the bank alert of ${named.unsure.join(" or ")} is of an account a statement already gives, so ${currency} has no total. A statement with that account's last four digits would tell.`,
                 }
               : {
-                  totalWithheld: `Kin can't tell apart balances that may be one account's, so ${currency} has no total. A statement that opens on another's closing balance links them.`,
+                  totalWithheld: `Avalon Flow can't tell apart balances that may be one account's, so ${currency} has no total. A statement that opens on another's closing balance links them.`,
                 }),
           ...(legacy === undefined
             ? {
@@ -600,7 +594,7 @@ export const cashAnswer = (cash: CashPosition) => {
         };
       }),
     basis:
-      "closingBalance is the bank's own figure on that day, from a statement the owner confirmed; a bankAlert after it is that account's balance instead, and totalOfTheseAccounts adds each account's newest, with accounts known only from alerts. A read not confirmed, undone, or whose totals don't check out is never a balance. Kin's payments and expenses carry no account, so recordedSince is per currency, after the oldest of those balances' days, and estimate, given only when that balance is a statement's over a week old with no alert since, adds them up under the assumption it states. These are the accounts Kin has statements or alerts for, not necessarily all the company's.",
+      "closingBalance is the bank's own figure on that day, from a statement the owner confirmed; a bankAlert after it is that account's balance instead, and totalOfTheseAccounts adds each account's newest, with accounts known only from alerts. A read not confirmed, undone, or whose totals don't check out is never a balance. Avalon Flow's payments and expenses carry no account, so recordedSince is per currency, after the oldest of those balances' days, and estimate, given only when that balance is a statement's over a week old with no alert since, adds them up under the assumption it states. These are the accounts Avalon Flow has statements or alerts for, not necessarily all the company's.",
   };
 };
 
@@ -643,7 +637,7 @@ export const bankFiguresShown = (
           asOf: null,
           basis: "bank" as const,
           source: "bank",
-          line: `No total: Kin can't tell whether ${figures.unsure.join(" or ")} is an account a statement already has`,
+          line: `No total: Avalon Flow can't tell whether ${figures.unsure.join(" or ")} is an account a statement already has`,
           parts: figures.withheld.map((one) => ({ label: one.label, values: values(one.minor) })),
           ...list,
           tone: "look" as const,
@@ -675,11 +669,11 @@ export const bankFiguresShown = (
         : [
             {
               name: "cash.moved_since",
-              label: `Recorded in Kin since ${since}`,
+              label: `Recorded in Avalon Flow since ${since}`,
               values: values(moved.received - moved.spent),
               asOf: iso(cash.asOf),
               basis: "recorded" as const,
-              source: "recorded in Kin",
+              source: "recorded in Avalon Flow",
               parts: movedParts,
               behind: entriesBehind(moved.entries),
             },
@@ -693,7 +687,7 @@ export const bankFiguresShown = (
               values: values(estimate),
               asOf: iso(cash.asOf),
               basis: "estimate" as const,
-              line: `The bank balance plus what Kin recorded since ${since}`,
+              line: `The bank balance plus what Avalon Flow recorded since ${since}`,
               parts: [{ label, values: values(balance.minor) }, ...movedParts],
               tone: "look" as const,
             },
@@ -740,7 +734,7 @@ export const partnerFiguresShown = (
           values,
           asOf: iso(asOf),
           basis: "recorded" as const,
-          source: "recorded in Kin",
+          source: "recorded in Avalon Flow",
           line,
           behind: entriesBehind(
             entries.map((one) => ({
@@ -948,7 +942,7 @@ export const outlook = Effect.fn("KinMoneyAnswers.outlook")(function* (
   const home = yield* homeCurrency(orgId);
   const today = dayIn(now, zone);
   const horizons = days === undefined ? [...HORIZONS] : [days];
-  const ends = horizons.map((one) => ({ days: one, end: endOfDay(shift(today, one), zone) }));
+  const ends = horizons.map((one) => ({ days: one, end: endOfDay(addDays(today, one), zone) }));
   const last = Math.max(...ends.map((one) => one.end));
   const bank = (yield* findBankList(orgId))?.id ?? "bank_transactions";
   const notOutgoing = ["invoices", "quotes", "receipts", "clients", "contacts", "projects", bank];
@@ -1324,7 +1318,7 @@ export const outlookAnswer = (view: Outlook) => ({
   ...(view.incomplete.length === 0
     ? {}
     : {
-        incomplete: `Expected out is short: ${view.incomplete.join(", ")} repeat${view.incomplete.length === 1 ? "s" : ""} more often than Kin projects ahead (${REPEATS_PER_ENTRY} dates each), so later dates aren't counted.`,
+        incomplete: `Expected out is short: ${view.incomplete.join(", ")} repeat${view.incomplete.length === 1 ? "s" : ""} more often than Avalon Flow projects ahead (${REPEATS_PER_ENTRY} dates each), so later dates aren't counted.`,
       }),
   ...(view.datesWithoutAmount.length === 0
     ? {}
@@ -1357,10 +1351,10 @@ export const outlookAnswer = (view: Outlook) => ({
           why:
             one.balance === null
               ? one.withheld
-                ? "Kin can't tell this currency's accounts apart, so it has no total cash to divide."
+                ? "Avalon Flow can't tell this currency's accounts apart, so it has no total cash to divide."
                 : "No confirmed bank statement gives a balance in this currency."
               : !one.enoughHistory
-                ? `Kin's records in ${one.currency} start ${one.historySince ?? "nowhere"}: not three complete months from ${one.months[0]!.month}-01 yet.`
+                ? `Avalon Flow's records in ${one.currency} start ${one.historySince ?? "nowhere"}: not three complete months from ${one.months[0]!.month}-01 yet.`
                 : "These months brought in at least what went out, so cash isn't running down.",
         }
       : {
@@ -1368,5 +1362,5 @@ export const outlookAnswer = (view: Outlook) => ({
         }),
   })),
   basis:
-    "Expected in is issued invoices' unpaid balances by due date; overdue ones are listed, never counted. Expected out is open amounts we owe by due date, past-due ones counted, what partners are owed back for expenses they paid, and the next dates of entries set to repeat. Paid personally, not yet said: imported expenses an address paid that nobody has said are owed, counted as the company's own until an owner says. Runway is cash divided by the average monthly net of the last three complete months, from payments and paid expenses recorded in Kin; a partner's expense counts on the day it was paid back, never before; TDS is never cash.",
+    "Expected in is issued invoices' unpaid balances by due date; overdue ones are listed, never counted. Expected out is open amounts we owe by due date, past-due ones counted, what partners are owed back for expenses they paid, and the next dates of entries set to repeat. Paid personally, not yet said: imported expenses an address paid that nobody has said are owed, counted as the company's own until an owner says. Runway is cash divided by the average monthly net of the last three complete months, from payments and paid expenses recorded in Avalon Flow; a partner's expense counts on the day it was paid back, never before; TDS is never cash.",
 });

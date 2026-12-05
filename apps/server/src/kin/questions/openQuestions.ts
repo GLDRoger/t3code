@@ -1,3 +1,4 @@
+import { sha256Hex } from "../shortHash.ts";
 import {
   formatKinWhen,
   KIN_DOC_CARD,
@@ -23,10 +24,10 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
-import type { KinChatService } from "../chat/KinChatService.ts";
+import { WEEK_MS as DISMISSAL_WINDOW_MS } from "../durations.ts";
+import { cutLine, quoteLine } from "../text.ts";
+import type { KinChatService } from "../chat/KinChatServiceKey.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
 import { effectiveAudience, turnAsker, turnChat } from "../lead/Audience.ts";
 import { isOrgPaused } from "../lead/orgState.ts";
@@ -137,12 +138,8 @@ const OptionsJson = Schema.fromJsonString(
 const decodeOptions = Schema.decodeUnknownOption(OptionsJson);
 const encodeOptions = Schema.encodeEffect(OptionsJson);
 const decodeEvent = Schema.decodeUnknownEffect(KinEvent);
-const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
+const hash = sha256Hex;
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
-const oneLine = (text: string, max: number) => {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
-};
 const refuse = (message: string) => new KinChatError({ reason: "invalid_state", message });
 
 const COLUMNS = `q.question_id AS "questionId", q.agent_id AS "agentId",
@@ -295,7 +292,7 @@ export const planAsk = Effect.fn("KinQuestions.planAsk")(function* (input: {
     wanted === "none" ? null : input.labels.find((one) => one.trim().toLowerCase() === wanted);
   if (label === undefined)
     return yield* refuse(
-      `default is the label of a done or drop action Kin may run if they haven't answered (one of ${input.labels
+      `default is the label of a done or drop action Avalon Flow may run if they haven't answered (one of ${input.labels
         .map((one) => `“${one}”`)
         .join(", ")}), or "none" to wait for their answer.`,
     );
@@ -359,7 +356,7 @@ export const planAsk = Effect.fn("KinQuestions.planAsk")(function* (input: {
     agentId: input.agentId,
     personId,
     chatId: input.chatId,
-    question: oneLine(input.question, 240),
+    question: cutLine(input.question, 240),
     defaultLabel: label,
     safe,
     untaken,
@@ -390,8 +387,8 @@ const UNTAKEN_WHY: Record<Exclude<Untaken, "none">, string> = {
 /** What Kin won't do with the default, and the rule that says so; only a repeating task's says what comes next. */
 const untakenNote = (label: string | null, why: Untaken) =>
   why === "none" || label === null
-    ? "Kin won't take any answer on its own: no default was set."
-    : `Kin won't take “${label}” on its own: ${UNTAKEN_WHY[why]}.`;
+    ? "Avalon Flow won't take any answer on its own: no default was set."
+    : `Avalon Flow won't take “${label}” on its own: ${UNTAKEN_WHY[why]}.`;
 
 /** Stores a planned question with the card that asks it; a retry stores nothing more. */
 export const recordAsk = Effect.fn("KinQuestions.recordAsk")(function* (
@@ -442,7 +439,7 @@ export const recordTextQuestion = Effect.fn("KinQuestions.recordText")(function*
   yield* sql`INSERT INTO kin_questions (question_id, org_id, agent_id, person_id, chat_id, kind,
       question, default_label, safe, asked_at, due_at, act_at, state, message_id)
     VALUES (${questionId}, ${input.orgId}, ${input.agentId}, ${personId}, ${input.chatId}, 'text',
-      ${oneLine(input.question, 240)}, NULL, 0, ${input.now}, ${dueAt}, ${dueAt}, 'open',
+      ${cutLine(input.question, 240)}, NULL, 0, ${input.now}, ${dueAt}, ${dueAt}, 'open',
       ${input.messageId ?? null})
     ON CONFLICT (question_id) DO NOTHING`;
   return questionId;
@@ -879,7 +876,7 @@ const sendBack = Effect.fn("KinQuestions.sendBack")(function* (
       chatId: forChatId,
       messageId: KinMessageId.make(`kin-asked-back:${row.questionId}`),
       audience: "chat",
-      body: oneLine(body, 600),
+      body: cutLine(body, 600),
     })
     .pipe(
       Effect.catch((cause) =>
@@ -973,7 +970,7 @@ const wakeAsker = Effect.fn("KinQuestions.wakeAsker")(function* (
 });
 const notSentBack = new KinChatError({
   reason: "conflict",
-  message: "Kin couldn't send that answer back just now, so nothing changed. Try again.",
+  message: "Avalon Flow couldn't send that answer back just now, so nothing changed. Try again.",
 });
 
 /** The person wrote in a chat where an agent's text question waits: that is its answer. */
@@ -1064,8 +1061,6 @@ export const wokenByTheirWords = Effect.fn("KinQuestions.wokenByTheirWords")(fun
     LIMIT 1`;
   return woke.length > 0;
 });
-
-const DISMISSAL_WINDOW_MS = 7 * 86_400_000;
 
 const dismissedRepeat = Effect.fn("KinQuestions.dismissedRepeat")(function* (
   input: {
@@ -1163,7 +1158,7 @@ const offerUndo = Effect.fn("KinQuestions.offerUndo")(function* (
       hostPosted: true,
     },
     {
-      question: oneLine(
+      question: cutLine(
         `I took ${answer === null ? "your answer" : `“${answer}”`} from what you wrote, on “${row.question}”.`,
         240,
       ),
@@ -1247,7 +1242,7 @@ export const closeQuestion = Effect.fn("KinQuestions.close")(function* (
       return yield* refuse(notTheirWords(who));
     // The answer is the person's own message, never the asker's words for it, except a redraft's
     // Changes first, which is her tap's status, stored as the tap's.
-    answer = input.redraft === true ? CHANGES_FIRST : oneLine(theirs.body, 200);
+    answer = input.redraft === true ? CHANGES_FIRST : cutLine(theirs.body, 200);
   }
   const neverPosted =
     input.outcome === "withdrawn" &&
@@ -1418,7 +1413,7 @@ export const runAnswered = Effect.fn("KinQuestions.runAnswered")(function* (
   yield* tellAnswerUndone(orgId, row, plan.closedAt, tap.now);
   return {
     title: "Undone",
-    text: oneLine(
+    text: cutLine(
       `“${row.question}” is open again, and ${row.agentName} waits for your answer. What was already done from the first answer stands.`,
       600,
     ),
@@ -1461,7 +1456,7 @@ const withdraw = Effect.fn("KinQuestions.withdraw")(function* (
           chatId: row.forChatId,
           messageId: KinMessageId.make(`kin-asked-closed:${row.questionId}:${closedAt}`),
           audience: "chat",
-          body: oneLine(
+          body: cutLine(
             `“${row.question}” was closed before ${yield* personName(orgId, row.personId)} answered.`,
             600,
           ),
@@ -2022,7 +2017,7 @@ const raise = Effect.fn("KinQuestions.raise")(function* (
           row.agentName,
         );
   const asked = {
-    question: oneLine(`${STILL_OPEN}${row.question}`, 240),
+    question: cutLine(`${STILL_OPEN}${row.question}`, 240),
     // A sent-up draft is raised from its stored payload, Approve still its one of kind yes.
     detail:
       row.draft !== null
@@ -2094,8 +2089,8 @@ const raise = Effect.fn("KinQuestions.raise")(function* (
         chatId: row.forChatId,
         messageId: KinMessageId.make(`kin-asked-again:${row.questionId}`),
         audience: "chat",
-        body: oneLine(
-          `${who} hasn't answered “${row.question}” by its day; Kin asked ${who} once more.`,
+        body: cutLine(
+          `${who} hasn't answered “${row.question}” by its day; Avalon Flow asked ${who} once more.`,
           600,
         ),
       })
@@ -2118,8 +2113,6 @@ const lapsedEventId = (orgId: string, questionId: string) =>
 /** "Mon 16 Nov", on `zone`'s clock. */
 const dayOf = (at: number, zone: string) =>
   formatKinWhen(at, "day", { zone, locale: KIN_TEXT_LOCALE }).replace(/,/g, "");
-const shortQuote = (text: string) => `“${oneLine(text, 80)}”`;
-
 /** What a lapsed question's card says to a client that doesn't read `lapsed`. */
 const lapsedCardText = (who: string, day: string) => `Lapsed on ${day}: ${who} didn't answer.`;
 
@@ -2134,9 +2127,9 @@ const lapsedNotice = (input: {
   readonly unsigned: boolean;
 }) => {
   const what =
-    input.question === null ? "a question asked for this chat" : shortQuote(input.question);
+    input.question === null ? "a question asked for this chat" : quoteLine(input.question);
   return input.unsigned
-    ? `${input.who} isn't signed in to Kin, so ${what}, asked on ${input.asked}, lapsed without an answer.`
+    ? `${input.who} isn't signed in to Avalon Flow, so ${what}, asked on ${input.asked}, lapsed without an answer.`
     : `${input.who} didn't answer ${what}, asked on ${input.asked}. It has lapsed.`;
 };
 
@@ -2173,7 +2166,7 @@ const lapseAsked = Effect.fn("KinQuestions.lapseAsked")(function* (
     yield* deps.chat.closeReplaced({
       orgId,
       widgetId: KinWidgetId.make(widgetId),
-      question: oneLine(row.question, 240),
+      question: cutLine(row.question, 240),
       outcome: {
         title: "Lapsed",
         text: lapsedCardText(who, dayOf(now, clock.zone)),
@@ -2220,7 +2213,7 @@ const lapseAsked = Effect.fn("KinQuestions.lapseAsked")(function* (
 });
 const notLapsedNow = new KinChatError({
   reason: "conflict",
-  message: "Kin couldn't tell the asker that question lapsed just now.",
+  message: "Avalon Flow couldn't tell the asker that question lapsed just now.",
 });
 
 const personName = Effect.fn("KinQuestions.personName")(function* (
@@ -2245,7 +2238,7 @@ export const dueTurnText = Effect.fn("KinQuestions.dueTurnText")(function* (
   const clock = yield* personClock(orgId, row.personId);
   const who = yield* personName(orgId, row.personId);
   return {
-    text: `Your question to ${who}, asked ${dayWord(row.askedAt, now, clock.zone)}, got no answer by its day, and its card now says you went with your default. Do “${row.defaultLabel}” now with your tools, inside the company only: anything that would send, post or move money stays on its Confirm card. Kin tells ${who} it went with “${row.defaultLabel}”, so don't say that again. Don't ask it again.`,
+    text: `Your question to ${who}, asked ${dayWord(row.askedAt, now, clock.zone)}, got no answer by its day, and its card now says you went with your default. Do “${row.defaultLabel}” now with your tools, inside the company only: anything that would send, post or move money stays on its Confirm card. Avalon Flow tells ${who} it went with “${row.defaultLabel}”, so don't say that again. Don't ask it again.`,
     data: {
       question: row.question,
       options: row.options.map((option) => option.label),
@@ -2277,7 +2270,7 @@ export const undoneTurnText = Effect.fn("KinQuestions.undoneTurnText")(function*
     return `Your question to ${who}, “${row.question}”: ${who} undid the answer you took from their words. ${now}`;
   }
   if (row.state !== "default_taken" || row.defaultLabel === null) return undefined;
-  return `Your question to ${yield* personName(orgId, row.personId)}, “${row.question}”, got no answer, so Kin took your default “${row.defaultLabel}”. It has now been undone: what it changed is back as it was. Don't do it again or ask the same again; ask anew only if it still needs deciding.`;
+  return `Your question to ${yield* personName(orgId, row.personId)}, “${row.question}”, got no answer, so Avalon Flow took your default “${row.defaultLabel}”. It has now been undone: what it changed is back as it was. Don't do it again or ask the same again; ask anew only if it still needs deciding.`;
 });
 
 /**
@@ -2321,7 +2314,7 @@ export const answeredTurnText = Effect.fn("KinQuestions.answeredTurnText")(funct
   const asker = yield* personOfChat(orgId, row.forChatId);
   const forWhom = asker === undefined ? "this chat" : yield* personName(orgId, asker);
   return {
-    text: `${who} answered your question for ${forWhom}, “${row.question}”, in their chat with you, and what they said stays there. Kin already told ${forWhom}, so don't repeat it. Change nothing on it, and don't ask ${who} again.`,
+    text: `${who} answered your question for ${forWhom}, “${row.question}”, in their chat with you, and what they said stays there. Avalon Flow already told ${forWhom}, so don't repeat it. Change nothing on it, and don't ask ${who} again.`,
     data: {
       question: row.question,
       ...(row.about.length === 0 ? {} : { about: row.about }),
@@ -2346,7 +2339,7 @@ export const lapsedTurnText = Effect.fn("KinQuestions.lapsedTurnText")(function*
   const zone = (yield* personClock(orgId, asker ?? row.personId)).zone;
   const unsigned = row.raisedAt === null;
   return {
-    text: `Your question for ${forWhom}, “${row.question}”, asked of ${who} on ${dayOf(row.askedAt, zone)}, lapsed: nobody answered${unsigned ? `, and ${who} isn't signed in to Kin, so asking again in Kin won't reach them` : ""}. Kin told ${forWhom} in one line, so don't repeat that, and don't ask ${who} again on a card. In one or two sentences, tell ${forWhom} what you'll do without the answer, or that you'll ask someone else or take it to the owner, and then do it.`,
+    text: `Your question for ${forWhom}, “${row.question}”, asked of ${who} on ${dayOf(row.askedAt, zone)}, lapsed: nobody answered${unsigned ? `, and ${who} isn't signed in to Avalon Flow, so asking there again won't reach them` : ""}. Avalon Flow told ${forWhom} in one line, so don't repeat that, and don't ask ${who} again on a card. In one or two sentences, tell ${forWhom} what you'll do without the answer, or that you'll ask someone else or take it to the owner, and then do it.`,
     data: {
       question: row.question,
       asked: who,
@@ -2407,7 +2400,7 @@ export const openQuestionsSection = Effect.fn("KinQuestions.section")(function* 
       ...(forWhom.size === 0
         ? []
         : [
-            "One marked “for” someone was asked for their chat: Kin tells that chat only that it was answered, and only that chat withdraws it.",
+            "One marked “for” someone was asked for their chat: Avalon Flow tells that chat only that it was answered, and only that chat withdraws it.",
           ]),
       ...lines,
     ].join("\n"),
@@ -2436,7 +2429,7 @@ export const askedForSection = Effect.fn("KinQuestions.askedForSection")(functio
     lines.push(
       `- ${row.questionId}, to ${yield* personName(input.orgId, row.personId)}, ${dayWord(row.askedAt, input.now, zone).replace(/^on /, "")}: “${row.question}”; ${
         row.widgetId === null
-          ? "held for their quiet hours or away days: Kin posts it when they're free"
+          ? "held for their quiet hours or away days: Avalon Flow posts it when they're free"
           : "waiting on their answer in their chat with you"
       }`,
     );
@@ -2464,7 +2457,7 @@ export const redraftsSection = Effect.fn("KinQuestions.redraftsSection")(functio
     body: waiting
       .map(({ draft }) => {
         const party = draft.for === null ? "" : ` for ${draft.for.title} (${draft.for.key})`;
-        return `- ${draft.names.asker}'s ${DRAFT_WORDS[draft.kind]}${party}: its new draft goes up with kin_ask and draft, or doc_create with draft; Kin puts it back on ${draft.names.owner}'s Approve card and tells ${draft.names.asker} itself, so nothing needs relaying to ${draft.names.asker}.`;
+        return `- ${draft.names.asker}'s ${DRAFT_WORDS[draft.kind]}${party}: its new draft goes up with kin_ask and draft, or doc_create with draft; Avalon Flow puts it back on ${draft.names.owner}'s Approve card and tells ${draft.names.asker} itself, so nothing needs relaying to ${draft.names.asker}.`;
       })
       .join("\n"),
   };

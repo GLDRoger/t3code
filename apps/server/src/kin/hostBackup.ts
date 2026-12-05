@@ -19,9 +19,10 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { dreamRetryPending } from "./dreaming/retryWindow.ts";
 import { ownerPrivateChat } from "./chat/ownerPrivateChat.ts";
 import * as Repository from "./chat/KinChatRepository.ts";
-import * as Chat from "./chat/KinChatService.ts";
+import * as Chat from "./chat/KinChatServiceKey.ts";
 import { CHIEF_OF_STAFF_DOMAIN, liveLead } from "./lead/orgLeads.ts";
 import { DAY_MS, HOUR_MS } from "./durations.ts";
 import { accessSql } from "./people/KinAccess.ts";
@@ -84,7 +85,7 @@ const tellOwners = Effect.fn("KinHostBackup.tellOwners")(function* (
 });
 
 const NO_LEAD_NOTICE =
-  "No agent is running\n\nNobody is watching for you right now: Kin is stopped or every agent is paused or retired. Resume one, or add one, in Settings, Agents.";
+  "No agent is running\n\nNobody is watching for you right now: Avalon Flow is stopped or every agent is paused or retired. Resume one, or add one, in Settings, Agents.";
 
 const epochOf = (iso: string) => DateTime.toEpochMillis(DateTime.makeUnsafe(iso));
 
@@ -140,7 +141,7 @@ export const episodeNotice = Effect.fn("KinHostBackup.episodeNotice")(function* 
         readonly silentDuringQuietHours?: true;
       }
     | undefined,
-  options?: { readonly rememberUntilRecovery: true },
+  options?: { readonly rememberUntilRecovery?: true; readonly informational?: true },
 ) {
   const sql = yield* SqlClient.SqlClient;
   const chat = yield* Chat.KinChatService;
@@ -208,7 +209,7 @@ export const episodeNotice = Effect.fn("KinHostBackup.episodeNotice")(function* 
           orgId,
           chatId,
           kind: "router",
-          title: "Kin notices",
+          title: "Avalon Flow notices",
           teamId: null,
           directKey: null,
           lastMessageAt: null,
@@ -233,7 +234,7 @@ export const episodeNotice = Effect.fn("KinHostBackup.episodeNotice")(function* 
         body: episode.body,
         ...(episode.silentDuringQuietHours === true && quiet ? { silent: true } : {}),
         audience: "owner",
-        waitingFor: owner.personId,
+        ...(options?.informational ? {} : { waitingFor: owner.personId }),
       });
       if (options?.rememberUntilRecovery) yield* remember(owner.personId, messageId);
     }),
@@ -272,6 +273,11 @@ export const checkDreamNotice = Effect.fn("KinHostBackup.checkDreamNotice")(func
     WHERE org_id = ${orgId} AND status IN ('failed', 'succeeded')
     ORDER BY owner_date DESC LIMIT ${DREAM_NIGHTS_NOTICE}`;
   const latest = runs[0];
+  if (
+    latest !== undefined &&
+    (yield* dreamRetryPending(orgId, latest, yield* Clock.currentTimeMillis))
+  )
+    return;
   const writeFailure =
     latest?.status === "failed" ? savedMemoryWriteFailure(latest.failure ?? "") : undefined;
   const failing =
@@ -308,7 +314,7 @@ export const checkDreamNotice = Effect.fn("KinHostBackup.checkDreamNotice")(func
           id: first.ownerDate,
           outsideQuietHours: true,
           scope: "nightly-streak",
-          body: `Kin's nightly memory update has failed three nights in a row\n\nEach night Kin reads the day and writes down what is worth remembering. That has not finished for three nights, so nothing new was remembered from them. Nothing Kin already remembered was lost, and tonight it will read those days again.${reason === "" ? "" : `\n\nFor whoever looks after Kin, the last night stopped on: ${reason}${/[.!?]$/.test(reason) ? "" : "."}`}`,
+          body: `Avalon Flow's nightly memory update has failed three nights in a row\n\nEach night it reads the day and writes down what is worth remembering. That has not finished for three nights, so nothing new was remembered from them. Nothing it already remembered was lost, and tonight it will read those days again.${reason === "" ? "" : `\n\nFor whoever looks after it, the last night stopped on: ${reason}${/[.!?]$/.test(reason) ? "" : "."}`}`,
         }
       : undefined,
     { rememberUntilRecovery: true },
@@ -333,7 +339,7 @@ export const checkLeadNoticeNow = Effect.fn("KinHostBackup.checkLeadNoticeNow")(
 });
 
 export const LOW_ON_SPACE =
-  "Kin's computer is running low on space, and agents will stop working if it runs out. Kin cleared out old temporary files, but it's still low. Settings › Kin's computer shows what's using the space, and Free up space now clears again.";
+  "Avalon Flow's computer is running low on space, and agents will stop working if it runs out. Avalon Flow cleared out old temporary files, but it's still low. Settings › Avalon Flow's computer shows what's using the space, and Free up space now clears again.";
 
 const LOW_SPACE_PERCENT = 20;
 

@@ -12,6 +12,7 @@ import type { PendingUploadOwner } from "../assets/AttachmentUpload.ts";
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import { rpcAuthorizationError } from "../auth/RpcAuthorization.ts";
 import * as ServerConfig from "../config.ts";
+import { commandAttachments } from "../kin/chat/attachmentIds.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 
 import * as AttachmentClaims from "./AttachmentClaims.ts";
@@ -31,6 +32,7 @@ function dispatchWasNotAccepted(
     case "OrchestratorCommandPreviouslyRejectedError":
     case "OrchestratorCommandIdConflictError":
     case "OrchestratorSubagentThreadReadOnlyError":
+    case "OrchestratorThreadMovedError":
     case "OrchestratorThreadAboveModeLimitError":
     case "OrchestratorProviderSelectionBusyError":
     case "OrchestratorRuntimeModeAboveCeilingError":
@@ -92,13 +94,6 @@ const withGuestAttachments = Effect.fn("ThreadMessageIntake.withGuestAttachments
   return { ...command, attachments: message?.attachments ?? [] };
 });
 
-const commandAttachments = (command: OrchestrationV2Command): ReadonlyArray<ChatAttachment> => [
-  ...("attachments" in command ? (command.attachments ?? []) : []),
-  ...("attachmentsByQuestionId" in command
-    ? Object.values(command.attachmentsByQuestionId ?? {}).flat()
-    : []),
-];
-
 /**
  * For a caller without `providers:manage`. An edit that omits `attachments` keeps the queued
  * ones, so `/logout` signs out only when the queued message has none. The edit goes on with
@@ -141,7 +136,7 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
   sender: { readonly managesProviders: boolean },
   owner: PendingUploadOwner,
 ) {
-  yield* AttachmentClaims.refuseKinAttachments(commandAttachments(incoming));
+  yield* AttachmentClaims.refuseReservedAttachments(commandAttachments(incoming));
   const command =
     incoming.type === "message.dispatch"
       ? yield* withGuestAttachments(incoming)
@@ -168,15 +163,34 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
           enumerable: true,
         });
       }
-      const answers = yield* appendUserInputAttachmentPaths({
-        answers: command.answers ?? {},
-        attachmentsByQuestionId,
-        attachmentsDir: config.attachmentsDir,
-      }).pipe(
-        Effect.mapError(
-          (cause) => new AttachmentClaims.AttachmentClaimError({ message: cause.issue }),
-        ),
-      );
+      // An answer by message carries its files as message attachments, not paths in its text.
+      const { runtimeRequests } = yield* threads
+        .getThreadRecords(command.threadId, ["runtimeRequests"], {
+          runtimeRequestStatuses: ["pending"],
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new AttachmentClaims.AttachmentClaimError({
+                message: "Failed to read the question.",
+                cause,
+              }),
+          ),
+        );
+      const answersByMessage =
+        runtimeRequests.find((request) => request.id === command.requestId)?.responseCapability
+          .type === "message";
+      const answers = answersByMessage
+        ? (command.answers ?? {})
+        : yield* appendUserInputAttachmentPaths({
+            answers: command.answers ?? {},
+            attachmentsByQuestionId,
+            attachmentsDir: config.attachmentsDir,
+          }).pipe(
+            Effect.mapError(
+              (cause) => new AttachmentClaims.AttachmentClaimError({ message: cause.issue }),
+            ),
+          );
       return { answers, attachmentsByQuestionId };
     }).pipe(Effect.onError(() => AttachmentClaims.releaseClaimedAttachments(claimedPaths)));
     return yield* threads
@@ -299,7 +313,7 @@ export const launchThread = Effect.fn("ThreadMessageIntake.launchThread")(functi
   const { uploadOwner: owner, ...input } = request;
   const launches = yield* ThreadLaunch.ThreadLaunchService;
   yield* AttachmentClaims.validateAttachmentLimits(input.initialMessage?.attachments ?? []);
-  yield* AttachmentClaims.refuseKinAttachments(input.initialMessage?.attachments ?? []);
+  yield* AttachmentClaims.refuseReservedAttachments(input.initialMessage?.attachments ?? []);
   if (!input.initialMessage?.attachments.some(AttachmentClaims.attachmentIsPendingUpload)) {
     return yield* launches.launch(input);
   }

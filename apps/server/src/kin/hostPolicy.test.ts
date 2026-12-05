@@ -1,4 +1,5 @@
 import { assert, it } from "@effect/vitest";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -12,6 +13,10 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as ServerConfig from "../config.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as HostPolicy from "./hostPolicy.ts";
 
@@ -38,33 +43,55 @@ const policyUnder = (enabled: boolean, document?: ManagedPolicyDocument) =>
     );
   });
 
-it.layer(NodeServices.layer)("Kin's managed policy", (it) => {
+it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("Kin's managed policy", (it) => {
   it.effect(
-    "locks linked environments and guest sharing off and disables telemetry with no policy file",
+    "locks persisted host features off and refuses to enable them with no policy file",
     () =>
       Effect.gen(function* () {
         const policy = yield* policyUnder(true);
-        const patched = {
-          ...DEFAULT_SERVER_SETTINGS,
-          linkedEnvironmentsEnabled: true,
-          guestSharingEnabled: true,
-        };
-        assert.include(policy.settings.applyLocks(patched), {
-          linkedEnvironmentsEnabled: false,
-          guestSharingEnabled: false,
-        });
-        assert.sameMembers(
-          [...(policy.summary?.lockedSettings ?? [])],
-          ["linkedEnvironmentsEnabled", "guestSharingEnabled"],
+        yield* Effect.gen(function* () {
+          const config = yield* ServerConfig.ServerConfig;
+          const fs = yield* FileSystem.FileSystem;
+          const service = yield* ServerSettings.ServerSettingsService;
+          const features = [
+            "linkedEnvironmentsEnabled",
+            "guestSharingEnabled",
+            "workflowsEnabled",
+          ] as const;
+          yield* fs.writeFileString(
+            config.settingsPath,
+            JSON.stringify(Object.fromEntries(features.map((feature) => [feature, true]))),
+          );
+          const settings = yield* service.getSettings;
+          assert.sameMembers([...(service.managedPolicy?.lockedSettings ?? [])], [...features]);
+          for (const feature of features) {
+            assert.isFalse(settings[feature]);
+            const refused = yield* service.updateSettings({ [feature]: true }).pipe(Effect.flip);
+            assert.equal(refused.operation, "write-managed-setting");
+            assert.equal(refused.managedSetting, feature);
+          }
+        }).pipe(
+          Effect.provide(
+            ServerSettings.layer.pipe(
+              Layer.provide(
+                Layer.merge(
+                  ServerSecretStore.layer,
+                  Layer.succeed(ManagedPolicy.ManagedPolicy, policy),
+                ),
+              ),
+              Layer.provide(SqlitePersistence.layerMemory),
+              Layer.provideMerge(
+                ServerConfig.layerTest(process.cwd(), { prefix: "kin-host-settings-" }),
+              ),
+            ),
+          ),
         );
-        assert.deepEqual(
-          policy.settings.vetWrite(policy.settings.applyLocks(patched), patched, {
-            linkedEnvironmentsEnabled: true,
-          }),
-          { _tag: "Locked", path: "linkedEnvironmentsEnabled" },
-        );
-        assert.equal(ManagedPolicy.deniedBy(policy, "telemetry"), "Kin");
+        assert.equal(ManagedPolicy.deniedBy(policy, "telemetry"), "Avalon Flow");
         assert.deepEqual(policy.summary?.limits, KIN_HOST_POLICY.limits);
+        assert.equal(
+          (yield* ManagedPolicy.loadedPolicy(policy))?.source,
+          "Avalon Flow's built-in policy",
+        );
       }),
   );
 
@@ -76,6 +103,7 @@ it.layer(NodeServices.layer)("Kin's managed policy", (it) => {
         settings: {
           linkedEnvironmentsEnabled: { value: true, locked: true },
           guestSharingEnabled: { value: true, locked: false },
+          workflowsEnabled: { value: true, locked: true },
           defaultRuntimeMode: { value: "approval-required", locked: true },
         },
         limits: {
@@ -84,9 +112,11 @@ it.layer(NodeServices.layer)("Kin's managed policy", (it) => {
           connect: false,
         },
       });
+      assert.equal((yield* ManagedPolicy.loadedPolicy(policy))?.source, policy.path);
       assert.include(policy.settings.applyLocks(DEFAULT_SERVER_SETTINGS), {
         linkedEnvironmentsEnabled: false,
         guestSharingEnabled: false,
+        workflowsEnabled: false,
         defaultRuntimeMode: "approval-required",
       });
       assert.deepEqual(policy.summary?.limits, {
@@ -94,6 +124,17 @@ it.layer(NodeServices.layer)("Kin's managed policy", (it) => {
         updates: { mode: "off", allowNightly: false },
         connect: false,
       });
+    }),
+  );
+
+  it.effect("rejects invalid installed settings even when the floor would replace them", () =>
+    Effect.gen(function* () {
+      const failure = yield* policyUnder(true, {
+        schemaVersion: 1,
+        organization: "Example",
+        settings: { linkedEnvironmentsEnabled: { value: "invalid", locked: true } },
+      }).pipe(Effect.flip);
+      assert.equal(failure._tag, "ManagedPolicyFileError");
     }),
   );
 

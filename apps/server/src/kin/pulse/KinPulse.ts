@@ -21,13 +21,12 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import * as Scheduler from "../../scheduling/Scheduler.ts";
+import { shortHash } from "../shortHash.ts";
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { KinConnections } from "../connections/ConnectionsService.ts";
 import { MAIL_PRESETS } from "../connections/mailProviders.ts";
@@ -50,6 +49,7 @@ import { numberSenses } from "./senses/numbers.ts";
 import { projectSenses } from "./senses/projects.ts";
 import { iso, type SenseContext, type SensedFact } from "./senses/shared.ts";
 import { systemSenses } from "./senses/system.ts";
+import { keepTick, senseAfresh } from "./lastTick.ts";
 import { workSenses } from "./senses/work.ts";
 import { fromConnections, noOutside, poll } from "./outside.ts";
 import { alertsOnMail } from "../work/statements/alertMail.ts";
@@ -194,6 +194,7 @@ const withStored = (
   const {
     yours,
     quietForMs: _quietForMs,
+    endsAt: _endsAt,
     section: _section,
     overflow: _overflow,
     extraSection: _extraSection,
@@ -536,20 +537,8 @@ export const read = Effect.fn("KinPulse.read")(function* (input: {
   };
 });
 
-const shortHash = (text: string) =>
-  NodeCrypto.createHash("sha256").update(text).digest("hex").slice(0, 32);
-
 /** What each org's last tick sensed, hashed: the server's own memory, gone on restart. */
 const lastSensed = new Map<KinOrgId, string>();
-const lastFacts = new Map<
-  KinOrgId,
-  { readonly at: number; readonly facts: ReadonlyArray<SensedFact> }
->();
-/**
- * What the org's last tick sensed and when, for screens it moves; none once a person's handling
- * moved Needs attention since, so their next read senses afresh.
- */
-export const lastTick = (orgId: KinOrgId) => lastFacts.get(orgId);
 const ENTRY_SENSES = new Set<string>(["entry_late", "entry_check"]);
 
 /**
@@ -684,7 +673,7 @@ const tellHolders = Effect.fn("KinPulse.tellHolders")(function* (
       return taken.length === 0 ? [] : [{ to, facts: taken }];
     });
     const dedupeKey = `holders:${agentId}:${at}`;
-    const eventId = KinEventId.make(`pulse-${shortHash(`${orgId}\0${dedupeKey}`)}`);
+    const eventId = KinEventId.make(`pulse-${shortHash(`${orgId}\0${dedupeKey}`, 32)}`);
     const queued = yield* queue
       .enqueue(
         yield* decodeEvent({
@@ -919,7 +908,10 @@ export const tick = Effect.fn("KinPulse.tick")(function* (orgId: KinOrgId, at: n
           handledOf(stored.get(fact.key), at, fact) !== null ||
           asideOf(fact, holds, { _tag: "owner" }) !== undefined,
       );
-      const sensedNow = shortHash(`${sensedText}\0${handled.map((fact) => fact.key).join("\n")}`);
+      const sensedNow = shortHash(
+        `${sensedText}\0${handled.map((fact) => fact.key).join("\n")}`,
+        32,
+      );
       const onDeals = yield* promisesOnDeals(orgId, shell);
       const muted = facts.filter((fact) => quiet(fact, shell, onDeals));
       if (muted.length > 0) yield* markQuiet(ctx, muted);
@@ -982,7 +974,7 @@ export const tick = Effect.fn("KinPulse.tick")(function* (orgId: KinOrgId, at: n
         const headStart = PREPARES.has(fact.sense);
         if (headStart && (yield* headStartsToday(fact.actor.agentId)) >= HEAD_STARTS_PER_DAY)
           continue;
-        const eventId = KinEventId.make(`pulse-${shortHash(`${orgId}\0${fact.key}\0${at}`)}`);
+        const eventId = KinEventId.make(`pulse-${shortHash(`${orgId}\0${fact.key}\0${at}`, 32)}`);
         const enqueued = yield* queue
           .enqueue(
             yield* decodeEvent({
@@ -1053,6 +1045,10 @@ export const tick = Effect.fn("KinPulse.tick")(function* (orgId: KinOrgId, at: n
           visibleTo(orgId, { _tag: "people", people: [personId] }, some, shell),
       });
       yield* postCountryAsk(ctx);
+      // A leaver's card that ran out while they still hold clients comes back to the owners.
+      // Read at the call: `people/leaver.ts` reaches the chat service, which reaches this module.
+      const { leaverCardsAgain } = yield* Effect.promise(() => import("../people/leaver.ts"));
+      yield* leaverCardsAgain(orgId);
       // A person's own task, due now: an agent makes its first piece for them (`draftWake.ts`).
       const drafted = yield* draftWakes({
         ctx,
@@ -1065,7 +1061,7 @@ export const tick = Effect.fn("KinPulse.tick")(function* (orgId: KinOrgId, at: n
       yield* sql.afterCommit(
         Effect.sync(() => {
           lastSensed.set(orgId, sensedNow);
-          lastFacts.set(orgId, { at, facts });
+          keepTick(orgId, at, facts);
         }),
       );
       gone = cleared.map((row) => row.fact_key);
@@ -1140,8 +1136,7 @@ const holdOn = Effect.fn("KinPulse.holdOn")(function* (input: {
           forPersonId: holding.forPersonId,
           by: input.by,
         });
-  lastFacts.delete(input.orgId);
-  yield* (yield* KinRefreshObserver).touch(input.orgId, "pulse");
+  yield* senseAfresh(input.orgId);
   return input.action === "set" ? hold : null;
 });
 
@@ -1228,7 +1223,10 @@ export const handle = Effect.fn("KinPulse.handle")(function* (input: {
   }
   const byKind = input.by._tag;
   const byId = input.by._tag === "agent" ? input.by.agentId : input.by.personId;
-  const until = input.action === "not_a_problem" ? null : (input.until ?? at + GOT_IT_MS);
+  const until =
+    input.action === "not_a_problem"
+      ? null
+      : (input.until ?? Math.max(at + GOT_IT_MS, raw.endsAt ?? 0));
   yield* sql.withTransaction(
     Effect.gen(function* () {
       yield* sql`INSERT INTO kin_pulse_facts (org_id, fact_key, sense, subject_record_id,
@@ -1261,8 +1259,7 @@ export const handle = Effect.fn("KinPulse.handle")(function* (input: {
             input.viewer._tag === "owner" ? [""] : input.viewer.people,
           )})`;
       }
-      lastFacts.delete(orgId);
-      yield* (yield* KinRefreshObserver).touch(orgId, "pulse");
+      yield* senseAfresh(orgId);
     }),
   );
   if (input.action !== "undo") yield* settleNotices(orgId, [fact.key]);
@@ -1411,5 +1408,6 @@ export const layer = Layer.effectDiscard(
   }),
 );
 
-// A leaf module, so the Ask handler can re-arm a fact without importing the pulse.
+// Leaf modules, so the Ask handler and the mail gap catch-up reach these without importing the pulse.
 export { retell } from "./retell.ts";
+export { lastTick } from "./lastTick.ts";

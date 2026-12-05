@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import {
   KinAgentId,
   KinChatError,
@@ -12,10 +13,9 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous retry-key hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
+import { shortHash } from "../shortHash.ts";
 import { keySentSql } from "../chat/keySent.ts";
 import { effectiveAudience, turnChat } from "../lead/Audience.ts";
 import { KinLevelGate } from "../lead/LevelGate.ts";
@@ -276,9 +276,7 @@ const SHOWN_MAX = 600;
 const shown = (value: string | null) =>
   value === null
     ? "none"
-    : value.length <= SHOWN_MAX
-      ? value
-      : `${value.slice(0, SHOWN_MAX)}… (${value.length - SHOWN_MAX} more characters)`;
+    : cutText(value, SHOWN_MAX, { mark: (omitted) => `… (${omitted} more characters)` });
 
 /** Who confirms: the client's holder when they are owner-level, else the company's owner. */
 const confirmer = Effect.fn("KinUnconfirmed.confirmer")(function* (
@@ -332,8 +330,7 @@ const sameItem = (a: UnconfirmedItem, b: Pick<UnconfirmedItem, "field" | "value"
   a.field === b.field && same(a.value, b.value);
 const itemsKey = (items: ReadonlyArray<UnconfirmedItem>) =>
   stableStringify(items.map(({ at: _at, ...one }) => one));
-const hashed = (text: string) =>
-  `${UNCONFIRMED_CHANGE}${NodeCrypto.createHash("sha256").update(text).digest("hex").slice(0, 32)}`;
+const hashed = (text: string) => `${UNCONFIRMED_CHANGE}${shortHash(text, 32)}`;
 
 /** Whether a card is still open and waits on the person who confirms now. */
 const awaits = Effect.fn("KinUnconfirmed.awaits")(function* (
@@ -409,7 +406,9 @@ const reviseBatch = Effect.fn("KinUnconfirmed.reviseBatch")(function* (
   const card = factsCard(yield* cardSubjects(orgId, remaining), label);
   const room = DETAIL_MAX - card.detail.length - 2;
   const detail =
-    settled === undefined || room < 1 ? card.detail : `${card.detail}\n\n${fitText(settled, room)}`;
+    settled === undefined || room < 1
+      ? card.detail
+      : `${card.detail}\n\n${cutText(settled, room, { trimEnd: true })}`;
   yield* chat.reviseChoice({
     orgId,
     widgetId: KinWidgetId.make(widgetId),
@@ -557,7 +556,7 @@ export const propose = Effect.fn("KinUnconfirmed.propose")(function* (
       const onCard = () => say(unconfirmedOnCard(record.key, record.title, describe(short), name));
       const noCard = (why: string) =>
         say(
-          `Not on a card: ${record.key} (${why}); these details are kept unconfirmed, and Kin asks for a card again when you next call record_update for them. Invoices and quotes print what they had; ${DONT} ${record.title}'s.`,
+          `Not on a card: ${record.key} (${why}); these details are kept unconfirmed, and Avalon Flow asks for a card again when you next call record_update for them. Invoices and quotes print what they had; ${DONT} ${record.title}'s.`,
         );
       const carded = older.filter((row) => row.proposal.items.every(fits));
       const latest = carded.at(-1);
@@ -601,7 +600,7 @@ export const propose = Effect.fn("KinUnconfirmed.propose")(function* (
         return yield* keepWithoutCard(`${name} hasn't signed in`);
       const gate = Option.getOrUndefined(yield* Effect.serviceOption(KinLevelGate));
       if (chatId === undefined || gate === undefined)
-        return yield* keepWithoutCard("Kin cannot post in this chat");
+        return yield* keepWithoutCard("Avalon Flow cannot post in this chat");
 
       const [open] = yield* sql<{
         widgetId: string;
@@ -702,9 +701,6 @@ const cardDetail = (
     "Invoices and quotes print it only after you tap Use it.",
   ].join("\n\n");
 
-const fitText = (text: string, room: number) =>
-  text.length <= room ? text : `${text.slice(0, room - 1).trimEnd()}…`;
-
 type FactSettlement = {
   readonly field: PrintedField;
   readonly value: string | null;
@@ -765,7 +761,7 @@ export const closeSavedFacts = Effect.fn("KinUnconfirmed.closeSavedFacts")(funct
       widgetId: KinWidgetId.make(row.widgetId),
       outcome: {
         title: changed ? "Changed by hand" : "Already saved",
-        text: fitText(text, 600),
+        text: cutText(text, 600, { trimEnd: true }),
         alone: true,
       },
     });
@@ -776,13 +772,13 @@ export const closeSavedFacts = Effect.fn("KinUnconfirmed.closeSavedFacts")(funct
 const DONT = "never say it is added or on the record, or give it as";
 
 export const unconfirmedOnCard = (key: string, title: string, what: string, name: string) =>
-  `On the card Kin showed ${name}: ${key}. Not saved: ${what}. Until ${name} taps Use it, invoices and quotes print what they had; ${DONT} ${title}'s.`;
+  `On the card Avalon Flow showed ${name}: ${key}. Not saved: ${what}. Until ${name} taps Use it, invoices and quotes print what they had; ${DONT} ${title}'s.`;
 
 /** How a value a person said no to may come back. */
 const UNLESS_TYPED = "unless the owner or a co-owner types it to you in their own chat";
 
 const saidNoLine = (client: string, what: string, name: string, day: string) =>
-  `Not saved, and nothing on ${client} changed: ${name} said no to ${what} on Kin's card ${day}, so Kin doesn't ask again ${UNLESS_TYPED}. Invoices and quotes print what they had. Say in one line that ${name} said no to it; ${DONT} ${client}'s.`;
+  `Not saved, and nothing on ${client} changed: ${name} said no to ${what} on Avalon Flow's card ${day}, so it doesn't ask again ${UNLESS_TYPED}. Invoices and quotes print what they had. Say in one line that ${name} said no to it; ${DONT} ${client}'s.`;
 
 /**
  * Why a question to an owner-level person, in a turn only the owner level reads, about these
@@ -819,7 +815,7 @@ export const declinedAsked = Effect.fn("KinUnconfirmed.declinedAsked")(function*
   if (named === undefined) return undefined;
   const label = yield* labeller(turn.orgId);
   const day = yield* saidOn(turn.orgId);
-  return `${named.name} said no to ${label(named.field)} "${named.value}" for ${named.client} on Kin's card ${day(named.at)}, so Kin doesn't put it on a card again. If ${named.client} asked for it again, tell ${named.name} so in plain words, with no card: it goes on the record only when the owner or a co-owner types it to you in their own chat. A question that doesn't name "${named.value}" is fine to ask.`;
+  return `${named.name} said no to ${label(named.field)} "${named.value}" for ${named.client} on Avalon Flow's card ${day(named.at)}, so it doesn't put it on a card again. If ${named.client} asked for it again, tell ${named.name} so in plain words, with no card: it goes on the record only when the owner or a co-owner types it to you in their own chat. A question that doesn't name "${named.value}" is fine to ask.`;
 });
 
 /**
@@ -855,7 +851,7 @@ export const unconfirmedLines = Effect.fn("KinUnconfirmed.lines")(function* (
     ),
     ...declined.map(
       (one) =>
-        `Declined ${label(one.field)}: "${shown(one.value)}": ${one.name} said no to it on Kin's card ${day(one.at)}. Don't propose it or ask about it again ${UNLESS_TYPED}.`,
+        `Declined ${label(one.field)}: "${shown(one.value)}": ${one.name} said no to it on Avalon Flow's card ${day(one.at)}. Don't propose it or ask about it again ${UNLESS_TYPED}.`,
     ),
   ];
 });

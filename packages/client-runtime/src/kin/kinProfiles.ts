@@ -14,7 +14,7 @@ import {
 import * as Schema from "effect/Schema";
 
 import { kinFailure } from "./kinAnswers.ts";
-import { kinClockSpan, kinClockText, kinZoneName } from "./kinTimeZone.ts";
+import { kinClockSpan, kinClockText, kinZoneName, kinZoneSearchText } from "./kinTimeZone.ts";
 
 export { KIN_PROFILE_NAME_MAX, KIN_PROFILE_SKILLS_MAX, KIN_PROFILE_TALK_MAX };
 
@@ -25,7 +25,7 @@ export const KIN_PROFILE_COPY = {
   mine: "Your profile",
   edit: "Edit profile",
   /** Settings → Profile's one sentence. */
-  purpose: "How your teammates and agents see you, and when Kin can reach you.",
+  purpose: "How your teammates and agents see you, and when Avalon Flow can reach you.",
   editOf: (what: string) => `Edit ${what.toLowerCase()}`,
   saveProfile: "Save profile",
   pictureLabel: "Picture",
@@ -75,8 +75,9 @@ export const KIN_PROFILE_COPY = {
 export const KIN_GITHUB_LOGIN = {
   label: "GitHub username",
   none: "Not set",
-  mineHint: "Kin uses it to find your pull requests when you ask an agent to review them.",
-  theirHint: "Kin uses it to find their pull requests when they ask an agent to review them.",
+  mineHint: "Avalon Flow uses it to find your pull requests when you ask an agent to review them.",
+  theirHint:
+    "Avalon Flow uses it to find their pull requests when they ask an agent to review them.",
   ownerSets: "The owner or a co-owner sets this on your page in Team.",
   set: "Add GitHub username…",
   change: "Change",
@@ -84,8 +85,8 @@ export const KIN_GITHUB_LOGIN = {
   removeTitle: "Remove the GitHub username?",
   removeDetail: (mine: boolean) =>
     mine
-      ? "Kin stops finding your pull requests until you add it again."
-      : "Kin stops finding their pull requests until it's added again.",
+      ? "Avalon Flow stops finding your pull requests until you add it again."
+      : "Avalon Flow stops finding their pull requests until it's added again.",
   save: "Save",
   saveUsername: "Save username",
   saving: "Saving…",
@@ -320,7 +321,8 @@ const COMMON_TIME_ZONES = [
 const platformTimeZones = (): ReadonlyArray<string> => {
   try {
     const listed = Intl.supportedValuesOf("timeZone");
-    return listed.length > 0 ? listed : COMMON_TIME_ZONES;
+    // Browsers list no UTC; the fallback list ends with it, so every platform offers it.
+    return listed.length > 0 ? [...listed, "UTC"] : COMMON_TIME_ZONES;
   } catch {
     return COMMON_TIME_ZONES;
   }
@@ -341,7 +343,7 @@ export function kinTimeZoneChoices(held: string, query: string): ReadonlyArray<s
     ...new Set([deviceTimeZone(), held, ...platformTimeZones()].map(kinZoneName)),
   ].filter((zone) => zone.trim() !== "");
   return all
-    .filter((zone) => words === "" || zone.toLowerCase().replace(/[_/]+/g, " ").includes(words))
+    .filter((zone) => words === "" || kinZoneSearchText(zone).includes(words))
     .slice(0, KIN_TIME_ZONES_SHOWN);
 }
 

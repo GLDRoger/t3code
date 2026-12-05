@@ -190,6 +190,80 @@ function decide(files, packages, full) {
   };
 }
 
+const FULL_CI_PATHS = [
+  /(^|\/)(package\.json|pnpm-workspace\.yaml|\.npmrc|\.pnpmfile\.cjs|Cargo\.toml|Brewfile|Podfile|Gemfile|go\.mod|go\.sum|pyproject\.toml|requirements[^/]*\.txt|[^/]+\.gradle(\.kts)?|[^/]+\.versions\.toml)$/,
+  /(^|\/)([^/]+\.lock(file)?|[^/]+-lock\.(json|ya?ml)|bun\.lockb)$/,
+  /^(patches\/|apps\/(mobile|web)\/deps\/)/,
+  /^\.github\/(workflows|actions|scripts)\//,
+  /^scripts\/(test-cached\.ts|lib\/(cached-tests|sharded-tests)\.ts)$/,
+  /^apps\/server\/src\/testUtils\/(weightedShardSequencer\.ts|shardWeights\.json|kinShardWeights\.json)$/,
+  /(^|\/)migrations\//i,
+  /^apps\/server\/src\/(persistence\/Migrations|kin\/persistence\/KinMigrations)\.ts$/,
+];
+
+const RELEASE_SMOKE_INPUT =
+  /^scripts\/(release-smoke|update-release-package-versions|resolve-nightly-release|merge-release-update-manifests|merge-update-manifests|lib\/(tagged-source-version|update-manifest))\.ts$|^packages\/shared\/src\/schemaJson\.ts$/;
+
+function fullCIReason(files, { name, ref, pullRequest, addedLabel }) {
+  if (name === "push" && ref === "refs/heads/main") return "this is a push to main";
+  if (name === "workflow_dispatch") return "this is a manual run";
+  if (
+    name !== "pull_request" ||
+    typeof pullRequest?.head?.ref !== "string" ||
+    typeof pullRequest?.title !== "string" ||
+    !Array.isArray(pullRequest?.labels)
+  ) {
+    return "the pull request metadata was unavailable";
+  }
+  if (addedLabel === "full-ci" || pullRequest.labels.some((label) => label?.name === "full-ci"))
+    return "the pull request has the full-ci label";
+  if (pullRequest.head.ref.startsWith("train/")) return "the head branch starts with train/";
+  if (pullRequest.title.startsWith("chore(upstream)"))
+    return "the pull request title starts with chore(upstream)";
+  if (files === null) return "the changed paths could not be determined safely";
+  if (files.some((file) => FULL_CI_PATHS.some((pattern) => pattern.test(file))))
+    return "a dependency, CI, or migration file changed";
+}
+
+function decideCI(changedFiles, packages, event) {
+  // Git quotes unusual paths in the line-based diff; don't route on an ambiguous filename.
+  const files = changedFiles?.some((file) => file.startsWith('"')) ? null : changedFiles;
+  const reason = fullCIReason(files, event);
+  const full = reason !== undefined;
+  const { affected, outputs } = decide(files, packages, full);
+  const testMobile =
+    full ||
+    (outputs.test &&
+      (outputs.test_packages === "" ||
+        outputs.test_packages.split(" ").includes("@t3tools/mobile")));
+  const gates = {
+    ...outputs,
+    tier: full ? "full" : "fast",
+    test: full || (outputs.test && outputs.test_packages !== "@t3tools/mobile"),
+    test_mobile: testMobile,
+    rust: full || files.some((file) => RUST.test(file)),
+    release_smoke: full || files.some((file) => RELEASE_SMOKE_INPUT.test(file)),
+  };
+  const skipped = [
+    [
+      gates.build || gates.typecheck || gates.desktop_launch,
+      "Build and Typecheck",
+      "no build or typecheck inputs changed",
+    ],
+    [gates.test, "Test", "no general test packages are affected"],
+    [gates.test_mobile, "Test Mobile", "no mobile test inputs changed"],
+    [gates.test_web, "Test Web (all shards)", "no web test inputs changed"],
+    [gates.test_server, "Test Server (all shards)", "no server test inputs changed"],
+    [gates.rust, "Rust", "no Rust crate files changed"],
+    [gates.mobile_native, "Mobile Native Static Analysis", "no native lint inputs changed"],
+    [gates.release_smoke, "Release Smoke", "no release-smoke inputs changed"],
+  ].flatMap(([run, job, why]) => (run ? [] : [`- ${job} skipped because ${why}.`]));
+  const summary = full
+    ? `Full tier: ${reason}. Linux jobs are required. Native analysis follows the changed paths.`
+    : ["Fast tier: this pull request runs only the affected jobs.", "", ...skipped].join("\n");
+  return { affected, outputs: gates, summary };
+}
+
 function main() {
   const args = process.argv.slice(2);
   const pathsIndex = args.indexOf("--paths");
@@ -200,6 +274,29 @@ function main() {
           .readFileSync(args[pathsIndex + 1], "utf8")
           .split("\n")
           .filter(Boolean);
+  if (process.env.GITHUB_ACTIONS === "true") {
+    const name = process.env.GITHUB_EVENT_NAME;
+    let payload;
+    if (name === "pull_request") {
+      try {
+        payload = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
+      } catch {
+        // Missing event data cannot authorize a skip.
+      }
+    }
+    const { affected, outputs, summary } = decideCI(files, readWorkspace(), {
+      name,
+      ref: process.env.GITHUB_REF,
+      pullRequest: payload?.pull_request,
+      addedLabel: payload?.action === "labeled" ? payload.label?.name : undefined,
+    });
+    console.error(summary);
+    console.error(`Affected packages: ${affected.join(", ") || "none"}`);
+    if (process.env.GITHUB_STEP_SUMMARY)
+      fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`);
+    for (const [key, value] of Object.entries(outputs)) console.log(`${key}=${value}`);
+    return;
+  }
   const { affected, outputs } = decide(files, readWorkspace(), args.includes("--full"));
 
   console.error(`Affected packages: ${affected.join(", ") || "none"}`);
@@ -207,5 +304,6 @@ function main() {
 }
 
 module.exports = { readWorkspace, decide };
+module.exports.decideCI = decideCI;
 
 if (require.main === module) main();
