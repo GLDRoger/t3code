@@ -1135,6 +1135,19 @@ export const TasksKeyToolkit = Toolkit.make(
     .annotate(Tool.OpenWorld, false),
 );
 export const TASKS_KEY_TOOLS = Object.keys(TasksKeyToolkit.tools);
+const TASKS_ONLY_TOOLS = new Set<string>([
+  "list_tasks",
+  "create_task",
+  "update_task",
+  "list_my_tasks",
+  "get_task",
+  "comment_on_task",
+  "set_task_state",
+  "tick_task_step",
+  "hand_task_back",
+  "nudge_task",
+  "hand_over_tasks",
+] satisfies ReadonlyArray<keyof typeof TasksKeyToolkit.tools>);
 
 /** The one standing line an outside agent reads on connecting: who it acts as, and what it can't. */
 export const TASKS_KEY_INSTRUCTIONS =
@@ -1561,6 +1574,10 @@ const handlers = McpToolAccess.toLayer(TasksKeyToolkit, {
 // Untraced: it runs for every tool on each list and call.
 const listed = toolVisibility(
   Effect.fnUntraced(function* (name, method) {
+    const caller = yield* Effect.serviceOption(TasksKeyCaller);
+    if (Option.isNone(caller)) return false;
+    if (caller.value.holder.reach === "tasks" && !TASKS_ONLY_TOOLS.has(name)) return false;
+
     const gate =
       GATED[name] ?? (OWNER_LISTED.has(name) && method !== "tools/call" ? readsMemory : undefined);
     // New owner tools let the app service explain a direct refusal using its usual wording.

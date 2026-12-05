@@ -3,6 +3,7 @@ import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { assert, it } from "@effect/vitest";
 import { Tool } from "effect/ai";
 import {
+  AuthKinTasksScope,
   EnvironmentId,
   KIN_MEMORY_CHANGES_CARD,
   KinAgentId,
@@ -139,6 +140,105 @@ const endpoint = Effect.fn("test.keyEndpoint")(function* (
   return { call, text };
 });
 
+const reachEndpoint = Effect.gen(function* () {
+  const services = yield* Effect.context<SqlClient.SqlClient | KinIdentity | KinRecords>();
+  const { call, text } = yield* endpoint(
+    services as unknown as Context.Context<Services>,
+    yield* SessionStore,
+  );
+  return Effect.fnUntraced(function* (token: string) {
+    const opened = yield* call({ token, method: "initialize", params: initialize });
+    assert.strictEqual(opened.status, 200);
+    const session = opened.headers["mcp-session-id"];
+    return Effect.fnUntraced(function* (method: string, params: unknown) {
+      return yield* text(
+        yield* call({ token, method, params, ...(session === undefined ? {} : { session }) }),
+      );
+    });
+  });
+});
+
+it.effect("a default coding agent key lists exactly the task tools", () =>
+  Effect.gen(function* () {
+    const { orgId, rhea } = yield* team;
+    const { secret } = yield* TasksKeys.issue(rhea.app, { orgId });
+    const connect = yield* reachEndpoint;
+    const request = yield* connect(secret);
+    const listed = decodeTools(yield* request("tools/list", { reach: "everything" }));
+    assert.sameMembers(
+      listed.result.tools.map((tool) => tool.name),
+      [
+        "comment_on_task",
+        "create_task",
+        "get_task",
+        "hand_over_tasks",
+        "hand_task_back",
+        "list_my_tasks",
+        "list_tasks",
+        "nudge_task",
+        "set_task_state",
+        "tick_task_step",
+        "update_task",
+      ],
+    );
+    const task = yield* request("tools/call", {
+      name: "create_task",
+      arguments: { title: "Invented: count chairs" },
+    });
+    assert.include(task, '"title":"Invented: count chairs"');
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("a tasks key sees wider tools as unknown, even when called directly", () =>
+  Effect.gen(function* () {
+    const { orgId, rhea } = yield* team;
+    const { secret } = yield* TasksKeys.issue(rhea.app, { orgId });
+    const connect = yield* reachEndpoint;
+    const request = yield* connect(secret);
+    const unknown = "no_such_tool";
+    const missing = yield* request("tools/call", { name: unknown, arguments: {} });
+    for (const name of [
+      "ask_agent",
+      "create_client",
+      "find",
+      "list_people",
+      "money_summary",
+      "undo_memory_change",
+    ]) {
+      const refused = yield* request("tools/call", { name, arguments: {}, reach: "everything" });
+      assert.strictEqual(refused.replaceAll(name, unknown), missing);
+    }
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("a key row written by the old issuer still lists and calls wide tools", () =>
+  Effect.gen(function* () {
+    const { orgId, rhea } = yield* team;
+    const issued = yield* (yield* EnvironmentAuth).issueSession({
+      subject: TasksKeys.KIN_TASKS_KEY_SUBJECT,
+      scopes: [AuthKinTasksScope],
+    });
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`INSERT INTO kin_tasks_keys (session_id, org_id, person_id, label, created_at,
+        expires_at, made_by_session_id)
+      VALUES (${issued.sessionId}, ${orgId}, ${rhea.personId}, 'Invented terminal', 0,
+        ${issued.expiresAt.epochMilliseconds}, ${rhea.app.sessionId})`;
+    const connect = yield* reachEndpoint;
+    const request = yield* connect(issued.token);
+    const listed = decodeTools(yield* request("tools/list", {}));
+    assert.sameMembers(
+      listed.result.tools.map((tool) => tool.name),
+      KinTasksKeyMcp.TASKS_KEY_TOOLS,
+    );
+    const result = yield* request("tools/call", { name: "list_people", arguments: {} });
+    assert.include(result, '"name":"Zoya"');
+    assert.deepInclude((yield* TasksKeys.list(rhea.app, { orgId })).keys[0], {
+      sessionId: issued.sessionId,
+      reach: "everything",
+    });
+  }).pipe(Effect.provide(layer)),
+);
+
 it.effect(
   "the endpoint serves its tools to a live key, money and memory only to whom they open, and drops it mid-session once revoked",
   () =>
@@ -186,7 +286,7 @@ it.effect(
           })).status,
           401,
         );
-      const issued = yield* TasksKeys.issue(zoya.app, { orgId });
+      const issued = yield* TasksKeys.issue(zoya.app, { orgId, reach: "everything" });
       // A browser page can't use it either.
       assert.strictEqual(
         (yield* call({
@@ -271,7 +371,7 @@ it.effect(
         write_doc: write,
       };
       assert.deepStrictEqual(yield* toolsOf(issued.secret), { ...everyone, ...places });
-      const owners = yield* TasksKeys.issue(rhea.app, { orgId });
+      const owners = yield* TasksKeys.issue(rhea.app, { orgId, reach: "everything" });
       assert.deepStrictEqual(yield* toolsOf(owners.secret), {
         ...everyone,
         ...places,
@@ -554,7 +654,11 @@ const roundTwo = Effect.gen(function* () {
   >()) as unknown as Context.Context<Services>;
   const { call, text } = yield* endpoint(services, sessions);
   const connect = Effect.fn("test.keyConnect")(function* (one: typeof rhea) {
-    const issued = yield* TasksKeys.issue(one.app, { orgId, label: "Invented terminal" });
+    const issued = yield* TasksKeys.issue(one.app, {
+      orgId,
+      label: "Invented terminal",
+      reach: "everything",
+    });
     const token = issued.secret;
     const start = yield* call({ token, method: "initialize", params: initialize });
     const session = start.headers["mcp-session-id"];

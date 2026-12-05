@@ -7,6 +7,7 @@ import {
   type KinOrgId,
   KinPersonId,
   type KinTasksKey,
+  type KinTasksKeyReach,
   type KinTasksKeysIssueInput,
   type KinTasksKeysIssueResult,
   type KinTasksKeysListInput,
@@ -28,8 +29,14 @@ import { workFailure } from "../work/recordRows.ts";
 import { isTasksKey, TasksKeyAudience } from "./audience.ts";
 import { iso } from "../dayText.ts";
 
-/** The subject every coding-agent key is issued under; the endpoint accepts no other. */
+/** The session subject used by keys issued before reach was selectable. */
 export const KIN_TASKS_KEY_SUBJECT = "kin-coding-agent";
+// The old endpoint refuses the new subject, so rolling back can't widen a tasks key.
+const subjectForReach = {
+  tasks: "kin-coding-agent-tasks",
+  everything: KIN_TASKS_KEY_SUBJECT,
+} satisfies Record<KinTasksKeyReach, string>;
+const reachOf = (subject: string) => (subject === subjectForReach.tasks ? "tasks" : "everything");
 const KEY_TTL = Duration.days(30);
 // Last use is a time to show, not an audit log: one write a minute per key is plenty.
 const LAST_USE_STEP_MS = 60_000;
@@ -39,6 +46,7 @@ export interface TasksKeyHolder {
   readonly orgId: KinOrgId;
   readonly personId: KinPersonId;
   readonly sessionId: AuthSessionId;
+  readonly reach: KinTasksKeyReach;
 }
 
 const missing = new KinChatError({ reason: "not_found", message: "No such coding agent key." });
@@ -62,6 +70,7 @@ type KeyRow = {
   readonly createdAt: number;
   readonly expiresAt: number;
   readonly lastUsedAt: number | null;
+  readonly reach: KinTasksKeyReach;
 };
 const toKey = (row: KeyRow, canRevoke: boolean): KinTasksKey => ({
   sessionId: AuthSessionId.make(row.sessionId),
@@ -71,17 +80,21 @@ const toKey = (row: KeyRow, canRevoke: boolean): KinTasksKey => ({
   expiresAt: iso(row.expiresAt),
   lastUsedAt: row.lastUsedAt === null ? null : iso(row.lastUsedAt),
   canRevoke,
+  reach: row.reach,
 });
 
 /**
  * Live: made on a recorded device (so removing it ends the key), not revoked here or as a T3
  * session, not expired, and its person not removed.
  */
-export const live = (sql: SqlClient.SqlClient, now: number) =>
+const liveKeyRow = (sql: SqlClient.SqlClient, now: number) =>
   sql`k.revoked_at IS NULL AND k.expires_at > ${now} AND k.made_by_session_id IS NOT NULL
-    AND EXISTS (SELECT 1 FROM auth_sessions a WHERE a.session_id = k.session_id AND a.revoked_at IS NULL)
     AND EXISTS (SELECT 1 FROM kin_people p WHERE p.org_id = k.org_id AND p.person_id = k.person_id
       AND p.removed_at IS NULL)`;
+
+export const live = (sql: SqlClient.SqlClient, now: number) =>
+  sql`${liveKeyRow(sql, now)}
+    AND EXISTS (SELECT 1 FROM auth_sessions a WHERE a.session_id = k.session_id AND a.revoked_at IS NULL)`;
 
 const liveKeys = Effect.fn("KinTasksKeys.liveKeys")(function* (
   orgId: KinOrgId,
@@ -89,12 +102,14 @@ const liveKeys = Effect.fn("KinTasksKeys.liveKeys")(function* (
   now: number,
 ) {
   const sql = yield* SqlClient.SqlClient;
-  return yield* sql<KeyRow>`SELECT k.session_id AS "sessionId", k.person_id AS "personId",
-      k.label, k.created_at AS "createdAt", k.expires_at AS "expiresAt",
-      k.last_used_at AS "lastUsedAt"
-    FROM kin_tasks_keys k
-    WHERE k.org_id = ${orgId} AND k.person_id = ${personId} AND ${live(sql, now)}
+  const rows = yield* sql<Omit<KeyRow, "reach"> & { subject: string }>`
+    SELECT k.session_id AS "sessionId", k.person_id AS "personId", k.label,
+      k.created_at AS "createdAt", k.expires_at AS "expiresAt", k.last_used_at AS "lastUsedAt", a.subject
+    FROM kin_tasks_keys k JOIN auth_sessions a ON a.session_id = k.session_id
+    WHERE k.org_id = ${orgId} AND k.person_id = ${personId}
+      AND a.revoked_at IS NULL AND ${liveKeyRow(sql, now)}
     ORDER BY k.created_at, k.session_id`;
+  return rows.map(({ subject, ...row }) => ({ ...row, reach: reachOf(subject) }));
 });
 
 /** Who may end a key: its holder, the owner for anyone, or a co-owner for a member's. */
@@ -140,6 +155,7 @@ export const issue = Effect.fn("KinTasksKeys.issue")(function* (
   const sql = yield* SqlClient.SqlClient;
   const refresh = yield* KinRefreshObserver;
   const label = input.label ?? "Coding agent";
+  const reach = input.reach ?? "tasks";
   const origin = yield* publicAddress();
   return yield* Effect.gen(function* () {
     // Moves only once this commits: a refusal below announces nothing.
@@ -157,7 +173,7 @@ export const issue = Effect.fn("KinTasksKeys.issue")(function* (
     const issued = yield* auth
       .issueSession({
         ttl: KEY_TTL,
-        subject: KIN_TASKS_KEY_SUBJECT,
+        subject: subjectForReach[reach],
         scopes: [AuthKinTasksScope],
         label,
       })
@@ -169,6 +185,7 @@ export const issue = Effect.fn("KinTasksKeys.issue")(function* (
       createdAt: now,
       expiresAt: issued.expiresAt.epochMilliseconds,
       lastUsedAt: null,
+      reach,
     };
     // Made from this app session: removing that device ends the key (see revokeLinkedDevices).
     yield* sql`INSERT INTO kin_tasks_keys (session_id, org_id, person_id, label, created_at,
@@ -236,12 +253,20 @@ export const holderOf = Effect.fn("KinTasksKeys.holderOf")(function* (sessionId:
   const sql = yield* SqlClient.SqlClient;
   const { owner } = yield* KinIdentity;
   const now = yield* Clock.currentTimeMillis;
-  const [row] = yield* sql<{ personId: string }>`SELECT k.person_id AS "personId"
-    FROM kin_tasks_keys k
-    WHERE k.org_id = ${owner.orgId} AND k.session_id = ${sessionId} AND ${live(sql, now)}`;
-  return row === undefined
-    ? Option.none<TasksKeyHolder>()
-    : Option.some({ orgId: owner.orgId, personId: KinPersonId.make(row.personId), sessionId });
+  const [row] = yield* sql<{ personId: string; subject: string }>`
+    SELECT k.person_id AS "personId", a.subject
+    FROM kin_tasks_keys k JOIN auth_sessions a ON a.session_id = k.session_id
+    WHERE k.org_id = ${owner.orgId} AND k.session_id = ${sessionId}
+      AND a.revoked_at IS NULL AND ${liveKeyRow(sql, now)}`;
+  if (row === undefined) return Option.none<TasksKeyHolder>();
+  const reach = reachOf(row.subject);
+  if (subjectForReach[reach] !== row.subject) return Option.none<TasksKeyHolder>();
+  return Option.some({
+    orgId: owner.orgId,
+    personId: KinPersonId.make(row.personId),
+    sessionId,
+    reach,
+  });
 });
 
 /**
@@ -257,7 +282,6 @@ export const admit = Effect.fn("KinTasksKeys.admit")(function* (token: string) {
   if (Option.isNone(verified)) return Option.none<TasksKeyHolder>();
   const session = verified.value;
   if (
-    session.subject !== KIN_TASKS_KEY_SUBJECT ||
     session.method !== "bearer-access-token" ||
     session.proofKeyThumbprint !== undefined ||
     session.scopes.length !== 1 ||
@@ -265,7 +289,8 @@ export const admit = Effect.fn("KinTasksKeys.admit")(function* (token: string) {
   )
     return Option.none<TasksKeyHolder>();
   const holder = yield* holderOf(session.sessionId);
-  if (Option.isNone(holder)) return holder;
+  if (Option.isNone(holder) || session.subject !== subjectForReach[holder.value.reach])
+    return Option.none<TasksKeyHolder>();
   const sql = yield* SqlClient.SqlClient;
   const now = yield* Clock.currentTimeMillis;
   const refresh = yield* KinRefreshObserver;

@@ -7,9 +7,11 @@ import {
   EnvironmentAuthenticatedAuth,
   EnvironmentHttpApi,
   KIN_RECORD_COMMENTS_PAGE,
+  KinOrgId,
   type KinPersonId,
   type KinWorkPrincipal,
-  type KinTasksKeysIssueInput,
+  KinTasksKey,
+  KinTasksKeysIssueInput,
 } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -106,7 +108,7 @@ it.effect("a person makes keys only for themself, three at most, even two at onc
       .verify(first.secret)
       .pipe(Effect.provideService(TasksKeyAudience, true));
     assert.deepStrictEqual(issued.scopes, [AuthKinTasksScope]);
-    assert.strictEqual(issued.subject, TasksKeys.KIN_TASKS_KEY_SUBJECT);
+    assert.strictEqual(issued.subject, "kin-coding-agent-tasks");
 
     const second = yield* TasksKeys.issue(zoya.app, { orgId });
     // Two at once at two keys: exactly one is made.
@@ -161,6 +163,54 @@ it.effect("a person makes keys only for themself, three at most, even two at onc
       (one) => one.sessionId === second.key.sessionId,
     );
     assert.isNull(unrecorded?.lastUsedAt);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("a coding agent key's list and revoke are scoped to the company", () =>
+  Effect.gen(function* () {
+    const { orgId, rhea } = yield* team;
+    const { key } = yield* TasksKeys.issue(rhea.app, { orgId });
+    const other = KinOrgId.make("invented-other-company");
+    assert.strictEqual(
+      yield* reason(TasksKeys.list(rhea.app, { orgId: other, personId: rhea.personId })),
+      "not_found",
+    );
+    assert.strictEqual(
+      yield* reason(TasksKeys.revoke(rhea.app, { orgId: other, sessionId: key.sessionId })),
+      "not_found",
+    );
+    assert.lengthOf((yield* TasksKeys.list(rhea.app, { orgId })).keys, 1);
+  }).pipe(Effect.provide(layer)),
+);
+
+const readIssue = Schema.decodeUnknownSync(KinTasksKeysIssueInput);
+const readLegacyKeyList = Schema.decodeUnknownSync(
+  Schema.Struct({
+    keys: Schema.Array(KinTasksKey.mapFields(({ reach: _reach, ...fields }) => fields)),
+  }),
+);
+
+it.effect("the signed-in person chooses each new key's reach once", () =>
+  Effect.gen(function* () {
+    const { orgId, zoya } = yield* team;
+    const legacyInput = readIssue({ orgId });
+    const tasks = yield* TasksKeys.issue(zoya.app, legacyInput);
+    const requested = { orgId, reach: "everything" as const, sessionId: tasks.key.sessionId };
+    const wide = yield* TasksKeys.issue(zoya.app, requested);
+    const keySession = yield* (yield* SessionStore)
+      .verify(tasks.secret)
+      .pipe(Effect.provideService(TasksKeyAudience, true));
+
+    assert.strictEqual(yield* reason(TasksKeys.issue(keySession, requested)), "not_allowed");
+    assert.strictEqual(yield* reason(TasksKeys.list(keySession, { orgId })), "not_allowed");
+    assert.strictEqual(yield* reason(TasksKeys.revoke(keySession, requested)), "not_allowed");
+    assert.notStrictEqual(wide.key.sessionId, tasks.key.sessionId);
+    assert.deepInclude(tasks.key, { reach: "tasks" });
+    assert.deepInclude(wide.key, { reach: "everything" });
+    const keys = (yield* TasksKeys.list(zoya.app, { orgId })).keys;
+    assert.sameDeepMembers(keys, [tasks.key, wide.key]);
+
+    assert.notProperty(readLegacyKeyList({ keys }).keys[0], "reach");
   }).pipe(Effect.provide(layer)),
 );
 
