@@ -181,6 +181,9 @@ const scenarios = [
   "code-owner-refusal",
   "owner-rules-review",
   "guard-rails-upgrade",
+  "guard-rails-restart",
+  "guard-rails-replace",
+  "guard-rails-owner-closes",
   "review-leftovers",
 ] as const;
 
@@ -220,6 +223,10 @@ it.effect.each(scenarios)("memory writes through PRs: %s", (scenario) =>
     const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
     const source = `${root}/seed`;
     const remote = `${root}/remote.git`;
+    const guardRailsRestart =
+      scenario === "guard-rails-restart" ||
+      scenario === "guard-rails-replace" ||
+      scenario === "guard-rails-owner-closes";
     const recordIndex = scenario === "guard-rails-upgrade" || scenario === "review-leftovers";
     const indexCalls: Vcs.VcsProcessInput[] = [];
     const git = (cwd: string, args: ReadonlyArray<string>) =>
@@ -250,12 +257,14 @@ it.effect.each(scenarios)("memory writes through PRs: %s", (scenario) =>
       fs
         .readFileString(`${ops}/memory-check.yml`)
         .pipe(Effect.map((text) => text.replace('"<t3code commit SHA>"', `"${pin}"`)));
-    const guarded = [
-      "decision-then-journal",
-      "owner-rules-review",
-      "code-owner-refusal",
-      "guard-rails-upgrade",
-    ].includes(scenario);
+    const guarded =
+      guardRailsRestart ||
+      [
+        "decision-then-journal",
+        "owner-rules-review",
+        "code-owner-refusal",
+        "guard-rails-upgrade",
+      ].includes(scenario);
     if (guarded) {
       yield* fs.makeDirectory(`${source}/.github/workflows`, { recursive: true });
       yield* fs.writeFileString(
@@ -452,7 +461,8 @@ it.effect.each(scenarios)("memory writes through PRs: %s", (scenario) =>
           const rules = yield* bare("show", `${parent}:.github/CODEOWNERS`).pipe(
             Effect.orElseSucceed(() => ""),
           );
-          const changed = (yield* bare("diff", "--name-only", parent, head)).split("\n");
+          const revisions = guardRailsRestart ? [`${parent}...${head}`] : [parent, head];
+          const changed = (yield* bare("diff", "--name-only", ...revisions)).split("\n");
           if (
             !approved.has(number) &&
             changed.some((file) => file !== "" && codeOwnersOf(rules, file).length > 0)
@@ -461,7 +471,9 @@ it.effect.each(scenarios)("memory writes through PRs: %s", (scenario) =>
           const squash = yield* bare(
             ...identity,
             "commit-tree",
-            `${head}^{tree}`,
+            guardRailsRestart
+              ? yield* bare("merge-tree", "--write-tree", parent, head)
+              : `${head}^{tree}`,
             "-p",
             parent,
             "-m",
@@ -672,13 +684,15 @@ it.effect.each(scenarios)("memory writes through PRs: %s", (scenario) =>
           if (operation === "online-copy") landingEpisodes.push({ failure, link });
         }),
     });
-    const config = Layer.succeed(MemoryConfig, {
+    // A deploy between two runs changes only this.
+    let runningBuild = buildCommit;
+    const config = Layer.sync(MemoryConfig, () => ({
       baseDirectory: root,
-      ...(scenario === "code-owner-refusal" ? {} : { buildCommit }),
+      ...(scenario === "code-owner-refusal" ? {} : { buildCommit: runningBuild }),
       repositories: [
         { orgId, repoUrl: remote, path: "state", ...(offGitHub ? {} : { githubRepo: repo }) },
       ],
-    });
+    }));
     const auth = Layer.succeed(Writer.MemoryWriterAuthority, {
       resolve: (_org, wakeupId) =>
         Effect.succeed({
@@ -741,6 +755,81 @@ it.effect.each(scenarios)("memory writes through PRs: %s", (scenario) =>
       }),
       sourceEventId: "owner",
     });
+
+    if (guardRailsRestart) {
+      const ownerNotices = () => notices.flatMap((notice) => notice.owner ?? []);
+      const asks = () => ownerNotices().filter((notice) => notice.startsWith("Approve one change"));
+      const closes = () =>
+        ownerNotices().filter((notice) => notice.includes("was closed without merging"));
+      const approvalNotice = (number: number) =>
+        `Approve one change to the memory repo's rules on GitHub: https://github.com/${repo}/pull/${number}. It lets Avalon Flow save every kind of memory there on its own; until then some of it stays on this server only. Avalon Flow merges it itself once you approve.`;
+      yield* Effect.gen(function* () {
+        yield* settled;
+        const pull = pulls.get(1)!;
+        expect(pull.state).toBe("open");
+        expect(asks()).toEqual([approvalNotice(1)]);
+        if (scenario === "guard-rails-restart") {
+          const memory = yield* Memory.Memory;
+          const { writer } = yield* memory.ensureCheckouts(orgId);
+          yield* git(writer, ["update-ref", "-d", "refs/kin/guard-rails"]);
+          runningBuild = "3".repeat(40);
+        }
+      }).pipe(Effect.provide(writerLayer));
+
+      const originalHead = yield* branchHead(pulls.get(1)!.branch);
+      yield* ownerCommits(
+        scenario === "guard-rails-replace"
+          ? { ".github/CODEOWNERS": (old) => old.replace("@octo-owner", "@other-owner") }
+          : { "rules.md": (old) => `${old}Owner moved main.\n` },
+      );
+
+      yield* Effect.gen(function* () {
+        yield* settled;
+        const lander = yield* Lander.MemoryLander;
+        const originalPull = pulls.get(1)!;
+        if (scenario === "guard-rails-replace") {
+          expect([...pulls.values()].map((pull) => pull.state)).toEqual(["closed", "open"]);
+          expect(asks()).toEqual([approvalNotice(1), approvalNotice(2)]);
+          expect(closes()).toEqual([]);
+          return;
+        }
+
+        expect(originalPull.state).toBe("open");
+        expect(pulls.size).toBe(1);
+        expect(yield* branchHead(originalPull.branch)).toBe(originalHead);
+        expect(ownerNotices()).toEqual([approvalNotice(1)]);
+        if (scenario === "guard-rails-owner-closes") {
+          originalPull.state = "closed";
+          yield* lander.sweep(orgId);
+          yield* settled;
+          yield* lander.signal(orgId);
+          yield* settled;
+          expect(pulls.size).toBe(1);
+          expect(closes()).toEqual([
+            `The change to the memory repo's rules on GitHub was closed without merging, so some memory stays on this server only. Avalon Flow offers it again after its next restart: https://github.com/${repo}/pull/1`,
+          ]);
+          return;
+        }
+
+        approved.add(1);
+        yield* lander.sweep(orgId);
+        expect(yield* landing).toEqual({ _tag: "upgraded" });
+        yield* settled;
+        expect(originalPull.state).toBe("closed");
+        expect(pulls.size).toBe(1);
+        expect(asks()).toEqual([approvalNotice(1)]);
+        expect(closes()).toEqual([]);
+        expect(yield* bare("show", "main:.github/CODEOWNERS")).toBe(installed.trim());
+        expect(yield* bare("show", "main:rules.md")).toContain("Owner moved main.");
+      }).pipe(Effect.provide(writerLayer));
+      if (scenario === "guard-rails-owner-closes") {
+        yield* settled.pipe(Effect.provide(writerLayer));
+        expect([...pulls.values()].map((pull) => pull.state)).toEqual(["closed", "open"]);
+        expect(asks()).toEqual([approvalNotice(1), approvalNotice(2)]);
+        expect(closes()).toHaveLength(1);
+      }
+      return;
+    }
 
     yield* Effect.gen(function* () {
       const memory = yield* Memory.Memory;

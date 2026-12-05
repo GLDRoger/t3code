@@ -1,5 +1,6 @@
 import * as NodeUtil from "node:util";
 import * as Handler from "../handler/KinHandler.ts";
+import * as DeferralFlow from "./deferralFlow.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
@@ -95,6 +96,7 @@ const harness = (
   const kinTicks = new Map<string, Effect.Effect<void>>();
   const layer = ScheduledTasks.layer.pipe(
     Layer.provideMerge(Handler.layer),
+    Layer.provideMerge(DeferralFlow.layer),
     Layer.provideMerge(TriggerService.layer),
     Layer.provideMerge(LeadDelivery.layer),
     Layer.provideMerge(Budget.layer.pipe(Layer.provide(MemoryCache.layer))),
