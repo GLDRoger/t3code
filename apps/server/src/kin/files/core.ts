@@ -317,18 +317,18 @@ export function build(
     return { kind: "files", orgId, parts: chain.slice(1).map((row) => row.diskName) };
   };
   const fail = (code: string) => Object.assign(new Error(code), { code });
+  const lstat = (path: string) => NodeFS.promises.lstat(path, { bigint: true });
   const lstatOrNone = (path: string) =>
-    NodeFS.promises.lstat(path).catch((cause: NodeJS.ErrnoException) => {
+    lstat(path).catch((cause: NodeJS.ErrnoException) => {
       if (cause.code === "ENOENT") return undefined;
       throw cause;
     });
-  type Inode = Pick<NodeFS.Stats, "dev" | "ino">;
+  type Inode = Pick<NodeFS.BigIntStats, "dev" | "ino">;
   const sameInode = (actual: Inode | undefined, expected: Inode) =>
     actual?.dev === expected.dev && actual.ino === expected.ino;
-  const matchesRow = (info: NodeFS.Stats | undefined, row: Row) =>
+  const matchesRow = (info: NodeFS.BigIntStats | undefined, row: Row) =>
     info !== undefined &&
-    Number.isSafeInteger(info.dev) &&
-    Number.isSafeInteger(info.ino) &&
+    info.ino !== 0n &&
     String(info.dev) === row.device &&
     String(info.ino) === row.inode &&
     (row.kind === "folder" ? info.isDirectory() : info.isFile());
@@ -371,7 +371,7 @@ export function build(
         await NodeFS.promises.mkdir(at).catch((cause: NodeJS.ErrnoException) => {
           if (cause.code !== "EEXIST") throw cause;
         });
-      const now = info ?? (await NodeFS.promises.lstat(at));
+      const now = info ?? (await lstat(at));
       if (now.isSymbolicLink() || !now.isDirectory()) throw fail("LINK");
     }
     const root = at;
@@ -398,13 +398,7 @@ export function build(
     checkPlace({ kind: "trash", orgId, parts: [row.fileId, row.diskName] }).pipe(
       Effect.mapError(asChatError),
     );
-  const statOf = (path: string) =>
-    disk("stat", () =>
-      NodeFS.promises.lstat(path).catch((cause: NodeJS.ErrnoException) => {
-        if (cause.code === "ENOENT") return undefined;
-        throw cause;
-      }),
-    );
+  const statOf = (path: string) => disk("stat", () => lstatOrNone(path));
   /** Puts `write`'s result at `target`, never over anything there: a temp beside it, then a link. */
   // Every disk step below leaves nothing half-done in the tree that a later change could move
   // away from under it: a late step then finds its paths gone and fails cleanly.
@@ -418,7 +412,7 @@ export function build(
     const temp = NodePath.join(staging, `${TEMP_PREFIX}${NodeCrypto.randomUUID()}`);
     try {
       await write(temp);
-      const info = await NodeFS.promises.lstat(temp);
+      const info = await lstat(temp);
       await NodeFS.promises.link(temp, target);
       return info;
     } finally {
@@ -435,7 +429,7 @@ export function build(
     orgId: KinOrgId,
     from: string,
     to: string,
-    info: NodeFS.Stats,
+    info: NodeFS.BigIntStats,
     fromParent: Inode,
     toParent: Inode,
   ) => {
@@ -478,7 +472,7 @@ export function build(
       if (
         there !== undefined &&
         sameInode(there, info) &&
-        there.nlink > 1 &&
+        there.nlink > 1n &&
         (await parentAt(to)) !== undefined
       )
         await NodeFS.promises.unlink(to).catch(() => undefined);
@@ -497,7 +491,7 @@ export function build(
       )
         return NodeFS.promises.unlink(from);
       const there = await placedAt(to, toParent, info);
-      if (there !== undefined && there.nlink > 1)
+      if (there !== undefined && there.nlink > 1n)
         await NodeFS.promises.unlink(to).catch(() => undefined);
       throw cause;
     }
@@ -505,7 +499,7 @@ export function build(
   };
   /** An item moved from `from` to `to` as a step's act, with its way back. */
   const relocating = (orgId: KinOrgId, from: string, to: string) => async () => {
-    const info = await NodeFS.promises.lstat(from);
+    const info = await lstat(from);
     const fromParent = await parentOf(from);
     const toParent =
       NodePath.dirname(to) === NodePath.dirname(from) ? fromParent : await parentOf(to);
@@ -1572,7 +1566,7 @@ export function build(
             async () => {
               const parent = await parentOf(target);
               await NodeFS.promises.mkdir(target);
-              const folder = await NodeFS.promises.lstat(target);
+              const folder = await lstat(target);
               identity = folder;
               return async (late: Late) => {
                 const placed = late.rollback.path(target);
@@ -1655,7 +1649,7 @@ export function build(
             async () => {
               const parent = await parentOf(path);
               await NodeFS.promises.mkdir(path);
-              const folder = await NodeFS.promises.lstat(path);
+              const folder = await lstat(path);
               identity = folder;
               return async (late) => {
                 const placed = late.rollback.path(path);
@@ -1695,12 +1689,77 @@ export function build(
     yield* run(draft.steps);
     return made.fileId;
   });
-  /** The top of the tree and Kin's starting folders, once per run. */
-  const ensureTree = Effect.fn("KinFiles.ensureTree")(function* (orgId: KinOrgId) {
+  const restored = new Map<KinOrgId, { readonly updated: number } | { readonly refused: string }>();
+  const relearnTree = Effect.fn("KinFiles.relearnTree")(function* (
+    orgId: KinOrgId,
+    top: Row,
+    rootPath: string,
+    root: NodeFS.BigIntStats,
+  ) {
+    const device = String(root.dev);
+    if (top.device === null || top.device === device) return;
+    const indexed = yield* rowsBy(sql`f.org_id = ${orgId} ORDER BY f.serial`);
+    // Mixed or missing device evidence can't distinguish a partial restore from a substitution.
+    if (
+      root.dev === 0n ||
+      top.device === "0" ||
+      indexed.some((row) => row.device !== top.device || row.inode === null || row.inode === "0")
+    ) {
+      restored.set(orgId, { refused: "The index does not show one previous device for the tree." });
+      return;
+    }
+    const byId = new Map(indexed.map((row) => [row.fileId, row]));
+    const identities = new Map<string, string>();
+    const inodes = new Set<bigint>();
+    for (const row of indexed) {
+      const chain = chainIn(byId, row.fileId);
+      const info =
+        row.fileId === top.fileId
+          ? root
+          : chain[0]?.fileId === top.fileId
+            ? yield* checkPlace(diskPathOf(orgId, chain)).pipe(
+                Effect.flatMap(statOf),
+                Effect.orElseSucceed(() => undefined),
+              )
+            : undefined;
+      if (
+        info === undefined ||
+        info.dev !== root.dev ||
+        info.ino === 0n ||
+        inodes.has(info.ino) ||
+        !(row.kind === "folder"
+          ? info.isDirectory()
+          : info.isFile() && (row.bytes === null || info.size === BigInt(row.bytes)))
+      ) {
+        restored.set(orgId, { refused: "The restored tree does not match the index." });
+        return;
+      }
+      inodes.add(info.ino);
+      identities.set(row.fileId, String(info.ino));
+    }
+    if (!sameInode(yield* statOf(rootPath).pipe(Effect.mapError(asChatError)), root)) {
+      restored.set(orgId, { refused: "The Files root changed during the check." });
+      return;
+    }
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        for (const [id, inode] of identities)
+          yield* sql`UPDATE kin_files SET device = ${device}, inode = ${inode}
+            WHERE org_id = ${orgId} AND file_id = ${id}`;
+      }),
+    );
+    restored.set(orgId, { updated: identities.size });
+  });
+  const initializeTree = Effect.fn("KinFiles.initializeTree")(function* (orgId: KinOrgId) {
     if (ready.has(orgId)) return;
-    yield* checkPlace({ kind: "files", orgId, parts: [] }).pipe(Effect.mapError(asChatError));
+    const rootPath = yield* checkPlace({ kind: "files", orgId, parts: [] }).pipe(
+      Effect.mapError(asChatError),
+    );
+    const root = yield* statOf(rootPath).pipe(Effect.mapError(asChatError));
+    if (root?.isDirectory() !== true) return yield* notFound;
     yield* diskNames(orgId);
     const [top] = yield* rowsBy(sql`f.org_id = ${orgId} AND f.parent_id IS NULL`);
+    if (top !== undefined) yield* relearnTree(orgId, top, rootPath, root);
     let rootId = top?.fileId;
     if (rootId === undefined) {
       const at = yield* Clock.currentTimeMillis;
@@ -1709,7 +1768,7 @@ export function build(
         insertRow(
           orgId,
           { _tag: "system" },
-          { fileId, kind: "folder", parentId: null, name: "", audience: "team" },
+          { fileId, kind: "folder", parentId: null, name: "", audience: "team", identity: root },
           at,
         ),
       );
@@ -1724,6 +1783,9 @@ export function build(
       yield* ensureFolder(orgId, folder.role, folder.name, parent, folder.audience);
     }
     ready.add(orgId);
+  });
+  const ensureTree = Effect.fn("KinFiles.ensureTree")(function* (orgId: KinOrgId) {
+    if (!ready.has(orgId)) yield* lockedChange(initializeTree(orgId));
   });
   const rootOf = Effect.fn("KinFiles.rootOf")(function* (orgId: KinOrgId) {
     yield* ensureTree(orgId);
@@ -2665,7 +2727,7 @@ export function build(
   const HOLD_PREFIX = `${TEMP_PREFIX}purge-`;
   const FOUND_NAME = "Found on the computer";
   const FOUND_SOURCE = "found:";
-  type TrashEntry = { readonly parts: ReadonlyArray<string>; readonly info: NodeFS.Stats };
+  type TrashEntry = { readonly parts: ReadonlyArray<string>; readonly info: NodeFS.BigIntStats };
   // After a restart there is no proof left for a committed hold; keep it for the check.
   const reclaimable = new Map<
     string,
@@ -2784,7 +2846,7 @@ export function build(
       indexed.set(key, id);
       const source = { path: NodePath.join(slot, ...entry.parts.slice(1)), name, linkable: false };
       const content =
-        entry.info.isFile() && entry.info.size <= COPY_MAX_BYTES
+        entry.info.isFile() && entry.info.size <= BigInt(COPY_MAX_BYTES)
           ? yield* sha256Of(source.path).pipe(Effect.mapError(asChatError))
           : undefined;
       if (content !== undefined) yield* keepCopy(orgId, source, content);
@@ -2798,7 +2860,7 @@ export function build(
         ownersOnly: true,
         sourceKey: FOUND_SOURCE + id,
         sha256: content?.sha256 ?? null,
-        bytes: entry.info.isFile() ? (content?.bytes ?? entry.info.size) : null,
+        bytes: entry.info.isFile() ? (content?.bytes ?? Number(entry.info.size)) : null,
         mimeType: entry.info.isFile() ? "application/octet-stream" : null,
         identity: entry.info,
         untrusted: true,
@@ -3062,6 +3124,7 @@ export function build(
   ) {
     const viewer = yield* viewerOf(orgId, actor);
     if (!isOwnTap(actor) || !viewer.all) return yield* refused(OWNERS_ONLY);
+    yield* ensureTree(orgId);
     return yield* lockedChange(
       Effect.gen(function* () {
         const rows = (yield* listedTrash(orgId, viewer)).map((chain) => chain.at(-1)!);
@@ -3075,6 +3138,7 @@ export function build(
   });
   const purgeExpired = Effect.fn("KinFiles.purgeExpired")(function* (orgId: KinOrgId) {
     if (started === undefined) return 0;
+    yield* ensureTree(orgId);
     return yield* lockedChange(
       Effect.gen(function* () {
         yield* recoverHolds(orgId);
@@ -3459,10 +3523,10 @@ export function build(
           const staging = await anchor({ kind: "staging", orgId, parts: [] });
           const temp = NodePath.join(staging, `${TEMP_PREFIX}${NodeCrypto.randomUUID()}`);
           const parent = await parentOf(target);
-          let landed: NodeFS.Stats;
+          let landed: NodeFS.BigIntStats;
           try {
             await NodeFS.promises.copyFile(source, temp, NodeFS.constants.COPYFILE_FICLONE);
-            landed = await NodeFS.promises.lstat(temp);
+            landed = await lstat(temp);
             identity = landed;
             await NodeFS.promises.rename(temp, target);
           } catch (cause) {
@@ -3703,6 +3767,19 @@ export function build(
     const rows = yield* rowsBy(sql`f.org_id = ${orgId}`);
     const byId = new Map(rows.map((row) => [row.fileId, row]));
     const problems: Array<KinFilesProblem> = [];
+    const restore = restored.get(orgId);
+    if (restore !== undefined) {
+      if ("updated" in restore)
+        yield* Effect.logInfo(
+          "Files learned new identities after the tree changed devices.",
+          restore,
+        );
+      else
+        yield* Effect.logWarning(
+          "Files did not refresh identities after a device change.",
+          restore,
+        );
+    }
     const diskProbe = Option.getOrUndefined(yield* diskNames(orgId));
     yield* Effect.logInfo(
       "Files name comparison on this disk.",
@@ -3766,7 +3843,8 @@ export function build(
         problems.push({ id: row.fileId, path: shown, problem: "not_a_folder" });
       else if (
         (row.device !== null && !matchesRow(info, row)) ||
-        (row.kind === "file" && (!info.isFile() || (row.bytes !== null && info.size !== row.bytes)))
+        (row.kind === "file" &&
+          (!info.isFile() || (row.bytes !== null && info.size !== BigInt(row.bytes))))
       )
         problems.push({ id: row.fileId, path: shown, problem: "changed" });
       else if (row.kind === "folder" && row.trashedAt === null && !trashedIn(chain))

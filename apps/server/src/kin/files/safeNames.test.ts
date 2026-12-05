@@ -4,13 +4,24 @@ import * as NodePath from "node:path";
 
 import { assert } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import type * as SqlClient from "effect/sql/SqlClient";
+import { vi } from "vite-plus/test";
 
 import fileDevice from "../persistence/migrations/K255_FileDevice.ts";
 import { make } from "./KinFiles.ts";
 import { failure, filesTest, itemOf, orgId, owner, rhea, setup } from "./files.testkit.ts";
 
 const test = filesTest();
+
+const seedClient = Effect.fnUntraced(function* (sql: SqlClient.SqlClient) {
+  yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, created_at)
+      VALUES (${orgId}, 'clients', 'Clients', 'C', 1)`;
+  yield* sql`INSERT INTO kin_records (org_id, record_id, register_id, key, title, owner_kind,
+        owner_id, created_by_kind, origin_key, created_at, updated_at)
+      VALUES (${orgId}, 'c1', 'clients', 'C-1', 'Straße', 'person', ${rhea}, 'person', 'seed:c1', 1, 1)`;
+});
 
 test("the same visible folded name can't be created twice or arrive by upload, rename, move, copy or Restore", () =>
   Effect.gen(function* () {
@@ -68,11 +79,7 @@ test("on a folding disk, trashing a person's folder cannot take a client's files
       NodeFS.rmdirSync(onDisk("Clients", left));
     }
     if (!probe.foldsSharpS) return;
-    yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, created_at)
-      VALUES (${orgId}, 'clients', 'Clients', 'C', 1)`;
-    yield* sql`INSERT INTO kin_records (org_id, record_id, register_id, key, title, owner_kind,
-        owner_id, created_by_kind, origin_key, created_at, updated_at)
-      VALUES (${orgId}, 'c1', 'clients', 'C-1', 'Straße', 'person', ${rhea}, 'person', 'seed:c1', 1, 1)`;
+    yield* seedClient(sql);
     const client = yield* files.folderFor(orgId, "client:c1");
     yield* upload(owner, client, "Brief.txt", "client bytes");
     yield* files.trash(orgId, owner, [mine.id]);
@@ -84,6 +91,65 @@ test("on a folding disk, trashing a person's folder cannot take a client's files
       "trashing the person's folder took the client's bytes",
     );
     assert.strictEqual(NodeFS.readFileSync(clientFile, "utf8"), "client bytes");
+  }));
+
+const restartFiles = (stateDir: string) =>
+  make({ stateDir, attachmentsDir: NodePath.join(stateDir, "attachments") });
+
+const oldDevice = "1152921504606846977";
+
+test("a whole-tree device change reattaches client and bill folders and keeps Trash deletable", () =>
+  Effect.gen(function* () {
+    const { files, roleOf, upload, sql, stateDir, onDisk } = yield* setup;
+    yield* seedClient(sql);
+    const client = yield* files.folderFor(orgId, "client:c1");
+    const bills = yield* files.folderFor(orgId, "money.bills:2099-02");
+    const trashed = yield* upload(owner, yield* roleOf("company"), "Old.txt", "old bytes");
+    yield* files.trash(orgId, owner, [trashed.id]);
+    yield* sql`UPDATE kin_files SET device = ${oldDevice} WHERE org_id = ${orgId}`;
+
+    const restarted = yield* restartFiles(stateDir);
+    assert.strictEqual(yield* restarted.folderFor(orgId, "client:c1"), client);
+    assert.strictEqual(yield* restarted.folderFor(orgId, "money.bills:2099-02"), bills);
+    const logs: unknown[] = [];
+    const check = yield* restarted
+      .check(orgId, owner)
+      .pipe(Effect.provide(Logger.layer([Logger.make(({ message }) => logs.push(message))])));
+    assert.isEmpty(check.problems);
+    assert.include(
+      JSON.stringify(logs),
+      "Files learned new identities after the tree changed devices.",
+    );
+
+    assert.deepStrictEqual(yield* restarted.emptyTrash(orgId, owner, 1), { removed: 1 });
+    assert.isFalse(NodeFS.existsSync(onDisk("Found on the computer")));
+
+    const root = NodeFS.lstatSync(onDisk(), { bigint: true });
+    const [stored] = yield* sql<{
+      device: string;
+      inode: string;
+    }>`SELECT device, inode FROM kin_files
+      WHERE org_id = ${orgId} AND parent_id IS NULL`;
+    assert.deepStrictEqual(stored, { device: String(root.dev), inode: String(root.ino) });
+  }));
+
+test("a partial restore does not restamp any rows even when the device changed", () =>
+  Effect.gen(function* () {
+    const { files, sql, stateDir, onDisk } = yield* setup;
+    yield* files.folderFor(orgId, "money.bills:2099-02");
+    yield* sql`UPDATE kin_files SET device = ${oldDevice} WHERE org_id = ${orgId}`;
+    const roleDir = onDisk("Money", "Bills and receipts", "2099-02");
+    NodeFS.rmdirSync(roleDir);
+    NodeFS.writeFileSync(roleDir, "not a folder");
+
+    const restarted = yield* restartFiles(stateDir);
+    assert.strictEqual(
+      (yield* failure(restarted.folderFor(orgId, "company"))).reason,
+      "invalid_state",
+    );
+    const [changed] = yield* sql<{ count: number }>`SELECT COUNT(*) AS count
+      FROM kin_files WHERE org_id = ${orgId} AND device IS NOT ${oldDevice}`;
+    assert.strictEqual(changed?.count, 0);
   }));
 
 test("role folders never adopt a foreign folder, and the same folder reattaches after restart", () =>
@@ -104,15 +170,47 @@ test("role folders never adopt a foreign folder, and the same folder reattaches 
 
     const role = "money.bills:2099-02";
     const id = yield* files.folderFor(orgId, role);
-    const restart = yield* make({
-      stateDir,
-      attachmentsDir: NodePath.join(stateDir, "attachments"),
-    });
+    const restart = yield* restartFiles(stateDir);
     assert.strictEqual(yield* restart.folderFor(orgId, role), id);
     const made = onDisk("Money", "Bills and receipts", "2099-02");
     NodeFS.renameSync(made, `${made} (original)`);
     NodeFS.mkdirSync(made);
-    assert.strictEqual((yield* failure(restart.folderFor(orgId, role))).reason, "invalid_state");
+    const again = yield* restartFiles(stateDir);
+    assert.strictEqual((yield* failure(again.folderFor(orgId, role))).reason, "invalid_state");
+    assert.deepInclude((yield* again.check(orgId, owner)).problems, {
+      id,
+      path: "Money › Bills and receipts › 2099-02",
+      problem: "changed",
+    });
+  }));
+
+test("role identities keep adjacent values above JavaScript's safe integer range distinct", () =>
+  Effect.gen(function* () {
+    const { files, roleOf, sql, onDisk } = yield* setup;
+    yield* roleOf("money.bills");
+    const path = NodePath.join(
+      NodeFS.realpathSync(onDisk("Money", "Bills and receipts")),
+      "2099-02",
+    );
+    const device = BigInt(oldDevice);
+    let inode = device + 2n;
+    const lstat = NodeFS.promises.lstat.bind(NodeFS.promises);
+    using _stat = vi.spyOn(NodeFS.promises, "lstat").mockImplementation(async (...args) => {
+      const info = await lstat(...args);
+      if (String(args[0]) === path) {
+        if (typeof info.ino === "bigint") Object.assign(info, { dev: device, ino: inode });
+        else Object.assign(info, { dev: Number(device), ino: Number(inode) });
+      }
+      return info;
+    });
+    const role = "money.bills:2099-02";
+    const id = yield* files.folderFor(orgId, role);
+    const [identity] = yield* sql<{ device: string; inode: string }>`SELECT device, inode
+      FROM kin_files WHERE org_id = ${orgId} AND file_id = ${id}`;
+    assert.deepStrictEqual(identity, { device: String(device), inode: String(inode) });
+    assert.strictEqual(yield* files.folderFor(orgId, role), id);
+    inode += 1n;
+    assert.strictEqual((yield* failure(files.folderFor(orgId, role))).reason, "invalid_state");
   }));
 
 test("the check reports existing folded disk collisions without hiding either indexed item", () =>
