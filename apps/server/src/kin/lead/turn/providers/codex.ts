@@ -585,6 +585,7 @@ export const codex = {
   driver: DRIVER,
   lookup: "provider",
   turnContextBeside: false,
+  instructionPlacement: "system",
   capabilities: {
     shell: ["shell", "exec_command"],
     readFiles: ["shell"],

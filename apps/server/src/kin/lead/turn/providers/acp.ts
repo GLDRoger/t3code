@@ -281,6 +281,7 @@ export const acp = {
   driver: "acpRegistry",
   lookup: "none",
   turnContextBeside: false,
+  instructionPlacement: "system",
   capabilities: {},
   install,
 } satisfies KinProvider<never>;

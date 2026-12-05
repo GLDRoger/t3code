@@ -1,4 +1,5 @@
 import * as ScheduledTasks from "../triggers/scheduledTasks.ts";
+import * as DeferralFlow from "../triggers/deferralFlow.ts";
 import * as KinTriggerInbox from "../triggers/KinTriggerInbox.ts";
 import * as LeadDelivery from "../lead/LeadDelivery.ts";
 import * as Memory from "../memory/Memory.ts";
@@ -715,6 +716,7 @@ it.effect.each(["enabled", "disabled", "run-now"] as const)(
           }).pipe(
             Effect.provide(
               ScheduledTasks.layerWithHandler.pipe(
+                Layer.provide(DeferralFlow.layer),
                 Layer.provide(
                   Layer.mock(ThreadManagementService)({
                     getThreadShell: (threadId) =>

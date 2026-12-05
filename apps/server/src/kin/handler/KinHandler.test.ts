@@ -11,10 +11,12 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { PersistenceDecodeError } from "../../persistence/Errors.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
+import { iso } from "../dayText.ts";
 import { DAY_MS, HOUR_MS, MINUTE_MS } from "../durations.ts";
 import * as Budget from "../lead/KinBudget.ts";
 import * as LeadDelivery from "../lead/LeadDelivery.ts";
 import * as MemoryCache from "../memory/MemoryCache.ts";
+import * as DeferralFlow from "../triggers/deferralFlow.ts";
 import * as TriggerScheduler from "../triggers/KinTriggerScheduler.ts";
 import * as TriggerService from "../triggers/KinTriggerService.ts";
 import { fixture, item, orgId, seed } from "../triggers/routines.testkit.ts";
@@ -42,6 +44,7 @@ const task = item("sch-prs", {
 
 const dependenciesOn = (sqlite = Sqlite.layerMemory) =>
   TriggerService.layer.pipe(
+    Layer.provideMerge(DeferralFlow.layer),
     Layer.provideMerge(LeadDelivery.layer),
     Layer.provideMerge(Budget.layer.pipe(Layer.provide(MemoryCache.layer))),
     Layer.provideMerge(fixture([reminder, task], { sqlite })),
@@ -182,15 +185,23 @@ it.effect("task retries at 1, 2 and 4 minutes across drain restarts, then skips 
   }).pipe(Effect.provide(dependencies)),
 );
 
-it.effect("leaves a fire with no matching kind for the old drains", () =>
+it.effect("leaves a GitHub recheck for its own drain", () =>
   Effect.gen(function* () {
     yield* setup();
-    yield* (yield* TriggerService.KinTriggerService).syncItem({ ...reminder, on_due: "ask" });
+    const sql = yield* SqlClient.SqlClient;
+    const event = {
+      orgId,
+      fireId: "github-recheck",
+      dueAt: iso(remindAt),
+      firedAt: iso(remindAt),
+      lateByMs: 0,
+      payload: { kind: "github_recheck", repo: null, reason: "stale", sourceFireId: "old-fire" },
+    };
+    yield* sql`INSERT INTO kin_trigger_inbox (fire_id, org_id, payload_json, received_at)
+      VALUES (${event.fireId}, ${orgId}, ${JSON.stringify(event)}, ${remindAt})`;
     yield* TestClock.setTime(remindAt);
-    yield* wakeClock;
     yield* drain;
     assert.deepStrictEqual(yield* settled, [{ attempts: 0, retryAt: null, outcome: null }]);
-    const sql = yield* SqlClient.SqlClient;
     assert.lengthOf(yield* sql`SELECT 1 FROM kin_trigger_inbox WHERE consumed_at IS NULL`, 1);
     assert.lengthOf(yield* queued, 0);
   }).pipe(Effect.provide(dependencies)),
