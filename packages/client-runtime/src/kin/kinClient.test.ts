@@ -63,7 +63,7 @@ const otherOrg = KinOrgId.make("org-other");
 class HostRefused extends Schema.TaggedError<HostRefused>()("HostRefused", {
   message: Schema.String,
 }) {}
-type Answers = Record<string, (input: never) => Effect.Effect<unknown, HostRefused>>;
+type Answers = Record<string, (input: never) => Effect.Effect<unknown, HostRefused | KinChatError>>;
 
 const connected: SupervisorConnectionState = {
   ...AVAILABLE_CONNECTION_STATE,
@@ -151,6 +151,48 @@ const directory: KinOrgsListResult = {
 } as unknown as KinOrgsListResult;
 
 describe("makeKinClient", () => {
+  it.effect("loads task-picker projects even when Clients is refused", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const project = { key: KinRecordKey.make("P-1"), name: "Invented project" };
+        const { kinClient, registry, calls } = yield* setup({
+          "kin.work.parties": () =>
+            Effect.fail(
+              new KinChatError({
+                reason: "not_allowed",
+                message: "Clients is not available.",
+              }),
+            ),
+          "kin.work.projects": (input: { readonly forTask?: true; readonly state?: string }) =>
+            Effect.succeed({
+              projects: input.forTask === true && input.state === undefined ? [project] : [],
+            }),
+        });
+        const choice = (forTask?: true) =>
+          kinClient.workChoices({
+            environmentId: env,
+            input: forTask === true ? { orgId: org, forTask } : { orgId: org },
+          });
+        expect(yield* settled(registry, choice(true))).toEqual(
+          Exit.succeed({
+            clients: [],
+            projects: [project],
+            doneProjects: [],
+          }),
+        );
+        expect(
+          calls.filter(({ tag }) => tag === "kin.work.projects").map(({ input }) => input),
+        ).toEqual(
+          expect.arrayContaining([
+            { orgId: org, forTask: true, limit: 100 },
+            { orgId: org, forTask: true, state: "done", limit: 100 },
+          ]),
+        );
+        expect(Exit.isFailure(yield* settled(registry, choice()))).toBe(true);
+      }),
+    ),
+  );
+
   it.effect("creates one agent per org and name in flight, whatever the domain says", () =>
     Effect.scoped(
       Effect.gen(function* () {

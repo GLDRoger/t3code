@@ -705,7 +705,7 @@ export const KIN_PLACES = [
       "lead": "both",
       "member": "both"
     },
-    "note": "It asks what, who and when; repeats, with, client, project and notes wait under More. Give it to is the people picker on the web, and five likely people plus Someone else… on the phone. The web Due is a date button with a calendar.",
+    "note": "It asks what, who and when; repeats, with, client, project and notes wait under More. Give it to is the people picker on the web, and five likely people plus Someone else… on the phone. The web Due is a date button with a calendar. Teammates can add a task in any project they are on.",
     "form": true
   },
   {

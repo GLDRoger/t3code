@@ -1668,6 +1668,7 @@ export type KinPartiesResult = typeof KinPartiesResult.Type;
 /** Projects, soonest target first. Open only unless `state` says otherwise. */
 export const KinProjectsInput = Schema.Struct({
   orgId: KinOrgId,
+  forTask: Schema.optional(Schema.Literal(true)),
   party: Schema.optional(KinRecordKey),
   state: Schema.optional(KinProjectState),
   text: Schema.optional(Schema.String.check(Schema.isMaxLength(200))),

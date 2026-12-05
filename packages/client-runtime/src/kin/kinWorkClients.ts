@@ -2055,22 +2055,15 @@ export const kinProjectPageKeys = (page: KinProjectPage): ReadonlySet<string> =>
     ...(page.results === undefined ? [] : ["C-*", "CT-*", "DL-*"]),
   ]);
 
-/**
- * What a new task may be put under for this viewer, as the host's `teamRule` takes it: anything
- * for the owner level; for a teammate the projects they lead, and the clients they see once their
- * Clients switch is on. Before the host has said (`me` null), or a host that sends no `leads`,
- * offers all and lets the host refuse.
- */
-export function kinNewTaskChoices<C, P extends { readonly key: KinRecordKey }>(
+/** The host lists the projects the person is on; clients still require the Clients switch. */
+export function kinNewTaskChoices<C, P>(
   choices: { readonly clients: ReadonlyArray<C>; readonly projects: ReadonlyArray<P> },
   me: Pick<KinAccessMeResult, "access" | "leads" | "places"> | null,
 ): { readonly clients: ReadonlyArray<C>; readonly projects: ReadonlyArray<P> } {
-  const led = kinTaskProjectsAllowed(me);
-  if (me === null || led === null) return choices;
+  if (me === null || kinOwnerLevel(me.access) || me.leads === undefined) return choices;
   return {
-    // With Clients on, a teammate sets any client they see on their own task.
     clients: me.places?.clients === true ? choices.clients : [],
-    projects: choices.projects.filter((project) => led.has(project.key)),
+    projects: choices.projects,
   };
 }
 

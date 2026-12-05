@@ -221,7 +221,15 @@ export const projects = Effect.fn("KinWork.projects")(function* (
   input: KinProjectsInput,
   options: ThroughKey = {},
 ) {
-  const viewer = scoped(yield* reader(people, input.orgId), options);
+  const forTask = input.forTask === true && options.keyed !== true;
+  const view = forTask
+    ? yield* viewerOf(people, input.orgId).pipe(
+        Effect.map((viewer) =>
+          viewer.teammate ? viewerOfPeople([viewer.person.personId]) : KIN_OWNER_LEVEL,
+        ),
+      )
+    : yield* reader(people, input.orgId);
+  const viewer = scoped(view, options);
   const { now, seq } = yield* asOf(input.orgId, viewer);
   const party =
     input.party === undefined
@@ -236,7 +244,7 @@ export const projects = Effect.fn("KinWork.projects")(function* (
           ),
         );
   const page = yield* read(
-    Crm.projects(input.orgId, now, { ...input, partyId: party?.recordId }, viewer),
+    Crm.projects(input.orgId, now, { ...input, forTask, partyId: party?.recordId }, viewer),
   );
   return {
     projects: page.rows,

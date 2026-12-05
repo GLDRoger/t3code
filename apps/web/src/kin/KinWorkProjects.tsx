@@ -244,7 +244,7 @@ function ProjectPage(
   const addTask =
     props.onAddTask === null || view.closed !== null || !view.adds
       ? null
-      : () => props.onAddTask?.(kinWorkDraftFor({ party, project: view.ref }));
+      : () => props.onAddTask?.(kinWorkDraftFor({ project: view.ref }));
   const leadRow = view.people.some((row) => row.lead);
   const changeLead = canChange ? () => setChoosingLead(true) : null;
   return (

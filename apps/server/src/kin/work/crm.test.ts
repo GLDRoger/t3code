@@ -3594,6 +3594,56 @@ it.effect(
       });
       assert.deepStrictEqual([moved.project?.key, moved.party?.key], [undefined, other.key]);
 
+      const onIt = yield* Clients.createProject([owner], {
+        orgId,
+        name: "Invented retainer they help on",
+        members: [me],
+        clientRequestId: "on-it",
+      });
+      const offIt = yield* Clients.createProject([owner], {
+        orgId,
+        name: "Invented retainer of someone else's",
+        clientRequestId: "off-it",
+      });
+      const createIn = (project: string) =>
+        OwnerWork.create([mate], {
+          orgId,
+          title: "Invented project task",
+          project,
+          clientRequestId: `new-task:${project}`,
+        });
+      assert.strictEqual((yield* createIn(onIt.key)).project?.key, onIt.key);
+      assert.strictEqual((yield* createIn(offIt.key).pipe(Effect.flip)).reason, "not_found");
+      const holderTask = yield* Clients.createProject([owner], {
+        orgId,
+        name: "Invented project with a task they hold",
+        clientRequestId: "holder-project",
+      });
+      yield* OwnerWork.create([owner], {
+        orgId,
+        title: "Invented assigned task",
+        project: holderTask.key,
+        owner: me,
+        clientRequestId: "holder-task",
+      });
+      yield* switchTo(false);
+      assert.propertyVal(
+        yield* Clients.projects([mate], { orgId }).pipe(Effect.flip),
+        "reason",
+        "not_allowed",
+      );
+      const listed = (yield* Clients.projects([mate], { orgId, forTask: true })).projects.map(
+        (row) => row.key,
+      );
+      yield* switchTo(true);
+      assert.include(listed, holderTask.key);
+      assert.notInclude(listed, offIt.key);
+      const created = yield* createIn(holderTask.key);
+      assert.strictEqual(
+        (yield* OwnerWork.get([owner], { orgId, key: created.key })).project?.key,
+        holderTask.key,
+      );
+      assert.strictEqual((yield* createIn(holderTask.key)).key, created.key);
       // A task they file in a project they lead with no client keeps a client only while they
       // see it: switched off, or the client made private, and it is gone, past values too.
       const own = yield* Clients.createProject([owner], {
@@ -3608,19 +3658,6 @@ it.effect(
         project: own.key,
         party: "C-1",
         clientRequestId: "filed",
-      });
-      // Into a project they are on but don't lead: refused as theirs not to do, never as gone;
-      // one they aren't on stays unknown to them.
-      const onIt = yield* Clients.createProject([owner], {
-        orgId,
-        name: "Invented retainer they help on",
-        members: [me],
-        clientRequestId: "on-it",
-      });
-      const offIt = yield* Clients.createProject([owner], {
-        orgId,
-        name: "Invented retainer of someone else's",
-        clientRequestId: "off-it",
       });
       const into = (project: string) =>
         OwnerWork.update([mate], { orgId, key: task.key, rev: task.rev, project }).pipe(

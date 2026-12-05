@@ -488,6 +488,11 @@ export function KinPlaceView({
   });
   const moneyLists = useKinLists(props, { enabled: ready && place === "money", money: true });
   const [adding, setAdding] = useState<Adding>(null);
+  const taskChoices = useKinWorkChoices(
+    props,
+    ready && hostClients && adding?.type === "task",
+    true,
+  );
   const searching = dialog === "search";
   // Where the task list starts when it is opened from a client: narrowed to that client.
   const [narrowed, setNarrowed] = useState<KinWorkFilter>(() =>
@@ -1239,7 +1244,7 @@ export function KinPlaceView({
         <KinWorkNewDialog
           {...props}
           directory={directory}
-          choices={pickers ? choices : null}
+          choices={pickers ? taskChoices : null}
           start={adding.draft}
           onAdded={(key) => {
             const fromDeal = adding.draft.deal != null;

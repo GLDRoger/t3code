@@ -37,7 +37,6 @@ import {
   KIN_SHORT_FORMS,
   kinNewTaskChoices,
   kinShortFormFold,
-  kinTaskProjectsAllowed,
   kinWorkDraftAnother,
   type KinShortFormField,
 } from "@t3tools/client-runtime/kin/kinWorkClients";
@@ -173,7 +172,7 @@ function KinWorkNewForm(props: KinWorkTarget & { readonly start: KinWorkDraft })
   const hostClients =
     kinWorkHostClients(work._tag === "ready" ? work.live.summary : null) && clientsOn;
   const me = useAtomValue(kinAccessMeAtom(connectionAtomRuntime, environmentId));
-  const choices = kinNewTaskChoices(useKinWorkChoices(target, allowed && hostClients), me);
+  const choices = kinNewTaskChoices(useKinWorkChoices(target, allowed && hostClients, true), me);
   const offersClient = choices.clients.length > 0 || draft.party !== null;
   const offersProject = choices.projects.length > 0 || draft.project !== null;
   const words = kinWorkDraftWords(draft);
@@ -456,11 +455,11 @@ function KinWorkNewForm(props: KinWorkTarget & { readonly start: KinWorkDraft })
               <KinWorkPlacePicker
                 target={target}
                 noun="project"
+                forTask
                 icon="folder"
                 label={KIN_WORK_NEW_COPY.projectLabel}
                 held={draft.project}
                 choices={choices.projects}
-                only={kinTaskProjectsAllowed(me)}
                 disabled={saving}
                 onPick={(project) => setDraft((held) => ({ ...held, project }))}
               />

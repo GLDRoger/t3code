@@ -389,6 +389,7 @@ const refId = Effect.fn("KinWork.refId")(function* (
   orgId: KinOrgId,
   key: string | null | undefined,
   list: "clients" | "projects",
+  newTask = false,
 ) {
   if (key === undefined) return undefined;
   if (viewer.teammate) {
@@ -406,7 +407,8 @@ const refId = Effect.fn("KinWork.refId")(function* (
     if ((yield* ledIds(viewer)).has(row.recordId)) return row.recordId;
     // One they are on is no secret to them: say who files tasks there, not that it is gone.
     const on = yield* inProject(orgId, viewer.person.personId, row.recordId).pipe(workFailure);
-    return yield* on ? notTheirProject : missing(key, list);
+    if (!on) return yield* missing(key, list);
+    return newTask ? row.recordId : yield* notTheirProject;
   }
   if (key === null) return null;
   return (yield* inList(orgId, key, list)).recordId;
@@ -1372,7 +1374,13 @@ export const create = Effect.fn("KinWork.create")(function* (
     input.from === undefined
       ? undefined
       : yield* checkedFrom(input.orgId, partyId, input.from).pipe(workFailure);
-  const projectId = yield* refId(viewer, input.orgId, input.project, "projects");
+  const projectId = yield* refId(
+    viewer,
+    input.orgId,
+    input.project,
+    "projects",
+    input.list === undefined && connection === undefined,
+  );
   const custom = input.list === "milestones" ? undefined : input.list;
   if (custom === undefined && input.fields !== undefined) return yield* TEAM_REFUSED;
   const milestone = input.list === "milestones";
