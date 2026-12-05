@@ -224,6 +224,8 @@ export function KinFilesPage(
     const value: KinFilesChangeResult = answer.value;
     if (value._tag === "wider") return kinFilesWiderText(value.gains, m);
     setProblem(null);
+    // The hits were read before this change; ask again so a renamed or moved row is current.
+    if (searching) search(query);
     const folderName = to === null ? null : to.name === "" ? m(KIN_FILES.top) : to.name;
     const id = toastManager.add({
       type: "success",
@@ -864,8 +866,8 @@ function FileRow(props: {
         <Button
           size="xs"
           variant="outline"
-          disabled={actions[0]?.off != null}
-          title={actions[0]?.off ?? undefined}
+          disabled={actions.find((one) => one.action === "restore")?.off != null}
+          title={actions.find((one) => one.action === "restore")?.off ?? undefined}
           onClick={() => props.onAct("restore")}
         >
           {m(KIN_FILES.restore)}
