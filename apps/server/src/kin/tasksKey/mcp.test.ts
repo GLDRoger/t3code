@@ -42,6 +42,7 @@ import * as People from "../people/KinPeople.ts";
 import * as Pulse from "../pulse/KinPulse.ts";
 import { draftWakeText } from "../pulse/draftWake.ts";
 import { queueCheckIn } from "../pulse/checkIn.ts";
+import { poll as pollOutside } from "../pulse/outside.ts";
 import { reviewWakes } from "../pulse/reviewWake.ts";
 import { directKey } from "../lead/LeadAccess.ts";
 import { dayRecord, dayRecordEmpty } from "../lead/dayRecord.ts";
@@ -1134,6 +1135,46 @@ it.effect("an overdue obligation dated by a tasks key cannot wake the client's d
     assert.lengthOf(woken, 1);
     assert.match(woken[0]!, new RegExp(`^client_waiting_on_us:${broad.key}:`));
   }).pipe(Effect.provide(pulseLayer)),
+);
+
+it.effect("a tasks key cannot make a calendar poll wake an agent by renaming a task", () =>
+  Effect.gen(function* () {
+    const at = Date.parse("2026-12-04T12:00:00Z");
+    yield* TestClock.setTime(at);
+    const { orgId, tasks, wide, make, sql } = yield* agentWork;
+    const northern = yield* make("Invented old north meeting", { category: "meeting" });
+    const southern = yield* make("Invented old south meeting", { category: "meeting" });
+    const northSubject = "Invented calendar north";
+    const southSubject = "Invented calendar south";
+    hasResult(yield* tasks("update_task", { key: northern.key, title: northSubject }), {
+      title: northSubject,
+    });
+    hasResult(yield* wide("update_task", { key: southern.key, title: southSubject }), {
+      title: southSubject,
+    });
+
+    const matched = yield* pollOutside(orgId, at, {
+      read: () =>
+        Effect.succeed({
+          lines: [northSubject, southSubject].map((subject, i) => ({
+            source: "calendar" as const,
+            id: `invented-event-${i}`,
+            connection: "Invented calendar",
+            at: DateTime.formatIso(DateTime.makeUnsafe(at)),
+            who: null,
+            subject,
+            where: null,
+          })),
+          seen: [],
+        }),
+      seen: () => Effect.void,
+    });
+    assert.deepStrictEqual(matched, ["invented-event-1"]);
+    assert.lengthOf(
+      yield* sql`SELECT event_id FROM kin_events WHERE org_id = ${orgId} ORDER BY event_id`,
+      1,
+    );
+  }).pipe(Effect.provide(layer)),
 );
 
 it.effect("a tasks key cannot close a task that an agent's open ask depends on", () =>

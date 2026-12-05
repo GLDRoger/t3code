@@ -13,6 +13,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import { automationTouched } from "../tasksKey/taskAutomation.ts";
 
 import type { KinConnectionActivity, KinConnections } from "../connections/ConnectionsService.ts";
 import * as KinShell from "../shell/KinShell.ts";
@@ -223,9 +224,10 @@ export const matchLines = Effect.fn("KinPulseOutside.match")(function* (
   const sql = yield* SqlClient.SqlClient;
   if (lines.length === 0) return [];
   const meetings = yield* sql<{ key: string; title: string; registerId: string }>`SELECT key,
-      title, register_id AS "registerId" FROM kin_records
-    WHERE org_id = ${orgId} AND state IN ('open', 'doing', 'waiting')
-      AND ((register_id = 'work' AND category = 'meeting') OR register_id = 'clients')
+      title, register_id AS "registerId" FROM kin_records r
+    WHERE r.org_id = ${orgId} AND r.state IN ('open', 'doing', 'waiting')
+      AND (r.register_id = 'clients' OR (r.register_id = 'work' AND r.category = 'meeting'
+        AND NOT ${automationTouched(sql, sql`r.org_id`, sql`r.record_id`)}))
     ORDER BY key`;
   const matched: Array<Matched> = [];
   for (const line of lines) {
