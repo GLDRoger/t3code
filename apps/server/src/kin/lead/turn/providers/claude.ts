@@ -327,20 +327,27 @@ const decisionHook = (plan: KinSessionPlan): HookCallbackMatcher => ({
   hooks: [
     async (input) => {
       if (input.hook_event_name !== "PreToolUse") return {};
+      const deny = async (reason?: string) => {
+        const attempted = builtinTools.some((tool) => tool === input.tool_name)
+          ? input.tool_name
+          : "other_tool";
+        await Effect.runPromise(plan.recordRefusal?.(attempted, reason) ?? Effect.void);
+        return refused(reason);
+      };
       const kinTool = input.tool_name.startsWith("mcp__") || input.tool_name === "ToolSearch";
       if (plan.seat === "confined") {
         if (kinTool) return {};
-        if (input.tool_name !== CONFINED_SEARCH) return refused();
+        if (input.tool_name !== CONFINED_SEARCH) return deny();
         const reason = await Effect.runPromise(plan.webSearch);
-        return reason === undefined ? {} : refused(reason);
+        return reason === undefined ? {} : deny(reason);
       }
       if (kinTool && plan.seat !== "delegated") return {};
       const reason = await Effect.runPromise(plan.refusal);
-      if (reason !== undefined) return refused(reason);
+      if (reason !== undefined) return deny(reason);
       if (input.tool_name === "Read" && plan.fileRead !== undefined) {
         const file = (input.tool_input as { file_path?: unknown } | undefined)?.file_path;
         const marked = await Effect.runPromise(plan.fileRead(file));
-        return marked === undefined ? {} : refused(marked);
+        return marked === undefined ? {} : deny(marked);
       }
       const toolInput = input.tool_input as { command?: unknown; url?: unknown } | undefined;
       const shellRead =
@@ -353,7 +360,7 @@ const decisionHook = (plan: KinSessionPlan): HookCallbackMatcher => ({
       const marked = await Effect.runPromise(
         plan.webRead(shellRead?.host ?? webHost(toolInput?.url)),
       );
-      return marked === undefined ? {} : refused(marked);
+      return marked === undefined ? {} : deny(marked);
     },
   ],
 });

@@ -28,7 +28,7 @@ import { kinSecretVariables } from "../../claudeConfinement.testkit.ts";
 import { KinServer, type Services as KinServices } from "../../KinServer.ts";
 import * as Sqlite from "../../../persistence/Sqlite.ts";
 import * as KinPersistence from "../../persistence/KinPersistence.ts";
-import { fullSessionRefusal } from "../AgentSession.ts";
+import { fullSessionRefusal, recordRefusal } from "../AgentSession.ts";
 import { SESSION_REFUSAL } from "../Audience.ts";
 import { approvedWakeup, ownerOnlyWakeup } from "../Audience.testkit.ts";
 import { APPLICATION_NOTES, renderInstructions } from "../instructions.ts";
@@ -64,6 +64,7 @@ const kin = (
   policy?: (thread: ThreadId) => Effect.Effect<string | undefined>,
   onPlan?: () => void,
   webRead?: (thread: ThreadId, host: string | undefined) => Effect.Effect<string | undefined>,
+  record?: KinAgentSessionPolicy["Service"]["recordRefusal"],
 ) =>
   Layer.succeed(KinServer, {
     taskCardUpdater: Layer.empty,
@@ -71,6 +72,7 @@ const kin = (
       Context.make(
         KinAgentSessionPolicy,
         KinAgentSessionPolicy.of({
+          ...(record === undefined ? {} : { recordRefusal: record }),
           refusal: (thread) => policy?.(thread) ?? Effect.sync(() => refusal(thread)),
           webSearch: webRead ?? ((thread) => Effect.sync(() => refusal(thread))),
           delegated: (thread) =>
@@ -98,6 +100,7 @@ const open = <Session extends Observed>(
     readonly model?: string;
     readonly onPlan?: () => void;
     readonly webRead?: Parameters<typeof kin>[3];
+    readonly record?: Parameters<typeof kin>[4];
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -112,7 +115,13 @@ const open = <Session extends Observed>(
   }).pipe(
     Effect.provide(
       Layer.merge(
-        kin(options.refusal ?? (() => undefined), options.policy, options.onPlan, options.webRead),
+        kin(
+          options.refusal ?? (() => undefined),
+          options.policy,
+          options.onPlan,
+          options.webRead,
+          options.record,
+        ),
         ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: options.enabled ?? true })),
       ),
     ),
@@ -526,13 +535,29 @@ describe.each(FAKES.map((fake) => [fake.driver, fake] as const))("Kin on %s", (d
         const policy = (thread: ThreadId) =>
           fullSessionRefusal(thread).pipe(Effect.provideService(SqlClient.SqlClient, sql));
         // The same agent's ordinary owner-only turn has its shell.
-        const plain = yield* open(fake, "kin:tech", { policy });
+        const record: NonNullable<KinAgentSessionPolicy["Service"]["recordRefusal"]> = (...args) =>
+          recordRefusal(...args).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+        const plain = yield* open(fake, "kin:tech", { policy, record });
         assert.strictEqual(yield* asked(plain.askShell), "allowed");
+        const hits = sql`SELECT rule, attempted, place FROM kin_gate_hits WHERE wakeup_id = ${wakeupId} ORDER BY rowid`;
+        assert.isEmpty(yield* hits);
         yield* approvedWakeup({ orgId, agentId, wakeupId });
-        const approved = yield* open(fake, "kin:tech", { policy });
+        const approved = yield* open(fake, "kin:tech", { policy, record });
         assert.deepStrictEqual(yield* asked(approved.askShell), {
           refused: SESSION_REFUSAL.approved,
         });
+        assert.deepStrictEqual(yield* hits, [
+          {
+            rule: "session.approved",
+            attempted:
+              driver === "codex"
+                ? "item/commandExecution/requestApproval"
+                : driver === "claudeAgent"
+                  ? "Bash"
+                  : "terminal/create",
+            place: "owner",
+          },
+        ]);
         assert.deepStrictEqual(yield* asked(approved.askRead), {
           refused: SESSION_REFUSAL.approved,
         });

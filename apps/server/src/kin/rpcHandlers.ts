@@ -59,6 +59,7 @@ import { makeKinWatchHandlers } from "./watches/rpcHandlers.ts";
 import { countryFirstForPerson, isCountryFirst } from "./work/companyProfile.ts";
 import { REFUSAL_WORDS } from "./refusalWords.ts";
 
+import * as KinBlocks from "./blocks/KinBlocks.ts";
 const group = RpcGroup.make(...KinRpcs);
 const kinTags = KinRpcs.map((rpc) => rpc._tag);
 export const withoutKinRpcs = (wire: typeof WsRpcGroup) => wire.omit(...kinTags);
@@ -110,7 +111,11 @@ const kindOf = Effect.fn("KinRpc.kindOf")(function* (
     const person = (yield* identity.resolve(session)).find(
       (candidate) => candidate.orgId === identity.owner.orgId,
     );
-    return person === undefined ? undefined : yield* accessOf(person.orgId, person.personId);
+    return {
+      orgId: identity.owner.orgId,
+      personId: person?.personId,
+      kind: person === undefined ? undefined : yield* accessOf(person.orgId, person.personId),
+    };
   }).pipe(Effect.provideContext(services));
 });
 
@@ -119,11 +124,23 @@ export const admits = Effect.fn("KinRpc.admits")(function* (
   session: AuthenticatedSession,
   services: Option.Option<Context.Context<Services>>,
   access: KinRpcAccess | undefined,
+  attempted?: string,
 ) {
   if (access === "person") return;
   if (Option.isNone(services)) return yield* unavailable;
-  const kind = yield* kindOf(session, services.value).pipe(Effect.mapError(() => unavailable));
+  const read = kindOf(session, services.value);
+  const { kind, orgId, personId } = yield* (
+    KIN_READ_RPCS.has(attempted ?? "") ? NodeSqliteClient.readOnly(read) : read
+  ).pipe(Effect.mapError(() => unavailable));
   if (kinAccessAllows(kind, access ?? "org_owner")) return;
+  if (attempted !== undefined)
+    yield* KinBlocks.record({
+      orgId,
+      personId,
+      rule: "role",
+      attempted,
+      place: kind ?? "unknown",
+    }).pipe(Effect.provideContext(services.value));
   return yield* access === "org_owner" && kind === "co_owner" ? ownerOnly : refused;
 });
 
@@ -133,6 +150,7 @@ export const forPerson =
   (error: EnvironmentAuthorizationError | KinChatError) =>
     isKinChatError(error) && isCountryFirst(error) && Option.isSome(services)
       ? kindOf(session, services.value).pipe(
+          Effect.map(({ kind }) => kind),
           Effect.orElseSucceed(() => undefined),
           Effect.flatMap((kind) =>
             Effect.fail(
@@ -216,7 +234,7 @@ export const makeKinHandlers = Effect.fn("makeKinHandlers")(function* (
     const check =
       gated && !NEVER_GATED.has(tag)
         ? Effect.fail(tooOld)
-        : admits(session, services, kinRpcAccess(tag));
+        : admits(session, services, kinRpcAccess(tag), tag);
     const reads = KIN_READ_RPCS.has(tag);
     const decoder = payloadDecoder(rpc);
     // Dark, a send's file mentions are a field this host doesn't have: gone before the decode,
@@ -230,14 +248,14 @@ export const makeKinHandlers = Effect.fn("makeKinHandlers")(function* (
     guarded[tag] = RpcSchema.isStreamSchema(rpc.successSchema)
       ? (payload: unknown, options: unknown) => {
           const stream = Stream.unwrap(
-            Effect.flatMap(check, () => decode(payload, options)).pipe(
+            Effect.suspend(() => decode(payload, options)).pipe(
               Effect.map((decoded) => handle(decoded, options) as Stream.Stream<unknown>),
             ),
           );
-          return reads ? readOnlyStream(stream) : stream;
+          return Stream.unwrap(Effect.as(check, reads ? readOnlyStream(stream) : stream));
         }
       : (payload: unknown, options: unknown) => {
-          const effect = Effect.flatMap(check, () => decode(payload, options)).pipe(
+          const effect = Effect.suspend(() => decode(payload, options)).pipe(
             Effect.flatMap((decoded) =>
               Effect.catch(
                 handle(decoded, options) as Effect.Effect<
@@ -248,13 +266,15 @@ export const makeKinHandlers = Effect.fn("makeKinHandlers")(function* (
               ),
             ),
           );
-          if (reads) return NodeSqliteClient.readOnly(effect);
+          if (reads) return Effect.andThen(check, NodeSqliteClient.readOnly(effect));
+          const authorized = Effect.andThen(check, effect);
           if (
             Option.isSome(bankReader) &&
             (tag === "kin.widgets.act" || tag === "kin.bankSenders.add")
-          )
-            return Effect.provideService(effect, BankAlertReader, bankReader.value);
-          return effect;
+          ) {
+            return Effect.provideService(authorized, BankAlertReader, bankReader.value);
+          }
+          return authorized;
         };
   }
   // Every entry keeps its handler's signature; only a refusal is added, typed as the group's error.

@@ -2236,6 +2236,9 @@ describe("WakeupRunner", () => {
           yield* sql`SELECT state, not_before, attempts FROM kin_events WHERE org_id = ${orgId} AND event_id = 'deferred' ORDER BY event_id`,
           [{ state: "queued", not_before: 18_000_000, attempts: 0 }],
         );
+        const blocks = sql`SELECT rule, attempted, place FROM kin_gate_hits WHERE org_id = ${orgId} ORDER BY rowid`;
+        const firstBlock = { rule: "cap.daily", attempted: "turn", place: "owner" };
+        assert.deepStrictEqual(yield* blocks, [firstBlock]);
         yield* budget.set(people, { orgId, limits: { leadUnits: 1000, workerUnits: 100 } });
         yield* Fiber.join(yield* run());
         assert.deepStrictEqual(
@@ -2245,6 +2248,7 @@ describe("WakeupRunner", () => {
             { state: "done", attempts: 0 },
           ],
         );
+        assert.deepStrictEqual(yield* blocks, [firstBlock]);
         // A limit again holds the next one; no limit runs it at once.
         yield* budget.set(people, { orgId, limits: { leadUnits: 100, workerUnits: 100 } });
         yield* queue.enqueue(watchdog("again"));

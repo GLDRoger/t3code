@@ -30,6 +30,7 @@ import { announceToServer, cliChanges } from "./announce.ts";
 import { characterCommand } from "./characterCommand.ts";
 import { importCommand } from "./importCommand.ts";
 import { statementCommand } from "./statementCommand.ts";
+import { blocksCommand } from "./blocksCommand.ts";
 import { pulseCommand } from "./pulseCommand.ts";
 
 export class KinLeadCliError extends Schema.TaggedError<KinLeadCliError>()("KinLeadCliError", {
@@ -320,6 +321,7 @@ export const kinCommand = Command.make("kin").pipe(
     importCommand,
     peopleCommand,
     pulseCommand,
+    blocksCommand,
     statementCommand,
   ]),
 );
