@@ -68,7 +68,7 @@ export type KinMailRuleParams = KinConnectionsParams & {
 };
 
 const HISTORY_FIRST = 20;
-const { useMailRulePermissions, useMailRuleLeads, useMailRuleSends } =
+const { useMailRulePermissions, useMailRuleLeads, useMailRuleSends, useMailRuleSettle } =
   makeKinMailRulesHooks(kinHookApp);
 
 const breakable = kinPhoneBreakable;
@@ -406,8 +406,10 @@ function RulePage(props: {
   const previewCommand = useAtomCommand(kinClient.mailRulePreview, { reportFailure: false });
   const runNowCommand = useAtomCommand(kinClient.mailRuleRunNow, { reportFailure: false });
   const setLimitCommand = useAtomCommand(kinClient.mailRuleSetLimit, { reportFailure: false });
-  const [busy, setBusy] = useState<string | null>(null);
-  const [problem, setProblem] = useState<string | null>(null);
+  const { busy, problem, settle } = useMailRuleSettle(() => {
+    reload();
+    reloadAll();
+  });
   const [chosen, setChosen] = useState<KinAgentId | null>(null);
   const [preview, setPreview] = useState<Asked<ReturnType<typeof kinMailRulePreviewView>>>({
     _tag: "idle",
@@ -457,21 +459,6 @@ function RulePage(props: {
     ? (active.find((one) => one.agentId === chosen) ?? null)
     : (active.find((one) => one.agentId === rule.agentId) ?? null);
 
-  const settle = async (
-    key: string,
-    failed: string,
-    send: () => Promise<{ readonly ok: true } | { readonly ok: false; readonly problem: string }>,
-  ) => {
-    if (busy !== null) return;
-    setBusy(key);
-    setProblem(null);
-    const outcome = await send();
-    setBusy(null);
-    reload();
-    reloadAll();
-    if (!outcome.ok) setProblem(outcome.problem || failed);
-    return outcome.ok;
-  };
   const pause = () => void settle("pause", COPY.pauseFailed, () => sends.pause(ruleId));
   const resume = () => {
     if (lead === null) return;
@@ -491,7 +478,7 @@ function RulePage(props: {
       destructive: true,
       onConfirm: () =>
         void settle("remove", COPY.removeFailed, () => sends.remove(ruleId)).then((ok) => {
-          if (ok === true) navigation.goBack();
+          if (ok) navigation.goBack();
         }),
     });
   // A refused number comes back in the prompt with why, so it can be fixed rather than retyped.

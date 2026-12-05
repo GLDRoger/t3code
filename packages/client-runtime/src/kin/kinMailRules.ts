@@ -819,6 +819,29 @@ export async function kinMailRuleResumeSend(input: {
     : { ok: false, problem: done.problem || KIN_MAIL_RULES.resumeFailed };
 }
 
+/**
+ * After a Pause, Resume, Remove or new limit: busy under `key` while it runs, then the list read
+ * again (rules aren't pushed), and on failure the host's reason or `failed`. True when it was done.
+ */
+export async function kinMailRuleSettle(input: {
+  readonly key: string;
+  readonly failed: string;
+  readonly send: () => Promise<
+    { readonly ok: true } | { readonly ok: false; readonly problem: string }
+  >;
+  readonly setBusy: (key: string | null) => void;
+  readonly setProblem: (problem: string | null) => void;
+  readonly reload: () => void;
+}): Promise<boolean> {
+  input.setBusy(input.key);
+  input.setProblem(null);
+  const outcome = await input.send();
+  input.setBusy(null);
+  input.reload();
+  if (!outcome.ok) input.setProblem(outcome.problem || input.failed);
+  return outcome.ok;
+}
+
 export type KinMailRuleCardAction = (typeof KIN_MAIL_RULE_CARD_ACTIONS)[number];
 
 const KIN_MAIL_RULE_CARD = {

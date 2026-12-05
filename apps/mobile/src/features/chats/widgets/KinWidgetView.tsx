@@ -14,12 +14,11 @@ import { View } from "react-native";
 import { AppText as Text } from "../../../components/ui/AppText";
 import { environmentCatalog } from "../../../connection/catalog";
 import { connectionAtomRuntime } from "../../../connection/runtime";
-import { serverEnvironment } from "../../../state/server";
-import { kinListedModelName } from "@t3tools/client-runtime/kin/kinLeadPresentation";
 import {
   KIN_MISSING_CARD_TEXT,
   kinCardView,
 } from "@t3tools/client-runtime/kin/kinCardPresentation";
+import { useKinModelName } from "../state/useKinModelName";
 import { KinApprovalCard } from "./KinApprovalCard";
 import { KinBillBatchCard } from "./KinBillBatchCard";
 import { KinChart } from "./KinChart";
@@ -36,12 +35,6 @@ import { KinSocialPackCard, KinSocialWeekCard } from "./KinSocialCards";
 import { KinStatementPasswordCard, KinStatementReviewCard } from "./KinStatementCards";
 import { KinTaskCard } from "./KinTaskCard";
 import { KinVisual } from "./KinVisual";
-
-/** A model id as Settings names it on this environment, or null where it has no name. */
-export function useKinModelName(environmentId: EnvironmentId) {
-  const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
-  return (model: string) => kinListedModelName(model, providers);
-}
 
 /** A chart in a card's frame, in a chat or a doc alike. */
 export function KinChartCard(props: { readonly view: KinChartView }) {

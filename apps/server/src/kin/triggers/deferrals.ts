@@ -231,8 +231,7 @@ export function nextMondayDue(now: number, timeZone: string): string {
   return DateTime.formatIsoOffset(monday);
 }
 
-// LEAD-11's stop switch isn't built; until it is every org reads as stopped, so an agent's own
-// start of deferred work is refused. A person's own [Start now] doesn't read this.
+// With no switch supplied, automatic starts fail closed. A person's [Start now] doesn't read this.
 export const KinDeferralStopSwitch = Context.Reference<{
   readonly isStopped: (orgId: KinOrgId) => Effect.Effect<boolean>;
 }>("t3/kin/triggers/deferrals/KinDeferralStopSwitch", {

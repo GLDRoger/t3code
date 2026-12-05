@@ -174,7 +174,7 @@ export function kinLeadModelName(model: string, providers: KinModelProviders): s
   return kinListedModelName(model, providers) ?? formatModelSlugName(model);
 }
 
-type KinModelProviders =
+export type KinModelProviders =
   | ReadonlyArray<{
       readonly models: ReadonlyArray<Pick<ServerProviderModel, "slug" | "name" | "aliases">>;
     }>
