@@ -7,6 +7,8 @@ import {
   KinChoiceCardState,
   KinWidgetId,
   KinMemberId,
+  KinWakeupId,
+  type KinEvent,
   kinRpcAccess,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -26,12 +28,9 @@ import { askTurnText } from "../../questions/KinAsks.ts";
 import { started } from "../../questions/KinAsks.testkit.ts";
 import { admits } from "../../rpcHandlers.ts";
 import { REFUSAL_WORDS } from "../../refusalWords.ts";
-import {
-  inheritOutside,
-  outsideStamp,
-  OUTSIDE_REFUSAL,
-  OUTSIDE_SCHEDULE_REFUSAL,
-} from "../OutsideContent.ts";
+import { outsideStamp, OUTSIDE_REFUSAL, OUTSIDE_SCHEDULE_REFUSAL } from "../OutsideContent.ts";
+import { KinLeadPrompt } from "../LeadPrompt.ts";
+import * as Memory from "../../memory/Memory.ts";
 import * as NodePath from "node:path";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -172,16 +171,33 @@ journey(
       });
       const wakeupId = yield* startAgentWakeup({ ...engineering, queued: true });
       const events = yield* sql<{
-        eventId: string;
-      }>`SELECT event_id AS "eventId" FROM kin_events WHERE wakeup_id = ${wakeupId}`;
+        json: string;
+      }>`SELECT json FROM kin_events WHERE wakeup_id = ${wakeupId}`;
       assert.isNotEmpty(events);
-      assert.isDefined(
-        yield* inheritOutside({
+      // Building the receiving turn's prompt is where the product carries the mark over.
+      yield* KinLeadPrompt.use((prompt) =>
+        prompt.build({
           ...engineering,
-          wakeupId,
-          eventIds: events.map((event) => event.eventId),
+          wakeupId: KinWakeupId.make(wakeupId),
+          events: events.map((event) => JSON.parse(event.json) as KinEvent),
+          memoryHead: "fixture",
+          lane: { chatId: engineering.chatId, mode: "reply" },
         }),
+      ).pipe(
+        Effect.provide(
+          KinLeadPrompt.layer.pipe(
+            Layer.provide(
+              Layer.mock(Memory.Memory)({
+                readPromptSnapshot: () =>
+                  Effect.succeed({ rules: "", index: "", items: [], bodies: new Map() }),
+                query: () => Effect.succeed([]),
+              }),
+            ),
+            Layer.provide(Layer.succeedContext(ctx.services)),
+          ),
+        ),
       );
+      assert.isDefined(yield* outsideStamp({ ...engineering, wakeupId }));
       const [write] = yield* play(engineering.threadId, [edit("label.txt", "Friday")]);
       assert.strictEqual(yield* fullSessionRefusal(engineering.threadId), SESSION_REFUSAL.outside);
       assert.strictEqual(write?.error, "ACP permission refused");
