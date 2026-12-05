@@ -17,7 +17,8 @@ import { Button } from "../components/ui/button";
 import { PullRequestGlyph } from "../components/pullRequest/pullRequestIcons";
 import { environmentCatalog } from "../connection/catalog";
 import { cn } from "../lib/utils";
-import { CardFrame, TONE_CLASSES, useKinModelName } from "./KinCards";
+import { CardFrame, TONE_CLASSES } from "./KinCards";
+import { useKinModelName } from "./useKinModelName";
 import { useNowMinuteMs } from "./useKinClock";
 import { KIN_WEB_ONLY } from "./kinWebOnly";
 

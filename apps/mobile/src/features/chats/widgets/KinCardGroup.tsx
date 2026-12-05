@@ -23,7 +23,7 @@ import { useNowMinuteMs } from "../../../lib/clock";
 import { KIN_ONLY } from "../../../lib/kinOnly";
 import { useOpenWorkspaceDetail } from "../../layout/useOpenWorkspaceDetail";
 import { PullRequestGlyph } from "../../pull-requests/pullRequestGlyphs";
-import { useKinModelName } from "./KinWidgetView";
+import { useKinModelName } from "../state/useKinModelName";
 
 const TONE_CLASSES: Record<KinTaskTone, string> = {
   active: "text-foreground",
