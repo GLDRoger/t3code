@@ -31,7 +31,7 @@ import {
   KinWidgetId,
 } from "./kinChat.ts";
 import { KinCountryCode } from "./kinFinance.ts";
-import { KinCurrency } from "./kinMoney.ts";
+import { KinCurrency, KinDayShape, KinFourDigitDay } from "./kinMoney.ts";
 import { TimeOfDay, TimeZone } from "./kinTime.ts";
 import { KinRecordId, KinRecordKey, KinRecordState, KinWorkPrincipal } from "./kinWork.ts";
 import { ModelSelection } from "./modelSelection.ts";
@@ -698,7 +698,7 @@ export type KinRoutineSection = typeof KinRoutineSection.Type;
 /** The server-drawn card on a morning brief or evening summary; one row per listed fact. */
 export const KinRoutineCard = Schema.Struct({
   routine: Schema.Literals(["morning_brief", "evening_summary"]),
-  day: Schema.String.check(Schema.isPattern(/^\d{4}-\d{2}-\d{2}$/)),
+  day: KinDayShape,
   rows: Schema.Array(
     Schema.Struct({
       section: KinRoutineSection,
@@ -1121,17 +1121,7 @@ export const KIN_DAILY_LIMIT_STEPS = [
 ] as const;
 export const KinBudget = Schema.Struct({
   orgId: KinOrgId,
-  day: Schema.String.check(
-    Schema.isPattern(/^\d{4}-\d{2}-\d{2}$/),
-    Schema.makeFilter(
-      (value) =>
-        Option.exists(
-          DateTime.make(`${value}T00:00:00.000Z`),
-          (dateTime) => DateTime.formatIsoDate(dateTime) === value,
-        ),
-      { expected: "a real YYYY-MM-DD calendar date" },
-    ),
-  ),
+  day: KinFourDigitDay,
   leadUnits: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
   workerUnits: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
   /** The owner's view: today's lead units on turns the owner asked for, within `leadUnits`. */
