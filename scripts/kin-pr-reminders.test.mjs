@@ -21,6 +21,9 @@ const change = (file, status = "M") => ({ file, status });
 const t3 = "t3-file-new";
 const grew = "t3-file-grew";
 const screenshots = "needs-screenshots";
+const dependency = "dependency-change";
+const external = "external-reference";
+const repository = "fixture/avalon-flow";
 const run = (overrides) =>
   remindersFor({
     changes: [],
@@ -80,12 +83,16 @@ it.each([
   [
     "skipped files",
     {
-      changes: ["pnpm-lock.yaml", ".repos/lib/README.md", "apps/web/src/routeTree.gen.ts"].map(
-        (file) => change(file, "A"),
+      changes: [".repos/lib/README.md", "apps/web/src/routeTree.gen.ts"].map((file) =>
+        change(file, "A"),
       ),
     },
     [],
   ],
+  ["lockfile change", { changes: [change("pnpm-lock.yaml")] }, [dependency]],
+  ["workspace change", { changes: [change("pnpm-workspace.yaml")] }, [dependency]],
+  ["root patch change", { changes: [change("patches/demo.patch")] }, [dependency]],
+  ["nested patch folder", { changes: [change("apps/server/patches/demo.patch")] }, []],
   [
     "local visual note",
     { changes: [change("apps/web/src/Look.tsx")] },
@@ -165,18 +172,38 @@ it.each(["[docs](https://example.invalid/foo.png/page)", "No visual change:   \n
   },
 );
 
-it("acknowledges all three without hiding the findings", () => {
+it.each([
+  ["external issue URL", "See https://github.com/other/repo/issues/12.", true],
+  ["external shorthand", "See other/repo#12.", true],
+  ["our own pull request", "See https://github.com/FIXTURE/Avalon-Flow/pull/12.", false],
+  ["our own shorthand", "See fixture/Avalon-Flow#12.", false],
+  ["bare number", "See #12.", false],
+  ["fenced URL", "```md\nhttps://github.com/other/repo/pull/12\n```", false],
+  ["tilde fence", "  ~~~~text\nother/repo#12\n  ~~~~~", false],
+  ["GitHub attachment", "https://github.com/user-attachments/assets/12", false],
+  ["quoted fence", "> ```\n> https://github.com/other/repo/pull/12\n> ```", false],
+  ["other GitHub URL", "https://github.com/other/repo/commit/12", false],
+])("%s fires external-reference: %s", (_title, body, fires) => {
+  const result = run({ pr: { body, repository } });
+  expect(result.reminders).toEqual(fires ? [{ label: external, bypassed: false }] : []);
+  if (fires) {
+    expect(result.output).toContain("PR body:");
+    expect(result.output).toContain(body.slice(4, -1));
+  }
+});
+
+it("acknowledges all five without hiding the findings", () => {
   const result = run({
-    changes: [change(screen), change(known)],
+    changes: [change(screen), change(known), change("pnpm-lock.yaml")],
     after: new Map([
       [screen, 1],
       [known, 7],
     ]),
-    pr: { body: "", labels: ["reminders-acknowledged"] },
+    pr: { body: "other/repo#12", labels: ["reminders-acknowledged"], repository },
   });
   expect(result.ok).toBe(true);
   expect(result.reminders).toEqual(
-    [t3, grew, screenshots].map((label) => ({ label, bypassed: true })),
+    [t3, grew, screenshots, dependency, external].map((label) => ({ label, bypassed: true })),
   );
   for (const { label } of result.reminders)
     expect(result.output).toContain(`acknowledged: ${label}`);
@@ -193,6 +220,16 @@ it("accepts a growth explanation without clearing the growth label or acknowledg
     { label: grew, bypassed: true },
   ]);
   expect(result.ok).toBe(false);
+});
+
+it.each([
+  ["Dependency change: vetted for our code", true],
+  ["Dependency change:   \nreason on the next line", false],
+  ["Not a reason: Dependency change: text", false],
+])("dependency explanation %j bypasses: %s", (body, bypassed) => {
+  const result = run({ changes: [change("pnpm-lock.yaml")], pr: { body } });
+  expect(result.reminders).toEqual([{ label: dependency, bypassed }]);
+  expect(result.ok).toBe(bypassed);
 });
 
 it.each([
@@ -218,7 +255,7 @@ it("checks actual revisions, writes JSON and rebases a marked upstream sync", ()
     NodeFS.writeFileSync(file, value);
   };
   const commit = (message) => {
-    git("add", "apps", "scripts");
+    git("add", "apps", "scripts", "pnpm-lock.yaml");
     git("commit", "-m", message);
     return git("rev-parse", "HEAD");
   };
@@ -241,11 +278,16 @@ it("checks actual revisions, writes JSON and rebases a marked upstream sync", ()
     git("config", "user.email", "fixture@example.invalid");
     git("config", "commit.gpgSign", "false");
     git("config", "core.hooksPath", "/dev/null");
+    git("remote", "add", "mine", "git@github.com:fixture/avalon-flow.git");
     write(clean, "upstream\n");
     write(known, "upstream\n");
     write(screen, "upstream\n");
     write(policy, "{}");
-    const upstream = commit("Upstream baseline");
+    write("pnpm-lock.yaml", "upstream lock\n");
+    const manifest = "apps/server/src/kin/tools/package.json";
+    const writeManifest = (fields) => write(manifest, JSON.stringify(fields));
+    writeManifest({ dependencies: { demo: "1", removed: "1" } });
+    const upstream = commit("Upstream baseline other/repo#10");
     writeConfig(upstream, []);
     write(known, "upstream\nfork hook\n");
     write(ours, "fork\n");
@@ -260,15 +302,19 @@ it("checks actual revisions, writes JSON and rebases a marked upstream sync", ()
     write(known, "upstream\nfork hook\nplus\none\ntwo\nthree\nfour\nfive\n");
     git("mv", ours, outside);
     git("rm", clean);
-    const head = commit("PR changes");
+    const head = commit("PR changes other/repo#12 and fixture/avalon-flow#13");
     write("pr.json", JSON.stringify({ headRefOid: head, body: "", labels: [] }));
     git("switch", "base");
     const rejected = cli(base, "pr.json", "result.json");
     expect(rejected.status).toBe(1);
     expect(rejected.stdout).toContain(clean);
     expect(rejected.stdout).toContain(screen);
+    expect(rejected.stdout).toContain(`commit ${head.slice(0, 12)}: other/repo#12`);
+    expect(rejected.stdout).not.toContain("fixture/avalon-flow#13");
+    expect(rejected.stdout).not.toContain("other/repo#10");
+    expect(rejected.stdout).toContain("the backlink already exists once pushed");
     expect(JSON.parse(NodeFS.readFileSync(NodePath.join(cwd, "result.json"), "utf8"))).toEqual(
-      [t3, grew, screenshots].map((label) => ({ label, bypassed: false })),
+      [t3, grew, screenshots, external].map((label) => ({ label, bypassed: false })),
     );
     expect(NodeFS.readFileSync(env.GITHUB_STEP_SUMMARY, "utf8")).toContain("Fix:");
     write(
@@ -277,11 +323,79 @@ it("checks actual revisions, writes JSON and rebases a marked upstream sync", ()
     );
     expect(cli(base, "pr.json", "result.json").status).toBe(0);
 
+    const ownedManifest = "apps/server/src/kin/package.json";
+    const manyNames = Array.from(
+      { length: 23 },
+      (_, i) => `extra-${i.toString().padStart(2, "0")}`,
+    );
+    for (const [title, fields, owned, expected] of [
+      [
+        "scripts only (with reordered dependencies)",
+        { scripts: { test: "echo ok" }, dependencies: { removed: "1", demo: "1" } },
+        { name: "fixture", devDependencies: {}, catalogs: { empty: {} } },
+        [],
+      ],
+      [
+        "dependency version and nested adjustments",
+        {
+          dependencies: { demo: "2", added: "1" },
+          pnpm: { overrides: { "pnpm-demo": "2" } },
+          catalogs: { tools: { "catalog-demo": "1" } },
+        },
+        { optionalDependencies: { "owned-demo": "1" } },
+        ["added", "catalog-demo", "demo", "pnpm-demo", "removed", "owned-demo"],
+      ],
+      [
+        "many dependencies",
+        {
+          dependencies: {
+            demo: "1",
+            removed: "1",
+            ...Object.fromEntries(manyNames.map((name) => [name, "1"])),
+          },
+        },
+        { name: "fixture" },
+        [...manyNames.slice(0, 20), "and 3 more"],
+      ],
+    ]) {
+      git("switch", "--detach", base);
+      writeManifest(fields);
+      write(ownedManifest, JSON.stringify(owned));
+      commit(title);
+      const result = cli(base);
+      expect(result.status).toBe(expected.length ? 1 : 0);
+      if (expected.length) {
+        expect(result.stdout).toContain(dependency);
+        expect(result.stdout).toContain(manifest);
+        for (const name of expected) expect(result.stdout).toContain(name);
+      }
+      if (title === "many dependencies") expect(result.stdout).not.toContain(manyNames[20]);
+    }
+    write(
+      "pr.json",
+      JSON.stringify({
+        repository: { full_name: "event/flow" },
+        pull_request: { head: { sha: base }, body: "event/flow#12 and fixture/avalon-flow#13" },
+      }),
+    );
+    const event = cli(base, "pr.json");
+    expect(event.stdout).toContain("PR body: fixture/avalon-flow#13");
+    expect(event.stdout).not.toContain("event/flow#12");
     git("switch", "-c", "new-upstream", upstream);
     write("apps/web/src/UpstreamOnly.tsx", "new upstream screen\n");
-    const nextUpstream = commit("Upstream screen");
+    write("pnpm-lock.yaml", "synced lock\n");
+    writeManifest({ dependencies: { demo: "2" } });
+    const nextUpstream = commit("Upstream screen and dependencies other/repo#14");
     git("switch", "base");
-    git("merge", "--no-ff", "new-upstream", "-m", "Upstream sync", "-m", "Sync-upstream: fixture");
+    git(
+      "merge",
+      "--no-ff",
+      "new-upstream",
+      "-m",
+      "Upstream sync other/repo#15",
+      "-m",
+      "Sync-upstream: fixture",
+    );
     const missing = cli(base);
     expect(missing.status).toBe(1);
     expect(missing.stderr).toContain("must advance upstreamBase to its second parent");
@@ -294,9 +408,13 @@ it("checks actual revisions, writes JSON and rebases a marked upstream sync", ()
     const passed = cli(base);
     expect(passed.status).toBe(0);
     expect(passed.stdout).not.toContain("needs before-and-after screenshots");
+    expect(passed.stdout).not.toContain(dependency);
+    expect(passed.stdout).not.toContain(external);
+    writeManifest({ dependencies: { demo: "3" } });
     write(clean, "upstream\npost-sync fork hook\n");
     commit("First fork change after sync");
     expect(cli(base).stdout).toContain(t3);
+    expect(cli(base).stdout).not.toContain(dependency);
     expect(cli(base).status).toBe(1);
   } finally {
     NodeFS.rmSync(cwd, { recursive: true, force: true });

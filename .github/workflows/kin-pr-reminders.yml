@@ -64,7 +64,7 @@ jobs:
             const fs = require("node:fs");
             const result = require("node:path").join(process.env.RUNNER_TEMP, "kin-pr-reminders.json");
             if (!fs.existsSync(result)) return;
-            const allowed = ["t3-file-new", "t3-file-grew", "needs-screenshots"];
+            const allowed = ["t3-file-new", "t3-file-grew", "needs-screenshots", "dependency-change", "external-reference"];
             const fired = new Set(JSON.parse(fs.readFileSync(result, "utf8")).map(({ label }) => label));
             const issue = { ...context.repo, issue_number: context.payload.pull_request.number };
             const labels = await github.paginate(github.rest.issues.listLabelsOnIssue, issue);

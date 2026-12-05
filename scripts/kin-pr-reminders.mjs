@@ -2,6 +2,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeURL from "node:url";
+import * as NodeUtil from "node:util";
 
 const configPath = "scripts/kin-t3-footprint.json";
 const skipped = /(?:^\.repos\/|(?:^|\/)(?:routeTree\.gen\.ts|pnpm-lock\.yaml)$)/;
@@ -51,15 +52,120 @@ const hasMedia = (body) =>
 
 const T3_GROWTH_LIMIT = 5;
 
-export function remindersFor({ changes, upstreamFiles, before, after, config, knownAtBase, pr }) {
+const dependencyPath = /(?:^|\/)(?:pnpm-lock|pnpm-workspace)\.yaml$|^patches\//;
+const packageManifest = /(?:^|\/)package\.json$/;
+const dependencyFields = [
+  "dependencies",
+  "devDependencies",
+  "peerDependencies",
+  "optionalDependencies",
+  "overrides",
+  "resolutions",
+  "catalog",
+];
+const packageMaps = (manifest) => ({
+  ...Object.fromEntries(dependencyFields.map((field) => [field, manifest[field] ?? {}])),
+  ...Object.fromEntries(
+    Object.entries(manifest.catalogs ?? {}).map(([name, packages]) => [
+      `catalogs.${name}`,
+      packages,
+    ]),
+  ),
+  "pnpm.overrides": manifest.pnpm?.overrides ?? {},
+  "pnpm.packageExtensions": manifest.pnpm?.packageExtensions ?? {},
+  "pnpm.patchedDependencies": manifest.pnpm?.patchedDependencies ?? {},
+});
+const keysOfBoth = (left, right) => new Set([...Object.keys(left), ...Object.keys(right)]);
+const ownValue = (object, key) => (Object.hasOwn(object, key) ? object[key] : undefined);
+
+function dependencyChange(file, status, ours, readManifest) {
+  if (dependencyPath.test(file)) return showPath(file);
+  if (!packageManifest.test(file)) return;
+  const before = status === "A" ? {} : readManifest("before", file);
+  const after = status === "D" ? {} : readManifest("after", file);
+  const previous = packageMaps(before);
+  const current = packageMaps(after);
+  const packages = new Set();
+  for (const field of keysOfBoth(previous, current)) {
+    const left = previous[field] ?? {};
+    const right = current[field] ?? {};
+    for (const name of keysOfBoth(left, right)) {
+      if (!NodeUtil.isDeepStrictEqual(ownValue(left, name), ownValue(right, name)))
+        packages.add(name);
+    }
+  }
+  if (!packages.size) {
+    if (status === "A" && ours(file)) return;
+    const changedSettings = [...dependencyFields, "catalogs", "pnpm"].some(
+      (field) => !NodeUtil.isDeepStrictEqual(before[field] ?? {}, after[field] ?? {}),
+    );
+    return changedSettings ? showPath(file) : undefined;
+  }
+  const names = [...packages].sort().slice(0, 20).map(showPath);
+  if (packages.size > 20) names.push(`and ${packages.size - 20} more`);
+  return `${showPath(file)}: ${names.join(", ")}`;
+}
+
+const externalReference =
+  /(?<![\w./@-])(?:(?:https?:\/\/)?github\.com\/([\w-]+\/[\w.-]+)\/(?:issues|pull|discussions)\/\d+|([\w-]+\/[\w.-]+)#\d+)(?!\w)/gi;
+
+function otherRepositoryReferences(text, repository) {
+  const matches = new Set();
+  const ownRepository = repository?.toLowerCase();
+  let fence;
+  for (const line of text.split(/\r?\n/)) {
+    const [, quote, content] = /^((?: {0,3}>[ \t]?)*)(.*)$/s.exec(line);
+    const quoteDepth = quote.replace(/[^>]/g, "").length;
+    if (fence && quoteDepth < fence.quoteDepth) fence = undefined;
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(content);
+    if (fence) {
+      if (
+        marker &&
+        quoteDepth === fence.quoteDepth &&
+        marker[1][0] === fence.run[0] &&
+        marker[1].length >= fence.run.length &&
+        !marker[2].trim()
+      )
+        fence = undefined;
+      continue;
+    }
+    if (marker && (marker[1][0] === "~" || !marker[2].includes("`"))) {
+      fence = { run: marker[1], quoteDepth };
+      continue;
+    }
+    for (const [match, url, shorthand] of line.matchAll(externalReference)) {
+      if ((url ?? shorthand).toLowerCase() !== ownRepository) matches.add(match);
+    }
+  }
+  return matches;
+}
+
+export function remindersFor({
+  changes,
+  upstreamFiles,
+  before,
+  after,
+  config,
+  knownAtBase,
+  pr,
+  sync,
+  readManifest,
+  commits = [],
+  repository = pr?.repository,
+}) {
   const ours = ownership(config.kinOwned);
   const known = new Set(config.knownT3Files);
   const newTerritory = [];
   const growth = [];
   const visual = [];
+  const dependencies = [];
   let shrunkLines = 0;
   let shrunkFiles = 0;
   for (const { file, status } of changes) {
+    if (!sync) {
+      const dependency = dependencyChange(file, status, ours, readManifest);
+      if (dependency) dependencies.push(dependency);
+    }
     if (skipped.test(file)) continue;
     if (!ours(file)) {
       const path = showPath(file);
@@ -91,6 +197,12 @@ export function remindersFor({ changes, upstreamFiles, before, after, config, kn
   const noVisualChange =
     labels.has("no-visual-change") ||
     /^No visual change:[^\S\r\n]*\S[^\r\n]*$/im.test(pr?.body ?? "");
+  const bodyReferences = repository ? otherRepositoryReferences(pr?.body ?? "", repository) : [];
+  const commitReferences = commits.flatMap(([commit, message]) =>
+    [...otherRepositoryReferences(message, repository)].map(
+      (reference) => `commit ${commit.slice(0, 12)}: ${reference}`,
+    ),
+  );
   const reminders = [
     {
       label: "t3-file-new",
@@ -118,6 +230,28 @@ export function remindersFor({ changes, upstreamFiles, before, after, config, kn
       fix: "Add before-and-after screenshots (or a short recording for motion) to the description.",
       bypass:
         "For a change with no visible effect, add the no-visual-change label or a line: No visual change: <why>.",
+    },
+    {
+      label: "dependency-change",
+      files: dependencies,
+      bypassed: acknowledged || /^Dependency change:[^\S\r\n]*\S[^\r\n]*$/im.test(pr?.body ?? ""),
+      why: "Dependencies and their pinned versions follow T3 Code; upgrades arrive with the next merge from T3.",
+      fix: "Keep the versions and dependency files from T3 Code.",
+      bypass:
+        "For a genuine need (a security fix that cannot wait or a vetted dependency for our own code), write Dependency change: <why> in the pull request description.",
+    },
+    {
+      label: "external-reference",
+      files: [
+        ...[...bodyReferences].map((reference) => `PR body: ${reference}`),
+        ...commitReferences,
+      ],
+      bypassed: acknowledged,
+      why: "A cross-repository reference posts a backlink on the other project's page.",
+      fix: "Write the project's name and the number in plain text.",
+      bypass: commitReferences.length
+        ? "For commit messages, the backlink already exists once pushed. Fix it next time unless the branch is still private."
+        : "Remove the cross-repository references from the pull request description.",
     },
   ].filter(({ files }) => files.length > 0);
   const info = [];
@@ -149,12 +283,13 @@ export function remindersFor({ changes, upstreamFiles, before, after, config, kn
   };
 }
 
-function git(...args) {
+function gitBytes(...args) {
   return NodeChildProcess.execFileSync("git", ["--literal-pathspecs", ...args], {
-    encoding: "utf8",
     maxBuffer: 32 * 1024 * 1024,
   });
 }
+
+const git = (...args) => gitBytes(...args).toString("utf8");
 
 const ancestor = (from, to) =>
   NodeChildProcess.spawnSync("git", ["merge-base", "--is-ancestor", from, to]).status === 0;
@@ -194,6 +329,35 @@ function pathBatches(files, read) {
   return result;
 }
 
+function readManifests(ref, files) {
+  return new Map(
+    pathBatches(files, (batch) => {
+      const entries = split(git("ls-tree", "-rlz", ref, "--", ...batch));
+      const sizes = new Map(
+        entries.map((row) => {
+          const [, size, path] = /^\d+ blob [0-9a-f]+ +([0-9]+)\t(.*)$/s.exec(row) ?? [];
+          return [path, Number(size)];
+        }),
+      );
+      // Git show concatenates blobs without separators, so use the tree's byte lengths.
+      const blobs = gitBytes("show", ...batch.map((file) => `${ref}:${file}`));
+      let offset = 0;
+      return batch.map((file) => {
+        const start = offset;
+        offset += sizes.get(file) ?? 0;
+        try {
+          const manifest = JSON.parse(blobs.toString("utf8", start, offset));
+          if (manifest && typeof manifest === "object" && !Array.isArray(manifest))
+            return [file, manifest];
+        } catch {
+          // Report the path rather than echoing the invalid blob.
+        }
+        throw new Error(`${showPath(file)} at ${ref.slice(0, 12)}: expected a JSON object`);
+      });
+    }),
+  );
+}
+
 const lineCounts = (rows) =>
   rows.map((row) => {
     const [, added, deleted, file] = /^([^\t]+)\t([^\t]+)\t(.*)$/s.exec(row);
@@ -222,8 +386,19 @@ function readPullRequest(file) {
   return {
     head: input.pull_request?.head.sha ?? pr.headRefOid,
     body: pr.body ?? "",
+    repository: input.repository?.full_name ?? pr.base?.repo?.full_name,
     labels: (pr.labels ?? []).map((label) => (typeof label === "string" ? label : label.name)),
   };
+}
+
+function forkRepository() {
+  const remote = NodeChildProcess.spawnSync("git", ["remote", "get-url", "mine"], {
+    encoding: "utf8",
+  });
+  if (remote.status === 0)
+    return /(?:^|[/@])github\.com[:/]([\w-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec(
+      remote.stdout.trim(),
+    )?.[1];
 }
 
 function review(baseRef, pr) {
@@ -291,6 +466,19 @@ function review(baseRef, pr) {
       ),
     );
   const before = stats(from);
+  const manifests = sync ? [] : changes.filter(({ file }) => packageManifest.test(file));
+  const readSide = (ref, absent) =>
+    readManifests(
+      ref,
+      manifests.filter(({ status }) => status !== absent).map(({ file }) => file),
+    );
+  const manifestBySide = { before: readSide(from, "A"), after: readSide(head, "D") };
+  const messages = split(
+    git("log", "-z", "--format=%H%x00%B", head, `^${mergeBase}`, `^${upstreamBase}`),
+  );
+  const commits = [];
+  for (let i = 0; i < messages.length; i += 2)
+    if (messages[i] !== sync) commits.push([messages[i], messages[i + 1]]);
   const result = remindersFor({
     changes,
     upstreamFiles,
@@ -304,6 +492,10 @@ function review(baseRef, pr) {
             config.knownT3Files.filter((file) => (before.get(file) ?? 0) > 0)),
     ),
     pr,
+    sync,
+    readManifest: (side, file) => manifestBySide[side].get(file),
+    commits,
+    repository: pr?.repository ?? forkRepository(),
   });
   if (sync)
     result.output = `Upstream sync: checking fork changes after ${sync.slice(0, 12)}.\n\n${result.output}`;

@@ -87,6 +87,7 @@
     ".github/workflows/thread-transfer-report.yml",
     ".github/workflows/web-preview.yml",
     ".task-cache.json",
+    "AGENTS.md",
     "CONTRIBUTING.md",
     "LICENSE",
     "README.md",
