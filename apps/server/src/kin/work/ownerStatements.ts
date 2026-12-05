@@ -371,13 +371,13 @@ export const apply = Effect.fn("KinStatements.applyRpc")(function* (
   input: KinStatementApplyInput,
 ) {
   const person = yield* theOwner(people, input.orgId);
-  const result = yield* applyStatement({
+  const { card, leadResult } = yield* applyStatement({
     ...input,
     personId: person.personId,
     now: yield* Clock.currentTimeMillis,
   });
-  yield* tellOutcome(input, person.personId, "confirm", result.card.result ?? []);
-  return result;
+  yield* tellOutcome(input, person.personId, "confirm", leadResult);
+  return { card };
 }, workFailure);
 
 const tellOutcome = Effect.fn("KinStatements.tellOutcome")(function* (

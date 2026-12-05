@@ -65,6 +65,7 @@ import { buildWeeklySection, wantsWeekly, WEEK_FIGURES_TITLE, weeklyFigures } fr
 import { ensureBankList } from "../work/statements/bankList.ts";
 import { UNREAD_ALERT_MARKER } from "../work/statements/bankAlerts.ts";
 import { formatMoneyPlain } from "../work/money.ts";
+import { presetDefinition } from "../work/registers.ts";
 import { makeMigratedSqliteLayer } from "../persistence/migratedSqlite.testkit.ts";
 import { withFixtureClock } from "../fixtureClock.testkit.ts";
 
@@ -3520,6 +3521,9 @@ describe("KinPulse", () => {
       Effect.gen(function* () {
         yield* seed;
         const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE kin_registers SET built_in = 0,
+          definition_json = ${JSON.stringify(presetDefinition("expenses", "INR"))}
+          WHERE org_id = ${orgId} AND register_id = 'expenses'`;
         const at = B + 25 * DAY;
         yield* ensureBankList(orgId, B);
         // Meera paid three bills from her own card; the company owes her for them.
