@@ -361,7 +361,10 @@ export const recordRefusal = Effect.fn("KinAgentSession.recordRefusal")(
     const { turn, delegated } = yield* governingTurn(thread);
     const confined = confinedPlace(thread);
     const reason = Object.entries(SESSION_REFUSAL).find(([, message]) => message === why)?.[0];
-    const rule = confined ?? (why === ANSWER_REFUSAL ? "answer" : (reason ?? "shared"));
+    // A refusal with words this table doesn't know is not a shared-chat block: count it apart.
+    const rule =
+      confined ??
+      (why === ANSWER_REFUSAL ? "answer" : (reason ?? (why === undefined ? "shared" : "other")));
     const place = delegated
       ? "delegated"
       : (confined ??
