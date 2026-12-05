@@ -141,6 +141,144 @@ function otherRepositoryReferences(text, repository) {
   return matches;
 }
 
+const codeFile = /\.(?:ts|tsx|mjs|js)$/;
+const escapePattern = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const alternatives = (terms = []) => (terms.length ? terms.map(escapePattern).join("|") : "(?!)");
+const words = (pattern, flags = "g") => new RegExp(`\\b(?:${pattern})\\b`, flags);
+const blank = (text) => text.replace(/[^\n]/g, " ");
+
+function neutralPolicy(config) {
+  const policy = config.neutralReminders;
+  if (!policy) return;
+  const ours = ownership(config.kinOwned);
+  const exempt = ownership(policy.neutralCodeExempt);
+  const vendorHome = ownership(policy.vendorExempt);
+  const regionHome = ownership(policy.regionExempt);
+  const tools = ownership(policy.modelToolFiles);
+  const instructions = ownership(policy.modelInstructionFiles);
+  const branchIds = alternatives(policy.vendorBranchTerms);
+  const branchPrefixes = alternatives(policy.vendorBranchPrefixes);
+  const models = alternatives(policy.vendorModelPrefixes);
+  return {
+    vendor: words(`${alternatives(policy.vendorTerms)}|(?:${models})-?\\d[\\w.-]*`, "gi"),
+    quoted: words(alternatives(policy.vendorQuotedTerms), "gi"),
+    branch: new RegExp(
+      `\\b(?:${alternatives(policy.vendorBranchFields)})\\s*[!=]==?\\s*(["'])(${branchIds}|(?:${branchPrefixes})\\w*)\\1`,
+      "gi",
+    ),
+    region: new RegExp(
+      `${alternatives(policy.regionSymbols)}|\\b(?:${alternatives(policy.regionTerms)})\\b`,
+      "g",
+    ),
+    scope(file) {
+      if (!codeFile.test(file) || nonProduct.test(file) || exempt(file)) return;
+      const owned = ours(file);
+      const vendor = owned && !vendorHome(file);
+      const region = owned && !regionHome(file);
+      const tool = tools(file);
+      const instruction = instructions(file);
+      if (vendor || region || tool || instruction) return { vendor, region, tool, instruction };
+    },
+  };
+}
+
+function sourceLines(source) {
+  const tokens =
+    /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\[\s\S]|[^"\\\n])*"|'(?:\\[\s\S]|[^'\\\n])*'|`(?:\\[\s\S]|[^`\\])*`/g;
+  let end = 0;
+  let code = "";
+  let quoted = "";
+  let text = "";
+  for (const match of source.matchAll(tokens)) {
+    const gap = source.slice(end, match.index);
+    const token = match[0];
+    const comment = token.startsWith("/");
+    code += gap + blank(token);
+    quoted += blank(gap) + (comment ? blank(token) : token);
+    text += gap + (comment ? blank(token) : token);
+    end = match.index + token.length;
+  }
+  const tail = source.slice(end);
+  return { code: code + tail, quoted: quoted + blank(tail), text: text + tail };
+}
+
+function termMatches(policy, scope, text, quoted, code) {
+  const matches = [];
+  if (scope.region) {
+    for (const match of text.matchAll(policy.region)) matches.push(["region", match[0]]);
+  }
+  if (scope.vendor) {
+    const vendors = new Map();
+    for (const match of text.matchAll(policy.vendor))
+      vendors.set(match.index, match[0].toLowerCase().replace(/[.-]+$/, ""));
+    for (const match of quoted.matchAll(policy.quoted))
+      vendors.set(match.index, match[0].toLowerCase());
+    for (const match of text.matchAll(policy.branch)) {
+      if (code[match.index] === " ") continue;
+      const term = match[2].toLowerCase();
+      vendors.set(match.index + match[0].length - term.length - 1, term);
+    }
+    for (const term of vendors.values()) matches.push(["vendor", term]);
+  }
+  return matches;
+}
+
+function modelToolText({ text, code }) {
+  const watched =
+    /\b(?:description\s*:\s*(?:`(?:\\[\s\S]|[^`\\])*`|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\w+)|required\s*:\s*\[[^\]]*\])/g;
+  return text
+    .replace(watched, (field, offset) =>
+      code[offset] !== " " ? field.replace(/[^\n]/g, "x") : field,
+    )
+    .split("\n");
+}
+
+function neutralSide(policy, scope, source, changed) {
+  const counts = { vendor: new Map(), region: new Map() };
+  const lines = sourceLines(source);
+  const modelText = scope.tool ? modelToolText(lines) : [];
+  const data = lines.text.split("\n");
+  const quoted = lines.quoted.split("\n");
+  const code = lines.code.split("\n");
+  const model = [];
+  for (const line of changed) {
+    const text = data[line - 1];
+    if (!text?.trim()) continue;
+    for (const [rule, term] of termMatches(policy, scope, text, quoted[line - 1], code[line - 1])) {
+      if (!counts[rule].has(term)) counts[rule].set(term, []);
+      counts[rule].get(term).push(line);
+    }
+    if (
+      (scope.tool && modelText[line - 1] !== text) ||
+      (scope.instruction && quoted[line - 1].trim())
+    )
+      model.push(line);
+  }
+  return { ...counts, model };
+}
+
+export function neutralFindings(
+  config,
+  file,
+  { before, after, removed, added },
+  policy = neutralPolicy(config),
+) {
+  const scope = policy?.scope(file);
+  if (!scope) return;
+  const previous = neutralSide(policy, scope, before, removed);
+  const current = neutralSide(policy, scope, after, added);
+  const gained = (rule) =>
+    [...current[rule]].flatMap(([term, lines]) => {
+      const count = lines.length - (previous[rule].get(term)?.length ?? 0);
+      return count > 0 ? [{ term, count, lines: [...new Set(lines)] }] : [];
+    });
+  return {
+    vendor: gained("vendor"),
+    region: gained("region"),
+    model: { removed: previous.model, added: current.model },
+  };
+}
+
 export function remindersFor({
   changes,
   upstreamFiles,
@@ -151,6 +289,7 @@ export function remindersFor({
   pr,
   readManifest,
   commits = [],
+  neutral = new Map(),
   repository = pr?.repository,
 }) {
   const ours = ownership(config.kinOwned);
@@ -159,11 +298,23 @@ export function remindersFor({
   const growth = [];
   const visual = [];
   const dependencies = [];
+  const vendors = [];
+  const regions = [];
+  const modelText = [];
   let shrunkLines = 0;
   let shrunkFiles = 0;
   for (const { file, status } of changes) {
     const dependency = dependencyChange(file, status, ours, readManifest);
     if (dependency) dependencies.push(dependency);
+    const findings = neutral.get(file);
+    if (findings) {
+      const entries = (hits) =>
+        hits.map(({ term, count }) => `${showPath(file)}: ${term} (+${count})`);
+      vendors.push(...entries(findings.vendor));
+      regions.push(...entries(findings.region));
+      if (findings.model.removed.length || findings.model.added.length)
+        modelText.push(showPath(file));
+    }
     if (skipped.test(file)) continue;
     if (!ours(file)) {
       const path = showPath(file);
@@ -195,6 +346,9 @@ export function remindersFor({
   const noVisualChange =
     labels.has("no-visual-change") ||
     /^No visual change:[^\S\r\n]*\S[^\r\n]*$/im.test(pr?.body ?? "");
+  const vendorNamed = /^Vendor name:[^\S\r\n]*\S[^\r\n]*$/im.test(pr?.body ?? "");
+  const regionNamed = /^Region:[^\S\r\n]*\S[^\r\n]*$/im.test(pr?.body ?? "");
+  const evalCompared = /^Eval comparison:[^\S\r\n]*\S[^\r\n]*$/im.test(pr?.body ?? "");
   const bodyReferences = repository ? otherRepositoryReferences(pr?.body ?? "", repository) : [];
   const commitReferences = repository
     ? commits.flatMap(([commit, message]) =>
@@ -253,6 +407,30 @@ export function remindersFor({
         ? "For commit messages, the backlink already exists once pushed. Fix it next time unless the branch is still private."
         : "Remove the cross-repository references from the pull request description.",
     },
+    {
+      label: "vendor-named",
+      files: vendors,
+      bypassed: acknowledged || vendorNamed,
+      why: "These files gained vendor names or comparisons outside their adapters.",
+      fix: "Keep provider and service names inside the adapters (lead/turn/providers/, packages/provider-*/, orchestration-v2/Adapters/, kinProviders.ts, or the mail vendor descriptors in connections/) and use the shared interface.",
+      bypass: "If the name belongs here, write Vendor name: <why> in the pull request description.",
+    },
+    {
+      label: "region-baked",
+      files: regions,
+      bypassed: acknowledged || regionNamed,
+      why: "These files gained a hard-coded country, currency, tax, payment rail, or bank term.",
+      fix: "Read the value from team settings or the region module.",
+      bypass: "If the value belongs here, write Region: <why> in the pull request description.",
+    },
+    {
+      label: "model-text-unmeasured",
+      files: pr ? modelText : [],
+      bypassed: acknowledged || evalCompared,
+      why: "Tool descriptions, required lists, or agent instructions need eval evidence.",
+      fix: "Run the comparison in evals/README.md and summarize the result.",
+      bypass: "Write Eval comparison: <result or why not needed> in the pull request description.",
+    },
   ].filter(({ files }) => files.length > 0);
   const info = [];
   if (shrunkFiles) {
@@ -263,6 +441,11 @@ export function remindersFor({
   if (!pr && visual.length > 0) {
     info.push(
       "This branch changes what people see: the pull request needs before-and-after screenshots.",
+    );
+  }
+  if (!pr && modelText.length > 0) {
+    info.push(
+      `This branch changes model-facing text: add Eval comparison: <result or why not needed> to the pull request.\n${modelText.map((file) => `  ${file}`).join("\n")}`,
     );
   }
   const blocks = reminders.map(({ label, files, bypassed, why, fix, bypass }) =>
@@ -283,8 +466,11 @@ export function remindersFor({
   };
 }
 
-function gitBytes(...args) {
+const gitBytes = (...args) => gitBytesWithInput(undefined, args);
+
+function gitBytesWithInput(input, args) {
   return NodeChildProcess.execFileSync("git", ["--literal-pathspecs", ...args], {
+    input,
     maxBuffer: 32 * 1024 * 1024,
   });
 }
@@ -327,6 +513,95 @@ function pathBatches(files, read) {
   }
   if (batch.length) result.push(...read(batch));
   return result;
+}
+
+function readBlobs(ids) {
+  if (!ids.length) return new Map();
+  const output = gitBytesWithInput(`${ids.join("\n")}\n`, ["cat-file", "--batch"]);
+  const blobs = new Map();
+  let offset = 0;
+  for (const oid of ids) {
+    const end = output.indexOf(10, offset);
+    const [, actual, size] =
+      /^([0-9a-f]+) blob (\d+)$/.exec(output.toString("utf8", offset, end)) ?? [];
+    if (actual !== oid) throw new Error(`Could not load source blob ${oid}.`);
+    offset = end + 1;
+    blobs.set(oid, output.toString("utf8", offset, offset + Number(size)));
+    offset += Number(size) + 1;
+  }
+  return blobs;
+}
+
+export function readNeutralDiff(config, from, head, changes) {
+  const policy = neutralPolicy(config);
+  if (!policy) return new Map();
+  const files = changes.map(({ file }) => file).filter((file) => policy.scope(file));
+  return new Map(
+    pathBatches(files, (batch) => {
+      const patch = diff(
+        "--patch-with-raw",
+        "-z",
+        "--no-abbrev",
+        "--unified=0",
+        "--inter-hunk-context=0",
+        "--no-color",
+        "--submodule=short",
+        from,
+        head,
+        "--",
+        ...batch,
+      );
+      if (!patch) return [];
+      const divider = patch.indexOf("\0\0");
+      if (divider < 0) throw new Error("Missing raw paths in the neutral reminder diff.");
+      const raw = patch.slice(0, divider).split("\0");
+      const hunks = patch
+        .slice(divider + 2)
+        .split(/^diff --git /m)
+        .slice(1);
+      if (hunks.length * 2 !== raw.length)
+        throw new Error("Unexpected paths in the neutral reminder diff.");
+      const entries = hunks.flatMap((hunk, index) => {
+        const [oldMode, newMode, oldId, newId] = raw[index * 2].slice(1).split(" ");
+        const removed = [];
+        const added = [];
+        for (const [, left, leftCount, right, rightCount] of hunk.matchAll(
+          /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm,
+        )) {
+          for (let i = 0; i < Number(leftCount ?? 1); i++) removed.push(Number(left) + i);
+          for (let i = 0; i < Number(rightCount ?? 1); i++) added.push(Number(right) + i);
+        }
+        if (!removed.length && !added.length) return [];
+        return [
+          {
+            file: raw[index * 2 + 1],
+            oldId: oldMode.startsWith("100") ? oldId : undefined,
+            newId: newMode.startsWith("100") ? newId : undefined,
+            removed,
+            added,
+          },
+        ];
+      });
+      const ids = [
+        ...new Set(entries.flatMap(({ oldId, newId }) => [oldId, newId]).filter(Boolean)),
+      ];
+      const blobs = readBlobs(ids);
+      return entries.map(({ file, oldId, newId, removed, added }) => [
+        file,
+        neutralFindings(
+          config,
+          file,
+          {
+            before: blobs.get(oldId) ?? "",
+            after: blobs.get(newId) ?? "",
+            removed,
+            added,
+          },
+          policy,
+        ),
+      ]);
+    }),
+  );
 }
 
 function readManifests(ref, files) {
@@ -495,6 +770,7 @@ function review(baseRef, pr) {
             config.knownT3Files.filter((file) => (before.get(file) ?? 0) > 0)),
     ),
     pr,
+    neutral: readNeutralDiff(config, from, head, changes),
     readManifest: (side, file) => manifestBySide[side].get(file),
     commits,
     repository: pr?.repository ?? forkRepository(),
