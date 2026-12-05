@@ -3314,14 +3314,14 @@ describe("Kin migrations", () => {
       const sql = yield* SqlClient.SqlClient;
       yield* sql`DROP TABLE kin_gate_hits`;
       yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 256`;
-      assert.deepStrictEqual(yield* runKinMigrations(), [[256, "GateHits"]]);
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(256));
       yield* sql`INSERT INTO kin_orgs (org_id, name, created_at) VALUES ('fixture', 'Fixture', 1)`;
       yield* sql`INSERT INTO kin_gate_hits (at, rule, attempted, place, org_id)
         VALUES (123, 'role', 'kin.example', 'member', 'fixture')`;
       const rows = sql`SELECT * FROM kin_gate_hits ORDER BY rowid`;
       const before = yield* rows;
       yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 256`;
-      assert.deepStrictEqual(yield* runKinMigrations(), [[256, "GateHits"]]);
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(256));
       assert.deepStrictEqual(yield* rows, before);
     }).pipe(Effect.provide(layer)),
   );
