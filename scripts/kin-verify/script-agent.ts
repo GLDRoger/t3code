@@ -2,7 +2,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off globalFetch:off globalDate:off globalTimers:off - an ACP agent process, spoken over stdio.
 /**
  * A Kin lead with no model: `[kv:<id>]` runs `<verify dir>/turns/<id>.json`'s calls (plus `shell`
- * and `sleep`) on the session's Kin MCP endpoint and replies with its `reply`. A T3 task notice
+ * guarded file steps and `sleep`) on the session's Kin MCP endpoint and replies with its `reply`. A T3 task notice
  * runs `turns/notice.json` ("$task" names it), an unanswered ask's day `turns/due.json`, and the
  * manual check-in its schedule's script, once.
  */
@@ -52,12 +52,8 @@ interface TurnScript {
 }
 
 const MARKER = /\[kv:([A-Za-z0-9_-]{4,64})\]/g;
-const verifyDir =
-  process.env.KIN_VERIFY_DIR ??
-  NodePath.join(process.env.T3CODE_HOME ?? process.cwd(), "kin-verify");
-
 /** Streamable HTTP MCP, the protocol T3's endpoint speaks; answers may come as JSON or SSE. */
-async function mcpClient(server: McpServer) {
+async function mcpClient(server: McpServer, fetcher: typeof fetch) {
   const endpoint = endpointOf(server);
   if (endpoint === undefined) throw new Error("the session has no T3 MCP endpoint");
   const url = endpoint.url;
@@ -77,7 +73,7 @@ async function mcpClient(server: McpServer) {
     const body = notification
       ? { jsonrpc: "2.0", method, params }
       : { jsonrpc: "2.0", id: next++, method, params };
-    const response = await fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
+    const response = await fetcher(url, { method: "POST", headers, body: JSON.stringify(body) });
     sessionId = response.headers.get("mcp-session-id") ?? sessionId;
     if (notification) return undefined;
     const text = await response.text();
@@ -114,12 +110,12 @@ interface Turn {
 }
 
 /** kin-bench measures every prompt: with `<verify dir>/capture-prompts` present, each is kept with its tool list. */
-async function capture(server: McpServer | undefined, prompt: string) {
-  const dir = NodePath.join(verifyDir, "prompts");
-  if (!NodeFS.existsSync(NodePath.join(verifyDir, "capture-prompts"))) return;
+async function capture({ directory, connect }: TurnHost, prompt: string) {
+  const dir = NodePath.join(directory, "prompts");
+  if (!NodeFS.existsSync(NodePath.join(directory, "capture-prompts"))) return;
   NodeFS.mkdirSync(dir, { recursive: true });
   const name = `${Date.now()}-${NodeCrypto.randomBytes(3).toString("hex")}`;
-  const tools = server === undefined ? undefined : await (await mcpClient(server)).list();
+  const tools = await (await connect?.())?.list();
   NodeFS.writeFileSync(NodePath.join(dir, `${name}.json`), JSON.stringify({ prompt, tools }));
 }
 
@@ -167,17 +163,24 @@ type Call = { readonly name: string; readonly arguments?: unknown };
 
 type McpClient = Awaited<ReturnType<typeof mcpClient>>;
 type CallResult = { readonly name: string; readonly response?: unknown; readonly error?: string };
+type NativeCall = (
+  name: "shell" | "file_read" | "file_write",
+  args: Record<string, unknown>,
+) => Promise<CallResult>;
+type TurnHost = {
+  readonly directory: string;
+  readonly connect?: () => Promise<McpClient>;
+  readonly native: NativeCall;
+};
 
 /**
- * Runs `calls` in order into `results`. `shell` runs in `cwd` and `sleep` waits, as a model's own
- * tools and thinking would; the endpoint is connected at the first other call.
+ * Runs `calls` in order into `results`. The endpoint is connected at the first MCP call.
  */
 async function callAll(
-  connect: () => Promise<McpClient>,
+  { connect, native }: TurnHost,
   calls: ReadonlyArray<Call>,
   fill: (value: unknown) => unknown,
   results: Array<CallResult> = [],
-  cwd = process.cwd(),
   report: Report = () => undefined,
 ) {
   let client: McpClient | undefined;
@@ -206,18 +209,12 @@ async function callAll(
       results.push({ name: "sleep" });
       continue;
     }
-    if (call.name === "shell") {
-      const run = NodeChildProcess.spawnSync("sh", ["-c", String(fill(args.command))], {
-        cwd,
-        encoding: "utf8",
-      });
-      results.push({
-        name: "shell",
-        response: { exitCode: run.status, output: `${run.stdout}${run.stderr}`.slice(-4000) },
-      });
+    if (call.name === "shell" || call.name === "file_read" || call.name === "file_write") {
+      results.push(await native(call.name, fill(args) as Record<string, unknown>));
       continue;
     }
     if (client === undefined) {
+      if (connect === undefined) throw new Error("no MCP server in this session");
       client = await connect();
       listed = await client.list();
       const tools = (listed ?? {}) as {
@@ -253,8 +250,9 @@ async function callAll(
  * step: run its calls if the step is this agent's, else pass and log a mismatch, so a wrong turn
  * order fails the script instead of drifting. `team-play.log.jsonl` gets one line per turn.
  */
-async function teamTurn(server: McpServer | undefined, prompt: string): Promise<Turn | undefined> {
-  const playPath = NodePath.join(verifyDir, "team-play.json");
+async function teamTurn(host: TurnHost, prompt: string): Promise<Turn | undefined> {
+  const { directory, connect } = host;
+  const playPath = NodePath.join(directory, "team-play.json");
   if (!/Team room turn/.test(prompt) || !NodeFS.existsSync(playPath)) return undefined;
   const play = JSON.parse(NodeFS.readFileSync(playPath, "utf8")) as {
     steps: ReadonlyArray<{
@@ -263,12 +261,12 @@ async function teamTurn(server: McpServer | undefined, prompt: string): Promise<
       calls?: ReadonlyArray<Call>;
     }>;
   };
-  const logPath = NodePath.join(verifyDir, "team-play.log.jsonl");
+  const logPath = NodePath.join(directory, "team-play.log.jsonl");
   const done = NodeFS.existsSync(logPath)
     ? NodeFS.readFileSync(logPath, "utf8").split("\n").filter(Boolean).length
     : 0;
-  if (server === undefined) return { reply: "No MCP server." };
-  const client = await mcpClient(server);
+  if (connect === undefined) return { reply: "No MCP server." };
+  const client = await connect();
   const leads = (await client.call("kin_leads", {})) as {
     result?: { structuredContent?: { leads?: ReadonlyArray<{ name: string; you: boolean }> } };
   };
@@ -286,7 +284,11 @@ async function teamTurn(server: McpServer | undefined, prompt: string): Promise<
   }
   log({
     did: "ran",
-    results: await callAll(async () => client, step.calls ?? [], filler(prompt, prompt)),
+    results: await callAll(
+      { ...host, connect: async () => client },
+      step.calls ?? [],
+      filler(prompt, prompt),
+    ),
   });
   return { reply: "Said." };
 }
@@ -328,14 +330,10 @@ type Report = (call: {
   readonly status: "in_progress" | "completed";
 }) => void;
 
-async function runTurn(
-  server: McpServer | undefined,
-  prompt: string,
-  cwd: string | undefined,
-  report?: Report,
-): Promise<Turn> {
-  await capture(server, prompt).catch(() => undefined);
-  const team = await teamTurn(server, prompt);
+async function runTurn(host: TurnHost, prompt: string, report?: Report): Promise<Turn> {
+  const { directory, connect } = host;
+  await capture(host, prompt).catch(() => undefined);
+  const team = await teamTurn(host, prompt);
   if (team !== undefined) return team;
   const trigger = /^This turn was started by .+, not by a person[.,]/m.test(prompt);
   const pulse = pulseOf(prompt);
@@ -348,13 +346,13 @@ async function runTurn(
   const id = checkIn ?? (due ? "due" : (marked ?? (notice === null ? undefined : "notice")));
   const idle = async () => {
     if (!trigger) return { reply: "Noted." };
-    if (server !== undefined) await (await mcpClient(server)).call("kin_skip", {});
+    await (await connect?.())?.call("kin_skip", {});
     return { reply: "" };
   };
   if (id === undefined) return idle();
   const task = notice?.[1] ?? notice?.[2];
-  const scriptPath = NodePath.join(verifyDir, "turns", `${id}.json`);
-  const resultPath = NodePath.join(verifyDir, "turns", `${id}.result.json`);
+  const scriptPath = NodePath.join(directory, "turns", `${id}.json`);
+  const resultPath = NodePath.join(directory, "turns", `${id}.result.json`);
   // A turn re-run after a restart must not repeat its tool calls; every notice and due turn is its own.
   if (notice === null && !due && checkIn === undefined && NodeFS.existsSync(resultPath)) {
     // A turn meant to fail fails on Kin's retry too, so the chat ends on the failed notice.
@@ -370,7 +368,7 @@ async function runTurn(
     return { reply: `No script for ${id}.` };
   }
   if (checkIn !== undefined) NodeFS.rmSync(scriptPath);
-  NodeFS.writeFileSync(NodePath.join(verifyDir, "turns", `${id}.prompt.txt`), prompt);
+  NodeFS.writeFileSync(NodePath.join(directory, "turns", `${id}.prompt.txt`), prompt);
   // A real agent copies the event it answers and the chat it replies to from its prompt;
   // "$event" and "$chat" ask for those.
   const base = filler(prompt.slice(0, prompt.lastIndexOf(`[kv:${id}]`)), prompt);
@@ -396,12 +394,8 @@ async function runTurn(
           : typeof value === "object" && value !== null
             ? Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, fill(entry)]))
             : base(value);
-  const connect = async () => {
-    if (server === undefined) throw new Error("no MCP server in this session");
-    return mcpClient(server);
-  };
   try {
-    await callAll(connect, script.calls ?? [], fill, results, cwd ?? process.cwd(), report);
+    await callAll(host, script.calls ?? [], fill, results, report);
   } catch (error) {
     results.push({ name: "error", error: String(error) });
   }
@@ -413,10 +407,70 @@ async function runTurn(
   return { reply: script.reply ?? (checkIn === undefined ? "Done." : "") };
 }
 
-function main(): void {
-  const sessions = new Map<string, { server: McpServer | undefined; cwd: string | undefined }>();
-  const send = (message: JsonRpcMessage) =>
-    process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+export function createScriptAgent(
+  send: (message: JsonRpcMessage) => void,
+  directory: string,
+  fetcher = fetch,
+) {
+  const sessions = new Map<string, { server: McpServer | undefined; cwd: string }>();
+  const pending = new Map<string, (message: JsonRpcMessage) => void>();
+  const nativeOf =
+    (sessionId: string, cwd: string): NativeCall =>
+    async (name, args) => {
+      const command = String(args.command);
+      const isShell = name === "shell";
+      const path = NodePath.resolve(cwd, String(args.path));
+      const id = NodeCrypto.randomUUID();
+      const decision = await new Promise<JsonRpcMessage>((resolve) => {
+        pending.set(id, resolve);
+        // The local ACP adapter serves permission requests even when it serves no terminal or files.
+        send({
+          id,
+          method: "session/request_permission",
+          params: {
+            sessionId,
+            toolCall: {
+              toolCallId: id,
+              title: name,
+              kind: isShell ? "execute" : name === "file_read" ? "read" : "edit",
+              rawInput: isShell ? { command, cwd } : { path },
+            },
+            options: [
+              { optionId: "allow", kind: "allow_once", name: "Allow once" },
+              { optionId: "reject", kind: "reject_once", name: "Reject once" },
+            ],
+          },
+        });
+      });
+      const outcome = (
+        decision.result as
+          | {
+              outcome?: { outcome?: string; optionId?: string };
+            }
+          | undefined
+      )?.outcome;
+      if (outcome?.outcome !== "selected" || outcome.optionId !== "allow")
+        return { name, error: decision.error?.message ?? "ACP permission refused" };
+      try {
+        if (name === "file_read")
+          return { name, response: { text: NodeFS.readFileSync(path, "utf8") } };
+        if (name === "file_write") {
+          NodeFS.writeFileSync(path, String(args.text));
+          return { name, response: {} };
+        }
+        const run = NodeChildProcess.spawnSync("sh", ["-c", command], { cwd, encoding: "utf8" });
+        if (run.error !== undefined) throw run.error;
+        return {
+          name,
+          response: {
+            exitCode: run.status,
+            output: `${run.stdout}${run.stderr}`.slice(-4000),
+          },
+        };
+      } catch (error) {
+        return { name, error: String(error) };
+      }
+    };
   const models = {
     currentModelId: "script",
     availableModels: [
@@ -447,14 +501,21 @@ function main(): void {
         const servers = (params.mcpServers ?? []) as ReadonlyArray<McpServer>;
         sessions.set(sessionId, {
           server: servers.find((server) => endpointOf(server) !== undefined),
-          cwd: typeof params.cwd === "string" ? params.cwd : undefined,
+          cwd: typeof params.cwd === "string" ? params.cwd : process.cwd(),
         });
         return { ...(message.method === "session/new" ? { sessionId } : {}), models };
       }
       case "session/prompt": {
         const sessionId = String(params.sessionId);
         const session = sessions.get(sessionId);
-        const turn = await runTurn(session?.server, promptText(params), session?.cwd, (call) =>
+        if (session === undefined) throw new Error("Unknown ACP session");
+        const { server, cwd } = session;
+        const host = {
+          directory,
+          ...(server === undefined ? {} : { connect: () => mcpClient(server, fetcher) }),
+          native: nativeOf(sessionId, cwd),
+        };
+        const turn = await runTurn(host, promptText(params), (call) =>
           send({
             method: "session/update",
             params: {
@@ -495,18 +556,34 @@ function main(): void {
         throw Object.assign(new Error(`Method not found: ${message.method}`), { code: -32601 });
     }
   };
-  const input = NodeReadline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-  input.on("line", (line) => {
-    if (line.trim().length === 0) return;
-    const message = JSON.parse(line) as JsonRpcMessage;
-    if (message.method === undefined || message.id === undefined || message.id === null) return;
+  return (message: JsonRpcMessage) => {
+    if (message.method === undefined) {
+      if (typeof message.id !== "string") return;
+      const resolve = pending.get(message.id);
+      pending.delete(message.id);
+      resolve?.(message);
+      return;
+    }
+    if (message.id === undefined || message.id === null) return;
     const id = message.id;
     handle(message).then(
       (result) => send({ id, result }),
       (error: Error & { code?: number }) =>
         send({ id, error: { code: error.code ?? -32603, message: error.message } }),
     );
-  });
+  };
 }
 
-if (import.meta.main) main();
+if (import.meta.main) {
+  const receive = createScriptAgent(
+    (message) =>
+      process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}
+`),
+    process.env.KIN_VERIFY_DIR ??
+      NodePath.join(process.env.T3CODE_HOME ?? process.cwd(), "kin-verify"),
+  );
+  const input = NodeReadline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  input.on("line", (line) => {
+    if (line.trim().length > 0) receive(JSON.parse(line) as JsonRpcMessage);
+  });
+}
