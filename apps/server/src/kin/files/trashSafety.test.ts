@@ -15,7 +15,8 @@ test("Empty Trash files unknown bytes for owners, and only deletes matching tras
     const company = yield* roleOf("company");
     const box = itemOf(yield* files.makeFolder(orgId, owner, company, "Box"));
     const doomed = yield* upload(owner, box.id, "Doomed.txt", "known");
-    const unlisted = yield* upload(owner, box.id, "Unlisted.txt", "inside the box");
+    const nested = itemOf(yield* files.makeFolder(orgId, owner, box.id, "Nested"));
+    const child = yield* upload(owner, nested.id, "Known.txt", "inside the box");
     yield* files.trash(orgId, owner, [doomed.id]);
     const live = yield* upload(owner, company, "Live.txt", "live bytes");
     NodeFS.mkdirSync(onDisk("Company", "Box", "From shell"));
@@ -41,14 +42,13 @@ test("Empty Trash files unknown bytes for owners, and only deletes matching tras
     assert.strictEqual(NodeFS.readFileSync(NodePath.join(found, "Live.txt"), "utf8"), "live bytes");
     assert.isFalse(NodeFS.existsSync(slot));
     assert.isUndefined(yield* files.bytesFor(orgId, owner, doomed.id));
+    assert.deepStrictEqual(NodeFS.readdirSync(found).toSorted(), ["From shell", "Live.txt"]);
+    assert.isUndefined(yield* files.bytesFor(orgId, owner, child.id));
     assert.strictEqual(
-      NodeFS.readFileSync(NodePath.join(found, "Unlisted.txt"), "utf8"),
-      "inside the box",
+      (yield* failure(files.get(orgId, owner, { id: nested.id }))).reason,
+      "not_found",
     );
-    assert.strictEqual(
-      (yield* files.get(orgId, owner, { path: "Found on the computer/Unlisted.txt" })).item.id,
-      unlisted.id,
-    );
+    assert.isEmpty((yield* files.list(orgId, owner, { view: "trash" })).items);
     assert.isUndefined((yield* files.get(orgId, owner, { id: live.id })).item.trashed);
     const recovered = (yield* files.get(orgId, owner, {
       path: "Found on the computer/From shell/Outside.txt",

@@ -2718,13 +2718,11 @@ export function build(
     parent: ReadonlyArray<Row>,
     batchId: string,
     entries: ReadonlyArray<TrashEntry>,
-    known: ReadonlyMap<string, Row>,
   ) {
     const { orgId } = draft;
     const system: FilesActor = { _tag: "system" };
     const first = entries[0]!;
-    const firstPath = NodePath.join(...first.parts);
-    const fileId = known.get(firstPath)?.fileId ?? (yield* freshId(draft));
+    const fileId = yield* freshId(draft);
     const rawName = first.parts.at(-1)!;
     const checked = checkName(rawName);
     const targetName = yield* freeDiskName(
@@ -2782,50 +2780,8 @@ export function build(
       const claim = `${parentId}/${storedNameKey(diskName)}`;
       if (names.has(claim)) continue;
       names.add(claim);
-      const prior = known.get(key);
-      const id = top ? fileId : (prior?.fileId ?? (yield* freshId(draft)));
+      const id = top ? fileId : yield* freshId(draft);
       indexed.set(key, id);
-      if (prior !== undefined) {
-        // A listed folder does not authorize deletion of these unlisted rows or their bytes.
-        const role = prior.role === null ? null : released(prior.role, id);
-        draft.rows.set(id, {
-          ...prior,
-          parentId,
-          name,
-          diskName,
-          role,
-          ownersOnly: 1,
-          audience: "owners",
-        });
-        draft.steps.push(
-          indexOnly(
-            Effect.gen(function* () {
-              const at = yield* Clock.currentTimeMillis;
-              yield* sql`UPDATE kin_files SET parent_id = ${parentId}, name = ${name},
-              name_key = ${storedNameKey(name)}, disk_name = ${diskName},
-              disk_key = ${storedNameKey(diskName)}, role = ${role},
-              owners_only = 1, audience = 'owners'
-            WHERE org_id = ${orgId} AND file_id = ${id}`;
-              yield* touched(orgId, id, system, at);
-              yield* record(
-                orgId,
-                system,
-                batchId,
-                {
-                  fileId: id,
-                  op: "move",
-                  fromParent: prior.parentId,
-                  fromName: prior.name,
-                  toParent: parentId,
-                  toName: name,
-                },
-                at,
-              );
-            }),
-          ),
-        );
-        continue;
-      }
       const source = { path: NodePath.join(slot, ...entry.parts.slice(1)), name, linkable: false };
       const content =
         entry.info.isFile() && entry.info.size <= COPY_MAX_BYTES
@@ -2929,18 +2885,21 @@ export function build(
     const draft = draftOf(orgId);
     const indexed = yield* rowsBy(sql`f.org_id = ${orgId} ORDER BY f.serial`);
     const byId = new Map(indexed.map((row) => [row.fileId, row]));
-    const purging = new Set(rows.map((row) => row.fileId));
+    const bySlot = new Map(rows.map((row) => [row.fileId, [row]]));
     const expected = new Map<string, Row>();
+    const descendants = new Set<string>();
     const protectedIds = new Set<string>();
     for (const row of indexed) {
       const chain = chainIn(byId, row.fileId);
       const slot = chain.findLastIndex((node) => node.trashedAt !== null);
-      if (slot >= 0 && purging.has(chain[slot]!.fileId)) {
+      if (slot >= 0 && bySlot.has(chain[slot]!.fileId)) {
         const path = NodePath.join(
           chain[slot]!.fileId,
           ...chain.slice(slot).map((node) => node.diskName),
         );
         expected.set(path, row);
+        // The Trash page counts slots; a listed folder covers rows inside its slot.
+        if (row.trashedAt === null) descendants.add(row.fileId);
       } else if (row.device !== null && row.inode !== null) {
         protectedIds.add(`${row.device}/${row.inode}`);
       }
@@ -2948,30 +2907,23 @@ export function build(
     const reclaim: Array<{ parts: ReadonlyArray<string>; row: Row }> = [];
     let found: ReadonlyArray<Row> | undefined;
     let extras = 0;
-    const known = new Map<string, Row>();
     for (const row of rows) {
       const entries = yield* scanTrash(orgId, row.fileId);
       const foreign = new Map<string, Array<TrashEntry>>();
       for (const entry of entries) {
         const path = NodePath.join(...entry.parts);
         const tracked = expected.get(path);
-        if (
-          tracked !== undefined &&
-          !purging.has(tracked.fileId) &&
-          matchesRow(entry.info, tracked)
-        )
-          known.set(path, tracked);
         const under = foreign.get(NodePath.dirname(path));
         if (under !== undefined) {
           under.push(entry);
           foreign.set(path, under);
         } else if (
           tracked !== undefined &&
-          purging.has(tracked.fileId) &&
           matchesRow(entry.info, tracked) &&
           !protectedIds.has(`${entry.info.dev}/${entry.info.ino}`)
         ) {
           reclaim.push({ parts: entry.parts, row: tracked });
+          if (descendants.delete(tracked.fileId)) bySlot.get(row.fileId)!.push(tracked);
         } else {
           foreign.set(path, [entry]);
         }
@@ -3004,13 +2956,11 @@ export function build(
               return yield* nameTaken;
           }
         }
-        yield* planFound(draft, found, batchId, group, known);
+        yield* planFound(draft, found, batchId, group);
         extras += group.length;
       }
     }
-    if (
-      [...expected.values()].some((row) => !purging.has(row.fileId) && !draft.rows.has(row.fileId))
-    )
+    if (descendants.size !== 0)
       return yield* invalid(
         diskMessage({ _tag: "DiskFailure", code: "ESTALE" }, "Trash wasn't emptied"),
       );
@@ -3049,24 +2999,26 @@ export function build(
       ),
       index: Effect.gen(function* () {
         const at = yield* Clock.currentTimeMillis;
-        yield* record(
-          orgId,
-          actor,
-          batchId,
-          {
-            fileId: row.fileId,
-            op: "purge",
-            fromParent: row.parentId,
-            fromName: row.name,
-            beforeSha: row.sha256,
-          },
-          at,
-        );
         const root = indexed.find((one) => one.parentId === null);
-        if (root !== undefined)
-          yield* sql`UPDATE kin_files SET parent_id = ${root.fileId}
-            WHERE org_id = ${orgId} AND parent_id = ${row.fileId} AND trashed_at IS NOT NULL`;
-        yield* sql`DELETE FROM kin_files WHERE org_id = ${orgId} AND file_id = ${row.fileId}`;
+        for (const purged of bySlot.get(row.fileId)!) {
+          yield* record(
+            orgId,
+            actor,
+            batchId,
+            {
+              fileId: purged.fileId,
+              op: "purge",
+              fromParent: purged.parentId,
+              fromName: purged.name,
+              beforeSha: purged.sha256,
+            },
+            at,
+          );
+          if (root !== undefined)
+            yield* sql`UPDATE kin_files SET parent_id = ${root.fileId}
+              WHERE org_id = ${orgId} AND parent_id = ${purged.fileId} AND trashed_at IS NOT NULL`;
+          yield* sql`DELETE FROM kin_files WHERE org_id = ${orgId} AND file_id = ${purged.fileId}`;
+        }
       }),
     }));
     const aside = disk("hold", () => anchor({ kind: "trash", orgId, parts: [hold] }));
