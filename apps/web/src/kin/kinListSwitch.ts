@@ -51,6 +51,7 @@ const KIN_NOT_CHAT = new Set([
   "team",
   "memory",
   "work",
+  "files",
 ]);
 
 /**
@@ -60,7 +61,7 @@ const KIN_NOT_CHAT = new Set([
 export function kinDestinationAt(pathname: string): KinDestination | null {
   if (kinListAt(pathname) !== "kin") return null;
   const page = pathname.split("/")[4];
-  if (page === "list") return null;
+  if (page === "list" || page === "files") return null;
   if (page === "tasks" || page === "money" || page === "clients" || page === "docs") return page;
   return "chats";
 }

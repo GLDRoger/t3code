@@ -46,8 +46,8 @@ export const fileHeaders = (name: string) => ({
 
 /**
  * The file for the person making this request, checked as they stand now. The request carries
- * its own session (a cookie, or the device's token): there is no link to pass on. A session
- * without Kin's chat grant, or with no person in the company, gets nothing.
+ * its own session (a cookie, the device's token, or a minutes-long ticket minted for it). A
+ * session without Kin's chat grant, or with no person in the company, gets nothing.
  */
 export const fileForRequester = Effect.fn("KinFiles.http.fileFor")(function* (
   files: KinFiles["Service"],
@@ -68,6 +68,15 @@ export const fileForRequester = Effect.fn("KinFiles.http.fileFor")(function* (
   );
 });
 
+/**
+ * The request's session: a cookie or the device's token, or for a download link on a token
+ * connection (which can't carry headers) the short-lived media ticket the device hub uses.
+ */
+export const filesRequestSession = (
+  auth: EnvironmentAuth.EnvironmentAuth["Service"],
+  request: HttpServerRequest.HttpServerRequest,
+) => auth.authenticateWebSocketUpgrade(request, "media");
+
 const route = HttpRouter.add(
   "GET",
   `${KIN_FILES_ROUTE}/*`,
@@ -79,9 +88,10 @@ const route = HttpRouter.add(
       .slice(`${KIN_FILES_ROUTE}/`.length)
       .split("/");
     if (org === undefined || fileId === undefined || rest.length > 0) return missing();
-    const session = yield* (yield* EnvironmentAuth.EnvironmentAuth)
-      .authenticateHttpRequest(request)
-      .pipe(Effect.option);
+    const session = yield* filesRequestSession(
+      yield* EnvironmentAuth.EnvironmentAuth,
+      request,
+    ).pipe(Effect.option);
     if (Option.isNone(session)) return missing();
     const kin = yield* KinServer;
     if (Option.isNone(kin.services)) return missing();
