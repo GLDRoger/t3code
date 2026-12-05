@@ -242,6 +242,16 @@ describe("Files puts back a failed change", () => {
       assert.isUndefined(read(target));
     }));
 
+  test("making a role folder recreates its missing parent on disk", () =>
+    Effect.gen(function* () {
+      const { files, roleOf, onDisk } = yield* setup;
+      yield* roleOf("money.bills");
+      NodeFS.rmdirSync(onDisk("Money", "Bills and receipts"));
+      const month = yield* files.folderFor(orgId, "money.bills:2026-12");
+      assert.strictEqual((yield* files.get(orgId, owner, { id: month })).item.name, "2026-12");
+      assert.deepStrictEqual((yield* files.check(orgId, owner)).problems, []);
+    }));
+
   test("put-back leaves a replacement inode in place", () =>
     Effect.gen(function* () {
       const { files, dest, a, b, onDisk } = yield* moveSample;

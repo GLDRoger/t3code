@@ -1481,9 +1481,13 @@ export function build(
           diskAct(
             "mkdir",
             async () => {
-              const parent = await parentOf(target);
-              const made = await NodeFS.promises.mkdir(target, { recursive: fields.role != null });
-              if (fields.role != null && made === undefined) return;
+              const recursive = fields.role != null;
+              const missingParent =
+                recursive && (await lstatOrNone(NodePath.dirname(target))) === undefined;
+              const before = missingParent ? undefined : await parentOf(target);
+              const made = await NodeFS.promises.mkdir(target, { recursive });
+              if (recursive && made === undefined) return;
+              const parent = before ?? (await parentOf(target));
               const folder = await NodeFS.promises.lstat(target);
               return async (late: Late) => {
                 const placed = late.rollback.path(target);
