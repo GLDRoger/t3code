@@ -34,7 +34,7 @@ import { approvedWakeup, ownerOnlyWakeup } from "../Audience.testkit.ts";
 import { APPLICATION_NOTES, renderInstructions } from "../instructions.ts";
 import { KinAgentSessionPolicy } from "../sessionPolicy.ts";
 import type { Answer, Observed, ProviderFake } from "./conformance.testkit.ts";
-import { KIN_PROVIDERS } from "./providers.ts";
+import { kinProviders } from "./providers.ts";
 import { acpFake, antigravityFake, makeAcpFake } from "./providers/acp.testkit.ts";
 import { claudeFake } from "./providers/claude.testkit.ts";
 import { claude } from "./providers/claude.ts";
@@ -273,9 +273,9 @@ it("the leading block holds every system section once, guarding first, plus one 
 it("every registered provider has a conformance fake and its lacks match its descriptor", () => {
   assert.deepStrictEqual(
     FAKES.map((fake) => fake.driver),
-    KIN_PROVIDERS.map((provider) => provider.driver),
+    kinProviders().map((provider) => provider.driver),
   );
-  for (const provider of KIN_PROVIDERS) {
+  for (const provider of kinProviders()) {
     const facts = kinProviderFacts(provider.driver);
     assert.deepStrictEqual(
       facts?.lacks,
@@ -289,7 +289,7 @@ it("every registered provider has a conformance fake and its lacks match its des
 
 it("providers declare deferred tool lookup and beside-message context support", () => {
   assert.deepStrictEqual(
-    KIN_PROVIDERS.map(({ driver, lookup, turnContextBeside }) => [
+    kinProviders().map(({ driver, lookup, turnContextBeside }) => [
       driver,
       lookup,
       turnContextBeside,

@@ -145,7 +145,11 @@ export const check = Effect.fn("KinSessionCompaction.check")(function* (input: C
           const model = (yield* turnModel(orgId, own)).model;
           const driver = driverOf(settings, model);
           const toolListSha = input.roster(candidate);
-          if (kinProviderOf(driver)?.promptCache === undefined || toolListSha === null)
+          if (
+            driver === undefined ||
+            kinProviderOf(driver)?.promptCache === undefined ||
+            toolListSha === null
+          )
             return false;
           const facts = yield* carryFacts(
             { orgId, agentId, wakeupId },
