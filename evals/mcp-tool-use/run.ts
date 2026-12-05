@@ -69,7 +69,6 @@ import { requestEffort, sessionLayout, type KinLayout } from "./kin-session-wire
 import { runAppServerSample } from "./kinAppServer.ts";
 // What kinAppServer.ts runs a sample with.
 export { addUsage, callModel, encodeJson, EvalToolCallError, isPricedModel, settle, valueText };
-export { modelRequests } from "./kin.ts";
 export { prepareEvalCase, requestEffort } from "./kin-session-wire.ts";
 export type { ApiMessage, ApiTool, Base, Block, Call, Config as RunConfig, Sample, Usage };
 import { AttachmentToolkit } from "../../apps/server/src/mcp/toolkits/attachment/tools.ts";
@@ -3381,6 +3380,21 @@ export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
     transcript: input ? transcript : messages.slice(start),
   };
 }, Effect.scoped);
+
+/**
+ * Model requests a sample made. Rows from before `modelCalls` was recorded count up to the last
+ * step with tool calls, plus the final answer's request when the turn ended.
+ */
+export const modelRequests = (row: {
+  readonly modelCalls?: number | undefined;
+  readonly calls?: ReadonlyArray<{ readonly step: number }> | undefined;
+  readonly stopReason?: string | undefined;
+}) => {
+  if (row.modelCalls !== undefined) return row.modelCalls;
+  const calls = row.calls ?? [];
+  if (calls.length === 0) return 1;
+  return Math.max(...calls.map((call) => call.step)) + 1 + (row.stopReason === "end_turn" ? 1 : 0);
+};
 
 type ResultRow = Pick<McpToolUseCase, "id" | "kind" | "pattern"> & {
   readonly role: string;

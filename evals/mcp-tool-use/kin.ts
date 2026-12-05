@@ -2565,21 +2565,6 @@ export const longTurnNote = (id: string, modelCalls: number) =>
     ? `${id}: one sample has made ${modelCalls} model calls and is still going. Nothing stops it.`
     : undefined;
 
-/**
- * Model requests a sample made. Rows from before `modelCalls` was recorded count up to the last
- * step with tool calls, plus the final answer's request when the turn ended.
- */
-export const modelRequests = (row: {
-  readonly modelCalls?: number | undefined;
-  readonly calls?: ReadonlyArray<{ readonly step: number }> | undefined;
-  readonly stopReason?: string | undefined;
-}) => {
-  if (row.modelCalls !== undefined) return row.modelCalls;
-  const calls = row.calls ?? [];
-  if (calls.length === 0) return 1;
-  return Math.max(...calls.map((call) => call.step)) + 1 + (row.stopReason === "end_turn" ? 1 : 0);
-};
-
 /** Each sample's wall time: the model's calls and the runner's tool answers, as one turn. */
 export const latencyLine = (rows: ReadonlyArray<{ readonly latencyMs?: number }>) => {
   const times = rows.flatMap((row) => (row.latencyMs === undefined ? [] : [row.latencyMs]));
