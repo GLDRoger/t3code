@@ -133,7 +133,7 @@ export const deliverPending = Effect.fn("KinOfflineCatchUp.deliverPending")(func
 // Observe the existing passes without changing their scheduling or calling any of them twice.
 const catchUpSources = new Set([
   "kin-triggers",
-  "kin-deferrals",
+  "kin-deferral-sweep",
   "kin-handler",
   "kin-scheduled-tasks",
   "kin-arrivals",
