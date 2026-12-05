@@ -1,3 +1,4 @@
+import { plural, capText } from "../../text.ts";
 import * as KinShell from "../../shell/KinShell.ts";
 import {
   KinChatError,
@@ -1042,8 +1043,6 @@ export const undoStatement = Effect.fn("KinStatements.undo")(function* (input: {
       if (card === undefined) return yield* invalid("This statement can no longer be read.");
       const { result: _result, unexplained: _unexplained, ...rest } = card;
       const rows = new Set(back.map((one) => one.row)).size;
-      const plural = (count: number, one: string, many = `${one}s`) =>
-        `${count} ${count === 1 ? one : many}`;
       const what = [
         ...(tally.payments === 0 ? [] : [plural(tally.payments, "payment")]),
         ...(tally.expenses === 0 ? [] : [plural(tally.expenses, "expense")]),
@@ -1073,7 +1072,7 @@ export const undoStatement = Effect.fn("KinStatements.undo")(function* (input: {
               ]),
           ...[...receipted.values()].slice(0, 5),
           ...(rows === 0 ? [] : ["Confirm again to apply the rows taken back."]),
-        ].map((line) => line.slice(0, 300)),
+        ].map((line) => capText(line, 300)),
       } satisfies KinStatementReviewCard;
       if (stored.reviewWidgetId !== null)
         yield* updateCard(input.orgId, stored.reviewWidgetId, next, false, [agentOwner]);

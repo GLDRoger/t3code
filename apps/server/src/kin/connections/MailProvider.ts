@@ -1,3 +1,4 @@
+import { capText, cutText } from "../text.ts";
 import { kinEmailOk, type KinMailAddress, type KinOwnerClientService } from "@t3tools/contracts";
 import type { McpSchema } from "effect/ai";
 import type * as Effect from "effect/Effect";
@@ -547,16 +548,18 @@ export const receivedAmong = (mailbox: Mailbox, recipients: ReadonlyArray<string
 const QUOTE_CHARS = 4_000;
 /** The first few lines of a message, for the card's thread box. */
 export const firstLines = (body: string) =>
-  body
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line !== "" && !line.startsWith(">"))
-    .slice(0, 3)
-    .join(" ")
-    .slice(0, 300);
+  capText(
+    body
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line !== "" && !line.startsWith(">"))
+      .slice(0, 3)
+      .join(" "),
+    300,
+  );
 /** The last message quoted under a reply: "On <date>, <who> wrote:" and `> ` lines. */
 export const quoteOf = (date: string | null, who: string, body: string) => {
-  const cut = body.length > QUOTE_CHARS ? `${body.slice(0, QUOTE_CHARS)}\n[…]` : body;
+  const cut = cutText(body, QUOTE_CHARS, { boundary: "codeUnit", mark: () => "\n[…]" });
   const lines = cut
     .trimEnd()
     .split("\n")

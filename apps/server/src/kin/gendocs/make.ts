@@ -1,5 +1,5 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous content hash; Digest would add a service to every caller.
-import * as NodeCrypto from "node:crypto";
+import { sha256Hex } from "../shortHash.ts";
+import { capText } from "../text.ts";
 import {
   type KinAgentId,
   KinChatError,
@@ -42,8 +42,7 @@ import { KinWorkspace, type StoredRecipe } from "./workspace.ts";
 // (`render.ts`), each file filed as a version of its doc with provenance from the job row written
 // here. Issuing an entry makes its documents again in place.
 
-const sha256 = (value: string | Uint8Array) =>
-  NodeCrypto.createHash("sha256").update(value).digest("hex");
+const sha256 = sha256Hex;
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 const isChatError = Schema.is(KinChatError);
 const NOTHING = "Nothing was made.";
@@ -457,7 +456,7 @@ export const makeDocument = Effect.fn("KinDocMaker.make")(function* (request: Ma
           {
             docOrigin: `${final.docOrigin}:${file.name}`,
             originKey: `kin-doc-job:${jobId}:${file.name}`,
-            title: title.slice(0, 200),
+            title: capText(title, 200),
             summary: `Made with the ${recipe.name} recipe${final.number === null ? "" : `, ${final.number}`}${final.draft ? ", draft" : ""}`,
             owner,
             sensitive,

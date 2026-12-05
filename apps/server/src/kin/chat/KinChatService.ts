@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { laneFor } from "../reply/replyLane.ts";
 import type { PendingUploadOwner } from "../../assets/AttachmentUpload.ts";
@@ -2094,7 +2095,7 @@ const make = Effect.gen(function* () {
         ...card,
         outcome: {
           ...outcome,
-          undone: { personId: identity.personId, name: name.slice(0, 200), at },
+          undone: { personId: identity.personId, name: capText(name, 200), at },
         },
       },
       expectedRevision: widget.revision,
@@ -2434,7 +2435,7 @@ const make = Effect.gen(function* () {
           ...card,
           replacedBy: {
             widgetId: newer.widgetId,
-            decided: { name: decided.name.slice(0, 200), label: decided.label.slice(0, 80) },
+            decided: { name: capText(decided.name, 200), label: capText(decided.label, 80) },
           },
         },
         expectedRevision: older.revision,
@@ -2504,7 +2505,7 @@ const make = Effect.gen(function* () {
         audience: "chat",
         state: {
           ...card,
-          dismissed: { personId: identity.personId, name: name.slice(0, 200), at },
+          dismissed: { personId: identity.personId, name: capText(name, 200), at },
         },
         awaiting: [],
         expectedRevision: widget.revision,

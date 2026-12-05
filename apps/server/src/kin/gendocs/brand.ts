@@ -1,3 +1,4 @@
+import { sha256Hex } from "../shortHash.ts";
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous content hash; Digest would add a service to every caller.
 import * as NodeCrypto from "node:crypto";
@@ -315,7 +316,7 @@ export const takeLogo = Effect.fn("KinBrand.takeLogo")(function* (
   const broken = yield* decodeProblem(read.bytes, checked.sniffed.mimeType);
   if (broken !== undefined)
     return yield* invalid(`That logo can't be used: ${broken}. Nothing changed.`);
-  const sha256 = NodeCrypto.createHash("sha256").update(read.bytes).digest("hex");
+  const sha256 = sha256Hex(read.bytes);
   const base = createDeterministicAttachmentId("kin-chat", `${orgId}:logo:${sha256}`);
   const fs = yield* FileSystem.FileSystem;
   const { attachmentsDir } = yield* ServerConfig;
@@ -351,10 +352,6 @@ export const logoFile = Effect.fn("KinBrand.logoFile")(function* (logo: KinCompa
   );
   if ("error" in read) return null;
   const sniffed = sniffImage(read.bytes);
-  if (
-    sniffed?.mimeType !== logo.mimeType ||
-    NodeCrypto.createHash("sha256").update(read.bytes).digest("hex") !== logo.sha256
-  )
-    return null;
+  if (sniffed?.mimeType !== logo.mimeType || sha256Hex(read.bytes) !== logo.sha256) return null;
   return { bytes: read.bytes, extension: sniffed.extension };
 });

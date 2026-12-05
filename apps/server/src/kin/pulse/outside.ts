@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import { normalizeAddress } from "../connections/MailSignals.ts";
 import { shortHash } from "../shortHash.ts";
 import {
@@ -341,7 +342,7 @@ export const wakeMatches = Effect.fn("KinPulseOutside.wakeMatches")(function* (
         partyId: match.clientId,
         kind: "email",
         at: Number.isFinite(sent) && sent >= 0 ? Math.min(sent, at) : at,
-        note: (line.subject ?? "").slice(0, 300),
+        note: capText(line.subject ?? "", 300),
         personId: null,
         by: { kind: "agent", id: agentId },
         originKey: `mail-in:${key}`,

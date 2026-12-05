@@ -1,3 +1,4 @@
+import { sha256Hex } from "../shortHash.ts";
 import {
   kinApproveOpeningNote,
   type KinDocKind,
@@ -10,8 +11,6 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { kinDocCopyText } from "@t3tools/shared/kinDocCopyText";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import { ownerLevelSql } from "../people/KinAccess.ts";
 import { MAIL_BODY_MAX, NOTES_MAX, PLATFORM_RULES } from "../textLimits.ts";
@@ -277,7 +276,7 @@ export type Made = typeof MadeJson.Type;
 const encodeMade = Schema.encodeEffect(MadeJson);
 const decodeMade = Schema.decodeOption(MadeJson);
 
-const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
+const hash = sha256Hex;
 
 /** The id and dedupe key of the one event an Approve writes (`approveDraft`); nothing else is one. */
 export const approvalEventId = (orgId: string, questionId: string) =>

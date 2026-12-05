@@ -1,4 +1,4 @@
-import { quoteLine } from "../text.ts";
+import { capText, quoteLine } from "../text.ts";
 import * as KinShell from "../shell/KinShell.ts";
 import { listSectionRefused, type SectionId, sectionOfList } from "../shell/sections.ts";
 import {
@@ -1141,9 +1141,12 @@ const correctShown = (plan: CorrectPlan) => ({
   line:
     plan.was === undefined || plan.now === undefined
       ? `Correct the payment on ${plan.key}`
-      : `${plan.was.key}: ${paidText(plan.was)} becomes ${paidText(plan.now)}${
-          plan.now.key === plan.was.key ? "" : ` on ${plan.now.key}`
-        }`.slice(0, 200),
+      : capText(
+          `${plan.was.key}: ${paidText(plan.was)} becomes ${paidText(plan.now)}${
+            plan.now.key === plan.was.key ? "" : ` on ${plan.now.key}`
+          }`,
+          200,
+        ),
 });
 
 /**
@@ -1222,7 +1225,7 @@ const correctPaymentEntry = define({
     return {
       plan,
       ...correctShown(plan),
-      show: [{ type: "text" as const, text: lines.slice(0, 2000), fallback: lines.slice(0, 600) }],
+      show: [{ type: "text" as const, text: capText(lines, 2000), fallback: capText(lines, 600) }],
     };
   }),
   check: Effect.fn("KinActionCatalogue.checkCorrect")(function* (plan: CorrectPlan, ctx: TapCtx) {
@@ -1320,9 +1323,12 @@ const amountShown = (plan: InvoiceAmountPlan) => {
   const tax = taxText(plan);
   return {
     button: button.length <= 80 ? button : `Change ${plan.key} to ${formatMoney(plan.to)}`,
-    line: `${plan.number}: ${wasAmount(plan)} becomes ${formatMoney(plan.to)}; ${amountStatus(plan).text}${
-      tax === undefined ? "" : `; ${tax}`
-    }`.slice(0, 200),
+    line: capText(
+      `${plan.number}: ${wasAmount(plan)} becomes ${formatMoney(plan.to)}; ${amountStatus(plan).text}${
+        tax === undefined ? "" : `; ${tax}`
+      }`,
+      200,
+    ),
   };
 };
 

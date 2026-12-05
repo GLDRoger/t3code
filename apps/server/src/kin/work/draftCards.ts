@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KIN_DOC_CARD,
   KIN_SOCIAL_PLATFORM_LABELS,
@@ -258,7 +259,7 @@ export const sendUp = Effect.fn("KinDraftCards.sendUp")(
       },
       {
         to: row.owner,
-        question: `Approve this ${DRAFT_WORDS[draft.kind]}: ${card.title}`.slice(0, 239) + "?",
+        question: capText(`Approve this ${DRAFT_WORDS[draft.kind]}: ${card.title}`, 239) + "?",
         detail: long ? doc.body.trim() : draft.text.trim(),
         draft: {
           kind: draft.kind,

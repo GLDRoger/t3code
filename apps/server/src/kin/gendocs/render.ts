@@ -1,5 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Attachment IDs hash the binary output synchronously.
-import * as NodeCrypto from "node:crypto";
+import { sha256Hex } from "../shortHash.ts";
+import { capText } from "../text.ts";
 
 import { KinChatError, type KinOrgId } from "@t3tools/contracts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
@@ -170,13 +170,15 @@ export const limitedCommand = (
 
 /** Typst's error text without the folder it ran in, for the agent and the owner. */
 const plainError = (stderr: string, root: string) =>
-  stderr
-    .replaceAll(`${root}/recipe/`, "")
-    .replaceAll(root, "")
-    .replace(/(^|\s)recipe\//gm, "$1")
-    .replace(/^(\S+?):(\d+):\d+: (?:error|warning): /gm, "$1 line $2: ")
-    .trim()
-    .slice(0, 2000) || "Typst stopped without saying why";
+  capText(
+    stderr
+      .replaceAll(`${root}/recipe/`, "")
+      .replaceAll(root, "")
+      .replace(/(^|\s)recipe\//gm, "$1")
+      .replace(/^(\S+?):(\d+):\d+: (?:error|warning): /gm, "$1 line $2: ")
+      .trim(),
+    2000,
+  ) || "Typst stopped without saying why";
 
 const pdfPages = (bytes: Uint8Array) => {
   const count =
@@ -205,7 +207,7 @@ const taken = (name: string, bytes: Uint8Array): Taken => {
             ? "image/png"
             : "application/pdf",
     bytes,
-    sha256: NodeCrypto.createHash("sha256").update(bytes).digest("hex"),
+    sha256: sha256Hex(bytes),
     pages: extension === "pdf" ? pdfPages(bytes) : null,
   };
 };

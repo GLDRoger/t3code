@@ -1,3 +1,4 @@
+import { sha256Hex } from "../shortHash.ts";
 import { KIN_OWNER_LEVEL } from "../work/teamView.ts";
 import { reminderLateNoteMs } from "../handler/stale.ts";
 import {
@@ -20,8 +21,6 @@ import {
 } from "@t3tools/contracts";
 import * as KinShell from "../shell/KinShell.ts";
 import { looksLikeRecordReference, resolveSections } from "../shell/sections.ts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous fingerprint hash.
-import * as NodeCrypto from "node:crypto";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -115,21 +114,19 @@ export const deferralFingerprint = (item: {
   readonly head: MemoryItemHead;
   readonly body: string;
 }) =>
-  NodeCrypto.createHash("sha256")
-    .update(
-      JSON.stringify([
-        item.head.title,
-        item.head.what ?? null,
-        item.body,
-        item.head.links,
-        item.head.due,
-        item.head.on_due ?? null,
-        item.head.status,
-        item.head.invalid_at,
-        item.head.superseded_by,
-      ]),
-    )
-    .digest("hex");
+  sha256Hex(
+    JSON.stringify([
+      item.head.title,
+      item.head.what ?? null,
+      item.body,
+      item.head.links,
+      item.head.due,
+      item.head.on_due ?? null,
+      item.head.status,
+      item.head.invalid_at,
+      item.head.superseded_by,
+    ]),
+  );
 /** Whether a committed item still stands as an open deferral a tap may act on. */
 export const deferralOpen = (head: MemoryItemHead) =>
   head.kind === "deferral" &&

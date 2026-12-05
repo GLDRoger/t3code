@@ -1,3 +1,4 @@
+import { capText } from "../../text.ts";
 import { KIN_TEXT_LOCALE, KinAgentId, kinMailGapText, KinPersonId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -49,7 +50,7 @@ export const systemSenses = Effect.fn("KinPulse.systemSenses")(function* (ctx: S
       sense: "task_stuck",
       family: "system",
       key: `task_stuck:${row.threadId}:${row.status}`,
-      subject: { kind: "task", key: row.threadId, title: row.title.slice(0, 280) },
+      subject: { kind: "task", key: row.threadId, title: capText(row.title, 280) },
       scope: {},
       since: DateTime.makeUnsafe(row.updatedAt),
       consequence: `The task "${row.title}" ${
@@ -109,7 +110,7 @@ export const systemSenses = Effect.fn("KinPulse.systemSenses")(function* (ctx: S
     ORDER BY a.noticed_at, a.arrival_id`,
   );
   for (const row of gaps) {
-    const mailbox = row.mailbox.replace(/\s+/g, " ").trim().slice(0, 280);
+    const mailbox = capText(row.mailbox.replace(/\s+/g, " ").trim(), 280);
     facts.push({
       sense: "mail_gap",
       family: "system",

@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KinOrgId,
   KinTriggerId,
@@ -117,7 +118,7 @@ const DREAM_RUNS_ON_A_SPENT_BUDGET = false;
 const emptyDream: DreamJson = { changes: [], merges: [], supersessions: [], contradictions: [] };
 /** Where a failed night says why, a night that landed says what it left out. */
 const leftOutLine = (leftOut: ReadonlyArray<string>) =>
-  leftOut.length === 0 ? null : leftOut.join("\n").slice(0, 4000);
+  leftOut.length === 0 ? null : capText(leftOut.join("\n"), 4000);
 const zoned = (ms: number, timeZone: string) => DateTime.makeZonedUnsafe(ms, { timeZone });
 
 const extractPrompt = (input: { orgId: string; head: string; full: boolean }) =>
@@ -267,7 +268,7 @@ const make = Effect.gen(function* () {
       outcome._tag !== "failed"
         ? "Cancelled"
         : outcome.writeFailure === undefined
-          ? outcome.failures.join("\n").slice(0, 4000)
+          ? capText(outcome.failures.join("\n"), 4000)
           : saveMemoryWriteFailure(outcome.writeFailure);
     if (Option.isSome(writer))
       yield* writer.value

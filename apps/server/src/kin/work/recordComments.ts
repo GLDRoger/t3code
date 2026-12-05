@@ -1,5 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
+import { sha256Hex } from "../shortHash.ts";
 import {
   KIN_CODING_AGENT_UNNAMED,
   KIN_RECORD_COMMENTS_PAGE,
@@ -69,8 +68,7 @@ const FilesJson = Schema.fromJsonString(Schema.Array(KinAttachment));
 const decodeFiles = Schema.decodeUnknownOption(FilesJson);
 const encodeFiles = Schema.encodeEffect(FilesJson);
 const decodePrepared = Schema.decodeUnknownOption(PreparedJson);
-const hash = (parts: ReadonlyArray<string>) =>
-  NodeCrypto.createHash("sha256").update(parts.join("\n")).digest("hex");
+const hash = (parts: ReadonlyArray<string>) => sha256Hex(parts.join("\n"));
 const principalOf = (kind: "person" | "agent", id: string): KinWorkPrincipal =>
   kind === "agent"
     ? { _tag: "agent", agentId: KinAgentId.make(id) }

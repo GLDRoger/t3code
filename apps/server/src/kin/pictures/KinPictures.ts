@@ -28,7 +28,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { KinChatService } from "../chat/KinChatServiceKey.ts";
-import { shortHash } from "../shortHash.ts";
+import { sha256Hex, shortHash } from "../shortHash.ts";
 import { KinIdentity, type PersonIdentity } from "../chat/KinIdentity.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { KinConnectionSecrets } from "../connections/ConnectionSecrets.ts";
@@ -587,7 +587,7 @@ const make = Effect.fn("KinPictures.make")(function* (vendor: KinImageVendor) {
       const files = yield* Effect.forEach(images, (image, index) =>
         renderer
           .store(request.orgId, `picture-${held.countId}`, {
-            sha256: NodeCrypto.createHash("sha256").update(image.bytes).digest("hex"),
+            sha256: sha256Hex(image.bytes),
             extension: image.ext,
             bytes: image.bytes,
           })

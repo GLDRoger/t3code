@@ -1,4 +1,4 @@
-import { cutText } from "../text.ts";
+import { capText, cutText } from "../text.ts";
 import type { KinAgentId, KinOrgId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -312,7 +312,7 @@ const KINDS = new Set([
 ]);
 const part = (value: unknown) =>
   typeof value === "string" && value.trim() !== ""
-    ? value.replace(/\s+/g, " ").trim().slice(0, PART_MAX)
+    ? capText(value.replace(/\s+/g, " ").trim(), PART_MAX)
     : undefined;
 /** One read as stored, its parts bounded; anything else is dropped. */
 const cleanRead = (value: unknown): OutsideReadItem | undefined => {

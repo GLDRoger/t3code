@@ -1,5 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- synchronous hashes keep raw prompt text out of shadow storage.
-import * as NodeCrypto from "node:crypto";
+import { sha256Hex } from "../shortHash.ts";
 import { isOrgPaused } from "./orgState.ts";
 import {
   KinWakeupId,
@@ -143,7 +142,7 @@ export class KinBoot extends Context.Service<KinBoot, string>()(
 ) {}
 export const layer = Layer.effect(KinBoot, bootId);
 
-const digest = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
+const digest = sha256Hex;
 const fingerprintJson = (value: unknown) => digest(JSON.stringify(value));
 
 const Fingerprint = Schema.Struct({

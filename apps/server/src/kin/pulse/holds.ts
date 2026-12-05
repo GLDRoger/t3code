@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KinAgentId,
   KinChatError,
@@ -127,7 +128,7 @@ export const holdsFor = (holds: ReadonlyArray<Hold>, reader: Reader) =>
 
 /** A hold as a screen or an agent reads it; `liftable` for this reader. */
 export const asideView = (hold: Hold, reader: Reader, readerId?: string): KinPulseAside => ({
-  record: { key: KinRecordKey.make(hold.recordKey), title: hold.title.slice(0, 280) },
+  record: { key: KinRecordKey.make(hold.recordKey), title: capText(hold.title, 280) },
   covers: COVERS_ALL.has(hold.register) ? "all" : "only",
   until: hold.until === null ? null : iso(hold.until),
   by:

@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KinChatError,
   type KinDocumentLine,
@@ -552,10 +553,14 @@ export const writeDoc = Effect.fn("KinTasksKeyActs.writeDoc")(function* (
       if (section === undefined)
         return yield* new KinChatError({
           reason: "not_found",
-          message: `${doc.key} has no section called ${input.section.slice(0, 80)}. Its sections: ${outline
-            .map((one) => (one.id === "top" ? '"" (the text before the first heading)' : one.title))
-            .join(", ")
-            .slice(0, 600)}.`,
+          message: `${doc.key} has no section called ${capText(input.section, 80)}. Its sections: ${capText(
+            outline
+              .map((one) =>
+                one.id === "top" ? '"" (the text before the first heading)' : one.title,
+              )
+              .join(", "),
+            600,
+          )}.`,
         });
       const written = yield* Docs.editSection(people, {
         orgId: holder.orgId,

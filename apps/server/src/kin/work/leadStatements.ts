@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KinChatError,
   KinDay,
@@ -201,7 +202,7 @@ const fileNamed = Effect.fn("KinStatements.fileNamed")(function* (
   if (row === undefined)
     return yield* new KinChatError({
       reason: "not_found",
-      message: `No file ${named.slice(0, 80)} from the owner in this chat. Use the file's name as its message shows it.`,
+      message: `No file ${capText(named, 80)} from the owner in this chat. Use the file's name as its message shows it.`,
     });
   return row;
 });
@@ -222,7 +223,7 @@ const describe = Effect.fn("KinStatements.describe")(function* (
     return {
       row: index,
       date: row.date,
-      text: bankSaid(row.description.slice(0, 120)),
+      text: bankSaid(capText(row.description, 120)),
       amount: formatMoney({ minor: row.amountMinor, currency }),
       direction: row.direction,
     };

@@ -1,3 +1,4 @@
+import { capText } from "../../text.ts";
 import { formatKinWhen, KIN_TEXT_LOCALE, KinAgentId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -40,7 +41,7 @@ export const turnFailed: WatchKind = {
         sourceKey: row.wakeupId,
         recordId: null,
         subjectRef: row.wakeupId,
-        about: `${possessive(row.name ?? "An agent")} turn from ${when}`.slice(0, 200),
+        about: capText(`${possessive(row.name ?? "An agent")} turn from ${when}`, 200),
         closesWhen: "the work it held runs",
         agentId: KinAgentId.make(row.agentId),
         why: "a turn failed",

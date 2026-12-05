@@ -1,3 +1,4 @@
+import { capText } from "../../text.ts";
 import { formatKinLate, KIN_TEXT_LOCALE, KinAgentId, KinTaskCardState } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -52,7 +53,7 @@ export const taskOut: WatchKind = {
         sourceKey: row.widgetId,
         recordId: null,
         subjectRef: row.threadId,
-        about: row.title.slice(0, 200),
+        about: capText(row.title, 200),
         closesWhen: "the work is done or stopped",
         agentId: agent === undefined ? null : KinAgentId.make(agent),
         why: "an agent handed this work out",

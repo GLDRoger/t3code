@@ -1,3 +1,4 @@
+import { plural } from "../text.ts";
 import {
   KinBudget as Budget,
   KinBudgetLimits,
@@ -467,7 +468,6 @@ const make = Effect.gen(function* () {
     if (state?.sent != null) return;
     const { text: at, when } = yield* clock(orgId, nextReset);
     const held = yield* waiting(orgId);
-    const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
     const list = held.agents
       .map((row) => {
         const parts = [

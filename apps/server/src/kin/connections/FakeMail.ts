@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off - a dev and test fixture: PKCE, a JSON file, mail dates.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
@@ -461,7 +462,7 @@ export const makeFakeMail = (store: FakeMailStore = memoryStore(), now = Date.no
       ...(message.sent ? ["SENT"] : ["INBOX", ...(message.unread ? ["UNREAD"] : [])]),
       ...(message.labels ?? []),
     ],
-    snippet: message.body.slice(0, 100),
+    snippet: capText(message.body, 100),
     payload: {
       mimeType: (message.files ?? []).length === 0 ? "text/plain" : "multipart/mixed",
       headers: [
@@ -833,7 +834,7 @@ export const makeFakeMail = (store: FakeMailStore = memoryStore(), now = Date.no
     ccRecipients: message.cc.map(who),
     receivedDateTime: iso(message.at),
     isRead: !message.unread,
-    bodyPreview: message.body.slice(0, 100),
+    bodyPreview: capText(message.body, 100),
     internetMessageId: message.messageId,
     hasAttachments: (message.files ?? []).length > 0,
     body: { contentType: "text", content: message.body },

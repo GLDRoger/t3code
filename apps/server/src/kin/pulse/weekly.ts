@@ -1,3 +1,4 @@
+import { plural } from "../text.ts";
 import { formatKinWhen, KIN_TEXT_LOCALE } from "@t3tools/contracts";
 import type { KinChatId, KinEvent, KinMoney, KinOrgId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -380,7 +381,6 @@ export const buildWeeklySection = Effect.fn("KinLeadPrompt.weekly")(function* (i
   };
 });
 
-const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 /** "a, b and c", or "a, and b" for two parts led by a clause of their own. */
 const listed = (parts: ReadonlyArray<string>) =>
   parts.length < 2 ? parts.join("") : `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}`;

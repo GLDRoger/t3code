@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import { KIN_SOCIAL_PLATFORMS, type KinSocialPlatform } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
@@ -40,7 +41,7 @@ const fail = (kind: SocialProviderError["kind"], message: string) =>
 /** The service's own words for a refusal, cut short; never the request or a key. */
 const said = (body: unknown) => {
   const message = text(field(body, "error")) ?? text(field(body, "message"));
-  return message === null ? "" : ` Zernio said: "${message.slice(0, 200)}"`;
+  return message === null ? "" : ` Zernio said: "${capText(message, 200)}"`;
 };
 
 type Write = { readonly method: "POST" | "PUT" | "DELETE"; readonly json?: unknown };
@@ -155,7 +156,7 @@ const postOf = (post: unknown) => {
   return {
     state: stateOf(post),
     url: text(field(target, "platformPostUrl")),
-    reason: reason === null ? null : `The platform said: "${reason.slice(0, 300)}"`,
+    reason: reason === null ? null : `The platform said: "${capText(reason, 300)}"`,
   };
 };
 

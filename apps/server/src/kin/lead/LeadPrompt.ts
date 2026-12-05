@@ -1,5 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- standingKey is a pure synchronous hash.
-import * as NodeCrypto from "node:crypto";
+import { sha256Hex } from "../shortHash.ts";
 import { cutText } from "../text.ts";
 import {
   KIN_COMPANY_CHAT_TEAM_ID,
@@ -3791,7 +3790,7 @@ type SessionDeltaSnapshot = Pick<
     readonly recentChatChangeSeqs?: ReadonlyArray<number>;
   };
 
-const promptDigest = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
+const promptDigest = sha256Hex;
 const sectionDigest = (key: string, text: string) =>
   promptDigest(key === "work" ? workWithoutClock(text) : text);
 const indexDigests = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(Schema.String)));
@@ -3942,22 +3941,18 @@ const renderSession = (
     prior,
   );
 
-  const standingKey = NodeCrypto.createHash("sha256")
-    .update(standingWithoutIndex.join("\n\n"))
-    .digest("hex");
+  const standingKey = sha256Hex(standingWithoutIndex.join("\n\n"));
   return {
-    confinedStandingKey: NodeCrypto.createHash("sha256")
-      .update(
-        // The whole text: a shared seat has no seatNow to carry a teammate's live status.
-        JSON.stringify([
-          standing,
-          confinedHeader,
-          Object.entries(snapshotSignatures({ sections, index }).sections).filter(
-            ([section]) => section !== "header" && section !== "recentChat",
-          ),
-        ]),
-      )
-      .digest("hex"),
+    confinedStandingKey: sha256Hex(
+      // The whole text: a shared seat has no seatNow to carry a teammate's live status.
+      JSON.stringify([
+        standing,
+        confinedHeader,
+        Object.entries(snapshotSignatures({ sections, index }).sections).filter(
+          ([section]) => section !== "header" && section !== "recentChat",
+        ),
+      ]),
+    ),
     confinedDelta: (saved: SessionDeltaSnapshot) => {
       const recent = sections.recentChat;
       return [

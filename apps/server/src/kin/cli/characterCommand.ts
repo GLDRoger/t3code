@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 // @effect-diagnostics nodeBuiltinImport:off - an operator command reads the owner's files on the host.
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -119,12 +120,11 @@ export const characterCommand = Command.make("character", {
           }
           return (yield* characters(flags.org)).map(
             (one) =>
-              `${one.name} (${one.agentId}, doc ${one.key}): ${
-                one.body
-                  .split("\n")
-                  .find((line) => line.trim() !== "" && !line.startsWith("#"))
-                  ?.slice(0, 100) ?? ""
-              }`,
+              `${one.name} (${one.agentId}, doc ${one.key}): ${capText(
+                one.body.split("\n").find((line) => line.trim() !== "" && !line.startsWith("#")) ??
+                  "",
+                100,
+              )}`,
           );
         }).pipe(
           Effect.provide(

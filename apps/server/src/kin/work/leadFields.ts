@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KinAttachment,
   KinChatError,
@@ -140,7 +141,7 @@ export const typedFields = Effect.fn("KinWorkTools.typedFields")(function* (
             return yield* invalid(
               files.length === 0
                 ? "This turn's messages carry no files to keep."
-                : `No file ${name.slice(0, 80)} on this turn's messages; they carry ${files.map((one) => one.name).join(", ")}.`,
+                : `No file ${capText(name, 80)} on this turn's messages; they carry ${files.map((one) => one.name).join(", ")}.`,
             );
           ids.push(file.id);
         }

@@ -10,6 +10,7 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
+import { KinMonth } from "./kinChart.ts";
 import {
   kinEntityId,
   KIN_PAGE_CAP,
@@ -663,7 +664,7 @@ export const KinListStateCounts = Schema.Struct({
   /** Expenses only: Paid ones whose money left this month, as Money's spent counts them. */
   thisMonth: Schema.optional(NonNegativeInt),
   /** The month `thisMonth` counts, `2026-11`, in the company's time zone. */
-  month: Schema.optional(Schema.String.check(Schema.isPattern(/^\d{4}-\d{2}$/))),
+  month: Schema.optional(KinMonth),
 });
 export type KinListStateCounts = typeof KinListStateCounts.Type;
 

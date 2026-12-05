@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 // @effect-diagnostics nodeBuiltinImport:off -- a process group is signalled by number, which Effect's process API can't name.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeDiagnosticsChannel from "node:diagnostics_channel";
@@ -176,7 +177,7 @@ export const probeConfinement = Effect.fn("KinPictureConfine.probe")(function* (
       reason:
         run._tag === "exited" && run.code === 3
           ? "this kernel doesn't enforce Landlock"
-          : `setpriv can't apply Landlock here${run._tag === "exited" && run.stderr !== "" ? ` (${run.stderr.trim().slice(0, 200)})` : ""}`,
+          : `setpriv can't apply Landlock here${run._tag === "exited" && run.stderr !== "" ? ` (${capText(run.stderr.trim(), 200)})` : ""}`,
     } satisfies Confinement;
   return { _tag: "confined", setpriv, system } satisfies Confinement;
 });

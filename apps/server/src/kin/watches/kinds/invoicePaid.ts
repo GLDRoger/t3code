@@ -1,3 +1,4 @@
+import { capText } from "../../text.ts";
 import { formatKinWhen, KIN_TEXT_LOCALE, KinAgentId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -50,9 +51,9 @@ export const invoicePaid: WatchKind = {
           0,
           200,
         ),
-        closesWhen: `${name} is marked paid`.slice(0, 200),
+        closesWhen: capText(`${name} is marked paid`, 200),
         agentId: ctx.finance === undefined ? null : KinAgentId.make(ctx.finance),
-        why: `${name} is overdue`.slice(0, 200),
+        why: capText(`${name} is overdue`, 200),
       };
     });
   }),

@@ -1,3 +1,4 @@
+import { capText } from "./text.ts";
 import { TextGenerationError } from "@t3tools/contracts";
 import { decodeJsonReply } from "@t3tools/provider-core/server/textGenerationOperations";
 import * as Effect from "effect/Effect";
@@ -53,7 +54,7 @@ export function claudeSignInSettings(
         operation,
         detail: `Claude text generation failed with code ${exitCode}${
           cliError && !sensitive.some((value) => value && cliError.includes(value))
-            ? `: ${cliError.slice(0, 160)}`
+            ? `: ${capText(cliError, 160)}`
             : "."
         }`,
       }),

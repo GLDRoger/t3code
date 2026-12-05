@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   type KinMakeReceiptInput,
   type KinReceiptsInput,
@@ -175,7 +176,7 @@ export const updateList = Effect.fn("KinMoney.updateList")(function* (
         (category) => !def.categories.includes(category),
       );
       if (unlisted.length > 0)
-        return yield* invalid(`${def.name} has no category ${unlisted.join(", ").slice(0, 80)}.`);
+        return yield* invalid(`${def.name} has no category ${capText(unlisted.join(", "), 80)}.`);
       const categoryLabels = storedCategoryLabels(def.id, {
         ...def.categoryLabels,
         ...input.categoryLabels,

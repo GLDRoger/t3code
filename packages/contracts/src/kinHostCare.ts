@@ -1,5 +1,3 @@
-import * as DateTime from "effect/DateTime";
-import * as Option from "effect/Option";
 import * as Rpc from "effect/rpc/Rpc";
 import * as Schema from "effect/Schema";
 
@@ -9,6 +7,7 @@ import {
   EnvironmentAuthorizationError,
 } from "./auth.ts";
 import { IsoDateTime, KinText, KinTrimmedText, NonNegativeInt } from "./baseSchemas.ts";
+import { KinFourDigitDay } from "./kinMoney.ts";
 import { KinAgentId, KinChatError, KinOrgId, KinWidgetId } from "./kinChat.ts";
 
 /**
@@ -382,15 +381,7 @@ export type KinHostBackUpResult = typeof KinHostBackUpResult.Type;
 export const KinHostRetryResult = Schema.Struct({ requeued: NonNegativeInt });
 export type KinHostRetryResult = typeof KinHostRetryResult.Type;
 
-const CacheLocalDate = Schema.String.check(
-  Schema.isPattern(/^\d{4}-\d{2}-\d{2}$/),
-  Schema.makeFilter((day: string) => {
-    const at = DateTime.make(`${day}T00:00:00Z`);
-    return Option.isSome(at) && DateTime.formatIsoDate(at.value) === day;
-  }),
-);
-
-export const KinCacheDailyInput = Schema.Struct({ localDate: Schema.optionalKey(CacheLocalDate) });
+export const KinCacheDailyInput = Schema.Struct({ localDate: Schema.optionalKey(KinFourDigitDay) });
 export type KinCacheDailyInput = typeof KinCacheDailyInput.Type;
 
 const CacheTokens = Schema.Struct({
@@ -408,7 +399,7 @@ const CacheUpkeep = {
   costUsd: Schema.NullOr(CacheAmount),
 };
 export const KinCacheDailyResult = Schema.Struct({
-  localDate: CacheLocalDate,
+  localDate: KinFourDigitDay,
   turns: NonNegativeInt,
   turnsWithoutUsage: NonNegativeInt,
   tokens: CacheTokens,

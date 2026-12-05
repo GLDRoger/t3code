@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KinAgentId,
   KinChatId,
@@ -513,7 +514,7 @@ const profileOf = (
     .slice(0, KIN_LEAD_TRACKING_CAP)
     .map((item): KinLeadTracking => ({
       kind: item.kind,
-      title: item.title.slice(0, 280),
+      title: capText(item.title, 280),
       ...(item.dueAt === null
         ? {}
         : { dueAt: DateTime.formatIso(DateTime.makeUnsafe(item.dueAt)) }),

@@ -1,3 +1,4 @@
+import { sha256Hex } from "../shortHash.ts";
 import {
   KinAgentId,
   KinChatError,
@@ -13,8 +14,6 @@ import {
   ThreadId,
   formatKinWhen,
 } from "@t3tools/contracts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -361,10 +360,7 @@ const tellUndone = Effect.fn("KinDefaultTaken.tellUndone")(function* (
   const event = yield* decodeEvent({
     _tag: "deferral.due",
     eventId: KinEventId.make(
-      `question_${NodeCrypto.createHash("sha256")
-        .update(`${orgId}\0${taken.questionId}\0undone`)
-        .digest("hex")
-        .slice(0, 32)}`,
+      `question_${sha256Hex(`${orgId}\0${taken.questionId}\0undone`).slice(0, 32)}`,
     ),
     orgId,
     agentId: taken.agentId,
@@ -509,10 +505,7 @@ const tellReopened = Effect.fn("KinDefaultTaken.tellReopened")(function* (
     personId: KinPersonId.make(row.ownerId),
     agentId: KinAgentId.make(undo.agentId),
     body: `${row.key} ${row.title} is open again: ${person?.name ?? "someone"} undid a default Avalon Flow had taken.`,
-    key: NodeCrypto.createHash("sha256")
-      .update(`${orgId}\0${undo.questionId}\0reopened`)
-      .digest("hex")
-      .slice(0, 32),
+    key: sha256Hex(`${orgId}\0${undo.questionId}\0reopened`).slice(0, 32),
   });
 });
 

@@ -1,3 +1,4 @@
+import { sha256Hex } from "../shortHash.ts";
 import {
   type KinAgentId,
   KinChatError,
@@ -17,8 +18,6 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import { oneLine as flat } from "../text.ts";
 import { storedClientId } from "../chat/KinChatRepository.ts";
@@ -117,7 +116,7 @@ export const outsideAsk = new KinChatError({ reason: "invalid_state", message: O
 class KinOutsideRedraft extends Schema.TaggedError<KinOutsideRedraft>()("KinOutsideRedraft", {}) {}
 export const OUTSIDE_REDRAFT_NOTE =
   "Saved, but this turn read outside text, so nothing went up for approval and no card was answered: leave the card for them to tap.";
-const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
+const hash = sha256Hex;
 /** Draft kinds a teammate files as her own card, which she sends up herself. */
 const CARD_KINDS: ReadonlyArray<StoredDraft["kind"]> = ["mail", "post"];
 const count = (n: number) => n.toLocaleString("en-US");

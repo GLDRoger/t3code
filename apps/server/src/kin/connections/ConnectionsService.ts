@@ -1,6 +1,7 @@
+import { capText } from "../text.ts";
 import { McpSchema } from "effect/ai";
 import { pauseMailRulesFor } from "../arrivals/ruleLifecycle.ts";
-import { shortHash } from "../shortHash.ts";
+import { sha256Hex, shortHash } from "../shortHash.ts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- random ids for rows and secret names.
 import * as NodeCrypto from "node:crypto";
 import {
@@ -1156,7 +1157,7 @@ const saveReadRequired = fail(
 const usable = (tool: Parameters<typeof callable>[0]) =>
   callable(tool) && (tool.mode === "read" || tool.mode === "ask");
 
-const firstLine = (text: string | null) => (text ?? "").split("\n")[0]!.trim().slice(0, 200);
+const firstLine = (text: string | null) => capText((text ?? "").split("\n")[0]!.trim(), 200);
 /** The arguments as sent, cut at `argsBytes` of UTF-8 on a character boundary. */
 const keptArgs = (args: unknown) => {
   const json = toJson(args ?? {});
@@ -2265,11 +2266,8 @@ const make = Effect.gen(function* () {
           events.push({
             ...event,
             connectionId,
-            id:
-              event.id.length <= 200
-                ? event.id
-                : NodeCrypto.createHash("sha256").update(event.id).digest("hex"),
-            title: event.title?.slice(0, 300) ?? null,
+            id: event.id.length <= 200 ? event.id : sha256Hex(event.id),
+            title: event.title == null ? null : capText(event.title, 300),
           });
         }
       }
@@ -2670,7 +2668,7 @@ const make = Effect.gen(function* () {
         "invalid_state",
         result.error === "access_denied"
           ? "The sign-in was cancelled at the service."
-          : `The service didn't finish the sign-in (${result.error.replace(/[^\w-]/g, "").slice(0, 40)}).`,
+          : `The service didn't finish the sign-in (${capText(result.error.replace(/[^\w-]/g, ""), 40)}).`,
       );
     const issuer = entry.plan.server.issuer;
     if (
@@ -3588,17 +3586,9 @@ const make = Effect.gen(function* () {
     const asker = yield* admit;
     const origin =
       "mail-attachment:" +
-      NodeCrypto.createHash("sha256")
-        .update(
-          toJson([
-            row.connectionId,
-            row.accountLabel,
-            row.personId ?? null,
-            messageId,
-            attachmentId,
-          ]),
-        )
-        .digest("hex");
+      sha256Hex(
+        toJson([row.connectionId, row.accountLabel, row.personId ?? null, messageId, attachmentId]),
+      );
     const docServices = <A, E>(effect: Effect.Effect<A, E, KinRecords | SqlClient.SqlClient>) =>
       effect.pipe(provideSql, Effect.provideService(KinRecords, records));
     const answer = (doc: Docs.Written) =>
@@ -3626,7 +3616,7 @@ const make = Effect.gen(function* () {
     const path = yield* Path.Path.pipe(Effect.provide(files));
     const config = yield* ServerConfig.pipe(Effect.provide(files));
     const extension = attachmentFileExtension(file.name);
-    const sha256 = NodeCrypto.createHash("sha256").update(file.bytes).digest("hex");
+    const sha256 = sha256Hex(file.bytes);
     const base = createDeterministicAttachmentId(
       KIN_MAIL_FILE_OWNER,
       toJson([orgId, origin, sha256]),
@@ -4932,7 +4922,7 @@ const make = Effect.gen(function* () {
     const [named] = yield* sql<{ name: string | null }>`SELECT display_name AS name
       FROM kin_people WHERE org_id = ${orgId} AND person_id = ${personId}`;
     const name = named?.name?.trim() ?? "";
-    return { personId, name: name === "" ? "the owner" : name.slice(0, 200) };
+    return { personId, name: name === "" ? "the owner" : capText(name, 200) };
   });
 
   /**

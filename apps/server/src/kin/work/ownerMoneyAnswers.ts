@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KinChatError,
   KinDocumentLine,
@@ -280,7 +281,7 @@ export const setBudget = Effect.fn("KinMoneyAnswers.rpc.setBudget")(function* (
       ? null
       : expenses.categories.find((one) => one.toLowerCase() === input.category!.toLowerCase());
   if (category === undefined)
-    return yield* invalid(`Expenses have no category ${input.category!.slice(0, 60)}.`);
+    return yield* invalid(`Expenses have no category ${capText(input.category!, 60)}.`);
   let projectId: string | null = null;
   if (input.project !== null) {
     const project = yield* (yield* KinRecords).get(input.orgId, input.project);
