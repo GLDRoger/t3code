@@ -57,7 +57,7 @@ import { personMiss, personNamed } from "../people/personNamed.ts";
 import { signedIn } from "../people/signedIn.ts";
 import * as KinPulse from "../pulse/KinPulse.ts";
 import { leftKind, nextCheckIn } from "../pulse/leftForCheckIn.ts";
-import { relayPrefix } from "../reply/promises.ts";
+import { relayPrefix, type RelayAttempt } from "../reply/promises.ts";
 import { arrivalNoteId } from "../chat/arrivalNotes.ts";
 import { heldUntil, holdFor, holdLine, theirTime, urgentNow } from "../triggers/quietHold.ts";
 import { unreadableBy } from "../work/teamView.ts";
@@ -296,6 +296,7 @@ export class KinHandoff extends Context.Service<
       scope: McpInvocationScope,
       input: typeof RelayInput.Type,
       postTo: PostTo,
+      observe?: (attempt: RelayAttempt) => Effect.Effect<void>,
     ) => Effect.Effect<typeof RelayResult.Type, KinChatError>;
     /** Claims the answer and wakes the passing agent if a reply was requested. */
     readonly reportBack: (input: {
@@ -969,20 +970,14 @@ const make = Effect.gen(function* () {
     return { personId: found.item.id, name: found.item.name };
   });
 
-  const relay = Effect.fn("KinHandoff.relay")(function* (
-    scope: McpInvocationScope,
+  const relayTo = Effect.fn("KinHandoff.relayTo")(function* (
+    ctx: Lead,
     input: typeof RelayInput.Type,
     postTo: PostTo,
+    to: Effect.Success<ReturnType<typeof personNamedIn>>,
+    source: { readonly chatId: string | null },
   ) {
-    const ctx = yield* lead(scope);
     const access = Effect.provideService(SqlClient.SqlClient, sql);
-    if (yield* aborted(ctx).pipe(access)) return yield* refuse(SHARED_REFUSAL);
-    const [source] = yield* sql<{ chatId: string | null }>`SELECT
-        json_extract(json, '$.chatId') AS "chatId" FROM kin_events WHERE org_id = ${ctx.orgId}
-      AND agent_id = ${ctx.agentId} AND wakeup_id = ${ctx.wakeupId}
-      AND event_id = ${input.sourceEventId} LIMIT 1`;
-    if (source === undefined) return yield* missing();
-    const to = yield* personNamedIn(ctx, input.to);
     const [self] = yield* sql<{ name: string; owner: KinPersonId; ownerChatId: KinChatId }>`
       SELECT l.name, a.owner_person_id AS owner, l.owner_chat_id AS "ownerChatId" FROM kin_leads l
       JOIN kin_agents a ON a.org_id = l.org_id AND a.agent_id = l.agent_id
@@ -1281,6 +1276,39 @@ const make = Effect.gen(function* () {
         };
       }),
     );
+  });
+
+  const relay = Effect.fn("KinHandoff.relay")(function* (
+    scope: McpInvocationScope,
+    input: typeof RelayInput.Type,
+    postTo: PostTo,
+    observe?: (attempt: RelayAttempt) => Effect.Effect<void>,
+  ) {
+    const ctx = yield* lead(scope);
+    const access = Effect.provideService(SqlClient.SqlClient, sql);
+    if (yield* aborted(ctx).pipe(access)) return yield* refuse(SHARED_REFUSAL);
+    const [source] = yield* sql<{ chatId: string | null }>`SELECT
+        json_extract(json, '$.chatId') AS "chatId" FROM kin_events WHERE org_id = ${ctx.orgId}
+      AND agent_id = ${ctx.agentId} AND wakeup_id = ${ctx.wakeupId}
+      AND event_id = ${input.sourceEventId} LIMIT 1`;
+    if (source === undefined) return yield* missing();
+    const to = yield* personNamedIn(ctx, input.to);
+    return yield* relayTo(ctx, input, postTo, to, source).pipe(
+      Effect.tapError(() => report(false)),
+      Effect.tap(() => report(true)),
+    );
+
+    function report(sent: boolean) {
+      return (
+        observe?.({
+          orgId: ctx.orgId,
+          wakeupId: KinWakeupId.make(ctx.wakeupId),
+          ...to,
+          sourceEventId: input.sourceEventId,
+          sent,
+        }) ?? Effect.void
+      );
+    }
   }, guarded("KinHandoff.relay"));
 
   const leads = Effect.fn("KinHandoff.leads")(function* (scope: McpInvocationScope) {

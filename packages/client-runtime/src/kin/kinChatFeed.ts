@@ -609,8 +609,7 @@ function replyBeforeCards(
     const card = !draft && isStandaloneCard(entry);
     if (
       cards.length > 0 &&
-      (!sameCardTurn(cards[0]!, entry) ||
-        (!draft && !card && (entry.widgetId !== null || entry.body.trim() === "")))
+      (!sameCardTurn(cards[0]!, entry) || (!draft && !card && entry.body.trim() === ""))
     ) {
       ordered.push(...cards);
       cards = [];

@@ -34,6 +34,16 @@ const reminder = item("def-r", {
   on_due: "remind",
   chat: KinChatId.make("chat-a"),
 });
+const selfFollowUp = item("def-self", {
+  kind: "deferral",
+  path: "deferrals/def-self.md",
+  title: "Check whether the samples arrived",
+  due: reminder.due,
+  on_due: "remind",
+  chat: KinChatId.make("chat-a"),
+  said_by: "lead-a",
+  trust: "agent",
+});
 const task = item("sch-prs", {
   title: "Open PRs digest",
   kind: "deferral",
@@ -47,7 +57,7 @@ const dependenciesOn = (sqlite = Sqlite.layerMemory) =>
     Layer.provideMerge(DeferralFlow.layer),
     Layer.provideMerge(LeadDelivery.layer),
     Layer.provideMerge(Budget.layer.pipe(Layer.provide(MemoryCache.layer))),
-    Layer.provideMerge(fixture([reminder, task], { sqlite })),
+    Layer.provideMerge(fixture([reminder, selfFollowUp, task], { sqlite })),
   );
 
 const dependencies = dependenciesOn();
@@ -150,6 +160,25 @@ it.effect(
         [{ body: 'Skipped "Open PRs digest": it was due too long ago to run now.' }],
       );
     }).pipe(Effect.provide(dependencies)),
+);
+
+it.effect("an agent's own follow-up wakes it without promising a reminder card", () =>
+  Effect.gen(function* () {
+    yield* setup();
+    yield* (yield* TriggerService.KinTriggerService).syncItem(selfFollowUp);
+    yield* TestClock.setTime(remindAt);
+    yield* wakeClock;
+    yield* drain;
+    yield* drain;
+    const sql = yield* SqlClient.SqlClient;
+    assert.deepStrictEqual(
+      yield* sql`SELECT agent_id AS agent, json_extract(json, '$.subject.type') AS subject
+        FROM kin_events WHERE org_id = ${orgId} AND tag = 'deferral.due'`,
+      [{ agent: "lead-a", subject: "deferral" }],
+    );
+    assert.lengthOf(yield* sql`SELECT 1 FROM kin_lead_deliveries WHERE org_id = ${orgId}`, 0);
+    assert.lengthOf(yield* sql`SELECT 1 FROM kin_widgets WHERE org_id = ${orgId}`, 0);
+  }).pipe(Effect.provide(dependencies)),
 );
 
 it.effect("task retries at 1, 2 and 4 minutes across drain restarts, then skips at two hours", () =>

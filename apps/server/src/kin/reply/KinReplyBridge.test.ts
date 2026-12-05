@@ -1107,6 +1107,53 @@ const checkInEvent =
       },
     }));
 
+it.effect("a plan to send something later is not a failed send", () =>
+  Effect.gen(function* () {
+    const { fake, runId, complete, sql, owner, chatId } = yield* setup({
+      event: checkInEvent("checkin-morning"),
+    });
+    yield* sql`INSERT INTO kin_agents (agent_id, org_id, display_name, role, owner_person_id, created_at)
+      VALUES ('finance', ${owner.orgId}, 'Finance', 'lead', ${owner.personId}, '1970-01-01T00:00:00.000Z')`;
+    fake.items = [text("plan", 1, "## Today\nFinance will send you its figures on Friday.", runId)];
+    yield* complete;
+    assert.lengthOf(
+      yield* sql`SELECT 1 FROM kin_messages WHERE org_id = ${owner.orgId}
+        AND chat_id = ${chatId} AND message_id LIKE 'kin-unsent:%'`,
+      0,
+    );
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([false, true])(
+  "a refused relay names the recipient and request unless a retry succeeds (%s)",
+  (retried) =>
+    Effect.gen(function* () {
+      const request = "Ask about the loading slot";
+      const { bridge, fake, runId, complete, sql, owner, wakeupId } = yield* setup({
+        ask: request,
+      });
+      const [source] = yield* sql<{ id: string }>`SELECT event_id AS id FROM kin_events
+        WHERE org_id = ${owner.orgId} AND wakeup_id = ${wakeupId} AND tag = 'chat.message'`;
+      const attempt = {
+        orgId: owner.orgId,
+        wakeupId,
+        personId: KinPersonId.make("terri"),
+        name: "Terri",
+        sourceEventId: source!.id,
+      };
+      yield* bridge.recordRelayAttempt({ ...attempt, sent: false });
+      if (retried) yield* bridge.recordRelayAttempt({ ...attempt, sent: true });
+      fake.items = [text("answer", 1, "I'll check the loading slot.", runId)];
+      yield* complete;
+      yield* complete;
+      assert.deepStrictEqual(
+        yield* sql`SELECT body FROM kin_messages WHERE org_id = ${owner.orgId}
+          AND message_id = ${`kin-unsent:${wakeupId}`}`,
+        retried ? [] : [{ body: "Couldn't reach Terri about “Ask about the loading slot”." }],
+      );
+    }).pipe(Effect.provide(layer)),
+);
+
 const LONG = "One quote waits on your answer. ".repeat(490);
 it.effect.each<{
   readonly name: string;
@@ -1127,12 +1174,10 @@ it.effect.each<{
   readonly overdue?: true;
 }>([
   {
-    name: "plain prose",
+    name: "plain prose that says something needs the reader",
     scheduleId: "checkin-morning",
-    written: ["One client has gone quiet. A reminder is drafted.", "Nothing else today."],
-    stored: [
-      `${ReplyBridge.QUIET_PAGE}\n\n## Today\n\nOne client has gone quiet. A reminder is drafted.\n\nNothing else today.`,
-    ],
+    written: ["The loading slot needs your approval.", "Nothing else today."],
+    stored: [`## Today\n\nThe loading slot needs your approval.\n\nNothing else today.`],
   },
   {
     name: "headed",
@@ -1144,7 +1189,7 @@ it.effect.each<{
     name: "a bare label",
     scheduleId: "checkin-morning",
     written: ["Today:\nNothing needs you."],
-    stored: [`${ReplyBridge.QUIET_PAGE}\n\n## Today\n\nToday:\nNothing needs you.`],
+    stored: [`## Today\n\nToday:\nNothing needs you.`],
   },
   {
     name: "a skipped morning",
@@ -1179,7 +1224,7 @@ it.effect.each<{
     posted: "Drafting the reminders now.",
     written: ["## Needs you\nTwo reminders wait on your Confirm."],
     stored: [
-      `${ReplyBridge.QUIET_PAGE}\n\n## Today\n\nDrafting the reminders now.`,
+      `## Today\n\nDrafting the reminders now.`,
       "## Needs you\nTwo reminders wait on your Confirm.",
     ],
   },
@@ -1188,24 +1233,20 @@ it.effect.each<{
     scheduleId: "checkin-morning",
     posted: "One client has gone quiet.",
     written: ["One client has gone quiet."],
-    stored: [`${ReplyBridge.QUIET_PAGE}\n\n## Today\n\nOne client has gone quiet.`],
+    stored: [`## Today\n\nOne client has gone quiet.`],
   },
   {
     name: "sections but no Needs you, and a card raised",
     scheduleId: "checkin-morning",
     asks: "Orbit Dental's retainer renews on 29 Nov. Where should it go?",
     written: ["## Clients\n- Orbit Dental has had no contact.\n\n## Coming up\n- M-1 on 5 Dec."],
-    stored: [
-      "## Needs you\n\n- Orbit Dental's retainer renews on 29 Nov. Where should it go?\n\n## Clients\n- Orbit Dental has had no contact.\n\n## Coming up\n- M-1 on 5 Dec.",
-    ],
+    stored: ["## Clients\n- Orbit Dental has had no contact.\n\n## Coming up\n- M-1 on 5 Dec."],
   },
   {
     name: "sections but no Needs you, and no card",
     scheduleId: "checkin-morning",
     written: ["## Clients\n- Orbit Dental has had no contact.\n\n## Coming up\n- M-1 on 5 Dec."],
-    stored: [
-      `${ReplyBridge.QUIET_PAGE}\n\n## Clients\n- Orbit Dental has had no contact.\n\n## Coming up\n- M-1 on 5 Dec.`,
-    ],
+    stored: [`## Clients\n- Orbit Dental has had no contact.\n\n## Coming up\n- M-1 on 5 Dec.`],
   },
   {
     name: "a card raised and nothing written",

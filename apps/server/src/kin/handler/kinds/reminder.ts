@@ -24,6 +24,7 @@ import * as Chat from "../../chat/KinChatService.ts";
 import * as Repository from "../../chat/KinChatRepository.ts";
 import { episodeNotice } from "../../hostBackup.ts";
 import { textLocale, type TextClock } from "../../work/companyProfile.ts";
+import { KinEventQueue } from "../../lead/KinEventQueue.ts";
 import * as KinBudget from "../../lead/KinBudget.ts";
 import type * as KinLevels from "../../lead/KinLevels.ts";
 import * as LeadDelivery from "../../lead/LeadDelivery.ts";
@@ -201,6 +202,7 @@ export const makeReminder = Effect.fn("KinHandler.makeReminder")(function* () {
   const repo = yield* Repository.KinChatRepository;
   const deliveries = yield* LeadDelivery.KinLeadDelivery;
   const budget = yield* KinBudget.KinBudget;
+  const queue = yield* KinEventQueue;
   const { readRun, readCommitted, cardChat, recordSetAside, skipSetAside } =
     yield* makeDeferralReads;
 
@@ -452,6 +454,17 @@ export const makeReminder = Effect.fn("KinHandler.makeReminder")(function* () {
     };
   });
 
+  const personReminder = Effect.fn("KinHandler.personReminder")(function* (
+    orgId: KinOrgId,
+    item: MemoryItemHead | undefined,
+  ) {
+    return (
+      item !== undefined &&
+      (item.trust === "owner" || item.trust === "member") &&
+      (yield* askerOf(sql, orgId, item.said_by)) !== undefined
+    );
+  });
+
   const prepareAct = Effect.fn("KinHandler.prepareReminderAct")(function* (
     fire: KinTriggerFired,
     itemId: KinMemoryItemId,
@@ -491,19 +504,25 @@ export const makeReminder = Effect.fn("KinHandler.makeReminder")(function* () {
       Effect.provideService(SqlClient.SqlClient, sql),
       NodeSqliteClient.readOnly,
     );
+    const forPerson = yield* personReminder(orgId, item);
+    const selfLead =
+      !forPerson && item !== undefined && skippedRecord === undefined
+        ? yield* deferralLead(sql, orgId, item)
+        : undefined;
     const clock = {
       zone: yield* cache.ownerTimeZone(orgId),
       locale: yield* textLocale(orgId).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
     };
-    const chatOwn = skippedRecord === undefined ? yield* sharedChatOf(sql, orgId, item) : undefined;
+    const chatOwn =
+      forPerson && skippedRecord === undefined ? yield* sharedChatOf(sql, orgId, item) : undefined;
     const inChat =
       chatOwn === undefined ? undefined : yield* inChatReminder(orgId, item, chatOwn, clock);
     const ownChat =
-      skippedRecord === undefined && chatOwn === undefined
+      forPerson && skippedRecord === undefined && chatOwn === undefined
         ? yield* askersChat(sql, orgId, item)
         : undefined;
     const reminderLead =
-      skippedRecord === undefined && ownChat === undefined
+      forPerson && skippedRecord === undefined && ownChat === undefined
         ? chatOwn === undefined
           ? yield* deferralLead(sql, orgId, item)
           : inChat?.moved === undefined &&
@@ -534,20 +553,39 @@ export const makeReminder = Effect.fn("KinHandler.makeReminder")(function* () {
         return { outcome: "skipped", reason: "its record is set aside" } as const;
       }
       const lead = reason === undefined ? reminderLead : undefined;
-      const delivered = yield* remind({
-        orgId,
-        itemId,
-        title,
-        fire,
-        fireAt,
-        now,
-        clock,
-        lead,
-        leadName: reminderLead?.name,
-        fallbackChat: reminderLead?.ownerChatId ?? (yield* cardChat(orgId, item)),
-        askersChat: ownChat,
-        inChat,
-      });
+      if (selfLead !== undefined) {
+        const dedupeKey = fire.fireId;
+        yield* queue.enqueue(
+          yield* decodeEvent({
+            _tag: "deferral.due",
+            eventId: KinEventId.make(`deferral_${hex(`${orgId.length}:${orgId}${dedupeKey}`)}`),
+            orgId,
+            agentId: selfLead.agentId,
+            receivedAt: fire.firedAt,
+            provenance: { _tag: "system" },
+            dedupeKey,
+            subject: { type: "deferral", itemId, phase: "due" },
+            lateByMs: Math.max(0, now - fireAt),
+            ...(selfLead.origin === undefined ? {} : { origin: selfLead.origin }),
+          }),
+        );
+      }
+      const delivered =
+        forPerson &&
+        (yield* remind({
+          orgId,
+          itemId,
+          title,
+          fire,
+          fireAt,
+          now,
+          clock,
+          lead,
+          leadName: reminderLead?.name,
+          fallbackChat: reminderLead?.ownerChatId ?? (yield* cardChat(orgId, item)),
+          askersChat: ownChat,
+          inChat,
+        }));
       const kept: DeferralSnapshot =
         committed === undefined
           ? snapshot
@@ -566,6 +604,7 @@ export const makeReminder = Effect.fn("KinHandler.makeReminder")(function* () {
         snapshot_json = ${yield* encodeSnapshot(kept)}, updated_at = ${now}
         WHERE org_id = ${orgId} AND item_id = ${itemId}`;
       yield* cards.close({ orgId, itemId, now, closed: undefined, fired: true });
+      if (selfLead !== undefined) return { outcome: "queued" } as const;
       return delivered === false
         ? ({ outcome: "skipped", reason: "there is no chat to remind in." } as const)
         : ({ outcome: lead === undefined ? "posted" : "queued" } as const);
@@ -586,7 +625,9 @@ export const makeReminder = Effect.fn("KinHandler.makeReminder")(function* () {
     );
     return {
       act: prepared._tag === "Success" ? prepared.success : Effect.fail(prepared.failure),
-      title: committed?.head.title ?? itemId,
+      ...((yield* personReminder(orgId, committed?.head))
+        ? { title: committed?.head.title ?? itemId }
+        : {}),
     };
   });
   const giveUp = Effect.fn("KinHandler.giveUpReminder")(function* (
@@ -602,6 +643,7 @@ export const makeReminder = Effect.fn("KinHandler.makeReminder")(function* () {
       payload.subject.phase !== "due"
     )
       return;
+    if (title === undefined) return;
     const run = yield* readRun(orgId, payload.subject.itemId);
     if (run?.onDue !== "remind" || (run.state !== "armed" && run.state !== "snoozed")) return;
     const name =
