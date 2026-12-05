@@ -12,6 +12,7 @@ import {
   type KinChatMembersInput,
   type KinChatPinsInput,
   type KinCompanyProfileInput,
+  type KinCompanySettingsGetInput,
   type KinReceiptsInput,
   type KinCashInput,
   type KinOutlookInput,
@@ -323,6 +324,11 @@ export function makeKinClient<R, ER>(
     tag: "kin.budget.get",
   });
   const readBudget = kinGuardedRead(budgetRead);
+  const companySettingsRead = createKinRpcCommand(runtime, {
+    label: "kin:companySettings:read",
+    tag: "kin.companySettings.get",
+  });
+  const readCompanySettings = kinGuardedRead(companySettingsRead);
   const readHostStatus = kinGuardedRead(
     createKinRpcCommand(runtime, { label: "kin:host:status:read", tag: "kin.host.status" }),
   );
@@ -1540,6 +1546,22 @@ export function makeKinClient<R, ER>(
     budgetSet: createKinRpcCommand(runtime, {
       label: "kin:budget:set",
       tag: "kin.budget.set",
+      concurrency: { mode: "singleFlight", key: ({ input }) => input.orgId },
+    }),
+    companySettingsRead,
+    companySettings: createKinQueryAtomFamily(runtime, {
+      label: "kin:companySettings",
+      execute: Effect.fn("KinClient.companySettings")(function* (
+        input: KinCompanySettingsGetInput,
+      ) {
+        return yield* readCompanySettings(input);
+      }),
+      staleTimeMs: 30_000,
+      refreshTrigger: kinRefreshOn("company"),
+    }),
+    companySettingsSet: createKinRpcCommand(runtime, {
+      label: "kin:companySettings:set",
+      tag: "kin.companySettings.set",
       concurrency: { mode: "singleFlight", key: ({ input }) => input.orgId },
     }),
     /** Settings › Kin's computer: space, backups, what is failing. Owners and co-owners. */

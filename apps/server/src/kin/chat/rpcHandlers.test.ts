@@ -308,6 +308,102 @@ it.effect(
     }).pipe(Effect.provide(root.pipe(Layer.provideMerge(Sqlite.layerMemory)))),
 );
 
+it.effect("serves revision-checked company settings only to the owner level", () =>
+  Effect.gen(function* () {
+    const getTag = "kin.companySettings.get";
+    const setTag = "kin.companySettings.set";
+    const wire = decodeKinAfterAccess(WsRpcGroup);
+    const getRpc = wire.requests.get(getTag);
+    const setRpc = wire.requests.get(setTag);
+    assert.isDefined(getRpc, `${getTag} is on the served group`);
+    assert.isDefined(setRpc, `${setTag} is on the served group`);
+    const { person, repo } = yield* seed;
+    const { orgId } = person;
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`INSERT INTO kin_people
+      (person_id, org_id, handle, display_name, created_at, access) VALUES
+        ('meera', ${orgId}, 'meera', 'Meera', '1970-01-01T00:00:00.000Z', 'co_owner'),
+        ('zoya', ${orgId}, 'zoya', 'Zoya', '1970-01-01T00:00:00.000Z', 'member'),
+        ('arjun', ${orgId}, 'arjun', 'Arjun', '1970-01-01T00:00:00.000Z', 'member')`;
+    yield* repo.insertAgent({
+      orgId,
+      agentId: KinAgentId.make("arjuns-lead"),
+      ownerPersonId: KinPersonId.make("arjun"),
+      displayName: "Tidewater Freight lead",
+      role: "lead",
+      createdAt: "1970-01-01T00:00:00.000Z",
+    });
+    const kin = yield* Kin.KinServer;
+    const services = Option.getOrThrow(kin.services);
+    const identity = Context.get(services, KinIdentity);
+    const asPerson = (id: string) =>
+      makeKinHandlers(session).pipe(
+        Effect.provideService(Kin.KinServer, {
+          ...kin,
+          services: Option.some(
+            Context.add(services, KinIdentity, {
+              ...identity,
+              resolve: () =>
+                Effect.succeed([{ _tag: "person", orgId, personId: KinPersonId.make(id) }]),
+            }),
+          ),
+        }),
+      );
+    const owner = yield* makeKinHandlers(session);
+    const coOwner = yield* asPerson("meera");
+    const change = { orgId, rev: 0, key: "planWarnAtPercent", value: 50 } as const;
+    const callSet = (handlers: typeof owner, input: unknown) =>
+      Reflect.apply(handlers[setTag], undefined, [input, { rpc: setRpc }]) as ReturnType<
+        (typeof owner)[typeof setTag]
+      >;
+    for (const id of ["zoya", "arjun"]) {
+      const handlers = yield* asPerson(id);
+      for (const call of [callSet(handlers, change), handlers[getTag]({ orgId })]) {
+        const failure = yield* Effect.flip(call);
+        assert.strictEqual(failure.message, "Only the owner or a co-owner can do that.");
+        assert.instanceOf(failure, EnvironmentAuthorizationError);
+      }
+    }
+    assert.deepStrictEqual(yield* owner[getTag]({ orgId }), {
+      orgId,
+      rev: 0,
+      values: { planWarnAtPercent: 80, dailyLimitWarnAtPercent: 80 },
+    });
+    for (const value of [49, 96, "50", 50.5]) {
+      const failure = yield* Effect.flip(callSet(owner, { ...change, value }));
+      assert.strictEqual(failure.message, "Avalon Flow couldn't read that request.");
+      assert.instanceOf(failure, EnvironmentAuthorizationError);
+    }
+    assert.include(yield* Effect.flip(callSet(owner, { ...change, key: "futureSetting" })), {
+      message: "Avalon Flow couldn't read that request.",
+    });
+    assert.deepStrictEqual(yield* callSet(owner, change), {
+      orgId,
+      rev: 1,
+      values: { planWarnAtPercent: 50, dailyLimitWarnAtPercent: 80 },
+    });
+    yield* sql`UPDATE kin_company_settings
+      SET settings_json = json_set(settings_json, '$.futureSetting', json('{"enabled":true}'))
+      WHERE org_id = ${orgId}`;
+    const next = { orgId, rev: 1, key: "dailyLimitWarnAtPercent", value: "off" } as const;
+    assert.include(yield* Effect.flip(callSet(coOwner, { ...next, rev: 0 })), {
+      _tag: "KinChatError",
+      reason: "conflict",
+    });
+    assert.deepStrictEqual(yield* callSet(coOwner, next), {
+      orgId,
+      rev: 2,
+      values: { planWarnAtPercent: 50, dailyLimitWarnAtPercent: "off" },
+    });
+    assert.deepStrictEqual(yield* coOwner[getTag]({ orgId }), yield* owner[getTag]({ orgId }));
+    assert.deepStrictEqual(
+      yield* sql`SELECT json_extract(settings_json, '$.futureSetting') AS future
+      FROM kin_company_settings WHERE org_id = ${orgId}`,
+      [{ future: '{"enabled":true}' }],
+    );
+  }).pipe(Effect.provide(root.pipe(Layer.provideMerge(Sqlite.layerMemory)))),
+);
+
 it.effect("refuses bad input plainly over the wire, and only after the access check", () =>
   Effect.gen(function* () {
     const { direct, person } = yield* seed;

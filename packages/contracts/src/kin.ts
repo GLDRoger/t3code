@@ -5,6 +5,7 @@ export * from "./kinPage.ts";
 export * from "./kinVisual.ts";
 export * from "./kinRefresh.ts";
 export * from "./kinLead.ts";
+export * from "./kinCompanySettings.ts";
 export * from "./kinProviders.ts";
 export * from "./kinHost.ts";
 export * from "./kinHostCare.ts";
