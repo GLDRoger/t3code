@@ -102,8 +102,9 @@ import { privateTo } from "../connections/privateTurn.ts";
 import * as KinLevels from "../lead/KinLevels.ts";
 import { leftNote } from "../lead/Handoff.ts";
 import { directKey } from "../lead/LeadAccess.ts";
-import { nextCheckIn } from "../pulse/leftForCheckIn.ts";
+import { leftKind, nextCheckIn } from "../pulse/leftForCheckIn.ts";
 import { holdLine, personQuietUntil } from "../triggers/quietHold.ts";
+import { shortHash } from "../shortHash.ts";
 import { accessSql } from "../people/KinAccess.ts";
 import { activityAt, waitWhileActive } from "../lead/runSilence.ts";
 import { KinLevelGate } from "../lead/LevelGate.ts";
@@ -130,7 +131,8 @@ import {
 } from "./classify.ts";
 import { KinHostCare } from "../host/KinHostCare.ts";
 import { KinPresence, syncQueued } from "./KinPresence.ts";
-import { missingCard, NUDGE_PREFIX, relayPrefix, unkeptPromise } from "./promises.ts";
+import { personReads } from "../chat/sharing.ts";
+import { missingCard, NUDGE_PREFIX, relayPrefix, type RelayAttempt } from "./promises.ts";
 import { morningMoneyFor } from "../pulse/morningMoney.ts";
 import * as KinPulse from "../pulse/KinPulse.ts";
 import { reservedByFailures, settleCheckInTold, toldBy } from "../pulse/told.ts";
@@ -436,6 +438,7 @@ type Wake = {
   readonly segments: Map<TurnItemId, Segment>;
   readonly tools: Map<number, ReturnType<typeof toolNext>>;
   readonly notes: Array<Segment>;
+  readonly relayAttempts: Map<KinPersonId, RelayAttempt>;
   // A reply of this wake-up reached the chat.
   replied: boolean;
   // A segment reached the chat, so the lane is answered.
@@ -511,6 +514,7 @@ export class KinReplyBridge extends Context.Service<
       readonly rescue: boolean;
       readonly stopped?: boolean;
     }) => Effect.Effect<void>;
+    readonly recordRelayAttempt: (attempt: RelayAttempt) => Effect.Effect<void>;
     readonly send: (
       input: SendInput,
     ) => Effect.Effect<SendResult | UpdateResult, KinReplySendError | KinReplyUpdateError>;
@@ -1899,29 +1903,56 @@ const make = Effect.gen(function* () {
     return rows.length > 0;
   });
 
-  const unsent = (
-    wake: { readonly orgId: KinOrgId; readonly wakeupId: KinWakeupId },
-    chatId: KinChatId,
-    name: string,
-  ) =>
-    chat.notice({
+  const recordRelayAttempt = (attempt: RelayAttempt) =>
+    Effect.sync(() => {
+      const wake = byWakeup.get(attempt.wakeupId);
+      if (wake === undefined || wake.orgId !== attempt.orgId || wake.done) return;
+      if (wake.relayAttempts.get(attempt.personId)?.sent !== true)
+        wake.relayAttempts.set(attempt.personId, attempt);
+    });
+
+  const reportRelayFailure = Effect.fn("KinReplyBridge.reportRelayFailure")(function* (wake: Wake) {
+    const failures = [...wake.relayAttempts.values()].filter((attempt) => !attempt.sent);
+    if (
+      failures.length === 0 ||
+      wake.lane.quiet === true ||
+      (yield* aborted(wake).pipe(Effect.provideService(SqlClient.SqlClient, sql)))
+    )
+      return;
+    // A relay can have committed before a later receipt or notice failed.
+    const failed = yield* Effect.findFirst(failures, (attempt) => {
+      const hash = shortHash(attempt.personId, 16);
+      const keys = [`${relayPrefix(wake.wakeupId)}${hash}`, leftKind(wake.wakeupId, hash)];
+      return sql`SELECT 1 FROM kin_messages WHERE org_id = ${wake.orgId}
+        AND (message_id IN ${sql.in(keys)} OR client_message_id IN ${sql.in(keys.map((key) => storedClientId("send", key)))})
+        UNION ALL SELECT 1 FROM kin_held_posts WHERE org_id = ${wake.orgId} AND kind IN ${sql.in(keys)}
+        LIMIT 1`.pipe(Effect.map((rows) => rows.length === 0));
+    });
+    if (Option.isNone(failed)) return;
+    const attempt = failed.value;
+    const chatId = wake.lane.chatId;
+    // Never repeat the outgoing body, which might contain words the source chat cannot read.
+    const [source] = yield* sql<{ body: string }>`SELECT kin_messages.body FROM kin_events e
+      JOIN kin_messages ON kin_messages.org_id = e.org_id
+        AND kin_messages.message_id = json_extract(e.json, '$.messageId')
+      WHERE e.org_id = ${wake.orgId} AND e.wakeup_id = ${wake.wakeupId}
+        AND e.event_id = ${attempt.sourceEventId} AND e.tag = 'chat.message'
+        AND kin_messages.chat_id = ${chatId} AND kin_messages.author_kind = 'human'
+        AND kin_messages.status = 'posted'
+        AND NOT EXISTS (SELECT 1 FROM kin_chat_members reader
+          WHERE reader.org_id = e.org_id AND reader.chat_id = ${chatId}
+            AND reader.principal_kind = 'person' AND reader.left_at IS NULL
+            AND NOT ${personReads(sql, sql`reader.person_id`)})
+      ORDER BY e.event_id LIMIT 1`;
+    const label = cutLabel(source?.body ?? "");
+    yield* chat.notice({
       orgId: wake.orgId,
       chatId,
       audience: "chat",
       messageId: KinMessageId.make(`kin-unsent:${wake.wakeupId}`),
-      body: `That did not reach ${name}; ask again or tell them directly.`,
+      body: `Couldn't reach ${attempt.name} about ${label === "" ? "forwarding the message" : `“${label}”`}.`,
     });
-  // "I'll tell Ishaan" with nothing sent: the asker hears it didn't reach him, not a false promise.
-  const keptPromises = Effect.fn("KinReplyBridge.keptPromises")(
-    function* (wake: Wake) {
-      const name = yield* unkeptPromise({ ...wake, chatId: wake.lane.chatId }).pipe(
-        Effect.provideService(SqlClient.SqlClient, sql),
-      );
-      if (name === undefined) return;
-      yield* unsent(wake, wake.lane.chatId, name);
-    },
-    Effect.catchCause((cause) => Effect.logWarning("Kin promise check failed", { cause })),
-  );
+  });
 
   const rescue = Effect.fn("KinReplyBridge.rescue")(function* (
     wake: Wake,
@@ -2127,6 +2158,9 @@ const make = Effect.gen(function* () {
             if (yield* wasStopped(wake)) return false;
             yield* settlePage(wake, input.rescue);
             yield* settleFigures(wake);
+            yield* reportRelayFailure(wake).pipe(
+              Effect.catchCause((cause) => Effect.logWarning("Kin relay notice failed", { cause })),
+            );
             return true;
           }),
         );
@@ -2134,7 +2168,6 @@ const make = Effect.gen(function* () {
           stopped = true;
           return;
         }
-        yield* keptPromises(wake);
         // A reply ending on a question to the one person here: stored as open, for every agent.
         yield* flagTextQuestion({ ...wake, chatId: wake.lane.chatId }).pipe(
           Effect.provideService(SqlClient.SqlClient, sql),
@@ -2500,25 +2533,6 @@ const make = Effect.gen(function* () {
         audience: "chat",
         body: `${input.lane.leadName} stopped before posting the card it mentioned. Ask again for it.`,
       });
-    const [wake] = yield* sql<{ agentId: KinAgentId; threadId: string | null; startedAt: number }>`
-      SELECT agent_id AS "agentId", thread_id AS "threadId", started_at AS "startedAt"
-      FROM kin_wakeups WHERE org_id = ${input.orgId} AND wakeup_id = ${input.wakeupId}`;
-    const name =
-      wake === undefined || wake.threadId === null
-        ? undefined
-        : yield* unkeptPromise({
-            ...input,
-            agentId: wake.agentId,
-            threadId: wake.threadId,
-            startedAt: wake.startedAt,
-            chatId: input.lane.chatId,
-          }).pipe(provide);
-    // The same line, and id, the completed turn's check posts: it shows once.
-    if (name !== undefined) return yield* unsent(input, input.lane.chatId, name);
-    yield* Effect.logInfo("Kin turn failed after its reply; nothing it promised is missing", {
-      orgId: input.orgId,
-      wakeupId: input.wakeupId,
-    });
   });
 
   // Held or unable to start for a cause the owner fixes: one line per chat while nobody writes,
@@ -2689,6 +2703,7 @@ const make = Effect.gen(function* () {
         startedByPerson: found.value.mode === "reply",
         lock: yield* Semaphore.make(1),
         segments: new Map(),
+        relayAttempts: new Map(),
         tools: new Map(),
         notes: [],
         updates: [],
@@ -2740,6 +2755,7 @@ const make = Effect.gen(function* () {
     preparing,
     begin,
     complete,
+    recordRelayAttempt,
     send,
     update,
     skip,

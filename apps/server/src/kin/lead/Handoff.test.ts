@@ -29,6 +29,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
+import type { RelayAttempt } from "../reply/promises.ts";
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
 import type { OrchestratorV2 } from "../../orchestration-v2/Orchestrator.ts";
 import { KinChatHub } from "../chat/KinChatHub.ts";
@@ -1459,8 +1460,26 @@ it.effect(
             restricted,
           });
         yield* restrict(true);
+        const attempted: RelayAttempt[] = [];
         const toDev = yield* Effect.flip(
-          handoff.relay(scopeFor(chief), { ...answer, to: "Dev", text: "Take W-7?" }, postTo),
+          handoff.relay(
+            scopeFor(chief),
+            { ...answer, to: "Dev", text: "Take W-7?" },
+            postTo,
+            (attempt) =>
+              Effect.sync(() => {
+                attempted.push(attempt);
+              }),
+          ),
+        );
+        assert.deepStrictEqual(
+          attempted.map(({ personId, name, sourceEventId, sent }) => ({
+            personId,
+            name,
+            sourceEventId,
+            sent,
+          })),
+          [{ personId: "dev", name: "Dev Kulkarni", sourceEventId: "ask-event", sent: false }],
         );
         assert.deepStrictEqual(
           { reason: toDev.reason, message: toDev.message },

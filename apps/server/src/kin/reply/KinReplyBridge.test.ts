@@ -1107,6 +1107,53 @@ const checkInEvent =
       },
     }));
 
+it.effect("a plan to send something later is not a failed send", () =>
+  Effect.gen(function* () {
+    const { fake, runId, complete, sql, owner, chatId } = yield* setup({
+      event: checkInEvent("checkin-morning"),
+    });
+    yield* sql`INSERT INTO kin_agents (agent_id, org_id, display_name, role, owner_person_id, created_at)
+      VALUES ('finance', ${owner.orgId}, 'Finance', 'lead', ${owner.personId}, '1970-01-01T00:00:00.000Z')`;
+    fake.items = [text("plan", 1, "## Today\nFinance will send you its figures on Friday.", runId)];
+    yield* complete;
+    assert.lengthOf(
+      yield* sql`SELECT 1 FROM kin_messages WHERE org_id = ${owner.orgId}
+        AND chat_id = ${chatId} AND message_id LIKE 'kin-unsent:%'`,
+      0,
+    );
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([false, true])(
+  "a refused relay names the recipient and request unless a retry succeeds (%s)",
+  (retried) =>
+    Effect.gen(function* () {
+      const request = "Ask about the loading slot";
+      const { bridge, fake, runId, complete, sql, owner, wakeupId } = yield* setup({
+        ask: request,
+      });
+      const [source] = yield* sql<{ id: string }>`SELECT event_id AS id FROM kin_events
+        WHERE org_id = ${owner.orgId} AND wakeup_id = ${wakeupId} AND tag = 'chat.message'`;
+      const attempt = {
+        orgId: owner.orgId,
+        wakeupId,
+        personId: KinPersonId.make("terri"),
+        name: "Terri",
+        sourceEventId: source!.id,
+      };
+      yield* bridge.recordRelayAttempt({ ...attempt, sent: false });
+      if (retried) yield* bridge.recordRelayAttempt({ ...attempt, sent: true });
+      fake.items = [text("answer", 1, "I'll check the loading slot.", runId)];
+      yield* complete;
+      yield* complete;
+      assert.deepStrictEqual(
+        yield* sql`SELECT body FROM kin_messages WHERE org_id = ${owner.orgId}
+          AND message_id = ${`kin-unsent:${wakeupId}`}`,
+        retried ? [] : [{ body: "Couldn't reach Terri about “Ask about the loading slot”." }],
+      );
+    }).pipe(Effect.provide(layer)),
+);
+
 const LONG = "One quote waits on your answer. ".repeat(490);
 it.effect.each<{
   readonly name: string;

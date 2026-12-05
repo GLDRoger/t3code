@@ -120,7 +120,13 @@ export const handlers = McpToolAccess.toLayer(KinLeadToolkit, {
   kin_relay: McpToolAccess.actsAsCaller(
     Effect.fn("KinLeadToolkit.relay")(function* (input) {
       const { postTo } = yield* KinLevelGate;
-      return yield* (yield* KinHandoff).relay(yield* McpInvocationContext, input, postTo);
+      const bridge = yield* Effect.serviceOption(KinReplyBridge);
+      return yield* (yield* KinHandoff).relay(
+        yield* McpInvocationContext,
+        input,
+        postTo,
+        Option.getOrUndefined(bridge)?.recordRelayAttempt,
+      );
     }),
   ),
   team_open: McpToolAccess.actsAsCaller(

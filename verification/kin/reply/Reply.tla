@@ -238,7 +238,7 @@ LeadShows ==
   /\ UNCHANGED <<ev, tries, wake, replies, answered, promise, notes, fails, thought, nudged, lost,
                  floor, presence, restarts, asked, twice, diagnostic, audience, turn, marks>>
 
-(* The card is posted, or the hand-over sent, that the reply promised. *)
+(* The card that the reply promised is posted. *)
 LeadKeepsPromise ==
   /\ ReplyStep
   /\ wake = "running" /\ ended = "no" /\ promise = "open" /\ ~joined
@@ -537,7 +537,7 @@ RunCompletes ==
    (`rescue: false`, so no rescue): something visible → each message with its reply posted is
    done, the others failed with "{Lead} stopped partway." (KinEventQueue.finish `stranded` /
    `replied`). With every message replied, a line follows only for what the reply promised and
-   the turn left undone (KinReplyBridge.failed "replied": missingCard, unkeptPromise); otherwise it
+   the turn left undone (KinReplyBridge.failed "replied": missingCard); otherwise it
    is only logged. Nothing visible → retried with "trying again" (not final), and the fourth try
    fails with "won't try again on its own." An aborted wake-up goes back to the queue first, as in
    RunCompletes. *)
