@@ -111,6 +111,7 @@ const liveKeys = Effect.fn("KinTasksKeys.liveKeys")(function* (
       k.created_at AS "createdAt", k.expires_at AS "expiresAt", k.last_used_at AS "lastUsedAt", a.subject
     FROM kin_tasks_keys k JOIN auth_sessions a ON a.session_id = k.session_id
     WHERE k.org_id = ${orgId} AND k.person_id = ${personId}
+      AND a.subject IN (${subjectForReach.tasks}, ${subjectForReach.everything})
       AND a.revoked_at IS NULL AND ${liveKeyRow(sql, now)}
     ORDER BY k.created_at, k.session_id`;
   return rows.map(({ subject, ...row }) => ({ ...row, reach: reachOf(subject) }));

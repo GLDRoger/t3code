@@ -166,6 +166,24 @@ it.effect("a person makes keys only for themself, three at most, even two at onc
   }).pipe(Effect.provide(layer)),
 );
 
+it.effect("a session subject that key admission refuses is omitted from the key list", () =>
+  Effect.gen(function* () {
+    const { orgId, rhea } = yield* team;
+    const { key } = yield* TasksKeys.issue(rhea.app, { orgId });
+    const odd = yield* (yield* EnvironmentAuth).issueSession({
+      subject: "browser",
+      scopes: [AuthKinTasksScope],
+    });
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`INSERT INTO kin_tasks_keys (session_id, org_id, person_id, label, created_at,
+        expires_at, made_by_session_id)
+      VALUES (${odd.sessionId}, ${orgId}, ${rhea.personId}, 'Invented odd key', 0,
+        ${odd.expiresAt.epochMilliseconds}, ${rhea.app.sessionId})`;
+    assert.isTrue(Option.isNone(yield* TasksKeys.admit(odd.token)));
+    assert.deepStrictEqual((yield* TasksKeys.list(rhea.app, { orgId })).keys, [key]);
+  }).pipe(Effect.provide(layer)),
+);
+
 it.effect("a coding agent key's list and revoke are scoped to the company", () =>
   Effect.gen(function* () {
     const { orgId, rhea } = yield* team;
