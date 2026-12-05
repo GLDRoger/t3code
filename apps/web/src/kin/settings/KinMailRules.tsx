@@ -140,7 +140,7 @@ function useMailRuleControls(
             onValueChange={(value) => setChosen(value as KinAgentId | null)}
           >
             <SelectTrigger aria-label={COPY.leadLabel}>
-              <SelectValue />
+              <SelectValue placeholder={COPY.leadChoose} />
             </SelectTrigger>
             <SelectPopup>
               {active.map((lead) => (
