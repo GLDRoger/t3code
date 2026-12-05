@@ -1691,8 +1691,21 @@ it.effect.each(["enabled", "disabled", "run-now"] as const)(
           ["t3_thread_send", { environmentId: "vps", threadId: "remote-thread", message: "Go" }],
         ] as const;
         const before = forwarded.length;
+        const remoteHits = sql`SELECT rule, attempted, org_id FROM kin_gate_hits
+          WHERE rule = 'tool.other_machine' ORDER BY rowid`;
+        assert.isEmpty(yield* remoteHits);
         for (const [name, args] of elsewhere)
           assert.include(yield* leadCall(name, args), REMOTE_REFUSAL, name);
+        const expectedHits = elsewhere.map(([attempted]) => ({
+          rule: "tool.other_machine",
+          attempted,
+          org_id: person.orgId,
+        }));
+        assert.deepStrictEqual(yield* remoteHits, expectedHits);
+        assert.notInclude(
+          JSON.stringify(yield* sql`SELECT * FROM kin_gate_hits`),
+          "Invented: tidy the docs",
+        );
         assert.strictEqual(forwarded.length, before);
         // A task on a model agents may not run on is refused before T3 sees it.
         const unknownModel = {
@@ -1706,6 +1719,12 @@ it.effect.each(["enabled", "disabled", "run-now"] as const)(
         assert.notInclude(
           yield* leadCall("t3_thread_read", { environmentId: "environment", threadId }),
           REMOTE_REFUSAL,
+        );
+        yield* leadCall("invented-unregistered-tool-name", { environmentId: "vps" });
+        assert.deepStrictEqual(yield* remoteHits, expectedHits);
+        assert.notInclude(
+          JSON.stringify(yield* sql`SELECT * FROM kin_gate_hits`),
+          "invented-unregistered-tool-name",
         );
         // Without the owner's GitHub login, its GitHub tools could only say it isn't connected.
         const kinGitHub = Object.keys(KinLeadToolkit.tools).filter((name) =>
@@ -2341,10 +2360,15 @@ it.effect.each(["enabled", "disabled", "run-now"] as const)(
           orgId: person.orgId,
           limits: { leadUnits: null, workerUnits: 0, teammateUnits: null },
         });
+        const caps = sql`SELECT rule, attempted, place FROM kin_gate_hits WHERE rule = 'cap.daily_task'`;
+        assert.isEmpty(yield* caps);
         assert.include(
           yield* worker.call("delegate_task", { task: "Invented: add a dark mode toggle" }),
           TASK_LIMIT_REFUSAL,
         );
+        assert.deepStrictEqual(yield* caps, [
+          { rule: "cap.daily_task", attempted: "delegate_task", place: "delegated" },
+        ]);
         yield* budget.set([person], {
           orgId: person.orgId,
           limits: { leadUnits: null, workerUnits: null, teammateUnits: null },

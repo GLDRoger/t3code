@@ -358,7 +358,11 @@ const kinApprovals = (
   client: Client,
   planFor: (nativeThreadId: string) => KinSessionPlan | undefined,
 ): Answers => {
-  const admit = (nativeThreadId: string, command?: string | ReadonlyArray<string> | null) => {
+  const admit = (
+    nativeThreadId: string,
+    attempted: string,
+    command?: string | ReadonlyArray<string> | null,
+  ) => {
     const plan = planFor(nativeThreadId);
     if (plan === undefined) return Effect.undefined;
     return plan.refusal.pipe(
@@ -367,13 +371,17 @@ const kinApprovals = (
         const read = shellOutsideRead(command);
         return read === undefined ? Effect.undefined : plan.webRead(read.host);
       }),
+      Effect.tap((why) =>
+        why === undefined ? Effect.void : (plan.recordRefusal?.(attempted, why) ?? Effect.void),
+      ),
     );
   };
   const decided = (
     asked: { readonly threadId: string; readonly turnId: string },
+    attempted: string,
     command?: string | null,
   ) =>
-    admit(asked.threadId, command).pipe(
+    admit(asked.threadId, attempted, command).pipe(
       Effect.tap((why) =>
         why === undefined
           ? Effect.void
@@ -386,25 +394,29 @@ const kinApprovals = (
               .pipe(Effect.ignore),
       ),
     );
-  const legacy = (asked: { readonly conversationId: string }, command?: ReadonlyArray<string>) =>
-    admit(asked.conversationId, command).pipe(
+  const legacy = (
+    asked: { readonly conversationId: string },
+    attempted: string,
+    command?: ReadonlyArray<string>,
+  ) =>
+    admit(asked.conversationId, attempted, command).pipe(
       Effect.map((why) => ({
         decision: why === undefined ? ("approved" as const) : { denied: { rejection: why } },
       })),
     );
   return {
     "item/commandExecution/requestApproval": (asked) =>
-      decided(asked, asked.command).pipe(
+      decided(asked, "item/commandExecution/requestApproval", asked.command).pipe(
         Effect.map((why) => ({ decision: why === undefined ? "accept" : "decline" })),
       ),
     "item/fileChange/requestApproval": (asked) =>
-      decided(asked).pipe(
+      decided(asked, "item/fileChange/requestApproval").pipe(
         Effect.map((why) => ({ decision: why === undefined ? "accept" : "decline" })),
       ),
     // Full access already holds what an admitted call needs; nothing more is ever granted.
     "item/permissions/requestApproval": () => Effect.succeed({ permissions: {} }),
-    execCommandApproval: (asked) => legacy(asked, asked.command),
-    applyPatchApproval: (asked) => legacy(asked),
+    execCommandApproval: (asked) => legacy(asked, "execCommandApproval", asked.command),
+    applyPatchApproval: (asked) => legacy(asked, "applyPatchApproval"),
   };
 };
 

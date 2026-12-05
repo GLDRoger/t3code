@@ -221,6 +221,27 @@ it.live("serves every routed method on a reader, for the owner and a teammate", 
     }
     assert.deepStrictEqual(onWriterBy, {});
 
+    const sql = yield* SqlClient.SqlClient;
+    const hits = sql`SELECT rule, attempted, place, person_id FROM kin_gate_hits ORDER BY rowid`;
+    assert.isEmpty(yield* hits);
+    for (const tag of ["kin.work.cash", "kin.money.subscribe"] as const) {
+      const denied = firstAnswer(tag, call(member, tag, cases(orgId)[tag].payload));
+      const refusal = yield* Effect.match(denied, {
+        onFailure: (error) => error,
+        onSuccess: () => assert.fail("Expected a role refusal"),
+      });
+      assert.include(refusal, { message: "Only the owner or a co-owner can do that." });
+    }
+    assert.deepStrictEqual(
+      yield* hits,
+      ["kin.work.cash", "kin.money.subscribe"].map((attempted) => ({
+        rule: "role",
+        attempted,
+        place: "member",
+        person_id: memberId,
+      })),
+    );
+
     // The tick senses on a reader before its transaction; the transaction stays on the writer.
     const { transformer, ran } = recorder();
     yield* KinPulse.tick(orgId, yield* Clock.currentTimeMillis).pipe(
