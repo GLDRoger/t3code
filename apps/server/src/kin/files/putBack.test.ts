@@ -85,7 +85,7 @@ describe("Files puts back a failed change", () => {
 
   test("R-2. a failed move leaves a later owners-only file at its own path", () =>
     Effect.gen(function* () {
-      const { files, company, dest, a, b, upload, onDisk } = yield* moveSample;
+      const { files, company, dest, a, b, upload, onDisk, roleOf } = yield* moveSample;
       const gate = holdLink(onDisk("Company", "Dest", "B.txt"));
       try {
         const move = yield* files
@@ -104,7 +104,7 @@ describe("Files puts back a failed change", () => {
       itemOf(yield* files.setAudience(orgId, owner, fresh.id, "owners"));
       const secretId = (yield* upload(owner, fresh.id, "A.txt", "owners only")).id;
       assert.isUndefined(yield* files.bytesFor(orgId, member, secretId));
-      const copied = itemOf(yield* files.copy(orgId, member, [a.id], company));
+      const copied = itemOf(yield* files.copy(orgId, member, [a.id], yield* roleOf("unfiled")));
       const served = yield* files.bytesFor(orgId, member, copied.id);
       assert.strictEqual(served?._tag === "bytes" ? read(served.path) : undefined, "alpha");
       assert.strictEqual(

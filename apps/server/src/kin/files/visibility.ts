@@ -57,6 +57,8 @@ export type Row = {
   readonly name: string;
   /** Its name on disk: the name, unless another item in the folder had it first. */
   readonly diskName: string;
+  readonly device: string | null;
+  readonly inode: string | null;
   readonly audience: Audience;
   /** Kin keeps it to the owners wherever it goes: Money, From mail and what Kin files there. */
   readonly ownersOnly: number;
@@ -81,7 +83,7 @@ export type Row = {
   readonly trashedReach: string | null;
 };
 const ROW = `f.file_id AS "fileId", f.serial, f.kind, f.parent_id AS "parentId", f.name,
-  f.disk_name AS "diskName", f.trashed_reach_json AS "trashedReach",
+  f.disk_name AS "diskName", f.device, f.inode, f.trashed_reach_json AS "trashedReach",
   f.audience, f.owners_only AS "ownersOnly", f.role, f.record_id AS "recordId",
   (SELECT d.key FROM kin_records d WHERE d.org_id = f.org_id AND d.record_id = f.record_id) AS "docKey",
   f.doc_version AS "docVersion", f.sha256, f.bytes, f.mime_type AS "mimeType", f.untrusted,

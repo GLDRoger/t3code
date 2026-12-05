@@ -51,12 +51,13 @@ import {
   MAX_CHAIN,
   nameKey,
   splitPath,
+  storedNameKey,
   suffixed,
   TEMP_PREFIX,
 } from "./names.ts";
+import { probeNames } from "./diskNames.ts";
 import * as V from "./visibility.ts";
 import {
-  ancestry,
   audienceOf,
   exceeds,
   type Reach,
@@ -64,22 +65,18 @@ import {
   type Audience,
   type ByKind,
   chainIn,
-  chips,
   encodeReach,
   type FilesActor,
   filingRole,
   type Kind,
   peopleOf,
   reachIn,
-  recordsSeen,
   released,
   type Row,
   sees,
   trashedIn,
   TRASH_MS,
   type Viewer,
-  viewerOf,
-  visible,
 } from "./visibility.ts";
 
 /** A restore copy is kept for files up to this size (the design's figure). */
@@ -230,6 +227,18 @@ export function build(
   // Moves `kin.files.subscribe` once the change commits, never for a rollback.
   const announce = (orgId: KinOrgId) => sql.afterCommit(signals.publish(orgId));
 
+  const withSql =
+    <Args extends readonly unknown[], A, E, R>(
+      operation: (...args: Args) => Effect.Effect<A, E, R>,
+    ) =>
+    (...args: Args) =>
+      operation(...args).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+  const ancestry = withSql(V.ancestry);
+  const chips = withSql(V.chips);
+  const recordsSeen = withSql(V.recordsSeen);
+  const viewerOf = withSql(V.viewerOf);
+  const visible = withSql(V.visible);
+  const readOutsideStamp = withSql(outsideStamp);
   const rowsBy = (where: Statement.Fragment) => V.rowsBy(sql, where);
   const chainOf = Effect.fn("KinFiles.chainOf")(function* (orgId: KinOrgId, fileId: string) {
     return chainIn(yield* ancestry(orgId, [fileId]), fileId);
@@ -313,6 +322,11 @@ export function build(
   type Inode = Pick<NodeFS.Stats, "dev" | "ino">;
   const sameInode = (actual: Inode | undefined, expected: Inode) =>
     actual?.dev === expected.dev && actual.ino === expected.ino;
+  const matchesRow = (info: NodeFS.Stats | undefined, row: Row) =>
+    info !== undefined &&
+    String(info.dev) === row.device &&
+    String(info.ino) === row.inode &&
+    (row.kind === "folder" ? info.isDirectory() : info.isFile());
   const parentAt = async (target: string) => {
     const path = NodePath.dirname(target);
     const info = await lstatOrNone(path);
@@ -647,7 +661,7 @@ export function build(
     readonly sha256?: string | null;
     readonly bytes?: number | null;
     readonly mimeType?: string | null;
-    readonly inode?: number | null;
+    readonly identity?: Inode | null;
     readonly untrusted?: boolean;
     readonly trashed?: boolean;
   };
@@ -663,16 +677,17 @@ export function build(
     const diskName = row.diskName ?? row.name;
     yield* sql`INSERT INTO kin_files (org_id, file_id, serial, kind, parent_id, name, name_key,
         disk_name, disk_key, audience, owners_only, role, record_id, source_key, doc_version, sha256, bytes, mime_type,
-        inode, untrusted,
+        device, inode, untrusted,
         created_at, changed_at, changed_by_kind, changed_by_id, changed_by_key, trashed_at,
         trashed_by_kind, trashed_by_id, trashed_by_key)
       VALUES (${orgId}, ${fileId}, ${serial}, ${row.kind}, ${row.parentId}, ${row.name},
-        ${row.parentId === null ? "" : nameKey(row.name)}, ${diskName},
-        ${row.parentId === null ? "" : nameKey(diskName)}, ${row.audience ?? null},
+        ${row.parentId === null ? "" : storedNameKey(row.name)}, ${diskName},
+        ${row.parentId === null ? "" : storedNameKey(diskName)}, ${row.audience ?? null},
         ${row.ownersOnly === true ? 1 : 0}, ${row.role ?? null}, ${row.recordId ?? null}, ${row.sourceKey ?? null},
         ${row.docVersion ?? null},
         ${row.sha256 ?? null}, ${row.bytes ?? null}, ${row.mimeType ?? null},
-        ${row.inode === null || row.inode === undefined ? null : String(row.inode)},
+        ${row.identity == null ? null : String(row.identity.dev)},
+        ${row.identity == null ? null : String(row.identity.ino)},
         ${row.untrusted === true ? 1 : 0}, ${at}, ${at}, ${by.kind}, ${by.id}, ${by.key},
         ${row.trashed === true ? at : null}, ${row.trashed === true ? by.kind : null},
         ${row.trashed === true ? by.id : null}, ${row.trashed === true ? by.key : null})`;
@@ -741,14 +756,14 @@ export function build(
     readonly orgId: KinOrgId;
     readonly stored: Map<string, Row>;
     readonly rows: Map<string, Row>;
-    readonly taken: Set<string>;
+    readonly viewer: Viewer | undefined;
     readonly steps: Array<Step>;
   };
-  const draftOf = (orgId: KinOrgId): Draft => ({
+  const draftOf = (orgId: KinOrgId, viewer?: Viewer): Draft => ({
     orgId,
     stored: new Map(),
     rows: new Map(),
-    taken: new Set(),
+    viewer,
     steps: [],
   });
   /** An item from the top down as the plan so far leaves it; empty when it is gone. */
@@ -977,7 +992,7 @@ export function build(
           ? actor.author
           : undefined;
     if (turn === undefined) return false;
-    return (yield* outsideStamp({ orgId, wakeupId: turn.wakeupId as never })) !== undefined;
+    return (yield* readOutsideStamp({ orgId, wakeupId: turn.wakeupId as never })) !== undefined;
   });
 
   /** A turn that read outside text may read files it could already read, and change none. */
@@ -986,7 +1001,7 @@ export function build(
     actor: FilesActor,
   ) {
     if (actor._tag !== "agent") return;
-    const stamp = yield* outsideStamp({ orgId, wakeupId: actor.wakeupId as never });
+    const stamp = yield* readOutsideStamp({ orgId, wakeupId: actor.wakeupId as never });
     if (stamp !== undefined) return yield* refused(OUTSIDE_FILES);
   });
   /** Widening is a person's own tap, at the owner level; anyone else is told to ask the owner. */
@@ -1299,6 +1314,14 @@ export function build(
     { role: "mail", name: "From mail", parent: null, audience: "owners" },
     { role: "unfiled", name: "Unfiled", parent: null, audience: "team" },
   ];
+  const probes = new Map<KinOrgId, Promise<Awaited<ReturnType<typeof probeNames>>>>();
+  const diskNames = (orgId: KinOrgId) =>
+    disk("probeNames", () => {
+      const pending =
+        probes.get(orgId) ?? anchor({ kind: "files", orgId, parts: [] }).then(probeNames);
+      probes.set(orgId, pending);
+      return pending;
+    }).pipe(Effect.option);
   const ready = new Set<string>();
   /**
    * The folder holding a role in the live tree. One under a folder in Trash holds it no longer:
@@ -1370,41 +1393,69 @@ export function build(
     }
     return false;
   });
-  /**
-   * The name on disk for item `fileId` called `name` in a folder: the name itself, or, when that
-   * is taken, the name with the item's own id. That never depends on how many other items,
-   * seen or hidden, share the name, so a visible change never fails for one it can't see.
-   */
+  const nameTaken = invalid(diskMessage({ _tag: "DiskFailure", code: "EEXIST" }));
   const freeDiskName = Effect.fn("KinFiles.freeDiskName")(function* (
     draft: Draft,
-    parentId: string,
+    parent: ReadonlyArray<Row>,
     name: string,
     fileId: string,
+    roleFolder = false,
   ) {
-    // Only a name chosen to match this item's own id takes the random piece.
-    const candidates = [
+    const parentId = parent.at(-1)!.fileId;
+    const stored = yield* rowsBy(sql`f.org_id = ${draft.orgId} AND f.parent_id = ${parentId}
+      AND f.trashed_at IS NULL ORDER BY f.serial`);
+    const siblings = [
+      ...stored.filter((row) => !draft.rows.has(row.fileId)),
+      ...[...draft.rows.values()].filter(
+        (row) => row.parentId === parentId && row.trashedAt === null,
+      ),
+    ].filter((row) => row.fileId !== fileId);
+    const key = nameKey(name);
+    const matching = siblings.filter(
+      (row) => nameKey(row.name) === key || nameKey(row.diskName) === key,
+    );
+    if (!roleFolder && draft.viewer !== undefined && matching.length > 0) {
+      const shown = yield* visible(
+        draft.orgId,
+        draft.viewer,
+        matching.map((row) => row.fileId),
+      );
+      if (matching.some((row) => draft.rows.has(row.fileId) || shown.has(row.fileId)))
+        return yield* nameTaken;
+    }
+
+    const path = yield* placeOf(draft.orgId, parent);
+    const entries = yield* disk("names", () =>
+      NodeFS.promises.readdir(path).catch((cause: NodeJS.ErrnoException) => {
+        if (cause.code === "ENOENT") return [];
+        throw cause;
+      }),
+    ).pipe(Effect.mapError(asChatError));
+    const tracked = new Set(stored.map((row) => row.diskName));
+    const foreign = new Set(
+      entries.filter((entry) => !tracked.has(entry.normalize("NFC"))).map(nameKey),
+    );
+    if (foreign.has(key)) return yield* nameTaken;
+
+    // A hidden sibling must not change the visible name or the success of the operation.
+    const claimed = new Set(siblings.flatMap((row) => [nameKey(row.name), nameKey(row.diskName)]));
+    for (const candidate of [
       name,
       suffixed(name, fileId),
       suffixed(name, `${fileId} ${NodeCrypto.randomBytes(4).toString("hex")}`),
-    ];
-    for (const candidate of candidates) {
-      const claim = `${parentId}/${nameKey(candidate)}`;
-      if (draft.taken.has(claim)) continue;
-      const [taken] = yield* sql`SELECT 1 FROM kin_files WHERE org_id = ${draft.orgId}
-        AND parent_id = ${parentId} AND disk_key = ${nameKey(candidate)} AND trashed_at IS NULL
-        AND file_id <> ${fileId}`;
-      if (taken === undefined) {
-        draft.taken.add(claim);
-        return candidate;
-      }
+    ]) {
+      const folded = nameKey(candidate);
+      if (!claimed.has(folded) && !foreign.has(folded)) return candidate;
     }
-    return yield* invalid(diskMessage({ _tag: "DiskFailure", code: "EEXIST" }));
+    return yield* nameTaken;
   });
   /** A row as a change would leave it, for the check before it is written. */
   const sketch = (fields: Partial<Row> & Pick<Row, "kind" | "parentId" | "name">): Row => ({
     fileId: "",
     serial: 0,
     diskName: fields.name,
+    device: null,
+    inode: null,
     audience: null,
     ownersOnly: 0,
     role: null,
@@ -1453,7 +1504,7 @@ export function build(
     actor: FilesActor,
     batchId: string,
     parent: ReadonlyArray<Row>,
-    fields: Omit<NewRow, "parentId" | "diskName" | "fileId" | "sha256" | "bytes" | "inode">,
+    fields: Omit<NewRow, "parentId" | "diskName" | "fileId" | "sha256" | "bytes" | "identity">,
     op: "make" | "copy",
     source?: Source,
   ) {
@@ -1480,14 +1531,15 @@ export function build(
     const fileId = yield* freshId(draft);
     if (fields.role !== undefined && fields.role !== null)
       yield* planRelease(draft, actor, fields.role, fileId);
-    const diskName = yield* freeDiskName(draft, parentId, fields.name, fileId);
+    const diskName = yield* freeDiskName(draft, parent, fields.name, fileId, fields.role != null);
+    const name = fields.role == null ? fields.name : diskName;
     const target = NodePath.join(yield* placeOf(orgId, parent), diskName);
     const untrusted = fields.untrusted === true || (yield* readOutside(orgId, actor));
     const row = sketch({
       fileId,
       kind: fields.kind,
       parentId,
-      name: fields.name,
+      name,
       diskName,
       audience: fields.audience ?? null,
       ownersOnly: fields.ownersOnly === true ? 1 : 0,
@@ -1500,21 +1552,16 @@ export function build(
       untrusted: untrusted ? 1 : 0,
     });
     draft.rows.set(fileId, row);
-    let inode: number | null = null;
+    let identity: Inode | null = null;
     draft.steps.push({
       ...(source === undefined
-        ? // A role's folder takes over one left on disk by a change that never reached the index.
-          diskAct(
+        ? diskAct(
             "mkdir",
             async () => {
-              const recursive = fields.role != null;
-              const missingParent =
-                recursive && (await lstatOrNone(NodePath.dirname(target))) === undefined;
-              const before = missingParent ? undefined : await parentOf(target);
-              const made = await NodeFS.promises.mkdir(target, { recursive });
-              if (recursive && made === undefined) return;
-              const parent = before ?? (await parentOf(target));
+              const parent = await parentOf(target);
+              await NodeFS.promises.mkdir(target);
               const folder = await NodeFS.promises.lstat(target);
+              identity = folder;
               return async (late: Late) => {
                 const placed = late.rollback.path(target);
                 if ((await placedAt(placed, parent, folder)) && !late.stale)
@@ -1528,7 +1575,7 @@ export function build(
             async () => {
               const parent = await parentOf(target);
               const info = await placeNow(orgId, target, cloneTo(source.path));
-              inode = info.ino;
+              identity = info;
               return async (late: Late) => {
                 const placed = late.rollback.path(target);
                 if ((await placedAt(placed, parent, info)) && !late.stale)
@@ -1544,12 +1591,13 @@ export function build(
           actor,
           {
             ...fields,
+            name,
             fileId,
             parentId,
             diskName,
             sha256: content?.sha256 ?? null,
             bytes: content?.bytes ?? null,
-            inode,
+            identity,
             untrusted,
           },
           at,
@@ -1562,7 +1610,7 @@ export function build(
             fileId,
             op,
             toParent: parentId,
-            toName: fields.name,
+            toName: name,
             afterSha: content?.sha256 ?? null,
           },
           at,
@@ -1580,7 +1628,39 @@ export function build(
     audience: Audience,
   ) {
     const held = yield* roleRow(orgId, role);
-    if (held !== undefined) return held.fileId;
+    if (held !== undefined) {
+      const chain = yield* chainOf(orgId, held.fileId);
+      const path = yield* placeOf(orgId, chain);
+      const info = yield* statOf(path).pipe(Effect.mapError(asChatError));
+      if (matchesRow(info, held)) return held.fileId;
+      if (info !== undefined || held.device === null) return yield* nameTaken;
+
+      let identity: Inode | undefined;
+      yield* run([
+        {
+          ...diskAct(
+            "recreateRole",
+            async () => {
+              const parent = await parentOf(path);
+              await NodeFS.promises.mkdir(path);
+              const folder = await NodeFS.promises.lstat(path);
+              identity = folder;
+              return async (late) => {
+                const placed = late.rollback.path(path);
+                if ((await placedAt(placed, parent, folder)) && !late.stale)
+                  await NodeFS.promises.rmdir(placed);
+              };
+            },
+            [touch(orgId, held.fileId, path)],
+          ),
+          index: Effect.suspend(
+            () => sql`UPDATE kin_files SET device = ${identity === undefined ? null : String(identity.dev)},
+          inode = ${identity === undefined ? null : String(identity.ino)} WHERE org_id = ${orgId} AND file_id = ${held.fileId}`,
+          ),
+        },
+      ]);
+      return held.fileId;
+    }
     const draft = draftOf(orgId);
     const parent = yield* chainNow(draft, parentId);
     const system: FilesActor = { _tag: "system" };
@@ -1607,6 +1687,7 @@ export function build(
   const ensureTree = Effect.fn("KinFiles.ensureTree")(function* (orgId: KinOrgId) {
     if (ready.has(orgId)) return;
     yield* checkPlace({ kind: "files", orgId, parts: [] }).pipe(Effect.mapError(asChatError));
+    yield* diskNames(orgId);
     const [top] = yield* rowsBy(sql`f.org_id = ${orgId} AND f.parent_id IS NULL`);
     let rootId = top?.fileId;
     if (rootId === undefined) {
@@ -1623,6 +1704,7 @@ export function build(
       rootId = fileId;
     }
     for (const folder of STARTING) {
+      if ((yield* roleRow(orgId, folder.role)) !== undefined) continue;
       const parent =
         folder.parent === null
           ? rootId
@@ -1730,10 +1812,12 @@ export function build(
     if (!Array.isArray(names)) return yield* notFound;
     let at = (yield* rootOf(orgId)).fileId;
     for (const name of names) {
-      // Names may repeat in a folder: the path names the first this viewer may open.
-      const candidates = yield* sql<{ fileId: string }>`SELECT file_id AS "fileId" FROM kin_files
-        WHERE org_id = ${orgId} AND parent_id = ${at} AND name_key = ${nameKey(name)}
-          AND trashed_at IS NULL ORDER BY serial`;
+      const key = nameKey(name);
+      const candidates = (yield* sql<{ fileId: string; name: string }>`SELECT file_id AS "fileId",
+        name FROM kin_files WHERE org_id = ${orgId} AND parent_id = ${at}
+        AND trashed_at IS NULL ORDER BY serial`)
+        .filter((row) => nameKey(row.name) === key)
+        .toSorted((a, b) => Number(b.name === name) - Number(a.name === name));
       const shown = yield* visible(
         orgId,
         viewer,
@@ -1804,7 +1888,7 @@ export function build(
   ) {
     const viewer = yield* viewerOf(orgId, actor);
     yield* rootOf(orgId);
-    const key = nameKey(query.trim());
+    const key = storedNameKey(query.trim());
     if (key.length === 0) return { hits: [] };
     const chains = yield* firstVisible(
       orgId,
@@ -1874,7 +1958,7 @@ export function build(
     return yield* lockedChange(
       Effect.gen(function* () {
         const parent = yield* liveFolder(orgId, viewer, parentId);
-        const draft = draftOf(orgId);
+        const draft = draftOf(orgId, viewer);
         const batchId = newBatch();
         const made = yield* planNew(
           draft,
@@ -1932,7 +2016,7 @@ export function build(
       Effect.gen(function* () {
         const parent = yield* liveFolder(orgId, viewer, parentId);
         const batchId = newBatch();
-        const draft = draftOf(orgId);
+        const draft = draftOf(orgId, viewer);
         const ids: Array<string> = [];
         for (const attachment of claimed.attachments) {
           const path = resolveAttachmentPathById({
@@ -2038,7 +2122,7 @@ export function build(
     const { orgId } = draft;
     const row = chain.at(-1)!;
     const toId = to.at(-1)!.fileId;
-    const diskName = yield* freeDiskName(draft, toId, change.name, row.fileId);
+    const diskName = yield* freeDiskName(draft, to, change.name, row.fileId);
     const from = yield* placeOf(orgId, chain);
     const target = NodePath.join(yield* placeOf(orgId, to), diskName);
     draft.rows.set(row.fileId, {
@@ -2055,8 +2139,8 @@ export function build(
       index: Effect.gen(function* () {
         const at = yield* Clock.currentTimeMillis;
         yield* sql`UPDATE kin_files SET parent_id = ${toId}, name = ${change.name},
-            name_key = ${nameKey(change.name)}, disk_name = ${diskName},
-            disk_key = ${nameKey(diskName)}, audience = ${change.audience}
+            name_key = ${storedNameKey(change.name)}, disk_name = ${diskName},
+            disk_key = ${storedNameKey(diskName)}, audience = ${change.audience}
           WHERE org_id = ${orgId} AND file_id = ${row.fileId}`;
         yield* touched(orgId, row.fileId, actor, at);
         yield* record(
@@ -2150,7 +2234,7 @@ export function build(
             if (op === "move" && row.parentId === toId) continue;
             chains.push(chain);
           }
-          const draft = draftOf(orgId);
+          const draft = draftOf(orgId, viewer);
           const plans: Array<ReadonlyArray<CopyNode>> = [];
           for (const chain of chains)
             plans.push(
@@ -2234,7 +2318,7 @@ export function build(
           outcomes: [{ before: reachOf(chain), after: [...chain.slice(0, -1), { ...row, name }] }],
           whenWider: "require",
         });
-        const draft = draftOf(orgId);
+        const draft = draftOf(orgId, viewer);
         const batchId = newBatch();
         yield* planMove(draft, actor, batchId, chain, chain.slice(0, -1), {
           op: "rename",
@@ -2448,7 +2532,7 @@ export function build(
       row.audience !== "owners" &&
       (elsewhere || (verdict._tag === "go" && verdict.narrow.size > 0));
     const audience = narrow ? "owners" : row.audience;
-    const name = yield* freeDiskName(draft, folder.fileId, row.name, row.fileId);
+    const name = yield* freeDiskName(draft, homeChain, row.name, row.fileId);
     const from = yield* placeOf(orgId, chain);
     const target = NodePath.join(yield* placeOf(orgId, homeChain), name);
     draft.rows.set(row.fileId, { ...landed, diskName: name, audience });
@@ -2458,7 +2542,7 @@ export function build(
         const at = yield* Clock.currentTimeMillis;
         yield* sql`UPDATE kin_files SET trashed_at = NULL, trashed_by_kind = NULL,
             trashed_by_id = NULL, trashed_by_key = NULL, trashed_reach_json = NULL, parent_id = ${folder.fileId},
-            disk_name = ${name}, disk_key = ${nameKey(name)}, audience = ${audience},
+            disk_name = ${name}, disk_key = ${storedNameKey(name)}, audience = ${audience},
             role = ${role}
           WHERE org_id = ${orgId} AND file_id = ${row.fileId}`;
         yield* touched(orgId, row.fileId, actor, at);
@@ -2533,7 +2617,7 @@ export function build(
           chains.push(chain);
         }
         const batchId = newBatch();
-        const draft = draftOf(orgId);
+        const draft = draftOf(orgId, viewer);
         const placed = [];
         // A folder before what was in it, so each comes back into its own folder where it can.
         for (const chain of chains.toSorted((a, b) => a.length - b.length))
@@ -2902,7 +2986,7 @@ export function build(
           since: { seq: Math.min(...steps.map((step) => step.seq)), batchId, ids },
           whenWider: "require",
         });
-        const draft = draftOf(orgId);
+        const draft = draftOf(orgId, viewer);
         const undoId = newBatch();
         const gather: Gather = { outcomes: [], rows: new Map() };
         const destinations = new Map<string, ReadonlyArray<Row>>();
@@ -3083,6 +3167,7 @@ export function build(
       docVersion,
       untrusted: untrusted ? 1 : 0,
     });
+    let identity: Inode | undefined;
     draft.steps.push({
       ...diskAct(
         "replace",
@@ -3095,6 +3180,7 @@ export function build(
           try {
             await NodeFS.promises.copyFile(source, temp, NodeFS.constants.COPYFILE_FICLONE);
             landed = await NodeFS.promises.lstat(temp);
+            identity = landed;
             await NodeFS.promises.rename(temp, target);
           } catch (cause) {
             await NodeFS.promises.rm(temp, { force: true }).catch(() => undefined);
@@ -3117,7 +3203,7 @@ export function build(
       index: Effect.gen(function* () {
         const at = yield* Clock.currentTimeMillis;
         yield* sql`UPDATE kin_files SET sha256 = ${content.sha256}, bytes = ${content.bytes},
-            doc_version = ${docVersion}, untrusted = ${untrusted ? 1 : 0}
+            device = ${identity === undefined ? null : String(identity.dev)}, inode = ${identity === undefined ? null : String(identity.ino)}, doc_version = ${docVersion}, untrusted = ${untrusted ? 1 : 0}
           WHERE org_id = ${orgId} AND file_id = ${row.fileId}`;
         yield* touched(orgId, row.fileId, actor, at);
         yield* record(
@@ -3334,6 +3420,14 @@ export function build(
     const rows = yield* rowsBy(sql`f.org_id = ${orgId}`);
     const byId = new Map(rows.map((row) => [row.fileId, row]));
     const problems: Array<KinFilesProblem> = [];
+    const diskProbe = Option.getOrUndefined(yield* diskNames(orgId));
+    yield* Effect.logInfo(
+      "Files name comparison on this disk.",
+      diskProbe ?? {
+        foldsCase: "unknown",
+        foldsUnicodeForm: "unknown",
+      },
+    );
     const known = new Map<string, Set<string>>();
     // Nothing under a link is looked at: the link itself is the one problem reported.
     const flagged = new Set<string>();
@@ -3383,8 +3477,8 @@ export function build(
       else if (row.kind === "folder" && !info.isDirectory())
         problems.push({ id: row.fileId, path: shown, problem: "not_a_folder" });
       else if (
-        row.kind === "file" &&
-        (!info.isFile() || (row.bytes !== null && info.size !== row.bytes))
+        (row.device !== null && !matchesRow(info, row)) ||
+        (row.kind === "file" && (!info.isFile() || (row.bytes !== null && info.size !== row.bytes)))
       )
         problems.push({ id: row.fileId, path: shown, problem: "changed" });
       else if (row.kind === "folder" && row.trashedAt === null && !trashedIn(chain))
@@ -3395,12 +3489,51 @@ export function build(
         Effect.orElseSucceed(() => []),
       );
       const names = known.get(path) ?? new Set<string>();
+      const display = (entry: string) =>
+        [...chain.slice(1).map((node) => node.name), entry].join(" › ");
       for (const entry of entries)
         if (!entry.startsWith(TEMP_PREFIX) && !names.has(entry.normalize("NFC")))
-          problems.push({
-            path: [...chain.slice(1).map((node) => node.name), entry].join(" › "),
-            problem: "unknown",
+          problems.push({ path: display(entry), problem: "unknown" });
+      const collisions = new Set<string>();
+      for (const group of [names, entries]) {
+        const folds = new Map<string, string[]>();
+        for (const name of group) {
+          const key = nameKey(name);
+          const siblings = folds.get(key) ?? [];
+          siblings.push(name);
+          folds.set(key, siblings);
+        }
+        for (const siblings of folds.values()) {
+          if (siblings.length < 2) continue;
+          const signature = siblings.toSorted().join("\0");
+          if (collisions.has(signature)) continue;
+          collisions.add(signature);
+          const namesOnDisk = new Set(entries);
+          const aliases = yield* disk("checkNameAlias", async () => {
+            const targets: Array<{ name: string; info: Inode }> = [];
+            for (const name of siblings) {
+              const info = await lstatOrNone(NodePath.join(path, name));
+              if (info === undefined || info.isSymbolicLink()) return undefined;
+              if (
+                targets.some(
+                  (target) =>
+                    sameInode(info, target.info) &&
+                    (!namesOnDisk.has(name) || !namesOnDisk.has(target.name)),
+                )
+              )
+                return true;
+              targets.push({ name, info });
+            }
+            return false;
+          }).pipe(Effect.orElseSucceed(() => undefined));
+          yield* Effect.logWarning("Files found names with the same index key.", {
+            diskTreatsThemAsOne: aliases ?? "unknown",
+            names: siblings.map(display),
+            probe: diskProbe,
           });
+          for (const entry of siblings) problems.push({ path: display(entry), problem: "changed" });
+        }
+      }
     }
     return { checkedAt: iso(yield* Clock.currentTimeMillis), problems };
   });
@@ -3446,6 +3579,7 @@ export function build(
     own: {
       sql,
       roots,
+      diskNames,
       rowsBy,
       rootOf,
       ensureFolder,
