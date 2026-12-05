@@ -51,6 +51,7 @@ const KIN_NOT_CHAT = new Set([
   "team",
   "memory",
   "work",
+  "files",
 ]);
 
 /**
