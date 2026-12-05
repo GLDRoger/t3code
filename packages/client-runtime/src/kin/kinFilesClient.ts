@@ -1,5 +1,6 @@
 import type {
   EnvironmentId,
+  KinFilesEvent,
   KinFilesListInput,
   KinFilesListResult,
   KinFilesSubscribeInput,
@@ -11,11 +12,32 @@ import * as Stream from "effect/Stream";
 
 import type * as EnvironmentRegistry from "../connection/registry.ts";
 import { subscribe } from "../rpc/index.ts";
-import { createEnvironmentSubscriptionAtomFamily } from "../state/runtime.ts";
+import {
+  createEnvironmentSubscriptionAtomFamily,
+  environmentSessionGenerationAtom,
+} from "../state/runtime.ts";
 import { createKinQueryAtomFamily, createKinRpcCommand } from "./kinAccess.ts";
 import { kinGuardedRead } from "./kinClient.ts";
 import { kinFilesSwitch } from "./kinFiles.ts";
 import { resubscribeWhenKinReturns, retryWhileKinUnavailable } from "./kinStreams.ts";
+
+/**
+ * A Files list's refresh signal: null while Files is off or nothing has been heard yet. The host
+ * counts changes from zero on each subscription, so each later session reads again.
+ */
+export function kinFilesRefreshTrigger(
+  query: Atom.Atom<AsyncResult.AsyncResult<unknown, unknown>>,
+  live: Atom.Atom<AsyncResult.AsyncResult<KinFilesEvent, unknown>>,
+  sessions: Atom.Atom<number>,
+) {
+  return Atom.make((get) => {
+    if (kinFilesSwitch(get(query)) === "off") return null;
+    return Option.match(AsyncResult.value(get(live)), {
+      onNone: () => null,
+      onSome: (event) => `${Math.max(0, get(sessions) - 1)}:${event.rev}`,
+    });
+  });
+}
 
 /**
  * Files' reads and changes on one app's connection. A folder's list reads again whenever the host
@@ -39,13 +61,11 @@ export function makeKinFilesClient<R, ER>(
     input: KinFilesSubscribeInput,
     query: Atom.Atom<AsyncResult.AsyncResult<unknown, unknown>>,
   ) =>
-    Atom.make((get) => {
-      if (kinFilesSwitch(get(query)) === "off") return null;
-      return Option.match(AsyncResult.value(get(live({ environmentId, input }))), {
-        onNone: () => null,
-        onSome: (event) => event.rev,
-      });
-    });
+    kinFilesRefreshTrigger(
+      query,
+      live({ environmentId, input }),
+      environmentSessionGenerationAtom(runtime, environmentId),
+    );
   const listRead = createKinRpcCommand(runtime, {
     label: "kin:files:list:read",
     tag: "kin.files.list",
