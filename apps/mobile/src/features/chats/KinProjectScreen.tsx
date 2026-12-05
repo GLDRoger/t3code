@@ -208,7 +208,7 @@ function KinProjectBody(
   const openRecord = useKinWorkLink();
   const { environmentId, orgId } = props;
   const openPlace = useKinOpenPlace(props);
-  const canChange = useAtomValue(kinClient.workProjectUpdate.permissionAtom(environmentId));
+  const mayUpdate = useAtomValue(kinClient.workProjectUpdate.permissionAtom(environmentId));
   const canNote = useAtomValue(kinClient.workProjectNote.permissionAtom(environmentId));
   const dealsOn = useKinSectionOn(environmentId, "deals");
   const update = useAtomCommand(kinClient.workProjectUpdate, { reportFailure: false });
@@ -219,6 +219,8 @@ function KinProjectBody(
   const pinActions = useKinPinActions(props);
   const shell = useKinShell(environmentId);
   const ownerLevel = useKinIsOwnerLevel(environmentId);
+  const canChange = ownerLevel && mayUpdate;
+  const canEdit = mayUpdate && (ownerLevel || props.page.can?.edit === true);
   const visible = useKinScreenVisible();
   const pinnedLook = useKinPinnedProjectLook(props, props.page);
   const lookedUpTo = kinProjectLookedUpTo(props.page);
@@ -326,7 +328,7 @@ function KinProjectBody(
   const bar = {
     actions: [
       ...asker.actions,
-      ...(canChange
+      ...(canEdit
         ? [
             {
               accessibilityLabel: KIN_PROJECTS.edit,

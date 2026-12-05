@@ -958,6 +958,7 @@ const NO_BILLING = "none";
 /** A project, new or being edited. Its health is worked out by the host, so there is none here. */
 export function KinProjectDialog(
   props: KinWorkTarget & {
+    readonly detailsOnly?: boolean;
     readonly editing: {
       readonly project: KinProjectDetail;
       readonly targetDay: string | null;
@@ -973,6 +974,7 @@ export function KinProjectDialog(
   },
 ) {
   const { environmentId, orgId, editing, directory } = props;
+  const detailsOnly = props.detailsOnly === true;
   const named = useKinSectionNamed(environmentId);
   const [members, setMembers] = useState<ReadonlyArray<KinWorkPrincipal>>([]);
   // The form keeps the `send` it was made with, so it reads who is picked at save time.
@@ -1063,22 +1065,24 @@ export function KinProjectDialog(
         />
       </Field>
       <div className="grid gap-4 sm:grid-cols-2">
-        <div className="flex flex-col gap-1.5">
-          <KinPlaceCombobox
-            target={{ environmentId, orgId }}
-            noun="client"
-            label={COPY.project.party}
-            placeholder={COPY.project.noClient}
-            value={draft.party}
-            choices={props.choices.clients}
-            onChange={(party) => form.edit({ party })}
-          />
-          {moved.party === undefined ? null : (
-            <p className="text-xs text-muted-foreground">
-              {KIN_WORK_COPY.nowSays(moved.party?.title ?? COPY.project.noClient)}
-            </p>
-          )}
-        </div>
+        {detailsOnly ? null : (
+          <div className="flex flex-col gap-1.5">
+            <KinPlaceCombobox
+              target={{ environmentId, orgId }}
+              noun="client"
+              label={COPY.project.party}
+              placeholder={COPY.project.noClient}
+              value={draft.party}
+              choices={props.choices.clients}
+              onChange={(party) => form.edit({ party })}
+            />
+            {moved.party === undefined ? null : (
+              <p className="text-xs text-muted-foreground">
+                {KIN_WORK_COPY.nowSays(moved.party?.title ?? COPY.project.noClient)}
+              </p>
+            )}
+          </div>
+        )}
         <Field id={ids.target} label={COPY.project.target} moved={moved.target ?? undefined}>
           <KinDayField
             id={ids.target}
@@ -1089,46 +1093,52 @@ export function KinProjectDialog(
         </Field>
       </div>
       <div className="grid gap-4 sm:grid-cols-2">
-        <div className="flex flex-col gap-1.5">
-          <Label>{COPY.project.billing}</Label>
-          <Select
-            value={draft.billing ?? NO_BILLING}
-            onValueChange={(value) =>
-              form.edit({
-                billing:
-                  value === "fixed" || value === "hourly" || value === "retainer" ? value : null,
-              })
-            }
-          >
-            <SelectTrigger className="w-full min-w-0" aria-label={COPY.project.billing}>
-              <SelectValue>
-                {draft.billing === null
-                  ? COPY.project.noBilling
-                  : KIN_PROJECT_BILLING_LABELS[draft.billing]}
-              </SelectValue>
-            </SelectTrigger>
-            <SelectPopup alignItemWithTrigger={false}>
-              <SelectItem value={NO_BILLING}>{COPY.project.noBilling}</SelectItem>
-              {(["fixed", "hourly", "retainer"] as const).map((kind) => (
-                <SelectItem key={kind} value={kind}>
-                  {KIN_PROJECT_BILLING_LABELS[kind]}
-                </SelectItem>
-              ))}
-            </SelectPopup>
-          </Select>
-        </div>
-        <KinCountryFirstField environmentId={environmentId} label={COPY.project.value}>
-          <Field id={ids.value} label={COPY.project.value} moved={moved.value}>
-            <Input
-              id={ids.value}
-              value={draft.value}
-              inputMode="decimal"
-              placeholder={COPY.project.valuePlaceholder}
-              autoComplete="off"
-              onChange={(event) => form.edit({ value: event.target.value })}
-            />
-          </Field>
-        </KinCountryFirstField>
+        {detailsOnly ? null : (
+          <>
+            <div className="flex flex-col gap-1.5">
+              <Label>{COPY.project.billing}</Label>
+              <Select
+                value={draft.billing ?? NO_BILLING}
+                onValueChange={(value) =>
+                  form.edit({
+                    billing:
+                      value === "fixed" || value === "hourly" || value === "retainer"
+                        ? value
+                        : null,
+                  })
+                }
+              >
+                <SelectTrigger className="w-full min-w-0" aria-label={COPY.project.billing}>
+                  <SelectValue>
+                    {draft.billing === null
+                      ? COPY.project.noBilling
+                      : KIN_PROJECT_BILLING_LABELS[draft.billing]}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup alignItemWithTrigger={false}>
+                  <SelectItem value={NO_BILLING}>{COPY.project.noBilling}</SelectItem>
+                  {(["fixed", "hourly", "retainer"] as const).map((kind) => (
+                    <SelectItem key={kind} value={kind}>
+                      {KIN_PROJECT_BILLING_LABELS[kind]}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            </div>
+            <KinCountryFirstField environmentId={environmentId} label={COPY.project.value}>
+              <Field id={ids.value} label={COPY.project.value} moved={moved.value}>
+                <Input
+                  id={ids.value}
+                  value={draft.value}
+                  inputMode="decimal"
+                  placeholder={COPY.project.valuePlaceholder}
+                  autoComplete="off"
+                  onChange={(event) => form.edit({ value: event.target.value })}
+                />
+              </Field>
+            </KinCountryFirstField>
+          </>
+        )}
         <Field id={ids.startsOn} label={COPY.project.startsOn} moved={moved.startsOn ?? undefined}>
           <KinDayField
             id={ids.startsOn}
@@ -1137,7 +1147,7 @@ export function KinProjectDialog(
             onChange={(day) => form.edit({ startsOn: day })}
           />
         </Field>
-        {draft.billing === "retainer" || draft.renewsOn !== null ? (
+        {!detailsOnly && (draft.billing === "retainer" || draft.renewsOn !== null) ? (
           <Field
             id={ids.renewsOn}
             label={COPY.project.renewsOn}
@@ -1151,7 +1161,7 @@ export function KinProjectDialog(
             />
           </Field>
         ) : null}
-        {draft.renewsOn === null ? null : (
+        {detailsOnly || draft.renewsOn === null ? null : (
           <Field
             id={ids.noticeDays}
             label={KIN_PROMISES.noticeDays}
@@ -1265,13 +1275,15 @@ export function KinProjectDialog(
           onChange={(event) => form.edit({ notes: event.target.value })}
         />
       </Field>
-      <PrivateSwitch
-        label={KIN_PROJECTS.privateLabel}
-        note={draft.private ? KIN_PROJECTS.privateOn : KIN_PROJECTS.privateOff}
-        checked={draft.private}
-        disabled={state.saving}
-        onChange={(checked) => form.edit({ private: checked })}
-      />
+      {detailsOnly ? null : (
+        <PrivateSwitch
+          label={KIN_PROJECTS.privateLabel}
+          note={draft.private ? KIN_PROJECTS.privateOn : KIN_PROJECTS.privateOff}
+          checked={draft.private}
+          disabled={state.saving}
+          onChange={(checked) => form.edit({ private: checked })}
+        />
+      )}
     </FormShell>
   );
 }

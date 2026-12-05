@@ -937,7 +937,9 @@ features:
     web: [clients, "?project"]
     phone: [tab:clients, KinProject]
     roles: { owner: both, co_owner: both, lead: both, member: both }
-    note: Its people list its tasks as they see them; a task marked Private stays out.
+    note: >-
+      Its people list its tasks as they see them; a task marked Private stays out. The lead can edit
+      their project's details and pin a note. Money and access controls stay with the owner level.
     tools: [project_note]
     proof:
       - apps/server/src/kin/work/KinRecords.test.ts
@@ -1232,7 +1234,7 @@ features:
     web: [docs, "?doc", "?history"]
     phone: [tab:docs, KinDoc, KinDocHistory]
     roles: { owner: both, co_owner: both, lead: both, member: both }
-    note: Restoring is owner-level.
+    note: The owner level can restore a version; a project lead can restore versions they see on their own project.
     tools: [doc_history, doc_restore]
     proof: [packages/client-runtime/src/kin/kinDocChanges.test.ts]
 
@@ -1250,7 +1252,8 @@ features:
     web: [docs, dialog:File]
     phone: [tab:docs, KinDocFile]
     form: true
-    roles: { owner: both, co_owner: both, lead: none, member: none }
+    roles: { owner: both, co_owner: both, lead: both, member: none }
+    note: A project lead can file a doc they see in a project they lead, without changing its kind or sharing settings.
     tools: [doc_move]
     proof: [apps/server/src/kin/work/docs.test.ts]
 

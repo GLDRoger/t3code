@@ -1377,7 +1377,7 @@ export const KIN_PLACES = [
       "lead": "both",
       "member": "both"
     },
-    "note": "Its people list its tasks as they see them; a task marked Private stays out.",
+    "note": "Its people list its tasks as they see them; a task marked Private stays out. The lead can edit their project's details and pin a note. Money and access controls stay with the owner level.",
     "form": false
   },
   {
@@ -1803,7 +1803,7 @@ export const KIN_PLACES = [
       "lead": "both",
       "member": "both"
     },
-    "note": "Restoring is owner-level.",
+    "note": "The owner level can restore a version; a project lead can restore versions they see on their own project.",
     "form": false
   },
   {
@@ -1842,10 +1842,10 @@ export const KIN_PLACES = [
     "roles": {
       "owner": "both",
       "co_owner": "both",
-      "lead": "none",
+      "lead": "both",
       "member": "none"
     },
-    "note": "",
+    "note": "A project lead can file a doc they see in a project they lead, without changing its kind or sharing settings.",
     "form": true
   },
   {

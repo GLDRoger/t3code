@@ -33,6 +33,7 @@ import {
   KIN_DOCS_DEFAULT_FILTER,
   kinDocFileDraft,
   kinDocFileInput,
+  kinDocFilingProjects,
   kinDocLibrary,
   kinDocsChip,
   kinDocsMine,
@@ -57,6 +58,31 @@ import {
   type KinSearchState,
 } from "./kinDocs.ts";
 import type { KinWorkNames } from "./kinWork.ts";
+
+it("offers only the lead's open projects and sends just the destination when filing", () => {
+  const project = (key: string) => ({
+    key: KinRecordKey.make(key),
+    state: "open",
+    party: null,
+    sensitive: false,
+    sensitiveInherited: false,
+  });
+  const own = project("P-1");
+  const other = project("P-2");
+  const closed = { ...project("P-3"), state: "done" };
+  const led = new Set([own.key, closed.key]);
+  expect(kinDocFilingProjects([own, other, closed], led, "company", null)).toEqual([own]);
+  const orgId = KinOrgId.make("invented-org");
+  const key = KinRecordKey.make("DOC-1");
+  expect(
+    kinDocFileInput(
+      orgId,
+      { key, rev: 2 },
+      { home: "company", kind: "other", project: own.key },
+      true,
+    ),
+  ).toEqual({ orgId, key, rev: 2, project: own.key });
+});
 
 const me = { _tag: "person", personId: KinPersonId.make("invented-owner") } as const;
 const growth = { _tag: "agent", agentId: KinAgentId.make("invented-growth") } as const;

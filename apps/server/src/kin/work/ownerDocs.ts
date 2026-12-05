@@ -67,10 +67,12 @@ import {
   inList,
   millis,
   ownerAtSave,
+  ownerOnly,
   ownerWriter,
   placeRefusals,
   theOwner,
   viewerOf,
+  writerOf,
 } from "./ownerWork.ts";
 import {
   chatLinksFor,
@@ -89,6 +91,9 @@ import { docKindWords, keysOfSearch, searchIndexed } from "./searchIndex.ts";
 import {
   clientDocMoneySeen,
   KIN_OWNER_LEVEL,
+  mayLeadWriteProject,
+  ledProjects,
+  MONEY_DOC_KINDS,
   pictureOrigin,
   stableBinding,
   seenBy,
@@ -104,8 +109,7 @@ import {
 /**
  * What people's clients read and do in Docs: read, compare, restore and search. The owner and
  * co-owners read every doc; anyone else with the Docs place, or leading a project, reads only the
- * docs `personSees` gives them and restores none. People write a body only by hand, one section
- * at a time, as `Docs.editSectionByHand` allows.
+ * docs `personSees` gives them. A project's lead restores the versions they may read.
  */
 
 const noDocs = new KinChatError({
@@ -170,11 +174,22 @@ const docRowOf = (
     ...(party === undefined || unseen ? {} : { party }),
     ...(deleted === undefined ? {} : { deleted }),
     ...(marks?.deletable.has(row.recordId) === true ? { deletable: true as const } : {}),
+    ...(marks?.fileable.has(row.recordId) === true ? { fileable: true as const } : {}),
   };
   return row.originKey.startsWith(Docs.CHARACTER_ORIGIN)
     ? { ...doc, character: true as const }
     : doc;
 };
+
+const projectFilingSource = (row: RecordRow) =>
+  row.state !== "dropped" &&
+  row.sensitive === 0 &&
+  row.inheritedSensitive === 0 &&
+  !row.originKey.startsWith(Docs.CHARACTER_ORIGIN) &&
+  row.originKey !== OFFERINGS_ORIGIN &&
+  fieldText(parseFields(row.fieldsJson), "draftFor") == null &&
+  Docs.kindOf(row) !== "playbook" &&
+  !MONEY_DOC_KINDS.includes(Docs.kindOf(row));
 
 type Marks = Effect.Success<ReturnType<typeof marksOf>>;
 /** Who deleted each deleted doc and when, and which of them `viewer` may delete or bring back. */
@@ -183,7 +198,21 @@ const marksOf = Effect.fn("KinDocs.marks")(function* (
   viewer: KinViewer,
   rows: ReadonlyArray<Parameters<typeof Docs.toDocRow>[0]>,
 ) {
+  const personId =
+    viewer._tag === "people" && viewer.people.length === 1 ? viewer.people[0] : undefined;
+  const led = personId === undefined ? [] : yield* ledProjects(orgId, personId);
+  const projects = new Set<string>(led.map((project) => project.recordId));
   return {
+    fileable: new Set(
+      led.length === 0
+        ? []
+        : rows
+            .filter(
+              (row) =>
+                projectFilingSource(row) && (row.projectId === null || projects.has(row.projectId)),
+            )
+            .map((row) => row.recordId),
+    ),
     deleted: yield* Docs.deletedOf(
       orgId,
       rows.filter((row) => row.state === "dropped").map((row) => row.recordId),
@@ -598,27 +627,45 @@ export const diff = Effect.fn("KinDocs.diff")(
 );
 
 /** The owner's undo: the version comes back as a new latest one, so it can be undone too. */
-export const restore = Effect.fn("KinDocs.restore")(
-  function* (people: ReadonlyArray<PersonIdentity>, input: KinDocRestoreInput, requestId?: string) {
-    const person = yield* theOwner(people, input.orgId);
-    const write = Docs.restore(
-      input.orgId,
-      ownerWriter(person),
-      {},
-      { key: input.key },
-      {
-        version: input.version,
-        latest: input.latest,
-        originKey:
-          requestId ??
-          `owner-restore:${person.personId}:${input.key}:${input.version}:${input.latest}`,
-      },
-    );
-    yield* asViewer(person, write);
-    return yield* detailOf(input.orgId, { key: input.key }, KIN_OWNER_LEVEL, person.personId);
-  },
-  Effect.catchTags({ SqlError: () => unavailable }),
-);
+export const restore = Effect.fn("KinDocs.restore")(function* (
+  people: ReadonlyArray<PersonIdentity>,
+  input: KinDocRestoreInput,
+  requestId?: string,
+) {
+  const viewer = yield* viewerOf(people, input.orgId);
+  const { person } = viewer;
+  const view = viewer.teammate ? viewerOfPeople([person.personId]) : KIN_OWNER_LEVEL;
+  return yield* asViewer(
+    viewer,
+    Effect.gen(function* () {
+      if (viewer.teammate) {
+        if ((yield* CodingAgentCall) !== undefined) return yield* ownerOnly;
+        const row = yield* Docs.docRow(input.orgId, { key: input.key }, view);
+        if (MONEY_DOC_KINDS.includes(Docs.kindOf(row))) return yield* ownerOnly;
+        const latest = yield* Docs.versionOf(input.orgId, row.recordId);
+        if (latest === undefined) return yield* unavailable;
+        const refused = yield* Docs.handRefusal(input.orgId, person.personId, false, row, latest);
+        if (refused !== undefined) return yield* refused;
+        const seen = yield* Docs.versionsSeen(input.orgId, view, row);
+        if (!seen(input.version)) return yield* Docs.docNotFound(input.key);
+      }
+      yield* Docs.restore(
+        input.orgId,
+        writerOf(viewer),
+        {},
+        { key: input.key },
+        {
+          version: input.version,
+          latest: input.latest,
+          originKey:
+            requestId ??
+            `owner-restore:${person.personId}:${input.key}:${input.version}:${input.latest}`,
+        },
+      );
+      return yield* detailOf(input.orgId, { key: input.key }, view, person.personId);
+    }),
+  );
+});
 
 /** D3: a person changes one section by hand; `Docs.editSectionByHand` decides who may. */
 export const editSection = Effect.fn("KinDocs.editSection")(
@@ -1138,7 +1185,53 @@ export const label = Effect.fn("KinDocs.label")(
 /** The owner files a doc: its kind, and its client and project or the company. */
 export const file = Effect.fn("KinDocs.file")(
   function* (people: ReadonlyArray<PersonIdentity>, input: KinDocFileInput) {
-    const person = yield* theOwner(people, input.orgId);
+    const viewer = yield* viewerOf(people, input.orgId);
+    const { person } = viewer;
+    if (viewer.teammate) {
+      const view = viewerOfPeople([person.personId]);
+      return yield* asViewer(
+        viewer,
+        Effect.gen(function* () {
+          if (
+            input.project == null ||
+            input.party !== undefined ||
+            input.kind !== undefined ||
+            input.company !== undefined ||
+            (yield* CodingAgentCall) !== undefined
+          )
+            return yield* ownerOnly;
+          const records = yield* KinRecords;
+          const project = yield* records.get(input.orgId, input.project);
+          if (
+            project === undefined ||
+            !(yield* mayLeadWriteProject(input.orgId, person.personId, project))
+          )
+            return yield* ownerOnly;
+          const doc = yield* Docs.docRow(input.orgId, { key: input.key }, view);
+          if (
+            !projectFilingSource(doc) ||
+            (doc.partyId !== null && doc.partyId !== project.partyId)
+          )
+            return yield* ownerOnly;
+          if (doc.projectId !== null && doc.projectId !== project.recordId) {
+            const source = yield* records.getById(input.orgId, doc.projectId);
+            if (
+              source === undefined ||
+              !(yield* mayLeadWriteProject(input.orgId, person.personId, source))
+            )
+              return yield* ownerOnly;
+          }
+          yield* Docs.move(
+            input.orgId,
+            ownerWriter(person),
+            { key: input.key },
+            { projectId: project.recordId },
+            input.rev,
+          );
+          return yield* detailOf(input.orgId, { key: input.key }, view, person.personId);
+        }),
+      );
+    }
     const partyId =
       input.party === undefined || input.party === null
         ? input.party

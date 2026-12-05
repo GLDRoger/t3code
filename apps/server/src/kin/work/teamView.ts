@@ -522,6 +522,25 @@ export const placesOf = Effect.fn("KinTeamView.placesOf")(function* (
   };
 });
 
+export const mayLeadWriteProject = Effect.fn("KinTeamView.mayLeadWriteProject")(function* (
+  orgId: KinOrgId,
+  personId: KinPersonId,
+  row: Pick<RecordRow, "registerId" | "ownerKind" | "ownerId" | "sensitive" | "inheritedSensitive">,
+) {
+  if (
+    row.registerId !== "projects" ||
+    row.ownerKind !== "person" ||
+    row.ownerId !== personId ||
+    row.sensitive !== 0 ||
+    row.inheritedSensitive !== 0
+  )
+    return false;
+  const sql = yield* SqlClient.SqlClient;
+  const [active] = yield* sql`SELECT 1 FROM kin_people
+    WHERE org_id = ${orgId} AND person_id = ${personId} AND removed_at IS NULL`;
+  return active !== undefined;
+});
+
 /** The projects this person leads, by name. */
 export const ledProjects = Effect.fn("KinTeamView.ledProjects")(function* (
   orgId: KinOrgId,

@@ -23,6 +23,7 @@ import {
   kinDocDiffSummary,
   kinDocSameWords,
   kinDocPdfInput,
+  kinDocProjectRestorable,
   kinDocRestoreOutcome,
   kinDocVersionView,
 } from "@t3tools/client-runtime/kin/kinDocs";
@@ -156,7 +157,9 @@ export function KinDocPage(
     comparing === undefined ? (where.card ?? null) : null,
   );
   const doc = state._tag === "ready" ? state.value : null;
-  const canRestore = useAtomValue(kinClient.docRestore.permissionAtom(environmentId));
+  const ownerLevel = useKinOwnerLevel(environmentId);
+  const mayRestore = useAtomValue(kinClient.docRestore.permissionAtom(environmentId));
+  const canRestore = mayRestore && (ownerLevel || kinDocProjectRestorable(doc));
   const canRender = useAtomValue(kinClient.docRender.permissionAtom(environmentId));
   const render = useAtomCommand(kinClient.docRender, { reportFailure: false });
   const canPdf = doc !== null && canRender && kinDocPdfInput(orgId, doc, "pdf") !== null;
@@ -177,7 +180,6 @@ export function KinDocPage(
     onGo({ doc: made.key });
   };
   const restore = useAtomCommand(kinClient.docRestore, { reportFailure: false });
-  const ownerLevel = useKinOwnerLevel(environmentId);
   const navigate = useNavigate();
   const ask = useKinDocAsk(props, doc, names.me, ownerLevel);
   const [actions, setActions] = useState<HTMLElement | null>(null);
@@ -189,7 +191,8 @@ export function KinDocPage(
   const [filing, setFiling] = useState(false);
   // Taken when the editor opens; the doc may refresh underneath without touching the draft.
   const [editing, setEditing] = useState<KinDocEditOpened | null>(null);
-  const canFile = useAtomValue(kinClient.docFile.permissionAtom(environmentId));
+  const mayFile = useAtomValue(kinClient.docFile.permissionAtom(environmentId));
+  const canFile = mayFile && (ownerLevel || doc?.fileable === true);
   const deleting = useKinDocDelete(props);
   const nowMs = useNowMinuteMs();
   const pageVisible = useKinPageVisible();

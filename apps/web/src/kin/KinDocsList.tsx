@@ -1,7 +1,7 @@
 import { KIN_CLIENT_PAGE, kinClientNewestFile } from "@t3tools/client-runtime/kin/kinWorkClients";
 import type { KinViewerScope } from "@t3tools/client-runtime/kin/kinViewerScope";
 import { kinNothingShown } from "@t3tools/client-runtime/kin/kinViewerScope";
-import { useKinViewerScope } from "./useKinOwnerLevel";
+import { useKinOwnerLevel, useKinViewerScope } from "./useKinOwnerLevel";
 import { KIN_MORE_FAILED, KIN_RETRY, kinFailureText } from "@t3tools/client-runtime/kin/kinAnswers";
 import { useAtomValue } from "@effect/atom-react";
 import {
@@ -373,6 +373,7 @@ export function KinDocsList(
   const [playbooksOpen, setPlaybooksOpen] = useState(false);
   const [filing, setFiling] = useState<KinDocListRow | null>(null);
   const canFile = useAtomValue(kinClient.docFile.permissionAtom(props.environmentId));
+  const ownerLevel = useKinOwnerLevel(props.environmentId);
   const deleting = useKinDocDelete(props);
   const scope = useKinViewerScope(props.environmentId);
   const shell = useKinShell(props.environmentId);
@@ -478,6 +479,7 @@ export function KinDocsList(
           allLists,
           playbooksOpen,
           canFile,
+          ownerLevel,
           deleting.busy,
           props.selected,
           starter?.agent,
@@ -687,7 +689,7 @@ export function KinDocsList(
                   <MessageSquareIcon />
                   {KIN_LISTS.ask}
                 </Button>
-              ) : item.unfiled === true && onAsk !== null && canFile ? (
+              ) : item.unfiled === true && onAsk !== null && ownerLevel && canFile ? (
                 <Button
                   size="xs"
                   variant="ghost"
@@ -758,7 +760,10 @@ export function KinDocsList(
                 bare={item.bare}
                 selected={props.selected === item.row.key}
                 onOpen={() => props.onOpen(item.row.key)}
-                {...(canFile && kinDocUnfiled(item.row) && filter.show._tag !== "files"
+                {...(canFile &&
+                (ownerLevel || item.row.fileable === true) &&
+                kinDocUnfiled(item.row) &&
+                filter.show._tag !== "files"
                   ? { onFile: () => setFiling(item.row) }
                   : {})}
                 {...(deleting.allowed && item.row.archived && item.row.deletable === true

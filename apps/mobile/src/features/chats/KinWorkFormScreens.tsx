@@ -1094,7 +1094,11 @@ export function KinProjectFormScreen({ route }: StaticScreenProps<KinProjectForm
   );
 }
 
-type ProjectEditing = { readonly project: KinProjectDetail; readonly targetDay: string | null };
+type ProjectEditing = {
+  readonly project: KinProjectDetail;
+  readonly targetDay: string | null;
+  readonly canEdit: boolean;
+};
 
 function ProjectFormRead(props: KinWorkTarget & { readonly projectKey: KinRecordKey }) {
   const atom = kinClient.workProject({
@@ -1116,7 +1120,7 @@ function ProjectFormRead(props: KinWorkTarget & { readonly projectKey: KinRecord
   return (
     <ProjectFormGate
       {...props}
-      editing={{ project: state.value.project, targetDay }}
+      editing={{ project: state.value.project, targetDay, canEdit: state.value.can?.edit === true }}
       party={null}
     />
   );
@@ -1128,6 +1132,7 @@ function ProjectFormGate(
     readonly party: KinWorkRef | null;
   },
 ) {
+  const ownerLevel = useKinIsOwnerLevel(props.environmentId);
   const gate = useKinGate(
     (props.editing === null
       ? kinClient.workProjectCreate
@@ -1145,17 +1150,24 @@ function ProjectFormGate(
         />
       </FormMessage>
     );
-  return <ProjectForm {...props} />;
+  if (props.editing !== null && !ownerLevel && !props.editing.canEdit)
+    return (
+      <FormMessage title={COPY.project.editTitle}>
+        <EmptyState variant="plain" {...kinWorkOnlyOwner("clients")} />
+      </FormMessage>
+    );
+  return <ProjectForm {...props} detailsOnly={props.editing !== null && !ownerLevel} />;
 }
 
 function ProjectForm(
   props: KinWorkTarget & {
+    readonly detailsOnly: boolean;
     readonly editing: ProjectEditing | null;
     readonly party: KinWorkRef | null;
   },
 ) {
   const navigation = useNavigation();
-  const { environmentId, orgId, editing } = props;
+  const { detailsOnly, environmentId, orgId, editing } = props;
   const named = useKinSectionNamed(environmentId);
   const choices = useKinWorkChoices(props, true);
   const directory = useKinWorkDirectory(props, editing === null);
@@ -1247,17 +1259,19 @@ function ProjectForm(
         />
       </ListSection>
       <ListSection>
-        <KinWorkPlacePicker
-          target={{ environmentId, orgId }}
-          noun="client"
-          icon="person.2"
-          label={COPY.project.party}
-          none={COPY.project.noClient}
-          held={draft.party}
-          choices={choices.clients}
-          disabled={state.saving}
-          onPick={(party) => form.edit({ party })}
-        />
+        {detailsOnly ? null : (
+          <KinWorkPlacePicker
+            target={{ environmentId, orgId }}
+            noun="client"
+            icon="person.2"
+            label={COPY.project.party}
+            none={COPY.project.noClient}
+            held={draft.party}
+            choices={choices.clients}
+            disabled={state.saving}
+            onPick={(party) => form.edit({ party })}
+          />
+        )}
         <KinDayField
           label={COPY.project.target}
           day={draft.target}
@@ -1295,30 +1309,36 @@ function ProjectForm(
           footer={draft.private ? KIN_PROJECT_PEOPLE.privateDetail : KIN_PROJECT_PEOPLE.detail}
         />
       ) : null}
-      <ListSection title={COPY.project.billing}>
-        {([null, "fixed", "hourly", "retainer"] as const).map((kind) => (
-          <ListChoiceRow
-            key={kind ?? "none"}
-            label={kind === null ? COPY.project.noBilling : KIN_PROJECT_BILLING_LABELS[kind]}
-            selected={draft.billing === kind}
-            disabled={state.saving}
-            onPress={() => form.edit({ billing: kind })}
-          />
-        ))}
-      </ListSection>
+      {detailsOnly ? null : (
+        <>
+          <ListSection title={COPY.project.billing}>
+            {([null, "fixed", "hourly", "retainer"] as const).map((kind) => (
+              <ListChoiceRow
+                key={kind ?? "none"}
+                label={kind === null ? COPY.project.noBilling : KIN_PROJECT_BILLING_LABELS[kind]}
+                selected={draft.billing === kind}
+                disabled={state.saving}
+                onPress={() => form.edit({ billing: kind })}
+              />
+            ))}
+          </ListSection>
+          <ListSection>
+            <KinCountryFirstField target={props} label={COPY.project.value}>
+              <KinWorkTextField
+                label={COPY.project.value}
+                value={draft.value}
+                keyboard="numbers"
+                disabled={state.saving}
+                maxLength={40}
+                placeholder={COPY.project.valuePlaceholder}
+                moved={moved.value}
+                onChangeText={(value) => form.edit({ value })}
+              />
+            </KinCountryFirstField>
+          </ListSection>
+        </>
+      )}
       <ListSection>
-        <KinCountryFirstField target={props} label={COPY.project.value}>
-          <KinWorkTextField
-            label={COPY.project.value}
-            value={draft.value}
-            keyboard="numbers"
-            disabled={state.saving}
-            maxLength={40}
-            placeholder={COPY.project.valuePlaceholder}
-            moved={moved.value}
-            onChangeText={(value) => form.edit({ value })}
-          />
-        </KinCountryFirstField>
         <KinDayField
           label={COPY.project.startsOn}
           day={draft.startsOn}
@@ -1327,7 +1347,7 @@ function ProjectForm(
           disabled={state.saving}
           onPick={(startsOn) => form.edit({ startsOn })}
         />
-        {draft.billing === "retainer" || draft.renewsOn !== null ? (
+        {!detailsOnly && (draft.billing === "retainer" || draft.renewsOn !== null) ? (
           <KinDayField
             label={COPY.project.renewsOn}
             day={draft.renewsOn}
@@ -1337,7 +1357,7 @@ function ProjectForm(
             onPick={(renewsOn) => form.edit({ renewsOn })}
           />
         ) : null}
-        {draft.renewsOn === null ? null : (
+        {detailsOnly || draft.renewsOn === null ? null : (
           <KinWorkTextField
             label={KIN_PROMISES.noticeDays}
             value={draft.noticeDays}
@@ -1409,16 +1429,18 @@ function ProjectForm(
           onChangeText={(notes) => form.edit({ notes })}
         />
       </ListSection>
-      <ListSection>
-        <KinWorkToggleRow
-          icon="lock"
-          label={KIN_PROJECTS.privateLabel}
-          description={draft.private ? KIN_PROJECTS.privateOn : KIN_PROJECTS.privateOff}
-          value={draft.private}
-          disabled={state.saving}
-          onValueChange={(on) => form.edit({ private: on })}
-        />
-      </ListSection>
+      {detailsOnly ? null : (
+        <ListSection>
+          <KinWorkToggleRow
+            icon="lock"
+            label={KIN_PROJECTS.privateLabel}
+            description={draft.private ? KIN_PROJECTS.privateOn : KIN_PROJECTS.privateOff}
+            value={draft.private}
+            disabled={state.saving}
+            onValueChange={(on) => form.edit({ private: on })}
+          />
+        </ListSection>
+      )}
     </FormShell>
   );
 }

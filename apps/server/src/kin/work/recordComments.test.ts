@@ -1266,6 +1266,22 @@ it.effect(
         Comments.projectNote([rhea], { orgId, key, clientRequestId: id, body });
       const noteOn = (who: typeof rhea, key: string) =>
         OwnerWork.get([who], { orgId, key }).pipe(Effect.map((sheet) => sheet.projectNote));
+      const ownProject = yield* OwnerClients.createProject([rhea], {
+        orgId,
+        name: "Invented led project",
+        owner: { _tag: "person", personId: arjunId },
+        clientRequestId: "invented-led",
+      });
+      const personalNote = yield* Comments.projectNote([arjun], {
+        orgId,
+        key: ownProject.key,
+        clientRequestId: "invented-note",
+        body: "Invented status.",
+      });
+      assert.strictEqual(personalNote.note?.body, "Invented status.");
+      assert.isTrue(
+        (yield* OwnerClients.project([arjun], { orgId, key: ownProject.key })).can?.note,
+      );
       const blue = "Invented: brand blue is #1a4f8b";
       const set = yield* note(site.key, `  ${blue} `);
       assert.deepInclude(set.note, {

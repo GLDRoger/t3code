@@ -1376,6 +1376,69 @@ it.effect("project health moves on read as entries go late or wait, with no turn
   }).pipe(Effect.provide(layer)),
 );
 
+it.effect("a project lead edits only their own project's details, not its access or value", () =>
+  Effect.gen(function* () {
+    yield* seed;
+    const own = yield* Clients.createProject([owner], {
+      orgId,
+      name: "Invented first project",
+      owner: mate,
+      clientRequestId: "first-project",
+    });
+    const other = yield* Clients.createProject([owner], {
+      orgId,
+      name: "Invented second project",
+      members: [mate],
+      clientRequestId: "second-project",
+    });
+    const hidden = yield* Clients.createProject([owner], {
+      orgId,
+      name: "Invented private project",
+      sensitive: true,
+      clientRequestId: "private-project",
+    });
+    assert.propertyVal(
+      yield* Clients.updateProject([mate], {
+        orgId,
+        key: hidden.key,
+        rev: hidden.rev,
+        name: "Invented refusal",
+      }).pipe(Effect.flip),
+      "reason",
+      "not_found",
+    );
+    const updated = yield* Clients.updateProject([mate], {
+      orgId,
+      key: own.key,
+      rev: own.rev,
+      name: "Invented renamed project",
+      notes: "Invented note.",
+    });
+    assert.include(updated, { name: "Invented renamed project", notes: "Invented note." });
+    assert.propertyVal(
+      yield* Clients.updateProject([mate], {
+        orgId,
+        key: other.key,
+        rev: other.rev,
+        name: "Invented refusal",
+      }).pipe(Effect.flip),
+      "reason",
+      "not_allowed",
+    );
+    for (const patch of [{ sensitive: false }, { value: { minor: 100, currency: "USD" } }] as const)
+      assert.propertyVal(
+        yield* Clients.updateProject([mate], {
+          orgId,
+          key: own.key,
+          rev: updated.rev,
+          ...patch,
+        }).pipe(Effect.flip),
+        "reason",
+        "not_allowed",
+      );
+  }).pipe(Effect.provide(layer)),
+);
+
 it.effect("a project page past 50 waiting tasks still counts every one its reader sees", () =>
   Effect.gen(function* () {
     yield* seed;
@@ -2911,10 +2974,16 @@ it.effect("a teammate gets none of the client calls, and a client change ticks s
       Clients.createContact([mate], { orgId, party: "C-1", name: "x", clientRequestId: "m" }),
       Clients.updateContact([mate], { orgId, key: "CT-1", rev: 1, name: "x" }),
       Clients.createProject([mate], { orgId, name: "x", clientRequestId: "m" }),
-      Clients.updateProject([mate], { orgId, key: "P-1", rev: 1, name: "x" }),
     ];
     for (const refused of refusals)
       assert.include(yield* refused.pipe(Effect.asVoid, Effect.flip), { reason: "not_allowed" });
+    assert.propertyVal(
+      yield* Clients.updateProject([mate], { orgId, key: "P-1", rev: 1, name: "x" }).pipe(
+        Effect.flip,
+      ),
+      "reason",
+      "not_found",
+    );
     const records = yield* KinRecords.KinRecords;
     const subscribed = yield* Deferred.make<void>();
     const ticks = yield* records.changes(orgId).pipe(

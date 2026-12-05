@@ -1613,6 +1613,7 @@ export const KinProjectPage = Schema.Struct({
   can: Schema.optional(
     Schema.Struct({
       people: Schema.Boolean,
+      edit: Schema.optional(Schema.Boolean),
       /** Set or clear its note for every task; absent from older hosts. */
       note: Schema.optional(Schema.Boolean),
     }),

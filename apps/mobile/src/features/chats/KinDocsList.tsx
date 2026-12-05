@@ -1,3 +1,4 @@
+import { useKinIsOwnerLevel } from "./state/kinChatOnly";
 import { KIN_CLIENT_PAGE, kinClientNewestFile } from "@t3tools/client-runtime/kin/kinWorkClients";
 import type { KinViewerScope } from "@t3tools/client-runtime/kin/kinViewerScope";
 import { kinNothingShown } from "@t3tools/client-runtime/kin/kinViewerScope";
@@ -546,6 +547,7 @@ export function KinDocsList(
   const [allLists, setAllLists] = useState(false);
   const [playbooksOpen, setPlaybooksOpen] = useState(false);
   const canFile = useAtomValue(kinClient.docFile.permissionAtom(environmentId));
+  const ownerLevel = useKinIsOwnerLevel(environmentId);
   const deleting = useKinDocDelete(props);
   const leftDeleted = useAtomValue(kinDocLeftDeletedAtom);
   const justLeft =
@@ -801,6 +803,7 @@ export function KinDocsList(
             allLists,
             playbooksOpen,
             canFile,
+            ownerLevel,
             deleting.busy,
             deleting.problem,
             justLeft,
@@ -1020,7 +1023,10 @@ export function KinDocsList(
                 row={kinDocRow(item.row, names, now)}
                 bare={item.bare}
                 onPress={() => open(item.row.key)}
-                {...(canFile && kinDocUnfiled(item.row) && filter.show._tag !== "files"
+                {...(canFile &&
+                (ownerLevel || item.row.fileable === true) &&
+                kinDocUnfiled(item.row) &&
+                filter.show._tag !== "files"
                   ? { onFile: () => fileDoc(item.row.key) }
                   : {})}
                 {...(deleting.allowed && item.row.archived && item.row.deletable === true
