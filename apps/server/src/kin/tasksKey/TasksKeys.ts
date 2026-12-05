@@ -36,7 +36,8 @@ const subjectForReach = {
   tasks: "kin-coding-agent-tasks",
   everything: KIN_TASKS_KEY_SUBJECT,
 } satisfies Record<KinTasksKeyReach, string>;
-const reachOf = (subject: string) => (subject === subjectForReach.tasks ? "tasks" : "everything");
+const reachOf = (subject: string): KinTasksKeyReach =>
+  subject === subjectForReach.tasks ? "tasks" : "everything";
 const KEY_TTL = Duration.days(30);
 // Last use is a time to show, not an audit log: one write a minute per key is plenty.
 const LAST_USE_STEP_MS = 60_000;
@@ -46,6 +47,9 @@ export interface TasksKeyHolder {
   readonly orgId: KinOrgId;
   readonly personId: KinPersonId;
   readonly sessionId: AuthSessionId;
+}
+
+export interface LiveTasksKey extends TasksKeyHolder {
   readonly reach: KinTasksKeyReach;
 }
 
@@ -258,9 +262,9 @@ export const holderOf = Effect.fn("KinTasksKeys.holderOf")(function* (sessionId:
     FROM kin_tasks_keys k JOIN auth_sessions a ON a.session_id = k.session_id
     WHERE k.org_id = ${owner.orgId} AND k.session_id = ${sessionId}
       AND a.revoked_at IS NULL AND ${liveKeyRow(sql, now)}`;
-  if (row === undefined) return Option.none<TasksKeyHolder>();
+  if (row === undefined) return Option.none<LiveTasksKey>();
   const reach = reachOf(row.subject);
-  if (subjectForReach[reach] !== row.subject) return Option.none<TasksKeyHolder>();
+  if (subjectForReach[reach] !== row.subject) return Option.none<LiveTasksKey>();
   return Option.some({
     orgId: owner.orgId,
     personId: KinPersonId.make(row.personId),
@@ -274,12 +278,12 @@ export const holderOf = Effect.fn("KinTasksKeys.holderOf")(function* (sessionId:
  * this, with no other scope, and a live key row. Records the use. Anything else is none.
  */
 export const admit = Effect.fn("KinTasksKeys.admit")(function* (token: string) {
-  if (token === "") return Option.none<TasksKeyHolder>();
+  if (token === "") return Option.none<LiveTasksKey>();
   const sessions = yield* SessionStore;
   const verified = yield* sessions
     .verify(token)
     .pipe(Effect.provideService(TasksKeyAudience, true), Effect.option);
-  if (Option.isNone(verified)) return Option.none<TasksKeyHolder>();
+  if (Option.isNone(verified)) return Option.none<LiveTasksKey>();
   const session = verified.value;
   if (
     session.method !== "bearer-access-token" ||
@@ -287,10 +291,10 @@ export const admit = Effect.fn("KinTasksKeys.admit")(function* (token: string) {
     session.scopes.length !== 1 ||
     session.scopes[0] !== AuthKinTasksScope
   )
-    return Option.none<TasksKeyHolder>();
+    return Option.none<LiveTasksKey>();
   const holder = yield* holderOf(session.sessionId);
   if (Option.isNone(holder) || session.subject !== subjectForReach[holder.value.reach])
-    return Option.none<TasksKeyHolder>();
+    return Option.none<LiveTasksKey>();
   const sql = yield* SqlClient.SqlClient;
   const now = yield* Clock.currentTimeMillis;
   const refresh = yield* KinRefreshObserver;

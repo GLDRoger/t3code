@@ -91,13 +91,13 @@ import {
   updateProject,
   updateTask,
 } from "./tasks.ts";
-import { admit, type TasksKeyHolder } from "./TasksKeys.ts";
+import { admit, type LiveTasksKey, type TasksKeyHolder } from "./TasksKeys.ts";
 
 /** Who this request's key acts as, and Kin's services: provided per request by `auth` below. */
 class TasksKeyCaller extends Context.Service<
   TasksKeyCaller,
   {
-    readonly holder: TasksKeyHolder;
+    readonly holder: LiveTasksKey;
     readonly services: Context.Context<Services>;
     /** The host's files, where a document is made, as Kin's own MCP gives them. */
     readonly files: Option.Option<Context.Context<FileSystem.FileSystem | ServerConfig>>;
@@ -1630,7 +1630,7 @@ const auth = HttpRouter.middleware<{ provides: TasksKeyCaller }>()<
       const holder = yield* admit(parseBearerToken(request) ?? "").pipe(
         Effect.provideContext(services),
         Effect.provideService(SessionStore, sessions.value),
-        Effect.orElseSucceed(() => Option.none<TasksKeyHolder>()),
+        Effect.orElseSucceed(() => Option.none<LiveTasksKey>()),
       );
       if (Option.isNone(holder)) return refused;
       return yield* effect.pipe(
