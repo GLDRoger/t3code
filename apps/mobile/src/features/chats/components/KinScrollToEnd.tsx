@@ -1,10 +1,9 @@
+import { KIN_SCROLL_TO_END_LABEL } from "@t3tools/client-runtime/kin/kinChatScreen";
 import { GlassView } from "expo-glass-effect";
 import Animated, { FadeIn, FadeOut, ReduceMotion } from "react-native-reanimated";
 
 import { ControlPill } from "../../../components/ui/ControlPill";
 import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../../native/native-glass";
-
-export const KIN_SCROLL_TO_END_LABEL = "Scroll to end";
 
 const ENTERING = FadeIn.duration(160).reduceMotion(ReduceMotion.System);
 const EXITING = FadeOut.duration(120).reduceMotion(ReduceMotion.System);

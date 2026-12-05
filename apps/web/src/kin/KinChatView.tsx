@@ -189,6 +189,7 @@ import {
 import { deliverKinOutbox, kinLocalPreviews, kinOutbox, startKinOutbox } from "./kinOutbox";
 import {
   KIN_LAND_MARK_MS,
+  KIN_SCROLL_TO_END_LABEL,
   kinChatFeedView,
   kinChatReads,
   kinChatScreen,
@@ -1377,7 +1378,7 @@ function KinChatFeed(props: {
               size="icon-pill"
               variant="glass"
               className="pointer-events-auto"
-              aria-label="Scroll to end"
+              aria-label={KIN_SCROLL_TO_END_LABEL}
               onPointerDown={(event) => event.preventDefault()}
               onClick={jumpToEnd}
             >

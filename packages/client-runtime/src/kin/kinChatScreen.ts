@@ -47,6 +47,9 @@ import {
 
 const NO_RETIRED_AGENTS: ReadonlySet<string> = new Set();
 
+/** The round way down to a chat's newest message, on phone and web. */
+export const KIN_SCROLL_TO_END_LABEL = "Scroll to end";
+
 /** A lead's charter as the empty chat's opening lines: whole when short, else cut at a word. */
 function kinIntroCharter(charter: string): string | null {
   const text = charter.trim();
