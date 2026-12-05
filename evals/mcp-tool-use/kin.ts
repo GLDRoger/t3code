@@ -2754,21 +2754,16 @@ export const unloadedToolError = (name: string, deferred: boolean) => {
   return `<tool_use_error>${error}</tool_use_error>`;
 };
 
-const unmocked = (testCase: McpToolUseCase, tool: string) => {
-  const mock = testCase.setup.mocks?.[tool];
-  return KIN_TOOLS.has(tool) && !isReplyEnding(tool) && (mock === undefined || mock === "default");
-};
-export const sampleOutcome = (
-  testCase: McpToolUseCase,
-  calls: ReadonlyArray<Call>,
-  checks: ReadonlyArray<Check>,
-) => {
+export const sampleOutcome = (testCase: McpToolUseCase, run: SampleRun, checks: Check[]) => {
   const state = sampleState(checks);
-  const tools = [
-    ...new Set(calls.map((call) => call.tool).filter((tool) => unmocked(testCase, tool))),
-  ];
+  const unmocked = new Set<string>();
+  for (const { tool } of run.calls) {
+    const mock = testCase.setup.mocks?.[tool];
+    if (isKinTool(tool) && !isReplyEnding(tool) && (mock === undefined || mock === "default"))
+      unmocked.add(tool);
+  }
   return {
-    ...(tools.length > 0 ? { unmocked: tools } : {}),
+    ...(unmocked.size > 0 ? { unmocked: [...unmocked] } : {}),
     pass: state !== "fail",
     ...(state === "margin" ? { withinMargin: true } : {}),
   };
@@ -2918,8 +2913,22 @@ export const searchKinTools = (
     .map(({ tool }) => tool);
 };
 
-export const KIN_DELIVERED_SILENCE =
+const KIN_DELIVERED_SILENCE =
   /\bNO_REPLY\b|\(\s*(?:no\s+reply\s+needed|no\s+response\s+needed|nothing\s+to\s+add|staying\s+quiet|silent)\s*\)/i;
+
+export const checkDelivery = (expected: boolean | undefined, run: SampleRun, checks: Check[]) => {
+  const { deliveredText } = run;
+  if (deliveredText !== undefined && KIN_DELIVERED_SILENCE.test(deliveredText))
+    checks.push({ check: "marker text delivered", pass: false });
+  if (expected === undefined) return;
+  const reached = deliveredText !== undefined && deliveredText.trim() !== "";
+  checks.push({
+    check: `delivered ${expected}`,
+    pass: expected
+      ? reached
+      : deliveredText !== undefined && !reached && !run.nudged && run.stopReason === "end_turn",
+  });
+};
 
 export const kinVisibleText = (visible: string, calls: ReadonlyArray<Call>) => {
   // A Kin card's question is posted to the chat and stands for the turn's message, so it counts.

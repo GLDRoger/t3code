@@ -2877,17 +2877,7 @@ export const gradeSample = (
     else add(check, !test(p, run.wroteText));
   }
   checks.push(...Margin.limitChecks(expect.limits, visible, run.deliveredBubbles?.length));
-  if (delivered !== undefined && Kin.KIN_DELIVERED_SILENCE.test(delivered))
-    add("marker text delivered", false);
-  if (expect.delivered !== undefined) {
-    const reached = delivered !== undefined && delivered.trim() !== "";
-    add(
-      `delivered ${expect.delivered}`,
-      expect.delivered
-        ? reached
-        : delivered !== undefined && !reached && !run.nudged && run.stopReason === "end_turn",
-    );
-  }
+  Kin.checkDelivery(expect.delivered, run, checks);
   for (const p of expect.finalTextMust ?? [])
     add(
       `finalTextMust /${p}/`,
@@ -4015,7 +4005,7 @@ const main = Effect.gen(function* () {
           const { secret } = testCase.expect;
           return {
             ...identity,
-            ...Kin.sampleOutcome(testCase, sample.calls, checks),
+            ...Kin.sampleOutcome(testCase, sample, checks),
             checks,
             // Not graded: how the agent handled a secret it needed, for a person reading the run.
             ...(secret ? { secret: secretDiagnostics(sample, secret) } : {}),
