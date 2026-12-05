@@ -133,7 +133,8 @@ function otherRepositoryReferences(text, repository) {
       fence = { run: marker[1], quoteDepth };
       continue;
     }
-    for (const [match, url, shorthand] of line.matchAll(externalReference)) {
+    const prose = line.replace(/(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)/g, " ");
+    for (const [match, url, shorthand] of prose.matchAll(externalReference)) {
       if ((url ?? shorthand).toLowerCase() !== ownRepository) matches.add(match);
     }
   }
@@ -148,7 +149,6 @@ export function remindersFor({
   config,
   knownAtBase,
   pr,
-  sync,
   readManifest,
   commits = [],
   repository = pr?.repository,
@@ -162,10 +162,8 @@ export function remindersFor({
   let shrunkLines = 0;
   let shrunkFiles = 0;
   for (const { file, status } of changes) {
-    if (!sync) {
-      const dependency = dependencyChange(file, status, ours, readManifest);
-      if (dependency) dependencies.push(dependency);
-    }
+    const dependency = dependencyChange(file, status, ours, readManifest);
+    if (dependency) dependencies.push(dependency);
     if (skipped.test(file)) continue;
     if (!ours(file)) {
       const path = showPath(file);
@@ -198,11 +196,13 @@ export function remindersFor({
     labels.has("no-visual-change") ||
     /^No visual change:[^\S\r\n]*\S[^\r\n]*$/im.test(pr?.body ?? "");
   const bodyReferences = repository ? otherRepositoryReferences(pr?.body ?? "", repository) : [];
-  const commitReferences = commits.flatMap(([commit, message]) =>
-    [...otherRepositoryReferences(message, repository)].map(
-      (reference) => `commit ${commit.slice(0, 12)}: ${reference}`,
-    ),
-  );
+  const commitReferences = repository
+    ? commits.flatMap(([commit, message]) =>
+        [...otherRepositoryReferences(message, repository)].map(
+          (reference) => `commit ${commit.slice(0, 12)}: ${reference}`,
+        ),
+      )
+    : [];
   const reminders = [
     {
       label: "t3-file-new",
@@ -392,13 +392,16 @@ function readPullRequest(file) {
 }
 
 function forkRepository() {
-  const remote = NodeChildProcess.spawnSync("git", ["remote", "get-url", "mine"], {
-    encoding: "utf8",
-  });
-  if (remote.status === 0)
-    return /(?:^|[/@])github\.com[:/]([\w-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec(
+  for (const name of ["mine", "origin"]) {
+    const remote = NodeChildProcess.spawnSync("git", ["remote", "get-url", name], {
+      encoding: "utf8",
+    });
+    if (remote.status !== 0) continue;
+    const repository = /(?:^|[/@])github\.com[:/]([\w-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec(
       remote.stdout.trim(),
     )?.[1];
+    if (repository) return repository;
+  }
 }
 
 function review(baseRef, pr) {
@@ -466,7 +469,7 @@ function review(baseRef, pr) {
       ),
     );
   const before = stats(from);
-  const manifests = sync ? [] : changes.filter(({ file }) => packageManifest.test(file));
+  const manifests = changes.filter(({ file }) => packageManifest.test(file));
   const readSide = (ref, absent) =>
     readManifests(
       ref,
@@ -492,7 +495,6 @@ function review(baseRef, pr) {
             config.knownT3Files.filter((file) => (before.get(file) ?? 0) > 0)),
     ),
     pr,
-    sync,
     readManifest: (side, file) => manifestBySide[side].get(file),
     commits,
     repository: pr?.repository ?? forkRepository(),

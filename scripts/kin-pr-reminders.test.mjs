@@ -178,17 +178,19 @@ it.each([
   ["our own pull request", "See https://github.com/FIXTURE/Avalon-Flow/pull/12.", false],
   ["our own shorthand", "See fixture/Avalon-Flow#12.", false],
   ["bare number", "See #12.", false],
+  ["inline code reference", "See `other/repo#12`.", false],
+  ["reference beside inline code", "See `fixture text` and other/repo#12.", true, "other/repo#12"],
   ["fenced URL", "```md\nhttps://github.com/other/repo/pull/12\n```", false],
   ["tilde fence", "  ~~~~text\nother/repo#12\n  ~~~~~", false],
   ["GitHub attachment", "https://github.com/user-attachments/assets/12", false],
   ["quoted fence", "> ```\n> https://github.com/other/repo/pull/12\n> ```", false],
   ["other GitHub URL", "https://github.com/other/repo/commit/12", false],
-])("%s fires external-reference: %s", (_title, body, fires) => {
+])("%s fires external-reference: %s", (_title, body, fires, reference) => {
   const result = run({ pr: { body, repository } });
   expect(result.reminders).toEqual(fires ? [{ label: external, bypassed: false }] : []);
   if (fires) {
     expect(result.output).toContain("PR body:");
-    expect(result.output).toContain(body.slice(4, -1));
+    expect(result.output).toContain(reference ?? body.slice(4, -1));
   }
 });
 
@@ -254,9 +256,9 @@ it("checks actual revisions, writes JSON and rebases a marked upstream sync", ()
     NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true });
     NodeFS.writeFileSync(file, value);
   };
-  const commit = (message) => {
+  const commit = (message, ...args) => {
     git("add", "apps", "scripts", "pnpm-lock.yaml");
-    git("commit", "-m", message);
+    git("commit", "-m", message, ...args);
     return git("rev-parse", "HEAD");
   };
   const cli = (...args) =>
@@ -381,6 +383,15 @@ it("checks actual revisions, writes JSON and rebases a marked upstream sync", ()
     const event = cli(base, "pr.json");
     expect(event.stdout).toContain("PR body: fixture/avalon-flow#13");
     expect(event.stdout).not.toContain("event/flow#12");
+    git("remote", "rename", "mine", "origin");
+    git("switch", "--detach", base);
+    commit("Our own issue fixture/avalon-flow#15", "--allow-empty");
+    expect(cli(base).stdout).not.toContain(external);
+    commit("External issue other/repo#16", "--allow-empty");
+    expect(cli(base).stdout).toContain(external);
+    git("remote", "remove", "origin");
+    expect(cli(base).stdout).not.toContain(external);
+    git("remote", "add", "mine", "git@github.com:fixture/avalon-flow.git");
     git("switch", "-c", "new-upstream", upstream);
     write("apps/web/src/UpstreamOnly.tsx", "new upstream screen\n");
     write("pnpm-lock.yaml", "synced lock\n");
@@ -414,8 +425,10 @@ it("checks actual revisions, writes JSON and rebases a marked upstream sync", ()
     write(clean, "upstream\npost-sync fork hook\n");
     commit("First fork change after sync");
     expect(cli(base).stdout).toContain(t3);
-    expect(cli(base).stdout).not.toContain(dependency);
-    expect(cli(base).status).toBe(1);
+    const postSync = cli(base);
+    expect(postSync.stdout).toContain(dependency);
+    expect(postSync.stdout).toContain(`${manifest}: demo`);
+    expect(postSync.status).toBe(1);
   } finally {
     NodeFS.rmSync(cwd, { recursive: true, force: true });
   }
