@@ -24,6 +24,28 @@ export const KIN_TASKS_KEY_REACH_LABELS = {
   tasks: "Tasks only",
   everything: "Everything you can do",
 } as const satisfies Record<KinTasksKeyReach, string>;
+/** The picker's order and its one line under each choice. */
+export const KIN_TASKS_KEY_REACHES = [
+  {
+    reach: "tasks",
+    label: KIN_TASKS_KEY_REACH_LABELS.tasks,
+    hint: "Read and change your tasks. Nothing else.",
+  },
+  {
+    reach: "everything",
+    label: KIN_TASKS_KEY_REACH_LABELS.everything,
+    hint: "Clients, money, documents, memory and messages to your agents, as you.",
+  },
+] as const satisfies ReadonlyArray<{
+  readonly reach: KinTasksKeyReach;
+  readonly label: string;
+  readonly hint: string;
+}>;
+
+/** A key from an older host carries no reach; those keys could always do everything. */
+function kinTasksKeyReachOf(key: Pick<KinTasksKey, "reach">): KinTasksKeyReach {
+  return key.reach ?? "everything";
+}
 
 const ADDRESS_UNKNOWN = "The connection dropped before the address could be shown.";
 
@@ -42,6 +64,8 @@ export const KIN_TASKS_KEYS_COPY = {
   labelLabel: "What is it for?",
   labelHint: "A short name, such as the computer or tool, so you know which key is which.",
   labelMissing: "Give the key a short name.",
+  reachTitle: "What can it do?",
+  reachFixed: "You can't change this later. To change it, make a new key.",
   create: "Make key",
   makeFailed: "Couldn't make the key.",
   remove: "Remove",
@@ -53,6 +77,8 @@ export const KIN_TASKS_KEYS_COPY = {
   madeTitle: (label: string) => `Key made: ${label}`,
   once: "Copy it now. Avalon Flow won't show this key again. If you lose it, remove it and make another.",
   can: "With it, your coding agent can read the tasks you hold, add comments to them, and set them to to-do, in progress or done. It can also read the projects, clients and docs you can see in Avalon Flow, money if you have Money, and, for owners and co-owners, team memory.",
+  tasksCan:
+    "With it, your coding agent can read the tasks you hold, comment on them, change them and hand them over. It can't reach your clients, money, documents, memory, people's details or agents.",
   cannot:
     "It can't change anything else, reach anyone else's tasks or your chats, or read anything you can't see yourself. Anything marked private, and everything under a private client or project, stays in Avalon Flow.",
   keyLabel: "Key",
@@ -81,6 +107,7 @@ export interface KinTasksKeyRow {
   readonly sessionId: KinTasksKey["sessionId"];
   readonly label: string;
   readonly line: string;
+  readonly reach: string;
   /** Offer Remove: false only when the host says this reader may not; an older host doesn't say. */
   readonly canRemove: boolean;
 }
@@ -107,6 +134,7 @@ export function kinTasksKeyRows(
         ? "Never used"
         : `Last used ${formatKinTime(new Date(key.lastUsedAt), now)}`,
     ].join(" · "),
+    reach: KIN_TASKS_KEY_REACH_LABELS[kinTasksKeyReachOf(key)],
     canRemove: key.canRevoke !== false,
   }));
 }
@@ -218,12 +246,15 @@ export function kinTasksKeyMade(made: {
   readonly device: KinDevice;
 }) {
   const { address, addressNote } = kinTasksKeyWhere(made);
+  const reach = kinTasksKeyReachOf(made.key);
   return {
     title: KIN_TASKS_KEYS_COPY.madeTitle(made.key.label),
+    reach: KIN_TASKS_KEY_REACH_LABELS[reach],
     lines: [
       KIN_TASKS_KEYS_COPY.once,
-      KIN_TASKS_KEYS_COPY.can,
-      KIN_TASKS_KEYS_COPY.cannot,
+      ...(reach === "tasks"
+        ? [KIN_TASKS_KEYS_COPY.tasksCan]
+        : [KIN_TASKS_KEYS_COPY.can, KIN_TASKS_KEYS_COPY.cannot]),
       `${expiresText(new Date(made.key.expiresAt), new Date(made.key.createdAt))}. Make a new key then to keep going.`,
     ],
     secret: made.secret,

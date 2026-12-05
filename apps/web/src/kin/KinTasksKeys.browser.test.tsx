@@ -13,7 +13,13 @@ import { render } from "../../test/render";
 import { AppAtomRegistryProvider } from "../rpc/atomRegistry";
 import { KinTasksKeysSection } from "./KinTasksKeys";
 
-const host = vi.hoisted(() => ({ keys: [] as KinTasksKey[], show: () => {} }));
+const host = vi.hoisted(() => ({
+  keys: [] as KinTasksKey[],
+  show: () => {},
+  sent: [] as unknown[],
+  // What the host answers with, whatever the form sent.
+  answers: undefined as KinTasksKey["reach"],
+}));
 
 vi.mock("./kinClient", async (importOriginal) => {
   const real = await importOriginal<typeof import("./kinClient")>();
@@ -31,14 +37,20 @@ vi.mock("./kinClient", async (importOriginal) => {
       tasksKeys: () => keys,
       tasksKeyIssue: {
         permissionAtom: () => allowed,
-        run: async ({ input }: { readonly input: { readonly label: string } }) => {
+        run: async ({
+          input,
+        }: {
+          readonly input: { readonly label: string; readonly reach?: KinTasksKey["reach"] };
+        }) => {
+          host.sent.push(input.reach);
           const key: KinTasksKey = {
-            sessionId: contracts.AuthSessionId.make("key-1"),
+            sessionId: contracts.AuthSessionId.make(`key-${host.keys.length + 1}`),
             personId: contracts.KinPersonId.make("meera"),
             label: input.label,
             createdAt: "2026-11-15T09:00:00.000Z",
             expiresAt: "2026-12-15T09:00:00.000Z",
             lastUsedAt: null,
+            ...(host.answers === undefined ? {} : { reach: host.answers }),
           };
           host.keys.push(key);
           show();
@@ -73,6 +85,8 @@ vi.mock("../state/session", async (importOriginal) => {
 });
 
 function setup(keys: KinTasksKey[] = []) {
+  host.sent.length = 0;
+  host.answers = undefined;
   host.keys.length = 0;
   host.keys.push(...keys);
   host.show();
@@ -140,6 +154,48 @@ describe("coding agent keys on your own profile", () => {
     await userEvent.click(page.getByRole("button", { name: "Remove key" }));
     await expect.element(page.getByText("No keys yet.")).toBeVisible();
     expect(host.keys).toEqual([]);
+  });
+
+  it("sends the chosen reach and shows the reach the host answered with", async () => {
+    setup([
+      {
+        sessionId: AuthSessionId.make("key-old"),
+        personId: KinPersonId.make("meera"),
+        label: "Old desktop",
+        createdAt: "2026-11-15T09:00:00.000Z",
+        expiresAt: "2026-12-15T09:00:00.000Z",
+        lastUsedAt: null,
+      },
+    ]);
+    await using _screen = await render(
+      <AppAtomRegistryProvider>
+        <KinTasksKeysSection
+          environmentId={EnvironmentId.make("env-1")}
+          orgId={KinOrgId.make("org-1")}
+          personId={KinPersonId.make("meera")}
+          holder={null}
+        />
+      </AppAtomRegistryProvider>,
+    );
+    // An older host's key has no reach: it could always do everything.
+    await expect
+      .element(page.getByText("Everything you can do · Made", { exact: false }))
+      .toBeVisible();
+
+    await userEvent.click(page.getByRole("button", { name: "Make a key" }));
+    const reach = page.getByRole("radiogroup", { name: "What can it do?" });
+    await expect.element(reach.getByRole("radio", { name: /Tasks only/ })).toBeChecked();
+    await userEvent.type(page.getByLabelText("What is it for?"), "Build box");
+    await userEvent.keyboard("{Tab}{ArrowDown}");
+    await expect.element(reach.getByRole("radio", { name: /Everything you can do/ })).toBeChecked();
+    // The host has the last word: an older one ignores the choice and makes a full key.
+    host.answers = "tasks";
+    await userEvent.click(page.getByRole("button", { name: "Make key" }));
+    expect(host.sent).toEqual(["everything"]);
+    const dialog = page.getByRole("dialog");
+    await expect.element(dialog.getByText("Tasks only", { exact: true })).toBeVisible();
+    await userEvent.click(dialog.getByRole("button", { name: "Done" }));
+    await expect.element(page.getByText("Tasks only · Made", { exact: false })).toBeVisible();
   });
 
   it("shows a teammate's keys without an address or setup lines, and nothing when they have none", async () => {
