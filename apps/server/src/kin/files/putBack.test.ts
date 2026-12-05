@@ -116,6 +116,109 @@ describe("Files puts back a failed change", () => {
       assert.strictEqual(read(onDisk("Company", "A.txt")), "alpha");
     }));
 
+  test("a hung put-back has a deadline and later changes wait interruptibly for it", () =>
+    Effect.gen(function* () {
+      const { files, dest, a, b, onDisk } = yield* moveSample;
+      const original = onDisk("Company", "A.txt");
+      const back = Promise.withResolvers<void>();
+      const releaseBack = Promise.withResolvers<void>();
+      const forward = Promise.withResolvers<void>();
+      const releaseForward = Promise.withResolvers<void>();
+      const target = onDisk("Company", "Dest", "B.txt");
+      const link = NodeFS.promises.link.bind(NodeFS.promises);
+      const spy = vi.spyOn(NodeFS.promises, "link").mockImplementation(async (from, to) => {
+        if (to === target) {
+          forward.resolve();
+          await releaseForward.promise;
+        } else if (to === original) {
+          back.resolve();
+          await releaseBack.promise;
+        }
+        await link(from, to);
+      });
+      try {
+        const move = yield* files
+          .move(orgId, owner, [a.id, b.id], dest.id)
+          .pipe(Effect.flip, Effect.forkChild);
+        yield* Effect.promise(() => forward.promise);
+        yield* TestClock.adjust("31 seconds");
+        yield* Effect.promise(() => back.promise);
+
+        const answer = yield* Fiber.join(move).pipe(
+          Effect.timeoutOrElse({
+            duration: "31 seconds",
+            orElse: () => Effect.succeed(undefined),
+          }),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* TestClock.adjust("31 seconds");
+        const reply = yield* Fiber.join(answer);
+        assert.isDefined(reply, "the move should answer while the put-back hangs");
+        assert.include(reply?.message, "didn't finish in time");
+        yield* Fiber.interrupt(move);
+
+        const cancelled = yield* files.own
+          .lockedChange(Effect.void)
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Fiber.interrupt(cancelled);
+        assert.strictEqual((yield* Fiber.await(cancelled))._tag, "Failure");
+
+        let laterRan = false;
+        const later = yield* files.own
+          .lockedChange(
+            Effect.sync(() => {
+              laterRan = true;
+              return read(original);
+            }),
+          )
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        assert.isFalse(laterRan, "a later change ran before the put-back finished");
+
+        releaseBack.resolve();
+        assert.strictEqual(yield* Fiber.join(later), "alpha");
+      } finally {
+        releaseBack.resolve();
+        releaseForward.resolve();
+        yield* diskSettled;
+        spy.mockRestore();
+      }
+      assert.deepStrictEqual((yield* files.check(orgId, owner)).problems, []);
+    }));
+
+  test("a timed-out folder copy removes its new folder after the late file goes back", () =>
+    Effect.gen(function* () {
+      const { files, roleOf, upload, onDisk } = yield* setup;
+      const company = yield* roleOf("company");
+      const dest = itemOf(yield* files.makeFolder(orgId, owner, company, "Dest"));
+      const box = itemOf(yield* files.makeFolder(orgId, owner, company, "Box"));
+      yield* upload(owner, box.id, "In.txt", "inner");
+      const target = onDisk("Company", "Dest", "Box", "In.txt");
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const rm = NodeFS.promises.rm.bind(NodeFS.promises);
+      const spy = vi.spyOn(NodeFS.promises, "rm").mockImplementation(async (path, options) => {
+        if (NodeFS.existsSync(target)) {
+          started.resolve();
+          await release.promise;
+        }
+        await rm(path, options);
+      });
+      try {
+        const copy = yield* files.copy(orgId, owner, [box.id], dest.id).pipe(Effect.forkChild);
+        yield* Effect.promise(() => started.promise);
+        yield* TestClock.adjust("31 seconds");
+        assert.strictEqual((yield* Fiber.await(copy))._tag, "Failure");
+      } finally {
+        release.resolve();
+        yield* diskSettled;
+        spy.mockRestore();
+      }
+      assert.deepStrictEqual((yield* files.check(orgId, owner)).problems, []);
+      const copied = itemOf(yield* files.copy(orgId, owner, [box.id], dest.id));
+      assert.strictEqual(copied.name, "Box");
+      assert.strictEqual(read(target), "inner");
+    }));
+
   test("put-back leaves a replacement inode in place", () =>
     Effect.gen(function* () {
       const { files, dest, a, b, onDisk } = yield* moveSample;

@@ -804,9 +804,11 @@ export function build(
    * A step given up on reads it before acting again: a later change owns the item now.
    */
   const fences = new Map<string, { readonly gen: number; readonly path: string }>();
+  const backing = new Set<Promise<Rollback>>();
   type Rollback = {
     readonly path: (path: string) => string;
     readonly moved: (from: string, to: string) => void;
+    readonly retryAfterLate: Array<() => Promise<unknown>>;
   };
   type Late = {
     readonly stale: boolean;
@@ -838,8 +840,16 @@ export function build(
       onDisk: disk(label, async () => {
         const back = await act();
         if (back === undefined) return;
-        if (afterPutBack === undefined) undo = back;
-        else await back(late(await afterPutBack));
+        if (afterPutBack === undefined) {
+          undo = back;
+          return;
+        }
+        const rollback = await afterPutBack;
+        try {
+          await back(late(rollback));
+        } finally {
+          for (const retry of rollback.retryAfterLate) await retry().catch(() => undefined);
+        }
       }).pipe(Effect.mapError(failed)),
       giveUp: (done) => void (afterPutBack = done),
       touches,
@@ -847,9 +857,21 @@ export function build(
         Effect.suspend(() => {
           const back = undo;
           undo = undefined;
-          return back === undefined
-            ? Effect.void
-            : disk(`${label}.back`, () => back(late(rollback)), true).pipe(Effect.asVoid);
+          if (back === undefined) return Effect.void;
+          const reverse = () => back(late(rollback));
+          return disk(
+            `${label}.back`,
+            async () => {
+              try {
+                await reverse();
+              } catch (cause) {
+                if ((cause as NodeJS.ErrnoException).code === "ENOTEMPTY")
+                  rollback.retryAfterLate.push(reverse);
+                throw cause;
+              }
+            },
+            true,
+          );
         }),
     };
   };
@@ -865,11 +887,15 @@ export function build(
           path,
         ),
       moved: (from, to) => void restored.push({ from, to }),
+      retryAfterLate: [],
     };
-    const putBack = Effect.suspend(() => {
+    const putBack = Effect.gen(function* () {
       const done = Promise.withResolvers<Rollback>();
       for (const step of steps) step.giveUp?.(done.promise);
-      return Effect.forEach(
+      // A timed-out wait still leaves work for later changes and shutdown to wait for.
+      backing.add(done.promise);
+      inFlight.add(done.promise);
+      yield* Effect.forEach(
         steps.toReversed(),
         (step) =>
           step
@@ -880,7 +906,17 @@ export function build(
               ),
             ),
         { discard: true },
-      ).pipe(Effect.ensuring(Effect.sync(() => done.resolve(rollback))));
+      ).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            backing.delete(done.promise);
+            inFlight.delete(done.promise);
+            done.resolve(rollback);
+          }),
+        ),
+        Effect.forkDetach({ startImmediately: true }),
+      );
+      yield* Effect.promise(() => done.promise).pipe(Effect.timeoutOption(DISK_STEP));
     });
     const settle = Effect.suspend(() =>
       committed
@@ -936,7 +972,14 @@ export function build(
       : !viewer.all
         ? Effect.fail(refused(OWNERS_ONLY))
         : Effect.void;
-  const lockedChange = <A, E, R>(effect: Effect.Effect<A, E, R>) => lock.withPermits(1)(effect);
+  const lockedChange = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    lock.withPermits(1)(
+      Effect.suspend(() =>
+        backing.size === 0
+          ? effect
+          : Effect.promise(() => Promise.allSettled(backing)).pipe(Effect.andThen(effect)),
+      ),
+    );
 
   /**
    * Who below the owner level may open each item, as it stands or as a change would leave it:
