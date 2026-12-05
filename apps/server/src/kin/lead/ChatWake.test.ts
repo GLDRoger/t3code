@@ -13,6 +13,7 @@ import {
   KinOrgId,
   KinPersonId,
   KinWakeupId,
+  KinWidgetId,
   type KinReactionEmoji,
 } from "@t3tools/contracts";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -202,6 +203,44 @@ const post = (org: string, messageId: string, options: Parameters<typeof message
   });
 
 describe("ChatWake", () => {
+  it.effect("does not wake the chat's lead from a one-ask tap", () =>
+    Effect.gen(function* () {
+      yield* seed("a");
+      const anchor = message("a", "ask-anchor", { agent: true });
+      yield* storeMessage(anchor);
+      const repo = yield* Repository.KinChatRepository;
+      const widget = {
+        orgId: anchor.orgId,
+        chatId: anchor.chatId,
+        widgetId: KinWidgetId.make("widget"),
+        messageId: anchor.messageId,
+        widgetClass: "native" as const,
+        type: "choice",
+        revision: 1,
+        state: { askId: "ASK-1" },
+        source: null,
+        feed: null,
+        awaiting: [],
+        pinnedAt: null,
+        closedAt: createdAt,
+        updatedAt: createdAt,
+      };
+      yield* repo.insertWidget({ ...widget, audience: "chat" });
+      const { attempts, settle } = yield* start();
+      const tap = {
+        ...message("a", "ask-tap", { tap: "choose", seq: 2 }),
+        widgetId: widget.widgetId,
+      };
+      yield* (yield* Hub.KinChatHub).publish({
+        type: "message.posted",
+        orgId: tap.orgId,
+        message: tap,
+      });
+      yield* settle;
+      assert.deepStrictEqual(attempts, []);
+    }).pipe(Effect.provide(services)),
+  );
+
   it.effect(
     "wakes the lead once for each owner message, widget tap and soft reaction in its chat",
     () =>
@@ -369,15 +408,17 @@ describe("ChatWake", () => {
       }).pipe(Effect.provide(services)),
   );
 
+  // On a plain reply that asks nothing, 👍 and ✅ only stay as the reaction the agent reads next
+  // time; 👎 still wakes it.
   it.effect.each([
-    { swap: "✅", followup: undefined, answer: "yes", states: ["done"] },
-    { swap: "👎", followup: undefined, answer: "no", states: ["done", "expired"] },
-    { swap: "✅", followup: "👎", answer: "no", states: ["done", "expired"] },
-    { swap: "✅", followup: "remove", answer: null, states: ["expired"] },
-    { swap: "remove", followup: undefined, answer: null, states: ["expired"] },
+    { swap: "✅", followup: undefined, answer: null, states: [], kept: ["✅"] },
+    { swap: "👎", followup: undefined, answer: "no", states: ["done"], kept: ["👎"] },
+    { swap: "✅", followup: "👎", answer: "no", states: ["done"], kept: ["👎"] },
+    { swap: "✅", followup: "remove", answer: null, states: [], kept: [] },
+    { swap: "remove", followup: undefined, answer: null, states: [], kept: [] },
   ] as const)(
-    "keeps only the current answer when 👍 becomes $swap before pickup (follow-up: $followup)",
-    ({ swap, followup, answer, states }) =>
+    "on a plain reply, 👍 then $swap (follow-up: $followup) wakes the lead only for a 👎, and keeps the current reaction",
+    ({ swap, followup, answer, states, kept }) =>
       Effect.gen(function* () {
         yield* seed("a");
         const target = message("a", "lead-latest", { agent: true });
@@ -426,6 +467,13 @@ describe("ChatWake", () => {
         assert.deepStrictEqual(
           rows.map((row) => row.state),
           [...states],
+        );
+        const current = yield* sql<{ emoji: string }>`SELECT emoji FROM kin_reactions
+          WHERE org_id = ${target.orgId} AND message_id = ${target.messageId} AND removed_at IS NULL
+          ORDER BY emoji`;
+        assert.deepStrictEqual(
+          current.map((row) => row.emoji),
+          [...kept],
         );
       }).pipe(Effect.provide(ChatService.layer.pipe(Layer.provideMerge(services)))),
   );
@@ -727,7 +775,6 @@ describe("ChatWake", () => {
       .toSorted();
     assert.deepStrictEqual(readers, [
       "kin/chat/KinChatHub.ts",
-      "kin/chat/approvalCards.ts",
       "kin/lead/ChatWake.ts",
       "kin/lead/layer.ts",
       "kin/push/KinPushDispatch.ts",

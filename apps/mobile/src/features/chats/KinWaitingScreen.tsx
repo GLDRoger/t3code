@@ -7,6 +7,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { ListRow } from "../../components/ui/ListRow";
+import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { ListSection } from "../../components/ui/ListSection";
 import { KinInboxPage } from "./components/KinScreenState";
 import { KIN_WAITING_TITLE, selectKinInboxView } from "@t3tools/client-runtime/kin/kinInboxModel";
@@ -14,6 +15,7 @@ import {
   formatKinTime,
   KIN_WAITS_FOR_COPY,
   kinDirectory,
+  kinMeIn,
   kinWaitingRowView,
   kinWaitsForDetail,
 } from "@t3tools/client-runtime/kin/kinScreenState";
@@ -55,14 +57,17 @@ export function KinWaitingScreen() {
             title={KIN_WAITS_FOR_COPY.fold(group.name, group.items.length)}
             summary={null}
           >
-            {group.items.map((item) => (
-              <KinWaitsForRow
-                key={item.waitingId}
-                row={kinWaitingRowView(item, ready.inbox.value.chats, agentNames)}
-                detail={kinWaitsForDetail(item)}
-                when={formatKinTime(new Date(item.createdAt))}
-              />
-            ))}
+            {group.items.map((item) => {
+              const row = kinWaitingRowView(item, ready.inbox.value.chats, agentNames);
+              return (
+                <KinWaitsForRow
+                  key={item.waitingId}
+                  row={row}
+                  detail={kinWaitsForDetail(item, row.asking !== null)}
+                  when={formatKinTime(new Date(item.createdAt))}
+                />
+              );
+            })}
           </KinFoldSection>
         ));
         if (view.waiting.length === 0) {
@@ -94,23 +99,18 @@ export function KinWaitingScreen() {
         const rest = view.waiting.filter(
           (item) => !approvals.some((approval) => approval.item.waitingId === item.waitingId),
         );
-        // An agent's open question shows what it will do and when, with its answers to tap.
-        const asks = rest.flatMap((item) => {
-          const ask = kinWaitingAskView(item, nowMs);
-          return ask === null ? [] : [{ item, ask }];
+        const rows = rest.map((item) => {
+          const row = kinWaitingRowView(item, ready.inbox.value.chats, agentNames);
+          const ask = row.asking === null ? kinWaitingAskView(item, nowMs) : null;
+          return { item, row, ask };
         });
-        const plain = rest.filter(
-          (item) => !asks.some((one) => one.item.waitingId === item.waitingId),
-        );
+        const asks = rows.filter(({ row, ask }) => row.asking !== null || ask !== null);
+        const plain = rows.filter(({ row, ask }) => row.asking === null && ask === null);
         return (
           <>
-            {approvals.map(({ item, actionId }) => (
+            {approvals.map(({ item }) => (
               <View key={item.waitingId} className="gap-1">
-                <KinApprovalCard
-                  environmentId={ready.environmentId}
-                  actionId={actionId}
-                  revision={0}
-                />
+                <KinApprovalCard />
                 <View className="flex-row">
                   <Button
                     tone="text"
@@ -121,10 +121,9 @@ export function KinWaitingScreen() {
                 </View>
               </View>
             ))}
-            {asks.map(({ item, ask }) => {
-              const row = kinWaitingRowView(item, ready.inbox.value.chats, agentNames);
-              return (
-                <ListSection key={item.waitingId}>
+            {asks.map(({ item, row, ask }) => (
+              <ListSection key={item.waitingId}>
+                {row.opensChat ? (
                   <ListRow
                     icon="questionmark.bubble"
                     label={`${row.label} · ${row.chatTitle}`}
@@ -133,31 +132,46 @@ export function KinWaitingScreen() {
                     meta={<KinWaitingExcerpt text={row.excerpt} />}
                     onPress={() => openChat(item)}
                   />
+                ) : (
+                  // A co-owner's owner-level ask lives in the owner's chat: answered here, not opened.
+                  <View className="bg-grouped-card">
+                    <ListRowLayout
+                      icon="questionmark.bubble"
+                      label={`${row.label} · ${row.chatTitle}`}
+                      description={row.text ?? undefined}
+                      detail={formatKinTime(new Date(row.createdAt))}
+                      meta={<KinWaitingExcerpt text={row.excerpt} />}
+                    />
+                  </View>
+                )}
+                {row.asking !== null ? (
+                  <Text textRole="footnote" className="px-4 pb-3 text-foreground-muted">
+                    {row.asking}
+                  </Text>
+                ) : ask === null ? null : (
                   <KinWaitingAsk
                     ask={ask}
                     item={item}
+                    viewerPersonId={kinMeIn(host, item.orgId)}
                     environmentId={ready.environmentId}
                     onReread={reread}
                   />
-                </ListSection>
-              );
-            })}
+                )}
+              </ListSection>
+            ))}
             {plain.length === 0 ? null : (
               <ListSection>
-                {plain.map((item) => {
-                  const row = kinWaitingRowView(item, ready.inbox.value.chats, agentNames);
-                  return (
-                    <ListRow
-                      key={item.waitingId}
-                      icon="exclamationmark.circle"
-                      label={`${row.label} · ${row.chatTitle}`}
-                      description={row.text ?? KIN_CHAT_COPY.openChatWith(row.chatTitle)}
-                      detail={formatKinTime(new Date(row.createdAt))}
-                      meta={<KinWaitingExcerpt text={row.excerpt} />}
-                      onPress={() => openChat(item)}
-                    />
-                  );
-                })}
+                {plain.map(({ item, row }) => (
+                  <ListRow
+                    key={item.waitingId}
+                    icon="exclamationmark.circle"
+                    label={`${row.label} · ${row.chatTitle}`}
+                    description={row.text ?? KIN_CHAT_COPY.openChatWith(row.chatTitle)}
+                    detail={formatKinTime(new Date(row.createdAt))}
+                    meta={<KinWaitingExcerpt text={row.excerpt} />}
+                    onPress={() => openChat(item)}
+                  />
+                ))}
               </ListSection>
             )}
             {others}

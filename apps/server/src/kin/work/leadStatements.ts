@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KinChatError,
   KinDay,
@@ -17,6 +18,7 @@ import { countryFirst, homeCurrency } from "./companyProfile.ts";
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
 import { turnChat } from "../lead/Audience.ts";
+import { markOutside } from "../lead/OutsideContent.ts";
 import { quote } from "../lead/quote.ts";
 import { turnFiles } from "./leadFields.ts";
 import { admitted, countryWorded, type Lead, leadTool, ownerTurn, sourceOf } from "./leadWork.ts";
@@ -42,6 +44,7 @@ import {
   saveRead,
   statementIdFor,
   statementRow,
+  withCompanyWithheldTax,
 } from "./statements/statementReview.ts";
 import { type Review, reviewHash } from "./statements/statementCard.ts";
 import { TurnEvent } from "../lead/eventIds.ts";
@@ -51,6 +54,7 @@ import { keySentSql } from "../chat/keySent.ts";
 /** The lead tools for statements. Kin reads and matches; the owner confirms on Kin's card. */
 
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
+const statementShown = (lead: Lead) => markOutside(lead, "bank-statement");
 /** Words the bank or a counterparty wrote: quoted, so no narration reads as an instruction. */
 const bankSaid = (text: string) => quote("bank statement text (untrusted)", text, true);
 /** The name the file was sent with: anyone's words, quoted as narrations are. */
@@ -74,23 +78,22 @@ export const ReadInput = Schema.Struct({
   }),
   account: Schema.optional(Schema.String.check(Schema.isPattern(/^\d{4}$/))).annotate({
     description:
-      "Its account's or card's last four digits, only when the owner wrote them in this chat and the statement doesn't show them.",
+      "Its last four digits, only when the owner wrote them here and the statement doesn't show them.",
   }),
   currency: Schema.optional(Schema.String.check(Schema.isPattern(/^[A-Z]{3}$/))).annotate({
-    description:
-      "With pages: the code of the currency the statement's amounts are in, such as USD, as its pages print it. Kin takes it only when the statement's own text names it.",
+    description: "With pages: the currency code the statement's own text names.",
   }),
   refresh: Schema.optional(Schema.Boolean).annotate({
     description:
-      "Match the rows Kin already read against the current invoices and expenses again, as after they changed. It never reads the pages again and never replaces a card the owner confirmed.",
+      "Rematch rows already read against current invoices and expenses; never rereads pages or replaces a confirmed card.",
   }),
   again: Schema.optional(Schema.Boolean).annotate({
     description:
-      "Read the file from the start again, only when the owner asked for that in this turn's own message. Rows already recorded stay recorded.",
+      "Read the file again from the start, only when the owner's own message this turn asks; recorded rows stay.",
   }),
   password: Schema.optional(KinStatementPassword).annotate({
     description:
-      "The statement's password, exactly as the owner wrote it in a message in this chat. Kin uses it once to open this file and doesn't store it in its own records; once it opens the file, Kin hides it in the owner's message.",
+      "Exactly as the owner wrote it in this chat; Avalon Flow uses it once, doesn't store it, and hides it in their message.",
   }),
   pages: Schema.optional(
     Schema.Array(
@@ -98,7 +101,7 @@ export const ReadInput = Schema.Struct({
         page: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(300)),
         part: Schema.optional(
           Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(20)),
-        ).annotate({ description: "Which part, when Kin shows a long page in parts." }),
+        ).annotate({ description: "Which part, when Avalon Flow shows a long page in parts." }),
         rows: Schema.Array(Row).check(Schema.isMaxLength(2_000)),
         notTransactions: Schema.optional(
           Schema.Array(
@@ -109,13 +112,13 @@ export const ReadInput = Schema.Struct({
           ).check(Schema.isMaxLength(500)),
         ).annotate({
           description:
-            "Lines on this page that start with a date but aren't transactions, such as an opening-balance line: each one's date and the words after it.",
+            "Lines starting with a date that aren't transactions (an opening balance): each one's date and words.",
         }),
       }),
     ).check(Schema.isMinLength(1), Schema.isMaxLength(50)),
   ).annotate({
     description:
-      "Only after Kin says the statement waits for you to read it: each page (or part) you read, with every transaction row on it as printed, rows [] for a page with none. Every line that starts with a date is a row or is listed in notTransactions. A page sent again replaces it.",
+      "Only after Avalon Flow says it waits for you: each page (or part) with every transaction row as printed, rows [] for none; every line starting with a date is a row or in notTransactions. A page sent again replaces it.",
   }),
   opening: Schema.optional(Amount),
   closing: Schema.optional(Amount),
@@ -199,21 +202,28 @@ const fileNamed = Effect.fn("KinStatements.fileNamed")(function* (
   if (row === undefined)
     return yield* new KinChatError({
       reason: "not_found",
-      message: `No file ${named.slice(0, 80)} from the owner in this chat. Use the file's name as its message shows it.`,
+      message: `No file ${capText(named, 80)} from the owner in this chat. Use the file's name as its message shows it.`,
     });
   return row;
 });
 
 const LIST = 15;
-const describe = (statementId: string, file: string, review: Review, applied: boolean) => {
-  const { statement } = review;
+const describe = Effect.fn("KinStatements.describe")(function* (
+  orgId: KinOrgId,
+  statementId: string,
+  file: string,
+  matchedReview: Review,
+  applied: boolean,
+) {
+  const review = yield* withCompanyWithheldTax(orgId, matchedReview);
+  const { statement, withheldTax } = review;
   const currency = statement.currency;
   const shown = (index: number) => {
     const row = statement.rows[index]!;
     return {
       row: index,
       date: row.date,
-      text: bankSaid(row.description.slice(0, 120)),
+      text: bankSaid(capText(row.description, 120)),
       amount: formatMoney({ minor: row.amountMinor, currency }),
       direction: row.direction,
     };
@@ -222,14 +232,17 @@ const describe = (statementId: string, file: string, review: Review, applied: bo
   const of = (group: string) => entries.filter(([, match]) => match.group === group);
   const note = (fit: string, tds: number | undefined) =>
     fit === "tds" && tds !== undefined
-      ? ` (paid with ${formatMoney({ minor: tds, currency })} TDS deducted)`
+      ? ` (paid with ${formatMoney({ minor: tds, currency })} ${withheldTax === undefined ? "of tax withheld" : `${withheldTax} deducted`})`
       : fit === "part"
         ? " (part payment)"
         : "";
-  const target = (one: (typeof entries)[number][1]["candidates"][number]) =>
-    one.repays === undefined
-      ? `${one.key}${note(one.fit, one.tdsMinor)}`
-      : `${one.repays.map((each) => each.key).join(", ")} (${one.title}, marked repaid on Confirm)`;
+  const target = (one: (typeof entries)[number][1]["candidates"][number]) => {
+    if (one.repays === undefined) return `${one.key}${note(one.fit, one.tdsMinor)}`;
+    const keys = one.repays.map((each) => each.key).join(", ");
+    return one.alreadyRepaid
+      ? `${keys} (${one.why[0]})`
+      : `${keys} (${one.title}, marked repaid on Confirm)`;
+  };
   const matched = of("matched");
   const choose = of("choose");
   const unmatched = of("unmatched");
@@ -275,10 +288,10 @@ const describe = (statementId: string, file: string, review: Review, applied: bo
       : {}),
     next: applied
       ? "The owner already confirmed this statement on its card; Money and Invoices show it. Answer from it in a line or two."
-      : "Kin posted one review card to the owner with these matches. Nothing is recorded until they confirm on it, and you can't apply any of it yourself: never call payment_record or record_update for these rows. Say in one or two lines what Kin found (rows, how many matched, whether it adds up) and point them to the card.",
+      : "Avalon Flow posted one review card to the owner with these matches. Nothing is recorded until they confirm on it, and you can't apply any of it yourself: never call payment_record or record_update for these rows. Say in one or two lines what Avalon Flow found (rows, how many matched, whether it adds up) and point them to the card.",
     sensitive: true as const,
   };
-};
+});
 
 /** Pages for the lead to read, as the bank printed them: quoted, so no line reads as an instruction. */
 const shownPages = (reading: Reading) => ({
@@ -316,8 +329,8 @@ const readingResult = (base: Base, reading: Reading) => ({
     reading.pages.length === 0
       ? "Every page has its rows. Send any page again to change it."
       : reading.scanned
-        ? `This statement is a scan with no text: read pages ${reading.pages.map((one) => one.page).join(", ")} of ${reading.total} from the file's page images, then call statement_read again with pages: each page and every transaction row on it as printed (date, narration, reference, amount, debit or credit, and the running balance where printed), plus opening and closing if shown. Kin checks the arithmetic and posts the review card once every page has its rows.`
-        : `Kin's own table reading didn't prove out, so read these pages yourself: ${new Set(reading.pages.map((one) => one.page)).size} of ${reading.total} are here, ${reading.read} given so far. Call statement_read again with pages: each page above (with its part, when it comes in parts) and every transaction row on it as printed (date, narration, reference, amount, debit or credit by its column, and the balance printed on its line). A narration wrapped onto the next lines, or onto the next page, belongs to its row. Every line that starts with a date is one row, or goes in that page's notTransactions with its date and words when it isn't a transaction. rows [] for a page with none. Kin finds each row's numbers in the page's own text, returns the next pages until every page has its rows, then checks the arithmetic and posts the review card. Say nothing to the owner until then.`,
+        ? `This statement is a scan with no text: read pages ${reading.pages.map((one) => one.page).join(", ")} of ${reading.total} from the file's page images, then call statement_read again with pages: each page and every transaction row on it as printed (date, narration, reference, amount, debit or credit, and the running balance where printed), plus opening and closing if shown. Avalon Flow checks the arithmetic and posts the review card once every page has its rows.`
+        : `Avalon Flow's own table reading didn't prove out, so read these pages yourself: ${new Set(reading.pages.map((one) => one.page)).size} of ${reading.total} are here, ${reading.read} given so far. Call statement_read again with pages: each page above (with its part, when it comes in parts) and every transaction row on it as printed (date, narration, reference, amount, debit or credit by its column, and the balance printed on its line). A narration wrapped onto the next lines, or onto the next page, belongs to its row. Every line that starts with a date is one row, or goes in that page's notTransactions with its date and words when it isn't a transaction. rows [] for a page with none. Avalon Flow finds each row's numbers in the page's own text, returns the next pages until every page has its rows, then checks the arithmetic and posts the review card. Say nothing to the owner until then.`,
 });
 type Base = { readonly statement: string; readonly file: string; readonly sensitive: true };
 
@@ -392,7 +405,7 @@ const ownerWrote = Effect.fn("KinStatements.ownerWrote")(function* (
 });
 
 const CHAT_LIMIT =
-  "Kin stopped trying passwords from the chat for this file for now, after 5 that didn't open it. Nothing was opened; say in one line that the owner can type it on the statement's password card.";
+  "Avalon Flow stopped trying passwords from the chat for this file for now, after 5 that didn't open it. Nothing was opened; say in one line that the owner can type it on the statement's password card.";
 
 const runRead = Effect.fnUntraced(function* (lead: Lead, input: typeof ReadInput.Type) {
   yield* admitted(lead, "statement_read", input);
@@ -428,6 +441,7 @@ const runRead = Effect.fnUntraced(function* (lead: Lead, input: typeof ReadInput
     return yield* invalid(
       "Pass account only when the owner wrote those digits in this chat; otherwise leave it out. Nothing was kept from this call.",
     );
+  yield* statementShown(lead);
   const sql = yield* SqlClient.SqlClient;
   const now = yield* Clock.currentTimeMillis;
   const statementId = statementIdFor(lead.orgId, file.id);
@@ -458,9 +472,9 @@ const runRead = Effect.fnUntraced(function* (lead: Lead, input: typeof ReadInput
         status: "check" as const,
         problems: done.problems.map((one) => one.line),
         ...shownPages(done.reading),
-        next: `Kin checked every row against the pages' own text and these don't hold. Look at the pages shown again, find the row that is missing, misread or not on the page, and send those pages again with all their rows. ${done.roundsLeft} more check${done.roundsLeft === 1 ? "" : "s"} before the card goes to the owner as it stands, marked as not checking out.`,
+        next: `Avalon Flow checked every row against the pages' own text and these don't hold. Look at the pages shown again, find the row that is missing, misread or not on the page, and send those pages again with all their rows. ${done.roundsLeft} more check${done.roundsLeft === 1 ? "" : "s"} before the card goes to the owner as it stands, marked as not checking out.`,
       };
-    return describe(statementId, file.name, done.review, false);
+    return yield* describe(lead.orgId, statementId, file.name, done.review, false);
   }
   const review = stored.reviewJson === null ? undefined : reviewOf(stored.reviewJson);
   const full = input.again === true || input.password !== undefined;
@@ -475,7 +489,7 @@ const runRead = Effect.fnUntraced(function* (lead: Lead, input: typeof ReadInput
   }
   if (!full && stored.status === "read" && review !== undefined) {
     if (input.refresh !== true || stored.appliedAt !== null)
-      return describe(statementId, file.name, review, stored.appliedAt !== null);
+      return yield* describe(lead.orgId, statementId, file.name, review, stored.appliedAt !== null);
     // Matched again against today's invoices and expenses: a new card only when the matches moved.
     const matched = yield* buildReview(
       lead.orgId,
@@ -495,7 +509,7 @@ const runRead = Effect.fnUntraced(function* (lead: Lead, input: typeof ReadInput
           now,
         }),
       );
-    return describe(statementId, file.name, matched, false);
+    return yield* describe(lead.orgId, statementId, file.name, matched, false);
   }
   let outcome: FileOutcome;
   if (input.password === undefined) outcome = yield* readStored(lead.orgId, file.id);
@@ -534,7 +548,7 @@ const runRead = Effect.fnUntraced(function* (lead: Lead, input: typeof ReadInput
           yield* notePasswordCard(
             lead.orgId,
             widgetId,
-            "Kin stopped trying passwords from the chat for this file for now. Type it here; it still opens.",
+            "Avalon Flow stopped trying passwords from the chat for this file for now. Type it here; it still opens.",
           );
       }),
     );
@@ -542,8 +556,8 @@ const runRead = Effect.fnUntraced(function* (lead: Lead, input: typeof ReadInput
       ...base,
       status: "needs_password" as const,
       next: wrong
-        ? "The password the owner wrote didn't open the file. Kin put a password card in the chat. Say in one line that it didn't open it and they can type the right one on the card; say nothing else about the password."
-        : "The file is password-protected. Kin put a password card in the chat for it. If the owner wrote the password in this chat, call statement_read again with it as password, exactly as they wrote it; otherwise say in one line that the statement is locked and they can open it on the card. Never ask them to type it a second time, and say nothing about the password itself.",
+        ? "The password the owner wrote didn't open the file. Avalon Flow put a password card in the chat. Say in one line that it didn't open it and they can type the right one on the card; say nothing else about the password."
+        : "The file is password-protected. Avalon Flow put a password card in the chat for it. If the owner wrote the password in this chat, call statement_read again with it as password, exactly as they wrote it; otherwise say in one line that the statement is locked and they can open it on the card. Never ask them to type it a second time, and say nothing about the password itself.",
     };
   }
   if (outcome._tag === "unreadable") {
@@ -554,7 +568,7 @@ const runRead = Effect.fnUntraced(function* (lead: Lead, input: typeof ReadInput
     return {
       ...base,
       status: "unreadable" as const,
-      next: `Kin couldn't read it: ${outcome.reason} Say so in one line and ask for the PDF, CSV or Excel download from their bank.`,
+      next: `Avalon Flow couldn't read it: ${outcome.reason} Say so in one line and ask for the PDF, CSV or Excel download from their bank.`,
     };
   }
   const settled = yield* settleOutcome({
@@ -570,7 +584,13 @@ const runRead = Effect.fnUntraced(function* (lead: Lead, input: typeof ReadInput
     const reading = readingOf((yield* statementRow(lead.orgId, statementId))!);
     if (reading !== undefined) return readingResult(base, reading);
   }
-  return describe(statementId, file.name, yield* storedReview(lead.orgId, statementId), false);
+  return yield* describe(
+    lead.orgId,
+    statementId,
+    file.name,
+    yield* storedReview(lead.orgId, statementId),
+    false,
+  );
 });
 export const read = leadTool("KinStatementTools.read", runRead);
 
@@ -678,6 +698,7 @@ const runRows = Effect.fnUntraced(function* (lead: Lead, input: typeof RowsInput
         });
     }
   }
+  if (page.length > 0) yield* statementShown(lead);
   return {
     statement: input.statement,
     total: picked.length,

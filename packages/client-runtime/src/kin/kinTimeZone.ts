@@ -1,6 +1,7 @@
 import {
   canonicalTimeZone,
   KinChatError,
+  kinWhenFormat,
   type EnvironmentId,
   type KinOrgId,
 } from "@t3tools/contracts";
@@ -15,6 +16,23 @@ import { createKinRpcCommand } from "./kinAccess.ts";
 import { kinNowMs } from "./kinNow.ts";
 
 export const KIN_TIME_ZONE_PLACEHOLDER = "City or region";
+export const KIN_TIME_ZONE_NO_MATCH = "No time zone matches that.";
+
+const WALL_CLOCK = /^(\d{2}):(\d{2})$/;
+
+/** A set time such as "22:00" on the reader's clock, as chats write times: "10:00 PM" or "22:00". */
+export function kinClockText(hhmm: string, locale?: string): string {
+  const match = WALL_CLOCK.exec(hhmm);
+  if (match === null) return hhmm;
+  // Read in UTC, so no zone's daylight-saving gap moves the hour.
+  return kinWhenFormat("time", { zone: "UTC", locale }).format(
+    Date.UTC(2000, 0, 1, Number(match[1]), Number(match[2])),
+  );
+}
+
+/** "10:00 PM – 7:00 AM": a span of set times on the reader's clock. */
+export const kinClockSpan = (from: string, to: string, locale?: string) =>
+  `${kinClockText(from, locale)} – ${kinClockText(to, locale)}`;
 
 /** Whether two zone names are one zone: `Asia/Calcutta` is `Asia/Kolkata`. */
 export const kinSameTimeZone = (a: string, b: string) => {
@@ -44,6 +62,15 @@ const CURRENT_NAMES: Readonly<Record<string, string>> = {
 
 /** A zone as profiles name it: "Asia/Kolkata", never the old "Asia/Calcutta". */
 export const kinZoneName = (zone: string) => CURRENT_NAMES[zone] ?? zone;
+
+const OLD_NAMES: Readonly<Record<string, string>> = {
+  UTC: "GMT",
+  ...Object.fromEntries(Object.entries(CURRENT_NAMES).map(([old, current]) => [current, old])),
+};
+
+/** What finds a zone when typed, lowercased with "_" and "/" as spaces: "calcutta" finds Kolkata. */
+export const kinZoneSearchText = (zone: string) =>
+  `${zone} ${OLD_NAMES[zone] ?? ""}`.toLowerCase().replace(/[_/]+/g, " ");
 
 const OFFSET_ONLY = /^(GMT|UTC)([+\-\u2212]|$)/;
 // POSIX signs: `Etc/GMT-13` is thirteen hours ahead of UTC.

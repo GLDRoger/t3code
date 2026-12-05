@@ -5,14 +5,19 @@ import {
   type StaticScreenProps,
 } from "@react-navigation/native";
 import {
-  KIN_JOIN_NO_LINK,
+  KIN_JOIN_NEW_LINK,
+  kinJoinReadProblem,
+  kinJoinNeedsNewLink,
   kinJoinTarget,
   type KinJoinStanding,
   type KinJoinTarget,
 } from "@t3tools/client-runtime/kin/kinJoin";
+import { inspectKinJoinLink } from "@t3tools/shared/kinJoinLink";
+import type { EnvironmentId } from "@t3tools/contracts";
 import { kinJoinSwitchCopy } from "@t3tools/client-runtime/kin/kinDevice";
 import { useCameraPermissions } from "expo-camera";
 import * as Haptics from "expo-haptics";
+import { useMessages } from "gt-react-native";
 import { useEffect, useRef, useState, type ComponentRef } from "react";
 import { Linking, TextInput, View } from "react-native";
 
@@ -31,12 +36,14 @@ import { readKinIsHome } from "./state/kinHome";
 import { joinKin, readKinJoinStanding } from "./state/kinJoin";
 import { KinWorkFieldBox } from "./components/KinWorkPieces";
 import { readKinSignedInAs } from "./state/useKinReconnect";
+import { useKinHostChooser } from "./state/useKinHost";
 
 export type KinJoinParams = { readonly link?: string };
 
 /** Where a teammate turns the link they were sent into their chats: pasted, scanned or opened. */
 export function KinJoinScreen({ route }: StaticScreenProps<KinJoinParams | undefined>) {
-  const link = route.params?.link?.trim() ?? "";
+  const value = route.params?.link;
+  const link = typeof value === "string" ? value.trim() : "";
   // A second link opened over the form replaces what it held.
   return <KinJoinForm key={link} openedLink={link} />;
 }
@@ -46,9 +53,14 @@ type Standing = Exclude<KinJoinStanding, { readonly _tag: "new" }>;
 function KinJoinForm(props: { readonly openedLink: string }) {
   const linkField = useRef<ComponentRef<typeof TextInput>>(null);
   const navigation = useNavigation();
+  const m = useMessages();
   const [text, setText] = useState(props.openedLink);
   const [joining, setJoining] = useState(false);
-  const [problem, setProblem] = useState<string | null>(null);
+  const [problem, setProblem] = useState<string | null>(() => {
+    if (props.openedLink === "") return null;
+    const read = inspectKinJoinLink(props.openedLink);
+    return read._tag === "Link" ? null : kinJoinReadProblem(read._tag);
+  });
   // An opened link is checked at once, so a second tap on it says "already in" without a press.
   const [standing, setStanding] = useState<Standing | null>(() => {
     const opened = kinJoinTarget(props.openedLink);
@@ -60,7 +72,9 @@ function KinJoinForm(props: { readonly openedLink: string }) {
   const [scanning, setScanning] = useState(false);
   const target = kinJoinTarget(text);
 
-  const openChats = () => {
+  const chooseHost = useKinHostChooser();
+  const openChats = (environmentId: EnvironmentId) => {
+    chooseHost(environmentId);
     if (!readKinIsHome()) {
       navigation.dispatch(StackActions.replace("KinChats"));
       // A first join already restarted Home as the Kin list, and this sheet went with it.
@@ -78,7 +92,7 @@ function KinJoinForm(props: { readonly openedLink: string }) {
     void Haptics.notificationAsync(
       result.ok ? Haptics.NotificationFeedbackType.Success : Haptics.NotificationFeedbackType.Error,
     );
-    if (result.ok) openChats();
+    if (result.ok) openChats(result.environmentId);
     else setProblem(result.problem);
   };
 
@@ -91,9 +105,11 @@ function KinJoinForm(props: { readonly openedLink: string }) {
     ]);
   };
 
-  const join = (joinTarget: KinJoinTarget | null) => {
+  const join = (value: string) => {
     if (joining) return;
-    if (joinTarget === null) return setProblem(KIN_JOIN_NO_LINK);
+    const read = inspectKinJoinLink(value);
+    if (read._tag !== "Link") return setProblem(kinJoinReadProblem(read._tag));
+    const joinTarget = { link: read.url, address: new URL(read.url).host };
     const found = readKinJoinStanding(joinTarget);
     if (found._tag === "new") void redeem(joinTarget);
     else setStanding(found);
@@ -128,7 +144,7 @@ function KinJoinForm(props: { readonly openedLink: string }) {
     // One read per scan; a code that isn't a join link leaves the camera off and says so.
     setScanning(false);
     setText(data);
-    join(kinJoinTarget(data));
+    join(data);
   };
 
   return (
@@ -140,7 +156,7 @@ function KinJoinForm(props: { readonly openedLink: string }) {
           standing === null
             ? {
                 label: "Join",
-                onPress: () => join(target),
+                onPress: () => join(text),
                 loading: joining,
                 disabled: joining || text.trim() === "",
               }
@@ -166,11 +182,15 @@ function KinJoinForm(props: { readonly openedLink: string }) {
               detail={
                 standing._tag === "member"
                   ? kinJoinSwitchCopy(readKinSignedInAs(standing.environmentId)).already
-                  : "It's already connected to this Kin, so it doesn't need a join link."
+                  : "It's already connected to this Avalon Flow, so it doesn't need a join link."
               }
               action={
                 <View className="items-center gap-3">
-                  <Button tone="primary" label="Open chats" onPress={openChats} />
+                  <Button
+                    tone="primary"
+                    label="Open chats"
+                    onPress={() => openChats(standing.environmentId)}
+                  />
                   {standing._tag === "member" && target !== null ? (
                     <Button
                       tone="text"
@@ -188,7 +208,22 @@ function KinJoinForm(props: { readonly openedLink: string }) {
                   ? "Joining your team…"
                   : "Paste the join link your team sent you, or scan it. It works once."}
               </Text>
-              {problem === null ? null : <ErrorBanner message={problem} />}
+              {problem === null ? null : <ErrorBanner message={m(problem)} />}
+              {/* A used or expired link dead-ended; a new one goes in the same field. */}
+              {kinJoinNeedsNewLink(problem) && !joining ? (
+                <View className="flex-row px-2">
+                  <Button
+                    tone="outline"
+                    size="compact"
+                    label={KIN_JOIN_NEW_LINK}
+                    onPress={() => {
+                      setText("");
+                      setProblem(null);
+                      linkField.current?.focus();
+                    }}
+                  />
+                </View>
+              ) : null}
               <View className="gap-2">
                 <ListSection>
                   <KinWorkFieldBox label={"Join link"} input={linkField}>
@@ -206,7 +241,7 @@ function KinJoinForm(props: { readonly openedLink: string }) {
                         setText(value);
                         setProblem(null);
                       }}
-                      onSubmitEditing={() => join(target)}
+                      onSubmitEditing={() => join(text)}
                       textAlignVertical="center"
                       placeholder="Paste your join link"
                       placeholderTextColorClassName="accent-placeholder"
@@ -216,7 +251,7 @@ function KinJoinForm(props: { readonly openedLink: string }) {
                 </ListSection>
                 {target === null ? null : (
                   <Text textRole="footnote" className="px-4 text-foreground-muted">
-                    {`This joins the Kin at ${target.address}.`}
+                    {`This joins Avalon Flow at ${target.address}.`}
                   </Text>
                 )}
               </View>

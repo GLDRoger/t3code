@@ -5,27 +5,29 @@ import {
   type KinChatId,
   type KinOrgId,
 } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { NUDGE_PREFIX } from "../reply/promises.ts";
 import { personMiss, personNamed } from "../people/personNamed.ts";
 import {
+  hoursStartAfter,
   isQuiet,
   KIN_DEFAULT_QUIET_HOURS,
+  quietEndAfter,
   storedWorkHours,
   workingAt,
 } from "../triggers/quietHours.ts";
 import { dayIn } from "../work/money.ts";
 import { ownerZone } from "../work/recordRows.ts";
 import * as KinPulse from "./KinPulse.ts";
+import { nudgeDeclined } from "./declines.ts";
 import { DAY_MS } from "./thresholds.ts";
+import { iso } from "../dayText.ts";
 
 /** An unanswered nudge holds off the next for this long; after it, Kin may try once more. */
 const NUDGE_BACK_OFF_MS = 7 * DAY_MS;
 const refuse = (message: string) => new KinChatError({ reason: "not_allowed", message });
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 /**
  * Whether a person is inside their working hours at `at`, in their own time zone (else the
@@ -42,18 +44,6 @@ export const inHoursAt = (
   return hours !== undefined
     ? workingAt(hours, zone, at)
     : !isQuiet(at, zone, KIN_DEFAULT_QUIET_HOURS);
-};
-
-const STEP_MS = 5 * 60 * 1000;
-/** The first moment after `at` inside this person's hours, within the next 8 days. */
-const nextInHours = (
-  person: { readonly timeZone: string | null; readonly workHours: string | null },
-  ownerZoneId: string,
-  at: number,
-) => {
-  for (let t = Math.ceil(at / STEP_MS) * STEP_MS; t < at + 8 * DAY_MS; t += STEP_MS)
-    if (inHoursAt(person, ownerZoneId, t)) return t;
-  return undefined;
 };
 
 /** Each teammate (not the owner), and whether they are inside their hours now. */
@@ -122,7 +112,7 @@ export const nudge = Effect.fn("KinPulse.nudge")(function* (input: {
     ORDER BY p.person_id`;
   if (person === undefined) return yield* refuse("That person just left the company.");
   if (person.isOwner === 1)
-    return yield* refuse("That's the owner: tell him in your own chat instead of nudging.");
+    return yield* refuse("That's the owner: tell them in your own chat instead of nudging.");
   const personId = KinPersonId.make(person.personId);
   const theirs = yield* KinPulse.read({
     orgId,
@@ -130,14 +120,35 @@ export const nudge = Effect.fn("KinPulse.nudge")(function* (input: {
     viewer: { _tag: "people", people: [personId] },
     limit: 200,
   });
-  if (!theirs.facts.some((fact) => fact.key === input.factKey))
-    return yield* refuse(
+  const fact = theirs.facts.find((one) => one.key === input.factKey);
+  const unavailable = () =>
+    refuse(
       `${person.name} can't see that fact, or it no longer needs attention. Nudge only about their own open Work; tell the owner about anything else.`,
     );
+  if (fact === undefined) return yield* unavailable();
+  const recordId = fact.subject.recordId;
+  const declined = () =>
+    refuse(
+      `${person.name} turned down a nudge about this. Don't nudge ${person.name} about it again until it changes or ${person.name} brings it up.`,
+    );
+  if (recordId !== undefined && (yield* nudgeDeclined(orgId, recordId, personId, at)))
+    return yield* declined();
   const zone = person.timeZone ?? (yield* ownerZone(orgId));
-  // Outside their hours it is held until they start, and counts for that day.
-  const starts = inHoursAt(person, zone, at) ? undefined : nextInHours(person, zone, at);
-  if (!inHoursAt(person, zone, at) && starts === undefined)
+  const inside = inHoursAt(person, zone, at);
+  let starts: number | undefined;
+  if (!inside) {
+    const hours = storedWorkHours(person.workHours);
+    if (hours === undefined) starts = quietEndAfter(KIN_DEFAULT_QUIET_HOURS, zone, at);
+    else if (hours.start !== hours.end) {
+      starts = hoursStartAfter(hours, zone, at);
+      // A spring-forward can shift a nonexistent start past the end of that shift.
+      if (starts !== undefined && !workingAt(hours, zone, starts)) {
+        const next = hoursStartAfter(hours, zone, starts);
+        starts = next !== undefined && workingAt(hours, zone, next) ? next : undefined;
+      }
+    }
+  }
+  if (!inside && starts === undefined)
     return yield* refuse(
       `${person.name} is outside their working hours. Leave it for the next check-in in their hours.`,
     );
@@ -160,10 +171,16 @@ export const nudge = Effect.fn("KinPulse.nudge")(function* (input: {
       );
   }
   const chatId = yield* input.chatFor(personId);
-  const claimed = yield* sql`INSERT INTO kin_pulse_nudges (org_id, person_id, day, agent_id,
-      chat_id, fact_key, sent_at)
-    VALUES (${orgId}, ${personId}, ${day}, ${input.agentId}, ${chatId}, ${input.factKey}, ${at})
-    ON CONFLICT (org_id, person_id, day) DO NOTHING RETURNING day`;
+  const claimed = yield* sql.withTransaction(
+    Effect.gen(function* () {
+      if (recordId !== undefined && (yield* nudgeDeclined(orgId, recordId, personId, at)))
+        return yield* declined();
+      return yield* sql`INSERT INTO kin_pulse_nudges (org_id, person_id, day, agent_id,
+        chat_id, fact_key, sent_at)
+      VALUES (${orgId}, ${personId}, ${day}, ${input.agentId}, ${chatId}, ${input.factKey}, ${at})
+      ON CONFLICT (org_id, person_id, day) DO NOTHING RETURNING day`;
+    }),
+  );
   if (claimed.length === 0)
     return yield* refuse(`${person.name} was already nudged today. One nudge a day: leave it.`);
   const held = yield* input

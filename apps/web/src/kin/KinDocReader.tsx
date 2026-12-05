@@ -52,10 +52,13 @@ import {
   type SelectionActionPoint,
 } from "../lib/selectionActions";
 import { downloadPlanAsTextFile } from "../proposedPlan";
+import type { KinSinceLookedView } from "@t3tools/client-runtime/kin/kinSinceLooked";
 import { KinEmbedView } from "./KinEmbedView";
+import { KinSinceLookedLine } from "./KinSinceLookedLine";
 import { useKinDocLabel } from "./KinConfirm";
 import { KinDocFileCard } from "./KinInvoice";
 import { useNowMinuteMs } from "./useKinClock";
+import { useKinShell } from "./useKinShell";
 import type { KinWorkDirectory, KinWorkTarget } from "./useKinWork";
 
 const HEADINGS = "h1,h2,h3,h4,h5,h6";
@@ -132,8 +135,8 @@ export type KinDocPoint = (ref: KinMessageRef, intent: KinDocAsk) => void;
 const FILE_IMAGE = "#kin-file:";
 // The sanitizer drops a source with a scheme it doesn't know; a fragment reaches the renderer,
 // which loads nothing else from one.
-const fileImageSource = (id: string) => `${FILE_IMAGE}${id}`;
-const fileImageAttachment = (src: string) =>
+export const fileImageSource = (id: string) => `${FILE_IMAGE}${id}`;
+export const fileImageAttachment = (src: string) =>
   src.startsWith(FILE_IMAGE) ? kinDocFileId(src.slice(1)) : null;
 
 /**
@@ -205,6 +208,8 @@ export function KinDocReader(
     /** Opens a section to change by hand; null where this reader may not. */
     readonly onEdit: ((section: string) => void) | null;
     readonly onSeeChanges: (to: number) => void;
+    readonly sinceLooked?: KinSinceLookedView | null;
+    readonly onOpenSinceLooked?: () => void;
     readonly onOpenLatest: () => void;
     readonly onHistory: () => void;
     /** Null where the doc is a file already, or this browser may not make one. */
@@ -249,7 +254,8 @@ export function KinDocReader(
   );
   const old = doc.version.version !== doc.latest.version;
   const previous = kinDocPrevious(doc.version);
-  const privacy = kinDocPrivacy(doc);
+  const shell = useKinShell(props.environmentId);
+  const privacy = doc.readers === undefined ? kinDocPrivacy(doc, shell) : null;
   const label = useKinDocLabel(props, doc);
   // The body opens with the doc's own name as its heading: say it once.
   const first = doc.outline.find((section) => section.id !== "top");
@@ -452,6 +458,12 @@ export function KinDocReader(
                 </>
               )}
             </p>
+            {old ? null : (
+              <KinSinceLookedLine
+                view={props.sinceLooked ?? null}
+                onOpen={() => props.onOpenSinceLooked?.()}
+              />
+            )}
             {label.dialog}
             {label.problem === null ? null : (
               <Alert variant="error">

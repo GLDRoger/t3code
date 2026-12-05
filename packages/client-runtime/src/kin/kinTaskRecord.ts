@@ -13,11 +13,13 @@ import {
   type KinRecord,
   type KinRecordDetail,
   type KinRecordWaiting,
+  type KinWorkCommentsResult,
   type KinWorkPrincipal,
 } from "@t3tools/contracts";
 
 import { KIN_RETIRED_LABEL } from "./kinAgentRetire.ts";
 import { kinAwayDay } from "./kinAway.ts";
+import { kinFold } from "./kinFold.ts";
 import { kinSafeWebUrl } from "./kinLinks.ts";
 import { formatKinTime, type KinAvatarView } from "./kinScreenState.ts";
 import {
@@ -28,7 +30,6 @@ import {
   kinWorkChangeText,
   kinWorkDueDayText,
   kinWorkDueDays,
-  kinWorkDueText,
   kinWorkGiven,
   kinWorkName,
   kinWorkPrincipalKey,
@@ -37,7 +38,7 @@ import {
   type KinWorkItemView,
   type KinWorkNames,
 } from "./kinWork.ts";
-import { kinWorkStatusOffer } from "./kinWorkChanges.ts";
+import { KIN_WORK_COPY, kinWorkStatusOffer } from "./kinWorkChanges.ts";
 
 export const KIN_TASK_RECORD = {
   editBrief: "Edit the brief",
@@ -51,7 +52,6 @@ export const KIN_TASK_RECORD = {
   linked: "Linked",
   edit: "Edit",
   more: "More",
-  nothingNeeded: "Nothing needed from you yet.",
   noActivity: "Nothing has happened here yet.",
   addNote: "Add a note…",
   removed: "removed this note",
@@ -66,7 +66,220 @@ export const KIN_TASK_RECORD = {
   fromProject: "From the project",
   toldWhenBack: (name: string, day: string) =>
     `${name} is away until ${day}, so they'll be told when they're back.`,
+  /** The one row the less-used settings fold behind, and what it holds. */
+  moreHint: "With, project, client and more",
+  drop: "Drop this task",
+  dropNote: "Takes it off every list. You can reopen it.",
+  earlierNotes: (count: number) => `Earlier notes · ${count.toLocaleString()}`,
+  hideEarlier: "Hide earlier notes",
+  moreSteps: (count: number) => `Show ${count} more ${count === 1 ? "step" : "steps"}`,
+  fewerSteps: "Show fewer",
+  stepsDone: (count: number) => `${count} done`,
+  dueOn: (due: string) => `Due ${due}`,
 } as const;
+
+/** Open steps shown before "Show N more steps": the phone fits fewer above the fold. */
+export const KIN_TASK_STEPS_SHOWN = { phone: 5, web: 8 } as const;
+
+/**
+ * Which of a task's steps its page draws. A short checklist reads whole, in order; a longer one
+ * shows its open steps first, `cap` of them until "Show N more" (which closes again from "Show
+ * fewer", `kinFold`), and folds the done ones into one row that opens in place.
+ */
+export function kinTaskStepsFold<S extends { readonly done: boolean }>(
+  items: ReadonlyArray<S>,
+  input: { readonly cap: number; readonly allOpen: boolean; readonly doneOpen: boolean },
+): {
+  readonly open: ReadonlyArray<S>;
+  /** "Show 4 more steps", "Show fewer" once open, or null when the open steps fit. */
+  readonly more: string | null;
+  /** The finished steps' row ("28 done"), whether it is open, and what it shows; null unfolded. */
+  readonly done: {
+    readonly label: string;
+    readonly open: boolean;
+    readonly items: ReadonlyArray<S>;
+  } | null;
+} {
+  if (items.length <= input.cap) return { open: items, more: null, done: null };
+  const open = items.filter((step) => !step.done);
+  const done = items.filter((step) => step.done);
+  const shown = kinFold(open, input.cap, input.allOpen, {
+    more: KIN_TASK_RECORD.moreSteps,
+    fewer: KIN_TASK_RECORD.fewerSteps,
+  });
+  return {
+    open: shown.rows,
+    more: shown.toggle,
+    done:
+      done.length === 0
+        ? null
+        : {
+            label: KIN_TASK_RECORD.stepsDone(done.length),
+            open: input.doneOpen,
+            items: input.doneOpen ? done : [],
+          },
+  };
+}
+
+/** Activity lines shown before "Earlier notes". */
+const KIN_TASK_NOTES_SHOWN = 3;
+
+/**
+ * A task's Activity as its page draws it: the newest three lines, then all it holds once opened.
+ * `older` is what the host holds beyond them (`olderCommentCount` + `olderChanges`), so the count
+ * never leaves anything out; `loads` says the control must read a page before it shows more.
+ */
+export function kinTaskActivityFold<L>(
+  lines: ReadonlyArray<L>,
+  input: {
+    readonly open: boolean;
+    /** What the host holds beyond these; null where an older host says only that there are more. */
+    readonly older: number | null;
+  },
+): {
+  readonly lines: ReadonlyArray<L>;
+  readonly earlier: { readonly label: string; readonly loads: boolean } | null;
+  readonly hide: string | null;
+} {
+  const folded = !input.open && lines.length > KIN_TASK_NOTES_SHOWN;
+  const hidden = folded ? lines.length - KIN_TASK_NOTES_SHOWN : 0;
+  const older = input.older;
+  const count = older === null ? null : hidden + older;
+  return {
+    lines: folded ? lines.slice(-KIN_TASK_NOTES_SHOWN) : lines,
+    earlier:
+      count === 0
+        ? null
+        : {
+            label: count === null ? KIN_TASK_RECORD.older : KIN_TASK_RECORD.earlierNotes(count),
+            // Opening shows what is held; only with nothing held unseen does it read a page.
+            loads: hidden === 0,
+          },
+    hide: input.open && lines.length > KIN_TASK_NOTES_SHOWN ? KIN_TASK_RECORD.hideEarlier : null,
+  };
+}
+
+/**
+ * How many changes and notes the host holds beyond what this page has read: the sheet's counts
+ * until an Earlier page answers with its own. Null where an older host sends only a flag.
+ */
+export function kinTaskOlder(
+  item: Pick<KinRecordDetail, "olderChanges" | "olderCommentCount" | "olderComments">,
+  earlier: { readonly changes: number; readonly comments: number } | null,
+): number | null {
+  if (earlier !== null) return earlier.changes + earlier.comments;
+  if (item.olderComments === true && item.olderCommentCount === undefined) return null;
+  return (item.olderChanges ?? 0) + (item.olderCommentCount ?? 0);
+}
+
+/** Pages of a task's notes and changes read before its sheet's, and what the host still holds. */
+export interface KinTaskEarlier {
+  readonly comments: ReadonlyArray<KinRecordComment>;
+  readonly more: boolean;
+  /** Changes before the sheet's, newest first. */
+  readonly changes: ReadonlyArray<KinRecordChange>;
+  readonly olderChanges: number;
+  readonly olderComments: number | null;
+}
+
+/** Earlier pages, then the sheet's notes: a page never repeats one the sheet holds. */
+export function kinTaskNotesJoined(
+  sheet: ReadonlyArray<KinRecordComment>,
+  sheetOlder: boolean,
+  earlier: Pick<KinTaskEarlier, "comments" | "more"> | null,
+) {
+  const first = sheet[0]?.seq;
+  return {
+    comments: [
+      ...(earlier?.comments ?? []).filter((one) => first === undefined || one.seq < first),
+      ...sheet,
+    ],
+    more: earlier === null ? sheetOlder : earlier.more,
+  };
+}
+
+/**
+ * A task's sheet with the pages read before it: its notes and changes, the count for "Earlier
+ * notes", the read for one page back of both, and the pages held once it answers. `shown` is every
+ * note drawn now, so a newer sheet never drops one between the pages and itself.
+ */
+export function kinTaskEarlier(
+  item: Pick<
+    KinRecordDetail,
+    "comments" | "changes" | "olderComments" | "olderCommentCount" | "olderChanges"
+  >,
+  earlier: KinTaskEarlier | null,
+) {
+  const notes = kinTaskNotesJoined(item.comments ?? [], item.olderComments === true, earlier);
+  const changes = [...item.changes, ...(earlier?.changes ?? [])];
+  const last = changes.at(-1);
+  return {
+    ...notes,
+    changes,
+    older:
+      earlier !== null && earlier.olderComments === null && earlier.more
+        ? null
+        : kinTaskOlder(
+            item,
+            earlier && { changes: earlier.olderChanges, comments: earlier.olderComments ?? 0 },
+          ),
+    read: (shown: ReadonlyArray<KinRecordComment>) => ({
+      beforeSeq: notes.more ? (shown[0]?.seq ?? 0) : 0,
+      ...(last === undefined ? {} : { changesBeforeSeq: last.seq }),
+    }),
+    next: (
+      shown: ReadonlyArray<KinRecordComment>,
+      page: KinWorkCommentsResult,
+    ): KinTaskEarlier => ({
+      comments: [...page.comments, ...shown],
+      more: notes.more && page.older,
+      changes: [...(earlier?.changes ?? []), ...(page.changes ?? [])],
+      olderChanges: page.olderChanges ?? 0,
+      olderComments: notes.more ? (page.olderCount ?? null) : 0,
+    }),
+  };
+}
+
+/**
+ * The quiet line under a task's title: its project, its client and who else is on it, each only
+ * when set. Null with none of them.
+ */
+export function kinTaskSetLine(input: {
+  readonly view: Pick<KinWorkItemView, "project" | "party">;
+  readonly with: ReadonlyArray<Pick<KinTaskWithPerson, "name">>;
+}): string | null {
+  const { view } = input;
+  const people = input.with.map((one) => one.name);
+  const withLine =
+    people.length === 0
+      ? null
+      : people.length <= 2
+        ? `with ${people.join(" and ")}`
+        : `with ${people[0]} and ${people.length - 1} more`;
+  const parts = [view.project?.title ?? null, view.party?.title ?? null, withLine].filter(
+    (part) => part !== null,
+  );
+  return parts.length === 0 ? null : parts.join(" · ");
+}
+
+/**
+ * The card's due button: "Due today, 5:00 PM", red when late. Null where there is no date and
+ * nobody here may set one.
+ */
+export function kinTaskDue(input: {
+  readonly view: Pick<KinWorkItemView, "due" | "late" | "closed">;
+  /** This viewer may change the date here. */
+  readonly edit: boolean;
+}): { readonly label: string; readonly late: boolean; readonly opens: boolean } | null {
+  const { view } = input;
+  const opens = input.edit && !view.closed;
+  if (view.due === null && !opens) return null;
+  return {
+    label: view.due === null ? KIN_WORK_COPY.noDate : KIN_TASK_RECORD.dueOn(view.due),
+    late: view.late && !view.closed,
+    opens,
+  };
+}
 
 /** A task's note box and its notes, on web and phone. */
 export const KIN_TASK_NOTE_COPY = {
@@ -108,7 +321,7 @@ export const kinTaskLinkProblem = (url: string): string | null =>
 /** A project's one note, shown at the top of each of its tasks. */
 export const KIN_PROJECT_NOTE = {
   title: "Note for every task",
-  hint: "Every task in this project shows it at the top of its Activity.",
+  hint: "Shown at the top of every task in this project.",
   placeholder: "Write a note for every task…",
   empty: "No note yet.",
   edit: "Edit",
@@ -391,7 +604,6 @@ function stepFor(input: NextStepInput): Omit<KinNextStepView, "waiting"> {
   const giveAct =
     input.give && view.can.give ? [{ id: "give" as const, label: view.assignLabel ?? "" }] : [];
   const holder = kinRecordWho(item.owner, names);
-  const due = kinWorkDueText(item, names, now);
   const toldLater =
     item.toldWhenBack === undefined
       ? null
@@ -399,7 +611,8 @@ function stepFor(input: NextStepInput): Omit<KinNextStepView, "waiting"> {
   // A task waiting on this viewer never tells them nothing is needed: it says what it waits on.
   const waitsOnMe =
     item.state === "waiting" && item.waitingOn !== null && isMe(item.waitingOn, names);
-  const nothingNeeded = waitsOnMe ? `${view.status}.` : KIN_TASK_RECORD.nothingNeeded;
+  // Nothing asked of this viewer goes unsaid: who has it already says whose move it is.
+  const nothingNeeded = waitsOnMe ? `${view.status}.` : null;
   // Theirs to do, with why it is when the record says and the card doesn't quote it already.
   const yoursToDo = (quoted: string | null) =>
     view.reason === null || quoted === view.reason
@@ -462,7 +675,8 @@ function stepFor(input: NextStepInput): Omit<KinNextStepView, "waiting"> {
       kind: "yours",
       who: { name: "You", avatar: holder.avatar },
       line: "have this",
-      when: due === null ? null : `due ${due}`,
+      // The card's own due control says when (`kinTaskDue`).
+      when: null,
       // What to do: the brief, and why it came only while there is none.
       words: view.notes ?? view.reason,
       note: waitsOnMe ? yoursToDo(view.notes ?? view.reason) : null,
@@ -473,7 +687,7 @@ function stepFor(input: NextStepInput): Omit<KinNextStepView, "waiting"> {
     return {
       kind: "late",
       who: holder,
-      line: due === null ? "has this." : `has this. It was due ${due}.`,
+      line: "has this",
       when: null,
       words: null,
       note: toldLater ?? (giveAct.length === 0 || waitsOnMe ? nothingNeeded : null),
@@ -513,9 +727,9 @@ function stepFor(input: NextStepInput): Omit<KinNextStepView, "waiting"> {
     kind: "held",
     who: holder,
     line: waiting ? view.status.replace(/^Waiting/, "is waiting") : "has this",
-    when: due === null ? null : `due ${due}`,
+    when: null,
     words: null,
-    note: toldLater ?? (waitsOnMe ? yoursToDo(null) : KIN_TASK_RECORD.nothingNeeded),
+    note: toldLater ?? (waitsOnMe ? yoursToDo(null) : null),
     acts: [],
   };
 }
@@ -557,6 +771,13 @@ export interface KinActivityLine {
   } | null;
 }
 
+export const kinActivityTail = (line: KinActivityLine) => {
+  const said = [line.text, line.via === null ? "" : `via ${line.via}`]
+    .filter((part) => part !== "")
+    .join(", ");
+  return said === "" ? `· ${line.when}` : `${said} · ${line.when}`;
+};
+
 const SHOWN_CHANGES = ["due", "title", "notes"] as const;
 
 function changeIcon(change: KinRecordChange): KinActivityIcon {
@@ -576,11 +797,14 @@ function beforeAfter(change: KinRecordChange, names: KinWorkNames, now: Date) {
   for (const name of SHOWN_CHANGES) {
     const field = change.fields.find((held) => held.field === name);
     if (field === undefined) continue;
-    if (name === "due")
+    if (name === "due") {
+      const allDay = change.fields.find((held) => held.field === "dueAllDay");
       return {
-        before: kinWorkDueDayText(field.from, now, names.zone) ?? "No date",
-        after: kinWorkDueDayText(field.to, now, names.zone) ?? "No date",
+        before:
+          kinWorkDueDayText(field.from, allDay && { to: allDay.from }, now, names) ?? "No date",
+        after: kinWorkDueDayText(field.to, allDay, now, names) ?? "No date",
       };
+    }
     const before = field.from?.trim() || null;
     const after = field.to?.trim() || null;
     if (before !== null || after !== null) return { before, after };
@@ -889,7 +1113,7 @@ export function kinTaskOrigin(
       : move.kind === "handedBack"
         ? `handed back by ${kinWorkName(move.by, names, "you")} · ${when(move.at)}`
         : move.kind === "handedBackChange"
-          ? `handed back by ${move.by._tag === "system" ? "Kin" : kinWorkName(move.by, names, "you")} · ${when(move.at)}`
+          ? `handed back by ${move.by._tag === "system" ? "Avalon Flow" : kinWorkName(move.by, names, "you")} · ${when(move.at)}`
           : [
               (asker !== null && samePrincipal(asker, move.giver)
                 ? `given to ${holder}`

@@ -1,11 +1,14 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
+  KIN_CREDIT_NOTES_LIST,
+  KIN_INVOICE_PAGE,
   KIN_INVOICES,
   kinBase64Bytes,
   kinConfirmTotal,
   kinDocFileLine,
   kinInvoiceActions,
   kinInvoiceMissingClient,
+  kinInvoicePaymentsFold,
   kinTemplatesFor,
   type KinInvoiceView,
 } from "@t3tools/client-runtime/kin/kinInvoices";
@@ -20,6 +23,11 @@ import {
   type KinLineDraft,
   type KinQuoteRowView,
 } from "@t3tools/client-runtime/kin/kinMoneyAnswers";
+import {
+  kinInvoiceTax,
+  kinKeepsLineTax,
+  kinLineTax,
+} from "@t3tools/client-runtime/kin/kinMoneyForms";
 import { KIN_TEMPLATES, kinDefaultTemplate } from "@t3tools/client-runtime/kin/kinTemplates";
 import { KIN_WORK_COPY } from "@t3tools/client-runtime/kin/kinWorkChanges";
 import type {
@@ -37,13 +45,13 @@ import {
   CheckIcon,
   ChevronLeftIcon,
   DownloadIcon,
-  ExternalLinkIcon,
+  EllipsisIcon,
   FileTextIcon,
   ReceiptIcon,
   RotateCcwIcon,
   StampIcon,
 } from "lucide-react";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 
 import { useAtomCommand } from "../state/use-atom-command";
 import { kinHostConnected } from "./useKinHost";
@@ -62,6 +70,7 @@ import {
 import { Button } from "../components/ui/button";
 import { SheetDescription, SheetHeader, SheetTitle } from "../components/ui/sheet";
 import { Label } from "../components/ui/label";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../components/ui/menu";
 import {
   Select,
   SelectItem,
@@ -71,13 +80,19 @@ import {
 } from "../components/ui/select";
 import { Spinner } from "../components/ui/spinner";
 import { cn, randomUUID } from "../lib/utils";
+import { KinConfirm } from "./KinConfirm";
 import { KinWorkSection as Section } from "./KinWorkParts";
 import { kinClient } from "./kinClient";
 import { KinLinesEditor } from "./KinMoneyAnswers";
-import { useKinMoneyActions, useKinRecipes, type KinPreviewFile } from "./useKinMoney";
+import {
+  useKinCompanyProfile,
+  useKinMoneyActions,
+  useKinRecipes,
+  type KinPreviewFile,
+} from "./useKinMoney";
 import { useKinEntryLines, useKinInvoiceFromQuote } from "./useKinMoneyAnswers";
-import type { KinWorkTarget } from "./useKinWork";
-import { useKinShell } from "./useKinShell";
+import { useKinClientAccountsForTax, type KinWorkTarget } from "./useKinWork";
+import { useKinSectionNamed, useKinShell } from "./useKinShell";
 
 type MoneyActions = ReturnType<typeof useKinMoneyActions>;
 
@@ -116,6 +131,10 @@ export function KinInvoiceActions(
     readonly busy: boolean;
     /** Opens Make invoice as the sheet's next step. */
     readonly onMake: () => void;
+    /** Opens the small form to draft a credit note on an issued open invoice. */
+    readonly onCreditNote?: () => void;
+    /** The entry's status choices, as items of this More menu; null where this reader has none. */
+    readonly status?: ReactNode;
   },
 ) {
   const { environmentId, orgId, invoice, actions } = props;
@@ -123,6 +142,7 @@ export function KinInvoiceActions(
     render: useAtomValue(kinClient.docRender.permissionAtom(environmentId)),
     issue: useAtomValue(kinClient.workIssue.permissionAtom(environmentId)),
     receipt: useAtomValue(kinClient.makeReceipt.permissionAtom(environmentId)),
+    creditNote: useAtomValue(kinClient.draftCreditNote.permissionAtom(environmentId)),
   };
   const can = kinInvoiceActions(invoice, props.def, allowed);
   const [asking, setAsking] = useState<"issue" | "void" | null>(null);
@@ -138,34 +158,18 @@ export function KinInvoiceActions(
     setNext(read.ok ? read.value : null);
   };
   const busy = props.busy || actions.busy;
-  if (!can.make && !can.issue && !can.void && !can.unvoid) return null;
+  const offersCreditNote = can.creditNote && props.onCreditNote !== undefined;
+  const status = props.status ?? null;
+  // Issue is this page's one filled button on a draft; Record payment, beside it, is the entry's.
+  const inMenu = can.make || offersCreditNote || can.void || status !== null;
+  if (!can.issue && !can.unvoid && !inMenu) return null;
   return (
     <>
       <div className="flex flex-wrap items-center gap-2">
-        {can.make ? (
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={busy}
-            onClick={() => {
-              actions.dismiss();
-              props.onMake();
-            }}
-          >
-            <FileTextIcon />
-            {KIN_INVOICES.makePdf}
-          </Button>
-        ) : null}
         {can.issue ? (
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => void askIssue()}>
+          <Button size="sm" disabled={busy} onClick={() => void askIssue()}>
             <StampIcon />
-            {KIN_INVOICES.issue}
-          </Button>
-        ) : null}
-        {can.void ? (
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => setAsking("void")}>
-            <BanIcon />
-            {KIN_INVOICES.voidAction}
+            {KIN_INVOICE_PAGE.issue}
           </Button>
         ) : null}
         {can.unvoid ? (
@@ -179,6 +183,48 @@ export function KinInvoiceActions(
             {KIN_INVOICES.unvoid}
           </Button>
         ) : null}
+        {!inMenu ? null : (
+          <Menu>
+            <MenuTrigger render={<Button size="sm" variant="outline" disabled={busy} />}>
+              <EllipsisIcon />
+              {KIN_INVOICE_PAGE.more}
+            </MenuTrigger>
+            <MenuPopup align="start">
+              {can.make ? (
+                <MenuItem
+                  onClick={() => {
+                    actions.dismiss();
+                    props.onMake();
+                  }}
+                >
+                  <FileTextIcon />
+                  {KIN_INVOICES.makePdf}
+                </MenuItem>
+              ) : null}
+              {offersCreditNote ? (
+                <MenuItem
+                  onClick={() => {
+                    actions.dismiss();
+                    props.onCreditNote?.();
+                  }}
+                >
+                  <ReceiptIcon />
+                  {KIN_INVOICES.creditNoteButton}
+                </MenuItem>
+              ) : null}
+              {status}
+              {can.void ? (
+                <>
+                  <MenuSeparator />
+                  <MenuItem variant="destructive" onClick={() => setAsking("void")}>
+                    <BanIcon />
+                    {KIN_INVOICES.voidAction}
+                  </MenuItem>
+                </>
+              ) : null}
+            </MenuPopup>
+          </Menu>
+        )}
       </div>
       <AlertDialog
         open={asking !== null}
@@ -412,28 +458,53 @@ export function KinMakeDocumentStep(
   },
 ) {
   const { actions } = props;
+  const hasLines = props.list !== KIN_CREDIT_NOTES_LIST;
+  const named = useKinSectionNamed(props.environmentId);
+  const profile = useKinCompanyProfile(props, true);
+  const tax = profile.state._tag === "ready" ? kinInvoiceTax(profile.state.value) : null;
+  const clientAccountsForTax = useKinClientAccountsForTax(props, props.party?.key ?? null);
+  const [gstRate, setGstRate] = useState<string | null>(null);
+  const rawLineTax = kinLineTax(tax, { clientAccountsForTax, gstRate });
+  const lineTax = rawLineTax.show
+    ? rawLineTax
+    : { show: false as const, note: rawLineTax.note === null ? null : named(rawLineTax.note) };
   const readLines = useKinEntryLines(props);
-  const [lines, setLines] = useState<ReadonlyArray<KinLineDraft> | null>(null);
+  const [lines, setLines] = useState<ReadonlyArray<KinLineDraft> | null>(hasLines ? null : []);
   const [linesProblem, setLinesProblem] = useState<string | null>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the lines its last document was made with from the host once, when the form opens
   useEffect(() => {
+    if (!hasLines) return;
     let live = true;
     void readLines(props.itemKey).then((held) => {
-      if (live) setLines(kinLineDrafts(held));
+      if (live) {
+        setLines(kinLineDrafts(held?.lines ?? null));
+        setGstRate(held?.gstRate ?? null);
+      }
     });
     return () => {
       live = false;
     };
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- once per entry; the reader is remade every render
-  }, [props.itemKey]);
-  const inputsOf = () => {
-    const checked = kinLinesInput(lines ?? [], props.currency);
+  }, [props.itemKey, hasLines]);
+  const inputsOf = (recipe: KinRecipe) => {
+    if (!hasLines) return {};
+    const checked = kinLinesInput(lines ?? [], props.currency, {
+      tax: lineTax.show,
+      keepStoredTax: kinKeepsLineTax(tax),
+    });
     if (!checked.ok) {
       setLinesProblem(checked.problem);
       return null;
     }
     setLinesProblem(null);
-    return checked.lines === null ? {} : { lines: checked.lines };
+    return {
+      ...(checked.lines === null ? {} : { lines: checked.lines }),
+      ...(tax?._tag === "gst" &&
+      gstRate !== null &&
+      recipe.inputs.some((input) => input.name === "gstRate" && input.from === "agent")
+        ? { gstRate }
+        : {}),
+    };
   };
   const recipes = useKinRecipes(props, true);
   const templates: ReadonlyArray<KinRecipe> =
@@ -458,7 +529,7 @@ export function KinMakeDocumentStep(
   };
   const preview = async () => {
     if (recipe === null) return;
-    const inputs = inputsOf();
+    const inputs = inputsOf(recipe);
     if (inputs === null) return;
     setFailed(false);
     const files = await actions.preview(recipe.name, props.itemKey, inputs);
@@ -494,7 +565,9 @@ export function KinMakeDocumentStep(
             </Button>
           </div>
         ) : recipe === null ? (
-          <p className="text-sm text-muted-foreground">{KIN_INVOICES.noTemplate}</p>
+          <p className="text-sm text-muted-foreground">
+            {KIN_INVOICES.noTemplate(props.list).line}
+          </p>
         ) : templates.length > 1 ? (
           <div className="flex flex-col gap-1.5">
             <Label htmlFor={selectId}>{KIN_INVOICES.template}</Label>
@@ -518,7 +591,7 @@ export function KinMakeDocumentStep(
             </Select>
           </div>
         ) : null}
-        {recipe === null || shown !== null ? null : lines === null ? (
+        {!hasLines || recipe === null || shown !== null ? null : lines === null ? (
           <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
             <Spinner />
             {KIN_LINES.title}…
@@ -527,6 +600,8 @@ export function KinMakeDocumentStep(
           <KinLinesEditor
             lines={lines}
             disabled={actions.busy}
+            {...(tax === null ? {} : { codes: tax._tag === "gst" })}
+            tax={lineTax}
             onChange={(next) => {
               setLines(next);
               setLinesProblem(null);
@@ -583,7 +658,7 @@ export function KinMakeDocumentStep(
               disabled={actions.busy}
               aria-busy={actions.busy}
               onClick={async () => {
-                const inputs = inputsOf();
+                const inputs = inputsOf(recipe);
                 if (inputs === null) return;
                 const filed = await actions.file(recipe.name, props.itemKey, requestId, inputs);
                 if (filed !== null) close();
@@ -614,19 +689,35 @@ export function KinInvoiceSent(props: { readonly invoice: KinInvoiceView }) {
 export function KinInvoiceFigures(props: { readonly invoice: KinInvoiceView }) {
   const { invoice } = props;
   if (invoice.void) return <p className="text-sm text-muted-foreground">{KIN_INVOICES.voidNote}</p>;
-  if (invoice.balance === null) return null;
+  if (
+    invoice.balance === null &&
+    invoice.received === null &&
+    invoice.credited === null &&
+    invoice.tdsDeducted === null
+  )
+    return null;
   const figures = (
     <dl className="grid grid-cols-2 gap-x-6 gap-y-2 text-sm sm:grid-cols-3">
-      <div className="flex flex-col">
-        <dt className="text-xs text-muted-foreground">{KIN_INVOICES.balance}</dt>
-        <dd className="text-foreground tabular-nums">
-          {invoice.settled ? KIN_INVOICES.paidInFull : invoice.balance}
-        </dd>
-      </div>
-      <div className="flex flex-col">
-        <dt className="text-xs text-muted-foreground">{KIN_INVOICES.received}</dt>
-        <dd className="text-foreground tabular-nums">{invoice.received}</dd>
-      </div>
+      {invoice.balance === null ? null : (
+        <div className="flex flex-col">
+          <dt className="text-xs text-muted-foreground">{KIN_INVOICES.balance}</dt>
+          <dd className="text-foreground tabular-nums">
+            {invoice.settled ? KIN_INVOICES.paidInFull : invoice.balance}
+          </dd>
+        </div>
+      )}
+      {invoice.received === null ? null : (
+        <div className="flex flex-col">
+          <dt className="text-xs text-muted-foreground">{KIN_INVOICES.received}</dt>
+          <dd className="text-foreground tabular-nums">{invoice.received}</dd>
+        </div>
+      )}
+      {invoice.credited === null ? null : (
+        <div className="flex flex-col">
+          <dt className="text-xs text-muted-foreground">{KIN_INVOICES.credited}</dt>
+          <dd className="text-foreground tabular-nums">{invoice.credited}</dd>
+        </div>
+      )}
       {invoice.tdsDeducted === null ? null : (
         <div className="flex flex-col">
           <dt className="text-xs text-muted-foreground">{KIN_INVOICES.tdsDeducted}</dt>
@@ -645,6 +736,50 @@ export function KinInvoiceFigures(props: { readonly invoice: KinInvoiceView }) {
   );
 }
 
+/** Offers an unapplied client credit that fits this invoice, owner level only. */
+export function KinInvoiceCreditOffer(
+  props: KinWorkTarget & {
+    readonly itemKey: KinRecordKey;
+    readonly invoice: KinInvoiceView;
+    readonly actions: MoneyActions;
+    readonly busy: boolean;
+  },
+) {
+  const { invoice, actions } = props;
+  const offer = invoice.creditOffer;
+  const canApply = useAtomValue(kinClient.makeReceipt.permissionAtom(props.environmentId));
+  const [requestId, setRequestId] = useState<string | null>(null);
+  if (offer === null || !canApply) return null;
+  const busy = props.busy || actions.busy;
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border px-3 py-2 text-sm">
+        <span className="text-foreground">{offer.line}</span>
+        <Button
+          size="xs"
+          variant="outline"
+          disabled={busy}
+          onClick={() => setRequestId(randomUUID())}
+        >
+          {offer.action}
+        </Button>
+      </div>
+      <KinConfirm
+        ask={requestId === null ? null : offer}
+        onConfirm={() => {
+          if (requestId === null) return;
+          void actions.makeReceipt(
+            props.itemKey,
+            { key: offer.receipt, against: props.itemKey },
+            requestId,
+          );
+        }}
+        onClose={() => setRequestId(null)}
+      />
+    </>
+  );
+}
+
 /** Each payment with its receipt: open it, or make one. Taking a payment back stays here too. */
 export function KinInvoicePayments(
   props: KinWorkTarget & {
@@ -655,19 +790,35 @@ export function KinInvoicePayments(
     readonly busy: boolean;
     readonly onTakeBack: (paymentId: string) => void;
     readonly onOpenDoc: (key: KinRecordKey) => void;
+    readonly onOpenKey?: (key: KinRecordKey) => void;
   },
 ) {
   const { invoice, actions } = props;
   const canReceipt = useAtomValue(kinClient.makeReceipt.permissionAtom(props.environmentId));
+  const canUnapply = useAtomValue(kinClient.unapplyCredit.permissionAtom(props.environmentId));
+  const canUndoSplit = useAtomValue(
+    kinClient.undoCreditPayment.permissionAtom(props.environmentId),
+  );
+  const [confirming, setConfirming] = useState<{
+    readonly ask: {
+      readonly title: string;
+      readonly detail: string;
+      readonly action: string;
+      readonly destructive?: boolean;
+    };
+    readonly run: () => void;
+  } | null>(null);
   const busy = props.busy || actions.busy;
+  const [earlierOpen, setEarlierOpen] = useState(false);
+  const fold = kinInvoicePaymentsFold(invoice.payments, earlierOpen);
   return (
     <Section title={KIN_INVOICES.payments}>
       {invoice.payments.length === 0 ? (
         <p className="text-sm text-muted-foreground">{KIN_INVOICES.noPayments}</p>
       ) : (
         <ul className="flex flex-col divide-y divide-border/60">
-          {invoice.payments.map((payment) => {
-            const { receipt } = payment;
+          {fold.shown.map((payment) => {
+            const { receipt, creditNote, splitCredit, appliedCredit } = payment;
             const number = receipt === null || receipt._tag === "none" ? null : receipt.number;
             return (
               <li key={payment.paymentId} className="flex items-start gap-3 py-2 text-sm">
@@ -680,17 +831,36 @@ export function KinInvoicePayments(
                   >
                     {payment.amount}
                   </span>
+                  {creditNote === null ? null : props.onOpenKey === undefined ? (
+                    <span className="text-xs text-muted-foreground">{creditNote.label}</span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => props.onOpenKey?.(creditNote.key)}
+                      className="self-start rounded text-xs text-muted-foreground underline-offset-2 outline-none ring-ring hover:underline focus-visible:ring-2 focus-visible:ring-inset"
+                    >
+                      {creditNote.label}
+                    </button>
+                  )}
+                  {splitCredit === null ? null : (
+                    <span className="text-xs text-muted-foreground">{splitCredit.line}</span>
+                  )}
                   <span className="text-xs break-words text-muted-foreground">
                     {[
                       payment.tds ? KIN_INVOICES.tdsDeducted : null,
                       payment.when,
                       payment.note,
                       payment.source,
-                      payment.voided ? KIN_INVOICES.takenBack : null,
+                      payment.voidedLine,
                     ]
                       .filter((part) => part !== null)
                       .join(" · ")}
                   </span>
+                  {payment.received === null ? null : (
+                    <span className="text-xs break-words text-muted-foreground tabular-nums">
+                      {payment.received}
+                    </span>
+                  )}
                   {number === null ? null : (
                     <span className="flex items-center gap-1 text-xs text-muted-foreground">
                       <ReceiptIcon aria-hidden className="size-3" />
@@ -727,7 +897,51 @@ export function KinInvoicePayments(
                       {receipt._tag === "noPdf" ? KIN_INVOICES.makePdf : KIN_INVOICES.makeReceipt}
                     </Button>
                   )}
-                  {payment.voided || !props.canPay ? null : (
+                  {payment.voided || creditNote !== null ? null : splitCredit !== null ? (
+                    canUndoSplit ? (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={busy}
+                        aria-label={`${splitCredit.action}: ${splitCredit.key}`}
+                        onClick={() =>
+                          setConfirming({
+                            ask: {
+                              title: splitCredit.title,
+                              detail: splitCredit.detail,
+                              action: splitCredit.action,
+                              destructive: true,
+                            },
+                            run: () =>
+                              void actions.undoCreditPayment(props.itemKey, splitCredit.key),
+                          })
+                        }
+                      >
+                        {splitCredit.action}
+                      </Button>
+                    ) : null
+                  ) : appliedCredit !== null ? (
+                    canUnapply ? (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={busy}
+                        aria-label={`${appliedCredit.action}: ${payment.amount}`}
+                        onClick={() =>
+                          setConfirming({
+                            ask: {
+                              title: appliedCredit.title,
+                              detail: appliedCredit.detail,
+                              action: appliedCredit.action,
+                            },
+                            run: () => void actions.unapplyCredit(props.itemKey, appliedCredit.key),
+                          })
+                        }
+                      >
+                        {appliedCredit.action}
+                      </Button>
+                    ) : null
+                  ) : props.canPay ? (
                     <Button
                       size="xs"
                       variant="ghost"
@@ -737,13 +951,30 @@ export function KinInvoicePayments(
                     >
                       {KIN_LISTS.entry.takeBack}
                     </Button>
-                  )}
+                  ) : null}
                 </span>
               </li>
             );
           })}
         </ul>
       )}
+      {fold.earlier === null && fold.hide === null ? null : (
+        <div>
+          <Button
+            size="xs"
+            variant="ghost"
+            aria-expanded={earlierOpen}
+            onClick={() => setEarlierOpen(!earlierOpen)}
+          >
+            {fold.earlier ?? fold.hide}
+          </Button>
+        </div>
+      )}
+      <KinConfirm
+        ask={confirming?.ask ?? null}
+        onConfirm={() => confirming?.run()}
+        onClose={() => setConfirming(null)}
+      />
     </Section>
   );
 }
@@ -778,7 +1009,7 @@ export function KinInvoiceDocuments(props: {
   );
 }
 
-/** A doc's made file, such as an invoice's PDF: open it in a tab or keep a copy. */
+/** A doc's made file, such as an invoice's PDF. The host serves these to keep, so the one button is Download. */
 export function KinDocFileCard(props: {
   readonly environmentId: EnvironmentId;
   readonly file: KinDocFile;
@@ -805,15 +1036,6 @@ export function KinDocFileCard(props: {
           size="sm"
           variant="outline"
           disabled={href === null}
-          render={href === null ? undefined : <a href={href} target="_blank" rel="noreferrer" />}
-        >
-          <ExternalLinkIcon />
-          Open
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          disabled={href === null}
           render={href === null ? undefined : <a href={href} download={file.name} />}
         >
           <DownloadIcon />
@@ -822,7 +1044,7 @@ export function KinDocFileCard(props: {
       </span>
     </div>
   );
-  // A picture is shown as itself, above the row that opens and downloads it.
+  // A picture is shown as itself, above the row that downloads it.
   if (href === null || !file.mimeType.startsWith("image/")) return row;
   return (
     <>

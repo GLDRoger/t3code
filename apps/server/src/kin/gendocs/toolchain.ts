@@ -1,5 +1,7 @@
+import { capText } from "../text.ts";
 import { KinChatError } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -17,11 +19,12 @@ import * as Stream from "effect/Stream";
 
 import { ServerConfig } from "../../config.ts";
 import { ProcessRunner } from "../../processRunner.ts";
+import { forkParked, ServerActivation } from "../../serverActivation.ts";
 
 /**
  * Typst, the one renderer recipes use for PDF: a single static binary with its own fonts,
- * Apache-2.0. Fetched by the server on first use from the release named here, checked against
- * the checksum pinned here, kept under the T3 home, and run by the server (`render.ts`).
+ * Apache-2.0. Fetched after server activation or on demand from the release named here, checked
+ * against the checksum pinned here, kept under the T3 home, and run by the server (`render.ts`).
  */
 
 const TYPST_VERSION = "0.15.1";
@@ -177,7 +180,7 @@ export const layer = Layer.effect(
       const release = TYPST_RELEASES[`${platform}-${yield* HostProcess.Architecture}`];
       if (release === undefined)
         return yield* unavailable(
-          `Kin has no Typst build for ${platform} on this processor, so it can't make PDFs here.`,
+          `Avalon Flow has no Typst build for ${platform} on this processor, so it can't make PDFs here.`,
         );
       if (yield* installed(release.sha256)) return binary;
       yield* Effect.logInfo("Kin is fetching Typst for documents", { version: TYPST_VERSION });
@@ -204,7 +207,7 @@ export const layer = Layer.effect(
       const sum = yield* sha256(bytes);
       if (sum !== release.sha256)
         return yield* unavailable(
-          "Typst's download didn't match its pinned checksum, so Kin didn't use it.",
+          "Typst's download didn't match its pinned checksum, so Avalon Flow didn't use it.",
         );
       yield* fs.makeDirectory(toolsRoot(baseDir), { recursive: true });
       const scratch = yield* fs.makeTempDirectory({
@@ -223,7 +226,9 @@ export const layer = Layer.effect(
             );
         const problem = tarProblem(yield* list("-tJf"), yield* list("-tvJf"), root);
         if (problem !== undefined)
-          return yield* unavailable(`Typst's archive holds ${problem}, so Kin didn't use it.`);
+          return yield* unavailable(
+            `Typst's archive holds ${problem}, so Avalon Flow didn't use it.`,
+          );
         const unpacked = yield* runner.run({
           command: "tar",
           args: ["-xJf", archive, "-C", scratch, "--no-same-owner", "--no-same-permissions"],
@@ -231,7 +236,7 @@ export const layer = Layer.effect(
         });
         if (unpacked.code !== 0)
           return yield* unavailable(
-            `Kin couldn't unpack Typst: ${unpacked.stderr.trim().slice(0, 200) || "tar failed"}. The host needs tar with xz.`,
+            `Avalon Flow couldn't unpack Typst: ${capText(unpacked.stderr.trim(), 200) || "tar failed"}. The host needs tar with xz.`,
           );
         // What tar made, looked at before anything in it runs: no links, and within the cap.
         let size = 0;
@@ -245,10 +250,14 @@ export const layer = Layer.effect(
               Effect.orElseSucceed(() => false),
             )
           )
-            return yield* unavailable("Typst's archive unpacked a link, so Kin didn't use it.");
+            return yield* unavailable(
+              "Typst's archive unpacked a link, so Avalon Flow didn't use it.",
+            );
           size += Number((yield* fs.stat(at)).size);
           if (size > MAX_UNPACKED_BYTES)
-            return yield* unavailable("Typst unpacked larger than expected, so Kin didn't use it.");
+            return yield* unavailable(
+              "Typst unpacked larger than expected, so Avalon Flow didn't use it.",
+            );
         }
         const unpackedBinary = path.join(scratch, `typst-${release.target}`, "typst");
         const info = yield* fs.stat(unpackedBinary);
@@ -260,7 +269,7 @@ export const layer = Layer.effect(
           timeout: "30 seconds",
         });
         if (!version.stdout.includes(TYPST_VERSION))
-          return yield* unavailable("The Typst Kin fetched doesn't run on this host.");
+          return yield* unavailable("The Typst Avalon Flow fetched doesn't run on this host.");
         yield* fs.remove(directory!, { recursive: true, force: true });
         yield* fs.rename(path.dirname(unpackedBinary), directory!);
         yield* fs.writeFileString(
@@ -273,11 +282,9 @@ export const layer = Layer.effect(
       return binary;
     });
 
+    const installTypst = typst().pipe(lock.withPermits(1));
     const ensure: KinToolchain["Service"]["ensure"] = Effect.fn("KinToolchain.ensure")(
-      function* () {
-        return yield* typst();
-      },
-      lock.withPermits(1),
+      () => installTypst,
       Effect.catchIf(
         (cause) => !isChatError(cause),
         (cause) =>
@@ -285,7 +292,7 @@ export const layer = Layer.effect(
             Effect.andThen(
               Effect.fail(
                 unavailable(
-                  "Kin couldn't fetch Typst, which it renders documents with. Try again in a minute.",
+                  "Avalon Flow couldn't fetch Typst, which it renders documents with. Try again in a minute.",
                 ),
               ),
             ),
@@ -297,7 +304,6 @@ export const layer = Layer.effect(
     /** Each pinned font, fetched once and checked; a font that won't fetch leaves Typst's own. */
     const fetchFonts = Effect.fn("KinToolchain.fetchFonts")(
       function* () {
-        yield* fs.makeDirectory(fontsDir, { recursive: true });
         for (const font of FONT_FILES) {
           const target = path.join(fontsDir, path.basename(font.path));
           const have = yield* fs.readFile(target).pipe(
@@ -326,6 +332,7 @@ export const layer = Layer.effect(
           }
           if ((yield* sha256(bytes)) !== font.sha256)
             return yield* unavailable(`${font.path} didn't match its pinned checksum`);
+          yield* fs.makeDirectory(fontsDir, { recursive: true });
           const scratch = `${target}.tmp`;
           yield* fs.writeFile(scratch, bytes);
           yield* fs.rename(scratch, target);
@@ -359,6 +366,22 @@ export const layer = Layer.effect(
       },
       lock.withPermits(1),
     );
+    if ((yield* ServerActivation) !== undefined) {
+      yield* installTypst.pipe(
+        Effect.andThen(fetchFonts()),
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          (cause) =>
+            Effect.logWarning(
+              "Kin couldn't warm the document toolchain. The next use tries again.",
+              {
+                cause,
+              },
+            ),
+        ),
+        forkParked,
+      );
+    }
     return KinToolchain.of({ ensure, present, fonts });
   }),
 );

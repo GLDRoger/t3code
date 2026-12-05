@@ -1,4 +1,7 @@
-import { currencyDigits, formatMinor } from "../money.ts";
+import { kinImpliedRate } from "@t3tools/contracts";
+
+import { currencyDigits, dayIn, formatMinor } from "../money.ts";
+import { fixedPointRate } from "../rateText.ts";
 import { RAILS } from "./statementRegion.ts";
 import type { StatementRow } from "./statementTable.ts";
 import { DAY_MS } from "../../durations.ts";
@@ -24,6 +27,7 @@ export type InvoiceCandidate = {
   readonly taxMinor: number | null;
   readonly issued: string | null;
   readonly client: string | null;
+  readonly clientId?: string | null;
   readonly number: string | null;
 };
 export type ExpenseCandidate = {
@@ -74,9 +78,16 @@ export type Repaid = {
   /** Who funded it, the partner's `id`. */
   readonly by?: string;
 };
+type RepaidMark = Pick<Repaid, "recordId" | "key" | "amountMinor"> & {
+  /** The expense's own day: a line before it can't be its repayment, so it is never tied to one. */
+  readonly day: string;
+  readonly rev: number;
+  readonly bankRecordId: string | null;
+  readonly hasBankEvidence?: true;
+};
 /**
  * Anyone who has funded an expense, in any currency, owed or not, with the repayments marked by
- * hand (no bank row) as one total per currency and day: a line naming them is never a new expense.
+ * hand (no statement row) as totals and individual marks per currency and day.
  */
 export type PayeeCandidate = {
   readonly name: string;
@@ -86,6 +97,7 @@ export type PayeeCandidate = {
     readonly currency: string;
     readonly day: string;
     readonly amountMinor: number;
+    readonly marks: ReadonlyArray<RepaidMark>;
   }>;
 };
 /** A past expense, to name a new one the way the owner named the last. */
@@ -102,7 +114,7 @@ export type Candidate = {
   readonly title: string;
   /** `recorded`: the row is a payment already on the invoice, `paymentId`; nothing new is paid. */
   /** `open`: an open invoice offered for money nothing matched, only for the owner to pick. */
-  readonly fit: "exact" | "tds" | "part" | "foreign" | "recorded" | "open";
+  readonly fit: "exact" | "tds" | "part" | "foreign" | "recorded" | "open" | "rate" | "over";
   /** The TDS a client deducted, when `fit` is tds. */
   readonly tdsMinor?: number;
   readonly paymentId?: string;
@@ -112,8 +124,9 @@ export type Candidate = {
   readonly why: ReadonlyArray<string>;
   /** An expense's revision when read, for an ordinary expense match. */
   readonly rev?: number;
-  /** A partner's owed expenses this debit pays back, oldest first; `recordId` is the first's. */
+  /** A partner's expenses this row pays back; `recordId` is the first's. */
   readonly repays?: ReadonlyArray<Repaid>;
+  readonly alreadyRepaid?: true;
 };
 export type Suggestion = {
   readonly action: "expense" | "transfer" | "ignore" | "later";
@@ -162,7 +175,7 @@ const tokens = (text: string) =>
 const squashed = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/g, "");
 
 /** How much of a name the narration carries, from 0 to 1. */
-const nameIn = (name: string, narration: string) => {
+export const nameIn = (name: string, narration: string) => {
   const wanted = tokens(name);
   if (wanted.length === 0) return 0;
   const said = new Set(tokens(narration));
@@ -224,6 +237,33 @@ const dayNumber = (day: string) =>
   Date.UTC(Number(day.slice(0, 4)), Number(day.slice(5, 7)) - 1, Number(day.slice(8, 10))) / DAY_MS;
 const daysBetween = (from: string, to: string) => dayNumber(to) - dayNumber(from);
 
+export const citedNumber = (
+  row: StatementRow,
+  invoice: Pick<InvoiceCandidate, "key" | "number">,
+  referenceOnly?: string,
+) =>
+  [invoice.number, invoice.key].find(
+    (one) =>
+      one !== null &&
+      (hasNumber(row.description, one) ||
+        (row.reference !== null &&
+          (referenceOnly === undefined || referenceOnly === one) &&
+          hasNumber(row.reference, one))),
+  ) ?? undefined;
+
+const invoiceClues = (row: StatementRow, invoice: InvoiceCandidate) => {
+  const cited = citedNumber(row, invoice, invoice.number ?? invoice.key);
+  const named = invoice.client === null ? 0 : nameIn(invoice.client, row.description);
+  const numbered = cited !== undefined;
+  const numberScore = numbered ? 35 : 0;
+  const nameScore = named >= 0.5 ? Math.round(30 * named) : 0;
+  const why = [
+    ...(numberScore === 0 ? [] : ["invoice number in the narration"]),
+    ...(nameScore === 0 ? [] : ["client named"]),
+  ];
+  return { cited, numbered, named, score: numberScore + nameScore, why };
+};
+
 const invoiceCandidate = (
   row: StatementRow,
   invoice: InvoiceCandidate,
@@ -269,19 +309,10 @@ const invoiceCandidate = (
         }
       }
   }
-  const number = invoice.number ?? invoice.key;
-  const numbered =
-    [invoice.number, invoice.key].some((one) => one !== null && hasNumber(row.description, one)) ||
-    (row.reference !== null && hasNumber(row.reference, number));
-  if (numbered) {
-    score += 35;
-    why.push("invoice number in the narration");
-  }
-  const named = invoice.client === null ? 0 : nameIn(invoice.client, row.description);
-  if (named >= 0.5) {
-    score += Math.round(30 * named);
-    why.push("client named");
-  }
+  const clues = invoiceClues(row, invoice);
+  const { numbered, named } = clues;
+  score += clues.score;
+  why.push(...clues.why);
   if (fit === undefined && !foreign && row.amountMinor < balance && (numbered || named >= 0.5)) {
     fit = "part";
     score += 10;
@@ -330,19 +361,104 @@ export const invoiceOffer = (
   return { candidate: offered, reason: offerReason(row, invoice, currency, offered) };
 };
 
+export const overOffer = (row: StatementRow, invoice: InvoiceCandidate, currency: string) => {
+  const balance = invoice.amountMinor - invoice.paidMinor;
+  if (
+    row.direction !== "credit" ||
+    currency !== invoice.currency ||
+    balance <= 0 ||
+    row.amountMinor <= balance ||
+    invoice.issued === null ||
+    row.date < invoice.issued
+  )
+    return undefined;
+  const { cited, score, why } = invoiceClues(row, invoice);
+  if (score === 0) return undefined;
+  return {
+    candidate: {
+      kind: "invoice",
+      recordId: invoice.recordId,
+      key: invoice.key,
+      title: invoice.title,
+      fit: "over",
+      seen: invoice.seen,
+      score: score + 10,
+      why,
+    } satisfies Candidate,
+    cited,
+  };
+};
+
+/** A named credit's rate is offered within a tenth of a rate the company was paid at. */
+const RATE_BAND_PARTS = 10n;
+// In whole millionths, so exactly 10% above and below are alike; an unreadable rate is outside.
+const inBand = (rate: string, recorded: string) => {
+  const [offered, base] = [fixedPointRate(rate, 6), fixedPointRate(recorded, 6)];
+  if (offered === undefined || base === undefined || base === 0n) return false;
+  return (offered > base ? offered - base : base - offered) * RATE_BAND_PARTS <= base;
+};
+
+export const rateCandidate = (row: StatementRow, invoice: InvoiceCandidate, currency: string) => {
+  const balance = invoice.amountMinor - invoice.paidMinor;
+  if (
+    row.direction !== "credit" ||
+    currency === invoice.currency ||
+    balance <= 0 ||
+    row.amountMinor <= 0 ||
+    invoice.issued === null ||
+    daysBetween(invoice.issued, row.date) < 0
+  )
+    return undefined;
+  const { cited, score, why } = invoiceClues(row, invoice);
+  if (score < PROPOSED) return undefined;
+  const owed = { minor: balance, currency: invoice.currency };
+  const received = { minor: row.amountMinor, currency };
+  const rate = kinImpliedRate(owed, received);
+  return {
+    candidate: {
+      kind: "invoice",
+      recordId: invoice.recordId,
+      key: invoice.key,
+      title: invoice.title,
+      fit: "rate",
+      seen: invoice.seen,
+      score,
+      why,
+    } satisfies Candidate,
+    owed,
+    received,
+    rate,
+    cited,
+  };
+};
+
+/**
+ * A cross-currency bank credit is an offer, not proof of an amount in the invoice's currency.
+ * It must be near a recent recorded rate for the currency pair. Without one, it must cite the invoice.
+ */
+export const rateOffer = (
+  row: StatementRow,
+  invoice: InvoiceCandidate,
+  currency: string,
+  recorded?: string,
+) => {
+  const offer = rateCandidate(row, invoice, currency);
+  if (
+    offer === undefined ||
+    (recorded === undefined ? offer.cited === undefined : !inBand(offer.rate, recorded))
+  )
+    return undefined;
+  return offer;
+};
+
 const offerReason = (
   row: StatementRow,
   invoice: InvoiceCandidate,
   currency: string,
   offered: Candidate,
 ) => {
-  const cited = [invoice.number, invoice.key].find(
-    (one) =>
-      one !== null &&
-      (hasNumber(row.description, one) ||
-        (row.reference !== null && hasNumber(row.reference, one))),
-  );
-  if (cited !== undefined && cited !== null) return `cites ${cited}`;
+  const cited = citedNumber(row, invoice);
+  if (cited !== undefined) return `cites ${cited}`;
   const amount =
     offered.fit === "exact"
       ? "same amount"
@@ -393,7 +509,7 @@ const paymentCandidate = (
   };
 };
 
-const expenseCandidate = (
+export const expenseCandidate = (
   row: StatementRow,
   expense: ExpenseCandidate,
   currency: string,
@@ -773,19 +889,148 @@ const openInvoices = (
     .slice(0, 5);
 };
 
-/**
- * A repayment marked by hand with no bank row that this line is likely to be: the same money in
- * the same currency, marked within ten days either side of the line's day.
- */
-export const markedByHand = (
-  row: StatementRow,
-  currency: string,
-  marked: { readonly currency: string; readonly day: string; readonly amountMinor: number },
-) =>
-  marked.currency === currency &&
-  BigInt(marked.amountMinor) ===
-    BigInt(row.direction === "debit" ? row.amountMinor : -row.amountMinor) &&
-  Math.abs(daysBetween(marked.day, row.date)) <= 10;
+type RepaidDay = PayeeCandidate["repaid"][number];
+type MarkedRepayment = {
+  readonly name: string;
+  readonly day: string;
+  readonly marks: ReadonlyArray<RepaidMark>;
+};
+
+const alreadyMarkedWhy = ({ name, day }: MarkedRepayment) =>
+  `Looks like ${name}'s repayment already marked on ${day}, so it isn't recorded again`;
+export type BankRepaymentDebit = {
+  readonly row: StatementRow;
+  readonly currency: string;
+  readonly key: string;
+  readonly recordId: string;
+};
+
+/** Filed or not, a line naming one payee only in part may be their repayment, so it spends a mark. */
+const payeeForMark = (row: StatementRow, payees: ReadonlyArray<PayeeCandidate>) => {
+  const whole = payees.filter((one) => identifies(one, row.description));
+  const [payee, ...more] =
+    whole.length > 0 ? whole : payees.filter((one) => personIn(one.name, row.description) >= 0.5);
+  if (payee !== undefined && more.every((one) => (one.id ?? one.name) === (payee.id ?? payee.name)))
+    return payee;
+};
+
+const REPAID_WINDOW_DAYS = 10;
+
+export const repaidDateRange = (payees: ReadonlyArray<PayeeCandidate>) => {
+  let earliest = Infinity;
+  let latest = -Infinity;
+  for (const payee of payees)
+    for (const mark of payee.repaid) {
+      const day = dayNumber(mark.day);
+      if (!Number.isFinite(day)) continue;
+      earliest = Math.min(earliest, day);
+      latest = Math.max(latest, day);
+    }
+  if (earliest === Infinity) return undefined;
+  const isoDay = (day: number) => dayIn(day * DAY_MS, "UTC");
+  return {
+    fromDay: isoDay(earliest - REPAID_WINDOW_DAYS),
+    throughDay: isoDay(latest + REPAID_WINDOW_DAYS),
+  };
+};
+
+const inMarkWindow = (row: StatementRow, currency: string, marked: RepaidDay) =>
+  marked.currency === currency && Math.abs(daysBetween(marked.day, row.date)) <= REPAID_WINDOW_DAYS;
+
+const compareDay = (a: StatementRow, b: StatementRow) =>
+  a.date < b.date ? -1 : a.date > b.date ? 1 : 0;
+
+/** Filed debits agree across surfaces; unfiled rows may only take marks left by the filed ones. */
+export const assignRepaidMarks = (
+  debits: ReadonlyArray<BankRepaymentDebit>,
+  payees: ReadonlyArray<PayeeCandidate>,
+  ownAccounts: ReadonlyArray<string>,
+  draft?: {
+    readonly rows: ReadonlyArray<StatementRow>;
+    readonly currency: string;
+    readonly ownAccounts: ReadonlyArray<string>;
+  },
+): ReadonlyMap<StatementRow, MarkedRepayment> => {
+  const assigned = new Map<StatementRow, MarkedRepayment>();
+  if (!payees.some((one) => one.repaid.length > 0)) return assigned;
+  const used = new Map(payees.map((payee) => [payee, new Map<RepaidDay, Set<number> | "total">()]));
+  const openIds = new Set(debits.map((one) => one.recordId));
+  const assign = (
+    row: StatementRow,
+    currency: string,
+    accounts: ReadonlyArray<string>,
+    recordId?: string,
+  ) => {
+    if (row.direction !== "debit" || row.amountMinor <= 0) return;
+    const payee = payeeForMark(row, payees);
+    if (payee === undefined || payee.repaid.length === 0) return;
+    if (suggest(row, { ownAccounts: accounts, known: [], bank: null }).action === "transfer")
+      return;
+    const amount = BigInt(row.amountMinor);
+    const claimed = used.get(payee)!;
+    // Oldest mark first, as debits are: a mark then explains the earliest debit it can.
+    for (const day of payee.repaid.toSorted((a, b) =>
+      a.day < b.day ? -1 : a.day > b.day ? 1 : 0,
+    )) {
+      const singles = claimed.get(day);
+      if (singles === "total" || !inMarkWindow(row, currency, day)) continue;
+      const own = day.marks.findIndex(
+        (mark, index) =>
+          mark.bankRecordId === recordId &&
+          BigInt(mark.amountMinor) === amount &&
+          !singles?.has(index),
+      );
+      const single =
+        own !== -1
+          ? own
+          : day.marks.findIndex(
+              (mark, index) =>
+                mark.bankRecordId === null &&
+                BigInt(mark.amountMinor) === amount &&
+                !singles?.has(index),
+            );
+      if (single !== -1) {
+        if (singles === undefined) claimed.set(day, new Set([single]));
+        else singles.add(single);
+        assigned.set(row, { name: payee.name, day: day.day, marks: [day.marks[single]!] });
+      } else {
+        if (singles !== undefined) continue;
+        const tiedElsewhere = (mark: RepaidMark) =>
+          mark.bankRecordId !== null && mark.bankRecordId !== recordId;
+        // Do not spend a reopened debit's own evidence on another row's total.
+        if (
+          day.marks.some(
+            (mark) =>
+              mark.bankRecordId !== null && tiedElsewhere(mark) && openIds.has(mark.bankRecordId),
+          )
+        )
+          continue;
+        const days = Math.abs(daysBetween(day.day, row.date));
+        // Within two days the explained entry may be the same payment twice.
+        const total = day.marks.reduce(
+          (sum, mark) => (days > 2 && tiedElsewhere(mark) ? sum : sum + BigInt(mark.amountMinor)),
+          0n,
+        );
+        if (total !== amount) continue;
+        claimed.set(day, "total");
+        assigned.set(row, {
+          name: payee.name,
+          day: day.day,
+          marks: day.marks.filter((mark) => mark.bankRecordId === null),
+        });
+      }
+      return;
+    }
+  };
+  for (const debit of debits.toSorted(
+    (a, b) => compareDay(a.row, b.row) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+  ))
+    assign(debit.row, debit.currency, ownAccounts, debit.recordId);
+  if (draft !== undefined)
+    for (const row of draft.rows.toSorted((a, b) => compareDay(a, b) || a.index - b.index))
+      assign(row, draft.currency, draft.ownAccounts);
+  return assigned;
+};
 
 /** Each row's candidates, best first, and whether one is clear enough to propose on its own. */
 export const matchRows = (
@@ -801,13 +1046,18 @@ export const matchRows = (
     readonly partners?: ReadonlyArray<PartnerCandidate>;
     /** Everyone who has funded an expense: a line naming one is theirs to place, not a new expense. */
     readonly payees?: ReadonlyArray<PayeeCandidate>;
+    readonly bankRows?: ReadonlyMap<number, { readonly recordId: string }>;
+    readonly bankDebits?: ReadonlyArray<BankRepaymentDebit>;
+    readonly bankOwnAccounts?: ReadonlyArray<string>;
+    readonly possibleDuplicates?: ReadonlySet<number>;
     readonly ownAccounts: ReadonlyArray<string>;
     readonly known: ReadonlyArray<KnownVendor>;
     readonly bank: string | null;
   },
 ): ReadonlyArray<RowMatch> => {
   const taken = new Set<string>();
-  const others = rows.map((row) =>
+  const suggestions = rows.map((row) => suggest(row, input));
+  const others = rows.map((row, index) =>
     (row.direction === "credit"
       ? [
           ...input.invoices.map((invoice) =>
@@ -821,7 +1071,7 @@ export const matchRows = (
               row,
               expense,
               input.currency,
-              suggest(row, input).action === "transfer",
+              suggestions[index]!.action === "transfer",
             ),
           ),
         ]
@@ -830,18 +1080,43 @@ export const matchRows = (
   );
   const named = (row: StatementRow) => (one: Pick<PartnerCandidate, "name" | "ids">) =>
     identifies(one, row.description) || personIn(one.name, row.description) >= 0.5;
-  /** A repayment to someone this line names, marked by hand with no bank row: likely this one. */
-  const markedFor = (row: StatementRow) => {
-    for (const payee of (input.payees ?? []).filter(named(row))) {
-      const marked = payee.repaid.find((one) => markedByHand(row, input.currency, one));
-      if (marked !== undefined) return { name: payee.name, day: marked.day };
+  const bankDebits = input.bankDebits ?? [];
+  const bankById = new Map(bankDebits.map((debit) => [debit.recordId, debit]));
+  const payees = input.payees ?? [];
+  const assigned = assignRepaidMarks(
+    bankDebits,
+    payees,
+    input.bankOwnAccounts ?? input.ownAccounts,
+    {
+      rows: rows.filter(
+        (row) => !input.bankRows?.has(row.index) && !input.possibleDuplicates?.has(row.index),
+      ),
+      currency: input.currency,
+      ownAccounts: input.ownAccounts,
+    },
+  );
+  const markedFor = (row: StatementRow): MarkedRepayment | undefined => {
+    if (row.direction === "credit") {
+      const payee = payeeForMark(row, payees);
+      // Credits retain the signed-total check; they neither use nor take an individual mark.
+      const total = payee?.repaid.find(
+        (day) =>
+          inMarkWindow(row, input.currency, day) &&
+          BigInt(day.amountMinor) === -BigInt(row.amountMinor),
+      );
+      return total === undefined || payee === undefined
+        ? undefined
+        : { name: payee.name, day: total.day, marks: [] };
     }
-    return undefined;
+    const bank = input.bankRows?.get(row.index);
+    const debit = bank === undefined ? row : bankById.get(bank.recordId)?.row;
+    return debit === undefined ? undefined : assigned.get(debit);
   };
   // A move between the company's own accounts that names a partner repays nobody, and a
   // repayment already marked by hand isn't offered again.
+  const marked = new Map(rows.map((row) => [row, markedFor(row)]));
   const skipped = rows.map(
-    (row) => suggest(row, input).action === "transfer" || markedFor(row) !== undefined,
+    (row, index) => suggestions[index]!.action === "transfer" || marked.get(row) !== undefined,
   );
   const repaying = repayments(
     rows,
@@ -851,6 +1126,40 @@ export const matchRows = (
     (index) => skipped[index]!,
   );
   const results = rows.map((row, index) => {
+    const repayment = marked.get(row);
+    const first = repayment?.marks[0];
+    const bank = input.bankRows?.get(row.index);
+    const filed = bank === undefined ? undefined : bankById.get(bank.recordId);
+    if (
+      repayment !== undefined &&
+      first !== undefined &&
+      suggestions[index]!.action !== "transfer" &&
+      (bank === undefined || (filed?.row.date === row.date && filed.currency === input.currency)) &&
+      repayment.marks.every(
+        (mark) => mark.bankRecordId === null && !mark.hasBankEvidence && mark.day <= row.date,
+      ) &&
+      repayment.marks.reduce((sum, mark) => sum + BigInt(mark.amountMinor), 0n) ===
+        BigInt(row.amountMinor)
+    ) {
+      const candidate: Candidate = {
+        kind: "expense",
+        recordId: first.recordId,
+        key: first.key,
+        title: repayment.name,
+        fit: "exact",
+        score: CONFIDENT,
+        why: [alreadyMarkedWhy(repayment)],
+        repays: repayment.marks.map(({ recordId, key, rev, amountMinor, day }) => ({
+          recordId,
+          key,
+          rev,
+          amountMinor,
+          day,
+        })),
+        alreadyRepaid: true,
+      };
+      return { row, candidates: [candidate] };
+    }
     const candidates = [...(repaying.get(index) ?? []), ...others[index]!]
       .toSorted((left, right) => right.score - left.score || left.key.localeCompare(right.key))
       .slice(0, 5);
@@ -866,14 +1175,14 @@ export const matchRows = (
     )
     .toSorted((left, right) => right.score - left.score || left.index - right.index);
   // A line naming a partner it settles nothing for is the owner's to place, never a new expense.
-  const suggestFor = (row: StatementRow): Suggestion => {
-    const plain = suggest(row, input);
+  const suggestFor = (row: StatementRow, index: number): Suggestion => {
+    const plain = suggestions[index]!;
     if (plain.action === "transfer") return plain;
-    const marked = markedFor(row);
-    if (marked !== undefined)
+    const repayment = marked.get(row);
+    if (repayment !== undefined)
       return {
         action: "later",
-        why: `Looks like ${marked.name}'s repayment already marked on ${marked.day}, so it isn't recorded again`,
+        why: alreadyMarkedWhy(repayment),
       };
     const partner = (input.partners ?? []).find(
       (one) => one.currency === input.currency && one.owed.length > 0 && named(row)(one),
@@ -883,7 +1192,7 @@ export const matchRows = (
       const owed = partner.owed.reduce((sum, one) => sum + BigInt(one.amountMinor), 0n);
       return {
         action: "later",
-        why: `This doesn't match what ${partner.name} is owed (${formatMinor(owed, partner.currency)}). Kin settles a repayment only when it matches.`,
+        why: `This doesn't match what ${partner.name} is owed (${formatMinor(owed, partner.currency)}). Avalon Flow settles a repayment only when it matches.`,
       };
     }
     const payee = [...(input.partners ?? []), ...(input.payees ?? [])].find(named(row));
@@ -907,11 +1216,15 @@ export const matchRows = (
     settled.set(index, {
       group: clear ? "matched" : open.length > 0 ? "choose" : "unmatched",
       candidates: clear ? [best] : open,
-      suggestion: suggestFor(row),
+      suggestion: suggestFor(row, index),
     });
   }
   return results.map(
     ({ row }, index) =>
-      settled.get(index) ?? { group: "unmatched", candidates: [], suggestion: suggestFor(row) },
+      settled.get(index) ?? {
+        group: "unmatched",
+        candidates: [],
+        suggestion: suggestFor(row, index),
+      },
   );
 };

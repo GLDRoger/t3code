@@ -22,6 +22,11 @@ import {
   type KinWorkDraft,
 } from "@t3tools/client-runtime/kin/kinWork";
 import {
+  KIN_PEOPLE_PICKER,
+  kinPeoplePicker,
+  kinPeoplePickerLikely,
+} from "@t3tools/client-runtime/kin/kinWorkList";
+import {
   KIN_TASK_WITH,
   kinTaskWith,
   kinTaskWithChoices,
@@ -42,6 +47,7 @@ import { EnvironmentId, KIN_WORK_ALSO_ON_MAX, KinOrgId } from "@t3tools/contract
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { type ComponentRef, useRef, useState } from "react";
+import { useKeyboardState } from "react-native-keyboard-controller";
 import { TextInput, View } from "react-native";
 
 import { AppBar } from "../../components/ui/AppBar";
@@ -56,6 +62,7 @@ import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { uuidv4 } from "../../lib/uuid";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { KinAvatar } from "./components/KinAvatar";
+import { KinPeoplePicker } from "./components/KinPeoplePicker";
 import { useKinTextGrows } from "./components/kinTextGrows";
 import { KinDayField } from "./components/KinDayField";
 import { KinPageFold } from "./components/KinPageFold";
@@ -72,6 +79,8 @@ import {
 import {
   KinGateView,
   KinWorkAboveKeyboard,
+  kinLiftAboveKeyboard,
+  useKinWorkLiftWhileTyping,
   KinWorkFieldBox,
   KinWorkTextField,
   useKinAskBeforeDiscard,
@@ -101,7 +110,7 @@ export function KinWorkNewScreen({ route }: StaticScreenProps<KinWorkParams>) {
             <EmptyState
               variant="plain"
               title="This link doesn't open anything"
-              detail="Add a task from Work in your Kin chats."
+              detail="Add a task from Work in your Avalon Flow chats."
             />
           </ScreenScrollView>
         </ScreenContent>
@@ -133,9 +142,11 @@ function KinWorkNewForm(props: KinWorkTarget & { readonly start: KinWorkDraft })
   const { orgs, people, joined, invited, names } = useKinWorkDirectory(target, allowed);
   const create = useAtomCommand(kinClient.workCreate, { reportFailure: false });
   const scroll = useRef<ComponentRef<typeof ScreenScrollView>>(null);
+  // Without React Native's keyboard inset (see the scroll view) the fields under the keyboard
+  // need this room to scroll up into view.
+  const keyboardHeight = useKeyboardState((state) => (state.isVisible ? state.height : 0));
   const [aboveKeyboard] = useState(
-    () => (node: ComponentRef<typeof View>) =>
-      scroll.current?.scrollResponderScrollNativeHandleToKeyboard(node, 8, true),
+    () => (node: ComponentRef<typeof View>) => kinLiftAboveKeyboard(scroll.current, node, 0, true),
   );
   const assign = useAtomCommand(kinClient.workAssign, { reportFailure: false });
   const [actions] = useState(() =>
@@ -184,6 +195,17 @@ function KinWorkNewForm(props: KinWorkTarget & { readonly start: KinWorkDraft })
     draft.owner === null ? (assignees.people[0]?.key ?? null) : kinWorkPrincipalKey(draft.owner);
   const checked = kinWorkDraftCheck(draft);
   const hint = kinWorkDraftHint(draft, names);
+  // Five likely people, and whoever is picked if they aren't one; the rest behind "Someone else…".
+  const [someoneElse, setSomeoneElse] = useState(false);
+  const likely = kinPeoplePickerLikely(
+    kinPeoplePicker({ choices: assignees, me: names.me, agentLine: null, query: "" }),
+    5,
+  );
+  const pickedRow = everyone.find((to) => to.key === ownerKey);
+  const chips =
+    pickedRow === undefined || likely.some((to) => to.key === pickedRow.key)
+      ? likely
+      : [...likely, pickedRow];
 
   const fold = kinShortFormFold("task", {
     absent: [
@@ -192,6 +214,7 @@ function KinWorkNewForm(props: KinWorkTarget & { readonly start: KinWorkDraft })
       ...when(!hostClients || !offersProject, "project" as const),
     ],
     held: [
+      ...when((props.start.alsoOn ?? []).length > 0, "with" as const),
       ...when(props.start.party !== null, "client" as const),
       ...when(props.start.project !== null, "project" as const),
     ],
@@ -283,35 +306,59 @@ function KinWorkNewForm(props: KinWorkTarget & { readonly start: KinWorkDraft })
               {KIN_WORK_NEW_COPY.ownerLabel}
             </Text>
             <View className="flex-row flex-wrap gap-2">
-              {everyone.map((to) => (
+              {chips.map((to) => (
                 <Chip
                   wrap={grows}
                   key={to.key}
                   leading={<KinAvatar avatar={to.avatar} size="mini" />}
-                  label={to.invited ? `${to.name}, invited` : to.name}
+                  label={to.name}
                   selected={to.key === ownerKey}
-                  disabled={saving || to.invited === true}
+                  disabled={saving}
                   onPress={() =>
                     setDraft((held) => kinWorkDraftHolder(held, to.principal, names.me))
                   }
                 />
               ))}
+              <Chip
+                wrap={grows}
+                icon={someoneElse ? "chevron.up" : "magnifyingglass"}
+                label={KIN_PEOPLE_PICKER.someoneElse}
+                disabled={saving}
+                onPress={() => setSomeoneElse(!someoneElse)}
+              />
             </View>
+            {!someoneElse ? null : (
+              <KinPeoplePicker
+                choices={assignees}
+                me={names.me}
+                agentLine={KIN_PEOPLE_PICKER.agentStarts}
+                picked={ownerKey === null ? [] : [ownerKey]}
+                disabled={saving}
+                onPress={(to) => {
+                  setDraft((held) => kinWorkDraftHolder(held, to.principal, names.me));
+                  setSomeoneElse(false);
+                }}
+              />
+            )}
             {hint === null ? null : (
               <Text textRole="footnote" className="px-2 text-foreground-muted">
                 {hint}
               </Text>
             )}
-            <KinWorkNewWith
-              draft={draft}
-              choices={kinTaskWithChoices(assignees, {
-                owner: everyone.find((to) => to.key === ownerKey)?.principal ?? draft.owner,
-              })}
-              names={names}
-              disabled={saving}
-              onChange={setDraft}
-            />
           </View>
+        );
+      case "with":
+        return (
+          <KinWorkNewWith
+            key={name}
+            draft={draft}
+            choices={kinTaskWithChoices(assignees, {
+              owner: everyone.find((to) => to.key === ownerKey)?.principal ?? draft.owner,
+            })}
+            names={names}
+            disabled={saving}
+            onChange={setDraft}
+          />
         );
       case "due":
         return (
@@ -422,23 +469,18 @@ function KinWorkNewForm(props: KinWorkTarget & { readonly start: KinWorkDraft })
         );
       case "notes":
         return (
-          <ListSection key={name}>
-            <KinWorkFieldBox label={KIN_WORK_NEW_COPY.notesLabel} input={notesField}>
-              <TextInput
-                ref={notesField}
-                accessibilityLabel={KIN_WORK_NEW_COPY.notesLabel}
-                value={draft.notes}
-                editable={!saving}
-                multiline
-                maxLength={KIN_WORK_NOTES_MAX}
-                onChangeText={(notes) => setDraft((held) => ({ ...held, notes }))}
-                textAlignVertical="top"
-                placeholder={KIN_WORK_NEW_COPY.notesPlaceholder}
-                placeholderTextColorClassName="accent-placeholder"
-                className="min-h-24 font-sans text-base text-foreground"
-              />
-            </KinWorkFieldBox>
-          </ListSection>
+          <KinWorkAboveKeyboard key={name} value={aboveKeyboard}>
+            <ListSection>
+              <KinWorkFieldBox label={KIN_WORK_NEW_COPY.notesLabel} input={notesField}>
+                <KinWorkNotesInput
+                  ref={notesField}
+                  value={draft.notes}
+                  disabled={saving}
+                  onChangeText={(notes) => setDraft((held) => ({ ...held, notes }))}
+                />
+              </KinWorkFieldBox>
+            </ListSection>
+          </KinWorkAboveKeyboard>
         );
     }
   };
@@ -471,7 +513,7 @@ function KinWorkNewForm(props: KinWorkTarget & { readonly start: KinWorkDraft })
           // In this sheet React Native's own keyboard inset scrolls the focused title under the
           // bar on open; the fields further down lift themselves (`KinWorkAboveKeyboard`).
           contentInsetAdjustmentBehavior="automatic"
-          contentContainerStyle={{ padding: 16, paddingBottom: 32, gap: 20 }}
+          contentContainerStyle={{ padding: 16, paddingBottom: 32 + keyboardHeight, gap: 20 }}
         >
           {gate !== null ? (
             <KinGateView gate={gate} refused={kinWorkOnlyOwner("tasks")} label={words.title} />
@@ -562,5 +604,37 @@ function KinWorkNewWith(props: {
         </Text>
       ) : null}
     </View>
+  );
+}
+
+/** The new task's notes, lifted above the keyboard as they grow (inside `KinWorkAboveKeyboard`). */
+function KinWorkNotesInput({
+  ref,
+  ...props
+}: {
+  readonly ref: React.RefObject<ComponentRef<typeof TextInput> | null>;
+  readonly value: string;
+  readonly disabled: boolean;
+  readonly onChangeText: (notes: string) => void;
+}) {
+  const lift = useKinWorkLiftWhileTyping(ref);
+  return (
+    <TextInput
+      ref={ref}
+      accessibilityLabel={KIN_WORK_NEW_COPY.notesLabel}
+      value={props.value}
+      editable={!props.disabled}
+      multiline
+      maxLength={KIN_WORK_NOTES_MAX}
+      onFocus={lift}
+      onChangeText={(notes) => {
+        props.onChangeText(notes);
+        lift();
+      }}
+      textAlignVertical="top"
+      placeholder={KIN_WORK_NEW_COPY.notesPlaceholder}
+      placeholderTextColorClassName="accent-placeholder"
+      className="min-h-24 font-sans text-base text-foreground"
+    />
   );
 }

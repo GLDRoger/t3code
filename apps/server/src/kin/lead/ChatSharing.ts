@@ -1,3 +1,5 @@
+import { sha256Hex } from "../shortHash.ts";
+
 import {
   KinCardAsker,
   KinChatId,
@@ -16,9 +18,13 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 
+import type { KinIdentity } from "../chat/KinIdentity.ts";
+import type { KinStop } from "./KinStop.ts";
+import { KinPresence, syncQueued } from "../reply/KinPresence.ts";
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
 import { historyFloor } from "../chat/sharing.ts";
+import { standingReminderBody } from "../triggers/standingReminder.ts";
 import { abortChatTurns } from "./Audience.ts";
 import { didVisibleWork } from "./KinEventQueue.ts";
 import { cardAudience } from "./LeadDelivery.ts";
@@ -34,10 +40,10 @@ const PERSON_ASK_TAGS = ["chat.message", "widget.action"] as const;
  * The line a chat hears when a join stopped an agent before it answered a person, on every path
  * that stops it (`onPersonJoined`, `KinReplyBridge`). `partway`: the turn did something visible.
  */
-export const stoppedByJoinNotice = (leadName: string, partway: boolean) =>
+export const stoppedByJoinNotice = (partway: boolean) =>
   partway
-    ? `${leadName} didn't finish its reply: someone joined while it was working. What it had already done stays; ask again for the answer.`
-    : `${leadName} didn't reply: someone joined before it answered. Send it again.`;
+    ? "A reply was interrupted when someone joined. Work already done stays. Send it again for an answer."
+    : "What was sent just before someone joined went unanswered. Send it again.";
 
 /** The fixed line a delegated task's card in a shared chat shows instead of its own. */
 const movedCardTitle = (lead: string) => `Moved to your private chat with ${lead}`;
@@ -61,8 +67,8 @@ const endChatThreads = Effect.fnUntraced(function* (
 /**
  * In every join's transaction, after `recordJoin`: aborts the running turns there and ends the
  * chat's lead threads; expires waiting events below the history floor; names the tasks agents
- * delegated there, whose cards the caller freezes, as only owner-only turns delegate. Returns what
- * runs after commit, the chat's lines for asks it left unanswered (`tellStopped`) included.
+ * delegated there, whose cards the caller freezes. The caller must run `finishPersonJoin` before
+ * committing, so event expiry and failure lines are durable together.
  */
 export const onPersonJoined = Effect.fn("KinChatSharing.onPersonJoined")(function* (input: {
   readonly orgId: KinOrgId;
@@ -98,58 +104,96 @@ export const onPersonJoined = Effect.fn("KinChatSharing.onPersonJoined")(functio
     UPDATE kin_events AS e SET state = 'expired'
     WHERE ${asked} AND (e.state = 'queued' OR (${heldByAborted}))
     RETURNING agent_id AS "agentId", event_id AS "eventId"`;
-  return { turns, threads, expired, moved, stopped: yield* stoppedLines(sql, input, expired) };
+  return {
+    turns,
+    threads,
+    expired,
+    moved,
+    stopped: yield* stoppedLines(sql, input.orgId, expired),
+  };
 });
 
-/**
- * One line per agent whose person's ask this join expired, its id from the join so a retry
- * posts it once. Read in the join's transaction: the aborted turn does nothing after it.
- */
+/** Make the failure line durable with the expiry. Publish it and stop the old run after commit. */
+export const finishPersonJoin = Effect.fn("KinChatSharing.finishPersonJoin")(function* (
+  chat: { readonly orgId: KinOrgId; readonly chatId: string },
+  join: Effect.Success<ReturnType<typeof onPersonJoined>>,
+  services: {
+    readonly identity?: KinIdentity["Service"];
+    readonly stop?: KinStop["Service"];
+    readonly presence?: KinPresence["Service"];
+    readonly repo: KinChatRepository["Service"];
+    readonly hub: KinChatHub["Service"];
+  },
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const { identity, stop, presence, repo, hub } = services;
+  if (join.stopped.length > 0)
+    yield* tellStopped({ ...chat, lines: join.stopped }).pipe(
+      Effect.provideService(KinChatRepository, repo),
+      Effect.provideService(KinChatHub, hub),
+    );
+  yield* sql.afterCommit(
+    Effect.gen(function* () {
+      if (identity !== undefined)
+        for (const threadId of join.threads)
+          yield* identity.endAgentThread({ orgId: chat.orgId, threadId }).pipe(Effect.ignore);
+      if (stop !== undefined && join.turns.length > 0)
+        yield* stop.abortTurns(
+          chat.orgId,
+          join.turns.map((turn) => KinWakeupId.make(turn.wakeupId)),
+        );
+      if (presence !== undefined)
+        for (const agentId of new Set(join.expired.map((row) => row.agentId)))
+          yield* syncQueued(presence, chat.orgId, agentId).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+          );
+    }),
+  );
+});
+
+/** One line for the join, without revealing how many unanswered human messages expired. */
 const stoppedLines = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
-  input: { readonly orgId: KinOrgId; readonly chatId: string; readonly personId: string },
+  orgId: KinOrgId,
   expired: ReadonlyArray<{ readonly eventId: string }>,
 ) {
   if (expired.length === 0) return [];
-  const [join] = yield* sql<{ memberId: string; joinedSeq: number | null }>`
-    SELECT member_id AS "memberId", joined_seq AS "joinedSeq" FROM kin_chat_members
-    WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId} AND principal_kind = 'person'
-      AND person_id = ${input.personId} AND left_at IS NULL
-    ORDER BY member_id LIMIT 1`;
-  if (join === undefined) return [];
-  const asked = yield* sql<{ agentId: KinAgentId; leadName: string; wakeupId: string | null }>`
-    SELECT DISTINCT e.agent_id AS "agentId", l.name AS "leadName", e.wakeup_id AS "wakeupId"
-    FROM kin_events e JOIN kin_leads l ON l.org_id = e.org_id AND l.agent_id = e.agent_id
-    JOIN kin_messages m ON m.org_id = e.org_id
+  const asked = yield* sql<{ messageId: string; wakeupId: string | null }>`
+    SELECT DISTINCT m.message_id AS "messageId", e.wakeup_id AS "wakeupId"
+    FROM kin_events e JOIN kin_messages m ON m.org_id = e.org_id
       AND m.message_id = json_extract(e.json, '$.messageId')
-    WHERE e.org_id = ${input.orgId} AND e.event_id IN ${sql.in(expired.map((row) => row.eventId))}
+    WHERE e.org_id = ${orgId} AND e.event_id IN ${sql.in(expired.map((row) => row.eventId))}
       AND e.tag IN ${sql.in(PERSON_ASK_TAGS)} AND m.author_kind = 'human'
-    ORDER BY 1, 3`;
-  const lines = new Map<KinAgentId, { leadName: string; partway: boolean }>();
-  for (const row of asked) {
-    const partway =
-      row.wakeupId !== null &&
-      (yield* didVisibleWork({ orgId: input.orgId, wakeupId: KinWakeupId.make(row.wakeupId) }));
-    const line = lines.get(row.agentId);
-    lines.set(row.agentId, {
-      leadName: row.leadName,
-      partway: partway || line?.partway === true,
-    });
+      AND NOT EXISTS (SELECT 1 FROM kin_events answered
+        WHERE answered.org_id = m.org_id AND answered.replied_at IS NOT NULL
+          AND answered.tag IN ${sql.in(PERSON_ASK_TAGS)}
+          AND json_extract(answered.json, '$.messageId') = m.message_id)
+    ORDER BY m.seq, m.message_id, e.wakeup_id`;
+  if (asked.length === 0) return [];
+  const messageIds = [...new Set(asked.map(({ messageId }) => messageId))].sort();
+  let partway = false;
+  for (const wakeupId of new Set(asked.map((row) => row.wakeupId))) {
+    if (wakeupId === null) continue;
+    if (yield* didVisibleWork({ orgId, wakeupId: KinWakeupId.make(wakeupId) })) {
+      partway = true;
+      break;
+    }
   }
-  return [...lines].map(([agentId, line]) => ({
-    messageId: KinMessageId.make(
-      `kin-join-stopped:${join.memberId}:${join.joinedSeq ?? 0}:${agentId}`,
-    ),
-    body: stoppedByJoinNotice(line.leadName, line.partway),
-  }));
+  const hash = sha256Hex(messageIds.join("\n"));
+  return [
+    {
+      messageId: KinMessageId.make(`kin-join-stopped:${hash}`),
+      body: stoppedByJoinNotice(partway),
+    },
+  ];
 });
 
-/** After the join commits: posts its `stoppedLines` where everyone in the chat now reads. */
-export const tellStopped = Effect.fn("KinChatSharing.tellStopped")(function* (input: {
+const tellStopped = Effect.fn("KinChatSharing.tellStopped")(function* (input: {
   readonly orgId: KinOrgId;
   readonly chatId: string;
   readonly lines: ReadonlyArray<{ readonly messageId: KinMessageId; readonly body: string }>;
 }) {
+  const sql = yield* SqlClient.SqlClient;
   const repo = yield* KinChatRepository;
   const hub = yield* KinChatHub;
   for (const line of input.lines) {
@@ -174,14 +218,14 @@ export const tellStopped = Effect.fn("KinChatSharing.tellStopped")(function* (in
       createdAt: DateTime.formatIso(DateTime.makeUnsafe(yield* Clock.currentTimeMillis)),
       editedAt: null,
     });
-    yield* hub.publish({ type: "message.posted", orgId: input.orgId, message });
+    yield* sql.afterCommit(hub.publish({ type: "message.posted", orgId: input.orgId, message }));
   }
 });
 
 /**
- * In the transaction that removes `personId` from the org: every event that is theirs (their
- * message, tap or reaction, work done for them, anything in their direct chats) expires, turns
- * holding one abort, and those chats' lead threads end. Returns what the caller runs after commit.
+ * In the org removal transaction: aborts turns holding events for the removed person and ends
+ * lead threads for the person's direct chats. Marks replied events in aborted turns done before
+ * expiring the remaining queued, failed, or aborted claims. Returns what runs after commit.
  */
 export const onPersonRemoved = Effect.fn("KinChatSharing.onPersonRemoved")(function* (input: {
   readonly orgId: KinOrgId;
@@ -209,12 +253,14 @@ export const onPersonRemoved = Effect.fn("KinChatSharing.onPersonRemoved")(funct
       AND EXISTS (SELECT 1 FROM kin_events e WHERE e.org_id = w.org_id
         AND e.agent_id = w.agent_id AND e.wakeup_id = w.wakeup_id AND ${theirs})
     RETURNING agent_id AS "agentId", wakeup_id AS "wakeupId"`;
-  // Claimed by a turn just aborted, too: its finish requeues what it held, and these never run.
+  const heldByAborted = sql`e.state = 'claimed' AND EXISTS (SELECT 1 FROM kin_wakeups w
+    WHERE w.org_id = e.org_id AND w.wakeup_id = e.wakeup_id AND w.aborted_at IS NOT NULL)`;
+  yield* sql`UPDATE kin_events AS e SET state = 'done'
+    WHERE e.org_id = ${input.orgId} AND ${theirs} AND ${heldByAborted} AND e.replied_at IS NOT NULL`;
   const expired = yield* sql<{ agentId: KinAgentId; heldBy: string | null }>`
     UPDATE kin_events AS e SET state = 'expired'
     WHERE e.org_id = ${input.orgId} AND ${theirs} AND (e.state IN ('queued', 'failed')
-      OR (e.state = 'claimed' AND EXISTS (SELECT 1 FROM kin_wakeups w
-        WHERE w.org_id = e.org_id AND w.wakeup_id = e.wakeup_id AND w.aborted_at IS NOT NULL)))
+      OR (${heldByAborted}))
     RETURNING agent_id AS "agentId", held_by AS "heldBy"`;
   const threads = yield* endChatThreads(
     sql,
@@ -282,7 +328,7 @@ const standingCard = (type: string, state: unknown) => {
   if (type === "deferral")
     return {
       state: { ...state, title: "", text: "" },
-      body: `A reminder ${who} asked for is set.`,
+      body: standingReminderBody(who),
     };
   if (type === "scheduled_task")
     return {
@@ -311,9 +357,12 @@ export const settleCards = Effect.fn("KinChatSharing.settleCards")(function* (in
   const [chat] = yield* sql<{ from: number | null }>`
     SELECT ${historyFloor(sql, input.orgId, input.chatId)} AS "from"`;
   if (chat === undefined || chat.from === null) return;
-  const rows = yield* sql<{ widgetId: string; type: string; body: string }>`
-    SELECT w.widget_id AS "widgetId", w.type, m.body FROM kin_widgets w
+  const rows = yield* sql<{ widgetId: string; type: string; body: string; beforeSharing: number }>`
+    SELECT w.widget_id AS "widgetId", w.type, m.body,
+      m.seq < c.shared_from_seq AS "beforeSharing"
+    FROM kin_widgets w
     JOIN kin_messages m ON m.org_id = w.org_id AND m.message_id = w.message_id
+    JOIN kin_chats c ON c.org_id = m.org_id AND c.chat_id = m.chat_id
     WHERE w.org_id = ${input.orgId} AND w.chat_id = ${input.chatId} AND w.closed_at IS NULL
       AND m.seq < ${chat.from} AND w.type NOT IN ('approval', 'task')
     ORDER BY m.seq, w.widget_id`;
@@ -338,11 +387,17 @@ export const settleCards = Effect.fn("KinChatSharing.settleCards")(function* (in
     ) {
       const to = standing === undefined ? lead.ownerChatId : KinChatId.make(input.chatId);
       // A fresh line per floor: a later join re-anchors it again.
+      const messageId = KinMessageId.make(`${row.widgetId}:moved:${chat.from}`);
+      // The original reminder stays behind the first join's history floor.
+      const bareReminder =
+        standing !== undefined && row.type === "deferral" && row.beforeSharing === 1;
+      if (bareReminder && Option.isSome(yield* repo.getMessage({ orgId: input.orgId, messageId })))
+        continue;
       const line = yield* repo.insertMessage({
         orgId: input.orgId,
         chatId: to,
         audience,
-        messageId: KinMessageId.make(`${row.widgetId}:moved:${chat.from}`),
+        messageId,
         author: { _tag: "system" },
         kind: "system",
         body: standing?.body ?? row.body,
@@ -357,6 +412,10 @@ export const settleCards = Effect.fn("KinChatSharing.settleCards")(function* (in
         createdAt: at,
         editedAt: null,
       });
+      if (bareReminder) {
+        yield* hub.publish({ type: "message.posted", orgId: input.orgId, message: line });
+        continue;
+      }
       yield* sql`UPDATE kin_widgets SET chat_id = ${to}, message_id = ${line.messageId}
         WHERE org_id = ${input.orgId} AND widget_id = ${widgetId}`;
       yield* sql`UPDATE kin_waiting SET chat_id = ${to}

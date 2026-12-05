@@ -13,8 +13,7 @@ import {
   type AuthEnvironmentScope,
   type EnvironmentId,
   type ClientGuardedRpcTag,
-  KIN_CHAT_WS_METHODS,
-  KIN_PUSH_WS_METHODS,
+  type KinSubscriptionRpcTag,
   ORCHESTRATION_V2_WS_METHODS,
   WS_METHODS,
 } from "@t3tools/contracts";
@@ -61,6 +60,7 @@ export type EnvironmentRpcTag = keyof WsRpcProtocolClient & string;
 type RpcMethod<TTag extends EnvironmentRpcTag> = WsRpcProtocolClient[TTag];
 
 export type EnvironmentSubscriptionRpcTag =
+  | KinSubscriptionRpcTag
   | typeof WS_METHODS.providerAuthSubscribe
   | typeof WS_METHODS.providerInstallSubscribe
   | typeof ORCHESTRATION_V2_WS_METHODS.subscribeShell
@@ -79,6 +79,7 @@ export type EnvironmentSubscriptionRpcTag =
   | typeof WS_METHODS.serverGetDatabaseStorage
   | typeof WS_METHODS.subscribeTerminalMetadata
   | typeof WS_METHODS.subscribePreviewEvents
+  | typeof WS_METHODS.subscribeHtmlPreviewTheme
   | typeof WS_METHODS.subscribeDiscoveredLocalServers
   | typeof WS_METHODS.subscribeDeviceState
   | typeof WS_METHODS.subscribeResourceTelemetry
@@ -89,16 +90,7 @@ export type EnvironmentSubscriptionRpcTag =
   | typeof WS_METHODS.subscribeWorktreeSetup
   | typeof WS_METHODS.subscribeProjectClones
   | typeof WS_METHODS.terminalAttach
-  | typeof WS_METHODS.terminalObserve
-  | typeof KIN_CHAT_WS_METHODS.chatsSubscribe
-  | typeof KIN_CHAT_WS_METHODS.chatSubscribe
-  | "kin.docs.subscribe"
-  | "kin.work.subscribe"
-  | "kin.refreshes.subscribe"
-  | "kin.pulse.subscribe"
-  | "kin.money.subscribe"
-  | "kin.open.subscribe"
-  | typeof KIN_PUSH_WS_METHODS.watch;
+  | typeof WS_METHODS.terminalObserve;
 
 export type EnvironmentStreamCommandRpcTag =
   | typeof WS_METHODS.chatGptHandoffSubscribe
@@ -129,10 +121,17 @@ export class EnvironmentRpcSubscriptionObserver extends Context.Reference<{
 }) {}
 
 export const isRpcClientError = Schema.is(RpcClientError.RpcClientError);
+
+/** The socket dropped before the reply arrived, so the server may or may not have applied it. */
+export const isLostTransportCause = (cause: Cause.Cause<unknown>) =>
+  // Closing the session interrupts the request, which can beat the protocol error.
+  Cause.hasInterruptsOnly(cause) ||
+  cause.reasons.some((reason) => reason._tag === "Fail" && isRpcClientError(reason.error));
+
 const isEnvironmentAuthorizationError = Schema.is(EnvironmentAuthorizationError);
 
 export function scopeRequiredError(scope: AuthEnvironmentScope): EnvironmentAuthorizationError {
-  const text = msg("This connection requires {scope}.", { scope });
+  const text = msg`This connection requires ${{ scope }}.`;
   return withI18nMessage(
     new EnvironmentAuthorizationError({
       ...authScopeRequiredResponse(scope),
@@ -187,9 +186,7 @@ export const currentSession = Effect.fn("EnvironmentRpc.currentSession")(functio
           Effect.fail(
             new EnvironmentRpcUnavailableError({
               environmentId: supervisor.target.environmentId,
-              ...translatableMessage(
-                msg("{host} is not connected.", { host: supervisor.target.label }),
-              ),
+              ...translatableMessage(msg`${{ host: supervisor.target.label }} is not connected.`),
             }),
           ),
         onSome: Effect.succeed,
@@ -304,6 +301,8 @@ interface SubscriptionOptions<TTag extends EnvironmentSubscriptionRpcTag> {
   ) => Effect.Effect<void, never, never>;
   readonly retryExpectedFailureAfter?: Duration.Input;
   readonly resubscribe?: Stream.Stream<unknown, never, never>;
+  /** Start subscribing while the socket is synchronizing initial config, before `session` publishes. */
+  readonly includeOpeningSession?: boolean;
 }
 
 function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
@@ -324,16 +323,30 @@ function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
     Effect.gen(function* () {
       const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
       const observer = yield* EnvironmentRpcSubscriptionObserver;
-      const sessionChanges = SubscriptionRef.changes(supervisor.session);
+      const openingSession =
+        options?.includeOpeningSession === true ? supervisor.openingSession : undefined;
+      const readSession = () =>
+        openingSession === undefined
+          ? SubscriptionRef.get(supervisor.session)
+          : SubscriptionRef.get(supervisor.session).pipe(
+              Effect.filterOrElse(Option.isSome, () => SubscriptionRef.get(openingSession)),
+            );
+      const sessionChanges =
+        openingSession === undefined
+          ? SubscriptionRef.changes(supervisor.session)
+          : Stream.merge(
+              SubscriptionRef.changes(supervisor.session),
+              SubscriptionRef.changes(openingSession),
+            ).pipe(
+              Stream.mapEffect(readSession),
+              Stream.changesWith(
+                (previous, next) => Option.getOrNull(previous) === Option.getOrNull(next),
+              ),
+            );
       const sessions =
         options?.resubscribe === undefined
           ? sessionChanges
-          : Stream.merge(
-              sessionChanges,
-              options.resubscribe.pipe(
-                Stream.mapEffect(() => SubscriptionRef.get(supervisor.session)),
-              ),
-            );
+          : Stream.merge(sessionChanges, options.resubscribe.pipe(Stream.mapEffect(readSession)));
       return sessions.pipe(
         Stream.switchMap(
           Option.match({
@@ -471,6 +484,11 @@ function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
                       // A reported defect parks until the next session or resubscribe. Failing would
                       // end the whole subscription, so a mounted screen never syncs again.
                       if (options?.onDefect !== undefined && Cause.hasDies(cause)) {
+                        return Stream.empty;
+                      }
+                      // Closing an RpcClient (e.g. a failed opening route) fails its open streams
+                      // with an interrupt. Park until the next session rather than end for good.
+                      if (Cause.hasInterruptsOnly(cause)) {
                         return Stream.empty;
                       }
                       return Stream.failCause(cause);

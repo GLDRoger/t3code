@@ -1,23 +1,30 @@
 import {
+  KIN_CHATS_SETTLE_AFTER_DEFAULT_HOURS,
   KIN_COMPANY_CHAT_TEAM_ID,
   KIN_TEAM_ROOM_TEAM_ID,
   kinIsPeopleChat,
   type KinAgentId,
   type KinChatId,
   type KinChatMembersResult,
+  type KinChatsSettleAfterHours,
   type KinChatSummary,
+  type KinPersonProfile,
 } from "@t3tools/contracts";
+import { msg } from "gt-i18n";
 
 import { KIN_RETIRED_LABEL, kinRetiredDirectAgentId } from "./kinAgentRetire.ts";
 import { kinAttachmentSummary } from "./kinAttachments.ts";
+import { kinNoAgentNoticeOver } from "./kinChatFeed.ts";
 import type { KinInboxView } from "./kinInboxModel.ts";
-import { kinMessageableAgents, type KinNewChatAgent } from "./kinPeopleChat.ts";
+import { kinMessageableAgents, kinPeopleChatWith, type KinNewChatAgent } from "./kinPeopleChat.ts";
 import {
   kinChatRowLabel,
   kinChatRowView,
   type KinChatRowView,
   type KinDirectory,
 } from "./kinScreenState.ts";
+import { KIN_AGENTS_PAGE } from "./kinLeadPresentation.ts";
+import { KIN_STOP, type KinPausedAgents } from "./kinStop.ts";
 
 export interface KinChatListRow {
   readonly chat: KinChatSummary;
@@ -52,9 +59,22 @@ const CARD_PREVIEWS: ReadonlyArray<readonly [prefix: string, preview: string]> =
   ["scheduled:", "Scheduled task"],
 ];
 
-function previewOf(chat: KinChatSummary, view: KinChatRowView): string {
+function previewOf(
+  chat: KinChatSummary,
+  view: KinChatRowView,
+  waiting: KinInboxView["waiting"],
+  paused: KinPausedAgents | null,
+): string {
   const last = chat.lastMessage;
   if (last === null) return "No messages yet";
+  // The host keeps one notice open per company, maybe in another chat: while it is, none is awake.
+  if (
+    kinNoAgentNoticeOver(last, waiting) &&
+    !waiting.some(
+      (item) => item.orgId === last.orgId && item.messageId?.startsWith("kin-no-lead:") === true,
+    )
+  )
+    return paused?.every === true ? KIN_AGENTS_PAGE.paused : KIN_STOP.running;
   if (last.withdrawn !== undefined) return "Withdrew a message";
   if (last.status === "deleted") return view.preview;
   if (last.body.trim() === "" && last.widgetId !== null) {
@@ -64,6 +84,19 @@ function previewOf(chat: KinChatSummary, view: KinChatRowView): string {
   if (last.body.trim() === "" && last.attachments !== undefined)
     return kinAttachmentSummary(last.attachments);
   return view.preview;
+}
+
+/** A paused agent's run can't go on, whatever its last presence line said. */
+function workingIn(chat: KinChatSummary, paused: KinPausedAgents | null): boolean {
+  if (chat.working !== true) return false;
+  if (paused === null || paused.agents.size === 0) return true;
+  if (paused.every) return false;
+  const agents =
+    chat.activeWakeups?.map((wakeup) => wakeup.agentId) ??
+    chat.members.flatMap((member) =>
+      member.leftAt === null && member.principal._tag === "agent" ? [member.principal.agentId] : [],
+    );
+  return agents.length === 0 || agents.some((agentId) => !paused.agents.has(agentId));
 }
 
 /**
@@ -88,20 +121,25 @@ function endedPeopleChat(chat: KinChatSummary, me: ReadonlySet<string>): boolean
 export function kinChatListRows(
   inbox: KinInboxView,
   directory: KinDirectory,
+  /** From the agents list (`kinPausedAgents`); null where it isn't read. */
+  paused: KinPausedAgents | null = null,
 ): ReadonlyArray<KinChatListRow> {
   const shown = inbox.rows.filter((row) => !endedPeopleChat(row.chat, directory.me));
   const rows = shown.map((row): KinChatListRow => {
     const view = kinChatRowView(row, directory);
     const retired = kinRetiredDirectAgentId(row.chat, directory.retiredAgents) !== null;
     const fresh = row.chat.lastMessage === null;
+    // A host can hold several companies: one company's pauses say nothing about another's chats.
+    const here = paused?.orgId === undefined || paused.orgId === row.chat.orgId ? paused : null;
     return {
       chat: row.chat,
       view,
       author: view.author === "You" || row.chat.kind !== "direct" ? view.author : null,
       // Nobody is there to say hello to.
-      preview: retired && fresh ? KIN_RETIRED_LABEL : previewOf(row.chat, view),
+      preview:
+        retired && fresh ? KIN_RETIRED_LABEL : previewOf(row.chat, view, inbox.waiting, here),
       needsYou: row.fold === "needsYou",
-      working: row.chat.working === true,
+      working: workingIn(row.chat, here),
       fresh,
       retired,
       company: row.chat.teamId === KIN_COMPANY_CHAT_TEAM_ID,
@@ -139,20 +177,33 @@ export interface KinChatListFold {
   readonly fixed: ReadonlySet<KinChatId>;
 }
 
+const HOUR_MS = 3_600_000;
+
+/** Hours after a chat's newest message before a read chat settles: 12 unless chosen otherwise. */
+export const kinChatsSettleAfterHours = (
+  profile: Pick<KinPersonProfile, "chatsSettleAfterHours"> | null | undefined,
+): KinChatsSettleAfterHours =>
+  profile?.chatsSettleAfterHours ?? KIN_CHATS_SETTLE_AFTER_DEFAULT_HOURS;
+
 /**
- * The few chats on top and the rest settled. A chat comes up while it has unread words (muted or
- * not), waits on the viewer or has an agent working, and stays up while its id is in `keptUp`,
- * so a list on screen never moves a row from under a finger. The main agent is the host's team
- * agent (`teamAgentId`), never matched by name.
+ * The few chats on top and the rest settled. A chat stays up while unread, waiting, working,
+ * younger than `settleAfterHours`, or in `keptUp` (so nothing moves under a finger). The main
+ * agent is the host's `teamAgentId`, never matched by name.
  */
 export function kinChatListFold(
   rows: ReadonlyArray<KinChatListRow>,
   options: {
     readonly mainAgentId: KinAgentId | null;
     readonly keptUp?: ReadonlySet<KinChatId>;
+    /** Epoch ms used to measure each chat's newest message age. */
+    readonly now: number;
+    /** Hours after a chat's newest message before a read chat settles; defaults to 12. */
+    readonly settleAfterHours?: KinChatsSettleAfterHours;
   },
 ): KinChatListFold {
-  const { mainAgentId } = options;
+  const { mainAgentId, now } = options;
+  const settleWindowMs =
+    (options.settleAfterHours ?? KIN_CHATS_SETTLE_AFTER_DEFAULT_HOURS) * HOUR_MS;
   const main = (row: KinChatListRow) =>
     mainAgentId !== null &&
     row.chat.kind === "direct" &&
@@ -172,11 +223,17 @@ export function kinChatListFold(
     .flatMap((row) => (row.pinnedAt === null ? [] : [{ row, at: row.pinnedAt }]))
     .sort((a, b) => a.at.localeCompare(b.at))
     .map(({ row }) => row);
+  const recent = (row: KinChatListRow) => {
+    if (settleWindowMs <= 0 || row.view.sentAt === null) return false;
+    const sentMs = Date.parse(row.view.sentAt);
+    return !Number.isNaN(sentMs) && now - sentMs < settleWindowMs;
+  };
   const comesUp = (row: KinChatListRow) =>
     row.view.unread > 0 ||
     row.quietNew ||
     row.needsYou ||
     row.working ||
+    recent(row) ||
     options.keptUp?.has(row.chat.chatId) === true;
   const loose = rest.filter((row) => row.pinnedAt === null);
   const up = [...fixed, ...pinned, ...loose.filter(comesUp)];
@@ -190,6 +247,25 @@ export function kinChatListFold(
     : { up, settled, fixed: fixedIds };
 }
 
+/** Choices for when a read chat moves under Settled, shared by web and phone. */
+export const KIN_CHATS_SETTLE_OPTIONS: ReadonlyArray<{
+  readonly hours: KinChatsSettleAfterHours;
+  readonly label: string;
+}> = [
+  { hours: 0, label: msg("Right away") },
+  { hours: 6, label: msg("After 6 hours") },
+  { hours: 12, label: msg("After 12 hours") },
+  { hours: 24, label: msg("After 24 hours") },
+];
+
+/** Settings copy for when a read chat moves under Settled, shared by web and phone. */
+export const KIN_CHATS_SETTLE = {
+  section: msg({ context: "settings section for chat list preferences" })`Chats`,
+  label: msg("Move read chats to Settled"),
+  hint: msg("Unread chats and chats that need you always stay up."),
+  failed: msg("Couldn't save that."),
+} as const;
+
 /**
  * Who stays up while the list is on screen: who was up when it came into view, and anyone that
  * came up since. The same set back when nothing new came up, so a render can compare it.
@@ -201,6 +277,18 @@ export function kinChatsKeptUp(
   return up.every((row) => kept.has(row.chat.chatId))
     ? kept
     : new Set([...kept, ...up.map((row) => row.chat.chatId)]);
+}
+
+/**
+ * Whether a row offers Pin: where the chat's details have the pin switch. Not the rows always on
+ * top, a retired agent's chat, or a chat between two people (its header opens the other person).
+ */
+export function kinChatListRowPinnable(
+  row: KinChatListRow,
+  fixed: ReadonlySet<KinChatId>,
+  me: ReadonlySet<string>,
+): boolean {
+  return !fixed.has(row.chat.chatId) && !row.retired && kinPeopleChatWith(row.chat, me) === null;
 }
 
 /** The line over the settled chats on web; T3's shelf header on the phone draws its own. */
@@ -262,7 +350,7 @@ export const KIN_CHATS_AGENTS_TITLE = "Agents you can message";
 
 /** One line on the first Chats screen until the person dismisses it on this phone. */
 export const KIN_CHATS_INTRO = {
-  line: "Kin is your company's assistant: tell one of its agents what you need, and it gets started.",
+  line: "Avalon Flow is your company's assistant: tell one of its agents what you need, and it gets started.",
   dismiss: "Dismiss",
 } as const;
 

@@ -3,10 +3,12 @@ import {
   KinAgentId,
   KinChatId,
   KinEventId,
+  KinMemoryItemId,
   KinMessageId,
   KinPersonId,
   KinWakeupId,
   KinWidgetId,
+  kinReminderWidgetId,
   ThreadId,
   type KinMemberId,
   type KinMessage,
@@ -26,6 +28,7 @@ import * as ChatWake from "../lead/ChatWake.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
 import * as KinLevels from "../lead/KinLevels.ts";
 import * as Reach from "../lead/Reach.ts";
+import { setInChat } from "../lead/tracked.ts";
 import * as KinPersistence from "../persistence/KinPersistence.ts";
 import * as Presence from "../reply/KinPresence.ts";
 import * as Hub from "./KinChatHub.ts";
@@ -37,6 +40,7 @@ import { environment } from "./TaskCard.testkit.ts";
 import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
 // After the chat service: the two import each other, and this order is the one that loads.
 import { deferralOrigin } from "../triggers/deferralOrigin.ts";
+import { deferralWidgetId, makeDeferralCards } from "../triggers/deferrals.ts";
 
 const at = "1970-01-01T00:00:00.000Z";
 const layer = Layer.mergeAll(Groups.layer, Service.layer, KinEventQueue.layer).pipe(
@@ -523,10 +527,25 @@ it.effect(
           file_attachment_id, worker_id)
         VALUES (${orgId}, 'doc-record', 1, 'file', 'Report', 'created', 'Made', '[]', 'agent',
           ${tech}, 'worker', 'kin-doc-job:wk-doc:report.pdf', 0, 'kin-chat-docfile', 'wk-doc')`;
+      for (const [id, person] of [
+        ["kin-chat-mail-company", null],
+        ["kin-chat-mail-personal", priya.personId],
+      ] as const) {
+        yield* sql`INSERT INTO kin_doc_versions (org_id, record_id, version, body_kind, title, kind,
+          summary, operations_json, actor_kind, actor_id, via, origin_key, created_at,
+          file_attachment_id, worker_id, file_json)
+        VALUES (${orgId}, ${id}, 1, 'file', 'Report', 'created', 'Saved', '[]', 'agent',
+          ${tech}, 'lead', ${id}, 0, ${id}, ${id},
+          ${JSON.stringify({ source: { kind: "mail", ...(person === null ? {} : { privateTo: person }) } })})`;
+      }
       yield* sql`PRAGMA foreign_keys = ON`;
       assert.isTrue(yield* chats.attachmentReadable([owner], "kin-chat-docfile"));
       for (const who of [priya, sam])
         assert.isFalse(yield* chats.attachmentReadable([who], "kin-chat-docfile"));
+      assert.isTrue(yield* chats.attachmentReadable([owner], "kin-chat-mail-company"));
+      assert.isFalse(yield* chats.attachmentReadable([priya], "kin-chat-mail-company"));
+      assert.isTrue(yield* chats.attachmentReadable([priya], "kin-chat-mail-personal"));
+      assert.isFalse(yield* chats.attachmentReadable([owner, sam], "kin-chat-mail-personal"));
       // A picture's file is read by whoever reads the reply it was posted on, until redrawn
       // where only the owner reads.
       const posted = (version: number, image: string) =>
@@ -639,7 +658,14 @@ it.effect(
       const chatId = direct!.chatId;
       yield* say(owner, chatId, "Merge the release PR");
       const first = yield* wake(tech);
-      const offer = yield* say(first, chatId, "Merged. I can tag the release too if you want.");
+      const offer = yield* chats
+        .send(first, {
+          chatId,
+          clientMessageId: "tag-release",
+          body: "Tag the release too?",
+          intent: "question",
+        })
+        .pipe(Effect.flatMap(said));
       yield* queue.finish({ orgId, wakeupId: first.wakeupId, status: "completed" });
       const react = (emoji: "👍" | "👎") =>
         chats
@@ -827,8 +853,8 @@ it.effect(
           .map((row) => row.state),
         ["expired"],
       );
-      // What it was asked goes unanswered, and the chat hears it once, where Sam reads too.
-      const told = "Tech lead didn't reply: someone joined before it answered. Send it again.";
+      // The join expires three asks but posts one line, visible to Sam without the dropped count.
+      const told = "What was sent just before someone joined went unanswered. Send it again.";
       const lines = sql<{ messageId: KinMessageId; body: string }>`SELECT message_id AS
         "messageId", body FROM kin_messages WHERE chat_id = ${chatId} AND author_kind = 'system'
         ORDER BY seq`;
@@ -847,7 +873,6 @@ it.effect(
         ChatSharing.onPersonJoined({ orgId, chatId, personId: sam.personId }),
       );
       assert.deepStrictEqual(again.stopped, []);
-      yield* ChatSharing.tellStopped({ orgId, chatId, lines: yield* lines });
       assert.lengthOf(yield* lines, 1);
       yield* queue.finish({ orgId, wakeupId: running.wakeupId, status: "completed" });
       // Said after Sam joined, and a tap there on the card from before: only the first is his.
@@ -873,19 +898,19 @@ it.effect.each([
     joiner: "member",
     before: "a tool call",
     lines: [
-      "Tech lead didn't finish its reply: someone joined while it was working. What it had already done stays; ask again for the answer.",
+      "A reply was interrupted when someone joined. Work already done stays. Send it again for an answer.",
     ],
   },
   {
     joiner: "member",
     before: "still queued",
-    lines: ["Tech lead didn't reply: someone joined before it answered. Send it again."],
+    lines: ["What was sent just before someone joined went unanswered. Send it again."],
   },
   // `historyFloor` exempts only the chat's own owner member: a co-owner's join moves it too.
   {
     joiner: "co_owner",
     before: "nothing",
-    lines: ["Tech lead didn't reply: someone joined before it answered. Send it again."],
+    lines: ["What was sent just before someone joined went unanswered. Send it again."],
   },
 ] as const)(
   "a join that leaves a person's question unanswered says so in the chat once ($joiner, $before)",
@@ -904,14 +929,18 @@ it.effect.each([
       if (before === "a tool call" && running !== undefined)
         yield* sql`INSERT INTO kin_lead_tool_calls (org_id, wakeup_id, call_key, request_hash)
           VALUES (${orgId}, ${running.wakeupId}, 'item:task-1', 'fixture-hash')`;
-      yield* groups.addMember([owner], {
-        chatId,
-        principal: { _tag: "person", personId: priya.personId },
-      });
-      assert.deepStrictEqual(
-        yield* sql`SELECT body FROM kin_messages WHERE chat_id = ${chatId}
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* groups.addMember([owner], {
+            chatId,
+            principal: { _tag: "person", personId: priya.personId },
+          });
+          assert.deepStrictEqual(
+            yield* sql`SELECT body FROM kin_messages WHERE chat_id = ${chatId}
           AND author_kind = 'system' ORDER BY seq`,
-        lines.map((body) => ({ body })),
+            lines.map((body) => ({ body })),
+          );
+        }),
       );
       // After the line, the stopped run failing or a restart neither answers nor tells it again.
       if (running !== undefined && before === "a tool call")
@@ -932,13 +961,53 @@ it.effect.each([
     }).pipe(Effect.provide(layer)),
 );
 
+it.effect.each([false, true])(
+  "one join handles a message sent to two leads (already answered: %s)",
+  (answered) =>
+    Effect.gen(function* () {
+      const { sql, groups, queue, owner, orgId, tech, growth, priya, say, wake, events } =
+        yield* seed;
+      const { chatId } = yield* groups.create([owner], {
+        orgId,
+        title: "Planning",
+        agentIds: [tech, growth],
+        personIds: [],
+      });
+      const { members } = yield* groups.members([owner], { chatId });
+      const mentions = members
+        .filter((member) => member.principal._tag === "agent")
+        .map(({ memberId }) => memberId);
+      const ask = yield* say(owner, chatId, "What goes on the launch board?", mentions);
+      const running = yield* wake(tech);
+      if (answered) {
+        const earlier = yield* wake(growth);
+        yield* sql`UPDATE kin_events SET replied_at = 1 WHERE wakeup_id = ${earlier.wakeupId}`;
+        yield* queue.finish({ orgId, wakeupId: earlier.wakeupId, status: "completed" });
+      }
+      yield* groups.addMember([owner], {
+        chatId,
+        principal: { _tag: "person", personId: priya.personId },
+      });
+      yield* queue.finish({ orgId, wakeupId: running.wakeupId, status: "interrupted" });
+      assert.sameMembers(
+        (yield* events).filter((row) => row.messageId === ask.messageId).map(({ state }) => state),
+        answered ? ["expired", "done"] : ["expired", "expired"],
+      );
+      assert.lengthOf(
+        yield* sql`SELECT 1 FROM kin_messages WHERE org_id = ${orgId} AND chat_id = ${chatId}
+        AND kind = 'system'`,
+        answered ? 0 : 1,
+      );
+    }).pipe(Effect.provide(layer)),
+);
+
 // Reply model of 25 Nov: a join after the reply posted, mid-run, told the asker to ask again.
 it.effect.each([
   { unanswered: false, lines: [] },
   {
     unanswered: true,
     lines: [
-      "Tech lead didn't finish its reply: someone joined while it was working. What it had already done stays; ask again for the answer.",
+      "A reply was interrupted when someone joined. Work already done stays. Send it again for an answer.",
     ],
   },
 ] as const)(
@@ -984,6 +1053,50 @@ it.effect.each([
 );
 
 it.effect(
+  "someone removed from the company after the lead replied to them, while it still works, leaves that ask answered",
+  () =>
+    Effect.gen(function* () {
+      const { sql, groups, queue, owner, orgId, tech, priya, say, events, wake } = yield* seed;
+      const { chatId } = yield* groups.create([owner], {
+        orgId,
+        title: "Tidewater Freight",
+        agentIds: [tech],
+        personIds: [priya.personId],
+      });
+      const replied = yield* say(priya, chatId, "When can the Tidewater Freight pilot start?");
+      const unanswered = yield* say(priya, chatId, "Can the pilot include dispatch?");
+      const running = yield* wake(tech);
+      yield* sql`UPDATE kin_events SET replied_at = 1
+        WHERE wakeup_id = ${running.wakeupId}
+          AND json_extract(json, '$.messageId') = ${replied.messageId}`;
+      yield* sql`INSERT INTO kin_lead_tool_calls (org_id, wakeup_id, call_key, request_hash)
+        VALUES (${orgId}, ${running.wakeupId}, 'item:task-1', 'fixture-hash')`;
+      const { expired } = yield* sql.withTransaction(
+        ChatSharing.onPersonRemoved({ orgId, personId: priya.personId }),
+      );
+      const [stopped] = yield* sql<{ aborted: number | null }>`SELECT aborted_at AS aborted
+        FROM kin_wakeups WHERE wakeup_id = ${running.wakeupId}`;
+      assert.isNotNull(stopped?.aborted ?? null);
+      yield* queue.finish({ orgId, wakeupId: running.wakeupId, status: "failed" });
+      const settled = yield* events;
+      assert.deepStrictEqual(
+        settled.filter((row) => row.messageId === replied.messageId).map((row) => row.state),
+        ["done"],
+      );
+      assert.deepStrictEqual(
+        settled.filter((row) => row.messageId === unanswered.messageId).map((row) => row.state),
+        ["expired"],
+      );
+      assert.lengthOf(expired, 1);
+      assert.deepStrictEqual(
+        yield* sql`SELECT body FROM kin_messages WHERE chat_id = ${chatId}
+          AND author_kind = 'system'`,
+        [],
+      );
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
   "someone removed and added back is a new join: the lead reads them nothing from before it",
   () =>
     Effect.gen(function* () {
@@ -1011,7 +1124,7 @@ it.effect(
           (message) => message.body,
         ),
         [
-          "Tech lead didn't reply: someone joined before it answered. Send it again.",
+          "What was sent just before someone joined went unanswered. Send it again.",
           "Invented-priya-is-back",
         ],
       );
@@ -1276,7 +1389,7 @@ it.effect(
   "a join re-anchors a room's own reminder and routine as bare standing facts, once per join",
   () =>
     Effect.gen(function* () {
-      const { groups, repo, owner, orgId, tech, priya, sam, sql } = yield* seed;
+      const { groups, chats, repo, owner, orgId, tech, priya, sam, sql } = yield* seed;
       const { chatId } = yield* groups.create([owner], {
         orgId,
         title: "Plans",
@@ -1347,6 +1460,12 @@ it.effect(
         dueAt: at,
         status: "due",
       });
+      for (const reader of [owner, priya]) {
+        const page = yield* chats.history([reader], { chatId, beforeSeq: 100, limit: 50 });
+        assert.deepInclude(page.widgets.find((widget) => widget.widgetId === "set-room")?.state, {
+          askedBy,
+        });
+      }
       const join = (personId: KinPersonId) =>
         groups.addMember([owner], { chatId, principal: { _tag: "person", personId } });
       const anchored = sql<{
@@ -1382,5 +1501,182 @@ it.effect(
         FROM kin_messages WHERE org_id = ${orgId} AND chat_id = ${chatId}
           AND message_id LIKE 'set-room:moved:%' ORDER BY seq`;
       assert.lengthOf(lines, 2);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each(["done", "undone"] as const)(
+  "a join keeps Rhea's original reminder and gives Zoya a bare line that follows it (%s)",
+  (closed) =>
+    Effect.gen(function* () {
+      const { groups, chats, owner, orgId, tech, sql, repo } = yield* seed;
+      yield* sql`UPDATE kin_people SET display_name = 'Rhea Kapoor'
+        WHERE org_id = ${orgId} AND person_id = ${owner.personId}`;
+      const zoya = { _tag: "person" as const, orgId, personId: KinPersonId.make("zoya") };
+      yield* sql`INSERT INTO kin_people (org_id, person_id, handle, display_name, created_at)
+        VALUES (${orgId}, ${zoya.personId}, 'zoya', 'Zoya Sheikh', ${at})`;
+      const { chatId } = yield* groups.create([owner], {
+        orgId,
+        title: "Dock planning",
+        agentIds: [tech],
+        personIds: [],
+      });
+      const cards = yield* makeDeferralCards;
+      const itemId = KinMemoryItemId.make("def-dock");
+      const title = "Confirm the Tidewater Freight dock crane booking";
+      const dueAt = "1970-01-03T10:00:00.000Z";
+      const widgetId = KinWidgetId.make(deferralWidgetId(orgId, itemId));
+      yield* cards.write({
+        orgId,
+        itemId,
+        chatId,
+        now: 0,
+        saidBy: owner.personId,
+        sharedReminder: true,
+        state: {
+          itemId,
+          title,
+          dueAt,
+          onDue: "remind",
+          text: "Set for Saturday.",
+          actions: ["undo"],
+          askedBy: { personId: owner.personId, name: "Rhea Kapoor" },
+        },
+      });
+      const forViewer = (viewer: typeof owner) =>
+        chats.history([viewer], { chatId, beforeSeq: 100, limit: 50 });
+      const ownBefore = yield* forViewer(owner);
+      assert.deepInclude(ownBefore.widgets[0]?.state, {
+        title,
+        askedBy: { personId: owner.personId, name: "Rhea Kapoor" },
+      });
+      yield* groups.addMember([owner], { chatId, principal: zoya });
+      const own = yield* forViewer(owner);
+      const mate = yield* forViewer(zoya);
+      {
+        assert.lengthOf(
+          own.messages.filter((line) => line.widgetId === widgetId),
+          1,
+        );
+        assert.deepInclude(own.widgets.find((widget) => widget.widgetId === widgetId)?.state, {
+          title,
+        });
+      }
+      assert.deepStrictEqual(
+        mate.messages.map((line) => [line.body, line.widgetId]),
+        [["A reminder Rhea Kapoor asked for is set.", null]],
+      );
+      assert.deepStrictEqual(mate.widgets, []);
+      yield* sql`INSERT INTO kin_deferral_runs (org_id, item_id, state, due_at, on_due,
+        snapshot_json, updated_at)
+        VALUES (${orgId}, ${itemId}, ${closed === "done" ? "reminded" : "armed"},
+          ${Date.parse(dueAt)}, 'remind', '{}', 0)`;
+      if (closed === "undone") {
+        yield* sql`INSERT INTO kin_triggers (trigger_id, org_id, subject_json, schedule_json,
+          time_zone, enabled, next_run_at, created_at, updated_at)
+          VALUES ('deferral:def-dock:due', ${orgId}, '{}', '{}', 'UTC', 1, ${Date.parse(dueAt)}, 0, 0)`;
+        const listed = yield* setInChat(orgId, chatId);
+        assert.deepInclude(listed[0], { itemId, title: "" });
+        yield* chats.act(owner, {
+          widgetId,
+          revision: own.widgets[0]!.revision,
+          actionId: "undo",
+          value: itemId,
+          clientActionId: "undo-dock",
+        });
+      } else {
+        const reminderId = KinWidgetId.make(kinReminderWidgetId(orgId, itemId, Date.parse(dueAt)));
+        const privateChat = yield* chats.createDirect(owner, { orgId, agentId: tech });
+        const posted = yield* chats.notice({
+          orgId,
+          chatId: privateChat.chatId,
+          audience: "owner",
+          messageId: KinMessageId.make(reminderId),
+          body: `Reminder: ${title}.`,
+        });
+        yield* repo.insertWidget({
+          orgId,
+          chatId: privateChat.chatId,
+          messageId: posted.message.messageId,
+          widgetId: reminderId,
+          widgetClass: "native",
+          type: "reminder",
+          state: { itemId, title, dueAt, status: "due" },
+          source: null,
+          feed: null,
+          awaiting: [],
+          pinnedAt: null,
+          closedAt: null,
+          updatedAt: at,
+          audience: "owner",
+        });
+        yield* chats.act(owner, {
+          widgetId: reminderId,
+          revision: 1,
+          actionId: "done",
+          value: itemId,
+          clientActionId: "done-dock",
+        });
+        const fired = Option.getOrThrow(yield* repo.getWidget({ orgId, widgetId: reminderId }));
+        assert.deepInclude(fired.state, { title, status: "done" });
+      }
+      const finalMate = yield* forViewer(zoya);
+      const finalOwner = yield* forViewer(owner);
+      const line =
+        closed === "done"
+          ? "A reminder Rhea Kapoor asked for is done."
+          : "A reminder Rhea Kapoor asked for was undone.";
+      assert.deepStrictEqual(
+        finalMate.messages.map((message) => message.body),
+        [line],
+      );
+      assert.notInclude(JSON.stringify(finalMate), title);
+      assert.deepInclude(finalOwner.widgets.find((widget) => widget.widgetId === widgetId)?.state, {
+        title,
+        ...(closed === "undone" ? { closed } : {}),
+      });
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "a join moves the owner's own start-it-later card out of a group it was never shared in",
+  () =>
+    Effect.gen(function* () {
+      const { groups, owner, orgId, tech, sam, sql } = yield* seed;
+      const { chatId } = yield* groups.create([owner], {
+        orgId,
+        title: "Ops",
+        agentIds: [tech],
+        personIds: [],
+      });
+      const cards = yield* makeDeferralCards;
+      const itemId = KinMemoryItemId.make("def-ops");
+      yield* cards.write({
+        orgId,
+        itemId,
+        chatId,
+        now: 0,
+        saidBy: "owner",
+        state: {
+          itemId,
+          title: "Invented: start the Tidewater Freight invoice run",
+          dueAt: "1970-01-03T10:00:00.000Z",
+          onDue: "start",
+          text: "Set for Saturday.",
+          actions: ["undo"],
+        },
+      });
+      const widgetId = KinWidgetId.make(deferralWidgetId(orgId, itemId));
+      const cardRow = sql<{ chatId: string; state: string }>`SELECT chat_id AS "chatId",
+          state_json AS state FROM kin_widgets WHERE org_id = ${orgId} AND widget_id = ${widgetId}`;
+      // Only the owner reads this group yet: the card is the owner's own, so it names no asker.
+      assert.notProperty(JSON.parse((yield* cardRow)[0]!.state), "askedBy");
+      yield* groups.addMember([owner], {
+        chatId,
+        principal: { _tag: "person", personId: sam.personId },
+      });
+      const [lead] = yield* sql<{ ownerChatId: string }>`SELECT owner_chat_id AS "ownerChatId"
+        FROM kin_leads WHERE org_id = ${orgId} AND agent_id = ${tech}`;
+      // The join moves it to the owner's chat with the lead, as before; it never stays for Sam.
+      assert.strictEqual((yield* cardRow)[0]!.chatId, lead!.ownerChatId);
     }).pipe(Effect.provide(layer)),
 );

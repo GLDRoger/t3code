@@ -9,6 +9,7 @@ import * as Savings from "./Savings.ts";
 import type { ProtocolBindings } from "./protocolTypes.ts";
 import * as Admission from "./Admission.ts";
 import { developerIdentity } from "./developerAuth.ts";
+import { projectPath, upstreamCache } from "./cacheDeployment.ts";
 
 const decodeSummary = Schema.decodeEffect(Schema.fromJsonString(Summary));
 
@@ -20,6 +21,7 @@ export class CacheError extends Schema.TaggedError<CacheError>()("CacheError", {
 export class Bindings extends Context.Service<
   Bindings,
   ProtocolBindings & {
+    readonly project?: string;
     readonly developerKeys: string;
     readonly readerKeys: string;
     readonly readLimit: Cloudflare.RateLimit;
@@ -40,6 +42,8 @@ export class Cache extends Context.Service<
 
 const make = Effect.gen(function* () {
   const bindings = yield* Bindings;
+  const project = bindings.project ?? upstreamCache.project;
+  const prefix = `${projectPath(project)}/`;
   const admission = yield* Admission.Admission;
   const savings = yield* Savings.Savings;
   // The source-only protocol dependency is bundled for Workers, never evaluated by Node during deployment.
@@ -47,7 +51,6 @@ const make = Effect.gen(function* () {
     authorizeCacheWrite,
     authorizeTelemetry,
     keys,
-    cborResponse,
     cleanup,
     getScope,
     selectBlob,
@@ -75,7 +78,7 @@ const make = Effect.gen(function* () {
   const checkLimit = Effect.fn("TaskCache.checkLimit")(function* (operation: string) {
     const allowed = yield* protocol(() =>
       (operation === "store" ? bindings.storeLimit : bindings.readLimit).limit({
-        key: `t3code:${operation.startsWith("blob/") ? "blob" : operation}`,
+        key: `${project}:${operation.startsWith("blob/") ? "blob" : operation}`,
       }),
     );
     if (!allowed.success) return yield* new CacheError({ status: 429, reason: "rate_limit" });
@@ -84,9 +87,9 @@ const make = Effect.gen(function* () {
   const handle = Effect.fn("TaskCache.handle")(
     function* (request: Request, context: Pick<Cloudflare.ExecutionContext, "waitUntil">) {
       const url = new URL(request.url);
-      const route = /^\/projects\/t3code\/(fetch|store|telemetry|blob\/([0-9a-f-]{36}))$/.exec(
-        url.pathname,
-      );
+      const route = url.pathname.startsWith(prefix)
+        ? /^(fetch|store|telemetry|blob\/([0-9a-f-]{36}))$/.exec(url.pathname.slice(prefix.length))
+        : null;
       const operation = route?.[1] ?? "unknown";
       const writing = operation === "store";
       yield* Effect.annotateCurrentSpan({
@@ -142,7 +145,7 @@ const make = Effect.gen(function* () {
                 ),
               );
               if (!writing && operation !== "telemetry") yield* checkLimit(operation);
-              const scope = yield* protocol(() => getScope(bindings.INDEX, "t3code", stats));
+              const scope = yield* protocol(() => getScope(bindings.INDEX, project, stats));
               if (operation === "telemetry") {
                 let identity = developer ?? undefined;
                 if (identity === undefined) {
@@ -194,12 +197,12 @@ const make = Effect.gen(function* () {
               }
               if (operation === "fetch") {
                 const result = yield* protocol(() =>
-                  fetchMetadata(request, bindings, "t3code", defaults, deadline, stats),
+                  fetchMetadata(request, bindings, context, project, defaults, deadline, stats),
                 );
-                return cborResponse(result);
+                return result.response;
               }
               const selected = yield* protocol(() =>
-                selectBlob(bindings.INDEX, "t3code", route[2]!, stats),
+                selectBlob(bindings.INDEX, project, route[2]!, stats),
               );
               if (!selected) return yield* new CacheError({ status: 404, reason: "blob_missing" });
               stats.r2_operations++;

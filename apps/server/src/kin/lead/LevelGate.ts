@@ -1,3 +1,4 @@
+import { choiceCardState } from "../widgets/choiceCard.ts";
 import {
   KinChatError,
   formatKinMoney,
@@ -24,7 +25,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import type { AgentIdentity } from "../chat/KinIdentity.ts";
 import {
   AUDIENCE_MOVED,
@@ -39,16 +40,20 @@ import {
   askedIn,
   destination,
   effectiveAudience,
+  turnChat,
   turnPeople,
 } from "./Audience.ts";
 import * as KinLevels from "./KinLevels.ts";
 import { directKey } from "./LeadAccess.ts";
+import { OUTSIDE_ASK, outsideStamp } from "./OutsideContent.ts";
 import { holdFor, holdLine, urgentNow } from "../triggers/quietHold.ts";
 import { unreadableBy } from "../work/teamView.ts";
 
 type PostInput = KinMessagesSendInput & {
   readonly intent: KinAgentIntent;
-  readonly placeReplyFigures?: true;
+  readonly placeReplyFigures?: true | "named";
+  readonly reply?: true;
+  readonly silent?: true;
 };
 type PostToInput = PostInput & {
   /** Why it can't wait for their quiet hours: logged, and it posts now. */
@@ -72,6 +77,12 @@ export const isHeld = (posted: KinMessage | HeldPost): posted is HeldPost =>
   "_tag" in posted && posted._tag === "held";
 type WidgetInput = Parameters<KinChatService["Service"]["upsertWidget"]>[1];
 type AskInput = Parameters<KinChatService["Service"]["ask"]>[1];
+type AskToInput = AskInput & {
+  readonly revise?: Pick<
+    Parameters<KinChatService["Service"]["reviseChoice"]>[0],
+    "widgetId" | "expectedRevision"
+  >;
+};
 type ChartInput = Parameters<KinChatService["Service"]["chart"]>[1];
 type VisualInput = Parameters<KinChatService["Service"]["visual"]>[1];
 type ReadInput = Parameters<KinChatService["Service"]["read"]>[1];
@@ -89,6 +100,12 @@ export class KinLevelGate extends Context.Service<
       input: PostInput,
       bind?: (message: KinMessage) => Effect.Effect<void, SqlError.SqlError>,
     ) => Effect.Effect<KinMessage, KinChatError>;
+    readonly postReply: (
+      agent: AgentIdentity,
+      chatId: KinChatId,
+      parts: ReadonlyArray<Omit<PostInput, "chatId">>,
+      bind: Effect.Effect<void, SqlError.SqlError>,
+    ) => Effect.Effect<ReadonlyArray<KinMessage>, KinChatError>;
     /**
      * A message written for one teammate, in their own direct chat with the lead. An owner-level
      * turn may send it, though they are not the owner, when its text holds nothing they can't
@@ -100,7 +117,7 @@ export class KinLevelGate extends Context.Service<
       personId: KinPersonId,
       input: PostToInput,
     ) => Effect.Effect<(KinMessage & { readonly replaced?: number }) | HeldPost, KinChatError>;
-    /** The turn's one reply grows by its next segment, gated like the post that began it. */
+    /** Adds to an existing message under the same gate as a post. */
     readonly extend: (
       agent: AgentIdentity,
       input: Parameters<KinChatService["Service"]["extendReply"]>[1],
@@ -121,16 +138,16 @@ export class KinLevelGate extends Context.Service<
     ) => Effect.Effect<KinWidget, KinChatError>;
     /**
      * A question card for one person in their own direct chat with the lead (`askPerson.ts`),
-     * under every check `ask` makes; a shared turn may post there too, its route checked by the
-     * caller. Kin posts it, spending no floor grant. Held for their quiet hours or away days,
-     * nothing is posted and `bind` gets null.
+     * under every check `ask` makes, posted even in their quiet hours (its push is the chat's own).
+     * A shared turn may post there too, its route checked by the caller; a turn that read outside
+     * text, into no chat but its own (`OUTSIDE_ASK`).
      */
     readonly askTo: (
       agent: AgentIdentity,
       personId: KinPersonId,
-      input: AskInput,
+      input: AskToInput,
       bind: (widget: KinWidget | null) => Effect.Effect<void, SqlError.SqlError>,
-    ) => Effect.Effect<KinWidget | HeldPost, KinChatError>;
+    ) => Effect.Effect<KinWidget, KinChatError>;
     /**
      * `askTo` for a person's own press on a card in their chat with the lead (`draftCards`): no
      * turn of the lead's is running or borrowed, so the caller has checked the press itself.
@@ -142,7 +159,7 @@ export class KinLevelGate extends Context.Service<
       personId: KinPersonId,
       input: AskInput,
       bind: (widget: KinWidget | null) => Effect.Effect<void, SqlError.SqlError>,
-    ) => Effect.Effect<KinWidget | HeldPost, KinChatError>;
+    ) => Effect.Effect<KinWidget, KinChatError>;
     /** A doc card, gated like a post. */
     /** Closes the agent's own unanswered choice cards that a newer card replaced. */
     readonly closeReplaced: (
@@ -264,7 +281,7 @@ const make = Effect.gen(function* () {
     Effect.mapError((error) =>
       isChatError(error)
         ? error
-        : new KinChatError({ reason: "unavailable", message: "Kin is unavailable." }),
+        : new KinChatError({ reason: "unavailable", message: "Avalon Flow is unavailable." }),
     ),
   );
 
@@ -427,7 +444,7 @@ const make = Effect.gen(function* () {
                           Effect.fail(
                             new KinChatError({
                               reason: "unavailable",
-                              message: "Kin is unavailable.",
+                              message: "Avalon Flow is unavailable.",
                             }),
                           ),
                         ),
@@ -437,22 +454,37 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  /** Kin's question card for one person, or held for their quiet hours: `bind` gets null. */
+  /** After an outside read a turn asks into no chat but its own, as `KinAsks.open` refuses. */
+  const notAfterOutside = Effect.fn("KinLevelGate.notAfterOutside")(
+    function* (agent: AgentIdentity, chatId: KinChatId) {
+      if (agent.wakeupId === undefined) return;
+      const turn = { orgId: agent.orgId, agentId: agent.agentId, wakeupId: agent.wakeupId };
+      if ((yield* outsideStamp(turn)) === undefined) return;
+      if ((yield* turnChat(turn))?.chatId === chatId) return;
+      return yield* new KinChatError({ reason: "invalid_state", message: OUTSIDE_ASK });
+    },
+    Effect.provideService(SqlClient.SqlClient, sql),
+  );
+
+  /** Kin's question card for one person, posted now, in their quiet hours too. */
   const askHeld = Effect.fn("KinLevelGate.askHeld")(
     function* (
       agent: AgentIdentity,
       personId: KinPersonId,
-      input: AskInput,
+      input: AskToInput,
       bind: (widget: KinWidget | null) => Effect.Effect<void, SqlError.SqlError>,
     ) {
-      const where = { orgId: agent.orgId, personId, chatId: input.chatId, unasked: true };
-      const held = yield* holdFor(where);
-      if (held === undefined)
+      if (input.revise === undefined)
         return yield* chat
           .ask({ ...agent, hostPosted: true }, { ...input, forChat: true })
           .pipe(Effect.tap(bind));
-      yield* bind(null);
-      return { _tag: "held" as const, at: held.at, zone: held.zone, why: held.why };
+      yield* input.recheck ?? Effect.void;
+      return yield* chat.reviseChoice({
+        orgId: agent.orgId,
+        ...input.revise,
+        state: choiceCardState(input),
+        rebind: bind,
+      });
     },
     Effect.provideService(SqlClient.SqlClient, sql),
   );
@@ -491,7 +523,7 @@ const make = Effect.gen(function* () {
         Effect.logError("Kin gated read failed", error).pipe(
           Effect.andThen(
             Effect.fail(
-              new KinChatError({ reason: "unavailable", message: "Kin is unavailable." }),
+              new KinChatError({ reason: "unavailable", message: "Avalon Flow is unavailable." }),
             ),
           ),
         ),
@@ -512,6 +544,16 @@ const make = Effect.gen(function* () {
           : chat.send(agent, input).pipe(Effect.tap(bind)),
       ),
     ),
+    postReply: Effect.fn("KinLevelGate.postReply")((agent, chatId, parts, bind) =>
+      gated(
+        "gated reply group",
+        agent,
+        chatId,
+        Effect.forEach(parts, (part) => chat.send(agent, { ...part, chatId })).pipe(
+          Effect.tap(() => bind),
+        ),
+      ),
+    ),
     // Words only: a file or a doc reference could carry what the text check can't read.
     postTo: Effect.fn("KinLevelGate.postTo")((agent, personId, input) =>
       gated(
@@ -523,12 +565,15 @@ const make = Effect.gen(function* () {
           const replaced =
             input.urgent === undefined
               ? 0
-              : yield* urgentNow({
-                  ...where,
-                  agentId: agent.agentId,
-                  wakeupId: agent.wakeupId,
-                  reason: input.urgent,
-                });
+              : yield* urgentNow(
+                  {
+                    ...where,
+                    agentId: agent.agentId,
+                    wakeupId: agent.wakeupId,
+                    reason: input.urgent,
+                  },
+                  chat,
+                );
           const held =
             input.urgent === undefined
               ? yield* holdFor({ ...where, notBefore: input.notBefore })
@@ -597,20 +642,28 @@ const make = Effect.gen(function* () {
           Effect.logError("Kin closing a replaced card failed", error).pipe(
             Effect.andThen(
               Effect.fail(
-                new KinChatError({ reason: "unavailable", message: "Kin is unavailable." }),
+                new KinChatError({ reason: "unavailable", message: "Avalon Flow is unavailable." }),
               ),
             ),
           ),
       ),
     ),
     askTo: Effect.fn("KinLevelGate.askTo")((agent, personId, input, bind) =>
-      gated("gated ask to", agent, input.chatId, askHeld(agent, personId, input, bind), {
-        personId,
-        text: [input.question, input.detail ?? "", ...input.options.map((one) => one.label)].join(
-          "\n",
+      gated(
+        "gated ask to",
+        agent,
+        input.chatId,
+        notAfterOutside(agent, input.chatId).pipe(
+          Effect.andThen(askHeld(agent, personId, input, bind)),
         ),
-        outside: true,
-      }),
+        {
+          personId,
+          text: [input.question, input.detail ?? "", ...input.options.map((one) => one.label)].join(
+            "\n",
+          ),
+          outside: true,
+        },
+      ),
     ),
     askToOnPress: Effect.fn("KinLevelGate.askToOnPress")((agent, personId, input, bind) =>
       sql
@@ -636,7 +689,10 @@ const make = Effect.gen(function* () {
                 : Effect.logError("Kin ask on a press failed", error).pipe(
                     Effect.andThen(
                       Effect.fail(
-                        new KinChatError({ reason: "unavailable", message: "Kin is unavailable." }),
+                        new KinChatError({
+                          reason: "unavailable",
+                          message: "Avalon Flow is unavailable.",
+                        }),
                       ),
                     ),
                   ),

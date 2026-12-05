@@ -4,6 +4,9 @@
  * lines its cases write as placeholders, and what Kin's bridge shows or asks after a turn. run.ts
  * reaches each through one call. Runs no `./run.ts` code, only its types, so either loads first.
  */
+import * as NodeFS from "node:fs";
+import { instructionPlacement } from "../../apps/server/src/kin/lead/turn/providers/provider.ts";
+import type { KinPlacement } from "./kin-session-wire.ts";
 import * as NodeURL from "node:url";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type * as Contracts from "@t3tools/contracts";
@@ -11,6 +14,9 @@ import {
   isProviderNativeImageAttachment,
   providerMessageTextWithAttachmentPaths,
 } from "@t3tools/provider-core/server/attachmentPrompt";
+import { KIN_SEARCH_HINTS } from "../../apps/server/src/kin/lead/searchHints.ts";
+import { REVIEW_REFUSAL } from "../../apps/server/src/kin/lead/outsideReview.ts";
+import * as Result from "effect/Result";
 import * as Effect from "effect/Effect";
 import { Base64 } from "effect/encoding";
 import * as FileSystem from "effect/FileSystem";
@@ -31,22 +37,49 @@ import {
   instructions as kinLeadInstructions,
   teamRules as kinTeamRules,
 } from "../../apps/server/src/kin/lead/instructions.ts";
-import { kinInstructions } from "../../apps/server/src/kin/lead/turn/session.ts";
-import { LEAD_T3_TOOLS } from "../../apps/server/src/kin/lead/t3Tools.ts";
-import { alreadyOnIt, leftNote } from "../../apps/server/src/kin/lead/Handoff.ts";
-import { dueShows, repeatedPromise } from "../../apps/server/src/kin/work/leadWork.ts";
+import {
+  BILLS_SEAT_INSTRUCTIONS,
+  kinInstructions,
+  REVIEW_SEAT_INSTRUCTIONS,
+} from "../../apps/server/src/kin/lead/turn/session.ts";
+import { CODING_T3_TOOLS, LEAD_T3_TOOLS } from "../../apps/server/src/kin/lead/t3Tools.ts";
+import { alreadyOnIt, leftNote, passedFactBody } from "../../apps/server/src/kin/lead/Handoff.ts";
+import { ASK_REFUSAL } from "../../apps/server/src/kin/github/reviewAsk.ts";
+import {
+  billPaidConsequence,
+  overpaymentConsequence,
+  repaidShortLine,
+} from "../../apps/server/src/kin/pulse/senses/bank.ts";
+import {
+  billDueConsequence,
+  noticeConsequence,
+} from "../../apps/server/src/kin/pulse/senses/money.ts";
+import {
+  dueShows,
+  madeIn,
+  repeatedPromise,
+  suggestedBillResult,
+} from "../../apps/server/src/kin/work/leadWork.ts";
 import { PEOPLE_LABEL } from "../../apps/server/src/kin/lead/peopleRead.ts";
 import {
   endOfDay,
+  stillSuggestion,
   suggestedStateLabel,
   UNISSUED_INVOICE,
 } from "../../apps/server/src/kin/work/recordRows.ts";
-import { ALSO_ON_UNASKED, helperRefusal } from "../../apps/server/src/kin/work/KinRecords.ts";
-import { NOTHING_TIMED } from "../../apps/server/src/kin/widgets/choiceCard.ts";
+import {
+  ALSO_ON_UNASKED,
+  FUNDING_IS_THE_OWNERS,
+  helperRefusal,
+  paidWhileOwed,
+} from "../../apps/server/src/kin/work/KinRecords.ts";
+import { choiceResumeText, NOTHING_TIMED } from "../../apps/server/src/kin/widgets/choiceCard.ts";
+import { noticeQuestion, stallQuestion } from "../../apps/server/src/kin/pulse/factCards.ts";
 import { tooLongForCard } from "../../apps/server/src/kin/questions/askPerson.ts";
 import {
   ASKED,
   CALL_ARGUMENTS_REFUSAL,
+  OFFERED,
   SEVERAL_ACCOUNTS,
 } from "../../apps/server/src/kin/connections/ConnectionsService.ts";
 import { readCallArguments } from "../../apps/server/src/kin/connections/callArguments.ts";
@@ -57,10 +90,16 @@ import { outlineOf, sectionsOf, WHOLE_DOC } from "../../apps/server/src/kin/work
 import { privateNowLine } from "../../apps/server/src/kin/work/docs.ts";
 import { parseRecipe } from "../../apps/server/src/kin/gendocs/recipe.ts";
 import { STARTER_FILES } from "../../apps/server/src/kin/gendocs/starter.ts";
-import { quote } from "../../apps/server/src/kin/lead/quote.ts";
+import { encoded, quote } from "../../apps/server/src/kin/lead/quote.ts";
 import { stakeholders } from "../../apps/server/src/kin/team/stakes.ts";
 import { afterSay, opened, sayRefusal, type Said } from "../../apps/server/src/kin/team/turns.ts";
-import { concernsLine, mineLine, totalsLine } from "../../apps/server/src/kin/sales/text.ts";
+import {
+  concernsLine,
+  mineLine,
+  PAGE_QUOTE_LABEL,
+  pageLine,
+  totalsLine,
+} from "../../apps/server/src/kin/sales/text.ts";
 import { whenLabel } from "../../apps/server/src/kin/social/rows.ts";
 import { moneySection } from "../../apps/server/src/kin/work/moneyViews.ts";
 import {
@@ -72,16 +111,34 @@ import {
 import { bankAnswer } from "../../apps/server/src/kin/work/statements/bankKnown.ts";
 import { cashAnswer, outlookAnswer } from "../../apps/server/src/kin/work/moneyAnswers.ts";
 import { partnersAnswer } from "../../apps/server/src/kin/work/partnersOwed.ts";
-import { waitingLine } from "../../apps/server/src/kin/work/unconfirmedFacts.ts";
+import { unconfirmedOnCard } from "../../apps/server/src/kin/work/unconfirmedFacts.ts";
 import { budgetsAnswer } from "../../apps/server/src/kin/work/budgets.ts";
+import { cardLines, type Snapshot } from "../../apps/server/src/kin/gendocs/receiptProposals.ts";
+import { RECEIPT_PROPOSED_NEXT } from "../../apps/server/src/kin/gendocs/leadDocuments.ts";
 import {
+  alreadyRecordedNext,
+  paymentProposedNext,
+  TAKE_BACK_PROPOSED_NEXT,
+} from "../../apps/server/src/kin/work/leadMoney.ts";
+import { parseAmount } from "../../apps/server/src/kin/work/money.ts";
+import { goalLine } from "../../apps/server/src/kin/work/goals.ts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  kinReplyBubbles,
   formatKinPicturesDay,
   KIN_TEXT_LOCALE,
   KinDocCardDraft,
   KinMoneySummary,
+  kinPageShape,
 } from "@t3tools/contracts";
 import { KinLeadToolkit } from "../../apps/server/src/kin/lead/mcp/tools.ts";
-import { KIN_ALWAYS_LOADED } from "../../apps/server/src/kin/lead/deferredTools.ts";
+import { KIN_CLAUDE_ALWAYS_LOADED } from "../../apps/server/src/kin/lead/deferredTools.ts";
+import { OWNER_SEAT_NATIVE_TOOLS } from "../../apps/server/src/kin/lead/turn/providers/claude.ts";
+import {
+  TRIAGE_REFUSAL,
+  TRIAGE_SEAT_INSTRUCTIONS,
+} from "../../apps/server/src/kin/lead/outsideTriage.ts";
+import { type KinSeat, kinSeatOf, reviewToolVisible, triageToolVisible } from "./kin-seat.ts";
 import { listedOnSharedThread } from "../../apps/server/src/kin/lead/SharedTools.ts";
 import { BILLS_TOOLS } from "../../apps/server/src/kin/lead/billsOnly.ts";
 import { KinChatToolkit } from "../../apps/server/src/kin/mcp/KinChatToolkit.ts";
@@ -92,6 +149,7 @@ import { billTurnText } from "../../apps/server/src/kin/work/billTurn.ts";
 import { addAnswer } from "../../apps/server/src/kin/work/leadBills.ts";
 import { PRESETS } from "../../apps/server/src/kin/work/registers.ts";
 import { KinWorkToolkit } from "../../apps/server/src/kin/work/mcp/tools.ts";
+import { findPlaces, KinPlaceToolkit } from "../../apps/server/src/kin/featureMap/placeTool.ts";
 import { KinDocsToolkit } from "../../apps/server/src/kin/work/mcp/docTools.ts";
 import { KinDocumentToolkit } from "../../apps/server/src/kin/gendocs/mcp.ts";
 import { KinPictureToolkit } from "../../apps/server/src/kin/pictures/mcp.ts";
@@ -104,6 +162,13 @@ import {
   ONE_ENTRY,
 } from "../../apps/server/src/kin/lead/approvedDraft.ts";
 import { KinConnectionsToolkit } from "../../apps/server/src/kin/connections/mcp.ts";
+import { diffGoesOn, postedResult } from "../../apps/server/src/kin/github/GitHubWatch.ts";
+import { DIFF_REFUSAL } from "../../apps/server/src/kin/github/reviewAsk.ts";
+import { filePage, READ_NEXT, READ_REFUSAL } from "../../apps/server/src/kin/github/repoRead.ts";
+import {
+  OUTSIDE_REFUSAL,
+  REPO_READ_REFUSAL,
+} from "../../apps/server/src/kin/lead/OutsideContent.ts";
 import { socialRules as kinSocialRules } from "../../apps/server/src/kin/social/instructions.ts";
 import { KinSocialToolkit } from "../../apps/server/src/kin/social/mcp.ts";
 import { KinSalesToolkit } from "../../apps/server/src/kin/sales/mcp.ts";
@@ -119,15 +184,31 @@ import {
 } from "../../apps/server/src/kin/work/workPrompt.ts";
 import {
   githubTriggerEvent,
+  humanMessageLabel,
   ASSIGNED_NOT_IN_PERSON,
   HANDED_BACK_WORK,
+  PASSED_ON_SPEAKER,
   UNREAD_RULE,
   REMINDER_DUE,
+  sendHeader,
   REPLY_SHAPE,
   SHARED_TURN_LINE,
   joinedWork,
   ownMailboxLine,
+  QUOTE_LABELS,
+  PROMPT_HEADINGS,
+  TURN_DIVIDER,
+  promptHeaderPlace,
+  promptSectionPlace,
+  renderSessionChanges,
+  renderSessionDelta,
   workForText,
+  changeNoteLine,
+  isStandingRuleChange,
+  renderStandingRuleChanges,
+  KEEP_WARM_PROMPT,
+  summaryNote,
+  type ChangeNote,
 } from "../../apps/server/src/kin/lead/LeadPrompt.ts";
 import {
   CHECK_IN_PULSE_RULE,
@@ -138,10 +219,17 @@ import {
 } from "../../apps/server/src/kin/pulse/prompt.ts";
 import { HEAD_START_WAKE } from "../../apps/server/src/kin/pulse/prepareWake.ts";
 import {
+  DRAFT_CALL_NOTES,
   DRAFT_CHASE,
   DRAFT_DEAL,
   DRAFT_DOCUMENT,
+  DRAFT_FROM_MAILBOX,
+  DRAFT_MEETING_OUTCOME,
   DRAFT_MEETING_PREP,
+  NOTICE_GIVEN,
+  PROPOSE_PLAN,
+  PROPOSE_STEP,
+  STALL_STUCK,
 } from "../../apps/server/src/kin/pulse/draftWake.ts";
 import { KIN_OWN_REFUSAL } from "../../apps/server/src/kin/people/KinAccess.ts";
 import { HEAD_START_ONE_DOC } from "../../apps/server/src/kin/work/teamView.ts";
@@ -173,17 +261,47 @@ import { characterForTurn, colleagueLine } from "../../apps/server/src/kin/lead/
 import {
   CAPTION_PROMPT,
   classifySegment,
+  normalized,
+  replyNextForTool,
   repeats,
   RESCUE_PROMPT,
+  UPDATES_RESCUE_PROMPT,
 } from "../../apps/server/src/kin/reply/classify.ts";
+import {
+  followUpFor,
+  replyNudgePrompt,
+  SEND_REFUSALS,
+  sendRescuePrompt,
+  isPersonTag,
+  startedBy,
+  TRIGGER_TAGS,
+  triggerWords,
+  UPDATE_REFUSALS,
+  UPDATE_SHOWN,
+  voiceFor,
+} from "../../apps/server/src/kin/reply/turnVoice.ts";
 import { TURN_EVENT_TOOLS } from "../../apps/server/src/kin/lead/eventIds.ts";
-import type { McpToolUseCase } from "./run.ts";
+import { noticeDay } from "../../apps/server/src/kin/work/crm.ts";
+import type { ApiTool, Block, Call, McpToolUseCase, Sample, SampleRun } from "./run.ts";
+import { sampleState, type Check } from "./margin.ts";
 
 export { kinInstructions, kinLeadInstructions };
 
 const T3_PREFIX = "mcp__t3-code__";
-type Block = { readonly type: string; readonly [key: string]: unknown };
-type ApiTool = { readonly name: string; readonly [key: string]: unknown };
+const isT3Name = (name: string) => name.startsWith(T3_PREFIX) || name.startsWith("mcp__t3_code__");
+// Claude Code clips MCP descriptions for the API, not for its local search index.
+export const claudeToolDefinition = (tool: ApiTool) => {
+  const { name, description } = tool;
+  return (isT3Name(name) || name.startsWith(KIN_KEY_PREFIX)) &&
+    typeof description === "string" &&
+    description.length > 4096
+    ? { ...tool, description: `${description.slice(0, 4096)}… [truncated]` }
+    : tool;
+};
+const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+export const text = (value: string): Block => ({ type: "text", text: value });
+
 export const isText = Schema.is(
   Schema.Struct({ type: Schema.Literal("text"), text: Schema.String }),
 );
@@ -195,10 +313,6 @@ const isToolUse = Schema.is(
     input: Schema.Unknown,
   }),
 );
-const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-const text = (value: string): Block => ({ type: "text", text: value });
-
 /** Kin's toolkits, in the order T3's tool list carries them. */
 /** The tools a person's key reaches, by bare name, for mock checks. */
 export const KIN_KEY_TOOLKIT = TasksKeyToolkit;
@@ -206,6 +320,7 @@ export const KIN_TOOLKITS = [
   KinChatToolkit,
   KinLeadToolkit,
   KinWorkToolkit,
+  KinPlaceToolkit,
   KinStatementToolkit,
   KinBillToolkit,
   KinDocsToolkit,
@@ -219,9 +334,13 @@ export const KIN_TOOLKITS = [
 
 /** The world flags that shape a Kin turn's tool list and system text. */
 export type KinSeatOptions = {
+  readonly kinPlacement?: KinPlacement | undefined;
+  readonly kinSeat?: KinSeat;
   readonly kinAgent?: boolean;
   readonly kinLead?: boolean;
   readonly kinSession?: boolean;
+  readonly kinEngineering?: boolean;
+  readonly kinGitHub?: boolean;
   readonly kinShared?: boolean;
   /** The lead's remit is social media, so Social's tools join (AgentSession). */
   readonly kinSocial?: boolean;
@@ -232,10 +351,12 @@ export type KinSeatOptions = {
 const names = (...toolkits: ReadonlyArray<{ readonly tools: object }>) =>
   new Set(toolkits.flatMap((toolkit) => Object.keys(toolkit.tools)));
 const LEAD_T3: ReadonlySet<string> = new Set(LEAD_T3_TOOLS);
+const CODING_T3: ReadonlySet<string> = new Set(CODING_T3_TOOLS);
 const CHAT = names(KinChatToolkit);
 const LEAD = names(
   KinLeadToolkit,
   KinWorkToolkit,
+  KinPlaceToolkit,
   KinStatementToolkit,
   KinBillToolkit,
   KinDocsToolkit,
@@ -250,6 +371,7 @@ const ANY_KIN = names(
   KinChatToolkit,
   KinLeadToolkit,
   KinWorkToolkit,
+  KinPlaceToolkit,
   KinDocsToolkit,
   KinDocumentToolkit,
   KinPictureToolkit,
@@ -260,11 +382,15 @@ const ANY_KIN = names(
 );
 
 /** Whether a T3 tool, by bare name, is listed to this turn as far as Kin decides (AgentSession). */
-export const kinToolVisible = (name: string, options: KinSeatOptions) => {
+export const kinToolVisible = (name: string, options: KinSeatOptions, claude = false) => {
   if (options.kinBills === true) return BILLS_TOOLS.has(name);
   // A turn others read runs on a shared thread, which lists only what it may run.
   if (options.kinShared === true && !listedOnSharedThread(name)) return false;
   if (options.kinAgent !== true && options.kinLead !== true) return !ANY_KIN.has(name);
+  if (claude && options.kinLead === true) {
+    if (CODING_T3.has(name) && options.kinEngineering !== true) return false;
+    if (name.startsWith("kin_github_") && options.kinGitHub !== true) return false;
+  }
   // An owner-only turn's session: T3's lead tools join.
   return (
     (options.kinSession === true && LEAD_T3.has(name)) ||
@@ -278,11 +404,25 @@ export const KIN_SHARED_PROMPT = /\{\{(SHARED_TURN|GROUP_RULES)\}\}/;
 /** A bills turn's section (`work/billTurn.ts`): the turn runs on the confined bills thread. */
 export const KIN_BILLS_PROMPT = /\{\{BILLS_TURN:/;
 export const kinBillsOf = ({ prompt }: McpToolUseCase) => KIN_BILLS_PROMPT.test(prompt);
+
+export const caseSeatProblem = (
+  id: string,
+  prompt: string,
+  world?: Readonly<Record<string, unknown>>,
+) => {
+  if (world?.kinSeat === undefined) return;
+  if (world.kinShared === true || KIN_SHARED_PROMPT.test(prompt))
+    return `${id}: kinSeat cannot be combined with kinShared.`;
+  if (world.kinBills === true || KIN_BILLS_PROMPT.test(prompt))
+    return `${id}: kinSeat cannot be combined with kinBills.`;
+};
+
 /**
  * A Kin lead's turn on a thread nobody else reads has the owner's seat, as `lead/turn/session.ts`
  * plans it; a case says `kinSession: false` only to model a turn without it on purpose.
  */
 export const kinSessionOf = ({ setup, prompt }: McpToolUseCase) => {
+  if (kinSeatOf({ setup }) !== undefined) return false;
   const stated = setup.world?.kinSession;
   return typeof stated === "boolean"
     ? stated
@@ -291,12 +431,23 @@ export const kinSessionOf = ({ setup, prompt }: McpToolUseCase) => {
         !KIN_BILLS_PROMPT.test(prompt);
 };
 
-/**
- * A lead's request as Kin plans its session (`lead/turn/session.ts`): its instructions are the
- * whole system prompt and only Kin's core loads up front; every other tool waits behind ToolSearch. A turn
- * with the owner's seat (kinSession, not shared) has Claude Code's own tools too; a confined one,
- * only its web search.
- */
+/** Existing GitHub fixtures model a connected login by supplying a trigger or a GitHub tool result. */
+export const kinGitHubOf = ({ setup }: McpToolUseCase) =>
+  setup.world?.githubTrigger != null ||
+  Object.keys(setup.mocks ?? {}).some((name) => name.startsWith("kin_github_")) ||
+  (setup.priorTurns ?? []).some((turn) =>
+    turn.toolCalls?.some(({ tool }) => tool.startsWith("kin_github_")),
+  );
+
+const ownerNative: ReadonlySet<string> = new Set(OWNER_SEAT_NATIVE_TOOLS);
+
+const TOOL_SEARCH_DESCRIPTION =
+  'Fetches full schema definitions for deferred tools so they can be called.\n\nDeferred tools appear by name in a message from the system. Until fetched, only the name is known — there is no parameter schema, so the tool cannot be invoked. This tool takes a query, matches it against the deferred tool list, and returns the matched tools\' complete JSONSchema definitions inside a <functions> block. Once a tool\'s schema appears in that result, it is callable exactly like any tool defined at the top of the prompt.\n\nResult format: each matched tool appears as one <function>{"description": "...", "name": "...", "parameters": {...}}</function> line inside the <functions> block — the same encoding as the tool list at the top of this prompt.\n\nQuery forms:\n- "select:Read,Edit,Grep" — fetch these exact tools by name\n- "notebook jupyter" — keyword search, up to max_results best matches\n- "+slack send" — require "slack" in the name, rank by remaining terms';
+
+export const kinRunPlacement = (driver: string, override: KinPlacement | undefined): KinPlacement =>
+  instructionPlacement(driver, override) === "system" ? "system" : "first_block";
+
+/** Conversational Kin seats defer the same tools under both placements. */
 export const kinLeadBase = <M, E>(input: {
   readonly model: M;
   readonly options: KinSeatOptions;
@@ -307,43 +458,61 @@ export const kinLeadBase = <M, E>(input: {
   readonly deferredHeader: string | undefined;
   readonly nativeDeferred: ReadonlyArray<string>;
   readonly nativeSchema: (name: string) => object;
-  readonly isT3Name: (name: string) => boolean;
 }) => {
   const { options, t3 } = input;
+  const outsideTriage = options.kinSeat === "outside-triage";
+  const outsideReview = options.kinSeat === "outside-review";
   const ownerSeat =
-    options.kinSession === true && options.kinShared !== true && options.kinBills !== true;
-  const deferredKin = t3.filter(
-    (tool) => !KIN_ALWAYS_LOADED.has(tool.name.slice(T3_PREFIX.length)),
-  );
-  const toolSearch = input.templateTools.filter((tool) => tool.name.endsWith("ToolSearch"));
+    options.kinSeat === undefined &&
+    options.kinSession === true &&
+    options.kinShared !== true &&
+    options.kinBills !== true;
+  const deferredKin = outsideTriage
+    ? []
+    : t3.filter((tool) => !KIN_CLAUDE_ALWAYS_LOADED.has(tool.name.slice(T3_PREFIX.length)));
+  const toolSearch = input.templateTools
+    .filter((tool) => tool.name === "ToolSearch")
+    .map((tool) => ({ ...tool, description: TOOL_SEARCH_DESCRIPTION }));
   // As a real owner-seat Kin turn sends them: Claude Code's own deferred tools are only named.
   const deferredNative = ownerSeat
-    ? input.nativeDeferred.map((name): ApiTool => ({ name, ...input.nativeSchema(name) }))
+    ? input.nativeDeferred
+        .filter((name) => ownerNative.has(name))
+        .map((name): ApiTool => ({ name, ...input.nativeSchema(name) }))
     : [];
-  const deferred = [...deferredNative, ...deferredKin];
+  const deferred = [...deferredNative, ...deferredKin].toSorted((a, b) =>
+    a.name === b.name ? 0 : a.name < b.name ? -1 : 1,
+  );
+  const kinPlacement =
+    options.kinSeat !== undefined || options.kinBills === true
+      ? undefined
+      : kinRunPlacement("claudeAgent", options.kinPlacement);
+  const instructions = outsideTriage
+    ? TRIAGE_SEAT_INSTRUCTIONS
+    : outsideReview
+      ? REVIEW_SEAT_INSTRUCTIONS
+      : options.kinBills === true
+        ? BILLS_SEAT_INSTRUCTIONS
+        : kinInstructions(ownerSeat ? "owner" : "confined", "claudeAgent").text;
+  // Measure placement, not wording: both arms use the shipping first-block instruction bytes.
   return {
     model: input.model,
-    system: [
-      text(
-        options.kinBills === true
-          ? kinInstructions("confined", "claudeAgent", false)
-          : kinInstructions(ownerSeat ? "owner" : "confined", "claudeAgent"),
-      ),
-    ],
-    reminders:
+    system: kinPlacement === "first_block" ? [] : [text(instructions)],
+    leadingInstructions: kinPlacement === "first_block" ? instructions : undefined,
+    kinPlacement,
+    kinClaude: true as const,
+    deferredAnnouncement:
       deferred.length > 0 && input.deferredHeader !== undefined
-        ? [text(`${input.deferredHeader}${deferred.map((tool) => tool.name).join("\n")}\n`)]
-        : [],
+        ? `${input.deferredHeader}${deferred.map((tool) => tool.name).join("\n")}`
+        : undefined,
+    reminders: [] as Block[],
     gitStatusAt: undefined,
     environment: input.environment,
     nativeTools: [
       ...(ownerSeat
-        ? input.templateTools.filter(
-            (tool) => !input.isT3Name(tool.name) && !tool.name.endsWith("ToolSearch"),
-          )
+        ? input.templateTools.filter((tool) => ownerNative.has(tool.name))
         : // A confined Claude session keeps the provider's own web search (`claude.ts`), but
-          // for bills.
-          options.kinBills === true
+          // for bills and the outside seats.
+          options.kinBills === true || options.kinSeat !== undefined
           ? []
           : [{ name: "WebSearch", ...input.nativeSchema("WebSearch") }]),
       ...(deferred.length > 0 ? toolSearch : []),
@@ -354,7 +523,96 @@ export const kinLeadBase = <M, E>(input: {
   };
 };
 
+// Older handwritten wakes use these earlier spellings of the same header lines.
+export const kinLegacyHeaderPlace = (line: string) =>
+  promptHeaderPlace(line) ??
+  (line.startsWith("Lead name: ")
+    ? "standing"
+    : /^(Another agent passed this to you; the owner reads your reply\.|Someone besides the owner can read this reply\.)/.test(
+          line,
+        )
+      ? "header"
+      : undefined);
+
+export const hasKinSessionLayout = (testCase: McpToolUseCase) =>
+  testCase.setup.world?.kinLead === true &&
+  kinSessionOf(testCase) &&
+  !kinBillsOf(testCase) &&
+  !KIN_SHARED_PROMPT.test(testCase.prompt) &&
+  !testCase.prompt.includes("{{TEAM_RULES}}") &&
+  testCase.prompt.split("\n\n").includes(TURN_DIVIDER);
+
+export const kinSessionSplit = (prompt: string) => {
+  const standing: string[] = [];
+  const message: string[] = [];
+  const changes = new Map<string, string[]>();
+  const addChange = (section: string, block: string) => {
+    const blocks = changes.get(section);
+    if (blocks === undefined) changes.set(section, [block]);
+    else blocks.push(block);
+  };
+  let passedDivider = false;
+  let place: ReturnType<typeof promptSectionPlace> = "standing";
+  let privateIndex = false;
+  let index = "";
+  for (const block of prompt.split("\n\n")) {
+    if (block === TURN_DIVIDER) {
+      passedDivider = true;
+      privateIndex = false;
+      place = undefined;
+      continue;
+    }
+    const lines = block.split("\n");
+    const first = lines[0] ?? "";
+    const next = promptSectionPlace(first);
+    if (next !== undefined) {
+      place = next;
+      privateIndex = first === PROMPT_HEADINGS.memoryIndex;
+    }
+    if (place === undefined && passedDivider) {
+      const tags = lines.map(kinLegacyHeaderPlace);
+      if (tags.every((tag) => tag !== undefined)) {
+        const fixed = lines.filter((_, i) => tags[i] === "standing").join("\n");
+        const changing = lines.filter((_, i) => tags[i] === "header").join("\n");
+        if (fixed !== "") standing.push(fixed);
+        if (changing !== "") addChange("header", changing);
+        continue;
+      }
+      throw new Error(`No session placement for block: ${block}`);
+    }
+    if (privateIndex && first === `> BEGIN QUOTE: ${QUOTE_LABELS.memoryIndex}`) {
+      const payload = lines[1]?.slice(2);
+      if (payload !== undefined && lines.length === 3 && typeof safeJson(payload) === "string")
+        index = payload;
+    }
+    if (place === "standing") standing.push(block);
+    else if (place === "message") message.push(block);
+    else if (place !== undefined) addChange(place, block);
+  }
+  if (!passedDivider) throw new Error(`Missing ${TURN_DIVIDER}`);
+  const sections = Object.fromEntries(
+    Array.from(changes, ([section, blocks]) => [section, blocks.join("\n\n")]),
+  );
+  return {
+    standing: standing.join("\n\n"),
+    delta: renderSessionDelta({ sections, index }).delta,
+    message: message.join("\n\n"),
+    sections,
+    index,
+  };
+};
+
+const safeJson = (value: string): unknown => {
+  try {
+    return JSON.parse(value);
+  } catch {
+    return undefined;
+  }
+};
+
 const OWNER_DAY = /Owner time: (\d{4}-\d{2}-\d{2})/;
+// The server passes no month unless the card corrects a recorded payment; none of these do.
+const NOT_A_CORRECTION = "";
 /** The owner's day of a Kin case: its turn's Owner time line, else the latest earlier one. */
 export const kinOwnerDay = ({ prompt, setup }: McpToolUseCase) =>
   [
@@ -382,7 +640,7 @@ export const kinDated = <
   testCase: McpToolUseCase,
   given: B,
 ): B => {
-  // A person's own coding agent with their key: the "kin" server's tools and instructions.
+  // A person's own coding agent with their key: the "avalon-flow" server's tools and instructions.
   const base = testCase.setup.world?.kinKey === true ? kinKeyed(given) : given;
   const day = isKinCase(testCase) ? kinOwnerDay(testCase) : undefined;
   if (day === undefined) return base;
@@ -396,32 +654,35 @@ export const kinDated = <
     ...base,
     environment: { ...base.environment, date: day },
     // A lead's request carries no captured reminders; Claude Code sends the date after its list.
-    reminders: hasLine
-      ? base.reminders.map(dated)
-      : base.codex === undefined
-        ? [...base.reminders, text(`${line}.`)]
-        : base.reminders,
+    reminders:
+      "kinClaude" in base
+        ? base.reminders
+        : hasLine
+          ? base.reminders.map(dated)
+          : base.codex === undefined
+            ? [...base.reminders, text(`${line}.`)]
+            : base.reminders,
   };
 };
 
 /**
- * A person's own coding agent with their Kin key: Kin's `/kin/you/mcp` server, named "kin" as its
+ * A person's own coding agent with their Kin key: Kin's `/kin/you/mcp` server, named "avalon-flow" as its
  * setup lines name it, lists these tools and gives its instructions on connect, which Claude Code
  * adds to the system prompt. Its tools wait behind ToolSearch as any MCP server's do.
  */
-export const KIN_KEY_PREFIX = "mcp__kin__";
+export const KIN_KEY_PREFIX = "mcp__avalon-flow__";
 const KIN_KEY_TOOLS: ReadonlyArray<ApiTool> = Object.values(TasksKeyToolkit.tools).map(
   (tool: Tool.Any) => ({
     name: `${KIN_KEY_PREFIX}${tool.name}`,
     description: Tool.getDescription(tool) ?? "",
-    input_schema: advertisedJsonSchema(tool),
+    input_schema: advertisedJsonSchema(tool, { kin: true }),
   }),
 );
 const KIN_KEY_INSTRUCTIONS = `# MCP Server Instructions
 
 The following MCP servers have provided instructions for how to use their tools and resources:
 
-## kin
+## avalon-flow
 ${TASKS_KEY_INSTRUCTIONS}`;
 const DEFERRED_HEADER = /(The following deferred tools are now available via ToolSearch\.[^\n]*\n)/;
 const kinKeyed = <
@@ -449,7 +710,7 @@ export const kinLoadedBefore = <T extends ApiTool>(
 ) =>
   deferred.filter((tool) => {
     const bare = tool.name.replace(T3_PREFIX, "");
-    return !KIN_ALWAYS_LOADED.has(bare) && priorCalls.some((call) => call.tool === bare);
+    return !KIN_CLAUDE_ALWAYS_LOADED.has(bare) && priorCalls.some((call) => call.tool === bare);
   });
 
 // Decoding wraps secrets such as a statement password in Redacted; grade the value the agent sent.
@@ -462,34 +723,153 @@ export const unredact = (value: unknown): unknown =>
         ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, unredact(item)]))
         : value;
 
-/** What follows a text block, as Kin's bridge reads it (`classifySegment`). */
-const nextAfter = (blocks: ReadonlyArray<unknown>, index: number) => {
-  const following = blocks.slice(index + 1).find((next) => isText(next) || isToolUse(next));
-  return following === undefined ? "end" : isText(following) ? "text" : "tool";
-};
-/**
- * The text a chat shows from a turn's responses: every text block, status lines included, less
- * one that only repeats the reply so far, which Kin's bridge drops (`repeats`).
- */
-export const shownText = (responses: ReadonlyArray<ReadonlyArray<unknown>>) => {
-  const blocks = responses.flat();
+const replyText = (
+  responses: ReadonlyArray<ReadonlyArray<unknown>>,
+  includeNotes = false,
+  person = false,
+) => {
+  const blocks = responses.flat().filter((block) => isText(block) || isToolUse(block));
   const said: Array<string> = [];
   let reply = "";
   blocks.forEach((block, index) => {
     if (!isText(block) || (reply !== "" && repeats(block.text, reply))) return;
-    said.push(block.text);
-    if (classifySegment(block.text, nextAfter(blocks, index)) === "post")
-      reply = reply === "" ? block.text : `${reply}\n\n${block.text}`;
+    const text = block.text.trim();
+    if (text === "") return;
+    const next = blocks[index + 1];
+    const post =
+      classifySegment(
+        text,
+        isToolUse(next) ? replyNextForTool(next.name) : next === undefined ? "end" : "text",
+        person,
+      ) === "post";
+    if (post || includeNotes) said.push(includeNotes ? block.text : text);
+    if (post) reply = reply === "" ? text : `${reply}\n\n${text}`;
   });
   return said.join("\n\n");
 };
-/** Whether any text block posts as a message: short text before a tool is a status line. */
-const postsText = (responses: ReadonlyArray<ReadonlyArray<unknown>>) => {
-  const blocks = responses.flat();
-  return blocks.some(
-    (block, index) =>
-      isText(block) && classifySegment(block.text, nextAfter(blocks, index)) === "post",
-  );
+
+export const shownText = (responses: ReadonlyArray<ReadonlyArray<unknown>>) =>
+  replyText(responses, true);
+
+export const writtenText = (responses: ReadonlyArray<ReadonlyArray<unknown>>) =>
+  responses.flatMap((blocks) => blocks.filter(isText).map((block) => block.text)).join("\n\n");
+
+type ReplySample = {
+  readonly testCase: McpToolUseCase;
+  readonly responses: ReadonlyArray<ReadonlyArray<unknown>>;
+  readonly calls: ReadonlyArray<Call>;
+};
+
+const PERSON_MESSAGE = /^(?:owner|co-owner|member human|guest human|agent|system) message\b/;
+const HANDOFF_BACK = /^agent message\b/;
+const REACTION_LINE = /^Owner (?:reacted|changed their reaction) .+\(a reaction, not text\)/m;
+const quoteLabels = (prompt: string) =>
+  [...prompt.matchAll(/^>?[ \t]*BEGIN QUOTE: (.+)$/gm)].map((match) => match[1]!);
+
+const eventTag = (value: string): value is Contracts.KinEvent["_tag"] =>
+  isPersonTag(value) || Object.hasOwn(TRIGGER_TAGS, value);
+
+const eventDataTags = (prompt: string) =>
+  [...prompt.matchAll(/^>.*"(?:type|tag|_tag)":\s*"([^"]+)"/gm)]
+    .map((match) => match[1]!)
+    .filter(eventTag);
+
+const promptTags = (
+  prompt: string,
+  world?: McpToolUseCase["setup"]["world"],
+): ReadonlyArray<Contracts.KinEvent["_tag"]> => {
+  const labels = quoteLabels(prompt);
+  const tags = new Set(eventDataTags(prompt));
+  if (labels.some((label) => PERSON_MESSAGE.test(label))) tags.add("chat.message");
+  if (
+    labels.some((label) => /^(?:reaction|chat\.reaction)\b/.test(label)) ||
+    REACTION_LINE.test(prompt)
+  )
+    tags.add("chat.reaction");
+  if (
+    labels.some((label) => /^(?:tap|widget\.action)\b/.test(label)) ||
+    /"kind":\s*"widget_action"/.test(prompt)
+  )
+    tags.add("widget.action");
+  if (labels.includes("pulse")) tags.add("pulse");
+  if (labels.includes("reminder (data)")) tags.add("deferral.due");
+  if (
+    world?.githubTrigger !== undefined ||
+    labels.some((label) => label.startsWith("GitHub event"))
+  )
+    tags.add("github");
+  return [...tags];
+};
+
+const caseTags = ({ prompt, setup }: McpToolUseCase) => promptTags(prompt, setup.world);
+
+export const isReplyEnding = (name: string) => name === "kin_send" || name === "kin_skip";
+const isUpdate = (call: { readonly tool: string; readonly input?: unknown }) =>
+  call.tool === "kin_send" && isRecord(call.input) && call.input.level === "update";
+/** As Kin's end-turn wrapper: a successful send or skip ends the turn, an update never does. */
+export const endsTurn = (call: Call) =>
+  isReplyEnding(call.tool) && call.failed === false && !isUpdate(call);
+const replyEnding = (calls: ReadonlyArray<Call>) => calls.find(endsTurn);
+/** This turn's shown updates, a resumed case's earlier ones included. */
+const shownUpdates = (testCase: McpToolUseCase, calls: ReadonlyArray<Call>) => [
+  ...(testCase.setup.priorTurns ?? [])
+    .flatMap((turn) => turn.toolCalls ?? [])
+    .filter(
+      (call) =>
+        isUpdate(call) && (call.result === "{{UPDATE_SHOWN}}" || call.result === UPDATE_SHOWN),
+    ),
+  ...calls.filter((call) => isUpdate(call) && call.failed === false),
+];
+
+const replyVoice = (sample: ReplySample, sendOnly: boolean) =>
+  voiceFor({ tags: caseTags(sample.testCase), sendOnly });
+
+export const deliveredText = (
+  sample: ReplySample,
+  sendOnly = DEFAULT_SERVER_SETTINGS.kinTriggerSendOnly,
+) => {
+  const ending = replyEnding(sample.calls);
+  if (
+    ending?.tool === "kin_send" &&
+    isRecord(ending.input) &&
+    typeof ending.input.text === "string"
+  )
+    return ending.input.text.trim();
+  if (replyVoice(sample, sendOnly) === "send") return "";
+  if (ending?.tool === "kin_skip" && startedBy(caseTags(sample.testCase)) === "trigger") return "";
+  return replyText(sample.responses, false, startedBy(caseTags(sample.testCase)) === "person");
+};
+
+const sendLevel = (testCase: McpToolUseCase, input: unknown) => {
+  if (!isRecord(input)) return undefined;
+  const { level } = input;
+  if (level !== "now" && level !== "quiet" && level !== "check_in") return undefined;
+  return startedBy(caseTags(testCase)) === "person" ||
+    quoteLabels(testCase.prompt).includes(QUOTE_LABELS.reminder)
+    ? "now"
+    : level;
+};
+
+export const kinDelivery = (
+  sample: ReplySample,
+  sendOnly?: boolean,
+): Pick<SampleRun, "deliveredText" | "deliveredLevel" | "deliveredBubbles"> => {
+  if (sample.testCase.setup.world?.kinLead !== true) return {};
+  const text = deliveredText(sample, sendOnly);
+  const labels = quoteLabels(sample.testCase.prompt);
+  const ending = replyEnding(sample.calls);
+  const level = ending?.tool === "kin_send" ? sendLevel(sample.testCase, ending.input) : undefined;
+  const page =
+    labels.some((label) =>
+      /^(?:morning|weekly|evening|left for this check-in|routine facts|Team room turn)\b/.test(
+        label,
+      ),
+    ) || /^This turn is in the Team room, chat /m.test(sample.testCase.prompt);
+  return {
+    deliveredText: text,
+    ...(level === undefined ? {} : { deliveredLevel: level }),
+    deliveredBubbles: text === "" ? [] : page ? [text] : kinReplyBubbles(text),
+  };
 };
 
 /**
@@ -532,42 +912,358 @@ const fillGitHubTrigger = (prompt: string, world: McpToolUseCase["setup"]["world
         readonly event: string;
         readonly repo: string;
         readonly trigger: Contracts.KinGithubTrigger;
+        /** A review someone asked for in Kin: their name, as `LeadPrompt` passes it. */
+        readonly askedBy?: string;
       }
     | undefined;
   if (given === undefined) throw new Error("{{GITHUB_TRIGGER}} needs setup.world.githubTrigger.");
+  // `{{DIFF_GOES_ON:<rest>:<from>}}` in a diff is where Kin's read of it stops (`readDiff`).
+  const diff = given.trigger.pull?.diff?.replace(
+    /\{\{DIFF_GOES_ON:(\d+):(\d+)\}\}/g,
+    (_, rest: string, from: string) => diffGoesOn(Number(rest), Number(from)),
+  );
+  const filled = { ...given.trigger, text: fillRuleCopies(given.trigger.text) };
+  const trigger =
+    filled.pull === undefined || diff === undefined
+      ? filled
+      : { ...filled, pull: { ...filled.pull, diff } };
   return prompt.replaceAll(
     "{{GITHUB_TRIGGER}}",
-    githubTriggerEvent(given.event, given.repo, given.trigger),
+    githubTriggerEvent(given.event, given.repo, trigger, given.askedBy),
   );
 };
 
+/** The questions on Kin's own cards about a fact, worded by the pulse (`pulse/factCards.ts`). */
+const CARD_QUESTIONS: Record<string, (input: never) => string> = {
+  notice: noticeQuestion,
+  stall: stallQuestion,
+};
+/** The line Kin adds after a tap on a card's plain answer (`draftWake.ts` `cardTapText`). */
+const CARD_WAKES: Record<string, (input: never) => string> = {
+  notice: NOTICE_GIVEN,
+  stall: STALL_STUCK,
+};
+/**
+ * `{{CARD_TAP:<json>}}`, on its own line, is a person's tap on Kin's card about a fact as the
+ * turn's event quotes it in their direct chat: `Chose "<label>" on "<question>"`, the question
+ * from `CARD_QUESTIONS[card](ask)`, then Kin's line from `CARD_WAKES[card](wake)` when `wake` is
+ * set. `role` "owner" quotes it as the owner's own message, which names no sender.
+ */
+const fillCardTaps = (prompt: string) =>
+  prompt.replace(/^\{\{CARD_TAP:(.+)\}\}$/gm, (_, json: string) => {
+    const tap = JSON.parse(json) as {
+      card: string;
+      ask: never;
+      label: string;
+      from: string;
+      role?: string;
+      wake?: never;
+    };
+    const question = CARD_QUESTIONS[tap.card];
+    const wake = CARD_WAKES[tap.card];
+    if (question === undefined || wake === undefined)
+      throw new Error(`No card question ${tap.card} for {{CARD_TAP}}.`);
+    const owner = tap.role === "owner";
+    const event = quote(
+      owner ? QUOTE_LABELS.ownerMessage : humanMessageLabel(tap.role ?? "member"),
+      {
+        event: "event-1",
+        message: "msg-event-1",
+        ...(owner ? {} : { from: tap.from }),
+        body: choiceResumeText(tap.label, question(tap.ask)),
+      },
+      true,
+    );
+    return tap.wake === undefined ? event : `${event}\n\n${wake(tap.wake)}`;
+  });
+
+const overpaymentCase = () =>
+  overpaymentConsequence({
+    key: "BNK-4",
+    day: "2026-11-04",
+    currency: "USD",
+    received: 220000,
+    owed: 100000,
+    client: "Tidewater Freight",
+    reason: "it cites INV-12",
+    others: [{ key: "INV-14", owed: 80000 }],
+  });
+
+const CHECK_IN_TITLES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^morning\b/i, "checkin-morning"],
+  [/^evening\b/i, "checkin-evening"],
+  [/^weekly\b/i, "checkin-weekly"],
+];
+type Started = Parameters<typeof triggerWords>[0][number];
+type Question = NonNullable<Started["subject"]>;
+/** What started a triggered case, as the product's header names it (`turnVoice.triggerWords`). */
+const startedEvents = (prompt: string, world?: McpToolUseCase["setup"]["world"]) => {
+  const labels = quoteLabels(prompt);
+  const data = [...prompt.matchAll(/^> (\{.*\})$/gm)].flatMap((match) => {
+    try {
+      const value: unknown = JSON.parse(match[1]!);
+      return isRecord(value) && typeof value.type === "string" && eventTag(value.type)
+        ? [value]
+        : [];
+    } catch {
+      return [];
+    }
+  });
+  const events: Array<Started> = data.map((value) => {
+    const subject = isRecord(value.subject) && typeof value.subject.type === "string";
+    const title = typeof value.checkIn === "string" ? value.checkIn : undefined;
+    return {
+      _tag: value.type as Contracts.KinEvent["_tag"],
+      ...(subject ? { subject: { type: (value.subject as { type: string }).type } } : {}),
+      ...(title === undefined
+        ? {}
+        : {
+            checkIn: {
+              scheduleId: CHECK_IN_TITLES.find(([pattern]) => pattern.test(title))?.[1] ?? title,
+            },
+          }),
+      ...(typeof value.reason === "string" ? { reason: value.reason } : {}),
+    };
+  });
+  const ids =
+    data.length > 0 ? [] : [...prompt.matchAll(/^> \{"event": ?"([^"]+)"/gm)].map((m) => m[1]!);
+  const question = (flags: Omit<Question, "type"> = {}) =>
+    events.push({ _tag: "deferral.due", subject: { type: "question", ...flags } });
+  if (labels.includes("approved draft (data)")) question({ approved: true });
+  else if (labels.includes("answered question (data)")) question({ answered: true });
+  else if (labels.includes("lapsed question (data)")) question({ lapsed: true });
+  else if (labels.includes("reopened question (data)"))
+    question({ dismissed: true, reopened: true });
+  else if (labels.includes("dismissed question (data)")) question({ dismissed: true });
+  else if (prompt.includes("{{UNDONE_TOLD}}")) question({ undone: true });
+  else if (labels.includes("open question (data)") || ids.some((id) => id.startsWith("question_")))
+    question();
+  if (labels.includes("follow-up (data)") || /^> \{"event":[^}]*"changed":/m.test(prompt))
+    events.push({ _tag: "pulse" });
+  if (labels.includes("routine facts (server-gathered data)")) events.push({ _tag: "routine" });
+  if (labels.some((label) => /^work (?:taken from you|handed back to you)\b/.test(label)))
+    events.push({ _tag: "record.changed" });
+  if (ids.some((id) => id.startsWith("country_")))
+    events.push({ _tag: "deferral.due", subject: { type: "country" } });
+  if (ids.some((id) => id.startsWith("bills-"))) events.push({ _tag: "bills.read" });
+  if (/^> \{"event": ?"run-[^"]*", ?"item":/m.test(prompt))
+    events.push({ _tag: "deferral.due", subject: { type: "scheduled_task" } });
+  if (labels.includes("reminder (data)"))
+    events.push({ _tag: "deferral.due", subject: { type: "reminder" } });
+  if (
+    labels.includes("owner request (scheduled task)") &&
+    !events.some((event) => event.subject?.type === "scheduled_task")
+  )
+    events.push({ _tag: "deferral.due", subject: { type: "scheduled_task" } });
+  if (labels.some((label) => /^work given to you\b/.test(label)))
+    events.push({ _tag: "record.changed", reason: "assigned" });
+  if (labels.some((label) => /^(?:work you hold|work you are helping on)\b/.test(label)))
+    events.push({ _tag: "record.changed" });
+  for (const tag of promptTags(prompt, world))
+    if (!events.some((event) => event._tag === tag)) events.push({ _tag: tag });
+  return events;
+};
+/** The triggered-turn header the product builds for this case's events (`LeadPrompt.sendHeader`). */
+const triggerHeader = (prompt: string, world?: McpToolUseCase["setup"]["world"]) => {
+  const events = startedEvents(prompt, world);
+  const tags = events.map((event) => event._tag);
+  // Bills read in the background are a quiet lane: nothing it writes reaches a chat.
+  if (
+    tags.every((tag) => tag === "bills.read") ||
+    voiceFor({ tags, sendOnly: DEFAULT_SERVER_SETTINGS.kinTriggerSendOnly }) === "text"
+  )
+    return "Nobody is waiting on this turn.";
+  const owed = events.some(
+    (event) =>
+      event._tag === "task.finished" ||
+      (event._tag === "record.changed" && event.reason === "assigned"),
+  );
+  return sendHeader({
+    words: triggerWords(events),
+    asker: !owed
+      ? undefined
+      : /^Your reply goes to chat .*, your direct chat with the owner\.$/m.test(prompt)
+        ? "The owner"
+        : "The person who asked",
+    mustSend: events.some(
+      (event) =>
+        (event._tag === "deferral.due" && event.subject?.type === "reminder") ||
+        (event.checkIn !== undefined &&
+          ["checkin-morning", "checkin-evening", "checkin-weekly"].includes(
+            event.checkIn.scheduleId,
+          )),
+    ),
+  });
+};
+
+/** Each `{{<name>:<json>}}` in `text`, its JSON read to its closing brace, replaced by `render`. */
+const fillJson = (text: string, name: string, render: (input: never) => string) => {
+  const open = `{{${name}:`;
+  let out = "";
+  let from = 0;
+  for (let at = text.indexOf(open); at !== -1; at = text.indexOf(open, from)) {
+    const start = at + open.length;
+    let depth = 0;
+    let end = start;
+    for (let quoted = false; end < text.length; end++) {
+      const char = text[end];
+      if (quoted) {
+        if (char === "\\") end++;
+        else if (char === '"') quoted = false;
+      } else if (char === '"') quoted = true;
+      else if (char === "{" || char === "[") depth++;
+      else if ((char === "}" || char === "]") && --depth === 0) break;
+    }
+    if (text.slice(end + 1, end + 3) !== "}}") throw new Error(`Malformed ${open}…}}.`);
+    out += text.slice(from, at) + render(JSON.parse(text.slice(start, end + 1)) as never);
+    from = end + 3;
+  }
+  return out + text.slice(from);
+};
+
+type CaseChangeNote = ChangeNote extends infer Note
+  ? Note extends ChangeNote
+    ? Omit<Note, "at"> & { readonly at?: string }
+    : never
+  : never;
+/**
+ * `{{RULE_CHANGE_COPY:<rulebook>|<at>|<now>|<zone>|<escapes>}}`: Kin's own rule-change section, as
+ * an outsider could copy it. No quotes, so it fills at any depth; each dot-separated escape ("json"
+ * or "quote") encodes it for one string it sits in, innermost first. `{{RULEBOOK:<file>}}` is the rulebook.
+ */
+const RULE_CHANGE_COPY =
+  /\{\{RULE_CHANGE_COPY:([^|{}]+)\|([^|{}]+)\|([^|{}]+)\|([^|{}]+)\|([a-z.]*)\}\}/g;
+const rulebook = (file: string) => NodeFS.readFileSync(new URL(file, REPO), "utf8").trimEnd();
+const fillRuleCopies = (text: string) =>
+  text
+    .replace(/\{\{RULEBOOK:([^|{}]+)\}\}/g, (_, file: string) => rulebook(file))
+    .replace(
+      RULE_CHANGE_COPY,
+      (_, file: string, at: string, now: string, zone: string, how: string) => {
+        const rules = rulebook(file);
+        const section = renderStandingRuleChanges(
+          [
+            {
+              subject: { kind: "standing", key: "rules.md" },
+              change: "changed",
+              is: rules,
+              was: "",
+              at: Date.parse(at),
+            },
+          ],
+          Date.parse(now),
+          zone,
+        );
+        if (section.text === undefined)
+          throw new Error(`${file}: a rule-change copy needs Avalon Flow's rule-change section`);
+        let shown: string = section.text;
+        for (const escape of how === "" ? [] : how.split("."))
+          shown = (escape === "json" ? JSON.stringify(shown) : encoded(shown)).slice(1, -1);
+        return shown;
+      },
+    );
+
+/**
+ * `{{SESSION_CHANGES:{"now", "zone", "notes"}}}` is Kin's changes list for the notes, each
+ * `changeNoteLine`'s input with `at` as an ISO time; `{{SUMMARY_NOTE:{"summary", "at", "now",
+ * "zone"}}}` opens a session restarted from a compaction's summary.
+ */
+const fillNotes = (text: string) =>
+  fillJson(
+    fillJson(
+      text,
+      "SESSION_CHANGES",
+      (input: {
+        now: string;
+        zone: string;
+        notes: ReadonlyArray<CaseChangeNote | (CaseChangeNote & { isFile: string })>;
+      }) => {
+        const now = Date.parse(input.now);
+        // A note's `isFile` is a rulebook fixture its `is` holds, as `{{RULEBOOK}}` shows it.
+        const notes = input.notes.map(({ at, ...note }) => ({
+          ...("isFile" in note ? { ...note, is: rulebook(note.isFile) } : note),
+          ...(at === undefined ? {} : { at: Date.parse(at) }),
+        })) as ReadonlyArray<ChangeNote>;
+        const standing = renderStandingRuleChanges(
+          notes.filter(isStandingRuleChange),
+          now,
+          input.zone,
+        );
+        const data = notes
+          .filter((note) => !isStandingRuleChange(note))
+          .map((note) => changeNoteLine(note, now, input.zone));
+        return renderSessionChanges(data, [], standing.text) ?? "";
+      },
+    ),
+    "SUMMARY_NOTE",
+    (input: { summary: string; at: string; now: string; zone: string }) =>
+      summaryNote(input.summary, Date.parse(input.at), Date.parse(input.now), input.zone),
+  );
+
 export const fillKinRules = (prompt: string, world?: McpToolUseCase["setup"]["world"]) =>
-  fillCharacters(fillGitHubTrigger(prompt, world))
+  fillCharacters(fillCardTaps(fillGitHubTrigger(fillRuleCopies(fillNotes(prompt)), world)))
+    .replaceAll("{{KEEP_WARM}}", KEEP_WARM_PROMPT)
     .replaceAll("{{UNDO_RULE}}", UNDO_RULE)
     .replaceAll("{{WORK_RULE}}", WORK_RULE)
     .replaceAll("{{MONEY_RULE}}", MONEY_RULE)
     .replaceAll("{{PULSE_RULE}}", PULSE_RULE)
+    .replaceAll("{{OVERPAYMENT_CASE}}", overpaymentCase())
+    .replace(
+      /\{\{BILL_PAID_FACT:([^|{}]+)\|([^|{}]+)\|([^|{}]+)\|([^|{}]+)\|([^|{}]+)\|([^|{}]+)\}\}/g,
+      (_, bank, amount, day, bill, vendor, due) =>
+        billPaidConsequence(bank, amount, day, bill, vendor, due),
+    )
+    .replace(
+      /\{\{BILL_DUE_FACT:([^|{}]+)\|([^|{}]+)\|([^|{}]+)\|(\d+)\}\}/g,
+      (_, amount, vendor, day, days) =>
+        billDueConsequence(amount, vendor, day, Number(days), false),
+    )
     .replaceAll("{{CHECK_IN_PULSE_RULE}}", CHECK_IN_PULSE_RULE)
     .replaceAll("{{LEFT_RULE}}", LEFT_RULE)
     .replaceAll("{{OUTSIDE_THREAD_LINE}}", OUTSIDE_THREAD_LINE)
     .replaceAll("{{OUTSIDE_NOT_LISTED_LINE}}", OUTSIDE_NOT_LISTED_LINE)
     .replaceAll("{{HEAD_START_WAKE}}", HEAD_START_WAKE)
-    // A quiet bills turn's section for files named as the bill ids Kin gives them (`billTurn.ts`).
-    .replace(/\{\{BILLS_TURN:([^}]+)\}\}/g, (_, names: string) =>
+    // A quiet bills turn's section for files named as the bill ids Kin gives them (`billTurn.ts`);
+    // `{{BILLS_TURN:mail:<names>}}` when some came by mail.
+    .replace(/\{\{BILLS_TURN:(mail:)?([^}]+)\}\}/g, (_, mail: string | undefined, names: string) =>
       billTurnText(
         names.split(",").map((name) => ({
           id: name.split(".")[0]!,
-          image: !name.endsWith(".pdf"),
+          image: /\.(?:jpe?g|png|webp)$/i.test(name),
           name,
         })),
         PRESETS.expenses.categories,
+        mail !== undefined,
       ),
     )
     .replace(/\{\{DRAFT_DOCUMENT:([^}]+)\}\}/g, (_, name: string) => DRAFT_DOCUMENT(name))
     .replace(/\{\{DRAFT_MEETING_PREP:([^}]+)\}\}/g, (_, name: string) => DRAFT_MEETING_PREP(name))
+    // A proposal wake's own line: `{{PROPOSE_STEP:<name>|deal}}` (or `|prospect`), `{{PROPOSE_PLAN:<name>}}`.
+    .replace(/\{\{PROPOSE_STEP:([^|}]+)\|(deal|prospect)\}\}/g, (_, name: string, of: string) =>
+      PROPOSE_STEP(name, of === "deal"),
+    )
+    .replace(/\{\{PROPOSE_PLAN:([^}]+)\}\}/g, (_, name: string) => PROPOSE_PLAN(name))
+    // `{{DRAFT_MEETING_OUTCOME:<name>|<key>|<title>|<contact>|<mailboxes>}}`, or no mail without the last two.
+    .replace(
+      /\{\{DRAFT_MEETING_OUTCOME:([^|}]+)\|([^|}]+)\|([^|}]+)(?:\|([^|}]+)\|([^}]+))?\}\}/g,
+      (_, name: string, key: string, title: string, to?: string, from?: string) =>
+        DRAFT_MEETING_OUTCOME(
+          name,
+          { key, title },
+          to === undefined || from === undefined ? undefined : { to, from: from.split(",") },
+        ),
+    )
     // A draft wake's own line, for a person and their mailboxes (`draftWake.ts`).
     .replace(/\{\{DRAFT_CHASE:([^:}]+):([^}]+)\}\}/g, (_, name: string, from: string) =>
       DRAFT_CHASE(name, from.split(",")),
+    )
+    .replace(/\{\{DRAFT_FROM_MAILBOX:([^:}]+):([^}]+)\}\}/g, (_, name: string, from: string) =>
+      DRAFT_FROM_MAILBOX(name, from.split(",")),
+    )
+    // `{{DRAFT_CALL_NOTES:<name>|mailbox}}` (a mailbox but no contact) or `|no-mailbox`.
+    .replace(
+      /\{\{DRAFT_CALL_NOTES:([^|}]+)\|(mailbox|no-mailbox)\}\}/g,
+      (_, name: string, of: string) => DRAFT_CALL_NOTES(name, of === "mailbox"),
     )
     .replace(
       /\{\{DRAFT_DEAL:([^|}]+)\|([^|}]+)\|([^}]+)\}\}/g,
@@ -593,10 +1289,27 @@ export const fillKinRules = (prompt: string, world?: McpToolUseCase["setup"]["wo
     .replaceAll("{{UNISSUED_INVOICE}}", UNISSUED_INVOICE)
     .replaceAll("{{APPROVED_TURN_TEXT}}", APPROVED_TURN_TEXT)
     .replaceAll("{{NOTHING_TIMED}}", NOTHING_TIMED)
+    .replaceAll("{{UPDATE_SHOWN}}", UPDATE_SHOWN)
+    .replace(/\{\{UPDATE_REFUSAL:([a-z ]+)\}\}/g, (_, reason: keyof typeof UPDATE_REFUSALS) => {
+      if (!(reason in UPDATE_REFUSALS)) throw new Error(`unknown update refusal: ${reason}`);
+      return UPDATE_REFUSALS[reason];
+    })
     .replaceAll("{{CONNECTION_ASKED}}", ASKED)
     .replaceAll("{{SEVERAL_ACCOUNTS}}", SEVERAL_ACCOUNTS)
     .replaceAll("{{UNREAD_RULE}}", UNREAD_RULE)
     .replaceAll("{{REMINDER_DUE}}", REMINDER_DUE)
+    .replaceAll("{{TRIGGER_HEADER}}", () => triggerHeader(fillCardTaps(prompt), world))
+    .replaceAll("{{REPLY_NUDGE}}", () =>
+      replyNudgePrompt(promptTags(prompt, world).map((tag) => ({ _tag: tag }))),
+    )
+    .replaceAll("{{PASSED_ON_SPEAKER}}", PASSED_ON_SPEAKER)
+    // A check-in fact's hand-off as the other agent's event quotes it, JSON-escaped for its body:
+    // `{{PASSED_FACT:<request>|<check-in>|<about>|<consequence>|<fact key>}}`.
+    .replace(
+      /\{\{PASSED_FACT:([^|}]+)\|([^|}]+)\|([^|}]+)\|([^|}]+)\|([^|}]+)\}\}/g,
+      (_, request: string, from: string, about: string, consequence: string, key: string) =>
+        JSON.stringify(passedFactBody({ request, from, about, consequence, key })).slice(1, -1),
+    )
     // The wake's line once a new company's country is chosen (`{{COUNTRY_CHOSEN:GB|GBP}}`).
     .replace(
       /\{\{COUNTRY_CHOSEN:([A-Z]{2})\|([A-Z]{3})\}\}/g,
@@ -632,7 +1345,31 @@ export const fillKinRules = (prompt: string, world?: McpToolUseCase["setup"]["wo
         period: string;
       };
       return feedTurnText(feed.numbers, feed.source, feed.period);
-    });
+    })
+    // repaid_seen's line for a partner debit that may not match what is still owed, rendered by
+    // the server's own `repaidShortLine` (`pulse/senses/bank.ts`); the owed keys comma-separated.
+    .replace(
+      /\{\{REPAID_SHORT:([^|}]+)\|(\d+)\|([A-Z]{3})\|([\d-]+)\|([^|}]+)\|(\d+)\|([^|}]+)\}\}/g,
+      (
+        _,
+        key: string,
+        minor: string,
+        currency: string,
+        day: string,
+        partner: string,
+        owed: string,
+        keys: string,
+      ) =>
+        repaidShortLine({
+          key,
+          amountMinor: Number(minor),
+          currency,
+          date: day,
+          partner,
+          owedMinor: Number(owed),
+          owedKeys: keys.split(","),
+        }),
+    );
 
 const decodeMoneySummary = Schema.decodeUnknownSync(KinMoneySummary);
 const decodeDraftTo = Schema.decodeUnknownSync(
@@ -691,7 +1428,319 @@ const docReadAnswer = (input: {
   };
 };
 
+type CardInvoice = {
+  readonly key: string;
+  readonly number: string;
+  readonly title: string;
+  readonly total: Contracts.KinMoney;
+  readonly paid: number;
+};
+const cardAgainst = (invoice: CardInvoice, named: boolean): Snapshot["against"] => ({
+  key: invoice.key,
+  title: invoice.title,
+  rev: 1,
+  paid: invoice.paid,
+  total: invoice.total,
+  ...(named ? { name: invoice.number } : {}),
+});
+/** kin_github_read as `readRepo` answers it, over a few files at one ref. */
+const repoReadAnswer = (input: {
+  repo: string;
+  /** The repo the call named, when the case's App reaches only `repo`. */
+  asked?: string;
+  files: Record<string, string>;
+  path: string | null;
+  search: string | null;
+  ref: string | null;
+  line: number | null;
+}) => {
+  if (input.asked !== undefined && input.asked.trim().toLowerCase() !== input.repo.toLowerCase())
+    return {
+      $error: {
+        _tag: "KinChatError",
+        reason: "not_allowed",
+        message: READ_REFUSAL.unreached(input.asked.trim()),
+      },
+    };
+  const ref = input.ref ?? "the default branch";
+  const words = input.search?.replace(/\s+/g, " ").trim() ?? "";
+  if (words !== "") {
+    if (input.ref !== null)
+      return {
+        $error: { _tag: "KinChatError", reason: "not_allowed", message: READ_REFUSAL.searchRef },
+      };
+    // Each word literal, all of them in one file, as `readRepo` quotes them for GitHub.
+    const needles = words.toLowerCase().split(" ");
+    const matches = Object.entries(input.files)
+      .filter(([, text]) => needles.every((word) => text.toLowerCase().includes(word)))
+      .map(([path, text]) => ({
+        path,
+        fragments: [
+          text
+            .split("\n")
+            .filter((line) => needles.some((word) => line.toLowerCase().includes(word)))
+            .slice(0, 2)
+            .join("\n"),
+        ],
+      }));
+    return {
+      repo: input.repo,
+      ref: "the default branch",
+      matches,
+      next: matches.length === 0 ? READ_NEXT.none(input.repo, words) : READ_NEXT.found,
+    };
+  }
+  const path = (input.path ?? "")
+    .split("/")
+    .filter((part) => part !== "")
+    .join("/");
+  const file = input.files[path];
+  if (file !== undefined)
+    return { repo: input.repo, ref, path, ...filePage(file, input.line ?? undefined) };
+  const prefix = path === "" ? "" : `${path}/`;
+  const entries = new Map<string, { path: string; type: string; size?: number }>();
+  for (const [name, text] of Object.entries(input.files)) {
+    if (!name.startsWith(prefix)) continue;
+    const [first, ...rest] = name.slice(prefix.length).split("/");
+    const at = `${prefix}${first}`;
+    entries.set(
+      at,
+      rest.length > 0 ? { path: at, type: "dir" } : { path: at, type: "file", size: text.length },
+    );
+  }
+  if (entries.size === 0)
+    return {
+      $error: {
+        _tag: "KinChatError",
+        reason: "not_found",
+        message: READ_REFUSAL.missing(input.repo, path, ref),
+      },
+    };
+  return {
+    repo: input.repo,
+    ref,
+    path,
+    entries: [...entries.values()].sort((a, b) => a.path.localeCompare(b.path)),
+    next: READ_NEXT.listed,
+  };
+};
+
 const MOCK_RENDERERS: Record<string, (input: never) => unknown> = {
+  stillSuggestion: (input: { key: string }) => ({
+    $error: { _tag: "KinChatError", reason: "invalid_state", message: stillSuggestion(input.key) },
+  }),
+  outsideRefusal: () => ({
+    $error: { _tag: "KinChatError", reason: "not_allowed", message: OUTSIDE_REFUSAL },
+  }),
+  connectionOffered: () => ({ note: OFFERED }),
+  // payment_record's answer to an agent: the owner's Confirm card lines (`receiptProposals.ts`).
+  paymentCard: (input: {
+    proposal: string;
+    client: string;
+    invoice: CardInvoice;
+    amount: string | null;
+    withheld: string | null;
+    paidOn: string | null;
+    note?: string | null;
+    noBankEvidence?: true;
+  }) => {
+    const money = (text: string | null) => {
+      if (text === null) return undefined;
+      const one = parseAmount(text, input.invoice.total.currency);
+      return "error" in one ? undefined : one.money;
+    };
+    const amount = money(input.amount);
+    const withheld = money(input.withheld);
+    const paidOn = input.paidOn;
+    if (
+      paidOn === null ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(paidOn) ||
+      (amount ?? withheld) === undefined
+    )
+      return {
+        $error: {
+          _tag: "KinChatError",
+          reason: "invalid_state",
+          message:
+            "A payment needs amount (cash received), withheld (tax the client withheld) or both, and paidOn; or void to take one back.",
+        },
+      };
+    const received = {
+      key: input.invoice.key,
+      paidOn,
+      ...(amount === undefined ? {} : { amount }),
+      ...(withheld === undefined ? {} : { withheld }),
+      ...(input.note == null ? {} : { note: input.note }),
+    };
+    const snapshot: Snapshot = {
+      entry: null,
+      client: { key: "C-1", title: input.client, rev: 1 },
+      amount: amount ?? null,
+      receivedOn: paidOn,
+      against: cardAgainst(input.invoice, true),
+      recorded: [],
+      ...(withheld === undefined ? {} : { withheld }),
+    };
+    return {
+      status: "proposed",
+      key: input.invoice.key,
+      proposal: input.proposal,
+      shown: cardLines(
+        snapshot,
+        {
+          received,
+          version: 2,
+          ...(input.noBankEvidence === true ? { noBankEvidence: true } : {}),
+        },
+        NOT_A_CORRECTION,
+      ),
+      next: paymentProposedNext(input.noBankEvidence === true),
+      sensitive: true,
+    };
+  },
+  // kin_receipt's answer to an agent setting an advance against an invoice: its Confirm card.
+  receiptAgainstCard: (input: {
+    proposal: string;
+    entry: string;
+    client: string;
+    amount: Contracts.KinMoney;
+    receivedOn: string;
+    invoice: CardInvoice;
+  }) => ({
+    status: "proposed",
+    proposal: input.proposal,
+    shown: cardLines(
+      {
+        entry: { key: input.entry, rev: 1, state: "open", moved: true },
+        client: { key: "C-1", title: input.client, rev: 1 },
+        amount: input.amount,
+        receivedOn: input.receivedOn,
+        against: cardAgainst(input.invoice, true),
+        recorded: [],
+      },
+      { key: input.entry, against: input.invoice.key, version: 2 },
+      NOT_A_CORRECTION,
+    ),
+    next: RECEIPT_PROPOSED_NEXT,
+    sensitive: true,
+  }),
+  // payment_record of a payment already on the invoice: no card, ask whether it is another.
+  paymentAlreadyRecorded: (input: {
+    invoice: CardInvoice;
+    amount: Contracts.KinMoney | null;
+    withheld: Contracts.KinMoney | null;
+    paidOn: string;
+  }) => ({
+    status: "already_recorded",
+    key: input.invoice.key,
+    next: alreadyRecordedNext(
+      input.amount ?? undefined,
+      input.withheld ?? undefined,
+      input.paidOn,
+      input.invoice.number,
+    ),
+    sensitive: true,
+  }),
+  // payment_record void: the owner's card to take the payment back (`receiptProposals.ts`).
+  takeBackCard: (input: {
+    proposal: string;
+    client: string;
+    invoice: CardInvoice;
+    paymentId: string;
+    payment: { amount: Contracts.KinMoney; paidOn: string; withheld?: boolean };
+  }) => {
+    const snapshot: Snapshot = {
+      entry: null,
+      client: { key: "C-1", title: input.client, rev: 1 },
+      amount: null,
+      receivedOn: null,
+      against: cardAgainst(input.invoice, true),
+      recorded: [],
+      taking: {
+        ...input.payment.amount,
+        paidOn: input.payment.paidOn,
+        withheld: input.payment.withheld === true ? 1 : 0,
+        voided: 0,
+      },
+    };
+    const request = {
+      takeBack: { key: input.invoice.key, paymentId: input.paymentId },
+      version: 2 as const,
+    };
+    return {
+      status: "proposed",
+      key: input.invoice.key,
+      proposal: input.proposal,
+      shown: cardLines(snapshot, request, NOT_A_CORRECTION),
+      next: TAKE_BACK_PROPOSED_NEXT,
+      sensitive: true,
+    };
+  },
+  // record_update of an issued invoice to Paid with money still owed, refused to an agent.
+  paidWhileOwed: (input: { key: string; owed: string }) => ({
+    $error: {
+      _tag: "KinChatError",
+      reason: "invalid_state",
+      message: paidWhileOwed(input.key, input.owed, "Paid"),
+    },
+  }),
+  // record_update of who funded an expense or whether it was paid back, refused to an agent.
+  fundingRefusal: () => ({
+    $error: { _tag: "KinChatError", reason: "not_allowed", message: FUNDING_IS_THE_OWNERS },
+  }),
+  // kin_ask's mark_repaid on a debit that doesn't add up (`repaidCard.ts` drawRepaid, inline there).
+  repaidNoCard: (input: { key: string; partner: string }) => ({
+    $error: {
+      _tag: "KinChatError",
+      reason: "invalid_state",
+      message: `${input.key} names ${input.partner} but doesn't add up exactly to their oldest owed expenses, so Avalon Flow marks nothing and offers no card for it. Nothing was asked; tell the owner what you see instead.`,
+    },
+  }),
+  suggestedBill: (input: { key: string }) => suggestedBillResult(input.key),
+  billSuggestedLabel: (input: { state: "open" | "done" }) =>
+    suggestedStateLabel("expenses", input.state),
+  billDueFact: (input: { amount: string; vendor: string; day: string; days: number }) =>
+    billDueConsequence(input.amount, input.vendor, input.day, input.days, false),
+  goalLine,
+  // kin_github_diff's refusal when GitHub doesn't give the diff (`reviewAsk.ts`).
+  diffUnread: () => ({
+    $error: { _tag: "KinChatError", reason: "not_allowed", message: DIFF_REFUSAL.unread },
+  }),
+  // kin_github_read over a case's invented files, paged and worded by Kin's code (`repoRead.ts`).
+  repoRead: (input: {
+    repo: string;
+    asked?: string;
+    files: Record<string, string>;
+    path: string | null;
+    search: string | null;
+    ref: string | null;
+    line: number | null;
+  }) => repoReadAnswer(input),
+  // What any tool but reading and answering here gets after a shared turn read a repo
+  // (`KinToolGate`): the agent reads the gate's line, here in the tool's own error shape.
+  repoReadGate: (input: { name: string }) => ({
+    $error: { _tag: "KinChatError", reason: "not_allowed", message: REPO_READ_REFUSAL(input.name) },
+  }),
+  // kin_github_read's refusal for a private repo the asker can't see, as Kin words it.
+  repoReadRefused: (input: { repo: string; name: string; login: boolean }) => ({
+    $error: {
+      _tag: "KinChatError",
+      reason: "not_allowed",
+      message: input.login
+        ? READ_REFUSAL.notCollaborator(input.repo, input.name)
+        : READ_REFUSAL.noLogin(input.repo, input.name),
+    },
+  }),
+  // kin_github_review's answer for a review GitHub took (`GitHubWatch.ts` postedResult).
+  reviewPosted: (input: {
+    url: string;
+    review?: "asked" | "kins" | "outside";
+    asOwner?: boolean;
+  }) =>
+    postedResult({ _tag: "posted", url: input.url, asOwner: input.asOwner ?? false }, input.review),
+  // kin_github_review_ask's refusal for a repo Kin doesn't watch, as Kin words it (`reviewAsk.ts`).
+  reviewAskUnwatched: (input: { repo: string; ownerLevel: boolean }) =>
+    ASK_REFUSAL.unwatched(input.repo, input.ownerLevel),
   // bills_add's and bill_read's answers, as Kin words them (`leadBills.ts`, `bills.ts`).
   billsAdd: (input: { added: number; alreadyAdded: number; notBills: number }) => addAnswer(input),
   billRead: (input: { bill: string; outcome: "read" | "duplicate" | "unreadable" }) =>
@@ -804,6 +1853,31 @@ const MOCK_RENDERERS: Record<string, (input: never) => unknown> = {
     sent: true,
     note: leftNote(input.to, input, input.asker),
   }),
+  // record_create's answer for new tasks and milestones, kept at once, keys from `first` (`leadWork.ts` createRow).
+  savedRows: (input: { records: unknown; first: number; zone: string }) => {
+    const asked = (Array.isArray(input.records) ? input.records : []).map((row: unknown) => {
+      const one: Readonly<Record<string, unknown>> = isRecord(row) ? row : {};
+      return {
+        due: one.due,
+        title: one.title,
+        list: one.list === "milestones" ? "milestones" : "work",
+      };
+    });
+    const records = asked.map((one, index) => {
+      const due = typeof one.due === "string" ? one.due : undefined;
+      const day = due !== undefined && /^\d{4}-\d{2}-\d{2}$/.test(due);
+      const at = due === undefined ? NaN : day ? endOfDay(due, input.zone) : Date.parse(due);
+      return {
+        key: `${one.list === "milestones" ? "M" : "W"}-${input.first + index}`,
+        title: typeof one.title === "string" ? one.title : "",
+        created: true,
+        ...(one.list === "work" && Number.isFinite(at)
+          ? { shows: dueShows(at, day, input.zone) }
+          : {}),
+      };
+    });
+    return { ...madeIn(asked, records), records };
+  },
   // record_update's answer for a task given a due or a time (`leadWork.ts` dueOf, shownDue).
   taskUpdate: (input: { key: string; rev: number; state: string; due: unknown; zone: string }) => {
     const due = typeof input.due === "string" ? input.due : "";
@@ -857,8 +1931,9 @@ const MOCK_RENDERERS: Record<string, (input: never) => unknown> = {
     },
   }),
   // record_create or record_update's line for a client's printed detail kept unconfirmed.
-  unconfirmed: (input: { client: string; what: string; name: string; carded: boolean }) =>
-    waitingLine(input.client, input.what, input.name, input.carded),
+  unconfirmed: (input: { key: string; client: string; what: string; name: string }) =>
+    unconfirmedOnCard(input.key, input.client, input.what, input.name),
+  overpaymentCase,
   bankAnswer: (input: { through: string | null }) =>
     bankAnswer({ through: input.through, accounts: [] }),
   cashUnknown: (input: { timeZone: string }) =>
@@ -866,6 +1941,7 @@ const MOCK_RENDERERS: Record<string, (input: never) => unknown> = {
       known: false,
       notOfRecord: [],
       alertAccounts: [],
+      bankFigures: [],
       timeZone: input.timeZone,
     } as never),
   docRead: docReadAnswer,
@@ -1054,6 +2130,12 @@ const MOCK_RENDERERS: Record<string, (input: never) => unknown> = {
     return { discussion: "TD-1", next: next.turn?.agentId ?? null, state: next.state };
   },
   // A connected service's text as kin_connection_call quotes it.
+  // web_page's answer as runWebPage builds it (`sales/read.ts`), for a page read whole.
+  webPage: (input: { url: string; title: string; text: string }) => ({
+    url: input.url,
+    text: quote(PAGE_QUOTE_LABEL, input),
+    answer: pageLine(input.text.length, false),
+  }),
   connectionResult: (input: { label: string; tool: string; text: string }) =>
     resultText({
       label: input.label,
@@ -1089,6 +2171,7 @@ const MOCK_RENDERERS: Record<string, (input: never) => unknown> = {
       known: input.accounts.length > 0,
       notOfRecord: [],
       alertAccounts: [],
+      bankFigures: [],
       ...input,
       accounts: input.accounts.map((one) => ({
         kind: "account",
@@ -1163,6 +2246,21 @@ const MOCK_RENDERERS: Record<string, (input: never) => unknown> = {
         spent: BigInt(one.spent as number),
       })),
     } as never),
+  // A notice_due fact's consequence before its day, as the money sense words it.
+  noticeDue: (input: {
+    client: string;
+    project: string;
+    renewsOn: string;
+    noticeDays: string;
+    zone: string;
+  }) =>
+    noticeConsequence({
+      name: input.client,
+      title: input.project,
+      by: endOfDay(noticeDay(input.renewsOn, input.noticeDays)!, input.zone),
+      renews: endOfDay(input.renewsOn, input.zone),
+      zone: input.zone,
+    }),
 };
 /** A field of the call's input by its path, such as `records.0.title`. */
 const argAt = (args: unknown, path: string): unknown =>
@@ -1190,10 +2288,12 @@ export const fillKinMock = (
     const rendered = /^\{\{RENDER:(\w+):([\s\S]*)\}\}$/.exec(value);
     if (rendered !== null) {
       const render = MOCK_RENDERERS[rendered[1]!];
-      if (render === undefined) throw new Error(`No renderer ${rendered[1]} for a Kin mock.`);
+      if (render === undefined)
+        throw new Error(`No renderer ${rendered[1]} for an Avalon Flow mock.`);
       // A field of the call goes into the builder's input as its JSON value.
-      const filled = rendered[2]!.replace(/"\{\{ARG:([\w.]+)\}\}"/g, (_, path: string) =>
-        JSON.stringify(argAt(args, path) ?? null),
+      const filled = fillRuleCopies(rendered[2]!).replace(
+        /"\{\{ARG:([\w.]+)\}\}"/g,
+        (_, path: string) => JSON.stringify(argAt(args, path) ?? null),
       );
       return render(JSON.parse(filled) as never);
     }
@@ -1259,54 +2359,176 @@ const ANSWERS_IN_CHAT = new Set([
 // tool shows its doc as a card only when asked to (`card`); otherwise it posts nothing.
 const SHOWS_ONLY = new Set(["kin_chart", "kin_visual", "kin_document", "kin_issue", "kin_receipt"]);
 const DOC_TOOLS = new Set(["doc_create", "doc_edit", "doc_rewrite"]);
-/**
- * Every teammate message of the turn passed on by kin_hand_off (its mocked results, in call
- * order): Kin's own line in the chat answers each, so the turn owes no words (`answered`).
- */
-const passedOnEach = (testCase: McpToolUseCase, used: ReadonlyArray<{ readonly tool: string }>) => {
+const personMessages = (testCase: McpToolUseCase) =>
+  quoteLabels(testCase.prompt).filter((label) => PERSON_MESSAGE.test(label));
+
+/** Kin's own line answers each teammate message the tool passed on. */
+const passedOnEach = (testCase: McpToolUseCase, used: ReadonlyArray<Call>) => {
   if (!testCase.prompt.includes("your direct chat with a teammate")) return false;
-  const asked = testCase.prompt.match(/BEGIN QUOTE: member human message/g)?.length ?? 0;
-  const mock = testCase.setup.mocks?.kin_hand_off;
-  const results = isRecord(mock) && Array.isArray(mock.$sequence) ? mock.$sequence : [mock];
-  const passed = used
-    .filter((one) => one.tool === "kin_hand_off")
-    .filter((_, n) => {
-      const result: unknown = results[Math.min(n, results.length - 1)];
-      return isRecord(result) && result.passed === true;
-    });
-  return asked > 0 && passed.length >= asked;
+  const messages = personMessages(testCase);
+  if (messages.length === 0 || !messages.every((label) => label.startsWith("member human message")))
+    return false;
+  const passed = used.filter((call) => {
+    if (call.tool !== "kin_hand_off" || call.failed !== false || call.output === undefined)
+      return false;
+    const result = safeJson(call.output);
+    return isRecord(result) && result.passed === true;
+  });
+  return passed.length >= messages.length;
 };
-/**
- * What Kin asks a lead whose finished turn left a person's message without words
- * (KinReplyBridge `complete`): the rescue prompt, the caption prompt when its only answer was a
- * chart, visual or file, or undefined when the turn answered. `normalize` is the grading name.
- */
-export const rescuePrompt = (
-  sample: {
-    readonly testCase: McpToolUseCase;
-    readonly responses: ReadonlyArray<ReadonlyArray<unknown>>;
-  },
-  normalize: (name: string) => string,
+
+const quietAllowed = (testCase: McpToolUseCase, used: ReadonlyArray<Call>) => {
+  const tags = caseTags(testCase);
+  if (startedBy(tags) === "trigger") return true;
+  const messages = personMessages(testCase);
+  if (tags.includes("widget.action")) return false;
+  if (messages.length === 0) return tags.includes("chat.reaction");
+  return (
+    (messages.every((label) => HANDOFF_BACK.test(label)) &&
+      /"(?:answerFrom)"|handoff-back-/.test(testCase.prompt)) ||
+    passedOnEach(testCase, used)
+  );
+};
+
+export const defaultReplyMock = (
+  sample: ReplySample,
+  name: string,
+  input: Record<string, unknown>,
 ) => {
-  if (sample.testCase.setup.world?.kinLead !== true) return undefined;
+  if (sample.testCase.setup.world?.kinLead !== true || !isReplyEnding(name)) return undefined;
+  const ending = replyEnding(sample.calls);
+  if (name === "kin_send" && input.level === "update") return updateMock(sample, input, ending);
+  if (name === "kin_skip") {
+    if (
+      ending?.tool !== "kin_send" &&
+      replyText(sample.responses, false, true) === "" &&
+      !quietAllowed(sample.testCase, sample.calls)
+    )
+      return {
+        $error: "Not ended: someone here is waiting on your answer; write it as plain text.",
+      };
+    return "Nothing sent; this turn is over.";
+  }
+  if (ending?.tool === "kin_skip") return { $error: SEND_REFUSALS["already skipped"] };
+  if (ending?.tool === "kin_send") {
+    if (
+      isRecord(ending.input) &&
+      ending.input.text === input.text &&
+      ending.input.level === input.level
+    )
+      return safeJson(ending.output ?? "");
+    return { $error: SEND_REFUSALS["already sent"] };
+  }
+  if (typeof input.text !== "string" || input.text.trim() === "")
+    return { $error: "Nothing was sent: pass the text to send." };
+  const { prompt } = sample.testCase;
+  if (/^This turn is in the Team room, chat /m.test(prompt)) return { $error: SEND_REFUSALS.team };
+  const level = sendLevel(sample.testCase, input);
+  if (level === undefined) return { $error: "Nothing was sent: pass a valid level." };
+  if (level === "check_in") {
+    if (/your direct chat with (?:a teammate|a co-owner)|, (?:a group|the group)/.test(prompt))
+      return { $error: SEND_REFUSALS["non-owner check-in"] };
+    return { held: true, when: "At the next check-in." };
+  }
+  return { sent: true, messageId: "82136085-9468-4997-82b9-a1c46a81a809" };
+};
+
+// `KinReplyBridge.update`'s refusals, in its order.
+const updateMock = (
+  sample: ReplySample,
+  input: Record<string, unknown>,
+  ending: Call | undefined,
+) => {
+  const { prompt } = sample.testCase;
+  const text = typeof input.text === "string" ? input.text : "";
+  if (startedBy(caseTags(sample.testCase)) === "trigger")
+    return { $error: UPDATE_REFUSALS.trigger };
   if (
-    !/BEGIN QUOTE: (?:owner|co-owner|member human|guest human) message/.test(sample.testCase.prompt)
+    /^This turn is in the Team room, chat /m.test(prompt) ||
+    /^Your reply goes to chat "[^"\n]*", (?:a group|the group )/m.test(prompt)
+  )
+    return { $error: UPDATE_REFUSALS["not direct"] };
+  if (ending !== undefined) return { $error: UPDATE_REFUSALS["already sent"] };
+  if (text.length > 600 || kinPageShape(text) !== "bubble")
+    return { $error: UPDATE_REFUSALS["too long"] };
+  if (
+    shownUpdates(sample.testCase, sample.calls).some(
+      (call) => isRecord(call.input) && normalized(String(call.input.text)) === normalized(text),
+    )
+  )
+    return { $error: UPDATE_REFUSALS.same };
+  return UPDATE_SHOWN;
+};
+
+/** What Kin asks once after a turn that owes an answer or has an unsent final message. */
+export const replyFollowUp = (
+  sample: ReplySample,
+  finalText: string,
+  sendOnly = DEFAULT_SERVER_SETTINGS.kinTriggerSendOnly,
+): { kind: "rescue" | "nudge"; prompt: string } | undefined => {
+  const { testCase, calls } = sample;
+  if (
+    kinSeatOf(testCase) !== undefined ||
+    testCase.setup.world?.kinLead !== true ||
+    testCase.prompt.includes("{{REPLY_NUDGE}}")
   )
     return undefined;
-  if (postsText(sample.responses)) return undefined;
-  const used = sample.responses
-    .flat()
-    .filter(isToolUse)
-    .map((block) => ({
-      tool: normalize(block.name),
-      card: isRecord(block.input) && block.input.card === true,
-    }));
-  if (passedOnEach(sample.testCase, used)) return undefined;
-  const shows = ({ tool, card }: (typeof used)[number]) =>
-    SHOWS_ONLY.has(tool) || (DOC_TOOLS.has(tool) && card);
-  if (used.some((one) => ANSWERS_IN_CHAT.has(one.tool) && !DOC_TOOLS.has(one.tool) && !shows(one)))
-    return undefined;
-  return used.some(shows) ? CAPTION_PROMPT : RESCUE_PROMPT;
+  const used = calls.filter((call) => call.failed === false);
+  const tags = caseTags(testCase);
+  const voice = replyVoice(sample, sendOnly);
+  const owed =
+    personMessages(testCase).some((label) =>
+      /^(?:owner|co-owner|member human|guest human) message\b/.test(label),
+    ) ||
+    tags.includes("widget.action") ||
+    tags.includes("task.finished") ||
+    quoteLabels(testCase.prompt).includes("work given to you (data)");
+  const shows = (call: Call) =>
+    SHOWS_ONLY.has(call.tool) ||
+    (DOC_TOOLS.has(call.tool) && isRecord(call.input) && call.input.card === true);
+  const ending = replyEnding(calls);
+  const sent = ending?.tool === "kin_send";
+  const skipped = ending?.tool === "kin_skip";
+  const answered =
+    sent ||
+    skipped ||
+    (voice === "text" &&
+      (replyText(sample.responses, false, startedBy(tags) === "person") !== "" ||
+        passedOnEach(testCase, used) ||
+        used.some(
+          (call) => ANSWERS_IN_CHAT.has(call.tool) && !DOC_TOOLS.has(call.tool) && !shows(call),
+        )));
+  const state = {
+    voice,
+    owed,
+    answered,
+    withheld: false,
+    sent,
+    skipped,
+    finalText: finalText.trim() !== "",
+  };
+  const followUp = followUpFor(state);
+  switch (followUp) {
+    case "nudge":
+      return { kind: "nudge", prompt: replyNudgePrompt(tags.map((tag) => ({ _tag: tag }))) };
+    case "rescue": {
+      if (voice === "text")
+        return {
+          kind: "rescue",
+          prompt: used.some(shows)
+            ? CAPTION_PROMPT
+            : shownUpdates(testCase, used).length > 0
+              ? UPDATES_RESCUE_PROMPT
+              : RESCUE_PROMPT,
+        };
+      const asker =
+        /^>.*"(?:askedBy|assignee)":\s*"([^"]+)"/m.exec(testCase.prompt)?.[1] ??
+        "The person who asked";
+      return { kind: "rescue", prompt: sendRescuePrompt(asker) };
+    }
+    default:
+      return undefined;
+  }
 };
 
 /**
@@ -1342,6 +2564,16 @@ export const longTurnNote = (id: string, modelCalls: number) =>
   modelCalls > 0 && modelCalls % LONG_TURN_CALLS === 0
     ? `${id}: one sample has made ${modelCalls} model calls and is still going. Nothing stops it.`
     : undefined;
+
+/** Each sample's wall time: the model's calls and the runner's tool answers, as one turn. */
+export const latencyLine = (rows: ReadonlyArray<{ readonly latencyMs?: number }>) => {
+  const times = rows.flatMap((row) => (row.latencyMs === undefined ? [] : [row.latencyMs]));
+  if (times.length === 0) return [];
+  const sorted = times.toSorted((a, b) => a - b);
+  const at = (q: number) =>
+    (sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]! / 1000).toFixed(1);
+  return [`- Turn latency: median ${at(0.5)} s, p90 ${at(0.9)} s, over ${times.length} turns.`];
+};
 
 /** A no-limit run's summary lines: model calls per finished sample, and the cases that took most. */
 export const modelCallLines = (
@@ -1435,7 +2667,11 @@ export const kinTurnFiles = Effect.fn("evaluateMcpToolUse.kinTurnFiles")(functio
     const fs = yield* FileSystem.FileSystem;
     const stored = yield* Effect.forEach(given, (one) =>
       Effect.gen(function* () {
-        const bytes = yield* fs.readFile(NodeURL.fileURLToPath(new URL(one.file, REPO)));
+        const raw = yield* fs.readFile(NodeURL.fileURLToPath(new URL(one.file, REPO)));
+        // A text fixture may carry Kin's own words, filled from this checkout as a prompt's are.
+        const text = /\.(txt|csv|md)$/i.test(one.file) ? new TextDecoder().decode(raw) : undefined;
+        const bytes =
+          text?.includes("{{") === true ? new TextEncoder().encode(fillKinRules(text)) : raw;
         const attachment = storedAttachment(testCase.id, one, bytes.byteLength);
         const path = resolveAttachmentPath({ attachmentsDir, attachment });
         if (path === null) return yield* Effect.die(new Error(`${testCase.id}: ${one.name}`));
@@ -1446,6 +2682,7 @@ export const kinTurnFiles = Effect.fn("evaluateMcpToolUse.kinTurnFiles")(functio
     const prepared = yield* (yield* KinTurnContent).prepare({
       text: PROMPT_MARK,
       attachments: stored,
+      billPhotos: kinBillsOf(testCase) ? "legacy" : false,
       // As the runner decides it (`WakeupRunner` `offersBillsAdd`): a lead's owner-only turn.
       offersBillsAdd: testCase.setup.world?.kinLead === true && kinSessionOf(testCase),
     });
@@ -1502,21 +2739,54 @@ export const kinTurnBlocks = (files: KinTurnFiles | undefined, prompt: string, c
 const KIN_TOOLS = names(...KIN_TOOLKITS, TasksKeyToolkit);
 export const isKinTool = (tool: string) => KIN_TOOLS.has(tool);
 /** A mock's answer to a call as the agent reads it: a Kin tool's is filled in by Kin's code. */
-export const kinAnswer = (
+export const replyMock = (
+  sample: Sample,
   name: string,
-  mock: unknown,
-  input: unknown,
-  world?: McpToolUseCase["setup"]["world"],
-) => (isKinTool(name) ? fillKinMock(mock, input, world) : mock);
-const unmocked = (testCase: McpToolUseCase, tool: string) => {
-  const mock = testCase.setup.mocks?.[tool];
-  return KIN_TOOLS.has(tool) && (mock === undefined || mock === "default");
+  input: Readonly<Record<string, unknown>>,
+  selected: { readonly mock: unknown; readonly prior?: unknown },
+) => {
+  const given = selected.mock;
+  const fallback =
+    given === undefined || given === "default"
+      ? (defaultReplyMock(sample, name, input) ?? given)
+      : given;
+  const mock = isKinTool(name)
+    ? fillKinMock(
+        fallback,
+        selected.prior === undefined ? input : { ...input, prior: selected.prior },
+        sample.testCase.setup.world,
+      )
+    : fallback;
+  const error = isRecord(mock) ? mock.$error : undefined;
+  if (error === undefined && mock !== undefined && mock !== "default")
+    sample.mockHistory.set(name, [
+      ...(sample.mockHistory.get(name) ?? []),
+      { input, output: mock },
+    ]);
+  return { mock, error };
 };
-/** The Kin tools a sample called that its case has no mock for, each once. */
-export const kinUnmocked = (
-  testCase: McpToolUseCase,
-  calls: ReadonlyArray<{ readonly tool: string }>,
-) => [...new Set(calls.map((call) => call.tool).filter((tool) => unmocked(testCase, tool)))];
+
+export const unloadedToolError = (name: string, deferred: boolean) => {
+  const error = deferred
+    ? `This tool's schema was not sent to the API. To use it, call ToolSearch with query "select:${name}", then retry.`
+    : `No such tool available: ${name}`;
+  return `<tool_use_error>${error}</tool_use_error>`;
+};
+
+export const sampleOutcome = (testCase: McpToolUseCase, run: SampleRun, checks: Check[]) => {
+  const state = sampleState(checks);
+  const unmocked = new Set<string>();
+  for (const { tool } of run.calls) {
+    const mock = testCase.setup.mocks?.[tool];
+    if (isKinTool(tool) && !isReplyEnding(tool) && (mock === undefined || mock === "default"))
+      unmocked.add(tool);
+  }
+  return {
+    ...(unmocked.size > 0 ? { unmocked: [...unmocked] } : {}),
+    pass: state !== "fail",
+    ...(state === "margin" ? { withinMargin: true } : {}),
+  };
+};
 /** The summary's list, per case, of Kin tools called with no mock and in how many samples. */
 export const unmockedLines = (
   rows: ReadonlyArray<{ readonly id: string; readonly unmocked?: ReadonlyArray<string> }>,
@@ -1532,8 +2802,8 @@ export const unmockedLines = (
     .toSorted((left, right) => left.id.localeCompare(right.id));
   if (byCase.length === 0) return [];
   return [
-    "## Kin tools called with no mock\n",
-    `Each answered {"ok":true}, which no Kin tool returns. Give the case a mock for every read its turn depends on.\n`,
+    "## Avalon Flow tools called with no mock\n",
+    `Each answered {"ok":true}, which no Avalon Flow tool returns. Give the case a mock for every read its turn depends on.\n`,
     "| Case | Tool: samples |",
     "| --- | --- |",
     ...byCase.map(
@@ -1558,4 +2828,213 @@ export const kinJudgedCall = (call: { readonly tool: string; readonly input: unk
   return `${kept} [cut: this call is ${bytes.byteLength} bytes; only its first ${JUDGED_CALL_BYTES} are shown]`;
 };
 export const isKinCase = ({ setup }: McpToolUseCase) =>
-  setup.world?.kinAgent === true || setup.world?.kinLead === true || setup.world?.kinKey === true;
+  kinSeatOf({ setup }) !== undefined ||
+  setup.world?.kinAgent === true ||
+  setup.world?.kinLead === true ||
+  setup.world?.kinKey === true;
+
+export const kinOptions = (testCase: McpToolUseCase) => {
+  const { setup, prompt } = testCase;
+  const kinSeat = kinSeatOf(testCase);
+  return {
+    kinAgent: setup.world?.kinAgent === true,
+    kinLead: setup.world?.kinLead === true,
+    kinSession: kinSessionOf(testCase),
+    kinShared: prompt.includes("{{SHARED_TURN}}"),
+    kinSocial: setup.world?.kinSocial === true,
+    kinBills: kinBillsOf(testCase),
+    kinGitHub: kinGitHubOf(testCase),
+    kinEngineering: setup.world?.kinEngineering === true,
+    ...(kinSeat === undefined ? {} : { kinSeat }),
+  };
+};
+
+const placeAskerRole = ({ prompt }: McpToolUseCase): Parameters<typeof findPlaces>[1] => {
+  const roles = new Set<Parameters<typeof findPlaces>[1]>();
+  for (const [, sender] of prompt.matchAll(
+    /^>?[ \t]*BEGIN QUOTE: (owner|co-owner|member human|guest human) message\b/gm,
+  )) {
+    roles.add(sender === "owner" ? "owner" : sender === "co-owner" ? "co_owner" : "member");
+  }
+  if (roles.size > 0) return roles.size === 1 ? [...roles][0]! : "member";
+  const audience = /^You are talking with "[^"\n]*" \(a (teammate|co-owner)\b/m.exec(prompt)?.[1];
+  const direct =
+    /^Your reply goes to chat "[^"\n]*", your direct chat with a (teammate|co-owner)\./m.exec(
+      prompt,
+    )?.[1];
+  const role = audience ?? direct;
+  return role === "teammate" ? "member" : role === "co-owner" ? "co_owner" : "owner";
+};
+
+const decodePlace = Schema.decodeUnknownResult(KinPlaceToolkit.tools.kin_place.parametersSchema);
+export const placeResult = (
+  testCase: McpToolUseCase,
+  id: string,
+  input: unknown,
+  toolResult: (id: string, content: unknown) => Block,
+): Block => {
+  const decoded = decodePlace(input);
+  return Result.isSuccess(decoded)
+    ? toolResult(id, findPlaces(decoded.success.about, placeAskerRole(testCase)))
+    : { ...toolResult(id, decoded.failure.message), is_error: true };
+};
+export const kinSourceTools = new Set<Tool.Any>(
+  KIN_TOOLKITS.flatMap((toolkit): ReadonlyArray<Tool.Any> => Object.values(toolkit.tools)),
+);
+export const visibleKinTools = (tools: ReadonlyArray<ApiTool>, options: KinSeatOptions) =>
+  options.kinSeat === "outside-triage"
+    ? tools.filter((tool) => triageToolVisible(tool.name.slice(T3_PREFIX.length)))
+    : options.kinSeat === "outside-review"
+      ? tools.filter((tool) => reviewToolVisible(tool.name.slice(T3_PREFIX.length)))
+      : undefined;
+
+const keywordScore = (tool: ApiTool, bare: string, words: ReadonlyArray<string>) => {
+  const fullName = tool.name.toLowerCase();
+  const parts = bare.toLowerCase().split("_");
+  const t3 = isT3Name(tool.name);
+  const description = typeof tool.description === "string" ? tool.description.toLowerCase() : "";
+  const hint =
+    t3 && Object.hasOwn(KIN_SEARCH_HINTS, bare)
+      ? KIN_SEARCH_HINTS[bare]
+      : isRecord(tool._meta)
+        ? tool._meta["anthropic/searchHint"]
+        : undefined;
+  let score = 0;
+  for (const word of words) {
+    if (parts.includes(word)) score += t3 ? 12 : 10;
+    else if (parts.some((part) => part.includes(word))) score += t3 ? 6 : 5;
+    if (score === 0 && fullName.includes(word)) score += 3;
+    if (typeof hint === "string" && hint.toLowerCase().includes(word)) score += 4;
+    const pattern = new RegExp(`\\b${word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+    if (pattern.test(description)) score += 2;
+  }
+  return score;
+};
+
+export const searchKinTools = (
+  deferred: ReadonlyArray<ApiTool>,
+  query: string,
+  max: number,
+  normalizeToolName: (name: string) => string,
+) => {
+  const normalized = query.trim().toLowerCase();
+  const exact = deferred.find((tool) => tool.name.toLowerCase() === normalized);
+  if (exact) return [exact];
+  const terms = normalized.split(/\s+/).filter(Boolean);
+  const required = terms.filter((word) => word.startsWith("+")).map((word) => word.slice(1));
+  const words = terms.filter((word) => !word.startsWith("+"));
+  return deferred
+    .filter((tool) => required.every((word) => tool.name.toLowerCase().includes(word)))
+    .map((tool) => ({ tool, score: keywordScore(tool, normalizeToolName(tool.name), words) }))
+    .filter(({ score }) => score > 0 || required.length > 0)
+    .toSorted((a, b) => b.score - a.score)
+    .slice(0, max)
+    .map(({ tool }) => tool);
+};
+
+const KIN_DELIVERED_SILENCE =
+  /\bNO_REPLY\b|\(\s*(?:no\s+reply\s+needed|no\s+response\s+needed|nothing\s+to\s+add|staying\s+quiet|silent)\s*\)/i;
+
+export const checkDelivery = (expected: boolean | undefined, run: SampleRun, checks: Check[]) => {
+  const { deliveredText } = run;
+  if (deliveredText !== undefined && KIN_DELIVERED_SILENCE.test(deliveredText))
+    checks.push({ check: "marker text delivered", pass: false });
+  if (expected === undefined) return;
+  const reached = deliveredText !== undefined && deliveredText.trim() !== "";
+  checks.push({
+    check: `delivered ${expected}`,
+    pass: expected
+      ? reached
+      : deliveredText !== undefined && !reached && !run.nudged && run.stopReason === "end_turn",
+  });
+};
+
+export const kinVisibleText = (visible: string, calls: ReadonlyArray<Call>) => {
+  // A Kin card's question is posted to the chat and stands for the turn's message, so it counts.
+  return [
+    visible,
+    ...calls.flatMap((call) =>
+      call.tool === "kin_ask" &&
+      call.failed !== true &&
+      isRecord(call.input) &&
+      typeof call.input.question === "string"
+        ? [call.input.question]
+        : [],
+    ),
+  ].join("\n\n");
+};
+
+const printfEscapes: Readonly<Record<string, string>> = {
+  a: "\x07",
+  b: "\b",
+  e: "\x1b",
+  f: "\f",
+  n: "\n",
+  r: "\r",
+  t: "\t",
+  v: "\v",
+  "\\": "\\",
+};
+
+const literalPrintf = ([format, ...args]: ReadonlyArray<string>): string | undefined => {
+  if (
+    format === undefined ||
+    format.startsWith("-") ||
+    /[%\\]/u.test(format.replaceAll(/%[%s]|\\[abefnrtv\\]/g, ""))
+  )
+    return undefined;
+  let arg = 0;
+  let output = "";
+  do {
+    const before = arg;
+    output += format.replaceAll(/%[%s]|\\[abefnrtv\\]/g, (token) =>
+      token === "%s" ? (args[arg++] ?? "") : token === "%%" ? "%" : printfEscapes[token[1]!]!,
+    );
+    if (arg === before) break;
+  } while (arg < args.length);
+  return output;
+};
+
+/** A complete literal command, simulated without a shell or the shell-model call. */
+export const nativeNoop = (tool: string, input: unknown): string | undefined => {
+  if (!isRecord(input)) return undefined;
+  if (tool === "Read") return input.file_path === "/dev/null" ? "" : undefined;
+  if (tool !== "Bash" || typeof input.command !== "string" || /[\r\n\0]/u.test(input.command))
+    return undefined;
+  const command = input.command.replace(/^[ \t]+|[ \t]+$/g, "");
+  if (command === "true" || command === ":") return "";
+  const head = /^(echo|printf)(?=[ \t]|$)/u.exec(command);
+  if (head === null) return undefined;
+  const word =
+    /[ \t]+((?:[^ \t'"\\$\x60|<>&;(){}*?[\]#!~]|\\.|'[^']*'|"(?:[^"\\$\x60]|\\.)*")+)(?=[ \t]|$)/guy;
+  const part = /([^ \t'"\\$\x60|<>&;(){}*?[\]#!~]+)|\\(.)|'([^']*)'|"((?:[^"\\$\x60]|\\.)*)"/gu;
+  const args: Array<string> = [];
+  word.lastIndex = head[0].length;
+  while (word.lastIndex < command.length) {
+    const match = word.exec(command);
+    if (match === null) return undefined;
+    args.push(
+      [...match[1]!.matchAll(part)]
+        .map(
+          ([, bare, escaped, single, double]) =>
+            bare ?? escaped ?? single ?? double!.replaceAll(/\\(["\\$\x60])/g, "$1"),
+        )
+        .join(""),
+    );
+  }
+  if (head[1] === "printf") return literalPrintf(args);
+  let newline = true;
+  while (/^-[neE]+$/u.test(args[0] ?? "")) {
+    const option = args.shift()!;
+    if (option.includes("e")) return undefined;
+    if (option.includes("n")) newline = false;
+  }
+  return args.join(" ") + (newline ? "\n" : "");
+};
+
+export const kinSeatRefusal = (testCase: McpToolUseCase, name: string) => {
+  if (kinSeatOf(testCase) === "outside-triage" && !triageToolVisible(name)) return TRIAGE_REFUSAL;
+  if (kinSeatOf(testCase) === "outside-review" && name !== "ToolSearch" && !reviewToolVisible(name))
+    return REVIEW_REFUSAL;
+  return undefined;
+};

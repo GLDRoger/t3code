@@ -1,11 +1,13 @@
 import type { AuthSessionId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
+import { filterBrowserCookies } from "./browserCookie.ts";
 import { SessionHooks } from "./sessionHooks.ts";
 
 export const authHooks = Effect.gen(function* () {
   const hooks = yield* SessionHooks;
   return {
+    filterBrowserCookies,
     checkExchange: Effect.fn("KinAuth.checkExchange")(function* (
       ...args: Parameters<typeof hooks.checkExchange>
     ) {

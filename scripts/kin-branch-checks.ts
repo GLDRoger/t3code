@@ -14,8 +14,8 @@ import { Argument, Command, Flag } from "effect/cli";
 
 import { git, gitLines } from "./check-changed.ts";
 
-/** The branch the fork ships from; with no ref, check:changed also tries `<remote>/kin`. */
-export const SHIPPING_BRANCH = "kin";
+/** The branch the fork ships from; with no ref, check:changed tries `<remote>/main`. */
+export const SHIPPING_BRANCH = "main";
 export const MIGRATIONS = "apps/server/src/kin/persistence/KinMigrations.ts";
 export const INSTRUCTIONS = "apps/server/src/kin/lead/instructions.ts";
 const SURVIVAL_SKIP = /(?:\.test\.|\.ndjson$|pnpm-lock|instructions\.ts$|KinMigrations\.ts$)/;
@@ -59,12 +59,47 @@ export const checkMigrations = (
   return problems;
 };
 
-const VERSION = /^export const instructions = `instructions-version: (\d+)\n/;
-export const instructionsVersion = (source: string) => {
-  const found = VERSION.exec(source);
-  return found === null ? undefined : Number(found[1]);
+const LEGACY_VERSION = /^export const instructions = `instructions-version: (\d+)\n/;
+const SECTION_VERSION = /^export const instructionVersion = (\d+);$/m;
+const SECTION_LIST = /^const instructionSections:[^\n]+ = \[\n([\s\S]+?)^\];/m;
+const SECTION =
+  /tag:\s*"(guarding|ordinary)",\s*text:\s*`((?:\\.|[^`])*)`(?:,\s*leadingSuffix:\s*`((?:\\.|[^`])*)`)?/gs;
+const SYSTEM_RENDER = /^export const instructions = renderInstructions\("system"\);$/m;
+
+const instructionParts = (source: string) => {
+  const legacy = LEGACY_VERSION.exec(source);
+  if (legacy)
+    return { version: Number(legacy[1]), body: source.slice(legacy[0].length), leading: undefined };
+  const version = SECTION_VERSION.exec(source);
+  const list = SECTION_LIST.exec(source)?.[1];
+  const render = SYSTEM_RENDER.exec(source);
+  if (version === null || list === undefined || render === null) return undefined;
+  const sections = [...list.matchAll(SECTION)];
+  if (sections.length === 0) return undefined;
+  const body = sections.map((section) => section[2]).join("\n\n");
+  const leading = [
+    ...sections.filter((one) => one[1] === "guarding"),
+    ...sections.filter((one) => one[1] === "ordinary"),
+  ]
+    .map((one) => (one[3] === undefined ? one[2] : `${one[2]}\n\n${one[3]}`))
+    .join("\n\n");
+  return {
+    version: Number(version[1]),
+    body: `\n${body}\n\n\`;${source.slice(render.index + render[0].length)}`,
+    leading,
+    hasLeadingOnly: sections.some((section) => section[3] !== undefined),
+  };
 };
-const instructionsBody = (source: string) => source.replace(VERSION, "");
+export const instructionsVersion = (source: string) => instructionParts(source)?.version;
+
+/** The system rendering used by the offline prompt-size benchmark, without running git source. */
+export const systemInstructionsFromSource = (source: string) => {
+  const parts = instructionParts(source);
+  const body = parts?.body.split("`;", 1)[0];
+  return parts === undefined || body === undefined
+    ? undefined
+    : `instructions-version: ${parts.version}\n${body}`;
+};
 
 /**
  * `mergeBase` is where the branch left the ref, `tip` the ref now, `head` the branch.
@@ -76,10 +111,18 @@ export const checkInstructions = (input: {
   readonly head: string;
   readonly mergedPrs?: number;
 }) => {
-  const [was, tip, now] = [input.mergeBase, input.tip, input.head].map(instructionsVersion);
-  if (was === undefined || tip === undefined || now === undefined)
-    return [`${INSTRUCTIONS} must start with \`instructions-version: N\`.`];
-  const changed = instructionsBody(input.head) !== instructionsBody(input.mergeBase);
+  const before = instructionParts(input.mergeBase);
+  const after = instructionParts(input.head);
+  const tip = instructionsVersion(input.tip);
+  if (before === undefined || tip === undefined || after === undefined)
+    return [`${INSTRUCTIONS} must declare its instructions version and body.`];
+  const { version: was } = before;
+  const { version: now } = after;
+  const changed =
+    after.body !== before.body ||
+    (before.leading !== undefined
+      ? after.leading !== before.leading
+      : after.hasLeadingOnly === true);
   const most = tip + 1 + (input.mergedPrs ?? 0);
   if (changed && most > tip + 1 && (now <= tip || now > most))
     return [
@@ -528,68 +571,8 @@ export const checkProductName = (files: ReadonlyMap<string, string>) =>
         ),
     );
 
-export const FOOTPRINT = "scripts/kin-t3-footprint.json";
-/** Kin's own paths, as globs (`*` within a folder, `**` across folders); every other file is T3's. */
-export const KinT3Footprint = Schema.fromJsonString(
-  Schema.Struct({ kinOwned: Schema.Array(Schema.String) }),
-);
-const decodeFootprint = Schema.decodeEffect(KinT3Footprint);
-const MAX_T3_LINES = 10;
-// A T3 test file counts too: Kin's cases go in a sibling `*.kin.test.ts`, which Kin owns.
-const FOOTPRINT_SKIP = /(?:(?:^|\/)routeTree\.gen\.ts$|(?:^|\/)pnpm-lock\.yaml$)/;
-
-export const globPattern = (glob: string) =>
-  new RegExp(
-    `^${glob
-      .split(/(\*\*\/|\*\*|\*)/)
-      .map((part) =>
-        part === "**/"
-          ? "(?:.*/)?"
-          : part === "**"
-            ? ".*"
-            : part === "*"
-              ? "[^/]*"
-              : part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"),
-      )
-      .join("")}$`,
-  );
-
-/** Files a `T3-file: <file>: <why>` commit line lets grow. */
-export const explainedT3Files = (messages: string) =>
-  new Set([...messages.matchAll(/^T3-file:[ \t]*(\S+?):[ \t]*\S/gm)].map((match) => match[1]!));
-
-/** An upstream sync's merge says `Sync-upstream:`; only what the branch adds after it counts. */
-export const lastSyncMerge = (merges: ReadonlyArray<{ sha: string; message: string }>) =>
-  merges.find(({ message }) => /^Sync-upstream:/m.test(message))?.sha;
-
-/** Inside a file T3 owns, Kin adds a hook (an import, one list entry, one call), not its code. */
-export const checkT3Footprint = (input: {
-  readonly changes: ReadonlyArray<{
-    readonly file: string;
-    readonly added: number;
-    readonly isNew: boolean;
-  }>;
-  readonly kinOwned: ReadonlyArray<string>;
-  readonly explained: ReadonlySet<string>;
-}) => {
-  const owned = input.kinOwned.map(globPattern);
-  return input.changes
-    .filter(
-      ({ file, added, isNew }) =>
-        !isNew &&
-        added > MAX_T3_LINES &&
-        !FOOTPRINT_SKIP.test(file) &&
-        !input.explained.has(file) &&
-        !owned.some((pattern) => pattern.test(file)),
-    )
-    .map(
-      ({ file, added }) =>
-        `Kin adds ${added} lines to T3's ${file}. Put the code in a Kin file and reach it through a hook (an import, one list entry, one call). If it truly belongs here, say why in the commit: "T3-file: ${file}: <why>".`,
-    );
-};
-
 /**
- * Kin's checks read Kin's files at the ref. Upstream's `main` (check:changed's default) has none, so
+ * Kin's checks read Kin's files at the ref. Upstream's `main` has none, so
  * against it they would skip silently; they run against the closest Kin trunk instead.
  */
 export const kinTrunk = Effect.fn("kinBranchChecks.kinTrunk")(function* (
@@ -606,8 +589,8 @@ export const kinTrunk = Effect.fn("kinBranchChecks.kinTrunk")(function* (
   for (const trunk of yield* gitLines(root, [
     "for-each-ref",
     "--format=%(refname:short)",
-    "refs/heads/kin",
-    "refs/remotes/*/kin",
+    `refs/heads/${SHIPPING_BRANCH}`,
+    `refs/remotes/*/${SHIPPING_BRANCH}`,
   ])) {
     if (!(yield* hasKin(trunk))) continue;
     const ahead = Number(
@@ -617,48 +600,13 @@ export const kinTrunk = Effect.fn("kinBranchChecks.kinTrunk")(function* (
   }
   if (closest === undefined)
     return yield* Effect.fail(
-      `kin branch: ${ref} has no ${MIGRATIONS}, so the migration and instructions checks can't run against it, and no Kin trunk (kin, <remote>/kin) was found. Pass the Kin branch this one merges into.`,
+      `kin branch: ${ref} has no ${MIGRATIONS}, so the migration and instructions checks can't run against it, and no Kin trunk (main, <remote>/main) was found. Pass the Kin branch this one merges into.`,
     );
   return {
     ref: closest.ref,
     note: `kin branch: ${ref} has no Kin files, so these checks ran against ${closest.ref}.`,
   };
 });
-const UPSTREAM_REF = "upstream/main";
-const STANDING_TOP = 10;
-const STANDING_SKIP = /(?:^\.repos\/|(?:^|\/)(?:routeTree\.gen\.ts|pnpm-lock\.yaml)$)/;
-
-/** Every Kin line already inside T3's files since the fork left upstream, largest first. */
-export const standingT3Footprint = (input: {
-  readonly from: string;
-  readonly changes: ReadonlyArray<{
-    readonly file: string;
-    readonly added: number;
-    readonly removed: number;
-    readonly isNew: boolean;
-  }>;
-  readonly kinOwned: ReadonlyArray<string>;
-}) => {
-  const owned = input.kinOwned.map(globPattern);
-  const files = input.changes
-    .filter(
-      ({ file, isNew }) =>
-        !isNew && !STANDING_SKIP.test(file) && !owned.some((pattern) => pattern.test(file)),
-    )
-    .toSorted(
-      (a, b) => b.added + b.removed - (a.added + a.removed) || a.file.localeCompare(b.file),
-    );
-  if (files.length === 0) return [];
-  const sum = (list: typeof files) => list.reduce((total, one) => total + one.added, 0);
-  const tests = files.filter(({ file }) => /\.test\.tsx?$/.test(file));
-  return [
-    `T3 footprint since upstream ${input.from.slice(0, 10)}: Kin adds ${sum(files)} lines to ${files.length} T3 files (${sum(tests)} of them in ${tests.length} test files). Largest:`,
-    ...files
-      .slice(0, STANDING_TOP)
-      .map(({ file, added, removed }) => `  +${added} -${removed} ${file}`),
-  ];
-};
-
 /** All checks for the branch at `root` against `ref`: problems, or none, and notes to print. */
 export const kinBranchChecks = Effect.fn("kinBranchChecks")(function* (
   root: string,
@@ -790,49 +738,6 @@ export const kinBranchChecks = Effect.fn("kinBranchChecks")(function* (
   });
   problems.push(...people.problems);
 
-  const footprintText = yield* onDisk(FOOTPRINT);
-  const footprint = Option.isNone(footprintText)
-    ? undefined
-    : yield* decodeFootprint(footprintText.value).pipe(
-        Effect.catch((error) =>
-          Effect.sync(() => {
-            problems.push(`${FOOTPRINT}: ${error.message}`);
-            return undefined;
-          }),
-        ),
-      );
-  if (footprint !== undefined) {
-    const merges = (yield* git(root, [
-      "log",
-      "--merges",
-      "--format=%x1e%H%x1f%B",
-      `${mergeBase}..HEAD`,
-    ]))
-      .toString()
-      .split("\x1e")
-      .slice(1)
-      .map((record) => {
-        const [sha = "", message = ""] = record.split("\x1f");
-        return { sha, message };
-      });
-    const from = lastSyncMerge(merges) ?? mergeBase;
-    const created = new Set(
-      yield* gitLines(root, ["diff", "--name-only", "--no-renames", "--diff-filter=A", from]),
-    );
-    const changes = (yield* gitLines(root, ["diff", "--numstat", "--no-renames", from]))
-      .map((line) => line.split("\t"))
-      .flatMap(([added = "", , file]) =>
-        file === undefined ? [] : [{ file, added: Number(added) || 0, isNew: created.has(file) }],
-      );
-    problems.push(
-      ...checkT3Footprint({
-        changes,
-        kinOwned: footprint.kinOwned,
-        explained: explainedT3Files(commits.map(({ message }) => message).join("\n")),
-      }),
-    );
-  }
-
   if (changed.length > 0) {
     const merges = yield* gitLines(root, [
       "log",
@@ -875,31 +780,6 @@ export const kinBranchChecks = Effect.fn("kinBranchChecks")(function* (
     );
   }
   const notes = [...(trunk.note === undefined ? [] : [trunk.note]), ...people.notes];
-  const upstreamBase = yield* git(root, ["merge-base", "HEAD", UPSTREAM_REF]).pipe(
-    Effect.map((out) => out.toString().trim()),
-    Effect.option,
-  );
-  if (footprint !== undefined && Option.isSome(upstreamBase)) {
-    const from = upstreamBase.value;
-    const created = new Set(
-      yield* gitLines(root, ["diff", "--name-only", "--no-renames", "--diff-filter=A", from]),
-    );
-    const changes = (yield* gitLines(root, ["diff", "--numstat", "--no-renames", from]))
-      .map((line) => line.split("\t"))
-      .flatMap(([added = "", removed = "", file]) =>
-        file === undefined
-          ? []
-          : [
-              {
-                file,
-                added: Number(added) || 0,
-                removed: Number(removed) || 0,
-                isNew: created.has(file),
-              },
-            ],
-      );
-    notes.push(...standingT3Footprint({ from, changes, kinOwned: footprint.kinOwned }));
-  }
   return { problems, notes };
 });
 
@@ -942,7 +822,7 @@ export const kinBranchChecksCommand = Command.make(
     ),
 ).pipe(
   Command.withDescription(
-    "Kin's merge-survival, migration, instructions, shared-copy, branding, People-change and T3-footprint checks.",
+    "Kin's merge-survival, migration, instructions, shared-copy, branding and People-change checks.",
   ),
 );
 

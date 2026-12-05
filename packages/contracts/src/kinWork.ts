@@ -10,6 +10,15 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
+import { KinMonth } from "./kinChart.ts";
+import {
+  kinEntityId,
+  KIN_PAGE_CAP,
+  KinNextPageCursor,
+  KinPageInputFields,
+  KinRequestId,
+  KinWorkPageFields,
+} from "./kinSchemas.ts";
 import {
   KinAgentId,
   KinAttachment,
@@ -37,13 +46,13 @@ import {
   KinPayment,
   KinRepeatRule,
 } from "./kinMoney.ts";
-import { KinWatchLine } from "./kinWatches.ts";
+import { KinWatchLine } from "./kinWatchLine.ts";
 
 /**
  * Work: everything someone owes someone, as entries in lists. Built in: Work, and the light CRM's
  * clients (and vendors), their contacts and projects. Owner-only reads and writes; amounts later.
  */
-export const KinRecordId = TrimmedNonEmptyString.pipe(Schema.brand("KinRecordId"));
+export const KinRecordId = kinEntityId("KinRecordId");
 export type KinRecordId = typeof KinRecordId.Type;
 /** The short handle leads cite and people see small, such as `W-142`. Server-issued per list. */
 export const KinRecordKey = Schema.String.check(
@@ -362,6 +371,11 @@ export const KIN_TAKEN_DEFAULT_FIELD = "kin:default";
  * which stopped the task waiting on them: the question's id in `to`.
  */
 export const KIN_DISMISSED_FIELD = "kin:dismissed";
+/**
+ * The field a change carries when the person a task waited on said on Kin's card that what it
+ * waited on is done, which put it back to open: the card's id in `to`.
+ */
+export const KIN_WAITED_DONE_FIELD = "kin:waited";
 /** The field a hand-over carries for someone who left the team: `person:<id>` in `from`. */
 export const KIN_LEFT_FIELD = "kin:left";
 /** The field a deal's hand-over carries for each next step that went with it: the step's key in `to`. */
@@ -446,7 +460,12 @@ export type KinRecordAfterReading = typeof KinRecordAfterReading.Type;
 
 /** An entry with everything the entry sheet shows. */
 export const KinRecordDetail = Schema.Struct({
+  creditOffer: Schema.optionalKey(
+    Schema.Struct({ receipt: KinRecordKey, amount: KinMoney, receivedOn: KinDay }),
+  ),
+  credited: Schema.optionalKey(KinMoney),
   ...KinRecord.fields,
+  lookedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   notes: KinText,
   /** A task's milestone; absent with none, and from older hosts. */
   milestone: Schema.optional(KinRecordRef),
@@ -493,6 +512,10 @@ export const KinRecordDetail = Schema.Struct({
   comments: Schema.optional(Schema.Array(KinRecordComment)),
   /** There are comments before the first of `comments`. */
   olderComments: Schema.optional(Schema.Boolean),
+  /** How many comments stand before the first of `comments`; absent with none, and from older hosts. */
+  olderCommentCount: Schema.optional(NonNegativeInt),
+  /** How many changes stand before the last of `changes`; absent with none, and from older hosts. */
+  olderChanges: Schema.optional(NonNegativeInt),
   /** The newest card waiting on someone about it, for a viewer who reads its chat. */
   waiting: Schema.optional(KinRecordWaiting),
   /** Its project's note for every task, for a viewer who sees the project; absent with none. */
@@ -516,7 +539,7 @@ export const KinRecordDetail = Schema.Struct({
 });
 export type KinRecordDetail = typeof KinRecordDetail.Type;
 export const KIN_RECORD_CHANGES_CAP = 50;
-export const KIN_RECORDS_PAGE_CAP = 100;
+export const KIN_RECORDS_PAGE_CAP = KIN_PAGE_CAP;
 
 /** How a defined list's totals split: none, its categories, or its entries' dates. */
 export const KinListGroupBy = Schema.Literals(["none", "category", "month", "financialYear"]);
@@ -600,10 +623,7 @@ export const KinWorkListInput = Schema.Struct({
   /** Also answer `totals` for everything the filter matches, split this way. First page only. */
   totalsBy: Schema.optional(KinListGroupBy),
   /** From the previous page's `nextCursor`. */
-  cursor: Schema.optional(Schema.String.check(Schema.isMaxLength(200))),
-  limit: Schema.optional(
-    Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(100)),
-  ),
+  ...KinPageInputFields,
   /** Answer `rows` and `can` in place of `records`; `kinWorkListRecords` restores them. */
   acceptCompactRows: Schema.optional(Schema.Boolean),
   /**
@@ -611,8 +631,72 @@ export const KinWorkListInput = Schema.Struct({
    * Waiting on others, the rest; inside each, `kinWorkMoveOrder`. Answers `moves` and `counts`.
    */
   byMove: Schema.optional(Schema.Literal(true)),
+  /**
+   * Also answer `stateCounts`: how many entries each state and late hold under the rest of the
+   * filter, for a count on each tab. First page only. Ignored by older servers.
+   */
+  stateCounts: Schema.optional(Schema.Literal(true)),
+  /**
+   * Also answer `parties`: per client, how many entries, what is owed and what is overdue, under
+   * the filter. A defined list's first page, for the owner level only. Ignored by older servers.
+   */
+  partyTotals: Schema.optional(Schema.Literal(true)),
+  /** Bank transactions: also answer `matched` for this page's rows. Ignored by older servers. */
+  matches: Schema.optional(Schema.Literal(true)),
+  /**
+   * A defined list newest first by its own day, whatever each entry's state, as a list read by
+   * day is. Not with `dueBy`. Ignored by older servers.
+   */
+  newestFirst: Schema.optional(Schema.Literal(true)),
+  /**
+   * Invoices: also answer `days` for this page's rows: when each issued one falls due, its client's
+   * terms counted, and the day each paid one was paid. Ignored by older servers.
+   */
+  invoiceDays: Schema.optional(Schema.Literal(true)),
 });
 export type KinWorkListInput = typeof KinWorkListInput.Type;
+
+/** How many entries each tab of a list holds: every state, and late, with the rest of the filter. */
+export const KinListStateCounts = Schema.Struct({
+  all: NonNegativeInt,
+  states: Schema.Array(Schema.Struct({ state: KinRecordState, count: NonNegativeInt })),
+  late: NonNegativeInt,
+  /** Expenses only: Paid ones whose money left this month, as Money's spent counts them. */
+  thisMonth: Schema.optional(NonNegativeInt),
+  /** The month `thisMonth` counts, `2026-11`, in the company's time zone. */
+  month: Schema.optional(KinMonth),
+});
+export type KinListStateCounts = typeof KinListStateCounts.Type;
+
+/** One client's entries under a list's filter; `party` null is entries with no client. */
+export const KinListPartyTotals = Schema.Struct({
+  party: Schema.NullOr(Schema.Struct({ key: KinRecordKey, title: KinTrimmedText })),
+  count: NonNegativeInt,
+  /** What its open entries still have unpaid, per currency. */
+  owed: KinMoneyTotals,
+  /** Of that, what is past due, as Money's Overdue counts it. */
+  overdue: KinMoneyTotals,
+});
+export type KinListPartyTotals = typeof KinListPartyTotals.Type;
+
+/** What a bank row was explained by: the entries it links, or a statement confirmed it as. */
+export const KinBankRowMatch = Schema.Struct({
+  key: KinRecordKey,
+  to: Schema.Array(Schema.Struct({ key: KinRecordKey, title: KinTrimmedText })),
+});
+export type KinBankRowMatch = typeof KinBankRowMatch.Type;
+
+/** An invoice row's days as Money counts them: when it falls due by its terms, when it was paid. */
+export const KinInvoiceRowDays = Schema.Struct({
+  key: KinRecordKey,
+  /** An issued invoice's due, its client's terms counted where it has no date of its own. */
+  dueAt: Schema.optional(IsoDateTime),
+  /** A paid invoice's last payment day, in the owner's time zone; a credit note is none. */
+  paidOn: Schema.optional(KinDay),
+  /** A closed invoice a credit note settled with no payment: credited, never paid. */
+  credited: Schema.optional(Schema.Literal(true)),
+});
+export type KinInvoiceRowDays = typeof KinInvoiceRowDays.Type;
 
 export const KinWorkMoveGroup = Schema.Literals(["needsYou", "waiting", "rest"]);
 export type KinWorkMoveGroup = typeof KinWorkMoveGroup.Type;
@@ -665,10 +749,7 @@ export type KinWorkMoveCounts = typeof KinWorkMoveCounts.Type;
 /** Ordered open first, then soonest due, then key. `seq` is the change number the page is as of. */
 export const KinWorkListResult = Schema.Struct({
   records: Schema.Array(KinRecord),
-  total: NonNegativeInt,
-  nextCursor: Schema.NullOr(Schema.String),
-  seq: NonNegativeInt,
-  asOf: IsoDateTime,
+  ...KinWorkPageFields,
   /** Asked for with `totalsBy`: exact sums per currency of every match, not of this page. */
   totals: Schema.optional(KinListTotals),
   /** With `acceptCompactRows`, `records` is empty and the page is here. */
@@ -678,6 +759,16 @@ export const KinWorkListResult = Schema.Struct({
   /** Asked for with `byMove`: one per row of this page. */
   moves: Schema.optional(Schema.Array(KinWorkRowMove)),
   counts: Schema.optional(KinWorkMoveCounts),
+  /** Asked for with `stateCounts`. */
+  stateCounts: Schema.optional(KinListStateCounts),
+  /** Asked for with `partyTotals`: most entries first, at most 50 clients, and entries with none. */
+  parties: Schema.optional(Schema.Array(KinListPartyTotals)),
+  /** With `parties`: how many more clients the filter holds than `parties` lists; never "none". */
+  partiesOmitted: Schema.optional(NonNegativeInt),
+  /** Asked for with `matches`: one per explained bank row of this page that links an entry. */
+  matched: Schema.optional(Schema.Array(KinBankRowMatch)),
+  /** Asked for with `invoiceDays`: one per row of this page with a day to give. */
+  days: Schema.optional(Schema.Array(KinInvoiceRowDays)),
 });
 export type KinWorkListResult = typeof KinWorkListResult.Type;
 
@@ -698,6 +789,13 @@ export const KinWorkGetInput = Schema.Union([
   Schema.Struct({ orgId: KinOrgId, recordId: KinRecordId }),
 ]);
 export type KinWorkGetInput = typeof KinWorkGetInput.Type;
+
+export const KinWorkLookedInput = Schema.Struct({
+  orgId: KinOrgId,
+  recordId: KinRecordId,
+  upTo: IsoDateTime,
+});
+export type KinWorkLookedInput = typeof KinWorkLookedInput.Type;
 
 /** What a client or vendor and we owe each other, open entries only. */
 const KinPartyCounts = {
@@ -860,7 +958,7 @@ export const KinWorkCreateInput = Schema.Struct({
   /** A task's people and agents besides its holder. */
   alsoOn: Schema.optional(KinWorkAlsoOn),
   /** A retry with the same id returns the same entry. */
-  clientRequestId: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
+  clientRequestId: KinRequestId,
 });
 export type KinWorkCreateInput = typeof KinWorkCreateInput.Type;
 
@@ -1001,6 +1099,8 @@ export const KinWorkCommentsInput = Schema.Struct({
   orgId: KinOrgId,
   key: KinRecordKey,
   beforeSeq: NonNegativeInt,
+  /** Also the page of its changes before this one, as its sheet shows them to this reader. */
+  changesBeforeSeq: Schema.optional(NonNegativeInt),
 });
 export type KinWorkCommentsInput = typeof KinWorkCommentsInput.Type;
 
@@ -1034,6 +1134,12 @@ export type KinProjectNoteResult = typeof KinProjectNoteResult.Type;
 export const KinWorkCommentsResult = Schema.Struct({
   comments: Schema.Array(KinRecordComment),
   older: Schema.Boolean,
+  /** How many comments stand before the first of `comments`; absent from older hosts. */
+  olderCount: Schema.optional(NonNegativeInt),
+  /** With `changesBeforeSeq`: the changes before it, newest first, at most `KIN_RECORD_CHANGES_CAP`. */
+  changes: Schema.optional(Schema.Array(KinRecordChange)),
+  /** With `changesBeforeSeq`: how many changes stand before the last of `changes`. */
+  olderChanges: Schema.optional(NonNegativeInt),
 });
 export type KinWorkCommentsResult = typeof KinWorkCommentsResult.Type;
 
@@ -1124,6 +1230,8 @@ const Notes = KinText.check(Schema.isMaxLength(4_000));
 const ShortText = KinTrimmedText.check(Schema.isMaxLength(200));
 /** How many emails, and how many phones, one contact takes. */
 export const KIN_CONTACT_DETAILS_MAX = 8;
+export const KIN_CONTACT_EMAIL_ERROR = "Enter an email like name@example.com.";
+export const kinEmailOk = (email: string) => /^[^\s<>@,;"]+@[^\s<>@,;"]+$/.test(email);
 /** Every one, main first, trimmed with blanks and repeats dropped; it wins over `email` or `phone`. */
 const ContactDetails = Schema.Array(KinText.check(Schema.isMaxLength(200))).check(
   Schema.isMaxLength(50),
@@ -1132,14 +1240,8 @@ const ContactDetails = Schema.Array(KinText.check(Schema.isMaxLength(200))).chec
 const ContactDetailsRead = Schema.Array(KinTrimmedText).pipe(
   Schema.withDecodingDefaultKey(Effect.succeed([])),
 );
-const RequestId = TrimmedNonEmptyString.check(Schema.isMaxLength(120));
 const Address = KinTrimmedText.check(Schema.isMaxLength(500));
 const PlaceOfSupply = KinTrimmedText.check(Schema.isMaxLength(60));
-const PageLimit = Schema.Int.check(
-  Schema.isGreaterThanOrEqualTo(1),
-  Schema.isLessThanOrEqualTo(KIN_RECORDS_PAGE_CAP),
-);
-const PageCursor = Schema.String.check(Schema.isMaxLength(200));
 /** Where a client or prospect came from, in the company's own words. */
 const Source = KinTrimmedText.check(Schema.isMaxLength(120));
 /** A client's own words for it, the company's to choose. */
@@ -1178,6 +1280,12 @@ export const KinPartyRow = Schema.Struct({
   tags: Schema.optional(Tags),
   /** The contact whose name the list's search found, when the client's own name didn't have it. */
   contact: Schema.optional(KinTrimmedText),
+  /** Issued invoices' balances the reader sees, by currency; absent when they owe nothing. */
+  owed: Schema.optional(KinMoneyTotals),
+  /** The part of `owed` past due, as Money's summary counts overdue. Absent when none is. */
+  owedOverdue: Schema.optional(KinMoneyTotals),
+  /** Days the longest-overdue of those invoices is past due. Absent when none is. */
+  oldestOverdueDays: Schema.optional(NonNegativeInt),
   /** The soonest open entry we owe them. */
   next: Schema.NullOr(
     Schema.Struct({
@@ -1200,6 +1308,7 @@ export const KinPartyDetail = Schema.Struct({
   address: Schema.NullOr(KinText),
   /** Its GSTIN, when it has one; its invoices are taxed by its state. */
   gstin: Schema.NullOr(KinText),
+  accountsForTax: Schema.optional(Schema.Boolean),
   /** Where it is supplied: an Indian state, or a country outside India for an export. */
   placeOfSupply: Schema.NullOr(KinText),
   /** Which fields here are sensitive whatever `sensitive` says. */
@@ -1361,15 +1470,24 @@ export type KinPartyCan = typeof KinPartyCan.Type;
 
 /** The client page. `weOwe` is soonest due first; `theyOwe` is overdue first, then soonest. */
 export const KinPartyPage = Schema.Struct({
+  credit: Schema.optionalKey(
+    Schema.Array(Schema.Struct({ key: KinRecordKey, amount: KinMoney, receivedOn: KinDay })),
+  ),
   party: KinPartyDetail,
   /** Active first, then by name. */
   contacts: Schema.Array(KinContact),
+  /** How many contacts this reader sees; sent only when that is more than `contacts` holds. */
+  contactsTotal: Schema.optional(NonNegativeInt),
   /** Open first, then by target date. */
   projects: Schema.Array(KinProjectRow),
+  /** How many projects this reader sees; sent only when that is more than `projects` holds. */
+  projectsTotal: Schema.optional(NonNegativeInt),
   weOwe: Capped(KinRecord),
   theyOwe: Capped(KinRecord),
   /** Newest first, a few; absent from hosts before contact logs. */
   touches: Schema.optional(Schema.Array(KinClientTouch)),
+  /** How many contacts this reader's log holds; sent only when that is more than `touches` holds. */
+  touchesTotal: Schema.optional(NonNegativeInt),
   can: Schema.optional(KinPartyCan),
   /**
    * The soonest renewal among its open projects the reader sees, with the last day to give notice
@@ -1477,6 +1595,13 @@ export const KinProjectPage = Schema.Struct({
     items: Schema.Array(KinWorkHistoryItem),
     total: NonNegativeInt,
   }),
+  lookedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  sinceLooked: Schema.optional(
+    Schema.Struct({
+      total: NonNegativeInt,
+      items: Schema.Array(KinWorkHistoryItem).check(Schema.isMaxLength(3)),
+    }),
+  ),
   // Absent from hosts before the project spine.
   /** By due date, undated last. */
   milestones: Schema.optional(Schema.Array(KinMilestone)),
@@ -1507,13 +1632,12 @@ export type KinProjectPage = typeof KinProjectPage.Type;
 export const KinWorkHistoryInput = Schema.Struct({
   orgId: KinOrgId,
   key: KinRecordKey,
-  cursor: Schema.optional(PageCursor),
-  limit: Schema.optional(PageLimit),
+  ...KinPageInputFields,
 });
 export type KinWorkHistoryInput = typeof KinWorkHistoryInput.Type;
 export const KinWorkHistory = Schema.Struct({
   items: Schema.Array(KinWorkHistoryItem),
-  nextCursor: Schema.NullOr(Schema.String),
+  nextCursor: KinNextPageCursor,
   seq: NonNegativeInt,
 });
 export type KinWorkHistory = typeof KinWorkHistory.Type;
@@ -1534,16 +1658,12 @@ export const KinPartiesInput = Schema.Struct({
   source: Schema.optional(Source),
   /** Only those carrying this tag, themselves or on one of their contacts. */
   tag: Schema.optional(KinPartyTag),
-  cursor: Schema.optional(PageCursor),
-  limit: Schema.optional(PageLimit),
+  ...KinPageInputFields,
 });
 export type KinPartiesInput = typeof KinPartiesInput.Type;
 export const KinPartiesResult = Schema.Struct({
   parties: Schema.Array(KinPartyRow),
-  total: NonNegativeInt,
-  nextCursor: Schema.NullOr(Schema.String),
-  seq: NonNegativeInt,
-  asOf: IsoDateTime,
+  ...KinWorkPageFields,
 });
 export type KinPartiesResult = typeof KinPartiesResult.Type;
 
@@ -1557,16 +1677,12 @@ export const KinProjectsInput = Schema.Struct({
   person: Schema.optional(KinPersonId),
   /** Only campaigns. */
   campaign: Schema.optional(Schema.Literal(true)),
-  cursor: Schema.optional(PageCursor),
-  limit: Schema.optional(PageLimit),
+  ...KinPageInputFields,
 });
 export type KinProjectsInput = typeof KinProjectsInput.Type;
 export const KinProjectsResult = Schema.Struct({
   projects: Schema.Array(KinProjectRow),
-  total: NonNegativeInt,
-  nextCursor: Schema.NullOr(Schema.String),
-  seq: NonNegativeInt,
-  asOf: IsoDateTime,
+  ...KinWorkPageFields,
 });
 export type KinProjectsResult = typeof KinProjectsResult.Type;
 
@@ -1595,12 +1711,14 @@ export const KinPartyCreateInput = Schema.Struct({
   terms: Schema.optional(Notes),
   address: Schema.optional(Address),
   gstin: Schema.optional(KinGstin),
+  accountsForTax: Schema.optional(Schema.Boolean),
+  taxNumber: Schema.optional(Schema.NullOr(KinTrimmedText.check(Schema.isMaxLength(100)))),
   /** A state from `KIN_GST_STATES`, or a country for an export. */
   placeOfSupply: Schema.optional(PlaceOfSupply),
   /** Labels everything pointing at it sensitive too. */
   sensitive: Schema.optional(Schema.Boolean),
   contact: Schema.optional(KinPartyFirstContact),
-  clientRequestId: RequestId,
+  clientRequestId: KinRequestId,
 });
 export type KinPartyCreateInput = typeof KinPartyCreateInput.Type;
 /**
@@ -1627,6 +1745,8 @@ export const KinPartyUpdateInput = Schema.Struct({
   address: Schema.optional(Schema.NullOr(Address)),
   /** `null` clears these two. */
   gstin: Schema.optional(Schema.NullOr(KinGstin)),
+  accountsForTax: Schema.optional(Schema.Boolean),
+  taxNumber: Schema.optional(Schema.NullOr(KinTrimmedText.check(Schema.isMaxLength(100)))),
   placeOfSupply: Schema.optional(Schema.NullOr(PlaceOfSupply)),
   sensitive: Schema.optional(Schema.Boolean),
   active: Schema.optional(Schema.Boolean),
@@ -1648,7 +1768,7 @@ export const KinContactCreateInput = Schema.Struct({
   billing: Schema.optional(Schema.Boolean),
   notes: Schema.optional(Notes),
   sensitive: Schema.optional(Schema.Boolean),
-  clientRequestId: RequestId,
+  clientRequestId: KinRequestId,
 });
 export type KinContactCreateInput = typeof KinContactCreateInput.Type;
 export const KinTouchLogInput = Schema.Struct({
@@ -1666,7 +1786,7 @@ export const KinTouchLogInput = Schema.Struct({
       dueAllDay: Schema.optional(Schema.Boolean),
     }),
   ),
-  clientRequestId: RequestId,
+  clientRequestId: KinRequestId,
 });
 export type KinTouchLogInput = typeof KinTouchLogInput.Type;
 export const KinTouchRemoveInput = Schema.Struct({
@@ -1727,7 +1847,7 @@ export const KinProjectCreateInput = Schema.Struct({
   audience: Schema.optional(Schema.NullOr(KinPartyTag)),
   notes: Schema.optional(Notes),
   sensitive: Schema.optional(Schema.Boolean),
-  clientRequestId: RequestId,
+  clientRequestId: KinRequestId,
 });
 export type KinProjectCreateInput = typeof KinProjectCreateInput.Type;
 /** Done or dropped is refused while open entries point at it; `open` reopens it. */
@@ -1805,12 +1925,14 @@ const KinPartiesFilter = Schema.Struct({
 });
 /**
  * A list: a saved filter, read again each time, never a stored copy. The open contacts carrying a
- * tag, a campaign's audience, or the contacts at the clients and prospects a Clients filter shows.
+ * tag, a campaign's audience, or the contacts at the clients and prospects a Clients filter shows;
+ * or every contact of one client, closed ones too, as its page counts them.
  */
 export const KinContactListInput = Schema.Union([
   Schema.Struct({ orgId: KinOrgId, tag: KinPartyTag }),
   Schema.Struct({ orgId: KinOrgId, campaign: KinRecordKey }),
   Schema.Struct({ orgId: KinOrgId, parties: KinPartiesFilter }),
+  Schema.Struct({ orgId: KinOrgId, party: KinRecordKey }),
 ]);
 export type KinContactListInput = typeof KinContactListInput.Type;
 export const KIN_CONTACT_LIST_SHOWN = 200;
@@ -1844,6 +1966,7 @@ export const KIN_WORK_WS_METHODS = {
   summary: "kin.work.summary",
   list: "kin.work.list",
   get: "kin.work.get",
+  looked: "kin.work.looked",
   subscribe: "kin.work.subscribe",
   create: "kin.work.create",
   assign: "kin.work.assign",
@@ -1895,6 +2018,11 @@ export const KinWorkRpcs = [
     error,
   }),
   Rpc.make(KIN_WORK_WS_METHODS.get, { payload: KinWorkGetInput, success: KinRecordDetail, error }),
+  Rpc.make(KIN_WORK_WS_METHODS.looked, {
+    payload: KinWorkLookedInput,
+    success: Schema.Struct({}),
+    error,
+  }),
   Rpc.make(KIN_WORK_WS_METHODS.subscribe, {
     payload: KinWorkSubscribeInput,
     success: KinWorkEvent,
@@ -2069,6 +2197,7 @@ export const KIN_WORK_RPC_SCOPES = {
   [KIN_WORK_WS_METHODS.summary]: AuthKinChatScope,
   [KIN_WORK_WS_METHODS.list]: AuthKinChatScope,
   [KIN_WORK_WS_METHODS.get]: AuthKinChatScope,
+  [KIN_WORK_WS_METHODS.looked]: AuthKinChatScope,
   [KIN_WORK_WS_METHODS.subscribe]: AuthKinChatScope,
   // Giving a lead work wakes it as a message to it does: a teammate's runs as theirs, within
   // their daily turns, in their own chat with it (`KinRecords.teammateWake`).

@@ -1,6 +1,8 @@
 import {
   KIN_CAMPAIGN_SOURCE,
   KIN_CONTACT_DETAILS_MAX,
+  KIN_CONTACT_EMAIL_ERROR,
+  kinEmailOk,
   KIN_DEFAULT_HOME_CURRENCY,
   KIN_GST_STATES,
   KIN_GSTIN_PATTERN,
@@ -17,6 +19,7 @@ import {
   type KinProjectDetail,
   type KinProjectBilling,
   type KinProjectUpdateInput,
+  type KinShell,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -24,11 +27,13 @@ import { AsyncResult } from "effect/reactivity";
 
 import { squashAtomCommandFailure, type AtomCommandResult } from "../state/runtime.ts";
 import { kinFailureText } from "./kinAnswers.ts";
+import { KIN_BILL_TO } from "./kinBillTo.ts";
 import type { KinLink } from "./kinHost.ts";
+import { kinSectionNamed } from "./kinShell.ts";
 import { isKinChatError, kinWorkFailuresOf, kinWorkRefused, type KinWorkRef } from "./kinWork.ts";
 import { kinMoneyDraft, kinParseMoney } from "./kinLists.ts";
 import { kinNoticeDays } from "./kinPromises.ts";
-import { kinContactEmailOk, kinContactPhoneOk, KIN_PROJECTS } from "./kinWorkClients.ts";
+import { kinContactPhoneOk, KIN_PROJECTS } from "./kinWorkClients.ts";
 import { KIN_WORK_OFFLINE_CHANGE } from "./kinWorkChanges.ts";
 import type { KinWorkLive } from "./kinWorkStream.ts";
 
@@ -37,6 +42,7 @@ const SHORT_MAX = 200;
 const NOTES_MAX = 4_000;
 const ADDRESS_MAX = 500;
 const PLACE_MAX = 60;
+const TAX_NUMBER_MAX = 100;
 export const KIN_WORK_FORM_LIMITS = { name: NAME_MAX, short: SHORT_MAX, notes: NOTES_MAX };
 
 export const KIN_WORK_FORM_COPY = {
@@ -47,8 +53,8 @@ export const KIN_WORK_FORM_COPY = {
     newTitle: "New client",
     editTitle: "Edit client",
     add: "Add client",
-    name: "Name",
-    kind: "They are a",
+    name: "Client name",
+    kind: "Type",
     kindProspect: "Prospect",
     kindClient: "Client",
     kindVendor: "Vendor",
@@ -57,7 +63,7 @@ export const KIN_WORK_FORM_COPY = {
     sourcePlaceholder: "Where you met them, or who sent them",
     tags: "Tags",
     tagsPlaceholder: "Words to find them by, separated by commas",
-    memberHint: "Terms, tax details and Keep private stay with the owner and co-owners.",
+    memberHint: "Terms, tax details and who sees it stay with the owner and co-owners.",
     terms: "Terms",
     termsPlaceholder: "How and when they pay",
     termsHint: "Always private. Only you see the terms.",
@@ -66,6 +72,12 @@ export const KIN_WORK_FORM_COPY = {
     addressHint: "Printed on their invoices.",
     gstin: "GSTIN",
     gstinHint: "Leave empty if they aren't registered for GST.",
+    taxNumber: KIN_BILL_TO.taxNumber,
+    taxNumberHint: "Printed on invoices when the client accounts for the tax.",
+    accountsForTax: "Accounts for the tax themselves",
+    accountsForTaxHint: "Invoices to this client carry no tax and print the client's tax number.",
+    accountsForTaxNeedsNumber:
+      "Add the client's tax number: invoices that leave the tax to the client print it.",
     place: "State",
     placeNone: "Not set",
     placeAbroad: "Outside India",
@@ -74,8 +86,11 @@ export const KIN_WORK_FORM_COPY = {
     country: "Country",
     notes: "Notes",
     notesPlaceholder: "Anything worth remembering about them",
-    contact: "Contact",
+    contact: "Main contact",
     contactName: "Person's name",
+    /** New client: everything past the name, type and main contact, behind one row. */
+    moreDetails: "More details",
+    moreDetailsSummary: "Came from, tags, terms, address, tax",
     contactHint: "Optional. You can add more people on its page later.",
     contactNameMissing: "Add the person's name, or leave the contact empty.",
   },
@@ -88,10 +103,14 @@ export const KIN_WORK_FORM_COPY = {
     email: "Email",
     phone: "Phone",
     addEmail: "Add another email",
+    /** Said after the email refusal when the typed text looks like two addresses in one field. */
+    secondEmail: "For a second email, use Add another email.",
     addPhone: "Add another phone",
     removeEmail: "Remove this email",
     removePhone: "Remove this phone",
-    detailsHint: "Emails and phone numbers are always private.",
+    /** Who sees a contact's emails and phone numbers, said once wherever they are typed or shown. */
+    detailsHint:
+      "Only the owner, co-owners and teammates with Clients access see emails and phone numbers. Others see names.",
     notes: "Notes",
     notesPlaceholder: "Anything worth remembering about them",
     billing: "Gets the invoices",
@@ -134,6 +153,7 @@ export interface KinClientDraft {
   readonly terms: string;
   readonly address: string;
   readonly gstin: string;
+  readonly accountsForTax: boolean;
   /** A state's name from `KIN_GST_STATES`, a country when `abroad`, or empty. */
   readonly placeOfSupply: string;
   readonly abroad: boolean;
@@ -192,6 +212,7 @@ export const kinClientDraftOf = (
     | "terms"
     | "address"
     | "gstin"
+    | "accountsForTax"
     | "placeOfSupply"
     | "notes"
     | "sensitive"
@@ -220,6 +241,7 @@ export const kinClientDraftOf = (
     terms: party?.terms ?? "",
     address: party?.address ?? "",
     gstin: party?.gstin ?? "",
+    accountsForTax: party?.accountsForTax === true,
     placeOfSupply: state ?? place,
     abroad: place !== "" && state === null,
     notes: party?.notes ?? "",
@@ -297,29 +319,42 @@ const firstContactCheck = (draft: KinClientDraft): string | null => {
     : kinContactDraftCheck(contact);
 };
 
-export const kinClientDraftCheck = (draft: KinClientDraft): string | null =>
-  draft.name.trim() === ""
+export const kinClientDraftCheck = (
+  draft: KinClientDraft,
+  options?: { readonly india?: boolean; readonly shell?: KinShell | null | undefined },
+): string | null => {
+  const india = options?.india !== false;
+  return draft.name.trim() === ""
     ? "Give them a name."
     : (tooLong(draft.name, NAME_MAX, "the name") ??
-      tooLong(draft.source, SOURCE_MAX, "where they came from") ??
-      tagsCheck(draft.tags) ??
-      tooLong(draft.terms, NOTES_MAX, "the terms") ??
-      tooLong(draft.address, ADDRESS_MAX, "the address") ??
-      (draft.gstin.trim() !== "" && kinGstinTyped(draft.gstin) === null ? KIN_GSTIN_WRONG : null) ??
-      tooLong(draft.placeOfSupply, PLACE_MAX, "the country") ??
-      tooLong(draft.notes, NOTES_MAX, "the notes") ??
-      firstContactCheck(draft));
+        tooLong(draft.source, SOURCE_MAX, "where they came from") ??
+        tagsCheck(draft.tags) ??
+        tooLong(draft.terms, NOTES_MAX, "the terms") ??
+        tooLong(draft.address, ADDRESS_MAX, "the address") ??
+        (india
+          ? draft.gstin.trim() !== "" && kinGstinTyped(draft.gstin) === null
+            ? KIN_GSTIN_WRONG
+            : null
+          : tooLong(draft.gstin, TAX_NUMBER_MAX, "the tax number")) ??
+        (draft.accountsForTax && draft.gstin.trim() === ""
+          ? kinSectionNamed(options?.shell, KIN_WORK_FORM_COPY.party.accountsForTaxNeedsNumber)
+          : null) ??
+        tooLong(draft.placeOfSupply, PLACE_MAX, "the country") ??
+        tooLong(draft.notes, NOTES_MAX, "the notes") ??
+        firstContactCheck(draft));
+};
 
 export const kinClientCreateInput = (
   draft: KinClientDraft,
+  options?: { readonly india?: boolean },
 ): Omit<KinPartyCreateInput, "orgId" | "clientRequestId"> => {
   const contact = firstContactOf(draft);
   return {
-    ...kinPartyInput(draft),
+    ...kinPartyInput(draft, options?.india !== false),
     ...(contact === null ? {} : { contact: kinContactCreateInput(contact) }),
   };
 };
-const kinPartyInput = (draft: KinClientDraft) => ({
+const kinPartyInput = (draft: KinClientDraft, india: boolean) => ({
   name: draft.name.trim(),
   ...(draft.kind === "vendor" ? { kind: "vendor" as const } : {}),
   ...(draft.kind === "prospect" ? { prospect: true } : {}),
@@ -327,7 +362,12 @@ const kinPartyInput = (draft: KinClientDraft) => ({
   ...(kinClientTags(draft.tags).length === 0 ? {} : { tags: kinClientTags(draft.tags) }),
   ...(draft.terms.trim() === "" ? {} : { terms: draft.terms.trim() }),
   ...(draft.address.trim() === "" ? {} : { address: draft.address.trim() }),
-  ...(draft.gstin.trim() === "" ? {} : { gstin: gstinOf(draft.gstin) }),
+  ...(draft.gstin.trim() === ""
+    ? {}
+    : india
+      ? { gstin: gstinOf(draft.gstin) }
+      : { taxNumber: draft.gstin.trim() }),
+  ...(draft.accountsForTax ? { accountsForTax: true } : {}),
   ...(draft.placeOfSupply.trim() === "" ? {} : { placeOfSupply: draft.placeOfSupply.trim() }),
   ...(draft.notes.trim() === "" ? {} : { notes: draft.notes.trim() }),
   ...(draft.private ? { sensitive: true } : {}),
@@ -343,20 +383,29 @@ const KIND_INPUT: Record<KinClientDraftKind, Pick<KinPartyUpdateInput, "kind" | 
 
 export const kinClientUpdateInput = (
   changed: Changed<KinClientDraft>,
-): Omit<KinPartyUpdateInput, "orgId" | "key" | "rev"> => ({
-  ...(changed.name === undefined ? {} : { name: changed.name.trim() }),
-  ...(changed.kind === undefined ? {} : KIND_INPUT[changed.kind]),
-  ...(changed.source === undefined ? {} : { source: changed.source.trim() || null }),
-  ...(changed.tags === undefined ? {} : { tags: kinClientTags(changed.tags) }),
-  ...(changed.terms === undefined ? {} : { terms: changed.terms.trim() || null }),
-  ...(changed.address === undefined ? {} : { address: changed.address.trim() || null }),
-  ...(changed.gstin === undefined ? {} : { gstin: gstinOf(changed.gstin) || null }),
-  ...(changed.placeOfSupply === undefined
-    ? {}
-    : { placeOfSupply: changed.placeOfSupply.trim() || null }),
-  ...(changed.notes === undefined ? {} : { notes: changed.notes.trim() }),
-  ...(changed.private === undefined ? {} : { sensitive: changed.private }),
-});
+  options?: { readonly india?: boolean },
+): Omit<KinPartyUpdateInput, "orgId" | "key" | "rev"> => {
+  const india = options?.india !== false;
+  return {
+    ...(changed.name === undefined ? {} : { name: changed.name.trim() }),
+    ...(changed.kind === undefined ? {} : KIND_INPUT[changed.kind]),
+    ...(changed.source === undefined ? {} : { source: changed.source.trim() || null }),
+    ...(changed.tags === undefined ? {} : { tags: kinClientTags(changed.tags) }),
+    ...(changed.terms === undefined ? {} : { terms: changed.terms.trim() || null }),
+    ...(changed.address === undefined ? {} : { address: changed.address.trim() || null }),
+    ...(changed.gstin === undefined
+      ? {}
+      : india
+        ? { gstin: gstinOf(changed.gstin) || null }
+        : { taxNumber: changed.gstin.trim() || null }),
+    ...(changed.accountsForTax === undefined ? {} : { accountsForTax: changed.accountsForTax }),
+    ...(changed.placeOfSupply === undefined
+      ? {}
+      : { placeOfSupply: changed.placeOfSupply.trim() || null }),
+    ...(changed.notes === undefined ? {} : { notes: changed.notes.trim() }),
+    ...(changed.private === undefined ? {} : { sensitive: changed.private }),
+  };
+};
 
 export interface KinContactDraft {
   readonly name: string;
@@ -420,9 +469,14 @@ export const kinContactDraftCheck = (
   saved?: KinContactDraft,
 ): string | null => {
   if (draft.name.trim() === "") return "Give them a name.";
-  const savedEmails = new Set((saved?.emails ?? []).map((one) => one.trim()));
-  if (keptEmails(draft.emails).some((one) => !savedEmails.has(one) && !kinContactEmailOk(one)))
-    return "Enter an email like name@example.com.";
+  const savedEmails = new Set((saved?.emails ?? []).map((one) => one.trim().toLowerCase()));
+  const refused = keptEmails(draft.emails).find(
+    (one) => !savedEmails.has(one.toLowerCase()) && !kinEmailOk(one),
+  );
+  if (refused !== undefined)
+    return /[,;]/.test(refused) && kinContactDetailCanAdd(draft.emails)
+      ? `${KIN_CONTACT_EMAIL_ERROR} ${KIN_WORK_FORM_COPY.contact.secondEmail}`
+      : KIN_CONTACT_EMAIL_ERROR;
   const savedPhones = new Set((saved?.phones ?? []).map((one) => one.trim()));
   if (keptPhones(draft.phones).some((one) => !savedPhones.has(one) && !kinContactPhoneOk(one)))
     return "Enter a phone number with digits in it.";
@@ -861,6 +915,8 @@ export function createKinWorkForm<D extends Draft, A>(options: {
     problem: null,
   };
   let rev = options.editing?.rev ?? 0;
+  let check = options.check;
+  let send = options.send;
   const set = (patch: Partial<KinWorkFormState<D>>) => {
     state = { ...state, ...patch };
     options.onChange(state);
@@ -868,6 +924,10 @@ export function createKinWorkForm<D extends Draft, A>(options: {
   return {
     getState: () => state,
     edit: (patch: Partial<D>) => set({ draft: { ...state.draft, ...patch }, problem: null }),
+    configure: (next: Pick<typeof options, "check" | "send">) => {
+      check = next.check;
+      send = next.send;
+    },
     /**
      * Takes in a newer read of what is being edited. Nothing typed changes; the next save goes
      * against this revision, and the form can show what moved.
@@ -882,7 +942,7 @@ export function createKinWorkForm<D extends Draft, A>(options: {
       { readonly saved: true; readonly value: A | null } | { readonly saved: false }
     > => {
       if (state.saving) return { saved: false };
-      const invalid = options.check(state.draft, state.from);
+      const invalid = check(state.draft, state.from);
       if (invalid !== null) {
         set({ problem: { kind: "invalid", text: invalid } });
         return { saved: false };
@@ -896,7 +956,7 @@ export function createKinWorkForm<D extends Draft, A>(options: {
       const outcome = await kinWorkSend({
         online: options.online,
         send: () =>
-          options.send(
+          send(
             editing === null
               ? { type: "create", draft }
               : { type: "update", key: editing.key, changed, rev, draft },

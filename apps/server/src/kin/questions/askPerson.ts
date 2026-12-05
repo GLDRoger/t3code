@@ -1,3 +1,4 @@
+import { sha256Hex } from "../shortHash.ts";
 import {
   type KinAgentId,
   KinChatError,
@@ -17,12 +18,11 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
+import { oneLine as flat } from "../text.ts";
 import { storedClientId } from "../chat/KinChatRepository.ts";
 import { keysIn } from "../chat/messageLinks.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import type { AgentIdentity } from "../chat/KinIdentity.ts";
 import {
   aborted,
@@ -32,24 +32,23 @@ import {
   turnAsker,
   turnPeople,
 } from "../lead/Audience.ts";
-import { arrivesNote } from "../lead/Handoff.ts";
+import { holdFor } from "../triggers/quietHold.ts";
 import { KinEventQueue } from "../lead/KinEventQueue.ts";
 import { directKey } from "../lead/LeadAccess.ts";
 import type { KinLevelGate } from "../lead/LevelGate.ts";
-import { outsideStamp, renderSource, stampEvent } from "../lead/OutsideContent.ts";
+import { OUTSIDE_ASK, outsideStamp } from "../lead/OutsideContent.ts";
+import { OUTSIDE_WORDS_REFUSAL } from "./answerFromWords.ts";
 import * as Reach from "../lead/Reach.ts";
 import { ownerLevel } from "../people/KinAccess.ts";
 import { signedIn } from "../people/signedIn.ts";
-import { heldUntil } from "../triggers/quietHold.ts";
 import { personMiss, personNamed } from "../people/personNamed.ts";
 import { laneFor } from "../reply/replyLane.ts";
-import { choiceCardState, DETAIL_MAX } from "../widgets/choiceCard.ts";
+import { AskDraftInput, choiceCardState, DETAIL_MAX } from "../widgets/choiceCard.ts";
 import { DOC_BODY_MAX } from "../work/docBody.ts";
 import { DRAFT_TEXT_MAX, draftOpening, OPENING_MAX } from "../work/draftOpening.ts";
 import { personSees, unreadableBy, viewVisible } from "../work/teamView.ts";
 import { declinedAsked } from "../work/unconfirmedFacts.ts";
 import {
-  DRAFT_KINDS,
   answeredEventId,
   approvalOf,
   CHANGES_FIRST,
@@ -95,46 +94,31 @@ export const AskPersonInput = Schema.Struct({
     Schema.Array(KinTrimmedText.check(Schema.isMaxLength(200))).check(Schema.isMaxLength(8)),
   ),
   intent: Schema.optional(KinTrimmedText.check(Schema.isMaxLength(120))),
-  draft: Schema.optional(
-    Schema.Struct({
-      kind: Schema.Literals(DRAFT_KINDS),
-      for: Schema.optional(
-        KinTrimmedText.check(Schema.isMaxLength(120)).annotate({
-          description: "The key of the client or deal it is for.",
-        }),
-      ),
-    }).annotate({
-      description:
-        "Only from a teammate's own chat, to the owner: detail is a draft of what only the owner may finish for them. Leave out options: Kin adds Approve and Changes first, and his Approve has you make that one thing at the owner's level.",
-    }),
-  ),
-});
-
-/** What `kin_ask_person` returns: where the question is, and what to tell whoever asked. */
-export const AskPersonResult = Schema.Struct({
-  questionId: KinTrimmedText,
-  to: KinTrimmedText,
-  state: Schema.Literals(["posted", "held"]),
-  at: Schema.optional(Schema.Number),
-  dueAt: Schema.Number,
-  retry: Schema.Boolean,
-  signedIn: Schema.optional(Schema.Boolean),
-  note: KinTrimmedText,
+  draft: Schema.optional(AskDraftInput),
 });
 
 /** What the agent is told when the person has never signed in: it waits, then lapses. */
 const notSignedIn = (name: string) =>
-  `${name} hasn't signed in to Kin yet: it waits in their chat with you, and if they haven't signed in by its day, it lapses and this chat is told. Their answer comes back here.`;
+  `${name} hasn't signed in to Avalon Flow yet: it waits in their chat with you, and if they haven't signed in by its day, it lapses and this chat is told. Their answer wakes you in their chat with you; Avalon Flow tells this chat when it is approved or made.`;
 
 /** At most this many questions asked for others wait on one person, from every agent together. */
 const ASKED_FOR_PER_PERSON = 3;
 const NOTHING = "Nothing was asked.";
 const refuse = (message: string) =>
   new KinChatError({ reason: "not_allowed", message: `${message} ${NOTHING}` });
-const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
+/** What every ask path says after an outside read (`KinAsks.open`): it carries none of it. */
+export const outsideAsk = new KinChatError({ reason: "invalid_state", message: OUTSIDE_ASK });
+/**
+ * A redraft in a turn that read outside text (`redoOf`): nothing goes up, and no card waiting on
+ * her is answered from her words. A doc edit keeps its edit with `OUTSIDE_REDRAFT_NOTE`; a create
+ * or an ask is refused as any ask is (`outsideAsk`).
+ */
+class KinOutsideRedraft extends Schema.TaggedError<KinOutsideRedraft>()("KinOutsideRedraft", {}) {}
+export const OUTSIDE_REDRAFT_NOTE =
+  "Saved, but this turn read outside text, so nothing went up for approval and no card was answered: leave the card for them to tap.";
+const hash = sha256Hex;
 /** Draft kinds a teammate files as her own card, which she sends up herself. */
 const CARD_KINDS: ReadonlyArray<StoredDraft["kind"]> = ["mail", "post"];
-const flat = (text: string) => text.replace(/\s+/g, " ").trim();
 const count = (n: number) => n.toLocaleString("en-US");
 /**
  * Why a card can't carry the agent's words whole beside `header` characters of Kin's own, and the
@@ -162,24 +146,41 @@ const askedAgain = (
 /**
  * A question card to one person outside the chat, for it: to anyone in the company who may
  * message the agent (`Reach`), from the owner side or from a teammate's own chat with it.
- * Checked against the people behind the turn, in the write's transaction. Held for their quiet
- * hours, it is stored and posted later (`settleDue`); a retry returns the stored question.
+ * Checked against the people behind the turn, in the write's transaction; never after an outside
+ * read (`OUTSIDE_ASK`). A retry returns the stored question.
  */
 export const askPerson = Effect.fn("KinQuestions.askPerson")(function* (
   lead: AgentIdentity & { readonly wakeupId: KinWakeupId },
   input: typeof AskPersonInput.Type,
   deps: AskDeps,
 ) {
-  const of = input.draft === undefined ? undefined : yield* sentBack(lead, input.to, input.draft);
+  // Refused before a redraft's card is looked for, let alone closed.
+  if ((yield* outsideStamp(lead)) !== undefined) return yield* outsideAsk;
+  const of =
+    input.draft === undefined
+      ? undefined
+      : yield* sentBack(lead, input.to, input.draft).pipe(
+          Effect.catchTags({ KinOutsideRedraft: () => Effect.fail(outsideAsk) }),
+        );
   if (of !== undefined)
     return yield* redo(lead, of, input.detail ?? "", deps).pipe(
-      Effect.map((asked) => ({ ...asked, note: `This is ${redoRaised(of, asked.state)}` })),
+      Effect.map((asked) => ({ ...asked, note: `This is ${redoRaised(of, asked.off)}` })),
       Effect.catchTags({
         KinChatError: (error) =>
           Effect.fail(new KinChatError({ reason: error.reason, message: redoRefused(of, error) })),
       }),
     );
   return yield* ask({ _tag: "turn", lead }, input, deps.chat, deps.gate.askTo);
+});
+
+export const askDraft = Effect.fn("KinQuestions.askDraft")(function* (
+  lead: TurnLead,
+  input: Omit<typeof AskPersonInput.Type, "intent" | "options" | "draft"> & {
+    readonly draft: typeof AskDraftInput.Type;
+  },
+  deps: AskDeps,
+) {
+  return yield* askPerson(lead, { ...input, intent: `draft ${input.draft.kind}` }, deps);
 });
 
 /**
@@ -219,13 +220,17 @@ const sentBack = Effect.fn("KinQuestions.sentBack")(function* (
 const backFrom = (of: Redraft) =>
   `${of.draft.names.asker}'s ${DRAFT_WORDS[of.draft.kind]} back from ${of.draft.names.owner}'s Changes first`;
 /** What the agent is told of its redraft that went back up (`redo`). */
-export const redoRaised = (of: Redraft, state: "posted" | "held") => {
+export const redoRaised = (of: Redraft, off: OffAtPost) => {
   const { owner, asker } = of.draft.names;
-  return `${backFrom(of)}, so Kin put it to ${owner} again with Approve and Changes first and told ${asker}.${state === "held" ? ` It reaches ${owner} once their quiet hours or time away end.` : ""} Say in one line that it is back with ${owner} to approve; don't repeat the draft.`;
+  return `${backFrom(of)}, so Avalon Flow put it to ${owner} again with Approve and Changes first and told ${asker}.${off === undefined ? "" : ` ${didntRing(off)}`} Say in one line that it is back with ${owner} to approve; don't repeat the draft.`;
 };
+/** Why a card to someone off posted quiet (`holdFor`, as `KinChatService` posts it): no time. */
+type OffAtPost = "quiet" | "off" | "away" | undefined;
+const didntRing = (off: NonNullable<OffAtPost>) =>
+  `It didn't ring, as they are ${off === "away" ? "away" : off === "quiet" ? "in quiet hours" : "outside their working hours"}.`;
 /** What the agent is told when its redraft couldn't go back up, and why. */
 export const redoRefused = (of: Redraft, error: KinChatError) =>
-  `This is ${backFrom(of)}, but Kin couldn't put it to ${of.draft.names.owner} again: ${error.message}`;
+  `This is ${backFrom(of)}, but Avalon Flow couldn't put it to ${of.draft.names.owner} again: ${error.message}`;
 
 /**
  * A teammate's own "Send to" on a draft card in their direct chat with the agent: the same ask,
@@ -400,12 +405,16 @@ export const redoOf = Effect.fn("KinQuestions.redoOf")(function* (
       ),
     );
   const found = yield* matching(yield* waitingRedrafts(turn, chatId));
+  const onCard = found.length > 0 ? [] : yield* matching(yield* draftsOnHerCard(turn, chatId));
+  // After an outside read a redraft goes nowhere: refused before her words count as Changes first.
+  if ((found.length === 1 || onCard.length === 1) && (yield* outsideStamp(turn)) !== undefined)
+    return yield* new KinOutsideRedraft();
   if (found.length > 0) return found.length === 1 ? found[0] : undefined;
-  const onCard = yield* matching(yield* draftsOnHerCard(turn, chatId));
   const chat = yield* Effect.serviceOption(KinChatService);
   const queue = yield* Effect.serviceOption(KinEventQueue);
   if (onCard.length !== 1 || Option.isNone(chat) || Option.isNone(queue)) return undefined;
-  // Whatever closed it first, her tap or this, the card now waits on a redraft or on nothing.
+  // Whatever closed it first, her tap or this, the card now waits on a redraft or on nothing. A
+  // turn that read outside text closes nothing and says so: its card waits for her tap.
   yield* sql
     .withTransaction(
       closeQuestion(
@@ -414,13 +423,21 @@ export const redoOf = Effect.fn("KinQuestions.redoOf")(function* (
           questionId: onCard[0]!.questionId,
           outcome: "answered",
           answer: CHANGES_FIRST,
+          redraft: true,
           now: yield* Clock.currentTimeMillis,
         },
         chat.value,
         queue.value,
       ),
     )
-    .pipe(Effect.catchTags({ KinChatError: () => Effect.void }));
+    .pipe(
+      Effect.catchTags({
+        KinChatError: (error) =>
+          error.message === OUTSIDE_WORDS_REFUSAL
+            ? Effect.fail(new KinOutsideRedraft())
+            : Effect.void,
+      }),
+    );
   const now = yield* matching(yield* waitingRedrafts(turn, chatId));
   return now.length === 1 ? now[0] : undefined;
 });
@@ -439,6 +456,10 @@ const ask = Effect.fn("KinQuestions.ask")(function* (
       const turn = from._tag === "press" ? null : { orgId, agentId, wakeupId: from.lead.wakeupId };
       const press = from._tag === "press" ? from : null;
       const redone = from._tag === "redo" ? { ...from.of, wakeupId: from.lead.wakeupId } : null;
+      // Someone else in another chat never hears what a turn read outside, nor a card it wrote.
+      const wrote =
+        turn ?? (press?.madeIn === undefined ? null : { orgId, wakeupId: press.madeIn });
+      if (wrote !== null && (yield* outsideStamp(wrote)) !== undefined) return yield* outsideAsk;
       if (press !== null) yield* press.mayPost;
       // A redraft goes to her chat only while she is still a member who may write there.
       if (redone !== null) {
@@ -530,7 +551,7 @@ const ask = Effect.fn("KinQuestions.ask")(function* (
         }
         if (input.options !== undefined)
           return yield* refuse(
-            "Kin writes this card's buttons, Approve and Changes first: leave out options when you send a draft up.",
+            "Avalon Flow writes this card's buttons, Approve and Changes first: leave out options when you send a draft up.",
           );
         const source =
           redone !== null
@@ -602,16 +623,12 @@ const ask = Effect.fn("KinQuestions.ask")(function* (
       if (sentUp === undefined && input.options === undefined)
         return yield* refuse("Give it 2 to 4 options.");
       const by = askedBy(askerName, self.name);
-      // Asked after an outside read: the card says so, as much as its reader may see of it.
-      const read = turn === null ? undefined : yield* outsideStamp(turn);
-      const afterLine =
-        read === undefined ? "" : `\n\nAsked after reading: ${renderSource(read, targetOwnerSide)}`;
-      const plainDetail = `${by}${afterLine}${
+      const plainDetail = `${by}${
         input.detail === undefined || input.detail.trim() === "" ? "" : `\n\n${input.detail}`
       }`;
       // A long draft's opening is sized to its card below; anything else is the agent's whole words.
       if (bound === undefined) {
-        const whole = sentUp === undefined ? plainDetail : `${draftDetail(by, sentUp)}${afterLine}`;
+        const whole = sentUp === undefined ? plainDetail : draftDetail(by, sentUp);
         const own = (sentUp?.text ?? input.detail ?? "").length;
         const why = tooLongForCard(own, whole.length - own, sentUp?.names.owner);
         if (why !== undefined) return yield* refuse(why);
@@ -644,7 +661,7 @@ const ask = Effect.fn("KinQuestions.ask")(function* (
       const intent = normaliseIntent(input.intent);
       if (intent === "" && about.length === 0)
         return yield* refuse(
-          "Say what it is for (intent) or which records it is about (about), so Kin can tell it from any other question.",
+          "Say what it is for (intent) or which records it is about (about), so Avalon Flow can tell it from any other question.",
         );
       const no =
         turn === null || sentUp !== undefined
@@ -688,10 +705,11 @@ const ask = Effect.fn("KinQuestions.ask")(function* (
         return {
           questionId,
           to: target.name,
-          state: seen.widgetId === null ? ("held" as const) : ("posted" as const),
+          state: "posted" as const,
+          off: undefined,
           dueAt: seen.dueAt,
           retry: true,
-          note: `Already asked: it waits on ${target.name}. Their answer comes back here.`,
+          note: `Already asked: it waits on ${target.name}. Their answer wakes you in their chat with you; Avalon Flow tells this chat when it is approved or made.`,
         };
       }
       const open = yield* openFor(orgId, target.id);
@@ -767,8 +785,7 @@ const ask = Effect.fn("KinQuestions.ask")(function* (
           version: bound.version,
           chars: bound.text.trim().length,
         };
-        const room =
-          DETAIL_MAX - `${draftDetail(by, { ...sentUp, text: "", doc })}${afterLine}`.length;
+        const room = DETAIL_MAX - draftDetail(by, { ...sentUp, text: "", doc }).length;
         sentUp = {
           ...sentUp,
           text: draftOpening(bound.text, Math.max(1, Math.min(OPENING_MAX, room))),
@@ -777,7 +794,7 @@ const ask = Effect.fn("KinQuestions.ask")(function* (
         draft = yield* encodeStoredDraft(sentUp);
       }
       // A sent-up draft's card is Kin's from its stored payload: its line and its two buttons.
-      const detail = sentUp !== undefined ? `${draftDetail(by, sentUp)}${afterLine}` : plainDetail;
+      const detail = sentUp !== undefined ? draftDetail(by, sentUp) : plainDetail;
       const card = {
         question: flat(input.question),
         detail,
@@ -806,7 +823,8 @@ const ask = Effect.fn("KinQuestions.ask")(function* (
             ${here.chatId}, ${asker},
             ${widgetId === null ? heldCard : null}, ${draft})
           ON CONFLICT (question_id) DO NOTHING`.pipe(Effect.asVoid);
-      const posted = yield* askTo(
+      const off = (yield* holdFor({ orgId, personId: target.id, chatId: direct.chatId }))?.why;
+      yield* askTo(
         lead,
         target.id,
         {
@@ -817,8 +835,6 @@ const ask = Effect.fn("KinQuestions.ask")(function* (
         },
         (widget) => store(widget === null ? null : widget.widgetId),
       );
-      // Asked after an outside read, its answer wakes a turn that has read outside text too.
-      if (turn !== null) yield* stampEvent(orgId, questionId, read);
       // Her card that sent the first one up reads sent again.
       const herCards =
         redone === null ? [] : yield* draftCardsAbout(orgId, here.chatId, about, "changesFirst");
@@ -829,7 +845,6 @@ const ask = Effect.fn("KinQuestions.ask")(function* (
           sent: {
             name: target.name,
             at: DateTime.formatIso(DateTime.makeUnsafe(now)),
-            ...("_tag" in posted ? { held: true as const } : {}),
           },
         });
       // Kin shows her the draft she sent up, unless her own card already holds that text, as the
@@ -863,43 +878,19 @@ const ask = Effect.fn("KinQuestions.ask")(function* (
       const joined = yield* signedIn(orgId, target.id);
       const showed =
         redone === null && turn !== null && sentUp !== undefined
-          ? ` Kin showed ${askerName ?? "them"} the draft here; say in one line it is with ${target.name}.`
+          ? ` Avalon Flow showed ${askerName ?? "them"} the draft here; say in one line it is with ${target.name}.`
           : "";
-      if ("_tag" in posted) {
-        if (turn !== null && redone === null)
-          yield* arrivesNote(
-            chat,
-            turn,
-            target.name,
-            posted,
-            questionId,
-            ownerTurn ? "owner" : "chat",
-          );
-        return {
-          questionId,
-          to: target.name,
-          state: "held" as const,
-          at: posted.at,
-          dueAt,
-          retry: false,
-          signedIn: joined,
-          note: `${
-            joined
-              ? `${heldUntil(target.name, posted)}: Kin posts it in their chat with you then, and this chat has been told. Their answer comes back here.`
-              : notSignedIn(target.name)
-          }${showed}`,
-        };
-      }
       return {
         questionId,
         to: target.name,
         state: "posted" as const,
+        off,
         dueAt,
         retry: false,
         signedIn: joined,
         note: `${
           joined
-            ? `Posted in ${target.name}'s chat with you, waiting on them. Their answer comes back here.`
+            ? `Posted in ${target.name}'s chat with you, waiting on them.${off === undefined ? "" : ` ${didntRing(off)}`} Their answer wakes you in their chat with you; Avalon Flow tells this chat when it is approved or made.`
             : notSignedIn(target.name)
         }${showed}`,
       };

@@ -15,6 +15,7 @@ import {
   type KinRecordState,
   type KinWorkPrincipal,
 } from "@t3tools/contracts";
+import { spacedName } from "./nameMatch.ts";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
@@ -38,6 +39,11 @@ import {
   wordsOf,
 } from "./recordRows.ts";
 import { keySentSql } from "../chat/keySent.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
+
+// SQLite 3.54 can replan on a bare comparison or LIMIT parameter. Unary + keeps the value bound
+// and unchanged, without letting the planner specialize on it.
+export const stableBinding = (sql: SqlClient.SqlClient, value: string | number) => sql`(+${value})`;
 
 /** Lists a project's lead writes in, inside that project; quotes and invoices only as drafts. */
 const LEAD_LISTS = ["work", "milestones", "docs", "quotes", "invoices"] as const;
@@ -54,13 +60,21 @@ const NOT_LISTS = [
   "bank_transactions",
 ];
 
+/**
+ * `r` is a bank row: in Kin's own register, or the list Kin marked as the bank when it adopted it
+ * (`ensureBankList`). The bank stays the owner's however it is named; a name is just a name.
+ */
+export const bankRow = (sql: SqlClient.SqlClient) =>
+  sql`(r.register_id = 'bank_transactions' OR EXISTS (SELECT 1 FROM kin_registers bk
+    WHERE bk.org_id = r.org_id AND bk.register_id = r.register_id AND bk.bank_register = 1))`;
+
 /** A place the owner switched on for this person (`kin_people.sees_*`). */
 const placeOn = (
   sql: SqlClient.SqlClient,
   personId: KinPersonId | Statement.Fragment,
   place: "sees_clients" | "sees_docs" | "sees_money",
 ) =>
-  sql`EXISTS (SELECT 1 FROM kin_people sp WHERE sp.org_id = r.org_id AND sp.person_id = ${personId}
+  sql`EXISTS (SELECT 1 FROM kin_people sp WHERE sp.org_id = r.org_id AND sp.person_id = ${typeof personId === "string" ? stableBinding(sql, personId) : personId}
     AND sp.${sql.literal(place)} = 1)`;
 
 const listMoneyFor = (
@@ -134,6 +148,10 @@ const projectPerson = (
 
 /** Every picture's doc (`kin_picture`) has an origin key that starts with this. */
 export const PICTURE_DOC_ORIGIN = "picture:";
+const PICTURE_DOC_PATTERN = `'${PICTURE_DOC_ORIGIN.replaceAll("'", "''")}%'`;
+
+export const pictureOrigin = (sql: SqlClient.SqlClient) =>
+  sql`r.origin_key LIKE ${sql.literal(PICTURE_DOC_PATTERN)}`;
 
 /**
  * Version `pv` of a picture was made in a turn others read and posted on a reply this person reads
@@ -143,11 +161,11 @@ const pictureVersionReader = (
   sql: SqlClient.SqlClient,
   personId: KinPersonId | Statement.Fragment,
 ) =>
-  sql`(pv.audience = 'shared' AND EXISTS (SELECT 1 FROM kin_picture_images pi
+  sql`COALESCE(pv.audience = 'shared' AND EXISTS (SELECT 1 FROM kin_picture_images pi
     JOIN kin_message_attachments pa ON pa.org_id = pi.org_id AND pa.attachment_id = pi.attachment_id
     JOIN kin_messages ON kin_messages.org_id = pa.org_id AND kin_messages.message_id = pa.message_id
     WHERE pi.org_id = pv.org_id AND pi.record_id = pv.record_id AND pi.version = pv.version
-      AND kin_messages.status <> 'deleted' AND ${personReads(sql, personId)}))`;
+      AND kin_messages.status <> 'deleted' AND ${personReads(sql, typeof personId === "string" ? stableBinding(sql, personId) : personId)}), 0)`;
 
 /**
  * Version `pv` of picture doc `r`, for someone below the owner level: unlabelled, and its reply
@@ -163,7 +181,7 @@ export const pictureVersionSeen = (
 
 /** `r` is a picture whose latest version this person reads; a later owner-only one takes it back. */
 const pictureReader = (sql: SqlClient.SqlClient, personId: KinPersonId | Statement.Fragment) =>
-  sql`(r.origin_key LIKE ${`${PICTURE_DOC_ORIGIN}%`} AND EXISTS (SELECT 1 FROM kin_doc_versions pv
+  sql`(${pictureOrigin(sql)} AND EXISTS (SELECT 1 FROM kin_doc_versions pv
     WHERE pv.org_id = r.org_id AND pv.record_id = r.record_id
       AND pv.version = (SELECT MAX(lv.version) FROM kin_doc_versions lv
         WHERE lv.org_id = r.org_id AND lv.record_id = r.record_id)
@@ -176,7 +194,7 @@ export const pictureFileReader = (
 ) => sql`(${pictureReader(sql, personId)} AND ${pictureVersionSeen(sql, personId)})`;
 
 const isPicture = (sql: SqlClient.SqlClient) =>
-  sql`(r.register_id = 'docs' AND r.origin_key LIKE ${`${PICTURE_DOC_ORIGIN}%`})`;
+  sql`(r.register_id = 'docs' AND ${pictureOrigin(sql)})`;
 
 /** `r` is a meeting this person is one of the people at (`fields.attendees`). */
 const attends = (sql: SqlClient.SqlClient, personId: KinPersonId | Statement.Fragment) =>
@@ -196,7 +214,7 @@ const teamListRow = (sql: SqlClient.SqlClient, personId: KinPersonId | Statement
 const teamRegister = (sql: SqlClient.SqlClient) =>
   sql`(g.built_in = 0 AND json_type(g.definition_json, '$.team') = 'true'
     AND g.register_id NOT IN ${sql.in(TEAM_LIST_RESERVED)}
-    AND lower(trim(g.name)) <> 'bank transactions'
+    AND g.bank_register = 0
     AND json_type(g.definition_json, '$.sensitive') = 'false'
     AND json_type(g.definition_json, '$.teamSince') = 'integer'
     AND json_extract(g.definition_json, '$.teamSince') >= 0)`;
@@ -208,6 +226,46 @@ const teamSectionOff = (sql: SqlClient.SqlClient) =>
     AND EXISTS (SELECT 1 FROM kin_company_shell sh, json_each(sh.shell_json) section
       WHERE sh.org_id = g.org_id AND json_extract(section.value, '$.id') = 'money'
         AND json_type(section.value, '$.on') = 'false'))`;
+
+export const linkRecordGrants = (
+  sql: SqlClient.SqlClient,
+  orgId: KinOrgId,
+  personId: KinPersonId,
+) =>
+  sql`SELECT 'list' AS kind, json_array(g.register_id,
+      json_extract(g.definition_json, '$.teamSince'),
+      CASE WHEN g.register_id NOT IN ('dates', 'subscriptions')
+        AND json_type(g.definition_json, '$.payments') IS 'true' THEN 1 ELSE 0 END) AS grant_id
+    FROM kin_registers g WHERE g.org_id = ${orgId} AND ${teamRegister(sql)}
+    UNION ALL
+    SELECT 'listDefaultLabel', g.register_id FROM kin_registers g
+      WHERE g.org_id = ${orgId} AND g.built_in = 0
+        AND json_extract(g.definition_json, '$.sensitive') = 1
+    UNION ALL
+    SELECT 'listPrivateNumber', r.register_id FROM kin_registers r
+      WHERE r.org_id = ${orgId} AND ${privateListField(sql, "number")}
+    UNION ALL
+    SELECT 'ledProject', json_array(r.record_id, r.party_id) FROM kin_records r
+      WHERE r.org_id = ${orgId} AND r.register_id = 'projects'
+        AND r.owner_kind = 'person' AND r.owner_id = ${personId}
+    UNION ALL
+    SELECT 'projectMember', r.record_id FROM kin_records r
+      WHERE r.org_id = ${orgId} AND r.register_id = 'projects'
+        AND EXISTS (SELECT 1 FROM json_each(r.fields_json, '$.members') m
+          WHERE m.value = 'person:' || ${personId})
+    UNION ALL
+    SELECT DISTINCT 'projectTaskHolder', r.project_id FROM kin_records r
+      WHERE r.org_id = ${orgId} AND r.register_id = 'work' AND r.project_id IS NOT NULL
+        AND r.owner_kind = 'person' AND r.owner_id = ${personId}
+    UNION ALL
+    SELECT 'task', r.record_id FROM kin_records r
+      WHERE r.org_id = ${orgId} AND r.register_id = 'work'
+        AND ((r.owner_kind = 'person' AND r.owner_id = ${personId})
+          OR ${attends(sql, personId)} OR ${alsoOnIt(sql, personId)})
+    UNION ALL
+    SELECT 'docDraft', r.record_id FROM kin_records r
+      WHERE r.org_id = ${orgId} AND r.register_id = 'docs'
+        AND json_extract(r.fields_json, '$.draftFor') = ${personId}`;
 
 export const teamLists = Effect.fn("KinTeamView.lists")(function* (orgId: KinOrgId) {
   const sql = yield* SqlClient.SqlClient;
@@ -252,16 +310,17 @@ export const ownMoneyDraft = (
     AND json_extract(r.fields_json, '$.draftFor') = ${personId} AND NOT ${inheritedSensitive(sql)}
     AND NOT EXISTS (SELECT 1 FROM kin_doc_versions ov
       WHERE ov.org_id = r.org_id AND ov.record_id = r.record_id
-        AND NOT ((ov.actor_kind = 'person' AND ov.actor_id = ${personId})
-          OR (ov.actor_kind = 'agent' AND ov.audience = 'shared'))), 0)`;
+        AND NOT COALESCE((ov.actor_kind = 'person' AND ov.actor_id = ${personId})
+          OR (ov.actor_kind = 'agent' AND ov.audience = 'shared'), 0)), 0)`;
 
 /**
  * What a non-owner-level person sees: a picture by `pictureReader` alone; else a task they hold, are
  * on, attend or marked private; what they made, gave or share; their projects' entries and docs;
  * their drafts; company docs with Docs on; with Clients on, the deals of clients they see.
+ * Never NULL: callers negate it to find what a person can't see, and `NOT NULL` would skip the row.
  */
 const legacyPersonSees = (sql: SqlClient.SqlClient, personId: KinPersonId | Statement.Fragment) =>
-  sql`(CASE WHEN ${isPicture(sql)} THEN ${pictureReader(sql, personId)}
+  sql`COALESCE((CASE WHEN ${isPicture(sql)} THEN ${pictureReader(sql, personId)}
   WHEN r.register_id = 'goals' AND ${targetless(sql)}
     THEN json_type(r.fields_json, '$.spec') IS NULL AND ${teamListRow(sql, personId)}
   ELSE ((r.register_id = 'work' AND NOT ${inheritedSensitive(sql)}
@@ -271,8 +330,7 @@ const legacyPersonSees = (sql: SqlClient.SqlClient, personId: KinPersonId | Stat
         OR r.assigned_by_person_id = ${personId}))))
   OR (r.register_id IN ('work', 'milestones') AND NOT ${sensitiveNow(sql)}
     AND (r.team_shared = 1 OR ${onProject(sql, personId)}))
-  OR (${ownLabelOff(sql)} AND r.register_id <> 'bank_transactions'
-    AND ${inLedProject(sql, personId)})
+  OR (${ownLabelOff(sql)} AND NOT ${bankRow(sql)} AND ${inLedProject(sql, personId)})
   OR (NOT ${sensitiveNow(sql)} AND (
     (r.register_id = 'projects' AND ${onProject(sql, personId, sql`r.record_id`)})
     OR (r.register_id IN ('clients', 'contacts') AND ${placeOn(sql, personId, "sees_clients")})
@@ -281,10 +339,13 @@ const legacyPersonSees = (sql: SqlClient.SqlClient, personId: KinPersonId | Stat
     OR (r.register_id = 'docs' AND (r.team_shared = 1
       OR json_extract(r.fields_json, '$.home') = 'company')
       AND ${placeOn(sql, personId, "sees_docs")})))
+  OR (r.register_id = 'docs' AND r.sensitive = 1 AND r.marked_by_person_id = ${personId}
+    AND json_extract(r.fields_json, '$.draftFor') = ${personId} AND NOT ${inheritedSensitive(sql)})
   OR ${ownMoneyDraft(sql, personId)}
   OR (r.register_id = 'deals' AND NOT ${keySensitive(sql)}
     AND ${placeOn(sql, personId, "sees_clients")})
-  OR (r.register_id NOT IN ${sql.in(NOT_LISTS)} AND ${teamListRow(sql, personId)})) END)`;
+  OR (r.register_id NOT IN ${sql.in(NOT_LISTS)} AND NOT ${bankRow(sql)}
+    AND ${teamListRow(sql, personId)})) END), 0)`;
 
 /** A team list adds its unlabelled entries from its opening on; it takes nothing the older rule gives. */
 export const personSees = (sql: SqlClient.SqlClient, personId: KinPersonId | Statement.Fragment) =>
@@ -328,6 +389,15 @@ const moneyKind = (sql: SqlClient.SqlClient) =>
 const clientMoneySeen = (sql: SqlClient.SqlClient, personId: KinPersonId | Statement.Fragment) =>
   sql`(NOT ${moneyKind(sql)} OR ${placeOn(sql, personId, "sees_money")})`;
 
+export const clientCreditSeenBy = (sql: SqlClient.SqlClient, viewer: KinViewer) =>
+  viewer.keyed === true
+    ? sql`0 = 1`
+    : viewer._tag === "ownerLevel"
+      ? sql`1 = 1`
+      : viewer.people.length === 0
+        ? sql`0 = 1`
+        : sql.and(viewer.people.map((person) => clientMoneySeen(sql, person)));
+
 /**
  * What a client's Docs list shows this person of `r`'s money: `clientMoneySeen`, and their own
  * priced draft of either kind wherever they read it (`ownMoneyDraft`), as an owner's list shows it.
@@ -342,18 +412,26 @@ export const clientDocMoneySeen = (
  * `personSees` shows them, less anything labelled itself or through its client or project, tasks
  * included, and less money without the Money switch. Tasks keeps `personSees`.
  */
-export const crmSees = (sql: SqlClient.SqlClient, personId: KinPersonId) =>
+export const crmSees = (
+  sql: SqlClient.SqlClient,
+  personId: KinPersonId,
+  includeSharedLists = false,
+) =>
   sql`(${personSees(sql, personId)} AND NOT ${keySensitive(sql)}
-    AND ${clientMoneySeen(sql, personId)})`;
+    AND (${clientMoneySeen(sql, personId)}${includeSharedLists ? sql` OR ${onTeamList(sql)}` : sql``}))`;
 
 /** `crmSees` for every one of a viewer's people; the owner level reads everything. */
-export const crmSeenBy = (sql: SqlClient.SqlClient, viewer: KinViewer) =>
+export const crmSeenBy = (
+  sql: SqlClient.SqlClient,
+  viewer: KinViewer,
+  { includeSharedLists = false } = {},
+) =>
   sql`(${
     viewer._tag === "ownerLevel"
       ? sql`1 = 1`
       : viewer.people.length === 0
         ? sql`0 = 1`
-        : sql.and(viewer.people.map((person) => crmSees(sql, person)))
+        : sql.and(viewer.people.map((person) => crmSees(sql, person, includeSharedLists)))
   } AND ${keyedAs(sql, viewer)})`;
 
 /** `crmSees` over another alias of `kin_records`, such as the directory's `c`. */
@@ -385,7 +463,7 @@ export const teamClients = Effect.fn("KinTeamView.clients")(function* (
   if (recordIds.length === 0) return new Set<string>();
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<{ recordId: string }>`SELECT r.record_id AS "recordId" FROM kin_records r
-    WHERE r.org_id = ${orgId} AND r.record_id IN ${sql.in([...new Set(recordIds)])}
+    WHERE r.org_id = ${stableBinding(sql, orgId)} AND r.record_id IN ${sql.in([...new Set(recordIds)])}
       AND r.register_id = 'clients' AND ${placeOn(sql, personId, "sees_clients")}
       AND ${crmSees(sql, personId)}
     ORDER BY r.record_id`;
@@ -406,7 +484,7 @@ export const taskClients = Effect.fn("KinTeamView.taskClients")(function* (
   const asked = [...new Set(refs)];
   const rows = yield* sql<{ recordId: string; key: string }>`SELECT r.record_id AS "recordId",
       r.key FROM kin_records r
-    WHERE r.org_id = ${orgId} AND r.register_id = 'clients'
+    WHERE r.org_id = ${stableBinding(sql, orgId)} AND r.register_id = 'clients'
       AND (r.record_id IN ${sql.in(asked)} OR r.key IN ${sql.in(asked)})
       AND ${personSees(sql, personId)}
     ORDER BY r.record_id`;
@@ -492,6 +570,15 @@ export type KinViewer =
   | { readonly _tag: "people"; readonly people: ReadonlyArray<KinPersonId>; readonly keyed?: true };
 /** The unscoped read: the owner, a co-owner, or Kin's own work for them. */
 export const KIN_OWNER_LEVEL: KinViewer = { _tag: "ownerLevel" };
+
+/** A project's price and terms are for its lead and the owner level. */
+export const seesProjectTerms = (
+  viewer: KinViewer,
+  project: Pick<RecordRow, "ownerKind" | "ownerId">,
+) =>
+  viewer._tag === "ownerLevel" ||
+  viewer.people.every((person) => project.ownerKind === "person" && project.ownerId === person);
+
 export const viewerOfPeople = (people: ReadonlyArray<KinPersonId>): KinViewer => ({
   _tag: "people",
   people,
@@ -830,13 +917,17 @@ const roomWork = Effect.fn("KinTeamView.roomWork")(function* (
 const teamWrites = (sql: SqlClient.SqlClient, personId: KinPersonId) =>
   sql`(${personSees(sql, personId)} AND ((r.owner_kind = 'person' AND r.owner_id = ${personId})
     OR (r.assigned_by_person_id = ${personId} AND r.register_id <> 'docs')
-    OR r.marked_by_person_id = ${personId}
+    OR (r.marked_by_person_id = ${personId} AND r.register_id <> 'docs')
     OR ${leadWrites(sql, personId)}))`;
 
 const leadWrites = (sql: SqlClient.SqlClient, personId: KinPersonId) =>
   sql`(${ownLabelOff(sql)} AND r.register_id IN ${sql.in(LEAD_LISTS)}
     AND (r.register_id NOT IN ${sql.in(DRAFT_LISTS)} OR r.state = 'open')
     AND ${inLedProject(sql, personId)})`;
+
+export const projectOpensFor = (sql: SqlClient.SqlClient, personId: KinPersonId) =>
+  sql`(r.register_id = 'projects' AND r.sensitive = 0
+    AND ${projectPerson(sql, personId, sql`r.record_id`)})`;
 
 /** Whether this person leads, is a member of, or holds a task in this unlabelled project. */
 export const inProject = Effect.fn("KinTeamView.inProject")(function* (
@@ -846,8 +937,7 @@ export const inProject = Effect.fn("KinTeamView.inProject")(function* (
 ) {
   const sql = yield* SqlClient.SqlClient;
   const [row] = yield* sql`SELECT 1 FROM kin_records r WHERE r.org_id = ${orgId}
-    AND r.record_id = ${projectId} AND r.register_id = 'projects' AND r.sensitive = 0
-    AND ${projectPerson(sql, personId, sql`r.record_id`)}`;
+    AND r.record_id = ${projectId} AND ${projectOpensFor(sql, personId)}`;
   return row !== undefined;
 });
 
@@ -860,7 +950,7 @@ export const teamVisible = Effect.fn("KinTeamView.visible")(function* (
   if (recordIds.length === 0) return new Set<string>();
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<{ recordId: string }>`SELECT r.record_id AS "recordId" FROM kin_records r
-    WHERE r.org_id = ${orgId} AND r.record_id IN ${sql.in([...new Set(recordIds)])}
+    WHERE r.org_id = ${stableBinding(sql, orgId)} AND r.record_id IN ${sql.in([...new Set(recordIds)])}
       AND ${personSees(sql, personId)}
     ORDER BY r.record_id`;
   return new Set(rows.map((row) => row.recordId));
@@ -889,12 +979,12 @@ export const linkedFromOf = Effect.fn("KinTeamView.linkedFrom")(function* (
         AS "number", COUNT(*) OVER () AS total
     FROM kin_record_links l
     JOIN kin_records r ON r.org_id = l.org_id AND r.record_id = l.record_id
-    WHERE l.org_id = ${orgId} AND l.kind = 'record' AND l.target = ${recordId}
+    WHERE l.org_id = ${stableBinding(sql, orgId)} AND l.kind = 'record' AND l.target = ${stableBinding(sql, recordId)}
       AND NOT EXISTS (SELECT 1 FROM kin_record_links b WHERE b.org_id = l.org_id
         AND b.record_id = l.target AND b.kind = 'record' AND b.target = l.record_id)
       AND ${seenBy(sql, viewer)}
     ORDER BY l.created_at DESC, r.key
-    LIMIT ${KIN_RECORD_LINKED_FROM_CAP}`;
+    LIMIT ${stableBinding(sql, KIN_RECORD_LINKED_FROM_CAP)}`;
   const more = (rows[0]?.total ?? 0) - rows.length;
   return {
     ...(rows.length === 0
@@ -925,7 +1015,7 @@ const REPEAT_REFUSED = new KinChatError({
 });
 const noLongerTeam = new KinChatError({
   reason: "not_allowed",
-  message: "Only the owner or a co-owner can do that in Work.",
+  message: REFUSAL_WORDS.ownerOnlyWork,
 });
 
 /** What a teammate's write may never touch: labels, sharing, money, list detail, clients, projects. */
@@ -1023,7 +1113,7 @@ const teamFactsOf = Effect.fn("KinTeamView.facts")(function* (
             AND json_extract(r.fields_json, '$.draftFor') = ${personId}, 0) AS draft,
           ${leadWrites(sql, personId)} AS leads,
           COALESCE(r.marked_by_person_id = ${personId}, 0) AS marked, r.register_id AS "registerId"
-        FROM kin_records r WHERE r.org_id = ${orgId}
+        FROM kin_records r WHERE r.org_id = ${stableBinding(sql, orgId)}
           AND r.record_id IN ${sql.in([...new Set(recordIds)])} AND ${personSees(sql, personId)}
         ORDER BY r.record_id`;
   const byId = new Map(seen.map((row) => [row.recordId, row]));
@@ -1411,7 +1501,7 @@ export const teamPairs = Effect.fn("KinTeamView.pairs")(function* (
   return yield* sql<{ personId: string; recordId: string }>`
     SELECT p.person_id AS "personId", r.record_id AS "recordId"
     FROM kin_people p JOIN kin_records r ON r.org_id = p.org_id
-    WHERE p.org_id = ${orgId} AND r.record_id IN ${sql.in([...new Set(recordIds)])}
+    WHERE p.org_id = ${stableBinding(sql, orgId)} AND r.record_id IN ${sql.in([...new Set(recordIds)])}
       AND ${teammateSees(sql)}
     ORDER BY p.person_id, r.record_id`;
 });
@@ -1510,7 +1600,7 @@ export const teamKeyLists = Effect.fn("KinTeamView.keyLists")(function* (
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<{ key: string; registerId: string }>`SELECT r.key,
       r.register_id AS "registerId" FROM kin_records r
-    WHERE r.org_id = ${orgId} AND ${personSees(sql, personId)} ORDER BY r.key`;
+    WHERE r.org_id = ${stableBinding(sql, orgId)} AND ${personSees(sql, personId)} ORDER BY r.key`;
   return new Map(rows.map((row) => [row.key, row.registerId]));
 });
 
@@ -1575,7 +1665,60 @@ const TEAM_FIELDS = new Set([
   "handedBack",
   "repeat",
 ]);
-export const teamSeesField = (field: string) => TEAM_FIELDS.has(field);
+export const teamSeesField = (field: string, includesNotes = true) =>
+  TEAM_FIELDS.has(field) && (includesNotes || field !== "notes");
+/** `r` is a project every one of `viewer`'s people leads (`seesProjectTerms`). */
+export const leadsProject = (sql: SqlClient.SqlClient, viewer: KinViewer, alias = "r") =>
+  viewer._tag === "ownerLevel"
+    ? sql`1 = 1`
+    : sql.and(
+        viewer.people.map(
+          (person) =>
+            sql`(${sql(alias)}.owner_kind = 'person' AND ${sql(alias)}.owner_id = ${person})`,
+        ),
+      );
+/** The project of this entry is led by each reader. */
+export const leadsEntryProject = (sql: SqlClient.SqlClient, viewer: KinViewer) =>
+  sql`EXISTS (SELECT 1 FROM kin_records p WHERE p.org_id = r.org_id
+    AND p.record_id = r.project_id AND p.register_id = 'projects' AND ${leadsProject(sql, viewer, "p")})`;
+
+export const clientsPlaceSeenBy = (sql: SqlClient.SqlClient, viewer: KinViewer) =>
+  viewer._tag === "ownerLevel"
+    ? sql`1 = 1`
+    : sql.and(viewer.people.map((person) => placeOn(sql, person, "sees_clients")));
+
+/** `r`'s notes as its page shows them: a project's to its lead, a client's with Clients on. */
+export const notesSeenBy = (sql: SqlClient.SqlClient, viewer: KinViewer) =>
+  viewer._tag === "ownerLevel"
+    ? sql`r.notes`
+    : sql`CASE
+        WHEN r.register_id = 'projects' AND NOT ${leadsProject(sql, viewer)} THEN ''
+        WHEN r.register_id = 'clients' AND NOT ${clientsPlaceSeenBy(sql, viewer)} THEN ''
+        ELSE r.notes
+      END`;
+
+/**
+ * A field of `c` (`f`) a teammate reads: a list's private one stays out without Money
+ * (`listEntryFor`), and a project's notes unless they lead it (`projectDetail`).
+ */
+const teamField = (sql: SqlClient.SqlClient, viewer: KinViewer) =>
+  sql`(f.value ->> '$.field' IN ${sql.in([...TEAM_FIELDS])} AND (${listMoneySeenBy(sql, viewer)} = 1
+    OR NOT ${privateListField(sql, sql`f.value ->> '$.field'`)})
+    AND (r.register_id <> 'projects' OR f.value ->> '$.field' <> 'notes'
+      OR ${leadsProject(sql, viewer)}))`;
+export const teamSeesChange = (sql: SqlClient.SqlClient, viewer: KinViewer) =>
+  sql`(c.kind = 'created' OR (c.kind = 'updated' AND EXISTS (
+    SELECT 1 FROM json_each(c.fields_json) f WHERE ${teamField(sql, viewer)})))`;
+/** Those fields' names, comma-separated: each is one of `TEAM_FIELDS`. */
+export const teamChangeFields = (sql: SqlClient.SqlClient, viewer: KinViewer) =>
+  sql`(SELECT group_concat(f.value ->> '$.field', ',') FROM json_each(c.fields_json) f
+    WHERE ${teamField(sql, viewer)})`;
+/** A project's change a teammate sees, its notes left out; no list's private field applies. */
+export const teamSeesProjectChange = (sql: SqlClient.SqlClient) =>
+  sql`(c.kind = 'created' OR (c.kind = 'updated' AND EXISTS (
+    SELECT 1 FROM json_each(c.fields_json) f WHERE f.value ->> '$.field' IN ${sql.in([...TEAM_FIELDS].filter((field) => teamSeesField(field, false)))}
+  )))`;
+
 /** Numbered among themselves, newest highest: the org's numbers would show what they can't see. */
 export const teamChanges = (changes: ReadonlyArray<KinRecordChange>) => {
   const shown = changes.flatMap((change): ReadonlyArray<KinRecordChange> => {
@@ -1757,7 +1900,6 @@ export const withoutOwnFigures = (text: string, own: string) => {
     mine.has(digitsOf(run)) && !/[A-Z]-$/.test(text.slice(0, at)) ? "" : run,
   );
 };
-const fold = (text: string) => text.toLowerCase().replace(/\s+/g, " ");
 
 /**
  * Why `text` can't go to this person, or undefined: no amount, money document number, client's
@@ -1815,7 +1957,7 @@ export const unreadableBy = Effect.fn("KinTeamView.unreadableBy")(function* (
       ORDER BY r.key LIMIT 1`;
     if (rows[0] !== undefined) return `${rows[0].key} is something they can't see`;
   }
-  const folded = fold(text);
+  const folded = spacedName(text);
   // Labelled entries they can't see, and every client's terms, by their words.
   // A doc Kin wrote from their own approved send-up is one they asked for and were told of.
   const hidden = yield* sql<{ words: string | null }>`SELECT r.title AS words FROM kin_records r
@@ -1828,7 +1970,7 @@ export const unreadableBy = Effect.fn("KinTeamView.unreadableBy")(function* (
       WHERE r.org_id = ${orgId} AND r.register_id = 'clients'
         AND length(json_extract(r.fields_json, '$.terms')) >= 10 AND ${known}
     LIMIT 2000`;
-  const named = hidden.find((row) => row.words !== null && folded.includes(fold(row.words)));
+  const named = hidden.find((row) => row.words !== null && folded.includes(spacedName(row.words)));
   if (named !== undefined) return "it repeats a private entry or a client's terms they can't see";
   const termsFigures = yield* sql<{ terms: string }>`SELECT json_extract(r.fields_json, '$.terms')
       AS terms FROM kin_records r

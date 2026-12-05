@@ -1,5 +1,5 @@
-import { KIN_DEVICE_COPY } from "@t3tools/client-runtime/kin/kinDevice";
 import { KIN_HOST_OFFLINE, KIN_RETRY } from "@t3tools/client-runtime/kin/kinAnswers";
+import { m } from "../../../i18n/messages";
 import { KIN_ONLY } from "../../../lib/kinOnly";
 import {
   KIN_ONLY_NO_HOST,
@@ -11,7 +11,7 @@ import {
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigation } from "@react-navigation/native";
 import type { EnvironmentId } from "@t3tools/contracts";
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Pressable, View } from "react-native";
 
 import { AppActivityIndicator } from "../../../components/ui/AppActivityIndicator";
@@ -32,9 +32,14 @@ import { Atom } from "effect/reactivity";
 import { connectionAtomRuntime } from "../../../connection/runtime";
 
 const noAccessAtom = Atom.make<KinPersonAccess | null>(null);
+import { kinNowMs } from "@t3tools/client-runtime/kin/kinNow";
 import {
   formatKinTime,
+  KIN_DEAD_END,
+  KIN_SLOW_LOAD_COPY,
+  KIN_SLOW_LOAD_MS,
   kinInboxNotice,
+  kinLoadPhase,
   type KinInboxScreenState,
   type KinReconnectStatus,
   type KinStaleNotice,
@@ -47,6 +52,16 @@ import { useKinReconnect } from "../state/useKinReconnect";
 import { kinAccessEndedCopy } from "@t3tools/client-runtime/kin/kinJoin";
 
 const ACCESS_ENDED = kinAccessEndedCopy("phone");
+
+/** A Kin chat or the chat list that can't open, in the words web uses too (`KIN_DEAD_END`). */
+export function kinDeadEnd(tag: keyof typeof KIN_DEAD_END) {
+  const copy = KIN_DEAD_END[tag];
+  return {
+    title: m(copy.title),
+    detail: m(copy.detail),
+    ...(copy.action === undefined ? {} : { actionLabel: m(copy.action) }),
+  };
+}
 
 export type KinReadyState = Extract<KinInboxScreenState, { readonly _tag: "ready" }>;
 
@@ -88,16 +103,7 @@ export function KinScreenState(props: {
   switch (state._tag) {
     case "loading":
       if (props.loading !== undefined) return props.loading;
-      return (
-        <View
-          className="items-center py-12"
-          accessible
-          accessibilityRole="progressbar"
-          accessibilityLabel="Loading Kin"
-        >
-          <AppActivityIndicator />
-        </View>
-      );
+      return <KinLoading label="Loading Avalon Flow" onRetry={props.onRetry} />;
     case "offline":
       return <KinInboxOfflineState />;
     case "noHost":
@@ -117,9 +123,7 @@ export function KinScreenState(props: {
                 onAction: () => navigation.navigate("SettingsEnvironmentNew"),
               }
             : {
-                title: "No server with Kin yet",
-                detail: "Connect this phone to a T3 Code server that has Kin turned on.",
-                actionLabel: "Open environments",
+                ...kinDeadEnd("noHost"),
                 onAction: () => navigation.navigate("SettingsEnvironments"),
               })}
         />
@@ -136,12 +140,7 @@ export function KinScreenState(props: {
       ) : (
         <EmptyState
           variant="plain"
-          {...(KIN_ONLY
-            ? KIN_ONLY_UNAUTHORIZED
-            : {
-                title: KIN_DEVICE_COPY.cantReadChats("phone"),
-                detail: KIN_DEVICE_COPY.pairAgain,
-              })}
+          {...(KIN_ONLY ? KIN_ONLY_UNAUTHORIZED : kinDeadEnd("unauthorized"))}
         />
       );
     case "noIdentity":
@@ -152,11 +151,7 @@ export function KinScreenState(props: {
           detail="Ask your team to add you, then come back."
         />
       ) : (
-        <EmptyState
-          variant="plain"
-          title="You're not in Kin on this server yet"
-          detail="Ask whoever runs it to add you, then come back."
-        />
+        <EmptyState variant="plain" {...kinDeadEnd("noIdentity")} />
       );
     case "error":
       return (
@@ -175,6 +170,56 @@ export function KinScreenState(props: {
         </>
       );
   }
+}
+
+/**
+ * Kin's spinner. A load still going after about ten seconds stops spinning, says it's taking long,
+ * and offers to try again, which starts the wait over.
+ */
+export function KinLoading(props: { readonly label: string; readonly onRetry: () => void }) {
+  const [startedAt, setStartedAt] = useState(kinNowMs);
+  const [phase, setPhase] = useState<"loading" | "slow">("loading");
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- one timer from mount (or Retry) to the slow line, cleared on unmount
+  useEffect(() => {
+    const timer = setTimeout(
+      () => setPhase(kinLoadPhase(startedAt, kinNowMs())),
+      Math.max(0, startedAt + KIN_SLOW_LOAD_MS - kinNowMs()),
+    );
+    return () => clearTimeout(timer);
+  }, [startedAt]);
+  if (phase === "loading") {
+    return (
+      <View
+        className="items-center py-12"
+        accessible
+        accessibilityRole="progressbar"
+        accessibilityLabel={props.label}
+      >
+        <AppActivityIndicator />
+      </View>
+    );
+  }
+  return (
+    <View className="items-center gap-3 py-12">
+      <AppText
+        textRole="body"
+        accessibilityLiveRegion="polite"
+        className="text-center text-foreground-muted"
+      >
+        {KIN_SLOW_LOAD_COPY.line}
+      </AppText>
+      <Button
+        tone="secondary"
+        size="compact"
+        label={KIN_SLOW_LOAD_COPY.retry}
+        onPress={() => {
+          setPhase("loading");
+          setStartedAt(kinNowMs());
+          props.onRetry();
+        }}
+      />
+    </View>
+  );
 }
 
 function KinInboxOfflineState() {
@@ -198,11 +243,11 @@ export function KinOfflineState(props: {
   return (
     <EmptyState
       variant="plain"
-      title={status === "failed" ? "Couldn't reconnect to Kin" : KIN_HOST_OFFLINE}
+      title={status === "failed" ? "Couldn't reconnect to Avalon Flow" : KIN_HOST_OFFLINE}
       detail={
         teammate
           ? `${props.resource} when you're back online.`
-          : `${props.resource} when the Kin environment reconnects.`
+          : `${props.resource} when Avalon Flow reconnects.`
       }
       {...(reconnect === null
         ? {}

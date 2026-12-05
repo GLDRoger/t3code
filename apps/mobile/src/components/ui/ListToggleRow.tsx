@@ -28,13 +28,14 @@ export function ListToggleRow(
       label={props.label}
       description={props.description}
       disabled={props.disabled}
+      labelWholeWords={props.labelWholeWords}
       accessory={
         props.value === null ? (
           <Pressable
             accessibilityLabel={
               picked
-                ? gt("Set {label} off for selected environments", { label: props.label })
-                : gt("Set {label} on for selected environments", { label: props.label })
+                ? gt`Set ${{ label: props.label }} off for selected environments`
+                : gt`Set ${{ label: props.label }} on for selected environments`
             }
             accessibilityRole="button"
             accessibilityHint={props.description}

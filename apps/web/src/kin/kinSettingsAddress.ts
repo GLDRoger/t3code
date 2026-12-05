@@ -1,6 +1,16 @@
+import type { KinHost } from "@t3tools/client-runtime/kin/kinHost";
+import type { KinSettingsPage } from "@t3tools/client-runtime/kin/kinNavigation";
 import { type RouterHistory, useLocation, useRouter } from "@tanstack/react-router";
 
 import { kinListAt, kinReturnHref } from "./kinListSwitch";
+import { kinSettingsPageHolding } from "./kinSettingsSearch";
+import { kinHostKeptTarget } from "./useKinHost";
+
+export function kinMovedSettingsSearch(host: KinHost, page: KinSettingsPage, at: string) {
+  if (kinHostKeptTarget(host) === null) return null;
+  const settings = kinSettingsPageHolding(page, at);
+  return at === "" ? { settings } : { settings, at };
+}
 
 declare module "@tanstack/react-router" {
   interface HistoryState {
@@ -24,7 +34,7 @@ export function kinSettingsSectionIn(searchStr: string): string | null {
 }
 
 /** The settings-search id of the setting Settings opens at, or "". */
-const kinSettingsAtIn = (searchStr: string): string =>
+export const kinSettingsAtIn = (searchStr: string): string =>
   new URLSearchParams(searchStr).get(AT_PARAM) ?? "";
 
 /** The words Memory opens filtered to, the connection Connections opens at, or "". */

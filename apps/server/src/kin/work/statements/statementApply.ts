@@ -1,7 +1,9 @@
+import { plural, capText } from "../../text.ts";
 import * as KinShell from "../../shell/KinShell.ts";
 import {
   KinChatError,
   KinChatId,
+  kinImpliedRate,
   type KinOrgId,
   type KinPersonId,
   type KinRecordState,
@@ -15,7 +17,9 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { mayActForAgentOwner } from "../../people/KinAccess.ts";
 import { KinRefreshObserver } from "../../chat/KinRefreshHub.ts";
+import { REFUSAL_WORDS } from "../../refusalWords.ts";
 import { KinRecords, type Writer } from "../KinRecords.ts";
 import type { RecordRow } from "../recordRows.ts";
 import { type FieldValue, fieldText, parseFields } from "../lists.ts";
@@ -36,6 +40,7 @@ import {
 import { changeSelection, decisionsOf, reviewCard, rowsOf } from "./statementCard.ts";
 import { SALARIES } from "./statementMatch.ts";
 import {
+  buildReview,
   cardState,
   encodeSelection,
   expenseCategories,
@@ -46,6 +51,7 @@ import {
   statementRow,
   storeReview,
   updateCard,
+  withCompanyWithheldTax,
 } from "./statementReview.ts";
 import type { Review } from "./statementCard.ts";
 import type { StatementRow } from "./statementTable.ts";
@@ -67,13 +73,13 @@ const invalid = (message: string) => new KinChatError({ reason: "invalid_state",
 const changed = new KinChatError({
   reason: "conflict",
   message:
-    "Something changed since this card was made, so nothing was applied. Ask Kin to read the statement again.",
+    "Something changed since this card was made, so nothing was applied. Ask Avalon Flow to read the statement again.",
 });
 /** What moved on one entry since its card was made, in the words Confirm refuses with. */
 const changedOn = (what: string) =>
   new KinChatError({
     reason: "conflict",
-    message: `Nothing was applied: ${what} since this card was made. Ask Kin to read the statement again.`,
+    message: `Nothing was applied: ${what} since this card was made. Ask Avalon Flow to read the statement again.`,
   });
 const Prior = Schema.Struct({
   bank: Schema.Struct({ state: Schema.String, category: Schema.NullOr(Schema.String) }),
@@ -147,12 +153,16 @@ const ownersReview = Effect.fn("KinStatements.ownersReview")(function* (
   const stored = yield* statementRow(input.orgId, input.statementId);
   if (stored === undefined)
     return yield* new KinChatError({ reason: "not_found", message: "No such statement." });
-  if ((yield* ownerOf(input.orgId, stored.agentId)) !== personId)
-    return yield* new KinChatError({ reason: "not_allowed", message: `Only the owner ${what}.` });
+  const agentOwner = yield* ownerOf(input.orgId, stored.agentId);
+  if (!(yield* mayActForAgentOwner(input.orgId, personId, agentOwner)))
+    return yield* new KinChatError({
+      reason: "not_allowed",
+      message: `Only this agent's owner can ${what}.`,
+    });
   const review = stored.reviewJson === null ? undefined : reviewOf(stored.reviewJson);
   if (stored.status !== "read" || review === undefined || stored.reviewHash !== input.hash)
     return yield* changed;
-  return { stored, review };
+  return { stored, review: yield* withCompanyWithheldTax(input.orgId, review) };
 });
 
 type Action =
@@ -210,7 +220,7 @@ const twinRows = Effect.fn("KinStatements.twinRows")(function* (
 const ownerOf = Effect.fn("KinStatements.applyOwner")(function* (orgId: KinOrgId, agentId: string) {
   const sql = yield* SqlClient.SqlClient;
   const [row] = yield* sql<{
-    personId: string;
+    personId: KinPersonId;
   }>`SELECT owner_person_id AS "personId" FROM kin_agents
     WHERE org_id = ${orgId} AND agent_id = ${agentId}`;
   return row?.personId;
@@ -227,7 +237,11 @@ export const applyStatement = Effect.fn("KinStatements.apply")(function* (
   const records = yield* KinRecords;
   return yield* sql.withTransaction(
     Effect.gen(function* () {
-      const { stored, review } = yield* ownersReview(input, input.personId, "confirms a statement");
+      const { stored, review } = yield* ownersReview(
+        input,
+        input.personId,
+        "confirm this statement",
+      );
       if (stored.appliedAt !== null)
         return yield* new KinChatError({
           reason: "widget_changed",
@@ -245,7 +259,7 @@ export const applyStatement = Effect.fn("KinStatements.apply")(function* (
           message:
             "The card changed since you looked at it, so nothing was applied. Check it and confirm again.",
         });
-      const { statement } = review;
+      const { statement, withheldTax } = review;
       if (statement.currencyChoice !== undefined)
         return yield* invalid(
           "Pick this statement's currency on its card first; nothing was applied.",
@@ -336,6 +350,19 @@ export const applyStatement = Effect.fn("KinStatements.apply")(function* (
         if (payment === undefined || payment.voidedAt !== null) return yield* changed;
         return paymentId;
       });
+      // Recheck before filing rows so existing debits still have first claim on the marks.
+      const currentRepayments = decisions.some(
+        ({ row, option }) =>
+          option !== undefined && review.matches.get(row)?.candidates[option]?.alreadyRepaid,
+      )
+        ? yield* buildReview(
+            input.orgId,
+            statement,
+            review.format,
+            review.source,
+            input.statementId,
+          )
+        : undefined;
 
       // Every row is saved, so what is left for later is there to see in Bank transactions.
       const bankRows = new Map<number, { readonly recordId: string; readonly key: string }>();
@@ -483,15 +510,18 @@ export const applyStatement = Effect.fn("KinStatements.apply")(function* (
           // A suggestion's line applies nothing: not its payment, not its bill, until it is kept.
           if (isSuggestion(targetRow)) return yield* invalid(stillSuggestion(targetRow.key));
           if (candidate.repays !== undefined) {
-            // Each must still be a kept Paid expense owed to a partner at the amount read, and the
-            // run must still add up to the line: otherwise it would be paid back wrong or twice.
-            const owed: Array<RecordRow> = [];
+            const alreadyRepaid = candidate.alreadyRepaid === true;
+            const repayments: Array<RecordRow> = [];
             for (const one of candidate.repays) {
               const expense = yield* records.getById(input.orgId, one.recordId);
               if (expense === undefined) return yield* changed;
               if (isSuggestion(expense)) return yield* invalid(stillSuggestion(expense.key));
               const funding = fundingOf(parseFields(expense.fieldsJson));
-              if (expense.state !== "done" || funding.by !== "partner" || funding.state !== "owed")
+              if (
+                expense.state !== "done" ||
+                funding.by !== "partner" ||
+                funding.state !== (alreadyRepaid ? "repaid" : "owed")
+              )
                 return yield* changed;
               const day = dayIn(expense.dateAt ?? expense.createdAt, zone);
               if (day > row.date)
@@ -507,26 +537,41 @@ export const applyStatement = Effect.fn("KinStatements.apply")(function* (
                 return yield* changedOn(`the date of ${expense.key} changed`);
               if (one.rev === undefined || expense.rev !== one.rev)
                 return yield* changedOn(`${expense.key} was edited`);
-              owed.push(expense);
+              repayments.push(expense);
             }
             const signed = BigInt(row.direction === "debit" ? row.amountMinor : -row.amountMinor);
-            if (owed.reduce((sum, one) => sum + BigInt(one.amountMinor!), 0n) !== signed)
+            if (repayments.reduce((sum, one) => sum + BigInt(one.amountMinor!), 0n) !== signed)
               return yield* changed;
+            if (alreadyRepaid) {
+              const current = currentRepayments?.matches.get(index)?.candidates[0];
+              const filed =
+                review.known.get(index) ?? saved.get(origins[index]!) ?? twins.get(index);
+              if (
+                current?.alreadyRepaid !== true ||
+                currentRepayments?.known.get(index)?.recordId !== filed?.recordId ||
+                current.repays?.length !== repayments.length ||
+                !current.repays.every((one, at) => one.recordId === repayments[at]!.recordId)
+              )
+                return yield* changed;
+            }
             const prior = yield* settleBank(row, states.explained, "expense");
-            for (const expense of owed) {
+            for (const expense of repayments) {
               const fields = parseFields(expense.fieldsJson);
-              yield* records.update(input.orgId, writer, expense.key, {
-                fields: { reimbursement: "repaid", repaidOn: row.date },
-              });
+              const reimbursement = fieldText(fields, "reimbursement");
+              const repaidOn = fieldText(fields, "repaidOn");
+              if (!alreadyRepaid || repaidOn !== row.date)
+                yield* records.update(input.orgId, writer, expense.key, {
+                  fields: alreadyRepaid
+                    ? { repaidOn: row.date }
+                    : { reimbursement: "repaid", repaidOn: row.date },
+                });
               yield* entry(row, "expense_linked", expense.recordId, null, {
                 bank: prior,
-                repaid: {
-                  reimbursement: fieldText(fields, "reimbursement"),
-                  repaidOn: fieldText(fields, "repaidOn"),
-                },
+                repaid: { reimbursement, repaidOn },
               });
               yield* linkBoth(row, expense.recordId, expense.key);
-              tally.repaid += 1;
+              if (alreadyRepaid) tally.linked += 1;
+              else tally.repaid += 1;
             }
             continue;
           }
@@ -552,12 +597,17 @@ export const applyStatement = Effect.fn("KinStatements.apply")(function* (
               row.foreign?.currency === targetRow.currency
                 ? row.foreign
                 : undefined;
+            const bank = { minor: row.amountMinor, currency };
+            const amount =
+              foreign === undefined
+                ? bank
+                : { minor: foreign.amountMinor, currency: foreign.currency };
             const received = yield* live(
               records.pay(input.orgId, writer, targetRow.key, {
-                amount:
-                  foreign === undefined
-                    ? { minor: row.amountMinor, currency }
-                    : { minor: foreign.amountMinor, currency: foreign.currency },
+                amount,
+                ...(foreign === undefined
+                  ? {}
+                  : { received: bank, rate: kinImpliedRate(amount, bank) }),
                 paidOn: row.date,
                 note: note(row),
                 originKey: retryKey(index, "received"),
@@ -572,7 +622,10 @@ export const applyStatement = Effect.fn("KinStatements.apply")(function* (
                 records.pay(input.orgId, writer, targetRow.key, {
                   amount: { minor: candidate.tdsMinor, currency },
                   paidOn: row.date,
-                  note: `TDS deducted by the client on ${row.date}`,
+                  note:
+                    withheldTax === undefined
+                      ? `Tax withheld by the client on ${row.date}`
+                      : `${withheldTax} deducted by the client on ${row.date}`,
                   withheld: true,
                   originKey: retryKey(index, "tds"),
                 }),
@@ -619,8 +672,7 @@ export const applyStatement = Effect.fn("KinStatements.apply")(function* (
         const action = decision.action;
         if (action === undefined) return yield* changed;
         if (action.action === "expense") {
-          if (row.direction !== "debit")
-            return yield* invalid("Only money out can be recorded as an expense.");
+          if (row.direction !== "debit") return yield* invalid(REFUSAL_WORDS.expenseOnly);
           const vendor = action.vendor;
           const category =
             action.category !== undefined && categories.includes(action.category)
@@ -677,7 +729,7 @@ export const applyStatement = Effect.fn("KinStatements.apply")(function* (
         ...(tally.payments === 0
           ? []
           : [
-              `Recorded ${tally.payments} payment${tally.payments === 1 ? "" : "s"} on invoices${tally.tds === 0 ? "" : `, ${tally.tds} with TDS deducted`}.`,
+              `Recorded ${tally.payments} payment${tally.payments === 1 ? "" : "s"} on invoices${tally.tds === 0 ? "" : `, ${tally.tds} with ${withheldTax === undefined ? "tax withheld" : `${withheldTax} deducted`}`}.`,
             ]),
         ...(tally.recorded === 0
           ? []
@@ -794,10 +846,14 @@ export const undoStatement = Effect.fn("KinStatements.undo")(function* (input: {
       const stored = yield* statementRow(input.orgId, input.statementId);
       if (stored === undefined)
         return yield* new KinChatError({ reason: "not_found", message: "No such statement." });
-      if ((yield* ownerOf(input.orgId, stored.agentId)) !== input.personId)
+      const agentOwner = yield* ownerOf(input.orgId, stored.agentId);
+      if (
+        agentOwner === undefined ||
+        !(yield* mayActForAgentOwner(input.orgId, input.personId, agentOwner))
+      )
         return yield* new KinChatError({
           reason: "not_allowed",
-          message: "Only the owner undoes a statement.",
+          message: "Only this agent's owner can undo this statement.",
         });
       const writer: Writer = {
         actor: { _tag: "person", personId: input.personId },
@@ -977,12 +1033,16 @@ export const undoStatement = Effect.fn("KinStatements.undo")(function* (input: {
       const card =
         review === undefined
           ? yield* cardState(input.orgId, stored.reviewWidgetId)
-          : reviewCard(input.statementId, review, categories, selectionOf(stored, review), held);
+          : reviewCard(
+              input.statementId,
+              yield* withCompanyWithheldTax(input.orgId, review),
+              categories,
+              selectionOf(stored, review),
+              held,
+            );
       if (card === undefined) return yield* invalid("This statement can no longer be read.");
       const { result: _result, unexplained: _unexplained, ...rest } = card;
       const rows = new Set(back.map((one) => one.row)).size;
-      const plural = (count: number, one: string, many = `${one}s`) =>
-        `${count} ${count === 1 ? one : many}`;
       const what = [
         ...(tally.payments === 0 ? [] : [plural(tally.payments, "payment")]),
         ...(tally.expenses === 0 ? [] : [plural(tally.expenses, "expense")]),
@@ -1012,10 +1072,10 @@ export const undoStatement = Effect.fn("KinStatements.undo")(function* (input: {
               ]),
           ...[...receipted.values()].slice(0, 5),
           ...(rows === 0 ? [] : ["Confirm again to apply the rows taken back."]),
-        ].map((line) => line.slice(0, 300)),
+        ].map((line) => capText(line, 300)),
       } satisfies KinStatementReviewCard;
       if (stored.reviewWidgetId !== null)
-        yield* updateCard(input.orgId, stored.reviewWidgetId, next, false, [input.personId]);
+        yield* updateCard(input.orgId, stored.reviewWidgetId, next, false, [agentOwner]);
       return { card: next };
     }),
   );
@@ -1028,7 +1088,7 @@ export const selectRows = Effect.fn("KinStatements.select")(function* (
   const sql = yield* SqlClient.SqlClient;
   return yield* sql.withTransaction(
     Effect.gen(function* () {
-      const { stored, review } = yield* ownersReview(input, input.personId, "changes this card");
+      const { stored, review } = yield* ownersReview(input, input.personId, "change this card");
       if (stored.appliedAt !== null)
         return yield* new KinChatError({
           reason: "widget_changed",
@@ -1066,7 +1126,7 @@ export const selectRows = Effect.fn("KinStatements.select")(function* (
 export const statementRows = Effect.fn("KinStatements.rows")(function* (
   input: KinStatementRowsInput & { readonly personId: KinPersonId },
 ) {
-  const { review } = yield* ownersReview(input, input.personId, "reads this card");
+  const { review } = yield* ownersReview(input, input.personId, "read this card");
   return rowsOf(
     review,
     input.section,

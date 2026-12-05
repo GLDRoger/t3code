@@ -1,5 +1,7 @@
+import type { HookInput, HookJSONOutput } from "@anthropic-ai/claude-agent-sdk";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
+import { assert, expect, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   KinAgentId,
   KinOrgId,
@@ -14,28 +16,52 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../../../../config.ts";
 import * as ClaudeAdapterV2 from "../../../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { hookAllows, kinSecretVariables } from "../../../claudeConfinement.testkit.ts";
 import * as DreamIsolation from "../../../dreaming/DreamIsolation.ts";
-import { builtinTools, claude, OWNER_SEAT_OFF } from "./claude.ts";
-import { kinInstructions, REVIEW_SEAT_INSTRUCTIONS } from "../session.ts";
+import contextBudget from "../../../mcp/agentContextBudget.json" with { type: "json" };
+import {
+  builtinTools,
+  claude,
+  OWNER_SEAT_NATIVE_TOOLS,
+  OWNER_SEAT_NO_SUBAGENTS,
+  OWNER_SEAT_OFF,
+} from "./claude.ts";
+import { captureLeadingBlock, captureClaudeOptions } from "./claude.testkit.ts";
+import { BILLS_SEAT_INSTRUCTIONS, kinInstructions, REVIEW_SEAT_INSTRUCTIONS } from "../session.ts";
+import { KinSessionContext } from "../sessionContext.ts";
 import { ownerOnlyWakeup, wakeupRun } from "../../Audience.testkit.ts";
 import {
   delegatedFromLead,
   fullSessionRefusal,
   leadNameOf,
   webSearchRefusal,
+  visibleOnKinEndpoint,
 } from "../../AgentSession.ts";
 import { SESSION_REFUSAL } from "../../Audience.ts";
 import { BILLS_REFUSAL } from "../../billsOnly.ts";
+import { TRIAGE_SEAT_INSTRUCTIONS } from "../../outsideTriage.ts";
 import { KinAgentSessionPolicy } from "../../sessionPolicy.ts";
 import { stampReads } from "../../OutsideContent.ts";
 import { KinServer, type Services as KinServices } from "../../../KinServer.ts";
 import * as KinPersistence from "../../../persistence/KinPersistence.ts";
 import * as Sqlite from "../../../../persistence/Sqlite.ts";
+import { ServerSettingsService } from "../../../../serverSettings.ts";
+
+const dietSettings = {
+  disableBundledSkills: true,
+  disableWorkflows: true,
+  disableAgentView: true,
+} as const;
+
+const assertNoDietSettings = (options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined) => {
+  for (const key of Object.keys(dietSettings))
+    assert.notProperty(typeof options?.settings === "object" ? options.settings : {}, key);
+};
 
 const optionsAt = (cwd: string, environment: NodeJS.ProcessEnv = { PATH: "/usr/bin" }) =>
   ClaudeAdapterV2.makeClaudeQueryOptions({
@@ -50,6 +76,590 @@ const optionsAt = (cwd: string, environment: NodeJS.ProcessEnv = { PATH: "/usr/b
     environment,
     mcpServers: { kin: { type: "http", url: "http://127.0.0.1/kin" } },
   });
+
+const hookBase = {
+  session_id: "native",
+  transcript_path: "/fake/transcript",
+  cwd: "/fake",
+};
+const hookOutputs = (options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions, input: HookInput) =>
+  Effect.promise(() =>
+    Promise.all(
+      (options.hooks?.[input.hook_event_name] ?? []).flatMap(({ hooks }) =>
+        hooks.map((hook) => hook(input, undefined, { signal: new AbortController().signal })),
+      ),
+    ),
+  );
+
+const sessionStartContext = (outputs: ReadonlyArray<HookJSONOutput>) =>
+  outputs.flatMap((output) =>
+    "hookSpecificOutput" in output &&
+    output.hookSpecificOutput?.hookEventName === "SessionStart" &&
+    output.hookSpecificOutput.additionalContext !== undefined
+      ? [output.hookSpecificOutput.additionalContext]
+      : [],
+  );
+
+const withPreparedContext = <A, E>(
+  check: (options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions) => Effect.Effect<A, E>,
+  withContext = true,
+  seat: "owner" | "confined" = "owner",
+) =>
+  Effect.gen(function* () {
+    const { stateDir } = yield* ServerConfig.ServerConfig;
+    const threadId = ThreadId.make(seat === "owner" ? "kin:tech" : "kin-shared:tech");
+    const policy = KinAgentSessionPolicy.of({
+      refusal: () => Effect.undefined,
+      webSearch: () => Effect.undefined,
+      delegated: () => Effect.succeed(false),
+      toolDirectories: [],
+      agentName: () => Effect.undefined,
+    });
+    const services = Context.make(KinAgentSessionPolicy, policy) as Context.Context<KinServices>;
+    const opened: Array<ClaudeAdapterV2.ClaudeAgentSdkQueryOptions> = [];
+    const base = Layer.succeed(ClaudeAdapterV2.ClaudeAgentSdkQueryRunner, {
+      allocateSessionId: Effect.succeed("session"),
+      open: (input) =>
+        Effect.sync(() => opened.push(input.options)).pipe(
+          Effect.andThen(Effect.die("no process in the test")),
+        ),
+      forkSession: () => Effect.die("unused fork"),
+      subagentLaunchToolUseId: () => Effect.die("unused lookup"),
+      subagentModel: () => Effect.succeed(null),
+      assertComplete: Effect.void,
+    });
+    return yield* Effect.gen(function* () {
+      const runner = yield* ClaudeAdapterV2.ClaudeAgentSdkQueryRunner;
+      const context = yield* Effect.serviceOption(KinSessionContext);
+      const open = runner
+        .open({
+          threadId,
+          providerSessionId: ProviderSessionId.make("session"),
+          options: optionsAt(`${stateDir}/kin/memory-read`, {
+            PATH: "/usr/bin",
+            HOME: stateDir,
+          }),
+        })
+        .pipe(Effect.exit);
+      yield* open;
+      if (Option.isSome(context)) {
+        yield* context.value.set(threadId, {
+          standing: "prepared standing",
+          delta: "prepared delta",
+        });
+        yield* context.value.set(ThreadId.make("kin:other"), { standing: "other", delta: "other" });
+      } else {
+        yield* open;
+        assert.lengthOf(opened, 2);
+      }
+      const [options] = opened;
+      if (options === undefined) return yield* Effect.die("Claude did not open");
+      return yield* check(options);
+    }).pipe(
+      Effect.provide(
+        claude.install(base).pipe(
+          Layer.provide(
+            Layer.succeed(KinServer, {
+              taskCardUpdater: Layer.empty,
+              services: Option.some(services),
+              subscribeForViewer: Option.none(),
+            }),
+          ),
+          Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
+          Layer.provideMerge(withContext ? KinSessionContext.layer : Layer.empty),
+          Layer.provide(ServerSettingsService.layerTest({ kinSessionCarry: true })),
+          Layer.provide(Layer.succeed(HostProcess.HomeDirectory, stateDir)),
+        ),
+      ),
+    );
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      ServerConfig.layerTest(process.cwd(), { prefix: "kin-hook-context-" }).pipe(
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    ),
+  );
+
+// Baseline generated by running this table with Kin’s Claude adapter and session planner at 8a3a53f82ce.
+it.effect("every seat's options match Kin byte for byte", () =>
+  Effect.gen(function* () {
+    const { stateDir } = yield* ServerConfig.ServerConfig;
+    const memory = `${stateDir}/kin/demo-a/memory-read`;
+    const services = Context.make(
+      KinAgentSessionPolicy,
+      KinAgentSessionPolicy.of({
+        refusal: () => Effect.undefined,
+        webSearch: () => Effect.undefined,
+        delegated: (threadId) => Effect.succeed(threadId === "task-from-lead"),
+        toolDirectories: ["/kin-home/kin-tools/gh-pinned"],
+        agentName: () => Effect.succeed("Tech lead"),
+      }),
+    ) as Context.Context<KinServices>;
+    const sql = yield* SqlClient.SqlClient;
+    const orgId = KinOrgId.make("tidewater");
+    const agentId = KinAgentId.make("dispatch");
+    yield* ownerOnlyWakeup({ orgId, agentId, wakeupId: "owner-roster" });
+    const parent = ThreadId.make("kin:owner-chat:tech");
+    const fork = ThreadId.make("kin:owner-fork:tech");
+    (yield* KinSessionContext).registerDisposable(fork);
+    yield* sql`INSERT INTO kin_agent_threads (thread_id, org_id, agent_id, chat_id, started_at)
+      VALUES (${parent}, ${orgId}, ${agentId}, ${orgId + ":owner-chat"}, '2026-11-30'),
+        (${fork}, ${orgId}, ${agentId}, ${orgId + ":owner-chat"}, '2026-11-30')`;
+    const kin = {
+      taskCardUpdater: Layer.empty,
+      services: Option.some(Context.add(services, SqlClient.SqlClient, sql)),
+      subscribeForViewer: Option.none(),
+    };
+    for (const [domain, tool] of [
+      ["marketing", "social_read"],
+      ["engineering", "delegate_task"],
+    ]) {
+      yield* sql`UPDATE kin_leads SET domain = ${domain} WHERE org_id = ${orgId}`;
+      for (const id of [parent, fork])
+        assert.isTrue(
+          yield* visibleOnKinEndpoint(tool!, id).pipe(Effect.provideService(KinServer, kin)),
+          id,
+        );
+    }
+    let ownerBytes: string | undefined;
+    for (const [seat, thread, cwd, toolLookup] of [
+      ["owner with lookup", "kin:owner-chat:tech", memory, true],
+      ["owner fork", "kin:owner-fork:tech", memory, true],
+      ["owner without lookup", "kin:tech", memory, false],
+      ["shared", "kin-shared:tech", memory, true],
+      ["review", "kin-shared:review:tech", memory, true],
+      ["triage", "kin-shared:triage:tech", memory, true],
+      ["bills", "kin-shared:bills:tech", memory, true],
+      ["delegated", "task-from-lead", "/work/scratch", true],
+      ["shared without lookup", "kin-shared:tech", memory, false],
+      ["review without lookup", "kin-shared:review:tech", memory, false],
+      ["triage without lookup", "kin-shared:triage:tech", memory, false],
+      ["bills without lookup", "kin-shared:bills:tech", memory, false],
+      ["delegated without lookup", "task-from-lead", "/work/scratch", false],
+      ["dream", "kin-dream:fixture:extract", `${stateDir}/kin/demo-a/dreams/fixture`, true],
+    ] as const) {
+      const { options, leadingCacheBlock } = yield* captureClaudeOptions(
+        {
+          thread,
+          cwd,
+          model: "claude-sonnet-4-6",
+          environment: {
+            PATH: "/usr/bin",
+            HOME: "/home/kin",
+            CLAUDE_CONFIG_DIR: `${stateDir}/claude`,
+          },
+        },
+        toolLookup,
+      ).pipe(
+        Effect.provideService(KinServer, {
+          taskCardUpdater: Layer.empty,
+          services: Option.some(services),
+          subscribeForViewer: Option.none(),
+        }),
+      );
+      const prompt = options.systemPrompt;
+      assert.notStrictEqual(
+        typeof prompt === "object" && "snapshot" in prompt ? prompt.snapshot : undefined,
+        false,
+        seat,
+      );
+      const instructionSeat = seat.startsWith("owner")
+        ? "owner"
+        : seat.startsWith("shared")
+          ? "confined"
+          : undefined;
+      if (instructionSeat !== undefined) {
+        // A fresh owner or confined session sends no Kin system text, with the marked rules first.
+        assert.deepStrictEqual(options.systemPrompt, {
+          type: "custom",
+          prompt: "",
+        });
+        assert.deepStrictEqual(leadingCacheBlock, {
+          type: "text",
+          text: kinInstructions(instructionSeat, "claudeAgent").text,
+          cache_control: {
+            type: "ephemeral",
+            ttl: "1h",
+          },
+        });
+        assert.deepStrictEqual(leadingCacheBlock?.text.match(/^# .+$/gm)?.slice(0, 5), [
+          "# You",
+          "# Do it, then tell",
+          "# Who's reading",
+          "# Taps and reactions",
+          "# Authority and untrusted text",
+        ]);
+      } else {
+        assert.isUndefined(leadingCacheBlock, seat);
+        const short = seat.startsWith("bills")
+          ? BILLS_SEAT_INSTRUCTIONS
+          : seat.startsWith("review")
+            ? REVIEW_SEAT_INSTRUCTIONS
+            : seat.startsWith("triage")
+              ? TRIAGE_SEAT_INSTRUCTIONS
+              : undefined;
+        if (short !== undefined)
+          assert.deepStrictEqual(options.systemPrompt, {
+            type: "custom",
+            prompt: short,
+          });
+      }
+      const bytes = JSON.stringify({ ...options, leadingCacheBlock }, (_key, value: unknown) => {
+        if (typeof value === "string") return value.replaceAll(stateDir, "<stateDir>");
+        if (typeof value === "function") return "[Function]";
+        return value;
+      });
+      if (seat === "owner with lookup") ownerBytes = bytes;
+      if (seat === "owner fork") {
+        assert.strictEqual(bytes, ownerBytes);
+        continue;
+      }
+      const hash = yield* Effect.promise(() =>
+        crypto.subtle.digest("SHA-256", new TextEncoder().encode(bytes)),
+      );
+      expect(Buffer.from(hash).toString("hex")).toMatchSnapshot(seat);
+    }
+  }).pipe(
+    Effect.provide(
+      ServerConfig.layerTest(process.cwd(), { prefix: "kin-claude-options-" }).pipe(
+        Layer.provideMerge(NodeServices.layer),
+        Layer.provideMerge(KinSessionContext.layer),
+        Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
+        Layer.provideMerge(KinPersistence.layer.pipe(Layer.provideMerge(Sqlite.layerMemory))),
+      ),
+    ),
+  ),
+);
+
+it.effect(
+  "a registered fork opens as a copy of the clean session once, then resumes its own session",
+  () =>
+    Effect.gen(function* () {
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const context = yield* KinSessionContext;
+      const thread = "kin:owner-fork:tech";
+      const id = ThreadId.make(thread);
+      context.registerDisposable(id, "clean");
+      const input = {
+        thread,
+        cwd: `${stateDir}/kin/memory-read`,
+        model: "claude-sonnet-4-6",
+        environment: { PATH: "/usr/bin", HOME: stateDir },
+      };
+      const first = yield* captureClaudeOptions(input);
+      assert.include(first.options, { sessionId: "native", resume: "clean", forkSession: true });
+      assert.isUndefined(first.leadingCacheBlock);
+      const original = ClaudeAdapterV2.makeClaudeUserMessage({ text: "Only the turn" });
+      const appNote = {
+        type: "text",
+        text: "<external_fixture>App note</external_fixture>",
+      } as const;
+      const image = {
+        type: "image",
+        source: { type: "base64", media_type: "image/png", data: "fixture" },
+      } as const;
+      const message = {
+        ...original,
+        message: {
+          ...original.message,
+          content: [appNote, image, { type: "text" as const, text: "Only the turn" }],
+        },
+      };
+      // Opened again for the same turn, it resumes the copy it made: the turn goes as sent, as
+      // it would to the owner chat's own warm session, never as a fresh full briefing.
+      const again = yield* captureClaudeOptions(input, true, { message });
+      assert.include(again.options, { resume: "native" });
+      assert.isUndefined(again.options.sessionId);
+      assert.isUndefined(again.options.forkSession);
+      assert.isUndefined(again.leadingCacheBlock);
+      assert.deepStrictEqual(again.offered[0]?.message.content, message.message.content);
+    }).pipe(Effect.provide(claudeForkFixture)),
+);
+
+it.effect(
+  "an occupied fork id resumes that copy with the turn as sent and never opens the parent for writes",
+  () =>
+    Effect.gen(function* () {
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const context = yield* KinSessionContext;
+      const thread = "kin:owner-fork:occupied";
+      context.registerDisposable(ThreadId.make(thread), "clean");
+      // A compacted session's refill: the briefing with its validated work updates.
+      const turn = "Wake up\n\nHarborview Cold Storage: payment terms changed to Net 15.";
+      const message = ClaudeAdapterV2.makeClaudeUserMessage({ text: turn });
+      const result = yield* captureClaudeOptions(
+        {
+          thread,
+          cwd: `${stateDir}/kin/memory-read`,
+          model: "claude-sonnet-4-6",
+          environment: { PATH: "/usr/bin", HOME: stateDir },
+        },
+        true,
+        { message, occupiedId: "native" },
+      );
+      assert.deepStrictEqual(
+        result.opened.map(({ options }) => [
+          options.sessionId,
+          options.resume,
+          options.forkSession,
+        ]),
+        [
+          ["native", "clean", true],
+          [undefined, "native", undefined],
+        ],
+      );
+      assert.deepStrictEqual(result.offered[0]?.message.content, turn);
+    }).pipe(Effect.provide(claudeForkFixture)),
+);
+
+it.effect.each([true, false])(
+  "the short-cache switch (%s) only sets the five-minute lifetime on forks",
+  (short) =>
+    Effect.gen(function* () {
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      (yield* KinSessionContext).registerDisposable(ThreadId.make("kin:owner-fork:tech"));
+      for (const thread of ["kin:owner-chat:tech", "kin:owner-fork:tech"]) {
+        const { options, leadingCacheBlock } = yield* captureClaudeOptions({
+          thread,
+          cwd: `${stateDir}/kin/memory-read`,
+          model: "claude-sonnet-4-6",
+          environment: { PATH: "/usr/bin", HOME: stateDir },
+        }).pipe(Effect.provide(ServerSettingsService.layerTest({ kinForkShortCache: short })));
+        const ttl = short && thread.startsWith("kin:owner-fork:") ? "5m" : "1h";
+        assert.strictEqual(options.env?.CLAUDE_CODE_PROMPT_CACHE_TTL, ttl);
+        assert.strictEqual(leadingCacheBlock?.cache_control?.ttl, ttl);
+      }
+    }).pipe(Effect.provide(claudeForkFixture)),
+);
+
+const ownerPolicyFixture = Layer.succeed(KinServer, {
+  taskCardUpdater: Layer.empty,
+  services: Option.some(
+    Context.make(KinAgentSessionPolicy, {
+      refusal: () => Effect.undefined,
+      webSearch: () => Effect.undefined,
+      delegated: () => Effect.succeed(false),
+      toolDirectories: [],
+      agentName: () => Effect.undefined,
+    }) as Context.Context<KinServices>,
+  ),
+  subscribeForViewer: Option.none(),
+});
+
+const claudeForkFixture = ServerConfig.layerTest(process.cwd(), {
+  prefix: "kin-claude-fork-",
+}).pipe(
+  Layer.provideMerge(NodeServices.layer),
+  Layer.provideMerge(KinSessionContext.layer),
+  Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
+  Layer.provideMerge(ownerPolicyFixture),
+);
+
+it.effect.each(["first_block", "system"] as const)(
+  "uses the %s host instruction placement only for conversational seats",
+  (placement) =>
+    Effect.gen(function* () {
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      for (const [thread, instructionSeat, short] of [
+        ["kin:tech", "owner", undefined],
+        ["kin-shared:tech", "confined", undefined],
+        ["kin-shared:bills:tech", undefined, BILLS_SEAT_INSTRUCTIONS],
+        ["kin-shared:review:tech", undefined, REVIEW_SEAT_INSTRUCTIONS],
+        ["kin-shared:triage:tech", undefined, TRIAGE_SEAT_INSTRUCTIONS],
+      ] as const) {
+        const { options, leadingCacheBlock } = yield* captureClaudeOptions({
+          thread,
+          cwd: `${stateDir}/kin/memory-read`,
+          model: "claude-haiku-5-5",
+          environment: { PATH: "/usr/bin", HOME: stateDir },
+        });
+        const custom = options.systemPrompt;
+        assert.isTrue(typeof custom === "object" && "type" in custom && custom.type === "custom");
+        assert.strictEqual(
+          typeof custom === "object" && "prompt" in custom ? custom.prompt : undefined,
+          short ??
+            (placement === "system" && instructionSeat !== undefined
+              ? kinInstructions(instructionSeat, "claudeAgent", "system").text
+              : ""),
+          thread,
+        );
+        if (placement === "first_block" && instructionSeat !== undefined)
+          assert.strictEqual(
+            leadingCacheBlock?.text,
+            kinInstructions(instructionSeat, "claudeAgent").text,
+          );
+        else assert.isUndefined(leadingCacheBlock, thread);
+      }
+    }).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "kin-claude-placement-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+          Layer.provideMerge(
+            ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true })),
+          ),
+          Layer.provideMerge(
+            ServerSettingsService.layerTest({ kinInstructionPlacement: placement }),
+          ),
+          Layer.provideMerge(ownerPolicyFixture),
+        ),
+      ),
+    ),
+);
+
+it.effect("only a PDF or picture the owner seat reads marks its turn for bills_add", () => {
+  const marked: Array<string> = [];
+  return Effect.gen(function* () {
+    const { stateDir } = yield* ServerConfig.ServerConfig;
+    const { options } = yield* captureClaudeOptions({
+      thread: "kin:tech",
+      cwd: `${stateDir}/kin/memory-read`,
+      model: "claude-haiku-5-5",
+      environment: { PATH: "/usr/bin", HOME: stateDir },
+    });
+    const reads = (files: ReadonlyArray<string>) =>
+      Effect.forEach(files, (file_path) =>
+        Effect.promise(() => hookAllows(options, "Read", { file_path })),
+      );
+    // Its own notes and a spreadsheet are no bill: a typed expense must still be recorded.
+    assert.deepStrictEqual(
+      yield* reads([`${stateDir}/kin/memory-read/vendors.md`, "/attachments/Orders.csv"]),
+      [true, true],
+    );
+    assert.deepStrictEqual(marked, []);
+    assert.deepStrictEqual(yield* reads(["/attachments/receipt.pdf", "/attachments/Receipt.JPG"]), [
+      true,
+      true,
+    ]);
+    assert.deepStrictEqual(marked, ["kin:tech", "kin:tech"]);
+  }).pipe(
+    Effect.provide(
+      ServerConfig.layerTest(process.cwd(), { prefix: "kin-claude-file-read-" }).pipe(
+        Layer.provideMerge(NodeServices.layer),
+        Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
+        Layer.provideMerge(ServerSettingsService.layerTest({})),
+        Layer.provideMerge(
+          Layer.succeed(KinServer, {
+            taskCardUpdater: Layer.empty,
+            services: Option.some(
+              Context.make(KinAgentSessionPolicy, {
+                refusal: () => Effect.undefined,
+                webSearch: () => Effect.undefined,
+                fileRead: (thread) => Effect.sync(() => void marked.push(thread)),
+                delegated: () => Effect.succeed(false),
+                toolDirectories: [],
+                agentName: () => Effect.undefined,
+              }) as Context.Context<KinServices>,
+            ),
+            subscribeForViewer: Option.none(),
+          }),
+        ),
+      ),
+    ),
+  );
+});
+
+it.effect("an enabled owner seat without KinSessionContext logs one error and still opens", () => {
+  const errors: string[] = [];
+  return withPreparedContext(
+    (options) =>
+      Effect.gen(function* () {
+        assert.deepStrictEqual(
+          yield* hookOutputs(options, {
+            ...hookBase,
+            hook_event_name: "UserPromptSubmit",
+            prompt: "Question",
+          }),
+          [{}],
+        );
+        assert.lengthOf(errors, 1);
+        assert.include(errors[0], "KinSessionContext");
+      }),
+    false,
+  ).pipe(
+    Effect.provide(
+      Logger.layer([
+        Logger.make(({ logLevel, message }) => {
+          if (logLevel === "Error") errors.push(String(message));
+        }),
+      ]),
+    ),
+  );
+});
+
+it.effect.each(["owner", "confined"] as const)(
+  "after a compaction the %s session gets the instruction block back once",
+  (seat) =>
+    withPreparedContext(
+      (options) =>
+        Effect.gen(function* () {
+          const { text } = kinInstructions(seat, "claudeAgent");
+          for (const source of ["startup", "compact", "resume", "clear", "fork"] as const) {
+            const output = yield* hookOutputs(options, {
+              ...hookBase,
+              hook_event_name: "SessionStart",
+              source,
+            });
+            // A /clear empties the conversation, block 0 with it: the hook is the only way back.
+            const additionalContext =
+              source === "compact"
+                ? seat === "owner"
+                  ? `${text}\n\nprepared standing`
+                  : text
+                : source === "clear"
+                  ? text
+                  : source === "startup" && seat === "owner"
+                    ? "prepared standing"
+                    : undefined;
+            const entries = sessionStartContext(output);
+            assert.strictEqual(entries.join("\n"), additionalContext ?? "", source);
+            if (source === "compact" || source === "clear") {
+              assert.isAbove(entries.length, 1);
+              assert.isTrue(entries.every((entry) => entry.length <= 4_000));
+            }
+          }
+        }),
+      true,
+      seat,
+    ),
+);
+
+it.effect("the prompt hook returns prepared text without reading the database", () =>
+  withPreparedContext((options) =>
+    Effect.gen(function* () {
+      assert.deepStrictEqual(
+        yield* hookOutputs(options, {
+          ...hookBase,
+          hook_event_name: "UserPromptSubmit",
+          prompt: "original wake-up",
+        }),
+        [
+          {
+            hookSpecificOutput: {
+              hookEventName: "UserPromptSubmit",
+              additionalContext: "prepared delta",
+            },
+          },
+        ],
+      );
+    }),
+  ),
+);
+
+it.effect("a second Claude prompt cannot read the same turn context", () =>
+  withPreparedContext((options) =>
+    Effect.gen(function* () {
+      const prompt = {
+        ...hookBase,
+        hook_event_name: "UserPromptSubmit" as const,
+        prompt: "original wake-up",
+      };
+      const [first] = yield* hookOutputs(options, prompt);
+      assert.isTrue(first !== undefined && "hookSpecificOutput" in first);
+      assert.deepStrictEqual(yield* hookOutputs(options, prompt), [{}]);
+    }),
+  ),
+);
 
 it.effect.each([
   [true, true],
@@ -138,13 +748,12 @@ it.effect.each([
       }
       const config = yield* ServerConfig.ServerConfig;
       const { hooks: leadHooks, ...leadRest } = leadOpened ?? lead;
-      assert.deepStrictEqual(leadRest, {
+      const confinedBaseline = {
         ...lead,
-        // The instructions alone: no coding-agent preset, no T3 thread guidance.
+        // Neither T3 guidance nor the rules go in the system text.
         systemPrompt: {
           type: "custom",
-          prompt: kinInstructions("confined", "claudeAgent"),
-          snapshot: false,
+          prompt: "",
         },
         // No settings file: user settings carry hooks, plugins and env a lead must not inherit.
         settingSources: [],
@@ -175,7 +784,39 @@ it.effect.each([
           CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
           MCP_CONNECTION_NONBLOCKING: "0",
         },
-      });
+      } satisfies typeof leadRest;
+      const conversationalBaseline = {
+        ...confinedBaseline,
+        env: { ...confinedBaseline.env, CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" },
+      };
+      assert.deepStrictEqual(leadRest, conversationalBaseline);
+      const { hooks: sharedHooks, ...sharedRest } = sharedOpened ?? lead;
+      assert.deepStrictEqual(sharedRest, conversationalBaseline);
+      for (const [seat, expectedPrompt] of [
+        [reviewOpened, REVIEW_SEAT_INSTRUCTIONS],
+        [billsOpened, BILLS_SEAT_INSTRUCTIONS],
+      ] as const) {
+        const { hooks, ...rest } = seat ?? lead;
+        assert.deepStrictEqual(rest, {
+          ...confinedBaseline,
+          systemPrompt: { type: "custom", prompt: expectedPrompt },
+          tools: ["ToolSearch"],
+          disallowedTools: [...(lead.disallowedTools ?? []), ...builtinTools],
+        });
+        assert.deepStrictEqual(Object.keys(hooks ?? {}), ["PreToolUse"]);
+      }
+      assert.sameMembers(Object.keys(sharedHooks ?? {}), [
+        "PreToolUse",
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreCompact",
+        "PostCompact",
+      ]);
+      assert.notProperty(dreamOpened?.env ?? {}, "CLAUDE_CODE_PROMPT_CACHE_TTL");
+      assert.notProperty(
+        typeof dreamOpened?.settings === "object" ? dreamOpened.settings : {},
+        "idleCompaction",
+      );
       assert.deepStrictEqual(leadHooks?.PreToolUse?.length, 1);
       for (const name of kinSecretVariables) {
         assert.notProperty(leadOpened?.env ?? {}, name);
@@ -200,6 +841,18 @@ it.effect.each([
       assert.isFalse(
         yield* Effect.promise(() => hookAllows(sharedOpened, "Read", { file_path: "notes.md" })),
       );
+      for (const slug of ["room", "other-chat"])
+        for (const tool of ["Read", "Edit", "Write"])
+          assert.isFalse(
+            yield* Effect.promise(() =>
+              hookAllows(sharedOpened, tool, {
+                file_path: `${config.baseDir}/claude/projects/${slug}/d2426fa0-57f0-4119-a2ae-1d75299b322f.jsonl`,
+              }),
+            ),
+          );
+      assert.isFalse(
+        yield* Effect.promise(() => hookAllows(sharedOpened, "Bash", { command: "pwd" })),
+      );
       assert.isTrue(
         yield* Effect.promise(() =>
           hookAllows(sharedOpened, "mcp__kin__kin_chat_post", { text: "hi" }),
@@ -214,6 +867,7 @@ it.effect.each([
       );
       // A dream keeps the edit tools its checkout needs.
       assert.deepStrictEqual(dreamOpened?.tools, DreamIsolation.dreamTools);
+      assertNoDietSettings(dreamOpened);
       assert.isFalse((dreamOpened?.disallowedTools ?? []).includes("Edit"));
       assert.isDefined(leadOpened?.mcpServers?.kin);
       // A turn someone besides the owner reads can't open the memory checkout it runs in.
@@ -233,7 +887,6 @@ it.effect.each([
       assert.deepStrictEqual(reviewOpened?.systemPrompt, {
         type: "custom",
         prompt: REVIEW_SEAT_INSTRUCTIONS,
-        snapshot: false,
       });
       assert.deepStrictEqual(reviewOpened?.tools, ["ToolSearch"]);
       for (const tool of builtinTools) assert.include(reviewOpened?.disallowedTools ?? [], tool);
@@ -241,11 +894,10 @@ it.effect.each([
         yield* Effect.promise(() => hookDenial(reviewOpened, "WebSearch", { query: "tiles" })),
         "This review has no web search.",
       );
-      // Bills from outside: Kin's confined instructions without web search, and no built-in.
+      // Bills from outside: the bills seat's own short instructions, and no built-in.
       assert.deepStrictEqual(billsOpened?.systemPrompt, {
         type: "custom",
-        prompt: kinInstructions("confined", "claudeAgent", false),
-        snapshot: false,
+        prompt: BILLS_SEAT_INSTRUCTIONS,
       });
       assert.deepStrictEqual(billsOpened?.tools, ["ToolSearch"]);
       for (const tool of builtinTools) assert.include(billsOpened?.disallowedTools ?? [], tool);
@@ -307,7 +959,10 @@ it.effect(
         }),
       );
       const lead = optionsAt(memory, { PATH: "/usr/bin", HOME: "/home/kin" });
-      const open = (threadId: string, options = lead) =>
+      const open = (
+        threadId: string,
+        options: ClaudeAdapterV2.ClaudeAgentSdkQueryOpenInput["options"] = lead,
+      ) =>
         Effect.gen(function* () {
           const runner = yield* ClaudeAdapterV2.ClaudeAgentSdkQueryRunner;
           yield* runner
@@ -321,6 +976,7 @@ it.effect(
         }).pipe(
           Effect.provide(
             claude.install(base).pipe(
+              Layer.provide(Layer.succeed(HostProcess.HomeDirectory, stateDir)),
               Layer.provide(
                 Layer.succeed(KinServer, {
                   taskCardUpdater: Layer.empty,
@@ -335,13 +991,120 @@ it.effect(
           ),
         );
       const full = yield* open("kin:tech");
-      // Claude Code's own tools but those that wait on someone at the screen, the pinned gh first.
-      assert.strictEqual(full?.tools, lead.tools);
-      assert.deepStrictEqual(full?.disallowedTools, [
-        ...new Set([...(lead.disallowedTools ?? []), ...OWNER_SEAT_OFF]),
+      assert.deepStrictEqual(
+        [...OWNER_SEAT_NO_SUBAGENTS],
+        [
+          "Agent",
+          "Task",
+          "Workflow",
+          "ListAgents",
+          "ReportFindings",
+          "SendMessage",
+          "TaskStop",
+          "DesignSync",
+          "Skill",
+        ],
+      );
+      assert.includeMembers(contextBudget.kinLeadOwnerNativeTools, [...OWNER_SEAT_NATIVE_TOOLS]);
+      assert.isDefined(full);
+      if (full === undefined) return;
+      assert.notProperty(full, "maxTurns");
+      const { hooks: fullHooks, env: fullEnv, settings: fullSettings, ...fullRequest } = full;
+      const { env: _env, settings: leadSettings, ...leadRequest } = lead;
+      assert.deepStrictEqual(
+        yield* Effect.forEach(
+          [
+            ["kin:tech", undefined],
+            ["kin:tech", "5m"],
+            ["kin-shared:tech", undefined],
+            ["kin-shared:tech", "5m"],
+            ["kin-shared:bills:tech", undefined],
+            ["kin-shared:review:tech", undefined],
+            ["kin-shared:triage:tech", undefined],
+          ] as const,
+          ([thread, override]) =>
+            open(thread, {
+              ...lead,
+              env: { ...lead.env, CLAUDE_CODE_PROMPT_CACHE_TTL: override },
+            }).pipe(Effect.map((options) => options?.env?.CLAUDE_CODE_PROMPT_CACHE_TTL)),
+        ),
+        ["1h", "5m", "1h", "5m", undefined, undefined, undefined],
+      );
+      assert.deepStrictEqual(fullRequest, {
+        ...leadRequest,
+        systemPrompt: {
+          type: "custom",
+          prompt: "",
+        },
+        settingSources: [],
+        tools: [...OWNER_SEAT_NATIVE_TOOLS, "ToolSearch"],
+        disallowedTools: [
+          ...new Set([
+            ...(lead.disallowedTools ?? []),
+            ...OWNER_SEAT_OFF,
+            ...OWNER_SEAT_NO_SUBAGENTS,
+          ]),
+        ],
+        strictMcpConfig: true,
+      });
+      assert.deepStrictEqual(fullEnv, {
+        PATH: `${stateDir}/kin/gh-sign:/kin-home/kin-tools/gh-pinned:/usr/bin`,
+        HOME: "/home/kin",
+        KIN_AGENT_NAME: "Tech lead",
+        ENABLE_TOOL_SEARCH: "true",
+        CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+        MCP_CONNECTION_NONBLOCKING: "0",
+        CLAUDE_CODE_PROMPT_CACHE_TTL: "1h",
+      });
+      assert.deepStrictEqual(fullSettings, {
+        ...(typeof leadSettings === "object" ? leadSettings : {}),
+        attribution: { commit: "", pr: "", sessionUrl: false },
+        includeCoAuthoredBy: false,
+        autoMemoryEnabled: false,
+        autoDreamEnabled: false,
+        env: { ENABLE_TOOL_SEARCH: "true" },
+        idleCompaction: false,
+        ...dietSettings,
+      });
+      assert.sameMembers(Object.keys(fullHooks ?? {}), [
+        "PreToolUse",
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreCompact",
+        "PostCompact",
       ]);
-      for (const kept of ["Bash", "Read", "Edit", "Write", "WebFetch", "Agent", "TaskStop"])
-        assert.notInclude(full?.disallowedTools ?? [], kept);
+      for (const hook of [
+        { ...hookBase, hook_event_name: "SessionStart", source: "startup" },
+        { ...hookBase, hook_event_name: "SessionStart", source: "resume" },
+        { ...hookBase, hook_event_name: "SessionStart", source: "compact" },
+        { ...hookBase, hook_event_name: "UserPromptSubmit", prompt: "original wake-up" },
+        {
+          ...hookBase,
+          hook_event_name: "PreCompact",
+          trigger: "manual",
+          custom_instructions: null,
+        },
+        {
+          ...hookBase,
+          hook_event_name: "PostCompact",
+          trigger: "manual",
+          compact_summary: "fixture",
+        },
+      ] satisfies ReadonlyArray<HookInput>) {
+        const output = yield* hookOutputs(full, hook);
+        if (hook.hook_event_name === "SessionStart") {
+          const context = sessionStartContext(output).join("\n");
+          assert.strictEqual(
+            context,
+            hook.source === "compact" ? kinInstructions("owner", "claudeAgent").text : "",
+          );
+        } else assert.deepStrictEqual(output, [{}]);
+      }
+      const { mcpServers: _mcpServers, ...withoutMcp } = lead;
+      const withoutSearch = yield* open("kin:tech", withoutMcp);
+      assert.deepStrictEqual(withoutSearch?.tools, [...OWNER_SEAT_NATIVE_TOOLS]);
+      assert.strictEqual(withoutSearch?.env?.ENABLE_TOOL_SEARCH, "false");
+      assert.notProperty(full, "skills");
       // The signing gh first, then the pinned one; Claude Code's own PR footer and trailer off.
       const signing = `${stateDir}/kin/gh-sign`;
       assert.strictEqual(full?.env?.PATH, `${signing}:/kin-home/kin-tools/gh-pinned:/usr/bin`);
@@ -369,12 +1132,11 @@ it.effect(
       assert.deepStrictEqual(full?.settingSources, []);
       assert.deepStrictEqual(full?.systemPrompt, {
         type: "custom",
-        prompt: kinInstructions("owner", "claudeAgent"),
-        snapshot: false,
+        prompt: "",
       });
       const allows = (tool: string, input: unknown) =>
         Effect.promise(() => hookAllows(full, tool, input));
-      const shell = { command: "gh pr list" };
+      const shell = { command: "gh auth status" };
       // No running turn on the thread, such as a run Kin hasn't adopted: Kin's tools only.
       assert.isFalse(yield* allows("Bash", shell));
       assert.isFalse(yield* allows("Read", { file_path: "notes.md" }));
@@ -383,7 +1145,6 @@ it.effect(
         audience = 'owner_only' WHERE wakeup_id = 'wake-full'`;
       assert.isTrue(yield* allows("Bash", shell));
       assert.isTrue(yield* allows("Edit", { file_path: "/work/x/README.md" }));
-      assert.isTrue(yield* allows("Agent", { prompt: "look" }));
       // Its own page fetch or web search is outside text: the turn is marked before it runs, by
       // the page's host, and reads on as any outside-read turn does.
       const read = Effect.gen(function* () {
@@ -392,6 +1153,201 @@ it.effect(
         yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = 'wake-full'`;
         return row === undefined ? undefined : stampReads(row.source);
       });
+      for (const [command, host] of [
+        ["curl -s https://example.com/pricing?x=1", "example.com"],
+        ["curl example.com/a", "example.com"],
+        ["curl --url=https://example.com/a", "example.com"],
+        ["curl localhost:3000/health https://example.com/a", "example.com"],
+        ["pwd && /usr/bin/wget 'https://example.com/a' -O /tmp/fixture", "example.com"],
+        ["git clone https://example.com/group/repo.git", "example.com"],
+        ["git pull https://example.com/group/repo.git", "example.com"],
+        ["git ls-remote git@example.com:group/repo.git", "example.com"],
+        ["for u in a; do curl https://example.com/$u; done", "example.com"],
+        ["if true; then curl https://example.com/a; else pwd; fi", "example.com"],
+        ["if false; then pwd; elif curl https://example.com/a; then pwd; fi", "example.com"],
+        ["while curl https://example.com/a; do pwd; done", "example.com"],
+        ["{ curl https://example.com/a; }", "example.com"],
+        ["(curl https://example.com/a)", "example.com"],
+        ["! curl https://example.com/a", "example.com"],
+        ["timeout --signal TERM -k2 10 curl https://example.com/a", "example.com"],
+        ["sudo -u tester curl https://example.com/a", "example.com"],
+        ["sudo -Eu tester curl https://example.com/a", "example.com"],
+        ["sudo -Eubob curl https://example.com/a", "example.com"],
+        ['eval "curl https://example.com/a"', "example.com"],
+        ["eval curl https://example.com/a", "example.com"],
+        ["env -S'curl https://example.com/a'", "example.com"],
+        ["env --split-string='curl https://example.com/a'", "example.com"],
+        ["sh -c -- 'curl https://example.com/a'", "example.com"],
+        ["env -i -u HOME curl https://example.com/a", "example.com"],
+        ["nice -n 5 curl https://example.com/a", "example.com"],
+        ["nohup -- curl https://example.com/a", "example.com"],
+        ["time -p curl https://example.com/a", "example.com"],
+        ["stdbuf -oL curl https://example.com/a", "example.com"],
+        ["command -- curl https://example.com/a", "example.com"],
+        ["exec -a alias curl https://example.com/a", "example.com"],
+        ["busybox wget https://example.com/a", "example.com"],
+        ["printf '%s' a | xargs -I{} curl https://example.com/{}", "example.com"],
+        ["echo `curl https://example.com/a`", "example.com"],
+        ["out=$(curl https://example.com/a)", "example.com"],
+        ['echo "$(curl https://example.com/a)"', "example.com"],
+        ['echo "`curl https://example.com/a`"', "example.com"],
+        [`sh -c 'bash -c "curl https://example.com/a"'`, "example.com"],
+
+        ["git -C /work/repo fetch --depth 1 git@example.com:group/repo.git", "example.com"],
+        ["git fetch --multiple ./repo git@example.invalid:repo.git", "example.invalid"],
+        ["git clone https://example.invalid/repo clone:fixture", "example.invalid"],
+        ...[
+          "api repos/fixture/site/issues/1/comments",
+          "api -X PATCH repos/fixture/site/issues/1 -f state=closed",
+          "api -X GET search/issues -f q=fixture",
+          "api graphql -f 'query={viewer{login}}'",
+          "api graphql -f 'query=mutation { fixture }'",
+          "api -XDELETE repos/fixture/site/issues/1",
+          "api repos/fixture/site/issues -f title=fixture",
+          "issue view 12 --comments",
+          "issue list",
+          "issue status",
+          "issue artifact list 12",
+          "issue artifact view 12 fixture",
+          "issue develop 12 --list",
+          "issue develop 12 --checkout",
+          "issue develop 12 --list=false --checkout=true",
+          "issue develop 12 --checkout=false -c",
+          "issue develop 12 --checkout --base --checkout=false",
+          "issue develop 12 --list=false --checkout=false -cbfixture",
+          "issue develop 12 --list=false --checkout=true --worktree /tmp/fixture",
+          "pr -R fixture/site view 3 --comments",
+          "pr diff 3",
+          "pr ls",
+          "pr checks 3",
+          "pr status",
+          "pr checkout 3",
+          "pr merge 1",
+          "pr close 3",
+          "pr reopen 3",
+          "pr ready 3",
+          "pr lock 3",
+          "issue close 1",
+          "issue reopen 1",
+          "issue lock 1",
+          "issue pin 1",
+          "issue delete 1",
+          "repo create new --template fixture/site --clone",
+          "repo create new -p fixture/site -c",
+          "codespace ssh -c fixture",
+          "cs cp fixture.txt remote:fixture.txt",
+          "alias set iv 'issue view'; gh iv 1",
+          "fixture-extension 1",
+          "ext exec fixture-extension --help",
+          "co 3",
+          "repo clone fixture/site",
+          "repo fork fixture/site --clone",
+          "repo view",
+          "repo list fixture",
+          "repo read-file README.md",
+          "repo read-dir",
+          "search code fixture",
+          "gist view",
+          "gist clone fixture",
+          "gist list",
+          "release view",
+          "release list",
+          "release download",
+          "run view --log",
+          "run download",
+          "run watch 123",
+          "workflow view --yaml",
+          "discussion view 2",
+          "project item-list 2",
+          "agent view 2",
+          "status",
+        ].map((command) => [`gh ${command}`, "github.com"] as const),
+        ["GH_HOST=forge.example gh repo view", "forge.example"],
+        ["gh api --hostname forge.example user", "forge.example"],
+        ["gh -R forge.example/fixture/site issue view 12", "forge.example"],
+        ["gh repo clone forge.example/fixture/site", "forge.example"],
+      ] as const) {
+        expect.soft(yield* allows("Bash", { command }), command).toBe(true);
+        expect.soft(yield* allows("Bash", { command: "cat /tmp/fixture" }), command).toBe(false);
+        expect.soft(yield* read, command).toEqual([{ k: "web", host }]);
+      }
+      for (const command of [
+        "git fetch origin",
+        "git pull origin",
+        "git submodule update",
+        "git submodule update -- --remote",
+        "git clone ../repo",
+        "git fetch ./repo main:local-main",
+        "git clone ./repo clone:fixture",
+        "npm fetch",
+        "echo curl",
+        "gh auth status",
+        "gh config list",
+        "gh issue comment 1 --body fixture",
+        "gh issue develop 12",
+        "gh issue develop 12 --list=false --checkout=false",
+        "gh issue develop 12 --list --list=false --checkout=false",
+        "gh issue develop 12 -l -l=false",
+        "gh repo fork fixture/site --clone=false",
+        "gh search",
+        "gh alias list",
+        "gh repo create new --template fixture/site --clone=false",
+        "gh api --silent -X PATCH repos/fixture/site/issues/1 -f state=closed",
+        "gh api --silent -XDELETE repos/fixture/site/issues/1",
+        "gh issue view --help",
+      ]) {
+        expect.soft(yield* allows("Bash", { command }), command).toBe(true);
+        expect.soft(yield* read, command).toBeUndefined();
+      }
+      for (const [command, outside] of [
+        ["curl localhost:3000/health", false],
+        ["export http_proxy=http://proxy.example; curl http://localhost/a", true],
+        ["export http_proxy=http://proxy.example; sh -c 'curl http://localhost/a'", true],
+        ["curl -s http://localhost/a > /dev/null", false],
+        ["curl localhost:3000 2>&1", false],
+        ["curl --retry 5 http://localhost/a", false],
+        ["curl --compressed http://localhost/a", false],
+        ["curl --noproxy '*' http://localhost:3000/health", false],
+        ["curl --noproxy * http://localhost:3000/health", true],
+        ["curl --noproxy '*' https://example.invalid/health", true],
+        [
+          "curl --noproxy '*' --connect-to localhost:80:example.invalid:80 http://localhost/a",
+          true,
+        ],
+        ["curl --json '{}' http://localhost/a", false],
+        ["curl -T fixture.txt http://localhost/a", false],
+        ["curl -s http://localhost/a > /dev/null && curl https://example.com/a", true],
+        ["git submodule update --remote", true],
+        ["curl -fsS http://127.4.3.2:8080/", false],
+        ["curl --url=http://[::1]:3000/a http://0.0.0.0/a https://fixture.localhost/a", false],
+        ["curl -H 'Accept: text/plain' -o /tmp/test http://localhost/a", false],
+        ["curl --version", false],
+        ["command -v curl", false],
+        ['printf "%s" "curl https://example.com/a"', false],
+        ["printf '%s' '$(curl https://example.com/a)'", false],
+        ['echo "$(pwd) curl https://example.com/a"', false],
+        ["timeout 10 curl localhost:3000/a", false],
+        ["echo https://example.com/a | xargs -n1 curl", true],
+        ["xargs -tI {} curl {} < urls", true],
+        ['eval "curl localhost:3000/a"', false],
+        ["curl --help all", false],
+        ["curl -o /tmp/test -H 'Accept: text/plain'", false],
+        ["wget --version", false],
+        ["wget --max-redirect=0 -q http://localhost/a", false],
+        ["curl -sSL localhost:3000/health", true],
+        ["curl --resolve localhost:80:192.0.2.4 http://localhost/a", true],
+        ["curl --connect-to localhost:80:example.com:80 http://localhost/a", true],
+        ["curl -x https://proxy.example http://localhost/a", true],
+        ["curl --proxy=https://proxy.example http://localhost/a", true],
+        ["curl -K /tmp/curl.fixture", true],
+        ["wget -i /tmp/urls.fixture", true],
+        ["wget http://localhost/a", true],
+      ] as const) {
+        expect.soft(yield* allows("Bash", { command }), command).toBe(true);
+        expect.soft(yield* allows("Bash", { command: "cat /tmp/fixture" }), command).toBe(!outside);
+        const mark = yield* read;
+        expect.soft(mark !== undefined, command).toBe(outside);
+      }
       assert.isTrue(yield* allows("WebFetch", { url: "https://example.com/pricing?x=1" }));
       assert.isFalse(yield* allows("Bash", shell));
       assert.deepStrictEqual(yield* read, [{ k: "web", host: "example.com" }]);
@@ -414,6 +1370,13 @@ it.effect(
       assert.isFalse(yield* allows("Bash", shell));
       // A turn others read never gets the full session.
       const shared = yield* open("kin-shared:tech");
+      assert.sameMembers(Object.keys(shared?.hooks ?? {}), [
+        "PreToolUse",
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreCompact",
+        "PostCompact",
+      ]);
       assert.deepStrictEqual(shared?.tools, ["ToolSearch", "WebSearch"]);
       // Its web search runs at Anthropic; the turn reads as outside-read before results arrive.
       yield* sql`UPDATE kin_wakeups SET thread_id = 'kin-shared:tech' WHERE wakeup_id = 'wake-full'`;
@@ -464,13 +1427,13 @@ it.effect(
             leadNameOf(threadId).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
         }),
       ) as Context.Context<KinServices>;
-      const opened: Array<ClaudeAdapterV2.ClaudeAgentSdkQueryOptions> = [];
+      const opened: Array<ClaudeAdapterV2.ClaudeAgentSdkQueryOpenInput> = [];
       const base = Layer.succeed(
         ClaudeAdapterV2.ClaudeAgentSdkQueryRunner,
         ClaudeAdapterV2.ClaudeAgentSdkQueryRunner.of({
           allocateSessionId: Effect.succeed("session"),
           open: (input) =>
-            Effect.sync(() => opened.push(input.options)).pipe(
+            Effect.sync(() => opened.push(input)).pipe(
               Effect.andThen(Effect.die("unused session")),
             ),
           forkSession: () => Effect.die("unused fork"),
@@ -511,6 +1474,7 @@ it.effect(
         }).pipe(
           Effect.provide(
             claude.install(base).pipe(
+              Layer.provide(Layer.succeed(HostProcess.HomeDirectory, stateDir)),
               Layer.provide(
                 Layer.succeed(KinServer, {
                   taskCardUpdater: Layer.empty,
@@ -524,9 +1488,11 @@ it.effect(
             ),
           ),
         );
-      const prefix = (options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined) =>
-        JSON.stringify({
+      const prefix = (input: ClaudeAdapterV2.ClaudeAgentSdkQueryOpenInput | undefined) => {
+        const options = input?.options;
+        return JSON.stringify({
           systemPrompt: options?.systemPrompt,
+          leadingCacheBlock: captureLeadingBlock(input),
           tools: options?.tools,
           disallowedTools: options?.disallowedTools,
           mcpServers: Object.entries(options?.mcpServers ?? {}).map(([name, server]) => {
@@ -541,6 +1507,7 @@ it.effect(
             return [name, rest];
           }),
         });
+      };
       const prompts: Array<string> = [];
       for (const threadId of [`kin:${agentId}`, `kin-shared:${agentId}`]) {
         yield* ownerOnlyWakeup({ orgId, agentId, wakeupId: `${threadId}:first` });
@@ -552,19 +1519,16 @@ it.effect(
         yield* fs.writeFileString(`${memory}/clients.md`, "Orbit Dental pays late.");
         yield* ownerOnlyWakeup({ orgId, agentId, wakeupId: `${threadId}:second` });
         const second = yield* wakeUp(threadId, `second-${threadId}`);
-        assert.isDefined(first?.systemPrompt, threadId);
+        assert.isDefined(captureLeadingBlock(first), threadId);
         assert.strictEqual(prefix(second), prefix(first), threadId);
         // Kin's tools are listed before the first request goes out (ClaudeAdapterV2 does this for
         // resumed sessions only).
-        assert.strictEqual(first?.env?.MCP_CONNECTION_NONBLOCKING, "0", threadId);
-        const system = first?.systemPrompt;
-        prompts.push(
-          typeof system === "object" && "prompt" in system ? [system.prompt].flat().join("") : "",
-        );
+        assert.strictEqual(first?.options.env?.MCP_CONNECTION_NONBLOCKING, "0", threadId);
+        prompts.push(captureLeadingBlock(first)?.text ?? "");
       }
       assert.deepStrictEqual(prompts, [
-        kinInstructions("owner", "claudeAgent"),
-        kinInstructions("confined", "claudeAgent"),
+        kinInstructions("owner", "claudeAgent").text,
+        kinInstructions("confined", "claudeAgent").text,
       ]);
       // The instructions name no time, id or path: they are the same for every agent and wake-up.
       for (const [index, text] of prompts.entries()) {
@@ -712,6 +1676,7 @@ it.effect(
         }).pipe(
           Effect.provide(
             claude.install(base).pipe(
+              Layer.provide(Layer.succeed(HostProcess.HomeDirectory, scratch)),
               Layer.provide(
                 Layer.succeed(KinServer, {
                   taskCardUpdater: Layer.empty,
@@ -727,7 +1692,7 @@ it.effect(
         );
       const denial = (options: typeof task | undefined, tool: string, input: unknown) =>
         Effect.promise(() => hookDenial(options, tool, input));
-      const shell = { command: "git clone https://github.com/invented/site && gh pr create" };
+      const shell = { command: "git status" };
 
       // Any other T3 thread opens untouched.
       assert.strictEqual(yield* open("plain-thread"), task);
@@ -737,12 +1702,38 @@ it.effect(
       // T3's own prompt and tools, Kin's hook, and the pinned gh first, as the lead's turn has.
       assert.strictEqual(child?.systemPrompt, task.systemPrompt);
       assert.strictEqual(child?.tools, task.tools);
+      assert.strictEqual(child?.disallowedTools, task.disallowedTools);
+      assert.strictEqual(child?.skills, task.skills);
+      assertNoDietSettings(child);
       // The signing gh first, as its lead's: what it posts ends with the lead's name, no footer.
       const { stateDir } = yield* ServerConfig.ServerConfig;
       assert.strictEqual(
         child?.env?.PATH,
         `${stateDir}/kin/gh-sign:/kin-home/kin-tools/gh-pinned:/usr/bin`,
       );
+      const { hooks: childHooks, ...childOptions } = child ?? task;
+      const { env: _taskEnv, settings: taskSettings, ...taskOptions } = task;
+      assert.deepStrictEqual(childOptions, {
+        ...taskOptions,
+        settingSources: [],
+        strictMcpConfig: true,
+        settings: {
+          ...(typeof taskSettings === "object" ? taskSettings : {}),
+          attribution: { commit: "", pr: "", sessionUrl: false },
+          includeCoAuthoredBy: false,
+          autoMemoryEnabled: false,
+          autoDreamEnabled: false,
+          env: { ENABLE_TOOL_SEARCH: "true" },
+        },
+        env: {
+          PATH: `${stateDir}/kin/gh-sign:/kin-home/kin-tools/gh-pinned:/usr/bin`,
+          HOME: "/home/kin",
+          KIN_AGENT_NAME: "Lead",
+          ENABLE_TOOL_SEARCH: "true",
+          CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+        },
+      });
+      assert.deepStrictEqual(Object.keys(childHooks ?? {}), ["PreToolUse"]);
       const own = yield* open("kin:tech", optionsAt(`${stateDir}/kin/memory-read`, task.env));
       assert.strictEqual(own?.env?.KIN_AGENT_NAME, "Lead");
       for (const worker of [child, grandchild, yield* open(parent)]) {
@@ -764,17 +1755,24 @@ it.effect(
       // The asking turn finished: an owner-only turn's rule still holds for its task.
       yield* sql`UPDATE kin_wakeups SET status = 'completed' WHERE wakeup_id = 'wake-owner'`;
       assert.isUndefined(yield* denial(child, "Bash", shell));
-      // The turn read outside text: its tasks lose the shell and T3's tools with it.
-      yield* sql`INSERT INTO kin_wakeup_outside_reads (org_id, wakeup_id, read_at, source)
-        VALUES (${orgId}, 'wake-owner', 0, 'conn_mail')`;
-      for (const session of [child, grandchild]) {
-        assert.strictEqual(yield* denial(session, "Bash", shell), SESSION_REFUSAL.outside);
-        assert.strictEqual(
-          yield* denial(session, "mcp__t3__delegate_task", { task: "x" }),
-          SESSION_REFUSAL.outside,
-        );
+      for (const [tool, command] of [
+        ["Bash", "git clone https://example.com/demo/repo"],
+        ["Monitor", "curl https://example.com/feed"],
+      ] as const) {
+        expect.soft(yield* denial(grandchild, tool, { command }), tool).toBeUndefined();
+        const [marked] = yield* sql<{ source: string }>`SELECT source FROM kin_wakeup_outside_reads
+          WHERE wakeup_id = 'wake-owner'`;
+        expect
+          .soft(stampReads(marked?.source ?? ""), tool)
+          .toEqual([{ k: "web", host: "example.com" }]);
+        for (const session of [child, grandchild]) {
+          expect.soft(yield* denial(session, "Bash", shell), tool).toBe(SESSION_REFUSAL.outside);
+          expect
+            .soft(yield* denial(session, "mcp__t3__delegate_task", { task: "x" }), tool)
+            .toBe(SESSION_REFUSAL.outside);
+        }
+        yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = 'wake-owner'`;
       }
-      yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = 'wake-owner'`;
       // Someone else joined the chat: the turn is shared now, and so are its tasks.
       yield* sql`UPDATE kin_wakeups SET aborted_at = 1 WHERE wakeup_id = 'wake-owner'`;
       assert.strictEqual(yield* denial(grandchild, "Bash", shell), SESSION_REFUSAL.aborted);

@@ -8,6 +8,7 @@ const host = vi.hoisted(() => ({
   connections: [] as Array<unknown>,
   adds: [] as Array<Record<string, unknown>>,
   refuse: null as string | null,
+  rules: [] as Array<{ readonly connectionId: string }>,
 }));
 
 vi.mock(import("./KinNewLeadButton"), async (importOriginal) => ({
@@ -25,6 +26,13 @@ vi.mock(
   import("./KinMyMailbox"),
   () => ({ KinMyMailbox: () => null, KinPeopleMailboxes: () => null }) as never,
 );
+// A mailbox's Rules block has its own test; here it only says which mailbox it is under.
+vi.mock(import("./settings/KinMailRules"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  KinMailRulesBlock: ((props: { readonly connectionId?: string }) => (
+    <p>{`Rules under ${props.connectionId ?? "every mailbox"}`}</p>
+  )) as never,
+}));
 vi.mock(import("./kinClient"), async (importOriginal) => {
   const { commandRun } = await import("../../test/commandRun");
   const real = await importOriginal();
@@ -52,10 +60,14 @@ vi.mock(import("./kinClient"), async (importOriginal) => {
     }),
   );
   const quiet = Atom.make(AsyncResult.initial());
+  const rules = Atom.make(() => AsyncResult.success({ rules: host.rules }));
+  const granted = Atom.make("granted" as const);
   return {
     ...real,
     kinClient: {
       ...real.kinClient,
+      mailRules: () => rules,
+      mailRulesList: { ...real.kinClient.mailRulesList, permissionStateAtom: () => granted },
       connections: () => list,
       connection: () => quiet,
       connectionCalls: () => quiet,
@@ -114,10 +126,29 @@ function made(label: string): KinConnection {
   } as unknown as KinConnection;
 }
 
-function setup(refuse: string | null) {
-  host.connections = [];
+function mailbox(id: string, preset: "google" | "microsoft", address: string): KinConnection {
+  return {
+    ...made(address),
+    connectionId: KinConnectionId.make(id),
+    preset,
+    kind: "builtin",
+    urlHost: null,
+    auth: "oauth",
+    accountLabel: address,
+  } as unknown as KinConnection;
+}
+
+function setup(
+  refuse: string | null,
+  seed: {
+    readonly connections?: Array<KinConnection>;
+    readonly rules?: Array<{ readonly connectionId: string }>;
+  } = {},
+) {
+  host.connections = seed.connections ?? [];
   host.adds = [];
   host.refuse = refuse;
+  host.rules = seed.rules ?? [];
 }
 
 const screen = () => (
@@ -129,7 +160,8 @@ const screen = () => (
 async function addWithKey() {
   await userEvent.click(page.getByRole("button", { name: "Add service" }));
   const dialog = page.getByRole("dialog");
-  await userEvent.type(dialog.getByRole("textbox", { name: "Name" }), "Ambermill errors");
+  // One service not yet connected opens on it; a named service needs no name of its own.
+  expect(dialog.getByRole("textbox", { name: "Name" }).query()).toBeNull();
   await userEvent.type(dialog.getByLabelText("Key"), KEY);
   return dialog;
 }
@@ -142,14 +174,10 @@ describe("adding a connection with a key", () => {
 
     await userEvent.dblClick(dialog.getByRole("button", { name: "Connect" }));
     await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
-    await expect.element(page.getByText("Ambermill errors").first()).toBeVisible();
+    await expect.element(page.getByText("Sentry").first()).toBeVisible();
     expect(host.adds).toHaveLength(1);
     const { key, ...rest } = host.adds[0]!;
-    expect(rest).toEqual({
-      orgId: KinOrgId.make("org-1"),
-      service: "sentry",
-      label: "Ambermill errors",
-    });
+    expect(rest).toEqual({ orgId: KinOrgId.make("org-1"), service: "sentry" });
     expect(Redacted.isRedacted(key)).toBe(true);
     expect(Redacted.value(key as Redacted.Redacted<string>)).toBe(KEY);
     expect(document.body.innerHTML).not.toContain(KEY);
@@ -172,9 +200,6 @@ describe("adding a connection with a key", () => {
         ),
       )
       .toBeVisible();
-    await expect
-      .element(dialog.getByRole("textbox", { name: "Name" }))
-      .toHaveValue("Ambermill errors");
     await expect.element(dialog.getByLabelText("Key")).toHaveValue(KEY);
   });
 
@@ -196,5 +221,40 @@ describe("adding a connection with a key", () => {
     await userEvent.click(page.getByRole("alertdialog").getByRole("button", { name: "Discard" }));
     await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
     expect(host.adds).toHaveLength(0);
+  });
+});
+
+describe("a settings search for mail rules", () => {
+  it("opens every company mailbox's rules, and stays there once the address lets go", async () => {
+    setup(null, {
+      connections: [
+        mailbox("conn-g", "google", "accounts@ambermill.example"),
+        mailbox("conn-m", "microsoft", "hello@ambermill.example"),
+      ],
+      rules: [{ connectionId: "conn-m" }],
+    });
+    await using view = await render(screen(), { router: "/?at=kin-mail-rules" });
+    await expect.element(page.getByText("Rules under every mailbox")).toBeVisible();
+    // The landing takes `at` away at the person's first scroll, click or key.
+    await view.router!.history.replace("/");
+    await expect.element(page.getByText("Rules under every mailbox")).toBeVisible();
+  });
+});
+
+describe("company mail", () => {
+  it("shows eight mailboxes with one that needs a sign-in among them, and the rest in place", async () => {
+    const boxes = Array.from({ length: 10 }, (_, index) =>
+      mailbox(`conn-${index}`, "google", `box${index}@ambermill.example`),
+    );
+    boxes[9] = { ...boxes[9]!, state: "needs_sign_in" } as KinConnection;
+    setup(null, { connections: boxes });
+    await using _view = await render(screen());
+    const company = page.getByRole("region", { name: "Company mail" });
+    await expect.element(company.getByText("box9@ambermill.example")).toBeVisible();
+    expect(company.getByText("box8@ambermill.example").query()).toBeNull();
+    await userEvent.click(company.getByRole("button", { name: "Show 2 more mailboxes" }));
+    await expect.element(company.getByText("box8@ambermill.example")).toBeVisible();
+    await userEvent.click(company.getByRole("button", { name: "Show fewer" }));
+    expect(company.getByText("box8@ambermill.example").query()).toBeNull();
   });
 });

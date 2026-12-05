@@ -5,7 +5,6 @@ import {
   KinAgentId,
   KinChatId,
   KinChoiceCardState,
-  KinEventId,
   KinMemberId,
   KinMessageId,
   KinOrgId,
@@ -21,11 +20,13 @@ import {
 import * as Arbitrary from "effect/Arbitrary";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
@@ -35,19 +36,13 @@ import * as TestClock from "effect/testing/TestClock";
 import * as SessionStore from "../../auth/SessionStore.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
-import * as ApproverKeys from "../approvals/ApproverKeys.ts";
-import * as KeySeal from "../approvals/KeySeal.ts";
-import * as Audit from "../approvals/Audit.ts";
-import { KinAttestationTrust } from "../approvals/attestation/AttestationTrust.ts";
-import { KinKeyNotices } from "../approvals/ExecutionNotices.ts";
-import * as GrantPorts from "../approvals/GrantPorts.ts";
-import * as PendingActions from "../approvals/PendingActions.ts";
 import { layerKinAuthTest, repairProofKey } from "../auth/ProofKeySessions.testkit.ts";
 import * as Repository from "../chat/KinChatRepository.ts";
 import * as MemoryCache from "../memory/MemoryCache.ts";
 import * as KinPersistence from "../persistence/KinPersistence.ts";
 import { KinApnsTransport, type KinApnsPush, type KinApnsResult } from "./Apns.ts";
 import { KinFcmTransport, type KinFcmPush, type KinFcmResult } from "./Fcm.ts";
+import * as DesktopNotices from "./KinDesktopNotices.ts";
 import { KinPushDevices, type KinPushCaller } from "./KinPushDevices.ts";
 import { KinPushPresence } from "./KinPushPresence.ts";
 import * as Devices from "./KinPushDevices.ts";
@@ -126,26 +121,22 @@ const buildOn = <A, E, R>(
   fcm: ReturnType<typeof makeFcm> = makeFcm(),
 ) =>
   Sender.layer.pipe(
-    Layer.provideMerge(Layer.mergeAll(Devices.layer, layerTrusting, apns.layer, fcm.layer)),
-    Layer.provideMerge(ApproverKeys.layer),
+    Layer.provideMerge(
+      Layer.mergeAll(Devices.layer, layerTrusting, apns.layer, fcm.layer, DesktopNotices.layer),
+    ),
     Layer.provide(MemoryCache.layer),
     Layer.provideMerge(Repository.layer),
-    Layer.provideMerge(PendingActions.layer),
-    Layer.provideMerge(Audit.layer),
-    Layer.provide(Layer.succeed(KinAttestationTrust, { load: () => Effect.die("unused") })),
-    Layer.provide(KeySeal.layerTest()),
-    Layer.provide(
-      Layer.mergeAll(
-        GrantPorts.orgRolesLayer,
-        Layer.succeed(KinKeyNotices, { changed: () => Effect.void }),
-      ),
-    ),
     Layer.provide(
       Layer.mock(ServerEnvironment.ServerEnvironment)({
         getEnvironmentId: Effect.succeed(EnvironmentId.make("env_kin")),
       }),
     ),
-    Layer.provideMerge(Layer.provideMerge(KinPersistence.layer, database)),
+    Layer.provideMerge(
+      Layer.unwrap(
+        // Start retention at the fixture date so TestClock does not replay it from 1970.
+        TestClock.setTime(NOW).pipe(Effect.as(Layer.provideMerge(KinPersistence.layer, database))),
+      ),
+    ),
   );
 const build = (apns: ReturnType<typeof makeApns>, fcm?: ReturnType<typeof makeFcm>) =>
   buildOn(apns, Sqlite.layerMemory, fcm);
@@ -154,7 +145,6 @@ const buildRelay = (apns: ReturnType<typeof makeApns>) =>
   buildOn(apns, layerKinAuthTest("kin-push-"));
 
 const seed = Effect.gen(function* () {
-  yield* TestClock.setTime(NOW);
   const sql = yield* SqlClient.SqlClient;
   yield* sql`INSERT INTO kin_orgs (org_id, name, created_at) VALUES ('org_01', 'Kin', ${T})`;
   for (const [person, handle] of [
@@ -321,86 +311,59 @@ const categories = (sent: ReadonlyArray<KinApnsPush>) =>
   sent.map((push) => (push.payload as { aps: { category: string } }).aps.category);
 
 describe("KinPushSender", () => {
-  it.effect("sends approval pushes only to approvers' devices, with ids and fixed text", () => {
+  it.effect("a card posted quiet is only a badge, even when its push comes after the night", () => {
     const apns = makeApns();
     return Effect.gen(function* () {
-      const { sender, notify, sql } = yield* seed;
-      const actions = yield* PendingActions.KinPendingActions;
-      const { action } = yield* actions.create({
-        orgId,
-        kind: "merge_pull_request",
-        target: {
-          _tag: "pull_request",
-          host: "github.com",
-          repo: "GLDRoger/t3code",
-          number: 212,
-          mergeMethod: "squash",
-          deleteBranchAfter: false,
-        },
-        resolved: {
-          _tag: "pull_request",
-          headSha: "a".repeat(40),
-          base: "main",
-          head: "kin/fix-212",
-          title: "Fix the flaky payments test",
-          additions: 3,
-          deletions: 1,
-          files: 1,
-          checks: [],
-        },
-        targetDigest: "1".repeat(64),
-        reason: "Approve now, the token is ghp_secret",
-        requestedBy: { agentId: "lead", threadId: "thread-lead" },
-        provenance: {
-          startedBy: { humanId: member },
-          startedByRole: "member",
-          chain: [],
-          ceilingBelowOwner: true,
-        },
-        source: KinEventId.make("evt-212"),
-      } as unknown as PendingActions.KinPendingActionCreateInput);
-
-      // The send outlives the request that asked for it.
-      const handed = yield* Deferred.make<Fiber.Fiber<Sender.KinPushOutcome>>();
-      const request = yield* sender.notify({ _tag: "approval", orgId, actionId: action.id }).pipe(
-        Effect.flatMap((delivery) => Deferred.succeed(handed, delivery)),
-        Effect.andThen(Effect.never),
-        Effect.forkChild,
-      );
-      const delivery = yield* Deferred.await(handed);
-      yield* Fiber.interrupt(request);
-      const outcome = yield* Fiber.join(delivery);
-      assert.deepStrictEqual(outcome, { status: "ready", sent: 2, suppressed: 0, failed: 0 });
-      assert.deepStrictEqual(
-        apns.sent.map((push) => [push.token, push.environment]),
-        [
-          [ownerPhone, "development"],
-          [ownerTablet, "production"],
-        ],
-      );
-      assert.deepStrictEqual(apns.sent[0]?.payload, {
-        aps: {
-          alert: { title: "Approval needed", body: "Merge #212 is waiting on you" },
-          badge: 0,
-          category: "kin.approval",
-          sound: "default",
-        },
-        body: {
-          kin: 1,
-          orgId,
-          pendingActionId: action.id,
-          deepLink: `/kin/env_kin/org_01/actions/${encodeURIComponent(action.id)}`,
-        },
+      const { sql, notify } = yield* seed;
+      // Posted in her quiet hours (`postCard` marked it), its push held until its turn ended at 09:00.
+      const messageId = yield* postMessage(sql, { agentMemberId: "m_fin_dm" }, "posted", {
+        chatId: "chat_dm",
+        body: "",
+        silent: true,
       });
-      const wire = JSON.stringify(apns.sent.map((push) => push.payload));
-      for (const leaked of ["ghp_secret", "flaky payments", "a".repeat(40)])
-        assert.notInclude(wire, leaked);
+      const widgetId = KinWidgetId.make(`w_${messageId}`);
+      yield* sql`INSERT INTO kin_widgets (widget_id, org_id, chat_id, message_id, widget_class, type,
+          revision, state_json, awaiting_json, updated_at)
+        VALUES (${widgetId}, 'org_01', 'chat_dm', ${messageId}, 'native', 'choice', 1,
+          ${JSON.stringify({
+            question: "Is the Juniper shipment still on for Monday?",
+            detail: null,
+            options: [
+              { optionId: "option-1", label: "Yes" },
+              { optionId: "option-2", label: "No" },
+            ],
+            answer: null,
+          })}, ${JSON.stringify([owner])}, ${T})`;
+      yield* TestClock.setTime(Date.parse("2026-11-08T14:00:00Z")); // 09:00 in New York
+      yield* notify({ _tag: "widget", orgId, widgetId });
+      assert.isNotEmpty(apns.sent);
+      for (const push of apns.sent) {
+        const { aps } = push.payload as { aps: Record<string, unknown> };
+        assert.deepStrictEqual(Object.keys(aps), ["badge"]);
+      }
+      assert.notInclude(JSON.stringify(apns.sent), "Juniper");
+    }).pipe(Effect.provide(build(apns)));
+  });
 
-      // Once the approver's key session is revoked, nobody is an approver and nothing is sent.
-      yield* sql`UPDATE auth_sessions SET revoked_at = ${T} WHERE session_id = 'sess-key'`;
-      const after = yield* notify({ _tag: "approval", orgId, actionId: action.id });
-      assert.strictEqual(after.sent, 0);
-      assert.strictEqual(apns.sent.length, 2);
+  it.effect("an ask's reference line in the asking chat pushes nobody, in a group or alone", () => {
+    const apns = makeApns();
+    return Effect.gen(function* () {
+      const { sql, notify } = yield* seed;
+      const line = "Finance asked Zoya a question. The card is in Zoya's chat with Finance.";
+      for (const [chatId, agentMemberId, mentions] of [
+        ["chat_team", "m_fin", ["m_priya"]],
+        ["chat_dm", "m_fin_dm", []],
+      ] as const) {
+        const messageId = yield* postMessage(sql, { agentMemberId }, "posted", {
+          chatId,
+          body: line,
+          mentions,
+        });
+        yield* sql`UPDATE kin_messages SET ask_ref_json = json_object('askId', 'ASK-1', 'personId', 'zoya')
+          WHERE org_id = ${orgId} AND message_id = ${messageId}`;
+        yield* notify({ _tag: "message", orgId, messageId });
+      }
+      assert.deepStrictEqual(apns.sent, []);
     }).pipe(Effect.provide(build(apns)));
   });
 
@@ -528,10 +491,11 @@ describe("KinPushSender", () => {
       assert.isUndefined(apns.sent[0]?.collapseId, choice);
       // Three answers, Kin's own Confirm (no open question), an answer that acts or sends, a
       // sent-up draft (approved where it is read, R12): a plain notice whose tap opens the card.
-      for (const [state, open, draft] of [
-        [question(["Signed", "Not yet", "Lost it"]), true],
-        [question(["Confirm", "Cancel"]), false],
+      for (const [expectedBody, state, open, draft] of [
+        ["Is the Harbourline NDA signed?", question(["Signed", "Not yet", "Lost it"]), true],
+        ["Quick one on W-8.", question(["Confirm", "Cancel"]), false],
         [
+          "Is the Harbourline NDA signed?",
           question(["Start W-8", "Not yet"], {
             options: [
               { optionId: "option-1", label: "Start W-8", action: { line: "Starts W-8." } },
@@ -541,6 +505,7 @@ describe("KinPushSender", () => {
           true,
         ],
         [
+          "Quick one on W-8.",
           question(["Confirm", "Cancel"], {
             send: {
               service: "Gmail",
@@ -557,6 +522,7 @@ describe("KinPushSender", () => {
           true,
         ],
         [
+          "Quick one on W-8.",
           question(["Approve", "Changes first"], {
             draft: "## Harbourline retainer\n\nMonthly fee: ₹2,50,000",
           }),
@@ -567,9 +533,7 @@ describe("KinPushSender", () => {
         assert.isTrue(isChoiceCard(state));
         yield* ask(state, open, draft);
         assert.deepStrictEqual(categories(apns.sent), ["kin.message"], JSON.stringify(state));
-        assert.deepStrictEqual(alerts(apns.sent), [
-          { title: "Payments team", body: "Quick one on W-8." },
-        ]);
+        assert.deepStrictEqual(alerts(apns.sent), [{ title: "Payments team", body: expectedBody }]);
       }
 
       // Kin's own unprompted card (a recommendation) waits on them without ringing: a badge only.
@@ -705,6 +669,40 @@ describe("KinPushSender", () => {
     }).pipe(Effect.provide(build(apns)));
   });
 
+  it.effect("one reply's three bubbles ring and count only once on each device", () => {
+    const apns = makeApns();
+    return Effect.gen(function* () {
+      const { notify, sql } = yield* seed;
+      const ids = [];
+      for (const [index, body] of [
+        "CI is green.",
+        "The build passed.",
+        "It's ready to ship.",
+      ].entries())
+        ids.push(
+          yield* postMessage(sql, { agentMemberId: "m_fin_dm" }, "posted", {
+            chatId: "chat_dm",
+            body,
+            silent: index > 0,
+          }),
+        );
+      for (const messageId of ids) yield* notify({ _tag: "message", orgId, messageId });
+      assert.deepStrictEqual(
+        apns.sent
+          .map((push) => [push.token, (push.payload as { aps: { badge: number } }).aps.badge])
+          .toSorted(),
+        [
+          [ownerPhone, 1],
+          [ownerTablet, 1],
+        ].toSorted(),
+      );
+      assert.deepStrictEqual(
+        alerts(apns.sent).map((alert) => alert?.body),
+        ["CI is green.", "CI is green."],
+      );
+    }).pipe(Effect.provide(build(apns)));
+  });
+
   it.effect("a card its turn's reply already rang for rings only those the reply didn't", () => {
     const apns = makeApns();
     return Effect.gen(function* () {
@@ -773,6 +771,90 @@ describe("KinPushSender", () => {
       assert.strictEqual((yield* notify({ _tag: "message", orgId, messageId: anchor })).sent, 0);
     }).pipe(Effect.provide(build(apns)));
   });
+
+  it.effect(
+    "an open question's notification is the question, not the message it hangs under",
+    () => {
+      const apns = makeApns();
+      return Effect.gen(function* () {
+        const { notify, sql } = yield* seed;
+        yield* TestClock.setTime(Date.parse("2026-11-08T14:00:00Z"));
+        const chatId = KinChatId.make("chat_dm");
+        const question =
+          "Arjun got 10,000 on 4 Jul and 5,000 on 10 Jul. What were these two transfers?";
+        const reply =
+          "Your 36,000 to yourself on 21 Oct is already accounted for: Avalon Flow applied it across your older expenses.";
+        const options = [
+          { optionId: "reimbursement", label: "Reimbursements" },
+          { optionId: "advance", label: "Advances" },
+          { optionId: "other", label: "Something else" },
+        ];
+        const card = (
+          body: string,
+          choices: typeof options,
+          { brief = false, asked = true, prompt = question } = {},
+        ) =>
+          Effect.gen(function* () {
+            const messageId = yield* postMessage(sql, { agentMemberId: "m_fin_dm" }, "posted", {
+              chatId,
+              body,
+            });
+            const widgetId = KinWidgetId.make(`w_${messageId}`);
+            const state = { question: prompt, detail: null, options: choices, answer: null };
+            yield* sql`INSERT INTO kin_widgets (widget_id, org_id, chat_id, message_id, widget_class,
+              type, revision, state_json, awaiting_json, updated_at)
+            VALUES (${widgetId}, ${orgId}, ${chatId}, ${messageId}, 'native', 'choice', 1,
+              ${JSON.stringify(state)}, ${JSON.stringify([owner])}, ${T})`;
+            if (brief)
+              yield* sql`UPDATE kin_messages SET form = 'brief' WHERE message_id = ${messageId}`;
+            if (asked)
+              yield* sql`INSERT INTO kin_questions (question_id, org_id, agent_id, person_id,
+                chat_id, kind, widget_id, question, safe, asked_at, due_at, act_at, state)
+              VALUES (${`q_${widgetId}`}, ${orgId}, 'lead_fin', ${owner}, ${chatId}, 'card',
+                ${widgetId}, ${prompt}, 0, ${NOW}, ${NOW}, ${NOW}, 'open')`;
+            apns.sent.length = 0;
+            yield* notify({ _tag: "widget", orgId, widgetId });
+            const [push] = apns.sent;
+            assert.isDefined(push);
+            return {
+              alert: alerts([push])[0],
+              category: (push.payload as { aps: { category?: string } }).aps.category,
+            };
+          });
+
+        assert.deepStrictEqual(yield* card(reply, options), {
+          alert: { title: "Finance · Question", body: question },
+          category: "kin.message",
+        });
+        assert.deepStrictEqual(
+          yield* card("## Needs you\n- The Orbit Dental renewal is due.", options, { brief: true }),
+          {
+            alert: { title: "Finance · Morning brief", body: `Good morning · ${question}` },
+            category: "kin.message",
+          },
+        );
+        assert.deepStrictEqual(yield* card(reply, options.slice(0, 2)), {
+          alert: {
+            title: "Finance · Question",
+            body: `${question}\n1 · Reimbursements\n2 · Advances`,
+          },
+          category: "kin.choice",
+        });
+        const confirm = "Confirm the expense record for Orbit Dental.";
+        assert.deepStrictEqual(
+          yield* card(
+            confirm,
+            [
+              { optionId: "confirm", label: "Confirm" },
+              { optionId: "cancel", label: "Cancel" },
+            ],
+            { asked: false, prompt: "Record the Orbit Dental expense?" },
+          ),
+          { alert: { title: "Finance · Question", body: confirm }, category: "kin.message" },
+        );
+      }).pipe(Effect.provide(build(apns)));
+    },
+  );
 
   it.effect("a check-in's banner names that check-in after its turn has ended", () => {
     const apns = makeApns();
@@ -1173,6 +1255,65 @@ describe("KinPushSender", () => {
     },
   );
 
+  it.effect(
+    "a new trouble notice rings after an agent rang within the ration; a redraw does not",
+    () => {
+      const apns = makeApns();
+      return Effect.gen(function* () {
+        const { notify, sql } = yield* seed;
+        const sounds = () =>
+          apns.sent.map((push) => (push.payload as { aps: { sound?: string } }).aps.sound);
+        const agent = yield* postMessage(sql, { agentMemberId: "m_fin_dm" }, "posted", {
+          chatId: "chat_dm",
+        });
+        yield* notify({ _tag: "message", orgId, messageId: agent });
+        assert.deepStrictEqual(sounds(), ["default", "default"]);
+        apns.sent.length = 0;
+
+        const body = "Dispatch stopped being read.";
+        const messageId = yield* postMessage(sql, "system", "posted", {
+          chatId: "chat_dm",
+          body,
+          kind: "system",
+        });
+        yield* sql`INSERT INTO kin_troubles (org_id, trouble_id, cause, opened_at, told_at)
+        VALUES (${orgId}, ${messageId}, 'connection', ${NOW}, ${NOW})`;
+        const widgetId = KinWidgetId.make(messageId);
+        yield* sql`INSERT INTO kin_widgets (widget_id, org_id, chat_id, message_id, widget_class, type,
+          revision, state_json, awaiting_json, updated_at)
+        VALUES (${widgetId}, ${orgId}, 'chat_dm', ${messageId}, 'native', 'host_trouble', 1, '{}', '[]', ${T})`;
+        yield* notify({ _tag: "message", orgId, messageId });
+        assert.deepStrictEqual(
+          alerts(apns.sent).map((alert) => alert?.body),
+          [body, body],
+        );
+        assert.deepStrictEqual(sounds(), ["default", "default"]);
+
+        apns.sent.length = 0;
+        yield* sql`UPDATE kin_widgets SET revision = 2 WHERE org_id = ${orgId} AND widget_id = ${widgetId}`;
+        assert.strictEqual((yield* notify({ _tag: "widget", orgId, widgetId })).sent, 0);
+        assert.deepStrictEqual(apns.sent, []);
+
+        yield* TestClock.adjust("27 hours");
+        const nextDay = yield* Clock.currentTimeMillis;
+        yield* sql`UPDATE kin_troubles SET closed_at = ${NOW} WHERE trouble_id = ${messageId}`;
+        const quiet = yield* postMessage(sql, "system", "posted", {
+          chatId: "chat_dm",
+          body,
+          kind: "system",
+        });
+        yield* sql`INSERT INTO kin_troubles (org_id, trouble_id, cause, opened_at, told_at)
+          VALUES (${orgId}, ${quiet}, 'connection', ${nextDay}, ${nextDay})`;
+        yield* notify({ _tag: "message", orgId, messageId: quiet });
+        assert.deepStrictEqual(
+          alerts(apns.sent).map((alert) => alert?.body),
+          [body, body],
+        );
+        assert.deepStrictEqual(sounds(), [undefined, undefined]);
+      }).pipe(Effect.provide(build(apns)));
+    },
+  );
+
   it.effect("rings each person on their own clock and working hours", () => {
     const apns = makeApns();
     return Effect.gen(function* () {
@@ -1290,6 +1431,12 @@ describe("KinPushSender", () => {
         messageId: yield* postMessage(sql, "system", "posted", silent),
       });
       assert.deepStrictEqual(apns.sent, []);
+      yield* notify({
+        _tag: "message",
+        orgId,
+        messageId: yield* postMessage(sql, dm, "posted", silent),
+      });
+      assert.deepStrictEqual(apns.sent, []);
       const messageId = yield* postMessage(sql, dm, "posted", { chatId: "chat_dm" });
       yield* notify({ _tag: "message", orgId, messageId });
       // One unread in the group and one in the DM; Waiting on you isn't unread, so it isn't counted.
@@ -1392,6 +1539,9 @@ describe("KinPushSender", () => {
         platform: "ios",
         apsEnvironment: "development",
       });
+      const desktop = yield* DesktopNotices.KinDesktopNotices;
+      const laptop = yield* desktop.listen(orgId, member, AuthSessionId.make("sess-laptop"));
+      const other = yield* desktop.listen(orgId, member, AuthSessionId.make("sess-member"));
       const linked = { _tag: "device", orgId, sessionId: "sess-laptop" } as const;
       assert.deepStrictEqual(yield* notify(linked), {
         status: "ready",
@@ -1408,6 +1558,11 @@ describe("KinPushSender", () => {
       assert.equal(
         (push!.payload as { body: { deepLink: string } }).body.deepLink,
         "/kin/env_kin/org_01/people/h_member/devices",
+      );
+      assert.deepStrictEqual(yield* Queue.clear(laptop), []);
+      assert.deepStrictEqual(
+        (yield* Queue.clear(other)).map(({ title, ring }) => [title, ring]),
+        [["New device linked", true]],
       );
       // A device already removed again announces nothing.
       apns.sent.length = 0;
@@ -1866,43 +2021,6 @@ describe("KinPushSender", () => {
     },
   );
 
-  it.effect("sends what a key change owes from its stored row to the owner, loud, and once", () => {
-    const apns = makeApns();
-    return Effect.gen(function* () {
-      const { sender, notify, sql } = yield* seed;
-      const notice = yield* postMessage(sql, "system", "posted", { chatId: "chat_dm" });
-      const body = `"Phone" (iOS) can now approve for Kin. It was set up on Sun 8 Nov, 00:00 UTC. ${"x".repeat(120)} If that wasn't you, remove it in Settings, then Approvals.`;
-      // As a key change's transaction leaves them: one with its chat notice, one with none.
-      yield* sql`INSERT INTO kin_key_pushes (org_id, thumbprint, change, body, message_id, owed_at)
-        VALUES ('org_01', ${"k".repeat(43)}, 'added', ${body}, ${notice}, ${NOW}),
-          ('org_01', ${"k".repeat(43)}, 'removed', 'Removed.', NULL, ${NOW + 1})`;
-      // The notice doesn't ring for itself: its key push says the same.
-      assert.strictEqual((yield* notify({ _tag: "message", orgId, messageId: notice })).sent, 0);
-
-      // 22:00 in New York: quiet hours, which a key change rings through.
-      yield* TestClock.setTime(NOW + 3 * 60 * 60 * 1000);
-      assert.strictEqual(yield* sender.flushKeyPushes, 2);
-      assert.deepStrictEqual(
-        apns.sent.map((push) => push.token),
-        [ownerPhone, ownerTablet, ownerPhone, ownerTablet],
-      );
-      assert.deepStrictEqual(alerts(apns.sent), [
-        { title: "Kin approvals", body },
-        { title: "Kin approvals", body },
-        { title: "Kin approvals", body: "Removed." },
-        { title: "Kin approvals", body: "Removed." },
-      ]);
-      assert.deepStrictEqual((apns.sent[0]!.payload as { body: unknown }).body, {
-        kin: 1,
-        orgId,
-        deepLink: "/kin/env_kin/org_01/approvals",
-      });
-      // Settled once sent, so the next start's pass sends nothing again.
-      assert.strictEqual(yield* sender.flushKeyPushes, 0);
-      assert.strictEqual(apns.sent.length, 4);
-    }).pipe(Effect.provide(build(apns)));
-  });
-
   it.effect("tells a person's taps on someone's tasks in one banner per mover, in no chat", () => {
     const apns = makeApns();
     return Effect.gen(function* () {
@@ -1928,7 +2046,10 @@ describe("KinPushSender", () => {
         });
       const deliver = deliverHeld(
         orgId,
-        { notice: () => Effect.die("a task move is no chat line") },
+        {
+          notice: () => Effect.die("a task move is no chat line"),
+          dismissArrival: () => Effect.die("No arrival note"),
+        },
         { notify: (notification) => sender.notify(notification).pipe(Effect.tap(Fiber.join)) },
       );
       const banners = () =>
@@ -2265,7 +2386,10 @@ describe("KinPushSender", () => {
         });
       const deliver = deliverHeld(
         orgId,
-        { notice: () => Effect.die("a held ring is no chat line") },
+        {
+          notice: () => Effect.die("a held ring is no chat line"),
+          dismissArrival: () => Effect.die("No arrival note"),
+        },
         { notify: (notification) => sender.notify(notification).pipe(Effect.tap(Fiber.join)) },
       );
       const rung = () =>
@@ -2347,20 +2471,73 @@ describe("KinPushSender", () => {
     }).pipe(Effect.provide(build(apns)));
   });
 
-  it.effect("sends nothing without an APNs key", () => {
-    const apns = makeApns("unconfigured");
-    return Effect.gen(function* () {
-      const { notify, sql } = yield* seed;
-      const messageId = yield* postMessage(sql, { personId: owner, memberId: "m_owner" });
-      assert.deepStrictEqual(yield* notify({ _tag: "message", orgId, messageId }), {
-        status: "unconfigured",
-        sent: 0,
-        suppressed: 0,
-        failed: 0,
-      });
-      assert.strictEqual(apns.sent.length, 0);
-    }).pipe(Effect.provide(build(apns)));
-  });
+  it.effect(
+    "sends desktop notices without phone gateways, with quiet hours, mutes and rationing",
+    () => {
+      const apns = makeApns("unconfigured");
+      const fcm = makeFcm("unconfigured");
+      return Effect.gen(function* () {
+        const { notify, sql } = yield* seed;
+        const messageId = yield* postMessage(sql, { personId: owner, memberId: "m_owner" });
+        assert.deepStrictEqual(yield* notify({ _tag: "message", orgId, messageId }), {
+          status: "unconfigured",
+          sent: 0,
+          suppressed: 0,
+          failed: 0,
+        });
+        const desktop = yield* DesktopNotices.KinDesktopNotices;
+        const queue = yield* desktop.listen(orgId, owner, AuthSessionId.make("sess-rhea-desktop"));
+        const teammate = yield* desktop.listen(orgId, member, AuthSessionId.make("sess-zoya"));
+        const say = Effect.fn("test.say")(function* () {
+          const messageId = yield* postMessage(sql, { agentMemberId: "m_fin_dm" }, "posted", {
+            chatId: "chat_dm",
+            body: "The Tidewater Freight draft is ready.",
+          });
+          yield* notify({ _tag: "message", orgId, messageId });
+          return yield* Queue.clear(queue);
+        });
+        assert.deepStrictEqual(yield* say(), [
+          {
+            title: "Finance · Update",
+            body: "The Tidewater Freight draft is ready.",
+            ring: true,
+            data: {
+              kin: 1,
+              orgId,
+              chatId: KinChatId.make("chat_dm"),
+              deepLink: "/kin/env_kin/org_01/chats/chat_dm",
+            },
+          },
+        ]);
+        assert.deepStrictEqual(yield* Queue.clear(teammate), []);
+        assert.deepStrictEqual(yield* say(), []);
+
+        yield* TestClock.setTime(Date.parse("2026-11-08T03:00:00Z"));
+        assert.deepStrictEqual(
+          (yield* say()).map(({ ring }) => ring),
+          [false],
+        );
+        yield* sql`UPDATE kin_chat_members SET muted_until = '2026-12-01T00:00:00.000Z'
+        WHERE member_id = 'm_owner_dm'`;
+        assert.deepStrictEqual(yield* say(), []);
+        yield* TestClock.adjust("20 hours");
+        yield* sql`UPDATE kin_chat_members SET muted_until = NULL WHERE member_id = 'm_owner_dm'`;
+        // Ring rationing happens after recipient selection and before desktop delivery.
+        yield* sql`CREATE TEMP TRIGGER leave_chat_at_ring AFTER UPDATE ON kin_push_rings
+          WHEN NEW.org_id = 'org_01' AND NEW.person_id = 'h_owner'
+          BEGIN
+            UPDATE kin_chat_members SET left_at = '2026-11-08T23:00:00.000Z'
+            WHERE member_id = 'm_owner_dm';
+          END`;
+        assert.deepStrictEqual(yield* say(), []);
+        const [left] = yield* sql<{ left_at: string | null }>`SELECT left_at
+          FROM kin_chat_members WHERE member_id = 'm_owner_dm'`;
+        assert.equal(left?.left_at, "2026-11-08T23:00:00.000Z");
+        assert.strictEqual(apns.sent.length, 0);
+        assert.strictEqual(fcm.sent.length, 0);
+      }).pipe(Effect.provide(build(apns, fcm)));
+    },
+  );
 });
 
 describe("kinTasksSubject", () => {
@@ -3188,6 +3365,81 @@ describe("KinPushSender withdrawals", () => {
     },
   );
 
+  it.effect(
+    "a held-back message quietly replaces the chat's banner with its count and words",
+    () => {
+      const apns = makeApns();
+      return Effect.gen(function* () {
+        const { notify, sql, sender } = yield* seedTopical;
+        const chatId = KinChatId.make("chat_dm");
+        const collapseId = kinTopicCollapseId(EnvironmentId.make("env_kin"), orgId, "c:chat_dm");
+        const say = (body: string) =>
+          Effect.gen(function* () {
+            apns.sent.length = 0;
+            const messageId = yield* postMessage(sql, { agentMemberId: "m_fin_dm" }, "posted", {
+              chatId,
+              body,
+            });
+            yield* notify({ _tag: "message", orgId, messageId });
+            return messageId;
+          });
+        const pushTo = (token: KinPushToken) => {
+          const push = apns.sent.find((one) => one.token === token);
+          assert.isDefined(push);
+          return push;
+        };
+        const badgeOnly = (token: KinPushToken, badge: number) => {
+          const push = pushTo(token);
+          assert.deepStrictEqual(payloadOf(push).aps, { badge });
+          assert.isUndefined(push.collapseId);
+        };
+
+        yield* say("The invoices are ready.");
+        const first = pushTo(ownerPhone);
+        assert.strictEqual(first.collapseId, collapseId);
+        assert.strictEqual(payloadOf(first).aps.sound, "default");
+
+        yield* TestClock.adjust("20 seconds");
+        const second = yield* say("The renewal is due Friday.");
+        const replacement = pushTo(ownerPhone);
+        assert.deepStrictEqual(payloadOf(replacement).aps.alert, {
+          title: "Finance · 2 new",
+          body: "The renewal is due Friday.",
+        });
+        assert.strictEqual(replacement.collapseId, collapseId);
+        assert.strictEqual(payloadOf(replacement).aps["interruption-level"], "passive");
+        assert.isUndefined(payloadOf(replacement).aps.sound);
+        badgeOnly(ownerTablet, 2);
+
+        yield* sql`INSERT INTO kin_read_state (org_id, chat_id, member_id, last_read_seq, updated_at)
+        SELECT ${orgId}, ${chatId}, 'm_owner_dm', seq, ${T} FROM kin_messages
+        WHERE message_id = ${second}`;
+        yield* notify({ _tag: "read", orgId, chatId, memberId: KinMemberId.make("m_owner_dm") });
+        yield* say("The receipt is filed.");
+        badgeOnly(ownerPhone, 1);
+        apns.sent.length = 0;
+        yield* afterBatch(sender);
+        assert.deepStrictEqual(payloadOf(pushTo(ownerPhone)).body.withdraw, [
+          { topic: "c:chat_dm", version: 2 },
+        ]);
+
+        yield* say("The statement is filed.");
+        badgeOnly(ownerPhone, 2);
+
+        yield* TestClock.adjust("31 minutes");
+        yield* say("The ledger is ready.");
+        assert.strictEqual(payloadOf(pushTo(ownerPhone)).aps.sound, "default");
+        yield* sql`UPDATE kin_chat_members SET muted_until = '2026-12-01T00:00:00.000Z'
+        WHERE member_id = 'm_owner_dm'`;
+        yield* say("The balance is reconciled.");
+        badgeOnly(ownerPhone, 4);
+        yield* TestClock.adjust("31 minutes");
+        yield* say("The report is ready.");
+        badgeOnly(ownerPhone, 5);
+      }).pipe(Effect.provide(build(apns)));
+    },
+  );
+
   it.effect("an agent's withdrawn or replaced message changes its chat's banner quietly", () => {
     const apns = makeApns();
     return Effect.gen(function* () {
@@ -3195,6 +3447,8 @@ describe("KinPushSender withdrawals", () => {
       yield* pairChat(sql);
       const from = { personId: member, memberId: "m_priya_pair" };
       const chatId = KinChatId.make("chat_pair");
+      const desktop = yield* DesktopNotices.KinDesktopNotices;
+      const queue = yield* desktop.listen(orgId, owner, AuthSessionId.make("sess-rhea-desktop"));
       const shown = () =>
         apns.sent
           .filter((push) => push.token === ownerPhone && !push.background)
@@ -3214,10 +3468,16 @@ describe("KinPushSender withdrawals", () => {
       yield* notify({ _tag: "message", orgId, messageId: b });
       apns.sent.length = 0;
 
+      assert.deepStrictEqual(
+        (yield* Queue.clear(queue)).map(({ body }) => body),
+        ["The deck is ready", "Printer says Tuesday"],
+      );
+
       // Put right: the banner shows the new words, with no sound.
       yield* sql`UPDATE kin_messages SET body = 'Printer says Wednesday' WHERE message_id = ${b}`;
       yield* notify({ _tag: "restate", orgId, chatId, messageId: b });
       assert.deepStrictEqual(shown(), [["Printer says Wednesday", null, 3]]);
+      assert.deepStrictEqual(yield* Queue.clear(queue), []);
       // A message the banner no longer shows changes nothing on the phone.
       apns.sent.length = 0;
       yield* notify({ _tag: "restate", orgId, chatId, messageId: a });
@@ -3228,6 +3488,7 @@ describe("KinPushSender withdrawals", () => {
       yield* sql`UPDATE kin_messages SET status = 'deleted' WHERE message_id = ${b}`;
       yield* notify({ _tag: "restate", orgId, chatId, messageId: b });
       assert.deepStrictEqual(shown(), [["The deck is ready", null, 4]]);
+      assert.deepStrictEqual(yield* Queue.clear(queue), []);
       // With nothing older unread, it goes.
       apns.sent.length = 0;
       yield* sql`UPDATE kin_messages SET status = 'deleted' WHERE message_id = ${a}`;
@@ -3660,6 +3921,13 @@ describe("KinPushSender withdrawals", () => {
       yield* notify({ _tag: "message", orgId, messageId: said });
       const card = yield* postWidget(sql, "deferral", { phase: "confirmed" }, [owner]);
       yield* notify({ _tag: "widget", orgId, widgetId: card });
+      const retired = "a:retired-approval" as KinPushTopic;
+      yield* sql`INSERT INTO kin_push_sent (org_id, person_id, topic, version, sent_at)
+        VALUES (${orgId}, ${owner}, ${retired}, 1, ${NOW})`;
+      yield* sql`ALTER TABLE kin_pending_actions RENAME TO legacy_pending_actions`;
+      assert.deepStrictEqual((yield* sender.reconcile(orgId, owner, [retired])).remove, [
+        { topic: retired, version: 1 },
+      ]);
       const shown = ["c:chat_pair", `w:${card}`, "c:chat_dm", "u:device-1"] as Array<KinPushTopic>;
       // Topics it never sent her it doesn't know: the phone decides on those by their age.
       assert.deepStrictEqual(yield* sender.reconcile(orgId, owner, shown), {

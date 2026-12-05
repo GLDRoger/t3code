@@ -1,3 +1,4 @@
+import * as NodeModule from "node:module";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -13,6 +14,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
  * `<app id>`. Kin only reads it, to copy it into its secret store once (see `appKey.ts`).
  */
 const SERVICE = "kin-github-app";
+const requireExternal = NodeModule.createRequire(import.meta.url);
 
 export class KinKeychainError extends Schema.TaggedError<KinKeychainError>()("KinKeychainError", {
   operation: Schema.Literals(["secret_service", "load", "get"]),
@@ -20,7 +22,7 @@ export class KinKeychainError extends Schema.TaggedError<KinKeychainError>()("Ki
 }) {
   override get message(): string {
     return this.operation === "secret_service"
-      ? `No Secret Service (org.freedesktop.secrets) answers on this user's D-Bus session, so Kin won't read the ${SERVICE} item. Start one for this user, such as gnome-keyring-daemon.`
+      ? `No Secret Service (org.freedesktop.secrets) answers on this user's D-Bus session, so Avalon Flow won't read the ${SERVICE} item. Start one for this user, such as gnome-keyring-daemon.`
       : `The OS keychain refused to ${this.operation} the ${SERVICE} item.`;
   }
 }
@@ -98,8 +100,8 @@ const make = (options: {
           cause: "org.freedesktop.secrets did not answer",
         });
       // Loading the native binding at startup can stop other platforms from opening.
-      const Keyring = yield* Effect.tryPromise({
-        try: () => import("@napi-rs/keyring"),
+      const Keyring = yield* Effect.try({
+        try: () => requireExternal("@napi-rs/keyring") as typeof import("@napi-rs/keyring"),
         catch: (cause) => new KinKeychainError({ operation: "load", cause }),
       });
       const value = yield* Effect.tryPromise({

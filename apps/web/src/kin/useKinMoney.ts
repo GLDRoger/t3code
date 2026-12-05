@@ -13,16 +13,21 @@ export {
 } from "@t3tools/client-runtime/kin/react/kinMoneyHooks";
 
 export const {
+  useKinKeepSuggestion,
   useKinLists,
   useKinMoneySummary,
   useKinListContext,
   useKinListEntries,
+  useKinSubscriptions,
   useKinDates,
+  useKinCalendar,
   useKinEntryChanges,
   useKinWorkFiles,
   useKinListChanges,
   useKinAskAgent,
   useKinCompanyProfile,
+  useKinBankSenders,
+  useKinBillSenders,
   useKinRates,
   useKinHomeCurrency,
   useKinCountryNeeded,

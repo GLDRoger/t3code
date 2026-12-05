@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   formatKinMoney,
   KIN_EXPORT_HOLDS,
@@ -26,7 +27,7 @@ import type { PayloadSigner } from "../../auth/PayloadSigner.ts";
 import type { SecretStoreError } from "../../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../../config.ts";
 import type { PersonIdentity } from "../chat/KinIdentity.ts";
-import { accessOf } from "../people/KinAccess.ts";
+import { accessSql, ownerLevel } from "../people/KinAccess.ts";
 import type {
   ImportClient,
   ImportEntry,
@@ -84,17 +85,16 @@ const decodeClaims = Schema.decodeUnknownOption(ClaimsJson);
 
 const ownerOnly = new KinChatError({
   reason: "not_allowed",
-  message: "Only the owner can download everything.",
+  message: "Only the owner or a co-owner can download everything.",
 });
 
-/** The owner of `orgId` among the caller's people, or the refusal. */
+/** The owner-level person of `orgId` among the caller's people, or the refusal. */
 export const theOrgOwner = Effect.fn("KinExport.owner")(function* (
   people: ReadonlyArray<PersonIdentity>,
   orgId: KinOrgId,
 ) {
   const person = people.find((one) => one.orgId === orgId);
-  if (person === undefined || (yield* accessOf(orgId, person.personId)) !== "owner")
-    return yield* ownerOnly;
+  if (person === undefined || !(yield* ownerLevel(orgId, person.personId))) return yield* ownerOnly;
   return person;
 });
 
@@ -240,7 +240,11 @@ const listSpec = (def: ListDef): ImportList => {
   };
 };
 
-const make = Effect.fn("KinExport.make")(function* (orgId: KinOrgId, owner: KinPersonId) {
+const make = Effect.fn("KinExport.make")(function* (
+  orgId: KinOrgId,
+  personId: KinPersonId,
+  owner: KinPersonId,
+) {
   const sql = yield* SqlClient.SqlClient;
   const fs = yield* FileSystem.FileSystem;
   const { attachmentsDir } = yield* ServerConfig.ServerConfig;
@@ -329,7 +333,7 @@ const make = Effect.fn("KinExport.make")(function* (orgId: KinOrgId, owner: KinP
     format: "kin-import",
     version: 1,
     batch: "kin-export",
-    ...some("source", (org?.name ?? "").slice(0, 60).trim()),
+    ...some("source", capText(org?.name ?? "", 60).trim()),
     ...(defined.length === 0 ? {} : { lists: defined.map(listSpec) }),
   };
   const clientRows = pages(["clients"], false).pipe(
@@ -345,6 +349,9 @@ const make = Effect.fn("KinExport.make")(function* (orgId: KinOrgId, owner: KinP
         ...(row.category === "vendor" || row.category === "client" ? { kind: row.category } : {}),
         ...(row.state === "dropped" ? { state: "dropped" as const } : {}),
         ...some("gstin", text("gstin")),
+        ...(fields.accountsForTax === "true" || fields.accountsForTax === "false"
+          ? { accountsForTax: fields.accountsForTax === "true" }
+          : {}),
         ...some("address", text("address")),
         ...some("terms", text("terms")),
         ...some("placeOfSupply", text("placeOfSupply")),
@@ -459,16 +466,17 @@ const make = Effect.fn("KinExport.make")(function* (orgId: KinOrgId, owner: KinP
             file_json AS "fileJson"
           FROM kin_doc_versions WHERE org_id = ${orgId} AND record_id = ${row.recordId}
           ORDER BY version DESC LIMIT 1`;
+        const file =
+          latest?.fileJson == null
+            ? undefined
+            : Option.getOrUndefined(decodeDocFile(latest.fileJson));
+        if (file?.source?.privateTo !== undefined && file.source.privateTo !== personId) return [];
         const shown = yield* sql<{ attachmentId: string }>`SELECT attachment_id AS "attachmentId"
           FROM kin_doc_files WHERE org_id = ${orgId} AND record_id = ${row.recordId}
           ORDER BY attachment_id`;
         for (const one of shown) keepFile(`docs/${row.key}`, one.attachmentId);
         if (latest?.bodyKind === "file" && latest.attachmentId !== null) {
-          keepFile(
-            "docs",
-            latest.attachmentId,
-            `${row.key} ${safeName(fileNameOf(latest.fileJson) ?? row.title)}`,
-          );
+          keepFile("docs", latest.attachmentId, `${row.key} ${safeName(file?.name ?? row.title)}`);
           return [];
         }
         const name = `docs/${row.key} ${safeName(row.title)}.md`;
@@ -568,14 +576,14 @@ const make = Effect.fn("KinExport.make")(function* (orgId: KinOrgId, owner: KinP
   );
 
   const readme = [
-    `Everything Kin keeps for ${org?.name ?? "the company"}, taken out on ${dayIn(yield* Clock.currentTimeMillis, zone)}.`,
+    `Everything Avalon Flow keeps for ${org?.name ?? "the company"}, taken out on ${dayIn(yield* Clock.currentTimeMillis, zone)}.`,
     "",
     KIN_EXPORT_HOLDS,
     "",
     KIN_EXPORT_LEAVES,
     "",
     "kin.jsonl  Clients, contacts, projects, every list and its entries with their payments, in the format `kin import` reads.",
-    "           Restore it on the computer running Kin with: t3 kin import --file kin.jsonl --apply",
+    "           Restore it on the computer running Avalon Flow with: t3 kin import --file kin.jsonl --apply",
     "           What it makes is owned by whoever imports it.",
     "docs/      Each doc as it reads now, and the files docs show.",
     "files/     Files kept on entries, such as invoice PDFs and receipts, and on their comments.",
@@ -614,15 +622,19 @@ const decodeDocFile = Schema.decodeUnknownOption(Schema.fromJsonString(KinDocFil
 const decodeCommentFiles = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Array(KinAttachment)),
 );
-const fileNameOf = (json: string | null) =>
-  json === null ? undefined : Option.getOrUndefined(decodeDocFile(json))?.name;
 const text = (value: string) => Stream.make(new TextEncoder().encode(value));
 
-/** The zip, after checking again that `personId` is the org's owner. */
+/** The zip, after checking again that `personId` is owner-level in the org. */
 export const exportZip = Effect.fn("KinExport.zip")(function* (
   orgId: KinOrgId,
   personId: KinPersonId,
 ) {
-  if ((yield* accessOf(orgId, personId)) !== "owner") return yield* ownerOnly;
-  return yield* make(orgId, personId);
+  if (!(yield* ownerLevel(orgId, personId))) return yield* ownerOnly;
+  const sql = yield* SqlClient.SqlClient;
+  const [owner] = yield* sql<{ personId: KinPersonId }>`SELECT p.person_id AS "personId"
+    FROM kin_people p
+    WHERE p.org_id = ${orgId} AND p.removed_at IS NULL AND ${sql.literal(accessSql("p"))} = 'owner'
+    ORDER BY p.access = 'owner' DESC, p.person_id LIMIT 1`;
+  if (owner === undefined) return yield* ownerOnly;
+  return yield* make(orgId, personId, owner.personId);
 }, workFailure);

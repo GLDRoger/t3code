@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KinAgentId,
   KinChatId,
@@ -40,6 +41,8 @@ import * as Repository from "../chat/KinChatRepository.ts";
 import * as ChatService from "../chat/KinChatService.ts";
 import { KinIdentity, KinIdentityConfig, type PersonIdentity } from "../chat/KinIdentity.ts";
 import * as KinPersistence from "../persistence/KinPersistence.ts";
+import { modelChangeNotice } from "../dreaming/dreamModel.ts";
+import * as Memory from "../memory/Memory.ts";
 import { KinPresence, syncQueued } from "../reply/KinPresence.ts";
 import {
   isOwnerHimself,
@@ -65,8 +68,13 @@ import {
   driverOf,
   findProviderModel,
   leadProviderProblem,
+  modelLabel,
 } from "./leadModels.ts";
-import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
+import { CHIEF_OF_STAFF_DOMAIN, liveLead } from "./orgLeads.ts";
+import {
+  ProviderRegistry,
+  shouldRetainMissingProviderModels,
+} from "../../provider/ProviderRegistry.ts";
 import { ServerConfig } from "../../config.ts";
 import {
   readProviderStatusCache,
@@ -157,6 +165,18 @@ const transaction = <A, E, R>(
       ),
     );
 
+/**
+ * People tell agents apart by name, so no two live ones in a company share it, in any case.
+ * NFC matches a combining accent to the precomposed one; upper-then-lower folds `ς` with `σ`.
+ */
+const nameKey = (name: string) => name.trim().normalize("NFC").toUpperCase().toLowerCase();
+const namedLike = (leads: ReadonlyArray<LeadSummary>, name: string, except?: KinAgentId) =>
+  leads.find(
+    (lead) =>
+      lead.agentId !== except && lead.retiredAt === null && nameKey(lead.name) === nameKey(name),
+  );
+const nameTaken = (name: string) => refuse("conflict", `Another agent is already called ${name}.`);
+
 const leadsChanged = Effect.fn("KinLeadProvision.leadsChanged")(function* (orgId: KinOrgId) {
   yield* (yield* KinRefreshObserver).touch(orgId, "leads");
 });
@@ -207,7 +227,7 @@ const creatorFor = Effect.fn("KinLeadProvision.creatorFor")(function* (creator: 
     if (person === undefined)
       return yield* refuse(
         "not_owner",
-        "That session doesn't map to the Kin owner. Pair a client with the standard scopes, or pass --person.",
+        "That session doesn't map to the Avalon Flow owner. Pair a client with the standard scopes, or pass --person.",
       );
     return person;
   }
@@ -227,7 +247,7 @@ const mayCreate = Effect.fn("KinLeadProvision.mayCreate")(function* (person: Per
     return;
   return yield* refuse(
     "not_owner",
-    `Person ${person.personId} isn't owner-level in Kin org ${owner.orgId}. Only the owner or a co-owner can create agents.`,
+    `Person ${person.personId} isn't owner-level in Avalon Flow org ${owner.orgId}. Only the owner or a co-owner can create agents.`,
   );
 });
 
@@ -269,13 +289,16 @@ export const create = Effect.fn("KinLeadProvision.create")(function* (input: Cre
     Effect.gen(function* () {
       // A re-run reports the creator's live lead of that name and domain. Writable transactions
       // open with BEGIN IMMEDIATE, so this read-then-insert can't race another create.
-      const same = (yield* leadsIn(orgId, { liveOnly: true })).find(
+      const live = yield* leadsIn(orgId, { liveOnly: true });
+      const same = live.find(
         (lead) =>
           lead.ownerPersonId === owner.personId &&
           lead.name === input.name &&
           lead.domain === input.domain,
       );
       if (same !== undefined) return { _tag: "existing" as const, lead: same };
+      const taken = namedLike(live, input.name);
+      if (taken !== undefined) return yield* nameTaken(taken.name);
       const projects = yield* knownProjects(input.workerProjects);
       const agentId = KinAgentId.make(`lead-${SecureRandom.uuidV4Unsafe()}`);
       const now = yield* DateTime.now;
@@ -319,7 +342,7 @@ export const create = Effect.fn("KinLeadProvision.create")(function* (input: Cre
       yield* leadsChanged(orgId);
       return { _tag: "created" as const, lead };
     }),
-  );
+  ).pipe(Effect.tap(() => checkLeadNoticeNow(orgId)));
 });
 
 export const list = Effect.fn("KinLeadProvision.list")(function* () {
@@ -362,20 +385,9 @@ const change = Effect.fn("KinLeadProvision.change")(function* (
     intro: fields.intro?.trim() ?? lead.intro,
     roleTags: fields.roleTags === undefined ? lead.roleTags : [...new Set(fields.roleTags)],
   };
-  // `create` treats a live lead with the same owner, name and domain as the same lead.
-  const twin = live.find(
-    (entry) =>
-      entry.agentId !== agentId &&
-      entry.retiredAt === null &&
-      entry.ownerPersonId === lead.ownerPersonId &&
-      entry.name === next.name &&
-      entry.domain === next.domain,
-  );
-  if (twin !== undefined)
-    return yield* refuse(
-      "conflict",
-      `Another agent is already called ${next.name} in ${next.domain}.`,
-    );
+  // Only a changed spelling is checked, so agents that shared a name before this rule keep their other edits.
+  const twin = next.name === lead.name ? undefined : namedLike(live, next.name, agentId);
+  if (twin !== undefined) return yield* nameTaken(twin.name);
   const roleTags = yield* encodeRoleTags(next.roleTags).pipe(Effect.orDie);
   const changed = yield* sql`UPDATE kin_leads SET name = ${next.name}, domain = ${next.domain},
       charter = ${next.charter}, public_intro = ${next.intro}, role_tags_json = ${roleTags}
@@ -391,9 +403,8 @@ const change = Effect.fn("KinLeadProvision.change")(function* (
     WHERE org_id = ${orgId} AND agent_id = ${agentId} AND role = 'lead' RETURNING agent_id`;
   yield* leadsChanged(orgId);
   return {
-    ...lead,
-    ...next,
-    ...(fields.model === undefined ? {} : { model: fields.model }),
+    lead: { ...lead, ...next, model: fields.model ?? lead.model },
+    previousModel: lead.model,
   };
 });
 
@@ -433,12 +444,14 @@ const checkModel = Effect.fn("KinLeadProvision.checkModel")(function* (model: Mo
     provider.status !== "error" &&
     provider.availability !== "unavailable" &&
     provider.models.length > 0 &&
+    !shouldRetainMissingProviderModels(provider) &&
     findProviderModel(provider.models, model.model) === undefined
   )
     return yield* refuse(
       "not_claude",
-      `Model "${model.model}" is not listed for provider instance "${model.instanceId}". Open Kin Settings and use the agent model picker to see its models.`,
+      `Model "${model.model}" is not listed for provider instance "${model.instanceId}". Open Avalon Flow Settings and use the agent model picker to see its models.`,
     );
+  return { settings, provider };
 });
 
 /** Replaces a live lead's domain or charter, from the host's CLI. */
@@ -448,7 +461,7 @@ export const setCharter = Effect.fn("KinLeadProvision.setCharter")(function* (
 ) {
   const sql = yield* SqlClient.SqlClient;
   const { orgId } = (yield* KinIdentity).owner;
-  const lead = yield* transaction(
+  const { lead } = yield* transaction(
     sql,
     "KinLeadProvision.setCharter",
     change(orgId, agentId, fields),
@@ -501,7 +514,7 @@ const profileOf = (
     .slice(0, KIN_LEAD_TRACKING_CAP)
     .map((item): KinLeadTracking => ({
       kind: item.kind,
-      title: item.title.slice(0, 280),
+      title: capText(item.title, 280),
       ...(item.dueAt === null
         ? {}
         : { dueAt: DateTime.formatIso(DateTime.makeUnsafe(item.dueAt)) }),
@@ -600,16 +613,52 @@ export const update = Effect.fn("KinLeadProvision.update")(function* (input: {
   yield* mayCreate(person);
   if (person.orgId !== input.orgId)
     return yield* refuse("not_found", `Org ${input.orgId} has no agent ${input.agentId}.`);
-  if (input.fields.model !== undefined) yield* checkModel(input.fields.model);
+  const checked =
+    input.fields.model === undefined ? undefined : yield* checkModel(input.fields.model);
+  const recovery = yield* Effect.serviceOption(Memory.MemoryRecoveryHooks);
   return yield* transaction(
     sql,
     "KinLeadProvision.update",
     Effect.gen(function* () {
       const { owner } = yield* KinIdentity;
-      return yield* profileIn(
-        yield* change(person.orgId, input.agentId, input.fields, owner.personId),
-        person.personId,
+      const { lead, previousModel } = yield* change(
+        person.orgId,
+        input.agentId,
+        input.fields,
+        owner.personId,
       );
+      if (checked !== undefined && Option.isSome(recovery)) {
+        const line = modelChangeNotice(
+          checked.settings,
+          previousModel,
+          lead.model,
+          lead.name,
+          modelLabel(checked.provider === undefined ? null : [checked.provider], lead.model),
+        );
+        if (line !== undefined) {
+          const dreamLead = yield* liveLead(sql, lead.orgId, {
+            prefer: CHIEF_OF_STAFF_DOMAIN,
+          }).pipe(
+            Effect.catch((cause) =>
+              Effect.logWarning("Kin could not select the nightly memory update's agent", {
+                cause,
+              }).pipe(Effect.as(undefined)),
+            ),
+          );
+          if (dreamLead?.agentId === lead.agentId)
+            yield* sql.afterCommit(
+              Effect.suspend(() =>
+                recovery.value.notify({
+                  orgId: lead.orgId,
+                  branch: "none",
+                  reason: "Nightly memory update model changed",
+                  owner: line,
+                }),
+              ),
+            );
+        }
+      }
+      return yield* profileIn(lead, person.personId);
     }),
   );
 });
@@ -731,6 +780,10 @@ export const retire = Effect.fn("KinLeadProvision.retire")(function* (input: {
       if (changed.length === 0)
         return yield* refuse("conflict", `Agent ${lead.agentId} changed while retiring.`);
       yield* leadsChanged(lead.orgId);
+      yield* chats.mootAsks({
+        orgId: lead.orgId,
+        reason: { kind: "agent_retired", agentId: lead.agentId },
+      });
       const stopped = yield* Retirement.retire(
         { orgId: lead.orgId, agentId: lead.agentId, retiredAt, now: DateTime.toEpochMillis(now) },
         chats,
@@ -764,7 +817,7 @@ export const retire = Effect.fn("KinLeadProvision.retire")(function* (input: {
 /**
  * Brings a retired lead back as it was: its chats, level, access and Work, and the timers and
  * schedules retiring paused. Its next turn starts a fresh thread. Events that expired stay
- * expired. Refused while another live lead has its name and domain.
+ * expired. Refused while another live lead has its name.
  */
 export const restore = Effect.fn("KinLeadProvision.restore")(function* (input: {
   readonly by: LeadActor;
@@ -783,17 +836,8 @@ export const restore = Effect.fn("KinLeadProvision.restore")(function* (input: {
           lead,
           profile: yield* profileIn(lead, by ?? lead.ownerPersonId),
         };
-      const twin = (yield* leadsIn(lead.orgId, { liveOnly: true })).find(
-        (entry) =>
-          entry.ownerPersonId === lead.ownerPersonId &&
-          entry.name === lead.name &&
-          entry.domain === lead.domain,
-      );
-      if (twin !== undefined)
-        return yield* refuse(
-          "conflict",
-          `Another agent is already called ${lead.name} in ${lead.domain}.`,
-        );
+      const twin = namedLike(yield* leadsIn(lead.orgId, { liveOnly: true }), lead.name);
+      if (twin !== undefined) return yield* nameTaken(twin.name);
       const changed = yield* sql`UPDATE kin_agents
           SET retired_at = NULL, retired_by_person_id = NULL
           WHERE org_id = ${lead.orgId} AND agent_id = ${lead.agentId} AND role = 'lead'
@@ -1325,9 +1369,7 @@ export const layer = Layer.mergeAll(
 /** Settings name each provider instance's driver; the CLI reads this host's file. */
 export const settingsLayer = serverSettingsLayer;
 
-/** The CLI adds `KinRetiredActions` from the approvals module, as the server's layer does. */
 export type Requirements =
   | Layer.Success<typeof layer>
-  | Retirement.KinRetiredActions
   | SqlClient.SqlClient
   | ServerSettingsService;

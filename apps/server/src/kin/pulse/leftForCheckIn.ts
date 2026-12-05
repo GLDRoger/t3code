@@ -12,6 +12,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { relayPrefix } from "../reply/promises.ts";
 import { ownerZone } from "../work/recordRows.ts";
 import { DAY_MS } from "./thresholds.ts";
+import { scheduleState } from "../triggers/scheduleLive.ts";
 
 /**
  * A relay left for its person's next check-in instead of sent (`kin_relay` with checkIn): a held
@@ -42,12 +43,11 @@ export const nextCheckIn = Effect.fn("KinLeftForCheckIn.next")(function* (
   agentId: KinAgentId,
 ) {
   const sql = yield* SqlClient.SqlClient;
-  const [row] = yield* sql<{ title: string; at: string }>`SELECT t.title, t.next_run_at AS at
-    FROM kin_schedules s JOIN scheduled_tasks t ON t.task_id = s.task_id
+  const [row] = yield* sql<{ title: string; at: string }>`SELECT s.title, s.next_run_at AS at
+    FROM (${scheduleState(sql)}) s
     WHERE s.org_id = ${orgId} AND s.agent_id = ${agentId} AND s.check_in = 1
-      AND s.deleted_at IS NULL AND COALESCE(s.pending_enabled, t.enabled) = 1
-      AND t.next_run_at IS NOT NULL
-    ORDER BY t.next_run_at, s.schedule_id LIMIT 1`;
+      AND s.next_run_at IS NOT NULL
+    ORDER BY s.next_run_at, s.schedule_id LIMIT 1`;
   const at = row === undefined ? Number.NaN : Date.parse(row.at);
   if (row === undefined || !Number.isFinite(at)) return undefined;
   const zone = yield* ownerZone(orgId);
@@ -69,7 +69,8 @@ export const leftOpen = Effect.fn("KinLeftForCheckIn.open")(function* (
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<{ holdId: string }>`SELECT hold_id AS "holdId" FROM kin_held_posts
     WHERE org_id = ${orgId} AND agent_id = ${agentId} AND person_id = ${personId}
-      AND delivered_at IS NULL AND kind GLOB ${LEFT_KIND} AND NOT ${reservedByCheckIn(sql)}
+      AND delivered_at IS NULL AND (kind GLOB ${LEFT_KIND} OR kind GLOB 'kin-send:*')
+      AND NOT ${reservedByCheckIn(sql)}
     ORDER BY held_at, rowid`;
   return rows.map((row) => row.holdId);
 });

@@ -9,6 +9,7 @@ import {
   KinPersonId,
   KinAttachment,
   KinRecordId,
+  KinRecordKey,
   KinRepeatRule,
   ThreadId,
   type KinFileRef,
@@ -37,14 +38,23 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { keySentSql } from "../chat/keySent.ts";
 import { ownerLevelPeople, ownerLevelSql } from "../people/KinAccess.ts";
 import { billedParty, billingClientFromProject } from "./billTo.ts";
-import { fieldList, listNameOf, parseFields } from "./lists.ts";
+import { fieldList, fieldText, listNameOf, parseFields } from "./lists.ts";
+import {
+  clientCreditSeenBy,
+  KIN_OWNER_LEVEL,
+  type KinViewer,
+  teamSeesField,
+  teamSeesProjectChange,
+} from "./teamView.ts";
 import { isBuiltIn } from "./registers.ts";
 import { bankKnown } from "./statements/bankKnown.ts";
 import { DAY_MS } from "../durations.ts";
 import { entryAfterReading } from "../lead/OutsideContent.ts";
+import { iso } from "../dayText.ts";
 
 /** The plain rows behind `KinRecords`: reads and the shapes they decode into. No writes here. */
 
@@ -116,11 +126,24 @@ export type RecordRow = {
   readonly urgent: number | null;
   /** Payments not voided, in its own currency. */
   readonly paid: number;
-  /** Of `paid`, tax the payer withheld at source rather than paid in. */
+  readonly credited?: number;
+  /** Of `paid`, tax withheld or a credit note, rather than cash paid in. */
   readonly withheld: number;
   /** Its list's entries are paid over time: Invoices, or a list whose definition says so. */
   readonly takesPayments: number;
+  /** An issued invoice's due as its reader may know it (`invoiceDayColumns`); Money's list only. */
+  readonly invoiceDueAt?: number | null;
+  /** A paid invoice's last payment day, not voided nor a credit; Money's list only. */
+  readonly paidOn?: string | null;
 };
+
+export const ownerOnly = new KinChatError({
+  reason: "not_allowed",
+  message: REFUSAL_WORDS.ownerOnlyWork,
+});
+
+export const isOwnerOnly = (error: KinChatError) =>
+  error.reason === ownerOnly.reason && error.message === ownerOnly.message;
 
 export const unavailable = new KinChatError({
   reason: "unavailable",
@@ -142,7 +165,7 @@ export const workFailure = <A, E extends { readonly _tag: string }, R>(
     ),
     Effect.mapError((error) => (isChatError(error) ? error : unavailable)),
   );
-export const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+export { iso } from "../dayText.ts";
 export const isClosed = (state: KinRecordState) => state === "done" || state === "dropped";
 export const principal = (kind: string | null, id: string | null): Principal | null =>
   id === null
@@ -349,13 +372,36 @@ export const invoiceDue = (sql: SqlClient.SqlClient) => sql`COALESCE(r.due_at,
       )})`,
   )})`;
 
-/** `owedInvoices`' overdue in SQL, for an invoice `r`: counted, issued, a balance left, past due. */
-export const overdueInvoice = (sql: SqlClient.SqlClient, now: number) => sql`(
+/**
+ * `r`'s due as a reader may know it: by its client's terms too (`invoiceDue`) for the owner level,
+ * who reads terms; else only the due date it was given.
+ */
+const dueKnown = (sql: SqlClient.SqlClient, terms: boolean) =>
+  terms ? invoiceDue(sql) : sql`r.due_at`;
+
+/**
+ * `owedInvoices`' overdue in SQL, for an invoice `r`: counted, issued, a balance left, past due.
+ * Without `terms`, past the due date it was given only, for a reader who doesn't read terms.
+ */
+export const overdueInvoice = (sql: SqlClient.SqlClient, now: number, terms = true) => sql`(
   r.register_id = 'invoices' AND ${countedEntry(sql)} AND r.state = 'waiting'
   AND r.amount_minor IS NOT NULL AND r.amount_minor > (SELECT COALESCE(SUM(p.amount_minor), 0)
     FROM kin_record_payments p
     WHERE p.org_id = r.org_id AND p.record_id = r.record_id AND p.voided_at IS NULL)
-  AND ${invoiceDue(sql)} < ${now})`;
+  AND ${dueKnown(sql, terms)} < ${now})`;
+
+/**
+ * For Money's own invoice list, beside `selectRecords`: an issued invoice's due as the reader may
+ * know it (`dueKnown`), and a paid one's last payment day. A credit note is no payment, so an
+ * invoice a credit alone settled has no paid day.
+ */
+export const invoiceDayColumns = (sql: SqlClient.SqlClient, terms: boolean) => sql`,
+    CASE WHEN r.register_id = 'invoices' AND r.state = 'waiting' THEN ${dueKnown(sql, terms)}
+      END AS "invoiceDueAt",
+    CASE WHEN r.register_id = 'invoices' AND r.state = 'done' THEN (SELECT MAX(p.paid_on)
+      FROM kin_record_payments p WHERE p.org_id = r.org_id AND p.record_id = r.record_id
+        AND p.voided_at IS NULL
+        AND NOT (p.withheld = 1 AND p.origin_key LIKE 'credit_note:%')) END AS "paidOn"`;
 
 /**
  * Issued invoices still owed, oldest due first: counted, issued (waiting), with an amount and a
@@ -454,6 +500,9 @@ export const selectRecords = (sql: SqlClient.SqlClient, extra = sql``, shell = t
     (SELECT COALESCE(SUM(p.amount_minor), 0) FROM kin_record_payments p
       WHERE p.org_id = r.org_id AND p.record_id = r.record_id AND p.voided_at IS NULL
         AND p.withheld = 1) AS withheld,
+    (SELECT COALESCE(SUM(p.amount_minor), 0) FROM kin_record_payments p
+      WHERE p.org_id = r.org_id AND p.record_id = r.record_id AND p.voided_at IS NULL
+        AND p.withheld = 1 AND p.origin_key LIKE 'credit_note:%') AS credited,
     ${takesPayments(sql)} AS "takesPayments",
     pa.key AS "partyKey", pa.title AS "partyTitle", pa.category AS "partyCategory",
     pj.key AS "projectKey",
@@ -511,7 +560,25 @@ const refOf = (recordId: string | null, key: string | null, title: string | null
     ? undefined
     : { recordId: KinRecordId.make(recordId), key, title: title as KinRecord["title"] };
 
-export const toRecord = (row: RecordRow, now: number): KinRecord => {
+/**
+ * Whether an entry is late at `now`. In Money's own invoice list (`invoiceDayColumns`) an invoice
+ * is as Overdue counts it (`overdueInvoice`): issued, kept, a balance left, past its due as the
+ * reader may know it. A draft is owed by nobody. Every other read keeps its own due date's rule.
+ */
+const lateAt = (row: RecordRow, now: number) => {
+  if (row.registerId !== "invoices" || row.invoiceDueAt === undefined)
+    return row.dueAt !== null && row.dueAt < now && !isClosed(row.state);
+  return (
+    row.state === "waiting" &&
+    row.confirmed === 1 &&
+    row.amountMinor !== null &&
+    row.amountMinor > row.paid &&
+    row.invoiceDueAt !== null &&
+    row.invoiceDueAt < now
+  );
+};
+
+export const toRecord = (row: RecordRow, now: number, showMoney = true): KinRecord => {
   const number = row.pullUrl === null ? undefined : pullNumber(row.pullUrl);
   const ref = refOf(row.partyId, row.partyKey, row.partyTitle);
   const party = ref === undefined ? undefined : { ...ref, kind: partyKind(row.partyCategory) };
@@ -534,7 +601,7 @@ export const toRecord = (row: RecordRow, now: number): KinRecord => {
     side: row.side,
     dueAt: row.dueAt === null ? null : iso(row.dueAt),
     dueAllDay: row.dueAllDay === 1,
-    late: row.dueAt !== null && row.dueAt < now && !isClosed(row.state),
+    late: lateAt(row, now),
     confirmed: row.confirmed === 1,
     sensitive: row.sensitive === 1,
     working: row.working === 1,
@@ -553,7 +620,7 @@ export const toRecord = (row: RecordRow, now: number): KinRecord => {
     ...(row.sensitive === 1 && row.markedBy !== null
       ? { markedBy: KinPersonId.make(row.markedBy) }
       : {}),
-    ...moneyOf(row),
+    ...moneyOf(row, showMoney),
     ...listNameOf(row.registerId),
     ...stepsCount(row),
     ...(row.registerId === "work" && row.urgent === 1 ? { urgent: true as const } : {}),
@@ -632,9 +699,10 @@ const handedBackOf = (row: RecordRow) => {
 };
 
 /** Its amount, own date and repeat; in a defined list, the list, its category and a balance. */
-const moneyOf = (row: RecordRow) => {
-  const amount = amountOf(row);
+const moneyOf = (row: RecordRow, showMoney: boolean) => {
+  const amount = showMoney ? amountOf(row) : undefined;
   const repeat = repeatOf(row.repeatJson);
+  const tds = row.withheld - (row.credited ?? 0);
   return {
     ...(isBuiltIn(row.registerId) ? {} : { list: row.registerId }),
     ...(row.category === null || isBuiltIn(row.registerId) ? {} : { listCategory: row.category }),
@@ -647,9 +715,7 @@ const moneyOf = (row: RecordRow) => {
       : {
           balance: { minor: Math.max(amount.minor - row.paid, 0), currency: amount.currency },
           received: { minor: row.paid - row.withheld, currency: amount.currency },
-          ...(row.withheld === 0
-            ? {}
-            : { tdsDeducted: { minor: row.withheld, currency: amount.currency } }),
+          ...(tds === 0 ? {} : { tdsDeducted: { minor: tds, currency: amount.currency } }),
         }),
   };
 };
@@ -680,6 +746,27 @@ type ChangeRow = {
   readonly kind: KinRecordChange["kind"];
   readonly fieldsJson: string;
 };
+/**
+ * Whether an invoice is issued: kept, and numbered as printed or by Kin's issue. The one test
+ * for both the write guard and the invoice-amount card: its amount changes only on that card.
+ */
+export const issuedInvoice = Effect.fn("KinRecords.issuedInvoice")(function* (
+  orgId: KinOrgId,
+  row: {
+    readonly recordId: string;
+    readonly registerId: string;
+    readonly confirmed: number;
+    readonly fieldsJson: string;
+  },
+) {
+  if (row.registerId !== "invoices" || isSuggestion(row)) return false;
+  if (numberText(parseFields(row.fieldsJson).number) !== undefined) return true;
+  const sql = yield* SqlClient.SqlClient;
+  const issued = yield* sql`SELECT 1 FROM kin_issued_numbers
+    WHERE org_id = ${orgId} AND record_id = ${row.recordId} LIMIT 1`;
+  return issued.length > 0;
+});
+
 const numberText = (value: unknown) =>
   typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
 /** An entry's issued number from its `$.number` field, as an optional `number` to spread. */
@@ -782,27 +869,53 @@ export const wordsOf = Effect.fn("KinRecords.wordsOf")(function* (
   return { writers, madeBy };
 });
 
+export type ProjectHistory = "withoutNotes" | "team";
+
 const changesOf = Effect.fn("KinRecords.changesOf")(function* (
   orgId: KinOrgId,
   recordId: string,
   limit: number = KIN_RECORD_CHANGES_CAP,
+  projectHistory?: ProjectHistory,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<ChangeRow>`SELECT seq, at, actor_kind AS "actorKind",
       actor_id AS "actorId", via, kind, fields_json AS "fieldsJson"
-    FROM kin_record_changes WHERE org_id = ${orgId} AND record_id = ${recordId}
+    FROM kin_record_changes c WHERE org_id = ${orgId} AND record_id = ${recordId}
+    ${projectHistory === "team" ? sql`AND ${teamSeesProjectChange(sql)}` : sql``}
     ORDER BY seq DESC LIMIT ${limit}`;
-  return rows.map((row): StoredChange => ({
-    seq: row.seq,
-    at: iso(row.at),
-    by: actorOf(row.actorKind, row.actorId),
-    via: row.via,
-    kind: row.kind,
-    fields: parseChanges(row.fieldsJson).filter((change) => change.field.trim() !== ""),
-  }));
+  return rows.flatMap((row): ReadonlyArray<StoredChange> => {
+    const fields = parseChanges(row.fieldsJson).filter(({ field }) =>
+      projectHistory === "team"
+        ? teamSeesField(field, false)
+        : field.trim() !== "" && (projectHistory === undefined || field !== "notes"),
+    );
+    if (projectHistory !== undefined && row.kind === "updated" && fields.length === 0) return [];
+    return [
+      {
+        seq: row.seq,
+        at: iso(row.at),
+        by: actorOf(row.actorKind, row.actorId),
+        via: row.via,
+        kind: row.kind,
+        fields,
+      },
+    ];
+  });
 });
 
 const HAND_OFF_FIELDS = new Set(["owner", "handedBack", "reason", "state"]);
+
+const isHandOffByProduct = (field: FieldChange, newHolder: string | null | undefined) => {
+  if (newHolder == null) return false;
+  if (field.field === "promisedTo") return field.from === newHolder && field.to === null;
+  if (field.field === "untold") return field.to === null;
+  if (field.field !== "alsoOn" || field.from === null) return false;
+  const before = field.from.split(", ");
+  const after = before.filter((principal) => principal !== newHolder);
+  return (
+    after.length < before.length && field.to === (after.length === 0 ? null : after.join(", "))
+  );
+};
 
 /** G13: the hand-back that blocks giving this task again until it changes or the owner asks. */
 export const notBouncedBack = Effect.fn("KinWorkTools.notBouncedBack")(function* (
@@ -821,7 +934,13 @@ export const notBouncedBack = Effect.fn("KinWorkTools.notBouncedBack")(function*
       back = { seq: change.seq, to: returned.to };
       break;
     }
-    if (change.fields.some((field) => !HAND_OFF_FIELDS.has(field.field))) return;
+    const newHolder = change.fields.find((field) => field.field === "owner")?.to;
+    if (
+      change.fields.some(
+        (field) => !HAND_OFF_FIELDS.has(field.field) && !isHandOffByProduct(field, newHolder),
+      )
+    )
+      return;
   }
   if (back === undefined) return;
   const sql = yield* SqlClient.SqlClient;
@@ -964,13 +1083,14 @@ export const toDetail = Effect.fn("KinRecords.toDetail")(function* (
   row: RecordRow,
   now: number,
   changeLimit?: number,
+  projectHistory?: ProjectHistory,
 ) {
   const orgId = row.orgId as KinOrgId;
   const reason = row.registerId === "work" ? parseFields(row.fieldsJson).reason : undefined;
   const checklist = stepsOf(row);
   return {
     ...toRecord(row, now),
-    notes: row.notes,
+    notes: projectHistory === undefined ? row.notes : "",
     source: {
       chatId: row.sourceChatId === null ? null : KinChatId.make(row.sourceChatId),
       messageId: row.sourceMessageId === null ? null : KinMessageId.make(row.sourceMessageId),
@@ -985,13 +1105,69 @@ export const toDetail = Effect.fn("KinRecords.toDetail")(function* (
     ...(row.registerId === "work" ? { checklist } : {}),
     createdBy: actorOf(row.createdByKind, row.createdById),
     links: yield* linksOf(orgId, row.recordId),
-    changes: yield* changesOf(orgId, row.recordId, changeLimit),
+    changes: yield* changesOf(orgId, row.recordId, changeLimit, projectHistory),
     seq: yield* recordSeq(orgId, row.recordId),
     ...(isBuiltIn(row.registerId) ? {} : yield* definedDetail(row)),
     ...(yield* entryAfterReading(orgId, row.recordId).pipe(
       Effect.map((afterReading) => (afterReading === undefined ? {} : { afterReading })),
     )),
   } satisfies KinRecordDetail;
+});
+
+export const usableCredits = Effect.fn("KinRecords.usableCredits")(function* (
+  orgId: KinOrgId,
+  partyId: string,
+  viewer: KinViewer,
+  fit?: { readonly minor: number; readonly currency: string; readonly receipt?: string },
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{
+    key: string;
+    minor: number;
+    currency: string;
+    receivedOn: string;
+    paymentId: string;
+    rev: number;
+  }>`
+    SELECT r.key, r.rev, p.payment_id AS "paymentId", p.amount_minor AS minor, p.currency, p.paid_on AS "receivedOn"
+    FROM kin_records r JOIN kin_record_payments p ON p.org_id = r.org_id
+      AND p.record_id = r.record_id AND p.payment_id = json_extract(r.fields_json, '$.payment')
+    WHERE r.org_id = ${orgId} AND r.register_id = 'receipts' AND r.party_id = ${partyId}
+      AND ${clientCreditSeenBy(sql, viewer)}
+      AND ${countedPayment(sql)} AND p.withheld = 0 AND json_extract(r.fields_json, '$.invoice') IS NULL
+      ${fit?.receipt === undefined ? sql`` : sql`AND r.key = ${fit.receipt}`}
+      ${fit === undefined ? sql`` : sql`AND p.currency = ${fit.currency} AND p.amount_minor <= ${fit.minor}`}
+    ORDER BY p.paid_on, r.created_at, r.record_id LIMIT ${fit === undefined ? 10 : 1}`;
+  return rows.map((row) => ({
+    key: KinRecordKey.make(row.key),
+    amount: { minor: row.minor, currency: row.currency },
+    receivedOn: row.receivedOn,
+    rev: row.rev,
+    paymentId: row.paymentId,
+  }));
+});
+
+export const creditForInvoice = Effect.fn("KinRecords.creditForInvoice")(function* (
+  orgId: KinOrgId,
+  row: RecordRow,
+  receipt?: string,
+) {
+  if (
+    row.registerId !== "invoices" ||
+    row.state !== "waiting" ||
+    row.dateAt === null ||
+    fieldText(parseFields(row.fieldsJson), "number") === null ||
+    row.partyId === null ||
+    row.amountMinor === null ||
+    row.currency === null ||
+    isSuggestion(row)
+  )
+    return undefined;
+  return (yield* usableCredits(orgId, row.partyId, KIN_OWNER_LEVEL, {
+    currency: row.currency,
+    minor: row.amountMinor - row.paid,
+    ...(receipt === undefined ? {} : { receipt }),
+  }))[0];
 });
 
 const decodeAttachments = Schema.decodeUnknownOption(
@@ -1042,6 +1218,13 @@ const definedDetail = Effect.fn("KinRecords.definedDetail")(function* (row: Reco
     fields,
     ...(files.length === 0 ? {} : { files }),
     ...(payments === undefined ? {} : { payments }),
+    ...(row.registerId !== "invoices" ||
+    row.credited === undefined ||
+    row.credited === 0 ||
+    row.currency === null ||
+    isSuggestion(row)
+      ? {}
+      : { credited: { minor: row.credited, currency: row.currency } }),
     ...(bank === undefined ? {} : { bankKnown: { through: bank.through } }),
     ...(sent.length === 0 ? {} : { sent }),
   };
@@ -1094,17 +1277,37 @@ const paymentsOf = Effect.fn("KinRecords.paymentsOf")(function* (
       createdAt: number;
       voidedAt: number | null;
       withheld: number;
+      receivedMinor: number | null;
+      receivedCurrency: string | null;
+      rate: string | null;
+      noteKey: string | null;
+      noteNumber: string | null;
+      splitCredit: string | null;
     } & PaymentSourceRow
   >`SELECT p.payment_id AS "paymentId", p.amount_minor AS minor, p.currency,
       p.paid_on AS "paidOn", p.note, p.origin_key AS "originKey", p.created_at AS "createdAt",
-      p.voided_at AS "voidedAt", p.withheld, ${paymentSourceColumns(sql)}
-    FROM kin_record_payments p WHERE p.org_id = ${orgId} AND p.record_id = ${recordId}
+      p.voided_at AS "voidedAt", p.withheld, p.received_minor AS "receivedMinor",
+      p.received_currency AS "receivedCurrency", p.rate,
+      cn.key AS "noteKey", cn_no.number AS "noteNumber", b.key AS "splitCredit", ${paymentSourceColumns(sql)}
+    FROM kin_record_payments p
+    LEFT JOIN kin_records cn ON cn.org_id = p.org_id AND cn.register_id = 'credit_notes'
+      AND p.origin_key = 'credit_note:' || cn.record_id
+    LEFT JOIN kin_issued_numbers cn_no ON cn_no.org_id = cn.org_id AND cn_no.record_id = cn.record_id
+    LEFT JOIN kin_records b ON b.org_id = p.org_id AND p.origin_key LIKE 'bank-credit:%:split:%'
+      AND b.record_id = substr(substr(p.origin_key, 13), 1, instr(substr(p.origin_key, 13), ':') - 1)
+    WHERE p.org_id = ${orgId} AND p.record_id = ${recordId}
     ORDER BY p.paid_on DESC, p.created_at DESC, p.payment_id`;
   const receipts =
     rows.length === 0
       ? []
-      : yield* sql<{ payment: string; key: string; number: string | null; doc: string | null }>`
-        SELECT json_extract(r.fields_json, '$.payment') AS payment, r.key, n.number,
+      : yield* sql<{
+          payment: string;
+          key: string;
+          recordId: string;
+          number: string | null;
+          doc: string | null;
+        }>`
+        SELECT json_extract(r.fields_json, '$.payment') AS payment, r.key, r.record_id AS "recordId", n.number,
           (SELECT d.key FROM kin_doc_jobs j
             JOIN kin_doc_versions v ON v.org_id = j.org_id AND v.worker_id = j.worker_id
             JOIN kin_records d ON d.org_id = v.org_id AND d.record_id = v.record_id
@@ -1113,7 +1316,7 @@ const paymentsOf = Effect.fn("KinRecords.paymentsOf")(function* (
         FROM kin_records r
         LEFT JOIN kin_issued_numbers n ON n.org_id = r.org_id AND n.record_id = r.record_id
         WHERE r.org_id = ${orgId} AND r.register_id = 'receipts' AND r.state <> 'dropped'
-          AND r.origin_key LIKE 'receipt:%'
+          AND (r.origin_key LIKE 'receipt:%' OR r.origin_key LIKE 'bank-credit:%:left')
           AND json_extract(r.fields_json, '$.payment') IN ${sql.in(rows.map((row) => row.paymentId))}
         ORDER BY r.created_at DESC, r.record_id DESC`;
   const numbers = yield* notedReceiptNumbers(
@@ -1123,15 +1326,32 @@ const paymentsOf = Effect.fn("KinRecords.paymentsOf")(function* (
   return rows.map((payment): KinPayment => {
     const receipt = receipts.find((one) => one.payment === payment.paymentId);
     const noted = fromImport(payment) ? numbers.get(payment.note) : undefined;
+    const corrects = /^receipt-proposal:[^:]+:correct:([^:]+)$/.exec(payment.originKey)?.[1];
+    const applied = receipt === undefined ? undefined : `receipt:${receipt.recordId}`;
     return {
       paymentId: payment.paymentId,
+      ...(corrects === undefined ? {} : { corrects }),
       amount: { minor: payment.minor, currency: payment.currency },
+      ...(payment.receivedMinor === null || payment.receivedCurrency === null
+        ? {}
+        : { received: { minor: payment.receivedMinor, currency: payment.receivedCurrency } }),
+      ...(payment.rate === null ? {} : { rate: payment.rate }),
       paidOn: payment.paidOn,
       note: payment.note,
       recordedAt: iso(payment.createdAt),
       voidedAt: payment.voidedAt === null ? null : iso(payment.voidedAt),
       ...(payment.withheld === 1 ? { withheld: true as const } : {}),
       source: paymentSourceOf(payment),
+      ...(payment.noteKey === null || payment.noteNumber === null
+        ? {}
+        : { creditNote: { key: payment.noteKey, number: payment.noteNumber } }),
+      ...(payment.splitCredit === null ? {} : { splitCredit: payment.splitCredit }),
+      ...(payment.originKey.startsWith("receipt:") ? { fromCredit: true as const } : {}),
+      ...(receipt === undefined ||
+      applied === undefined ||
+      (payment.originKey !== applied && !payment.originKey.startsWith(`${applied}:after:`))
+        ? {}
+        : { appliedCredit: receipt.key }),
       receipt:
         receipt === undefined && noted === undefined
           ? null
@@ -1250,17 +1470,19 @@ export const unsetOwnerZone = () => {
   return validZone(host) ? host : "UTC";
 };
 
-/** The owner's IANA zone, for all-day due dates; the host's until he sets one. */
-export const ownerZone = Effect.fn("KinRecords.ownerZone")(function* (orgId: KinOrgId) {
+/** The owner's IANA zone, for all-day due dates; the host's when no valid zone is set. */
+export const readOwnerZone = Effect.fn("KinRecords.readOwnerZone")(function* (orgId: KinOrgId) {
   const sql = yield* SqlClient.SqlClient;
   // oxlint-disable-next-line t3code/kin-zoned-time -- this is the one owner-zone read
   const [row] = yield* sql<{ zone: string | null }>`SELECT time_zone AS zone
-    FROM kin_trigger_settings WHERE org_id = ${orgId} ORDER BY org_id`.pipe(
-    Effect.orElseSucceed(() => []),
-  );
-  const zone = row?.zone ?? unsetOwnerZone();
-  return validZone(zone) ? zone : unsetOwnerZone();
+    FROM kin_trigger_settings WHERE org_id = ${orgId} ORDER BY org_id`;
+  const zone = row?.zone;
+  return zone != null && validZone(zone) ? zone : unsetOwnerZone();
 });
+
+export const ownerZone = Effect.fn("KinRecords.ownerZone")((orgId: KinOrgId) =>
+  readOwnerZone(orgId).pipe(Effect.orElseSucceed(unsetOwnerZone)),
+);
 const validZone = (zone: string) => {
   try {
     return canonicalTimeZone(zone) !== "";

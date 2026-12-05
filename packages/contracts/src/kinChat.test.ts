@@ -1,11 +1,14 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 
 import * as Kin from "./kinChat.ts";
 import { KIN_FIGURE_SCHEME, KIN_MESSAGE_PAGES_MAX } from "./kinEmbed.ts";
 import { KinCheckRun } from "./kinApprovals.ts";
 import { KinListUpdateInput } from "./kinFinance.ts";
 import { KinPushRegisterDeviceInput } from "./kinPush.ts";
+import { AuthKinChatScope, AuthKinTasksScope, sessionGrantsScope } from "./auth.ts";
+import { KIN_RPC_AGGREGATES, kinRpcAccess } from "./kinRpcs.ts";
 import { IsoDateTime, KinText, KinTrimmedText } from "./baseSchemas.ts";
 
 const at = "2026-11-07T00:00:00.000Z";
@@ -80,6 +83,13 @@ const message = {
   editedAt: null,
 };
 const decodeMessage = Schema.decodeUnknownSync(Kin.KinMessage);
+const decodeChoiceCard = Schema.decodeUnknownSync(Kin.KinChoiceCardState);
+const decodeWaitingNew = Schema.decodeUnknownSync(Kin.KinWaitingItem);
+const decodePersonalRef = Schema.decodeUnknownSync(
+  Schema.Struct({ askId: Kin.KinAskId, personId: Kin.KinPersonId }),
+);
+const decodeAskReadInput = Schema.decodeSync(Kin.KinAsksGetRpc.payloadSchema);
+const decodeAskReadResult = Schema.decodeUnknownSync(Kin.KinAsksGetRpc.successSchema);
 const visualEmbed = {
   _tag: "visual",
   title: "This week",
@@ -139,6 +149,7 @@ const waitsForRow = {
   excerpt: "Workshop, 6 hours at the day rate",
   waitsFor: { personId: "person-2", name: "Rhea" },
 };
+const activeWakeup = { agentId: "agent-1", wakeupId: "wakeup-1" };
 const summary = { ...chat, members: [member], lastMessage: message, unread: 1 };
 const reaction = {
   orgId: "org-1",
@@ -201,6 +212,47 @@ const turnChange = {
   undoable: true,
   undone: false,
 };
+const pinId = "kin-chat-pin-8e592342";
+const pinsInput = { orgId: "kin-default", chatId: "kin-chat-13ad6ddc" };
+const pinMeta = { pinId, pinnedAt: at, pinnedBy: "Rhea" };
+const livePins = [
+  {
+    ...pinMeta,
+    _tag: "task",
+    key: "W-142",
+    title: "Check the cold room",
+    state: "open",
+    dueAt: at,
+    dueAllDay: true,
+    steps: { done: 2, total: 5 },
+    late: false,
+  },
+  {
+    ...pinMeta,
+    _tag: "project",
+    key: "P-73",
+    name: "Tidewater Freight",
+    state: "doing",
+    targetAt: at,
+    targetAllDay: false,
+    done: 7,
+    total: 12,
+    late: 2,
+  },
+  {
+    ...pinMeta,
+    _tag: "goal",
+    key: "G-22",
+    title: "Juniper Cold Chain rollouts",
+    state: "open",
+    measure: "manual",
+    unit: "rollouts",
+    current: 62,
+    target: 100,
+    dueOn: "2026-11-20",
+    behind: true,
+  },
+];
 const samples = {
   KinText: ["", "Hello\nworld", "  Markdown  "],
   KinTrimmedText: ["Kin", "Owner name"],
@@ -208,6 +260,11 @@ const samples = {
   KinOrgId: ["org-1"],
   KinPersonId: ["person-1"],
   KinAgentId: ["agent-1"],
+  KinAskId: ["ASK-1"],
+  KinAskRefEnded: [
+    { ending: "answered", at: "2026-12-01T09:00:00.000Z" },
+    { ending: "expired", at: "2026-12-09T00:00:00.000Z" },
+  ],
   KinChatId: ["chat-1"],
   KinMemberId: ["member-1"],
   KinMessageId: ["message-1"],
@@ -245,6 +302,7 @@ const samples = {
     sendCard,
     { ...sendCard, outcome: { state: "failed", reason: "Google refused.", at } },
     { ...sendCard, mayHaveGone: { tryId: "ask-1", at } },
+    { ...sendCard, action: "call", calendarDelete: true },
   ],
   KinChoiceCardState: [
     choice,
@@ -295,6 +353,7 @@ const samples = {
     ...authors.map((author) => ({ ...message, author })),
     { ...message, changeSeq: 2, clientMessageId: "pending" },
     { ...message, body: "", status: "deleted", withdrawn: { why: "The client paid", at } },
+    { ...message, progress: true },
   ],
   KinMessageWithdrawn: [
     { why: "The client paid", at },
@@ -321,11 +380,12 @@ const samples = {
     waiting,
     { ...waiting, messageId: null, widgetId: "widget-1", resolvedAt: at, resolution: "superseded" },
     waitsForRow,
+    { ...waiting, ordinaryTurnAsk: activeWakeup },
   ],
   KinChatPreview: [{ gist: "Approve the venue deposit", brief: true }],
   KinChatSummary: [
     summary,
-    { ...summary, lastMessage: null },
+    { ...summary, lastMessage: null, working: true, activeWakeups: [activeWakeup] },
     { ...summary, lastPreview: { gist: "Approve the venue deposit", brief: false } },
   ],
   KinChatListEvent: [
@@ -337,6 +397,7 @@ const samples = {
     { _tag: "backlog", messages: [message], widgets: [widget], lastSeq: 1 },
     { _tag: "reset", lastSeq: 1 },
     { _tag: "backlog", messages: [message], widgets: [widget], lastSeq: 1, lastChangeSeq: 2 },
+    { _tag: "backlog", messages: [message], widgets: [widget], lastSeq: 1, clearUpdates: true },
     { _tag: "reset", lastSeq: 1, lastChangeSeq: 2 },
     { _tag: "message", message },
     { _tag: "widget", widget },
@@ -422,6 +483,17 @@ const samples = {
     { chatId: "chat-1", afterSeq: 0 },
     { chatId: "chat-1", afterSeq: 1, afterChangeSeq: 2 },
   ],
+  KinChatPinId: [pinId],
+  KinChatPin: [
+    ...livePins,
+    { ...pinMeta, _tag: "gone" },
+    { _tag: "gone", pinId },
+    { _tag: "hidden", pinId },
+  ],
+  KinChatPinsInput: [pinsInput],
+  KinChatPinInput: [{ ...pinsInput, key: "P-73" }],
+  KinChatUnpinInput: [{ ...pinsInput, pinId }],
+  KinChatPinsResult: [{ pins: [] }, { pins: livePins }],
   KinChatHistoryInput: [{ chatId: "chat-1", beforeSeq: 2, limit: 100 }],
   KinChatHistoryResult: [
     { messages: [message], widgets: [widget], hasMore: false },
@@ -469,6 +541,14 @@ const samples = {
     { _tag: "person", personId: "person-zoya" },
     { _tag: "record", key: "INV-1", kind: "entry" },
     { _tag: "settings" },
+  ],
+  KinFileId: ["F-1", "F-1204"],
+  KinMessageFileRef: [{ id: "F-12" }],
+  KinMessageFileChip: [
+    { _tag: "open", id: "F-12", name: "Brief.md", path: "Clients › Harbourline", kind: "file" },
+    { _tag: "trashed", id: "F-12", name: "Brief.md", daysLeft: 29, restorable: true },
+    { _tag: "gone", id: "F-12" },
+    { _tag: "locked", id: "F-12" },
   ],
   KinMessageLink: [
     { text: "W-1", to: { _tag: "record", key: "W-1", kind: "task" }, note: "Logo files · Open" },
@@ -544,6 +624,26 @@ const samples = {
 const decodeSend = Schema.decodeUnknownSync(Kin.KinMessagesSendInput);
 const decodeTurnChanges = Schema.decodeSync(Kin.KinTurnChanges);
 const decodeHistory = Schema.decodeSync(Kin.KinChatHistoryInput);
+
+const decodePin = Schema.decodeUnknownSync(Kin.KinChatPin);
+const encodePin = Schema.encodeSync(Kin.KinChatPin);
+
+it("encodes a hidden pin without source or author metadata", () => {
+  const value = {
+    _tag: "hidden",
+    pinId: "kin-chat-pin-8e592342",
+    title: "Juniper Cold Chain",
+    key: "P-5",
+    pinnedBy: "Rhea",
+    pinnedAt: at,
+    total: 73451,
+  };
+  const decoded = decodePin(value);
+  expect(encodePin(decoded)).toEqual({
+    _tag: "hidden",
+    pinId: value.pinId,
+  });
+});
 
 describe("Kin chat contracts", () => {
   it.each(Object.entries(samples))("round-trips %s", (name, values) => {
@@ -632,6 +732,16 @@ describe("Kin chat contracts", () => {
     expect(() => Schema.decodeSync(codec)(value)).toThrow();
   });
 
+  it("a list update's null still stops a watch once it has crossed the wire as JSON", () => {
+    const decode = Schema.decodeUnknownSync(Schema.toCodecJson(KinListUpdateInput));
+    const base = { orgId: "org", list: "stock", rev: 1 };
+    expect(decode({ ...base, remindOn: null, check: null })).toEqual({
+      ...base,
+      remindOn: null,
+      check: null,
+    });
+  });
+
   it.each([0, 101, 1.5])("rejects history limit %s", (limit) => {
     expect(() => decodeHistory({ chatId: "chat-1", beforeSeq: 2, limit })).toThrow();
   });
@@ -646,17 +756,76 @@ describe("Kin chat contracts", () => {
     ).toBe("kin-chat://org-1/chat-1/message-1");
   });
 
-  // A phone in the field decodes with the schemas as they were before `waitsFor` and `decidedBy`.
   it("an older client still reads a waiting row and a card with the newer fields", () => {
-    expect(decodeWaitingBefore(waitsForRow)).toStrictEqual(
+    const askId = "ask-1";
+    const waitingFields = { askId, status: "Waiting" };
+    const waitingWithAsk = { ...waitsForRow, ordinaryTurnAsk: activeWakeup, ...waitingFields };
+    expect(decodeWaitingBefore(waitingWithAsk)).toStrictEqual(
       decodeWaitingBefore({ ...waiting, widgetId: "widget-1" }),
     );
-    const { decidedBy: _decided, replacedBy: _replaced, ...before } = decidedCard;
-    expect(decodeCardBefore(decidedCard)).toStrictEqual(decodeCardBefore(before));
+
+    const blocks = {
+      v: 1,
+      show: [],
+      ask: [],
+      buttons: [{ id: "yes", label: "Ship it", does: "answer" }],
+    };
+    const card = {
+      ...decidedCard,
+      detail: "The shipment is ready.",
+      options: [choiceOptions[0], { optionId: "other", label: "Reply in words" }],
+    };
+    const { decidedBy: _decided, replacedBy: _replaced, ...before } = card;
+    expect(decodeCardBefore({ ...card, blocks, askId })).toStrictEqual(before);
+
+    const line = { ...message, body: "Asked Rhea in a private chat." };
+    const askRef = { askId, personId: "person-1" };
+    const lineWithRef = { ...line, askRef };
+    expect(decodeMessageBefore(lineWithRef)).toStrictEqual(line);
+    const ownerRef = { ...line, askRef: { askId, personId: "person-1", ownerLevel: true } };
+    expect(decodeMessageBefore(ownerRef)).toStrictEqual(line);
+    expect(decodeMessage(ownerRef)).toStrictEqual(ownerRef);
+    expect(decodePersonalRef(ownerRef.askRef)).toStrictEqual(askRef);
+    const ownerCard = { ...card, blocks, askId, addressedTo: { kind: "owner_level" } };
+    expect(decodeCardBefore(ownerCard)).toStrictEqual(before);
+    expect(decodeChoiceCard(ownerCard)).toStrictEqual(ownerCard);
+
+    expect
+      .soft(decodeChoiceCard({ ...card, blocks, askId }))
+      .toStrictEqual({ ...card, blocks, askId });
+    expect.soft(decodeWaitingNew(waitingWithAsk)).toStrictEqual(waitingWithAsk);
+    expect.soft(decodeMessage(lineWithRef)).toStrictEqual(lineWithRef);
+  });
+
+  it("assigns every chat RPC a scope and reserves person access for the private ask read", () => {
+    const method = "kin.asks.get";
+    for (const rpc of Kin.KinChatRpcs) {
+      expect(Kin.KIN_CHAT_RPC_SCOPES[rpc._tag]).toBe(AuthKinChatScope);
+    }
+    expect(Kin.KIN_CHAT_WS_METHODS).toHaveProperty("asksGet", method);
+    expect(Kin.KinAsksGetRpc._tag).toBe(method);
+    expect(Kin.KinChatRpcs).toContain(Kin.KinAsksGetRpc);
+    expect(Kin.KIN_CHAT_RPC_SCOPES[method]).toBe(AuthKinChatScope);
+    expect(
+      sessionGrantsScope(
+        { authenticated: true, scopes: [AuthKinTasksScope] },
+        Kin.KIN_CHAT_RPC_SCOPES[method],
+      ),
+    ).toBe(false);
+    expect(kinRpcAccess(method)).toBe("person");
+    expect(KIN_RPC_AGGREGATES[method]).toBe("kin-chat");
+    expect(decodeAskReadInput({ askId: "ask-1" })).toStrictEqual({
+      askId: "ask-1",
+    });
+    const result = { askId: "ask-1", chatId: widget.chatId, widget };
+    expect(decodeAskReadResult(result)).toStrictEqual(result);
   });
 });
 
-// The two schemas as they stood before this change, copied as they were.
+const decodeMessageBefore = Schema.decodeUnknownSync(
+  Kin.KinMessage.mapFields(Struct.omit(["askRef"])),
+);
+// The waiting and choice schemas before waitsFor and decidedBy.
 const KinWaitingItemBefore = Schema.Struct({
   waitingId: Kin.KinWaitingId,
   orgId: Kin.KinOrgId,

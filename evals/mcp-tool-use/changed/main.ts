@@ -16,7 +16,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
-import { RunManifest } from "../gate.ts";
+import { decodeManifest } from "../gate.ts";
 import { compareChanged, reportChanged, select, surfaceRefusals } from "./select.ts";
 import { readCases, REVIEWED_RUNNER, Surface, surfaceOf } from "./surface.ts";
 
@@ -52,9 +52,15 @@ if (!Number.isInteger(tripwire) || tripwire < 1) {
   process.exit(2);
 }
 const read = (file: string) => NodeFS.readFileSync(file, "utf8");
-const manifest = Schema.decodeSync(Schema.fromJsonString(RunManifest))(
-  read(NodePath.join(baseline, "run.json")),
-);
+const manifest = decodeManifest(read(NodePath.join(baseline, "run.json")));
+if (manifest.harness !== "claude" || values.model.startsWith("gpt-")) {
+  console.error("Changed-case selection supports only Claude models.");
+  process.exit(2);
+}
+if (manifest.kinLayout === "session") {
+  console.error("Changed-case selection supports only the legacy Avalon Flow layout.");
+  process.exit(2);
+}
 const surfaceFile = values["baseline-surface"] ?? NodePath.join(baseline, "surface.json");
 if (!NodeFS.existsSync(surfaceFile)) {
   console.error(
@@ -70,13 +76,14 @@ const rows = read(NodePath.join(baseline, "results.jsonl"))
     const row = JSON.parse(line) as { id: string; pass: boolean; error?: string };
     return { id: row.id, pass: row.pass, ...(row.error === undefined ? {} : { error: row.error }) };
   });
-const effort = values.effort ?? "high";
 const after = await Effect.runPromise(
   surfaceOf({
     cases: readCases(caseFiles),
     model: values.model as Parameters<typeof surfaceOf>[0]["model"],
-    effort,
+    effort: values.effort,
     shellModel: values["shell-model"],
+    kinPlacement: manifest.kinPlacement,
+    arm: manifest.arm,
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, PlatformNodeCrypto.layer))),
 );
 const refused = surfaceRefusals(before, after, REVIEWED_RUNNER);
@@ -130,6 +137,8 @@ const run = NodeChildProcess.spawnSync(
     ...(values.effort === undefined ? [] : ["--effort", values.effort]),
     "--shell-model",
     values["shell-model"],
+    ...(manifest.kinPlacement === undefined ? [] : ["--kin-placement", manifest.kinPlacement]),
+    ...(manifest.arm === undefined ? [] : ["--arm", manifest.arm]),
     "--samples",
     "3",
     "--top-up",
@@ -149,7 +158,6 @@ if (run.status !== 0) {
   console.error(`run.ts exited ${run.status ?? run.signal}.`);
   process.exit(2);
 }
-const decodeManifest = Schema.decodeSync(Schema.fromJsonString(RunManifest));
 const candidateRows = read(NodePath.join(out, "results.jsonl"))
   .split("\n")
   .filter((line) => line.trim() !== "")

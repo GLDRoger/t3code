@@ -2,7 +2,6 @@ import type { ReactNode } from "react";
 import { Platform, View } from "react-native";
 import { useResolveClassNames } from "uniwind";
 
-import { RelativeTime } from "../../../components/RelativeTime";
 import { SymbolView } from "../../../components/ui/AppSymbol";
 import { AppText as Text } from "../../../components/ui/AppText";
 import { Menu } from "../../../components/ui/Menu";
@@ -22,6 +21,8 @@ const ROW_CLASS_NAME = "min-h-16 flex-row items-center gap-3 px-5 py-2.5";
  */
 export function KinChatRow(props: {
   readonly row: KinChatListRow;
+  /** The last message's time as the label speaks it ("5m"); null with no message. */
+  readonly time: string | null;
   readonly accessibilityLabel: string;
   /** Unset in static previews. */
   readonly onPress?: () => void;
@@ -29,6 +30,8 @@ export function KinChatRow(props: {
   readonly roomLine?: string | null;
   /** Pin or unpin from a long press; unset on the rows that are always on top. */
   readonly pin?: { readonly pinned: boolean; readonly onToggle: () => void };
+  /** Messages this phone keeps to send after the agent's reply: "2 waiting" or "2 held". */
+  readonly waiting?: string | null;
 }) {
   const { row } = props;
   const { view } = row;
@@ -65,9 +68,9 @@ export function KinChatRow(props: {
               type="monochrome"
             />
           ) : null}
-          {view.sentAt === null ? null : (
+          {props.time === null ? null : (
             <Text textRole="caption" className="text-foreground-muted">
-              <RelativeTime timestamp={view.sentAt} />
+              {props.time}
             </Text>
           )}
         </View>
@@ -80,6 +83,14 @@ export function KinChatRow(props: {
               className="min-w-0 flex-1 text-foreground-muted"
             >
               {KIN_RETIRED_LABEL}
+            </Text>
+          ) : props.waiting != null ? (
+            <Text
+              textRole="footnote"
+              numberOfLines={1}
+              className="min-w-0 flex-1 text-foreground-muted"
+            >
+              {props.waiting}
             </Text>
           ) : row.working ? (
             <Text

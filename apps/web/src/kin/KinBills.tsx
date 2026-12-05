@@ -1,39 +1,49 @@
 import {
   KIN_BILLS,
   kinBillBatchSentence,
-  kinBillCounts,
   kinBillExpenseStart,
+  kinBillFixStart,
   kinBillIsPdf,
-  kinBillRowView,
+  kinBillName,
+  kinBillReviewCounts,
+  kinBillRowViews,
   kinBillsButton,
   kinBillsCanKeepAll,
   kinBillsEntry,
   kinBillsOutcome,
+  kinBillsUnreadAgain,
   kinBillUploadBatch,
   kinBillUploadText,
   type KinBillAction,
   type KinBillRowView,
   type KinBillTone,
 } from "@t3tools/client-runtime/kin/kinBills";
+import { KIN_RETRY } from "@t3tools/client-runtime/kin/kinAnswers";
 import { kinCategoryLabel } from "@t3tools/client-runtime/kin/kinLists";
+import { kinExpenseChoices } from "@t3tools/client-runtime/kin/kinMoneyForms";
+import { kinWorkRefused } from "@t3tools/client-runtime/kin/kinWork";
 import {
   KIN_DEFAULT_HOME_CURRENCY,
-  PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
   type EnvironmentId,
   type KinAttachment,
   type KinBillRow,
+  type KinFileRef,
   type KinRecordKey,
 } from "@t3tools/contracts";
 import { ChevronRightIcon, FileIcon, UploadIcon, XIcon } from "lucide-react";
 import { memo, useRef, useState } from "react";
 
 import { useAssetUrls } from "../assets/assetUrls";
-import { openExpandedImagePreview } from "../components/chat/ExpandedImageDialog";
+import {
+  ExpandedImageDialogHost,
+  openExpandedImagePreview,
+} from "../components/chat/ExpandedImageDialog";
 import { normalizeComposerImageFileMimeType } from "../components/chat/composerAttachmentFiles";
 import type { ComposerFileAttachment, ComposerImageAttachment } from "../composerDraftStore";
 import { AttachmentImage } from "../components/media/AttachmentImage";
 import { Alert, AlertDescription } from "../components/ui/alert";
 import { Button } from "../components/ui/button";
+import { toastManager } from "../components/ui/toast";
 import {
   Dialog,
   DialogDescription,
@@ -50,16 +60,20 @@ import {
   releaseAttachmentUpload,
   startAttachmentUpload,
 } from "../lib/attachmentUploadQueue";
-import { prepareImageForAttachment } from "../lib/imageCompression";
+import { prepareImageForBill } from "./kinBillPhoto";
 import { cn, randomUUID } from "../lib/utils";
-import { KinNewExpenseDialog } from "./KinMoneyForms";
+import { KinBillFixDialog, KinNewExpenseDialog } from "./KinMoneyForms";
 import { KinLoadFailed, KinWorkNotice, KinWorkRowSkeletons } from "./KinWorkParts";
 import {
   useKinBillActions,
   useKinBillBatch,
   useKinBillBatches,
+  useKinBillBatchesList,
+  useKinBillReader,
   useKinBillsAdd,
+  useKinCanScanBills,
 } from "./useKinBills";
+import { useKinOpenBillsChat } from "./useKinOpenChat";
 import { useNowMinuteMs } from "./useKinClock";
 import { kinListsOf, useKinHomeCurrency, useKinLists } from "./useKinMoney";
 import type { KinWorkTarget } from "./useKinWork";
@@ -86,10 +100,9 @@ async function uploadBill(
       file,
     };
   } else {
-    const prepared = await prepareImageForAttachment(
-      normalizeComposerImageFileMimeType(file),
-      PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
-    ).catch(() => null);
+    const prepared = await prepareImageForBill(normalizeComposerImageFileMimeType(file)).catch(
+      () => null,
+    );
     if (prepared === null || !prepared.ok)
       throw new Error(
         prepared?.ok === false && prepared.reason === "too-large"
@@ -338,14 +351,15 @@ export function KinAddBillsDialog(
   );
 }
 
-/** On Expenses, once there are bills added in bulk: one quiet line to them. */
+/** On Expenses, one quiet line to Scanned bills: once there are any, or for who may scan. */
 export function KinBillsAddedLink(
   props: KinWorkTarget & { readonly onOpen: (batchId: string | null) => void },
 ) {
   const { allowed, state } = useKinBillBatches(props);
+  const canScan = useKinCanScanBills(props);
   const nowMs = useNowMinuteMs();
   if (!allowed || state._tag !== "ready") return null;
-  const entry = kinBillsEntry(state.value.batches, new Date(nowMs));
+  const entry = kinBillsEntry(state.value.batches, new Date(nowMs), canScan);
   if (entry === null) return null;
   return (
     <button
@@ -394,41 +408,72 @@ function Loading() {
 function KinBillBatches(
   props: KinWorkTarget & { readonly onOpenBatch: (batchId: string) => void },
 ) {
-  const { state, refresh } = useKinBillBatches(props);
+  const { allowed, state, list } = useKinBillBatchesList(props);
   const now = new Date(useNowMinuteMs());
-  if (state._tag === "refused") return <KinWorkNotice {...KIN_BILLS.onlyOwner} />;
-  if (state._tag === "loading") return <Loading />;
-  if (state._tag !== "ready")
+  if (!allowed || (state.failed !== null && kinWorkRefused(state.failed)))
+    return <KinWorkNotice {...KIN_BILLS.onlyOwner} />;
+  if (state.loading) return <Loading />;
+  if (state.failed !== null)
     return (
-      <KinLoadFailed
-        what={KIN_BILLS.loadFailed}
-        cause={state._tag === "failed" ? state.cause : null}
-        onRetry={refresh}
-      />
+      <KinLoadFailed what={KIN_BILLS.loadFailed} cause={state.failed} onRetry={list.refresh} />
     );
-  if (state.value.batches.length === 0) return <KinWorkNotice {...KIN_BILLS.none} />;
+  if (state.records.length === 0)
+    return <KinWorkNotice {...KIN_BILLS.none} action={<ScanBills {...props} />} />;
   return (
-    <ul className="flex flex-col">
-      {state.value.batches.map((batch) => (
-        <li key={batch.batchId}>
-          <button
-            type="button"
-            onClick={() => props.onOpenBatch(batch.batchId)}
-            className={cn("flex w-full items-center gap-3 px-2 py-1.5 text-start", OPENS)}
+    <div className="flex flex-col gap-3">
+      <ul className="flex flex-col">
+        {state.records.map((batch) => (
+          <li key={batch.batchId}>
+            <button
+              type="button"
+              onClick={() => props.onOpenBatch(batch.batchId)}
+              className={cn("flex w-full items-center gap-3 px-2 py-1.5 text-start", OPENS)}
+            >
+              <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <span className="truncate text-sm text-foreground">
+                  {KIN_BILLS.batchTitle(batch.addedAt, now)}
+                </span>
+                <span className="truncate text-xs text-muted-foreground">
+                  {kinBillBatchSentence(batch.states, batch.bills)}
+                </span>
+              </span>
+              <ChevronRightIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+            </button>
+          </li>
+        ))}
+      </ul>
+      {state.more ? (
+        <div className="px-2">
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={state.loadingMore}
+            aria-busy={state.loadingMore}
+            onClick={() => void list.loadMore()}
           >
-            <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-              <span className="truncate text-sm text-foreground">
-                {KIN_BILLS.batchTitle(batch.addedAt, now)}
-              </span>
-              <span className="truncate text-xs text-muted-foreground">
-                {kinBillBatchSentence(batch.states, batch.bills)}
-              </span>
-            </span>
-            <ChevronRightIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-          </button>
-        </li>
-      ))}
-    </ul>
+            {state.moreFailed ? KIN_RETRY : KIN_BILLS.earlier}
+          </Button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/** The empty page's way in: the same chat Money's Add › Scan bills opens, for who may add bills. */
+function ScanBills(props: KinWorkTarget) {
+  const reader = useKinBillReader(props);
+  const openBills = useKinOpenBillsChat();
+  if (!useKinCanScanBills(props) || reader == null) return null;
+  return (
+    <Button
+      onClick={() =>
+        void openBills(props.environmentId, props.orgId, reader.agentId).then((problem) => {
+          if (problem !== null) toastManager.add({ type: "error", title: problem });
+        })
+      }
+    >
+      {KIN_BILLS.add}
+    </Button>
   );
 }
 
@@ -447,21 +492,25 @@ function KinBillBatchReview(
   const home = useKinHomeCurrency(props) ?? KIN_DEFAULT_HOME_CURRENCY;
   const now = new Date(useNowMinuteMs());
   const [byHand, setByHand] = useState<KinBillRow | null>(null);
+  const [fixing, setFixing] = useState<string | null>(null);
   const skipped = actions.kept?.skipped;
-  const views = rows.map((row) =>
-    kinBillRowView(row, {
-      categoryLabel: (category) => kinCategoryLabel(category, expenses),
-      ...(skipped === undefined ? {} : { skipped }),
-    }),
-  );
-  const urls = useAssetUrls(
+  const views = kinBillRowViews(rows, {
+    categoryLabel: (category) => kinCategoryLabel(category, expenses),
+    ...(skipped === undefined ? {} : { skipped }),
+  });
+  const resource = (file: KinFileRef) => ({
+    _tag: "attachment" as const,
+    attachmentId: file.attachmentId,
+    fileName: file.name,
+    mimeType: file.mimeType,
+  });
+  const pictures = useAssetUrls(
     environmentId,
-    views.map((view) => ({
-      _tag: "attachment" as const,
-      attachmentId: view.file.attachmentId,
-      fileName: view.file.name,
-      mimeType: view.file.mimeType,
-    })),
+    views.map((view) => resource(view.picture)),
+  );
+  const originals = useAssetUrls(
+    environmentId,
+    views.map((view) => resource(view.file)),
   );
   if (state._tag === "refused") return <KinWorkNotice {...KIN_BILLS.onlyOwner} />;
   if (state._tag === "gone")
@@ -476,8 +525,10 @@ function KinBillBatchReview(
   if (state._tag === "loading") return <Loading />;
   if (state._tag === "failed")
     return <KinLoadFailed what={KIN_BILLS.loadFailed} cause={state.cause} onRetry={refresh} />;
-  const counts = batch?.states ?? kinBillCounts(rows);
+  const previewKey = `kin-bills:${environmentId}:${props.batchId}`;
+  const counts = kinBillReviewCounts(batch?.states ?? null, rows);
   const canKeepAll = actions.allowed && kinBillsCanKeepAll(counts);
+  const unread = kinBillsUnreadAgain(views);
   const run = (view: KinBillRowView, action: KinBillAction) => {
     switch (action) {
       case "keep":
@@ -493,13 +544,17 @@ function KinBillBatchReview(
         return view.duplicateOf === null ? undefined : props.onOpenKey(view.duplicateOf);
       case "byHand":
         return setByHand(view.row);
+      case "fix":
+        return setFixing(view.key);
     }
   };
+  const fixAt = fixing === null ? -1 : views.findIndex((view) => view.key === fixing);
+  const fixView = views[fixAt];
   return (
     <>
       <section className="flex flex-col gap-2">
         <h2 className="text-base font-medium text-foreground">
-          {batch === null ? KIN_BILLS.added : KIN_BILLS.batchTitle(batch.addedAt, now)}
+          {batch === null ? KIN_BILLS.scanned : KIN_BILLS.batchTitle(batch.addedAt, now)}
         </h2>
         <p className="text-sm text-muted-foreground">
           {kinBillBatchSentence(counts, batch?.bills ?? rows.length)}
@@ -515,6 +570,17 @@ function KinBillBatchReview(
             >
               {KIN_BILLS.keepAll}
             </Button>
+            {unread.length === 0 ? null : (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={actions.busy !== null}
+                aria-busy={actions.busy === "again"}
+                onClick={() => void actions.readUnreadAgain(unread)}
+              >
+                {KIN_BILLS.readUnreadAgain(unread.length)}
+              </Button>
+            )}
             {actions.kept === null ? null : (
               <p role="status" className="text-sm text-foreground">
                 {actions.kept.said}
@@ -529,13 +595,14 @@ function KinBillBatchReview(
         ) : null}
       </section>
       {views.length === 0 ? <KinWorkNotice {...KIN_BILLS.allDismissed} /> : null}
-      <ul aria-label={KIN_BILLS.added} className="flex flex-col divide-y divide-border">
+      <ul aria-label={KIN_BILLS.scanned} className="flex flex-col divide-y divide-border">
         {views.map((view, index) => (
           <BillRow
             key={view.key}
             view={view}
-            src={urls[index] ?? null}
-            previewKey={`kin-bills:${props.batchId}`}
+            src={pictures[index] ?? null}
+            original={originals[index] ?? null}
+            previewKey={previewKey}
             canChange={actions.allowed}
             busy={actions.busy !== null}
             problem={actions.problem?.key === view.key ? actions.problem.text : null}
@@ -543,14 +610,30 @@ function KinBillBatchReview(
           />
         ))}
       </ul>
+      <ExpandedImageDialogHost threadKey={previewKey} />
       {byHand === null ? null : (
         <KinNewExpenseDialog
           {...props}
           start={{
             draft: kinBillExpenseStart(byHand, home, expenses?.categories ?? []),
-            receipt: byHand.file,
+            receipt: { ...byHand.file, name: kinBillName(byHand) },
           }}
           onClose={() => setByHand(null)}
+        />
+      )}
+      {fixView === undefined ? null : (
+        <KinBillFixDialog
+          {...props}
+          view={fixView}
+          src={pictures[fixAt] ?? null}
+          original={originals[fixAt] ?? null}
+          start={kinBillFixStart(fixView.row, home, expenses?.categories ?? [])}
+          categories={kinExpenseChoices(expenses).categories}
+          home={home}
+          onClose={() => {
+            setFixing(null);
+            refresh();
+          }}
         />
       )}
     </>
@@ -572,6 +655,7 @@ const CHANGES: ReadonlySet<KinBillAction> = new Set([
   "byHand",
   "readAgain",
   "edit",
+  "fix",
 ]);
 
 const LABEL = (view: KinBillRowView, action: KinBillAction) => {
@@ -588,7 +672,9 @@ const LABEL = (view: KinBillRowView, action: KinBillAction) => {
 /** One bill: its file, what was read in fixed places, its state and its taps. */
 const BillRow = memo(function BillRow(props: {
   readonly view: KinBillRowView;
+  /** The smaller copy the row draws; `original` is what opens. */
   readonly src: string | null;
+  readonly original: string | null;
   readonly previewKey: string;
   readonly canChange: boolean;
   readonly busy: boolean;
@@ -596,33 +682,35 @@ const BillRow = memo(function BillRow(props: {
   readonly onAction: (view: KinBillRowView, action: KinBillAction) => void;
 }) {
   const { view, src } = props;
+  const opens = props.original ?? src;
   const { file } = view;
+  const name = kinBillName(view.row);
   const actions = view.actions.filter((action) => props.canChange || !CHANGES.has(action));
   const note = view.problem ?? view.skipped;
   return (
     <li aria-label={view.accessibilityLabel} className="flex gap-3 py-3">
-      {view.pdf ? (
+      {view.asFile ? (
         <a
-          {...(src === null ? {} : { href: src, download: file.name })}
-          aria-label={`Open ${file.name}`}
-          aria-disabled={src === null}
+          {...(opens === null ? {} : { href: opens, download: file.name })}
+          aria-label={`Download ${name}`}
+          aria-disabled={opens === null}
           className={cn(
             "flex size-16 shrink-0 flex-col items-center justify-center gap-1 border border-border/80 px-1 text-muted-foreground",
             OPENS,
           )}
         >
           <FileIcon aria-hidden className="size-5" />
-          <span className="w-full truncate text-center text-3xs">{file.name}</span>
+          <span className="w-full truncate text-center text-3xs">{name}</span>
         </a>
       ) : src === null ? (
         <span className="block size-16 shrink-0 rounded-lg border border-border/80 bg-muted" />
       ) : (
         <button
           type="button"
-          aria-label={`Open ${file.name}`}
+          aria-label={`Open ${name}`}
           onClick={() =>
             openExpandedImagePreview(props.previewKey, {
-              images: [{ src, name: file.name, mimeType: file.mimeType }],
+              images: [{ src: opens ?? src, name, mimeType: file.mimeType }],
               index: 0,
             })
           }
@@ -630,12 +718,12 @@ const BillRow = memo(function BillRow(props: {
         >
           <AttachmentImage
             name={file.name}
-            mimeType={file.mimeType}
+            mimeType={view.picture.mimeType}
             src={src}
-            alt={file.name}
+            alt={name}
             loading="lazy"
             decoding="async"
-            className="block size-full object-cover"
+            className="block size-full object-cover object-top"
           />
         </button>
       )}
@@ -649,6 +737,12 @@ const BillRow = memo(function BillRow(props: {
             </div>
           ))}
         </dl>
+        {view.currencyNote === null ? null : (
+          <p className="text-xs text-muted-foreground">{view.currencyNote}</p>
+        )}
+        {view.mailLine === null ? null : (
+          <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{view.mailLine}</p>
+        )}
         <p className="min-h-4 text-xs text-muted-foreground">{note}</p>
         {props.problem === null ? null : (
           <p role="alert" className="text-xs text-destructive-foreground">
@@ -660,9 +754,13 @@ const BillRow = memo(function BillRow(props: {
             <Button
               key={action}
               size="xs"
-              variant={action === "keep" || action === "addAnyway" ? "outline" : "ghost"}
+              variant={
+                action === "keep" || action === "addAnyway" || action === "fix"
+                  ? "outline"
+                  : "ghost"
+              }
               disabled={props.busy && CHANGES.has(action)}
-              aria-label={`${LABEL(view, action)}: ${file.name}`}
+              aria-label={`${LABEL(view, action)}: ${view.name}`}
               onClick={() => props.onAction(view, action)}
             >
               {LABEL(view, action)}

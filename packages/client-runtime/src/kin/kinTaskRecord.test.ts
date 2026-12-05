@@ -6,6 +6,7 @@ import {
   KinOrgId,
   KinPersonId,
   KinRecordId,
+  KinRecordKey,
   type KinRecordCan,
   type KinRecordChange,
   type KinRecordComment,
@@ -32,6 +33,12 @@ import {
   kinTaskPeopleRows,
   kinTaskWith,
   kinTaskWithChoices,
+  kinTaskActivityFold,
+  kinTaskDue,
+  kinTaskEarlier,
+  kinTaskOlder,
+  kinTaskSetLine,
+  kinTaskStepsFold,
 } from "./kinTaskRecord.ts";
 import { kinWorkItemView, type KinWorkNames } from "./kinWork.ts";
 
@@ -159,7 +166,7 @@ describe("kinNextStep", () => {
     ).toMatchObject({
       kind: "suggested",
       acts: [],
-      note: "Nothing needed from you yet.",
+      note: null,
     });
   });
 
@@ -175,7 +182,7 @@ describe("kinNextStep", () => {
       line: "is on it",
       when: expect.stringMatching(/^updated /),
       words: null,
-      note: "Nothing needed from you yet.",
+      note: null,
       acts: [],
     });
     // Its latest note standing is its last word; someone else's, or a removed one, is not.
@@ -215,13 +222,13 @@ describe("kinNextStep", () => {
     const item = task({ late: true, dueAt: "2026-11-15T23:59:59.000Z", dueAllDay: true });
     const step = stepOf(item);
     expect(step).toMatchObject({ kind: "late", who: { name: "Meera" }, note: null });
-    expect(step.line).toMatch(/^has this\. It was due .+\.$/);
+    expect(step).toMatchObject({ line: "has this", when: null });
     expect(step.acts.map((act) => act.id)).toEqual(["give"]);
     expect(stepOf(item, names, { change: true, give: false }).acts).toEqual([]);
   });
 
   it("tells the giver a holder who is away hears of it when back, on that day", () => {
-    expect(stepOf(task())).toMatchObject({ kind: "held", note: "Nothing needed from you yet." });
+    expect(stepOf(task())).toMatchObject({ kind: "held", note: null });
     expect(stepOf(task({ toldWhenBack: "2026-11-23" }))).toMatchObject({
       kind: "held",
       who: { name: "Meera" },
@@ -290,14 +297,14 @@ describe("kinNextStep", () => {
       item: task({ owner: zoya, state: "waiting", waitingOn: zoya }),
       names,
       chip: "Waiting on Zoya",
-      step: { kind: "held", line: "has this", note: "Nothing needed from you yet." },
+      step: { kind: "held", line: "has this", note: null },
     },
     {
       who: "a third person, on a task waiting on someone else",
       item: task({ state: "waiting", waitingOn: zoya }),
       names,
       chip: "Waiting on Zoya",
-      step: { kind: "held", line: "is waiting on Zoya", note: "Nothing needed from you yet." },
+      step: { kind: "held", line: "is waiting on Zoya", note: null },
     },
   ])("on a waiting task, tells $who what it waits on, once", ({ item, names: who, chip, step }) => {
     const view = kinWorkItemView(item, who, now, 50, place);
@@ -682,6 +689,24 @@ describe("kinTaskActivity", () => {
       before: "Send the welcome letter.",
       after: "Send it signed, as a PDF.",
     });
+
+    // A timed due at 23:30 company time is already the next day for a reader in Kolkata.
+    const [timed] = kinTaskActivity(
+      task({
+        changes: [
+          change({
+            seq: 2,
+            fields: [
+              { field: "due", from: "2026-11-10T23:30:00.000Z", to: "2026-11-25T23:30:00.000Z" },
+            ],
+          }),
+        ],
+      }),
+      { ...names, readerZone: "Asia/Kolkata" },
+      now,
+    );
+    expect(timed?.text).toBe(`set it due ${timed?.after}`);
+    expect(timed?.before).toBe("Wed, Nov 11");
   });
 
   it("names a hand-over and leaves a line with nothing replaced plain", () => {
@@ -836,5 +861,132 @@ describe("kinRecordAskedBy and kinBriefBy", () => {
     });
     expect(kinBriefBy(item, names, now)?.name).toBe("Meera");
     expect(kinBriefBy({ ...item, changes: [] }, names, now)?.name).toBe("You");
+  });
+});
+
+describe("a long task folds", () => {
+  const steps = (open: number, done: number) => [
+    ...Array.from({ length: done }, (_, index) => ({ title: `done ${index + 1}`, done: true })),
+    ...Array.from({ length: open }, (_, index) => ({ title: `open ${index + 1}`, done: false })),
+  ];
+  const titles = (rows: ReadonlyArray<{ readonly title: string }>) => rows.map((row) => row.title);
+
+  it("keeps a short checklist whole and in order", () => {
+    const fold = kinTaskStepsFold(steps(2, 2), { cap: 5, allOpen: false, doneOpen: false });
+    expect(titles(fold.open)).toEqual(["done 1", "done 2", "open 1", "open 2"]);
+    expect(fold).toMatchObject({ more: null, done: null });
+  });
+
+  it("shows open steps first up to the cap, folds the rest and the done ones, and closes again", () => {
+    const shut = kinTaskStepsFold(steps(12, 28), { cap: 8, allOpen: false, doneOpen: false });
+    expect(titles(shut.open)).toEqual([1, 2, 3, 4, 5, 6, 7, 8].map((n) => `open ${n}`));
+    expect(shut.more).toBe("Show 4 more steps");
+    expect(shut.done).toEqual({ label: "28 done", open: false, items: [] });
+    const opened = kinTaskStepsFold(steps(12, 28), { cap: 8, allOpen: true, doneOpen: true });
+    expect(opened.open).toHaveLength(12);
+    // Opened, the same row closes them again in place.
+    expect(opened.more).toBe("Show fewer");
+    expect(opened.done?.items).toHaveLength(28);
+    expect(
+      kinTaskStepsFold(steps(6, 0), { cap: 5, allOpen: false, doneOpen: false }),
+    ).toMatchObject({ more: "Show 1 more step", done: null });
+  });
+
+  it("shows the newest three notes and counts every earlier one, held or not", () => {
+    const lines = Array.from({ length: 30 }, (_, index) => index + 1);
+    const shut = kinTaskActivityFold(lines, { open: false, older: 0 });
+    expect(shut.lines).toEqual([28, 29, 30]);
+    expect(shut.earlier).toEqual({ label: "Earlier notes · 27", loads: false });
+    expect(shut.hide).toBeNull();
+    // The host's older ones are in the count, and opening reads them only once all held show.
+    expect(kinTaskActivityFold(lines, { open: false, older: 12 }).earlier?.label).toBe(
+      "Earlier notes · 39",
+    );
+    const opened = kinTaskActivityFold(lines, { open: true, older: 12 });
+    expect(opened.lines).toHaveLength(30);
+    expect(opened).toMatchObject({
+      earlier: { label: "Earlier notes · 12", loads: true },
+      hide: "Hide earlier notes",
+    });
+    expect(kinTaskActivityFold([1, 2], { open: false, older: 0 })).toMatchObject({
+      lines: [1, 2],
+      earlier: null,
+      hide: null,
+    });
+    // An older host only flags more notes: the control still shows, without a count.
+    expect(kinTaskActivityFold([1, 2], { open: false, older: null }).earlier?.label).toBe(
+      "Show earlier notes",
+    );
+  });
+
+  it("counts what the host holds from the sheet until a page answers", () => {
+    expect(kinTaskOlder({ olderChanges: 3, olderCommentCount: 4, olderComments: true }, null)).toBe(
+      7,
+    );
+    expect(
+      kinTaskOlder({ olderChanges: 3, olderCommentCount: 4 }, { changes: 0, comments: 1 }),
+    ).toBe(1);
+    expect(kinTaskOlder({ olderComments: true }, null)).toBeNull();
+    expect(kinTaskOlder({ olderComments: false }, null)).toBe(0);
+  });
+
+  it("reads one page back of notes and changes, and a newer sheet keeps every note shown", () => {
+    const seqs = (rows: ReadonlyArray<{ readonly seq: number }>) => rows.map((row) => row.seq);
+    const sheet = { comments: [comment({ seq: 5 }), comment({ seq: 6 })], olderComments: true };
+    const first = kinTaskEarlier({ ...sheet, changes: [change({ seq: 9 })] }, null);
+    expect(first.read(first.comments)).toEqual({ beforeSeq: 5, changesBeforeSeq: 9 });
+    const page = { comments: [comment({ seq: 3 }), comment({ seq: 4 })], older: true };
+    const earlier = first.next(first.comments, {
+      ...page,
+      olderCount: 2,
+      changes: [change({ seq: 8 })],
+      olderChanges: 1,
+    });
+    const newer = kinTaskEarlier(
+      { comments: [comment({ seq: 6 }), comment({ seq: 7 })], changes: [change({ seq: 9 })] },
+      earlier,
+    );
+    expect(seqs(newer.comments)).toEqual([3, 4, 5, 6, 7]);
+    expect(seqs(newer.changes)).toEqual([9, 8]);
+    expect(newer.older).toBe(3);
+    expect(newer.read(newer.comments)).toEqual({ beforeSeq: 3, changesBeforeSeq: 8 });
+    // With no notes left, the next read asks for changes only.
+    const done = kinTaskEarlier({ ...sheet, changes: [] }, { ...earlier, more: false });
+    expect(done.read(done.comments).beforeSeq).toBe(0);
+  });
+});
+
+describe("the task card and the line under the title", () => {
+  const ref = (title: string) => ({ key: KinRecordKey.make("P-1"), title });
+
+  it("says project, client and who else is on it only when set", () => {
+    expect(kinTaskSetLine({ view: { project: null, party: null }, with: [] })).toBeNull();
+    expect(
+      kinTaskSetLine({
+        view: { project: ref("Lumen Grove website"), party: ref("Lumen Grove Clinics") },
+        with: [{ name: "Dev" }],
+      }),
+    ).toBe("Lumen Grove website · Lumen Grove Clinics · with Dev");
+    expect(
+      kinTaskSetLine({
+        view: { project: null, party: null },
+        with: [{ name: "Dev" }, { name: "Zoya" }, { name: "Finance" }],
+      }),
+    ).toBe("with Dev and 2 more");
+  });
+
+  it("offers the due date as one tap only to who may change it", () => {
+    const view = { due: "today, 5:00 PM", late: false, closed: false };
+    expect(kinTaskDue({ view, edit: true })).toEqual({
+      label: "Due today, 5:00 PM",
+      late: false,
+      opens: true,
+    });
+    expect(kinTaskDue({ view: { ...view, due: null }, edit: false })).toBeNull();
+    expect(kinTaskDue({ view: { ...view, due: null }, edit: true })?.label).toBe("No date");
+    expect(kinTaskDue({ view: { ...view, late: true, closed: true }, edit: true })).toMatchObject({
+      late: false,
+      opens: false,
+    });
   });
 });

@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   calendarTimeMillis,
   KinCurrency,
@@ -40,7 +41,7 @@ const amount = (plain: RegExp) =>
     Schema.makeFilter(
       (value) =>
         plain.test(ungroup(value)) ||
-        `The amount ${JSON.stringify(value.slice(0, 40))} isn't a number Kin can read.`,
+        `The amount ${JSON.stringify(capText(value, 40))} isn't a number Avalon Flow can read.`,
     ),
   ).pipe(
     Schema.decodeTo(
@@ -123,6 +124,7 @@ export const ImportClient = Schema.Struct({
   tags: Schema.optional(Schema.Array(Label).check(Schema.isMaxLength(20))),
   state: Schema.optional(Schema.Literals(["open", "dropped"])),
   gstin: Schema.optional(Line),
+  accountsForTax: Schema.optional(Schema.Boolean),
   address: Schema.optional(Line),
   terms: Schema.optional(Line),
   placeOfSupply: Schema.optional(Line),

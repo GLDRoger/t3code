@@ -14,8 +14,8 @@ import {
   KinStatementSelection,
   KinWidgetId,
 } from "@t3tools/contracts";
+import { readOnly } from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -24,6 +24,8 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlStatement from "effect/sql/Statement";
 
+import { sha256Hex as hash } from "../../shortHash.ts";
+import { oneLine } from "../../text.ts";
 import { resolveAttachmentPathById } from "../../../attachmentStore.ts";
 import { billedParty } from "../billTo.ts";
 import * as ServerSecretStore from "../../../auth/ServerSecretStore.ts";
@@ -37,19 +39,20 @@ import { fieldText, parseFields } from "../lists.ts";
 import { companyMoney, homeCurrency } from "../companyProfile.ts";
 import { regionOf } from "../region.ts";
 import { dayIn } from "../money.ts";
-import { keptEntry, ownerZone } from "../recordRows.ts";
+import { countedPayment, keptEntry, ownerZone } from "../recordRows.ts";
 import { partnerPayees, partnersOwed } from "../partnersOwed.ts";
 import { listDef } from "../registers.ts";
 import { fundingOf } from "../reimbursement.ts";
 import { type AlertCheck, alertCheck } from "./bankAlerts.ts";
 import {
   BANK_CREDIT_ORIGIN,
+  bankListToBe,
   bankStates,
   directionOf,
-  findBankList,
   type KnownRow,
   knownRows,
 } from "./bankList.ts";
+import { openRepaymentDebits } from "./invoiceCredits.ts";
 import type { FileOutcome } from "./statementFiles.ts";
 import { readIsolated } from "./statementReader.ts";
 import { matchRows, type RowMatch, SALARIES, seenOf } from "./statementMatch.ts";
@@ -62,6 +65,8 @@ import {
   STATEMENT_REVIEW_TEXT,
 } from "./statementCard.ts";
 import type { Statement } from "./statementTable.ts";
+import { iso } from "../../dayText.ts";
+import { DAY_MS } from "../../durations.ts";
 
 /**
  * A statement Kin was sent: read once per file, its rows matched against the open invoices and
@@ -70,8 +75,6 @@ import type { Statement } from "./statementTable.ts";
  */
 
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
-const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 export const statementIdFor = (orgId: string, attachmentId: string) =>
   `st_${hash(`${orgId.length}:${orgId}${attachmentId}`).slice(0, 20)}`;
@@ -104,6 +107,13 @@ export const reviewOf = (json: string): Review | undefined =>
       ...(stored.alerts === undefined ? {} : { alerts: stored.alerts as AlertCheck }),
     }),
   });
+export const withCompanyWithheldTax = Effect.fn("KinStatements.withCompanyWithheldTax")(function* (
+  orgId: KinOrgId,
+  review: Review,
+) {
+  const { country } = yield* companyMoney(orgId);
+  return { ...review, withheldTax: regionOf(country)?.withheldTax };
+});
 export const storeReview = (review: Review) =>
   encodeReview({
     statement: review.statement,
@@ -230,11 +240,13 @@ export const invoiceCandidates = Effect.fn("KinStatements.invoiceCandidates")(fu
     currency: string | null;
     amountMinor: number | null;
     dateAt: number | null;
+    rev: number;
     fieldsJson: string;
     client: string | null;
+    clientId: string | null;
     paid: number;
   }>`SELECT r.record_id AS "recordId", r.key, r.title, r.currency, r.amount_minor AS "amountMinor",
-      r.date_at AS "dateAt", r.fields_json AS "fieldsJson", c.title AS client,
+      r.date_at AS "dateAt", r.rev, r.fields_json AS "fieldsJson", c.title AS client, c.record_id AS "clientId",
       (SELECT COALESCE(SUM(p.amount_minor), 0) FROM kin_record_payments p
         WHERE p.org_id = r.org_id AND p.record_id = r.record_id AND p.voided_at IS NULL) AS paid
     FROM kin_records r LEFT JOIN kin_records c ON c.org_id = r.org_id AND c.record_id = r.party_id
@@ -256,6 +268,7 @@ export const invoiceCandidates = Effect.fn("KinStatements.invoiceCandidates")(fu
     return {
       recordId: row.recordId,
       key: row.key,
+      rev: row.rev,
       title: row.title,
       currency: row.currency ?? home,
       amountMinor: row.amountMinor ?? 0,
@@ -267,20 +280,49 @@ export const invoiceCandidates = Effect.fn("KinStatements.invoiceCandidates")(fu
           : null,
       issued: day(row.dateAt),
       client: clientName(row),
+      clientId: row.clientId,
       number: fieldText(fields, "number"),
     };
   });
 });
 
+const encodeBankIds = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
+
 /**
  * Money recorded on an invoice since `sinceDay` with no bank row yet: a bank credit may be that
- * money arriving. A payment a card recorded from a Bank transactions credit already has its row.
+ * money arriving. The read-only check also needs receipts and tied parts, including ones dated
+ * outside the range of the credits it checks.
  */
 export const recordedPayments = Effect.fn("KinStatements.recordedPayments")(function* (
   orgId: KinOrgId,
   sinceDay: string,
+  check?: { readonly through: string; readonly bankIds: ReadonlyArray<string> },
 ) {
   const sql = yield* SqlClient.SqlClient;
+  const tied = sql`(e.payment_id = p.payment_id OR (e.payment_id IS NULL AND e.action = 'payment'
+    AND e.target_record_id = p.record_id AND json_extract(e.prior_json, '$.matched') = p.payment_id))`;
+  const recorded = sql`p.origin_key NOT LIKE ${`${BANK_CREDIT_ORIGIN}%`}
+    AND NOT EXISTS (SELECT 1 FROM kin_bank_statement_entries e
+      WHERE e.org_id = p.org_id AND ${tied})`;
+  const direct = (origin: SqlStatement.Fragment) => sql`CASE
+    WHEN ${origin} LIKE ${`${BANK_CREDIT_ORIGIN}%`} THEN
+      substr(substr(${origin}, ${BANK_CREDIT_ORIGIN.length + 1}), 1,
+        instr(substr(${origin}, ${BANK_CREDIT_ORIGIN.length + 1}), ':') - 1) END`;
+  const bankId =
+    check === undefined
+      ? sql`NULL`
+      : sql`COALESCE(
+    ${direct(sql`p.origin_key`)},
+    ${direct(sql`CASE WHEN r.register_id = 'receipts' AND r.origin_key LIKE 'bank-credit:%:left'
+      THEN r.origin_key END`)},
+    (SELECT e.bank_record_id FROM kin_bank_statement_entries e
+      JOIN kin_bank_statements s ON s.org_id = e.org_id AND s.statement_id = e.statement_id
+      WHERE e.org_id = p.org_id AND e.target_record_id = p.record_id AND e.action = 'payment'
+        AND s.applied_at IS NOT NULL AND s.undone_at IS NULL
+        AND ${tied}
+      ORDER BY s.applied_at, e.statement_id, e.seq LIMIT 1))`;
+  const bankIds =
+    check === undefined ? null : yield* encodeBankIds(check.bankIds).pipe(Effect.orDie);
   const rows = yield* sql<{
     paymentId: string;
     recordId: string;
@@ -288,24 +330,33 @@ export const recordedPayments = Effect.fn("KinStatements.recordedPayments")(func
     title: string;
     currency: string;
     amountMinor: number;
+    receivedMinor: number | null;
+    receivedCurrency: string | null;
     paidOn: string;
     note: string;
     client: string | null;
+    clientId: string | null;
     fieldsJson: string;
+    bankId: string | null;
   }>`SELECT p.payment_id AS "paymentId", r.record_id AS "recordId", r.key, r.title, p.currency,
-      p.amount_minor AS "amountMinor", p.paid_on AS "paidOn", p.note, c.title AS client, r.fields_json AS "fieldsJson"
+      p.amount_minor AS "amountMinor", p.received_minor AS "receivedMinor",
+      p.received_currency AS "receivedCurrency", p.paid_on AS "paidOn", p.note, c.title AS client,
+      r.party_id AS "clientId", r.fields_json AS "fieldsJson", ${bankId} AS "bankId"
     FROM kin_record_payments p
     JOIN kin_records r ON r.org_id = p.org_id AND r.record_id = p.record_id
     LEFT JOIN kin_records c ON c.org_id = r.org_id AND c.record_id = r.party_id
-    WHERE p.org_id = ${orgId} AND r.register_id = 'invoices' AND p.voided_at IS NULL
-      AND ${keptEntry(sql)} AND p.withheld = 0 AND p.paid_on >= ${sinceDay}
-      AND p.origin_key NOT LIKE ${`${BANK_CREDIT_ORIGIN}%`}
-      AND NOT EXISTS (SELECT 1 FROM kin_bank_statement_entries e
-        WHERE e.org_id = p.org_id AND e.payment_id = p.payment_id)
+    WHERE p.org_id = ${orgId} AND p.withheld = 0 AND ${countedPayment(sql)} AND ${
+      check === undefined
+        ? sql`r.register_id = 'invoices' AND p.paid_on >= ${sinceDay} AND ${recorded}`
+        : sql`r.register_id IN ('invoices', 'receipts') AND (
+          p.paid_on BETWEEN ${sinceDay} AND ${check.through} OR
+          ${bankId} IN (SELECT value FROM json_each(${bankIds})))`
+    }
     ORDER BY p.paid_on, p.payment_id`;
   return rows.map(({ fieldsJson, ...row }) => ({
     ...row,
     client: clientName({ ...row, fieldsJson }),
+    number: fieldText(parseFields(fieldsJson), "number"),
   }));
 });
 
@@ -373,11 +424,11 @@ const candidates = Effect.fn("KinStatements.candidates")(function* (
     FROM kin_records r
     WHERE r.org_id = ${orgId} AND r.register_id = 'expenses' AND r.state IN ('open', 'done')
       AND r.amount_minor IS NOT NULL AND ${keptEntry(sql)}
-      AND COALESCE(r.date_at, r.due_at, r.created_at) >= ${Date.parse(`${earliest}T00:00:00Z`) - 60 * 86_400_000}
+      AND COALESCE(r.date_at, r.due_at, r.created_at) >= ${Date.parse(`${earliest}T00:00:00Z`) - 60 * DAY_MS}
     ORDER BY r.key`;
   const payments = yield* recordedPayments(
     orgId,
-    dayIn(Date.parse(`${earliest}T00:00:00Z`) - 15 * 86_400_000, "UTC"),
+    dayIn(Date.parse(`${earliest}T00:00:00Z`) - 15 * DAY_MS, "UTC"),
   );
   const vendors = yield* sql<{ vendor: string | null; category: string | null }>`
     SELECT json_extract(fields_json, '$.vendor') AS vendor, category FROM kin_records
@@ -386,8 +437,8 @@ const candidates = Effect.fn("KinStatements.candidates")(function* (
     ORDER BY updated_at DESC LIMIT 500`;
   const partners = yield* partnerCandidates(orgId, home, zone);
   const payees = yield* partnerPayees(orgId);
-  const accounts = yield* sql<{ account: string }>`SELECT DISTINCT account FROM kin_bank_statements
-    WHERE org_id = ${orgId} AND account IS NOT NULL ORDER BY account`;
+  const accounts = (yield* sql<{ account: string }>`SELECT DISTINCT account FROM kin_bank_statements
+    WHERE org_id = ${orgId} AND account IS NOT NULL ORDER BY account`).map((row) => row.account);
   return {
     currency: statement.currency,
     withholdsAtSource: regionOf(country)?.withholdsAtSource === true,
@@ -412,7 +463,8 @@ const candidates = Effect.fn("KinStatements.candidates")(function* (
         repeats: row.repeats === 1,
         rev: row.rev,
       })),
-    ownAccounts: accounts.map((row) => row.account).filter((one) => one !== statement.account),
+    bankOwnAccounts: accounts,
+    ownAccounts: accounts.filter((one) => one !== statement.account),
     known: [
       ...new Map(
         vendors.flatMap((row) =>
@@ -476,7 +528,7 @@ export const buildReview = Effect.fn("KinStatements.buildReview")(function* (
   const { accountId: _accountId, ...legacy } = read;
   const statement =
     stored !== undefined && stored.statement.accountId === undefined ? legacy : read;
-  const def = yield* findBankList(orgId);
+  const def = yield* bankListToBe(orgId);
   const found = yield* knownRows(orgId, def, statement, statementId);
   const known = new Map(found.known);
   const missing: Array<Missing> = [];
@@ -513,7 +565,21 @@ export const buildReview = Effect.fn("KinStatements.buildReview")(function* (
     const had = known.get(row.index);
     return had === undefined || (states !== undefined && had.state === states.open);
   });
-  const results = matchRows(open, yield* candidates(orgId, statement, statementId));
+  const sql = yield* SqlClient.SqlClient;
+  const { matching, bankDebits } = yield* Effect.gen(function* () {
+    const matching = yield* candidates(orgId, statement, statementId);
+    const bankDebits =
+      def === undefined || !open.some((row) => row.direction === "debit")
+        ? []
+        : yield* openRepaymentDebits(orgId, def, matching.payees);
+    return { matching, bankDebits };
+  }).pipe(sql.withTransaction, readOnly);
+  const results = matchRows(open, {
+    ...matching,
+    bankRows: known,
+    bankDebits,
+    possibleDuplicates: new Set(found.possible.keys()),
+  });
   // A possible duplicate is the owner's call: nothing is ticked or matched for it.
   const judged = open.map((row, index): RowMatch => {
     const like = found.possible.get(row.index);
@@ -540,7 +606,7 @@ export const buildReview = Effect.fn("KinStatements.buildReview")(function* (
 });
 
 const clamp = (text: string, max: number) => {
-  const chars = Array.from(text.replace(/\s+/g, " ").trim());
+  const chars = Array.from(oneLine(text));
   return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : chars.join("");
 };
 
@@ -556,7 +622,7 @@ const ownerOf = Effect.fn("KinStatements.ownerOf")(function* (orgId: KinOrgId, a
 });
 
 /** Posts a card of Kin's own, for the owner alone, waiting on them; the same id twice is one card. */
-const postCard = Effect.fn("KinStatements.postCard")(function* (input: {
+export const postCard = Effect.fn("KinStatements.postCard")(function* (input: {
   readonly orgId: KinOrgId;
   readonly chatId: string;
   readonly agentId: string;
@@ -564,13 +630,14 @@ const postCard = Effect.fn("KinStatements.postCard")(function* (input: {
   readonly type: string;
   readonly text: string;
   readonly state: unknown;
+  readonly needsAnswer?: false;
 }) {
   const repo = yield* KinChatRepository;
   const hub = yield* KinChatHub;
   const sql = yield* SqlClient.SqlClient;
   const widgetId = KinWidgetId.make(input.widgetId);
   if (Option.isSome(yield* repo.getWidget({ orgId: input.orgId, widgetId }))) return widgetId;
-  const owner = yield* ownerOf(input.orgId, input.agentId);
+  const awaiting = input.needsAnswer === false ? [] : [yield* ownerOf(input.orgId, input.agentId)];
   const at = iso(yield* Clock.currentTimeMillis);
   const chatId = KinChatId.make(input.chatId);
   const message = yield* repo.insertMessage({
@@ -602,7 +669,7 @@ const postCard = Effect.fn("KinStatements.postCard")(function* (input: {
     state: input.state,
     source: null,
     feed: null,
-    awaiting: [owner],
+    awaiting,
     pinnedAt: null,
     closedAt: null,
     updatedAt: at,
@@ -753,7 +820,7 @@ export const saveRead = Effect.fn("KinStatements.saveRead")(function* (input: {
   };
   const card = reviewCard(
     input.statementId,
-    input.review,
+    yield* withCompanyWithheldTax(input.orgId, input.review),
     yield* expenseCategories(input.orgId),
     selection,
     yield* heldRows(input.orgId, input.statementId),
@@ -785,7 +852,9 @@ export const saveRead = Effect.fn("KinStatements.saveRead")(function* (input: {
         {
           ...old,
           status: "replaced" as const,
-          result: ["Kin read this statement again; the newer card below replaces this one."],
+          result: [
+            "Avalon Flow read this statement again; the newer card below replaces this one.",
+          ],
         },
         true,
       );
@@ -810,7 +879,7 @@ export const saveRead = Effect.fn("KinStatements.saveRead")(function* (input: {
       text: CURRENCY_QUESTION,
       state: choiceCardState({
         question: CURRENCY_QUESTION,
-        detail: `Kin couldn't tell from ${clamp(before?.fileName ?? "the file", 80)}. Kin's guess is ${choices[0]}.`,
+        detail: `Avalon Flow couldn't tell from ${clamp(before?.fileName ?? "the file", 80)}. Its guess is ${choices[0]}.`,
         options: choices.slice(0, 8).map((code) => ({ label: code })),
       }),
     });
@@ -1000,6 +1069,11 @@ const identified = Effect.fn("KinStatements.identified")(function* (outcome: Fil
   return { ...outcome, facts: { ...kept, accountId } };
 });
 
+export const passwordLabel = (statement: Pick<Statement, "bank" | "account">) =>
+  statement.account === null
+    ? (statement.bank ?? "this account")
+    : `${statement.bank ?? "account"} ••${statement.account}`;
+
 export const keepPassword = Effect.fn("KinStatements.keepPassword")(function* (
   orgId: KinOrgId,
   statement: Pick<Statement, "bank" | "account" | "kind">,
@@ -1010,15 +1084,10 @@ export const keepPassword = Effect.fn("KinStatements.keepPassword")(function* (
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const accountKey = accountKeyOf(statement);
   const name = secretName(orgId, accountKey);
-  yield* secrets.set(name, new TextEncoder().encode(Redacted.value(password)));
-  const label =
-    statement.account === null
-      ? (statement.bank ?? "this account")
-      : `${statement.bank ?? "account"} ••${statement.account}`;
   yield* sql`INSERT INTO kin_statement_passwords (org_id, account_key, label, secret_name, remembered_at)
-    VALUES (${orgId}, ${accountKey}, ${label}, ${name}, ${now})
+    VALUES (${orgId}, ${accountKey}, ${passwordLabel(statement)}, ${name}, ${now})
     ON CONFLICT (org_id, account_key) DO UPDATE SET remembered_at = excluded.remembered_at`;
-  return label;
+  yield* secrets.set(name, new TextEncoder().encode(Redacted.value(password)));
 });
 
 export const forgetPassword = (

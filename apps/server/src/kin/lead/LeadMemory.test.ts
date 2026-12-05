@@ -2,7 +2,7 @@ import { pairSession } from "../auth/ProofKeySessions.testkit.ts";
 import { kinSecretsTest } from "./layer.testkit.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it, vi } from "@effect/vitest";
+import { assert, expect, it, vi } from "@effect/vitest";
 import {
   AuthSessionId,
   CommandId,
@@ -10,6 +10,7 @@ import {
   EnvironmentId,
   KinAgentId,
   KinMemoryItemId,
+  KinPersonId,
   KinChatId,
   KinWakeupId,
   KinOrgId,
@@ -23,6 +24,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { McpSchema, McpServer } from "effect/ai";
@@ -32,24 +34,31 @@ import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as Threads from "../../orchestration-v2/ThreadManagementService.ts";
 import * as Vcs from "../../vcs/VcsProcess.ts";
+import * as Sqlite from "../../persistence/Sqlite.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
+import { KEY_SENT_STORED } from "../chat/keySent.ts";
 import * as KinChatRepository from "../chat/KinChatRepository.ts";
 import { KinChatService } from "../chat/KinChatService.ts";
 import { authorityLayer, startWakeupRun } from "../chat/WakeupAuthority.testkit.ts";
 import { environment } from "../chat/TaskCard.testkit.ts";
 import * as Kin from "../layer.ts";
 import * as Memory from "../memory/Memory.ts";
+import { parseFrontMatter } from "../memory/frontMatter.ts";
 import * as Cache from "../memory/MemoryCache.ts";
 import { MemoryConfig } from "../memory/MemoryConfig.ts";
+import { MemoryLanderHooks } from "../memory/MemoryLander.ts";
 import * as Writer from "../memory/MemoryWriter.ts";
 import * as Scan from "../memory/secretScan.ts";
 import { authorise, fingerprint, storedLabels, visibility } from "../memory/sensitivity.ts";
 import * as TriggerService from "../triggers/KinTriggerService.ts";
 import { fixtureItem } from "../memory/__fixtures__/items.ts";
+import { fakeRepository } from "../memory/__fixtures__/repository.ts";
+import * as KinPersistence from "../persistence/KinPersistence.ts";
 import { KinHandoff } from "./Handoff.ts";
 import { KinTeam } from "../team/KinTeam.ts";
 import { SHARED_REFUSAL } from "./Audience.ts";
-import { markOutside, stampReads, storedStamp } from "./OutsideContent.ts";
+import { ownerOnlyWakeup } from "./Audience.testkit.ts";
+import { markOutside, outsideToolAllowed, stampReads, storedStamp } from "./OutsideContent.ts";
 import * as Lead from "./LeadMemory.ts";
 import * as KinSchedules from "../triggers/kinSchedules.ts";
 import { recordingSchedules } from "../triggers/kinSchedules.testkit.ts";
@@ -103,6 +112,123 @@ const whole = (read: typeof Lead.ReadResult.Type) => {
   return read;
 };
 const decodeDefer = Schema.decodeUnknownEffect(Lead.DeferInput);
+const decodeSearch = Schema.decodeEffect(Lead.SearchInput);
+const decodeRead = Schema.decodeEffect(Lead.ReadInput);
+
+it.effect("searches memory by words and opens index paths within the turn's audience", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const orgId = KinOrgId.make("tidewater");
+    const ownerPersonId = KinPersonId.make(`${orgId}:owner`);
+    const wakeupId = "memory-words";
+    const repository = fakeRepository(fs);
+    yield* fs.makeDirectory(`${root}/memory/memory/.git/objects`, { recursive: true });
+    yield* fs.makeDirectory(`${root}/memory/memory/.git/refs`, { recursive: true });
+    yield* fs.makeDirectory(`${root}/memory/memory-read`);
+    for (const [id, body, sensitive] of [
+      ["private", "The East Dock is reserved.", true],
+      ["spare", "Dispatch closes at six.", false],
+      ["team", "The East Dock opens at six.", false],
+    ] as const) {
+      repository.files.set(
+        `claims/${id}-note.md`,
+        fixtureItem({ id, kind: "claim", due: null, sensitive }).replace(
+          "Invented fixture body.",
+          body,
+        ),
+      );
+    }
+    const memoryLayer = Memory.layer.pipe(
+      Layer.provide(repository.layer),
+      Layer.provide(Layer.succeed(Memory.MemoryRecoveryHooks, { notify: () => Effect.void })),
+      Layer.provide(
+        Layer.succeed(MemoryConfig, {
+          baseDirectory: root,
+          repositories: [{ orgId, path: "memory", repoUrl: "unused" }],
+        }),
+      ),
+    );
+    const leadLayer = Lead.layer.pipe(
+      Layer.provideMerge(memoryLayer),
+      Layer.provide(
+        Layer.mock(KinIdentity)({
+          owner: { _tag: "person", orgId, personId: ownerPersonId },
+          isAgentThread: (id) => id === threadId,
+          isLeadThread: (id) => id === threadId,
+          resolveAgent: () =>
+            Effect.succeed({
+              _tag: "agent",
+              orgId,
+              agentId,
+              ownerPersonId,
+              threadId,
+            }),
+        }),
+      ),
+      Layer.provide(Layer.mock(Writer.MemoryWriter)({})),
+      Layer.provide(Layer.mock(Writer.MemoryWriterAuthority)({})),
+      Layer.provide(Layer.mock(KinSchedules.KinSchedules)({})),
+      Layer.provide(Layer.mock(KinChatRepository.KinChatRepository)({})),
+      Layer.provide(NodeCrypto.layer),
+    );
+    yield* ownerOnlyWakeup({ orgId, agentId, wakeupId });
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE kin_leads SET thread_id = ${threadId} WHERE org_id = ${orgId}`;
+    yield* sql`UPDATE kin_wakeups SET thread_id = ${threadId}, status = 'running', audience = 'owner_only'
+      WHERE wakeup_id = ${wakeupId}`;
+    yield* sql`INSERT INTO kin_team_memory (org_id, is_on, set_by, set_at)
+      VALUES (${orgId}, 1, ${ownerPersonId}, 0)`;
+    yield* Effect.gen(function* () {
+      const memory = yield* Memory.Memory;
+      const lead = yield* Lead.LeadMemory;
+      yield* memory.anchor(orgId, "main", repository.head());
+      for (const id of ["spare", "team"]) {
+        const item = yield* memory.readItemQuietly(orgId, KinMemoryItemId.make(id));
+        yield* authorise(orgId, id, fingerprint(item), "owner_setting");
+      }
+      const searchByWords = yield* decodeSearch({
+        text: "eAst DoCK",
+      });
+      const ownerMatches = yield* lead.search(scope, searchByWords);
+      expect.soft(ownerMatches.map(({ id }) => id).toSorted()).toEqual(["private", "team"]);
+      const byPath = yield* lead
+        .read(scope, yield* decodeRead({ id: "claims/team-note.md" }))
+        .pipe(Effect.result);
+      expect
+        .soft(yield* sql`SELECT item_id FROM kin_memory_reads WHERE org_id = ${orgId}`)
+        .toEqual([{ item_id: "team" }]);
+      const byId = yield* lead.read(scope, yield* decodeRead({ id: "team" })).pipe(Effect.result);
+      expect.soft(byPath).toEqual(byId);
+
+      yield* sql`UPDATE kin_wakeups SET audience = 'shared' WHERE wakeup_id = ${wakeupId}`;
+      const sharedMatches = yield* lead.search(scope, { ...searchByWords, limit: 1 });
+      expect.soft(sharedMatches).toEqual([expect.objectContaining({ id: "team" })]);
+      expect.soft(sharedMatches[0]).not.toHaveProperty("body");
+      const alsoShared = yield* lead.search(scope, searchByWords);
+      expect.soft(alsoShared.map(({ id }) => id)).toEqual(["team"]);
+      const hidden = yield* lead
+        .read(scope, yield* decodeRead({ id: "claims/private-note.md" }))
+        .pipe(Effect.flip);
+      const absent = yield* lead
+        .read(scope, yield* decodeRead({ id: "claims/missing.md" }))
+        .pipe(Effect.flip);
+      expect.soft(hidden.reason).toBe("not_found");
+      expect.soft(hidden.message).toBe(absent.message);
+      expect
+        .soft(yield* sql`SELECT item_id FROM kin_memory_reads WHERE org_id = ${orgId}`)
+        .toEqual([{ item_id: "team" }]);
+    }).pipe(Effect.provide(leadLayer));
+  }).pipe(
+    Effect.provide(
+      Layer.merge(
+        NodeServices.layer,
+        KinPersistence.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+      ),
+    ),
+    Effect.scoped,
+  ),
+);
 
 it.live(
   "lead tools isolate organizations, record reads, enforce retries and journal through the git writer",
@@ -213,7 +339,7 @@ it.live(
       yield* identity.registerAgentThread({ orgId, agentId, threadId });
       const message = yield* chats.send(person!, {
         chatId: chat.chatId,
-        body: "Invented request: the demo client wants  every report as a PDF.",
+        body: "Invented request: the demo client wants  every report as a PDF. Me despido con «Un abrazo, Rhea».",
         clientMessageId: "fixture",
       });
       const run = yield* startWakeupRun(threadId, "fixture-wakeup");
@@ -312,7 +438,27 @@ it.live(
           });
         }),
       ).pipe(Layer.provideMerge(memoryLayer));
+      // A wake's commit reaches the remote from the lander, after commitWakeup returns.
+      const landings = yield* Queue.unbounded<void>();
+      const published = Effect.fn("LeadMemoryTest.published")(function* (commit: string) {
+        const present = vcs
+          .run({
+            operation: "test.lead",
+            command: "git",
+            cwd: remote,
+            args: [`--git-dir=${remote}`, "cat-file", "-e", `${commit}^{commit}`],
+            allowNonZeroExit: true,
+          })
+          .pipe(Effect.map((r) => r.exitCode === 0));
+        while (!(yield* present)) yield* Queue.take(landings);
+        return commit;
+      });
       const writer = Writer.layer.pipe(
+        Layer.provide(
+          Layer.succeed(MemoryLanderHooks, {
+            settled: () => Queue.offer(landings, undefined).pipe(Effect.asVoid),
+          }),
+        ),
         Layer.provideMerge(Lead.authority),
         Layer.provide(Cache.layer),
         Layer.provide(Scan.layer),
@@ -380,10 +526,10 @@ it.live(
           "team_open",
           "team_say",
           "kin_ask",
-          "kin_ask_close",
-          "kin_ask_person",
           "kin_chart",
           "kin_visual",
+          "kin_send",
+          "kin_skip",
           "kin_react",
           "message_withdraw",
           "message_replace",
@@ -392,9 +538,13 @@ it.live(
           "memory_write",
           "memory_label",
           "kin_defer",
+          "mail_rule",
           "kin_schedule",
           "kin_cancel",
           "kin_journal",
+          "kin_github_comment",
+          "kin_github_diff",
+          "kin_github_read",
           "kin_github_review",
           "kin_github_review_ask",
           "kin_github_watch",
@@ -589,12 +739,53 @@ it.live(
         for (const [quote, sourceEventId, refusal] of [
           ["The demo client prefers PDF reports", "fixture-event", "isn't in the message"],
           ["Invented teammate note", "fixture-event", "isn't in the message"],
-          ["Invented teammate note", "member-event", "Kin record not found."],
+          ["Invented teammate note", "member-event", "Avalon Flow record not found."],
         ] as const)
           assert.include(yield* refusedQuote({ ...input, quote, sourceEventId }), refusal);
         const quoted = { ...input, quote: "The demo client wants every report as a PDF" };
+        const before = yield* sql`SELECT * FROM kin_lead_tool_calls ORDER BY call_key`;
+        const misspelt = yield* decodeWrite({
+          ...quoted,
+          item: { ...quoted.item, titel: "Invented claim" },
+        }).pipe(
+          Effect.flatMap((write) => service.write(scope, write)),
+          Effect.result,
+        );
+        assert.strictEqual(misspelt._tag, "Failure");
+        if (misspelt._tag === "Failure")
+          assert.include(
+            misspelt.failure.message,
+            'Memory item takes no "titel"; pass one of: id, kind, title, status, due, what, on_due, on, every, owner, tz, quiet_hours, recorded_at, valid_from, invalid_at, superseded_by, review_by, source, said_by, trust, links, sender_mail_voice, chat, body, sensitive.',
+          );
+        assert.deepStrictEqual(
+          yield* sql`SELECT * FROM kin_lead_tool_calls ORDER BY call_key`,
+          before,
+        );
         assert.deepStrictEqual(yield* service.write(scope, quoted), { itemId: "new-claim" });
         assert.deepStrictEqual(yield* service.write(scope, quoted), { itemId: "new-claim" });
+        const closing = "Me despido con «Un abrazo, Rhea».";
+        const writeVoice = yield* server
+          .callTool({
+            name: "memory_write",
+            arguments: {
+              ...quoted,
+              quote: closing,
+              item: {
+                ...quoted.item,
+                id: "rhea-mail-closing",
+                title: "Despedida de Rhea",
+                body: closing,
+                sensitive: true,
+                sender_mail_voice: true,
+              },
+            },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext, scope),
+            Effect.provideService(KinIdentity, identity),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+        assert.isFalse(writeVoice.isError, JSON.stringify(writeVoice));
         assert.strictEqual(
           (yield* service
             .write(scope, { ...input, item: { ...input.item, body: "Different" } })
@@ -632,8 +823,18 @@ it.live(
           { itemId: "new-claim" },
         );
         // K055: a create needs no id; it is the title's slug, numbered past what is taken.
-        const { id: _id, ...unnamed } = quoted.item;
-        const fresh = { ...quoted, item: unnamed };
+        const {
+          id: _id,
+          recorded_at: _recorded,
+          valid_from: _valid,
+          invalid_at: _invalid,
+          superseded_by: _superseded,
+          source: _source,
+          said_by: _speaker,
+          links: _links,
+          ...unnamed
+        } = quoted.item;
+        const fresh = yield* decodeWrite({ ...quoted, item: unnamed });
         assert.deepStrictEqual(yield* service.write(scope, fresh), { itemId: "invented-claim" });
         assert.deepStrictEqual(yield* service.write(scope, fresh), { itemId: "invented-claim" });
         for (const [changed, itemId] of [
@@ -683,7 +884,7 @@ it.live(
         assert.strictEqual(first.scheduled, "due_card");
         assert.strictEqual(
           first.note,
-          "No question was posted. Planned for its due time: a card asking to start, move or cancel it; Kin checks then who and what still stand. Nothing starts on its own then, so confirm that they will be asked, not that it will start.",
+          "No question was posted. Planned for its due time: a card asking to start, move or cancel it; Avalon Flow checks then who and what still stand. Nothing starts on its own then, so confirm that they will be asked, not that it will start.",
         );
         // A due start asks first while LEAD-11's stop switch is unbuilt: the note says so.
         for (const [onDue, ask, scheduled, asks, planned] of [
@@ -712,7 +913,7 @@ it.live(
         assert.strictEqual(asked.scheduled, "ask_follow_up");
         assert.strictEqual(
           asked.note,
-          "No question was posted. Planned for its due time: a follow-up to ask Member; Kin checks then who and what still stand.",
+          "No question was posted. Planned for its due time: a follow-up to ask Member; Avalon Flow checks then who and what still stand.",
         );
         yield* sql`UPDATE kin_people SET away_until = '2026-11-16'
           WHERE org_id = ${orgId} AND person_id = 'fixture-member'`;
@@ -875,6 +1076,17 @@ it.live(
             .pipe(Effect.flip)).message,
           "Memory write refused: besides names only open items of the same kind that share a link with it.",
         );
+        // A writer refusal the lead passes on says first that nothing was saved, and why.
+        assert.strictEqual(
+          (yield* service
+            .write(scope, {
+              ...status,
+              op: "supersede",
+              supersedes: KinMemoryItemId.make("no-such-item"),
+            })
+            .pipe(Effect.flip)).message,
+          "Not saved: the item it would replace is closed, of another kind or came from somewhere else, so that item still stands. Update it instead, or save this as a new item; then your reply says the old one still stands beside it.",
+        );
         assert.strictEqual(
           (yield* service
             .write(scope, {
@@ -995,6 +1207,22 @@ it.live(
           "Only the owner's own message can set up a scheduled task",
         );
         yield* copied(null);
+        // Nor is what the owner's coding agent sent through its key: an item citing it is
+        // outside text, never owner trust.
+        const fixtureMessage = sql`(SELECT json_extract(json, '$.messageId') FROM kin_events
+          WHERE org_id = ${orgId} AND event_id = 'fixture-event')`;
+        const [sent] = yield* sql<{ clientId: string | null }>`SELECT client_message_id AS
+            "clientId" FROM kin_messages WHERE org_id = ${orgId} AND message_id = ${fixtureMessage}`;
+        const keySent = (clientId: string | null) =>
+          sql`UPDATE kin_messages SET client_message_id = ${clientId} WHERE org_id = ${orgId}
+            AND message_id = ${fixtureMessage}`;
+        yield* keySent(`${KEY_SENT_STORED}session:request`);
+        const keyed = (yield* (yield* Writer.MemoryWriterAuthority).resolve(
+          orgId,
+          "fixture-wakeup",
+        )).sources.get("fixture-event");
+        assert.strictEqual(keyed?.trust, "external");
+        yield* keySent(sent!.clientId);
         // A feed of watched numbers changes only through numbers_watch, and its ids are its own.
         yield* sql`INSERT INTO kin_profile_changes (org_id, change_id, agent_id, wakeup_id,
             patch_json, base_rev, widget_id, proposed_at, applied_at)
@@ -1026,6 +1254,139 @@ it.live(
           )).message,
           "That id is a feed's.",
         );
+        const outsideTurn = { ...fixtureTurn, agentId };
+        const setOwnerWords = (body: string) =>
+          sql`UPDATE kin_messages SET body = ${body} WHERE org_id = ${orgId}
+            AND message_id = ${fixtureMessage}`;
+        const mail = { k: "mail", from: "arjun@junipercold.example" } as const;
+        const dailyInput = {
+          ...scheduleInput,
+          what: "Check the inbox and flag what needs the owner.",
+          at: "09:00",
+          days: [0, 1, 2, 3, 4, 5, 6],
+          checkIn: true,
+        } as const;
+        const [daily] = yield* Effect.forEach(
+          [
+            "Check my inbox every morning at 9 and tell me what needs me.",
+            "Überprüfe jeden Morgen um 9 Uhr meinen Posteingang.",
+            "हर सुबह नौ बजे मेरा इनबॉक्स देखो।",
+          ] as const,
+          Effect.fnUntraced(function* (body) {
+            yield* setOwnerWords(body);
+            const request = { ...dailyInput, title: body };
+            const made = yield* service.schedule(scope, request);
+            assert.deepInclude(nativeSaves.pop(), { scheduleId: made.itemId, checkIn: true });
+            yield* markOutside(outsideTurn, "invented-mail", [mail]);
+            expect
+              .soft(yield* outsideToolAllowed(outsideTurn, "kin_schedule", request), body)
+              .toBe(false);
+            yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = 'fixture-wakeup'`;
+            return made;
+          }),
+        );
+        yield* markOutside(outsideTurn, "invented-mail", [mail]);
+        assert.strictEqual(yield* madeUnder(daily.itemId), "");
+
+        const native = (itemId: string, source: string) =>
+          sql`INSERT INTO kin_schedules (task_id, org_id, schedule_id, agent_id, chat_id,
+              source_event, said_by, audience, content_sha256, inbox_thread_id, created_at, updated_at)
+            VALUES (${KinSchedules.scheduleTaskId(orgId, itemId)}, ${orgId}, ${itemId}, ${agentId},
+              ${chat.chatId}, ${source}, ${person!.personId}, 'owner_only', 'hash', 'inbox', 0, 0)`;
+        const cancelling = (itemId: KinMemoryItemId) => ({
+          itemId,
+          sourceEventId: "fixture-event",
+        });
+        const olderRoutine = KinMemoryItemId.make("older-routine");
+        yield* native(olderRoutine, "fixture-event");
+        const oldCancel = yield* service
+          .cancel(scope, cancelling(olderRoutine))
+          .pipe(Effect.result);
+        expect
+          .soft(
+            oldCancel._tag === "Failure" ? oldCancel.failure.message : oldCancel.success.outcome,
+          )
+          .toContain("Finish what you can here and say what you'd do");
+        const oldReplace = yield* service
+          .defer(scope, {
+            ...deferred,
+            what: "Take another look",
+            replaces: olderRoutine,
+          })
+          .pipe(Effect.result);
+        expect
+          .soft(
+            oldReplace._tag === "Failure"
+              ? oldReplace.failure.message
+              : oldReplace.success.scheduled,
+          )
+          .toContain("Finish what you can here and say what you'd do");
+        expect
+          .soft((yield* KinSchedules.readSchedule(sql, orgId, olderRoutine))?.deletedAt)
+          .toBeNull();
+        yield* sql`DELETE FROM kin_schedules WHERE org_id = ${orgId} AND schedule_id = ${olderRoutine}`;
+        if (nativeCancels.at(-1) === olderRoutine) nativeCancels.pop();
+        const ownCancel = yield* service.cancel(scope, cancelling(daily.itemId));
+        assert.strictEqual(ownCancel.outcome, "stopped");
+        assert.strictEqual(nativeCancels.pop(), daily.itemId);
+
+        const pendingInput = {
+          ...deferred,
+          what: "Recheck the daily mail",
+          onDue: "remind",
+        } as const;
+        const pending = yield* service.defer(scope, pendingInput);
+        const pendingCancel = yield* service
+          .cancel(scope, cancelling(pending.itemId))
+          .pipe(Effect.result);
+        expect
+          .soft(
+            pendingCancel._tag === "Success"
+              ? pendingCancel.success.outcome
+              : pendingCancel.failure.message,
+          )
+          .toBe("stopped");
+
+        expect
+          .soft((yield* service.defer(scope, pendingInput).pipe(Effect.result))._tag)
+          .toBe("Failure");
+
+        const checkIn = {
+          ...routineEvent,
+          _tag: "pulse",
+          checkIn: {
+            scheduleId: daily.itemId,
+            title: "Inbox check",
+            what: "Check the inbox.",
+            slot: "morning",
+          },
+          factKeys: [],
+        };
+        yield* sql`UPDATE kin_events SET tag = 'pulse', json = ${JSON.stringify(checkIn)}
+          WHERE event_id = 'routine-event'`;
+        yield* sql`UPDATE kin_events SET wakeup_id = NULL WHERE event_id = 'fixture-event'`;
+        const later = yield* service.defer(scope, {
+          ...deferred,
+          what: "Look again at 3",
+          onDue: "start",
+          sourceEventId: "routine-event",
+        });
+        assert.equal(later.scheduled, "start");
+        assert.deepEqual(stampReads((yield* madeUnder(later.itemId)) ?? ""), [mail]);
+        expect
+          .soft(
+            yield* outsideToolAllowed(outsideTurn, "kin_schedule", {
+              ...scheduleInput,
+              sourceEventId: "routine-event",
+            }),
+          )
+          .toBe(false);
+        yield* sql`UPDATE kin_events SET tag = 'routine', json = ${JSON.stringify(routineEvent)}
+          WHERE event_id = 'routine-event'`;
+        yield* sql`UPDATE kin_events SET wakeup_id = 'fixture-wakeup' WHERE event_id = 'fixture-event'`;
+        yield* setOwnerWords(message.body);
+        yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = 'fixture-wakeup'`;
+
         // The owner's own time, as he said it, is kept; the native task runs it on the host's clock.
         const scheduled = yield* Effect.gen(function* () {
           using _host = vi.spyOn(KinSchedules, "hostTimeZone").mockReturnValue("Asia/Tokyo");
@@ -1078,6 +1439,7 @@ it.live(
           "fixture-wakeup",
           "completed",
         );
+        yield* published(committed.commit);
         const closed = yield* git(remote, ["show", `${committed.commit}:deferrals/close-me.md`]);
         assert.include(closed, "status: done");
         assert.include(closed, "source_event: original-event");
@@ -1097,6 +1459,7 @@ it.live(
           yield* git(remote, ["show", `${committed.commit}:deferrals/${asked.itemId}.md`]),
           "owner: fixture-member",
         );
+        assert.notInclude(files, `deferrals/${pending.itemId}.md`);
         const content = yield* git(remote, [
           "show",
           `${committed.commit}:deferrals/${first.itemId}.md`,
@@ -1127,6 +1490,30 @@ it.live(
         assert.deepStrictEqual(nativeCancels, [scheduled.itemId, recurring.itemId]);
         assert.include(files, `deferrals/${fromSchedule.itemId}.md`);
         const saved = (id: string) => git(remote, ["show", `${committed.commit}:claims/${id}.md`]);
+        const metadata = (id: string) =>
+          saved(id).pipe(
+            Effect.flatMap((content) => parseFrontMatter(orgId, `claims/${id}.md`, content)),
+            Effect.map(({ frontMatter }) => frontMatter),
+          );
+        const explicit = yield* metadata("new-claim");
+        assert.strictEqual(explicit.sender_mail_voice, false);
+        const voice = yield* metadata("rhea-mail-closing");
+        assert.strictEqual(voice.sender_mail_voice, true);
+        assert.strictEqual(voice.said_by, explicit.said_by);
+        assert.match(explicit.source, /^kin:chat:/);
+        assert.notStrictEqual(explicit.said_by, "forged");
+        for (const head of [yield* metadata("invented-claim"), explicit]) {
+          assert.include(head, {
+            recorded_at: "2026-11-08T00:00:00.000Z",
+            valid_from: "2026-11-08T00:00:00.000Z",
+            invalid_at: null,
+            superseded_by: null,
+            source: explicit.source,
+            said_by: explicit.said_by,
+          });
+          assert.strictEqual(head.source_event, "fixture-event");
+          assert.deepStrictEqual(head.links, []);
+        }
         assert.include(yield* saved("amount-claim"), "sensitive: true");
         assert.include(yield* saved("vault-claim"), "sensitive: true");
         assert.include(yield* saved("status-claim"), "sensitive: false");
@@ -1154,7 +1541,7 @@ it.live(
         yield* sql`UPDATE kin_wakeups SET status = 'completed' WHERE wakeup_id = 'fixture-wakeup'`;
         // A turn that only set up a schedule or posted a review saved it at once: its end is no restart.
         yield* sql`INSERT INTO kin_wakeups (wakeup_id, org_id, agent_id, thread_id, run_id, model, started_at, status, event_ids, audience) SELECT 'schedule-wakeup', org_id, agent_id, thread_id, run_id, model, started_at, 'running', event_ids, audience FROM kin_wakeups WHERE wakeup_id = 'fixture-wakeup'`;
-        yield* sql`INSERT INTO kin_lead_tool_calls (org_id, wakeup_id, call_key, request_hash) VALUES (${orgId}, 'schedule-wakeup', 'schedule:sch-fixture', 'fixture-hash'), (${orgId}, 'schedule-wakeup', 'github-review:evt-fixture', 'posting')`;
+        yield* sql`INSERT INTO kin_lead_tool_calls (org_id, wakeup_id, call_key, request_hash) VALUES (${orgId}, 'schedule-wakeup', 'schedule:sch-fixture', 'fixture-hash'), (${orgId}, 'schedule-wakeup', 'github-review:evt-fixture', 'posting'), (${orgId}, 'schedule-wakeup', 'setup:sch-fixture', 'schedule')`;
         yield* writerService.commitWakeup(orgId, "schedule-wakeup", "completed");
         assert.isFalse(notices.some((notice) => notice.includes("lost on restart")));
         yield* sql`UPDATE kin_wakeups SET status = 'completed' WHERE wakeup_id = 'schedule-wakeup'`;
@@ -1174,6 +1561,7 @@ it.live(
         yield* sql`INSERT INTO kin_lead_tool_calls (org_id, wakeup_id, call_key, request_hash) VALUES (${orgId}, 'restart-wakeup', 'end', 'fixture-hash')`;
         yield* writerService.discard(orgId, "restart-wakeup");
         const recovered = yield* writerService.commitWakeup(orgId, "restart-wakeup", "failed");
+        yield* published(recovered.commit);
         assert.notInclude(
           yield* git(remote, ["ls-tree", "-r", "--name-only", recovered.commit]),
           "lost-claim",
@@ -1238,6 +1626,7 @@ it.live(
           onDue: "remind",
         });
         const shadowCommit = yield* writerService.commitWakeup(orgId, "shadow-wakeup", "completed");
+        yield* published(shadowCommit.commit);
         const shadow = `kin/shadow/${agentId}`;
         assert.strictEqual(yield* git(remote, ["rev-parse", shadow]), shadowCommit.commit);
         assert.notInclude(
@@ -1388,6 +1777,7 @@ it.live(
           assert.deepStrictEqual(kept, [{ state: runState }]);
         }
         const cancelCommit = yield* writerService.commitWakeup(orgId, "cancel-wakeup", "completed");
+        yield* published(cancelCommit.commit);
         assert.include(
           yield* git(remote, ["show", `${cancelCommit.commit}:deferrals/${reminder.itemId}.md`]),
           "status: cancelled",
@@ -1541,6 +1931,7 @@ it.live(
         yield* service.journal(scope, { saw: ["Invented teammate request"], did: [] });
         assert.isTrue(yield* writerService.staged(orgId, "team-wakeup"));
         const teamCommit = yield* writerService.commitWakeup(orgId, "team-wakeup", "completed");
+        yield* published(teamCommit.commit);
         const kept = yield* git(remote, ["show", `${teamCommit.commit}:claims/member-claim.md`]);
         for (const line of [
           "sensitive: false",
@@ -1569,6 +1960,45 @@ it.live(
         const cleared = yield* git(remote, ["show", "main:claims/amount-claim.md"]);
         assert.include(cleared, "sensitive: false");
         assert.include(cleared, `person: ${person!.personId}`);
+        yield* sql`UPDATE kin_chat_members SET left_at = '2026-11-08T00:00:00.000Z'
+          WHERE member_id = 'fixture-member-membership'`;
+        yield* markOutside({ orgId, wakeupId: "team-wakeup" }, "invented-mail", [mail]);
+        const nextMessage = yield* chats.send(person!, {
+          chatId: chat.chatId,
+          body: "हर सुबह नौ बजे मेरा इनबॉक्स देखो।",
+          clientMessageId: "next-own-ask",
+        });
+        yield* sql`UPDATE kin_wakeups SET status = 'completed' WHERE wakeup_id = 'team-wakeup'`;
+        yield* (yield* Orchestrator.OrchestratorV2).dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("interrupt:team-wakeup"),
+          threadId,
+          runId: teamRun.id,
+        });
+        const nextId = KinWakeupId.make("next-owner-wakeup");
+        const nextRun = yield* startWakeupRun(threadId, nextId);
+        yield* sql`INSERT INTO kin_wakeups (wakeup_id, org_id, agent_id, thread_id, run_id, model,
+            started_at, status, event_ids, audience)
+          VALUES (${nextId}, ${orgId}, ${agentId}, ${threadId}, ${nextRun.id}, 'fixture',
+            ${yield* Clock.currentTimeMillis}, 'running', '["next-owner-event"]', 'owner_only')`;
+        const nextEvent = {
+          ...event,
+          eventId: "next-owner-event",
+          messageId: nextMessage.messageId,
+          provenance: nextMessage.author,
+        };
+        yield* sql`INSERT INTO kin_events (event_id, org_id, agent_id, tag, priority, json,
+            received_at, queued_at, state, wakeup_id)
+          VALUES ('next-owner-event', ${orgId}, ${agentId}, 'chat.message', 'P0',
+            ${JSON.stringify(nextEvent)}, 0, 0, 'claimed', ${nextId})`;
+        const nextDaily = yield* service.schedule(scope, {
+          ...dailyInput,
+          sourceEventId: nextEvent.eventId,
+        });
+        assert.deepInclude(nativeSaves.at(-1), {
+          scheduleId: nextDaily.itemId,
+          sourceEvent: nextEvent.eventId,
+        });
       }).pipe(Effect.provide(toolkit));
     }).pipe(
       Effect.provide(

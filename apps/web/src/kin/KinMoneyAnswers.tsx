@@ -1,21 +1,21 @@
 import { useAtomValue } from "@effect/atom-react";
 import { KIN_DEFAULT_HOME_CURRENCY } from "@t3tools/contracts";
 import type { KinRates } from "@t3tools/client-runtime/kin/kinCurrency";
-import { KIN_BANK, KIN_LIST_DEFAULT_FILTER } from "@t3tools/client-runtime/kin/kinLists";
+import { KIN_LIST_DEFAULT_FILTER, kinCategoryLabel } from "@t3tools/client-runtime/kin/kinLists";
 import type { KinListOpen } from "@t3tools/client-runtime/kin/kinMoney";
 import {
   KIN_BUDGETS,
-  KIN_CASH,
   KIN_EMPTY_LINE,
   KIN_LINES,
   KIN_OUTLOOK,
+  KIN_OUTLOOK_MORE,
   KIN_QUOTES,
   KIN_QUOTES_LIST,
+  kinBudgetCategoryShown,
   kinBudgetDraftOf,
   kinBudgetInput,
   kinBudgetRemoval,
   kinBudgetsView,
-  kinCashView,
   kinOutlookView,
   type KinOutlookView,
   kinQuoteRow,
@@ -26,6 +26,7 @@ import {
   type KinLineDraft,
   type KinOutlookRowView,
 } from "@t3tools/client-runtime/kin/kinMoneyAnswers";
+import type { KinLineTax } from "@t3tools/client-runtime/kin/kinMoneyForms";
 import { KIN_WORK_COPY } from "@t3tools/client-runtime/kin/kinWorkChanges";
 import {
   type KinListDefinition,
@@ -64,11 +65,10 @@ import { kinClient } from "./kinClient";
 import { KinPlaceCombobox } from "./KinPlaceCombobox";
 import { KinWorkSection } from "./KinWorkParts";
 import { useNowMinuteMs } from "./useKinClock";
-import { kinListsOf, useKinAskAgent, useKinListEntries, type KinListsHandle } from "./useKinMoney";
+import { kinListsOf, useKinListEntries, type KinListsHandle } from "./useKinMoney";
 import {
   useKinBudgets,
   useKinBudgetSet,
-  useKinCash,
   useKinMatchPartner,
   useKinOutlook,
 } from "./useKinMoneyAnswers";
@@ -146,152 +146,13 @@ function Row(props: {
   );
 }
 
-/** Bank balances of record, one line each; why a figure is held back sits behind Why. */
-export function KinCashSection(props: Section) {
-  const now = new Date(useNowMinuteMs());
-  const { state, refresh } = useKinCash(props, true);
-  const agent = useKinAskAgent(props);
-  const [why, setWhy] = useState<string | null>(null);
-  const [details, setDetails] = useState(false);
-  if (state._tag === "refused" || state._tag === "gone") return null;
-  const view = state._tag === "ready" ? kinCashView(state.value, props.rates, now) : null;
-  const detailed = view !== null && (view.currencies.length > 0 || view.notCounted.length > 0);
-  return (
-    <KinWorkSection
-      title={KIN_CASH.title}
-      action={
-        detailed ? (
-          <Button size="xs" variant="ghost" onClick={() => setDetails(!details)}>
-            {details ? KIN_CASH.hideWhy : KIN_CASH.details}
-          </Button>
-        ) : undefined
-      }
-    >
-      {state._tag === "loading" ? (
-        <Loading label={`Loading ${KIN_CASH.title}`} />
-      ) : view === null ? (
-        <Failed text={KIN_CASH.loadFailed} onRetry={refresh} />
-      ) : (
-        <div className="flex flex-col gap-2">
-          {view.known ? null : (
-            <p className="px-2 text-sm text-muted-foreground">{KIN_CASH.none}</p>
-          )}
-          <ul className="flex flex-col">
-            {view.accounts.map((one) => (
-              <li key={one.id}>
-                <Row
-                  label={one.label}
-                  note={[one.when, one.flag].filter((part) => part !== null).join(" · ")}
-                  late={one.stale || one.flag !== null}
-                  amount={one.amount}
-                  estimate={one.estimate}
-                >
-                  {one.notes.length === 0 ? null : why === one.id ? (
-                    <span className="flex flex-col gap-0.5 pt-0.5">
-                      {one.notes.map((note) => (
-                        <span key={note} className="text-xs text-muted-foreground">
-                          {note}
-                        </span>
-                      ))}
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        className="self-start"
-                        onClick={() => setWhy(null)}
-                      >
-                        {KIN_CASH.hideWhy}
-                      </Button>
-                    </span>
-                  ) : (
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      className="self-start"
-                      onClick={() => setWhy(one.id)}
-                    >
-                      {KIN_CASH.why}
-                    </Button>
-                  )}
-                </Row>
-              </li>
-            ))}
-          </ul>
-          {view.bank === null && agent === null ? null : (
-            <div className="flex flex-wrap items-center gap-x-2 px-2">
-              {view.bank === null ? null : (
-                <span className="text-xs text-muted-foreground">{view.bank}</span>
-              )}
-              {agent === null ? null : (
-                <Button size="xs" variant="ghost" onClick={() => agent.ask(KIN_BANK.uploadMessage)}>
-                  {KIN_BANK.upload}
-                </Button>
-              )}
-            </div>
-          )}
-          {view.currencies.map((one) => (
-            <div key={one.currency} className="flex flex-col gap-1 px-2 text-sm">
-              <div className="flex items-baseline justify-between gap-3">
-                <span className="text-xs text-muted-foreground">{one.totalLabel}</span>
-                <span className="flex flex-col items-end tabular-nums">
-                  <span className="font-medium text-foreground">
-                    {one.total ?? KIN_CASH.withheld}
-                  </span>
-                  {one.totalEstimate === null ? null : (
-                    <span className="text-xs text-muted-foreground">{one.totalEstimate}</span>
-                  )}
-                </span>
-              </div>
-              {one.estimate === null ? null : (
-                <div className="flex items-baseline justify-between gap-3">
-                  <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                    {KIN_CASH.estimate}
-                    <Badge size="sm" variant="outline">
-                      Estimate
-                    </Badge>
-                  </span>
-                  <span className="flex flex-col items-end text-foreground tabular-nums">
-                    {one.estimate}
-                    {one.estimateAbout === null ? null : (
-                      <span className="text-xs text-muted-foreground">{one.estimateAbout}</span>
-                    )}
-                  </span>
-                </div>
-              )}
-              {details ? (
-                <div className="flex flex-col gap-0.5 text-xs text-muted-foreground">
-                  <span>{one.recordedLabel}</span>
-                  <span className="tabular-nums">
-                    {KIN_CASH.in} {one.received} · {KIN_CASH.out} {one.spent}
-                  </span>
-                  {one.estimate === null ? null : <span>{KIN_CASH.estimateNote}</span>}
-                </div>
-              ) : null}
-            </div>
-          ))}
-          {!details || view.notCounted.length === 0 ? null : (
-            <div className="flex flex-col gap-0.5 px-2">
-              <span className="text-xs font-medium text-muted-foreground">
-                {KIN_CASH.notCounted}
-              </span>
-              {view.notCounted.map((one) => (
-                <span key={one.id} className="text-xs text-muted-foreground">
-                  {one.text}
-                </span>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-    </KinWorkSection>
-  );
-}
-
 function OutlookRows(props: {
   readonly title: string;
   readonly rows: ReadonlyArray<KinOutlookRowView>;
   readonly all: boolean;
   readonly more: number;
   readonly onOpenKey: (key: KinRecordKey) => void;
+  readonly onMore: () => void;
 }) {
   if (props.rows.length === 0 || !props.all) return null;
   const shown = props.rows;
@@ -312,14 +173,18 @@ function OutlookRows(props: {
         ))}
       </ul>
       {props.all && props.more > 0 ? (
-        <p className="px-2 text-xs text-muted-foreground">{KIN_OUTLOOK.more(props.more)}</p>
+        <div>
+          <Button size="xs" variant="ghost" onClick={props.onMore}>
+            {KIN_OUTLOOK.more(props.more)}
+          </Button>
+        </div>
       ) : null}
     </div>
   );
 }
 
 /** Who the company owes back; one no teammate is matched to yet gets a person picked. */
-function PartnersOwed(
+export function KinPartnersToName(
   props: Section & {
     readonly rows: KinOutlookView["partners"];
     readonly unsaid: KinOutlookView["unsaid"];
@@ -548,7 +413,12 @@ function SayWhoPaid(props: {
 
 /** What is expected in and out over the next 30 days, by currency, and runway. */
 export function KinOutlookSection(
-  props: Section & { readonly onOpenKey: (key: KinRecordKey) => void },
+  props: Section & {
+    readonly onOpenKey: (key: KinRecordKey) => void;
+    readonly onOpenList: (open: KinListOpen) => void;
+    /** False where Money's home already lists the partners. */
+    readonly partners?: boolean;
+  },
 ) {
   const now = new Date(useNowMinuteMs());
   const { state, refresh } = useKinOutlook(props, true);
@@ -614,6 +484,7 @@ export function KinOutlookSection(
             all={all}
             more={view.more.incoming}
             onOpenKey={props.onOpenKey}
+            onMore={() => props.onOpenList(KIN_OUTLOOK_MORE.incoming)}
           />
           <OutlookRows
             title={KIN_OUTLOOK.goingOut}
@@ -621,8 +492,11 @@ export function KinOutlookSection(
             all={all}
             more={view.more.outgoing}
             onOpenKey={props.onOpenKey}
+            onMore={() => props.onOpenList(KIN_OUTLOOK_MORE.outgoing)}
           />
-          <PartnersOwed {...props} rows={view.partners} unsaid={view.unsaid} />
+          {props.partners === false ? null : (
+            <KinPartnersToName {...props} rows={view.partners} unsaid={view.unsaid} />
+          )}
           {view.notes.length + view.runway.length === 0 ? null : (
             <p className="px-2 text-xs text-muted-foreground">
               {[...view.notes, ...view.runway.map((one) => one.text)].join(" ")}
@@ -700,9 +574,15 @@ function QuotesPeek(
         </ul>
       )}
       {rows.length > PEEK ? (
-        <p className="px-2 text-xs text-muted-foreground">
-          {KIN_OUTLOOK.more((state.total ?? rows.length) - PEEK)}
-        </p>
+        <div>
+          <Button
+            size="xs"
+            variant="ghost"
+            onClick={() => props.onOpenList({ list: KIN_QUOTES_LIST, filter: OPEN_QUOTES })}
+          >
+            {KIN_OUTLOOK.more((state.total ?? rows.length) - PEEK)}
+          </Button>
+        </div>
       ) : null}
     </KinWorkSection>
   );
@@ -755,6 +635,9 @@ function BudgetRow(props: {
         </span>
         {view.notCounted === null ? null : (
           <span className="text-xs text-muted-foreground">{view.notCounted}</span>
+        )}
+        {view.about === null ? null : (
+          <span className="text-xs text-muted-foreground">{view.about}</span>
         )}
       </div>
       {props.canChange ? (
@@ -846,7 +729,7 @@ export function KinBudgetDialog(
   const { projects } = useKinWorkChoices(props, true);
   const ids = { category: useId(), limit: useId() };
   const categories = props.expenses?.categories ?? [];
-  const label = (category: string) => props.expenses?.categoryLabels?.[category] ?? category;
+  const label = (category: string) => kinCategoryLabel(category, props.expenses);
   const home = props.rates?.home ?? props.expenses?.currency ?? KIN_DEFAULT_HOME_CURRENCY;
   const save = async () => {
     const checked = kinBudgetInput(props.orgId, draft, home, requestId);
@@ -901,9 +784,7 @@ export function KinBudgetDialog(
                   }
                 >
                   <SelectTrigger id={ids.category} className="w-full">
-                    <SelectValue>
-                      {draft.category === null ? KIN_BUDGETS.anyCategory : label(draft.category)}
-                    </SelectValue>
+                    <SelectValue>{kinBudgetCategoryShown(draft, label)}</SelectValue>
                   </SelectTrigger>
                   <SelectPopup>
                     <SelectItem value={ANY}>{KIN_BUDGETS.anyCategory}</SelectItem>
@@ -975,8 +856,13 @@ export function KinLinesEditor(props: {
   /** Each line's SAC or HSN code, which only India's invoices carry; shown unless false. */
   readonly codes?: boolean;
   readonly detail?: string;
+  /** Per-line Tax % input and placeholder, or the client-accounts line when hidden for that reason. */
+  readonly tax?: KinLineTax;
 }) {
   const codes = props.codes !== false;
+  const showTax = props.tax?.show === true;
+  const defaultRate = props.tax?.show ? props.tax.defaultRate : null;
+  const taxNote = props.tax?.show ? KIN_LINES.taxDetail(defaultRate) : (props.tax?.note ?? null);
   const set = (index: number, patch: Partial<KinLineDraft>) =>
     props.onChange(props.lines.map((one, at) => (at === index ? { ...one, ...patch } : one)));
   const field = (
@@ -985,6 +871,7 @@ export function KinLinesEditor(props: {
     label: string,
     extra: {
       readonly className: string;
+      readonly placeholder?: string;
       readonly inputMode?: "numeric" | "decimal";
       readonly maxLength?: number;
     },
@@ -992,7 +879,7 @@ export function KinLinesEditor(props: {
     <Input
       aria-label={`${label}, line ${index + 1}`}
       className={extra.className}
-      placeholder={label}
+      placeholder={extra.placeholder ?? label}
       autoComplete="off"
       {...(extra.inputMode === undefined ? {} : { inputMode: extra.inputMode })}
       {...(extra.maxLength === undefined ? {} : { maxLength: extra.maxLength })}
@@ -1001,11 +888,25 @@ export function KinLinesEditor(props: {
       onChange={(event) => set(index, { [key]: event.target.value })}
     />
   );
+  const removeButton = (index: number) => (
+    <Button
+      type="button"
+      size="icon-sm"
+      variant="ghost"
+      className="sm:order-last"
+      aria-label={`${KIN_LINES.remove} ${index + 1}`}
+      disabled={props.disabled}
+      onClick={() => props.onChange(props.lines.filter((__, at) => at !== index))}
+    >
+      <Trash2Icon />
+    </Button>
+  );
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-col">
         <span className="text-sm font-medium text-foreground">{KIN_LINES.title}</span>
         <span className="text-xs text-muted-foreground">{props.detail ?? KIN_LINES.detail}</span>
+        {taxNote === null ? null : <span className="text-xs text-muted-foreground">{taxNote}</span>}
       </div>
       {props.lines.map((_, index) => (
         <div
@@ -1013,9 +914,13 @@ export function KinLinesEditor(props: {
           key={index}
           className={cn(
             "grid grid-cols-[1fr_1fr_auto] gap-2",
-            codes
-              ? "sm:grid-cols-[3fr_1.4fr_0.8fr_1fr_1.6fr_auto]"
-              : "sm:grid-cols-[3fr_0.8fr_1fr_1.6fr_auto]",
+            codes && showTax
+              ? "sm:grid-cols-[2.6fr_1.2fr_0.75fr_0.9fr_1.4fr_0.85fr_auto]"
+              : codes
+                ? "sm:grid-cols-[3fr_1.4fr_0.8fr_1fr_1.6fr_auto]"
+                : showTax
+                  ? "sm:grid-cols-[2.8fr_0.8fr_1fr_1.5fr_0.9fr_auto]"
+                  : "sm:grid-cols-[3fr_0.8fr_1fr_1.6fr_auto]",
           )}
         >
           {field(index, "description", KIN_LINES.description, {
@@ -1030,25 +935,24 @@ export function KinLinesEditor(props: {
               })
             : null}
           {field(index, "quantity", KIN_LINES.quantity, {
-            className: codes ? "" : "col-span-2 sm:col-span-1",
+            className: !codes && !showTax ? "col-span-2 sm:col-span-1" : "",
             inputMode: "decimal",
           })}
-          <Button
-            type="button"
-            size="icon-sm"
-            variant="ghost"
-            className="sm:order-last"
-            aria-label={`${KIN_LINES.remove} ${index + 1}`}
-            disabled={props.disabled}
-            onClick={() => props.onChange(props.lines.filter((__, at) => at !== index))}
-          >
-            <Trash2Icon />
-          </Button>
+          {codes || !showTax ? removeButton(index) : null}
           {field(index, "unit", KIN_LINES.unit, { className: "", maxLength: 20 })}
+          {!codes && showTax ? removeButton(index) : null}
           {field(index, "rate", KIN_LINES.rate, {
-            className: "col-span-2 sm:col-span-1",
+            className: !codes && showTax ? "" : "col-span-2 sm:col-span-1",
             inputMode: "decimal",
           })}
+          {showTax
+            ? field(index, "taxRate", KIN_LINES.tax, {
+                className: codes ? "" : "col-span-2 sm:col-span-1",
+                placeholder: defaultRate ?? KIN_LINES.tax,
+                inputMode: "decimal",
+                maxLength: 7,
+              })
+            : null}
         </div>
       ))}
       <div>

@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   type KinAgentId,
   type KinAgentPage,
@@ -64,7 +65,7 @@ export const ownerLevelAgentPage = Effect.fn("KinAgentPage.read")(function* (inp
   const today = DateTime.makeZonedUnsafe(yield* Clock.currentTimeMillis, { timeZone: zone });
   const monthStart = `${DateTime.formatIsoDate(today).slice(0, 7)}-01`;
   const [used] = yield* sql<{ turns: number | null; tokens: number | null }>`
-    SELECT COUNT(DISTINCT c.wakeup_id) AS turns, SUM(c.units) AS tokens
+    SELECT COUNT(DISTINCT CASE WHEN w.kind = 'turn' THEN c.wakeup_id END) AS turns, SUM(c.units) AS tokens
     FROM kin_budget_charges c
     JOIN kin_wakeups w ON w.org_id = c.org_id AND w.wakeup_id = c.wakeup_id
     WHERE c.org_id = ${orgId} AND w.agent_id = ${agentId} AND c.day >= ${monthStart}`.pipe(
@@ -91,10 +92,10 @@ export const ownerLevelAgentPage = Effect.fn("KinAgentPage.read")(function* (inp
         ? null
         : {
             key: KinRecordKey.make(character.key),
-            body: wholeCharacter({ kin, body: character.body }).slice(0, CHARACTER_MAX),
+            body: capText(wholeCharacter({ kin, body: character.body }), CHARACTER_MAX),
           },
     kinCharacter: kin ?? null,
-    ownCharacter: character?.body.slice(0, CHARACTER_MAX) ?? "",
+    ownCharacter: capText(character?.body ?? "", CHARACTER_MAX),
     teamAgent: team === agentId,
     usedThisMonth: { turns: count(used?.turns), tokens: count(used?.tokens) },
     quietHours: Option.getOrElse(decodeQuiet(quiet?.hours), () => KIN_DEFAULT_QUIET_HOURS),

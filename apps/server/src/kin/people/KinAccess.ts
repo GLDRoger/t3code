@@ -1,7 +1,8 @@
 import {
   KinChatError,
   KinPersonAccess,
-  kinOwnerLevel,
+  kinAccessAllows,
+  type KinRpcAccess,
   type KinOrgId,
   type KinPersonId,
 } from "@t3tools/contracts";
@@ -22,10 +23,13 @@ export const accessSql = (p: string) =>
     WHERE al.org_id = ${p}.org_id AND aa.owner_person_id = ${p}.person_id) THEN 'owner'
     ELSE 'member' END)`;
 
+/** SQL over a trusted row alias, for `sql.literal`: whether the row is owner-level. */
+export const isOwnerLevelSql = (p: string) => `${accessSql(p)} IN ('owner', 'co_owner')`;
+
 /** SQL over trusted column names, for `sql.literal`: `person` is an owner-level person of `org`. */
 export const ownerLevelSql = (org: string, person: string) =>
   `EXISTS (SELECT 1 FROM kin_people ol WHERE ol.org_id = ${org} AND ol.person_id = ${person}
-    AND ${accessSql("ol")} IN ('owner', 'co_owner'))`;
+    AND ${isOwnerLevelSql("ol")})`;
 
 const decodeAccess = Schema.decodeUnknownOption(KinPersonAccess);
 
@@ -40,11 +44,29 @@ export const accessOf = Effect.fn("KinAccess.accessOf")(
   Effect.mapError(toPersistenceSqlError("KinAccess.accessOf")),
 );
 
-export const ownerLevel = Effect.fn("KinAccess.ownerLevel")(function* (
+/** Role only: the caller must already be authenticated as this person. */
+export const mayDo = Effect.fn("KinAccess.mayDo")(function* (
   orgId: KinOrgId,
   personId: KinPersonId,
+  level: KinRpcAccess,
 ) {
-  return kinOwnerLevel(yield* accessOf(orgId, personId));
+  return kinAccessAllows(yield* accessOf(orgId, personId), level);
+});
+
+export const ownerLevel = Effect.fn("KinAccess.ownerLevel")(
+  (orgId: KinOrgId, personId: KinPersonId) => mayDo(orgId, personId, "owner_level"),
+);
+
+export const mayActForAgentOwner = Effect.fn("KinAccess.mayActForAgentOwner")(function* (
+  orgId: KinOrgId,
+  personId: KinPersonId,
+  agentOwner: KinPersonId | undefined,
+) {
+  return (
+    agentOwner !== undefined &&
+    (yield* ownerLevel(orgId, personId)) &&
+    (personId === agentOwner || (yield* ownerLevel(orgId, agentOwner)))
+  );
 });
 
 /**
@@ -100,11 +122,11 @@ export const kinOwnTurn = Effect.fn("KinAccess.kinOwnTurn")(
 /** What a sink answers an agent in a turn no person started (`kinOwnTurn`). */
 export const KIN_OWN_REFUSAL = {
   number:
-    "No person started this turn, so Kin issues and voids nothing in it: leave the entry ready and tell the owner it waits on them.",
+    "No person started this turn, so Avalon Flow issues and voids nothing in it: leave the entry ready and tell the owner it waits on them.",
   payment:
-    "No person started this turn, so Kin records and takes back no payment in it: tell the owner what you found and leave the payment to them.",
+    "No person started this turn, so Avalon Flow records and takes back no payment in it: tell the owner what you found and leave the payment to them.",
   review:
-    "No person started this turn, so Kin posts no review in it: put the review to the owner in your reply and leave posting it to them.",
+    "No person started this turn, so Avalon Flow posts no review in it: send the review to the owner with kin_send and leave posting it to them.",
 } as const;
 
 /** Refuses an agent's write in a turn no person started; anyone else's passes. */
@@ -199,6 +221,15 @@ export const mayActAsOwner = Effect.fn("KinAccess.mayActAsOwner")(function* (
   owner: { readonly personId: string },
 ) {
   return isOwnerHimself(owner, personId) || (yield* ownerLevel(orgId, personId));
+});
+
+export const requireOwnerLevel = Effect.fn("KinAccess.requireOwnerLevel")(function* (
+  orgId: KinOrgId,
+  personId: KinPersonId,
+  owner: { readonly personId: string },
+  refusal: KinChatError,
+) {
+  if (!(yield* mayActAsOwner(orgId, personId, owner))) return yield* refusal;
 });
 
 /**

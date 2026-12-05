@@ -1,4 +1,3 @@
-import { KIN_CHAT_COPY } from "@t3tools/client-runtime/kin/kinChatFeed";
 import { useEffect, useState, type ReactNode } from "react";
 import { AccessibilityInfo, View } from "react-native";
 import Animated, {
@@ -12,20 +11,26 @@ import Animated, {
   withTiming,
 } from "react-native-reanimated";
 
-import { ComposerActionButton } from "../../../components/ComposerToolbar";
 import { AppText as Text } from "../../../components/ui/AppText";
+import { cn } from "../../../lib/cn";
 import { useReduceMotionEnabled } from "../../../lib/appState";
 import { KinAvatar } from "./KinAvatar";
-import type { KinAvatarView } from "@t3tools/client-runtime/kin/kinScreenState";
-import { formatDuration } from "@t3tools/shared/orchestrationTiming";
+import { kinAgentFaceState, kinLiveFaces } from "@t3tools/client-runtime/kin/kinFaces";
+import { useKinDoneFaces, useKinLineSlots } from "@t3tools/client-runtime/kin/react/kinFaceHooks";
+import { kinAgentAvatar } from "@t3tools/client-runtime/kin/kinScreenState";
+import { formatWorkingTimer } from "@t3tools/client-runtime/kin/kinWorkingTimer";
+import { useMessages } from "gt-react-native";
 import { useVisibleSecondClock } from "../../threads/use-visible-second-clock";
-import type { KinPresence } from "@t3tools/contracts";
+import type { EnvironmentId, KinMessage, KinPresence } from "@t3tools/contracts";
 
 import {
   KIN_PRESENCE_TICK_MS,
-  kinPresenceLine,
   kinPresenceNeedsClock,
   kinPresenceTimerStart,
+  kinWorkingLines,
+  type KinLabelHoldSnapshot,
+  type KinStopState,
+  type KinWorkingLine,
 } from "@t3tools/client-runtime/kin/kinLive";
 
 /**
@@ -51,76 +56,158 @@ export function useKinPresenceNow(active: boolean): number {
   return now;
 }
 
-export type KinStopState = "idle" | "stopping" | "failed";
-
 /**
- * What the lead is doing, in one line above the composer: pulsing dots while it is queued or
- * starting, else its avatar and a gently breathing line while it works. The row keeps its
- * height when empty, so a reply landing never shifts the feed.
+ * What each working agent is doing, one line each above the composer: pulsing dots while it is
+ * queued or starting, else its avatar and a gently breathing line while it works. The row keeps
+ * its height when empty, so a reply landing never shifts the feed.
  */
-export function KinPresenceLine(props: {
-  readonly presence: KinPresence | undefined;
-  /** The lead's avatar; null where the chat has no single lead. */
-  readonly avatar: KinAvatarView | null;
+export function KinPresenceLines(props: {
+  readonly environmentId: EnvironmentId;
+  readonly presence: ReadonlyArray<KinPresence>;
+  /** The chat's label hold, shared with the bar's face. */
+  readonly held: KinLabelHoldSnapshot;
+  readonly direct: boolean;
+  /** The chat's messages: a finished line hops only once its reply has landed. */
+  readonly messages: ReadonlyArray<KinMessage>;
   /** The row is on screen: the chat is focused and its end shows. Motion stops otherwise. */
   readonly visible: boolean;
-  /** Null when the viewer can't stop this lead. */
-  readonly onStop: (() => void) | null;
+  readonly showName?: boolean;
+  readonly agentNames: ReadonlyMap<string, string>;
+  /** A Stop asked for from the composer, said on its agent's line until the run ends. */
+  readonly stops: ReadonlyMap<string, KinStopState>;
+}) {
+  const now = useKinPresenceNow(props.presence.some(kinPresenceNeedsClock));
+  const done = useKinDoneFaces(props.presence, props.messages);
+  const rows = kinWorkingLines(props.presence, now, noStop, props.held);
+  const finished = done.filter((agentId) => !rows.some((row) => row.presence.agentId === agentId));
+  const live = kinLiveFaces({
+    direct: props.direct,
+    lines: [...rows.map((row) => row.presence.agentId), ...finished],
+  }).lines;
+  const slots = useKinLineSlots([...rows.map((row) => row.presence.agentId), ...finished]);
+  // Empty placeholder matches a single working row's height so the composer and feed never jump.
+  if (slots.length === 0) {
+    return (
+      <View className="pt-1.5">
+        <View className="h-12 android:h-[52px]" />
+      </View>
+    );
+  }
+  return (
+    <View className="gap-1.5 pt-1.5">
+      {slots.map((agentId) => {
+        const row = rows.find((one) => one.presence.agentId === agentId);
+        return row === undefined ? (
+          // Where the line stood, its face alone takes the reply in, then the row goes.
+          <View
+            key={agentId}
+            accessible={false}
+            importantForAccessibility="no-hide-descendants"
+            className="min-h-12 flex-row items-center px-5 py-0.5 android:min-h-[52px]"
+          >
+            <KinAvatar
+              avatar={kinAgentAvatar(agentId)}
+              size="small"
+              face={{ state: "done", live: props.visible && live.has(agentId) }}
+            />
+          </View>
+        ) : (
+          <KinPresenceLine
+            key={agentId}
+            environmentId={props.environmentId}
+            row={row}
+            name={props.agentNames.get(agentId) ?? null}
+            showName={props.showName === true}
+            visible={props.visible}
+            live={props.visible && live.has(agentId)}
+            stop={
+              row.presence.wakeupId === null
+                ? "idle"
+                : (props.stops.get(row.presence.wakeupId) ?? "idle")
+            }
+          />
+        );
+      })}
+    </View>
+  );
+}
+
+const noStop = () => false;
+
+function KinPresenceLine(props: {
+  readonly environmentId: EnvironmentId;
+  readonly row: KinWorkingLine;
+  readonly name: string | null;
+  readonly showName: boolean;
+  readonly visible: boolean;
+  readonly live: boolean;
   readonly stop: KinStopState;
 }) {
-  const now = useKinPresenceNow(kinPresenceNeedsClock(props.presence));
-  const line = kinPresenceLine(props.presence, now);
-  const announcement = line?.announcement ?? null;
+  const { presence, line } = props.row;
+  const showName = props.showName && props.name !== null;
+  const announcement = showName ? `${props.name}: ${line.announcement}` : line.announcement;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- announces a change of state to screen readers, not every tick
   useEffect(() => {
-    if (announcement !== null) AccessibilityInfo.announceForAccessibility(announcement);
+    AccessibilityInfo.announceForAccessibility(announcement);
   }, [announcement]);
   const reduceMotion = useReduceMotionEnabled();
   // Motion only while a run is live and on screen; Reduce Motion leaves the row still.
-  const animate = line !== null && props.visible && !reduceMotion;
+  const animate = props.visible && !reduceMotion;
 
-  const { onStop } = props;
-  const stoppable = line?.stalled === true && onStop !== null;
-  const timerStart = kinPresenceTimerStart(props.presence);
+  const { stop } = props;
+  const timerStart = kinPresenceTimerStart(presence);
   return (
-    <View className="h-8 flex-row items-center gap-2 px-5">
-      {line === null ? null : line.motion === "dots" ? (
+    <View className="min-h-12 flex-row items-center gap-2 px-5 py-0.5 android:min-h-[52px]">
+      {line.motion === "dots" ? (
         <KinPulsingDots animate={animate} />
-      ) : props.avatar === null ? null : (
-        <KinAvatar avatar={props.avatar} size="small" />
+      ) : (
+        <KinAvatar
+          avatar={kinAgentAvatar(presence.agentId)}
+          size="small"
+          face={{ state: kinAgentFaceState(props.row, false), live: props.live }}
+        />
       )}
-      {line === null ? null : (
+      <View className="min-w-0 shrink flex-row items-center gap-1.5">
+        {showName ? (
+          <>
+            <Text
+              textRole="footnote"
+              className="max-w-[140px] shrink font-t3-medium text-foreground"
+              numberOfLines={1}
+              ellipsizeMode="tail"
+            >
+              {props.name}
+            </Text>
+            <Text textRole="footnote" className="shrink-0 text-foreground-muted">
+              ·
+            </Text>
+          </>
+        ) : null}
         <KinBreathing animate={animate && line.motion === "shimmer"}>
-          <Text textRole="footnote" className="text-foreground-muted" numberOfLines={1}>
+          <Text
+            textRole="footnote"
+            className="text-foreground-muted"
+            numberOfLines={1}
+            ellipsizeMode="tail"
+          >
             {line.text}
           </Text>
         </KinBreathing>
+      </View>
+      {timerStart === null ? null : (
+        <KinWorkingTimer startedAt={timerStart} environmentId={props.environmentId} />
       )}
-      {timerStart === null ? null : <KinWorkingTimer startedAt={timerStart} />}
-      {stoppable ? (
-        <>
-          {props.stop === "idle" ? null : (
-            <Text
-              textRole="caption"
-              className={
-                props.stop === "failed" ? "text-danger-foreground" : "text-foreground-muted"
-              }
-            >
-              {props.stop === "failed" ? "Couldn't stop" : "Stopping…"}
-            </Text>
+      {stop === "idle" ? null : (
+        <Text
+          textRole="caption"
+          className={cn(
+            "shrink-0",
+            stop === "failed" ? "text-danger-foreground" : "text-foreground-muted",
           )}
-          {/* The 44 pt target overhangs the 32 pt row, so the row keeps its height. */}
-          <View className="-my-1.5">
-            <ComposerActionButton
-              accessibilityLabel={props.stop === "failed" ? KIN_CHAT_COPY.stopAgain : "Stop"}
-              icon="stop.fill"
-              variant="danger"
-              disabled={props.stop === "stopping"}
-              onPress={onStop}
-            />
-          </View>
-        </>
-      ) : null}
+        >
+          {stop === "failed" ? "Couldn't stop" : "Stopping…"}
+        </Text>
+      )}
     </View>
   );
 }
@@ -182,9 +269,13 @@ function KinDot(props: { readonly animate: boolean; readonly delayMs: number }) 
   return <Animated.View className="size-1.5 rounded-full bg-primary" style={style} />;
 }
 
-/** T3's working timer, in the presence line's Dynamic Type role. Ticks once a second, no animation. */
-function KinWorkingTimer(props: { readonly startedAt: string }) {
+/** T3's working timer by the host's clock, in the presence line's Dynamic Type role. Ticks once a second. */
+function KinWorkingTimer(props: {
+  readonly startedAt: string;
+  readonly environmentId: EnvironmentId;
+}) {
   const nowMs = useVisibleSecondClock(true);
+  const messages = useMessages();
   return (
     <Text
       textRole="footnote"
@@ -193,26 +284,7 @@ function KinWorkingTimer(props: { readonly startedAt: string }) {
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
     >
-      {formatWorkingDuration(props.startedAt, nowMs)}
+      {formatWorkingTimer(props.startedAt, props.environmentId, nowMs, messages)}
     </Text>
   );
-}
-
-function formatWorkingDuration(startedAt: string, nowMs: number): string {
-  const startedAtMs = Date.parse(startedAt);
-  if (!Number.isFinite(startedAtMs) || nowMs <= startedAtMs) {
-    return "0s";
-  }
-
-  const totalSeconds = Math.floor((nowMs - startedAtMs) / 1_000);
-  if (totalSeconds < 60) {
-    return `${totalSeconds}s`;
-  }
-  if (totalSeconds >= 3_600) {
-    return formatDuration(totalSeconds * 1_000);
-  }
-
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = String(totalSeconds % 60).padStart(2, "0");
-  return `${minutes}m ${seconds}s`;
 }

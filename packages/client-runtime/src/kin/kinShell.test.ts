@@ -14,12 +14,18 @@ import {
   kinSectionOn,
   kinDockRoom,
   kinDockWithLists,
+  kinPlaceDockSwitch,
+  kinPlacesOutOfDock,
   kinListCanBeSection,
+  kinListSectionOf,
   kinListSections,
   kinListSectionDocked,
   kinShellChanged,
   kinShellSwitched,
 } from "./kinShell.ts";
+import { kinListCanOpenToTeam } from "./kinLists.ts";
+
+import { KIN_SOCIAL_COPY } from "./kinSocial.ts";
 
 const defaults: KinShell = {
   rev: 0,
@@ -235,7 +241,10 @@ describe("kinSectionNamed", () => {
     expect(kinSearchPlaceholder(off("clients", "invoices"))).toBe("Search tasks, docs and money");
     expect(kinSearchPlaceholder(off("money"))).toBe("Search tasks, clients and docs");
     expect(kinSearchHint({ all: false, leads: [] }, defaults).detail).toBe(
-      "Tasks, clients, contacts, projects, docs and money you can see, by any words in them.",
+      "Tasks, clients, contacts, projects, docs and money you can see, by any words in them or an identifier like W-12.",
+    );
+    expect(kinSearchHint({ all: true, leads: [] }, defaults).detail).toBe(
+      "Tasks, clients, contacts, projects, docs, money, and the decisions your agents remember, by any words in them or an identifier like W-12.",
     );
   });
 });
@@ -256,9 +265,7 @@ describe("kinShellChanged renames Clients, and back", () => {
   it("asks for the singular with the name, one line and 40 characters at most", () => {
     expect(kinSectionNameProblem("Patients", "patient")).toBeNull();
     expect(kinSectionNameProblem("", "")).toBeNull();
-    expect(kinSectionNameProblem("Patients", " ")).toBe(
-      "Say what one of them is called too, such as patient.",
-    );
+    expect(kinSectionNameProblem("Patients", " ")).toBe("Add the singular too, such as patient.");
     expect(kinSectionNameProblem("P".repeat(41), "patient")).toBe(
       "A name can be at most 40 characters.",
     );
@@ -413,6 +420,95 @@ describe("a company's own lists as sections", () => {
     ).toBe(false);
   });
 
+  const undocked =
+    (...ids: ReadonlyArray<string>) =>
+    (section: KinShell["sections"][number]) =>
+      ids.includes(section.id) ? { ...section, dock: false } : section;
+
+  // The host's own cases (KinShell.test.ts): room is 5 − (2 + Docs in + Money and Clients on and in).
+  it.each([
+    ["every place in", defaults.sections, 0],
+    ["Money out", defaults.sections.map(undocked("money")), 1],
+    ["Money and Clients out", defaults.sections.map(undocked("money", "clients")), 2],
+    ["Docs out", defaults.sections.map(undocked("docs")), 1],
+    ["all three out", defaults.sections.map(undocked("money", "clients", "docs")), 3],
+    ["Money out and off, Clients off", off("clients").sections.map(undocked("money")), 2],
+  ] as const)("the dock's room with %s", (_, sections, room) => {
+    expect(kinDockRoom({ rev: 9, sections }).room).toBe(room);
+  });
+
+  it("draws the dock without a place taken out of it, and offers that place on Chats", () => {
+    const shell: KinShell = {
+      rev: 9,
+      sections: [
+        ...defaults.sections.map(undocked("money")),
+        { id: "list:stock", on: true, dock: true },
+        { id: "list:bookings", on: true, dock: true },
+      ],
+    };
+    const owner = ["chats", "tasks", "money", "clients", "docs"] as const;
+    expect(kinDockWithLists(owner, shell)).toEqual([
+      "chats",
+      "tasks",
+      "clients",
+      "docs",
+      "list:stock",
+    ]);
+    expect(kinPlacesOutOfDock(owner, shell)).toEqual(["money"]);
+    // A teammate who reaches Clients alone gets no row for Money.
+    expect(kinPlacesOutOfDock(["chats", "tasks", "clients"], shell)).toEqual([]);
+    // A shell with no dock said, or none at all: today's dock.
+    expect(kinDockWithLists(owner, defaults)).toEqual(owner);
+    expect(kinDockWithLists(owner, undefined)).toEqual(owner);
+    expect(kinPlacesOutOfDock(owner, defaults)).toEqual([]);
+  });
+
+  it("offers a place's dock switch while it is on, and says when the dock is full", () => {
+    const moneyOut = defaults.sections.map(undocked("money"));
+    expect(kinPlaceDockSwitch(defaults, "money")).toEqual({
+      docked: true,
+      disabled: false,
+      full: false,
+    });
+    expect(kinPlaceDockSwitch({ rev: 1, sections: moneyOut }, "money")).toEqual({
+      docked: false,
+      disabled: false,
+      full: false,
+    });
+    const full: KinShell = {
+      rev: 1,
+      sections: [...moneyOut, { id: "list:stock", on: true, dock: true }],
+    };
+    expect(kinPlaceDockSwitch(full, "money")).toEqual({
+      docked: false,
+      disabled: true,
+      full: true,
+    });
+    expect(kinPlaceDockSwitch(full, "docs")).toEqual({
+      docked: true,
+      disabled: false,
+      full: false,
+    });
+    expect(kinPlaceDockSwitch(off("money"), "money")).toEqual({
+      docked: true,
+      disabled: true,
+      full: false,
+    });
+  });
+
+  it("takes Money, Clients or Docs out of the dock and back, keeping the flag through a switch", () => {
+    const moneyOf = (shell: KinShell) => shell.sections.find((section) => section.id === "money");
+    const out = kinShellChanged(defaults, { id: "money", dock: false }).shell;
+    expect(moneyOf({ rev: 0, ...out })).toEqual({ id: "money", on: true, dock: false });
+    const offAgain = kinShellChanged({ rev: 1, ...out }, { id: "money", on: false }).shell;
+    expect(moneyOf({ rev: 1, ...offAgain })).toEqual({ id: "money", on: false, dock: false });
+    const back = kinShellChanged({ rev: 1, ...out }, { id: "money", dock: true }).shell;
+    expect(moneyOf({ rev: 1, ...back })).toEqual({ id: "money", on: true, dock: true });
+    expect(
+      kinShellChanged({ rev: 2, sections: [] }, { id: "docs", dock: false }).shell.sections,
+    ).toEqual([{ id: "docs", on: true, dock: false }]);
+  });
+
   it("switches, docks, adds and removes a list section with every other section as held", () => {
     const shell = withLists({ id: "list:stock", on: true, dock: true });
     const sections = (change: Parameters<typeof kinShellChanged>[1]) =>
@@ -436,8 +532,49 @@ describe("a company's own lists as sections", () => {
     expect(kinListCanBeSection(def)).toBe(true);
     expect(kinListCanBeSection({ ...def, archivedAt: "2026-11-20T00:00:00.000Z" })).toBe(false);
     expect(kinListCanBeSection({ ...def, payments: true })).toBe(false);
-    expect(kinListCanBeSection({ ...def, list: "expenses", name: "Expenses" })).toBe(false);
+    expect(kinListCanBeSection({ ...def, list: "expenses" })).toBe(false);
     expect(kinListCanBeSection({ ...def, list: "subscriptions" })).toBe(false);
     expect(kinListCanBeSection({ ...def, list: "work", builtIn: true })).toBe(false);
   });
+
+  it("places a directly linked list by its definition once the page has it, else by its id", () => {
+    const defs = [{ list: "ledger", bankRegister: true as const }];
+    expect([
+      kinListSectionOf("ledger", defs),
+      kinListSectionOf("ledger", []),
+      kinListSectionOf("bank_transactions", []),
+    ]).toEqual(["money", null, "money"]);
+  });
+
+  it("knows the bank register by the host's mark, never by its name", () => {
+    const custom = { builtIn: false, sensitive: false, archivedAt: null };
+    const ordinary = { ...custom, list: "ordinary_ledger", name: "Bank transactions" };
+    const adopted = {
+      ...custom,
+      list: "adopted_ledger",
+      name: "Prior ledger",
+      bankRegister: true as const,
+    };
+    expect(
+      [ordinary, adopted].map((def) => [
+        kinListCanOpenToTeam(def),
+        kinListCanBeSection(def),
+        kinSectionOf(def),
+        kinSectionListed(off("money"), def),
+      ]),
+    ).toEqual([
+      [true, true, null, true],
+      [false, false, "money", false],
+    ]);
+  });
+});
+
+it("uses the Social sentences without inventing a singular for a renamed Clients section", () => {
+  const shell: KinShell = { rev: 7, sections: [{ id: "clients", on: true, name: "Patients" }] };
+  expect(kinSectionNamed(shell, KIN_SOCIAL_COPY.forwardLink)).toBe(
+    "Avalon Flow doesn't message them. Forward the link yourself.",
+  );
+  expect(kinSectionNamed(shell, KIN_SOCIAL_COPY.noClients)).toBe(
+    "Add them in Patients first; each one's accounts connect on their own.",
+  );
 });

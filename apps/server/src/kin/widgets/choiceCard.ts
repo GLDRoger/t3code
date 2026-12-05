@@ -1,3 +1,4 @@
+import { cutText } from "../text.ts";
 import {
   KIN_CHOICE_CARD_ACTION,
   KIN_CHOICE_CARD_TTL_MS,
@@ -17,7 +18,8 @@ import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
-import { CardActionInput } from "./cardPlans.ts";
+import { DOC_BODY_MAX } from "../work/docBody.ts";
+import { DRAFT_KINDS } from "../questions/approval.ts";
 
 /** Why a question with fewer than two answers gets no card, and what to do with it instead. */
 export const FEWER_THAN_TWO =
@@ -35,23 +37,50 @@ export const AskInput = Schema.Struct({
   ).check(Schema.isMinLength(2), Schema.isMaxLength(4)),
   detail: Schema.optional(KinText.check(Schema.isMaxLength(2000))),
 });
-/** What an agent's `kin_ask` takes: the card, the default it takes and when, and what it is about. */
+const bounded = (max: number) => Schema.optionalKey(KinTrimmedText.check(Schema.isMaxLength(max)));
+
+export const AskDraftInput = Schema.Struct({
+  kind: Schema.Literals(DRAFT_KINDS),
+  for: bounded(120),
+});
+
 export const LeadAskInput = Schema.Struct({
-  ...AskInput.fields,
-  options: Schema.Array(
-    Schema.Struct({
-      label: KinChoiceOption.fields.label,
-      kind: KinChoiceOption.fields.kind,
-      action: Schema.optional(CardActionInput),
-    }),
-    // Fewer than two is refused in the handler, with what to do instead (`FEWER_THAN_TWO`).
-  ).check(Schema.isMaxLength(4)),
-  default: KinTrimmedText.check(Schema.isMaxLength(80)),
-  by: Schema.optional(KinTrimmedText.check(Schema.isMaxLength(10))),
-  about: Schema.optional(
+  to: bounded(120),
+  question: bounded(240),
+  detail: Schema.optionalKey(KinText.check(Schema.isMaxLength(DOC_BODY_MAX))),
+  answers: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        label: KinChoiceOption.fields.label,
+        kind: Schema.optionalKey(Schema.Literals(["yes", "no"])),
+        run: Schema.optionalKey(
+          KinTrimmedText.check(Schema.isMaxLength(40)).annotate({
+            description: "done, drop or create_list.",
+          }),
+        ),
+        action: Schema.optionalKey(Schema.Unknown),
+      }),
+    ).check(Schema.isMaxLength(4)),
+  ),
+  other: Schema.optionalKey(Schema.Literal(true)),
+  fill: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        label: KinChoiceOption.fields.label,
+        value: Schema.optionalKey(KinText.check(Schema.isMaxLength(200))),
+      }),
+    ).check(Schema.isMaxLength(4)),
+  ),
+  by: Schema.optionalKey(KinTrimmedText.check(Schema.isPattern(/^\d{4}-\d{2}-\d{2}$/))),
+  about: Schema.optionalKey(
     Schema.Array(KinTrimmedText.check(Schema.isMaxLength(200))).check(Schema.isMaxLength(8)),
   ),
-  intent: Schema.optional(KinTrimmedText.check(Schema.isMaxLength(120))),
+  draft: Schema.optionalKey(AskDraftInput),
+  close: bounded(80),
+  answer: bounded(200),
+  action: Schema.optionalKey(Schema.Unknown),
+  default: Schema.optionalKey(Schema.Unknown),
+  options: Schema.optionalKey(Schema.Unknown),
 });
 /**
  * A card Kin itself asks may also show a picture of what it asks about, or exactly what a
@@ -79,28 +108,12 @@ export type AskInput = typeof AskInput.Type & {
   readonly recheck?: Effect.Effect<void, KinChatError>;
 };
 export const AskResult = Schema.Struct({
-  widgetId: KinTrimmedText,
-  messageId: KinTrimmedText,
-  /** The open question it stored, when one person was asked. */
-  question: Schema.optional(KinTrimmedText),
-  /** The day Kin takes the default, or raises it again when there is none. */
-  by: Schema.optional(KinTrimmedText),
-  /**
-   * Why Kin won't take a default on its own (`planAsk`), or `group`: not one person's direct
-   * chat, so no question, default or day was stored.
-   */
-  untaken: Schema.optional(
-    Schema.Literals(["none", "money", "leaves", "action", "repeats", "handed_back", "group"]),
-  ),
-  /** Set when Kin won't take the default on its own: why, and what happens instead. */
-  note: Schema.optional(KinTrimmedText),
+  askId: KinTrimmedText,
+  to: KinTrimmedText,
+  where: KinTrimmedText,
+  buttons: Schema.Array(KinTrimmedText),
+  note: KinTrimmedText,
 });
-export const CloseInput = Schema.Struct({
-  question: KinTrimmedText.check(Schema.isMaxLength(40)),
-  outcome: Schema.Literals(["answered", "withdrawn"]),
-  answer: Schema.optional(KinTrimmedText.check(Schema.isMaxLength(200))),
-});
-export const CloseResult = Schema.Struct({ question: KinTrimmedText, state: KinTrimmedText });
 
 const decode = Schema.decodeUnknownEffect(KinChoiceCardState);
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
@@ -122,7 +135,7 @@ export const detailRoom = (options: ReadonlyArray<KinChoiceOption>) => {
 };
 /** Why `kin_ask` made no card: its detail would have to be cut. */
 export const detailTooLong = (length: number, room: number) =>
-  `detail is ${length.toLocaleString("en-US")} characters, and with the lines Kin adds for options with an action this card holds ${room.toLocaleString("en-US")} of it: shorten detail and ask again.`;
+  `detail is ${length.toLocaleString("en-US")} characters, and with the lines Avalon Flow adds for options with an action this card holds ${room.toLocaleString("en-US")} of it: shorten detail and ask again.`;
 /**
  * An option that runs an action shows the server's button and line and has no yes/no kind, so no
  * reaction can pick it. The lines are in `detail` too, for clients that don't read `action`.
@@ -133,19 +146,18 @@ export const choiceCardState = (input: AskInput): KinChoiceCardState => {
     return {
       optionId: `option-${index + 1}`,
       label: action?.label ?? option.label,
-      ...(option.kind === undefined || action !== undefined ? {} : { kind: option.kind }),
+      // A send card's Confirm and Cancel keep theirs: clients find Confirm by it (no reaction
+      // answers an ask).
+      ...(option.kind === undefined || (action !== undefined && input.send === undefined)
+        ? {}
+        : { kind: option.kind }),
       ...(action === undefined ? {} : { action: { line: action.line } }),
     };
   });
   const note = kinChoiceActionNote(options);
   const own = input.detail === undefined || input.detail.trim() === "" ? null : input.detail;
   const room = detailRoom(options);
-  const detail =
-    note === ""
-      ? own
-      : own === null
-        ? note
-        : `${own.length <= room ? own : `${own.slice(0, room - 1)}…`}\n\n${note}`;
+  const detail = note === "" ? own : own === null ? note : `${cutText(own, room)}\n\n${note}`;
   return {
     question: input.question,
     detail,
@@ -170,7 +182,8 @@ export const choiceExpired = (widget: Pick<KinWidget, "updatedAt" | "state">, no
   now - Date.parse(widget.updatedAt) >= KIN_CHOICE_CARD_TTL_MS;
 
 /** The owner's tap as the lead reads it: their reply, in words. */
-const choiceResumeText = (label: string, question: string) => `Chose "${label}" on "${question}"`;
+export const choiceResumeText = (label: string, question: string) =>
+  `Chose "${label}" on "${question}"`;
 
 /** The option a tap names, and its text. Fixed by the card, so a replayed tap reads the same. */
 export const readChoice = Effect.fn("KinChoiceCard.read")(function* (

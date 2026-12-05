@@ -2,9 +2,15 @@ import type { KinSettingsPage } from "@t3tools/client-runtime/kin/kinNavigation"
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
-vi.mock(import("./KinNewLeadButton"), async (importOriginal) => ({
+vi.mock(import("./useKinHost"), async (importOriginal) => ({
   ...(await importOriginal()),
-  kinNewLeadTarget: () => ({ environmentId: "env-1", orgId: "org-1", lead: null }) as never,
+  useKinHost: () =>
+    ({
+      _tag: "host",
+      environmentId: "env-1",
+      connected: true,
+      probe: { _tag: "ready", orgs: { me: [{ orgId: "org-1", personId: "owner" }] } },
+    }) as never,
 }));
 
 import { render } from "../../test/render";
@@ -15,7 +21,6 @@ import { KinSettingsMoved } from "./KinSettingsView";
 
 // The page each moved app address hands Kin's Settings, as its route file passes it.
 const ROUTE_PAGE: Partial<Record<SettingsPath, KinSettingsPage>> = {
-  "/settings/approvals": "approvals",
   "/settings/check-ins": "check-ins",
   "/settings/company": "company",
   "/settings/deals": "deals",
@@ -26,22 +31,26 @@ const ROUTE_PAGE: Partial<Record<SettingsPath, KinSettingsPage>> = {
 
 // The page of Kin's Settings that draws each Kin setting the app's search offers.
 const HOLDS: Readonly<Record<string, KinSettingsPage>> = {
-  "approval-phones": "approvals",
   "kin-check-ins": "check-ins",
   "kin-deals": "deals",
   "kin-sections": "sections",
   "company-details": "company",
+  "kin-bank-senders": "connections",
+  "kin-bill-senders": "connections",
   "kin-time-zone": "company",
   "kin-daily-limit": "company",
-  "kin-stop": "company",
+  "kin-stop": "agents",
   "kin-agents": "agents",
+  "kin-clear-updates": "agents",
   "kin-who-can-message": "team",
   "kin-connections": "connections",
+  "kin-mail-rules": "connections",
   "kin-quiet-hours": "profile",
   "kin-working-hours": "profile",
   "kin-away": "profile",
   "kin-github-username": "profile",
   "kin-notifications": "notifications",
+  "kin-settle-read-chats": "notifications",
 };
 
 const kinEntries = () => KIN_SETTINGS_SEARCH_ITEMS;

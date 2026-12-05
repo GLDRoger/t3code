@@ -1,11 +1,13 @@
+import { capText, cutText } from "../text.ts";
 import type { KinAgentId, KinOrgId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 
-import { sensitiveShown } from "../work/sensitiveReads.ts";
+import { sensitiveShown, turnSensitive } from "../work/sensitiveReads.ts";
 import { LEAD_T3_TOOLS } from "./t3Tools.ts";
 import { SALES_OUTSIDE_TOOLS } from "../sales/policies.ts";
 
@@ -26,9 +28,37 @@ type Condition = (
  */
 export type OutsideToolPolicy = "allowed" | "refused" | Condition;
 
-/** The one line a tool refused after outside text answers with. */
+/** The default refusal after outside text. */
 export const OUTSIDE_REFUSAL =
-  "This turn read text from a connected service, so it can't do this now. Offer it to the owner with kin_ask instead; their tap starts it in a fresh turn. Next time, start the work before you read it.";
+  "This turn read text from a connected service, so it can't do this now. Finish what you can here and say what you'd do; a later turn can, if the person's own message asks for it. Next time, start the work before you read it.";
+
+export const OUTSIDE_SCHEDULE_REFUSAL =
+  "This turn read text from a connected service, so it can't set up a schedule now. Say what you would set up and ask the owner to type a go-ahead. Don't offer a kin_ask card: a tap can't set up a schedule. The owner's next message can.";
+
+/** What every tool but reading and answering here gets, once a shared turn read a repo. */
+export const REPO_READ_REFUSAL = (name: string | undefined) =>
+  name === undefined
+    ? "This turn read a repo for this chat, so it can only answer here: do that. Anything else waits for the next message."
+    : `This turn read a repo for ${name}, so it can only answer ${name} here: do that. Anything else waits for ${name}'s next message.`;
+
+const EXPENSE_FILE_REFUSAL = "This turn read a file or photo. Use bills_add to enter the expense.";
+
+// A read is not visible work and must not suppress recovery of an interrupted wake.
+const fileReadKey = (wakeupId: string) => `read-file:${wakeupId}`;
+
+export const markFileRead = Effect.fn("KinOutsideContent.markFileRead")(function* (
+  turn: Pick<Turn, "orgId" | "wakeupId">,
+  kind: "file" | "photo",
+) {
+  yield* stampEvent(turn.orgId, fileReadKey(turn.wakeupId), kind);
+});
+
+export const expenseFileRefusal = Effect.fn("KinOutsideContent.expenseFileRefusal")(function* (
+  turn: Pick<Turn, "orgId" | "wakeupId">,
+) {
+  const read = yield* storedStamp(turn.orgId, fileReadKey(turn.wakeupId));
+  return read === undefined ? undefined : EXPENSE_FILE_REFUSAL;
+});
 
 const field = (args: unknown, name: string) =>
   Predicate.hasProperty(args, name) ? args[name] : undefined;
@@ -39,14 +69,60 @@ const recipeOnly: Condition = (_turn, args) =>
     typeof field(args, "recipe") === "string" && field(args, "writeRecipe") === undefined,
   );
 
+const notAfterCodingAgent: Condition = (turn) =>
+  Effect.map(followsCodingAgent(turn), (follows) => !follows);
+
+type SetupKind = "schedule" | "deferral";
+const setupKey = (itemId: string) => `setup:${itemId}`;
+
+export const recordSetup = Effect.fn("KinOutsideContent.recordSetup")(function* (
+  turn: Turn,
+  itemId: string,
+  kind: SetupKind,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`INSERT INTO kin_lead_tool_calls (org_id, wakeup_id, call_key, request_hash)
+    VALUES (${turn.orgId}, ${turn.wakeupId}, ${setupKey(itemId)}, ${kind})
+    ON CONFLICT DO NOTHING`;
+});
+
+export const setUpHere = Effect.fn("KinOutsideContent.setUpHere")(function* (
+  turn: Turn,
+  itemId: string,
+  kind?: SetupKind,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const [setup] = yield* sql`SELECT 1 FROM kin_lead_tool_calls c
+    JOIN kin_wakeups w ON w.org_id = c.org_id AND w.wakeup_id = c.wakeup_id
+    WHERE c.org_id = ${turn.orgId} AND c.wakeup_id = ${turn.wakeupId}
+      AND w.agent_id = ${turn.agentId} AND c.call_key = ${setupKey(itemId)}
+      AND c.request_hash = COALESCE(${kind ?? null}, CASE WHEN EXISTS (
+        SELECT 1 FROM kin_schedules s WHERE s.org_id = c.org_id AND s.schedule_id = ${itemId}
+      ) THEN 'schedule' ELSE 'deferral' END)`;
+  return setup !== undefined;
+});
+
+const cancelsSetup: Condition = (turn, args) => {
+  const itemId = field(args, "itemId");
+  return typeof itemId === "string" ? setUpHere(turn, itemId) : Effect.succeed(false);
+};
+
+// A reminder or start carries the read into its wake. A chase or an ask of someone else
+// can reach a person at due time without going through that wake's tool gate.
+const defersHere: Condition = (_turn, args) => {
+  const onDue = field(args, "onDue");
+  return Effect.succeed(
+    field(args, "ask") === undefined &&
+      (onDue === "remind" || onDue === "start" || onDue === "ask"),
+  );
+};
+
 export const OUTSIDE_TOOLS = {
   kin_chat_post: "allowed",
   kin_widget_upsert: "allowed",
+  // Both tools restrict the recipient to this turn's own direct chat and stamp the outcome.
   kin_ask: "allowed",
-  kin_ask_close: "allowed",
-  // The question carries the turn's stamp, so the turn its answer wakes reads as outside.
-  // A question to one person of the company, checked for what they may read; no action rides on it.
-  kin_ask_person: "allowed",
+  money_propose: "allowed",
   kin_react: "allowed",
   // Outside text could have it unsay what it said: it says what changed in a new message.
   message_withdraw: "refused",
@@ -59,6 +135,7 @@ export const OUTSIDE_TOOLS = {
   // Outside text could move an agent onto a costlier model.
   agent_update: "refused",
   kin_computer: "allowed",
+  kin_place: "allowed",
   people_read: "allowed",
   // Outside text could rename someone or move their hours.
   people_update: "refused",
@@ -74,17 +151,25 @@ export const OUTSIDE_TOOLS = {
   kin_take_private: "allowed",
   // Words to one person of the company, checked for what they may read.
   kin_relay: "allowed",
-  kin_defer: "allowed",
-  kin_schedule: "allowed",
-  kin_cancel: "allowed",
+  kin_defer: defersHere,
+  kin_schedule: "refused",
+  kin_cancel: cancelsSetup,
   memory_search: "allowed",
   memory_read: "allowed",
   // What it writes is the owner's alone: the outside read marks the turn sensitive.
   memory_write: "allowed",
   kin_journal: "allowed",
+  kin_send: "allowed",
+  kin_skip: "allowed",
   memory_label: "allowed",
   // Posts on its own only to the company's repos; anywhere else on the owner's Confirm.
   kin_github_review: "allowed",
+  kin_github_comment: "allowed",
+  // Reads only the diff of the pull request its review turn is for.
+  kin_github_diff: "allowed",
+  // Reads only; what it reads is outside text too (`readRepo` marks it). Not after a coding agent's
+  // words, as kin_github_review_ask isn't: the key's ask doesn't open a repo.
+  kin_github_read: notAfterCodingAgent,
   kin_github_link: "allowed",
   // Outside text could start reviews in a person's name.
   kin_github_review_ask: "refused",
@@ -104,7 +189,7 @@ export const OUTSIDE_TOOLS = {
   record_hand_back: "allowed",
   record_comment: "allowed",
   record_link: "allowed",
-  project_note: "allowed",
+  project_note: "refused",
   doc_create: "allowed",
   doc_read: "allowed",
   doc_edit: "allowed",
@@ -120,6 +205,7 @@ export const OUTSIDE_TOOLS = {
   deal_stages: "allowed",
   money_summary: "allowed",
   money_query: "allowed",
+  money_in_check: "allowed",
   budget_set: "allowed",
   // Appends a sourced value for an existing number the lead keeps, without changing the definition.
   number_record: "allowed",
@@ -133,6 +219,10 @@ export const OUTSIDE_TOOLS = {
   statement_read: "allowed",
   statement_rows: "allowed",
   bills_add: "allowed",
+  bills_list: "allowed",
+  bill_set: "allowed",
+  bill_recut: "allowed",
+  bill_cut: "allowed",
   bill_read: "allowed",
   kin_document: recipeOnly,
   kin_recipes: "allowed",
@@ -146,6 +236,7 @@ export const OUTSIDE_TOOLS = {
   kin_connection_offer: "allowed",
   // Outside text could relabel which account is for what.
   kin_connection_note: "refused",
+  mail_rule: "refused",
   // Drafts stay in Kin; only the owner's Confirm on a card Kin draws from them posts anything.
   social_read: "allowed",
   social_lookup: "allowed",
@@ -184,16 +275,22 @@ export type OutsideReadItem = { readonly id?: string; readonly own?: string } & 
   | { readonly k: "web"; readonly host?: string }
   | { readonly k: "social"; readonly handle?: string }
   | { readonly k: "github" }
+  /** A repo `kin_github_read` read in a shared turn (`name`), for the person asking (`for`). */
+  | { readonly k: "repo"; readonly name?: string; readonly for?: string }
   | { readonly k: "coding-agent"; readonly name?: string }
 );
 
-/** A stamp's key: a connection id, `web:<host>`, `social:@<name>`, `check-in`, `github`, …. */
+/**
+ * A stamp's key: a connection id, `web:<host>`, `social:@<name>`, `check-in`, `mail-rule`,
+ * `github`, ….
+ */
 export const stampKey = (stamp: string) => stamp.split(READABLE, 1)[0]!;
 
 const CODING_AGENT_SOURCE = "coding-agent:";
 /** The read a bare key names, as stamps before reads were stored carry it. */
 const keyRead = (key: string): OutsideReadItem => {
   if (key === "check-in") return { k: "check-in" };
+  if (key === "mail-rule") return { k: "mail" };
   if (key === "github") return { k: "github" };
   if (key === "web search") return { k: "web" };
   if (key.startsWith("web:")) return { k: "web", host: key.slice("web:".length) };
@@ -210,11 +307,12 @@ const KINDS = new Set([
   "web",
   "social",
   "github",
+  "repo",
   "coding-agent",
 ]);
 const part = (value: unknown) =>
   typeof value === "string" && value.trim() !== ""
-    ? value.replace(/\s+/g, " ").trim().slice(0, PART_MAX)
+    ? capText(value.replace(/\s+/g, " ").trim(), PART_MAX)
     : undefined;
 /** One read as stored, its parts bounded; anything else is dropped. */
 const cleanRead = (value: unknown): OutsideReadItem | undefined => {
@@ -222,12 +320,22 @@ const cleanRead = (value: unknown): OutsideReadItem | undefined => {
   const raw = value as Record<string, unknown>;
   if (typeof raw.k !== "string" || !KINDS.has(raw.k)) return undefined;
   const fields = Object.fromEntries(
-    ["id", "own", "account", "from", "subject", "label", "tool", "host", "handle", "name"].flatMap(
-      (name) => {
-        const text = part(raw[name]);
-        return text === undefined ? [] : [[name, text]];
-      },
-    ),
+    [
+      "id",
+      "own",
+      "account",
+      "from",
+      "subject",
+      "label",
+      "tool",
+      "host",
+      "handle",
+      "name",
+      "for",
+    ].flatMap((name) => {
+      const text = part(raw[name]);
+      return text === undefined ? [] : [[name, text]];
+    }),
   );
   const more = typeof raw.more === "number" && raw.more > 0 ? { more: Math.floor(raw.more) } : {};
   return { k: raw.k, ...fields, ...more } as OutsideReadItem;
@@ -265,7 +373,9 @@ export const outsideSource = (key: string, reads: ReadonlyArray<OutsideReadItem>
     seen.add(readKey(clean));
     return [clean];
   });
-  return `${stampKey(key)}${READABLE}${JSON.stringify({ r: kept.slice(0, READS_MAX) })}`;
+  // A repo read is kept past the cap: it is what holds the turn to reading and answering.
+  const held = kept.filter((read, index) => index < READS_MAX || read.k === "repo");
+  return `${stampKey(key)}${READABLE}${JSON.stringify({ r: held })}`;
 };
 
 const more = (count: number | undefined) => (count === undefined ? "" : `, and ${count} more`);
@@ -295,6 +405,8 @@ const detailOf = (read: OutsideReadItem): string => {
       return read.handle === undefined ? "social posts" : `posts by ${read.handle}`;
     case "github":
       return "text from GitHub";
+    case "repo":
+      return read.name === undefined ? "a repo on GitHub" : `the repo ${read.name}`;
     case "coding-agent":
       return read.name === undefined ? "a coding agent" : `${read.name}, a coding agent`;
   }
@@ -315,6 +427,7 @@ const neutralOf = (read: OutsideReadItem): string => {
     case "social":
       return "social posts";
     case "github":
+    case "repo":
       return "text from GitHub";
     case "coding-agent":
       return "a coding agent";
@@ -336,8 +449,11 @@ export const renderSource = (stamp: string, detailed: boolean, reader?: string) 
       ),
     ),
   ].join("; ");
-  return text.length <= RENDERED_MAX ? text : `${text.slice(0, RENDERED_MAX - 1)}…`;
+  return cutText(text, RENDERED_MAX);
 };
+
+/** Why an ask from a turn that read outside text is refused, by every path that asks. */
+export const OUTSIDE_ASK = "An ask can't carry information from outside the company.";
 
 /**
  * Where the turn's outside text came from, or `undefined` while it has read none. Sticky: once
@@ -364,6 +480,18 @@ export const followsCodingAgent = Effect.fn("KinOutsideContent.followsCodingAgen
 export const outsideRead = (turn: Pick<Turn, "orgId" | "wakeupId">) =>
   outsideStamp(turn).pipe(Effect.map((source) => source !== undefined));
 
+export type OutsideMark = {
+  readonly turn: Pick<Turn, "orgId" | "wakeupId">;
+  readonly source: string;
+  readonly reads: ReadonlyArray<OutsideReadItem> | undefined;
+  readonly scope: "wakeup" | "wakeup-and-events";
+};
+/** Set while a read tool runs on a reader (`mcp/readTools.ts`), which writes these after it. */
+export const heldOutsideMarks = Context.Reference<Array<OutsideMark> | undefined>(
+  "t3/kin/lead/OutsideContent/heldOutsideMarks",
+  { defaultValue: () => undefined },
+);
+
 /**
  * Marks the turn outside-read, before the outside text reaches it. The events it claimed carry
  * the stamp too, so a retry that requeues them starts marked. `source` is a key or a whole stamp.
@@ -373,7 +501,13 @@ export const markOutside = Effect.fn("KinOutsideContent.mark")(function* (
   source: string,
   /** What was read; the source's own reads when left out. */
   reads?: ReadonlyArray<OutsideReadItem>,
+  scope: "wakeup" | "wakeup-and-events" = "wakeup-and-events",
 ) {
+  const held = yield* heldOutsideMarks;
+  if (held !== undefined) {
+    held.push({ turn: { orgId: turn.orgId, wakeupId: turn.wakeupId }, source, reads, scope });
+    return;
+  }
   const sql = yield* SqlClient.SqlClient;
   const at = yield* Clock.currentTimeMillis;
   yield* Effect.gen(function* () {
@@ -386,11 +520,29 @@ export const markOutside = Effect.fn("KinOutsideContent.mark")(function* (
     yield* sql`INSERT INTO kin_wakeup_outside_reads (org_id, wakeup_id, read_at, source)
       VALUES (${turn.orgId}, ${turn.wakeupId}, ${at}, ${stamp})
       ON CONFLICT (org_id, wakeup_id) DO UPDATE SET source = excluded.source`;
-    yield* sql`INSERT INTO kin_event_outside (org_id, event_id, outside_from)
-      SELECT org_id, event_id, ${stamp} FROM kin_events
-      WHERE org_id = ${turn.orgId} AND wakeup_id = ${turn.wakeupId}
-      ON CONFLICT (org_id, event_id) DO UPDATE SET outside_from = excluded.outside_from`;
+    if (scope === "wakeup-and-events")
+      yield* sql`INSERT INTO kin_event_outside (org_id, event_id, outside_from)
+        SELECT org_id, event_id, ${stamp} FROM kin_events
+        WHERE org_id = ${turn.orgId} AND wakeup_id = ${turn.wakeupId}
+        ON CONFLICT (org_id, event_id) DO UPDATE SET outside_from = excluded.outside_from`;
   }).pipe(sql.withTransaction);
+});
+
+export const inheritSession = Effect.fn("KinOutsideContent.inheritSession")(function* (input: {
+  readonly orgId: KinOrgId;
+  readonly wakeupId: string;
+  readonly fromWakeupIds: ReadonlyArray<string>;
+}) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql.withTransaction(
+    Effect.gen(function* () {
+      for (const wakeupId of input.fromWakeupIds) {
+        const stamp = yield* outsideStamp({ orgId: input.orgId, wakeupId });
+        if (stamp !== undefined) yield* markOutside(input, stamp, undefined, "wakeup");
+        if (yield* turnSensitive(input.orgId, wakeupId)) yield* sensitiveShown(input);
+      }
+    }),
+  );
 });
 
 /** The stamp for text a person's coding agent wrote through its key, by the key's name. */
@@ -425,15 +577,9 @@ export const stampEvent = Effect.fn("KinOutsideContent.stampEvent")(function* (
 /** Where an entry's change stores its turn's stamp (`KinRecords.logChange`). */
 export const changeStampKey = (recordId: string, seq: number) => `record-change:${recordId}:${seq}`;
 
-/**
- * The first change an agent made to an entry after its turn read outside text, and what it had
- * read, as a person reads it.
- */
-export const entryAfterReading = Effect.fn("KinOutsideContent.entryAfterReading")(function* (
+export const firstOutsideChange = Effect.fn("KinOutsideContent.firstOutsideChange")(function* (
   orgId: KinOrgId,
   recordId: string,
-  /** For an owner-level reader (`renderSource`). */
-  detailed = false,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const [first] = yield* sql<{
@@ -444,6 +590,16 @@ export const entryAfterReading = Effect.fn("KinOutsideContent.entryAfterReading"
       AND o.event_id = 'record-change:' || c.record_id || ':' || c.seq
     WHERE c.org_id = ${orgId} AND c.record_id = ${recordId} AND c.actor_kind = 'agent'
     ORDER BY c.seq LIMIT 1`;
+  return first;
+});
+
+/** The first change an agent made after an outside read, as a person reads it. */
+export const entryAfterReading = Effect.fn("KinOutsideContent.entryAfterReading")(function* (
+  orgId: KinOrgId,
+  recordId: string,
+  detailed = false,
+) {
+  const first = yield* firstOutsideChange(orgId, recordId);
   return first === undefined
     ? undefined
     : { made: first.kind === "created", source: renderSource(first.source, detailed) };
@@ -594,6 +750,56 @@ export const pageSeen = (turn: Pick<Turn, "orgId" | "wakeupId">, address: string
   const page = pageKey(address);
   return page !== undefined && pagesSeen.get(turnKey(turn))?.has(page) === true;
 };
+
+/**
+ * What a shared turn may still call once it read a repo (`kin_github_read` marks it): reading,
+ * and answering in the chat the turn answers. Nothing here carries text to another person or
+ * chat, writes what someone else sees, starts work, or posts to GitHub but the asked review.
+ */
+const REPO_READ_TOOLS: ReadonlySet<string> = new Set([
+  // Only to the chat the turn answers (`SharedTools` inTurnChat).
+  "kin_chat_post",
+  "kin_ask",
+  // An emoji on a message there; no text.
+  "kin_react",
+  // Numbers the agent writes, drawn in the turn's own chat.
+  "kin_chart",
+  // Reads only, into this turn.
+  "kin_github_read",
+  "kin_chat_read",
+  "kin_leads",
+  "kin_computer",
+  "people_read",
+  "memory_search",
+  "memory_read",
+  "records_query",
+  "record_get",
+  "pulse_read",
+  "doc_read",
+  "docs_search",
+  "doc_history",
+  "dates_query",
+  // Only the review someone asked for, on its pull request, whose repo is all the reader reads then.
+  "kin_github_diff",
+  "kin_github_review",
+  "kin_github_comment",
+]);
+
+/** The refusal for `name` once the turn read a repo for someone, or undefined. */
+export const repoReadRefusal = Effect.fn("KinOutsideContent.repoRead")(
+  function* (turn: Pick<Turn, "orgId" | "wakeupId">, name: string) {
+    const stamp = yield* outsideStamp(turn);
+    const read =
+      stamp === undefined ? undefined : stampReads(stamp).find((one) => one.k === "repo");
+    if (read?.k !== "repo" || REPO_READ_TOOLS.has(name)) return undefined;
+    return REPO_READ_REFUSAL(read.for);
+  },
+  Effect.catchCause((cause) =>
+    Effect.logWarning("Kin repo-read check failed; refusing", { cause }).pipe(
+      Effect.as<string | undefined>(REPO_READ_REFUSAL(undefined)),
+    ),
+  ),
+);
 
 /** Whether `name` may run with these arguments once the turn has read outside text. */
 export const outsideToolAllowed = Effect.fn("KinOutsideContent.allowed")(

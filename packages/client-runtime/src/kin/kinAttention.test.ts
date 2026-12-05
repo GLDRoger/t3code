@@ -12,18 +12,23 @@ import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  KIN_ATTENTION,
   kinAsideOf,
   kinAttention,
   kinAttentionCount,
+  kinAttentionMenu,
   kinGoalDraft,
   kinGoalView,
+  kinGotItCall,
   kinNeedsYouBeside,
+  kinNotNowCall,
   kinPlainDates,
+  kinSetAsideDays,
   kinTasksAttention,
   kinTasksBadgeCount,
   kinTasksBlock,
-  kinSnoozeDays,
 } from "./kinAttention.ts";
+import { kinRateDay } from "./kinCurrency.ts";
 import type { KinNeedsYouRow } from "./kinWorkHome.ts";
 
 // Invented projects, clients and figures only.
@@ -346,16 +351,190 @@ describe("kinAttention", () => {
     expect(kinPlainDates("₹22,610.00 spent of a ₹5,000.00 limit in 2026-11.")).toBe(
       "₹22,610.00 spent of a ₹5,000.00 limit in November.",
     );
+    // The agent acting on a fact reads the same line: true for both, it names no reader.
+    for (const [line, read] of [
+      [
+        "BNK-4, $2,200.00 received 4 Nov, is more than the $1,000.00 this invoice owes: it cites INV-12. Recorded, it settles it and keeps $1,200.00 as Tidewater Freight's credit. Tidewater Freight's other open invoices: INV-14 ($800.00). It isn't recorded until it is confirmed on a card.",
+        "BNK-4, $2,200.00 received 4 Nov, is more than the $1,000.00 this invoice owes: it cites INV-12. Recorded, it settles it and keeps $1,200.00 as Tidewater Freight's credit. Tidewater Freight's other open invoices: INV-14 ($800.00). It isn't recorded until it is confirmed on a card.",
+      ],
+      [
+        "BNK-2, $600.00 received 17 Nov, fits 2 open invoices equally, and Avalon Flow can't tell which: INV-2: same amount from Tidewater Freight; INV-3: same amount from Tidewater Freight. Nothing is recorded until one is chosen on a card.",
+        "BNK-2, $600.00 received 17 Nov, fits 2 open invoices equally, and Avalon Flow can't tell which: INV-2: same amount from Tidewater Freight; INV-3: same amount from Tidewater Freight. Nothing is recorded until one is chosen on a card.",
+      ],
+      [
+        "$4,500 to Acme Hosting, due 2026-11-18, in 2 days. It is marked paid by an owner-level tap on its page in Money.",
+        "$4,500 to Acme Hosting, due Nov 18, in 2 days. It is marked paid by an owner-level tap on its page in Money.",
+      ],
+      [
+        "BNK-9, ₹12,400 paid 24 Nov, names Zoya and adds up exactly to their 3 oldest owed expenses: EXP-4, EXP-7 and EXP-9. They aren't marked repaid until it is confirmed on a card.",
+        "BNK-9, ₹12,400 paid 24 Nov, names Zoya and adds up exactly to their 3 oldest owed expenses: EXP-4, EXP-7 and EXP-9. They aren't marked repaid until it is confirmed on a card.",
+      ],
+      [
+        "BNK-4, $4,500 paid 18 Nov, matches EXP-3, the bill to pay Acme Hosting due 18 Nov. It isn't marked paid until it is confirmed on a card.",
+        "BNK-4, $4,500 paid 18 Nov, matches EXP-3, the bill to pay Acme Hosting due 18 Nov. It isn't marked paid until it is confirmed on a card.",
+      ],
+    ] as const) {
+      expect(kinPlainDates(line)).toBe(read);
+      expect(read).not.toMatch(/\b(?:the owner|you)\b/i);
+    }
   });
 
-  it("snoozes to tomorrow, the next Monday and a week on", () => {
+  it("maps Later, Not needed, I've got it and a deal's Not now onto existing calls", () => {
+    // Row with a record: Later uses the set-aside store; Not needed uses not_a_problem.
+    const recordRow = kinAttention(read([fact("task_late", "W-2")]), {
+      scope: { type: "all" },
+      names,
+      now,
+    }).open[0]!;
+    const recordMenu = kinAttentionMenu(recordRow, now);
     // 15 Nov 2026 is a Sunday: Monday is the next day, never the same day.
-    expect(kinSnoozeDays(now).map((one) => one.until)).toEqual([
-      "2026-11-16",
-      "2026-11-16",
-      "2026-11-22",
+    expect(
+      recordMenu.later.choices
+        .filter((choice) => choice.id !== "pick_day")
+        .map((choice) => [choice.label, choice.until]),
+    ).toEqual([
+      ["Tomorrow", "2026-11-16"],
+      ["Monday", "2026-11-16"],
+      ["A week", "2026-11-22"],
     ]);
-    expect(kinSnoozeDays(new Date(2026, 10, 16))[1].until).toBe("2026-11-23");
+    const mondayChoices = kinAttentionMenu(recordRow, new Date(2026, 10, 16)).later.choices;
+    expect(mondayChoices[1]?.id === "monday" ? mondayChoices[1].until : null).toBe("2026-11-23");
+    // 22:00 Sunday on this device is already Monday 16 Nov at a company on Kiritimati's clock.
+    const lateSunday = new Date(2026, 10, 15, 22, 0);
+    expect(
+      kinAttentionMenu(recordRow, lateSunday, "Pacific/Kiritimati")
+        .later.choices.filter((choice) => choice.id !== "pick_day")
+        .map((choice) => [choice.label, choice.until]),
+    ).toEqual([
+      ["Tomorrow", "2026-11-17"],
+      ["Monday", "2026-11-23"],
+      ["A week", "2026-11-23"],
+    ]);
+    expect(kinSetAsideDays(lateSunday, "Pacific/Kiritimati")).toEqual({
+      min: "2026-11-17",
+      initial: "2026-12-16",
+    });
+    expect(kinSetAsideDays(lateSunday, null).min).toBe("2026-11-16");
+    expect(recordMenu.later.label).toBe("Later");
+    expect(recordMenu.later.choices.map((choice) => choice.label)).toEqual([
+      "Tomorrow",
+      "Monday",
+      "A week",
+      "Pick a day",
+    ]);
+    expect(
+      recordMenu.later.choices
+        .filter((choice) => choice.id !== "pick_day")
+        .map((choice) => choice.call),
+    ).toEqual([
+      { kind: "aside", record: "W-2", until: "2026-11-16", factKey: "task_late:W-2" },
+      { kind: "aside", record: "W-2", until: "2026-11-16", factKey: "task_late:W-2" },
+      { kind: "aside", record: "W-2", until: "2026-11-22", factKey: "task_late:W-2" },
+    ]);
+    const recordPick = recordMenu.later.choices.find((choice) => choice.id === "pick_day")!;
+    expect(recordPick.allowUntilLifted).toBe(true);
+    expect(recordPick.callForDay("2026-12-01")).toEqual({
+      kind: "aside",
+      record: "W-2",
+      until: "2026-12-01",
+      factKey: "task_late:W-2",
+    });
+    expect(recordPick.callForDay(undefined)).toEqual({
+      kind: "aside",
+      record: "W-2",
+      factKey: "task_late:W-2",
+    });
+    expect(recordMenu.notNeeded).toEqual({
+      label: "Not needed",
+      call: { kind: "handle", factKey: "task_late:W-2", action: "not_a_problem" },
+    });
+    expect(kinGotItCall(recordRow)).toEqual({
+      kind: "handle",
+      factKey: "task_late:W-2",
+      action: "got_it",
+    });
+
+    // Row with no record: Later uses got_it with that day; Pick a day requires a day.
+    const budgetFact = fact("budget_over", "BUD-1", {
+      family: "money",
+      subject: { kind: "budget", key: "BUD-1", title: "Cloud spend" },
+      scope: {},
+    });
+    const plainRow = kinAttention(read([budgetFact]), {
+      scope: { type: "all" },
+      names,
+      now,
+    }).open[0]!;
+    expect(plainRow.record).toBeNull();
+    const plainMenu = kinAttentionMenu(plainRow, now);
+    expect(
+      plainMenu.later.choices
+        .filter((choice) => choice.id !== "pick_day")
+        .map((choice) => choice.call),
+    ).toEqual([
+      {
+        kind: "handle",
+        factKey: "budget_over:BUD-1",
+        action: "got_it",
+        until: "2026-11-16",
+      },
+      {
+        kind: "handle",
+        factKey: "budget_over:BUD-1",
+        action: "got_it",
+        until: "2026-11-16",
+      },
+      {
+        kind: "handle",
+        factKey: "budget_over:BUD-1",
+        action: "got_it",
+        until: "2026-11-22",
+      },
+    ]);
+    const plainPick = plainMenu.later.choices.find((choice) => choice.id === "pick_day")!;
+    expect(plainPick.allowUntilLifted).toBe(false);
+    expect(plainPick.callForDay("2026-12-01")).toEqual({
+      kind: "handle",
+      factKey: "budget_over:BUD-1",
+      action: "got_it",
+      until: "2026-12-01",
+    });
+    expect(plainPick.callForDay(undefined)).toBeNull();
+    expect(plainMenu.notNeeded).toEqual({
+      label: "Not needed",
+      call: { kind: "handle", factKey: "budget_over:BUD-1", action: "not_a_problem" },
+    });
+
+    // A deal's existing "Not now" holds it for 14 days in the set-aside store.
+    const dealRow = kinAttention(read([fact("deal_no_next_step", "DL-4")]), {
+      scope: { type: "all" },
+      names,
+      now,
+    }).open[0]!;
+    expect(kinNotNowCall(dealRow, now)).toEqual({
+      kind: "aside",
+      record: "DL-4",
+      until: "2026-11-29",
+      factKey: "deal_no_next_step:DL-4",
+    });
+    expect(kinNotNowCall(recordRow, now)).toBeNull();
+
+    // Handled text for not_a_problem uses the new verb, and the menu label names both verbs.
+    const dismissed = kinAttention(
+      read([
+        fact("task_late", "W-9", {
+          handled: {
+            by: { _tag: "person", personId: KinPersonId.make("owner") },
+            at,
+            until: null,
+            note: null,
+          },
+        }),
+      ]),
+      { scope: { type: "all" }, names, now },
+    );
+    expect(dismissed.handled[0]?.handled).toBe("Arjun: not needed");
+    expect(KIN_ATTENTION.menu("Send the deck")).toBe("Later or not needed for Send the deck");
   });
 
   it("draws a goal against its straight line", () => {
@@ -385,6 +564,35 @@ describe("kinAttention", () => {
     expect(
       kinGoalView({ ...goal, currency: "KWD", target: 2_000_000, current: 1_234_567 }, now).figure,
     ).toBe("KWD\u00a01,235 of KWD\u00a02,000");
+    expect(view).toMatchObject({ notCounted: null, about: null });
+    const usd = { ...goal, currency: "USD", target: 40_000, current: 10_000 };
+    const mixed = kinGoalView(
+      {
+        ...usd,
+        notCounted: [{ currency: "EUR", received: { minor: 76_800, currency: "EUR" } }],
+        about: { total: { minor: 1_30_000_00, currency: "INR" }, rateDays: ["2026-11-12"] },
+      },
+      now,
+    );
+    expect(mixed).toMatchObject({
+      figure: kinGoalView(usd, now).figure,
+      notCounted: "+ \u20ac768 not counted in this USD goal",
+      about: `About \u20b91,30,000 in all \u00b7 approximate, at the rate of a payment on ${kinRateDay("2026-11-12")}`,
+    });
+    expect(
+      kinGoalView(
+        {
+          ...usd,
+          about: {
+            total: { minor: 1_30_000_00, currency: "INR" },
+            rateDays: ["2026-11-03", "2026-11-12"],
+          },
+        },
+        now,
+      ).about,
+    ).toBe(
+      `About \u20b91,30,000 in all \u00b7 approximate, at the rates of payments on ${kinRateDay("2026-11-03")} and ${kinRateDay("2026-11-12")}`,
+    );
   });
 
   it("starts a new goal on today in the company's zone, wherever the device is", () => {

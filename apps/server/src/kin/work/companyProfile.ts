@@ -19,6 +19,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { accessSql, ownerLevel } from "../people/KinAccess.ts";
 import { countryCurrency } from "./countryCurrency.ts";
+import { referenceView } from "./referenceRates.ts";
 import { iso } from "./recordRows.ts";
 import { localeOf, regionOf, unregisteredTax } from "./region.ts";
 
@@ -37,11 +38,17 @@ const Waiting = Schema.Struct({
   personId: Schema.optional(Schema.String),
   wakeupId: Schema.String,
 });
+const CountryAskState = Schema.Struct({
+  round: Schema.Literals([1, 2]),
+  nextAt: Schema.NullOr(Schema.Number),
+  done: Schema.optional(Schema.Literal(true)),
+});
 const ProfileJson = Schema.fromJsonString(
   Schema.Struct({
     ...KinCompanyProfileData.fields,
     countryPending: Schema.optional(Schema.Literal(true)),
     countryWaiting: Schema.optional(Schema.Array(Waiting)),
+    countryAsk: Schema.optional(CountryAskState),
   }),
 );
 const decodeProfile = Schema.decodeUnknownOption(ProfileJson);
@@ -67,6 +74,7 @@ const EMPTY: KinCompanyProfileData = {
   brand: { primaryColor: null, secondaryColor: null, font: null, footer: null },
   homeCurrency: KIN_DEFAULT_HOME_CURRENCY,
   rates: [],
+  autoRates: true,
 };
 /** A client only clears the logo; a new one is Kin's copy of a file, from an agent's card. */
 export type ProfilePatch = Omit<KinCompanyProfileSetInput, "orgId" | "rev" | "logo"> & {
@@ -128,17 +136,73 @@ const storedProfile = Effect.fn("KinCompanyProfile.stored")(function* (orgId: Ki
     SELECT profile_json AS json, rev, updated_at AS "updatedAt" FROM kin_company_profile
     WHERE org_id = ${orgId}`;
   if (row === undefined)
-    return { data: EMPTY, pending: false, waiting: [], rev: 0, updatedAt: null };
-  const { countryPending, countryWaiting, ...data } = Option.getOrElse(
+    return {
+      data: EMPTY,
+      hasRow: false,
+      pending: false,
+      waiting: [],
+      countryAsk: undefined,
+      rev: 0,
+      updatedAt: null,
+    };
+  const { countryPending, countryWaiting, countryAsk, ...data } = Option.getOrElse(
     decodeProfile(row.json),
-    () => ({ ...EMPTY, countryPending: undefined, countryWaiting: undefined }),
+    () => ({
+      ...EMPTY,
+      countryPending: undefined,
+      countryWaiting: undefined,
+      countryAsk: undefined,
+    }),
   );
   const pending = countryPending === true;
   const waiting = pending ? (countryWaiting ?? []) : [];
   // The new company's row (updated_at 0) was never saved: its forms still offer the device's country.
-  return row.updatedAt === 0
-    ? { data, pending, waiting, rev: 0, updatedAt: null }
-    : { data, pending, waiting, rev: row.rev, updatedAt: iso(row.updatedAt) };
+  return {
+    data,
+    hasRow: true,
+    pending,
+    waiting,
+    countryAsk,
+    rev: row.updatedAt === 0 ? 0 : row.rev,
+    updatedAt: row.updatedAt === 0 ? null : iso(row.updatedAt),
+  };
+});
+
+export const countryAskProfile = Effect.fn("KinCompanyProfile.countryAskProfile")(function* (
+  orgId: KinOrgId,
+) {
+  const stored = yield* storedProfile(orgId);
+  return {
+    hasRow: stored.hasRow,
+    pending: stored.pending,
+    ask: stored.countryAsk,
+    country: moneyOf(stored.data).country,
+    company: stored.data.tradeName || stored.data.legalName,
+    taxNumber: stored.data.gstin !== null || stored.data.pan !== null,
+    homeCurrency: stored.data.homeCurrency,
+  };
+});
+
+/** The company as people read it: the trade name, else the legal name, else the org's own name. */
+export const companyName = Effect.fn("KinCompanyProfile.companyName")(function* (orgId: KinOrgId) {
+  const { data } = yield* storedProfile(orgId);
+  const named = data.tradeName || data.legalName;
+  if (named) return named;
+  const sql = yield* SqlClient.SqlClient;
+  const [org] = yield* sql<{ name: string }>`SELECT name FROM kin_orgs WHERE org_id = ${orgId}`;
+  return org?.name.trim() || undefined;
+});
+
+const encodeCountryAsk = Schema.encodeEffect(Schema.fromJsonString(CountryAskState));
+export const writeCountryAsk = Effect.fn("KinCompanyProfile.writeCountryAsk")(function* (
+  orgId: KinOrgId,
+  ask: typeof CountryAskState.Type,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const json = yield* encodeCountryAsk(ask);
+  yield* sql`UPDATE kin_company_profile
+    SET profile_json = json_set(profile_json, '$.countryAsk', json(${json}))
+    WHERE org_id = ${orgId}`;
 });
 
 /**
@@ -164,10 +228,10 @@ export interface CountryAsk {
 export const countryFirstMessage = (owner: string, ask: CountryAsk = {}) =>
   `Nothing was ${ask.saved === true ? "saved" : "created"}: ${NOT_CHOSEN}, ${
     ask.forTeammate === true
-      ? "and Kin records no money until an owner chooses it in Settings, Company details."
-      : `so Kin can't tell its currency or tax. ${
+      ? "and Avalon Flow records no money until an owner chooses it in Settings, Company details."
+      : `so Avalon Flow can't tell its currency or tax. ${
           ask.answeringChooser === true
-            ? "The person you're answering chooses it themselves, in Settings, Company details: tell them so in your reply, naming no currency for the amount. Kin wakes you here once it is chosen, so they needn't tell you. No question or tool of yours can set it."
+            ? "The person you're answering chooses it themselves, in Settings, Company details: tell them so in your reply, naming no currency for the amount. Avalon Flow wakes you here once it is chosen, so they needn't tell you. No question or tool of yours can set it."
             : `Ask ${owner} to choose it in Settings, Company details.`
         }`
   }`;
@@ -260,14 +324,30 @@ const profileOf = (stored: Effect.Success<ReturnType<typeof storedProfile>>) => 
   } satisfies KinCompanyProfile;
 };
 
+/** The reference rates a company with them on reads, into its home currency. */
+const withReference = Effect.fn("KinCompanyProfile.withReference")(function* (
+  stored: Effect.Success<ReturnType<typeof storedProfile>>,
+) {
+  const reference: Pick<KinCompanyProfile, "referenceRates" | "rateFetch"> = stored.data.autoRates
+    ? yield* referenceView(stored.data.homeCurrency)
+    : {};
+  return { ...profileOf(stored), ...reference };
+});
+
 /** The profile with its country, year and tax as they read, set or not. */
 export const readProfile = Effect.fn("KinCompanyProfile.read")(function* (orgId: KinOrgId) {
-  return profileOf(yield* storedProfile(orgId));
+  return yield* withReference(yield* storedProfile(orgId));
+});
+
+/** The rates people typed, and whether an estimate may use reference rates for the rest. */
+export const typedRates = Effect.fn("KinCompanyProfile.typedRates")(function* (orgId: KinOrgId) {
+  const { data } = yield* storedProfile(orgId);
+  return { rates: data.rates, autoRates: data.autoRates };
 });
 
 /** What an agent reads instead of a currency, country, year or tax while the country waits. */
 export const COUNTRY_NEEDED =
-  "This company's country isn't chosen yet, so Kin knows no currency or tax for it. An owner chooses it in Settings, Company details.";
+  "This company's country isn't chosen yet, so Avalon Flow knows no currency or tax for it. An owner chooses it in Settings, Company details.";
 
 /**
  * The profile as an agent reads it: `shown` drops what only Kin's default says (a currency, a year,
@@ -275,16 +355,19 @@ export const COUNTRY_NEEDED =
  */
 export const agentProfile = Effect.fn("KinCompanyProfile.agentRead")(function* (orgId: KinOrgId) {
   const stored = yield* storedProfile(orgId);
-  const profile = profileOf(stored);
-  if (!stored.pending) return { profile, shown: profile, countryNeeded: undefined };
+  const profile = yield* withReference(stored);
+  // The switch is a person's own setting, which no card proposes; an agent reads only its effect.
+  const { autoRates: _autoRates, ...read } = profile;
+  if (!stored.pending) return { profile, shown: read, countryNeeded: undefined };
   const {
     homeCurrency: _home,
     country: _country,
     financialYearStartMonth: _year,
     tax: _tax,
+    referenceRates: _reference,
     rates,
     ...rest
-  } = profile;
+  } = read;
   const { financialYearStartMonth, tax } = stored.data;
   return {
     profile,
@@ -340,7 +423,7 @@ export const rememberRefused = Effect.fn("KinCompanyProfile.rememberRefused")(fu
 
 /** The wake's own line: the country now chosen, and that what was refused can be recorded. */
 export const countryChosenLine = (country: string, currency: string) =>
-  `This company's country is chosen now: ${country}, so Kin keeps its books in ${currency}. What Kin refused you before for want of it can be recorded now.`;
+  `This company's country is chosen now: ${country}, so Avalon Flow keeps its books in ${currency}. What Avalon Flow refused you before for want of it can be recorded now.`;
 
 /**
  * Whether a document may print a client's tax number: never for a company that said it is not
@@ -418,6 +501,12 @@ const followCountry = (data: KinCompanyProfileData, patch: ProfilePatch, pending
   };
 };
 
+export const unknownCountry = (country: string) =>
+  new KinChatError({
+    reason: "invalid_state",
+    message: `Country: ${country} isn't a country Avalon Flow knows. Write its two-letter code, like GB, US or IN.`,
+  });
+
 /** Only the fields given change. A `rev` other than the stored one is refused unless nothing would change. */
 export const setProfile = Effect.fn("KinCompanyProfile.set")(function* (
   orgId: KinOrgId,
@@ -428,12 +517,9 @@ export const setProfile = Effect.fn("KinCompanyProfile.set")(function* (
   const sql = yield* SqlClient.SqlClient;
   return yield* sql.withTransaction(
     Effect.gen(function* () {
-      const { data, pending, waiting, rev: storedRev } = yield* storedProfile(orgId);
+      const { data, pending, waiting, countryAsk, rev: storedRev } = yield* storedProfile(orgId);
       if (pending && patch.country != null && countryCurrency(patch.country) === undefined)
-        return yield* new KinChatError({
-          reason: "invalid_state",
-          message: `Country: ${patch.country} isn't a country Kin knows. Write its two-letter code, like GB, US or IN.`,
-        });
+        return yield* unknownCountry(patch.country);
       if (patch.taxRegistered === false && typeof patch.gstin === "string")
         return yield* new KinChatError({
           reason: "invalid_state",
@@ -461,13 +547,14 @@ export const setProfile = Effect.fn("KinCompanyProfile.set")(function* (
         : merged;
       // Only a saved country ends the wait; a logo, a name or "no country" keeps it.
       const stillPending = pending && (next.country ?? null) === null;
-      const kept = waiting.length === 0 ? {} : { countryWaiting: waiting };
-      const json = yield* encodeProfile(
-        stillPending ? { ...next, countryPending: true, ...kept } : next,
-      );
-      if (
-        json === (yield* encodeProfile(pending ? { ...data, countryPending: true, ...kept } : data))
-      )
+      const preserved = (profile: KinCompanyProfileData, pending: boolean) => ({
+        ...profile,
+        ...(countryAsk === undefined ? {} : { countryAsk }),
+        ...(pending ? { countryPending: true as const } : {}),
+        ...(pending && waiting.length > 0 ? { countryWaiting: waiting } : {}),
+      });
+      const json = yield* encodeProfile(preserved(next, stillPending));
+      if (json === (yield* encodeProfile(preserved(data, pending))))
         return yield* readProfile(orgId);
       if (rev !== undefined && rev !== storedRev)
         return yield* new KinChatError({
@@ -514,6 +601,7 @@ const LABELS: Record<
     | "logo"
     | "homeCurrency"
     | "rates"
+    | "autoRates"
     | "country"
     | "financialYearStartMonth"
     | "tax"

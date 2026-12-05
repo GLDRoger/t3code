@@ -13,7 +13,6 @@ import {
   type KinWatchLogRow,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
@@ -25,6 +24,7 @@ import { viewerOf } from "../work/ownerWork.ts";
 import { endOfDay, ownerZone, startOfDay } from "../work/recordRows.ts";
 import { KIN_OWNER_LEVEL, viewSees, viewerOfPeople, type KinViewer } from "../work/teamView.ts";
 import { ALL_KINDS } from "./kinds/all.ts";
+import { iso } from "../dayText.ts";
 
 /** Who reads or acts: their person, and what they see. */
 export interface WatchReader {
@@ -84,7 +84,6 @@ const FOLD_SHOWN = 50;
 /** Its line offers Watch again this long after it closed or stopped. */
 const LINE_AGAIN_MS = 3 * DAY_MS;
 
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const isoOrNull = (ms: number | null) => (ms === null ? null : iso(ms));
 
 interface Row {
@@ -285,6 +284,9 @@ export const one = Effect.fn("KinWatches.one")(function* (
   const [row] = yield* sql<Row>`SELECT ${columns(sql)} FROM ${joins(sql)}
     WHERE w.org_id = ${orgId} AND w.watch_id = ${watchId} AND ${watchSeen(sql, reader)}`;
   if (row === undefined)
-    return yield* new KinChatError({ reason: "not_found", message: "Kin isn't watching that." });
+    return yield* new KinChatError({
+      reason: "not_found",
+      message: "Avalon Flow isn't watching that.",
+    });
   return watchOf(row, reader);
 });

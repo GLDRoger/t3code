@@ -24,9 +24,10 @@ import type { PersonIdentity } from "../chat/KinIdentity.ts";
 import { KinRecords, requestHashOf } from "./KinRecords.ts";
 import { fieldText, isMoney, parseFields, type FieldValue } from "./lists.ts";
 import { homeCurrency, recordingCurrency } from "./companyProfile.ts";
-import { dayIn, formatMoneyPlain, parseAmount, roundToWhole } from "./money.ts";
+import { dayIn, formatMoney, formatMoneyPlain, parseAmount, roundToWhole } from "./money.ts";
 import { inList, ownerWriter, theOwner } from "./ownerWork.ts";
 import { playbookThreshold } from "./playbooks.ts";
+import { aboutInHome, ratesWords } from "./recordedRate.ts";
 import { countedPayment, endOfDay, ownerZone, startOfDay } from "./recordRows.ts";
 
 /**
@@ -37,18 +38,15 @@ import { countedPayment, endOfDay, ownerZone, startOfDay } from "./recordRows.ts
 /** What `record_create` and `record_update` take for a goal (list goals); due is its date. */
 export const GoalInputs = {
   measure: Schema.optional(KinGoalMeasure).annotate({
-    description:
-      "A goal's measure: revenue_received (money in, from Money), clients_won, tasks_done, or manual (a number you keep current).",
+    description: "manual: a number you keep current.",
   }),
   target: Schema.optional(KinToolText(60)).annotate({
-    description: 'A goal\'s target: money as said for revenue_received ("40 lakh"), else a number.',
+    description: "Money as said for revenue_received, else a number.",
   }),
   current: Schema.optional(Schema.NullOr(Schema.Finite)).annotate({
-    description: "A manual goal's number now; say where it came from in notes.",
+    description: "A manual goal's number now; its source in notes.",
   }),
-  unit: Schema.optional(Schema.NullOr(KinToolText(40))).annotate({
-    description: 'What a manual goal counts, such as "hires".',
-  }),
+  unit: Schema.optional(Schema.NullOr(KinToolText(40))),
 };
 const WatchedNumberInputs = {
   direction: Schema.optional(Schema.NullOr(KinNumberDirection)),
@@ -65,7 +63,8 @@ export const GOAL_INPUTS = ["measure", "target", "current", "unit"] as const;
 
 const isMeasure = (text: string | null): text is KinGoalMeasure =>
   text !== null && (KIN_GOAL_MEASURES as ReadonlyArray<string>).includes(text);
-export const isMoneyMeasure = (measure: KinGoalMeasure) => measure === "revenue_received";
+export const isMoneyMeasure = (measure: KinGoalMeasure): measure is "revenue_received" =>
+  measure === "revenue_received";
 
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 
@@ -163,17 +162,20 @@ const paceAt = (target: number, start: number, end: number | null, at: number) =
 export const goalsNow = Effect.fn("KinGoals.now")(function* (
   orgId: KinOrgId,
   at: number,
-  options: { readonly money: boolean },
+  options: { readonly money: boolean; readonly recordIds?: ReadonlyArray<string> },
 ) {
   const sql = yield* SqlClient.SqlClient;
+  if (options.recordIds?.length === 0) return { goals: [], behindPercent: 0 };
   const zone = yield* ownerZone(orgId);
   const rows = yield* sql<GoalRow>`SELECT r.record_id AS "recordId", r.key, r.title, r.rev,
       r.state, r.due_at AS "dueAt", r.created_at AS "createdAt", r.fields_json AS fields
     FROM kin_records r
-    WHERE r.org_id = ${orgId} AND r.register_id = 'goals' AND r.state <> 'dropped'
+    WHERE r.org_id = ${orgId} AND r.register_id = 'goals'
+      AND ${options.recordIds === undefined ? sql`r.state <> 'dropped'` : sql`r.record_id IN ${sql.in(options.recordIds)}`}
     ORDER BY r.state = 'done', r.due_at IS NULL, r.due_at, LENGTH(r.key), r.key`;
   const behindPercent = (yield* playbookThreshold(orgId, "goal_behind_percent")).value;
   const goals: Array<KinGoal> = [];
+  let home: string | undefined;
   for (const row of rows) {
     const fields = parseFields(row.fields);
     const measureText = fieldText(fields, "measure");
@@ -187,6 +189,7 @@ export const goalsNow = Effect.fn("KinGoals.now")(function* (
     const targetField = fields.target;
     const money: KinMoney | undefined =
       targetField !== undefined && isMoney(targetField) ? targetField : undefined;
+    if (options.recordIds !== undefined && !options.money && money !== undefined) continue;
     const target =
       money !== undefined
         ? money.minor
@@ -194,14 +197,30 @@ export const goalsNow = Effect.fn("KinGoals.now")(function* (
           ? Number(targetField)
           : Number.NaN;
     if (!Number.isFinite(target) || target <= 0) continue;
-    const current = yield* ownerLevelProgressOf(orgId, measure, {
-      start,
-      until,
-      startsOn,
-      untilDay: dayIn(until, zone),
-      currency: money?.currency ?? (yield* homeCurrency(orgId)),
-      manual: Number(fieldText(fields, "current") ?? 0) || 0,
-    });
+    const untilDay = dayIn(until, zone);
+    let current: number;
+    let notCounted: KinGoal["notCounted"];
+    let about: KinGoal["about"];
+    if (isMoneyMeasure(measure)) {
+      home ??= yield* homeCurrency(orgId);
+      const currency = money?.currency ?? home;
+      const received = yield* ownerLevelReceivedByCurrency(orgId, startsOn, untilDay);
+      current = received.find((one) => one.currency === currency)?.minor ?? 0;
+      const other = received.filter((one) => one.currency !== currency);
+      if (other.length > 0) {
+        notCounted = other.map((one) => ({ currency: one.currency, received: one }));
+        about = yield* aboutInHome(orgId, [{ currency, minor: current }, ...other], home, at);
+      }
+    } else {
+      current = yield* ownerLevelProgressOf(orgId, measure, {
+        start,
+        until,
+        startsOn,
+        untilDay,
+        currency: "",
+        manual: Number(fieldText(fields, "current") ?? 0) || 0,
+      });
+    }
     const expected = paceAt(target, start, end, at);
     const unit = fieldText(fields, "unit");
     goals.push({
@@ -215,6 +234,8 @@ export const goalsNow = Effect.fn("KinGoals.now")(function* (
       ...(unit === null ? {} : { unit }),
       target,
       current,
+      ...(notCounted === undefined ? {} : { notCounted }),
+      ...(about === undefined ? {} : { about }),
       expected,
       startsOn,
       dueOn: end === null ? null : dayIn(end, zone),
@@ -290,6 +311,8 @@ export const goalFigure = (goal: KinGoal, value: number, withUnit = true) =>
     ? `${Math.round(value)}${goal.unit === undefined || !withUnit ? "" : ` ${goal.unit}`}`
     : formatMoneyPlain({ minor: roundToWhole(value, goal.currency), currency: goal.currency });
 
+const andList = new Intl.ListFormat("en");
+
 /** One line per goal for a prompt: where it stands against its line. */
 export const goalLine = (goal: KinGoal) =>
   [
@@ -300,6 +323,12 @@ export const goalLine = (goal: KinGoal) =>
       : goal.dueOn === null
         ? null
         : `${goalFigure(goal, goal.expected)} expected by now${goal.behind ? ", behind" : ""}`,
+    goal.notCounted === undefined
+      ? null
+      : `plus ${andList.format(goal.notCounted.map((one) => formatMoney(one.received)))} received in other currencies that this goal doesn't count`,
+    goal.about === undefined
+      ? null
+      : `about ${formatMoneyPlain(goal.about.total)} in all (approximate, at ${ratesWords(goal.about)})`,
   ]
     .filter((part) => part !== null)
     .join(", ");
@@ -308,7 +337,9 @@ export const goalLine = (goal: KinGoal) =>
 const unavailableOn = (cause: unknown) =>
   Effect.logWarning("Kin goals read failed", { cause }).pipe(
     Effect.andThen(
-      Effect.fail(new KinChatError({ reason: "unavailable", message: "Kin is unavailable." })),
+      Effect.fail(
+        new KinChatError({ reason: "unavailable", message: "Avalon Flow is unavailable." }),
+      ),
     ),
   );
 
@@ -328,7 +359,10 @@ export const list = Effect.fn("KinGoals.list")(function* (
   orgId: KinOrgId,
 ) {
   if (!people.some((person) => person.orgId === orgId))
-    return yield* new KinChatError({ reason: "not_found", message: "Kin couldn't find that." });
+    return yield* new KinChatError({
+      reason: "not_found",
+      message: "Avalon Flow couldn't find that.",
+    });
   const at = yield* Clock.currentTimeMillis;
   const { goals } = yield* goalsNow(orgId, at, { money: yield* isOwnerOf(people, orgId) }).pipe(
     Effect.catchTags({ SqlError: unavailableOn }),

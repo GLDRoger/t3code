@@ -1,3 +1,4 @@
+import { KIN_CLIENT_PAGE, kinClientNewestFile } from "@t3tools/client-runtime/kin/kinWorkClients";
 import type { KinViewerScope } from "@t3tools/client-runtime/kin/kinViewerScope";
 import { kinNothingShown } from "@t3tools/client-runtime/kin/kinViewerScope";
 import { useKinViewerScope } from "./state/kinChatOnly";
@@ -23,12 +24,14 @@ import {
   kinDocsFooter,
   kinDocsSameShow,
   kinSearchHit,
+  kinSearchFull,
   kinSearchNothing,
   kinWhatWeSellShown,
   kinWhatWeSellWays,
   type KinDocRowView,
   type KinWhatWeSellWay,
   type KinDocsShow,
+  type KinDocsUnder as KinDocsUnderOf,
   type KinSearchHitView,
   type KinSearchState,
 } from "@t3tools/client-runtime/kin/kinDocs";
@@ -43,7 +46,7 @@ import {
   kinWorkAskDraft,
 } from "@t3tools/client-runtime/kin/kinWorkHome";
 import { kinHostLink } from "@t3tools/client-runtime/kin/kinHost";
-import { kinListSections } from "@t3tools/client-runtime/kin/kinShell";
+import { kinListSections, kinSectionNamed } from "@t3tools/client-runtime/kin/kinShell";
 import { kinWorkOffline } from "@t3tools/client-runtime/kin/kinWork";
 import { kinListShown } from "@t3tools/client-runtime/kin/kinWorkList";
 import type { KinWorkLive } from "@t3tools/client-runtime/kin/kinWorkStream";
@@ -55,7 +58,7 @@ import {
   type KinMineHeld,
   type KinMineSide,
 } from "@t3tools/client-runtime/kin/kinWorkClients";
-import type { KinDocListRow, KinPersonId, KinRecordKey } from "@t3tools/contracts";
+import type { KinDocListRow, KinPersonId, KinRecordKey, KinShell } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -68,6 +71,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { Chip } from "../../components/ui/Chip";
 import { EmptyState } from "../../components/ui/EmptyState";
+import { ListActionRow } from "../../components/ui/ListActionRow";
 import { ListSection } from "../../components/ui/ListSection";
 import { Notice } from "../../components/ui/Notice";
 import { ScreenContent } from "../../components/ui/ScreenContent";
@@ -76,8 +80,14 @@ import { useNowMinuteMs } from "../../lib/clock";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { kinTabBar, useKinTab, kinTabFoot } from "./components/KinTab";
-import { KinWorkLoading, KinWorkPrivateMark, KinWorkStaleNotice } from "./components/KinWorkPieces";
+import {
+  KinFoldSection,
+  KinWorkLoading,
+  KinWorkPrivateMark,
+  KinWorkStaleNotice,
+} from "./components/KinWorkPieces";
 import { kinClient } from "./state/kinClient";
+import { useKinOpenPlace } from "./state/kinHomeTab";
 import { kinDocLeftDeletedAtom, useKinDocDelete } from "./state/useKinDocDelete";
 import {
   useKinDocsList,
@@ -339,6 +349,7 @@ export function KinSearchHits(props: {
   readonly scope?: KinViewerScope;
   /** Finding nothing says nothing: the list above already answers for the search. */
   readonly quietWhenNone?: boolean;
+  readonly shell?: KinShell | null | undefined;
 }) {
   const { state } = props;
   const grows = useKinTextGrows();
@@ -353,6 +364,7 @@ export function KinSearchHits(props: {
     return props.quietWhenNone ? null : (
       <EmptyState variant="plain" {...kinSearchNothing(state.answered, props.scope)} />
     );
+  const hits = state.hits.map((hit) => kinSearchHit(hit, props.shell));
   return (
     <View className={cn(state.loading && "opacity-60")}>
       {state.failed ? (
@@ -363,7 +375,7 @@ export function KinSearchHits(props: {
           />
         </View>
       ) : null}
-      {state.hits.map(kinSearchHit).map((hit) => (
+      {hits.map((hit) => (
         <View key={hit.id}>
           <Pressable
             accessibilityRole="button"
@@ -389,12 +401,19 @@ export function KinSearchHits(props: {
               )}
             </View>
             <Text textRole="footnote" className="text-foreground-muted">
-              {[props.docsOnly ? null : hit.kindLabel, hit.closed].filter(Boolean).join(" · ")}
+              {[props.docsOnly ? null : hit.kindLabel, hit.identifier, hit.closed]
+                .filter(Boolean)
+                .join(" · ")}
             </Text>
           </Pressable>
           <View className="ml-5 h-px bg-border-subtle" />
         </View>
       ))}
+      {kinSearchFull(state) === null ? null : (
+        <Text textRole="footnote" className="px-5 py-3 text-foreground-muted">
+          {kinSearchFull(state)}
+        </Text>
+      )}
     </View>
   );
 }
@@ -504,6 +523,8 @@ export function KinDocsList(
     readonly live: KinWorkLive;
     readonly directory: KinWorkDirectory;
     readonly stale: boolean;
+    /** Where it starts: one client's or project's docs, when its page opened it. */
+    readonly initialShow?: KinDocsShow;
   },
 ) {
   const navigation = useNavigation();
@@ -514,7 +535,13 @@ export function KinDocsList(
   const now = new Date(useNowMinuteMs());
   const shell = useKinShell(environmentId);
   const { refused, live } = useKinDocsLive(props);
-  const { state, list } = useKinDocsList(props, props.stale ? null : (live?.seq ?? null));
+  const { state, list } = useKinDocsList(
+    props,
+    props.stale ? null : (live?.seq ?? null),
+    "",
+    true,
+    props.initialShow,
+  );
   const { state: found, search } = useKinSearch(props, DOCS_ONLY);
   const [allLists, setAllLists] = useState(false);
   const [playbooksOpen, setPlaybooksOpen] = useState(false);
@@ -576,7 +603,7 @@ export function KinDocsList(
     pinnedRow === null || !onMine || (held !== null && kinIsMine(pinnedRow, held))
       ? pinnedRow
       : null;
-  const library = kinDocLibrary(records, pin);
+  const library = kinDocLibrary(records, pin, shell);
   const whatWeSell: ReadonlyArray<Item> =
     !refused && !onMine && shown === "rows" && pinShown && pinned === null && starter !== null
       ? [{ type: "whatWeSell", id: "what-we-sell" }]
@@ -660,22 +687,22 @@ export function KinDocsList(
       <AppBar
         title={KIN_WORK_HOME.places.docs}
         refresh={{ accessibilityLabel: "Refresh", onPress: refresh }}
-        {...(agent === null
-          ? {}
-          : {
-              actions: [
+        actions={
+          agent === null
+            ? []
+            : [
                 {
                   accessibilityLabel: `Ask ${agent.name}`,
-                  icon: "bubble.left",
+                  icon: "bubble.left" as const,
                   onPress: () => agent.ask(kinWorkAskDraft("docs")),
                 },
                 {
                   accessibilityLabel: KIN_LISTS.ask,
-                  icon: "plus",
+                  icon: "plus" as const,
                   onPress: () => agent.ask(KIN_LISTS.askMessage),
                 },
-              ],
-            })}
+              ]
+        }
         {...(refused
           ? {}
           : {
@@ -868,7 +895,11 @@ export function KinDocsList(
               ) : passages ? null : searching || !everything ? (
                 <EmptyState variant="plain" {...KIN_DOCS.noMatch} />
               ) : onMine && !filter.archived && all.length > 0 ? (
-                <EmptyState variant="plain" {...KIN_DOCS.noneMine} />
+                <EmptyState
+                  variant="plain"
+                  title={KIN_DOCS.noneMine.title}
+                  detail={kinSectionNamed(shell, KIN_DOCS.noneMine.detail)}
+                />
               ) : (
                 <EmptyState
                   variant="plain"
@@ -1010,19 +1041,45 @@ export function KinDocsList(
   );
 }
 
-/** The docs linked to a client or a project, on its page. Nothing shows until there is one. */
+/**
+ * The first few docs linked to a client or a project, on its page; past them, one row opens Docs
+ * narrowed to it. Nothing shows until there is one.
+ */
 export function KinDocsUnder(
   props: KinWorkTarget & {
-    readonly under: Parameters<typeof useKinDocsUnder>[1];
+    readonly under: KinDocsUnderOf;
     readonly names: KinWorkDirectory["names"];
+    /** Fewer than the read holds, newest first, where the page has less room. */
+    readonly shown?: number;
+    /** One counted row that opens Docs narrowed here, as a client's page shows its files. */
+    readonly row?: boolean;
   },
 ) {
   const openRecord = useKinWorkLink();
+  const openPlace = useKinOpenPlace(props);
   const now = new Date(useNowMinuteMs());
-  const docs = useKinDocsUnder(props, props.under);
-  if (docs === null || docs.length === 0) return null;
+  const { under } = props;
+  const read = useKinDocsUnder(
+    props,
+    "party" in under ? { party: under.party.key } : { project: under.project.key },
+  );
+  if (read === null || read.total === 0) return null;
+  const seeAll = () =>
+    openPlace("docs", {
+      party: "party" in under ? under.party : null,
+      project: "project" in under ? under.project : null,
+    });
+  if (props.row === true)
+    return (
+      <KinFoldSection
+        title={KIN_CLIENT_PAGE.files}
+        summary={KIN_CLIENT_PAGE.filesSummary(read.total, kinClientNewestFile(read.docs, now))}
+        onOpen={seeAll}
+      />
+    );
+  const docs = props.shown === undefined ? read.docs : read.docs.slice(0, props.shown);
   return (
-    <ListSection title={`${KIN_DOCS.title} · ${docs.length}`}>
+    <ListSection title={`${KIN_DOCS.title} · ${read.total}`}>
       {docs.map((doc) => (
         <KinDocRowButton
           key={doc.recordId}
@@ -1038,6 +1095,9 @@ export function KinDocsUnder(
           }
         />
       ))}
+      {read.total > docs.length ? (
+        <ListActionRow label={KIN_DOCS.allUnder(read.total)} onPress={seeAll} />
+      ) : null}
     </ListSection>
   );
 }

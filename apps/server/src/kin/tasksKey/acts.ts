@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KinChatError,
   type KinDocumentLine,
@@ -39,7 +40,8 @@ import * as Comments from "../work/workComments.ts";
 import { projectNoteRevision } from "../work/recordComments.ts";
 import { notFound, workFailure } from "../work/recordRows.ts";
 import { companyList, moneyOf } from "../work/keyGuard.ts";
-import { listDef } from "../work/registers.ts";
+import { isBankRegister, listDef } from "../work/registers.ts";
+import { findBankList } from "../work/statements/bankList.ts";
 import { MATERIAL, taskSheet } from "../you/projection.ts";
 import { whoNamed } from "./people.ts";
 import { unknownKey } from "./reads.ts";
@@ -431,7 +433,9 @@ const ownList = Effect.fn("KinTasksKeyActs.ownList")(function* (
   list: string,
 ) {
   const def = yield* listDef(holder.orgId, list).pipe(workFailure);
-  if (def === undefined || !companyList(def.id, moneyOf(def))) return yield* noSuchList(list);
+  if (def === undefined) return yield* noSuchList(list);
+  const bank = yield* isBankRegister(holder.orgId, def.id).pipe(workFailure);
+  if (!companyList(def.id, moneyOf(def), bank)) return yield* noSuchList(list);
 });
 
 /**
@@ -452,15 +456,14 @@ const withoutHidden = (
   hidden: ReadonlySet<string>,
 ) =>
   Object.fromEntries(
-    Object.entries(fields).flatMap(
-      ([name, value]): ReadonlyArray<[string, KinFieldValue | null]> =>
-        typeof value === "string"
-          ? hidden.has(value)
-            ? []
-            : [[name, value]]
-          : Array.isArray(value)
-            ? [[name, value.filter((one) => !hidden.has(one))]]
-            : [[name, value]],
+    Object.entries(fields).flatMap(([name, value]): ReadonlyArray<[string, KinFieldValue | null]> =>
+      typeof value === "string"
+        ? hidden.has(value)
+          ? []
+          : [[name, value]]
+        : Array.isArray(value)
+          ? [[name, value.filter((one) => !hidden.has(one))]]
+          : [[name, value]],
     ),
   );
 const refuseHiddenLinks = Effect.fn("KinTasksKeyActs.refuseHiddenLinks")(function* (
@@ -532,7 +535,7 @@ export const writeDoc = Effect.fn("KinTasksKeyActs.writeDoc")(function* (
       if (doc.bodyKind === "file")
         return yield* new KinChatError({
           reason: "invalid_state",
-          message: `${doc.key} is a file, not text, so it can't be written here. Change it in Kin.`,
+          message: `${doc.key} is a file, not text, so it can't be written here. Change it in Avalon Flow.`,
         });
       if (doc.version.version !== input.version)
         return yield* new KinChatError({
@@ -550,10 +553,14 @@ export const writeDoc = Effect.fn("KinTasksKeyActs.writeDoc")(function* (
       if (section === undefined)
         return yield* new KinChatError({
           reason: "not_found",
-          message: `${doc.key} has no section called ${input.section.slice(0, 80)}. Its sections: ${outline
-            .map((one) => (one.id === "top" ? '"" (the text before the first heading)' : one.title))
-            .join(", ")
-            .slice(0, 600)}.`,
+          message: `${doc.key} has no section called ${capText(input.section, 80)}. Its sections: ${capText(
+            outline
+              .map((one) =>
+                one.id === "top" ? '"" (the text before the first heading)' : one.title,
+              )
+              .join(", "),
+            600,
+          )}.`,
         });
       const written = yield* Docs.editSection(people, {
         orgId: holder.orgId,
@@ -781,10 +788,15 @@ export const draftInvoice = Effect.fn("KinTasksKeyActs.draftInvoice")(function* 
 
 export const listLists = Effect.fn("KinTasksKeyActs.listLists")(function* (holder: TasksKeyHolder) {
   const found = yield* keyed(holder, (people) => Money.lists(people, { orgId: holder.orgId }));
+  const bank = (yield* findBankList(holder.orgId).pipe(workFailure))?.id;
   return {
     lists: found.lists
       .filter((one) =>
-        companyList(one.list, { paidOverTime: one.payments === true, carriesAmount: one.amount }),
+        companyList(
+          one.list,
+          { paidOverTime: one.payments === true, carriesAmount: one.amount },
+          one.list === bank,
+        ),
       )
       .map((one) => ({
         list: one.list,
@@ -856,7 +868,7 @@ export const addEntry = Effect.fn("KinTasksKeyActs.addEntry")(function* (
       error.reason === "invalid_state" && error.message.startsWith('Expected "milestones"')
         ? new KinChatError({
             reason: "not_allowed",
-            message: `Entries are added by hand only to a list shared with the team, and ${input.list.slice(0, 60)} isn't. Ask an agent with ask_agent, or the person adds it in Kin.`,
+            message: `Entries are added by hand only to a list shared with the team, and ${input.list.slice(0, 60)} isn't. Ask an agent with ask_agent, or the person adds it in Avalon Flow.`,
           })
         : error,
     ),
@@ -961,7 +973,7 @@ export const readNumbers = Effect.fn("KinTasksKeyActs.readNumbers")(function* (
   if ((yield* computedNumbers(holder, [number])).size > 0)
     return yield* new KinChatError({
       reason: "not_allowed",
-      message: `${number} is a number Kin works out from its own records: read it in Kin.`,
+      message: `${number} is a number Avalon Flow works out from its own records: read it in Avalon Flow.`,
     });
   const read = yield* keyed(holder, () =>
     numbers.values(me, number, input.from ?? "0001-01-01", input.to ?? "9999-12-31"),
@@ -996,7 +1008,7 @@ type WaitingRow = {
   readonly late: boolean;
   readonly answer: string | null;
 };
-const IN_KIN = "The person answers it in Kin; no tool here answers a card.";
+const IN_KIN = "The person answers it in Avalon Flow; no tool here answers a card.";
 const ON_A_TASK = "A task: get_task, update_task and set_task_state work on it by its key.";
 /**
  * Needs you's rows as a key reads them: none about an entry it can't reach (`withheld`, and each

@@ -1,5 +1,3 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import {
   KIN_WORK_MOVE_PLACES,
   KinAgentId,
@@ -25,6 +23,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import type { PersonIdentity } from "../chat/KinIdentity.ts";
+import { shortHash } from "../shortHash.ts";
 import { teamAgent } from "../lead/LeadAccess.ts";
 import { askedOf, isTaskNews, TASK_NEWS, tellOnTasks } from "./assignNotices.ts";
 import { KinRecords, type MoveRow, type QueryInput } from "./KinRecords.ts";
@@ -75,12 +74,7 @@ const alsoOnOf = (json: string | null) =>
 
 /** One nudge a day per task from each person: the message's id is the day's. */
 const nudgeMessageId = (orgId: string, recordId: string, by: string, day: string) =>
-  KinMessageId.make(
-    `kin-nudge-${NodeCrypto.createHash("sha256")
-      .update(`${orgId}:${recordId}:${by}:${day}`)
-      .digest("hex")
-      .slice(0, 32)}`,
-  );
+  KinMessageId.make(`kin-nudge-${shortHash(`${orgId}:${recordId}:${by}:${day}`, 32)}`);
 
 /**
  * Today's nudges by this person, by message id: told on Tasks (`tellOnTasks`), or from before
@@ -345,7 +339,8 @@ export const nudge = Effect.fn("KinWork.nudge")(function* (
     },
     [{ personId: holder, kind: "nudged", row, why: null }],
   ).pipe(workFailure);
-  if (!told.has(holder)) return yield* refuse("Kin couldn't reach them in a chat just now.");
+  if (!told.has(holder))
+    return yield* refuse("Avalon Flow couldn't reach them in a chat just now.");
   // No entry changed, so their open Tasks hears of it from here, as the row now reads.
   yield* records.announce(orgId, [row.recordId]);
   const sent = (yield* nudgesSent(orgId, [messageId]).pipe(workFailure)).get(messageId) ?? now;

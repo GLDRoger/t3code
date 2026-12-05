@@ -7,7 +7,7 @@ import {
   KinPersonId,
   type KinPeopleCreateInviteResult,
 } from "@t3tools/contracts";
-import { resolveRemotePairingTarget } from "@t3tools/shared/remote";
+import { resolveKinInviteTarget } from "@t3tools/shared/kinJoinLink";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 
@@ -15,17 +15,20 @@ import type { AtomCommandResult } from "../state/runtime.ts";
 
 import {
   KIN_NEW_TEAMMATE_SEES,
+  KIN_TEAM_GROUPS,
   KIN_TEAM_NO_EDITS,
   createKinTeamActions,
   kinInviteLink,
   kinInviteTyped,
   KIN_INVITE_LOCAL_ONLY_NOTE,
+  KIN_INVITE_PUBLIC_HTTP_NOTE,
   kinShareLink,
   kinNamesakeHandle,
   kinOpenCountsFollower,
   kinPickLine,
   kinRemovedNamesake,
   kinTeamEntrySummary,
+  kinTeamSearch,
   kinTeamView,
   kinTeammateActions,
   kinTeammateKind,
@@ -89,7 +92,7 @@ describe("kinTeamView", () => {
       ]),
     ).toEqual([
       ["Olu", "You", null],
-      ["Mira", "design", "Away"],
+      ["Mira", "Design", "Away"],
       ["Anouk", "", "Invited"],
       ["Ines", "", "No access"],
       ["Tomas", "", "Invited"],
@@ -104,6 +107,15 @@ describe("kinTeamView", () => {
     expect(
       kinTeamEntrySummary({ people: [person(owner, "Olu")], joined: [], invites: [] }, owner),
     ).toBe("Add the people you work with");
+  });
+
+  it("finds people by every typed word in their name, roles or line", () => {
+    const rows = kinTeamView(list, KIN_TEAM_NO_EDITS, owner);
+    const first = rows[1]!;
+    const word = first.name.split(" ")[0]!.toUpperCase();
+    expect(kinTeamSearch(rows, word).map((row) => row.key)).toContain(first.key);
+    expect(kinTeamSearch(rows, `${word} nobody-has-this`)).toEqual([]);
+    expect(kinTeamSearch(rows, "  ")).toBe(rows);
   });
 
   it("offers the way back that fits where each person stands", () => {
@@ -149,6 +161,16 @@ describe("kinTeamView", () => {
     expect(kinTeammateKindEditable(theOwner!, "owner")).toBe(false);
     const [, coOwner] = kinTeamView(kinds, KIN_TEAM_NO_EDITS, owner);
     expect([coOwner?.detail, coOwner?.line]).toEqual(["Co-owner", "Co-owner"]);
+    // Their kind comes first and their role after, written the same way on every row.
+    const [, withRole] = kinTeamView(
+      { ...kinds, profiles: [{ personId: mira, roleTags: ["design"] }] as never },
+      KIN_TEAM_NO_EDITS,
+      owner,
+    );
+    expect(withRole?.line).toBe("Co-owner · Design");
+    expect(KIN_TEAM_GROUPS.seesDefault(KIN_NEW_TEAMMATE_SEES)).toBe(
+      "Member · can also see Clients and Docs",
+    );
     expect(kinTeammateActions(coOwner!, "co_owner").remove).toBe(false);
     expect(kinTeammateActions(coOwner!, "owner").remove).toBe(true);
     expect(kinTeammateKindEditable(coOwner!, "owner")).toBe(true);
@@ -258,10 +280,9 @@ describe("kinInviteLink", () => {
     const secret = "kin-default.0b6f.AbC_d-9";
     const link = kinInviteLink("https://kin.example.test:8443/", secret);
     expect(link).toBe(`https://kin.example.test:8443/kin/invite#${secret}`);
-    expect(resolveRemotePairingTarget({ pairingUrl: link })).toMatchObject({
+    expect(resolveKinInviteTarget(link)).toMatchObject({
       credential: secret,
       httpBaseUrl: "https://kin.example.test:8443/",
-      kinInvite: true,
     });
   });
 });
@@ -278,7 +299,7 @@ describe("kinInviteTyped", () => {
 });
 
 describe("kinShareLink", () => {
-  it("carries the host's public address when it has one, and notes only a link that opens nowhere else", () => {
+  it("prefers the public address and warns if the resulting link is local-only or refused", () => {
     const secret = "kin-default.0b6f.AbC_d-9";
     const cases = [
       // Public given: on it, whatever this device reaches Kin at.
@@ -294,7 +315,19 @@ describe("kinShareLink", () => {
         "https://kin.ambermill.example.test/",
         null,
       ],
-      // Public absent: this device's own address, noted when only this machine reaches it.
+      [
+        "http://kin.example.test",
+        "http://192.168.1.3/",
+        "http://kin.example.test/",
+        KIN_INVITE_PUBLIC_HTTP_NOTE,
+      ],
+      [
+        undefined,
+        "http://kin.example.test/",
+        "http://kin.example.test/",
+        KIN_INVITE_PUBLIC_HTTP_NOTE,
+      ],
+      [undefined, "http://192.168.1.3/", "http://192.168.1.3/", null],
       [undefined, "https://kin.example.test/", "https://kin.example.test/", null],
       [undefined, "http://localhost:5733/", "http://localhost:5733/", KIN_INVITE_LOCAL_ONLY_NOTE],
       [undefined, "http://127.0.0.1:3773", "http://127.0.0.1:3773/", KIN_INVITE_LOCAL_ONLY_NOTE],

@@ -1,4 +1,5 @@
 import type { EnvironmentId } from "@t3tools/contracts";
+import { safeDecodeURIComponent } from "@t3tools/shared/markdownLinks";
 import type { FilePreviewItem, FilePreviewSource } from "../components/ui/FilePreviewModal.types";
 
 export function remoteAttachmentImageSource(
@@ -55,16 +56,21 @@ export function filePreviewGallery(source: FilePreviewSource, group: readonly Fi
 }
 
 export function filePreviewName(source: FilePreviewItem): string {
-  const uriName = "uri" in source ? source.uri.split(/[?#]/)[0]?.split("/").pop() : undefined;
+  const uriName =
+    "uri" in source
+      ? safeDecodeURIComponent(source.uri.split(/[?#]/)[0]?.split("/").pop() ?? "")
+      : undefined;
   const name =
     source.name ?? ("attachment" in source ? source.attachment.name : uriName) ?? "Preview";
-  const extension = /\.(png|jpe?g|gif|webp|heic|heif|avif|svg|pdf|docx?|xlsx?|pptx?|txt|rtf)$/i;
+  const extension =
+    /\.(png|jpe?g|gif|webp|heic|heif|avif|bmp|ico|tiff?|svg|pdf|docx?|xlsx?|pptx?|txt|rtf)$/i;
   const filename =
     source.kind !== "image" || extension.test(name)
       ? name
       : uriName && extension.test(uriName)
         ? uriName
-        : name.replace(/\./g, "_");
+        : // The viewer's title, as stored: iOS reads an image's type from its bytes, not a dot.
+          name;
   return Array.from(filename, (character) =>
     character.charCodeAt(0) < 32 || "/:\\".includes(character) ? "_" : character,
   ).join("");

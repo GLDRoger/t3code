@@ -65,9 +65,8 @@ describe("kinNotificationRoute", () => {
       { kin: 1, orgId: "kin-default", deepLink: "/kin/env%201/kin-default/chats/c%2F1" },
       "/kin/env%201/kin-default/chats/c%2F1",
     ],
-    // Until MOB-8's KinApproval route, Review opens the chat holding the card.
     [
-      "an approval asked in a chat",
+      "an old host’s approval push naming a chat, to the company’s Chats",
       {
         kin: 1,
         orgId: "kin-default",
@@ -75,18 +74,17 @@ describe("kinNotificationRoute", () => {
         pendingActionId: "act-1",
         deepLink: "/kin/env-1/kin-default/actions/act-1",
       },
-      chatLink,
+      "/kin/env-1/kin-default/chats",
     ],
-    // The host's approval push names no chat: Waiting on you shows the card in full.
     [
-      "an approval with no chat",
+      "an old host’s approval push without a chat, to the company’s Chats",
       { kin: 1, orgId: "kin-default", deepLink: "/kin/env-1/kin-default/actions/act-1" },
-      "/kin/waiting",
+      "/kin/env-1/kin-default/chats",
     ],
     [
-      "a phone that can now approve, or no longer can",
+      "an already-delivered approval-settings push, to the company’s Chats",
       { kin: 1, orgId: "kin-default", deepLink: "/kin/env-1/kin-default/approvals" },
-      "/kin/env-1/kin-default/approvals",
+      "/kin/env-1/kin-default/chats",
     ],
     [
       "a device linked to the person",
@@ -158,14 +156,14 @@ describe("kinNotificationRoute", () => {
       chatLink,
     ],
     [
-      "a subject on an approval, to where the approval opens",
+      "a retired approval ignores its subject and opens the company’s Chats",
       {
         kin: 1,
         orgId: "kin-default",
         deepLink: "/kin/env-1/kin-default/approvals",
         subject: { _tag: "record", key: "W-4", kind: "task" },
       },
-      "/kin/env-1/kin-default/approvals",
+      "/kin/env-1/kin-default/chats",
     ],
     // Someone's moves on the reader's tasks come in no chat.
     [
@@ -396,7 +394,7 @@ describe("kinRefusedActionAlert", () => {
       new KinChatError({ reason: "not_allowed", message: "No." }),
       {
         title: "That wasn't done",
-        message: "Kin didn't take that answer. Tell your agent in the chat instead.",
+        message: "Avalon Flow didn't take that answer. Tell your agent in the chat instead.",
       },
     ],
     [
@@ -633,8 +631,9 @@ describe("kinReconcileRemovals", () => {
   it("removes what the host settled, and what it forgot once older than a week", () => {
     const now = Date.parse("2026-11-23T12:00:00Z");
     const day = 24 * 60 * 60 * 1000;
-    const note = (identifier: string, topic: string, daysOld: number) => ({
-      date: now - daysOld * day,
+    // iOS gives a notification's date in seconds, Android in milliseconds.
+    const note = (identifier: string, topic: string, daysOld: number, seconds = false) => ({
+      date: seconds ? (now - daysOld * day) / 1000 : now - daysOld * day,
       request: {
         identifier,
         content: {
@@ -654,6 +653,8 @@ describe("kinReconcileRemovals", () => {
       // The host may simply not be the one that sent it: younger than a week, it stays.
       note("forgotten-young", "a:act-2", 3),
       note("standing", "q:q-1", 9),
+      note("forgotten-old-ios", "a:act-1", 8, true),
+      note("forgotten-young-ios", "a:act-2", 0, true),
     ];
     const here = {
       environmentId: EnvironmentId.make("env-1"),
@@ -669,7 +670,7 @@ describe("kinReconcileRemovals", () => {
         },
         now,
       ),
-    ).toEqual(["settled", "forgotten-old"]);
+    ).toEqual(["settled", "forgotten-old", "forgotten-old-ios"]);
   });
 });
 

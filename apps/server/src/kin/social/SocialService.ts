@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   calendarTimeMillis,
   KIN_SOCIAL_WEEK_CARD,
@@ -18,9 +19,9 @@ import {
   formatKinWhen,
   KIN_TEXT_LOCALE,
 } from "@t3tools/contracts";
+import { typedName } from "../work/nameMatch.ts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
-import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -33,6 +34,8 @@ import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
+import { sha256Hex } from "../shortHash.ts";
+import { PLATFORM_RULES } from "../textLimits.ts";
 import { boundPost, madeUnderApproval, recordPostCard } from "../questions/approval.ts";
 import { POST_ALONE, POST_FIRST } from "../lead/approvedDraft.ts";
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
@@ -61,7 +64,6 @@ import {
   duePosts,
   encodeAccounts,
   encodeMedia,
-  sha256Hex,
   idempotencyKey,
   LATE_MS,
   mediaOf,
@@ -71,7 +73,6 @@ import {
   ownerLevelClients,
   ownerLevelGroup,
   ownerLevelGroups,
-  PLATFORM_RULES,
   postById,
   postsOfCard,
   whenLabel,
@@ -88,6 +89,7 @@ import {
 } from "./SocialProvider.ts";
 import { zernio } from "./Zernio.ts";
 import { DAY_MS } from "../durations.ts";
+import { iso } from "../dayText.ts";
 
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 const notAllowed = (message: string) => new KinChatError({ reason: "not_allowed", message });
@@ -96,8 +98,9 @@ const isKinError = Schema.is(KinChatError);
 const isProviderError = Schema.is(SocialProviderError);
 /** Anything but Kin's own refusal reads as "try again later" to the owner and to Social. */
 const asKinError = (cause: unknown) =>
-  isKinError(cause) ? cause : unavailable("Kin couldn't do that just now. Try again in a minute.");
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+  isKinError(cause)
+    ? cause
+    : unavailable("Avalon Flow couldn't do that just now. Try again in a minute.");
 /** A key waits this long between Kin showing what it reaches and the owner's Confirm. */
 const CHECK_TTL_MS = 10 * 60_000;
 /** Reads are kept this long: a week's numbers don't move by the minute, and X charges per read. */
@@ -420,7 +423,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
       taken = takenBy(yield* ownerLevelGroups(one.orgId).pipe(Effect.orElseSucceed(() => [])));
       if (taken === undefined) {
         if (fresh) yield* secrets.removeSocialKey(groupId).pipe(Effect.ignore);
-        return yield* unavailable("Kin couldn't save the accounts.");
+        return yield* unavailable("Avalon Flow couldn't save the accounts.");
       }
     }
     if (taken !== undefined) {
@@ -467,7 +470,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
     yield* sql`UPDATE kin_social_groups SET problem = ${result.problem},
           accounts_json = ${encodeAccounts(result.accounts)}, checked_at = ${now}
         WHERE org_id = ${group.orgId} AND group_id = ${group.groupId}`.pipe(
-      Effect.mapError(() => unavailable("Kin couldn't save the accounts.")),
+      Effect.mapError(() => unavailable("Avalon Flow couldn't save the accounts.")),
     );
   });
 
@@ -496,11 +499,11 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
       // Drafts and posts on open cards can't be confirmed any more; what's already at the service stays.
       yield* sql`UPDATE kin_social_posts SET state = 'removed', updated_at = ${now}
           WHERE org_id = ${input.orgId} AND group_id = ${input.groupId} AND state IN ('draft', 'proposed')`;
-      yield* sql`UPDATE kin_social_posts SET reason = ${`Its accounts were disconnected in Kin; it is still scheduled at ${provider.label}.`}
+      yield* sql`UPDATE kin_social_posts SET reason = ${`Its accounts were disconnected in Avalon Flow; it is still scheduled at ${provider.label}.`}
           WHERE org_id = ${input.orgId} AND group_id = ${input.groupId} AND state = 'scheduled'`;
     }).pipe(
       sql.withTransaction,
-      Effect.mapError(() => unavailable("Kin couldn't remove the accounts.")),
+      Effect.mapError(() => unavailable("Avalon Flow couldn't remove the accounts.")),
     );
     yield* secrets.removeSocialKey(input.groupId);
     yield* refreshes.touch(input.orgId, "connections");
@@ -558,7 +561,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
   /** The group an agent named: "our own", or a client by name, key or id. */
   const groupNamed = Effect.fn("KinSocial.groupNamed")(function* (orgId: KinOrgId, name: string) {
     const groups = yield* ownerLevelGroups(orgId);
-    const wanted = name.trim().toLowerCase();
+    const wanted = typedName(name);
     if (["own", "our own", "ours", "us", "company", "our"].includes(wanted)) {
       const own = groups.find((group) => group.partyId === null);
       if (own === undefined)
@@ -577,7 +580,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
     const group = groups.find((one) => client !== undefined && one.partyId === client.clientId);
     if (group === undefined)
       return yield* invalid(
-        `No connected social accounts for "${name.slice(0, 60)}". Connected: ${groups.map((one) => one.label).join(", ") || "none"}. For anything else, make a ready-to-post pack with social_pack.`,
+        `No connected social accounts for "${capText(name, 60)}". Connected: ${groups.map((one) => one.label).join(", ") || "none"}. For anything else, make a ready-to-post pack with social_pack.`,
       );
     return group;
   });
@@ -586,7 +589,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
     account: accounts.find((one) => one.accountId === post.accountId)?.name ?? post.platform,
     platform: post.platform,
     at: post.publishedAt,
-    caption: post.caption === null ? null : post.caption.slice(0, 160),
+    caption: post.caption === null ? null : capText(post.caption, 160),
     kind: post.mediaType,
     likes: post.likes,
     comments: post.comments,
@@ -671,14 +674,14 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
         ...(costs.length === 0
           ? {}
           : {
-              cost: `${costs.join("; ")}. Kin keeps a read for 6 hours; fresh: true reads again.`,
+              cost: `${costs.join("; ")}. Avalon Flow keeps a read for 6 hours; fresh: true reads again.`,
             }),
       });
     }
     // Marked before the captions reach the turn, as a looked-up account's are.
     for (const handle of outside)
       yield* markOutside(lead, `social:${handle.slice(0, 60)}`).pipe(
-        Effect.mapError(() => unavailable("Kin couldn't note the outside read.")),
+        Effect.mapError(() => unavailable("Avalon Flow couldn't note the outside read.")),
       );
     const calendar = (yield* calendarPosts(lead.orgId, now - DAY_MS)).map((post) => ({
       postId: post.postId,
@@ -689,7 +692,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
       where: post.whereText ?? post.accountId,
       when: whenLabel(post.atMs, { zone, locale: KIN_TEXT_LOCALE }),
       state: post.state,
-      caption: post.caption.slice(0, 80),
+      caption: capText(post.caption, 80),
     }));
     return {
       groups: out,
@@ -722,7 +725,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
     const username = input.username.trim().replace(/^@/, "");
     // Another account's captions are outside text: the turn is marked before it reads them.
     yield* markOutside(lead, `social:@${username.slice(0, 60)}`).pipe(
-      Effect.mapError(() => unavailable("Kin couldn't note the outside read.")),
+      Effect.mapError(() => unavailable("Avalon Flow couldn't note the outside read.")),
     );
     const key = yield* keyOf(first.group);
     const got = yield* cached(
@@ -741,7 +744,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
       posts: found.posts,
       recent: found.recent.map((post) => ({
         ...post,
-        caption: post.caption?.slice(0, 200) ?? null,
+        caption: post.caption == null ? null : capText(post.caption, 200),
       })),
       note: "Instagram Business and Creator accounts only; other platforms can't be looked up.",
     };
@@ -766,7 +769,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
         ORDER BY a.attachment_id LIMIT 1`;
     if (row === undefined || row.mimeType === null)
       return yield* invalid(
-        "That file isn't one Kin has from a chat. Use the id of a picture or video sent in a chat.",
+        "That file isn't one Avalon Flow has from a chat. Use the id of a picture or video sent in a chat.",
       );
     return {
       attachmentId,
@@ -800,7 +803,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
       if (existing === undefined) return yield* invalid("remove needs the postId.");
       yield* sql`UPDATE kin_social_posts SET state = 'discarded', updated_at = ${now}
           WHERE org_id = ${lead.orgId} AND post_id = ${existing.postId}`.pipe(
-        Effect.mapError(() => unavailable("Kin couldn't change the draft.")),
+        Effect.mapError(() => unavailable("Avalon Flow couldn't change the draft.")),
       );
       if (existing.cardId !== null && existing.state === "proposed")
         yield* Cards.refreshWeekCard(lead.orgId, existing.cardId, (card) => ({
@@ -808,7 +811,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
           replaced: true,
         })).pipe(
           Effect.provide(context),
-          Effect.mapError(() => unavailable("Kin couldn't update the card.")),
+          Effect.mapError(() => unavailable("Avalon Flow couldn't update the card.")),
         );
       return { postId: existing.postId, state: "discarded" };
     }
@@ -820,7 +823,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
     if (groupName === undefined) return yield* invalid('Name the group: "our own" or the client.');
     const group = yield* groupNamed(lead.orgId, groupName);
     const accounts = accountsOf(group);
-    const wanted = (input.account ?? existing?.accountId ?? "").trim().toLowerCase();
+    const wanted = typedName(input.account ?? existing?.accountId ?? "");
     const byId = accounts.find((one) => one.accountId.toLowerCase() === wanted);
     const byHandle = accounts.filter(
       (one) =>
@@ -887,7 +890,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
     }).pipe(
       sql.withTransaction,
       Effect.provide(context),
-      Effect.mapError(() => unavailable("Kin couldn't save the draft.")),
+      Effect.mapError(() => unavailable("Avalon Flow couldn't save the draft.")),
     );
     if (!saved)
       return yield* invalid(
@@ -945,14 +948,14 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
         isKinError(error) ? Effect.void : Effect.logWarning("Kin social card failed", { error }),
       ),
       Effect.mapError((error) =>
-        isKinError(error) ? error : unavailable("Kin couldn't make the card."),
+        isKinError(error) ? error : unavailable("Avalon Flow couldn't make the card."),
       ),
     );
     return {
       cardId: made.cardId,
       group: group.label,
       posts: made.card.posts.length,
-      said: "The card is in your chat with the owner. Nothing is scheduled until he taps Confirm.",
+      said: "The card is in your chat with the owner. Nothing is scheduled until they tap Confirm.",
     };
   });
 
@@ -988,7 +991,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
         isKinError(error) ? Effect.void : Effect.logWarning("Kin social pack failed", { error }),
       ),
       Effect.mapError((error) =>
-        isKinError(error) ? error : unavailable("Kin couldn't make the pack."),
+        isKinError(error) ? error : unavailable("Avalon Flow couldn't make the pack."),
       ),
     );
     return {
@@ -1028,7 +1031,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
     if (path === null) return yield* invalid("The picture isn't on this computer any more.");
     return yield* fs
       .readFile(path)
-      .pipe(Effect.mapError(() => invalid("Kin couldn't read the picture.")));
+      .pipe(Effect.mapError(() => invalid("Avalon Flow couldn't read the picture.")));
   });
 
   /** Hands one confirmed post to the service, at most once whatever restarts in between. */
@@ -1052,8 +1055,8 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
         state: "failed",
         reason:
           post.attemptAt === null
-            ? "Kin was off at its time, so it wasn't sent. Retry posts it now."
-            : `Kin was off at its time and can't tell if ${provider.label} posted it. Retry posts it now, never twice.`,
+            ? "Avalon Flow was off at its time, so it wasn't sent. Retry posts it now."
+            : `Avalon Flow was off at its time and can't tell if ${provider.label} posted it. Retry posts it now, never twice.`,
       });
     // "Nothing was sent" holds only when no earlier attempt may have reached the service.
     const unsure =
@@ -1069,7 +1072,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
     if (account === undefined)
       return yield* setPost(post, {
         state: "failed",
-        reason: `Kin no longer knows this account, ${unsure}`,
+        reason: `Avalon Flow no longer knows this account, ${unsure}`,
       });
     const media = mediaOf(post);
     const uploaded =
@@ -1215,12 +1218,12 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
           if (post.state === "scheduling")
             return yield* setPost(post, {
               state: "failed",
-              reason: "Its accounts were disconnected in Kin, so nothing was sent.",
+              reason: "Its accounts were disconnected in Avalon Flow, so nothing was sent.",
             });
           if (post.state === "undoing")
             return yield* setPost(post, {
               state: "scheduled",
-              reason: `Its accounts were disconnected in Kin; cancel it at ${provider.label}.`,
+              reason: `Its accounts were disconnected in Avalon Flow; cancel it at ${provider.label}.`,
             });
           return yield* setPost(post, { state: "scheduled", polledAt: now });
         }

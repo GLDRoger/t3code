@@ -7,6 +7,7 @@ import {
   KinChatError,
   KinDeferralCard,
   type KinDeferralCardAction,
+  type KinPersonId,
   type KinReminderCardAction,
   type KinScheduledTaskCardAction,
   type KinWidget,
@@ -22,8 +23,8 @@ export const KIN_STALE_CARD_TEXT = "This card changed. Check it again.";
 export const KIN_SENT_CARD_TEXT = "Sent. Your agent will update this card.";
 export const KIN_CHANGE_SENT_TEXT = "Sent. Your agent will ask what to change.";
 export const KIN_SEND_FAILED_TEXT = "Couldn't send that.";
-const KIN_UNDONE_TEXT = "Undone. Kin won't act on this.";
-export const KIN_UNDO_TOO_LATE_TEXT = "Too late to undo: Kin already acted on this.";
+const KIN_UNDONE_TEXT = "Undone. Avalon Flow won't act on this.";
+export const KIN_UNDO_TOO_LATE_TEXT = "Too late to undo: Avalon Flow already acted on this.";
 /** Start now hands the work to an agent whose turn may still wait (on the day's budget, say). */
 const kinAskedToStart = (agent: string | null | undefined) =>
   `Asked ${agent ?? "your agent"} to start it.`;
@@ -62,6 +63,8 @@ export interface KinDeferralCardView {
   /** The small line above the title. */
   readonly eyebrow: string;
   readonly title: string;
+  /** A settled deferral's one muted line, "Cancelled · <title>", drawn instead of its title. */
+  readonly summary?: string;
   readonly lines: ReadonlyArray<string>;
   /** What the countdown runs to; null when nothing is pending. */
   readonly countdown: { readonly to: number; readonly kind: KinCountdownKind } | null;
@@ -256,9 +259,15 @@ const clamp = (text: string, max: number) => {
 const decodeDeferral = Schema.decodeUnknownOption(KinDeferralCard);
 const isKinChatError = Schema.is(KinChatError);
 
-/** Who asked for a shared chat's own reminder or routine, under its title; null on any other. */
-export function kinAskedByLine(askedBy: KinCardAsker | undefined): string | null {
-  if (askedBy === undefined) return null;
+/**
+ * Who asked for a shared chat's own reminder or routine, under its title; null on any other, and
+ * to the asker. An unknown viewer is shown the line.
+ */
+export function kinAskedByLine(
+  askedBy: KinCardAsker | undefined,
+  viewer: KinPersonId | null = null,
+): string | null {
+  if (askedBy === undefined || askedBy.personId === viewer) return null;
   return askedBy.left === true
     ? "Asked by someone who has left."
     : `Asked by ${clamp(askedBy.name, 80) || "someone"}.`;
@@ -311,27 +320,36 @@ function cardBody(
     }
     case "asked":
       // The host's text names what changed: why it won't start on its own, or that it's late.
+      // Its note is that text without the company-clock time, which this line writes locally.
       return {
         phase: "asked",
         lines:
-          text === ""
+          card.note !== undefined
             ? [
-                `Due at ${formatKinDeferralTime(dueMs, timeZone)}. Start it, move it to Monday, or cancel it?`,
+                `${card.lateSince === undefined ? "Due at" : "This was due at"} ${formatKinDeferralTime(
+                  Date.parse(card.lateSince ?? card.dueAt),
+                  timeZone,
+                )}. ${clamp(card.note, 280)}`,
               ]
-            : [text],
+            : text === ""
+              ? [
+                  `Due at ${formatKinDeferralTime(dueMs, timeZone)}. Start it, move it to Monday, or cancel it?`,
+                ]
+              : [text],
         countdown: null,
         actions,
       };
     case "started":
-      // The work was handed over; its turn may still wait, so the line says who was asked.
-      return {
-        phase: "started",
-        lines: [text === "" ? kinAskedToStart(card.agent) : text],
-        countdown: null,
-        actions: [],
-      };
+      return { phase: "started", lines: [], countdown: null, actions: [] };
   }
 }
+
+const CLOSED_WORD: Record<NonNullable<KinDeferralCard["closed"]>, string> = {
+  cancelled: "Cancelled",
+  undone: "Undone",
+  started: "Started",
+  done: "Done",
+};
 
 export function kinDeferralCardView(
   widget: KinWidget,
@@ -339,6 +357,7 @@ export function kinDeferralCardView(
   timeZone?: string,
   /** False for a teammate: they are offered Undo only. Unknown offers what the host says. */
   ownerLevel?: boolean,
+  viewer: KinPersonId | null = null,
 ): KinDeferralCardView | null {
   const decoded = decodeDeferral(widget.state);
   if (Option.isNone(decoded)) return null;
@@ -347,8 +366,20 @@ export function kinDeferralCardView(
   const shown: CardBody =
     widget.closedAt === null
       ? cardBody(card, timeZone, ownerLevel)
-      : { phase: "closed", lines: ["Closed."], countdown: null, actions: [] };
-  const asked = kinAskedByLine(card.askedBy);
+      : { phase: "closed", lines: [], countdown: null, actions: [] };
+  // A started card that closed later without a reason was still started, as an older host's is.
+  const closed = card.closed ?? (card.phase === "started" ? "started" : undefined);
+  // Start now's turn may still wait, so a started card says who was asked, not that it ran.
+  const how =
+    closed === "started"
+      ? clamp(card.text, 280) || kinAskedToStart(card.agent)
+      : closed === undefined
+        ? "Closed"
+        : CLOSED_WORD[closed];
+  const settled = shown.phase === "closed" || shown.phase === "started";
+  const summary =
+    closed === "started" ? `${CLOSED_WORD.started} · ${title} · ${how}` : `${how} · ${title}`;
+  const asked = kinAskedByLine(card.askedBy, viewer);
   const body = asked === null ? shown : { ...shown, lines: [...shown.lines, asked] };
   // "Deferral" is Kin's word, not the owner's: they asked for a reminder or for work to wait.
   const kind = card.onDue === "remind" ? "Reminder" : "Scheduled";
@@ -361,20 +392,24 @@ export function kinDeferralCardView(
     title,
     agent: card.agent ?? null,
     ...body,
-    accessibilityLabel: kinSentences([`${kind}: ${title}`, ...body.lines]),
+    ...(settled ? { summary } : {}),
+    accessibilityLabel: kinSentences([
+      `${kind}: ${title}`,
+      ...(!settled ? [] : closed === "started" ? [CLOSED_WORD.started, how] : [how]),
+      ...body.lines,
+    ]),
   };
 }
 
 /**
- * Kin's own note that it set something for later. False while the card is open and asks for a
- * decision or the host lists a tap on it (the confirm card's Undo), which still need their buttons.
+ * An older host's note that it set something for later: no phase and no tap listed. A card that
+ * asked or offered a tap stays after the tap, started or closed, so the chat shows what happened.
  */
 export function kinDeferralIsBookkeeping(widget: KinWidget): boolean {
   const decoded = decodeDeferral(widget.state);
   if (Option.isNone(decoded)) return false;
   const { phase, actions } = decoded.value;
-  const tappable = phase === "heads_up" || phase === "asked" || (actions?.length ?? 0) > 0;
-  return !(widget.closedAt === null && tappable);
+  return phase === undefined && (actions?.length ?? 0) === 0;
 }
 
 type KinCardTarget = Pick<KinDeferralCardView, "widgetId" | "revision" | "itemId">;
@@ -416,7 +451,7 @@ export function kinActionFailureNotice(
         return { kind: "error", text: KIN_ASKER_ONLY_REFUSAL };
       return {
         kind: "error",
-        text: "Kin didn't take that answer. Tell your agent in the chat instead.",
+        text: "Avalon Flow didn't take that answer. Tell your agent in the chat instead.",
       };
     case "invalid_state":
       return {

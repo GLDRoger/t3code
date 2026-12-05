@@ -19,9 +19,12 @@ import { AppSidebarLayout } from "../components/AppSidebarLayout";
 import { CommandPalette } from "../components/CommandPalette";
 import { CustomSnoozeDialogHost } from "../components/CustomSnoozeDialog";
 import { GuestShareDialogHost } from "../components/chat/GuestShareControls";
+import { ThreadWorkspaceDialogHost } from "../components/chat/ThreadWorkspaceDialog";
+import { ThreadHandoffDialogHost } from "../components/chat/ThreadHandoffDialog";
 import { UseInAnotherAppDialogHost } from "../components/mcp/UseInAnotherAppDialog";
 import { AddProjectToMachineDialogHost } from "../components/AddProjectToMachineDialog";
 import { ConfirmDialogHost } from "../components/ConfirmDialogHost";
+import { WorktreeLayoutApprovalDialogHost } from "../components/WorktreeLayoutApprovalDialogHost";
 import { DevReplayHost } from "../components/DevReplayHost";
 import { FirstRunGate } from "../components/onboarding/FirstRunGate";
 import { ConnectOnboardingDialog } from "../components/cloud/ConnectOnboardingDialog";
@@ -39,6 +42,7 @@ import { ThemeEditorHost } from "../components/settings/ThemeEditorHost";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { Button } from "../components/ui/button";
 import { StandalonePage, StandalonePageHeader } from "../components/ui/standalone-page";
+import { SharedTooltipProvider } from "../components/ui/shared-tooltip";
 import { AnchoredToastProvider, ToastProvider } from "../components/ui/toast";
 import { isElectron } from "../env";
 import { useClientSettings } from "../hooks/useSettings";
@@ -51,10 +55,8 @@ import { useUiStateStore } from "../uiStateStore";
 import { configureClientTracing } from "../observability/clientTracing";
 import { resolveInitialServerAuthGateState } from "../environments/primary";
 import { GUEST_PAGE_PATH } from "../guestPage";
-import { KIN_INVITE_LINK_PATH } from "@t3tools/shared/remote";
-import { KinChatOnlyRoot, redirectChatOnlyToKin } from "../kin/KinChatOnlyRoot";
-import { rememberKinTeammate } from "../kin/kinTeammateMark";
-import { redirectCodingToKin } from "../kin/kinNoCode";
+import { KinChatOnlyRoot, isKinTeammateGate, routeKinSession } from "../kin/KinChatOnlyRoot";
+import { kinRootLanding } from "../kin/kinNoCode";
 import { hasHostedPairingRequest, isHostedStaticApp } from "../hostedPairing";
 import { useHostedPromptLinkLanding } from "../components/promptLinks/HostedPromptLinkLanding";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
@@ -64,23 +66,22 @@ import { readProject } from "../state/entities";
 
 import { getDesktopSnapShotBridge } from "../lib/desktopSnapShot";
 import { isChunkLoadError } from "../lib/chunkReloadGuard";
-import { KinUpdatedPage } from "../kin/KinUpdatedLine";
-import { KIN_WEB_ONLY } from "../kin/kinWebOnly";
+import { KinUpdatedPage, kinShowsUpdatedPage } from "../kin/KinUpdatedLine";
 import { shouldResumeSnapShotSetupOnStartup } from "../lib/snapShotSetupResume";
 
 export const Route = createRootRoute({
   beforeLoad: async ({ location }) => {
     // Guest links open on the owner's tunnel host in a browser with no T3 session, and must
     // not trigger pairing or an environment connection.
-    // An invite link is the same: its page signs the teammate in itself.
-    if (location.pathname === GUEST_PAGE_PATH || location.pathname === KIN_INVITE_LINK_PATH) {
+    if (location.pathname === GUEST_PAGE_PATH) {
       return {
         authGateState: {
           status: "guest",
         } as const,
       };
     }
-    redirectCodingToKin(location.pathname);
+    const kinLanding = kinRootLanding(location.pathname);
+    if (kinLanding) return kinLanding;
 
     if (location.pathname === "/pair" && hasHostedPairingRequest(new URL(window.location.href))) {
       return {
@@ -99,11 +100,10 @@ export const Route = createRootRoute({
     }
 
     const authGateState = await resolveInitialServerAuthGateState();
-    redirectChatOnlyToKin(authGateState, location.pathname);
+    routeKinSession(authGateState, location.pathname);
     if (authGateState.status === "authenticated") {
       // Idempotent, so every navigation can ask for it.
       void configureClientTracing();
-      rememberKinTeammate(authGateState.chatOnly === true);
     }
     if (
       authGateState.status === "authenticated" &&
@@ -152,7 +152,11 @@ function RootRouteView() {
   return (
     <ToastProvider>
       <AnchoredToastProvider>
-        <RootRouteBranch />
+        {/* One tooltip for every trigger in the app: mounting a tooltip per trigger made opening a
+            thread, panel or message pay for tooltips nobody hovers. */}
+        <SharedTooltipProvider>
+          <RootRouteBranch />
+        </SharedTooltipProvider>
       </AnchoredToastProvider>
     </ToastProvider>
   );
@@ -171,7 +175,7 @@ function RootRouteBranch() {
     authGateState.status === "hosted-static",
   );
 
-  if (pathname === GUEST_PAGE_PATH || pathname === KIN_INVITE_LINK_PATH) return <Outlet />;
+  if (pathname === GUEST_PAGE_PATH) return <Outlet />;
 
   if (
     pathname === "/pair" ||
@@ -191,8 +195,7 @@ function RootRouteBranch() {
   if (authGateState.status !== "authenticated" && authGateState.status !== "hosted-static") {
     return <Outlet />;
   }
-  if (authGateState.status === "authenticated" && authGateState.chatOnly)
-    return <KinChatOnlyRoot />;
+  if (isKinTeammateGate(authGateState)) return <KinChatOnlyRoot />;
 
   // Settings can reopen /welcome mid-session, so it mounts everything the app does except the
   // first-run gate and the event router, whose first navigation would leave the page.
@@ -211,8 +214,11 @@ function RootRouteBranch() {
       <SnapShotCoordinator />
       <ReopenClosedViewShortcut />
       <ConfirmDialogHost />
+      <WorktreeLayoutApprovalDialogHost />
       <CustomSnoozeDialogHost />
       <GuestShareDialogHost />
+      <ThreadHandoffDialogHost />
+      <ThreadWorkspaceDialogHost />
       <ProjectCloneToastCoordinator />
       <ConnectDeviceApprovalCoordinator />
       <AddProjectToMachineDialogHost />
@@ -258,15 +264,15 @@ function RootRouteBranch() {
 function RootRouteErrorView({ error }: ErrorComponentProps) {
   const router = useRouter();
   const gt = useGT();
-  const message = errorMessage(error) ?? gt("An unexpected router error occurred.");
+  const message = errorMessage(error) ?? gt`An unexpected router error occurred.`;
   // Router pathname rather than window.location: desktop uses hash history, where the window path is always "/".
   const pathname = useLocation({ select: (location) => location.pathname });
   const report = errorReport(error, pathname);
 
-  if (KIN_WEB_ONLY && isChunkLoadError(error)) return <KinUpdatedPage />;
+  if (kinShowsUpdatedPage(error)) return <KinUpdatedPage />;
   return (
     <StandalonePage>
-      <StandalonePageHeader title={gt("Something went wrong.")} description={message} />
+      <StandalonePageHeader title={gt`Something went wrong.`} description={message} />
 
       <div className="mt-5 flex flex-wrap gap-2">
         <Button
@@ -308,7 +314,7 @@ function CopyErrorButton({ report }: { report: string }) {
   return (
     <Button size="sm" variant="outline" onClick={() => copyToClipboard(report)}>
       {isCopied ? <CheckIcon className="text-success" /> : <CopyIcon />}
-      {isCopied ? gt("Copied") : gt("Copy error")}
+      {isCopied ? gt`Copied` : gt`Copy error`}
     </Button>
   );
 }

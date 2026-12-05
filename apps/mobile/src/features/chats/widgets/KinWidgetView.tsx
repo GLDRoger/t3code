@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { kinAskWidgetView, kinHasAskBlocks } from "@t3tools/client-runtime/kin/kinAskBlocks";
 import type { KinChartView } from "@t3tools/client-runtime/kin/kinChart";
 import { kinAccessAtom } from "@t3tools/client-runtime/kin/kinAccess";
 import {
@@ -13,31 +14,27 @@ import { View } from "react-native";
 import { AppText as Text } from "../../../components/ui/AppText";
 import { environmentCatalog } from "../../../connection/catalog";
 import { connectionAtomRuntime } from "../../../connection/runtime";
-import { serverEnvironment } from "../../../state/server";
-import { kinListedModelName } from "@t3tools/client-runtime/kin/kinLeadPresentation";
 import {
   KIN_MISSING_CARD_TEXT,
   kinCardView,
 } from "@t3tools/client-runtime/kin/kinCardPresentation";
+import { useKinModelName } from "../state/useKinModelName";
 import { KinApprovalCard } from "./KinApprovalCard";
 import { KinBillBatchCard } from "./KinBillBatchCard";
 import { KinChart } from "./KinChart";
 import { KinChoiceCard } from "./KinChoiceCard";
+import { KinCountryCard } from "./KinCountryCard";
 import { KinDeferralCard } from "./KinDeferralCard";
 import { KinDigestCard } from "./KinDigestCard";
 import { KinDocCard } from "./KinDocCard";
 import { KinHostTroubleCard } from "./KinHostTroubleCard";
+import { KinMailRuleCard } from "./KinMailRuleCard";
 import { KinMemoryChangesCard } from "./KinMemoryChangesCard";
+import { KinMoneyInCheckCard } from "./KinMoneyInCheckCard";
 import { KinSocialPackCard, KinSocialWeekCard } from "./KinSocialCards";
 import { KinStatementPasswordCard, KinStatementReviewCard } from "./KinStatementCards";
 import { KinTaskCard } from "./KinTaskCard";
 import { KinVisual } from "./KinVisual";
-
-/** A model id as Settings names it on this environment, or null where it has no name. */
-export function useKinModelName(environmentId: EnvironmentId) {
-  const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
-  return (model: string) => kinListedModelName(model, providers);
-}
 
 /** A chart in a card's frame, in a chat or a doc alike. */
 export function KinChartCard(props: { readonly view: KinChartView }) {
@@ -63,18 +60,22 @@ export const KinWidgetView = memo(function KinWidgetView(props: {
   readonly agentNames?: ReadonlyMap<string, string>;
   /** The message's own long press, for a card that takes presses across its whole face. */
   readonly onLongPress?: () => void;
+  /** After a tap on an ask read by id, which no chat stream refreshes. */
+  readonly onTapped?: () => void;
 }) {
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
   const access = useAtomValue(kinAccessAtom(connectionAtomRuntime, props.environmentId));
   const modelName = useKinModelName(props.environmentId);
+  const ownerLevel = access === null ? undefined : kinOwnerLevel(access);
   // Before the catalog loads, assume the environment is known; the thread screen handles the rest.
   const view = kinCardView(
     props.widget,
     props.environmentId,
     (environmentId) => !catalog.isReady || catalog.entries.has(environmentId),
     props.heldFor ?? null,
-    access === null ? undefined : kinOwnerLevel(access),
+    ownerLevel,
     modelName,
+    props.viewerPersonId,
   );
   switch (view.kind) {
     case "task":
@@ -85,10 +86,19 @@ export const KinWidgetView = memo(function KinWidgetView(props: {
       return (
         <KinChoiceCard
           choice={view.choice}
+          ask={
+            kinHasAskBlocks(props.widget)
+              ? kinAskWidgetView(props.widget, { personId: props.viewerPersonId, access })
+              : null
+          }
           environmentId={props.environmentId}
           viewerPersonId={props.viewerPersonId}
+          ownerLevel={access === null ? undefined : kinOwnerLevel(access)}
+          {...(props.onTapped === undefined ? {} : { onTapped: props.onTapped })}
         />
       );
+    case "country":
+      return <KinCountryCard country={view.country} environmentId={props.environmentId} />;
     case "chart":
       return <KinChartCard view={view.chart} />;
     case "visual":
@@ -100,13 +110,7 @@ export const KinWidgetView = memo(function KinWidgetView(props: {
     case "memory_changes":
       return <KinMemoryChangesCard changes={view.changes} environmentId={props.environmentId} />;
     case "approval":
-      return (
-        <KinApprovalCard
-          environmentId={props.environmentId}
-          actionId={view.approval.actionId}
-          revision={view.approval.revision}
-        />
-      );
+      return <KinApprovalCard />;
     case "doc":
       return props.widget === undefined ? null : (
         <KinDocCard
@@ -129,16 +133,28 @@ export const KinWidgetView = memo(function KinWidgetView(props: {
       return (
         <KinBillBatchCard
           bills={view.bills}
-          environmentId={String(props.environmentId)}
+          environmentId={props.environmentId}
           ownerLevel={access === null || kinOwnerLevel(access)}
         />
       );
+    case "money_in_check":
+      return <KinMoneyInCheckCard check={view.check} />;
     case "social_week":
       return <KinSocialWeekCard week={view.week} environmentId={props.environmentId} />;
     case "social_pack":
       return <KinSocialPackCard pack={view.pack} environmentId={props.environmentId} />;
     case "host_trouble":
       return <KinHostTroubleCard widget={view.widget} environmentId={props.environmentId} />;
+    case "mail_rule":
+      return (
+        <KinMailRuleCard
+          widget={view.widget}
+          environmentId={props.environmentId}
+          viewerPersonId={props.viewerPersonId}
+          ownerLevel={ownerLevel}
+          readOnly={props.readOnly === true}
+        />
+      );
     case "missing":
       return (
         <View className="rounded-[20px] border border-border bg-card-alt px-4 py-3">

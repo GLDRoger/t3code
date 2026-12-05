@@ -22,19 +22,29 @@ import {
   type KinPersonId,
   calendarTimeMillis,
   KinChatError,
+  KinGstin,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { isSqlError, type SqlError } from "effect/sql/SqlError";
 
+import { ServerConfig } from "../../config.ts";
+import { KinWorkspace } from "../gendocs/workspace.ts";
 import type { PersonIdentity } from "../chat/KinIdentity.ts";
+import { priceDraft, pricedByDocuments } from "../gendocs/amounts.ts";
+import { readProfile } from "./companyProfile.ts";
 import * as Crm from "./crm.ts";
 import { sectionOnFor as sectionOn } from "../shell/KinShell.ts";
 import { DEALS_OFF } from "../shell/sections.ts";
 import { createdOut, createIn as createDealIn, dealSeesField } from "./deals.ts";
 import { KinRecords, requestHashOf, type Patch, type Writer } from "./KinRecords.ts";
-import { fieldList, parseFields, type FieldValue, type ListName } from "./lists.ts";
+import { CodingAgentCall } from "./keyCall.ts";
+import * as Looks from "./looks.ts";
+import { accountsForTax, fieldList, parseFields, type FieldValue, type ListName } from "./lists.ts";
 import {
   asViewer,
   dueMillis,
@@ -68,12 +78,12 @@ import {
   placesOf,
   teamClients,
   teamRecordIn,
-  teamSeesField,
   teamSeq,
   teamVisible,
   viewerOfPeople,
   type KinViewer,
 } from "./teamView.ts";
+import { lookaheadPage } from "./page.ts";
 import * as Touches from "./touches.ts";
 
 /**
@@ -106,6 +116,14 @@ const noClients = new KinChatError({
   reason: "not_allowed",
   message: "Only the owner or a co-owner can open Clients for you.",
 });
+const requireClients = Effect.fn("KinWork.crm.requireClients")(function* (
+  orgId: KinOrgId,
+  personId: KinPersonId,
+) {
+  const places = yield* read(placesOf(orgId, personId));
+  if (!places.reaches.clients) return yield* noClients;
+});
+
 /** The caller; for anyone besides the owner, only with a Clients place or a project they lead. */
 export const reader = Effect.fn("KinWork.crm.reader")(function* (
   people: ReadonlyArray<PersonIdentity>,
@@ -113,8 +131,7 @@ export const reader = Effect.fn("KinWork.crm.reader")(function* (
 ) {
   const viewer = yield* viewerOf(people, orgId);
   if (!viewer.teammate) return KIN_OWNER_LEVEL;
-  const places = yield* read(placesOf(orgId, viewer.person.personId));
-  if (!places.reaches.clients) return yield* noClients;
+  yield* requireClients(orgId, viewer.person.personId);
   return viewerOfPeople([viewer.person.personId]);
 });
 /** Whether this member's Clients switch is on: a project they lead alone reaches names. */
@@ -240,12 +257,15 @@ export const party = Effect.fn("KinWork.party")(function* (
   yield* unseen(viewer, row, input);
   const { now, seq } = yield* asOf(input.orgId, viewer);
   const readers = people.filter((one) => one.orgId === input.orgId).map((one) => one.personId);
-  const page = yield* read(Crm.partyPage(row, now, seq, viewer, readers));
-  if (viewer._tag === "ownerLevel")
+  if (viewer._tag === "ownerLevel") {
+    const page = yield* read(Crm.partyPage(row, now, seq, viewer, readers));
     return { ...page, can: { edit: true, log: true, owner: true } } satisfies KinPartyPage;
+  }
   const [team] = viewer.people;
   if (team === undefined) return yield* noClients;
-  if (yield* switchedOn(input.orgId, viewer)) return yield* read(memberPage(page, team, row));
+  const member = yield* switchedOn(input.orgId, viewer);
+  const page = yield* read(Crm.partyPage(row, now, seq, viewer, readers, member ? null : team));
+  if (member) return yield* read(memberPage(page, team, row));
   // Built from what it may carry, so nothing added to the page later reaches a name-only reader.
   const shown = yield* read(
     teamVisible(input.orgId, team, [
@@ -272,7 +292,9 @@ export const party = Effect.fn("KinWork.party")(function* (
     contacts: page.contacts
       .filter((one) => shown.has(one.recordId))
       .map((one) => ({ ...one, email: null, phone: null, emails: [], phones: [] })),
+    ...(page.contactsTotal === undefined ? {} : { contactsTotal: page.contactsTotal }),
     projects: page.projects.filter((one) => shown.has(one.recordId)),
+    ...(page.projectsTotal === undefined ? {} : { projectsTotal: page.projectsTotal }),
     weOwe: none,
     theyOwe: none,
     ...(page.touches === undefined ? {} : { touches: [] }),
@@ -286,6 +308,17 @@ export const party = Effect.fn("KinWork.party")(function* (
  * The client page for a member with the Clients switch on: everything but its terms and tax
  * details, its work and Kin's own contact lines only as far as they see them.
  */
+/** The contacts a teammate sees, and the log's count less any of those they don't. */
+const touchesShown = (page: KinPartyPage, shown: ReadonlySet<string>) => {
+  const all = page.touches ?? [];
+  const touches = all.filter((one) => one.record === null || shown.has(one.record.recordId));
+  const total = (page.touchesTotal ?? 0) - (all.length - touches.length);
+  return {
+    touches,
+    ...(page.touchesTotal === undefined || total <= touches.length ? {} : { touchesTotal: total }),
+  };
+};
+
 const memberPage = Effect.fn("KinWork.crm.memberPage")(function* (
   page: KinPartyPage,
   personId: KinPersonId,
@@ -311,13 +344,7 @@ const memberPage = Effect.fn("KinWork.crm.memberPage")(function* (
     projects: page.projects.filter((one) => shown.has(one.recordId)),
     weOwe: owed(page.weOwe),
     theyOwe: owed(page.theyOwe),
-    ...(page.touches === undefined
-      ? {}
-      : {
-          touches: page.touches.filter(
-            (one) => one.record === null || shown.has(one.record.recordId),
-          ),
-        }),
+    ...(page.touches === undefined ? {} : touchesShown(page, shown)),
     can: {
       edit: looksAfter(row, personId),
       log: true,
@@ -325,6 +352,20 @@ const memberPage = Effect.fn("KinWork.crm.memberPage")(function* (
       contacts: yield* keepsContacts(row, personId),
     },
   } satisfies KinPartyPage;
+});
+
+export const projectOpens = Effect.fn("KinWork.crm.projectOpens")(function* (
+  person: Viewer,
+  viewer: KinViewer,
+  row: RecordRow,
+  input: { readonly key: string } | { readonly recordId: string },
+) {
+  // Anyone in it opens it, Clients place or not, and in it sees only what `personSees` shows them.
+  const orgId = person.person.orgId;
+  if (person.teammate && !(yield* read(inProject(orgId, person.person.personId, row.recordId)))) {
+    yield* requireClients(orgId, person.person.personId);
+    yield* unseen(viewer, row, input);
+  }
 });
 
 export const project = Effect.fn("KinWork.project")(function* (
@@ -338,16 +379,16 @@ export const project = Effect.fn("KinWork.project")(function* (
     options,
   );
   const row = yield* opened(input, "projects");
-  // Anyone in it opens it, Clients place or not, and in it sees only what `personSees` shows them.
-  if (
-    person.teammate &&
-    !(yield* read(inProject(input.orgId, person.person.personId, row.recordId)))
-  ) {
-    yield* reader(people, input.orgId);
-    yield* unseen(viewer, row, input);
-  }
+  yield* projectOpens(person, viewer, row, input);
   const { now, seq } = yield* asOf(input.orgId, viewer);
-  const page = yield* read(Crm.projectPage(row, now, seq, viewer));
+  const personId = person.person.personId;
+  const mark =
+    options.keyed === true || (yield* CodingAgentCall) !== undefined
+      ? undefined
+      : yield* read(Looks.lookedAt(input.orgId, personId, row.recordId));
+  const page = yield* read(
+    Crm.projectPage(row, now, seq, viewer, mark == null ? undefined : { personId, mark }),
+  );
   // Its people are the owner's, a co-owner's and its lead's to change (`teamGuard`).
   const leads =
     row.ownerKind === "person" && row.ownerId === person.person.personId && row.sensitive === 0;
@@ -359,6 +400,7 @@ export const project = Effect.fn("KinWork.project")(function* (
       : undefined;
   return {
     ...page,
+    ...(mark === undefined ? {} : { lookedAt: mark === null ? null : iso(mark) }),
     ...(note === undefined ? {} : { note: keyNamedFor(person, note) }),
     ...(results === undefined ? {} : { results }),
     can: { people: !person.teammate || leads, note: !person.teammate },
@@ -400,26 +442,11 @@ export const history = Effect.fn("KinWork.history")(function* (
       KIN_OWNER_LEVEL,
     ),
   );
-  const page = items.slice(0, limit);
-  const last = page.at(-1);
   return {
-    items: page,
-    nextCursor: items.length > limit && last !== undefined ? `s:${last.seq}` : null,
+    ...lookaheadPage(items, limit, (last) => (last === undefined ? null : `s:${last.seq}`)),
     seq: (yield* asOf(input.orgId, KIN_OWNER_LEVEL)).seq,
   };
 });
-
-/** What a member reads of a client's history besides what a task says (`teamSeesField`). */
-const CLIENT_LINES = new Set([
-  "address",
-  "source",
-  "tags",
-  "role",
-  "email",
-  "phone",
-  "emails",
-  "phones",
-]);
 
 /**
  * A client's history for a member with the Clients switch on: what they see of it, without terms,
@@ -448,26 +475,22 @@ const memberHistory = Effect.fn("KinWork.crm.memberHistory")(function* (
         row,
         { ...(before === null ? {} : { beforeSeq: before }), limit: limit + 1 },
         viewer,
-        crmSeenBy,
+        (sql, scope) => crmSeenBy(sql, scope, { includeSharedLists: true }),
       ),
     );
     for (const item of items) {
       if (item.kind === "linked") continue;
-      const fields = item.fields.filter((field) =>
+      const fields =
         item.record.listName === "deals"
-          ? dealSeesField(field.field)
-          : teamSeesField(field.field) || CLIENT_LINES.has(field.field),
-      );
+          ? item.fields.filter((field) => dealSeesField(field.field))
+          : item.fields;
       if (item.kind !== "updated" || fields.length > 0) kept.push({ ...item, fields });
     }
     more = items.length > limit;
     before = items.at(-1)?.seq ?? before;
   }
-  const page = kept.slice(0, limit);
-  const last = page.at(-1);
   return {
-    items: page,
-    nextCursor: kept.length > limit && last !== undefined ? `s:${last.seq}` : null,
+    ...lookaheadPage(kept, limit, (last) => (last === undefined ? null : `s:${last.seq}`)),
     seq: (yield* asOf(input.orgId, viewer)).seq,
   };
 });
@@ -482,13 +505,87 @@ const defined = <T extends Record<string, unknown>>(value: T) =>
   };
 const fieldsOf = (value: Readonly<Record<string, FieldValue | null | undefined>>) =>
   defined(value) as Readonly<Record<string, FieldValue | null>>;
+type PartyTaxInput = Pick<KinPartyUpdateInput, "orgId" | "gstin" | "taxNumber" | "accountsForTax">;
+const partyTaxNumber = (input: PartyTaxInput) =>
+  input.taxNumber === undefined ? input.gstin : input.taxNumber;
+
 /** The client fields an invoice reads, under the keys the documents read them by. */
 const partyFields = (input: KinPartyCreateInput | KinPartyUpdateInput) => ({
   terms: input.terms,
   address: input.address,
-  gstin: input.gstin,
+  gstin: partyTaxNumber(input),
+  accountsForTax: input.accountsForTax === undefined ? undefined : String(input.accountsForTax),
   placeOfSupply: input.placeOfSupply,
 });
+const isGstin = Schema.is(KinGstin);
+const invalidTax = (message: string) => new KinChatError({ reason: "invalid_state", message });
+
+export const checkPartyTax = Effect.fn("KinWork.crm.checkPartyTax")(function* (
+  input: PartyTaxInput,
+  before = parseFields("{}"),
+) {
+  if (input.gstin !== undefined && input.taxNumber !== undefined)
+    return yield* invalidTax("Give gstin or taxNumber, not both. Nothing changed.");
+  if (
+    typeof input.taxNumber === "string" &&
+    !isGstin(input.taxNumber) &&
+    (yield* readProfile(input.orgId)).country === "IN"
+  )
+    return yield* invalidTax(
+      "taxNumber is not a GSTIN: give the 15 characters alone, like 29ABCDE1234F1Z5. Nothing changed.",
+    );
+  const number = partyTaxNumber(input);
+  if (
+    (input.accountsForTax ?? accountsForTax(before)) &&
+    !(number === undefined ? before.gstin : number)
+  )
+    return yield* invalidTax(
+      number === null && accountsForTax(before)
+        ? "Invoices to this client leave the tax to the client and print this number. Turn off Accounts for the tax themselves first. Nothing changed."
+        : "Add the client's tax number first: invoices that leave the tax to the client print it. Nothing changed.",
+    );
+});
+
+const draftRepricingFor = Effect.fn("KinWork.crm.draftRepricingFor")(function* (
+  orgId: KinOrgId,
+  partyId: string,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const records = yield* KinRecords;
+  const rows = yield* sql<{ key: string }>`
+    SELECT r.key FROM kin_records r
+    WHERE r.org_id = ${orgId} AND r.party_id = ${partyId}
+      AND r.register_id IN ('invoices', 'quotes') AND r.state <> 'dropped'
+      AND EXISTS (SELECT 1 FROM kin_doc_jobs j WHERE j.org_id = r.org_id
+        AND j.entry_record_id = r.record_id AND j.given_json IS NOT NULL
+        AND j.recipe IS NOT NULL AND j.outcome_json IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM kin_issued_numbers n
+        WHERE n.org_id = r.org_id AND n.record_id = r.record_id)
+    ORDER BY r.key`;
+  if (rows.length === 0) return undefined;
+  const workspace = yield* Effect.serviceOption(KinWorkspace);
+  const files = yield* Effect.serviceOption(FileSystem.FileSystem);
+  const config = yield* Effect.serviceOption(ServerConfig);
+  if (Option.isNone(workspace) || Option.isNone(files) || Option.isNone(config))
+    return yield* unavailable;
+  const withDocuments = <A, E, R>(run: Effect.Effect<A, E, R>) =>
+    run.pipe(
+      Effect.provideService(KinWorkspace, workspace.value),
+      Effect.provideService(FileSystem.FileSystem, files.value),
+      Effect.provideService(ServerConfig, config.value),
+    );
+  const priced: string[] = [];
+  for (const { key } of rows) {
+    const row = yield* records.get(orgId, key);
+    if (row !== undefined && (yield* withDocuments(pricedByDocuments(orgId, row))))
+      priced.push(key);
+  }
+  return (writer: Writer) =>
+    Effect.forEach(priced, (key) => withDocuments(priceDraft(orgId, writer, key, true)), {
+      discard: true,
+    });
+});
+
 const detailsOf = (input: KinContactCreateInput | KinContactUpdateInput) => ({
   role: input.role,
   email: input.email,
@@ -719,33 +816,36 @@ export const createParty = Effect.fn("KinWork.createParty")(function* (
     viewer.teammate,
   );
   const made = !viewer.teammate
-    ? create
+    ? Effect.andThen(checkPartyTax(input), create)
     : Effect.gen(function* () {
         yield* memberAdds(input.orgId, person.personId, {
           prospect: input.prospect === true && input.kind !== "vendor",
           owner: input.owner,
-          ownersFields: defines(input, ["terms", "address", "gstin", "placeOfSupply", "sensitive"]),
+          ownersFields: defines(input, [
+            "terms",
+            "address",
+            "gstin",
+            "taxNumber",
+            "accountsForTax",
+            "placeOfSupply",
+            "sensitive",
+          ]),
         });
         return yield* stillSeen(person, yield* create, input.name);
       });
   const { contact } = input;
-  const row =
-    contact === undefined
-      ? yield* asViewer(viewer, made)
-      : yield* (yield* SqlClient.SqlClient)
-          .withTransaction(
-            Effect.gen(function* () {
-              const party = yield* made;
-              yield* contactIn(viewer, {
-                orgId: input.orgId,
-                party: party.key,
-                ...contact,
-                clientRequestId: input.clientRequestId,
-              });
-              return party;
-            }),
-          )
-          .pipe(workFailure);
+  const write = Effect.gen(function* () {
+    const party = yield* made;
+    if (contact !== undefined)
+      yield* contactIn(viewer, {
+        orgId: input.orgId,
+        party: party.key,
+        ...contact,
+        clientRequestId: input.clientRequestId,
+      });
+    return party;
+  });
+  const row = yield* asViewer(viewer, write);
   return viewer.teammate ? yield* memberOut(row, person) : yield* partyOut(row);
 });
 
@@ -787,8 +887,32 @@ export const updateParty = Effect.fn("KinWork.updateParty")(function* (
   const { person } = viewer;
   const fields = { ...defined(partyFields(input)), ...defined(tagged(input)) };
   const write = Effect.gen(function* () {
+    if (viewer.teammate) {
+      yield* memberParty(person.personId, input.orgId, { key: input.key }, true);
+      if (
+        defines(input, [
+          "terms",
+          "address",
+          "gstin",
+          "taxNumber",
+          "accountsForTax",
+          "placeOfSupply",
+          "sensitive",
+          "active",
+          "owner",
+        ]) ||
+        input.kind === "vendor"
+      )
+        return yield* MEMBER_FIELDS;
+    }
     const before = yield* inList(input.orgId, input.key, "clients");
-    return yield* saved(
+    const beforeFields = parseFields(before.fieldsJson);
+    if (!viewer.teammate) yield* checkPartyTax(input, beforeFields);
+    const reprice =
+      input.accountsForTax !== undefined && input.accountsForTax !== accountsForTax(beforeFields)
+        ? yield* draftRepricingFor(input.orgId, before.recordId)
+        : undefined;
+    const row = yield* saved(
       person,
       input.orgId,
       input.key,
@@ -807,29 +931,11 @@ export const updateParty = Effect.fn("KinWork.updateParty")(function* (
       input.rev,
       viewer.teammate,
     );
+    if (reprice !== undefined) yield* reprice(ownerWriter(person));
+    return row;
   });
-  if (!viewer.teammate) return yield* partyOut(yield* write);
-  const row = yield* asViewer(
-    viewer,
-    Effect.gen(function* () {
-      yield* memberParty(person.personId, input.orgId, { key: input.key }, true);
-      if (
-        defines(input, [
-          "terms",
-          "address",
-          "gstin",
-          "placeOfSupply",
-          "sensitive",
-          "active",
-          "owner",
-        ]) ||
-        input.kind === "vendor"
-      )
-        return yield* MEMBER_FIELDS;
-      return yield* write;
-    }),
-  );
-  return yield* memberOut(row, person);
+  const row = yield* asViewer(viewer, write);
+  return viewer.teammate ? yield* memberOut(row, person) : yield* partyOut(row);
 });
 
 /** The stored category a change asks for: `kind` first, and `prospect` within a client. */
@@ -906,6 +1012,12 @@ export const updateContact = Effect.fn("KinWork.updateContact")(function* (
   const { person } = viewer;
   const fields = fieldsOf(detailsOf(input));
   const write = Effect.gen(function* () {
+    if (viewer.teammate)
+      yield* memberChangesContact(input.orgId, person.personId, input.key, {
+        ownersFields:
+          input.sensitive !== undefined || input.party !== undefined || input.billing !== undefined,
+      });
+
     const partyId =
       input.party === undefined
         ? undefined
@@ -924,18 +1036,7 @@ export const updateContact = Effect.fn("KinWork.updateContact")(function* (
       viewer.teammate,
     );
   });
-  if (!viewer.teammate) return Crm.toContact(yield* write);
-  const row = yield* asViewer(
-    viewer,
-    Effect.gen(function* () {
-      yield* memberChangesContact(input.orgId, person.personId, input.key, {
-        ownersFields:
-          input.sensitive !== undefined || input.party !== undefined || input.billing !== undefined,
-      });
-      return yield* write;
-    }),
-  );
-  return Crm.toContact(row);
+  return Crm.toContact(yield* asViewer(viewer, write));
 });
 
 const targetOf = Effect.fn("KinWork.crm.target")(function* (
@@ -1104,47 +1205,45 @@ export const logTouch = Effect.fn("KinWork.logTouch")(function* (
   const viewer = yield* viewerOf(people, input.orgId);
   const { person } = viewer;
   const records = yield* KinRecords;
-  const sql = yield* SqlClient.SqlClient;
   const now = yield* Clock.currentTimeMillis;
   const at = input.at === undefined ? now : calendarTimeMillis(input.at);
   // A member's requests have their own keys, so a retry never finds someone else's.
   const origin = viewer.teammate ? `member:${person.personId}:touch` : "owner:touch";
-  const { touch, partyId } = yield* sql
-    .withTransaction(
-      Effect.gen(function* () {
-        const party = viewer.teammate
-          ? yield* memberParty(person.personId, input.orgId, { key: input.party }, false)
-          : yield* inList(input.orgId, input.party, "clients");
-        const logged = yield* Touches.logTouch(input.orgId, {
+  const { touch, partyId } = yield* asViewer(
+    viewer,
+    Effect.gen(function* () {
+      const party = viewer.teammate
+        ? yield* memberParty(person.personId, input.orgId, { key: input.party }, false)
+        : yield* inList(input.orgId, input.party, "clients");
+      const logged = yield* Touches.logTouch(input.orgId, {
+        partyId: party.recordId,
+        kind: input.kind,
+        at,
+        note: input.note ?? "",
+        personId: person.personId,
+        by: { kind: "person", id: person.personId },
+        originKey: `${origin}:${input.clientRequestId}`,
+        now,
+      });
+      const { next } = input;
+      if (next !== undefined)
+        yield* records.create(input.orgId, writerOf(viewer), {
+          originKey: `${origin}-next:${input.clientRequestId}`,
+          requestHash: requestHashOf({ clientRequestId: input.clientRequestId, ...next }),
+          title: next.title,
+          owner: me(person),
+          category: "task",
+          side: "ours",
           partyId: party.recordId,
-          kind: input.kind,
-          at,
-          note: input.note ?? "",
-          personId: person.personId,
-          by: { kind: "person", id: person.personId },
-          originKey: `${origin}:${input.clientRequestId}`,
-          now,
+          dueAt:
+            next.dueAt === undefined
+              ? null
+              : yield* dueMillis(input.orgId, next.dueAt, next.dueAllDay),
+          dueAllDay: next.dueAt !== undefined && next.dueAllDay === true,
         });
-        const { next } = input;
-        if (next !== undefined)
-          yield* records.create(input.orgId, writerOf(viewer), {
-            originKey: `${origin}-next:${input.clientRequestId}`,
-            requestHash: requestHashOf({ clientRequestId: input.clientRequestId, ...next }),
-            title: next.title,
-            owner: me(person),
-            category: "task",
-            side: "ours",
-            partyId: party.recordId,
-            dueAt:
-              next.dueAt === undefined
-                ? null
-                : yield* dueMillis(input.orgId, next.dueAt, next.dueAllDay),
-            dueAllDay: next.dueAt !== undefined && next.dueAllDay === true,
-          });
-        return { touch: logged, partyId: party.recordId };
-      }),
-    )
-    .pipe(workFailure);
+      return { touch: logged, partyId: party.recordId };
+    }),
+  );
   yield* records.announce(input.orgId, [partyId]);
   return touch;
 });

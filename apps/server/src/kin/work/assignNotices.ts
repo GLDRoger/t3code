@@ -1,5 +1,3 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous retry-key hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import {
   type KinAgentId,
   KinChatId,
@@ -12,6 +10,7 @@ import {
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import { CodingAgentCall } from "./keyCall.ts";
+import { shortHash } from "../shortHash.ts";
 import * as Effect from "effect/Effect";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Option from "effect/Option";
@@ -20,12 +19,12 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { turnChat } from "../lead/Audience.ts";
 import * as LeadAccess from "../lead/LeadAccess.ts";
 import * as Reach from "../lead/Reach.ts";
 import { MINUTE_MS } from "../durations.ts";
-import { awayBackOn, heldUntil, holdFor, holdLine } from "../triggers/quietHold.ts";
+import { awayBackOn, holdFor, holdLine } from "../triggers/quietHold.ts";
 import { textLocale, type TextClock } from "./companyProfile.ts";
 import { fieldList, parseFields } from "./lists.ts";
 import { canHearRecord } from "./recordComments.ts";
@@ -306,8 +305,9 @@ const line = (notice: AssignNotice, clock: NoticeClock, gaveTo: string | null = 
   if (notice.kind === "lead") return `made you the lead of ${task}`;
   if (notice.kind === "commented") return `commented on ${task}${why}`;
   if (notice.kind === "nudged") return `asked where ${task} stands`;
+  // Why they were chosen is the giver's reason, written about them: it stays on the task's history.
   return notice.kind === "given"
-    ? `${task}${dueText(notice.row, clock)}${notice.why === null ? "" : `. Why: ${notice.why}`}${
+    ? `${task}${dueText(notice.row, clock)}${
         notice.afterReading === undefined ? "" : `. ${notice.afterReading}`
       }`
     : notice.kind === "taken"
@@ -552,7 +552,10 @@ export const tellHolding = Effect.fn("KinAssignNotices.tell")(function* (
   notices: ReadonlyArray<AssignNotice>,
 ) {
   const told = new Set<string>();
-  const waits = new Map<string, Parameters<typeof heldUntil>[1]>();
+  const waits = new Map<
+    string,
+    { readonly at: number; readonly zone: string; readonly why: "quiet" | "off" | "away" }
+  >();
   if (notices.length === 0) return { told, waits };
   const sql = yield* SqlClient.SqlClient;
   const repo = yield* Effect.serviceOption(KinChatRepository);
@@ -625,12 +628,11 @@ export const tellHolding = Effect.fn("KinAssignNotices.tell")(function* (
     const now = yield* Clock.currentTimeMillis;
     const gaveTo = (notice: AssignNotice) => names.get(notice) ?? null;
     const body = bodyFor(giver, theirs, clock, now, gaveTo);
-    // The same lines from the same turn are one message, so a retried call posts nothing more.
+    // The same lines about the same revisions from the same turn are one message, so a retried
+    // call posts nothing more, and a task given to them again in that turn still posts.
+    const revisions = theirs.map((notice) => `${notice.row.recordId}@${notice.row.rev}`).join(",");
     const messageId = KinMessageId.make(
-      `kin-assign-${NodeCrypto.createHash("sha256")
-        .update(`${turn.wakeupId}:${person}:${body}`)
-        .digest("hex")
-        .slice(0, 32)}`,
+      `kin-assign-${shortHash(`${turn.wakeupId}:${person}:${revisions}:${body}`, 32)}`,
     );
     if (Option.isSome(yield* repo.value.getMessage({ orgId: turn.orgId, messageId }))) {
       told.add(person);

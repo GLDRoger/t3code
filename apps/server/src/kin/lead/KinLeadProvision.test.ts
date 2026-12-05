@@ -19,7 +19,9 @@ import {
 import * as Clock from "effect/Clock";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Layer from "effect/Layer";
@@ -37,13 +39,13 @@ import * as Repository from "../chat/KinChatRepository.ts";
 import * as ChatService from "../chat/KinChatService.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
 import * as HostCare from "../host/KinHostCare.ts";
+import * as Memory from "../memory/Memory.ts";
 import * as RefreshHub from "../chat/KinRefreshHub.ts";
 import * as ArrivalStore from "../arrivals/ArrivalStore.ts";
 import * as KinWatches from "../watches/KinWatches.ts";
 import * as WatchReads from "../watches/readRpcs.ts";
 import { KIN_OWNER_LEVEL } from "../work/teamView.ts";
 import * as KinLevels from "./KinLevels.ts";
-import * as RetiredActions from "../approvals/retiredActions.ts";
 import * as Provision from "./KinLeadProvision.ts";
 import { ownerLevelAgentPage, ownerLevelSetCharacter } from "./agentPage.ts";
 import { seedCharacters } from "./characters.ts";
@@ -51,11 +53,10 @@ import { seedPlaybooks } from "../work/playbookSeeds.ts";
 import * as KinRecords from "../work/KinRecords.ts";
 import { KinLevelGate } from "./LevelGate.ts";
 import * as KinEventQueue from "./KinEventQueue.ts";
-import { RETIRED_ACTION_REASON } from "./Retirement.ts";
 
 const decodeTroubleCard = Schema.decodeUnknownSync(Schema.fromJsonString(KinHostTroubleCard));
 
-const layer = Layer.merge(Provision.layer, RetiredActions.hostLayer).pipe(
+const layer = Provision.layer.pipe(
   Layer.provideMerge(Sqlite.layerMemory),
   Layer.provideMerge(
     ServerSettings.layerTest({
@@ -180,6 +181,72 @@ describe("KinLeadProvision", () => {
         }
         assert.deepStrictEqual(yield* counts, before);
       }).pipe(Effect.provide(paired)),
+  );
+
+  it.effect.each([
+    { name: "placeholder catalog", complete: false, listedModel: "default", refused: false },
+    {
+      name: "complete catalog without the model",
+      complete: true,
+      listedModel: "script-b",
+      refused: true,
+    },
+    {
+      name: "complete catalog with the model",
+      complete: true,
+      listedModel: "script",
+      refused: false,
+    },
+  ])("checks agent creation against a $name", ({ complete, listedModel, refused }) =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("kinVerifyScript");
+      const driver = ProviderDriverKind.make("acpRegistry");
+      const provider = yield* decodeProvider({
+        instanceId,
+        driver,
+        enabled: true,
+        installed: true,
+        status: "ready",
+        version: null,
+        auth: { status: "unknown" },
+        checkedAt: "1970-01-01T00:00:00.000Z",
+        models: [{ slug: listedModel, name: listedModel, isCustom: false, capabilities: null }],
+        ...(complete
+          ? {
+              nativeSessions: { canList: false, canLoad: true, canResume: false, canDelete: false },
+            }
+          : {}),
+      });
+      const model = { instanceId, model: "script" };
+      const create = Provision.create({ ...input(owner, []), model }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([provider]) }),
+            Layer.effect(
+              ServerConfig,
+              Effect.map(ServerConfig, (config) => ({
+                ...config,
+                devUrl: new URL("http://localhost"),
+              })),
+            ).pipe(
+              Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "kin-acp-catalog-" })),
+              Layer.provide(NodeServices.layer),
+            ),
+            ServerSettings.layerTest({ providerInstances: { [instanceId]: { driver } } }),
+          ),
+        ),
+      );
+      if (refused) {
+        assert.strictEqual(
+          (yield* Effect.flip(create)).message,
+          'Model "script" is not listed for provider instance "kinVerifyScript". Open Avalon Flow Settings and use the agent model picker to see its models.',
+        );
+      } else {
+        const result = yield* create;
+        assert.strictEqual(result._tag, "created");
+        assert.deepStrictEqual(result.lead.model, model);
+      }
+    }).pipe(Effect.provide(paired)),
   );
 
   it.effect("creates a second and third lead per domain, each with its own chat, owner-only", () =>
@@ -800,18 +867,6 @@ describe("KinLeadProvision", () => {
           );
         yield* native("sch-on", 1);
         yield* native("sch-off", 0);
-        // Approval requests it raised (one waiting, one approved and not yet run) and one of Ada's.
-        const action = (id: string, agentId: KinAgentId, state: string) =>
-          sql`INSERT INTO kin_pending_actions (action_id, org_id, idempotency_key, kind, target_json,
-              resolved_json, target_digest, nonce, revision, reason, requested_by_agent_id,
-              requested_by_thread_id, provenance_json, required_approvers_json, state, created_at,
-              updated_at, expires_at)
-            VALUES (${id}, ${orgId}, ${id}, 'register_approver_key', '{}', '{"_tag":"none"}', 'digest',
-              'nonce', 0, 'Invented', ${agentId}, 'thread', '{}', '[]', ${state}, 0, 0, ${due})`;
-        yield* action("act-wait", growth.agentId, "awaiting_approval");
-        yield* action("act-ok", growth.agentId, "approved");
-        yield* action("act-ada", ada.agentId, "awaiting_approval");
-
         const state = Effect.gen(function* () {
           return {
             wakeups: yield* sql`SELECT wakeup_id, status, aborted_at IS NOT NULL AS aborted
@@ -821,8 +876,6 @@ describe("KinLeadProvision", () => {
               ORDER BY trigger_id`,
             schedules:
               yield* sql`SELECT task_id, pending_enabled FROM kin_schedules ORDER BY task_id`,
-            actions: yield* sql`SELECT action_id, state, state_reason FROM kin_pending_actions
-              ORDER BY action_id`,
           };
         });
         yield* TestClock.adjust("1 minute");
@@ -831,11 +884,6 @@ describe("KinLeadProvision", () => {
           { event_id: "e-claimed", state: "expired" },
           { event_id: "e-done", state: "done" },
           { event_id: "e-queued", state: "expired" },
-        ];
-        const closedActions = [
-          { action_id: "act-ada", state: "awaiting_approval", state_reason: null },
-          { action_id: "act-ok", state: "voided", state_reason: RETIRED_ACTION_REASON },
-          { action_id: "act-wait", state: "cancelled", state_reason: RETIRED_ACTION_REASON },
         ];
         assert.deepStrictEqual(yield* state, {
           wakeups: [{ wakeup_id: "w-run", status: "running", aborted: 1 }],
@@ -849,7 +897,6 @@ describe("KinLeadProvision", () => {
             { task_id: "sch-off", pending_enabled: null },
             { task_id: "sch-on", pending_enabled: 0 },
           ],
-          actions: closedActions,
         });
 
         // A time zone change meanwhile clears a disabled timer's next run; restore puts it back.
@@ -860,7 +907,7 @@ describe("KinLeadProvision", () => {
         yield* Provision.restoreOnHost(growth.agentId);
         assert.deepStrictEqual(yield* state, {
           wakeups: [{ wakeup_id: "w-run", status: "running", aborted: 1 }],
-          // Expired events and closed requests stay so.
+          // Expired events stay so.
           events: expiredEvents,
           triggers: [
             { trigger_id: "deferral:ada-call:due", enabled: 1, next_run_at: due },
@@ -872,7 +919,6 @@ describe("KinLeadProvision", () => {
             { task_id: "sch-off", pending_enabled: null },
             { task_id: "sch-on", pending_enabled: 1 },
           ],
-          actions: closedActions,
         });
         assert.deepStrictEqual(yield* sql`SELECT COUNT(*) AS n FROM kin_retirement_holds`, [
           { n: 0 },
@@ -892,7 +938,6 @@ describe("KinLeadProvision", () => {
           { task_id: "sch-off", pending_enabled: null },
           { task_id: "sch-on", pending_enabled: 0 },
         ]);
-        assert.deepStrictEqual(held.actions, closedActions);
         assert.deepStrictEqual(
           yield* sql`SELECT kind, target_id FROM kin_retirement_holds ORDER BY kind, target_id`,
           [
@@ -1068,6 +1113,13 @@ describe("KinLeadProvision", () => {
         });
         assert.deepInclude(other, { working: false, tracking: [] });
 
+        yield* sql`UPDATE kin_schedules SET pending_enabled = 1 WHERE schedule_id = 'sch-off'`;
+        assert.deepInclude((yield* Provision.profiles(person))[0]!.tracking, {
+          kind: "scheduled",
+          title: "Native sch-off",
+          chatId,
+        });
+
         // A teammate has no leads; a retired lead leaves the list.
         yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at)
           VALUES ('teammate', ${orgId}, 'teammate', 'Teammate', '2026-11-09T00:00:00.000Z')`;
@@ -1107,7 +1159,7 @@ describe("KinLeadProvision", () => {
           WHERE a.org_id = ${tech.orgId} AND a.agent_id = ${tech.agentId} ORDER BY a.agent_id`,
         [{ name: "Tech lead", lead: "Tech lead", level: "L0", chat: tech.ownerChatId }],
       );
-      // An omitted field stays; two live leads can't share a name and domain.
+      // An omitted field stays; two live leads can't share a name.
       assert.deepInclude(yield* edit({ domain: "platform" }), {
         name: "Tech lead",
         charter: "Ship the app.",
@@ -1144,6 +1196,170 @@ describe("KinLeadProvision", () => {
       );
       yield* Provision.retireOnHost(growth.agentId);
       assert.strictEqual(yield* refusal(edit({ name: "X" }, growth.agentId)), "retired");
+    }).pipe(Effect.provide(paired)),
+  );
+  it.effect("refuses a name another live agent has, in any case, and frees a retired one's", () =>
+    Effect.gen(function* () {
+      const ada = (yield* Provision.create(input(owner, []))).lead;
+      const growth = (yield* Provision.create({
+        ...input(owner, []),
+        name: "Growth",
+        domain: "growth",
+      })).lead;
+      const refused = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        effect.pipe(
+          Effect.flip,
+          Effect.map((error) => (isRefusal(error) ? `${error.reason}: ${error.message}` : error)),
+        );
+      const rename = (name: string, agentId = ada.agentId) =>
+        Provision.update({ editor: owner, orgId: ada.orgId, agentId, fields: { name } });
+      const taken = (name: string) => `conflict: Another agent is already called ${name}.`;
+      for (const name of ["Growth", "growth", " GROWTH "])
+        assert.strictEqual(yield* refused(rename(name)), taken("Growth"));
+      assert.strictEqual(
+        yield* refused(Provision.create({ ...input(owner, []), name: "ADA", domain: "sales" })),
+        taken("Ada"),
+      );
+      // A re-run of the same create still reports the agent it made.
+      assert.strictEqual((yield* Provision.create(input(owner, [])))._tag, "existing");
+      // Keeping its own name, or changing only its case, isn't a clash.
+      assert.deepInclude(yield* rename("Ada"), { name: "Ada" });
+      assert.deepInclude(yield* rename("ADA"), { name: "ADA" });
+      // A retired agent's name is free, and it can't come back while another agent has it.
+      yield* Provision.retireOnHost(growth.agentId);
+      assert.deepInclude(yield* rename("growth"), { name: "growth" });
+      assert.strictEqual(yield* refused(Provision.restoreOnHost(growth.agentId)), taken("growth"));
+    }).pipe(Effect.provide(paired)),
+  );
+  it.effect(
+    "compares names caselessly after canonical normalization, and keeps accents apart",
+    () =>
+      Effect.gen(function* () {
+        const make = (name: string, domain: string) =>
+          Provision.create({ ...input(owner, []), name, domain });
+        const named = (name: string, domain: string) =>
+          make(name, domain).pipe(Effect.map((result) => result.lead.name));
+        assert.strictEqual(yield* named("Σ", "greek"), "Σ");
+        assert.strictEqual(yield* refusal(make("ς", "other")), "conflict");
+        assert.strictEqual(yield* refusal(make("σ", "other")), "conflict");
+        assert.strictEqual(yield* named("\u00c9lodie", "french"), "\u00c9lodie");
+        assert.strictEqual(yield* refusal(make("E\u0301lodie", "other")), "conflict");
+        assert.strictEqual(yield* refusal(make("\u00e9LODIE", "other")), "conflict");
+        assert.strictEqual(yield* named("Elodie", "plain"), "Elodie");
+      }).pipe(Effect.provide(paired)),
+  );
+  it.effect(
+    "refuses a rename onto an older duplicate, but still lets that pair edit the rest",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const ada = (yield* Provision.create(input(owner, []))).lead;
+        const twin = (yield* Provision.create({
+          ...input(owner, []),
+          name: "Bea",
+          domain: "sales",
+        })).lead;
+        // Two agents could share a name before the rule existed.
+        yield* sql`UPDATE kin_leads SET name = 'ADA' WHERE org_id = ${twin.orgId} AND agent_id = ${twin.agentId}`;
+        yield* sql`UPDATE kin_agents SET display_name = 'ADA' WHERE org_id = ${twin.orgId} AND agent_id = ${twin.agentId}`;
+        const edit = (fields: Parameters<typeof Provision.update>[0]["fields"]) =>
+          Provision.update({ editor: owner, orgId: ada.orgId, agentId: ada.agentId, fields });
+        assert.strictEqual(yield* refusal(edit({ name: "ADA" })), "conflict");
+        assert.deepInclude(yield* edit({ charter: "Ship it.", domain: "platform" }), {
+          name: "Ada",
+          charter: "Ship it.",
+        });
+        assert.deepInclude(yield* edit({ name: "Ada", charter: "Ship it now." }), { name: "Ada" });
+      }).pipe(Effect.provide(paired)),
+  );
+  it.effect("lets only one of two concurrent renames take a free name", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const first = (yield* Provision.create(input(owner, []))).lead;
+      const second = (yield* Provision.create({
+        ...input(owner, []),
+        name: "Bea",
+        domain: "sales",
+      })).lead;
+      // Both writers are parked at the gate before it opens, so neither has read the names first.
+      const go = yield* Deferred.make<void>();
+      const writer = (agentId: KinAgentId) =>
+        Effect.gen(function* () {
+          const ready = yield* Deferred.make<void>();
+          const fiber = yield* Deferred.succeed(ready, undefined).pipe(
+            Effect.andThen(Deferred.await(go)),
+            Effect.andThen(
+              Provision.update({
+                editor: owner,
+                orgId: first.orgId,
+                agentId,
+                fields: { name: "Free" },
+              }),
+            ),
+            Effect.as("renamed"),
+            Effect.catch((error) => Effect.succeed(isRefusal(error) ? error.reason : "other")),
+            Effect.forkChild,
+          );
+          yield* Deferred.await(ready);
+          return fiber;
+        });
+      const fibers = [yield* writer(first.agentId), yield* writer(second.agentId)];
+      yield* Deferred.succeed(go, undefined);
+      const outcomes = yield* Effect.forEach(fibers, Fiber.join);
+      assert.sameMembers(outcomes, ["renamed", "conflict"]);
+      assert.deepStrictEqual(
+        yield* sql`SELECT name FROM kin_leads WHERE org_id = ${first.orgId} AND name = 'Free'`,
+        [{ name: "Free" }],
+      );
+    }).pipe(Effect.provide(paired)),
+  );
+  it.effect("tells the owner when the nightly memory update changes models", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      yield* settings.updateSettings({ kinNonClaudeAgents: true });
+      const finance = (yield* Provision.create({ ...input(owner, []), name: "Finance" })).lead;
+      const chief = (yield* Provision.create({
+        ...input(owner, []),
+        name: "Chief of staff",
+        domain: "chief-of-staff",
+      })).lead;
+      const sonnet = { instanceId: ProviderInstanceId.make("work"), model: "claude-sonnet-4-6" };
+      const codex = { instanceId: ProviderInstanceId.make("mine"), model: "invented-codex" };
+      const notices: Array<string | undefined> = [];
+      const change = (model: typeof chief.model, agentId = chief.agentId) =>
+        Provision.update({
+          editor: owner,
+          orgId: chief.orgId,
+          agentId,
+          fields: { model },
+        }).pipe(
+          Effect.provideService(Memory.MemoryRecoveryHooks, {
+            notify: (notice) =>
+              Effect.gen(function* () {
+                assert.strictEqual(notice.orgId, chief.orgId);
+                assert.isTrue(Option.isNone(yield* Effect.serviceOption(sql.transactionService)));
+                notices.push(notice.owner);
+              }),
+          }),
+        );
+
+      yield* change(sonnet, finance.agentId);
+      assert.deepStrictEqual(notices, []);
+      yield* change(sonnet);
+      yield* change(sonnet);
+      yield* change({ ...sonnet, options: [{ id: "effort", value: "high" }] });
+      assert.deepStrictEqual(notices, [
+        "Avalon Flow's nightly memory update now runs on claude-sonnet-4-6, the model Chief of staff uses.",
+      ]);
+
+      yield* change(codex);
+      yield* change({ ...codex, model: "invented-codex-two" });
+      yield* change(sonnet);
+      assert.deepStrictEqual(notices.slice(1), [
+        "Avalon Flow's nightly memory update stops while Chief of staff runs on invented-codex: it needs a Claude model. Switch Chief of staff back to a Claude model and it starts again that night.",
+        "Avalon Flow's nightly memory update starts again tonight on claude-sonnet-4-6, the model Chief of staff uses.",
+      ]);
     }).pipe(Effect.provide(paired)),
   );
   it.effect(
@@ -1265,6 +1481,14 @@ describe("KinLeadProvision", () => {
         assert.deepStrictEqual(yield* noAgent, [{ open: 1 }]);
         yield* pause(false);
         assert.deepStrictEqual(yield* noAgent, [{ open: 0 }]);
+        // Adding an agent while none is awake closes the new episode's notice at once too.
+        yield* TestClock.adjust("1 minute");
+        for (const { agentId } of live)
+          yield* Provision.setPaused({ by: owner, orgId: tech.orgId, agentId, paused: true });
+        const opened = noAgent.pipe(Effect.map((rows) => rows.map((row) => row.open).toSorted()));
+        assert.deepStrictEqual(yield* opened, [0, 1]);
+        yield* Provision.create({ ...unnamed, name: "Finance", domain: "finance" });
+        assert.deepStrictEqual(yield* opened, [0, 0]);
       }).pipe(Effect.provide(paired)),
   );
   it.effect("shows an agent's page and keeps an edited character's old version", () =>
@@ -1277,6 +1501,19 @@ describe("KinLeadProvision", () => {
       assert.strictEqual(page.model.model, "claude-opus-4-6");
       assert.deepStrictEqual(page.runsOn, page.model);
       assert.isNull(page.modelNote);
+      yield* sql`INSERT INTO kin_wakeups (org_id, agent_id, wakeup_id, model, kind, started_at, status, event_ids, carry_json)
+        VALUES (${tech.orgId}, ${tech.agentId}, 'agent-page-turn', ${page.model.model}, 'turn', 0, 'completed', '[]', NULL),
+          (${tech.orgId}, ${tech.agentId}, 'agent-page-ping', ${page.model.model}, 'upkeep', 0, 'completed', '[]', NULL),
+          (${tech.orgId}, ${tech.agentId}, 'agent-page-compact', ${page.model.model}, 'upkeep', 0, 'completed', '[]', '{"action":"compaction"}')`;
+      yield* sql`INSERT INTO kin_budget (org_id, day, lead_units) VALUES (${tech.orgId}, '1970-01-01', 5308)`;
+      yield* sql`INSERT INTO kin_budget_charges (org_id, wakeup_id, day, units, tokens_json)
+        VALUES (${tech.orgId}, 'agent-page-turn', '1970-01-01', 100, '[]'),
+          (${tech.orgId}, 'agent-page-ping', '1970-01-01', 3208, '[]'),
+          (${tech.orgId}, 'agent-page-compact', '1970-01-01', 2000, '[]')`;
+      assert.deepStrictEqual((yield* ownerLevelAgentPage(target)).usedThisMonth, {
+        turns: 1,
+        tokens: 5308,
+      });
       assert.include(page.character?.body ?? "", "# Ada");
       // Each page lists the playbooks its area works by: code review is Ada's, not Social's.
       yield* seedPlaybooks(tech.orgId, (yield* KinIdentity).owner.personId);

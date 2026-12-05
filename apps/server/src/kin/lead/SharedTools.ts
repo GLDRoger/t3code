@@ -8,7 +8,10 @@ import { LEAD_T3_TOOLS } from "./t3Tools.ts";
 import { SALES_SHARED_TOOLS } from "../sales/policies.ts";
 import { aborted, askedIn, askersDirectChat, effectiveAudience, turnChat } from "./Audience.ts";
 import { billToolAllowed } from "./billsOnly.ts";
+import { triageToolAllowed } from "./outsideTriage.ts";
 import { reviewToolAllowed } from "./outsideReview.ts";
+import { boundIssue } from "../github/boundIssue.ts";
+import { boundReview } from "../github/boundReview.ts";
 import { mailboxPerson } from "../connections/turnMailbox.ts";
 
 type Turn = {
@@ -47,6 +50,10 @@ const messageInTurnChat: Condition = Effect.fnUntraced(function* (turn, args) {
   const rows = yield* sql`SELECT 1 FROM kin_messages WHERE org_id = ${turn.orgId}
     AND message_id = ${messageId} AND chat_id = ${chatId} LIMIT 1`;
   return rows.length > 0;
+});
+
+const askedReview: Condition = Effect.fnUntraced(function* (turn) {
+  return (yield* boundReview(turn))?.asked === true;
 });
 
 const inAskedChat: Condition = Effect.fnUntraced(function* (turn, args) {
@@ -118,15 +125,15 @@ const t3ToolsRefused = Object.fromEntries(
   LEAD_T3_TOOLS.map((name) => [name, "refused" as const]),
 ) as Record<(typeof LEAD_T3_TOOLS)[number], "refused">;
 
+export const MONEY_IN_CHECK_REFUSAL =
+  "Only the owner or a co-owner can check money received against the bank, in their own chat with you.";
+
 export const SHARED_TOOLS = {
   kin_chat_post: inTurnChat,
   kin_widget_upsert: inTurnChat,
-  // These three take no chat: they go to the turn's own chat, and `destination` checks it.
   kin_ask: "allowed",
-  // Closes a question to the person in the turn's chat; only its asker withdraws one.
-  kin_ask_close: "allowed",
-  // Checked against everyone behind the turn, in its own transaction (`askPerson`).
-  kin_ask_person: "allowed",
+  kin_send: "allowed",
+  kin_skip: "allowed",
   kin_react: "allowed",
   // Its own unread message, only in the chat this turn answers.
   message_withdraw: messageInTurnChat,
@@ -146,6 +153,7 @@ export const SHARED_TOOLS = {
   agent_update: "refused",
   // Why agents can't work and the computer's state: no company data, and the asker's answer.
   kin_computer: "allowed",
+  kin_place: "allowed",
   // What everyone in the org sees on profiles; workload only in the owner's own turns.
   people_read: "allowed",
   // Saved only for the one person who asked, with their own rights.
@@ -170,7 +178,13 @@ export const SHARED_TOOLS = {
   kin_defer: chatReminder,
   kin_schedule: chatRoutine,
   kin_cancel: ownReminderCancel,
-  kin_github_review: "refused",
+  // Only the review someone asked for, on its pull request: `postReview` checks where it posts.
+  kin_github_review: askedReview,
+  kin_github_comment: (turn) => Effect.map(boundIssue(turn), (issue) => issue?.outside === false),
+  kin_github_diff: askedReview,
+  // A public repo for anyone here; a private one only for the asker GitHub lets see it, in their
+  // own chat with this agent, by the review ask's check (`readRepo`, `maySee`). Reads only.
+  kin_github_read: "allowed",
   // Only from the asker's own direct chat with this agent, checked by the service (`askReview`).
   kin_github_review_ask: "allowed",
   kin_github_link: "refused",
@@ -186,7 +200,10 @@ export const SHARED_TOOLS = {
   record_update: "view",
   // Work facts on tasks every person behind the turn may see; money and system facts are the owner's.
   pulse_read: "view",
-  pulse_handle: "refused",
+  pulse_handle: (_turn, args) => {
+    const action = field(args, "action");
+    return Effect.succeed(action === "declined" || action === "undo");
+  },
   pulse_nudge: "refused",
   // Giving out a task everyone there sees; handing back is the asker's own task, in their view.
   record_assign: "view",
@@ -211,12 +228,14 @@ export const SHARED_TOOLS = {
   // Defining a list, payments and the company profile are the owner's (design 9.3, 4.9).
   list_define: "refused",
   payment_record: "refused",
+  money_propose: "refused",
   // Figures and dates of the money lines every person behind the turn sees, such as their
   // project's; the bank, budgets and the company's own figures stay the owner's.
   // The company's stage names: no deal, figure or client in them.
   deal_stages: "view",
   money_summary: "view",
   money_query: "refused",
+  money_in_check: "refused",
   budget_set: "refused",
   number_record: "refused",
   numbers_read: "refused",
@@ -230,6 +249,10 @@ export const SHARED_TOOLS = {
   statement_rows: "refused",
   // Bills become the owner's expenses.
   bills_add: "refused",
+  bills_list: "refused",
+  bill_set: "refused",
+  bill_recut: "refused",
+  bill_cut: "refused",
   bill_read: "refused",
   // Generated files, recipes and issued numbers read and make the owner's records and money.
   kin_document: "refused",
@@ -243,6 +266,7 @@ export const SHARED_TOOLS = {
   kin_connection_call: ownMailboxTurn,
   kin_connection_offer: "refused",
   kin_connection_note: "refused",
+  mail_rule: "refused",
   // The company's and clients' social accounts are the owner's.
   social_read: "refused",
   social_lookup: "refused",
@@ -289,6 +313,8 @@ export const sharedToolAllowed = Effect.fn("KinSharedTools.allowed")(
 export const toolAdmitted = Effect.fn("KinSharedTools.admitted")(
   function* (turn: Turn, name: string, args: unknown) {
     if (yield* aborted(turn)) return false;
+    const triage = yield* triageToolAllowed(turn, name);
+    if (triage !== undefined) return triage;
     const review = yield* reviewToolAllowed(turn, name, args);
     if (review !== undefined) return review;
     const bills = yield* billToolAllowed(turn, name, args);

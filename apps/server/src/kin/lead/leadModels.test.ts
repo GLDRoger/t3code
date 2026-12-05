@@ -1,11 +1,19 @@
 import { assert, describe, expect, it } from "@effect/vitest";
-import { ProviderInstanceId, type ServerProvider, ServerSettings } from "@t3tools/contracts";
+import {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+  ServerSettings,
+} from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { matchModel } from "./agentUpdate.ts";
 import {
+  backgroundWake,
   chooseLeadModel,
   helperModelRefusal,
+  kinAgentModels,
   kinHelperProviders,
   leadModelProblem,
   leadProviderProblem,
@@ -18,6 +26,7 @@ const settings = Schema.decodeSync(ServerSettings)({
       config: { source: "local", commandPath: "node", commandArgs: ["script-agent.ts"] },
     },
     codex: { driver: "codex" },
+    antigravity: { driver: "antigravity" },
   },
 });
 const on = (instanceId: string) => ({
@@ -33,6 +42,9 @@ describe("leadProviderProblem", () => {
     ["another ACP or Codex instance, even on a dev server", "codex", true, false, true],
     ["Codex, with the host's switch on", "codex", false, true, false],
     ["another ACP instance, even with the switch on", "kinVerifyScript", false, true, true],
+    ["Antigravity, on a dev server with the switch on", "antigravity", true, true, false],
+    ["Antigravity, on a dev server with the switch off", "antigravity", true, false, true],
+    ["Antigravity, off a dev server with the switch on", "antigravity", false, true, true],
   ] as const)("%s", (_name, instanceId, devServer, codex, refused) => {
     expect(
       leadProviderProblem({ ...settings, kinNonClaudeAgents: codex }, on(instanceId), devServer) !==
@@ -67,6 +79,34 @@ const claude = (models: ReadonlyArray<string>, enabled = true) =>
     })),
   }) as unknown as ServerProvider;
 const pick = (model: string) => ({ instanceId: ProviderInstanceId.make("claudeAgent"), model });
+
+it.effect.each([
+  [true, true, true],
+  [false, true, false],
+  [true, false, false],
+] as const)("offers Antigravity models (switch %s, dev %s)", ([enabled, devServer, offered]) =>
+  Effect.sync(() => {
+    const gemini = {
+      ...claude(["invented-neon"]),
+      instanceId: ProviderInstanceId.make("antigravity"),
+      driver: ProviderDriverKind.make("antigravity"),
+    } satisfies ServerProvider;
+    assert.deepStrictEqual(
+      kinAgentModels([gemini], enabled, devServer).map(({ model }) => model.slug),
+      offered ? ["invented-neon"] : [],
+    );
+  }),
+);
+
+it.each([
+  ["empty", [], false],
+  ["bills only", ["bills.read"], true],
+  ["watchdog and bills", ["watchdog", "bills.read"], true],
+  ["bills and a person's message", ["bills.read", "chat.message"], false],
+  ["pulse only", ["pulse"], false],
+] as const)("classifies a background wake-up: %s", (_name, tags, background) => {
+  expect(backgroundWake(tags)).toBe(background);
+});
 
 describe("chooseLeadModel", () => {
   const providers = [claude(["claude-sonnet-4-6", "claude-haiku-4-5"])];
@@ -238,17 +278,17 @@ describe("helperModelRefusal", () => {
     [
       "a listed model on a provider agents may not use",
       { providerInstanceId: ProviderInstanceId.make("codex"), model: "invented-lark" },
-      "Kin's agents don't run on codex",
+      "Avalon Flow's agents don't run on codex",
     ],
     [
       "another provider with no model named",
       { providerInstanceId: ProviderInstanceId.make("codex") },
-      "Kin's agents don't run on codex",
+      "Avalon Flow's agents don't run on codex",
     ],
     [
       "a provider this server doesn't have",
       { providerInstanceId: ProviderInstanceId.make("claudeSpare"), model: "invented-quill" },
-      "Kin's agents don't run on claudeSpare",
+      "Avalon Flow's agents don't run on claudeSpare",
     ],
   ] as const)("refuses %s, naming what it may use", (_name, target, why) => {
     const text = refusal(target) ?? "";
@@ -264,14 +304,14 @@ describe("helperModelRefusal", () => {
   it("says the exact refusal an agent reads", () => {
     assert.strictEqual(
       refusal({ model: "invented-sparrow" }),
-      `Kin didn't start this task on invented-sparrow: claudeAgent doesn't offer it. Nothing started, and no one was told. Models you may use, as target.model with its target.providerInstanceId: ${ALLOWED}. Or leave target.model and target.providerInstanceId out, and it runs on your own model.`,
+      `Avalon Flow didn't start this task on invented-sparrow: claudeAgent doesn't offer it. Nothing started, and no one was told. Models you may use, as target.model with its target.providerInstanceId: ${ALLOWED}. Or leave target.model and target.providerInstanceId out, and it runs on your own model.`,
     );
   });
 
   it("refuses a named model while the providers can't be read, and runs one named none", () => {
     for (const known of [null, [provider("claudeAgent", "claudeAgent", [])]]) {
       const text = refusal({ model: "invented-quill" }, known) ?? "";
-      assert.include(text, "Kin can't read claudeAgent's model list right now");
+      assert.include(text, "Avalon Flow can't read claudeAgent's model list right now");
       assert.include(text, "runs on your own model");
       assert.isUndefined(refusal(undefined, known));
       assert.isUndefined(refusal({ providerInstanceId: own }, known));

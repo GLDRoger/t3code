@@ -3,14 +3,20 @@ import { useAtomValue } from "@effect/atom-react";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import {
   KIN_WORK_ASSIGN,
-  KIN_WORK_GONE,
-  KIN_WORK_ITEM_FAILED,
+  kinWorkGone,
+  kinWorkItemFailed,
   kinWorkOnlyOwner,
   createKinWorkActions,
   kinWorkAssignees,
   kinWorkItemState,
   type KinWorkAssignee,
 } from "@t3tools/client-runtime/kin/kinWork";
+import { kinSectionNamedWords } from "@t3tools/client-runtime/kin/kinShell";
+import {
+  KIN_PEOPLE_PICKER,
+  kinHeldAnswer,
+  kinProjectSuggest,
+} from "@t3tools/client-runtime/kin/kinWorkList";
 import { KIN_TASK_WITH, kinTaskWithChoices } from "@t3tools/client-runtime/kin/kinTaskRecord";
 import {
   EnvironmentId,
@@ -22,25 +28,19 @@ import {
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { useState } from "react";
-import { Platform, View } from "react-native";
-import { useResolveClassNames } from "uniwind";
+import { View } from "react-native";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppBar } from "../../components/ui/AppBar";
 import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { ErrorBanner } from "../../components/ui/ErrorBanner";
-import { SymbolView } from "../../components/ui/AppSymbol";
-import { ListChoiceRow } from "../../components/ui/ListChoiceRow";
-import { ListRowLayout } from "../../components/ui/ListRowLayout";
-import { ListSection } from "../../components/ui/ListSection";
 import { ScreenContent } from "../../components/ui/ScreenContent";
-import { RowPressable } from "../../components/ui/RowPressable";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
-import { cn } from "../../lib/cn";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { KinAvatar } from "./components/KinAvatar";
+import { AppText as Text } from "../../components/ui/AppText";
+import { KinPeoplePicker } from "./components/KinPeoplePicker";
 import type { KinWorkItemParams } from "./KinWorkItemScreen";
 import { kinClient } from "./state/kinClient";
 import {
@@ -51,7 +51,8 @@ import {
   type KinWorkTarget,
 } from "./state/useKinWork";
 import { useKinGate } from "./state/useKinHost";
-import { KinGateView } from "./components/KinWorkPieces";
+import { useKinShell } from "./state/useKinShell";
+import { KinGateView, KinMissingLink } from "./components/KinWorkPieces";
 
 const decodeEnvironmentId = Schema.decodeUnknownOption(EnvironmentId);
 const decodeOrgId = Schema.decodeUnknownOption(KinOrgId);
@@ -71,10 +72,12 @@ export function KinWorkAssignScreen({ route }: StaticScreenProps<KinWorkAssignPa
   if (environmentId === null || orgId === null || key === null) {
     return (
       <Frame onClose={() => navigation.goBack()}>
-        <EmptyState
-          variant="plain"
+        <KinMissingLink
           title="This link doesn't name a task"
-          detail="Open Work from your Kin chats."
+          kind="task"
+          environmentId={environmentId}
+          orgId={orgId}
+          recordKey={key}
         />
       </Frame>
     );
@@ -115,6 +118,20 @@ function Frame(props: {
 
 type ItemTarget = KinWorkTarget & { readonly itemKey: KinRecordKey };
 
+/** The task's project people, only from a project page this phone already holds: no read here. */
+const heldProjectSuggest = (target: ItemTarget, item: KinRecordDetail) =>
+  kinProjectSuggest(
+    item.project == null
+      ? null
+      : (kinHeldAnswer(
+          appAtomRegistry,
+          kinClient.workProject({
+            environmentId: target.environmentId,
+            input: { orgId: target.orgId, key: item.project.key },
+          }),
+        )?.project ?? null),
+  );
+
 function KinWorkAssignGate(props: ItemTarget) {
   const navigation = useNavigation();
   const gate = useKinGate(
@@ -152,6 +169,7 @@ function KinWorkAssignBody(props: ItemTarget) {
   const [giving, setGiving] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const close = () => navigation.goBack();
+  const shell = useKinShell(environmentId);
 
   if (state._tag !== "ready") {
     return (
@@ -161,11 +179,11 @@ function KinWorkAssignBody(props: ItemTarget) {
             <AppActivityIndicator />
           </View>
         ) : state._tag === "gone" ? (
-          <EmptyState variant="plain" {...KIN_WORK_GONE} />
+          <EmptyState variant="plain" {...kinSectionNamedWords(shell, kinWorkGone(itemKey))} />
         ) : (
           <EmptyState
             variant="plain"
-            {...KIN_WORK_ITEM_FAILED}
+            {...kinSectionNamedWords(shell, kinWorkItemFailed(itemKey))}
             action={
               <Button
                 tone="secondary"
@@ -198,34 +216,18 @@ function KinWorkAssignBody(props: ItemTarget) {
     names,
     current: state.item.owner,
   });
-  const rows = (list: ReadonlyArray<KinWorkAssignee>) =>
-    list.map((to, index) => (
-      <ListChoiceRow
-        key={to.key}
-        label={to.name}
-        leading={<KinAvatar avatar={to.avatar} size="mini" />}
-        {...(to.current
-          ? { description: "Has it" }
-          : to.invited
-            ? { description: KIN_WORK_ASSIGN.invited }
-            : {})}
-        selected={to.current || giving === to.key}
-        separated={index > 0}
-        disabled={to.invited === true || (giving !== null && giving !== to.key)}
-        onPress={() => void give(state.item, to)}
-      />
-    ));
   return (
     <Frame onClose={close}>
       {problem === null ? null : <ErrorBanner message={problem} />}
-      {assignees.leads.length === 0 ? null : (
-        <ListSection title={KIN_WORK_ASSIGN.leads} footer={KIN_WORK_ASSIGN.leadsHint}>
-          {rows(assignees.leads)}
-        </ListSection>
-      )}
-      {assignees.people.length === 0 ? null : (
-        <ListSection title={KIN_WORK_ASSIGN.people}>{rows(assignees.people)}</ListSection>
-      )}
+      <KinPeoplePicker
+        choices={assignees}
+        me={names.me}
+        suggest={heldProjectSuggest(props, state.item)}
+        agentLine={KIN_PEOPLE_PICKER.agentStarts}
+        picked={giving === null ? [] : [giving]}
+        busy={giving}
+        onPress={(to) => void give(state.item, to)}
+      />
     </Frame>
   );
 }
@@ -258,6 +260,7 @@ function KinWorkWithBody(props: ItemTarget) {
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const close = () => navigation.goBack();
+  const shell = useKinShell(environmentId);
   if (state._tag !== "ready")
     return (
       <Frame title={KIN_TASK_WITH.add} onClose={close}>
@@ -268,7 +271,10 @@ function KinWorkWithBody(props: ItemTarget) {
         ) : (
           <EmptyState
             variant="plain"
-            {...(state._tag === "gone" ? KIN_WORK_GONE : KIN_WORK_ITEM_FAILED)}
+            {...kinSectionNamedWords(
+              shell,
+              state._tag === "gone" ? kinWorkGone(itemKey) : kinWorkItemFailed(itemKey),
+            )}
           />
         )}
       </Frame>
@@ -300,24 +306,6 @@ function KinWorkWithBody(props: ItemTarget) {
     appAtomRegistry.refresh(itemAtom);
     close();
   };
-  const rows = (list: ReadonlyArray<KinWorkAssignee>) =>
-    list.map((row, index) => {
-      const ticked = picked.some((one) => one.key === row.key);
-      return (
-        <KinWithChoiceRow
-          key={row.key}
-          row={row}
-          ticked={ticked}
-          separated={index > 0}
-          disabled={saving || row.invited === true || (full && !ticked)}
-          onPress={() =>
-            setPicked((held) =>
-              ticked ? held.filter((one) => one.key !== row.key) : [...held, row],
-            )
-          }
-        />
-      );
-    });
   return (
     <Frame
       title={KIN_TASK_WITH.add}
@@ -330,55 +318,28 @@ function KinWorkWithBody(props: ItemTarget) {
       }}
     >
       {problem === null ? null : <ErrorBanner message={problem} />}
-      {choices.people.length === 0 ? null : (
-        <ListSection
-          title={KIN_WORK_ASSIGN.people}
-          {...(full ? { footer: KIN_TASK_WITH.full } : {})}
-        >
-          {rows(choices.people)}
-        </ListSection>
-      )}
-      {choices.leads.length === 0 ? null : (
-        <ListSection title={KIN_WORK_ASSIGN.leads}>{rows(choices.leads)}</ListSection>
-      )}
-    </Frame>
-  );
-}
-
-/** One row of a pick of several: a tick that turns on and off, never a radio. */
-function KinWithChoiceRow(props: {
-  readonly row: KinWorkAssignee;
-  readonly ticked: boolean;
-  readonly separated: boolean;
-  readonly disabled: boolean;
-  readonly onPress: () => void;
-}) {
-  const { row } = props;
-  const ripple = useResolveClassNames("bg-subtle-strong");
-  return (
-    <RowPressable
-      accessibilityRole="checkbox"
-      accessibilityLabel={row.name}
-      accessibilityState={{ checked: props.ticked, disabled: props.disabled }}
-      disabled={props.disabled}
-      onPress={props.onPress}
-      android_ripple={{ color: ripple.backgroundColor }}
-      className={cn("bg-grouped-card", props.separated && "border-t border-border-subtle")}
-    >
-      <ListRowLayout
-        label={row.name}
-        leading={<KinAvatar avatar={row.avatar} size="mini" />}
-        {...(row.invited ? { description: KIN_WORK_ASSIGN.invited } : {})}
-        disabled={props.disabled}
-        accessory={
-          <SymbolView
-            name={props.ticked ? "checkmark.circle.fill" : "circle"}
-            size={Platform.OS === "android" ? 24 : 22}
-            tintColorClassName={props.ticked ? "accent-primary-text" : "accent-icon-muted"}
-            type="monochrome"
-          />
+      {full ? (
+        <Text textRole="footnote" className="px-2 text-foreground-muted">
+          {KIN_TASK_WITH.full}
+        </Text>
+      ) : null}
+      <KinPeoplePicker
+        several
+        choices={choices}
+        me={names.me}
+        suggest={heldProjectSuggest(props, state.item)}
+        agentLine={null}
+        picked={picked.map((row) => row.key)}
+        disabled={saving}
+        full={full}
+        onPress={(row) =>
+          setPicked((held) =>
+            held.some((one) => one.key === row.key)
+              ? held.filter((one) => one.key !== row.key)
+              : [...held, row],
+          )
         }
       />
-    </RowPressable>
+    </Frame>
   );
 }

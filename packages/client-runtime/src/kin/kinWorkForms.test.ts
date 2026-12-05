@@ -1,5 +1,11 @@
 // @effect-diagnostics globalDate:off - The target hint is read against a fixed local day.
-import { type KinContact, KinChatError, KinRecordId, KinRecordKey } from "@t3tools/contracts";
+import {
+  KIN_CONTACT_DETAILS_MAX,
+  type KinContact,
+  KinChatError,
+  KinRecordId,
+  KinRecordKey,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
@@ -56,7 +62,7 @@ function clientForm(answers: Array<AtomCommandResult<string, unknown>>, online =
     start: { ...kinClientDraftOf(), name: "Invented Foods", notes: "Invented notes" },
     editing: { key: "C-1", rev: 4 },
     nameOf: (draft) => draft.name,
-    check: kinClientDraftCheck,
+    check: (draft) => kinClientDraftCheck(draft),
     send: (change) => {
       sent.push(
         change.type === "update"
@@ -197,6 +203,31 @@ describe("createKinWorkForm", () => {
       gstin: null,
       placeOfSupply: null,
     });
+    // Outside India: any country's tax number goes as taxNumber (never gstin), and accountsForTax needs a number.
+    const uk = { ...blank, gstin: " GB123456789 ", accountsForTax: true };
+    expect(kinClientDraftCheck(uk, { india: false })).toBeNull();
+    expect(kinClientCreateInput(uk, { india: false })).toEqual({
+      name: "Invented Foods",
+      taxNumber: "GB123456789",
+      accountsForTax: true,
+    });
+    expect(
+      kinClientUpdateInput({ gstin: " GB123456789 ", accountsForTax: true }, { india: false }),
+    ).toEqual({ taxNumber: "GB123456789", accountsForTax: true });
+    expect(kinClientUpdateInput({ gstin: " ", accountsForTax: false }, { india: false })).toEqual({
+      taxNumber: null,
+      accountsForTax: false,
+    });
+    expect(kinClientDraftCheck({ ...blank, accountsForTax: true }, { india: false })).toBe(
+      "Add the client's tax number: invoices that leave the tax to the client print it.",
+    );
+    const patients = {
+      rev: 1,
+      sections: [{ id: "clients" as const, on: true, name: "Patients", noun: "patient" }],
+    };
+    expect(
+      kinClientDraftCheck({ ...blank, accountsForTax: true }, { india: false, shell: patients }),
+    ).toBe("Add the patient's tax number: invoices that leave the tax to the patient print it.");
   });
 
   it("offers the one already there when the name is taken, and keeps the form", async () => {
@@ -509,6 +540,15 @@ describe("kinContactDraftCheck", () => {
   const contact = { ...kinContactDraftOf(), name: "Ravi" };
   it.each([
     [{ emails: ["not-an-email"] }, "Enter an email like name@example.com."],
+    [
+      { emails: ["rhea;ops@team"] },
+      "Enter an email like name@example.com. For a second email, use Add another email.",
+    ],
+    [
+      { emails: ["rhea, meera@team.example"] },
+      "Enter an email like name@example.com. For a second email, use Add another email.",
+    ],
+    [{ emails: [" rhea@team "] }, null],
     [{ emails: ["ravi@example.com", "not-an-email"] }, "Enter an email like name@example.com."],
     [{ phones: ["call reception"] }, "Enter a phone number with digits in it."],
     [{ phones: ["+91 98450 12345", "call reception"] }, "Enter a phone number with digits in it."],
@@ -524,6 +564,7 @@ describe("kinContactDraftCheck", () => {
   it("lets an old email or phone stay as saved, and checks it once retyped", () => {
     const saved = { ...contact, emails: ["front desk"], phones: ["ask Mira"] };
     expect(kinContactDraftCheck({ ...saved, name: "Ravi Rao" }, saved)).toBeNull();
+    expect(kinContactDraftCheck({ ...saved, emails: ["Front Desk"] }, saved)).toBeNull();
     expect(
       kinContactDraftCheck({ ...saved, emails: ["ravi@example.com", "front desk"] }, saved),
     ).toBeNull();
@@ -532,6 +573,13 @@ describe("kinContactDraftCheck", () => {
     );
     expect(kinContactDraftCheck({ ...saved, phones: ["ask Ravi"] }, saved)).toBe(
       "Enter a phone number with digits in it.",
+    );
+  });
+
+  it("points to Add another email only while another field can still be added", () => {
+    const full = Array.from({ length: KIN_CONTACT_DETAILS_MAX }, (_, at) => `r${at}@team.example`);
+    expect(kinContactDraftCheck({ ...contact, emails: [...full.slice(1), "a,b@team"] })).toBe(
+      "Enter an email like name@example.com.",
     );
   });
 });

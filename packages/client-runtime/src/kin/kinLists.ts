@@ -2,6 +2,7 @@
 import type {
   KinFieldValue,
   KinFileRef,
+  KinListCheck,
   KinListDefinition,
   KinListField,
   KinListGroupBy,
@@ -18,6 +19,7 @@ import type {
   KinRecordDetail,
   KinRecordKey,
   KinRecordState,
+  KinShell,
   KinWorkListInput,
   KinWritableListFieldType,
   KinWorkPrincipal,
@@ -28,6 +30,8 @@ import {
   kinBillToName,
   kinIsBillToField,
 } from "./kinBillTo.ts";
+import { kinRecordOwes } from "./kinOwes.ts";
+import { kinIsBankRegister, kinListSections, kinSectionSwitchOn } from "./kinShell.ts";
 import {
   formatKinMoney,
   KIN_DEFAULT_HOME_CURRENCY,
@@ -60,22 +64,22 @@ import {
 /** How far Kin sees the bank, and where a payment came from, as people read it. */
 export const KIN_BANK = {
   knownTo: (day: string) => `Bank known to ${day}`,
-  unseen: "Kin can't see the bank yet: upload a statement",
+  unseen: "Avalon Flow can't see the bank yet: upload a statement",
   upload: "Upload a statement",
   /** The chat it opens starts with this; the statement is attached there, as always. */
   uploadMessage: "Here is the bank statement: ",
   notPaid: (day: string | null) =>
     day === null
-      ? "Not recorded as paid. Kin can't see the bank yet."
+      ? "Not recorded as paid. Avalon Flow can't see the bank yet."
       : `Not recorded as paid. Bank known to ${day}.`,
   restNotPaid: (day: string | null) =>
     day === null
-      ? "The rest isn't recorded as paid. Kin can't see the bank yet."
+      ? "The rest isn't recorded as paid. Avalon Flow can't see the bank yet."
       : `The rest isn't recorded as paid. Bank known to ${day}.`,
   fromStatement: "from the bank statement",
   recordedBy: (name: string) => `recorded by ${name}`,
   recordedOnWord: (agent: string, person: string) => `recorded by ${agent} on ${person}'s word`,
-  recordedHere: "recorded in Kin",
+  recordedHere: "recorded in Avalon Flow",
 };
 
 const bankDayFormat = kinWhenFormat("date", { zone: "UTC" });
@@ -109,6 +113,17 @@ export const kinDraftShowsNoBalance = (
   item.balance !== undefined &&
   item.amount !== undefined &&
   item.balance.minor >= item.amount.minor;
+
+/**
+ * The balance a list prints as owed: none on a draft nothing came in on, nor on an invoice the card
+ * and Money home count as owing nothing (`kinRecordOwes`). Display only, like the draft rule.
+ */
+const kinOwedBalance = (item: Pick<KinRecord, "list" | "state" | "amount" | "balance">) =>
+  item.balance === undefined ||
+  kinDraftShowsNoBalance(item) ||
+  (item.list === "invoices" && item.balance.minor > 0 && !kinRecordOwes(item))
+    ? null
+    : item.balance;
 
 /** An issued invoice's line while some of it is owed: never more certain than the bank. */
 export const kinInvoiceBankText = (
@@ -209,13 +224,14 @@ export const KIN_LISTS = {
     payDay: "Received on",
     payNote: "Note",
     payNotePlaceholder: "How it was paid, or its reference",
-    payTds: "TDS deducted",
+    payTds: "Tax withheld",
     paySave: "Record payment",
     takeBack: "Take back",
     takenBack: "Taken back",
     takeBackTitle: "Take this payment back?",
     takeBackDetail: "It stays in the history and stops counting. The entry is owed again.",
     left: "Still owed",
+    leftOnInvoice: "left on this invoice",
     received: "Received",
     paidInFull: "Paid in full",
     status: "Status",
@@ -234,7 +250,7 @@ export const KIN_LISTS = {
     filesFailed: "Couldn't load your files.",
     amountPlaceholder: "Amount, and its currency if it isn't yours",
     retiredField: "No longer used",
-    private: "Private. Only owners see this.",
+    private: "Private.",
     gone: {
       title: "This entry isn't here any more",
       detail: "Open its list to see what there is now.",
@@ -258,13 +274,13 @@ export const KIN_LISTS = {
     archiveDetail:
       "It stops taking new entries. Nothing is deleted, and you can bring it back here in its settings.",
     restoreList: "Bring this list back",
-    builtIn: "This list is part of Kin and can't be changed here.",
+    builtIn: "This list is part of Avalon Flow and can't be changed here.",
     save: "Save",
     cancel: "Cancel",
   },
   onlyOwner: {
     title: "Lists aren't open to you",
-    detail: "Lists and money are kept by whoever runs this Kin.",
+    detail: "Lists and money are kept by whoever runs this Avalon Flow.",
   },
 };
 
@@ -290,11 +306,16 @@ export const kinTotalsLines = (totals: KinMoneyTotals, paise = false): ReadonlyA
 
 export const KIN_MONEY_NOTHING = "Nothing";
 
-/** A category as its list labels it, else exactly as it was written and stored. */
+const readableCategory = (category: string) => {
+  const [first] = category;
+  return first === undefined ? "" : first.toUpperCase() + category.slice(first.length);
+};
+
+/** A category as its list labels it, else its key with an initial capital. */
 export const kinCategoryLabel = (
   category: string,
   def?: Pick<KinListDefinition, "categoryLabels"> | null,
-) => def?.categoryLabels?.[category] ?? category;
+) => def?.categoryLabels?.[category] ?? readableCategory(category);
 
 /** "Today" reads as "today" after a label; a date keeps its capitals. */
 export const afterLabel = (when: string) =>
@@ -496,16 +517,8 @@ export function kinListWatches(
   def: Pick<KinListDefinition, "fields" | "check" | "remindOn" | "dateLabel">,
 ): ReadonlyArray<string> {
   const label = (key: string) => def.fields.find((field) => field.key === key)?.label ?? key;
-  const check = def.check;
-  const other = check === undefined ? undefined : (check.below ?? check.above);
-  const warns =
-    check === undefined || other === undefined
-      ? []
-      : [
-          `Kin warns when ${label(check.field)} is ${check.below === undefined ? "above" : "below"} ${
-            typeof other === "number" ? String(other) : label(other)
-          }`,
-        ];
+  const rule = kinListCheckWords(def);
+  const warns = rule === null ? [] : [`Avalon Flow warns when ${rule}`];
   const remind = def.remindOn;
   const day =
     remind === undefined
@@ -515,10 +528,130 @@ export function kinListWatches(
         : remind === "date"
           ? (def.dateLabel ?? "its date")
           : remind;
-  return [...warns, ...(day === null ? [] : [`Kin reminds on ${day}`])];
+  return [...warns, ...(day === null ? [] : [`Avalon Flow reminds on ${day}`])];
 }
 
-export const KIN_LIST_WATCHES_CHANGE = "Ask Kin to change this.";
+export const KIN_LIST_WATCHES_CHANGE = "Ask Avalon Flow to change this.";
+
+/** What the owner level reads beside a section list's own reminder day and check. */
+export const KIN_LIST_WATCH = {
+  remindOn: "Remind on",
+  notSet: "Not set",
+  due: "Due date",
+  ownDate: "Its date",
+  warnWhen: "Warn when",
+  change: "Change",
+  stop: "Stop warning",
+  field: "Number",
+  side: "Is",
+  below: "below",
+  above: "above",
+  compare: "Compared with",
+  aNumber: "A number",
+  number: "The number",
+  needsNumber: "Type the number to compare with, such as 10.",
+  save: "Save",
+  cancel: "Cancel",
+};
+
+/** "On hand is below Reorder point": a list's check in words, or null when it has none. */
+export function kinListCheckWords(def: Pick<KinListDefinition, "fields" | "check">): string | null {
+  const check = def.check;
+  const other = check === undefined ? undefined : (check.below ?? check.above);
+  if (check === undefined || other === undefined) return null;
+  const label = (key: string) => def.fields.find((field) => field.key === key)?.label ?? key;
+  return `${label(check.field)} is ${check.below === undefined ? KIN_LIST_WATCH.above : KIN_LIST_WATCH.below} ${
+    typeof other === "number" ? String(other) : label(other)
+  }`;
+}
+
+const liveFields = (def: Pick<KinListDefinition, "fields">, type: KinListField["type"]) =>
+  def.fields.filter((field) => field.type === type && field.retired !== true);
+
+/**
+ * The days a section list can remind on, as the owner level picks them, and which one it is now.
+ * The due day sends null: the host always watches it, so it is what nothing stored means.
+ */
+export function kinListRemindChoices(
+  def: Pick<KinListDefinition, "fields" | "remindOn" | "dueLabel" | "dateLabel">,
+) {
+  const choices: ReadonlyArray<{
+    readonly id: string;
+    readonly label: string;
+    readonly remindOn: string | null;
+  }> = [
+    { id: "due", label: def.dueLabel ?? KIN_LIST_WATCH.due, remindOn: null },
+    { id: "own", label: def.dateLabel ?? KIN_LIST_WATCH.ownDate, remindOn: "date" },
+    ...liveFields(def, "date").map((field) => ({
+      id: `field:${field.key}`,
+      label: field.label,
+      remindOn: field.key,
+    })),
+  ];
+  const current =
+    def.remindOn === undefined
+      ? "due"
+      : (choices.find((one) => one.id !== "own" && one.remindOn === def.remindOn)?.id ??
+        (def.remindOn === "date" ? "own" : "due"));
+  return { choices, current };
+}
+
+/** A check being changed: which number, below or above, and another number field ("") or a number. */
+export interface KinListCheckDraft {
+  readonly field: string;
+  readonly side: "below" | "above";
+  readonly other: string;
+  readonly number: string;
+}
+
+/** The number fields a check can compare. */
+export const kinListCheckFields = (def: Pick<KinListDefinition, "fields">) =>
+  liveFields(def, "number").map((field) => ({ key: field.key, label: field.label }));
+
+/** The check as it is, to change, or the first number field below a number when there is none. */
+export function kinListCheckDraftOf(
+  def: Pick<KinListDefinition, "fields" | "check">,
+): KinListCheckDraft {
+  const check = def.check;
+  const other = check === undefined ? undefined : (check.below ?? check.above);
+  if (check === undefined || other === undefined)
+    return { field: kinListCheckFields(def)[0]?.key ?? "", side: "below", other: "", number: "" };
+  return {
+    field: check.field,
+    side: check.below === undefined ? "above" : "below",
+    other: typeof other === "number" ? "" : other,
+    number: typeof other === "number" ? String(other) : "",
+  };
+}
+
+/** What a draft sends as the list's check; the host refuses a field that isn't a number. */
+export function kinListCheckInput(
+  draft: KinListCheckDraft,
+):
+  | { readonly ok: true; readonly check: KinListCheck }
+  | { readonly ok: false; readonly problem: string } {
+  const text = draft.number.trim();
+  const value = text === "" ? Number.NaN : Number(text.replaceAll(",", ""));
+  const other = draft.other !== "" ? draft.other : Number.isFinite(value) ? value : null;
+  if (other === null) return { ok: false, problem: KIN_LIST_WATCH.needsNumber };
+  return {
+    ok: true,
+    check:
+      draft.side === "below"
+        ? { field: draft.field, below: other }
+        : { field: draft.field, above: other },
+  };
+}
+
+/**
+ * Whether the owner level sets this list's reminder day and check on its page: a list of the
+ * company's own that is a section, as the host requires. Elsewhere they read the lines only.
+ */
+export const kinListWatchesEditable = (
+  def: Pick<KinListDefinition, "list" | "builtIn">,
+  shell: KinShell | null | undefined,
+  canEdit: boolean,
+) => canEdit && !def.builtIn && kinListSections(shell).some((one) => one.list === def.list);
 
 export interface KinListIndexRow {
   readonly list: KinListId;
@@ -1103,6 +1236,22 @@ export interface KinListRowView {
 }
 
 /** The table's columns: what the definition has, in the order a person reads an entry. */
+/** A list's Client filter, as its Client column: where an entry has a client, or one is picked. */
+export const kinListOffersClients = (
+  records: ReadonlyArray<Pick<KinRecord, "party">>,
+  filter: Pick<KinListFilter, "party" | "noParty">,
+) =>
+  filter.party !== null || filter.noParty || records.some((record) => record.party !== undefined);
+
+/** Internal receipt ties written by Kin (`invoice` key and `payment` id); never shown to people. */
+const KIN_RECEIPT_INTERNAL_FIELDS: ReadonlySet<string> = new Set(["invoice", "payment"]);
+const kinReceiptInternalField = (list: string | undefined, key: string) =>
+  list === "receipts" && KIN_RECEIPT_INTERNAL_FIELDS.has(key);
+const kinFieldLabel = (list: string | undefined, field: Pick<KinListField, "key" | "label">) =>
+  list === "receipts" && field.key === "reference" && field.label === "Reference"
+    ? "Payment reference"
+    : field.label;
+
 export function kinListColumns(
   def: KinListDefinition,
   records: ReadonlyArray<KinRecord>,
@@ -1120,14 +1269,14 @@ export function kinListColumns(
       ? [text("party", KIN_LISTS.entry.client)]
       : []),
     ...def.fields
-      .filter((field) => field.retired !== true)
+      .filter((field) => field.retired !== true && !kinReceiptInternalField(def.list, field.key))
       .map((field) => ({
         id: `field:${field.key}`,
-        label: field.label,
+        label: kinFieldLabel(def.list, field),
         numeric: field.type === "money" || field.type === "number",
       })),
     ...(def.amount ? [{ id: "amount", label: KIN_LISTS.entry.amount, numeric: true }] : []),
-    ...(records.some((record) => record.balance !== undefined && !kinDraftShowsNoBalance(record))
+    ...(records.some((record) => kinOwedBalance(record) !== null)
       ? [{ id: "owed", label: KIN_LISTS.entry.left, numeric: true }]
       : []),
   ];
@@ -1150,12 +1299,14 @@ export function kinListRow(
   const date = whenText(record.dateAt, record.dateAllDay ?? true, names, now);
   const due = whenText(record.dueAt, record.dueAllDay, names, now);
   const amount = record.amount === undefined ? null : kinMoneyText(record.amount);
-  const partPaid =
-    record.balance !== undefined &&
+  const owedBalance = kinOwedBalance(record);
+  const owed =
+    owedBalance !== null &&
     record.amount !== undefined &&
-    record.balance.minor > 0 &&
-    record.balance.minor < record.amount.minor;
-  const owed = partPaid ? `${kinMoneyText(record.balance!)} still owed` : null;
+    owedBalance.minor > 0 &&
+    owedBalance.minor < record.amount.minor
+      ? `${kinMoneyText(owedBalance)} still owed`
+      : null;
   // An invoice or quote with no client bills its typed name, said in the client's place.
   const billed = record.party === undefined ? kinBillToName(record.fields) : null;
   const party =
@@ -1189,11 +1340,10 @@ export function kinListRow(
         : { party: billed }
       : { party: record.party.title }),
     ...(record.amount === undefined ? {} : { amount: kinMoneyText(record.amount, true) }),
-    ...(record.balance === undefined || kinDraftShowsNoBalance(record)
-      ? {}
-      : { owed: kinMoneyText(record.balance, true) }),
+    ...(owedBalance === null ? {} : { owed: kinMoneyText(owedBalance, true) }),
   };
   for (const field of def?.fields ?? []) {
+    if (kinReceiptInternalField(def?.list, field.key)) continue;
     const shown = kinFieldText(field, record.fields?.[field.key], context);
     if (shown !== null) cells[`field:${field.key}`] = shown;
   }
@@ -1294,6 +1444,10 @@ export interface KinListEntryView {
   readonly balance: {
     readonly left: KinMoney;
     readonly leftText: string;
+    /** Whether what is left is owed; an invoice that owes nothing (a Draft) still takes payments. */
+    readonly owed: boolean;
+    /** "₹60,000.00 still owed", or "… left on this invoice" where it isn't owed. */
+    readonly leftCaption: string;
     readonly receivedText: string;
     /** "Received" on money owed to us, "Paid" on money we owe. */
     readonly receivedLabel: string;
@@ -1351,6 +1505,7 @@ export function kinListEntryView(
   const filesById = new Map((item.files ?? []).map((file) => [file.attachmentId, file]));
   const held = new Set<string>();
   const allFields = (def?.fields ?? []).flatMap((field): ReadonlyArray<KinListFieldView> => {
+    if (kinReceiptInternalField(item.list, field.key)) return [];
     const type = shownFieldType(field);
     const value = item.fields?.[field.key];
     const ids = type === "file" && value !== undefined && isList(value) ? value : [];
@@ -1367,7 +1522,7 @@ export function kinListEntryView(
     return [
       {
         key: field.key,
-        label: field.label,
+        label: kinFieldLabel(item.list, field),
         type,
         text,
         value: value === undefined || text === null ? null : value,
@@ -1395,8 +1550,12 @@ export function kinListEntryView(
   const billToName = billsByName
     ? allFields.find((field) => field.key === KIN_BILL_TO_NAME)
     : undefined;
+  // A bill to pay has no paid day yet: its day is when it is due, as Money's To pay counts it.
+  const toPay = item.list === "expenses" && item.state === "open";
+  const dueAt = toPay ? (item.dueAt ?? item.dateAt ?? null) : item.dueAt;
+  const dueAllDay = toPay && item.dueAt === null ? (item.dateAllDay ?? true) : item.dueAllDay;
   const date = whenText(item.dateAt, item.dateAllDay ?? true, names, now);
-  const due = whenText(item.dueAt, item.dueAllDay, names, now);
+  const due = whenText(dueAt, dueAllDay, names, now);
   const categories = [
     ...(def?.categories ?? []),
     ...(item.listCategory === undefined || def?.categories.includes(item.listCategory) === true
@@ -1447,6 +1606,7 @@ export function kinListEntryView(
     item.balance === undefined || item.amount === undefined
       ? null
       : { minor: item.amount.minor - item.balance.minor, currency: item.amount.currency };
+  const leftOwed = item.list !== "invoices" || kinRecordOwes(item);
   const doneLabel = kinListStateLabel(def, "done");
   const suggested = kinSuggestion(item);
   // A suggestion is paid, issued or sent by nobody until it is kept (the host refuses each).
@@ -1481,6 +1641,8 @@ export function kinListEntryView(
         : {
             left: item.balance,
             leftText: kinMoneyText(item.balance, true),
+            owed: leftOwed,
+            leftCaption: `${kinMoneyText(item.balance, true)} ${leftWords(leftOwed)}`,
             receivedText: kinMoneyText(received, true),
             receivedLabel: item.list === "invoices" ? KIN_LISTS.received : KIN_LISTS.paidOut,
             settled: item.balance.minor === 0,
@@ -1530,8 +1692,10 @@ export function kinListEntryView(
         ? item.dateAt === undefined
           ? null
           : KIN_DAY
-        : (kinDayLabel(def, kinNotIssued(item)) ?? null),
-    dueDay: kinWorkAllDay(item.dueAt, item.dueAllDay, names),
+        : toPay
+          ? null
+          : (kinDayLabel(def, kinNotIssued(item)) ?? null),
+    dueDay: kinWorkAllDay(dueAt, dueAllDay, names),
     dateDay: kinWorkAllDay(item.dateAt ?? null, item.dateAllDay ?? true, names),
     due,
     date,
@@ -1562,9 +1726,8 @@ export function kinEntryPrivateLine(
   if (names.me === null || (owner._tag === "person" && owner.personId === names.me))
     return KIN_LISTS.entry.private;
   const name = owner._tag === "person" ? names.people.get(owner.personId) : undefined;
-  return name === undefined
-    ? "Private. Only owners see this."
-    : `Private to ${name}. Only owners see this.`;
+  // Who reads it is Share with team's line beside it: a project's lead does too.
+  return name === undefined ? KIN_LISTS.entry.private : `Private to ${name}.`;
 }
 
 type Checked<A> =
@@ -1658,17 +1821,22 @@ export interface KinPaymentDraft {
   readonly tds?: string;
 }
 
+/** What is left to record on an entry: owed, or only left on an invoice that owes nothing. */
+const leftWords = (owed: boolean) =>
+  owed ? KIN_LISTS.entry.left.toLowerCase() : KIN_LISTS.entry.leftOnInvoice;
+
 /** What was typed as a payment, or why it can't be recorded. */
 export function kinPaymentCheck(
   draft: KinPaymentDraft,
   left: KinMoney,
+  owed = true,
 ):
   | { readonly ok: true; readonly amount: KinMoney; readonly tds?: KinMoney }
   | { readonly ok: false; readonly problem: string } {
   const tdsText = draft.tds?.trim() ?? "";
   const tds = tdsText === "" ? null : kinParseAmount(tdsText, left.currency);
   if (tdsText !== "" && (tds === null || tds.minor === 0))
-    return { ok: false, problem: "Enter the TDS deducted, like 4,000, or leave it blank." };
+    return { ok: false, problem: "Enter the tax withheld, like 4,000, or leave it blank." };
   // With TDS, the cash received may be left blank: the client kept it all as tax.
   const amount =
     tds !== null && draft.amount.trim() === ""
@@ -1679,7 +1847,7 @@ export function kinPaymentCheck(
   if (amount.minor + (tds?.minor ?? 0) > left.minor)
     return {
       ok: false,
-      problem: `That's more than the ${kinMoneyText(left, true)} still owed.`,
+      problem: `That's more than the ${kinMoneyText(left, true)} ${leftWords(owed)}.`,
     };
   if (!DAY.test(draft.paidOn)) return { ok: false, problem: "Pick the day it was received." };
   return tds === null ? { ok: true, amount } : { ok: true, amount, tds };
@@ -1780,12 +1948,60 @@ export const kinListCanTogglePayments = (def: KinListDefinition) =>
   def.amount && !def.builtIn && def.list !== "invoices";
 
 /** Whether the list's settings offer opening it to the team: a company-made list that isn't sensitive. */
-export const kinListCanOpenToTeam = (def: KinListDefinition) =>
-  def.team === true ||
-  (!def.builtIn &&
-    !def.sensitive &&
-    !(KIN_LISTS_NEVER_TEAM as ReadonlyArray<string>).includes(def.list) &&
-    def.name.trim().toLowerCase() !== "bank transactions");
+export const kinListCanOpenToTeam = (
+  def: Pick<KinListDefinition, "list" | "builtIn" | "sensitive" | "team" | "bankRegister">,
+) => def.team === true || teamable(def);
+
+const teamable = (
+  def: Pick<KinListDefinition, "list" | "builtIn" | "sensitive" | "bankRegister">,
+) =>
+  !def.builtIn &&
+  !def.sensitive &&
+  !(KIN_LISTS_NEVER_TEAM as ReadonlyArray<string>).includes(def.list) &&
+  !kinIsBankRegister(def);
+
+/**
+ * The whole team sees this entry through its team list, as the host's `personSees` decides: an
+ * unlabelled entry made since the list opened, unless the list takes payments while Money is off.
+ */
+const kinEntryOnTeamList = (
+  item: Pick<KinRecord, "sensitive" | "sensitiveInherited" | "createdAt">,
+  def: KinListDefinition | null,
+  shell: KinShell | null | undefined,
+) =>
+  def !== null &&
+  def.team === true &&
+  teamable(def) &&
+  typeof def.teamSince === "number" &&
+  !item.sensitive &&
+  item.sensitiveInherited !== true &&
+  Date.parse(item.createdAt) >= def.teamSince &&
+  !(
+    def.payments === true &&
+    def.list !== "dates" &&
+    def.list !== "subscriptions" &&
+    !kinSectionSwitchOn(shell, "money")
+  );
+
+const KIN_TEAM_LIST_ENTRY = {
+  owners:
+    "Everyone on the team sees this. Amounts and private details stay hidden from anyone without Money.",
+  teammate: "Everyone on the team sees this.",
+} as const;
+
+/**
+ * Who sees an entry its team list shows the whole team, in place of the share switch, which
+ * changes nothing there (`personSees`); null keeps the switch, as on any other list.
+ */
+export const kinEntryWhoSees = (
+  item: Pick<KinRecord, "sensitive" | "sensitiveInherited" | "createdAt">,
+  def: KinListDefinition | null,
+  shell: KinShell | null | undefined,
+  ownerLevel: boolean,
+): { readonly line: string } | null =>
+  kinEntryOnTeamList(item, def, shell)
+    ? { line: ownerLevel ? KIN_TEAM_LIST_ENTRY.owners : KIN_TEAM_LIST_ENTRY.teammate }
+    : null;
 
 const LABEL_MAX = 60;
 export const KIN_LIST_LABEL_MAX = LABEL_MAX;
@@ -1810,8 +2026,11 @@ export function kinListEditInput(
   for (const category of def.categories) {
     const label = (draft.categoryLabels[category] ?? "").trim();
     if (label === kinCategoryLabel(category, def)) continue;
-    // Cleared, or typed back as stored: it shows as stored again.
-    categories[category] = label === "" || label === category ? null : label;
+    // Cleared, or typed back as its default name: clear any stored custom label.
+    categories[category] =
+      label === "" || label === category || label === kinCategoryLabel(category, null)
+        ? null
+        : label;
   }
   const renamed = name !== def.name;
   const payments = draft.payments !== (def.payments === true);

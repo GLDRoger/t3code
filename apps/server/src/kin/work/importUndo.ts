@@ -8,7 +8,7 @@ import type * as Statement from "effect/sql/Statement";
 
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { unvoidEntry } from "../gendocs/numbering.ts";
-import { KinRecords } from "./KinRecords.ts";
+import { KinRecords, clientsPinned } from "./KinRecords.ts";
 import { parseFields, type FieldValue } from "./lists.ts";
 import { FUNDED_BY, REIMBURSEMENT } from "./reimbursement.ts";
 import { listDef } from "./registers.ts";
@@ -68,8 +68,8 @@ export type UndoReport = {
   }>;
 };
 
-const PAID_IN_KIN = "a payment recorded in Kin is on it";
-const numberedIn = (number: string) => `Kin issued it ${number}, which stays in its series`;
+const PAID_IN_KIN = "a payment recorded in Avalon Flow is on it";
+const numberedIn = (number: string) => `Avalon Flow issued it ${number}, which stays in its series`;
 
 /**
  * Entries of `ids` holding a number Kin issued or adopted itself, not one the import kept: the
@@ -305,10 +305,13 @@ const decide = Effect.fn("KinImport.undoPlan")(function* (
   }
   const lists: Array<UndoReport["lists"][number]> = [];
   for (const list of made) {
-    const [held] = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM kin_records
-      WHERE org_id = ${orgId} AND register_id = ${list}`;
+    const [held] = yield* sql<{ n: number; bank: number }>`SELECT
+      (SELECT COUNT(*) FROM kin_records WHERE org_id = ${orgId} AND register_id = ${list}) AS n,
+      EXISTS (SELECT 1 FROM kin_registers WHERE org_id = ${orgId} AND register_id = ${list}
+        AND bank_register = 1) AS bank`;
     const left = (held?.n ?? 0) - gone.filter((one) => one.registerId === list).length;
-    lists.push({ list, action: left === 0 ? "remove" : "keep", entries: left });
+    // Kin took it as the bank register since: it stays, as the bank's list always does.
+    lists.push({ list, action: left === 0 && held?.bank !== 1 ? "remove" : "keep", entries: left });
   }
 
   const report: UndoReport = {
@@ -336,7 +339,7 @@ const decide = Effect.fn("KinImport.undoPlan")(function* (
 });
 
 export const IMPORT_BUSY =
-  "Kin is importing or undoing a file for this company now. Wait for it to finish, then try again.";
+  "Avalon Flow is importing or undoing a file for this company now. Wait for it to finish, then try again.";
 /** An unfinished apply's row is held this long past its last chunk (`$.beat`); past it, its host stopped. */
 const IMPORT_LEASE_MS = 60_000;
 export const beating = (beat: number | undefined, now: number) =>
@@ -439,11 +442,13 @@ export const undoBatch = Effect.fn("KinImport.undo")(function* (
         yield* removeChunk(orgId, chunk, indexed);
         if (entry !== undefined) entry.done = Math.min(gone.length, index + CHUNK);
       }
+      if (gone.some((row) => row.registerId === "clients") && (yield* clientsPinned(sql, orgId)))
+        yield* (yield* KinRefreshObserver).touch(orgId, "pins");
       // A list's number series outlives it: defined again, the list carries on its numbers.
       for (const one of lists)
         if (one.action === "remove")
           yield* sql`DELETE FROM kin_registers WHERE org_id = ${orgId} AND register_id = ${one.list}
-            AND NOT EXISTS (SELECT 1 FROM kin_records WHERE org_id = ${orgId} AND register_id = ${one.list})`;
+            AND bank_register = 0 AND NOT EXISTS (SELECT 1 FROM kin_records WHERE org_id = ${orgId} AND register_id = ${one.list})`;
       const report =
         refused.length === 0
           ? plan.report

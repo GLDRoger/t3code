@@ -1,6 +1,6 @@
 import { kinAccessMeAtom } from "@t3tools/client-runtime/kin/kinAccess";
 import { useAtomValue } from "@effect/atom-react";
-import { LegendList } from "@legendapp/list/react-native";
+import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
 import { useNavigation } from "@react-navigation/native";
 import { kinOwnerLevelAtom } from "@t3tools/client-runtime/kin/kinAccess";
 import { kinHostLink } from "@t3tools/client-runtime/kin/kinHost";
@@ -9,9 +9,11 @@ import { KIN_SEARCH } from "@t3tools/client-runtime/kin/kinDocs";
 import {
   KIN_TASK_FILTER,
   KIN_TASK_GROUP_BY,
-  KIN_TASK_MORE_VIEWS,
+  kinTaskFilter,
   kinTaskFilterProjects,
-  kinTaskQuickFilters,
+  kinTasksScope,
+  kinTasksScoped,
+  kinTasksScopeTotals,
   kinTasksOnCount,
   KIN_TASKS,
   kinNeedsYouCount,
@@ -21,6 +23,7 @@ import {
   kinTaskStepStatusShown,
   kinTasksByMove,
   kinTasksDealFacts,
+  kinTasksGroupBy,
   kinTasksGroupedBy,
   kinTasksSharedAbout,
   kinTasksTick,
@@ -39,25 +42,24 @@ import {
   kinWorkListFooter,
   kinWorkNothing,
   kinWorkOffline,
+  KIN_WORK_DEFAULT_FILTER,
   kinWorkOverview,
   kinWorkRow,
   kinWorkShown,
   type KinWorkFilter,
-  type KinWorkNames,
   type KinWorkOverview,
   type KinWorkRef,
 } from "@t3tools/client-runtime/kin/kinWork";
 import {
-  KIN_WORK_COPY,
   kinWorkApplied,
   kinWorkListNotice,
+  kinWorkNoticeLine,
   type KinWorkAction,
 } from "@t3tools/client-runtime/kin/kinWorkChanges";
 import {
   KIN_WORK_HOME,
   kinWorkAskDraft,
   kinWorkFilterCleared,
-  kinWorkFilterLabel,
   kinWorkOwnerSelected,
 } from "@t3tools/client-runtime/kin/kinWorkHome";
 import {
@@ -82,12 +84,13 @@ import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { Chip } from "../../components/ui/Chip";
+import { SegmentedControl } from "../../components/ui/SegmentedControl";
+import { KinTasksUndoToast } from "./components/KinTasksUndoToast";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { ListSection } from "../../components/ui/ListSection";
 import { NavigationRow } from "../../components/ui/NavigationRow";
 import { Notice } from "../../components/ui/Notice";
 import { ScreenContent } from "../../components/ui/ScreenContent";
-import { Toast } from "../../components/ui/Toast";
 import { connectionAtomRuntime } from "../../connection/runtime";
 import { useNowMinuteMs } from "../../lib/clock";
 import { cn } from "../../lib/cn";
@@ -122,7 +125,7 @@ import {
   type KinWorkDirectory,
   type KinWorkTarget,
 } from "./state/useKinWork";
-import { useKinSectionNamed, useKinSectionOn } from "./state/useKinShell";
+import { useKinSectionNamed, useKinSectionOn, useKinShell } from "./state/useKinShell";
 import { runKinCommand } from "@t3tools/client-runtime/kin/kinRunCommand";
 
 /** Task lists kept while their screen is away, so coming back reads nothing the stream brought. */
@@ -149,6 +152,8 @@ export function KinTasksList(
       readonly bar: Pick<React.ComponentProps<typeof AppBar>, "actions" | "menus">;
       /** False while the project's section is off: no New task under it. */
       readonly adds: boolean;
+      /** Optional handle to scroll this list to a section in its header. */
+      readonly listRef?: React.RefObject<LegendListRef | null>;
     };
   },
 ) {
@@ -220,7 +225,8 @@ export function KinTasksList(
     list.refresh();
   };
   const { filter } = listState;
-  const shown = kinListShown(listState, kinHostLink(useKinHostAt(environmentId)));
+  const link = kinHostLink(useKinHostAt(environmentId));
+  const shown = kinListShown(listState, link);
   const scope = useKinViewerScope(environmentId);
   const overview = kinWorkOverview(
     live.summary,
@@ -229,6 +235,7 @@ export function KinTasksList(
     kinTasksOnCount(listState.records, names.me),
   );
   const clientsOn = useKinSectionOn(environmentId, "clients");
+  const shell = useKinShell(environmentId);
   const previousClientsOn = useRef(clientsOn);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- section saves do not change task sequence numbers
   useEffect(() => {
@@ -249,11 +256,27 @@ export function KinTasksList(
       : null;
   const [ticked, setTicked] = useState<ReadonlyArray<KinTaskTicked<KinRecord>>>([]);
   const held = kinTasksTickedShown(ticked, changed, notice);
-  // A project's own list is always its project's, so only the rest of the filter is a chip.
-  const narrowed = kinWorkFilterLabel(
-    props.within === undefined ? filter : { ...filter, party: null, project: null },
+  // Mine and Team's totals and the Filter's "of": every task the reader sees, unnarrowed.
+  const unnarrowed = kinWorkOverview(
+    live.summary,
+    KIN_WORK_DEFAULT_FILTER,
     names,
+    kinTasksOnCount(listState.records, names.me),
   );
+  // A project's own list is always its project's, so only the rest of the filter is a chip.
+  const sheet = kinTaskFilter({
+    filter: props.within === undefined ? filter : { ...filter, party: null, project: null },
+    overview,
+    names,
+    shown: listState.total,
+    of:
+      props.within !== undefined
+        ? null
+        : (unnarrowed.chips.find(
+            (chip) => chip.id === (filter.view === "closed" ? "closed" : "open"),
+          )?.count ?? null),
+  });
+  const narrowed = sheet.chip;
   const ownerLevel = useAtomValue(kinOwnerLevelAtom(connectionAtomRuntime, environmentId));
   const { within } = props;
   const pulse = useKinAttention({ environmentId, orgId }, within === undefined);
@@ -262,7 +285,7 @@ export function KinTasksList(
   const counts = list.counts();
   // The same number the dock's Tasks badge shows (`useKinTasksNeedsYou`).
   const needsYou = kinNeedsYouCount({ counts, dealFacts: facts.length });
-  const groupBy = filter.groupBy ?? "me";
+  const groupBy = kinTasksGroupBy(filter);
   const searching = within === undefined && filter.text.trim() !== "";
   const listed: ReadonlyArray<KinTasksItem<KinRecord>> =
     within === undefined &&
@@ -277,6 +300,7 @@ export function KinTasksList(
           names,
           facts,
           read: listState.seq !== null,
+          mine: kinWorkByMove(filter),
         })
       : within === undefined && groupBy !== "me" && !searching
         ? kinTasksGroupedBy({ records, groupBy, summary: live.summary, names, now })
@@ -342,15 +366,17 @@ export function KinTasksList(
     return navigation.addListener("focus", clear);
   }, [list, navigation, resumed, search]);
   const steps = useKinTaskSteps({ environmentId, orgId });
+  const scopeTotals = kinTasksScopeTotals(unnarrowed, counts);
   const base = { environmentId: String(environmentId), orgId: String(orgId) };
   const filterMenu = kinWorkFilterMenu({
     overview,
+    sheet,
     filter,
-    me: names.me,
     everyone: within === undefined,
     groups: within === undefined,
     choices: within === undefined ? props.choices : null,
     records,
+    named,
     onChange: (next) => list.setFilter(next),
   });
   return (
@@ -371,7 +397,15 @@ export function KinTasksList(
               ]),
           ...(add === null
             ? []
-            : [{ accessibilityLabel: KIN_WORK_NEW, icon: "plus" as const, onPress: add }]),
+            : [
+                {
+                  accessibilityLabel: KIN_WORK_NEW,
+                  icon: "plus" as const,
+                  // Nothing can be saved without the host, so it waits greyed.
+                  disabled: link !== "connected",
+                  onPress: add,
+                },
+              ]),
           ...(within?.bar.actions ?? []),
         ]}
         menus={[filterMenu, ...(within?.bar.menus ?? [])]}
@@ -392,6 +426,7 @@ export function KinTasksList(
       <ScreenContent surface="screen">
         {/* Hundreds of tasks stay cheap: only the rows in view mount. */}
         <LegendList<KinTasksItem<KinRecord>>
+          ref={within?.listRef}
           renderScrollComponent={NativeScrollView}
           getItemType={(item) => item.type}
           className="flex-1"
@@ -421,6 +456,29 @@ export function KinTasksList(
                   />
                 </View>
               ) : null}
+              {within !== undefined ? null : (
+                <View className="px-4">
+                  <SegmentedControl
+                    options={(["mine", "team"] as const).map((one) => {
+                      const total = scopeTotals[one];
+                      return {
+                        value: one,
+                        label:
+                          total === null
+                            ? KIN_TASK_FILTER[one]
+                            : `${KIN_TASK_FILTER[one]} ${total}`,
+                        accessibilityLabel:
+                          total === null
+                            ? KIN_TASK_FILTER[one]
+                            : `${KIN_TASK_FILTER[one]}, ${total}`,
+                      };
+                    })}
+                    selected={kinTasksScope(filter)}
+                    onSelect={(one) => list.setFilter(kinTasksScoped(filter, one, names.me))}
+                    size="compact"
+                  />
+                </View>
+              )}
               {narrowed === null && grouped === null ? null : (
                 <View className="flex-row flex-wrap gap-2 px-4">
                   {grouped === null ? null : (
@@ -429,7 +487,7 @@ export function KinTasksList(
                       selected
                       trailingIcon="xmark"
                       accessibilityLabel={`${grouped}. ${KIN_WORK_HOME.clearFilter}`}
-                      onPress={() => list.setFilter({ ...filter, groupBy: "me" })}
+                      onPress={() => list.setFilter({ ...filter, groupBy: "person" })}
                     />
                   )}
                   {narrowed === null ? null : (
@@ -454,7 +512,7 @@ export function KinTasksList(
               {notice === null || notice.undo !== null ? null : (
                 <View className="px-4">
                   <Notice
-                    message={`${notice.key}: ${notice.text}`}
+                    message={kinWorkNoticeLine(notice, records)}
                     tone={notice.kind === "failed" ? "danger" : "default"}
                     onDismiss={changes.dismiss}
                   />
@@ -532,6 +590,7 @@ export function KinTasksList(
                     quietWhenNone
                     state={found}
                     scope={scope}
+                    shell={shell}
                     onRetry={search.retry}
                     onOpen={openHit}
                   />
@@ -666,7 +725,7 @@ export function KinTasksList(
       {notice === null || notice.undo === null ? null : (
         <KinTasksUndoToast
           key={`${notice.key}:${notice.text}`}
-          text={notice.text}
+          text={kinWorkNoticeLine(notice, records)}
           bottom={(tab?.bottomClearance ?? 0) + 12}
           onUndo={() =>
             void changes.undo(
@@ -782,52 +841,17 @@ function KinTasksDoneRow(props: { readonly count: number; readonly onPress: () =
   );
 }
 
-/** Marked done or reopened from a row: the way back, for eight seconds, over the dock. */
-function KinTasksUndoToast(props: {
-  readonly text: string;
-  readonly bottom: number;
-  readonly onUndo: (() => void) | null;
-  readonly onDismiss: () => void;
-}) {
-  const { onDismiss, onUndo } = props;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the Undo stays eight seconds, then the change only lives in the task's Activity
-  useEffect(() => {
-    const timer = setTimeout(onDismiss, UNDO_MS);
-    return () => clearTimeout(timer);
-  }, [onDismiss]);
-  return (
-    <View
-      collapsable={false}
-      className="absolute right-4 left-4 z-[100]"
-      style={{ bottom: props.bottom }}
-      pointerEvents="box-none"
-    >
-      <Toast
-        // Without an Undo beside it, a notice wraps so its whole sentence is read.
-        singleLine={onUndo !== null}
-        opaque
-        message={props.text}
-        {...(onUndo === null ? {} : { action: { label: KIN_WORK_COPY.undo, onPress: onUndo } })}
-        dismissMode="swipe"
-        onDismiss={onDismiss}
-      />
-    </View>
-  );
-}
-
-const UNDO_MS = 8_000;
-
 /** Stable, so the toast's eight seconds don't start again on every render. */
 const forgetLeft = () => appAtomRegistry.set(kinTaskLeftAtom, null);
 
 /**
- * Tasks' one filter: five at a glance (`kinTaskQuickFilters`), then More filters with the other
- * views, client, project, who has it and how it groups.
+ * Tasks' one Filter: Open or Done, Only show one view, who has it, which client or project,
+ * Team's grouping, then how many of how many it shows, and Reset.
  */
 function kinWorkFilterMenu(props: {
   readonly overview: KinWorkOverview;
+  readonly sheet: ReturnType<typeof kinTaskFilter>;
   readonly filter: KinWorkFilter;
-  readonly me: KinWorkNames["me"];
   /** Whether who has what is offered, which a project's own list leaves out. */
   readonly everyone: boolean;
   /** Whether Group by is offered, which a project's own list leaves out. */
@@ -835,9 +859,10 @@ function kinWorkFilterMenu(props: {
   readonly choices: KinWorkChoices | null;
   /** The rows in view, whose projects the Filter offers too. */
   readonly records: ReadonlyArray<KinRecord>;
+  readonly named: (text: string) => string;
   readonly onChange: (filter: KinWorkFilter) => void;
 }) {
-  const { overview, filter, choices, onChange } = props;
+  const { overview, sheet, filter, choices, onChange } = props;
   const pickMenu = (
     id: string,
     title: string,
@@ -868,49 +893,52 @@ function kinWorkFilterMenu(props: {
             ],
           },
         ];
-  const groupBy = filter.groupBy ?? "me";
+  const groupBy = kinTasksGroupBy(filter);
   return {
     title: KIN_WORK_HOME.filter,
     icon: "line.3.horizontal.decrease.circle" as const,
     items: [
       {
-        id: "quick",
+        id: "status",
         // Untitled, the iOS toolbar would head the group with its items' labels run together.
         title: "",
         inline: true,
-        items: kinTaskQuickFilters(filter, overview, props.me).map((one) => ({
-          id: `quick:${one.id}`,
+        items: sheet.status.map((one) => ({
+          id: `status:${one.id}`,
           title: one.label,
           ...(one.count === null ? {} : { subtitle: String(one.count) }),
           selected: one.selected,
           onPress: () => onChange(one.next),
         })),
       },
+      ...(sheet.only.length === 0
+        ? []
+        : [
+            {
+              id: "only",
+              title: KIN_TASK_FILTER.only,
+              inline: true,
+              items: sheet.only.map((one) => ({
+                id: `only:${one.id}`,
+                title: one.label,
+                ...(one.count === null ? {} : { subtitle: String(one.count) }),
+                selected: one.selected,
+                onPress: () => onChange(one.next),
+              })),
+            },
+          ]),
       {
         id: "more",
-        title: KIN_TASK_FILTER.more,
+        title: "",
+        inline: true,
         items: [
-          {
-            id: "view",
-            title: KIN_WORK_HOME.show,
-            inline: true,
-            items: overview.chips
-              .filter((chip) => KIN_TASK_MORE_VIEWS.includes(chip.id))
-              .map((chip) => ({
-                id: `view:${chip.id}`,
-                title: chip.label,
-                ...(chip.count === null ? {} : { subtitle: String(chip.count) }),
-                selected: chip.selected,
-                onPress: () => onChange({ ...filter, view: chip.selected ? "open" : chip.id }),
-              })),
-          },
           ...(choices === null
             ? []
             : [
                 ...pickMenu(
                   "client",
-                  KIN_WORK_HOME.byClient,
-                  KIN_WORK_HOME.allClients,
+                  props.named(KIN_WORK_HOME.byClient),
+                  props.named(KIN_WORK_HOME.allClients),
                   filter.party,
                   choices.clients,
                   (party) => ({ ...filter, party }),
@@ -947,29 +975,39 @@ function kinWorkFilterMenu(props: {
                   ],
                 },
               ]),
-          ...(!props.groups
+          // Mine is always by whose move it is; Team groups by person or another way.
+          ...(!props.groups || groupBy === "me"
             ? []
             : [
                 {
                   id: "group",
                   title: KIN_TASKS.groupBy,
-                  items: [
-                    ...KIN_TASK_GROUP_BY.map((one) => ({
-                      id: `group:${one.id}`,
-                      title: one.label,
-                      selected: one.id === groupBy,
-                      onPress: () => onChange({ ...filter, groupBy: one.id }),
-                    })),
-                    // Said once, here: the order never changes.
-                    {
-                      id: "group:order",
-                      title: KIN_TASKS.order,
-                      disabled: true,
-                      onPress: () => {},
-                    },
-                  ],
+                  items: KIN_TASK_GROUP_BY.filter((one) => one.id !== "me").map((one) => ({
+                    id: `group:${one.id}`,
+                    title: one.label,
+                    selected: one.id === groupBy,
+                    onPress: () => onChange({ ...filter, groupBy: one.id }),
+                  })),
                 },
               ]),
+        ],
+      },
+      {
+        id: "count",
+        title: "",
+        inline: true,
+        items: [
+          ...(sheet.showing === null
+            ? []
+            : [{ id: "count:showing", title: sheet.showing, disabled: true, onPress: () => {} }]),
+          {
+            id: "count:reset",
+            title: KIN_TASK_FILTER.reset,
+            disabled: sheet.reset === null,
+            onPress: () => {
+              if (sheet.reset !== null) onChange(sheet.reset);
+            },
+          },
         ],
       },
     ],

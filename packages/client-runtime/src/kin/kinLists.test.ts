@@ -17,9 +17,15 @@ import {
   KIN_LIST_DEFAULT_FILTER,
   kinFieldText,
   kinListColumns,
+  kinListOffersClients,
   kinListWatches,
+  kinListRemindChoices,
+  kinListCheckWords,
+  kinListCheckDraftOf,
+  kinListCheckInput,
   kinListEditDraftOf,
   kinListCanOpenToTeam,
+  kinEntryWhoSees,
   kinListEditInput,
   kinAmountAsking,
   kinAmountCheck,
@@ -183,6 +189,10 @@ describe("money", () => {
       ok: false,
       problem: "That's more than the ₹60,000.00 still owed.",
     });
+    // On an invoice that owes nothing (a numbered Draft), the same limit, not called owed.
+    expect(
+      kinPaymentCheck({ amount: "60,000.01", paidOn: "2026-11-12", note: "" }, left, false),
+    ).toEqual({ ok: false, problem: "That's more than the ₹60,000.00 left on this invoice." });
     // TDS counts towards what is owed, and alone it may settle the rest.
     const day = { paidOn: "2026-11-12", note: "" };
     expect(kinPaymentCheck({ ...day, amount: "54,000", tds: "6,000" }, left)).toEqual({
@@ -204,24 +214,18 @@ describe("a private entry", () => {
     const meera = KinPersonId.make("p-meera");
     const names = new Map([[rhea, "Rhea Kapoor"]]);
     const rheas = { _tag: "person", personId: rhea } as const;
-    expect(kinEntryPrivateLine(rheas, { people: names, me: rhea })).toBe(
-      "Private. Only owners see this.",
-    );
+    expect(kinEntryPrivateLine(rheas, { people: names, me: rhea })).toBe("Private.");
     expect(kinEntryPrivateLine(rheas, { people: names, me: meera })).toBe(
-      "Private to Rhea Kapoor. Only owners see this.",
+      "Private to Rhea Kapoor.",
     );
     // Nobody's own, or a name not known here: no name, never "you".
     const agent = { _tag: "agent", agentId: KinAgentId.make("lead-finance") } as const;
-    expect(kinEntryPrivateLine(agent, { people: names, me: meera })).toBe(
-      "Private. Only owners see this.",
-    );
+    expect(kinEntryPrivateLine(agent, { people: names, me: meera })).toBe("Private.");
     expect(
       kinEntryPrivateLine({ _tag: "person", personId: meera }, { people: names, me: rhea }),
-    ).toBe("Private. Only owners see this.");
+    ).toBe("Private.");
     // Before the host says who is reading: no name, and still never "you".
-    expect(kinEntryPrivateLine(rheas, { people: names, me: null })).toBe(
-      "Private. Only owners see this.",
-    );
+    expect(kinEntryPrivateLine(rheas, { people: names, me: null })).toBe("Private.");
   });
 });
 
@@ -338,6 +342,13 @@ describe("a list by its definition", () => {
       shelf: "rec-acme",
     };
     const row = kinListRow(record({ fields }), def, context);
+    // Like its Client column, its Client filter shows only where an entry has a client.
+    const party = { recordId: "rec-acme", key: "C-1", title: "Acme" } as never;
+    expect([
+      kinListOffersClients([record({})], KIN_LIST_DEFAULT_FILTER),
+      kinListOffersClients([record({}), record({ party })], KIN_LIST_DEFAULT_FILTER),
+      kinListOffersClients([], { ...KIN_LIST_DEFAULT_FILTER, noParty: true }),
+    ]).toEqual([false, true, true]);
     expect(kinListColumns(def, [record({})]).map((column) => column.label)).toEqual([
       "Entry",
       "Status",
@@ -423,7 +434,10 @@ describe("a list by its definition", () => {
         check: { field: "onHand", below: "reorder" },
         remindOn: "bookedFor",
       }),
-    ).toEqual(["Kin warns when On hand is below Reorder point", "Kin reminds on Booked for"]);
+    ).toEqual([
+      "Avalon Flow warns when On hand is below Reorder point",
+      "Avalon Flow reminds on Booked for",
+    ]);
     expect(
       kinListWatches({
         fields,
@@ -431,9 +445,51 @@ describe("a list by its definition", () => {
         remindOn: "date",
         dateLabel: "Booking date" as never,
       }),
-    ).toEqual(["Kin warns when On hand is above 500", "Kin reminds on Booking date"]);
+    ).toEqual([
+      "Avalon Flow warns when On hand is above 500",
+      "Avalon Flow reminds on Booking date",
+    ]);
     // An older host sends neither: nothing is watched as far as this screen can say.
     expect(kinListWatches({ fields })).toEqual([]);
+
+    // The owner level's Remind on: the due day (always watched, so it is what nothing stored
+    // means), its own date, then each live date field.
+    const retired = {
+      ...fields[2]!,
+      key: "oldDay",
+      label: "Old day" as never,
+      retired: true as const,
+    };
+    const remind = kinListRemindChoices({
+      fields: [...fields, retired],
+      remindOn: "bookedFor",
+      dueLabel: "Check-out" as never,
+      dateLabel: "Booking date" as never,
+    });
+    expect(remind.choices.map((one) => [one.label, one.remindOn])).toEqual([
+      ["Check-out", null],
+      ["Booking date", "date"],
+      ["Booked for", "bookedFor"],
+    ]);
+    expect(remind.choices.find((one) => one.id === remind.current)?.label).toBe("Booked for");
+    const unset = kinListRemindChoices({ fields });
+    expect(unset.choices.map((one) => one.label)).toEqual(["Due date", "Its date", "Booked for"]);
+    expect(unset.choices.find((one) => one.id === unset.current)?.label).toBe("Due date");
+    expect(kinListRemindChoices({ fields, remindOn: "date" }).current).toBe(unset.choices[1]!.id);
+
+    // Warn when: the rule in words, a draft of it, and what a draft sends.
+    expect(kinListCheckWords({ fields, check: { field: "onHand", below: "reorder" } })).toBe(
+      "On hand is below Reorder point",
+    );
+    expect(kinListCheckWords({ fields })).toBeNull();
+    const draft = kinListCheckDraftOf({ fields, check: { field: "onHand", above: 500 } });
+    expect(kinListCheckInput(draft)).toEqual({ ok: true, check: { field: "onHand", above: 500 } });
+    expect(kinListCheckInput({ ...draft, side: "below", other: "reorder" })).toEqual({
+      ok: true,
+      check: { field: "onHand", below: "reorder" },
+    });
+    expect(kinListCheckInput({ ...draft, number: "lots" }).ok).toBe(false);
+    expect(kinListCheckDraftOf({ fields }).field).toBe("onHand");
   });
 
   it("finishes a part-paid entry by receiving exactly what is left", () => {
@@ -489,6 +545,22 @@ describe("a list by its definition", () => {
         context,
       ).cells.owed,
     ).toBe("₹0.00");
+    // A Draft with money in, and a Paid invoice with a balance left, owe nothing on the card and
+    // in Money home: their row and column say nothing owed either.
+    for (const state of ["open", "done"] as const) {
+      const row = kinListRow({ ...billed, state }, invoices, context);
+      expect([state, row.cells.owed, row.owed]).toEqual([state, undefined, null]);
+      expect(columnIds([{ ...billed, state }])).not.toContain("owed");
+      // Record payment keeps its raw figure, and says it is left rather than owed.
+      const balance = kinListEntryView({ ...billed, state }, invoices, context).balance;
+      expect([balance?.left, balance?.leftCaption]).toEqual([
+        billed.balance,
+        "₹60,000.00 left on this invoice",
+      ]);
+    }
+    expect(kinListEntryView(billed, invoices, context).balance?.leftCaption).toBe(
+      "₹60,000.00 still owed",
+    );
     expect(kinListRow({ ...drafted, list: undefined }, invoices, context).cells.owed).toBe(
       "₹1,00,000.00",
     );
@@ -565,6 +637,27 @@ describe("a list by its definition", () => {
     expect(
       kinListColumns(issued, [{ ...kept, state: "open" }]).find((one) => one.id === "date")?.label,
     ).toBe("Date");
+    // A bill to pay is due on its day, as Money's To pay counts it: it has no paid day yet.
+    const expenses = list({
+      list: KinListId.make("expenses"),
+      amount: true,
+      states: ["open", "done", "dropped"],
+      stateLabels: { open: "To pay" as never, done: "Paid" as never, dropped: "Void" as never },
+      dueLabel: "Due" as never,
+      dateLabel: "Paid on" as never,
+    });
+    const bill = { ...kept, list: "expenses", state: "open" as const, dueAt: null };
+    expect(kinListEntryView(bill, expenses, context)).toMatchObject({
+      dateLabel: null,
+      dueLabel: "Due",
+      due: kinListEntryView({ ...bill, state: "done" }, expenses, context).date,
+    });
+    expect(
+      kinListEntryView({ ...bill, dueAt: "2026-12-09T00:00:00.000Z" }, expenses, context).due,
+    ).not.toBe(kinListEntryView(bill, expenses, context).due);
+    expect(kinListEntryView({ ...bill, state: "done" }, expenses, context)).toMatchObject({
+      dateLabel: "Paid on",
+    });
     // Its page notes Money only where Money would count it, a draft that it is owed only once
     // issued, and offers Not needed only where it can drop it.
     expect(kinSuggestionKeep(suggested, issued)).toEqual({
@@ -624,6 +717,37 @@ describe("a list by its definition", () => {
     ).toEqual({ ok: false, problem: "Every status needs a name." });
   });
 
+  it("says the whole team sees an entry its team list shows them, with no switch, as the host decides", () => {
+    const opened = Date.parse("2026-10-01T00:00:00.000Z");
+    const team = list({ team: true, teamSince: opened });
+    const entry = record({});
+    const owners =
+      "Everyone on the team sees this. Amounts and private details stay hidden from anyone without Money.";
+    const teammate = "Everyone on the team sees this.";
+    // The owner and a co-owner are both owner level; a teammate is not.
+    expect(kinEntryWhoSees(entry, team, null, true)).toEqual({ line: owners });
+    expect(kinEntryWhoSees(entry, team, null, false)).toEqual({ line: teammate });
+    for (const [item, def] of [
+      [entry, list({})],
+      [entry, null],
+      [entry, list({ team: true })],
+      [entry, list({ team: true, teamSince: opened, sensitive: true })],
+      [entry, { ...team, list: KinListId.make("quotes") }],
+      [record({ sensitive: true }), team],
+      [record({ sensitiveInherited: true }), team],
+      [record({ createdAt: "2026-09-30T23:59:59.000Z" }), team],
+    ] as const) {
+      expect(kinEntryWhoSees(item, def, null, true)).toBeNull();
+      expect(kinEntryWhoSees(item, def, null, false)).toBeNull();
+    }
+    // A team list taking payments is in Money: the team sees it only while Money is on.
+    const paid = list({ team: true, teamSince: opened, payments: true });
+    const moneyOff = { rev: 1, sections: [{ id: "money", on: false }] } as never;
+    expect(kinEntryWhoSees(entry, paid, null, true)).toEqual({ line: owners });
+    expect(kinEntryWhoSees(entry, paid, moneyOff, true)).toBeNull();
+    expect(kinEntryWhoSees(entry, team, moneyOff, false)).toEqual({ line: teammate });
+  });
+
   it("offers the team switch only on a company-made list that isn't sensitive, and sends only a change", () => {
     const def = list({});
     expect(kinListCanOpenToTeam(def)).toBe(true);
@@ -631,7 +755,8 @@ describe("a list by its definition", () => {
       list({ sensitive: true }),
       list({ builtIn: true }),
       list({ list: "quotes" as never }),
-      list({ name: "Bank transactions" as never }),
+      list({ bankRegister: true }),
+      list({ list: "bank_transactions" as never, name: "Prior ledger" as never }),
     ])
       expect(kinListCanOpenToTeam(closed)).toBe(false);
     const draft = kinListEditDraftOf(def);
@@ -652,10 +777,10 @@ describe("a list by its definition", () => {
     });
   });
 
-  it("shows a category as it was written unless the list labels it, and saves only label changes", () => {
+  it("shows a category by its label or with an initial capital, and saves only label changes", () => {
     const def = list({
       amount: true,
-      categories: ["gst" as never, "income tax" as never],
+      categories: ["gst" as never, "income tax" as never, "office" as never],
       categoryLabels: { gst: "GST" as never },
     });
     expect(kinListRow(record({ listCategory: "gst" as never }), def, context).cells.category).toBe(
@@ -663,13 +788,20 @@ describe("a list by its definition", () => {
     );
     expect(
       kinListRow(record({ listCategory: "income tax" as never }), def, context).cells.category,
-    ).toBe("income tax");
+    ).toBe("Income tax");
+    expect(
+      kinListRow(record({ listCategory: "office" as never }), def, context).cells.category,
+    ).toBe("Office");
     const draft = kinListEditDraftOf(def);
-    expect(draft.categoryLabels).toEqual({ gst: "GST", "income tax": "income tax" });
+    expect(draft.categoryLabels).toEqual({
+      gst: "GST",
+      "income tax": "Income tax",
+      office: "Office",
+    });
     expect(
       kinListEditInput(orgId, def, {
         ...draft,
-        categoryLabels: { gst: " ", "income tax": "Income tax" },
+        categoryLabels: { gst: " ", "income tax": "Direct tax", office: "Office" },
         payments: true,
       }),
     ).toEqual({
@@ -678,8 +810,27 @@ describe("a list by its definition", () => {
         orgId,
         list: "equipment",
         rev: 3,
-        categoryLabels: { gst: null, "income tax": "Income tax" },
+        categoryLabels: { gst: null, "income tax": "Direct tax" },
         payments: true,
+      },
+    });
+    const renamed = list({
+      amount: true,
+      categories: ["income tax" as never],
+      categoryLabels: { "income tax": "Direct tax" as never },
+    });
+    expect(
+      kinListEditInput(orgId, renamed, {
+        ...kinListEditDraftOf(renamed),
+        categoryLabels: { "income tax": "Income tax" },
+      }),
+    ).toEqual({
+      ok: true,
+      input: {
+        orgId,
+        list: "equipment",
+        rev: 3,
+        categoryLabels: { "income tax": null },
       },
     });
   });
@@ -706,7 +857,7 @@ describe("a list by its definition", () => {
       { id: "total", label: "Billed", lines: ["₹1,50,000"] },
     ]);
     expect(header.groups.map((group) => [group.label, group.totals, group.billed])).toEqual([
-      ["rent", ["₹60,000"], "₹1,00,000 billed"],
+      ["Rent", ["₹60,000"], "₹1,00,000 billed"],
       ["No category", ["Nothing"], "₹50,000 billed"],
     ]);
     const none = header.groups[1]!.narrowed!;
@@ -881,5 +1032,91 @@ describe("a list by its definition", () => {
         (text) => kinParseMoney(text, "INR")?.currency,
       ),
     ).toEqual(["SGD", "AUD", "CAD", "HKD", "NZD", "USD", "USD", "EUR", "JPY", "CNY"]);
+  });
+});
+
+describe("payment receipt entry fields", () => {
+  const receiptsDef = list({
+    list: KinListId.make("receipts"),
+    name: "Receipts" as KinListDefinition["name"],
+    prefix: "RCT",
+    states: ["open", "waiting", "dropped"],
+    stateLabels: { open: "Draft" as never, waiting: "Issued" as never, dropped: "Void" as never },
+    defaultState: "open",
+    sensitive: true,
+    amount: true,
+    dateLabel: "Received on",
+    fields: [
+      { key: "number", label: "Receipt number", type: "text", sensitive: false },
+      { key: "towards", label: "Towards", type: "text", sensitive: false },
+      {
+        key: "mode",
+        label: "Mode",
+        type: "choice",
+        choices: ["bank transfer", "upi", "cheque", "cash", "card", "other"],
+        sensitive: false,
+      },
+      { key: "reference", label: "Reference", type: "text", sensitive: false },
+      { key: "invoice", label: "Invoice", type: "text", sensitive: false },
+      { key: "payment", label: "Payment", type: "text", sensitive: false },
+      { key: "file", label: "Receipt file", type: "file", sensitive: true },
+    ],
+  });
+
+  const receiptDetail: KinRecordDetail = {
+    ...record({
+      key: "RCT-1",
+      list: KinListId.make("receipts"),
+      title: "Received towards INV/26-27/003" as KinRecord["title"],
+      state: "waiting",
+      amount: { minor: 2_500_000, currency: "INR" },
+      fields: {
+        number: "RCT/26-27/001",
+        towards: "Invoice INV/26-27/003",
+        mode: "bank transfer",
+        reference: "UTR987654321",
+        invoice: "INV-3",
+        payment: "pay_8a3f9c0d1e2b3c4d5e6f",
+      },
+    }),
+    notes: "",
+    links: [],
+    changes: [],
+    comments: [],
+    files: [],
+    seq: 1,
+    source: { chatId: null, messageId: null },
+    assignedBy: null,
+    assignedAt: null,
+    createdBy: { _tag: "person", personId: "owner" as never },
+  };
+
+  it("hides raw internal invoice key and pay_ payment id and labels reference as Payment reference", () => {
+    const entry = kinListEntryView(receiptDetail, receiptsDef, context);
+    expect(entry.fields.map((field) => field.key)).toEqual([
+      "number",
+      "towards",
+      "mode",
+      "reference",
+      "file",
+    ]);
+    expect(entry.fields.find((field) => field.key === "reference")).toMatchObject({
+      label: "Payment reference",
+      text: "UTR987654321",
+    });
+    expect(entry.fields.map((field) => field.text).join(" ")).not.toContain("pay_");
+    expect(entry.fields.map((field) => field.text).join(" ")).not.toContain("INV-3");
+
+    const columns = kinListColumns(receiptsDef, [receiptDetail]);
+    expect(columns.map((column) => column.id)).not.toContain("field:payment");
+    expect(columns.map((column) => column.id)).not.toContain("field:invoice");
+    expect(columns.find((column) => column.id === "field:reference")?.label).toBe(
+      "Payment reference",
+    );
+
+    const row = kinListRow(receiptDetail, receiptsDef, context);
+    expect(row.cells["field:payment"]).toBeUndefined();
+    expect(row.cells["field:invoice"]).toBeUndefined();
+    expect(row.cells["field:reference"]).toBe("UTR987654321");
   });
 });

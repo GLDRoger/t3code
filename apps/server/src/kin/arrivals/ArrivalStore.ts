@@ -1,10 +1,11 @@
+import { capText } from "../text.ts";
 import type { KinOrgId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import { liveConnections, sendAsOf } from "../connections/ConnectionRows.ts";
+import { shortHash } from "../shortHash.ts";
 import { mailProviderOf } from "../connections/mailProviders.ts";
 import { DAY_MS, HOUR_MS, MINUTE_MS } from "../durations.ts";
 import type { ArrivalClass, ArrivalContact, ArrivalRows } from "./classify.ts";
@@ -18,15 +19,13 @@ const KEEP_MS = 30 * DAY_MS;
 const PARKED_RETRY_MS = [MINUTE_MS, 5 * MINUTE_MS, 30 * MINUTE_MS, 2 * HOUR_MS, DAY_MS];
 const PARKED_PER_READ = 20;
 
-const hash = (...parts: ReadonlyArray<string>) =>
-  NodeCrypto.createHash("sha256").update(parts.join("\0")).digest("hex").slice(0, 32);
 export const arrivalIdOf = (orgId: KinOrgId, connectionId: string, messageId: string) =>
-  `arr_${hash(orgId, connectionId, messageId)}`;
+  `arr_${shortHash([orgId, connectionId, messageId].join("\0"), 32)}`;
 /** The same message in any mailbox of the org: its Message-ID with the sender it claims. */
 export const mailKeyOf = (orgId: KinOrgId, from: string, internetId: string | null) =>
   internetId === null || internetId.trim() === ""
     ? null
-    : hash(orgId, from.toLowerCase(), internetId.trim());
+    : shortHash([orgId, from.toLowerCase(), internetId.trim()].join("\0"), 32);
 
 /** Kin's rows that classify decides on, read in the feed's transaction. */
 export const rowsFor = Effect.fn("KinArrivalStore.rows")(function* (
@@ -70,11 +69,6 @@ export const rowsFor = Effect.fn("KinArrivalStore.rows")(function* (
     FROM kin_records r WHERE r.org_id = ${orgId} AND r.register_id IN ('invoices', 'quotes')
       AND r.state IN ('open', 'waiting')
     ORDER BY r.key`;
-  const billers = yield* sql<{ from: string }>`SELECT DISTINCT a.from_address AS "from"
-    FROM kin_arrivals a, json_each(a.refs_json, '$.records') r
-    WHERE a.org_id = ${orgId} AND a.outcome = 'filed' AND a.from_address IS NOT NULL
-      AND json_extract(r.value, '$.list') = 'expenses'
-    ORDER BY a.from_address`;
   return {
     own: addresses,
     sentThreads: new Map(
@@ -88,7 +82,6 @@ export const rowsFor = Effect.fn("KinArrivalStore.rows")(function* (
       number: typeof row.number === "string" ? row.number : null,
       unique: row.shown === 1,
     })),
-    billers: new Set(billers.map((row) => row.from.toLowerCase())),
   } satisfies ArrivalRows;
 });
 
@@ -105,6 +98,26 @@ export const known = Effect.fn("KinArrivalStore.known")(function* (
       AND message_id IN ${sql.in(messageIds)}
     ORDER BY message_id`;
   return new Set(rows.map((row) => row.messageId));
+});
+
+const encodeThreads = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
+
+export const latestByThread = Effect.fn("KinArrivalStore.latestByThread")(function* (
+  orgId: KinOrgId,
+  connectionId: string,
+  threadIds: ReadonlyArray<string>,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const encoded = yield* encodeThreads(threadIds);
+  const rows = yield* sql<{ threadId: string; class: ArrivalClass; reason: string | null }>`
+    SELECT thread_id AS "threadId", class, reason FROM (
+      SELECT thread_id, class, reason, ROW_NUMBER() OVER (
+        PARTITION BY thread_id ORDER BY received_at DESC, noticed_at DESC, message_id DESC
+      ) AS rank
+      FROM kin_arrivals WHERE org_id = ${orgId} AND connection_id = ${connectionId}
+        AND class IS NOT NULL AND thread_id IN (SELECT value FROM json_each(${encoded}))
+    ) WHERE rank = 1`;
+  return new Map(rows.map((row) => [row.threadId, row]));
 });
 
 export type Parked = {
@@ -162,6 +175,8 @@ type Arrived = {
   readonly class: ArrivalClass;
   readonly reason: string;
   readonly needsLook: boolean;
+  readonly hasFile: boolean | null;
+  readonly senderCheck: "passed" | "failed" | "not checked" | null;
 };
 
 /** Only the first insert or transition out of parked claims a message. */
@@ -175,21 +190,24 @@ export const claim = Effect.fn("KinArrivalStore.claim")(function* (
   const state = arrived.needsLook ? "new" : "settled";
   const outcome = arrived.needsLook ? null : "nothing";
   const settledAt = arrived.needsLook ? null : now;
-  const reason = arrived.reason.slice(0, 200);
+  const reason = capText(arrived.reason, 200);
+  const hasFile = arrived.hasFile === null ? null : Number(arrived.hasFile);
   const made = parked
     ? yield* sql`UPDATE kin_arrivals SET thread_id = ${arrived.threadId},
           mail_key = ${arrived.mailKey}, from_address = ${arrived.fromAddress},
           received_at = ${arrived.receivedAt}, class = ${arrived.class},
+          has_file = ${hasFile}, sender_check = ${arrived.senderCheck},
           state = ${state},
           outcome = ${outcome}, reason = ${reason}, settled_at = ${settledAt}, retry_at = NULL
         WHERE org_id = ${orgId} AND arrival_id = ${arrived.arrivalId} AND state = 'parked'
         RETURNING arrival_id`
     : yield* sql`INSERT INTO kin_arrivals (org_id, arrival_id, connection_id, message_id,
           thread_id, mail_key, from_address, received_at, noticed_at, class, state, outcome,
-          reason, settled_at)
+          reason, settled_at, has_file, sender_check)
         VALUES (${orgId}, ${arrived.arrivalId}, ${arrived.connectionId}, ${arrived.messageId},
           ${arrived.threadId}, ${arrived.mailKey}, ${arrived.fromAddress}, ${arrived.receivedAt},
-          ${now}, ${arrived.class}, ${state}, ${outcome}, ${reason}, ${settledAt})
+          ${now}, ${arrived.class}, ${state}, ${outcome}, ${reason}, ${settledAt}, ${hasFile},
+          ${arrived.senderCheck})
         ON CONFLICT DO NOTHING RETURNING arrival_id`;
   return made.length > 0;
 });
@@ -203,7 +221,7 @@ export const settleNothing = Effect.fn("KinArrivalStore.settleNothing")(function
 ) {
   const sql = yield* SqlClient.SqlClient;
   yield* sql`UPDATE kin_arrivals SET state = 'settled', outcome = 'nothing',
-      reason = ${reason.slice(0, 200)}, agent_id = NULL, event_id = NULL, settled_at = ${now},
+      reason = ${capText(reason, 200)}, agent_id = NULL, event_id = NULL, settled_at = ${now},
       retry_at = NULL
     WHERE org_id = ${orgId} AND arrival_id = ${arrivalId} AND state = 'parked'`;
 });
@@ -231,17 +249,23 @@ export const gap = Effect.fn("KinArrivalStore.gap")(function* (
 ) {
   const sql = yield* SqlClient.SqlClient;
   yield* sql`INSERT INTO kin_arrivals (org_id, arrival_id, connection_id, message_id, noticed_at,
-      received_at, class, state, outcome, reason, settled_at)
-    VALUES (${orgId}, ${`gap_${hash(orgId, connectionId, String(window.from))}`}, ${connectionId},
+      received_at, class, state, outcome, reason, settled_at, retry_at)
+    VALUES (${orgId}, ${`gap_${shortHash([orgId, connectionId, String(window.from)].join("\0"), 32)}`}, ${connectionId},
       ${`gap:${window.from}`}, ${window.to}, ${window.from}, 'gap', 'settled', 'nothing',
-      ${reason.slice(0, 200)}, ${window.to})
+      ${capText(reason, 200)}, ${window.to}, ${window.to})
     ON CONFLICT DO NOTHING`;
 });
 
-/** What is past its 30 days goes; a parked message waits for its read however long. */
+/** Parked mail and pending gap work survive the history retention window. */
 export const prune = Effect.fn("KinArrivalStore.prune")(function* (now: number) {
   const sql = yield* SqlClient.SqlClient;
   // Retention scans every org, bounded by the batch.
   yield* sql`DELETE FROM kin_arrivals WHERE rowid IN (SELECT rowid FROM kin_arrivals
-      WHERE noticed_at < ${now - KEEP_MS} AND state != 'parked' ORDER BY noticed_at LIMIT 5000)`;
+      WHERE noticed_at < ${now - KEEP_MS} AND state != 'parked'
+        AND (class IS NOT 'gap' OR retry_at IS NULL OR NOT EXISTS (
+          SELECT 1 FROM kin_connections c WHERE c.org_id = kin_arrivals.org_id
+            AND c.connection_id = kin_arrivals.connection_id AND c.removed_at IS NULL
+            AND c.person_id IS NULL
+        ))
+      ORDER BY noticed_at LIMIT 5000)`;
 });

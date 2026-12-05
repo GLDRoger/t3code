@@ -1,7 +1,10 @@
 import {
   kinBodyMarkdown,
   kinChangedMark,
+  kinFoldDecision,
+  kinFoldTalk,
   kinMessageLabel,
+  kinNoteMarkdown,
   kinWithdrawnLine,
   kinPlainText,
   type KinFeedRow,
@@ -16,6 +19,7 @@ import {
   type KinReplyButton,
 } from "@t3tools/client-runtime/kin/kinReplyButtons";
 import { kinCardDraws, KIN_CARD_COPY } from "@t3tools/client-runtime/kin/kinCardPresentation";
+import { kinAskInPlace, kinAskRefStatus } from "@t3tools/client-runtime/kin/kinAskBlocks";
 import {
   kinDraftMarkdown,
   kinMessageLayout,
@@ -48,13 +52,17 @@ import {
   KIN_REACTION_EMOJI,
   KinOrgId,
   type EnvironmentId,
+  type KinMessage,
   type KinMessageRef,
   KinPersonId,
   type KinReactionEmoji,
   type KinWidget,
   kinWhenFormat,
 } from "@t3tools/contracts";
+import { useAtomValue } from "@effect/atom-react";
 import { Link } from "@tanstack/react-router";
+import * as Option from "effect/Option";
+import { AsyncResult } from "effect/reactivity";
 import { FileTextIcon, MessagesSquareIcon, ReplyIcon, SmilePlusIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 
@@ -66,6 +74,8 @@ import { Menu, MenuCheckboxItem, MenuPopup, MenuTrigger } from "../components/ui
 import { cn } from "../lib/utils";
 import { KinCard } from "./KinCards";
 import { KinCardGroup } from "./KinCardGroup";
+import { kinClient } from "./kinClient";
+import { appAtomRegistry } from "../rpc/atomRegistry";
 import { KinMessageAttachments } from "./KinMessageAttachments";
 import { KinLinkedMarkdown, KinMessagePage } from "./KinMessagePage";
 import { KinTurnReceipt } from "./KinTurnReceipt";
@@ -88,6 +98,8 @@ const BUBBLE =
 // Dark accent is a 4% hover wash that vanishes on the black canvas, so dark takes the raised tone.
 const OTHER_BUBBLE =
   "min-w-0 max-w-[85%] rounded-2xl bg-accent px-3.5 py-2 text-sm text-foreground dark:bg-card";
+// An agent's progress update: in the column its next bubble's words take, muted, with no fill.
+const UPDATE_LINE = "min-w-0 max-w-[85%] px-3.5 py-1 text-sm text-muted-foreground";
 
 /** Who and when, over the first bubble of a group. The bubble's own label reads both aloud. */
 function HeadLine(props: {
@@ -215,10 +227,14 @@ export function KinMessageRow(props: {
   const deleted = message.status === "deleted";
   const suggested = message.status === "suggested";
   const hasBody = !deleted && message.body.trim().length > 0;
+  const update = hasBody && !row.own && message.progress === true;
   const hasCard =
     !deleted &&
     message.widgetId !== null &&
     kinCardDraws(props.widget, props.environmentId, hasBody);
+  // A private ask's line: the asked person reads the card here, by id; everyone else the line.
+  const inPlace = kinAskInPlace(message, { personId: props.viewerPersonId });
+  const askStatus = deleted ? null : kinAskRefStatus(message);
   const attachments = deleted ? [] : (message.attachments ?? []);
   const refs = deleted ? [] : (message.refs ?? []);
   // Files alone need no bubble; a deleted or edited message still says so in one.
@@ -229,10 +245,8 @@ export function KinMessageRow(props: {
     (!hasCard && (deleted || attachments.length === 0));
   const mine = new Set(props.reactions.flatMap((chip) => (chip.mine ? [chip.emoji] : [])));
   const canReact = onReact !== null && !deleted;
-  const layout = row.own || !hasBody ? "bubble" : kinMessageLayout(message);
+  const layout = row.own || !hasBody || update ? "bubble" : kinMessageLayout(message);
   const label = kinMessageLabel(row, formatTime(message.createdAt));
-  const receipt = deleted ? null : kinTurnReceiptLine(message.turnChanges);
-  const buttons = kinReplyButtons(message);
   // A page's card is its foot, across the page's width.
   const onPage = hasBubble && layout !== "bubble";
   const card =
@@ -288,12 +302,14 @@ export function KinMessageRow(props: {
         <div
           role={hasBubble ? undefined : "article"}
           aria-label={hasBubble ? undefined : kinMessageLabel(row, formatTime(message.createdAt))}
+          className="max-w-full"
         >
           <KinMessageAttachments
             environmentId={props.environmentId}
             attachments={attachments}
             previewKey={props.previewKey}
             clientMessageId={message.clientMessageId}
+            own={row.own}
           />
         </div>
       )}
@@ -318,7 +334,11 @@ export function KinMessageRow(props: {
             )}
           </div>
         ) : hasBubble ? (
-          <div role="article" aria-label={label} className={row.own ? BUBBLE : OTHER_BUBBLE}>
+          <div
+            role="article"
+            aria-label={label}
+            className={update ? UPDATE_LINE : row.own ? BUBBLE : OTHER_BUBBLE}
+          >
             {hasBody ? (
               <KinLinkedMarkdown
                 markdown={message.body}
@@ -334,30 +354,35 @@ export function KinMessageRow(props: {
                 {suggested ? KIN_CHAT_COPY.suggestion : changed}
               </p>
             ) : null}
+            {askStatus === null ? null : (
+              <p className="pt-0.5 text-xs font-medium text-muted-foreground">{askStatus}</p>
+            )}
           </div>
         ) : null}
         {canReact && (hasBubble || !hasCard) ? (
           <KinReactMenu mine={mine} onReact={onReact} />
         ) : null}
       </div>
+      {inPlace.kind === "card" && !deleted ? (
+        <div className="min-w-0 w-full max-w-[85%]">
+          <KinAskInPlaceCard
+            askId={inPlace.askId}
+            ended={message.askRef?.ended?.ending ?? null}
+            environmentId={props.environmentId}
+            orgId={props.orgId}
+            viewerPersonId={props.viewerPersonId}
+          />
+        </div>
+      ) : null}
       {hasCard && !onPage ? (
         <div className="flex w-full items-start gap-1">
           <div className="min-w-0 max-w-[85%] flex-1">{card}</div>
           {canReact && !hasBubble ? <KinReactMenu mine={mine} onReact={onReact} /> : null}
         </div>
       ) : null}
-      {buttons.length === 0 ? null : (
-        <KinReplyButtons
-          buttons={buttons}
-          environmentId={props.environmentId}
-          orgId={props.orgId}
-        />
-      )}
-      {receipt === null ? null : (
-        <KinTurnReceipt
-          line={receipt}
-          turnChanges={message.turnChanges}
-          links={message.links}
+      {row.footerInFeed === true ? null : (
+        <KinReplyFooter
+          message={message}
           environmentId={props.environmentId}
           orgId={props.orgId}
           connected={props.connected}
@@ -388,7 +413,75 @@ export function KinMessageRow(props: {
   );
 }
 
+/** A private ask drawn where its group line is, read once from the host for the asked person. */
+function KinAskInPlaceCard(props: {
+  readonly askId: string;
+  /** How the line says the ask ended; a change reads the card again, so it drops its buttons. */
+  readonly ended: string | null;
+  readonly environmentId: EnvironmentId;
+  readonly orgId: string;
+  readonly viewerPersonId: KinPersonId | null;
+}) {
+  const read = kinClient.askCard({
+    environmentId: props.environmentId,
+    input:
+      props.ended === null ? { askId: props.askId } : { askId: props.askId, ended: props.ended },
+  });
+  const card = Option.getOrNull(AsyncResult.value(useAtomValue(read)));
+  if (card?.kind !== "card") return null;
+  return (
+    <KinCard
+      widget={card.ask.widget}
+      environmentId={props.environmentId}
+      orgId={props.orgId}
+      viewerPersonId={props.viewerPersonId}
+      heldFor={null}
+      onTapped={() => appAtomRegistry.refresh(read)}
+    />
+  );
+}
+
 /** Up to three buttons under an agent's reply, each opening what it named. */
+export function KinReplyFooter(props: {
+  readonly message: KinMessage;
+  readonly buttons?: ReadonlyArray<KinReplyButton> | undefined;
+  readonly environmentId: EnvironmentId;
+  readonly orgId: string;
+  readonly connected: boolean;
+  readonly standalone?: boolean;
+}) {
+  const { message } = props;
+  const receipt = message.status === "deleted" ? null : kinTurnReceiptLine(message.turnChanges);
+  const buttons = props.buttons ?? kinReplyButtons(message);
+  if (buttons.length === 0 && receipt === null) return null;
+  const content = (
+    <>
+      {buttons.length === 0 ? null : (
+        <KinReplyButtons
+          buttons={buttons}
+          environmentId={props.environmentId}
+          orgId={props.orgId}
+        />
+      )}
+      {receipt === null ? null : (
+        <KinTurnReceipt
+          line={receipt}
+          turnChanges={message.turnChanges}
+          links={message.links}
+          environmentId={props.environmentId}
+          orgId={props.orgId}
+          connected={props.connected}
+        />
+      )}
+    </>
+  );
+  return props.standalone ? (
+    <div className={cn(ROW, "items-start", rowSpacing(true))}>{content}</div>
+  ) : (
+    content
+  );
+}
+
 function KinReplyButtons(props: {
   readonly buttons: ReadonlyArray<KinReplyButton>;
   readonly environmentId: EnvironmentId;
@@ -548,7 +641,11 @@ function KinWithdrawnRow(props: {
 
 /** A line from Kin itself, such as a reply that failed: muted, centred, never a bubble. */
 export function KinSystemRow(props: {
+  /** A notice's heading: the line then reads as a small card, its heading first. */
+  readonly title?: string | null;
   readonly body: string;
+  /** Opens Settings on Agents, for the notice that no agent is running; null offers nothing. */
+  readonly onOpenAgents?: (() => void) | null;
   /** Sends the owner's unanswered message again; null shows the line alone. */
   readonly onRetry: (() => void) | null;
   /** The task or project the notice names, opened in Tasks; null for none. */
@@ -567,12 +664,40 @@ export function KinSystemRow(props: {
 }) {
   const open = props.open ?? null;
   const discussion = props.discussion ?? null;
+  const linked = kinNoteMarkdown(props.body);
+  const title = props.title ?? null;
+  const onOpenAgents = props.onOpenAgents ?? null;
+  if (title !== null)
+    return (
+      <div className="mx-auto w-full max-w-3xl px-8 py-2">
+        <div className="flex flex-col items-start gap-3 rounded-lg border border-border bg-card p-4">
+          <div className="flex flex-col gap-1">
+            <p className="text-sm font-medium text-foreground">{title}</p>
+            <p className="text-sm text-muted-foreground">{props.body}</p>
+          </div>
+          {onOpenAgents === null ? null : (
+            <Button size="sm" onClick={onOpenAgents}>
+              Open agents
+            </Button>
+          )}
+        </div>
+      </div>
+    );
   return (
     <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-center gap-2 px-8 py-1">
-      <p className="text-center text-xs text-muted-foreground">{props.body}</p>
+      {linked === null ? (
+        <p className="text-center text-xs text-muted-foreground">{props.body}</p>
+      ) : (
+        <ChatMarkdown
+          text={linked}
+          cwd={undefined}
+          parseRawHtml={false}
+          className="w-auto text-center text-xs text-muted-foreground"
+        />
+      )}
       {open === null ? null : (
         <Button
-          size="xs"
+          size="sm"
           variant="outline"
           render={
             <Link
@@ -591,7 +716,7 @@ export function KinSystemRow(props: {
       )}
       {discussion === null ? null : (
         <Button
-          size="xs"
+          size="sm"
           variant="outline"
           render={
             <Link
@@ -609,7 +734,7 @@ export function KinSystemRow(props: {
         </Button>
       )}
       {props.onRetry === null ? null : (
-        <Button size="xs" variant="outline" onClick={props.onRetry}>
+        <Button size="sm" variant="outline" onClick={props.onRetry}>
           Retry
         </Button>
       )}
@@ -770,25 +895,10 @@ export function KinDayRow(props: { readonly label: string }) {
   );
 }
 
-const joinNames = (names: ReadonlyArray<string>) =>
-  names.length <= 1
-    ? (names[0] ?? "Agents")
-    : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
-
-// The decision is markdown; the fold line shows its first line as plain text.
-const firstLine = (markdown: string) =>
-  markdown
-    .split("\n")
-    .find((line) => line.trim().length > 0)
-    ?.replace(/[*_`#>]/g, "")
-    .trim() ?? "";
-
 /** Folded agent talk, as T3's work-group row: who talked, what they settled, how much. */
 export function KinFoldRow(props: { readonly row: FoldRow; readonly onToggle: () => void }) {
   const { row } = props;
-  const decision = row.decision === null ? null : firstLine(row.decision);
-  const talk = row.open ? "are still talking it over" : "talked it over";
-  const label = [`${joinNames(row.authors)} ${talk}`, decision, `${row.count} messages`]
+  const label = [kinFoldTalk(row), kinFoldDecision(row), `${row.count} messages`]
     .filter(Boolean)
     .join(" · ");
   return (
@@ -839,7 +949,7 @@ export function KinPendingRow(props: {
         <div
           role={hasBody ? undefined : "article"}
           aria-label={hasBody ? undefined : label}
-          className={cn(!failed && "opacity-70")}
+          className={cn("max-w-full", !failed && "opacity-70")}
         >
           <KinMessageAttachments
             environmentId={props.environmentId}
@@ -847,6 +957,7 @@ export function KinPendingRow(props: {
             previewKey={props.previewKey}
             clientMessageId={entry.clientMessageId}
             unposted
+            own
           />
         </div>
       )}

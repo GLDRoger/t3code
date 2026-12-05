@@ -1,5 +1,7 @@
+import { registerToolkit } from "../mcp/registerToolkit.ts";
 import * as SocialMcp from "../social/mcp.ts";
 import * as SalesMcp from "../sales/mcp.ts";
+import * as ConnectionsMcp from "../connections/mcp.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as Routines from "../triggers/routines.ts";
 import * as DeferralFlow from "../triggers/deferralFlow.ts";
@@ -7,9 +9,12 @@ import * as ScheduledTasks from "../triggers/scheduledTasks.ts";
 import * as KinSchedules from "../triggers/kinSchedules.ts";
 import * as Watchdogs from "../triggers/watchdogs.ts";
 import * as HostBackupCheck from "../host/backupCheck.ts";
+import * as CacheDaily from "../host/cacheDaily.ts";
 import * as RunningSpend from "../host/runningSpend.ts";
+import * as SessionUpkeep from "../host/sessionUpkeep.ts";
 import * as OfflineCatchUp from "../host/offlineCatchUp.ts";
 import * as GithubReaders from "../triggers/githubReaders.ts";
+import { KinDeferralGithubReader } from "../triggers/deferralGithub.ts";
 import * as OwnerCheck from "../triggers/ownerCheck.ts";
 import * as TriggerScheduler from "../triggers/KinTriggerScheduler.ts";
 import * as TriggerStore from "../triggers/KinTriggerStore.ts";
@@ -44,26 +49,27 @@ import * as Clock from "effect/Clock";
 import * as Scan from "../memory/secretScan.ts";
 import * as LeadMemory from "./LeadMemory.ts";
 import * as Cache from "../memory/MemoryCache.ts";
-import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import { KinLeadToolkit } from "./mcp/tools.ts";
 import { handlers } from "./mcp/handlers.ts";
 import { KinWorkToolkit } from "../work/mcp/tools.ts";
+import { handlers as placeHandlers, KinPlaceToolkit } from "../featureMap/placeTool.ts";
 import { handlers as workHandlers } from "../work/mcp/handlers.ts";
 import { KinDocsToolkit } from "../work/mcp/docTools.ts";
 import { handlers as documentHandlers, KinDocumentToolkit } from "../gendocs/mcp.ts";
 import { handlers as pictureHandlers, KinPictureToolkit } from "../pictures/mcp.ts";
 import * as PictureRenderer from "../pictures/renderer.ts";
 import * as Render from "../gendocs/render.ts";
-import * as Toolchain from "../gendocs/toolchain.ts";
 import * as Workspace from "../gendocs/workspace.ts";
 import { handlers as docHandlers } from "../work/mcp/docHandlers.ts";
 import { handlers as statementHandlers } from "../work/mcp/statementHandlers.ts";
 import * as Bills from "../work/bills.ts";
+import * as KinAttachmentStore from "../chat/KinAttachmentStore.ts";
 import { handlers as billHandlers } from "../work/mcp/billHandlers.ts";
 import { KinBillToolkit } from "../work/mcp/billTools.ts";
 import { KinStatementToolkit } from "../work/mcp/statementTools.ts";
 import * as ArrivalFeed from "../arrivals/ArrivalFeed.ts";
 import * as KinPulse from "../pulse/KinPulse.ts";
+import * as FollowUps from "../watches/followUps.ts";
 import * as KinWatchRounds from "../watches/KinWatchRounds.ts";
 import * as KinRecommend from "../recommend/KinRecommend.ts";
 import { handlers as pulseHandlers, KinPulseToolkit } from "../pulse/mcp.ts";
@@ -115,17 +121,19 @@ export function containStartup<A, E, R>(layer: Layer.Layer<A, E, R>) {
 const routineRuntime = Layer.mergeAll(
   Routines.layer,
   DeferralFlow.layer,
-  ScheduledTasks.layer,
+  ScheduledTasks.layerWithHandler,
   GitHubWatch.liveLayer,
   Watchdogs.layer,
   HostBackupCheck.layer,
   RunningSpend.layer,
+  CacheDaily.jobLayer,
+  SessionUpkeep.layer,
   KinPulse.layer,
   ArrivalFeed.liveLayer,
   KinWatchRounds.layer,
   KinRecommend.layer,
 ).pipe(
-  Layer.provideMerge(LeadDelivery.layer),
+  Layer.provideMerge(LeadDelivery.sweepLayer),
   Layer.provideMerge(TriggerScheduler.layer),
   Layer.provideMerge(Layer.mergeAll(TriggerStore.layer, TriggerInbox.layer)),
   // Kin builds in its contained startup scope; orchestration runtime does not expose its scheduler.
@@ -202,7 +210,7 @@ const memorySync = Effect.fn("KinMemory.syncDue")(function* (
       ({ orgId }) =>
         memory.syncCheckout(orgId).pipe(
           Effect.catchCause((cause) =>
-            Effect.logWarning("Kin memory sync failed; the next wake-up re-checks", {
+            Effect.logWarning("Kin memory sync failed", {
               orgId,
               cause: Cause.pretty(cause),
             }),
@@ -259,14 +267,16 @@ const runner = Layer.effectDiscard(
     // A deferral card's decision tap reads its committed item through this runtime's memory.
     const chat = yield* Effect.serviceOption(KinChatService);
     if (Option.isSome(chat))
-      yield* chat.value.attachDeferralItems((orgId, itemId) =>
-        memory.readItemQuietly(orgId, itemId, "triggers").pipe(
-          Effect.asSome,
-          Effect.catchTags({
-            MemoryNotFound: () => Effect.succeedNone,
-            MemoryDuplicateId: () => Effect.succeedNone,
-          }),
-        ),
+      yield* chat.value.attachDeferralItems(
+        (orgId, itemId) =>
+          memory.readItemQuietly(orgId, itemId, "triggers").pipe(
+            Effect.asSome,
+            Effect.catchTags({
+              MemoryNotFound: () => Effect.succeedNone,
+              MemoryDuplicateId: () => Effect.succeedNone,
+            }),
+          ),
+        yield* KinDeferralGithubReader,
       );
     if (Option.isSome(writer) && Option.isSome(memoryChanges))
       yield* memoryChanges.value.attachWriter({
@@ -275,6 +285,8 @@ const runner = Layer.effectDiscard(
         retire: writer.value.retire,
         restore: writer.value.restore,
         recordDecision: writer.value.recordDecision,
+        readRulesBook: writer.value.readRulesBook,
+        saveRulesBook: writer.value.saveRulesBook,
         items: (orgId) => memory.items(orgId),
         snapshot: (orgId) => memory.snapshotItems(orgId),
       });
@@ -311,26 +323,33 @@ const runner = Layer.effectDiscard(
     }).pipe(forkParked);
   }),
 ).pipe(
-  Layer.provide(WakeupRunner.layer.pipe(Layer.provide(ReplyBridge.layer))),
+  Layer.provide(WakeupRunner.layer),
   Layer.provide(Layer.mergeAll(OwnerCheck.layer, RoutineContent.layer)),
+);
+
+const ownerNotices = OwnerNotices.layer.pipe(Layer.provide(KinChatRepository.layer));
+// Memory captures its sync hook when the service is built.
+export const memoryLayer = Memory.layer.pipe(
+  Layer.provide(ownerNotices),
+  Layer.provide(
+    FollowUps.rememberSnapshots.pipe(
+      Layer.provide(TriggerService.syncHooksLayer),
+      Layer.provide(TriggerService.layer),
+      Layer.provide(KinChatRepository.layer),
+    ),
+  ),
 );
 
 const withServices = <A, E, R>(entry: Layer.Layer<A, E, R>) =>
   entry.pipe(
+    Layer.provide(LeadDelivery.serviceLayer),
     Layer.provide(
       Layer.mergeAll(KinLeadRegistry.layer, KinLeadPrompt.layer, KinTurnContent.layer).pipe(
-        Layer.provideMerge(Layer.mergeAll(Memory.layer, KinChatRepository.layer)),
+        Layer.provideMerge(KinChatRepository.layer),
       ),
     ),
-    Layer.provide(OwnerNotices.layer.pipe(Layer.provide(KinChatRepository.layer))),
-    Layer.provide(
-      TriggerService.syncHooksLayer.pipe(
-        Layer.provide(TriggerService.layer),
-        Layer.provide(KinChatRepository.layer),
-      ),
-    ),
+    Layer.provide(ownerNotices),
     Layer.provide(KinPersistence.layer),
-    Layer.provide(GithubReaders.layer),
   );
 
 // TRIG-15: memory writes to the default branch land through PRs, as Kin's GitHub App where it is
@@ -346,14 +365,15 @@ const memoryPullRequests = Layer.unwrap(
 const registration = Layer.mergeAll(
   SocialMcp.registration,
   SalesMcp.registration,
-  McpHttpServer.toolkitRegistration(withAlwaysLoaded(KinLeadToolkit), handlers),
-  McpHttpServer.toolkitRegistration(withAlwaysLoaded(KinWorkToolkit), workHandlers),
-  McpHttpServer.toolkitRegistration(withAlwaysLoaded(KinDocsToolkit), docHandlers),
-  McpHttpServer.toolkitRegistration(KinStatementToolkit, statementHandlers),
-  McpHttpServer.toolkitRegistration(KinBillToolkit, billHandlers),
-  McpHttpServer.toolkitRegistration(withAlwaysLoaded(KinDocumentToolkit), documentHandlers),
-  McpHttpServer.toolkitRegistration(withAlwaysLoaded(KinPictureToolkit), pictureHandlers),
-  McpHttpServer.toolkitRegistration(withAlwaysLoaded(KinPulseToolkit), pulseHandlers),
+  registerToolkit(withAlwaysLoaded(KinLeadToolkit), handlers),
+  registerToolkit(withAlwaysLoaded(KinWorkToolkit), workHandlers),
+  registerToolkit(withAlwaysLoaded(KinPlaceToolkit), placeHandlers),
+  registerToolkit(withAlwaysLoaded(KinDocsToolkit), docHandlers),
+  registerToolkit(KinStatementToolkit, statementHandlers),
+  registerToolkit(KinBillToolkit, billHandlers).pipe(Layer.provide(KinAttachmentStore.layer)),
+  registerToolkit(withAlwaysLoaded(KinDocumentToolkit), documentHandlers),
+  registerToolkit(withAlwaysLoaded(KinPictureToolkit), pictureHandlers),
+  registerToolkit(withAlwaysLoaded(KinPulseToolkit), pulseHandlers),
 );
 const toolkit = LeadMemory.layer.pipe(
   Layer.provide(KinSchedules.layer),
@@ -375,10 +395,12 @@ const toolkit = LeadMemory.layer.pipe(
   ),
 );
 
-export const layer = withServices(Layer.merge(runner, ChatWake.layer));
+export const layer = withServices(
+  Layer.merge(runner, ChatWake.layer).pipe(Layer.provide(ReplyBridge.layer)),
+).pipe(Layer.provide(memoryLayer), Layer.provide(GithubReaders.layer));
 // Documents render on this server; agents' own files and recipe drafts come through it too.
 const documents = Layer.merge(Render.layer, PictureRenderer.layer).pipe(
-  Layer.provideMerge(Layer.mergeAll(Workspace.layer, Toolchain.layer)),
+  Layer.provideMerge(Workspace.layer),
 );
 // Once per item, at every start: what leads tracked before Work existed becomes entries.
 const workImport = Layer.effectDiscard(
@@ -489,6 +511,7 @@ const production = withServices(
     draftAmounts,
     earlierProjects,
   ).pipe(
+    Layer.provide(ReplyBridge.layer),
     Layer.provideMerge(documents),
     Layer.provideMerge(Team.layer),
     Layer.provideMerge(Handoff.layer),
@@ -497,22 +520,35 @@ const production = withServices(
   ),
 );
 
-const configured = <A, E, R>(entry: Layer.Layer<A, E, R>) =>
-  Layer.merge(
-    containStartup(
-      Layer.unwrap(
-        Effect.gen(function* () {
-          const repositories = yield* MemoryConfig.configuredRepositories;
-          if (repositories.length > 0)
-            return entry.pipe(Layer.provide(MemoryConfig.layer(repositories)));
-          const dev = yield* devMemoryRepository();
-          if (dev === undefined) return Layer.empty;
-          return entry.pipe(Layer.provide(MemoryConfig.layer(dev, { directMainPush: true })));
-        }),
+const configured = <R, R2>(
+  entry: Layer.Layer<never, never, R>,
+  withoutMemory: Layer.Layer<never, never, R2>,
+) => {
+  const withMemory = (config: ReturnType<typeof MemoryConfig.layer>) =>
+    entry.pipe(
+      Layer.provide(memoryLayer),
+      Layer.provide(GithubReaders.layer),
+      Layer.provide(config),
+    );
+  type WithMemory = ReturnType<typeof withMemory>;
+  type Runtime = Layer.Layer<never, Layer.Error<WithMemory>, Layer.Services<WithMemory> | R2>;
+  const selected = Effect.gen(function* () {
+    const repositories = yield* MemoryConfig.configuredRepositories;
+    if (repositories.length > 0) return withMemory(MemoryConfig.layer(repositories));
+    const dev = yield* devMemoryRepository();
+    return dev === undefined
+      ? withoutMemory
+      : withMemory(MemoryConfig.layer(dev, { directMainPush: true }));
+  }).pipe(Effect.map((layer): Runtime => layer));
+  return Layer.merge(
+    Layer.unwrap(selected).pipe(
+      Layer.catchCause((cause) =>
+        Layer.merge(containStartup(Layer.effectDiscard(Effect.failCause(cause))), withoutMemory),
       ),
     ),
     unconfigured,
   );
+};
 
 // An installed host with no memory repository runs no agent; each chat with one hears why.
 const unconfigured = containStartup(
@@ -529,4 +565,9 @@ const unconfigured = containStartup(
 );
 
 /** Kin's agent runtime as the server builds it, inside the Kin MCP endpoint (`kin/mcp/layer.ts`). */
-export const layerRuntime = configured(production);
+export const layerRuntime = configured(containStartup(production), Layer.empty);
+
+export const layerRuntimeWithConnections = configured(
+  Layer.merge(containStartup(production), ConnectionsMcp.registrationWithMemory),
+  ConnectionsMcp.registration,
+);

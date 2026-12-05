@@ -8,6 +8,7 @@ import {
   hoursEndAfter,
   hoursStartAfter,
   KIN_DEFAULT_QUIET_HOURS,
+  quietEndAfter,
   workingAt,
 } from "./quietHours.ts";
 
@@ -59,6 +60,15 @@ it("hours past midnight run from each of their days into the next morning, on th
     assert.strictEqual(iso(hoursEndAfter(hours, zone, at(moment))), ends, moment);
     assert.strictEqual(iso(hoursStartAfter(hours, zone, at(moment))), starts, moment);
   }
+});
+
+it("the nudge fallback opens when default quiet hours end on the person's clock", () => {
+  for (const moment of ["2026-11-16T21:59:50Z", "2026-11-17T01:29:50Z"])
+    assert.strictEqual(
+      iso(quietEndAfter(KIN_DEFAULT_QUIET_HOURS, IST, at(moment))),
+      "2026-11-17T01:30:00.000Z",
+      moment,
+    );
 });
 
 it("a night shift holds lines outside it until it starts, and quiet hours inside it hold theirs", () => {

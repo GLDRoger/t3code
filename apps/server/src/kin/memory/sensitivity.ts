@@ -1,5 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- `reaches` compares content fingerprints synchronously.
-import * as NodeCrypto from "node:crypto";
+import { sha256Hex } from "../shortHash.ts";
 
 import {
   KinMemoryItemId,
@@ -48,6 +47,7 @@ export const NEVER_SHARED_FIELDS = [
   "quote",
   "sensitive",
   "shared_by",
+  "sender_mail_voice",
 ] as const satisfies ReadonlyArray<keyof MemoryItemHead>;
 
 /** A teammate's attribution, by the names kept when it was said; never their person or chat id. */
@@ -133,7 +133,7 @@ export const fingerprint = (item: Shown) => {
     shared.from === undefined ? null : [shared.from.name, shared.from.chat_name],
     shared.body,
   ]);
-  return NodeCrypto.createHash("sha256").update(canonical).digest("hex");
+  return sha256Hex(canonical);
 };
 
 /** What the database says about who may know an item. The item's own file never decides it. */

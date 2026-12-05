@@ -1,5 +1,5 @@
 import {
-  KinChatError,
+  type KinChatError,
   type KinAgentId,
   type KinAuthor,
   type KinReaction,
@@ -23,9 +23,11 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
+import { streamBehind } from "../streamBehind.ts";
 import { withLinks } from "./messageLinks.ts";
 import { messageForViewer } from "./messageView.ts";
-import { memberReads } from "./sharing.ts";
+import { isDismissedArrival } from "./arrivalNotes.ts";
+import { isAgentHandoff, memberReads } from "./sharing.ts";
 import * as Repository from "./KinChatRepository.ts";
 import type { AgentIdentity, PersonIdentity } from "./KinIdentity.ts";
 import * as PubSub from "effect/PubSub";
@@ -116,10 +118,6 @@ export class KinChatHub extends Context.Service<
 export const KIN_CHAT_HUB_BACKLOG = 1_000;
 /** At most this many waiting events are checked together, each read once for all of them. */
 const BATCH = 128;
-const behind = new KinChatError({
-  reason: "unavailable",
-  message: "Too many changes waiting. Resume from the last received number.",
-});
 
 const chatOf = (event: KinChatHubEvent) =>
   event.type === "chat.created"
@@ -155,7 +153,7 @@ const make = Effect.gen(function* () {
     // Too far behind: what it held is dropped and it reads again from its own cursor.
     queues.delete(queue);
     yield* Queue.clear(queue).pipe(Effect.ignore);
-    yield* Queue.fail(queue, behind);
+    yield* Queue.fail(queue, streamBehind);
   });
   return KinChatHub.of({
     publish: Effect.fn("KinChatHub.publish")(function (event) {
@@ -261,6 +259,12 @@ const make = Effect.gen(function* () {
               if (stopped) return false;
             }
           }
+          if (
+            identity._tag === "person" &&
+            (event.type === "message.posted" || event.type === "message.changed") &&
+            isAgentHandoff(event.message)
+          )
+            return false;
           const memberOption = yield* memberIn(chatId);
           if (Option.isNone(memberOption)) return false;
           const member = memberOption.value;
@@ -304,6 +308,9 @@ const make = Effect.gen(function* () {
           if (messageId !== null && Option.isNone(message)) return false;
           return (
             Option.isNone(message) ||
+            (identity._tag === "person" &&
+              event.type === "message.changed" &&
+              isDismissedArrival(message.value)) ||
             !["suggested", "dismissed"].includes(message.value.status) ||
             member.role === "owner" ||
             (message.value.author._tag !== "system" &&

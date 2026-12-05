@@ -2,7 +2,7 @@ import type { ExpoConfig } from "expo/config";
 
 import { BRAND_ASSET_PATHS } from "../../scripts/lib/brand-assets.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
-import { KIN_ONLY_BUILT } from "./src/lib/kinOnly.ts";
+import { isKinOnlyBuild } from "./src/lib/kinOnly.ts";
 
 type AppVariant = "development" | "preview" | "production";
 
@@ -13,20 +13,12 @@ process.env.EXPO_NO_TYPESCRIPT_SETUP = "1";
 
 const APP_VARIANT = resolveAppVariant(repoEnv.APP_VARIANT);
 const isIosPersonalTeamBuild = repoEnv.T3CODE_IOS_PERSONAL_TEAM === "1";
-// Kin and nothing else: no coding threads, tabs or settings.
-const isKinOnly = KIN_ONLY_BUILT || repoEnv.EXPO_PUBLIC_KIN_ONLY === "1";
+const isKinOnly = isKinOnlyBuild(repoEnv.EXPO_PUBLIC_KIN_ONLY);
 // The share extension and the widgets feed coding threads, so a Kin-only app ships neither.
 const shipsCodingExtensions = !isIosPersonalTeamBuild && !isKinOnly;
 // One camera permission on iOS serves both the QR scanner and Kin's photos of bills.
 const CAMERA_PURPOSE =
   "Allow T3 Code to access your camera so you can scan pairing QR codes and take photos of bills.";
-const kinApprovalKeyOptions = {
-  appAttestEnvironment: isIosPersonalTeamBuild
-    ? null
-    : APP_VARIANT === "development"
-      ? "development"
-      : "production",
-};
 const runtimeVersionPolicy =
   process.env.MOBILE_VERSION_POLICY ??
   (APP_VARIANT === "development" ? "appVersion" : "fingerprint");
@@ -145,6 +137,11 @@ const dmSansFonts = {
   bold: "@expo-google-fonts/dm-sans/700Bold/DMSans_700Bold.ttf",
 } as const;
 
+const mesloFonts = {
+  regular: "./assets/fonts/MesloLGS-NF-Regular.ttf",
+  bold: "./assets/fonts/MesloLGS-NF-Bold.ttf",
+} as const;
+
 const widgetsPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
   "expo-widgets",
   {
@@ -198,6 +195,8 @@ const widgetsPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
         android: {
           minWidth: 250,
           minHeight: 180,
+          minResizeWidth: 180,
+          minResizeHeight: 130,
           targetCellWidth: 4,
           targetCellHeight: 3,
           resizeMode: "both",
@@ -252,7 +251,7 @@ const config: ExpoConfig = {
   slug: "t3-code",
   platforms: ["ios", "android"],
   scheme: variant.scheme,
-  version: repoEnv.T3CODE_MOBILE_VERSION ?? "2.3.0",
+  version: repoEnv.T3CODE_MOBILE_VERSION ?? "2.4.1",
   runtimeVersion: {
     // Skip costly fingerprinting on dev launches; preview and production OTAs require matching native projects.
     policy: runtimeVersionPolicy,
@@ -347,7 +346,13 @@ const config: ExpoConfig = {
       "expo-font",
       {
         ios: {
-          fonts: [dmSansFonts.regular, dmSansFonts.medium, dmSansFonts.bold],
+          fonts: [
+            dmSansFonts.regular,
+            dmSansFonts.medium,
+            dmSansFonts.bold,
+            mesloFonts.regular,
+            mesloFonts.bold,
+          ],
         },
         android: {
           fonts: [
@@ -368,11 +373,21 @@ const config: ExpoConfig = {
                 { path: dmSansFonts.bold, weight: 700 },
               ],
             },
+            {
+              // One family for both weights, as on iOS, so fontWeight picks the bold file.
+              fontFamily: "MesloLGS-NF-Regular",
+              fontDefinitions: [
+                { path: mesloFonts.regular, weight: 400 },
+                { path: mesloFonts.bold, weight: 700 },
+              ],
+            },
           ],
         },
       },
     ],
     "expo-secure-store",
+    // Kin opens shared PDFs, photos and spreadsheets on its import screens.
+    ...(isKinOnly ? ["./plugins/withKinOpensFiles.cjs"] : []),
     "expo-sqlite",
     ...(shipsCodingExtensions
       ? ["./plugins/withShareExtensionDisplayName.cjs", sharingPlugin]
@@ -485,7 +500,6 @@ const config: ExpoConfig = {
     // MainActivity mods run in reverse order; extend the tablet-orientation override.
     "./plugins/withAndroidWindowDisplayMetrics.cjs",
     "./plugins/withAndroidTabletOrientation.cjs",
-    ["./plugins/withKinApprovalKey.cjs", kinApprovalKeyOptions],
     ...(isIosPersonalTeamBuild ? ["./plugins/withoutIosPersonalTeamCapabilities.cjs"] : []),
   ],
   extra: {

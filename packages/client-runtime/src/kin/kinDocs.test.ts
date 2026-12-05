@@ -10,6 +10,7 @@ import {
   type KinDocSection,
   type KinDocVersion,
   type KinSearchResult,
+  type KinShell,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
@@ -18,6 +19,10 @@ import { describe, expect, it } from "vite-plus/test";
 import type { AtomCommandResult } from "../state/runtime.ts";
 import {
   createKinSearch,
+  KIN_SEARCH,
+  KIN_SEARCH_INITIAL,
+  KIN_SEARCH_LIMIT,
+  kinSearchFull,
   KIN_DOCS,
   kinDocChangeItem,
   kinDocChangeLine,
@@ -33,11 +38,15 @@ import {
   kinDocsMine,
   kinDocsMineHeld,
   kinDocsQuery,
+  kinDocsSameFilter,
+  kinDocsUnderFilter,
   kinDocRef,
   kinDocRefLabel,
   kinDocEditInput,
   kinDocEditOpen,
   kinDocEditOutcome,
+  kinDocPrivacy,
+  kinDocReaders,
   kinDocRestoreOutcome,
   kinDocSameWords,
   kinDocSections,
@@ -177,11 +186,62 @@ describe("kinSearchHit", () => {
     ).toBeNull();
     // A deal comes back among entries, under its own name, so an older app opens it as one.
     expect(kinSearchHit({ ...hitInput, key: "DL-4", kind: "work" }).kindLabel).toBe("Deal");
+    const transaction = { ...hitInput, key: "BT-4", kind: "work", bankTransaction: true } as const;
+    expect(kinSearchHit(transaction).kindLabel).toBe("Bank transaction");
+    // A client reads in the company's own word for Clients.
+    const patients: KinShell = {
+      rev: 1,
+      sections: [{ id: "clients", on: true, name: "Patients", noun: "patient" }],
+    };
+    const client = { ...hitInput, key: "C-2", kind: "clients" as const };
+    expect(kinSearchHit(client, patients).kindLabel).toBe("Patient");
+    expect(kinSearchHit(client, patients).accessibilityLabel).toMatch(/^Patient: /);
+    expect(kinSearchHit(client).kindLabel).toBe("Client");
     // A contact carries its client, whose page opens for it; an older host sends none.
     expect(hit.clientKey).toBeNull();
     expect(
       kinSearchHit({ ...hitInput, key: "CT-2", kind: "contacts", client: "C-1" }).clientKey,
     ).toBe("C-1");
+  });
+
+  it("shows a record's identifier and state, and no identifier for what memory keeps", () => {
+    const base = {
+      recordId: KinRecordId.make("w12"),
+      title: "Fix the tins",
+      snippet: "Fix the tins",
+      sensitive: false,
+      updatedAt: version().at,
+    };
+    const rows = [
+      { key: "W-12", kind: "work", closed: false },
+      { key: "W-12", kind: "work", closed: true },
+      { key: "D-3", kind: "docs", closed: true },
+      { key: "BT-4", kind: "work", closed: true, bankTransaction: true },
+      { key: "mem-7", kind: "memory", closed: false },
+    ] as const;
+    expect(
+      rows.map((row) => {
+        const hit = kinSearchHit({ ...base, ...row });
+        return [hit.identifier, hit.closed, hit.accessibilityLabel];
+      }),
+    ).toEqual([
+      ["W-12", null, "Task: Fix the tins. W-12"],
+      ["W-12", "Closed", "Task: Fix the tins. W-12. Closed"],
+      ["D-3", "Deleted", "Doc: Fix the tins. D-3. Deleted"],
+      ["BT-4", "Closed", "Bank transaction: Fix the tins. BT-4. Closed"],
+      [null, null, "Remembered: Fix the tins"],
+    ]);
+    // A snippet that ends its own sentence gets no second full stop.
+    expect(
+      kinSearchHit({
+        ...base,
+        key: "P-1",
+        kind: "projects",
+        closed: false,
+        title: "Lumen Grove",
+        snippet: "Ask the clinic before launch.",
+      }).accessibilityLabel,
+    ).toBe("Project: Lumen Grove. Ask the clinic before launch. P-1");
   });
 });
 
@@ -347,6 +407,18 @@ describe("kinDocLibrary", () => {
     expect(
       kinDocsChip({ ...KIN_DOCS_DEFAULT_FILTER, archived: true, show: { _tag: "company" } }),
     ).toBe("Company · Deleted");
+    // A client's or project's "All 240 docs" opens the list narrowed to it, made files and all,
+    // as its page counted them.
+    const acme = { key: KinRecordKey.make("C-4"), title: "Acme Freight" };
+    const under = kinDocsUnderFilter({ party: acme });
+    expect(kinDocsQuery(orgId, under)).toEqual({ orgId, archived: false, party: "C-4" });
+    expect(kinDocsQuery(orgId, kinDocsUnderFilter({ project: acme }))).toEqual({
+      orgId,
+      archived: false,
+      project: "C-4",
+    });
+    expect(kinDocsChip(under)).toBe("Acme Freight");
+    expect(kinDocsSameFilter(under, kinDocsUnderFilter({ project: acme }))).toBe(false);
   });
 
   it("files a doc under a client, the company, or nowhere", () => {
@@ -620,6 +692,92 @@ describe("kinDocChangeItem", () => {
   });
 });
 
+describe("kinDocReaders", () => {
+  const project = {
+    recordId: KinRecordId.make("p-1"),
+    key: "P-1",
+    title: "Lumen Grove app",
+  };
+  const draftOf = { name: "Zoya Sheikh" };
+  const all = ["draft", "owners", "team"] as const;
+  const ownerCan = ["owners", "team"] as const;
+  const allChoices = [
+    { id: "draft", label: "Me and owners (draft)" },
+    { id: "owners", label: "Owners" },
+    { id: "team", label: "The team" },
+  ];
+  const ownerChoices = [
+    { id: "owners", label: "Owners" },
+    { id: "team", label: "The team" },
+  ];
+
+  it.each([
+    [
+      "writer, draft",
+      { readers: "draft" as const, readersCan: all, sensitive: true },
+      "Draft. The owners read it too; nobody else does.",
+      allChoices,
+      "Draft. The owners read it too; nobody else does.",
+    ],
+    [
+      "writer, owners (no project)",
+      { readers: "owners" as const, readersCan: all, sensitive: false },
+      "The owners read it.",
+      allChoices,
+      null,
+    ],
+    [
+      "writer, owners (project)",
+      { readers: "owners" as const, readersCan: all, project, sensitive: false },
+      "The owners and the people on Lumen Grove app read it.",
+      allChoices,
+      null,
+    ],
+    [
+      "writer, team",
+      { readers: "team" as const, readersCan: all, sensitive: false },
+      "Everyone on the team with Docs reads it.",
+      allChoices,
+      null,
+    ],
+    [
+      "owner, draft",
+      { readers: "draft" as const, readersCan: ownerCan, draftOf, sensitive: true },
+      "Zoya Sheikh's draft. Only Zoya Sheikh and the owners read it.",
+      ownerChoices,
+      "Zoya Sheikh's draft. Only Zoya Sheikh and the owners read it.",
+    ],
+    [
+      "owner, owners (no project)",
+      { readers: "owners" as const, readersCan: ownerCan, draftOf, sensitive: false },
+      "Zoya Sheikh and the owners read it.",
+      ownerChoices,
+      null,
+    ],
+    [
+      "owner, owners (project)",
+      { readers: "owners" as const, readersCan: ownerCan, draftOf, project, sensitive: false },
+      "Zoya Sheikh, the owners and the people on Lumen Grove app read it.",
+      ownerChoices,
+      null,
+    ],
+    [
+      "owner, team",
+      { readers: "team" as const, readersCan: ownerCan, draftOf, sensitive: false },
+      "Everyone on the team with Docs reads it.",
+      ownerChoices,
+      null,
+    ],
+  ])("%s: answer, choices and private line", (_case, doc, answer, choices, privacy) => {
+    expect(kinDocReaders(doc, names)).toEqual({ current: doc.readers, answer, choices });
+    expect(kinDocPrivacy(doc)).toBe(privacy);
+  });
+
+  it("returns null when readers is absent", () => {
+    expect(kinDocReaders({}, names)).toBeNull();
+  });
+});
+
 describe("kinDocEditOpen", () => {
   const read = (pricing: string, timeline: string) => ({
     key: KinRecordKey.make("D-3"),
@@ -767,5 +925,55 @@ describe("createKinSearch", () => {
     expect(states.at(-1)?.hits?.map((held) => held.key)).toEqual(["D-2"]);
     search.setText("  ");
     expect(states.at(-1)).toMatchObject({ hits: null, loading: false });
+  });
+
+  it("asks for a set number of hits and, when the answer fills it, says to narrow", async () => {
+    const asked: Array<{ readonly limit: number }> = [];
+    let count = KIN_SEARCH_LIMIT;
+    let state = KIN_SEARCH_INITIAL;
+    const hit = (n: number) => ({
+      recordId: KinRecordId.make(`D-${n}`),
+      key: `D-${n}`,
+      kind: "docs" as const,
+      title: `D-${n}`,
+      snippet: "",
+      sensitive: false,
+      closed: false,
+      updatedAt: version().at,
+    });
+    const answers: Array<Promise<unknown>> = [];
+    const search = createKinSearch({
+      read: (input) => {
+        asked.push(input);
+        const answer = Promise.resolve(
+          AsyncResult.success({
+            hits: Array.from({ length: count }, (_, n) => hit(n)),
+            indexed: true,
+            asOf: version().at,
+          }),
+        );
+        answers.push(answer);
+        return answer;
+      },
+      onChange: (next) => {
+        state = next;
+      },
+      schedule: (run) => {
+        run();
+        return () => {};
+      },
+    });
+    search.setText("invoice");
+    await answers.at(-1);
+    await Promise.resolve();
+    expect(state.hits).toHaveLength(KIN_SEARCH_LIMIT);
+    expect(asked.at(-1)).toMatchObject({ limit: KIN_SEARCH_LIMIT });
+    expect(kinSearchFull(state)).toBe(KIN_SEARCH.narrow(KIN_SEARCH_LIMIT));
+    count = KIN_SEARCH_LIMIT - 1;
+    search.retry();
+    await answers.at(-1);
+    await Promise.resolve();
+    expect(state.hits).toHaveLength(KIN_SEARCH_LIMIT - 1);
+    expect(kinSearchFull(state)).toBeNull();
   });
 });

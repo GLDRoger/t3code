@@ -1,19 +1,20 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import { KinEventId, TrimmedNonEmptyString } from "@t3tools/contracts";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { Tool, Toolkit } from "effect/ai";
+
+import { AcceptedUnadvertisedArguments } from "../../mcp/advertisedJsonSchema.ts";
+import { shortHash } from "../shortHash.ts";
 
 /** The memory writer accepts only `[a-zA-Z0-9_-]` in event ids, so a readable key is hashed. */
 export const hashedEventId = (prefix: string, key: string) =>
-  KinEventId.make(
-    `${prefix}-${NodeCrypto.createHash("sha256").update(key).digest("hex").slice(0, 32)}`,
-  );
+  KinEventId.make(`${prefix}-${shortHash(key, 32)}`);
 
 /** What a tool's left-out source event decodes to where no Kin turn could fill it: refused. */
 const UNFILLED_EVENT = "unfilled";
 
-const filled = { description: "Optional: Kin fills in this turn's event." };
+const filled = { description: "Optional: Avalon Flow fills in this turn's event." };
 /**
  * A tool's `sourceEventId`: the agent may leave it out or pass a message id, and Kin's tool gate
  * puts in this turn's event (`KinToolGate.turnEvents`) before it is read.
@@ -31,6 +32,8 @@ export const TURN_ONLY_EVENT_TOOLS: ReadonlySet<string> = new Set(["kin_cancel"]
 /** Tools whose input names the event they act on (`KinToolGate.test.ts` keeps this complete). */
 export const TURN_EVENT_TOOLS: ReadonlySet<string> = new Set([
   "bills_add",
+  "bill_recut",
+  "bill_set",
   "budget_set",
   "company_profile",
   "doc_create",
@@ -50,6 +53,7 @@ export const TURN_EVENT_TOOLS: ReadonlySet<string> = new Set([
   "kin_recipe_undo",
   "kin_relay",
   "kin_schedule",
+  "mail_rule",
   "kin_take_private",
   "list_define",
   "memory_label",
@@ -62,3 +66,15 @@ export const TURN_EVENT_TOOLS: ReadonlySet<string> = new Set([
   "statement_read",
   "touch_log",
 ]);
+
+export const turnEventToolkit = <Tools extends ReadonlyArray<Tool.Any>>(...tools: Tools) =>
+  Toolkit.make(
+    ...tools.map((tool): Tools[number] =>
+      TURN_EVENT_TOOLS.has(tool.name)
+        ? (tool.annotate(AcceptedUnadvertisedArguments, [
+            ...(Context.getOrUndefined(tool.annotations, AcceptedUnadvertisedArguments) ?? []),
+            "sourceEventId",
+          ]) as Tools[number])
+        : tool,
+    ),
+  );

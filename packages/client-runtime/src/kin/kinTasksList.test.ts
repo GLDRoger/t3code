@@ -27,9 +27,14 @@ import {
   kinNeedsYouCount,
   kinPersonTasksCount,
   kinTaskLine,
-  kinTaskQuickFilters,
+  kinTaskFilter,
+  kinTasksNarrowedTo,
+  kinTasksScope,
+  kinTasksScoped,
+  kinTasksScopeTotals,
   kinTasksSharedAbout,
   kinTaskStep,
+  kinTaskRowStep,
   kinTaskStepStatusShown,
   kinTasksByMove,
   kinTasksDealFacts,
@@ -48,7 +53,9 @@ import {
   KIN_WORK_DEFAULT_FILTER,
   kinWorkOverview,
   kinWorkRow,
+  type KinWorkFilter,
   type KinWorkNames,
+  type KinWorkRef,
 } from "./kinWork.ts";
 
 // Ambermill, invented: owner Rhea; Meera, Zoya; agents Chief of staff and Finance.
@@ -290,7 +297,7 @@ describe("kinTasksByMove", () => {
         }),
       ),
     ).toEqual([
-      "Needs you -",
+      "Waiting on you -",
       "F",
       "C",
       "B",
@@ -300,6 +307,21 @@ describe("kinTasksByMove", () => {
       "Rest of the team -",
       "E",
     ]);
+    // Mine leaves the rest of the team's tasks to Team.
+    expect(
+      groups(
+        kinTasksByMove({
+          records,
+          moves: new Map(),
+          counts: null,
+          needsYou: null,
+          ownerLevel: true,
+          names,
+          read: true,
+          mine: true,
+        }),
+      ).slice(-2),
+    ).toEqual(["Waiting on others -", "D"]);
   });
 
   it.each([
@@ -323,7 +345,7 @@ describe("kinTasksByMove", () => {
       names: { ...names, zone },
       read: true,
     });
-    expect(groups(items)).toEqual(["Needs you -", ...order]);
+    expect(groups(items)).toEqual(["Waiting on you -", ...order]);
     // Its flag is on its row; urgent alone puts nothing else in Needs you.
     expect(kinTaskLine(records[2]!, names, now).urgent).toBe(true);
     expect(kinTaskLine(records[1]!, names, now).urgent).toBe(false);
@@ -349,7 +371,7 @@ describe("kinTasksByMove", () => {
         }),
       ),
     ).toEqual([
-      "Needs you 0",
+      "Waiting on you 0",
       "clear",
       "Waiting on others 60",
       "D",
@@ -400,7 +422,7 @@ describe("kinTasksByMove", () => {
         }),
       ),
     ).toEqual([
-      "Needs you 1",
+      "Waiting on you 1",
       "L",
       "No date 4",
       "N",
@@ -428,7 +450,7 @@ describe("kinTasksByMove", () => {
           read: true,
         }),
       ),
-    ).toEqual(["Needs you 2", "Your projects 1", "K", "foot"]);
+    ).toEqual(["Waiting on you 2", "Your projects 1", "K", "foot"]);
   });
 });
 
@@ -563,12 +585,21 @@ describe("kinTasksDealFacts", () => {
     }),
     fact("task_late", "W-9", zoya),
     fact("client_quiet", "C-1", owner),
-    fact("entry_late", "BK-1", zoya, { consequence: "Was due Nov 16, 2 days ago." }),
+    fact("entry_late", "BK-1", zoya, { consequence: "Next delivery: Nov 16, passed 2 days ago." }),
     fact("entry_check", "STK-2", owner, { consequence: "On hand is 3, below Reorder point (10)." }),
+    fact("mail_gap", "arr_gap1", owner, {
+      family: "system",
+      subject: {
+        kind: "mailbox",
+        key: "accounts@corran.example",
+        title: "accounts@corran.example",
+      },
+      scope: {},
+    }),
   );
   const keys = (rows: ReturnType<typeof kinTasksDealFacts>) => rows.map((one) => one.factKey);
 
-  it("lists a person's own deal and prospect facts, and the owner's own and those that fall to him", () => {
+  it("lists a person's own deal and prospect facts, and the owner's own and those that fall to him, mailbox gaps too", () => {
     expect(
       keys(kinTasksDealFacts({ ownerLevel: false, names: asZoya, now, pulse: everything })),
     ).toEqual(["deal_no_next_step:DL-1", "deal_quiet:DL-2", "entry_late:BK-1"]);
@@ -576,17 +607,18 @@ describe("kinTasksDealFacts", () => {
       "deal_date_passed:DL-3",
       "deal_no_next_step:C-4",
       "entry_check:STK-2",
+      "mail_gap:arr_gap1",
     ]);
     // A list entry that is late or off its check is its holder's, as a late task is, and opens it.
     expect(
       kinTasksDealFacts({ ownerLevel: false, names: asZoya, now, pulse: everything })[2],
     ).toMatchObject({
-      detail: "Was due Nov 16, 2 days ago.",
+      detail: "Next delivery: Nov 16, passed 2 days ago.",
       open: { type: "record", key: "BK-1" },
     });
     expect(kinEntryFacts(everything)).toEqual(
       new Map([
-        ["BK-1", ["Was due Nov 16, 2 days ago."]],
+        ["BK-1", ["Next delivery: Nov 16, passed 2 days ago."]],
         ["STK-2", ["On hand is 3, below Reorder point (10)."]],
       ]),
     );
@@ -683,7 +715,31 @@ describe("kinTaskStep", () => {
         kind: "send",
         approveId: null,
         to: null,
-        gone: kinMayHaveGoneLine("2026-11-18T07:00:00.000Z", now),
+        gone: kinMayHaveGoneLine({ at: "2026-11-18T07:00:00.000Z" }, now),
+      },
+    ],
+    [
+      "a draft whose earlier try Kin found in sent mail: the line says when it went",
+      row("M", { owner: chief }),
+      {
+        key: "M",
+        group: "needsYou",
+        card: card({
+          mayHaveGone: {
+            tryId: "ask-1",
+            at: "2026-11-18T07:00:00.000Z",
+            seenInSentAt: "2026-11-18T06:59:40.000Z",
+          },
+        }),
+      },
+      {
+        kind: "send",
+        approveId: null,
+        to: null,
+        gone: kinMayHaveGoneLine(
+          { at: "2026-11-18T07:00:00.000Z", seenInSentAt: "2026-11-18T06:59:40.000Z" },
+          now,
+        ),
       },
     ],
     [
@@ -805,9 +861,23 @@ describe("kinTaskStepStatusShown", () => {
     const busy = { kind: "busy", id: "confirm" } as const;
     expect(kinTaskStepStatusShown(busy, step("w-2"))).toBe(busy);
   });
+
+  it("leaves the open task's card to the task beside it, and keeps a nudge on its row", () => {
+    const asked = kinTaskStep(
+      row("A", { owner: chief }),
+      { key: "A", group: "needsYou", card: card() },
+      names,
+      now,
+    );
+    expect(asked).not.toBeNull();
+    expect(kinTaskRowStep(asked, false)).toBe(asked);
+    expect(kinTaskRowStep(asked, true)).toBeNull();
+    const told = { kind: "told", line: "Zoya handed it back" } as const;
+    expect(kinTaskRowStep(told, true)).toBe(told);
+  });
 });
 
-describe("kinTaskQuickFilters", () => {
+describe("kinTaskFilter and Mine | Team", () => {
   const counts = { open: 9, doing: 1, waiting: 2, late: 3, dueThisWeek: 4 };
   const summary = {
     ...counts,
@@ -816,51 +886,80 @@ describe("kinTaskQuickFilters", () => {
     seq: 1,
     asOf: now.toISOString(),
   } as unknown as KinWorkSummary;
-  const shown = (filter = KIN_WORK_DEFAULT_FILTER, me = names.me) =>
-    kinTaskQuickFilters(filter, kinWorkOverview(summary, filter, names), me);
+  const sheet = (filter: KinWorkFilter, shown: number | null = null, of: number | null = null) =>
+    kinTaskFilter({ filter, overview: kinWorkOverview(summary, filter, names), names, shown, of });
 
-  it("offers five at a glance, each with its count, and a second tap takes one off", () => {
-    const quick = shown();
-    expect(quick.map((one) => [one.label, one.count, one.selected])).toEqual([
-      ["All open", 9, true],
-      ["Mine", 6, false],
-      ["This week", 4, false],
-      ["Marked waiting", 2, false],
+  it("holds Open or Done, one view at a time that a second tap takes off, and a counted chip", () => {
+    const open = sheet(KIN_WORK_DEFAULT_FILTER, 9, 9);
+    expect(open.status.map((one) => [one.label, one.count, one.selected])).toEqual([
+      ["Open", 9, true],
+      ["Done", 5, false],
+    ]);
+    expect(open.only.map((one) => [one.label, one.count, one.selected])).toEqual([
       ["Late", 3, false],
+      ["Due this week", 4, false],
+      ["Marked waiting", 2, false],
+      ["In progress", 1, false],
     ]);
-    const mine = quick[1]!.next;
-    expect(mine.owner).toEqual(rhea);
-    // Mine keeps a view chosen with it; its counts are then the reader's own.
-    const mineLate = shown({ ...mine, view: "late" });
-    expect(mineLate.filter((one) => one.selected).map((one) => one.label)).toEqual([
-      "Mine",
-      "Late",
-    ]);
-    expect(mineLate[4]!.count).toBe(2);
-    expect(mineLate[4]!.next).toMatchObject({ view: "open", owner: rhea });
-    expect(mineLate[1]!.next).toMatchObject({ view: "late", owner: null });
-    expect(mineLate[0]!.next).toMatchObject({ view: "open", owner: null });
+    expect(open).toMatchObject({ showing: "Showing 9 of 9", chip: null, reset: null });
+
+    const late = sheet(open.only[0]!.next, 3, 9);
+    expect(late.only[0]).toMatchObject({ selected: true, next: { view: "open" } });
+    expect(late).toMatchObject({ showing: "Showing 3 of 9", chip: "Late · 3 of 9" });
+    expect(late.reset).toMatchObject({ view: "open", owner: null });
+    // Done has nothing to narrow to; before the host's total there is no count.
+    expect(sheet({ ...KIN_WORK_DEFAULT_FILTER, view: "closed" }).only).toEqual([]);
+    expect(sheet(open.only[0]!.next)).toMatchObject({ showing: null, chip: "Late" });
+  });
+
+  it("switches Mine and Team by grouping, keeping the rest of the filter, with their totals", () => {
+    const mine = { ...KIN_WORK_DEFAULT_FILTER, groupBy: "me" as const, view: "late" as const };
+    expect(kinTasksScope(mine)).toBe("mine");
+    const team = kinTasksScoped(mine, "team", names.me);
+    expect(team).toMatchObject({ groupBy: "person", view: "late" });
+    expect(kinTasksScope({ ...team, groupBy: "project" })).toBe("team");
+    expect(kinTasksScoped(team, "mine", names.me).groupBy).toBe("me");
     // Mine counts tasks the reader is on, which the host counts under their holders.
     const onIt = [
       row("M1", { owner: zoya, alsoOn: [rhea] }),
       row("M2", { owner: zoya, alsoOn: [rhea], state: "done" }),
       row("M3", { owner: rhea }),
     ];
-    const onMine = kinTasksOnCount(onIt, names.me);
-    expect(onMine).toBe(1);
-    const counted = kinTaskQuickFilters(
-      KIN_WORK_DEFAULT_FILTER,
-      kinWorkOverview(summary, KIN_WORK_DEFAULT_FILTER, names, onMine),
-      names.me,
-    );
-    expect(counted[1]!.count).toBe(7);
-    // Before the reader is known there is no Mine.
-    expect(shown(KIN_WORK_DEFAULT_FILTER, null).map((one) => one.id)).toEqual([
-      "all",
-      "week",
-      "waiting",
-      "late",
-    ]);
+    expect(kinTasksOnCount(onIt, names.me)).toBe(1);
+    const unnarrowed = kinWorkOverview(summary, KIN_WORK_DEFAULT_FILTER, names);
+    // Mine says how many tasks its groups show, from the by-move read's counts.
+    expect(
+      kinTasksScopeTotals(unnarrowed, {
+        needsYou: 2,
+        waiting: 1,
+        rest: 4,
+        doneRecently: 3,
+        noDate: 1,
+        comingUp: 2,
+      }),
+    ).toEqual({ mine: 6, team: 9 });
+    // On Team there is no by-move read, so Mine shows no number rather than a different one.
+    expect(kinTasksScopeTotals(unnarrowed, null)).toEqual({ mine: null, team: 9 });
+  });
+
+  it("opens a list narrowed to a client or project on Team, and Mine there is the reader's own", () => {
+    const project = { key: "P-1" as KinWorkRef["key"], title: "Booking app" };
+    const narrowed = kinTasksNarrowedTo({ party: null, project }, "waiting");
+    // It lists everyone's tasks on the project, so the switch says Team.
+    expect(narrowed).toMatchObject({ project, party: null, view: "waiting", owner: null });
+    expect(kinTasksScope(narrowed)).toBe("team");
+    const mine = kinTasksScoped(narrowed, "mine", names.me);
+    expect(mine).toMatchObject({
+      project,
+      view: "waiting",
+      groupBy: "me",
+      owner: { _tag: "person", personId: names.me },
+    });
+    expect(kinTasksScope(mine)).toBe("mine");
+    // Back to Team lets go of the reader, not of the project.
+    expect(kinTasksScoped(mine, "team", names.me)).toMatchObject({ project, owner: null });
+    // Unnarrowed, Mine is the by-move list and never names an owner.
+    expect(kinTasksScoped(KIN_WORK_DEFAULT_FILTER, "mine", names.me).owner).toBeNull();
   });
 });
 

@@ -23,8 +23,8 @@ import { kinSentences } from "./kinScreenState.ts";
 
 /** Settings › Kin's computer, and the trouble card in the owner's chat: one set of words. */
 export const KIN_HOST_COPY = {
-  title: "Kin's computer",
-  purpose: "How Kin's computer is doing, and what you can fix from here.",
+  title: "Avalon Flow's computer",
+  purpose: "How Avalon Flow's computer is doing.",
   space: "Space",
   backups: "Backups",
   agents: "Agents",
@@ -38,25 +38,29 @@ export const KIN_HOST_COPY = {
   copyDetails: KIN_TROUBLE_ACTION_LABELS.copy_details,
   copied: "Copied",
   details: "Technical details",
-  unreadable: "Couldn't load how Kin's computer is doing.",
+  unreadable: "Couldn't load how Avalon Flow's computer is doing.",
   onlyOwner: {
-    title: "Kin's computer isn't open to you",
-    detail: "Kin's computer is looked after by whoever runs this Kin.",
+    title: "Avalon Flow's computer isn't open to you",
+    detail: "The person who runs this Avalon Flow looks after its computer.",
   },
-  measuring: "Kin is still measuring what uses the space.",
-  noSpaceReading: "Kin couldn't read how much space is left.",
+  measuring: "Avalon Flow is still measuring what uses the space.",
+  noSpaceReading: "Avalon Flow couldn't read how much space is left.",
   low: "Low",
   out: "Full",
+  /** Under a low or full disk's bar: what to do, and what running out means. */
+  lowDetail:
+    "Free up space on Avalon Flow's computer. When it runs out, agents pause until some is freed.",
   failing: "Failing",
   notSetUp:
-    "Nightly backups aren't set up on this computer. Whoever set up Kin's computer can turn them on.",
+    "Nightly backups aren't set up on this computer. Whoever set up Avalon Flow's computer can turn them on.",
   noBackupYet: "No good backup yet",
   lastFailed: "Last try failed",
   version: "Version",
   restarted: "Last restarted",
   nothingFailing: "Nothing is failing.",
-  signInOnComputer: "Sign in again from Kin on a computer: Settings › This computer › AI accounts.",
-  kinData: "Kin's data",
+  signInOnComputer:
+    "Sign in again from Avalon Flow on a computer: Settings › This computer › AI accounts.",
+  kinData: "Avalon Flow's data",
   temporary: "Temporary files",
   everythingElse: "Everything else on this computer",
   fixed: "Fixed",
@@ -73,7 +77,7 @@ const KIN_TROUBLE_TITLES: Readonly<Record<KinTroubleCause, string>> = {
   daily_limit: "Daily limit reached",
   unreachable: "AI provider unreachable",
   connection: "Connection needs signing in",
-  restart: "Kin restarted",
+  restart: "Avalon Flow restarted",
   backup: "No recent backup",
   unknown: "Something went wrong",
   memory: "Saved memory unavailable",
@@ -94,6 +98,19 @@ export const kinHostWhen =
     );
   };
 
+/** A time standing on its own, as a value: Today or Yesterday say so, so a time alone is never read as the wrong day. */
+const kinHostWhenAlone =
+  (now: number) =>
+  (iso: string): string => {
+    const at = Date.parse(iso);
+    if (!Number.isFinite(at)) return iso;
+    const day = formatKinWhen(at, "date");
+    if (day === formatKinWhen(now, "date")) return `Today, ${formatKinWhen(at, "time")}`;
+    if (day === formatKinWhen(now - 86_400_000, "date"))
+      return `Yesterday, ${formatKinWhen(at, "time")}`;
+    return formatKinWhen(at, "dateTime");
+  };
+
 export interface KinTroubleActionView {
   readonly action: KinTroubleAction;
   readonly label: string;
@@ -109,6 +126,8 @@ export interface KinHostTroubleCardView {
   /** The error's own short line, folded away, for whoever helps. */
   readonly detail: string | null;
   readonly actions: ReadonlyArray<KinTroubleActionView>;
+  /** The connection it names, for Open connection to open that connection's own page. */
+  readonly connectionId: string | null;
   /** The first agent it stopped, for Open agent. */
   readonly agentId: KinAgentId | null;
   /** Its AI account, for Sign in again to open that account's settings. */
@@ -122,12 +141,15 @@ export interface KinHostTroubleCardView {
 const decodeTrouble = Schema.decodeUnknownOption(KinHostTroubleCard);
 
 const actionsOf = (
-  actions: ReadonlyArray<KinTroubleAction>,
+  words: ReturnType<typeof kinTroubleWords>,
   detail: string | undefined,
 ): ReadonlyArray<KinTroubleActionView> =>
-  actions
+  words.actions
     .filter((action) => action !== "copy_details" || detail !== undefined)
-    .map((action) => ({ action, label: KIN_TROUBLE_ACTION_LABELS[action] }));
+    .map((action) => ({
+      action,
+      label: words.actionLabels?.[action] ?? KIN_TROUBLE_ACTION_LABELS[action],
+    }));
 
 /** The trouble card's live part; the message above it says what is wrong. */
 export function kinHostTroubleCardView(
@@ -148,7 +170,8 @@ export function kinHostTroubleCardView(
     what: words.what,
     line,
     detail: closed ? null : (card.detail ?? null),
-    actions: closed ? [] : actionsOf(words.actions, card.detail),
+    actions: closed ? [] : actionsOf(words, card.detail),
+    connectionId: card.connection?.connectionId ?? null,
     agentId: card.agents[0]?.agentId ?? null,
     instanceId: card.agents.find((agent) => agent.instanceId !== undefined)?.instanceId ?? null,
     signInElsewhere:
@@ -189,8 +212,10 @@ export interface KinHostPageView {
     readonly canBackUp: boolean;
   } | null;
   readonly running: string;
+  /** "3 things waiting to run", while work is held; null when nothing waits. */
+  readonly waiting: string | null;
   readonly failing: ReadonlyArray<KinHostFailingView>;
-  /** Try again: whenever something waits on a cause. */
+  /** Try again, beside the work it runs: only while something waits. A trouble's card has its own. */
   readonly canRetry: boolean;
   readonly version: string;
   readonly restarted: string;
@@ -200,7 +225,7 @@ const plural = (count: number, one: string, many: string) => `${count} ${count =
 
 /** Settings › Kin's computer, from the host's status. */
 export function kinHostPageView(status: KinHostStatus, now: number): KinHostPageView {
-  const at = kinHostWhen(now);
+  const at = kinHostWhenAlone(now);
   const { space, backup, agents } = status;
   const usage = space?.usage ?? null;
   // Kin's own (its data, builds and update backups), its temporary files, and the rest of the
@@ -249,24 +274,26 @@ export function kinHostPageView(status: KinHostStatus, now: number): KinHostPage
               title:
                 backup.lastGoodAt === null
                   ? KIN_HOST_COPY.noBackupYet
-                  : `Last good backup ${at(backup.lastGoodAt)}`,
+                  : `Last good backup: ${at(backup.lastGoodAt)}`,
               detail: backup.failed,
               problem: backup.failed === null ? null : KIN_HOST_COPY.lastFailed,
               canBackUp: true,
             },
     running:
       agents.running === 0
-        ? "No turns running right now"
-        : `${plural(agents.running, "turn", "turns")} running now`,
+        ? "No agent is working right now"
+        : `Agents are working on ${plural(agents.running, "thing", "things")} now`,
+    waiting: agents.held === 0 ? null : `${plural(agents.held, "thing", "things")} waiting to run`,
     failing,
-    canRetry: failing.length > 0 || agents.held > 0,
+    canRetry: agents.held > 0,
     version: status.version,
     restarted: at(status.startedAt),
   };
 }
 
 /** Why a tap on Kin's computer didn't go through, in the words every Kin screen uses. */
-export const kinHostFailed = (cause: unknown) => kinFailure(cause, "Kin couldn't do that.").text;
+export const kinHostFailed = (cause: unknown) =>
+  kinFailure(cause, "Avalon Flow couldn't do that.").text;
 
 /** What Free up space now did, in one line. */
 export const kinFreeSpaceLine = (result: KinHostFreeSpaceResult) => {
@@ -275,7 +302,9 @@ export const kinFreeSpaceLine = (result: KinHostFreeSpaceResult) => {
   if (!result.ran || result.removed + builds + backups === 0) return "Nothing old to clear";
   // What went, by kind: "3 old versions of Kin, 2 old backups".
   const what = [
-    ...(builds > 0 ? [plural(builds, "old version of Kin", "old versions of Kin")] : []),
+    ...(builds > 0
+      ? [plural(builds, "old version of Avalon Flow", "old versions of Avalon Flow")]
+      : []),
     ...(backups > 0 ? [plural(backups, "old backup", "old backups")] : []),
     ...(result.removed > 0 && builds + backups > 0 ? ["old temporary files"] : []),
   ].join(", ");
@@ -293,11 +322,11 @@ export const kinBackUpLine = (result: KinHostBackUpResult) =>
     : result.reason === "not_set_up"
       ? "Backups aren't set up on this computer yet."
       : result.reason === "unit_missing"
-        ? "This computer has no backup service. Whoever set up Kin's computer can add it."
-        : "The backup couldn't start. Whoever set up Kin's computer can look at its backup service.";
+        ? "This computer has no backup service. Whoever set up Avalon Flow's computer can add it."
+        : "The backup couldn't start. Whoever set up Avalon Flow's computer can look at its backup service.";
 
 /** What Try again did, in one line. */
 export const kinRetryLine = (result: KinHostRetryResult) =>
   result.requeued === 0
     ? "Nothing was waiting"
-    : `Trying ${plural(result.requeued, "held turn", "held turns")} again`;
+    : `Trying ${plural(result.requeued, "waiting thing", "waiting things")} again`;

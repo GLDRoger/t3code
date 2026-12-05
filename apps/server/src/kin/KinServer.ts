@@ -1,9 +1,12 @@
+import type { KinMailRules } from "./arrivals/KinMailRules.ts";
+import type { KinAsks } from "./questions/KinAsks.ts";
 import type * as Layer from "effect/Layer";
 import type { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import * as Context from "effect/Context";
 import * as Option from "effect/Option";
 import type { KinIdentity } from "./chat/KinIdentity.ts";
-import type { KinChatService } from "./chat/KinChatService.ts";
+import type { KinChatService } from "./chat/KinChatServiceKey.ts";
+import type { KinChatPins } from "./chat/pins.ts";
 import type { KinChatHub } from "./chat/KinChatHub.ts";
 import type { KinGroups } from "./chat/KinGroups.ts";
 import type { KinRefreshHub } from "./chat/KinRefreshHub.ts";
@@ -13,21 +16,22 @@ import type { KinBudget } from "./lead/KinBudget.ts";
 import type { KinChatRepository } from "./chat/KinChatRepository.ts";
 import type * as SqlClient from "effect/sql/SqlClient";
 import type { KinEventQueue } from "./lead/KinEventQueue.ts";
-import type { ApproverKeys } from "./approvals/ApproverKeys.ts";
-import type { GrantVerifier } from "./approvals/GrantVerifier.ts";
-import type { KinRetiredActions } from "./lead/Retirement.ts";
 import type { KinStop } from "./lead/KinStop.ts";
 import type { KinLevelGate } from "./lead/LevelGate.ts";
 import type { KinLevelControl } from "./levels/LevelControl.ts";
+import type { MemoryRecoveryHooks } from "./memory/Memory.ts";
 import type { KinMemoryChanges } from "./memory/MemoryChanges.ts";
 import type { KinOwnerTimeZone } from "./triggers/ownerTimeZone.ts";
 import type { KinPushDevices } from "./push/KinPushDevices.ts";
+import type { KinDesktopNotices } from "./push/KinDesktopNotices.ts";
 import type { KinPushPresence } from "./push/KinPushPresence.ts";
 import type { KinPushSender } from "./push/KinPushSender.ts";
 import type { KinPresence } from "./reply/KinPresence.ts";
 import type { KinDocRenderer } from "./gendocs/render.ts";
+import type { KinToolchain } from "./gendocs/toolchain.ts";
 import type { KinWorkspace } from "./gendocs/workspace.ts";
 import type { KinImport } from "./work/KinImport.ts";
+import type { KinBillPreviews } from "./work/bills.ts";
 import type { KinRecords } from "./work/KinRecords.ts";
 import type { KinConnections } from "./connections/ConnectionsService.ts";
 import type { KinGitHubLogin } from "./connections/GitHubLogin.ts";
@@ -40,15 +44,22 @@ import type { KinHostCare } from "./host/KinHostCare.ts";
 import type { KinRefusedModels } from "./lead/refusedModels.ts";
 
 import type { KinShell } from "./shell/KinShell.ts";
+import type { KinFiles } from "./files/KinFiles.ts";
 
 import type { KinNumbers } from "./numbers/KinNumbers.ts";
 
+import type { KinFollowUpItems } from "./watches/followUps.ts";
+
 export type Services =
+  | KinAsks
+  | KinFollowUpItems
   | KinNumbers
   | KinShell
+  | KinFiles
   | KinIdentity
   | KinDevClock
   | KinChatService
+  | KinChatPins
   | KinGroups
   | KinBudget
   | KinChatRepository
@@ -63,17 +74,19 @@ export type Services =
   | KinLevelGate
   | KinLevelControl
   | KinMemoryChanges
-  | ApproverKeys
-  | GrantVerifier
-  | KinRetiredActions
+  | MemoryRecoveryHooks
   | KinPushDevices
+  | KinDesktopNotices
   | KinPushPresence
   | KinPushSender
   | KinPresence
   | KinRecords
   | KinImport
+  | KinBillPreviews
   | KinWorkspace
   | KinDocRenderer
+  | KinToolchain
+  | KinMailRules
   | KinConnections
   | KinGitHubLogin
   | KinGitHubApp

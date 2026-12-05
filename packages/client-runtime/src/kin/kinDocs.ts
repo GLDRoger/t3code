@@ -25,6 +25,7 @@ import {
   type KinOrgId,
   type KinPersonId,
   type KinSearchHit,
+  type KinMessageLinkTarget,
   type KinSearchKind,
   type KinSearchResult,
   type KinWidget,
@@ -43,14 +44,17 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import { squashAtomCommandFailure, type AtomCommandResult } from "../state/runtime.ts";
 import {
   isKinChatError,
+  KIN_TYPING_PAUSE_MS,
   kinMidSentence,
   kinWorkFailuresOf,
   kinWorkName,
   kinWorkRefused,
   type KinWorkNames,
+  type KinWorkRef,
 } from "./kinWork.ts";
 import { kinWorkReadState, type KinWorkReadState } from "./kinWorkForms.ts";
 import { kinCount } from "./kinCount.ts";
+import { kinDaysBetween } from "./kinDays.ts";
 import { kinIsMine, type KinMineCount, type KinMineHeld } from "./kinWorkClients.ts";
 import { kinSectionNamed, kinSectionOn } from "./kinShell.ts";
 import type { KinShell } from "@t3tools/contracts";
@@ -68,6 +72,8 @@ export const KIN_DOCS = {
     `The doc will read as it did at version ${version ?? ""}. Nothing is lost: the restore is saved as a new version, and you can undo it.`,
   noText: "This doc has no text yet.",
   title: "Docs",
+  /** The last row of a client's or project's few docs: the Docs list narrowed to them. */
+  allUnder: (total: number) => `All ${kinCount(total, "doc")}`,
   docsAndLists: "Docs and lists",
   which: "Which",
   search: "Search docs",
@@ -118,8 +124,8 @@ export const KIN_DOCS = {
   restoring: "Restoring…",
   compare: "Compare with the latest",
   private: "Private. Only owners see this.",
-  privateYours: "Private. Only you and the owners see this.",
-  privateDraft: (name: string) => `Private. Only owners and ${name}, whose draft it is, see this.`,
+  /** A teammate's draft in an owner's list, marked "Me and owners". */
+  draftOf: (name: string) => `${name}'s draft`,
   privateInherited: "Private, because its client or project is. Only owners see this.",
   top: "Introduction",
   empty: {
@@ -234,6 +240,7 @@ export const KIN_SEARCH = {
   },
   failed: "Couldn't search",
   includeClosed: "Include closed and archived",
+  narrow: (count: number) => `These are the best ${count}. Add a word to narrow.`,
 } as const;
 
 /** What search looks through, as the company's sections have it: "tasks, patients, docs". */
@@ -265,30 +272,30 @@ export const kinSearchHint = (scope: KinViewerScope, shell?: KinShell | null) =>
   return scope.all
     ? {
         title: KIN_SEARCH.hint.title,
-        detail: `${listed.join(", ")}, and the decisions your agents remember, by any words in them.`,
+        detail: `${listed.join(", ")}, and the decisions your agents remember, ${SEARCH_BY}`,
       }
     : {
         title: KIN_SEARCH.hint.title,
-        detail: `${andList(listed)} you can see, by any words in them.`,
+        detail: `${andList(listed)} you can see, ${SEARCH_BY}`,
       };
 };
+
+// A task's prefix, so a teammate without Money is not shown one that finds nothing.
+const SEARCH_BY = "by any words in them or an identifier like W-12.";
 
 const upperFirst = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
 
 // When and who
 
-const DAY_MS = 24 * 60 * 60 * 1000;
 const clockFormat = kinWhenFormat("time");
 const dayFormat = kinWhenFormat("date");
 const dayYearFormat = kinWhenFormat("dateYear");
-const startOfDay = (date: Date) =>
-  new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
 
 /** "today 14:02", "yesterday 09:10", "12 Nov", or "12 Nov 2025" for another year. */
 function kinDocWhen(at: string, now: Date): string {
   const date = new Date(at);
   if (Number.isNaN(date.getTime())) return "";
-  const days = Math.round((startOfDay(date) - startOfDay(now)) / DAY_MS);
+  const days = kinDaysBetween(now, date);
   if (days === 0) return `today ${clockFormat.format(date)}`;
   if (days === -1) return `yesterday ${clockFormat.format(date)}`;
   return date.getFullYear() === now.getFullYear()
@@ -297,7 +304,7 @@ function kinDocWhen(at: string, now: Date): string {
 }
 
 const actorName = (actor: KinWorkActor, names: KinWorkNames, you: string) =>
-  actor._tag === "system" ? "Kin" : kinWorkName(actor, names, you);
+  actor._tag === "system" ? "Avalon Flow" : kinWorkName(actor, names, you);
 
 const VERB: Record<KinDocVersion["kind"], string> = {
   created: "Written",
@@ -430,10 +437,11 @@ export function kinDocRow(row: KinDocListRow, names: KinWorkNames, now: Date): K
   const isPrivate = row.sensitive || row.sensitiveInherited === true;
   const kind = kinDocKindOf(row);
   const kindLabel = kind === "other" ? null : KIN_DOC_KIND_LABELS[kind].one;
+  const draft = row.draftOf === undefined ? null : KIN_DOCS.draftOf(row.draftOf.name);
   return {
     key: row.key,
     title: row.title,
-    line: kindLabel === null ? text : `${kindLabel} · ${text}`,
+    line: [draft, kindLabel, text].filter((part) => part !== null).join(" · "),
     pinned,
     kind: kindLabel,
     under: under === "" ? null : under,
@@ -448,6 +456,7 @@ export function kinDocRow(row: KinDocListRow, names: KinWorkNames, now: Date): K
       kindLabel,
       under === "" ? KIN_DOC_HOMES.unfiled : under,
       text,
+      draft,
       isPrivate ? "Private" : null,
       row.archived ? KIN_DOCS.archived : null,
     ]
@@ -475,6 +484,7 @@ const RECENT_MAX = 4;
 export function kinDocLibrary(
   rows: ReadonlyArray<KinDocListRow>,
   pinned: KinDocListRow | null = null,
+  shell?: KinShell | null,
 ): {
   readonly recent: ReadonlyArray<KinDocListRow>;
   readonly homes: ReadonlyArray<KinDocHome>;
@@ -495,7 +505,7 @@ export function kinDocLibrary(
     else if (row.company === true) company.push(row);
     else if (row.party !== undefined || row.project !== undefined) {
       const id = row.party?.key ?? NO_PARTY;
-      const title = row.party?.title ?? KIN_DOC_HOMES.noClient;
+      const title = row.party?.title ?? kinSectionNamed(shell, KIN_DOC_HOMES.noClient);
       const held = clients.get(id);
       if (held === undefined) clients.set(id, { title, rows: [row] });
       else held.rows.push(row);
@@ -598,7 +608,24 @@ export type KinDocsShow =
   | { readonly _tag: "kind"; readonly kind: KinDocKind }
   | { readonly _tag: "company" }
   | { readonly _tag: "unfiled" }
-  | { readonly _tag: "files" };
+  | { readonly _tag: "files" }
+  | { readonly _tag: "under"; readonly under: KinDocsUnder };
+
+/** One client or project, whose docs its page shows a few of. */
+export type KinDocsUnder = { readonly party: KinWorkRef } | { readonly project: KinWorkRef };
+
+/** How many of a client's or project's docs its page shows; the rest open in Docs, narrowed. */
+export const KIN_DOCS_UNDER_SHOWN = 10;
+
+/** A place opened narrowed to a client or a project, as Docs narrows to it; null with neither. */
+export const kinDocsUnderOf = (
+  party: KinWorkRef | null,
+  project: KinWorkRef | null,
+): KinDocsUnder | null => (project !== null ? { project } : party !== null ? { party } : null);
+
+const underQuery = (under: KinDocsUnder) =>
+  "party" in under ? { party: under.party.key } : { project: under.project.key };
+const underRef = (under: KinDocsUnder) => ("party" in under ? under.party : under.project);
 
 export interface KinDocsFilter {
   readonly archived: boolean;
@@ -612,7 +639,12 @@ export const KIN_DOCS_DEFAULT_FILTER: KinDocsFilter = {
   text: "",
   show: KIN_DOCS_ALL,
 };
-const showKey = (show: KinDocsShow) => (show._tag === "kind" ? `kind:${show.kind}` : show._tag);
+const showKey = (show: KinDocsShow) =>
+  show._tag === "kind"
+    ? `kind:${show.kind}`
+    : show._tag === "under"
+      ? `under:${JSON.stringify(underQuery(show.under))}`
+      : show._tag;
 export const kinDocsSameShow = (a: KinDocsShow, b: KinDocsShow) => showKey(a) === showKey(b);
 export const kinDocsSameFilter = (a: KinDocsFilter, b: KinDocsFilter) =>
   a.archived === b.archived && a.text.trim() === b.text.trim() && kinDocsSameShow(a.show, b.show);
@@ -637,7 +669,15 @@ export const KIN_DOCS_SHOWS: ReadonlyArray<{ readonly label: string; readonly sh
   ];
 
 const showLabel = (show: KinDocsShow) =>
-  KIN_DOCS_SHOWS.find((one) => kinDocsSameShow(one.show, show))?.label ?? null;
+  show._tag === "under"
+    ? underRef(show.under).title
+    : (KIN_DOCS_SHOWS.find((one) => kinDocsSameShow(one.show, show))?.label ?? null);
+
+/** Docs narrowed to one client or project: what its page's "All N docs" opens. */
+export const kinDocsUnderFilter = (under: KinDocsUnder): KinDocsFilter => ({
+  ...KIN_DOCS_DEFAULT_FILTER,
+  show: { _tag: "under", under },
+});
 
 /** The one removable chip: what the filter narrows to, or null when it shows everything current. */
 export function kinDocsChip(filter: KinDocsFilter): string | null {
@@ -651,8 +691,11 @@ export const kinDocsQuery = (orgId: KinOrgId, filter: KinDocsFilter) => ({
   orgId,
   archived: filter.archived,
   ...(filter.text.trim() === "" ? {} : { text: filter.text.trim() }),
-  // Files made from recipes live on their record; they show here only when asked for.
-  files: filter.show._tag === "files",
+  // Files made from recipes live on their record; they show here only when asked for, or with
+  // the rest of one client's or project's, as its page counts them.
+  ...(filter.show._tag === "under"
+    ? underQuery(filter.show.under)
+    : { files: filter.show._tag === "files" }),
   ...(filter.show._tag === "kind" ? { kind: filter.show.kind } : {}),
   ...(filter.show._tag === "company" || filter.show._tag === "unfiled"
     ? { home: filter.show._tag }
@@ -665,7 +708,7 @@ export const KIN_WHAT_WE_SELL = {
   title: "What we sell",
   pinned: "Pinned",
   empty: {
-    title: "Tell Kin what you sell",
+    title: "Tell Avalon Flow what you sell",
     detail:
       "Your agents read this before they answer a customer, judge a prospect or plan a deal. Start from what you already have.",
   },
@@ -850,15 +893,106 @@ export function kinDocOutline(
 export const kinDocHasContents = (outline: ReadonlyArray<KinDocSection>) =>
   outline.filter((section) => section.id !== "top").length > 1;
 
+export type KinDocReaders = NonNullable<KinDocDetail["readers"]>;
+
+export const KIN_DOC_READERS = {
+  title: "Who can read this",
+  change: "Change",
+  failed: "Couldn't change who reads this.",
+  labels: {
+    draft: "Me and owners (draft)",
+    owners: "Owners",
+    team: "The team",
+  },
+  answer: {
+    writerDraft: "Draft. The owners read it too; nobody else does.",
+    writerOwners: "The owners read it.",
+    writerOwnersProject: (project: string) => `The owners and the people on ${project} read it.`,
+    team: "Everyone on the team with Docs reads it.",
+    ownerDraft: (name: string) => `${name}'s draft. Only ${name} and the owners read it.`,
+    ownerOwners: (name: string) => `${name} and the owners read it.`,
+    ownerOwnersProject: (name: string, project: string) =>
+      `${name}, the owners and the people on ${project} read it.`,
+  },
+} as const;
+
+export interface KinDocReadersChoice {
+  readonly id: KinDocReaders;
+  readonly label: string;
+}
+
+export interface KinDocReadersView {
+  readonly current: KinDocReaders;
+  readonly answer: string;
+  readonly choices: ReadonlyArray<KinDocReadersChoice>;
+}
+
+const DOC_READERS_ORDER: ReadonlyArray<KinDocReaders> = ["draft", "owners", "team"];
+
+/** Who reads a teammate's doc and what this viewer may change it to; null outside those docs. */
+export function kinDocReaders(
+  doc: Partial<
+    Pick<KinDocDetail, "readers" | "readersCan" | "draftOf" | "project" | "owner" | "kindLabel">
+  >,
+  names?: Pick<KinWorkNames, "me" | "people">,
+): KinDocReadersView | null {
+  const current = doc.readers;
+  if (current === undefined) return null;
+  const can = doc.readersCan ?? [];
+  const ownerView =
+    doc.draftOf !== undefined || (doc.readersCan !== undefined && !can.includes("draft"));
+  const writerName =
+    doc.draftOf?.name ??
+    (doc.kindLabel?.reader !== undefined && doc.kindLabel.reader.you !== true
+      ? doc.kindLabel.reader.name
+      : undefined) ??
+    (doc.owner?._tag === "person" && doc.owner.personId !== names?.me
+      ? names?.people.get(doc.owner.personId)
+      : undefined) ??
+    "A teammate";
+  const project = doc.project?.title;
+  const answer =
+    current === "team"
+      ? KIN_DOC_READERS.answer.team
+      : current === "draft"
+        ? ownerView
+          ? KIN_DOC_READERS.answer.ownerDraft(writerName)
+          : KIN_DOC_READERS.answer.writerDraft
+        : ownerView
+          ? project === undefined
+            ? KIN_DOC_READERS.answer.ownerOwners(writerName)
+            : KIN_DOC_READERS.answer.ownerOwnersProject(writerName, project)
+          : project === undefined
+            ? KIN_DOC_READERS.answer.writerOwners
+            : KIN_DOC_READERS.answer.writerOwnersProject(project);
+  const choices = DOC_READERS_ORDER.filter((id) => can.includes(id)).map((id) => ({
+    id,
+    label: KIN_DOC_READERS.labels[id],
+  }));
+  return { current, answer, choices };
+}
+
 /** Why a doc is marked private, and who reads it, in words; null when the whole team may read it. */
 export const kinDocPrivacy = (
   doc: Pick<KinDocListRow, "sensitive" | "sensitiveInherited"> &
-    Partial<Pick<KinDocDetail, "kindLabel">>,
+    Partial<Pick<KinDocDetail, "kindLabel" | "readers" | "readersCan" | "draftOf">>,
+  shell?: KinShell | null,
 ): string | null => {
+  if (!doc.sensitive)
+    return doc.sensitiveInherited === true
+      ? kinSectionNamed(shell, KIN_DOCS.privateInherited)
+      : null;
+  if (doc.readers === "draft") {
+    if (doc.draftOf !== undefined) return KIN_DOC_READERS.answer.ownerDraft(doc.draftOf.name);
+    if (doc.readersCan === undefined || doc.readersCan.includes("draft"))
+      return KIN_DOC_READERS.answer.writerDraft;
+    return KIN_DOC_READERS.answer.ownerDraft("A teammate");
+  }
   const reader = doc.kindLabel?.reader;
-  if (!doc.sensitive) return doc.sensitiveInherited === true ? KIN_DOCS.privateInherited : null;
   if (reader === undefined) return KIN_DOCS.private;
-  return reader.you === true ? KIN_DOCS.privateYours : KIN_DOCS.privateDraft(reader.name);
+  return reader.you === true
+    ? KIN_DOC_READERS.answer.writerDraft
+    : KIN_DOC_READERS.answer.ownerDraft(reader.name);
 };
 
 export type KinDocReadState =
@@ -1314,6 +1448,8 @@ export interface KinSearchHitView {
   readonly key: string;
   readonly kind: KinSearchKind;
   readonly kindLabel: string;
+  /** The record's identifier as the server sent it ("W-12"); null for what memory keeps. */
+  readonly identifier: string | null;
   readonly title: string;
   readonly snippet: string | null;
   /** The doc section the words are in, to open it there. */
@@ -1324,6 +1460,38 @@ export interface KinSearchHitView {
   /** "Closed" for an entry, "Deleted" for a doc; null while it is live. */
   readonly closed: string | null;
   readonly accessibilityLabel: string;
+}
+
+type KinRecordKind = Extract<KinMessageLinkTarget, { readonly _tag: "record" }>["kind"];
+
+const SEARCH_HIT_RECORD: Record<Exclude<KinSearchKind, "memory">, KinRecordKind> = {
+  work: "task",
+  contacts: "task",
+  clients: "client",
+  projects: "project",
+  docs: "doc",
+  invoices: "entry",
+  quotes: "entry",
+  expenses: "entry",
+  receipts: "entry",
+};
+
+/**
+ * The record a search hit opens, a doc at the section found; each app turns it into its own page.
+ * Null for memory, which opens where the owner keeps it.
+ */
+export function kinSearchHitRecord<K extends string>(hit: {
+  readonly kind: KinSearchKind;
+  readonly key: K;
+  readonly section: { readonly id: string } | null;
+  readonly clientKey: K | null;
+}): { readonly kind: KinRecordKind; readonly key: K; readonly section: string | null } | null {
+  if (hit.kind === "memory") return null;
+  // A contact has no page of its own: its client's opens.
+  if (hit.kind === "contacts" && hit.clientKey !== null)
+    return { kind: "client", key: hit.clientKey, section: null };
+  const kind = SEARCH_HIT_RECORD[hit.kind];
+  return { kind, key: hit.key, section: kind === "doc" ? (hit.section?.id ?? null) : null };
 }
 
 /** A snippet is a cut of the source: read as a line of prose, its markdown marks are noise. */
@@ -1340,7 +1508,8 @@ const snippetText = (snippet: string) =>
     .replace(/(?:· )+(?=·)/g, "")
     .trim();
 
-export function kinSearchHit(hit: KinSearchHit): KinSearchHitView {
+/** `shell` names a client in the company's own word for Clients. */
+export function kinSearchHit(hit: KinSearchHit, shell?: KinShell | null): KinSearchHitView {
   const text = snippetText(hit.snippet);
   const snippet = text === hit.title ? "" : text;
   const section =
@@ -1348,12 +1517,22 @@ export function kinSearchHit(hit: KinSearchHit): KinSearchHitView {
       ? null
       : { id: hit.section.id, title: hit.section.title };
   const closed = !hit.closed ? null : hit.kind === "docs" ? KIN_DOCS.archived : "Closed";
-  const kindLabel = hit.kind === "work" && kinIsDealKey(hit.key) ? "Deal" : KIND_LABEL[hit.kind];
+  // A memory hit's key is a memory item id, not something a person can type back.
+  const identifier = hit.kind === "memory" ? null : hit.key;
+  const kindLabel =
+    hit.bankTransaction === true
+      ? "Bank transaction"
+      : hit.kind === "work" && kinIsDealKey(hit.key)
+        ? "Deal"
+        : hit.kind === "clients"
+          ? kinSectionNamed(shell, KIND_LABEL.clients)
+          : KIND_LABEL[hit.kind];
   return {
     id: `${hit.recordId}:${hit.section?.id ?? ""}`,
     key: hit.key,
     kind: hit.kind,
     kindLabel,
+    identifier,
     title: hit.title,
     snippet: snippet === "" ? null : snippet,
     section,
@@ -1365,11 +1544,18 @@ export function kinSearchHit(hit: KinSearchHit): KinSearchHitView {
       `${kindLabel}: ${hit.title}`,
       section?.title ?? null,
       snippet === "" ? null : snippet,
+      identifier,
       hit.sensitive && hit.kind !== "memory" ? "Private" : null,
       closed,
-    ]
-      .filter(Boolean)
-      .join(". "),
+    ].reduce<string>(
+      (said, part) =>
+        part === null || part === ""
+          ? said
+          : said === ""
+            ? part
+            : `${said}${/[.!?…]$/.test(said) ? " " : ". "}${part}`,
+      "",
+    ),
   };
 }
 
@@ -1394,7 +1580,14 @@ export const KIN_SEARCH_INITIAL: KinSearchState = {
   failed: null,
 };
 
-const KIN_SEARCH_TYPING_MS = 250;
+/** Hits a search asks for: the host's own default, said so the box knows when it was cut. */
+export const KIN_SEARCH_LIMIT = 20;
+
+/** The last line under hits that filled the ask; null when every match came. */
+export const kinSearchFull = (state: KinSearchState): string | null =>
+  state.hits !== null && state.hits.length >= KIN_SEARCH_LIMIT
+    ? KIN_SEARCH.narrow(KIN_SEARCH_LIMIT)
+    : null;
 const KIN_SEARCH_MAX = 200;
 
 export const kinSearchNothing = (text: string, scope: KinViewerScope = KIN_SCOPE_ALL) => ({
@@ -1410,6 +1603,7 @@ export function createKinSearch(options: {
   readonly read: (input: {
     readonly text: string;
     readonly closed: boolean;
+    readonly limit: number;
   }) => Promise<AtomCommandResult<KinSearchResult, unknown>>;
   readonly onChange: (state: KinSearchState) => void;
   /** Runs `run` after `ms`; returns its cancel. */
@@ -1425,7 +1619,7 @@ export function createKinSearch(options: {
   const ask = async () => {
     const mine = ++generation;
     const text = state.text.trim().slice(0, KIN_SEARCH_MAX);
-    const result = await options.read({ text, closed: state.closed });
+    const result = await options.read({ text, closed: state.closed, limit: KIN_SEARCH_LIMIT });
     if (mine !== generation) return;
     if (AsyncResult.isSuccess(result))
       set({ hits: result.value.hits, answered: text, loading: false, failed: null });
@@ -1449,7 +1643,7 @@ export function createKinSearch(options: {
     setText: (text: string) => {
       if (text === state.text) return;
       set({ text });
-      queue(KIN_SEARCH_TYPING_MS);
+      queue(KIN_TYPING_PAUSE_MS);
     },
     setClosed: (closed: boolean) => {
       if (closed === state.closed) return;

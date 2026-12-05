@@ -44,6 +44,7 @@ import {
   type KinDocAsk,
   type KinDocEditOpened,
 } from "@t3tools/client-runtime/kin/kinDocs";
+import { kinDocLookedUpTo, kinDocSinceLooked } from "@t3tools/client-runtime/kin/kinSinceLooked";
 import { KIN_DOC_COMPANY, KIN_DOC_SHARE } from "@t3tools/client-runtime/kin/kinWork";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import {
@@ -89,9 +90,11 @@ import { appAtomRegistry } from "../../state/atom-registry";
 import { usePreparedConnection } from "../../state/session";
 import { useAtomQueryRunner } from "../../state/use-atom-query-runner";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { useKinShell } from "./state/useKinShell";
 import { useMarkdownPreviewStyles } from "../files/FileMarkdownPreview";
 import { useOpenPullRequest } from "../../native/useOpenPullRequest";
 import { ThreadMarkdownImage } from "../threads/ThreadMarkdownImage";
+import { KinDocReadersRow } from "./components/KinDocReadersRow";
 import { KinWorkFrame, KinWorkLoading } from "./components/KinWorkPieces";
 import { KinDocFileRows } from "./KinInvoice";
 import { KinLinkedSection, useKinOpenLinked } from "./KinWorkItemScreen";
@@ -103,9 +106,15 @@ import { useKinDoc } from "./state/useKinDocs";
 import { useKinWorkLink } from "./state/kinWorkLink";
 import { kinHostConnected } from "./state/useKinHost";
 import { useKinInbox } from "./state/useKinInbox";
-import { useKinWorkDirectory, type KinWorkTarget } from "./state/useKinWork";
+import {
+  useKinPinnedDocLook,
+  useKinRecordLooked,
+  useKinWorkDirectory,
+  type KinWorkTarget,
+} from "./state/useKinWork";
 import { KinEmbedView } from "./widgets/KinEmbedView";
 import { KinWatchLine } from "./KinWatchLine";
+import { KinSinceLookedLine, useKinScreenVisible } from "./components/KinSinceLookedLine";
 
 export type KinDocParams = {
   readonly environmentId: string;
@@ -354,6 +363,19 @@ function KinDocBody(
   const { names } = useKinWorkDirectory(target, true);
   const inbox = useKinInbox();
   const now = new Date(useNowMinuteMs());
+  const visible = useKinScreenVisible();
+  const isLatestView =
+    props.version === null && props.card == null && doc.version.version === doc.latest.version;
+  const pinnedLook = useKinPinnedDocLook(target, doc, isLatestView);
+  const lookedUpTo = kinDocLookedUpTo(doc, { isLatest: isLatestView });
+  useKinRecordLooked(
+    target,
+    lookedUpTo === null ? null : { recordId: doc.recordId, upTo: lookedUpTo },
+    visible && isLatestView && !props.stale,
+  );
+  const sinceLooked = !isLatestView
+    ? null
+    : kinDocSinceLooked(doc, pinnedLook?.lookedAt, pinnedLook?.sinceLooked, names, now);
   const styles = useMarkdownPreviewStyles();
   const openLink = useOpenPullRequest();
   const restore = useKinDocRestore(target, doc.key);
@@ -387,7 +409,8 @@ function KinDocBody(
   );
   const old = doc.version.version !== doc.latest.version;
   const previous = kinDocPrevious(doc.version);
-  const privacy = kinDocPrivacy(doc);
+  const shell = useKinShell(environmentId);
+  const privacy = doc.readers === undefined ? kinDocPrivacy(doc, shell) : null;
   const label = useKinDocLabel(target, doc);
   const deleting = useKinDocDelete(target);
   const mayDelete = deleting.allowed && doc.deletable === true;
@@ -683,6 +706,20 @@ function KinDocBody(
             <Text textRole="footnote" className="text-foreground-muted">
               {line.text}
             </Text>
+            <KinSinceLookedLine
+              view={sinceLooked}
+              onPress={() => {
+                if (sinceLooked?.opens.kind === "diff") {
+                  navigation.navigate("KinDocChanges", {
+                    environmentId,
+                    orgId,
+                    doc: doc.key,
+                    to: String(sinceLooked.opens.to),
+                    from: String(sinceLooked.opens.from),
+                  });
+                }
+              }}
+            />
             {
               <View className="flex-row flex-wrap gap-2">
                 <Chip
@@ -736,9 +773,18 @@ function KinDocBody(
                 )}
               </View>
             }
-            {doc.archived ||
-            doc.sensitive ||
-            doc.sensitiveInherited === true ? null : doc.company === true ? (
+            {doc.archived || doc.sensitiveInherited === true ? null : doc.readers !== undefined ? (
+              <ListSection>
+                <KinDocReadersRow
+                  environmentId={environmentId}
+                  orgId={orgId}
+                  doc={doc}
+                  names={names}
+                  disabled={false}
+                  onSettled={props.onRefresh}
+                />
+              </ListSection>
+            ) : doc.sensitive ? null : doc.company === true ? (
               <ListSection title={KIN_DOC_COMPANY.label}>
                 <View className="px-4 py-3">
                   <Text textRole="body" className="text-foreground-muted">

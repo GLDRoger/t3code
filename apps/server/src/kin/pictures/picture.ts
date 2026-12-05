@@ -1,5 +1,5 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous content hash; Digest would add a service to every caller.
-import * as NodeCrypto from "node:crypto";
+import { sha256Hex } from "../shortHash.ts";
+import { capText } from "../text.ts";
 
 import {
   KinChatError,
@@ -46,6 +46,7 @@ import { KinPictures } from "./KinPictures.ts";
 import { KinPictureRenderer, type PictureBrand, type PictureFile } from "./renderer.ts";
 import { KinPictureSize, pictureOutput } from "./sizes.ts";
 import { keySentSql } from "../chat/keySent.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 
 /**
  * What `kin_picture` takes: `html` to draw a page or `prompt` to generate from words, never both.
@@ -69,7 +70,6 @@ export const PictureResult = Schema.Struct({
 });
 
 const TOOL = "kin_picture";
-const PAUSED = "Kin is paused by the owner, so nothing new is made until they resume it.";
 /** A prompt leaves Kin: after outside text, only a person's own ask sends one. */
 export const UNASKED_AFTER_OUTSIDE =
   "This turn read text from a connected service and no one asked for this picture in their own message, so nothing was generated or counted. Design it with html instead.";
@@ -78,8 +78,7 @@ export const UNASKED_AFTER_OUTSIDE =
 export const COUNT_RANGE = "count is a whole number from 1 to 4, so nothing was made.";
 
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
-const sha256 = (value: string | Uint8Array) =>
-  NodeCrypto.createHash("sha256").update(value).digest("hex");
+const sha256 = sha256Hex;
 const fileName = (title: string, extension: string, index = 0) =>
   `${
     title
@@ -239,17 +238,17 @@ type Made = {
 /** What one drawing may load of the chat's images, checked before any is read. */
 const PICTURE_INPUTS = { images: 8, bytes: 24 * 1024 * 1024 };
 export const TOO_MANY_INPUTS = `A picture can use at most ${PICTURE_INPUTS.images} of the chat's images, ${PICTURE_INPUTS.bytes / 1024 / 1024} MB together, so nothing was made. Use fewer or smaller ones, or put one in the page as a data: URL.`;
-const CANT_MAKE = "Kin can't make pictures right now, so nothing was made.";
+const CANT_MAKE = "Avalon Flow can't make pictures right now, so nothing was made.";
 /** A batch trimmed to the room left on the reply. */
 export const REPLY_ROOM = (count: number) =>
-  `The reply had room for ${count} more, so Kin made ${count}.`;
+  `The reply had room for ${count} more, so Avalon Flow made ${count}.`;
 
 /** Where a picture is placed in the chat, and its retry: one per picture of the call. */
 const placeOf = (wakeupId: string, one: string) => `kin-picture:${wakeupId}:${one}`;
 const isKinChatError = Schema.is(KinChatError);
 /** A generated batch Kin made and counted but couldn't place: it stays, for the same call. */
 export const KEPT =
-  "The pictures are made and counted, and Kin keeps them: call again with the same input in this turn to put them on your reply, with nothing new made or counted.";
+  "The pictures are made and counted, and Avalon Flow keeps them: call again with the same input in this turn to put them on your reply, with nothing new made or counted.";
 
 const SENTENCE_REASONS = {
   no_key: "unavailable",
@@ -270,7 +269,7 @@ export const makePicture = leadTool("KinPictures.make", (lead: Lead, input: Pict
       return yield* invalid(COUNT_RANGE);
     yield* admitted(lead, TOOL, input);
     if (yield* isOrgPaused(lead.orgId))
-      return yield* new KinChatError({ reason: "not_allowed", message: PAUSED });
+      return yield* new KinChatError({ reason: "not_allowed", message: REFUSAL_WORDS.paused });
     if ((input.html === undefined) === (input.prompt === undefined))
       return yield* invalid(
         "Give html to draw the picture or prompt to generate it, one of the two, so nothing was made.",
@@ -292,7 +291,10 @@ export const makePicture = leadTool("KinPictures.make", (lead: Lead, input: Pict
     const wakeupId = KinWakeupId.make(lead.wakeupId);
     const lane = yield* laneFor({ orgId: lead.orgId, agentId: lead.agentId, wakeupId });
     if (Option.isNone(lane))
-      return yield* new KinChatError({ reason: "not_found", message: "Kin record not found." });
+      return yield* new KinChatError({
+        reason: "not_found",
+        message: "Avalon Flow record not found.",
+      });
     const chatId = lane.value.chatId;
     const found = input.doc === undefined ? undefined : yield* earlierPicture(lead, input.doc);
     // A doc's versions are all one chat's: a change asked for elsewhere starts this chat's own,
@@ -309,7 +311,7 @@ export const makePicture = leadTool("KinPictures.make", (lead: Lead, input: Pict
     const writer: Writer = { ...turnWriter, chatId };
     // An identical call in the same turn is a retry: the same doc versions and the same images.
     const key = sha256(stableStringify(input)).slice(0, 32);
-    const title = input.title.slice(0, 200);
+    const title = capText(input.title, 200);
     const from = changedFrom === undefined ? "" : `, changed from ${changedFrom}`;
 
     const stores = yield* Effect.serviceOption(KinAttachmentStore);
@@ -409,7 +411,7 @@ export const makePicture = leadTool("KinPictures.make", (lead: Lead, input: Pict
           docFile: file.id,
           width: generated.size.width,
           height: generated.size.height,
-          summary: `Picture, ${generated.size.width}×${generated.size.height}${from}, generated by ${generated.vendor} (${generated.model}) from: ${prompt.trim().slice(0, 300)}`,
+          summary: `Picture, ${generated.size.width}×${generated.size.height}${from}, generated by ${generated.vendor} (${generated.model}) from: ${capText(prompt.trim(), 300)}`,
           seen: `${input.title}\n${prompt}`,
         });
       }
@@ -508,7 +510,7 @@ export const makePicture = leadTool("KinPictures.make", (lead: Lead, input: Pict
             ? error
             : new KinChatError({
                 reason: "unavailable",
-                message: `${isKinChatError(error) && error.reason !== "unavailable" ? error.message : "Kin couldn't put the pictures on your reply."} ${KEPT}`,
+                message: `${isKinChatError(error) && error.reason !== "unavailable" ? error.message : "Avalon Flow couldn't put the pictures on your reply."} ${KEPT}`,
               }),
         ),
       );

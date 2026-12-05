@@ -20,9 +20,7 @@ import {
 export function profileMissingError(connectionId: string): ConnectionBlockedError {
   return new ConnectionBlockedError({
     reason: "configuration",
-    ...translatableDetail(
-      msg("Connection profile {connectionId} is unavailable.", { connectionId }),
-    ),
+    ...translatableDetail(msg`Connection profile ${{ connectionId }} is unavailable.`),
     hop: "device",
   });
 }
@@ -30,9 +28,7 @@ export function profileMissingError(connectionId: string): ConnectionBlockedErro
 export function credentialMissingError(connectionId: string): ConnectionBlockedError {
   return new ConnectionBlockedError({
     reason: "authentication",
-    ...translatableDetail(
-      msg("Connection credential {connectionId} is unavailable.", { connectionId }),
-    ),
+    ...translatableDetail(msg`Connection credential ${{ connectionId }} is unavailable.`),
     hop: "device",
   });
 }
@@ -54,10 +50,7 @@ export function environmentMismatchError(input: {
   return new ConnectionBlockedError({
     reason: "configuration",
     ...translatableDetail(
-      msg("Connected environment {actual} does not match {expected}.", {
-        actual: input.actual,
-        expected: input.expected,
-      }),
+      msg`This address now runs a different T3 Code install (${{ actual: input.actual }}, not ${{ expected: input.expected }}). Remove this connection and add it again.`,
     ),
   });
 }
@@ -312,27 +305,6 @@ export function mapRemoteEnvironmentError(
         via,
       });
   }
-}
-
-export const KIN_JOIN_LINK_SPENT =
-  "This link has already been used or has expired. Ask your team for a new one.";
-
-export const KIN_JOIN_DEVICE_LIMIT =
-  "You already have 10 devices signed in. Remove one in Your devices, then ask for a new link.";
-
-/** The host answers 400 for a used, expired or revoked invite alike, so one sentence covers them. */
-export function mapKinInviteError(error: RemoteEnvironmentAuthError): ConnectionAttemptError {
-  if (
-    error._tag === "RemoteEnvironmentAuthUndeclaredStatusError" &&
-    (error.status === 400 || error.status === 409)
-  ) {
-    return new ConnectionBlockedError({
-      reason: "authentication",
-      detail: error.status === 409 ? KIN_JOIN_DEVICE_LIMIT : KIN_JOIN_LINK_SPENT,
-      hop: "server",
-    });
-  }
-  return mapRemoteEnvironmentError(error);
 }
 
 /**

@@ -1,11 +1,11 @@
 import type {
-  KinCash,
   KinChartSpec,
   KinListDefinition,
   KinListId,
   KinMoneySummary,
   KinMoneyTotals,
   KinRecordKey,
+  KinShell,
 } from "@t3tools/contracts";
 
 import { kinBilledName } from "./kinBillTo.ts";
@@ -23,9 +23,12 @@ import {
   kinMoneyText,
   kinTotalsLines,
   kinTotalsText,
+  kinListChips,
+  type KinListChip,
   type KinListFilter,
 } from "./kinLists.ts";
 import { kinCount } from "./kinCount.ts";
+import { kinSectionNamed } from "./kinShell.ts";
 
 /**
  * The Money part of Work: what is owed to us, what came in and went out, and the year so far.
@@ -37,11 +40,14 @@ export const KIN_MONEY = {
   loadFailed: "Couldn't load Money",
   owed: "Owed to us",
   overdue: "Overdue",
+  toPay: "To pay",
+  dueSoon: "Due within 7 days",
+  late: (count: number) => `${count} late`,
   byClient: "Who owes us",
   noClient: "No client",
   nothingOwed: "Nobody owes you anything right now.",
   received: "Received",
-  tdsDeducted: "TDS deducted",
+  tdsDeducted: "Tax withheld",
   spent: "Spent",
   byCategory: "Spent by category",
   uncategorised: "No category",
@@ -78,7 +84,7 @@ export const KIN_MONEY = {
   askMessage: "Start tracking our expenses and invoices.",
   onlyOwner: {
     title: "Money isn't open to you",
-    detail: "Money is kept by whoever runs this Kin.",
+    detail: "Money is kept by whoever runs this Avalon Flow.",
   },
   /** A company made new records no money until its country is chosen (`countryNeeded`). */
   countryFirst: {
@@ -92,30 +98,17 @@ export const KIN_MONEY = {
   chooseCountry: "Open Company details",
   /** Cash in the bank, as one line, before Kin has any statement or recorded money to show. */
   noBank: "No bank statement yet",
+  /** The Expenses row's quiet line: "₹32,590 spent this month". */
+  spentThisMonth: (totals: KinMoneyTotals) =>
+    totals.length === 0 ? "Nothing spent this month" : `${kinTotalsText(totals)} spent this month`,
 };
 
 /**
- * Money's blocks, top to bottom: who owes us, then this month against last, ahead of what is
- * suggested, the next 30 days and cash; the folded rows last.
+ * Money's home, top to bottom: the bank's own figure, its newest lines, what is owed either way,
+ * partners, one row each for the month, the next 30 days and what to look at, then set-up.
  */
-export const KIN_MONEY_BLOCKS = [
-  "owed",
-  "month",
-  "suggested",
-  "outlook",
-  "cash",
-  "folded",
-] as const;
+export const KIN_MONEY_BLOCKS = ["bank", "recent", "owed", "partners", "folds", "setup"] as const;
 export type KinMoneyBlock = (typeof KIN_MONEY_BLOCKS)[number];
-
-/** True when Kin has nothing about the bank to show: Money draws it as `noBank`, one line. */
-export const kinCashEmpty = (cash: KinCash): boolean =>
-  !cash.known &&
-  cash.accounts.length === 0 &&
-  cash.byCurrency.length === 0 &&
-  cash.notOfRecord.length === 0 &&
-  (cash.alertAccounts ?? []).length === 0 &&
-  (cash.bankKnown?.through ?? null) === null;
 
 /** The lists the host's summary is built from. Everything else about a list is its definition. */
 const INVOICES = "invoices";
@@ -184,6 +177,9 @@ export interface KinMoneyView {
   readonly suggestedMore: ReadonlyArray<{ readonly label: string; readonly open: KinListOpen }>;
   readonly owed: KinMoneyFigure;
   readonly overdue: KinMoneyFigure;
+  /** Kept To-pay expenses; null when there are none or from an older host. */
+  readonly toPay: KinMoneyFigure | null;
+  readonly dueSoon: KinMoneyFigure | null;
   readonly clients: ReadonlyArray<KinMoneyClientView>;
   /** The owing clients past those sent, as one row; null with none, and from an older host. */
   readonly clientsMore: string | null;
@@ -208,15 +204,25 @@ export interface KinMoneyView {
   readonly charts: ReadonlyArray<KinChartSpec>;
   /** Newest first. */
   readonly months: ReadonlyArray<KinMoneyMonthView>;
+  /** One row opening every expense, paid or not; null without an Expenses list. */
+  readonly expenses: {
+    readonly label: string;
+    readonly summary: string;
+    readonly open: KinListOpen;
+  } | null;
 }
 
 const lines = (totals: KinMoneyTotals) =>
   totals.length === 0 ? [KIN_MONEY_NOTHING] : kinTotalsLines(totals);
 
-/** The Money summary as the screen shows it. `lists` says which figures have entries to open. */
+/**
+ * The Money summary as the screen shows it. `lists` says which figures have entries to open;
+ * `shell` says Kin's words about clients in the company's own name for them.
+ */
 export function kinMoneyView(
   summary: KinMoneySummary,
   lists: ReadonlyArray<KinListDefinition>,
+  shell?: KinShell | null,
 ): KinMoneyView {
   // An archived list's entries still count, so its figures still open it, marked archived.
   const has = (id: string) => lists.find((def) => def.list === id);
@@ -254,11 +260,14 @@ export function kinMoneyView(
     totals.find((money) => money.currency === currency)?.minor ?? 0;
   const nothing =
     summary.owed.invoices === 0 &&
+    summary.toPay === undefined &&
     summary.upcomingTotal === 0 &&
     currencies.length === 0 &&
     summary.receivedThisFinancialYear.length === 0 &&
     summary.spentThisFinancialYear.length === 0 &&
     (summary.suggested ?? []).length === 0;
+  const bills = summary.toPay;
+  const openBills = open(expenses, { show: "open" });
   return {
     empty: nothing && !lists.some((def) => !def.builtIn),
     suggested: (summary.suggested ?? []).map(({ record, listName }) => ({
@@ -300,10 +309,37 @@ export function kinMoneyView(
       late: summary.owed.overdueInvoices > 0,
       open: open(invoices, { ...owing, late: true }),
     },
+    toPay:
+      bills === undefined
+        ? null
+        : {
+            id: "to-pay",
+            label: KIN_MONEY.toPay,
+            lines: lines(bills.total),
+            note: bills.bills === 0 ? null : kinCount(bills.bills, "bill"),
+            late: false,
+            open: openBills,
+          },
+    dueSoon:
+      bills === undefined
+        ? null
+        : {
+            id: "due-soon",
+            label: KIN_MONEY.dueSoon,
+            lines: lines(bills.dueSoon),
+            note:
+              bills.lateBills > 0
+                ? KIN_MONEY.late(bills.lateBills)
+                : bills.dueSoonBills === 0
+                  ? null
+                  : kinCount(bills.dueSoonBills, "bill"),
+            late: bills.lateBills > 0,
+            open: openBills,
+          },
     clients: summary.owed.byClient.map((client) => ({
       key: client.party?.key ?? "none",
       // The no-client group names the typed names it holds, when the host sends them.
-      name: client.party?.title ?? client.billTo ?? KIN_MONEY.noClient,
+      name: client.party?.title ?? client.billTo ?? kinSectionNamed(shell, KIN_MONEY.noClient),
       owed: lines(client.owed),
       overdue:
         client.oldestOverdueDays === null
@@ -320,7 +356,7 @@ export function kinMoneyView(
     clientsMore:
       (summary.owed.byClientMore ?? 0) === 0
         ? null
-        : KIN_MONEY.clientsMore(summary.owed.byClientMore ?? 0),
+        : kinSectionNamed(shell, KIN_MONEY.clientsMore(summary.owed.byClientMore ?? 0)),
     monthLabel: kinMonthLabel(summary.thisMonth),
     received: {
       id: "received",
@@ -418,6 +454,15 @@ export function kinMoneyView(
         openSpent: point.spent.length === 0 ? null : spentIn(period),
       };
     }),
+    expenses:
+      expenses === undefined
+        ? null
+        : {
+            label: expenses.name,
+            summary: KIN_MONEY.spentThisMonth(summary.spent.thisMonth.total),
+            // Unnarrowed, so a reload of its `?list=` link opens the same list.
+            open: { list: expenses.list, filter: KIN_LIST_DEFAULT_FILTER },
+          },
   };
 }
 
@@ -445,4 +490,87 @@ export function kinMoneyAgent<
   const named = (pattern: RegExp) =>
     live.find((lead) => pattern.test(`${lead.name} ${lead.domain}`));
   return named(/financ|account|money|books/i) ?? named(/chief/i) ?? live[0] ?? null;
+}
+
+/** The tabs Money's own lists open on, named for what a person looks for in each. */
+const KIN_MONEY_TABS = {
+  owing: "Owing",
+  drafts: "Drafts",
+  paid: "Paid",
+  waiting: "Waiting",
+  accepted: "Accepted",
+  closed: "Closed",
+  toPay: "To pay",
+  all: "All",
+} as const;
+
+type MoneyTab = { readonly id: string; readonly label: string } & (
+  | { readonly show: KinListFilter["show"] }
+  | { readonly month: true }
+);
+
+const MONEY_TABS: Readonly<Record<string, ReadonlyArray<MoneyTab>>> = {
+  invoices: [
+    { id: "waiting", label: KIN_MONEY_TABS.owing, show: "waiting" },
+    { id: "open", label: KIN_MONEY_TABS.drafts, show: "open" },
+    { id: "done", label: KIN_MONEY_TABS.paid, show: "done" },
+    { id: "all", label: KIN_MONEY_TABS.all, show: "all" },
+  ],
+  quotes: [
+    { id: "waiting", label: KIN_MONEY_TABS.waiting, show: "waiting" },
+    { id: "done", label: KIN_MONEY_TABS.accepted, show: "done" },
+    { id: "dropped", label: KIN_MONEY_TABS.closed, show: "dropped" },
+    { id: "all", label: KIN_MONEY_TABS.all, show: "all" },
+  ],
+  expenses: [
+    { id: "open", label: KIN_MONEY_TABS.toPay, show: "open" },
+    { id: "month", label: "", month: true },
+    { id: "all", label: KIN_MONEY_TABS.all, show: "all" },
+  ],
+};
+
+/**
+ * Invoices, Quotes and Expenses open on Money's own few tabs (Owing / Drafts / Paid / All; To pay /
+ * this month / All), each the same list request as today's status chips; null for any other list.
+ * A narrowing no tab names, such as Overdue from Money's figure, keeps its own chip while it's on.
+ * `month` is this month, `YYYY-MM`: its tab is what Money counts as spent in it.
+ */
+export function kinMoneyListChips(
+  def: KinListDefinition,
+  filter: KinListFilter,
+  month: string,
+): ReadonlyArray<KinListChip> | null {
+  const tabs = MONEY_TABS[def.list];
+  if (tabs === undefined) return null;
+  const period = kinMonthPeriod(month);
+  const unspent = def.list === "expenses" ? { spent: null } : {};
+  const chips = tabs
+    .filter(
+      (tab) =>
+        !("show" in tab) || tab.show === "all" || def.states.some((state) => state === tab.show),
+    )
+    .map((tab): KinListChip =>
+      "month" in tab
+        ? {
+            id: tab.id,
+            label: kinMonthLabel(month).split(" ")[0]!,
+            selected:
+              !filter.late && filter.spent?.from === period.from && filter.spent.to === period.to,
+            filter: { ...filter, show: "done", late: false, spent: period },
+          }
+        : {
+            id: tab.id,
+            label: tab.label,
+            selected:
+              !filter.late &&
+              (def.list !== "expenses" || filter.spent === null) &&
+              (tab.show === "all"
+                ? filter.show === "all" || filter.show === "notClosed"
+                : filter.show === tab.show),
+            filter: { ...filter, show: tab.show, late: false, ...unspent },
+          },
+    );
+  if (chips.some((chip) => chip.selected)) return chips;
+  const other = kinListChips(def, filter).find((chip) => chip.selected);
+  return other === undefined ? chips : [...chips, other];
 }

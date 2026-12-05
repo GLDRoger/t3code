@@ -11,7 +11,11 @@ import * as Flag from "effect/cli/Flag";
 import * as Argument from "effect/cli/Argument";
 import * as Command from "effect/cli/Command";
 
+import { cacheDeployment, isCacheEndpoint, projectPath } from "../src/cacheDeployment.ts";
+import { isAvalonCheckout } from "../src/remoteCache.ts";
 import * as WriterRegistry from "../src/WriterRegistry.ts";
+
+const deployment = cacheDeployment(isAvalonCheckout(`${import.meta.dirname}/../../..`));
 
 const decodeDeployment = Schema.decodeEffect(
   Schema.fromJsonString(Schema.Struct({ url: Schema.String })),
@@ -34,16 +38,23 @@ const updateWriter = Effect.fn("TaskCache.manageWriter")(function* (
           `${import.meta.dirname}/../node_modules/alchemy/bin/cli.js`,
           "state",
           "read",
-          "T3TaskCache/prod/output",
+          `${deployment.stack}/prod/output`,
           "--backend",
           "cloudflare",
+          ...(deployment.stateStore ? ["--name", deployment.stateStore] : []),
           "--no-input",
+          // Alchemy prints notices on stdout, ahead of the JSON this parses.
+          "--log-level",
+          "none",
         ],
         { cwd: `${import.meta.dirname}/..`, stderr: "inherit" },
       ),
     );
     const deployed = yield* decodeDeployment(output);
-    endpoint = new URL("/projects/t3code", deployed.url).href;
+    endpoint = new URL(projectPath(deployment.project), deployed.url).href;
+    if (!isCacheEndpoint(deployment, endpoint)) {
+      return yield* Effect.die("The state output does not match the configured task cache.");
+    }
   }
   const file = yield* registry.update(name, revoke, endpoint, initialize);
   yield* Console.log(
@@ -69,7 +80,7 @@ const command = Command.make("task-cache").pipe(
 
 Command.run(command, { version: "1.0.0" }).pipe(
   Effect.provide(
-    WriterRegistry.layer.pipe(
+    WriterRegistry.layerFor(deployment.registry).pipe(
       Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     ),
   ),

@@ -52,7 +52,7 @@ const clientName = (service: string) => `kin-oauth-client-${service}`;
 // The store's own errors name only the secret, never its value; callers see none of them.
 const unavailable = new KinChatError({
   reason: "unavailable",
-  message: "Kin couldn't reach its secret store.",
+  message: "Avalon Flow couldn't reach its secret store.",
 });
 
 const secretName = (connectionId: string) => `kin-connection-${connectionId}`;
@@ -190,7 +190,7 @@ const make = Effect.gen(function* () {
   });
 });
 
-/** Brings its own secret store, as `KeySeal.layer` does: the same files as the server's. */
+/** Brings its own secret store: the same files as the server's. */
 export const layer = Layer.effect(KinConnectionSecrets, make).pipe(
   Layer.provide(ServerSecretStore.layer),
 );

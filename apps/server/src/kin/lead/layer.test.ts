@@ -1,3 +1,4 @@
+import * as UsageService from "../../usage/UsageService.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -19,6 +20,7 @@ import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import { ProcessRunner } from "../../processRunner.ts";
+import { KinAsks } from "../questions/KinAsks.ts";
 import { KinServer } from "../KinServer.ts";
 import { KinSocial } from "../social/SocialService.ts";
 import { KinPictures } from "../pictures/KinPictures.ts";
@@ -28,6 +30,7 @@ import { KinSocialToolkit } from "../social/mcp.ts";
 import { KinSalesToolkit } from "../sales/mcp.ts";
 import { KinPulseToolkit } from "../pulse/mcp.ts";
 import { KinDocumentToolkit } from "../gendocs/mcp.ts";
+import { KinToolchain } from "../gendocs/toolchain.ts";
 import { KinPictureToolkit } from "../pictures/mcp.ts";
 import { KinWorkToolkit } from "../work/mcp/tools.ts";
 import { KinDocsToolkit } from "../work/mcp/docTools.ts";
@@ -48,11 +51,14 @@ import * as KinEventQueue from "./KinEventQueue.ts";
 import * as Writer from "../memory/MemoryWriter.ts";
 import * as KinRecords from "../work/KinRecords.ts";
 import * as KinLead from "./layer.ts";
+import { kinInstructions } from "./turn/session.ts";
 import { event, harness, seed, orgId } from "./WakeupRunner.testkit.ts";
 
 const external = Layer.mergeAll(
+  Layer.mock(UsageService.UsageService)({}),
   // The lead runtime attaches its memory reader for deferral card taps.
   Layer.mock(ChatService.KinChatService)({ attachDeferralItems: () => Effect.void }),
+  Layer.mock(KinAsks)({}),
   Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
   Layer.mock(KinRecords.KinRecords)({}),
   Layer.mock(ChatHub.KinChatHub)({ subscribeAll: Effect.succeed(Stream.never) }),
@@ -74,6 +80,7 @@ const external = Layer.mergeAll(
   }),
   Layer.mock(KinSocial)({ provider: zernio }),
   Layer.mock(KinPictures)({}),
+  Layer.mock(KinToolchain)({}),
   Layer.mock(PreviewBrowser.PreviewBrowser)({}),
   Layer.mock(ProcessRunner)({}),
   Layer.mock(ServerEnvironment.ServerEnvironment)({}),
@@ -106,6 +113,7 @@ vi.mock("../memory/Memory.ts", async (importOriginal) => {
           landingState: () => Effect.die("unused"),
           purgeInFlight: () => Effect.die("unused"),
           historyGeneration: () => Effect.die("unused"),
+          checkoutPaths: () => Effect.succeed({ writer: "/private/tmp", read: "/private/tmp" }),
           ensureCheckouts: () => Effect.succeed({ writer: "/private/tmp", read: "/private/tmp" }),
           prepareWakeup: () =>
             Effect.sync(() => {
@@ -118,6 +126,7 @@ vi.mock("../memory/Memory.ts", async (importOriginal) => {
             }),
           items: () => Effect.die("Unused"),
           snapshotItems: () => Effect.die("Unused"),
+          standingChange: () => Effect.die("Unused"),
           readPromptSnapshot: (_orgId, head) =>
             prepared && head === "fixture-head"
               ? Effect.succeed({
@@ -128,6 +137,8 @@ vi.mock("../memory/Memory.ts", async (importOriginal) => {
                 })
               : Effect.die("Prompt and runner must share pinned memory"),
           readIndex: () => Effect.die("unused"),
+          rememberPublished: () => Effect.die("Unused"),
+          readRulesBook: () => Effect.die("Unused"),
           readRules: () => Effect.die("unused"),
           query: () => Effect.succeed([]),
           readItem: () => Effect.die("unused"),
@@ -159,6 +170,7 @@ vi.mock("../memory/MemoryWriter.ts", async (importOriginal) => {
 
 it.effect("starts configured Kin with the real prompt and the runner's pinned memory", () =>
   Effect.gen(function* () {
+    assert.strictEqual(kinInstructions("owner", "claudeAgent").placement, "leadingBlock");
     const entered = yield* Deferred.make<void>();
     const hold = yield* Deferred.make<void>();
     yield* Effect.gen(function* () {
@@ -209,7 +221,9 @@ it.effect("starts configured Kin with the real prompt and the runner's pinned me
           ThreadId.make(wakeup!.thread_id),
         );
       assert.strictEqual(projection.messages.length, 1);
+      // The block belongs to the provider's first accepted offer, not the stored briefing.
       assert.notInclude(projection.messages[0]!.text, "instructions-version:");
+      assert.notInclude(projection.messages[0]!.text, "These instructions are the first block");
       assert.include(projection.messages[0]!.text, "Fixture standing rules");
       assert.include(projection.messages[0]!.text, "Fixture memory index");
       yield* Deferred.succeed(hold, undefined);

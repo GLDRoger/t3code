@@ -1,3 +1,4 @@
+import { sha256Hex } from "../shortHash.ts";
 import {
   KinAgentId,
   KinChatError,
@@ -11,22 +12,23 @@ import {
   KinWidgetId,
   KIN_TAKEN_DEFAULT_FIELD,
   ThreadId,
+  formatKinWhen,
 } from "@t3tools/contracts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import type { KinChatService } from "../chat/KinChatService.ts";
+import { quoteLine, cutText } from "../text.ts";
+import type { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { KinEventQueue } from "../lead/KinEventQueue.ts";
 import { putBack, reversal } from "../lead/changeRows.ts";
 import { ownerLevel } from "../people/KinAccess.ts";
 import { holdFor, holdLine } from "../triggers/quietHold.ts";
 import { type TakenPlan, isTaken, plansOf, sealPlans } from "../widgets/cardPlans.ts";
 import type { KinRecords, Patch, Writer } from "../work/KinRecords.ts";
+import { textLocale } from "../work/companyProfile.ts";
 import { type RecordRow, parseChanges } from "../work/recordRows.ts";
 import { KIN_OWNER_LEVEL, seenBy, teamGuard, viewerOfPeople } from "../work/teamView.ts";
 
@@ -39,25 +41,21 @@ export const takenFor = (questionId: string) => [
 /** The told ledger's key for a question's "went with the default" notice is this, then its id. */
 export const TAKEN_KEY = "default_taken:";
 
-const quoted = (text: string, max = 80) => {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return `“${flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`}”`;
-};
-
-/** "Nobody answered, so I went with “Mark W-8 done” for W-8 Apex review." */
+/** "You didn't answer by 18:00 (Tue 17 Nov), so I went with “Mark W-8 done” for W-8 Apex review." */
 const takenLine = (
   label: string,
   about: { readonly key: string; readonly title: string } | { readonly question: string },
+  by: string,
 ) =>
-  `Nobody answered, so I went with ${quoted(label, 60)} ${
-    "key" in about ? `for ${about.key} ${about.title}` : `on ${quoted(about.question, 120)}`
+  `You didn't answer by ${by}, so I went with ${quoteLine(label, 60)} ${
+    "key" in about ? `for ${about.key} ${about.title}` : `on ${quoteLine(about.question, 120)}`
   }.`;
 
 /** The Undo line of a taken default's note: it names the entry only to a person who saw it. */
 export const undoLine = (plan: TakenPlan) =>
   plan.hidden === true
-    ? `Put back what ${quoted(plan.label, 60)} changed`
-    : `Put ${plan.key} ${quoted(plan.title)} back as it was`;
+    ? `Put back what ${quoteLine(plan.label, 60)} changed`
+    : `Put ${plan.key} ${quoteLine(plan.title)} back as it was`;
 /** The question a change carries when Kin made it by taking that question's default. */
 export const takenBy = (
   fields: ReadonlyArray<{ readonly field: string; readonly to: unknown }>,
@@ -134,10 +132,9 @@ const putBackSince = Effect.fn("KinDefaultTaken.putBackSince")(function* (
 });
 
 /**
- * Tells the person asked, once, in their chat with the asking agent, what Kin went with. When the
- * default changed a record, the note is a card whose Undo puts that change back; else a line, as
- * it is when that change was put back before they were told, saying so. Read in the caller's
- * transaction and marked told there, so a retried or overtaken pass posts nothing more.
+ * Tells the one person asked (`personOfChat`), once, in their chat with the asker, what Kin went
+ * with after `dueAt` on their clock `zone`: a card whose Undo puts back a change it made, else a
+ * line. Read in the caller's transaction and marked told there, so a retry posts nothing more.
  */
 export const tellTaken = Effect.fn("KinDefaultTaken.tell")(function* (
   input: {
@@ -149,6 +146,8 @@ export const tellTaken = Effect.fn("KinDefaultTaken.tell")(function* (
     readonly label: string;
     readonly question: string;
     readonly about: ReadonlyArray<string>;
+    readonly dueAt: number;
+    readonly zone: string;
     readonly now: number;
   },
   chat: Pick<KinChatService["Service"], "ask" | "notice">,
@@ -171,7 +170,11 @@ export const tellTaken = Effect.fn("KinDefaultTaken.tell")(function* (
       : yield* sql<{ key: string; title: string }>`SELECT r.key, r.title FROM kin_records r
           WHERE r.org_id = ${orgId} AND r.key IN ${sql.in(input.about)} AND ${sees}
           ORDER BY r.key LIMIT 1`;
-  const line = takenLine(input.label, shown ?? named ?? { question: input.question });
+  const locale = yield* textLocale(orgId);
+  const part = (style: "time" | "day") =>
+    formatKinWhen(input.dueAt, style, { zone: input.zone, locale }).replace(/,/g, "");
+  const by = `${part("time")} (${part("day")})`;
+  const line = takenLine(input.label, shown ?? named ?? { question: input.question }, by);
   const since = change === undefined ? undefined : yield* putBackSince(orgId, change);
   const [agent] = yield* sql<{ owner: string; threadId: string | null }>`SELECT
       a.owner_person_id AS owner, l.thread_id AS "threadId"
@@ -196,7 +199,7 @@ export const tellTaken = Effect.fn("KinDefaultTaken.tell")(function* (
       ...(shown === undefined ? { hidden: true as const } : {}),
     });
     const asked = {
-      question: line.length <= 240 ? line : `${line.slice(0, 239)}…`,
+      question: cutText(line, 240),
       options: [{ label: "Undo" }, { label: "Keep it" }],
       actions: [{ label: "Undo", line: undoLine(plan("undo_default")) }, undefined],
       untilAnswered: true as const,
@@ -241,6 +244,8 @@ export const tellTaken = Effect.fn("KinDefaultTaken.tell")(function* (
                 ? "It has since been put back."
                 : `${since.name} has since put it back.`
           }`,
+    // Each of their devices says the time on its own clock; a card's words can't carry one.
+    when: { at: DateTime.formatIso(DateTime.makeUnsafe(input.dueAt)), zone: input.zone, text: by },
     ...(agent === undefined ? {} : { from: input.agentId }),
   });
   yield* markTaken(orgId, input.personId, input.questionId, messageId, input.now);
@@ -271,7 +276,7 @@ export const tellDeclined = Effect.fn("KinDefaultTaken.tellDeclined")(function* 
       ? []
       : yield* sql<{ key: string }>`SELECT r.key FROM kin_records r
           WHERE r.org_id = ${orgId} AND r.record_id = ${input.recordId} AND ${sees}`;
-  const body = `I didn't go with ${quoted(input.label, 60)}: ${shown?.key ?? "it"} changed since I asked. Tell me what you'd like.`;
+  const body = `I didn't go with ${quoteLine(input.label, 60)}: ${shown?.key ?? "it"} changed since I asked. Tell me what you'd like.`;
   yield* askerSays(
     { ...input, messageId: KinMessageId.make(`kin-default-declined:${input.questionId}`), body },
     chat,
@@ -293,7 +298,7 @@ export const tellWithdrawn = Effect.fn("KinDefaultTaken.tellWithdrawn")(function
   },
   chat: Pick<KinChatService["Service"], "notice">,
 ) {
-  const body = `I've closed my question ${quoted(input.question, 80)}: its choices changed since I asked. Tell me what you'd like.`;
+  const body = `I've closed my question ${quoteLine(input.question, 80)}: its choices changed since I asked. Tell me what you'd like.`;
   yield* askerSays(
     { ...input, messageId: KinMessageId.make(`kin-question-withdrawn:${input.questionId}`), body },
     chat,
@@ -355,10 +360,7 @@ const tellUndone = Effect.fn("KinDefaultTaken.tellUndone")(function* (
   const event = yield* decodeEvent({
     _tag: "deferral.due",
     eventId: KinEventId.make(
-      `question_${NodeCrypto.createHash("sha256")
-        .update(`${orgId}\0${taken.questionId}\0undone`)
-        .digest("hex")
-        .slice(0, 32)}`,
+      `question_${sha256Hex(`${orgId}\0${taken.questionId}\0undone`).slice(0, 32)}`,
     ),
     orgId,
     agentId: taken.agentId,
@@ -502,11 +504,8 @@ const tellReopened = Effect.fn("KinDefaultTaken.tellReopened")(function* (
     orgId,
     personId: KinPersonId.make(row.ownerId),
     agentId: KinAgentId.make(undo.agentId),
-    body: `${row.key} ${row.title} is open again: ${person?.name ?? "someone"} undid a default Kin had taken.`,
-    key: NodeCrypto.createHash("sha256")
-      .update(`${orgId}\0${undo.questionId}\0reopened`)
-      .digest("hex")
-      .slice(0, 32),
+    body: `${row.key} ${row.title} is open again: ${person?.name ?? "someone"} undid a default Avalon Flow had taken.`,
+    key: sha256Hex(`${orgId}\0${undo.questionId}\0reopened`).slice(0, 32),
   });
 });
 
@@ -565,9 +564,9 @@ export const runTaken = Effect.fn("KinDefaultTaken.run")(function* (
       message: `Only the person it was asked of, or someone who may change ${it ?? "it"}, can undo this.`,
     });
   if (plan.kind === "keep_default")
-    return { title: "Kept", text: `${quoted(plan.label, 60)} stands.` };
+    return { title: "Kept", text: `${quoteLine(plan.label, 60)} stands.` };
   if (row.rev !== plan.rev) return undone(`${it ?? "It"} changed since`);
-  if (patch === undefined) return undone(`Kin can't put ${it ?? "it"} back on its own`);
+  if (patch === undefined) return undone(`Avalon Flow can't put ${it ?? "it"} back on its own`);
   const writer: Writer = mayChange
     ? {
         actor: { _tag: "person", personId },

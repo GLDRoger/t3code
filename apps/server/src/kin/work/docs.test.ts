@@ -1,17 +1,21 @@
 // Loaded first: the chat and trigger modules import each other.
 import "../chat/KinChatService.ts";
 import { assert, it } from "@effect/vitest";
+import { demoteBeforeSave } from "./ownerWork.testkit.ts";
 import {
   EnvironmentId,
   KinAgentId,
   KinChatError,
   KinChatId,
   KinDocsRpcs,
+  type KinDocDetail,
+  KinMemoryItemId,
   KinMessageId,
   KinOrgId,
   KinPersonId,
   KinRecordKey,
   KinWidgetId,
+  KinWorkerId,
   ProviderInstanceId,
   ThreadId,
   kinRpcAccess,
@@ -22,6 +26,7 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
+import { expect } from "vite-plus/test";
 
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
@@ -30,8 +35,15 @@ import { KinIdentity } from "../chat/KinIdentity.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
 import { KinLevelGate } from "../lead/LevelGate.ts";
 import { SHARED_TOOLS, sharedToolAllowed } from "../lead/SharedTools.ts";
+import { KinMemoryChanges } from "../memory/MemoryChanges.ts";
 import * as KinPersistence from "../persistence/KinPersistence.ts";
+import * as KinShell from "../shell/KinShell.ts";
 import { keyHidden } from "./codingAgent.ts";
+import { KinDocMirror } from "../files/docMirror.ts";
+import * as KinFiles from "../files/KinFiles.ts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as FileSystem from "effect/FileSystem";
+import * as ServerConfig from "../../config.ts";
 import { KinDocsToolkit } from "./mcp/docTools.ts";
 import { sectionsOf } from "./docBody.ts";
 import * as Docs from "./docs.ts";
@@ -44,11 +56,14 @@ import {
   offeringsPromptIndex,
 } from "./offerings.ts";
 import * as OwnerDocs from "./ownerDocs.ts";
+import * as Work from "./ownerWork.ts";
 import { playbookIndex, playbookThreshold } from "./playbooks.ts";
 import { PLAYBOOK_SEEDS, seedPlaybooks } from "./playbookSeeds.ts";
 import { characters, parseCharacter, seedCharacters, setCharacter } from "../lead/characters.ts";
+import { defineList, presetList } from "./registers.ts";
 import { search } from "./search.ts";
-import { indexStoredSteps } from "./searchIndex.ts";
+import { indexRecord, indexStoredSteps } from "./searchIndex.ts";
+import { ensureBankList } from "./statements/bankList.ts";
 import { KIN_OWNER_LEVEL, viewerOfPeople } from "./teamView.ts";
 
 // Invented org, people and docs only; nothing here reads a real database or memory.
@@ -205,6 +220,88 @@ const newDoc = Effect.fn("KinDocsTest.newDoc")(function* (
   );
 });
 const reasonOf = (error: object) => ("reason" in error ? error.reason : undefined);
+
+it.effect("tells Files of each new version and each move, so a doc's file follows it", () =>
+  Effect.gen(function* () {
+    yield* seed;
+    const told: Array<string> = [];
+    const mirror = {
+      written: (_: KinOrgId, recordId: string) => Effect.sync(() => void told.push(recordId)),
+    };
+    const created = yield* newDoc().pipe(Effect.provideService(KinDocMirror, mirror));
+    const edited = yield* Docs.rewrite(
+      orgId,
+      agentWriter(lead),
+      {},
+      { key: created.row.key },
+      { baseVersion: 1, body: `${plan}\nMore.`, summary: "More", originKey: "test:more" },
+    ).pipe(Effect.provideService(KinDocMirror, mirror));
+    yield* Docs.move(orgId, agentWriter(lead), { key: created.row.key }, { archived: true }).pipe(
+      Effect.provideService(KinDocMirror, mirror),
+    );
+    assert.strictEqual(edited.version.version, 2);
+    assert.deepStrictEqual(told, [
+      created.row.recordId,
+      created.row.recordId,
+      created.row.recordId,
+    ]);
+  }).pipe(Effect.provide(layer)),
+);
+// Files lands dark (`KIN_FILES_ENABLED` unset): a host with it writes and reads Docs as one without.
+const writeAndRead = Effect.gen(function* () {
+  yield* seed;
+  const created = yield* newDoc();
+  const edited = yield* Docs.rewrite(
+    orgId,
+    agentWriter(lead),
+    {},
+    { key: created.row.key },
+    { baseVersion: 1, body: `${plan}\nMore.`, summary: "More", originKey: "test:dark" },
+  );
+  const read = yield* OwnerDocs.get([owner], { orgId, key: created.row.key });
+  const sql = yield* SqlClient.SqlClient;
+  // Every table but the ones stamped with the wall clock when the test database was made.
+  const tables = yield* sql<{ name: string }>`SELECT name FROM sqlite_master
+    WHERE type = 'table' AND name NOT LIKE '%sql_migrations'
+      AND name <> 'orchestration_v2_projection_metadata' ORDER BY name`;
+  const rows: Record<string, unknown> = {};
+  const line = (row: object) => Object.values(row).map(String).join("\u0000");
+  for (const { name } of tables)
+    rows[name] = (yield* sql<object>`SELECT * FROM ${sql(name)}`).toSorted((a, b) =>
+      line(a).localeCompare(line(b)),
+    );
+  return { created, edited, read, rows };
+});
+it.effect(
+  "a host with Files dark writes and reads Docs byte for byte as a host without Files",
+  () =>
+    Effect.gen(function* () {
+      const base = yield* writeAndRead.pipe(Effect.provide(layer));
+      const home = yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        return yield* fs.makeTempDirectory({ prefix: "kin-files-dark-" });
+      }).pipe(Effect.provide(NodeServices.layer));
+      const config = yield* Effect.provide(
+        ServerConfig.ServerConfig,
+        ServerConfig.layerTest(process.cwd(), home).pipe(Layer.provide(NodeServices.layer)),
+      );
+      const dark = yield* writeAndRead.pipe(
+        Effect.provide(
+          KinFiles.layer.pipe(
+            Layer.provide(Layer.succeed(ServerConfig.ServerConfig, config)),
+            Layer.provideMerge(layer),
+          ),
+        ),
+      );
+      assert.deepStrictEqual(dark, base);
+      // Nothing was made on disk either.
+      const made = yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        return yield* fs.exists(`${config.stateDir}/kin`);
+      }).pipe(Effect.provide(NodeServices.layer));
+      assert.isFalse(made);
+    }),
+);
 const section = (body: string, id: string) => sectionsOf(body).find((part) => part.id === id)!;
 
 it.effect(
@@ -359,6 +456,108 @@ it.effect(
         },
       );
       assert.strictEqual(changed.version.version, 2);
+    }).pipe(Effect.provide(layer)),
+);
+
+const lookedDoc = Effect.gen(function* () {
+  yield* seed;
+  const { row } = yield* newDoc("Juniper Cold Chain packing list.");
+  const { key } = row;
+  const people = [owner];
+  const ref = { orgId, key };
+  const read = OwnerDocs.get(people, ref);
+  const first = yield* read;
+  const edit = Effect.fn("test.editLookedDoc")(function* (originKey: string, forReader = false) {
+    yield* TestClock.adjust(1);
+    return yield* Docs.edit(
+      orgId,
+      agentWriter(lead),
+      forReader ? { answered: { messageId: "01KAK0XMVCXC4FF969979K33DC", author: owner } } : {},
+      { key },
+      { operations: [{ op: "append", text: originKey }], originKey, summary: originKey },
+    );
+  });
+  const seen = yield* edit("Checked the crate labels");
+  const upTo = "1970-01-01T00:00:00.001Z";
+  yield* Work.looked(people, { orgId, recordId: first.recordId, upTo });
+  const empty = yield* read;
+  yield* TestClock.adjust(1);
+  yield* OwnerDocs.restore(people, { ...ref, version: 1, latest: seen.version.version });
+  yield* edit("Added the delivery address", true);
+  yield* edit("Added cold storage instructions");
+  return {
+    first,
+    empty,
+    upTo,
+    latest: yield* read,
+    old: yield* OwnerDocs.get(people, { ...ref, version: 2 }),
+    keyed: yield* OwnerDocs.get(people, ref, { keyed: true }),
+  };
+});
+
+it.effect("a doc returns a mark only for a person's current read", () =>
+  Effect.gen(function* () {
+    const { first, empty, old, keyed, upTo } = yield* lookedDoc;
+    assert.isNull(first.lookedAt);
+    assert.strictEqual(empty.lookedAt, upTo);
+    assert.notProperty(empty, "sinceLooked");
+    for (const detail of [old, keyed]) {
+      assert.notProperty(detail, "lookedAt");
+      assert.notProperty(detail, "sinceLooked");
+    }
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
+  {
+    name: "the last version at the mark",
+    check: (summary: NonNullable<KinDocDetail["sinceLooked"]>) =>
+      assert.strictEqual(summary.from, 2),
+  },
+  {
+    name: "visible changes by others, including an agent for the reader",
+    check: (summary: NonNullable<KinDocDetail["sinceLooked"]>) => {
+      assert.strictEqual(summary.total, 2);
+      assert.deepStrictEqual(
+        summary.versions.map((version) => version.version),
+        [5, 4],
+      );
+      assert.strictEqual(summary.versions[1]?.askedBy, ownerId);
+    },
+  },
+] as const)("a doc summary gives $name", ({ check }) =>
+  Effect.gen(function* () {
+    const { latest } = yield* lookedDoc;
+    assert.isDefined(latest.sinceLooked);
+    check(latest.sinceLooked!);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each(["restore", "label", "file", "start What we sell"] as const)(
+  "refuses a co-owner demoted before Docs can %s",
+  (save) =>
+    Effect.gen(function* () {
+      yield* seed;
+      const sql = yield* SqlClient.SqlClient;
+      const people = [{ ...owner, personId: mateId }];
+      yield* sql`UPDATE kin_people SET access = 'co_owner' WHERE org_id = ${orgId} AND person_id = ${mateId}`;
+      const {
+        row: { key, rev },
+      } = yield* newDoc();
+      const write = {
+        restore: OwnerDocs.restore(people, { orgId, key, version: 1, latest: 1 }),
+        label: OwnerDocs.label(people, { orgId, key, sensitive: true }),
+        file: OwnerDocs.file(people, { orgId, key, rev, company: true }),
+        "start What we sell": OwnerDocs.startWhatWeSell(people, { orgId }),
+      }[save];
+      using _beforeSave = demoteBeforeSave(sql, orgId, mateId);
+      const outcome = yield* Effect.result<
+        unknown,
+        Effect.Error<typeof write>,
+        Effect.Services<typeof write>
+      >(write);
+      assert.strictEqual(outcome._tag, "Failure");
+      if (outcome._tag === "Failure") assert.strictEqual(outcome.failure, Work.ownerOnly);
     }).pipe(Effect.provide(layer)),
 );
 
@@ -582,9 +781,13 @@ it.effect("a turn others read reaches only docs they all see, and restores none"
     assert.strictEqual((yield* Docs.versionOf(orgId, created.row.recordId))!.version, 1);
     // A member reaches the doc reads, where the service shows them only their docs.
     const reads = ["kin.docs.list", "kin.docs.get", "kin.docs.history", "kin.docs.diff"];
-    // The service decides a hand edit (`Docs.editSectionByHand`), a delete
-    // (`Docs.deleteByHand`), and Send to on a draft card.
-    const decided = ["kin.docs.editSection", "kin.docs.delete", "kin.docs.sendUp"];
+    // The service decides hand edits, deletes, reader changes and Send to on a draft card.
+    const decided = [
+      "kin.docs.editSection",
+      "kin.docs.delete",
+      "kin.docs.readers",
+      "kin.docs.sendUp",
+    ];
     for (const rpc of KinDocsRpcs)
       assert.strictEqual(
         kinRpcAccess(rpc._tag) === "person",
@@ -1471,6 +1674,18 @@ it.effect("one search finds entries and docs, and the team view hides what label
         .hits,
       0,
     );
+    // Whom a draft is for is an id too.
+    const drafted = yield* newDoc("Invented cargo notes.", { title: "Invented cargo draft" });
+    yield* sql`UPDATE kin_records SET fields_json = json_set(fields_json, '$.draftFor', 'invented-drafter-id')
+      WHERE org_id = ${orgId} AND record_id = ${drafted.row.recordId}`;
+    yield* indexRecord(orgId, drafted.row.recordId);
+    const draftHits = (text: string) =>
+      search(orgId, { text, limit: 5, viewer: "owner", scope: KIN_OWNER_LEVEL }).pipe(
+        Effect.map(({ hits }) => hits),
+      );
+    assert.lengthOf(yield* draftHits("cargo"), 1);
+    assert.notInclude(JSON.stringify(yield* draftHits("cargo")), "invented-drafter-id");
+    assert.lengthOf(yield* draftHits("drafter"), 0);
     // K064: when no entry has every word, a widened search finds those with some, and says so.
     const widened = (widen?: true) =>
       search(orgId, {
@@ -1505,6 +1720,809 @@ it.effect("one search finds entries and docs, and the team view hides what label
     ]);
     assert.lengthOf((yield* found("owner")).hits, 4);
     assert.deepStrictEqual(yield* widened(true), [true, ["Invented booking project"]]);
+  }).pipe(Effect.provide(layer)),
+);
+
+const keySearchRows = [
+  ["expenses", "EXP", "EXP-25", "Reefer inspection", "done"],
+  ["invoices", "INV", "INV-31", "Freight billing", "dropped"],
+  ["subscriptions", "SUB", "SUB-4", "Dispatch software", "open"],
+  ["clients", "C", "C-6", "Juniper Cold Chain", "open"],
+  ["contacts", "CT", "CT-7", "Arjun", "open"],
+  ["projects", "P", "P-8", "Cold storage", "open"],
+  ["docs", "D", "D-18", "Handling guide", "dropped"],
+  ["work", "W", "W-3", "Rhea's loading plan", "open"],
+  ["dates", "DT", "DT-9", "Permit renewal", "open"],
+  ["quotes", "QT", "QT-11", "Packaging estimate", "open"],
+  ["receipts", "RCT", "RCT-12", "Deposit", "open"],
+  ["truck_checks", "TC2", "TC2-21", "Brake inspection", "open"],
+  ["deals", "DL", "DL-20", "Warehouse extension", "open"],
+] as const;
+
+const seedKeySearch = Effect.fn("KinDocsTest.seedKeySearch")(function* () {
+  yield* seed;
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`UPDATE kin_orgs SET name = 'Tidewater Freight' WHERE org_id = ${orgId}`;
+  yield* sql`UPDATE kin_people SET display_name = CASE person_id WHEN ${ownerId} THEN 'Rhea'
+      ELSE 'Zoya' END, sees_money = 0 WHERE org_id = ${orgId}`;
+  const bank = yield* ensureBankList(orgId, 0);
+  for (const [list, prefix, key, title, state] of [
+    ...keySearchRows,
+    [bank.id, bank.prefix, "BNK-16", "Fuel transfer", "open"],
+    ["work", "W", "W-10", "Top 10 routes", "open"],
+    ["work", "W", "W-11", "INV 2026 notes", "open"],
+    ["work", "W", "W-12", "EXP 25 discussion", "open"],
+    ["work", "W", "W-13", "EXP 25 summary", "done"],
+  ] as const) {
+    yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, created_at)
+      VALUES (${orgId}, ${list}, ${list}, ${prefix}, 0) ON CONFLICT DO NOTHING`;
+    yield* sql`INSERT INTO kin_records (org_id, record_id, register_id, key, title, state,
+        owner_kind, owner_id, created_by_kind, created_by_id, origin_key, created_at, updated_at,
+        sensitive, marked_by_person_id)
+      VALUES (${orgId}, ${key}, ${list}, ${key}, ${title}, ${state}, 'person', ${ownerId},
+        'person', ${ownerId}, ${key}, 0, 0, ${key === "W-3" || list === bank.id ? 1 : 0},
+        ${key === "W-3" ? ownerId : null})`;
+    yield* indexRecord(orgId, key);
+  }
+  yield* sql`UPDATE kin_registers SET archived_at = 1 WHERE org_id = ${orgId}
+    AND register_id IN ('truck_checks', ${bank.id})`;
+});
+
+it.effect(
+  "exact record identifiers lead Work search across lists without widening closed results",
+  () =>
+    Effect.gen(function* () {
+      yield* seedKeySearch();
+      const find = (text: string) =>
+        OwnerDocs.search([owner], { orgId, everything: true, text }).pipe(
+          Effect.map(({ hits }) => hits),
+        );
+      for (const text of ["EXP-25", "exp-25", "exp 25", "exp25", "#EXP-25", "  #eXp-25  "]) {
+        const hits = yield* find(text);
+        expect.soft(hits[0], text).toMatchObject({ key: "EXP-25", kind: "expenses", closed: true });
+        expect
+          .soft(
+            hits.map((hit) => hit.key),
+            text,
+          )
+          .not.toContain("W-13");
+      }
+      for (const [list, , key, , state] of keySearchRows) {
+        expect.soft((yield* find(key))[0], list).toMatchObject({
+          key,
+          closed: state !== "open" || list === "truck_checks",
+        });
+      }
+      expect.soft((yield* find("tc221"))[0]).toMatchObject({ key: "TC2-21" });
+      expect.soft((yield* find("BNK-16"))[0]).toMatchObject({
+        key: "BNK-16",
+        bankTransaction: true,
+        closed: true,
+      });
+      const archived = yield* OwnerDocs.search([owner], {
+        orgId,
+        everything: true,
+        text: "fuel transfer",
+        closed: true,
+      });
+      expect.soft(archived.hits[0]).toMatchObject({ key: "BNK-16", closed: true });
+      expect.soft((yield* find("EXP-2")).map((hit) => hit.key)).not.toContain("EXP-25");
+      for (const text of [
+        "reefer inspection",
+        "freight billing",
+        "handling guide",
+        "fuel transfer",
+      ]) {
+        expect.soft(yield* find(text), text).toEqual([]);
+      }
+      const scoped = yield* OwnerDocs.search([owner], { orgId, kinds: ["docs"], text: "EXP-25" });
+      expect.soft(scoped.hits).toEqual([]);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect("word search shows a bill suggestion until the expense is kept or dropped", () =>
+  Effect.gen(function* () {
+    yield* seed;
+    yield* turn("owner");
+    yield* presetList(orgId, "expenses", 0);
+    const records = yield* KinRecords.KinRecords;
+    const bill = (originKey: string) =>
+      records
+        .create(
+          orgId,
+          { actor: { _tag: "system" }, via: "owner" },
+          {
+            list: "expenses",
+            originKey: `bill:${originKey}`,
+            title: "Inkspot Cloud",
+            owner: { _tag: "person", personId: ownerId },
+            state: "done",
+            confirmed: false,
+            sensitive: true,
+            fields: { vendor: "Inkspot Cloud" },
+          },
+        )
+        .pipe(Effect.map(({ row }) => row));
+    const find = (text: string, closed = false) =>
+      OwnerDocs.search([owner], { orgId, kinds: ["expenses"], text, closed }).pipe(
+        Effect.map(({ hits }) => hits),
+      );
+    const suggestion = yield* bill("inkspot");
+    expect.soft((yield* find(suggestion.key))[0]).toMatchObject({
+      key: suggestion.key,
+      closed: false,
+    });
+    expect.soft((yield* find("Inkspot Cloud"))[0]).toMatchObject({
+      key: suggestion.key,
+      closed: false,
+    });
+    const agent = (closed = false) =>
+      LeadDocs.searchTool(scopeOf(lead), { text: "Inkspot Cloud", kinds: ["expenses"], closed });
+    expect.soft((yield* agent()).hits[0]).toMatchObject({ key: suggestion.key });
+    expect.soft((yield* agent(true)).hits[0]).not.toHaveProperty("closed");
+    yield* Work.confirm([owner], { orgId, key: suggestion.key, rev: suggestion.rev });
+    expect.soft(yield* find("Inkspot Cloud")).toEqual([]);
+    expect.soft((yield* find("Inkspot Cloud", true))[0]).toMatchObject({
+      key: suggestion.key,
+      closed: true,
+    });
+    expect.soft((yield* agent(true)).hits[0]).toMatchObject({ key: suggestion.key, closed: true });
+
+    const dropped = yield* bill("inkspot-dropped");
+    yield* Work.decline([owner], { orgId, key: dropped.key, rev: dropped.rev });
+    expect.soft(yield* find("Inkspot Cloud")).toEqual([]);
+    expect
+      .soft((yield* find("Inkspot Cloud", true)).find((hit) => hit.key === dropped.key))
+      .toMatchObject({ closed: true });
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("an exact identifier takes the last slot over a memory word hit", () =>
+  Effect.gen(function* () {
+    yield* seedKeySearch();
+    const itemId = KinMemoryItemId.make("search-memory");
+    const read = (text: string) =>
+      OwnerDocs.search([owner], { orgId, everything: true, text, limit: 1 });
+    expect((yield* read("EXP-25")).hits.map((hit) => hit.key)).toEqual(["EXP-25"]);
+    expect((yield* read("top 10")).hits.map((hit) => hit.key)).toEqual([itemId]);
+  }).pipe(
+    Effect.provide(
+      Layer.merge(
+        layer,
+        Layer.mock(KinMemoryChanges)({
+          search: () =>
+            Effect.succeed([
+              {
+                itemId: KinMemoryItemId.make("search-memory"),
+                title: "Cold chain notes",
+                snippet: "Dispatch notes",
+                sensitive: false,
+                recordedAt: 0,
+                saidBy: "Rhea",
+                trust: "owner",
+                from: null,
+              },
+            ]),
+        }),
+      ),
+    ),
+  ),
+);
+
+it.effect("an unreadable identifier is indistinguishable from a missing one", () =>
+  Effect.gen(function* () {
+    yield* seedKeySearch();
+    const zoya = { _tag: "person" as const, orgId, personId: mateId };
+    const find = (text: string, who = zoya) =>
+      OwnerDocs.search([who], { orgId, everything: true, text });
+    for (const key of ["EXP-25", "BNK-16", "W-3", "D-18"]) {
+      const missing = yield* find(key.replace(/\d+$/, "999"));
+      const denied = yield* find(key);
+      expect.soft((yield* find(key, owner)).hits[0], key).toMatchObject({ key });
+      expect.soft(denied.hits, key).toEqual([]);
+      expect.soft(JSON.stringify(denied), key).toBe(JSON.stringify(missing));
+    }
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("identifier-shaped words without a matching key still return ordinary hits", () =>
+  Effect.gen(function* () {
+    yield* seedKeySearch();
+    const results = yield* Effect.forEach(["INV 2026", "top 10"], (text) =>
+      OwnerDocs.search([owner], { orgId, everything: true, text }),
+    );
+    expect(results).toMatchInlineSnapshot(`
+      [
+        {
+          "asOf": "1970-01-01T00:00:00.000Z",
+          "hits": [
+            {
+              "closed": false,
+              "key": "W-11",
+              "kind": "work",
+              "recordId": "W-11",
+              "sensitive": false,
+              "snippet": "INV 2026 notes",
+              "title": "INV 2026 notes",
+              "updatedAt": "1970-01-01T00:00:00.000Z",
+            },
+          ],
+          "indexed": true,
+        },
+        {
+          "asOf": "1970-01-01T00:00:00.000Z",
+          "hits": [
+            {
+              "closed": false,
+              "key": "W-10",
+              "kind": "work",
+              "recordId": "W-10",
+              "sensitive": false,
+              "snippet": "Top 10 routes",
+              "title": "Top 10 routes",
+              "updatedAt": "1970-01-01T00:00:00.000Z",
+            },
+          ],
+          "indexed": true,
+        },
+      ]
+    `);
+  }).pipe(Effect.provide(layer)),
+);
+
+const arjunId = KinPersonId.make("person-5c1e9a7d");
+const meeraId = KinPersonId.make("person-9b04f2e6");
+const zoya = { _tag: "person" as const, orgId, personId: mateId };
+const arjun = { _tag: "person" as const, orgId, personId: arjunId };
+const meera = { _tag: "person" as const, orgId, personId: meeraId };
+
+/** `seedKeySearch` plus team lists, private rows, people's own entries and a second company. */
+const seedWhoSees = Effect.fn("KinDocsTest.seedWhoSees")(function* () {
+  yield* seedKeySearch();
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access,
+      sees_money, sees_clients, sees_docs)
+    VALUES (${arjunId}, ${orgId}, 'arjun', 'Arjun', ${at}, 'member', 1, 1, 1),
+      (${meeraId}, ${orgId}, 'meera', 'Meera', ${at}, 'co_owner', 0, 0, 0)`;
+  yield* sql`UPDATE kin_people SET access = 'member', sees_clients = 1, sees_docs = 0,
+      sees_money = 0 WHERE person_id = ${mateId}`;
+  const team = JSON.stringify({ team: true, sensitive: false, teamSince: 0 });
+  for (const [list, prefix, definition, archived] of [
+    ["yard_moves", "YM", team, null],
+    ["old_routes", "OR", team, 1],
+    ["salary_bands", "SB", "{}", null],
+    [
+      "loans",
+      "LN",
+      JSON.stringify({ team: true, sensitive: false, teamSince: 0, payments: true }),
+      null,
+    ],
+    ["exp_two", "EXP2", team, null],
+    ["milestones", "M", "{}", null],
+    ["goals", "G", "{}", null],
+  ] as const)
+    yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, definition_json,
+        created_at, archived_at)
+      VALUES (${orgId}, ${list}, ${list}, ${prefix}, ${definition}, 0, ${archived})
+      ON CONFLICT DO NOTHING`;
+  const row = (
+    list: string,
+    key: string,
+    title: string,
+    more: {
+      readonly owner?: KinPersonId;
+      readonly sensitive?: 1;
+      readonly shared?: 1;
+      readonly fields?: object;
+      readonly notes?: string;
+      readonly state?: string;
+    } = {},
+  ) =>
+    sql`INSERT INTO kin_records (org_id, record_id, register_id, key, title, state, owner_kind,
+        owner_id, created_by_kind, created_by_id, origin_key, created_at, updated_at, sensitive,
+        marked_by_person_id, team_shared, fields_json, notes)
+      VALUES (${orgId}, ${key}, ${list}, ${key}, ${title}, ${more.state ?? "open"}, 'person',
+        ${more.owner ?? ownerId}, 'person', ${more.owner ?? ownerId}, ${key}, 0, 0,
+        ${more.sensitive ?? 0}, ${more.sensitive === 1 ? ownerId : null}, ${more.shared ?? 0},
+        ${JSON.stringify(more.fields ?? {})}, ${more.notes ?? ""})`.pipe(
+      Effect.andThen(indexRecord(orgId, key)),
+    );
+  yield* row("yard_moves", "YM-1", "Gate 4 shuttle");
+  yield* row("yard_moves", "YM-2", "Night shift pay", { sensitive: 1 });
+  yield* row("old_routes", "OR-1", "Harbour loop");
+  yield* row("salary_bands", "SB-1", "Driver bands");
+  yield* row("salary_bands", "SB-2", "Shared band notes", { shared: 1 });
+  yield* row("loans", "LN-1", "Truck loan");
+  yield* row("exp_two", "EXP2-5", "Second expense list row");
+  yield* row("milestones", "M-5", "Dock handover", { shared: 1 });
+  yield* row("goals", "G-3", "On-time departures", { shared: 1 });
+  yield* row("goals", "G-4", "Margin target");
+  yield* row("expenses", "EXP-26", "Diesel paid by Zoya", {
+    fields: { paidBy: "person:mate", owedTo: "person:mate" },
+  });
+  yield* row("expenses", "EXP-27", "Shared tyre expense", { shared: 1 });
+  yield* row("clients", "C-5", "Private client", { sensitive: 1 });
+  yield* row("projects", "P-9", "Harbour expansion", {
+    fields: { members: ["person:mate"] },
+    notes: "Price 9000 credits, net 30 terms",
+  });
+  yield* row("docs", "D-19", "Rhea's own memo");
+  yield* row("docs", "D-21", "Shared yard rules", { shared: 1 });
+  for (const key of ["D-18", "D-19", "D-21"])
+    yield* sql`INSERT INTO kin_doc_versions (org_id, record_id, version, body, title, kind,
+        summary, operations_json, actor_kind, actor_id, via, origin_key, created_at)
+      SELECT org_id, record_id, 1, 'Yard notes.', title, 'created', '', '[]', 'person',
+        ${ownerId}, 'owner', ${`v1:${key}`}, 0 FROM kin_records
+      WHERE org_id = ${orgId} AND key = ${key}`;
+  const listOf = (more: object) =>
+    JSON.stringify({
+      noun: "entry",
+      states: ["open", "done", "dropped"],
+      stateLabels: {},
+      defaultState: "open",
+      categories: [],
+      fields: [],
+      sensitive: false,
+      amount: false,
+      currency: "USD",
+      ...more,
+    });
+  for (const [list, more] of [
+    ["expenses", { sensitive: true, amount: true }],
+    ["salary_bands", {}],
+    ["yard_moves", { team: true, teamSince: 0 }],
+  ] as const)
+    yield* sql`UPDATE kin_registers SET definition_json = ${listOf(more)}
+      WHERE org_id = ${orgId} AND register_id = ${list}`;
+  // A page of Zoya's own tasks whose titles have every word of "EXP 25".
+  for (let n = 1; n <= 25; n++)
+    yield* row("work", `W-${100 + n}`, `EXP 25 load ${n}`, { owner: mateId });
+  yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, created_at)
+    VALUES (${elsewhere}, 'expenses', 'expenses', 'EXP', 0)`;
+  for (const key of ["EXP-25", "EXP-77"])
+    yield* sql`INSERT INTO kin_records (org_id, record_id, register_id, key, title, owner_kind,
+        owner_id, created_by_kind, created_by_id, origin_key, created_at, updated_at)
+      VALUES (${elsewhere}, ${`other-${key}`}, 'expenses', ${key}, 'Other Co ledger line',
+        'person', ${ownerId}, 'person', ${ownerId}, ${`other-${key}`}, 0, 0)`;
+});
+
+/** Whether this person opens the record by going to it: Docs for a doc, else Work. */
+const opens = (who: typeof owner, key: string, docs: boolean) => {
+  const ref = { orgId, key: KinRecordKey.make(key) };
+  const title = docs
+    ? OwnerDocs.get([who], ref).pipe(Effect.map((read) => String(read.title)))
+    : Work.get([who], ref).pipe(Effect.map((read) => String(read.title)));
+  return Effect.orElseSucceed(title, () => undefined);
+};
+
+it.effect("an identifier finds a record only for the people who open it by going to it", () =>
+  Effect.gen(function* () {
+    yield* seedWhoSees();
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{ key: string; registerId: string }>`SELECT key,
+        register_id AS "registerId" FROM kin_records WHERE org_id = ${orgId}
+        AND key NOT LIKE 'W-1__' ORDER BY key`;
+    const shownMore: Array<string> = [];
+    const notFound: Array<string> = [];
+    const found: Record<string, Array<string>> = {};
+    for (const [name, who] of [
+      ["Rhea", owner],
+      ["Meera", meera],
+      ["Arjun", arjun],
+      ["Zoya", zoya],
+    ] as const) {
+      for (const { key, registerId } of rows) {
+        const reply = yield* OwnerDocs.search([who], { orgId, everything: true, text: key });
+        const hit = reply.hits.find((one) => one.key === key);
+        const open = yield* opens(who, key, registerId === "docs");
+        if (hit !== undefined) (found[name] ??= []).push(key);
+        if (hit !== undefined && open === undefined) shownMore.push(`${name} ${key}`);
+        if (hit === undefined && open !== undefined) notFound.push(`${name} ${key}`);
+        if (hit !== undefined) {
+          expect.soft(reply.hits[0]?.key, `${name} ${key} leads`).toBe(key);
+          expect.soft(hit.title, `${name} ${key} title`).toBe(open);
+          expect.soft(hit.snippet, `${name} ${key} snippet`).toBe(hit.title);
+          expect.soft(Object.hasOwn(hit, "section"), `${name} ${key} section`).toBe(false);
+        }
+        if (open === undefined) {
+          // The same reply with the record's key gone: its presence must tell nothing.
+          yield* sql`UPDATE kin_records SET key = 'ZQ-99999' WHERE org_id = ${orgId}
+            AND key = ${key}`;
+          const gone = yield* OwnerDocs.search([who], { orgId, everything: true, text: key });
+          yield* sql`UPDATE kin_records SET key = ${key} WHERE org_id = ${orgId}
+            AND key = 'ZQ-99999'`;
+          expect.soft(JSON.stringify(reply), `${name} ${key} tells`).toBe(JSON.stringify(gone));
+        }
+      }
+    }
+    expect.soft(shownMore).toEqual([]);
+    expect.soft(notFound).toEqual([]);
+    expect.soft(found).toMatchInlineSnapshot(`
+      {
+        "Arjun": [
+          "C-6",
+          "CT-7",
+          "D-21",
+          "DL-20",
+          "EXP-27",
+          "EXP2-5",
+          "G-3",
+          "LN-1",
+          "M-5",
+          "OR-1",
+          "SB-2",
+          "YM-1",
+        ],
+        "Meera": [
+          "BNK-16",
+          "C-5",
+          "C-6",
+          "CT-7",
+          "D-18",
+          "D-19",
+          "D-21",
+          "DL-20",
+          "DT-9",
+          "EXP-25",
+          "EXP-26",
+          "EXP-27",
+          "EXP2-5",
+          "G-3",
+          "G-4",
+          "INV-31",
+          "LN-1",
+          "M-5",
+          "OR-1",
+          "P-8",
+          "P-9",
+          "QT-11",
+          "RCT-12",
+          "SB-1",
+          "SB-2",
+          "SUB-4",
+          "TC2-21",
+          "W-10",
+          "W-11",
+          "W-12",
+          "W-13",
+          "W-3",
+          "YM-1",
+          "YM-2",
+        ],
+        "Rhea": [
+          "BNK-16",
+          "C-5",
+          "C-6",
+          "CT-7",
+          "D-18",
+          "D-19",
+          "D-21",
+          "DL-20",
+          "DT-9",
+          "EXP-25",
+          "EXP-26",
+          "EXP-27",
+          "EXP2-5",
+          "G-3",
+          "G-4",
+          "INV-31",
+          "LN-1",
+          "M-5",
+          "OR-1",
+          "P-8",
+          "P-9",
+          "QT-11",
+          "RCT-12",
+          "SB-1",
+          "SB-2",
+          "SUB-4",
+          "TC2-21",
+          "W-10",
+          "W-11",
+          "W-12",
+          "W-13",
+          "W-3",
+          "YM-1",
+          "YM-2",
+        ],
+        "Zoya": [
+          "C-6",
+          "CT-7",
+          "DL-20",
+          "EXP2-5",
+          "LN-1",
+          "M-5",
+          "OR-1",
+          "P-9",
+          "YM-1",
+        ],
+      }
+    `);
+    const zoyaPage = yield* OwnerDocs.search([zoya], { orgId, everything: true, text: "EXP-25" });
+    expect.soft(zoyaPage.hits).toHaveLength(20);
+    const rheaPage = yield* OwnerDocs.search([owner], { orgId, everything: true, text: "EXP-25" });
+    expect.soft(rheaPage.hits[0]?.key).toBe("EXP-25");
+    expect.soft(rheaPage.hits).toHaveLength(20);
+    const zoyaProject = yield* OwnerDocs.search([zoya], { orgId, everything: true, text: "p9" });
+    expect.soft(JSON.stringify(zoyaProject.hits)).not.toContain("9000");
+    expect.soft(zoyaProject.hits[0]).toMatchObject({ key: "P-9", snippet: "Harbour expansion" });
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "an identifier of another company, or of a list in a section turned off, finds nothing",
+  () =>
+    Effect.gen(function* () {
+      yield* seedWhoSees();
+      const sql = yield* SqlClient.SqlClient;
+      const keys = (who: typeof owner, text: string) =>
+        OwnerDocs.search([who], { orgId, everything: true, text }).pipe(
+          Effect.map(({ hits }) => hits.map((hit) => hit.key)),
+        );
+      expect.soft(yield* keys(owner, "EXP-77")).toEqual([]);
+      expect
+        .soft(
+          (yield* OwnerDocs.search([owner], {
+            orgId,
+            everything: true,
+            text: "EXP-25",
+          })).hits.filter((hit) => hit.title === "Other Co ledger line"),
+        )
+        .toEqual([]);
+      const off = (id: string) =>
+        sql`INSERT INTO kin_company_shell (org_id, shell_json, rev, set_by, set_at)
+        VALUES (${orgId}, ${JSON.stringify([{ id, on: false }])}, 1, ${ownerId}, 0)
+        ON CONFLICT (org_id) DO UPDATE SET shell_json = excluded.shell_json, rev = rev + 1`.pipe(
+          Effect.andThen(KinShell.invalidate(orgId)),
+        );
+      const behind = {
+        money: ["EXP-25", "EXP-27", "SUB-4", "DT-9", "BNK-16", "LN-1", "RCT-12", "INV-31", "QT-11"],
+        clients: ["C-6", "CT-7", "P-8", "P-9", "M-5", "DL-20"],
+        deals: ["DL-20"],
+        invoices: ["INV-31", "QT-11"],
+      } as const;
+      for (const [section, listed] of Object.entries(behind)) {
+        yield* off(section);
+        for (const [name, who] of [
+          ["Rhea", owner],
+          ["Arjun", arjun],
+          ["Zoya", zoya],
+        ] as const)
+          for (const key of listed)
+            expect.soft(yield* keys(who, key), `${section} off: ${name} ${key}`).not.toContain(key);
+      }
+      yield* sql`DELETE FROM kin_company_shell WHERE org_id = ${orgId}`;
+      yield* KinShell.invalidate(orgId);
+      expect.soft(yield* keys(owner, "LN-1")).toEqual(["LN-1"]);
+      // Zoya's own task that Rhea labelled: Zoya opens it, and a teammate's search never shows it.
+      yield* sql`INSERT INTO kin_records (org_id, record_id, register_id, key, title, owner_kind,
+        owner_id, created_by_kind, created_by_id, origin_key, created_at, updated_at, sensitive,
+        marked_by_person_id)
+      VALUES (${orgId}, 'W-200', 'work', 'W-200', 'Payroll prep', 'person', ${mateId}, 'person',
+        ${ownerId}, 'W-200', 0, 0, 1, ${ownerId})`;
+      expect
+        .soft((yield* Work.get([zoya], { orgId, key: KinRecordKey.make("W-200") })).key)
+        .toBe("W-200");
+      expect.soft(yield* keys(zoya, "W-200")).toEqual([]);
+      expect.soft(yield* keys(owner, "W-200")).toEqual(["W-200"]);
+      // With Clients off for Zoya alone, nothing behind it, and the reply as if it did not exist.
+      yield* sql`UPDATE kin_people SET sees_clients = 0 WHERE person_id = ${mateId}`;
+      for (const key of ["C-6", "CT-7", "DL-20"]) {
+        const reply = yield* OwnerDocs.search([zoya], { orgId, everything: true, text: key });
+        yield* sql`UPDATE kin_records SET key = 'ZQ-99999' WHERE org_id = ${orgId} AND key = ${key}`;
+        const gone = yield* OwnerDocs.search([zoya], { orgId, everything: true, text: key });
+        yield* sql`UPDATE kin_records SET key = ${key} WHERE org_id = ${orgId} AND key = 'ZQ-99999'`;
+        expect.soft(reply.hits, key).toEqual([]);
+        expect.soft(JSON.stringify(reply), key).toBe(JSON.stringify(gone));
+      }
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "identifier spellings stay exact: digits in a prefix, wildcards, quotes, long input",
+  () =>
+    Effect.gen(function* () {
+      yield* seedWhoSees();
+      const keys = (text: string) =>
+        OwnerDocs.search([owner], { orgId, everything: true, text }).pipe(
+          Effect.map(({ hits }) => hits.map((hit) => hit.key)),
+        );
+      expect.soft((yield* keys("exp25")).slice(0, 2)).toEqual(["EXP-25", "EXP2-5"]);
+      expect.soft((yield* keys("exp2 5"))[0]).toBe("EXP2-5");
+      expect.soft(yield* keys("exp-25")).not.toContain("EXP2-5");
+      for (const text of [
+        "EXP-25' OR '1'='1",
+        "' OR 1=1 --",
+        "EXP-2%",
+        "EXP-2_",
+        "%",
+        "_",
+        '"EXP-25"',
+        "EXP-25;",
+        "# EXP-25",
+        "EXP--25",
+        `EXP-${"9".repeat(196)}`,
+        `a${"1".repeat(199)}`,
+      ])
+        expect.soft(yield* keys(text), text).not.toContain("EXP-25");
+      for (const text of ["%", "_", "' OR '1'='1"])
+        expect
+          .soft((yield* Work.list([owner], { orgId, list: "expenses", text })).records, text)
+          .toEqual([]);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "Work's and Docs' own boxes match an identifier inside their state and access filters",
+  () =>
+    Effect.gen(function* () {
+      yield* seedWhoSees();
+      const workKeys = (who: typeof owner, input: Omit<Parameters<typeof Work.list>[1], "orgId">) =>
+        Work.list([who], { orgId, ...input }).pipe(
+          Effect.map(({ records }) => records.map((record) => record.key)),
+          Effect.orElseSucceed(() => [] as ReadonlyArray<string>),
+        );
+      expect.soft(yield* workKeys(owner, { list: "expenses", text: "exp 25" })).toEqual(["EXP-25"]);
+      expect
+        .soft(yield* workKeys(owner, { list: "expenses", text: "exp 25", open: true }))
+        .toEqual([]);
+      expect.soft(yield* workKeys(zoya, { list: "expenses", text: "EXP-25" })).toEqual([]);
+      expect.soft(yield* workKeys(zoya, { list: "expenses", text: "EXP-26" })).toEqual([]);
+      expect.soft(yield* workKeys(zoya, { text: "w3" })).toEqual([]);
+      expect.soft(yield* workKeys(arjun, { list: "salary_bands", text: "sb1" })).toEqual([]);
+      expect.soft(yield* workKeys(arjun, { list: "salary_bands", text: "sb2" })).toEqual(["SB-2"]);
+      expect.soft(yield* workKeys(arjun, { list: "yard_moves", text: "ym2" })).toEqual([]);
+      const docKeys = (
+        who: typeof owner,
+        input: Omit<Parameters<typeof OwnerDocs.list>[1], "orgId">,
+      ) =>
+        OwnerDocs.list([who], { orgId, ...input }).pipe(
+          Effect.map(({ docs }) => docs.map((doc) => doc.key)),
+          Effect.orElseSucceed(() => [] as ReadonlyArray<string>),
+        );
+      expect.soft(yield* docKeys(owner, { text: "d18" })).toEqual([]);
+      expect.soft(yield* docKeys(owner, { text: "d18", archived: true })).toEqual(["D-18"]);
+      expect.soft(yield* docKeys(zoya, { text: "D-19" })).toEqual([]);
+      expect.soft(yield* docKeys(arjun, { text: "D-19" })).toEqual([]);
+      expect.soft(yield* docKeys(arjun, { text: "#d 21" })).toEqual(["D-21"]);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "an agent finds by identifier only what its seat reads, and never Bank transactions",
+  () =>
+    Effect.gen(function* () {
+      yield* seedWhoSees();
+      const sql = yield* SqlClient.SqlClient;
+      // Only named like the bank: Kin's own list is the marked one, so this is an ordinary list.
+      yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, created_at)
+      VALUES (${orgId}, 'statement_book', 'Bank transactions', 'BKS', 0)`;
+      yield* sql`INSERT INTO kin_records (org_id, record_id, register_id, key, title, owner_kind,
+        owner_id, created_by_kind, created_by_id, origin_key, created_at, updated_at, sensitive)
+      VALUES (${orgId}, 'BKS-1', 'statement_book', 'BKS-1', 'Card settlement', 'person',
+        ${ownerId}, 'person', ${ownerId}, 'BKS-1', 0, 0, 1)`;
+      const agentKeys = (text: string) =>
+        LeadDocs.searchTool(scopeOf(lead), { text }).pipe(
+          Effect.map(({ hits }) => hits.map((hit) => hit.key)),
+        );
+      yield* turn("owner");
+      expect.soft(yield* agentKeys("BNK-16"), "owner's agent").not.toContain("BNK-16");
+      expect.soft((yield* agentKeys("BKS-1"))[0], "same name, not the bank").toBe("BKS-1");
+      // Kin's own list keeps its id when the owner renames it.
+      yield* sql`UPDATE kin_registers SET name = 'Statement lines', archived_at = NULL
+      WHERE org_id = ${orgId} AND register_id = 'bank_transactions'`;
+      yield* sql`UPDATE kin_records SET sensitive = 0, marked_by_person_id = NULL
+      WHERE org_id = ${orgId} AND key = 'BNK-16'`;
+      expect.soft(yield* agentKeys("BNK-16"), "renamed bank list").not.toContain("BNK-16");
+      expect.soft((yield* agentKeys("SUB-4"))[0]).toBe("SUB-4");
+      expect.soft((yield* agentKeys("W-3"))[0]).toBe("W-3");
+      yield* sql`UPDATE kin_wakeups SET status = 'completed' WHERE wakeup_id = 'wake'`;
+      yield* sql`DELETE FROM kin_events WHERE event_id = 'ask-event'`;
+      yield* sql`DELETE FROM kin_wakeups WHERE wakeup_id = 'wake'`;
+      yield* sql`DELETE FROM kin_messages WHERE message_id = 'ask'`;
+      yield* turn("mate", "shared");
+      const zoyaSees = yield* Effect.forEach(
+        [
+          "EXP-25",
+          "EXP-26",
+          "BNK-16",
+          "BKS-1",
+          "W-3",
+          "D-19",
+          "D-21",
+          "P-8",
+          "SB-1",
+          "SB-2",
+          "YM-2",
+        ],
+        (key) => agentKeys(key).pipe(Effect.map((found) => [key, found.includes(key)] as const)),
+      );
+      expect.soft(zoyaSees.filter(([, found]) => found)).toEqual([]);
+      expect.soft((yield* agentKeys("YM-1"))[0]).toBe("YM-1");
+      expect.soft((yield* agentKeys("P-9"))[0]).toBe("P-9");
+      // An identifier that matches no word still widens to any word, as a missing one does.
+      const widened = (text: string) =>
+        LeadDocs.searchTool(scopeOf(lead), { text }).pipe(Effect.map(({ widened }) => widened));
+      expect.soft(yield* widened("ym 1")).toBeUndefined();
+      expect.soft(yield* widened("ym 999")).toBe(yield* widened("ym 1"));
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
+  ["Kin-created", false],
+  ["adopted", true],
+] as const)("Work search finds the %s bank entry only for readers of the list", ([, adopted]) =>
+  Effect.gen(function* () {
+    yield* seed;
+    if (adopted)
+      yield* defineList(
+        orgId,
+        {
+          _tag: "new",
+          id: "bank_ledger",
+          name: "Bank Transactions",
+          prefix: "BT",
+          definition: {
+            noun: "transaction",
+            states: ["open", "done", "dropped"],
+            stateLabels: {},
+            defaultState: "open",
+            categories: [],
+            fields: [],
+            sensitive: true,
+            amount: true,
+            currency: "USD",
+          },
+        },
+        0,
+      );
+    const bank = yield* ensureBankList(orgId, 0);
+    const list = bank.id;
+    const records = yield* KinRecords.KinRecords;
+    const { row } = yield* records.create(
+      orgId,
+      { actor: { _tag: "system" }, via: "import" },
+      {
+        list,
+        originKey: "bank:687e47da73494428b040c719cccf531b",
+        title: "Juniper Cold Chain",
+        owner: { _tag: "person", personId: ownerId },
+        amount: { minor: 23700, currency: "USD" },
+        sensitive: true,
+      },
+    );
+    const member = { _tag: "person" as const, orgId, personId: mateId };
+    const text = "Juniper Cold";
+    const input = { orgId, text, everything: true } as const;
+    assert.lengthOf((yield* Work.list([member], { orgId, list })).records, 0);
+    assert.lengthOf((yield* OwnerDocs.search([member], input)).hits, 0);
+    assert.lengthOf((yield* OwnerDocs.search([owner], { orgId, text, kinds: ["docs"] })).hits, 0);
+    assert.lengthOf((yield* Work.list([owner], { orgId, list })).records, 1);
+    const identifier = `#${row.key.toLowerCase().replace("-", " ")}`;
+    expect
+      .soft(
+        (yield* Work.list([owner], { orgId, list, text: identifier })).records.map(
+          (record) => record.key,
+        ),
+      )
+      .toEqual([row.key]);
+    assert.lengthOf((yield* Work.list([member], { orgId, list, text: identifier })).records, 0);
+    const findBankTitle = () =>
+      OwnerDocs.search([owner], input).pipe(
+        Effect.map(({ hits }) =>
+          hits.map((hit) => ({
+            key: hit.key,
+            bankTransaction: hit.kind === "memory" ? undefined : hit.bankTransaction,
+          })),
+        ),
+      );
+    const expected = [{ key: row.key, bankTransaction: true as const }];
+    assert.deepStrictEqual(yield* findBankTitle(), expected);
+    assert.strictEqual((yield* Work.get([owner], { orgId, key: row.key })).key, row.key);
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`DROP TABLE IF EXISTS kin_search`;
+    assert.deepStrictEqual(yield* findBankTitle(), expected);
+    assert.lengthOf((yield* OwnerDocs.search([member], input)).hits, 0);
   }).pipe(Effect.provide(layer)),
 );
 
@@ -1574,6 +2592,85 @@ it.effect("the Docs list filters by words in a title or the latest text, on the 
     );
     assert.deepStrictEqual(yield* titles("starter costs"), [[], 0]);
     assert.deepStrictEqual(yield* titles("100%_"), [[], 0]);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("the Docs shelf lists a saved mail attachment, not a made file", () =>
+  Effect.gen(function* () {
+    yield* seed;
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE kin_people SET sees_docs = 1 WHERE person_id = ${mateId}`;
+    const partnerId = KinPersonId.make("partner");
+    yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, access, created_at)
+      VALUES (${partnerId}, ${orgId}, 'partner', 'Partner', 'co_owner', ${at})`;
+    const save = (origin: string, name: string, mail: boolean) =>
+      Docs.fileVersion(
+        orgId,
+        agentWriter(lead),
+        { audience: "owner_only" },
+        {
+          docOrigin: origin,
+          originKey: origin,
+          title: name,
+          summary: "Saved",
+          owner,
+          sensitive: true,
+          file: {
+            ...(mail
+              ? { source: { kind: "mail", from: null, date: null, untrusted: true } as const }
+              : {}),
+            attachmentId: origin,
+            name,
+            mimeType: mail ? "text/html" : "application/pdf",
+            bytes: 10,
+            sha256: "sha",
+            pages: null,
+            recipe: null,
+            inputsHash: "sha",
+            workerId: KinWorkerId.make("fixture"),
+            number: null,
+            draft: false,
+          },
+        },
+      );
+    const mail = yield* save("mail-attachment:fixture", "invented-mail.html", true);
+    const made = yield* save("made:fixture", "invented-report.pdf", false);
+    const as = (personId: KinPersonId) => [{ ...owner, personId }];
+    const shelf = { orgId, archived: false, files: false } as const;
+    const mailKey = mail.row.key;
+    const found = yield* OwnerDocs.search([owner], { orgId, text: mailKey, kinds: ["docs"] });
+    assert.deepStrictEqual(
+      found.hits.map((hit) => hit.key),
+      [mailKey],
+    );
+    assert.strictEqual((yield* OwnerDocs.get([owner], { orgId, key: mailKey })).key, mailKey);
+
+    for (const reader of [ownerId, partnerId]) {
+      const people = as(reader);
+      const current = yield* OwnerDocs.list(people, shelf);
+      assert.strictEqual(current.total, 1);
+      assert.deepStrictEqual(
+        current.docs.map((doc) => doc.key),
+        [mailKey],
+      );
+      assert.isTrue(current.docs[0]!.sensitive);
+      const unfiled = yield* OwnerDocs.list(people, { ...shelf, home: "unfiled", kind: "other" });
+      assert.deepStrictEqual(
+        unfiled.docs.map((doc) => doc.key),
+        [mailKey],
+      );
+      const files = yield* OwnerDocs.list(people, { ...shelf, files: true });
+      assert.deepStrictEqual(
+        files.docs.map((doc) => doc.key),
+        [made.row.key],
+      );
+    }
+    const teammate = as(mateId);
+    assert.strictEqual((yield* OwnerDocs.list(teammate, shelf)).total, 0);
+    assert.strictEqual(
+      reasonOf(yield* Effect.flip(OwnerDocs.get(teammate, { orgId, key: mailKey }))),
+      "not_found",
+    );
   }).pipe(Effect.provide(layer)),
 );
 
@@ -2253,7 +3350,7 @@ it.effect(
       assert.strictEqual(reasonOf(refused), "not_allowed");
       assert.strictEqual(
         "message" in refused ? refused.message : "",
-        "Only the owner or a co-owner changes that. Nothing was written. Draft it for Owner instead: put the draft in kin_ask_person to Owner as its detail, with draft naming its kind and the client or deal key, keeping a price or term Mate gave, named as theirs, and leaving blank any other only Owner decides; Kin adds the buttons Approve and Changes first. Then tell Mate in one line that it is with Owner to approve.",
+        "Only the owner or a co-owner changes that. Nothing was written. Draft it for Owner instead: send it up with kin_ask to Owner, the draft as its detail and draft naming its kind and the client or deal key, keeping a price or term Mate gave, named as theirs, and leaving blank any other only Owner decides; Avalon Flow adds the buttons Approve and Changes first. Then tell Mate in one line that it is with Owner to approve.",
       );
       const docs = sql`SELECT 1 FROM kin_records WHERE org_id = ${orgId} AND register_id = 'docs'`;
       assert.lengthOf(yield* docs, 0);
@@ -2371,6 +3468,22 @@ it.effect(
         JSON.stringify((yield* OwnerDocs.list([mate], { orgId })).docs),
         "Invented Acme",
       );
+      const companyDraft = {
+        sourceEventId: "ask-event",
+        title: "Invented company teaser",
+        body: "Doors open on the 10th.",
+        draft: { kind: "mail" as const },
+      };
+      const companyRefusal = yield* Effect.flip(
+        LeadDocs.create(scopeOf(lead), { ...companyDraft, company: true }),
+      );
+      assert.strictEqual(
+        "message" in companyRefusal ? companyRefusal.message : "",
+        "Nothing was written: a company doc is the owner's. Make it the client's or deal's doc instead (leave out company), with draft; its card has Send to Owner for the person in this chat to tap.",
+      );
+      const retried = yield* LeadDocs.create(scopeOf(lead), { ...companyDraft, project: "P-9" });
+      assert.deepInclude(retried, { changed: true });
+
       // Their proposal as a draft to send up keeps its kind's label, and is theirs alone to read; a
       // label they ask for on anything else is still not theirs to give.
       const ownLabel = yield* Effect.flip(
@@ -2410,7 +3523,7 @@ it.effect(
         }),
       );
       assert.strictEqual(reasonOf(playbook), "not_allowed");
-      assert.lengthOf(yield* docs, 6);
+      assert.lengthOf(yield* docs, 7);
       // A chat others share asks nobody outside it, so its refusal names no card.
       yield* sql`UPDATE kin_chats SET kind = 'team_group', direct_key = NULL WHERE chat_id = 'mate-chat'`;
       const inGroup = yield* propose;
@@ -2436,7 +3549,7 @@ it.effect(
         WHERE message_id = 'ask'`;
       const carried = yield* fileIt;
       assert.strictEqual("message" in carried ? carried.message : "", ownChatOnly);
-      assert.lengthOf(yield* docs, 6);
+      assert.lengthOf(yield* docs, 7);
     }).pipe(Effect.provide(layer)),
 );
 
@@ -2559,6 +3672,13 @@ it.effect("a teammate's priced draft is hers to read until a version or a label 
       ),
       first.key,
     );
+    const identifier = `#${first.key.toLowerCase().replace("-", " ")}`;
+    expect
+      .soft((yield* OwnerDocs.list([mate], { orgId, text: identifier })).docs.map((doc) => doc.key))
+      .toEqual([first.key]);
+    expect
+      .soft((yield* LeadDocs.searchTool(scopeOf(lead), { text: identifier })).hits[0]?.key)
+      .toBe(first.key);
     // The page says who reads it: the owner is told it is hers too; she, that only she and owners.
     assert.deepStrictEqual((yield* OwnerDocs.get([owner], { orgId, key: first.key })).kindLabel, {
       reader: { name: "Mate" },
@@ -2770,6 +3890,171 @@ it.effect("a teammate's priced draft is hers to read until a version or a label 
         );
       }
     }
+
+    const zoya = mate;
+    const rhea = owner;
+    const arjun = others[0];
+    const meera = { _tag: "person" as const, orgId, personId: coOwner };
+    const outcome = { onFailure: reasonOf, onSuccess: () => "allowed" };
+    const readAsZoya = (key: KinRecordKey) => OwnerDocs.get([zoya], { orgId, key });
+    const setAsZoya = (key: KinRecordKey, to: "draft" | "owners" | "team") =>
+      OwnerDocs.setReaders([zoya], { orgId, key, to });
+
+    const pricedPage = yield* readAsZoya(quote.key);
+    expect.soft(pricedPage).not.toHaveProperty("readers");
+    expect.soft(pricedPage).not.toHaveProperty("readersCan");
+    for (const to of ["draft", "owners", "team"] as const) {
+      expect
+        .soft(yield* setAsZoya(quote.key, to).pipe(Effect.match(outcome)), to)
+        .toBe("not_allowed");
+      const [label] = yield* sql<{ sensitive: number; marked: string | null }>`SELECT
+        sensitive, marked_by_person_id AS marked FROM kin_records
+        WHERE org_id = ${orgId} AND key = ${quote.key}`;
+      expect.soft(label, to).toEqual({ sensitive: 1, marked: null });
+    }
+
+    const freshAsk = yield* wake("readers-fresh-wake", lead, "mate-chat", zoya.personId, "shared");
+    const fresh = yield* LeadDocs.create(scopeOf(lead), {
+      sourceEventId: freshAsk,
+      title: "Invented launch checklist",
+      body: "## Scope\n\nCheck the launch notes.",
+    });
+    assert.strictEqual((yield* readAsZoya(fresh.key)).readers, "owners");
+    assert.isFalse(yield* reads(arjun, fresh.key));
+    assert.strictEqual((yield* setAsZoya(fresh.key, "draft")).readers, "draft");
+    assert.isFalse(yield* reads(arjun, fresh.key));
+
+    yield* LeadDocs.edit(scopeOf(lead), {
+      key: fresh.key,
+      sourceEventId: freshAsk,
+      summary: "Revise the launch notes",
+      operations: [
+        {
+          op: "replace_phrase",
+          find: "Check the launch notes.",
+          replace: "Check the revised launch notes.",
+        },
+      ],
+    });
+    assert.include((yield* readAsZoya(fresh.key)).body, "Check the revised launch notes.");
+    for (const patch of [{ title: "Unwanted title" }, { state: "dropped" }] as const) {
+      expect
+        .soft(
+          yield* Work.update([zoya], { orgId, key: fresh.key, ...patch }).pipe(
+            Effect.match(outcome),
+          ),
+          JSON.stringify(patch),
+        )
+        .toBe("not_allowed");
+    }
+
+    assert.strictEqual((yield* setAsZoya(fresh.key, "team")).readers, "team");
+    assert.isTrue(yield* reads(arjun, fresh.key));
+    const freshOwners = yield* setAsZoya(fresh.key, "owners");
+    assert.strictEqual(freshOwners.readers, "owners");
+    assert.isFalse(yield* reads(arjun, fresh.key));
+
+    yield* OwnerDocs.file([rhea], { orgId, key: fresh.key, rev: freshOwners.rev, company: true });
+    const companyPage = yield* readAsZoya(fresh.key);
+    assert.isTrue(companyPage.company);
+    assert.isTrue(yield* reads(arjun, fresh.key));
+    expect.soft(companyPage).not.toHaveProperty("readers");
+    expect.soft(companyPage).not.toHaveProperty("readersCan");
+    expect
+      .soft(yield* setAsZoya(fresh.key, "draft").pipe(Effect.match(outcome)))
+      .toBe("not_allowed");
+
+    const projectMembers = (members: ReadonlyArray<string>) =>
+      sql`UPDATE kin_records SET fields_json = json_set(fields_json, '$.members',
+          json(${JSON.stringify(members)}))
+        WHERE org_id = ${orgId} AND record_id = ${project.row.recordId}`;
+    yield* projectMembers([`person:${arjun.personId}`]);
+    const { row: planRow } = yield* newDoc(plan, {
+      title: "Invented project draft",
+      projectId: project.row.recordId,
+    });
+    const { key } = planRow;
+    yield* sql`UPDATE kin_records SET fields_json = json_set(fields_json, '$.draftFor', ${zoya.personId}),
+        sensitive = 1, marked_by_person_id = ${zoya.personId}
+      WHERE org_id = ${orgId} AND key = ${key}`;
+    assert.isTrue(yield* reads(zoya, key), "Zoya reads the project draft Zoya marked");
+    assert.isTrue(yield* reads(rhea, key));
+    assert.isTrue(yield* reads(meera, key));
+    assert.isFalse(yield* reads(arjun, key));
+    const set = (who: typeof mate, to: "draft" | "owners" | "team", rev?: number) =>
+      OwnerDocs.setReaders([who], { orgId, key, to, rev });
+    assert.deepInclude(yield* Effect.flip(set(arjun, "owners")), {
+      reason: "not_found",
+      message: `No doc ${key}.`,
+    });
+    assert.deepInclude(yield* Effect.flip(set(rhea, "draft")), {
+      reason: "not_allowed",
+      message: "Only the person writing this doc can make it a draft again.",
+    });
+    assert.deepInclude(yield* OwnerDocs.get([rhea], { orgId, key }), {
+      readers: "draft",
+      readersCan: ["owners", "team"],
+      draftOf: { name: "Mate" },
+    });
+    // Docs' list marks a teammate's draft as theirs to the owners, as its page does.
+    const listed = (who: typeof mate) =>
+      OwnerDocs.list([who], { orgId }).pipe(
+        Effect.map((read) => read.docs.find((doc) => doc.key === key)),
+      );
+    assert.deepInclude(yield* listed(rhea), { draftOf: { name: "Mate" } });
+    assert.notProperty(yield* listed(zoya), "draftOf");
+    assert.deepInclude(yield* set(zoya, "owners"), {
+      readers: "owners",
+      readersCan: ["draft", "owners", "team"],
+    });
+    assert.notProperty(yield* listed(rhea), "draftOf");
+    const arjunRead = yield* OwnerDocs.get([arjun], { orgId, key });
+    assert.notProperty(arjunRead, "readers");
+    assert.notProperty(arjunRead, "readersCan");
+    assert.deepInclude(yield* Effect.flip(set(arjun, "team")), {
+      reason: "not_allowed",
+      message: "Only the person writing this doc, or an owner, can change who reads it.",
+    });
+    yield* projectMembers([]);
+    assert.isFalse(yield* reads(arjun, key));
+    const team = yield* set(zoya, "team", arjunRead.rev);
+    assert.strictEqual(team.readers, "team");
+    assert.isTrue(yield* reads(arjun, key));
+    assert.deepStrictEqual(yield* set(zoya, "team", arjunRead.rev), team);
+    assert.strictEqual(
+      reasonOf(yield* Effect.flip(set(zoya, "owners", arjunRead.rev))),
+      "conflict",
+    );
+    assert.isTrue(yield* reads(arjun, key));
+    assert.strictEqual((yield* set(zoya, "draft", team.rev)).readers, "draft");
+    const [mark] = yield* sql<{ by: string; shared: number }>`SELECT
+        marked_by_person_id AS "by", team_shared AS shared FROM kin_records
+      WHERE org_id = ${orgId} AND key = ${key}`;
+    assert.deepStrictEqual(mark, { by: zoya.personId, shared: 0 });
+    assert.isTrue(yield* reads(zoya, key));
+    assert.isFalse(yield* reads(arjun, key));
+
+    yield* wake("readers-draft-wake", lead, "mate-chat", zoya.personId, "shared");
+    assert.strictEqual((yield* LeadDocs.read(scopeOf(lead), { key })).key, key);
+    yield* sql`UPDATE kin_records SET sensitive = 1
+      WHERE org_id = ${orgId} AND record_id = ${project.row.recordId}`;
+    assert.isFalse(yield* reads(zoya, key));
+    yield* sql`UPDATE kin_records SET sensitive = 0
+      WHERE org_id = ${orgId} AND record_id = ${project.row.recordId}`;
+
+    assert.strictEqual((yield* set(rhea, "team")).readers, "team");
+    assert.strictEqual(reasonOf(yield* Effect.flip(set(zoya, "draft", team.rev))), "conflict");
+    assert.isTrue(yield* reads(arjun, key));
+    assert.strictEqual((yield* set(meera, "owners")).readers, "owners");
+    assert.isFalse(yield* reads(arjun, key));
+    const keptToOwners = yield* OwnerDocs.label([rhea], { orgId, key, sensitive: true });
+    assert.notProperty(keptToOwners, "readers");
+    assert.notProperty(keptToOwners, "readersCan");
+    assert.deepInclude(yield* Effect.flip(set(zoya, "team")), {
+      reason: "not_found",
+      message: `No doc ${key}.`,
+    });
+    assert.isFalse(yield* reads(zoya, key));
   }).pipe(Effect.provide(layer)),
 );
 

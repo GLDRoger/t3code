@@ -4,9 +4,16 @@ import {
   KIN_RETRY,
   kinFailure,
 } from "@t3tools/client-runtime/kin/kinAnswers";
-import { LegendList } from "@legendapp/list/react-native";
+import {
+  KIN_CALENDAR,
+  kinCalendarDeviceKey,
+  kinCalendarNotice,
+  kinCalendarSwitchShown,
+  type KinCalendarRowView,
+} from "@t3tools/client-runtime/kin/kinCalendar";
+import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
 import { kinBillsEntry } from "@t3tools/client-runtime/kin/kinBills";
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import {
   KIN_DATES,
@@ -16,15 +23,18 @@ import {
   kinMonthWindow,
   kinOwnerToday,
   kinShiftMonth,
+  type KinDatesEntry,
 } from "@t3tools/client-runtime/kin/kinDates";
 import { kinEntryFacts } from "@t3tools/client-runtime/kin/kinAttention";
 import {
   KIN_LIST_DEFAULT_FILTER,
+  KIN_LIST_WATCH,
   KIN_LIST_WATCHES_CHANGE,
   KIN_LISTS,
   kinCategoryLabel,
   kinListChips,
   kinListColumns,
+  kinListOffersClients,
   kinListFilterParam,
   kinListFooter,
   kinListGroupings,
@@ -33,13 +43,34 @@ import {
   kinListFilterLabel,
   kinListNothing,
   kinListRow,
+  kinListCheckDraftOf,
+  kinListCheckFields,
+  kinListCheckInput,
+  kinListCheckWords,
+  kinListRemindChoices,
   kinListWatches,
+  kinListWatchesEditable,
+  type KinListCheckDraft,
   type KinListColumn,
   type KinListFilter,
   type KinListRowView,
 } from "@t3tools/client-runtime/kin/kinLists";
-import { kinListSettingsOnPhone } from "@t3tools/client-runtime/kin/kinMoney";
+import {
+  KIN_MONEY,
+  kinListSettingsOnPhone,
+  kinMoneyListChips,
+} from "@t3tools/client-runtime/kin/kinMoney";
 import { KIN_MONEY_FORMS } from "@t3tools/client-runtime/kin/kinMoneyForms";
+import {
+  kinListMonth,
+  kinListTabs,
+  kinMoneyListItems,
+  kinMoneyListWorded,
+  type KinInvoiceClientView,
+  type KinMoneyListItem,
+  type KinMoneyListRowView,
+} from "@t3tools/client-runtime/kin/kinMoneyLists";
+import { kinIsBankRegister } from "@t3tools/client-runtime/kin/kinShell";
 import type { KinWorkRef } from "@t3tools/client-runtime/kin/kinWork";
 import { KIN_WORK_HOME } from "@t3tools/client-runtime/kin/kinWorkHome";
 import type { KinWorkLive } from "@t3tools/client-runtime/kin/kinWorkStream";
@@ -48,41 +79,57 @@ import {
   KinListId,
   KinOrgId,
   type KinListDefinition,
+  type KinListUpdateInput,
   type KinRecordKey,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
+import { AsyncResult } from "effect/reactivity";
 import * as Schema from "effect/Schema";
 import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 
 import { AppBar } from "../../components/ui/AppBar";
+import { SymbolView } from "../../components/ui/AppSymbol";
 import type { AppBarMenu } from "../../components/ui/AppBar.types";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { Chip } from "../../components/ui/Chip";
 import { EmptyState } from "../../components/ui/EmptyState";
+import { ListActionRow } from "../../components/ui/ListActionRow";
 import { ListRow } from "../../components/ui/ListRow";
+import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { ListSection } from "../../components/ui/ListSection";
+import { Menu } from "../../components/ui/Menu";
+import { Notice } from "../../components/ui/Notice";
 import { ScreenContent } from "../../components/ui/ScreenContent";
 import { useNowMinuteMs } from "../../lib/clock";
+import { cn } from "../../lib/cn";
+import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
-import { KinMonthGrid } from "./components/KinMonthGrid";
+import { KinMonthGrid, kinPhoneWeekStartsOn } from "./components/KinMonthGrid";
 import { KinWorkPlacePicker } from "./components/KinWorkPlacePicker";
 import {
+  KinMissingLink,
   KinWorkFrame,
   KinWorkLoading,
   KinWorkStaleNotice,
+  KinWorkTextField,
   KinWorkToggleRow,
 } from "./components/KinWorkPieces";
 import { KinWorkStateSymbol } from "./components/KinWorkStateSymbol";
+import { kinLines, useKinTextGrows } from "./components/kinTextGrows";
 import { KinDateRowLine } from "./KinWorkMoney";
+import { kinCalendarHiddenAtom, setKinCalendarShownAtom } from "./state/kinCalendarShown";
 import { kinClient } from "./state/kinClient";
-import { useKinBillBatches } from "./state/useKinBills";
+import { useKinBillBatches, useKinCanScanBills } from "./state/useKinBills";
 import {
+  useKinCalendar,
   useKinDates,
+  useKinListChanges,
   useKinListContext,
   useKinListEntries,
   useKinLists,
+  useKinRates,
 } from "./state/useKinMoney";
 import {
   refreshKinWorkLive,
@@ -95,7 +142,7 @@ import {
 import { KinLoadFailed } from "./components/KinLoadFailed";
 import { kinTabBar, kinTabFoot, useKinTab } from "./components/KinTab";
 import { useKinAttention } from "./state/useKinAttention";
-import { useKinSectionOn } from "./state/useKinShell";
+import { useKinSectionOn, useKinShell } from "./state/useKinShell";
 import { useKinIsOwnerLevel } from "./state/kinChatOnly";
 
 export type KinListParams = {
@@ -121,10 +168,11 @@ export function KinListScreen({ route }: StaticScreenProps<KinListParams>) {
   if (environmentId === null || orgId === null || list === null) {
     return (
       <KinWorkFrame title={KIN_LISTS.title} onBack={() => navigation.goBack()}>
-        <EmptyState
-          variant="plain"
+        <KinMissingLink
           title="This link doesn't open a list"
-          detail="Open Lists from Work."
+          kind="entry"
+          environmentId={environmentId}
+          orgId={orgId}
         />
       </KinWorkFrame>
     );
@@ -318,6 +366,8 @@ function kinListFilterMenu(props: {
   readonly table: boolean;
   readonly onTable: (table: boolean) => void;
   readonly onChange: (filter: KinListFilter) => void;
+  /** This month, `YYYY-MM`, for Expenses' month tab. */
+  readonly month: string;
 }): AppBarMenu {
   const { def, filter, onChange } = props;
   return {
@@ -328,12 +378,14 @@ function kinListFilterMenu(props: {
         id: "show",
         title: KIN_WORK_HOME.show,
         inline: true,
-        items: kinListChips(def, filter).map((chip) => ({
-          id: `show:${chip.id}`,
-          title: chip.label,
-          selected: chip.selected,
-          onPress: () => onChange(chip.filter),
-        })),
+        items: (kinMoneyListChips(def, filter, props.month) ?? kinListChips(def, filter)).map(
+          (chip) => ({
+            id: `show:${chip.id}`,
+            title: chip.label,
+            selected: chip.selected,
+            onPress: () => onChange(chip.filter),
+          }),
+        ),
       },
       ...(def.categories.length === 0
         ? []
@@ -418,14 +470,28 @@ function KinListEntries(
   // Late, due today or off its check, in the host's own words: the pulse read Tasks shares.
   const facts = kinEntryFacts(useKinAttention(props));
   const canEdit = useAtomValue(kinClient.workListUpdate.permissionAtom(environmentId));
+  const shell = useKinShell(environmentId);
   const canInvoice = useAtomValue(kinClient.workNewInvoice.permissionAtom(environmentId));
   const canExpense = useAtomValue(kinClient.workNewExpense.permissionAtom(environmentId));
-  const { state, entries, totals } = useKinListEntries(
+  // Money's own lists ask the host for a count per tab, each client's figures, and bank matches.
+  const worded = kinMoneyListWorded(def);
+  const { state, entries, totals, beside } = useKinListEntries(
     props,
     def.list,
     props.initial,
     props.stale ? null : props.live.seq,
+    worded
+      ? {
+          stateCounts: true,
+          ...(def.list === "invoices" ? { partyTotals: true, invoiceDays: true } : {}),
+          ...(kinIsBankRegister(def) ? { matches: true } : {}),
+          ...(kinIsBankRegister(def) || def.list === "expenses" ? { newestFirst: true } : {}),
+        }
+      : {},
   );
+  const rates = useKinRates(props, worded);
+  const [flat, setFlat] = useState(false);
+  const listRef = useRef<LegendListRef>(null);
   const { filter } = state;
   const { refresh } = entries;
   const rev = useRef(def.rev);
@@ -436,17 +502,47 @@ function KinListEntries(
     refresh();
   }, [def.rev, refresh]);
   const header = kinListHeader(def, filter, totals, state.total, context.yearStartMonth);
-  const rows = state.records.map((record) =>
-    kinListRow(record, def, context, { party: filter.party?.key ?? null }),
-  );
+  const [table, setTable] = useState(false);
+  // A Money list words its rows itself; the plain rows are built only where they show.
+  const rows =
+    worded && !table
+      ? []
+      : state.records.map((record) =>
+          kinListRow(record, def, context, { party: filter.party?.key ?? null }),
+        );
+  const month = kinListMonth(beside.counts, context);
+  const countedMonth = beside.counts?.month;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the company's month turned over under a held count, so the host is asked for this month's
+  useEffect(() => {
+    if (countedMonth !== undefined && countedMonth !== month) refresh();
+  }, [countedMonth, month, refresh]);
+  const tabs = worded ? kinListTabs(def, filter, month, beside.counts) : [];
+  const items: ReadonlyArray<KinListItem> = table
+    ? []
+    : worded
+      ? kinMoneyListItems({
+          def,
+          records: state.records,
+          context,
+          filter,
+          matched: beside.matched,
+          parties: beside.parties,
+          omitted: beside.omitted,
+          days: beside.days,
+          flat,
+          total: state.total,
+          // Counts come from the same hosts that page newest first.
+          dayOrdered: beside.counts !== null,
+          rates,
+        })
+      : rows.map((row) => ({ kind: "plain", id: row.key, row }));
   const narrowed = kinListFilterLabel(def, filter);
   const { clients } = useKinWorkChoices(props, true);
   const clientsOn = useKinSectionOn(environmentId, "clients");
-  const [table, setTable] = useState(false);
   const columns = kinListColumns(def, state.records);
   const groupings = kinListGroupings(def);
   const nothing = kinListNothing(def, filter);
-  const footer = kinListFooter(rows.length, state.total, state.more);
+  const footer = kinListFooter(state.records.length, state.total, state.more);
   const open = (task: KinRecordKey) =>
     navigation.navigate("KinWorkItem", { environmentId, orgId, task });
   const retry = () => {
@@ -517,12 +613,14 @@ function KinListEntries(
             table,
             onTable: setTable,
             onChange: entries.setFilter,
+            month,
           }),
         ]}
         {...(actions.length === 0 ? {} : { actions })}
       />
       <ScreenContent surface="screen">
-        <LegendList<KinListRowView>
+        <LegendList<KinListItem>
+          ref={listRef}
           renderScrollComponent={NativeScrollView}
           className="flex-1"
           contentInsetAdjustmentBehavior="automatic"
@@ -532,8 +630,9 @@ function KinListEntries(
           contentContainerStyle={{
             paddingBottom: tab === null ? 96 : kinTabFoot(tab.bottomClearance),
           }}
-          data={table ? [] : rows}
-          keyExtractor={(row) => row.key}
+          data={items}
+          keyExtractor={(item) => item.id}
+          getItemType={(item) => item.kind}
           extraData={state}
           estimatedItemSize={68}
           recycleItems
@@ -541,7 +640,11 @@ function KinListEntries(
           onEndReachedThreshold={0.5}
           ListHeaderComponent={
             <View className="gap-3 pb-1 pt-2">
-              {watches.length === 0 ? null : (
+              {kinListWatchesEditable(def, shell, canEdit) ? (
+                <View className="px-4">
+                  <KinListWatchControls {...props} />
+                </View>
+              ) : watches.length === 0 ? null : (
                 <View className="px-5">
                   {watches.map((line) => (
                     <Text key={line} textRole="footnote" className="text-foreground-muted">
@@ -561,7 +664,7 @@ function KinListEntries(
                 </View>
               ) : null}
               {def.list === "expenses" ? <KinBillsAddedRow {...props} /> : null}
-              {!clientsOn ? null : (
+              {!clientsOn || !kinListOffersClients(state.records, filter) ? null : (
                 <View className="px-4">
                   <ListSection>
                     <KinWorkPlacePicker
@@ -585,7 +688,16 @@ function KinListEntries(
                   </ListSection>
                 </View>
               )}
-              {narrowed === null ? null : (
+              {tabs.length === 0 ? null : (
+                <KinListTabStrip
+                  tabs={tabs}
+                  onPick={(next) => {
+                    setFlat(false);
+                    entries.setFilter(next);
+                  }}
+                />
+              )}
+              {narrowed === null || worded ? null : (
                 <View className="flex-row px-4">
                   <Chip
                     label={narrowed}
@@ -734,12 +846,206 @@ function KinListEntries(
               </View>
             )
           }
-          renderItem={({ item: row }) => (
-            <KinListRowLine row={row} facts={facts.get(row.key)} onPress={() => open(row.key)} />
-          )}
+          renderItem={({ item }) => {
+            switch (item.kind) {
+              case "plain":
+                return (
+                  <KinListRowLine
+                    row={item.row}
+                    facts={facts.get(item.row.key)}
+                    onPress={() => open(item.row.key)}
+                  />
+                );
+              case "row":
+                return <KinMoneyListLine row={item.row} onPress={() => open(item.row.opens)} />;
+              case "day":
+                return (
+                  <Text
+                    textRole="footnote"
+                    accessibilityRole="header"
+                    className="px-5 pb-1 pt-4 font-t3-medium text-foreground-muted"
+                  >
+                    {item.label}
+                  </Text>
+                );
+              case "owing":
+                return (
+                  <KinInvoiceClientLine
+                    owing={item.owing}
+                    onPress={() =>
+                      entries.setFilter(
+                        item.owing.party === null
+                          ? { ...filter, noParty: true, party: null }
+                          : { ...filter, noParty: false, party: item.owing.party },
+                      )
+                    }
+                  />
+                );
+              case "every":
+                return (
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => {
+                      setFlat(true);
+                      void listRef.current?.scrollToOffset({ offset: 0, animated: false });
+                    }}
+                    className="min-h-12 flex-row items-center px-5 active:opacity-60"
+                  >
+                    <Text textRole="body" className="flex-1 font-t3-medium text-accent-foreground">
+                      {item.label}
+                    </Text>
+                    <SymbolView
+                      name="chevron.right"
+                      size={13}
+                      tintColorClassName="accent-icon-muted"
+                    />
+                  </Pressable>
+                );
+            }
+          }}
         />
       </ScreenContent>
     </View>
+  );
+}
+
+type KinListItem =
+  | { readonly kind: "plain"; readonly id: string; readonly row: KinListRowView }
+  | KinMoneyListItem;
+
+/** Money's tabs, each with the host's count, and any narrowing no tab names; scrolls sideways. */
+function KinListTabStrip(props: {
+  readonly tabs: ReturnType<typeof kinListTabs>;
+  readonly onPick: (filter: KinListFilter) => void;
+}) {
+  return (
+    <ScrollView
+      horizontal
+      showsHorizontalScrollIndicator={false}
+      contentContainerStyle={{ paddingHorizontal: 16, gap: 8 }}
+    >
+      {props.tabs.map((tab) => (
+        <Chip
+          key={tab.id}
+          label={tab.count === null ? tab.label : `${tab.label} ${tab.count}`}
+          selected={tab.selected}
+          accessibilityLabel={tab.count === null ? tab.label : `${tab.label}, ${tab.count}`}
+          onPress={() => props.onPick(tab.filter)}
+        />
+      ))}
+    </ScrollView>
+  );
+}
+
+/** A Money list's row: what it is, where it stands (orange to look at, red when late), its amount. */
+function KinMoneyListLine(props: {
+  readonly row: KinMoneyListRowView;
+  readonly onPress: () => void;
+}) {
+  const { row } = props;
+  return (
+    <>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={row.accessibilityLabel}
+        onPress={props.onPress}
+        className="min-h-16 flex-row items-start pr-5 active:opacity-60"
+      >
+        <View className="h-12 w-12 items-center justify-center pl-2">
+          <KinWorkStateSymbol state={row.state} />
+        </View>
+        <View className="min-w-0 flex-1 gap-0.5 py-3">
+          <Text
+            textRole="body"
+            numberOfLines={2}
+            className={row.closed ? "text-foreground-muted" : "text-foreground"}
+          >
+            {row.title}
+          </Text>
+          {row.line === "" && row.late === null ? null : (
+            <Text
+              textRole="footnote"
+              numberOfLines={2}
+              className={
+                row.look ? "font-t3-medium text-warning-foreground" : "text-foreground-muted"
+              }
+            >
+              {row.late === null ? null : (
+                <Text textRole="footnote" className="font-t3-medium text-danger-foreground">
+                  {keepWhole(row.late)}
+                </Text>
+              )}
+              {row.late === null || row.line === "" ? row.line : ` · ${row.line}`}
+            </Text>
+          )}
+        </View>
+        <View className="items-end gap-0.5 py-3 pl-3">
+          {row.amount === null ? null : (
+            <Text textRole="body" className="tabular-nums text-foreground">
+              {row.amount}
+            </Text>
+          )}
+          {row.about === null ? null : (
+            <Text textRole="footnote" className="tabular-nums text-foreground-muted">
+              {row.about}
+            </Text>
+          )}
+          {row.owed === null ? null : (
+            <Text textRole="footnote" className="tabular-nums text-foreground-muted">
+              {row.owed}
+            </Text>
+          )}
+        </View>
+      </Pressable>
+      <View className="ml-12 h-px bg-border-subtle" />
+    </>
+  );
+}
+
+/** Spaces that never break, so "18 days late" moves to the next line whole. */
+const keepWhole = (text: string) => text.replaceAll(" ", "\u00A0");
+
+/** One client's invoices: how many, what is owed, and the overdue part in red. */
+function KinInvoiceClientLine(props: {
+  readonly owing: KinInvoiceClientView;
+  readonly onPress: () => void;
+}) {
+  const { owing } = props;
+  return (
+    <>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={[owing.title, owing.line, owing.late, ...owing.amounts]
+          .filter((part) => part !== null)
+          .join(". ")}
+        accessibilityHint="Shows this client's invoices"
+        onPress={props.onPress}
+        className="min-h-16 flex-row items-center gap-3 px-5 py-3 active:opacity-60"
+      >
+        <View className="min-w-0 flex-1 gap-0.5">
+          <Text textRole="body" numberOfLines={2} className="text-foreground">
+            {owing.title}
+          </Text>
+          <Text textRole="footnote" className="text-foreground-muted">
+            {owing.line}
+            {owing.late === null ? null : (
+              <Text textRole="footnote" className="font-t3-medium text-danger-foreground">
+                {` · ${keepWhole(owing.late)}`}
+              </Text>
+            )}
+          </Text>
+        </View>
+        <View className="items-end">
+          {owing.amounts.map((amount) => (
+            <Text key={amount} textRole="body" className="tabular-nums text-foreground">
+              {amount}
+            </Text>
+          ))}
+        </View>
+        <SymbolView name="chevron.right" size={13} tintColorClassName="accent-icon-muted" />
+      </Pressable>
+      <View className="ml-5 h-px bg-border-subtle" />
+    </>
   );
 }
 
@@ -808,6 +1114,51 @@ export function KinListRowLine(props: {
   );
 }
 
+/** A calendar event: never late or closed, read only, and opened on the provider's own page. */
+function KinCalendarRowLine(props: { readonly event: KinCalendarRowView; readonly dim: boolean }) {
+  const grows = useKinTextGrows();
+  const { event } = props;
+  const { link } = event;
+  const look = cn(
+    "min-h-14 flex-row items-center gap-3 bg-grouped-card px-4 py-2.5",
+    props.dim && "opacity-70",
+  );
+  const content = (
+    <>
+      <SymbolView name="calendar.badge.clock" size={18} tintColorClassName="accent-icon-muted" />
+      <View className="min-w-0 flex-1 gap-0.5">
+        <Text textRole="body" numberOfLines={kinLines(2, grows)} className="text-foreground">
+          {event.title}
+        </Text>
+        <Text
+          textRole="footnote"
+          numberOfLines={kinLines(2, grows)}
+          className="text-foreground-muted"
+        >
+          {event.line}
+        </Text>
+      </View>
+      {link === null ? null : (
+        <SymbolView name="arrow.up.right" size={13} tintColorClassName="accent-icon-muted" />
+      )}
+    </>
+  );
+  return link === null ? (
+    <View accessible accessibilityLabel={event.accessibilityLabel} className={look}>
+      {content}
+    </View>
+  ) : (
+    <Pressable
+      accessibilityRole="link"
+      accessibilityLabel={event.accessibilityLabel}
+      onPress={() => void tryOpenExternalUrl(link, "external-link")}
+      className={cn(look, "active:opacity-60")}
+    >
+      {content}
+    </Pressable>
+  );
+}
+
 export type KinDatesParams = { readonly environmentId: string; readonly orgId: string };
 
 /** Everything with a date, across every list, a day at a time. */
@@ -818,10 +1169,11 @@ export function KinDatesScreen({ route }: StaticScreenProps<KinDatesParams>) {
   if (environmentId === null || orgId === null) {
     return (
       <KinWorkFrame title={KIN_DATES.title} onBack={() => navigation.goBack()}>
-        <EmptyState
-          variant="plain"
+        <KinMissingLink
           title="This link doesn't open anything"
-          detail="Open Work from your Kin chats."
+          kind="date"
+          environmentId={environmentId}
+          orgId={orgId}
         />
       </KinWorkFrame>
     );
@@ -840,25 +1192,114 @@ function KinDatesBody(props: KinWorkTarget) {
   const [mode, setMode] = useState<"agenda" | "month">("agenda");
   const [month, setMonth] = useState(() => today.slice(0, 7));
   const [picked, setPicked] = useState<string | null>(null);
+  const window = !ready
+    ? null
+    : mode === "agenda"
+      ? kinAgendaWindow(today, names.zone)
+      : kinMonthWindow(month, names.zone);
   const { state, retry } = useKinDates(
     props,
-    !ready
-      ? null
-      : mode === "agenda"
-        ? kinAgendaWindow(today, names.zone)
-        : kinMonthWindow(month, names.zone),
+    window,
     openOnly,
     ready && !work.stale ? work.live.seq : null,
   );
+  // Remembered on this phone for this person in this company; nothing is asked while off.
+  const hidden = useAtomValue(kinCalendarHiddenAtom);
+  const saveCalendarShown = useAtomSet(setKinCalendarShownAtom);
+  const [chosen, setChosen] = useState<{ readonly key: string; readonly on: boolean } | null>(null);
+  const deviceKey =
+    names.me === null ? null : kinCalendarDeviceKey(props.environmentId, props.orgId, names.me);
+  const calendarOn =
+    deviceKey === null
+      ? null
+      : chosen?.key === deviceKey
+        ? chosen.on
+        : AsyncResult.isSuccess(hidden)
+          ? !hidden.value.has(deviceKey)
+          : null;
+  const calendar = useKinCalendar(props, state._tag === "refused" ? null : window, calendarOn);
+  const events = calendar.state._tag === "ready" ? calendar.state.calendar : undefined;
+  const eventsDim = calendar.state._tag === "ready" && calendar.state.refreshing;
+  const calendarNotice = kinCalendarNotice(calendar.state, { connectionsInSettings: false });
   const frame = {
     title: KIN_DATES.title,
     onBack: () => navigation.goBack(),
-    refresh: { accessibilityLabel: "Refresh", onPress: retry },
+    refresh: {
+      accessibilityLabel: "Refresh",
+      onPress: () => {
+        retry();
+        calendar.retry();
+      },
+    },
   };
+  const toggles = (
+    <ListSection>
+      {deviceKey !== null && kinCalendarSwitchShown(calendar.state) ? (
+        <KinWorkToggleRow
+          label={KIN_CALENDAR.toggle}
+          value={calendarOn === true}
+          onValueChange={(on) => {
+            saveCalendarShown({ key: deviceKey, shown: on });
+            setChosen({ key: deviceKey, on });
+          }}
+        />
+      ) : null}
+      <KinWorkToggleRow label={KIN_DATES.openOnly} value={openOnly} onValueChange={setOpenOnly} />
+    </ListSection>
+  );
+  const openMailboxes = () =>
+    navigation.navigate("KinMyMailbox", {
+      environmentId: props.environmentId,
+      orgId: props.orgId,
+    });
+  const calendarLine =
+    calendarNotice === null ? null : (
+      <View className="flex-row flex-wrap items-center gap-2 px-2">
+        {calendarNotice.mailboxes ? (
+          <Pressable
+            accessibilityRole="link"
+            onPress={openMailboxes}
+            className="min-w-0 flex-1 active:opacity-60"
+          >
+            <Text textRole="footnote" className="text-foreground-muted underline">
+              {calendarNotice.text}
+            </Text>
+          </Pressable>
+        ) : (
+          <Text
+            textRole="footnote"
+            accessibilityLiveRegion={calendarNotice.status ? "polite" : "none"}
+            className="min-w-0 flex-1 text-foreground-muted"
+          >
+            {calendarNotice.text}
+          </Text>
+        )}
+        {calendarNotice.retry ? (
+          <Button tone="secondary" size="compact" label={KIN_RETRY} onPress={calendar.retry} />
+        ) : null}
+      </View>
+    );
+  const entryLine = (entry: KinDatesEntry) =>
+    entry.kind === "work" ? (
+      <KinDateRowLine
+        key={entry.id}
+        row={entry.row}
+        onPress={() => navigation.navigate("KinWorkItem", { ...props, task: entry.row.key })}
+      />
+    ) : (
+      <KinCalendarRowLine key={entry.id} event={entry.event} dim={eventsDim} />
+    );
   if (work._tag === "refused") {
     return (
       <KinWorkFrame {...frame}>
         <EmptyState variant="plain" {...KIN_LISTS.onlyOwner} />
+      </KinWorkFrame>
+    );
+  }
+  if (state._tag === "refused") {
+    return (
+      <KinWorkFrame title={frame.title} onBack={frame.onBack}>
+        <EmptyState variant="plain" {...KIN_MONEY.onlyOwner} />
       </KinWorkFrame>
     );
   }
@@ -875,21 +1316,24 @@ function KinDatesBody(props: KinWorkTarget) {
   );
   // A month keeps its grid while its entries are read, so stepping through months never blanks.
   if (mode === "month" && ready && !failed) {
-    const grid = kinDatesMonth(month, state._tag === "ready" ? state.rows : [], names, now);
+    const grid = kinDatesMonth(
+      month,
+      state._tag === "ready" ? state.rows : [],
+      names,
+      now,
+      events,
+      kinPhoneWeekStartsOn(),
+    );
     const day = picked !== null && picked.startsWith(month) ? picked : null;
     const shown = day ?? (today.startsWith(month) ? today : null);
-    const rows = grid.weeks.flat().find((cell) => cell.day === shown)?.rows ?? [];
-    const dated = grid.weeks.flat().filter((cell) => cell.inMonth && cell.rows.length > 0);
+    const entries = grid.weeks.flat().find((cell) => cell.day === shown)?.entries ?? [];
+    const dated = grid.weeks.flat().filter((cell) => cell.inMonth && cell.entries.length > 0);
+    const [firstEntry] = entries;
     return (
       <KinWorkFrame {...frame}>
         {modes}
-        <ListSection>
-          <KinWorkToggleRow
-            label={KIN_DATES.openOnly}
-            value={openOnly}
-            onValueChange={setOpenOnly}
-          />
-        </ListSection>
+        {toggles}
+        {calendarLine}
         <KinMonthGrid
           label={grid.label}
           weeks={grid.weeks}
@@ -902,15 +1346,11 @@ function KinDatesBody(props: KinWorkTarget) {
         />
         {state._tag !== "ready" ? (
           <KinWorkLoading label="Loading dates" />
-        ) : shown !== null && rows.length > 0 ? (
-          <ListSection title={rows[0]?.when ?? shown}>
-            {rows.map((row) => (
-              <KinDateRowLine
-                key={row.id}
-                row={row}
-                onPress={() => navigation.navigate("KinWorkItem", { ...props, task: row.key })}
-              />
-            ))}
+        ) : shown !== null && firstEntry !== undefined ? (
+          <ListSection
+            title={firstEntry.kind === "work" ? firstEntry.row.when : firstEntry.event.when}
+          >
+            {entries.map(entryLine)}
           </ListSection>
         ) : (
           <Text textRole="footnote" className="px-2 text-foreground-muted">
@@ -935,25 +1375,18 @@ function KinDatesBody(props: KinWorkTarget) {
       </KinWorkFrame>
     );
   }
-  const days = kinDatesAgenda(state.rows, names, now);
+  const days = kinDatesAgenda(state.rows, names, now, events);
   return (
     <KinWorkFrame {...frame}>
       {modes}
-      <ListSection>
-        <KinWorkToggleRow label={KIN_DATES.openOnly} value={openOnly} onValueChange={setOpenOnly} />
-      </ListSection>
+      {toggles}
+      {calendarLine}
       {days.length === 0 ? (
         <EmptyState variant="plain" {...KIN_DATES.none} />
       ) : (
         days.map((day) => (
           <ListSection key={day.day} title={day.label}>
-            {day.rows.map((row) => (
-              <KinDateRowLine
-                key={row.id}
-                row={row}
-                onPress={() => navigation.navigate("KinWorkItem", { ...props, task: row.key })}
-              />
-            ))}
+            {day.entries.map(entryLine)}
           </ListSection>
         ))
       )}
@@ -966,13 +1399,14 @@ function KinDatesBody(props: KinWorkTarget) {
   );
 }
 
-/** On Expenses, once there are bills added in bulk: one quiet row to them. */
+/** On Expenses, one quiet row to Scanned bills: once there are any, or for who may scan. */
 function KinBillsAddedRow(props: KinWorkTarget) {
   const navigation = useNavigation();
   const { allowed, state } = useKinBillBatches(props);
+  const canScan = useKinCanScanBills(props);
   const nowMs = useNowMinuteMs();
   if (!allowed || state._tag !== "ready") return null;
-  const entry = kinBillsEntry(state.value.batches, new Date(nowMs));
+  const entry = kinBillsEntry(state.value.batches, new Date(nowMs), canScan);
   if (entry === null) return null;
   const { batchId } = entry;
   return (
@@ -990,6 +1424,158 @@ function KinBillsAddedRow(props: KinWorkTarget) {
             })
           }
         />
+      </ListSection>
+    </View>
+  );
+}
+
+/** One choice of a few, picked from a menu right on its row. */
+function WatchPick(props: {
+  readonly label: string;
+  readonly current: string;
+  readonly choices: ReadonlyArray<{ readonly id: string; readonly label: string }>;
+  readonly disabled: boolean;
+  readonly onPick: (id: string) => void;
+}) {
+  const shown = props.choices.find((one) => one.id === props.current)?.label ?? "";
+  return (
+    <Menu
+      title={props.label}
+      accessibilityRole="button"
+      accessibilityLabel={`${props.label}: ${shown}. Change`}
+      actions={props.choices.map((choice) => ({
+        id: choice.id,
+        title: choice.label,
+        state: choice.id === props.current ? ("on" as const) : ("off" as const),
+      }))}
+      onPressAction={({ nativeEvent: { event } }) => {
+        if (!props.disabled && event !== props.current) props.onPick(event);
+      }}
+    >
+      <View pointerEvents="none">
+        <ListRowLayout label={props.label} detail={shown} disabled={props.disabled} />
+      </View>
+    </Menu>
+  );
+}
+
+// A fixed number in a check, not a field: field keys start with a letter.
+const A_NUMBER = "#number";
+
+/** What Kin watches on a section list, set by the owner level here: its reminder day and its check. */
+function KinListWatchControls(props: KinWorkTarget & { readonly def: KinListDefinition }) {
+  const { def, orgId } = props;
+  const changes = useKinListChanges(props);
+  const [draft, setDraft] = useState<KinListCheckDraft | null>(null);
+  const edit = (next: KinListCheckDraft) => {
+    changes.dismiss();
+    setDraft(next);
+  };
+  const remind = kinListRemindChoices(def);
+  const numbers = kinListCheckFields(def).map((field) => ({ id: field.key, label: field.label }));
+  const rule = kinListCheckWords(def);
+  const send = (patch: Pick<KinListUpdateInput, "remindOn" | "check">) =>
+    changes.send({ orgId, list: def.list, rev: def.rev, accept: ["remindOn", "check"], ...patch });
+  const save = async (held: KinListCheckDraft) => {
+    const checked = kinListCheckInput(held);
+    if (!checked.ok) return changes.setProblem(checked.problem);
+    if (await send({ check: checked.check })) setDraft(null);
+  };
+  return (
+    <View className="gap-3">
+      {changes.problem === null ? null : (
+        <Notice message={changes.problem} tone="danger" onDismiss={changes.dismiss} />
+      )}
+      <ListSection>
+        <WatchPick
+          label={KIN_LIST_WATCH.remindOn}
+          current={remind.current}
+          choices={remind.choices}
+          disabled={changes.busy}
+          onPick={(id) => {
+            const choice = remind.choices.find((one) => one.id === id);
+            if (choice !== undefined) void send({ remindOn: choice.remindOn });
+          }}
+        />
+        {numbers.length === 0 && rule === null ? null : draft === null ? (
+          <>
+            <ListRowLayout
+              label={KIN_LIST_WATCH.warnWhen}
+              description={rule ?? KIN_LIST_WATCH.notSet}
+            />
+            {numbers.length === 0 ? null : (
+              <ListActionRow
+                label={KIN_LIST_WATCH.change}
+                disabled={changes.busy}
+                onPress={() => {
+                  changes.dismiss();
+                  setDraft(kinListCheckDraftOf(def));
+                }}
+              />
+            )}
+            {rule === null ? null : (
+              <ListActionRow
+                label={KIN_LIST_WATCH.stop}
+                disabled={changes.busy}
+                onPress={() => void send({ check: null })}
+              />
+            )}
+          </>
+        ) : (
+          <>
+            <WatchPick
+              label={KIN_LIST_WATCH.field}
+              current={draft.field}
+              choices={numbers}
+              disabled={changes.busy}
+              onPick={(field) =>
+                edit({ ...draft, field, other: draft.other === field ? "" : draft.other })
+              }
+            />
+            <WatchPick
+              label={KIN_LIST_WATCH.side}
+              current={draft.side}
+              choices={[
+                { id: "below", label: KIN_LIST_WATCH.below },
+                { id: "above", label: KIN_LIST_WATCH.above },
+              ]}
+              disabled={changes.busy}
+              onPick={(side) => (side === "below" || side === "above") && edit({ ...draft, side })}
+            />
+            <WatchPick
+              label={KIN_LIST_WATCH.compare}
+              current={draft.other === "" ? A_NUMBER : draft.other}
+              choices={[
+                { id: A_NUMBER, label: KIN_LIST_WATCH.aNumber },
+                ...numbers.filter((field) => field.id !== draft.field),
+              ]}
+              disabled={changes.busy}
+              onPick={(other) => edit({ ...draft, other: other === A_NUMBER ? "" : other })}
+            />
+            {draft.other === "" ? (
+              <KinWorkTextField
+                label={KIN_LIST_WATCH.number}
+                value={draft.number}
+                keyboard="decimal"
+                disabled={changes.busy}
+                onChangeText={(number) => edit({ ...draft, number })}
+              />
+            ) : null}
+            <ListActionRow
+              label={KIN_LIST_WATCH.save}
+              loading={changes.busy}
+              onPress={() => void save(draft)}
+            />
+            <ListActionRow
+              label={KIN_LIST_WATCH.cancel}
+              disabled={changes.busy}
+              onPress={() => {
+                changes.dismiss();
+                setDraft(null);
+              }}
+            />
+          </>
+        )}
       </ListSection>
     </View>
   );

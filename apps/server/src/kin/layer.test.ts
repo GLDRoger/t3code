@@ -12,6 +12,7 @@ import {
   ProviderInstanceId,
   ScheduledTaskId,
   AuthStandardClientScopes,
+  KinAgentId,
   KinChatRpcs,
   KinOrgId,
   type KinPushToken,
@@ -19,16 +20,25 @@ import {
   WsRpcGroup,
   WS_METHODS,
 } from "@t3tools/contracts";
+import * as Context from "effect/Context";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcTest from "effect/rpc/RpcTest";
+import * as HttpServer from "effect/http/HttpServer";
+import * as NetAddress from "effect/net/NetAddress";
+import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as Kin from "./layer.ts";
+import { layerKinRegistry, layerServerSettings } from "../server.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
+import { KinIdentity } from "./chat/KinIdentity.ts";
+import { KinChatRepository } from "./chat/KinChatRepository.ts";
+import { KinChatService } from "./chat/KinChatService.ts";
 import { runKinMigrations } from "./persistence/KinMigrations.ts";
 import * as Logger from "effect/Logger";
 import { makeKinChatHandlers } from "./chat/rpcHandlers.ts";
@@ -48,6 +58,14 @@ const probe = WsRpcGroup.omit(
       tag !== WS_METHODS.serverProbe,
   ),
 );
+// Each case is about Kin's own "Kin disabled" line; other services log at startup too.
+const kinDisabled = (logs: ReadonlyArray<unknown>) =>
+  logs.filter(
+    (message) =>
+      Array.isArray(message) &&
+      typeof message[0] === "string" &&
+      message[0].startsWith("Kin disabled"),
+  );
 const group = RpcGroup.make(...KinChatRpcs, ...probe.requests.values()).middleware(
   RpcScopeAuthorization,
 );
@@ -87,10 +105,11 @@ it.effect.each(["identity", "defect", "unconfigured"] as const)(
           ),
         ),
       );
-      assert.strictEqual(logs.length, mode === "unconfigured" ? 0 : 1);
+      assert.strictEqual(kinDisabled(logs).length, mode === "unconfigured" ? 0 : 1);
       if (mode === "identity")
-        assert.include(JSON.stringify(logs), "restore the reserved identity");
-      if (mode === "defect") assert.include(JSON.stringify(logs), "private SQL defect");
+        assert.include(JSON.stringify(kinDisabled(logs)), "restore the reserved identity");
+      if (mode === "defect")
+        assert.include(JSON.stringify(kinDisabled(logs)), "private SQL defect");
       assert.isTrue(Option.isNone(kin.services));
       const handlers = yield* makeKinChatHandlers(session).pipe(
         Effect.provideService(Kin.KinServer, kin),
@@ -106,7 +125,7 @@ it.effect.each(["identity", "defect", "unconfigured"] as const)(
       assert.deepStrictEqual(yield* client["server.probe"]({}), {});
       assert.include(yield* client["kin.orgs.list"]({}).pipe(Effect.flip), {
         reason: "disabled",
-        message: "Kin is not running on this host.",
+        message: "Avalon Flow is not running on this host.",
       });
       const push = yield* makeKinPushHandlers(session).pipe(
         Effect.provideService(Kin.KinServer, kin),
@@ -163,7 +182,7 @@ it.effect.each(["disabled", "invalid", "failed"] as const)(
       const logs: Array<unknown> = [];
       const broken = new Proxy(sql, {
         apply() {
-          throw new Error("Kin migration defect");
+          throw new Error("Avalon Flow migration defect");
         },
       });
       const runtime = Layer.mergeAll(
@@ -211,16 +230,57 @@ it.effect.each(["disabled", "invalid", "failed"] as const)(
             initialMessage: { ...input.initialMessage!, scheduledTaskId: kinTask },
           })
           .pipe(Effect.flip);
-        assert.include(String(refused.cause), "Kin scheduled task refused");
+        assert.include(String(refused.cause), "Avalon Flow scheduled task refused");
         assert.isDefined(management.sendToThread);
       }).pipe(Effect.provide(runtime));
       assert.deepStrictEqual(seen, [input]);
-      assert.strictEqual(logs.length, mode === "disabled" ? 0 : 1);
-      if (mode === "invalid") assert.include(JSON.stringify(logs), "invalid KIN_ENABLED");
-      if (mode === "failed") assert.include(JSON.stringify(logs), "Kin migration defect");
+      assert.strictEqual(kinDisabled(logs).length, mode === "disabled" ? 0 : 1);
+      if (mode === "invalid")
+        assert.include(JSON.stringify(kinDisabled(logs)), "invalid KIN_ENABLED");
+      if (mode === "failed")
+        assert.include(JSON.stringify(kinDisabled(logs)), "Avalon Flow migration defect");
       assert.deepStrictEqual(
         yield* sql`SELECT name FROM sqlite_master WHERE name GLOB 'kin_*' ORDER BY name`,
         [],
       );
     }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
+
+it.effect("carries the running server's saved progress setting in a chat backlog", () =>
+  Effect.gen(function* () {
+    const { services } = yield* Kin.KinServer;
+    assert(Option.isSome(services));
+    const { owner } = Context.get(services.value, KinIdentity);
+    const repository = Context.get(services.value, KinChatRepository);
+    const chats = Context.get(services.value, KinChatService);
+    const agentId = KinAgentId.make("lead");
+    yield* repository.insertAgent({
+      orgId: owner.orgId,
+      agentId,
+      ownerPersonId: owner.personId,
+      displayName: "Lead",
+      role: "lead",
+      createdAt: "1970-01-01T00:00:00.000Z",
+    });
+    const { chatId } = yield* chats.createDirect(owner, { orgId: owner.orgId, agentId });
+    const settings = yield* ServerSettingsService;
+    yield* settings.updateSettings({ kinClearUpdatesAfterReply: true });
+
+    const opened = yield* Stream.runHead(chats.subscribe(owner, { chatId }));
+    assert(Option.isSome(opened));
+    assert.strictEqual(opened.value._tag, "backlog");
+    assert.propertyVal(opened.value, "clearUpdates", true);
+  }).pipe(
+    Effect.provide(
+      Layer.merge(layerKinRegistry, layerServerSettings).pipe(
+        Layer.provide(
+          Layer.mock(HttpServer.HttpServer)({
+            address: NetAddress.inetAddressFromIpStringUnsafe("127.0.0.1", 43123),
+          }),
+        ),
+        Layer.provide(dormantLeadDependencies),
+        Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
+      ),
+    ),
+  ),
 );

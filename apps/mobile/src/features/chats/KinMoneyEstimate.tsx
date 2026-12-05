@@ -3,14 +3,19 @@ import { useAtomValue } from "@effect/atom-react";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import {
   KIN_CURRENCY,
+  kinCurrencyName,
   kinInvoiceCurrency,
   kinRateInput,
   kinRateLine,
   kinSettled,
+  kinSettledPayment,
   type KinRateDraft,
   type KinRates,
 } from "@t3tools/client-runtime/kin/kinCurrency";
 import { kinListSend } from "@t3tools/client-runtime/kin/kinLists";
+import { kinNoOwnRatesLine, kinRatesLine } from "@t3tools/client-runtime/kin/kinMoneyHome";
+import { kinNow } from "@t3tools/client-runtime/kin/kinNow";
+import { kinWorkDayOf } from "@t3tools/client-runtime/kin/kinWork";
 import {
   EnvironmentId,
   KinOrgId,
@@ -101,11 +106,6 @@ export type KinRatesParams = {
 
 const decodeEnvironmentId = Schema.decodeUnknownOption(EnvironmentId);
 const decodeOrgId = Schema.decodeUnknownOption(KinOrgId);
-const pad = (value: number) => String(value).padStart(2, "0");
-const todayDay = () => {
-  const now = new Date();
-  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-};
 
 function Frame(props: { readonly onClose: () => void; readonly children: React.ReactNode }) {
   return (
@@ -117,6 +117,8 @@ function Frame(props: { readonly onClose: () => void; readonly children: React.R
           contentInsetAdjustmentBehavior="automatic"
           keyboardShouldPersistTaps="handled"
           contentContainerStyle={{ padding: 16, paddingBottom: 32, gap: 20 }}
+          keyboardDismissMode="interactive"
+          automaticallyAdjustKeyboardInsets
         >
           {props.children}
         </ScreenScrollView>
@@ -141,7 +143,7 @@ export function KinRatesScreen({ route }: StaticScreenProps<KinRatesParams>) {
         <EmptyState
           variant="plain"
           title="This link doesn't name a company"
-          detail="Open Money from Kin."
+          detail="Open Money from Avalon Flow."
         />
       </Frame>
     );
@@ -172,7 +174,7 @@ export function KinRatesScreen({ route }: StaticScreenProps<KinRatesParams>) {
         start={{
           currency: route.params.currency ?? "USD",
           rate: route.params.rate ?? "",
-          asOf: route.params.asOf ?? todayDay(),
+          asOf: route.params.asOf ?? kinWorkDayOf(kinNow()),
         }}
       />
     </Frame>
@@ -194,6 +196,10 @@ function KinRatesForm(
   const [saved, setSaved] = useState<string | null>(null);
   const { zone } = useKinWorkZone(props);
   const [opened] = useState(() => new Date());
+  const edit = (next: KinRateDraft) => {
+    setDraft(next);
+    setProblem(null);
+  };
   const send = async (next: KinRateDraft, remove: boolean) => {
     const made = kinRateInput(orgId, profile, next, remove);
     if ("problem" in made) return setProblem(made.problem);
@@ -223,10 +229,18 @@ function KinRatesForm(
           {saved}
         </Text>
       )}
-      <ListSection title={`${KIN_CURRENCY.homeCurrency}: ${profile.homeCurrency}`}>
+      <ListSection
+        title={`${KIN_CURRENCY.reference} · ${kinCurrencyName(profile.homeCurrency)}`}
+        footer={profile.autoRates ? KIN_CURRENCY.referenceDetail : undefined}
+      >
+        <Text textRole="body" className="bg-grouped-card px-4 py-3 text-foreground-muted">
+          {kinRatesLine(profile, opened, zone)}
+        </Text>
+      </ListSection>
+      <ListSection title={KIN_CURRENCY.ownRates}>
         {profile.rates.length === 0 ? (
-          <Text textRole="body" className="px-4 py-3 text-foreground-muted">
-            {KIN_CURRENCY.noRates}
+          <Text textRole="body" className="bg-grouped-card px-4 py-3 text-foreground-muted">
+            {kinNoOwnRatesLine(profile)}
           </Text>
         ) : (
           profile.rates.map((rate) => (
@@ -237,11 +251,11 @@ function KinRatesForm(
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={`Change the ${rate.currency} rate`}
-                onPress={() => setDraft({ ...rate })}
+                onPress={() => edit({ ...rate })}
                 className="min-w-0 flex-1 gap-0.5 active:opacity-60"
               >
                 <Text textRole="body" className="text-foreground">
-                  {rate.currency}
+                  {kinCurrencyName(rate.currency)}
                 </Text>
                 <Text textRole="footnote" className="text-foreground-muted">
                   {kinRateLine(rate, profile.homeCurrency)}
@@ -261,21 +275,22 @@ function KinRatesForm(
         )}
       </ListSection>
       {canEdit ? (
-        <ListSection title={KIN_CURRENCY.setRate}>
+        <ListSection title={KIN_CURRENCY.setOwn}>
           <KinWorkTextField
             label="Currency"
             value={draft.currency}
+            hint={draft.currency.length === 3 ? kinCurrencyName(draft.currency) : undefined}
             maxLength={3}
             keyboard="plain"
             disabled={saving}
-            onChangeText={(currency) => setDraft({ ...draft, currency: currency.toUpperCase() })}
+            onChangeText={(currency) => edit({ ...draft, currency: currency.toUpperCase() })}
           />
           <KinWorkTextField
             label={`${profile.homeCurrency} for 1 ${draft.currency || "unit"}`}
             value={draft.rate}
             keyboard="numbers"
             disabled={saving}
-            onChangeText={(rate) => setDraft({ ...draft, rate })}
+            onChangeText={(rate) => edit({ ...draft, rate })}
           />
           <KinDayField
             label={KIN_CURRENCY.asOf}
@@ -284,7 +299,7 @@ function KinRatesForm(
             now={opened}
             none={null}
             disabled={saving}
-            onPick={(asOf) => setDraft({ ...draft, asOf: asOf ?? draft.asOf })}
+            onPick={(asOf) => edit({ ...draft, asOf: asOf ?? draft.asOf })}
           />
         </ListSection>
       ) : null}
@@ -297,6 +312,23 @@ function KinRatesForm(
           onPress={() => void send(draft, false)}
         />
       ) : null}
+      {(profile.referenceRates ?? []).length === 0 ? null : (
+        <ListSection title={KIN_CURRENCY.referenceAll}>
+          {(profile.referenceRates ?? []).map((rate) => (
+            <View
+              key={rate.currency}
+              className="min-h-11 justify-center gap-0.5 bg-grouped-card px-4 py-2"
+            >
+              <Text textRole="body" className="text-foreground">
+                {kinCurrencyName(rate.currency)}
+              </Text>
+              <Text textRole="footnote" className="tabular-nums text-foreground-muted">
+                {kinRateLine({ ...rate, asOf: rate.day }, profile.homeCurrency)}
+              </Text>
+            </View>
+          ))}
+        </ListSection>
+      )}
     </>
   );
 }
@@ -309,7 +341,7 @@ const noBankAtom: ReturnType<typeof kinClient.workItem> = Atom.make(AsyncResult.
  */
 export function KinInvoiceCurrency(
   props: KinWorkTarget & {
-    readonly item: Pick<KinRecordDetail, "amount" | "links" | "balance">;
+    readonly item: Pick<KinRecordDetail, "amount" | "links" | "balance" | "payments">;
     readonly rates: KinRates | null;
     readonly settled: boolean;
   },
@@ -317,8 +349,9 @@ export function KinInvoiceCurrency(
   const navigation = useNavigation();
   const { environmentId, orgId, rates } = props;
   const view = kinInvoiceCurrency(props.item, rates);
+  const stored = kinSettledPayment(props.item, rates);
   const bankAtom =
-    view?.bank == null
+    stored !== null || !props.settled || view?.bank == null
       ? noBankAtom
       : kinClient.workItem({ environmentId, input: { orgId, key: view.bank } });
   const bank = Option.getOrNull(AsyncResult.value(useAtomValue(bankAtom)));
@@ -326,9 +359,10 @@ export function KinInvoiceCurrency(
   if (view === null || props.item.amount === undefined) return null;
   const bankDay = bank?.dateAt?.slice(0, 10) ?? null;
   const settled =
-    bank?.amount === undefined || bankDay === null
+    stored ??
+    (!props.settled || bank?.amount === undefined || bankDay === null
       ? null
-      : kinSettled(props.item.amount, bank.amount, bankDay, rates);
+      : kinSettled(props.item.amount, bank.amount, bankDay, rates));
   return (
     <View className="gap-1 rounded-2xl bg-grouped-card px-4 py-3">
       <Text textRole="body" className="font-t3-medium text-foreground">

@@ -10,8 +10,8 @@ import * as Schema from "effect/Schema";
 import * as CodexAdapterV2 from "../../../../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import { AGENT_THREAD_ENV } from "../../../../preview/PortScanner.ts";
 import { sessionVariablePatterns } from "../../../claudeConfinement.ts";
-import { KIN_ALWAYS_LOADED } from "../../deferredTools.ts";
 import { type KinSessionPlan, KinSessions, type KinShell } from "../session.ts";
+import { shellOutsideRead, webHost } from "../shellOutsideRead.ts";
 import type { KinProvider } from "./provider.ts";
 
 const DRIVER = "codex";
@@ -75,8 +75,47 @@ type Server = Readonly<Record<string, Json>>;
 const isServer = (value: Json | undefined): value is Server =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+/** Codex's up-front partition for models with search is independent of Claude's MCP markers. */
+export const CODEX_ALWAYS_LOADED = [
+  "kin_ask",
+  "kin_defer",
+  "kin_cancel",
+  "kin_react",
+  "kin_hand_off",
+  "kin_relay",
+  "memory_search",
+  "memory_read",
+  "memory_write",
+  "records_query",
+  "record_get",
+  "record_create",
+  "record_update",
+  "client_read",
+  "pulse_handle",
+  "docs_search",
+  "doc_read",
+  "doc_edit",
+  "doc_create",
+  "pulse_read",
+  "people_read",
+  "kin_leads",
+  "dates_query",
+  "touch_log",
+  "kin_recipes",
+  "kin_connection_tools",
+  "kin_connection_call",
+  "web_page",
+  "record_assign",
+  "deal_stages",
+  "money_summary",
+  "money_query",
+  "pipeline_read",
+  "kin_document",
+  "kin_issue",
+] as const;
+
 /**
- * Kin's tools as a Claude lead gets them. A model with tool search (gpt-6.1) defers every MCP tool
+ * A model with tool search (gpt-6.1) defers every MCP tool
  * unless its server says otherwise: Kin's endpoint shows only its core up front, and a second mount
  * of it, left deferred, serves everything else. Without search there is one mount, all up front.
  */
@@ -87,7 +126,7 @@ const kinToolLoading = (config: Record<string, Json>, toolSearch: boolean) => {
     config["mcp_servers.t3-code"] = { ...kin, omit_tools_from: ["deferred"] };
     return;
   }
-  const core = [...KIN_ALWAYS_LOADED];
+  const core = [...CODEX_ALWAYS_LOADED];
   const disabled = Array.isArray(kin.disabled_tools) ? kin.disabled_tools : [];
   config["mcp_servers.t3-code"] = { ...kin, enabled_tools: core, omit_tools_from: ["deferred"] };
   config[`mcp_servers.${KIN_RARE_SERVER}`] = { ...kin, disabled_tools: [...disabled, ...core] };
@@ -186,7 +225,7 @@ const threadParams = (params: Params, plan: KinSessionPlan, user: UserConfig) =>
     };
   const kin = {
     ...params,
-    baseInstructions: plan.instructions,
+    baseInstructions: plan.instructions?.text,
     developerInstructions: null,
   };
   if (plan.seat === "confined")
@@ -317,10 +356,24 @@ type Answers = {
  */
 const kinApprovals = (
   client: Client,
-  refusal: (nativeThreadId: string) => Effect.Effect<string | undefined>,
+  planFor: (nativeThreadId: string) => KinSessionPlan | undefined,
 ): Answers => {
-  const decided = (asked: { readonly threadId: string; readonly turnId: string }) =>
-    refusal(asked.threadId).pipe(
+  const admit = (nativeThreadId: string, command?: string | ReadonlyArray<string> | null) => {
+    const plan = planFor(nativeThreadId);
+    if (plan === undefined) return Effect.undefined;
+    return plan.refusal.pipe(
+      Effect.flatMap((reason) => {
+        if (reason !== undefined) return Effect.succeed(reason);
+        const read = shellOutsideRead(command);
+        return read === undefined ? Effect.undefined : plan.webRead(read.host);
+      }),
+    );
+  };
+  const decided = (
+    asked: { readonly threadId: string; readonly turnId: string },
+    command?: string | null,
+  ) =>
+    admit(asked.threadId, command).pipe(
       Effect.tap((why) =>
         why === undefined
           ? Effect.void
@@ -333,15 +386,15 @@ const kinApprovals = (
               .pipe(Effect.ignore),
       ),
     );
-  const legacy = (asked: { readonly conversationId: string }) =>
-    refusal(asked.conversationId).pipe(
+  const legacy = (asked: { readonly conversationId: string }, command?: ReadonlyArray<string>) =>
+    admit(asked.conversationId, command).pipe(
       Effect.map((why) => ({
         decision: why === undefined ? ("approved" as const) : { denied: { rejection: why } },
       })),
     );
   return {
     "item/commandExecution/requestApproval": (asked) =>
-      decided(asked).pipe(
+      decided(asked, asked.command).pipe(
         Effect.map((why) => ({ decision: why === undefined ? "accept" : "decline" })),
       ),
     "item/fileChange/requestApproval": (asked) =>
@@ -350,8 +403,8 @@ const kinApprovals = (
       ),
     // Full access already holds what an admitted call needs; nothing more is ever granted.
     "item/permissions/requestApproval": () => Effect.succeed({ permissions: {} }),
-    execCommandApproval: legacy,
-    applyPatchApproval: legacy,
+    execCommandApproval: (asked) => legacy(asked, asked.command),
+    applyPatchApproval: (asked) => legacy(asked),
   };
 };
 
@@ -423,6 +476,29 @@ const install = <E, R>(base: Layer.Layer<CodexAdapterV2.CodexAppServerClientFact
               if (parent !== undefined) seats.set(thread.id, parent);
             }),
           );
+          for (const method of ["item/started", "item/completed"] as const)
+            yield* client.handleServerNotification(method, ({ item, threadId }) => {
+              const plan = seats.get(threadId);
+              if (plan?.seat !== "owner" && plan?.seat !== "delegated") return Effect.void;
+              // Codex may announce a command's start while approval is still pending.
+              if (
+                item.type === "commandExecution" &&
+                method === "item/completed" &&
+                (item.status === "completed" || item.status === "failed")
+              ) {
+                const read = shellOutsideRead(item.command);
+                return read === undefined
+                  ? Effect.void
+                  : plan.webRead(read.host).pipe(Effect.asVoid);
+              }
+              if (item.type !== "webSearch") return Effect.void;
+              const action = item.action;
+              const host =
+                action?.type === "openPage" || action?.type === "findInPage"
+                  ? webHost(action.url)
+                  : undefined;
+              return plan.webRead(host).pipe(Effect.asVoid);
+            });
           const t3Thread = (params: Params) => {
             const settings = params.config as Readonly<Record<string, unknown>> | null | undefined;
             const id = settings?.[`shell_environment_policy.set.${AGENT_THREAD_ENV}`];
@@ -431,13 +507,24 @@ const install = <E, R>(base: Layer.Layer<CodexAdapterV2.CodexAppServerClientFact
           const placed = Effect.fn("KinCodex.place")(function* (params: Params) {
             const thread = t3Thread(params);
             const cwd = typeof params.cwd === "string" ? params.cwd : input.runtimePolicy.cwd;
-            const plan = yield* sessions.plan({
-              threadId: thread,
-              cwd: cwd ?? undefined,
-              driver: DRIVER,
-              path: input.environment.PATH,
-              toolLookup: typeof params.model === "string" && (yield* catalog).has(params.model),
-            });
+            const plan = yield* sessions
+              .plan({
+                threadId: thread,
+                cwd: cwd ?? undefined,
+                driver: DRIVER,
+                path: input.environment.PATH,
+                toolLookup: typeof params.model === "string" && (yield* catalog).has(params.model),
+              })
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new CodexErrors.CodexAppServerRequestError({
+                      code: -32603,
+                      errorMessage: cause.message,
+                      cause,
+                    }),
+                ),
+              );
             if (plan === undefined || plan.seat === "dream") return null;
             starting.set(thread, plan);
             if (typeof params.threadId === "string") seats.set(params.threadId, plan);
@@ -449,7 +536,7 @@ const install = <E, R>(base: Layer.Layer<CodexAdapterV2.CodexAppServerClientFact
           });
           const asked = answering(
             client,
-            kinApprovals(client, (native) => seats.get(native)?.refusal ?? Effect.undefined),
+            kinApprovals(client, (native) => seats.get(native)),
             (native) => seats.has(native),
           );
           return rewriting(
@@ -484,6 +571,8 @@ const install = <E, R>(base: Layer.Layer<CodexAdapterV2.CodexAppServerClientFact
 /** Codex's built-ins by what they do (codex-cli 0.169); it has no page fetch or open sessions. */
 export const codex = {
   driver: DRIVER,
+  lookup: "provider",
+  turnContextBeside: false,
   capabilities: {
     shell: ["shell", "exec_command"],
     readFiles: ["shell"],

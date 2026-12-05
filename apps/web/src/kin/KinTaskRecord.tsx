@@ -6,13 +6,16 @@ import {
   KIN_TASK_RECORD,
   KIN_TASK_WITH,
   type KinActivityIcon,
-  type KinActivityLine,
   type KinNextStepView,
   type KinRecordChipTone,
   type kinTaskWith,
   kinProjectNoteLine,
   kinTaskActivity,
+  kinTaskActivityFold,
+  kinTaskEarlier,
+  type KinTaskEarlier,
   kinTaskLinkProblem,
+  kinActivityTail,
 } from "@t3tools/client-runtime/kin/kinTaskRecord";
 import {
   kinWorkActorName,
@@ -31,6 +34,8 @@ import { Atom, AsyncResult } from "effect/reactivity";
 import {
   ArrowUpIcon,
   CalendarIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
   CircleAlertIcon,
   CircleCheckIcon,
   CircleDotIcon,
@@ -64,6 +69,7 @@ import { Menu, MenuPopup, MenuTrigger } from "../components/ui/menu";
 import { randomUUID } from "../lib/utils";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { useAtomCommand } from "../state/use-atom-command";
+import { KinComposerNotice } from "./KinComposerNotice";
 import { KinAvatar } from "./KinAvatar";
 import {
   KinComposerAttachmentStrip,
@@ -180,6 +186,8 @@ export function KinRecordChip(props: { readonly tone: KinRecordChipTone; readonl
 export function KinNextStepCard(props: {
   readonly step: KinNextStepView;
   readonly footnote: string | null;
+  /** The card's first line in place of who and what: a task's holder and due buttons. */
+  readonly head?: React.ReactNode;
   readonly children: React.ReactNode;
 }) {
   const { step } = props;
@@ -188,16 +196,7 @@ export function KinNextStepCard(props: {
       aria-label="Next step"
       className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
     >
-      <p className="flex min-w-0 items-center gap-2 text-sm text-muted-foreground">
-        {step.who === null ? null : <KinAvatar avatar={step.who.avatar} size="xs" />}
-        <span className="min-w-0">
-          {step.who === null ? null : (
-            <span className="font-medium text-foreground">{step.who.name} </span>
-          )}
-          {step.line}
-          {step.when === null ? null : ` · ${step.when}`}
-        </span>
-      </p>
+      {props.head ?? <KinNextStepWho step={step} />}
       {step.words === null ? null : (
         <p className="whitespace-pre-wrap text-sm text-foreground">“{step.words}”</p>
       )}
@@ -228,6 +227,23 @@ export function KinNextStepCard(props: {
   );
 }
 
+/** Who has the move and what they did, as the card's first line says it. */
+export function KinNextStepWho(props: { readonly step: KinNextStepView }) {
+  const { step } = props;
+  return (
+    <span className="flex min-w-0 items-center gap-2 text-sm text-muted-foreground">
+      {step.who === null ? null : <KinAvatar avatar={step.who.avatar} size="xs" />}
+      <span className="min-w-0 text-start">
+        {step.who === null ? null : (
+          <span className="font-medium text-foreground">{step.who.name} </span>
+        )}
+        {step.line}
+        {step.when === null ? null : ` · ${step.when}`}
+      </span>
+    </span>
+  );
+}
+
 const ACTIVITY_ICON: Record<KinActivityIcon, typeof ClockIcon> = {
   made: PlusIcon,
   gave: UserIcon,
@@ -239,14 +255,6 @@ const ACTIVITY_ICON: Record<KinActivityIcon, typeof ClockIcon> = {
   change: PencilIcon,
 };
 
-/** What follows the name: "gave it to Zoya, via Chief of staff · 3 Nov", or a note's time alone. */
-const activityTail = (line: KinActivityLine) => {
-  const said = [line.text, line.via === null ? "" : `via ${line.via}`]
-    .filter((part) => part !== "")
-    .join(", ");
-  return said === "" ? `· ${line.when}` : `${said} · ${line.when}`;
-};
-
 /**
  * A task's Activity: changes and notes in one thread, oldest first, with earlier notes read on
  * asking, notes still sending or that failed, and Remove where the host allows it. It reads its
@@ -254,7 +262,15 @@ const activityTail = (line: KinActivityLine) => {
  */
 export function KinTaskActivity(
   props: TaskTarget & {
-    readonly item: Pick<KinRecordDetail, "changes" | "comments" | "olderComments" | "projectNote">;
+    readonly item: Pick<
+      KinRecordDetail,
+      | "changes"
+      | "comments"
+      | "olderComments"
+      | "olderCommentCount"
+      | "olderChanges"
+      | "projectNote"
+    >;
     readonly names: KinWorkNames;
     readonly now: Date;
     readonly note: string | null;
@@ -265,10 +281,8 @@ export function KinTaskActivity(
 ) {
   const { environmentId, orgId, itemKey, names } = props;
   const local = useAtomValue(taskNotesAtom(notesKey(props)));
-  const [earlier, setEarlier] = useState<{
-    readonly comments: ReadonlyArray<KinRecordComment>;
-    readonly more: boolean;
-  } | null>(null);
+  const [earlier, setEarlier] = useState<KinTaskEarlier | null>(null);
+  const [open, setOpen] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
@@ -285,33 +299,35 @@ export function KinTaskActivity(
     answers: local.answers,
   });
   const authors = new Map(thread.comments.map((one) => [one.commentId, one.by]));
+  const pages = kinTaskEarlier(props.item, earlier);
   const lines = kinTaskActivity(
-    { changes: props.item.changes, comments: thread.comments },
+    { changes: pages.changes, comments: thread.comments },
     names,
     props.now,
     props.reason ?? null,
   );
+  const fold = kinTaskActivityFold(lines, { open, older: pages.older });
   const previewKey = `kin-task:${environmentId}:${itemKey}`;
   const me = names.me === null ? null : ({ _tag: "person", personId: names.me } as const);
 
+  // One page back of both its notes and its changes, so neither is left out of the thread.
   const loadOlder = async () => {
-    const before = thread.comments[0]?.seq;
-    if (before === undefined) return;
     setLoadingOlder(true);
     setProblem(null);
     const outcome = await readOlder({
       environmentId,
-      input: { orgId, key: itemKey, beforeSeq: before },
+      input: { orgId, key: itemKey, ...pages.read(thread.comments) },
     });
     setLoadingOlder(false);
     if (AsyncResult.isFailure(outcome))
       return setProblem(
         kinFailureText(squashAtomCommandFailure(outcome), KIN_TASK_NOTE_COPY.olderFailed),
       );
-    setEarlier({
-      comments: [...outcome.value.comments, ...thread.comments.filter((one) => one.seq > before)],
-      more: outcome.value.older,
-    });
+    setEarlier(pages.next(thread.comments, outcome.value));
+  };
+  const showEarlier = () => {
+    if (fold.earlier?.loads === true) void loadOlder();
+    setOpen(true);
   };
 
   const confirmRemove = async (commentId: string) => {
@@ -339,17 +355,27 @@ export function KinTaskActivity(
           onOpenProject={props.onOpenProject}
         />
       )}
-      {!thread.more ? null : (
-        <div>
-          <Button
-            size="xs"
-            variant="ghost"
-            disabled={loadingOlder || !connected}
-            aria-busy={loadingOlder}
-            onClick={() => void loadOlder()}
-          >
-            {KIN_TASK_RECORD.older}
-          </Button>
+      {fold.earlier === null && fold.hide === null ? null : (
+        <div className="flex flex-wrap items-center gap-1">
+          {fold.hide === null ? null : (
+            <Button size="xs" variant="ghost" onClick={() => setOpen(false)}>
+              <ChevronUpIcon />
+              {fold.hide}
+            </Button>
+          )}
+          {fold.earlier === null ? null : (
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={loadingOlder || (fold.earlier.loads && !connected)}
+              aria-busy={loadingOlder}
+              aria-expanded={open}
+              onClick={showEarlier}
+            >
+              <ChevronDownIcon />
+              {fold.earlier.label}
+            </Button>
+          )}
         </div>
       )}
       {problem === null ? null : (
@@ -357,11 +383,11 @@ export function KinTaskActivity(
           {problem}
         </p>
       )}
-      {lines.length === 0 && local.sending.length === 0 ? (
+      {fold.lines.length === 0 && local.sending.length === 0 ? (
         <p className="text-sm text-muted-foreground">{KIN_TASK_RECORD.noActivity}</p>
       ) : (
         <ol className="flex flex-col gap-3">
-          {lines.map((line) => {
+          {fold.lines.map((line) => {
             const author = line.comment === null ? undefined : authors.get(line.comment.commentId);
             const Icon = line.icon === "comment" ? null : ACTIVITY_ICON[line.icon];
             const { comment } = line;
@@ -381,7 +407,7 @@ export function KinTaskActivity(
                     {line.who === null ? null : (
                       <span className="font-medium text-foreground">{line.who} </span>
                     )}
-                    {activityTail(line)}
+                    {kinActivityTail(line)}
                   </p>
                   {line.quote === null ? null : (
                     <p className="wrap-break-word text-foreground/80">“{line.quote}”</p>
@@ -742,7 +768,13 @@ export function KinTaskNoteComposer(props: TaskTarget) {
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+    if (
+      event.key !== "Enter" ||
+      event.shiftKey ||
+      event.nativeEvent.isComposing ||
+      event.keyCode === 229
+    )
+      return;
     event.preventDefault();
     if (canSend) void send();
   };
@@ -758,11 +790,7 @@ export function KinTaskNoteComposer(props: TaskTarget) {
 
   return (
     <div className="flex flex-col gap-1">
-      {notice === null ? null : (
-        <p role="alert" className="px-1 text-xs text-destructive-foreground">
-          {notice}
-        </p>
-      )}
+      <KinComposerNotice notice={notice} />
       <ComposerSurface.Shell>
         <ComposerSurface.Host>
           <ComposerSurface.Main>
@@ -780,6 +808,7 @@ export function KinTaskNoteComposer(props: TaskTarget) {
               <div className="flex items-end gap-1 p-1.5">
                 {files.canAttach ? (
                   <KinAttachButton
+                    key={draftKey}
                     addComposerAttachments={(picked) => files.add(picked)}
                     focusComposer={() => textareaRef.current?.focus()}
                   />

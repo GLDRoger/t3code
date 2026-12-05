@@ -13,6 +13,7 @@ import * as DateTime from "effect/DateTime";
 import { billingClientFromProject } from "../../work/billTo.ts";
 import type * as SqlClient from "effect/sql/SqlClient";
 
+import type { CreditMatch } from "../../work/statements/invoiceCredits.ts";
 import type { Overflow } from "./capped.ts";
 import type { SectionId } from "../../shell/sections.ts";
 import { dayIn } from "../../work/money.ts";
@@ -41,10 +42,15 @@ export interface SenseContext {
 export type SensedFact = Omit<KinPulseFact, "handled"> & {
   readonly yours?: (personId: string) => string | undefined;
   readonly quietForMs?: number;
+  /** When it stops being sensed on its own; "I've got it" holds at least until then. */
+  readonly endsAt?: number;
   /** The section whose switch silences it, when its sense alone doesn't say: a list's own too. */
   readonly section?: SectionId | `list:${string}`;
   readonly overflow?: Overflow;
   readonly extraSection?: SectionId;
+  readonly paymentChoice?: Pick<CreditMatch, "credit"> & {
+    readonly choice: NonNullable<CreditMatch["choice"]>;
+  };
 };
 
 /** An entry with its project and client, as every record sense selects it (`r`, `p`, `c`). */

@@ -1,6 +1,5 @@
+import { sha256Hex } from "../shortHash.ts";
 import { KinChatError, KinEvent, type KinOrgId } from "@t3tools/contracts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -11,7 +10,7 @@ import { KinEventQueue } from "../lead/KinEventQueue.ts";
 import type { waitingOnCountry } from "./companyProfile.ts";
 
 const decodeEvent = Schema.decodeUnknownEffect(KinEvent);
-const hashOf = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
+const hashOf = sha256Hex;
 const notNow = new KinChatError({
   reason: "conflict",
   message: "The company details couldn't be saved just now, so nothing changed. Try again.",

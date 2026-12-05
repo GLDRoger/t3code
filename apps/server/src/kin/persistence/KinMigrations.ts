@@ -140,6 +140,42 @@ import OfflineSkips from "./migrations/K216_OfflineSkips.ts";
 import BillReads from "./migrations/K217_BillReads.ts";
 import AnsweredSeq from "./migrations/K218_AnsweredSeq.ts";
 import SeveralOwnMailboxes from "./migrations/K219_SeveralOwnMailboxes.ts";
+import PaymentReceived from "./migrations/K220_PaymentReceived.ts";
+import TaxByCustomer from "./migrations/K221_TaxByCustomer.ts";
+import QuietRuns from "./migrations/K222_QuietRuns.ts";
+import SearchDraftFor from "./migrations/K223_SearchDraftFor.ts";
+import SessionCarry from "./migrations/K224_SessionCarry.ts";
+import WakeupEnding from "./migrations/K225_WakeupEnding.ts";
+import LapsedTextQuestions from "./migrations/K226_LapsedTextQuestions.ts";
+import DeclinedNudges from "./migrations/K227_DeclinedNudges.ts";
+import ChatsSettleAfter from "./migrations/K228_ChatsSettleAfter.ts";
+import BankSenders from "./migrations/K229_BankSenders.ts";
+import WaitingMessageIndex from "./migrations/K230_WaitingMessageIndex.ts";
+import MailRules from "./migrations/K231_MailRules.ts";
+import ConversationMessageIndex from "./migrations/K232_ConversationMessageIndex.ts";
+import Looks from "./migrations/K233_Looks.ts";
+import Pins from "./migrations/K234_Pins.ts";
+import MailRuleRuns from "./migrations/K235_MailRuleRuns.ts";
+import BillCrops from "./migrations/K236_BillCrops.ts";
+import CardTapDeliveries from "./migrations/K237_CardTapDeliveries.ts";
+import BillSenders from "./migrations/K238_BillSenders.ts";
+import BillMail from "./migrations/K239_BillMail.ts";
+import RemovedRuleCards from "./migrations/K240_RemovedRuleCards.ts";
+import BillPreviewIds from "./migrations/K241_BillPreviewIds.ts";
+import RemovedRuleLimits from "./migrations/K242_RemovedRuleLimits.ts";
+import BillCorrections from "./migrations/K243_BillCorrections.ts";
+import CarryClocks from "./migrations/K244_CarryClocks.ts";
+import CacheParts from "./migrations/K245_CacheParts.ts";
+import SessionSeen from "./migrations/K246_SessionSeen.ts";
+import ClientBuilds from "./migrations/K247_ClientBuilds.ts";
+import ReferenceRates from "./migrations/K248_ReferenceRates.ts";
+import ClientBuildLevel from "./migrations/K249_ClientBuildLevel.ts";
+import Asks from "./migrations/K250_Asks.ts";
+import BankRegister from "./migrations/K251_BankRegister.ts";
+import Files from "./migrations/K252_Files.ts";
+import TriggerOutcomes from "./migrations/K253_TriggerOutcomes.ts";
+import ProviderPlanNotices from "./migrations/K254_ProviderPlanNotices.ts";
+
 import * as Effect from "effect/Effect";
 import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -360,6 +396,41 @@ const migrations = {
   "217_BillReads": BillReads,
   "218_AnsweredSeq": AnsweredSeq,
   "219_SeveralOwnMailboxes": SeveralOwnMailboxes,
+  "220_PaymentReceived": PaymentReceived,
+  "221_TaxByCustomer": TaxByCustomer,
+  "222_QuietRuns": QuietRuns,
+  "223_SearchDraftFor": SearchDraftFor,
+  "224_SessionCarry": SessionCarry,
+  "225_WakeupEnding": WakeupEnding,
+  "226_LapsedTextQuestions": LapsedTextQuestions,
+  "227_DeclinedNudges": DeclinedNudges,
+  "228_ChatsSettleAfter": ChatsSettleAfter,
+  "229_BankSenders": BankSenders,
+  "230_WaitingMessageIndex": WaitingMessageIndex,
+  "231_MailRules": MailRules,
+  "232_ConversationMessageIndex": ConversationMessageIndex,
+  "233_Looks": Looks,
+  "234_Pins": Pins,
+  "235_MailRuleRuns": MailRuleRuns,
+  "236_BillCrops": BillCrops,
+  "237_CardTapDeliveries": CardTapDeliveries,
+  "238_BillSenders": BillSenders,
+  "239_BillMail": BillMail,
+  "240_RemovedRuleCards": RemovedRuleCards,
+  "241_BillPreviewIds": BillPreviewIds,
+  "242_RemovedRuleLimits": RemovedRuleLimits,
+  "243_BillCorrections": BillCorrections,
+  "244_CarryClocks": CarryClocks,
+  "245_CacheParts": CacheParts,
+  "246_SessionSeen": SessionSeen,
+  "247_ClientBuilds": ClientBuilds,
+  "248_ReferenceRates": ReferenceRates,
+  "249_ClientBuildLevel": ClientBuildLevel,
+  "250_Asks": Asks,
+  "251_BankRegister": BankRegister,
+  "252_Files": Files,
+  "253_TriggerOutcomes": TriggerOutcomes,
+  "254_ProviderPlanNotices": ProviderPlanNotices,
 };
 const loader = Migrator.fromRecord(migrations);
 
@@ -394,8 +465,8 @@ const refuseSkippedMigrations = Effect.fn("KinMigrations.refuseSkipped")(functio
     kind: "BadState",
     message:
       skipped.length > 0
-        ? `Kin migrations ${names(skipped)} are registered below the latest applied migration ${latest} but never ran. They merged out of order; renumber them above ${latest}.`
-        : `Kin migrations ${names(renamed)} share a number with a different migration this database already ran. Renumber them above ${latest}.`,
+        ? `Avalon Flow migrations ${names(skipped)} are registered below the latest applied migration ${latest} but never ran. They merged out of order; renumber them above ${latest}.`
+        : `Avalon Flow migrations ${names(renamed)} share a number with a different migration this database already ran. Renumber them above ${latest}.`,
   });
 });
 

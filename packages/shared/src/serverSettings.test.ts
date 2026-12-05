@@ -77,16 +77,16 @@ describe("fallbackTextGenerationModelSelection", () => {
       applyServerSettingsPatch(settings, { fallbackModelSelection: null }).fallbackModelSelection,
     ).toBeNull();
   });
-  it("falls back to a configured non-default instance", () => {
-    const configured = ProviderInstanceId.make("codex_work");
+  it.each(["claude_work", "opencode"])("uses the configured driver's text model for %s", (id) => {
+    const configured = ProviderInstanceId.make(id);
     const providerInstances = {
-      [configured]: { driver: ProviderDriverKind.make("codex"), config: {} },
+      [configured]: { driver: ProviderDriverKind.make("claudeAgent"), config: {} },
     };
     const fallback = fallbackTextGenerationModelSelection(
       providerInstances,
       (instanceId) => instanceId === configured,
     );
-    expect(fallback?.instanceId).toBe(configured);
+    expect(fallback).toEqual({ instanceId: configured, model: "claude-haiku-5-5" });
   });
 });
 
@@ -976,29 +976,6 @@ describe("synchronized model preferences", () => {
         setProviderModelOrder: { provider, modelOrder: [] },
       }).providerModelPreferences?.[provider],
     ).toEqual({ hiddenModels: ["luna", "sol"], modelOrder: [] });
-    // A model hidden because the provider refused it keeps when; the same un-hide clears both.
-    const refused = applyServerSettingsPatch(web, {
-      setModelsHidden: [{ provider, model: "astra", hidden: true, refusedAt: 1_700 }],
-    });
-    expect(refused.providerModelPreferences?.[provider]).toEqual({
-      hiddenModels: ["luna", "sol", "astra"],
-      modelOrder: ["sol", "luna", "astra"],
-      refusedAt: { astra: 1_700 },
-    });
-    expect(
-      applyServerSettingsPatch(refused, {
-        setModelsHidden: [
-          { provider, model: "luna", hidden: false },
-          { provider, model: "astra", hidden: true, refusedAt: 1_800 },
-          { provider, model: "sol", hidden: true, refusedAt: 1_800 },
-        ],
-      }).providerModelPreferences?.[provider]?.refusedAt,
-    ).toEqual({ astra: 1_700 });
-    expect(
-      applyServerSettingsPatch(refused, {
-        setModelsHidden: [{ provider, model: "astra", hidden: false }],
-      }).providerModelPreferences?.[provider],
-    ).toEqual({ hiddenModels: ["luna", "sol"], modelOrder: ["sol", "luna", "astra"] });
   });
 
   it("migrates saved lists independently without claiming empty legacy lists", () => {

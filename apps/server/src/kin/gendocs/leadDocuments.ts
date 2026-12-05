@@ -7,15 +7,15 @@ import {
   KinTrimmedText,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
-import * as Clock from "effect/Clock";
+import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import { turnChat } from "../lead/Audience.ts";
 import { isOrgPaused } from "../lead/orgState.ts";
 import { toolAdmitted } from "../lead/SharedTools.ts";
 import { shown } from "../work/leadDocs.ts";
-import { askOwner } from "../work/leadMoney.ts";
+import { proposeMoney } from "../work/leadMoney.ts";
+import { KIN_OWN_REFUSAL, refuseKinOwn } from "../people/KinAccess.ts";
 import { notRegisteredFact, readProfile, recordingCurrency } from "../work/companyProfile.ts";
 import { KinRecords } from "../work/KinRecords.ts";
 import { isMoney, parseFields } from "../work/lists.ts";
@@ -25,23 +25,18 @@ import { regionOf } from "../work/region.ts";
 import { isInvoiceDraft, listDef, stateLabel } from "../work/registers.ts";
 import { admitted, askedBy, type Lead, leadTool, sourceOf, writerFor } from "../work/leadWork.ts";
 import { issueEntry } from "./amounts.ts";
-import { canonical, makeDocument, remakeForEntry, type Requester } from "./make.ts";
+import { entryInputs } from "./entryInputs.ts";
+import { givenForKey, makeDocument, remakeForEntry, type Requester } from "./make.ts";
 import * as Numbers from "./numbering.ts";
-import { invoiceFromQuote, quotedInputs } from "./quotes.ts";
-import {
-  attachReceiptCard,
-  cardLines,
-  proposalOutcome,
-  proposeReceipt,
-  type ReceiptRequest,
-  snapshotOf,
-} from "./receiptProposals.ts";
-import { createsMoney, makeReceipt } from "./receipts.ts";
+import { invoiceFromQuote } from "./quotes.ts";
+import { proposalOutcome, type ReceiptRequest } from "./receiptProposals.ts";
+import { againstRefusal, createsMoney, makeReceipt } from "./receipts.ts";
 import { defaultRecipes } from "./recipeDefaults.ts";
 import { recipeLabelled, undoRecipe as undoLabelled } from "./recipeLabels.ts";
 import { REFERENCE_CAPS } from "./references.ts";
 import { KinWorkspace } from "./workspace.ts";
 import { TurnEvent } from "../lead/eventIds.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 
 /**
  * `kin_recipes`, `kin_issue`, `kin_recipe_undo`, `kin_receipt`, and `kin_document`: a recipe's
@@ -57,28 +52,25 @@ export const DocumentInput = Schema.Struct({
     description: "The recipe to run, from kin_recipes; with writeRecipe, the recipe to write.",
   }),
   entry: Schema.optional(KinRecordKey).annotate({
-    description:
-      "The entry it is for, such as INV-12, when the recipe reads one or the file is about one.",
+    description: "The entry it is for, such as INV-12.",
   }),
   from: Schema.optional(KinRecordKey).annotate({
     description:
-      "A quote, such as QT-3, to invoice: with the invoice recipe and no entry, Kin makes a draft invoice for the same client or bill-to name with exactly the quote's lines, then its document. Give no lines or billing details beside it.",
+      "A quote (QT-3) to invoice, with the invoice recipe and no entry: a draft invoice with exactly its lines. Give no lines or billing details beside it.",
   }),
   doc: Schema.optional(KinRecordKey).annotate({
     description:
-      "A doc, such as D-4, to make a PDF of with the report recipe: Kin lays out its own text, so never copy it into inputs.",
+      "A doc (D-4) to make a PDF of with the report recipe; never copy its text into inputs.",
   }),
   inputs: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)).annotate({
-    description:
-      "Only the recipe's inputs that come from you, by name, as the owner said them. Kin reads every stored figure and works out every sum itself.",
+    description: "Only the recipe's inputs that come from you, by name, as the owner said them.",
   }),
   file: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(4096))).annotate({
     description:
-      "Without a recipe: the full path of a file you made with your own tools (PDF, PNG, JPEG, WebP, SVG, CSV, XLSX, DOCX, PPTX, Markdown, text or JSON), to file as it is.",
+      "Without a recipe: the full path of a file you made (PDF, PNG, JPEG, WebP, SVG, CSV, XLSX, DOCX, PPTX, Markdown, text or JSON).",
   }),
   writeRecipe: Schema.optional(Schema.Boolean).annotate({
-    description:
-      "Write a new recipe, or change the one named in recipe: the first call gives you a folder to edit, the next keeps it once its sample renders.",
+    description: "Write a new recipe, or change the one named in recipe.",
   }),
   references: Schema.optional(
     Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(128))).check(
@@ -86,7 +78,7 @@ export const DocumentInput = Schema.Struct({
     ),
   ).annotate({
     description:
-      "With the first writeRecipe call: files the owner sent in this chat that show the look to copy (each the file's name as its message shows it, with or without its extension), such as an invoice in the company's existing format (PDF, PNG, JPEG, WebP or SVG). Their data never goes in the recipe.",
+      "With the first writeRecipe call: names of files the owner sent here whose look to copy (PDF, PNG, JPEG, WebP or SVG); never their data.",
   }),
   sourceEventId: TurnEvent,
 });
@@ -180,7 +172,7 @@ const AgentInputRow = RecipeInputRow.mapFields(({ from: _from, ...fields }) => f
 export const RecipesInput = Schema.Struct({
   recipe: Schema.optional(recipeName).annotate({
     description:
-      "One recipe to read in full: adds the inputs Kin reads itself (from is where), the fields Kin computes and its output files.",
+      "One recipe to read in full: adds the inputs Avalon Flow reads itself (from is where), the fields it computes and its output files.",
   }),
 });
 export const RecipesResult = Schema.Struct({
@@ -292,10 +284,7 @@ export const stillAdmitted = (lead: Lead, tool: string, args: unknown) =>
 export const make = leadTool("KinDocuments.make", (lead, input: DocumentInput) =>
   Effect.gen(function* () {
     yield* admitted(lead, "kin_document", input);
-    if (yield* isOrgPaused(lead.orgId))
-      return yield* denied(
-        "Kin is paused by the owner, so nothing new is made until they resume it.",
-      );
+    if (yield* isOrgPaused(lead.orgId)) return yield* denied(REFUSAL_WORDS.paused);
     const requester = yield* requesterOf(lead, input.sourceEventId);
     const quoted = input.from === undefined ? undefined : yield* fromQuote(lead, input, requester);
     const entry = quoted?.entry ?? input.entry;
@@ -308,7 +297,7 @@ export const make = leadTool("KinDocuments.make", (lead, input: DocumentInput) =
       doc: input.doc,
       title: input.title,
       requester,
-      jobKey: `agent:${lead.wakeupId}:${input.sourceEventId}:${input.recipe}:${entry ?? ""}:${input.title}:${canonical(given)}${input.doc === undefined ? "" : `:${input.doc}`}`,
+      jobKey: `agent:${lead.wakeupId}:${input.sourceEventId}:${input.recipe}:${entry ?? ""}:${input.title}:${stableStringify(givenForKey(given, input.doc))}${input.doc === undefined ? "" : `:${input.doc}`}`,
       admit: stillAdmitted(lead, "kin_document", input),
     });
     for (const written of made.written) yield* shown(lead, written, true);
@@ -352,7 +341,7 @@ const fromQuote = Effect.fn("KinDocuments.fromQuote")(function* (
       "A quote is invoiced with the invoices list's recipe, such as invoice. Nothing was made.",
     );
   const own = new Set(recipe.inputs.filter((one) => one.from === "agent").map((one) => one.name));
-  const quoted = yield* quotedInputs(lead.orgId, input.from!);
+  const quoted = yield* entryInputs(lead.orgId, input.from!);
   const copied = Object.fromEntries(Object.entries(quoted).filter(([name]) => own.has(name)));
   const overriding = Object.keys(input.inputs ?? {}).filter(
     (name) => Object.hasOwn(copied, name) || QUOTED.has(name),
@@ -510,15 +499,13 @@ export const undoRecipe = leadTool(
 
 export const ReceiptInput = Schema.Struct({
   proposal: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(40))).annotate({
-    description:
-      "A receipt proposal this tool returned in an earlier turn: returns the receipt the owner's Confirm on its card made, with its PDF.",
+    description: "A proposal this tool returned earlier: returns the receipt its Confirm made.",
   }),
   payment: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(120))).annotate({
-    description:
-      "The paymentId of a payment recorded on an invoice (payment_record returns it; record_get lists them).",
+    description: "The paymentId of a payment recorded on an invoice, as record_get lists them.",
   }),
   entry: Schema.optional(KinRecordKey).annotate({
-    description: "A receipt entry already made, such as an advance, to number and make again.",
+    description: "A receipt entry already made, such as an advance.",
   }),
   advance: Schema.optional(
     Schema.Struct({
@@ -531,8 +518,7 @@ export const ReceiptInput = Schema.Struct({
       "Money received before any invoice: the client's key, the amount as the owner said it, and the day.",
   }),
   against: Schema.optional(KinRecordKey).annotate({
-    description:
-      "An invoice to set an advance against: Kin records it as a payment on that invoice, once.",
+    description: "An invoice to set the advance against, once.",
   }),
   towards: Schema.optional(KinTrimmedText.check(Schema.isMaxLength(300))),
   mode: Schema.optional(KinTrimmedText.check(Schema.isMaxLength(40))),
@@ -559,14 +545,16 @@ const ReceiptProposed = Schema.Struct({
 });
 export const ReceiptResult = Schema.Union([ReceiptMade, ReceiptProposed]);
 
+export const RECEIPT_PROPOSED_NEXT =
+  "Nothing is recorded or numbered yet. Avalon Flow showed the owner this money on a card; ask in one short line to check it and tap Confirm. Their tap records it and makes its receipt; in a later turn, call kin_receipt with this proposal to read what was made.";
+const RECEIPT_NO_CARD_NEXT =
+  "Nothing was recorded. Avalon Flow couldn't show the owner a card to confirm this money, so ask them to record it themselves in Money.";
+
 /** `kin_receipt`: a numbered receipt and its PDF, shown as a card; asking again returns it. */
 export const receipt = leadTool("KinDocuments.receipt", (lead, input: typeof ReceiptInput.Type) =>
   Effect.gen(function* () {
     yield* admitted(lead, "kin_receipt", input);
-    if (yield* isOrgPaused(lead.orgId))
-      return yield* denied(
-        "Kin is paused by the owner, so nothing new is made until they resume it.",
-      );
+    if (yield* isOrgPaused(lead.orgId)) return yield* denied(REFUSAL_WORDS.paused);
     const requester = yield* requesterOf(lead, input.sourceEventId);
     let request: ReceiptRequest;
     if (input.proposal !== undefined)
@@ -603,48 +591,43 @@ export const receipt = leadTool("KinDocuments.receipt", (lead, input: typeof Rec
         ...(input.mode === undefined ? {} : { mode: input.mode }),
         ...(input.reference === undefined ? {} : { reference: input.reference }),
       };
+      const target =
+        request.against === undefined
+          ? undefined
+          : yield* (yield* KinRecords).get(lead.orgId, request.against);
+      const unpayable =
+        target === undefined ? undefined : yield* againstRefusal(lead.orgId, target);
+      if (unpayable !== undefined) return yield* unpayable;
       // Money received no live payment holds yet is the owner's to confirm, never the agent's.
       if (yield* createsMoney(lead.orgId, request)) {
-        const chat = yield* turnChat(lead);
-        if (chat === undefined) return yield* denied("This turn has no chat to ask the owner in.");
-        const snapshot = yield* snapshotOf(lead.orgId, request);
-        const proposal = yield* proposeReceipt({
-          orgId: lead.orgId,
-          agentId: lead.agentId,
-          wakeupId: lead.wakeupId,
-          chatId: chat.chatId,
-          request,
-          snapshot,
-          now: yield* Clock.currentTimeMillis,
-        });
-        const shown = cardLines(snapshot, request);
-        const card = yield* askOwner(
+        // Refused now as the tap would refuse it: an entry with no amount or day to record.
+        const entry =
+          request.key === undefined
+            ? undefined
+            : yield* (yield* KinRecords).get(lead.orgId, request.key);
+        if (
+          entry !== undefined &&
+          (entry.amountMinor === null ||
+            entry.amountMinor <= 0 ||
+            entry.currency === null ||
+            entry.dateAt === null)
+        )
+          return yield* invalid(
+            `${entry.key} has no amount or day received, so it can't be recorded as money received. Set both, then ask again. Nothing was numbered.`,
+          );
+        // Setting an advance against an invoice was refused in a turn no person started; still is.
+        if (request.key !== undefined && request.against !== undefined)
+          yield* refuseKinOwn(lead.orgId, requester.writer, KIN_OWN_REFUSAL.payment);
+        const asked = yield* proposeMoney(
           lead,
-          {
-            chatId: chat.chatId,
-            clientMessageId: `kin-receipt:${proposal}`,
-            question: "Record this money as received and make its receipt?",
-            detail: shown.join("\n"),
-            yes: "Confirm",
-            no: "Cancel",
-          },
-          (widgetId) => attachReceiptCard({ orgId: lead.orgId, proposalId: proposal, widgetId }),
-        ).pipe(
-          Effect.catchTags({
-            KinChatError: (error) =>
-              Effect.logWarning("Kin couldn't show a receipt card", { reason: error.reason }).pipe(
-                Effect.as(undefined),
-              ),
-          }),
+          request,
+          "Record this money as received and make its receipt?",
         );
         return {
           status: "proposed" as const,
-          proposal,
-          shown,
-          next:
-            card === undefined
-              ? "Nothing was recorded. Kin couldn't show the owner a card to confirm this money, so ask them to record it themselves in Money."
-              : "Nothing is recorded or numbered yet. Kin showed the owner this money on a card; ask in one short line to check it and tap Confirm. Their tap records it and makes its receipt; in a later turn, call kin_receipt with this proposal to read what was made.",
+          proposal: asked.proposal,
+          shown: asked.shown,
+          next: asked.card === undefined ? RECEIPT_NO_CARD_NEXT : RECEIPT_PROPOSED_NEXT,
           sensitive: true as const,
         };
       }
@@ -666,6 +649,7 @@ export const receipt = leadTool("KinDocuments.receipt", (lead, input: typeof Rec
             },
       against: request.against,
       extras: { towards: request.towards, mode: request.mode, reference: request.reference },
+      receiptOnly: true,
       admit: stillAdmitted(lead, "kin_receipt", input),
     });
     for (const written of made.made?.written ?? []) yield* shown(lead, written, true);

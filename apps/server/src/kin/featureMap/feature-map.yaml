@@ -12,7 +12,7 @@
 #   `?history` open as sheets), `sheet:` or `dialog:` <title>, or inline `menu:`, `card:`,
 #   `section:`, `button:` <label>, which add no depth.
 # phone steps: `tab:<dock tab>` or a first screen, then KIN_SCREENS names, plus the same inline steps.
-#   Settings paths start at `SettingsKin`: the owner's dock is five tabs, and Settings is the gear
+#   Settings paths start at `SettingsKin`: the owner's dock is up to five tabs, and Settings is the gear
 #   on Chats, so it starts its own paths as a tab does (dock tab → list → record → sheet).
 # roles: owner, co_owner, lead (a member who leads a project), member; each `both`, `web`,
 #   `phone` or `none`. A role's reach follows what the host allows, not only what the client shows.
@@ -29,16 +29,39 @@ features:
       - packages/client-runtime/src/kin/kinChatListRows.test.ts
       - apps/server/src/kin/chat/KinChatService.test.ts
 
+  - id: chat-desktop-notifications
+    name: Desktop notices for messages and cards while Avalon Flow is not in front
+    tab: chats
+    web: [home]
+    roles: { owner: web, co_owner: web, lead: web, member: web }
+    note: Electron only. The page follows kin.push.desktopNotices on the current host; a plain browser keeps its own alerts.
+    proof:
+      - packages/client-runtime/src/kin/kinMessageAlerts.test.ts
+      - apps/server/src/kin/push/KinPushSender.test.ts
+      - apps/desktop/src/kin/kinDesktopLink.test.ts
+
   - id: chat-agent
     name: Talk to an agent
     tab: chats
     web: [home, chat]
     phone: [tab:chats, KinChat]
     roles: { owner: both, co_owner: both, lead: both, member: both }
-    tools: [kin_chat_post, kin_chat_read, kin_react]
+    tools: [kin_chat_post, kin_chat_read, kin_react, kin_send, kin_skip]
     proof:
       - apps/server/src/kin/chat/KinChatService.test.ts
       - apps/server/src/kin/lead/ChatWake.test.ts
+      - apps/server/src/kin/reply/KinReplyBridge.test.ts
+
+  - id: money-in-check
+    name: Ask Finance whether incoming money matches the bank
+    tab: chats
+    web: [home, chat, card:Money in against the bank]
+    phone: [tab:chats, KinChat, card:Money in against the bank]
+    roles: { owner: both, co_owner: both, lead: none, member: none }
+    tools: [money_in_check]
+    note: Uses stored bank evidence, says what it covers, and changes no money.
+    proof:
+      - apps/server/src/kin/work/statements/moneyInCheck.test.ts
 
   - id: chat-kept-true
     name: An agent takes back or puts right its plain message nobody has read yet; the owner side can show what it said, the last version only
@@ -61,6 +84,21 @@ features:
       - apps/server/src/kin/chat/KinChatService.test.ts
       - .agents/skills/verify-kin/scripts/member-attaches-file.sh
 
+  - id: chat-waiting
+    name: Set a message to go after the agent's reply; it stays on this device until then
+    tab: chats
+    web: [home, chat, button:Choose when to send, menu:Send after the reply]
+    phone: [tab:chats, KinChat, menu:Send after the reply]
+    roles: { owner: both, co_owner: both, lead: both, member: both }
+    note: >-
+      Direct chats with an agent, while it works. The host never sees a waiting message until it
+      goes as an ordinary message; the pill on the phone and the rows above the composer on the
+      computer list them with Send now, Edit and Remove. They keep waiting when the person leaves
+      the chat, and its Chats list row says how many wait or are held.
+    proof:
+      - packages/client-runtime/src/kin/kinWaiting.test.ts
+      - packages/client-runtime/src/kin/kinWaitingStore.test.ts
+
   - id: chat-web
     name: An agent searches the web and reads public pages
     tab: chats
@@ -69,7 +107,7 @@ features:
     roles: { owner: both, co_owner: both, lead: both, member: both }
     note: >-
       In a teammate's own chat too: the provider's own web search where it runs at the model's
-      vendor (Claude), and Kin's page reader, which reads only public https addresses. Either
+      vendor (Claude), and Avalon Flow's page reader, which reads only public https addresses. Either
       marks the turn as having read outside text.
     tools: [web_page]
     proof:
@@ -127,11 +165,15 @@ features:
     name: Long replies as pages, briefs, and names that open what they name
     tab: chats
     web: [chat, section:Needs you]
-    phone: [tab:chats, KinChat, section:Needs you]
+    phone: [tab:chats, KinChat, menu:Message actions]
     roles: { owner: both, co_owner: both, lead: both, member: both }
+    note: >-
+      Web draws buttons under a reply for what it names; on the phone they are the reply's
+      long-press menu, and its names stay links in the text.
     proof:
       - apps/server/src/kin/chat/messageLinks.test.ts
       - packages/client-runtime/src/kin/kinMessagePage.test.ts
+      - packages/client-runtime/src/kin/kinChatFeed.test.ts
 
   - id: waiting-on-you
     name: Waiting on you
@@ -153,15 +195,16 @@ features:
     web: [home, section:Waiting on you, chat, card:Choice]
     phone: [tab:chats, KinWaiting, card:Choice]
     roles: { owner: both, co_owner: both, lead: both, member: both }
-    tools: [kin_ask, kin_ask_close, kin_ask_person]
+    tools: [kin_ask]
+    rpcs: [kin.asks.get]
     note: >-
       Stored only for a direct chat with one person. A repeat (same intent about a shared record)
-      is refused; at its day Kin takes the default once, or raises a question with no safe default
+      is refused; at its day Avalon Flow takes the default once, or raises a question with no safe default
       once on the next working morning. Text questions close on the person's next message. Only the
       asker records an answer in words, in a turn woken by the person's message in that chat; its
       note's Undo reopens the question. kin_ask_person puts a card with no default in someone
       else's chat with the agent, saying who asks; their answer comes back to the asking chat as
-      Kin's line and one turn there, and at its day the asker is told once that it is still open.
+      Avalon Flow's line and one turn there, and at its day the asker is told once that it is still open.
     proof:
       - apps/server/src/kin/questions/openQuestions.test.ts
       - apps/server/src/kin/questions/rules.test.ts
@@ -222,9 +265,18 @@ features:
     phone: [tab:chats, KinChat]
     roles: { owner: both, co_owner: both, lead: both, member: both }
     note: >-
-      Through the agent, which reads repos, PRs and runs with gh and posts as Kin's GitHub App
+      Through the agent, which reads repos, PRs and runs with gh and posts as Avalon Flow's GitHub App
       where it is installed, else as the owner's login (Settings, Connections).
-    tools: [kin_github_review, kin_github_review_ask, kin_github_link, kin_github_watch]
+    tools:
+      [
+        kin_github_comment,
+        kin_github_review,
+        kin_github_diff,
+        kin_github_read,
+        kin_github_review_ask,
+        kin_github_link,
+        kin_github_watch,
+      ]
     proof:
       - apps/server/src/kin/github/GitHubWatch.test.ts
       - apps/server/src/kin/github/reviewAsk.test.ts
@@ -247,29 +299,6 @@ features:
       - .agents/skills/verify-kin/scripts/teammate-reminder.sh
       - apps/server/src/kin/triggers/KinTriggerScheduler.test.ts
       - apps/server/src/kin/contract/scheduledTask.kin-contract.test.ts
-
-  - id: approvals
-    name: Approve what an agent wants to do
-    tab: chats
-    web: [home, section:Waiting on you, chat, card:Approval]
-    phone: [tab:chats, KinWaiting, card:Approval]
-    roles: { owner: both, co_owner: both, lead: none, member: none }
-    note: >-
-      Waiting on you lists each approval on both; the phone shows the card right there, the web
-      opens the chat it is in.
-    proof:
-      - apps/server/src/kin/approvals/PendingActions.test.ts
-      - apps/server/src/kin/approvals/ActionExecutor.test.ts
-      - apps/server/src/kin/chat/approvalCards.test.ts
-      - packages/client-runtime/src/kin/kinInboxModel.test.ts
-
-  - id: approval-phones
-    name: The phones that approve with Face ID
-    tab: settings
-    web: [settings, section:Approvals]
-    phone: [SettingsKin, KinThisPhone, KinApprovals]
-    roles: { owner: both, co_owner: both, lead: none, member: none }
-    proof: [packages/client-runtime/src/kin/kinApprovalPresentation.test.ts]
 
   - id: send-mail
     name: Send or reply to mail, confirmed on a card
@@ -307,7 +336,7 @@ features:
     web: [chat, card:Social pack]
     phone: [tab:chats, KinChat, card:Social pack]
     roles: { owner: both, co_owner: both, lead: none, member: none }
-    note: For what Kin can't post itself, connected or not.
+    note: For what Avalon Flow can't post itself, connected or not.
     tools: [social_pack]
     proof:
       - apps/server/src/kin/social/Social.test.ts
@@ -330,8 +359,8 @@ features:
     web: [chat, card:Bills added]
     phone: [tab:chats, KinChat, card:Bills added]
     roles: { owner: both, co_owner: both, lead: none, member: none }
-    tools: [bills_add, bill_read]
-    note: The batch's card counts while Kin reads, says when the reader's daily limit pauses it, and its Review opens the batch's list.
+    tools: [bills_add, bill_read, bill_cut, bills_list, bill_set, bill_recut]
+    note: The batch's card says what was read, the totals by category in each currency and the bills that need the person by name; Keep all keeps exactly the clean set it shows, and its Review opens the batch's list. It says when the reader's daily limit pauses reading. A photo or page holding several bills is cut into pieces, and each piece is read as its own bill.
     proof:
       - apps/server/src/kin/work/bills.test.ts
       - packages/client-runtime/src/kin/kinBills.test.ts
@@ -404,6 +433,7 @@ features:
 
   - id: agent-create
     name: Create or edit an agent
+    synonyms: [Add an agent, Add a Dispatch agent]
     tab: chats
     web: [home, menu:New, dialog:New agent]
     phone: [SettingsKin, KinAgents, KinLeadForm]
@@ -415,7 +445,7 @@ features:
       - .agents/skills/verify-kin/scripts/checkin-new-agent.sh
 
   - id: memory
-    name: What Kin remembers
+    name: What Avalon Flow remembers
     tab: chats
     web: [settings, section:Memory]
     phone: [tab:chats, KinMemory]
@@ -427,6 +457,26 @@ features:
     proof:
       - apps/server/src/kin/memory/Memory.test.ts
       - apps/server/src/kin/memory/MemoryWriter.test.ts
+      - apps/server/src/kin/memory/MemoryChanges.test.ts
+
+  - id: standing-rules
+    name: Standing rules, the text every agent follows
+    synonyms: [Standing rules]
+    tab: settings
+    web: [settings, section:Standing rules]
+    phone: [SettingsKin, KinRules]
+    roles: { owner: both, co_owner: both, lead: none, member: none }
+    note: >-
+      The owner and co-owners can open Standing rules from their own paired device. Co-owners with
+      an older link need to link their device again. Also in the web command palette. The rules
+      show one per row: a pencil writes one in place, Add rule adds one, and a company with none
+      sees examples to add from. Past twenty rules the list has a search. A save checks the
+      revision opened: if the rules changed, the draft stays and the current rules show above it
+      until the next Save. Emptying them asks first. Agents use saved rules from their next reply.
+    proof:
+      - packages/client-runtime/src/kin/kinRules.test.ts
+      - apps/web/src/kin/settings/KinRulesPage.browser.test.tsx
+      - apps/server/src/kin/memory/MemoryWriter.test.ts
 
   # ── Tasks ──────────────────────────────────────────────────────────────────────────────────
   - id: tasks
@@ -437,9 +487,14 @@ features:
     roles: { owner: both, co_owner: both, lead: both, member: both }
     note: >-
       A member sees what they hold, made, gave or kept to themselves, their projects' tasks and
-      what is shared with the whole team. Every role reads the same groups: Needs you (due within
-      the week, late, or asking them), No date, Waiting on others, Coming up, then the rest; a row
-      leads with who has it, agents by name, except on the reader's own Tasks for their own.
+      what is shared with the whole team. Mine | Team sits at the top: Mine reads Waiting on you
+      (due within the week, late, or asking them), No date, Waiting on others and Coming up; Team
+      is everyone's they see, by person or another grouping. One Filter holds Open or Done, Only
+      show, whose tasks, client and project, with "Showing N of M" and Reset, and the applied
+      filter reads as one chip such as "Late · 3 of 12";
+      a row leads with who has it, agents by name, except on the reader's own Tasks for their own,
+      and leaves out what its heading or every row already says. On the web the open task's row
+      leaves its question to the task beside it.
     tools: [records_query, record_get]
     proof:
       - packages/client-runtime/src/kin/kinWorkList.test.ts
@@ -469,6 +524,10 @@ features:
     phone: [tab:tasks, KinWorkNew]
     form: true
     roles: { owner: both, co_owner: both, lead: both, member: both }
+    note: >-
+      It asks what, who and when; repeats, with, client, project and notes wait under More. Give it
+      to is the people picker on the web, and five likely people plus Someone else… on the phone.
+      The web Due is a date button with a calendar.
     tools: [record_create]
     proof:
       - packages/client-runtime/src/kin/kinWorkForms.test.ts
@@ -486,10 +545,12 @@ features:
       The owner chose a full page for the task record (K125) so the next step, details, brief and
       activity all fit; its controls are menus and an inline edit on that page, not a form page.
     note: >-
-      Status and Edit title and brief sit on the page itself; give, hand back, take back and drop
-      are in More (web) and ••• (phone). Each shows only where the host takes it from that person.
-      Its Steps (checklist lines, never tasks) and the Urgent switch are on the page too, for
-      whoever may change the task; all steps ticked leaves it open.
+      It opens short: who has it and the due date sit on the card, one tap each, and the status
+      chip at the top is the one status control. Urgent, repeats, who can see it, who asked and the
+      rest wait behind one More row. Give, hand back, take back and drop are in the page's menu
+      (web) and ••• (phone). Each shows only where the host takes it from that person. Steps
+      (checklist lines, never tasks) show open ones first, then Show N more and one "N done" row
+      that opens in place; all steps ticked leaves it open. There are no task codes.
     proof:
       - apps/server/src/kin/work/KinRecords.test.ts
       - packages/client-runtime/src/kin/kinWork.test.ts
@@ -531,14 +592,17 @@ features:
     phone: [tab:tasks, KinWorkItem, section:Activity]
     roles: { owner: both, co_owner: both, lead: both, member: both }
     tools: [record_comment]
-    note: Anyone who sees the task adds a note, and whoever holds it is told.
+    note: >-
+      Anyone who sees the task adds a note, and whoever holds it is told. The newest three show;
+      Earlier notes · N opens the rest in place, and the host counts older notes and changes so
+      nothing is cut silently.
     proof:
       - apps/server/src/kin/work/recordComments.test.ts
       - packages/client-runtime/src/kin/kinTaskRecord.test.ts
       - apps/web/src/kin/KinTaskRecord.browser.test.tsx
 
   - id: task-private
-    name: Only me, a private task
+    name: Private, a task kept to its people
     tab: tasks
     web: [tasks, "?task", menu:Who can see this]
     phone: [tab:tasks, KinWorkItem, menu:Who can see this]
@@ -548,8 +612,8 @@ features:
       The owner chose a full page for the task record (K125) so the next step, details, brief and
       activity all fit; its controls are menus and an inline edit on that page, not a form page.
     note: >-
-      A lead may mark a task private and undo their own mark; others who see it read whose it
-      is. Sharing with the team is owner-level.
+      A lead may mark a task Private and undo their own mark; one line under it says who still
+      sees it. Sharing with the team is owner-level.
     proof:
       - apps/server/src/kin/work/KinRecords.test.ts
       - .agents/skills/verify-kin/scripts/private-task-hidden.sh
@@ -581,6 +645,20 @@ features:
       - packages/client-runtime/src/kin/kinMoney.test.ts
       - .agents/skills/verify-kin/scripts/member-no-money.sh
 
+  - id: money-pages
+    name: Money's pages behind its home, the bank, this month, the outlook, set-up and a figure's entries
+    tab: money
+    web: [money, "?money"]
+    phone: [tab:money, KinMoneyPage]
+    roles: { owner: both, co_owner: both, lead: both, member: both }
+    note: >-
+      The phone and the web open each as its own page from a row on Money's home. Who sees which
+      figure follows Money: the entries behind the bank and partner figures reach the owner and a
+      co-owner only.
+    proof:
+      - packages/client-runtime/src/kin/kinMoneyHome.test.ts
+      - apps/server/src/kin/work/money.test.ts
+
   - id: list-entries
     name: A list's entries, invoices, expenses, quotes and custom lists
     tab: money
@@ -589,6 +667,7 @@ features:
     roles: { owner: both, co_owner: both, lead: both, member: none }
     proof:
       - packages/client-runtime/src/kin/kinLists.test.ts
+      - packages/client-runtime/src/kin/kinMoneyLists.test.ts
       - apps/server/src/kin/work/KinRecords.test.ts
 
   - id: entry-edit
@@ -607,8 +686,10 @@ features:
     phone: [tab:money, KinList, KinWorkItem, KinPayment]
     form: true
     roles: { owner: both, co_owner: both, lead: none, member: none }
-    note: A draft invoice takes no payment until it is issued, and says so.
-    tools: [payment_record]
+    note: >-
+      Record payment is an invoice's one main button and the only way to mark it paid; it starts at
+      what is still owed. A draft invoice takes no payment until it is issued, and says what Issue does.
+    tools: [payment_record, money_propose]
     proof:
       - apps/server/src/kin/work/money.test.ts
       - .agents/skills/verify-kin/scripts/quote-invoice-loop.sh
@@ -617,8 +698,8 @@ features:
     name: Make an invoice, quote or receipt PDF
     tab: money
     # A step of the entry's sheet: the sheet turns into the form, with Back to the entry.
-    web: [money, "?list", "?task", button:Make its PDF]
-    phone: [tab:money, KinList, KinWorkItem, button:Make its PDF]
+    web: [money, "?list", "?task", menu:More, button:Make its PDF]
+    phone: [tab:money, KinList, KinWorkItem, menu:More, button:Make its PDF]
     form: true
     roles: { owner: both, co_owner: both, lead: none, member: none }
     depth_reason: >-
@@ -668,33 +749,50 @@ features:
 
   - id: bills-add
     name: Add many bills at once, as photos or PDFs
+    synonyms: [Add bills, Scan bills]
     tab: money
-    web: [money, menu:Add, dialog:Add bills]
-    phone: [tab:money, menu:Add, KinBillsAdd]
-    form: true
+    web: [money, menu:Add, button:Scan bills]
+    phone: [tab:money, menu:Add, KinChat]
     roles: { owner: both, co_owner: both, lead: none, member: none }
-    note: On the phone from the photo library, Files or the camera. Each bill Kin reads becomes a suggested expense with its file. A file added before says so, with a link to its expense when that was dropped; a dismissed one is read again.
+    note: Add › Scan bills (and Scan bills on an empty Scanned bills page) opens the chat with the agent that reads bills (Finance, else the Chief of staff) with "Bills to add" in its box; the phone opens its photo picker, and the web says to attach the bills with the paperclip; nothing goes until the person sends it. A photo or PDF shared into Avalon Flow from another app lands in the same box. Photos that together pass a message's image cap are re-encoded before they upload. Each bill Avalon Flow reads becomes a suggested expense with its file, and the batch's card keeps every bill that read cleanly in one tap.
     proof:
       - packages/client-runtime/src/kin/kinBills.test.ts
-      - apps/web/src/kin/KinBills.browser.test.tsx
+      - packages/client-runtime/src/kin/kinPhotoFit.test.ts
+      - apps/web/src/kin/KinCards.browser.test.tsx
       - apps/server/src/kin/work/bills.test.ts
 
   - id: bills-review
     name: Review bills added at once, keeping each or every one read cleanly
+    synonyms: [See bills, Review bills, Scanned bills]
     tab: money
     web: [money, "?bills"]
     phone: [tab:money, KinList, KinBills]
     roles: { owner: both, co_owner: both, lead: none, member: none }
-    note: Reached from Expenses' Bills added, the batch's card in chat, and the add itself. Enter by hand opens New expense with the bill's file.
+    note: Reached from Expenses' Scanned bills row and the batch's card in chat. Enter by hand opens New expense with the bill's file and everything read. Read the unread again asks for every bill reading again can change. A bill that came by mail says from which address and the day it arrived.
     proof:
       - packages/client-runtime/src/kin/kinBills.test.ts
       - apps/web/src/kin/KinBills.browser.test.tsx
       - apps/mobile/src/features/chats/state/kinBillsPick.test.ts
 
+  - id: bills-fix
+    name: Fix and keep a bill Avalon Flow couldn't read cleanly
+    tab: money
+    web: [money, "?bills", dialog:Fix and keep]
+    phone: [tab:money, KinList, KinBills, KinBillFix]
+    form: true
+    roles: { owner: both, co_owner: both, lead: none, member: none }
+    note: Opens with every figure that was read, marks the missing ones as needed, and keeps the bill as an expense with the person's own figures. If the figures match an expense, the bill is shown as a duplicate instead. Add anyway remains a separate choice.
+    proof:
+      - packages/client-runtime/src/kin/kinBills.test.ts
+      - apps/web/src/kin/KinBills.browser.test.tsx
+      - apps/server/src/kin/work/bills.test.ts
+      - apps/mobile/src/features/chats/state/kinBillsPick.test.ts
+      - apps/server/src/kin/rpcAccess.test.ts
+
   - id: receipt-apply
     name: Set a receipt against an invoice
     tab: money
-    web: [money, section:Receipts, dialog:Set against]
+    web: [money, section:Receipts, dialog:Set against invoice]
     phone: [tab:money, section:Receipts, KinReceiptApply]
     form: true
     roles: { owner: both, co_owner: both, lead: none, member: none }
@@ -720,38 +818,6 @@ features:
     form: true
     roles: { owner: both, co_owner: both, lead: none, member: none }
     proof: [.agents/skills/verify-kin/scripts/owner-money-forms.sh]
-
-  - id: numbers
-    name: Numbers, each watched number's latest value with today's typed on its row
-    tab: chats
-    web: [numbers]
-    phone: [tab:chats, KinNumbers]
-    roles: { owner: both, co_owner: both, lead: both, member: both }
-    note: >-
-      A place of its own, off the phone dock: the sidebar after the work places, and a row on the
-      phone's Chats. Anyone below the owner level has it only while a number is shared with them
-      (Money on), and types only a typed number shared with them.
-    proof:
-      - packages/client-runtime/src/kin/kinNumbers.test.ts
-      - apps/web/src/kin/KinNumberTypeField.browser.test.tsx
-      - apps/server/src/kin/numbers/KinNumbers.test.ts
-
-  - id: number-page
-    name: A number's page, its line, limits and history, with Correct
-    tab: chats
-    web: [numbers, section:History]
-    phone: [tab:chats, KinNumbers, KinNumber]
-    roles: { owner: both, co_owner: both, lead: both, member: both }
-    proof: [packages/client-runtime/src/kin/kinNumbers.test.ts]
-
-  - id: number-watch
-    name: Watch a number, change, share, archive and restore it
-    tab: chats
-    web: [numbers, dialog:Watch a number]
-    phone: [tab:chats, KinNumbers, KinNumberForm]
-    form: true
-    roles: { owner: both, co_owner: both, lead: none, member: none }
-    proof: [apps/server/src/kin/numbers/KinNumbers.test.ts]
 
   - id: subscriptions
     name: Subscriptions
@@ -805,6 +871,8 @@ features:
     note: >-
       A member reaches Clients only with the Clients place on. On the phone a Mine / Everyone
       switch sits on the tab with each side's count, opening on Mine when it holds something.
+      Each row leads with one fact: overdue money in red, a month without contact in amber, a late
+      next step in red. The search box says how many clients it covers.
     tools: [client_read]
     proof:
       - apps/server/src/kin/work/crm.test.ts
@@ -817,11 +885,14 @@ features:
     phone: [tab:clients, KinClient]
     roles: { owner: both, co_owner: both, lead: both, member: both }
     note: >-
-      Amounts, contacts and history are owner-level. Someone who can't open it is told so. Its
-      Needs attention section, unfolded at the top, lists the client's late and due tasks.
+      Amounts, contacts and history are owner-level. Someone who can't open it is told so. It
+      opens short: who to call with Call and Email, what they owe to whoever sees Money, one Next
+      list of both sides (five, then All N open tasks), a few projects (five on the web, three on
+      the phone), then one counted row each for Contacts, Deals, Invoices and quotes, Docs and
+      Last contact. On the phone adding sits under the bar's Add and Edit under More.
     proof:
       - apps/server/src/kin/work/crm.test.ts
-      - packages/client-runtime/src/kin/kinAttention.test.ts
+      - packages/client-runtime/src/kin/kinWorkClients.test.ts
       - .agents/skills/verify-kin/scripts/member-no-money.sh
       - .agents/skills/verify-kin/scripts/member-refused-client.sh
 
@@ -832,13 +903,17 @@ features:
     phone: [tab:clients, KinClientForm]
     form: true
     roles: { owner: both, co_owner: both, lead: none, member: none }
+    note: >-
+      A new client asks for its name, type and main contact; came from, tags, terms, address, tax
+      and who sees it wait behind More details. Who sees it is the "Visible to the team" switch,
+      off for a private client.
     proof: [packages/client-runtime/src/kin/kinWorkClients.test.ts]
 
   - id: contact
     name: A client's contacts
     tab: clients
-    web: [clients, "?client", dialog:Add contact]
-    phone: [tab:clients, KinClient, KinContactForm]
+    web: [clients, "?client", sheet:Contacts, dialog:Add contact]
+    phone: [tab:clients, KinClient, menu:Add, KinContactForm]
     form: true
     roles: { owner: both, co_owner: both, lead: none, member: none }
     proof: [apps/server/src/kin/work/crm.test.ts]
@@ -847,7 +922,7 @@ features:
     name: Log a call or meeting with a client
     tab: clients
     web: [clients, "?client", dialog:Log contact]
-    phone: [tab:clients, KinClient, KinTouchForm]
+    phone: [tab:clients, KinClient, menu:Add, KinTouchForm]
     form: true
     roles: { owner: both, co_owner: both, lead: none, member: none }
     tools: [touch_log]
@@ -862,7 +937,7 @@ features:
     web: [clients, "?project"]
     phone: [tab:clients, KinProject]
     roles: { owner: both, co_owner: both, lead: both, member: both }
-    note: Its people list its tasks as they see them; a task marked "Only me" stays out.
+    note: Its people list its tasks as they see them; a task marked Private stays out.
     tools: [project_note]
     proof:
       - apps/server/src/kin/work/KinRecords.test.ts
@@ -906,7 +981,7 @@ features:
   - id: deal-concern-deals
     name: The deals a concern was raised on
     tab: clients
-    web: [clients, button:Deals, section:What we hear, dialog:Deals that raised it]
+    web: [clients, button:Deals, section:What we hear]
     phone: [tab:clients, button:Deals, KinDealsConcern]
     roles: { owner: both, co_owner: both, lead: both, member: both }
     note: >-
@@ -949,7 +1024,7 @@ features:
     phone: [tab:clients, button:Import a file, KinImport]
     roles: { owner: both, co_owner: both, lead: none, member: none }
     note: >-
-      A CSV from a spreadsheet or another CRM: Kin proposes where each column goes, matches clients
+      A CSV from a spreadsheet or another CRM: Avalon Flow proposes where each column goes, matches clients
       by contact email, web domain, then name, and asks about close names and unknown stages before
       anything is written. Earlier imports are listed with Undo. Also in the command palette, and
       on the host as `kin import`.
@@ -1007,16 +1082,24 @@ features:
       - apps/server/src/kin/shell/KinShell.test.ts
 
   - id: sections-settings
-    name: Settings › Sections, switching Clients, Deals, Money, and Invoices and quotes, and renaming Clients
+    name: Switch off or remove sections such as Clients, Deals, Money, and Invoices and quotes; rename Clients
+    synonyms:
+      - Remove a section
+      - Remove the Sales section
+      - Remove the Archive section
+      - Rename a section
+      - Turn off a section
+      - Turn off the Money section
     tab: settings
     web: [settings, section:Sections]
     phone: [SettingsKin, KinSections]
     roles: { owner: both, co_owner: both, lead: none, member: none }
     note: >-
       One row per section with its switch; a section another holds off says why and cannot be
-      switched there. Clients takes the company's own name and singular, and Use Kin's name puts it
+      switched there. Clients takes the company's own name and singular, and Use Avalon Flow's name puts it
       back. Every place, picker, fold, search box and palette row follows the same shell for
-      everyone; a record of an off section still opens, with one line.
+      everyone; a record of an off section still opens, with one line. Money, Clients and Docs each
+      have a phone-dock switch; a place out of the dock is a row on the phone's Chats.
     proof:
       - packages/client-runtime/src/kin/kinShell.test.ts
       - packages/client-runtime/src/kin/kinNavigation.test.ts
@@ -1031,6 +1114,8 @@ features:
     note: >-
       A campaign is a project. Its results, lists and exports hold only what the reader sees in
       Clients; without Clients there are no results or tag lists, and a project's lead exports names.
+      On the web the owner level exports the clients list from the bar's Add menu ("Export this
+      list", beside Import); a teammate keeps Export list under the list.
     proof:
       - apps/server/src/kin/work/crm.test.ts
       - packages/client-runtime/src/kin/kinMarketing.test.ts
@@ -1039,7 +1124,7 @@ features:
   - id: project-people
     name: Who is on a project
     tab: clients
-    web: [clients, "?project", "sheet:Who's on this project"]
+    web: [clients, "?project", "sheet:Add people"]
     phone: [tab:clients, KinProject, KinProjectPeople]
     form: true
     roles: { owner: both, co_owner: both, lead: both, member: none }
@@ -1065,8 +1150,8 @@ features:
   - id: milestone
     name: Add a milestone
     tab: clients
-    web: [clients, "?project", dialog:Add milestone]
-    phone: [tab:clients, KinProject, KinMilestoneForm]
+    web: [clients, "?project", section:More, dialog:Add milestone]
+    phone: [tab:clients, KinProject, section:More, KinMilestoneForm]
     form: true
     roles: { owner: both, co_owner: both, lead: both, member: none }
     note: Members see the milestones; only those who can add one are told to.
@@ -1096,6 +1181,17 @@ features:
       - apps/server/src/kin/work/docs.test.ts
       - packages/client-runtime/src/kin/kinDocs.test.ts
 
+  - id: docs-map
+    name: See what is being worked on as a map, grouped by project, and read a card in place
+    tab: docs
+    web: [docs, "?view"]
+    roles: { owner: web, co_owner: web, lead: web, member: web }
+    note: >-
+      Read only, from the viewer's own Work and Docs reads: tasks in progress (or all open) and
+      docs, up to 300 tasks and 400 docs, saying where it stops. Not on the phone, whose Docs is
+      the list.
+    proof: [packages/client-runtime/src/kin/kinCanvas.test.ts]
+
   - id: doc
     name: Read and write a doc
     tab: docs
@@ -1105,7 +1201,8 @@ features:
     note: >-
       The owner level, and a project's lead for that project's docs, change a section by hand
       (kin.docs.editSection); history keeps both versions. Anyone else's Suggest a change opens
-      their chat with the team agent, the doc attached.
+      their chat with the team agent, the doc attached. A teammate writing a doc chooses who reads
+      it (kin.docs.readers) and owners may widen it.
     tools: [doc_create, doc_read, doc_edit, doc_rewrite, doc_link]
     proof:
       - .agents/skills/verify-kin/scripts/member-suggests-playbook.sh
@@ -1173,21 +1270,22 @@ features:
       - packages/client-runtime/src/kin/kinDocs.test.ts
 
   - id: list-settings
-    name: Define or change a list
+    name: List settings, set who can see a list
+    synonyms: [Change who can see a list]
     tab: docs
-    web: [docs, "?list", dialog:Edit list]
+    web: [docs, "?list", dialog:List settings, button:The team works on this list]
     phone: [tab:docs, KinList, KinListSettings]
     form: true
     roles: { owner: both, co_owner: both, lead: none, member: none }
     note: >-
-      Kin's own money lists (invoices, expenses, receipts, quotes) are set up on the web only.
+      Avalon Flow's own money lists (invoices, expenses, receipts, quotes) are set up on the web only.
     proof:
       - packages/client-runtime/src/kin/kinLists.test.ts
       - packages/client-runtime/src/kin/kinMoney.test.ts
 
   # ── Settings (the gear at the bottom left on web, on Chats on the phone) ──────────────────
   - id: kin-settings
-    name: Kin settings
+    name: Avalon Flow settings
     tab: settings
     web: [settings]
     phone: [SettingsKin]
@@ -1195,14 +1293,15 @@ features:
     note: >-
       On web Settings is a modal over the open page (`?settings=<section>`), from the gear at the
       bottom left of the sidebar, or on Chats in a narrow window. Everyone has You; the owner
-      level adds Company; the owner on Kin's computer adds This computer. A section someone can't
+      level adds Company; the owner on Avalon Flow's computer adds This computer. A section someone can't
       open shows their profile. The phone keeps the day's rows (you, notifications, appearance,
       briefs, and for the owner level Team, Agents, Company details and Stop all agents) and one
       line naming what is set up on the computer.
     proof: [.agents/skills/verify-kin/scripts/checkin-new-agent.sh]
 
   - id: company
-    name: Company details, brand and templates
+    name: Company details, country, brand and templates
+    synonyms: [Set the country, Set the company country]
     tab: settings
     web: [settings, section:Company details]
     phone: [SettingsKin, KinCompany]
@@ -1221,10 +1320,70 @@ features:
       - packages/client-runtime/src/kin/kinBrand.test.ts
       - packages/client-runtime/src/kin/kinTemplates.test.ts
 
-  - id: kins-computer
-    name: Kin's computer, its space and backups, what stops agents now, and the fixes
+  - id: company-export
+    name: Download everything in the company's data
+    synonyms: [Export my data, Download everything, Back up our data, Download company data]
     tab: settings
-    web: [settings, section:Kin's computer]
+    web: [settings, section:Company details, button:Download everything]
+    roles: { owner: web, co_owner: web, lead: none, member: none }
+    proof: [apps/server/src/kin/work/exportBundle.test.ts]
+
+  - id: bank-alert-addresses
+    name: Bank alert addresses
+    tab: settings
+    web:
+      [
+        settings,
+        section:Connections,
+        section:What agents do with company mail,
+        dialog:Add bank alert address,
+      ]
+    phone: [SettingsKin, KinCompany, KinBankSenderAdd]
+    form: true
+    roles: { owner: both, co_owner: both, lead: none, member: none }
+    note: >-
+      Lists, with the count in the heading, every bank alert address Avalon Flow counts, is waiting on the owner for in chat, or declined,
+      with its bank, approved account endings, recorded and held counts, and who decided and when.
+      The owner or a co-owner can add an address by hand or remove a counted one; waiting rows are
+      answered only on the owner's card in chat. Teammates do not see the section.
+    proof:
+      - packages/client-runtime/src/kin/kinBankSenders.test.ts
+      - apps/server/src/kin/work/statements/bankSenders.test.ts
+      - apps/web/src/kin/KinSettingsMoved.browser.test.tsx
+
+  - id: billing-senders
+    name: Billing senders
+    tab: settings
+    web:
+      [
+        settings,
+        section:Connections,
+        section:What agents do with company mail,
+        dialog:Add a billing sender,
+      ]
+    phone: [SettingsKin, KinCompany, KinBillSenderAdd]
+    form: true
+    roles: { owner: both, co_owner: both, lead: none, member: none }
+    note: >-
+      Every address whose mailed bills Avalon Flow may read, its count in the heading, in three groups:
+      Waiting for you (Approve, Decline), Reading bills (Remove) and Not reading (Add back, folded
+      at the end), newest mail first, each with mails seen and who decided when. Past eight
+      senders on the web (five on the phone) the rest open in place behind "Show N more senders";
+      a search once the list is long, and how many there are at the end. Connections says how
+      many wait on its Billing senders row. Approve and Add ask first with what reading means; only an owner's or a
+      co-owner's tap changes the list, here or on the card "Read bills from {address}?" in chat.
+      An approved row's "Read this sender's bills since…" reads its past mail from a picked day
+      and shows the host's sentence under the row; pressing again continues. Teammates do not see
+      the section.
+    proof:
+      - packages/client-runtime/src/kin/kinBillSenders.test.ts
+      - apps/server/src/kin/connections/MailEndToEnd.test.ts
+      - apps/web/src/kin/settings/KinBillSendersSection.browser.test.tsx
+
+  - id: kins-computer
+    name: Avalon Flow's computer, its space and backups, what stops agents now, and the fixes
+    tab: settings
+    web: [settings, section:Avalon Flow's computer]
     phone: [SettingsKin, KinHost]
     roles: { owner: both, co_owner: both, lead: none, member: none }
     tools: [kin_computer]
@@ -1232,7 +1391,7 @@ features:
       Space with what uses it, the last good backup, turns running and what fails with its cause,
       the version and the last restart, with Free up space now, Back up now and Try again. The same
       taps sit on the one notice per cause in the owner's chat with Chief of staff, which closes
-      itself when the cause clears. A server that is not a Kin host hides Free up space now and
+      itself when the cause clears. A server that is not an Avalon Flow host hides Free up space now and
       Backups.
     proof:
       - packages/client-runtime/src/kin/kinHostCare.test.ts
@@ -1241,6 +1400,7 @@ features:
 
   - id: daily-limit
     name: Time zone and the daily spending limit
+    synonyms: [Set the daily limit]
     tab: settings
     web: [settings, section:Company details, section:Daily limit]
     roles: { owner: web, co_owner: web, lead: none, member: none }
@@ -1267,35 +1427,38 @@ features:
   - id: stop-switch
     name: Stop all agents, and resume them
     tab: settings
-    web: [settings, section:Company details, section:All agents]
+    web: [settings, section:Agents, section:All agents]
     phone: [SettingsKin, section:Stop all agents]
     roles: { owner: both, co_owner: both, lead: none, member: none }
     note: >-
       While agents are stopped, every chat with an agent says so above the box, for every member
       (a member cannot stop or resume them), and it follows the switch without a reload. On the
-      phone it is a Settings row, and still on Company details too.
+      web it is the first card on Agents. On the phone it is a Settings row, and still on Company
+      details too.
     proof:
       - packages/client-runtime/src/kin/kinStop.test.ts
       - apps/server/src/kin/lead/KinStop.test.ts
 
   - id: recommendations
-    name: Recommendations, a setting Kin suggests changing
+    name: Recommendations, a setting Avalon Flow suggests changing
     tab: settings
     web: [settings, section:Recommendations]
-    roles: { owner: web, co_owner: none, lead: none, member: none }
+    roles: { owner: web, co_owner: web, lead: none, member: none }
     note: >-
-      When the same hold-up keeps happening and a setting would end it, Kin puts one silent card in
+      When the same hold-up keeps happening and a setting would end it, Avalon Flow puts one silent card in
       the owner's chat with Chief of staff (so it waits in Needs you); Do it makes the same change
       the setting's own control makes: a teammate's access to an agent, the daily limit one step up,
-      or resuming a paused connection or agent. Settings lists each suggestion and what came of it;
-      a done one opens where that setting lives, and a put-off one can Ask again. The list is on
-      web only; on the phone the cards still come in Needs you.
+      resuming a paused connection or agent, or counting a bank alert address's mail. On web, the
+      owner and co-owners can see each suggestion and its outcome in Settings. A done one opens its
+      setting. A put-off one can be asked again, except a bank alert address, which must be added
+      again. The cards still come to the owner's Needs you on web and phone.
     proof:
       - apps/server/src/kin/recommend/KinRecommend.test.ts
       - apps/web/src/kin/KinRecommendations.browser.test.tsx
 
   - id: check-ins
-    name: Check-ins, an agent's regular round
+    name: Add, change or pause a check-in
+    synonyms: [Add a check-in, Pause a check-in, Pause the afternoon check-in, Change the check-in]
     tab: settings
     web: [settings, section:Check-ins, sheet:Add check-in]
     phone: [SettingsKin, section:Briefs, KinCheckInForm]
@@ -1303,9 +1466,11 @@ features:
     roles: { owner: both, co_owner: both, lead: none, member: none }
     note: >-
       Settings is a modal, so on web the form opens as a dialog over it; on the phone, a sheet.
-      On the phone the weekly brief sits in Briefs after the person's own briefs; its sheet is
-      time, days, on or off and Run now. Adding one, its words and Remove are on the computer.
-      A check-in tells only what the owner hasn't been told; on the weekly brief's day the morning
+      On the web a row's ⋯ menu (or a right-click) holds Run now, Edit… and Remove…, so Run now
+      always runs the saved check-in. On the phone the weekly brief sits in Briefs after the
+      person's own briefs; its sheet is time, days and on or off, and a long press on its row
+      offers Run now, Change time and Pause. Adding one, its words and Remove are on the computer.
+      This includes the afternoon check-in. A check-in tells only what the owner hasn't been told; on the weekly brief's day the morning
       check-in is the brief; one in quiet hours (22:00 to 07:00 unless set) waits for their end.
     proof:
       - apps/server/src/kin/pulse/checkIn.test.ts
@@ -1326,7 +1491,7 @@ features:
       and time, and the afternoon check-in's and evening summary's time and on or off. These are the
       seeded check-ins, the same rows the chat moves and web's Check-ins lists. The morning brief comes on a
       quiet day too, always as a page; the evening summary only on a day with something to sum up.
-      On Monday one page carries Kin's own figures, the first of the morning and weekly briefs.
+      On Monday one page carries Avalon Flow's own figures, the first of the morning and weekly briefs.
     proof:
       - apps/server/src/kin/triggers/scheduledTasks.test.ts
       - apps/server/src/kin/pulse/checkIn.test.ts
@@ -1334,15 +1499,18 @@ features:
       - packages/client-runtime/src/kin/kinCheckIns.test.ts
 
   - id: watches
-    name: Kin keeps watch, the line on a watched record and What Kin checked
+    name: Avalon Flow keeps watch, the line on a watched record and What Avalon Flow checked
     tab: settings
-    web: [settings, section:What Kin checked]
+    web: [settings, section:What Avalon Flow checked]
     phone: [SettingsKin, KinWatchLog]
     roles: { owner: both, co_owner: both, lead: both, member: both }
     note: >-
       The line sits under a watched record's header (invoices and other entries, tasks, clients,
       deals, docs) with Look now, Stop watching or Watch again, and opens the log too. A teammate
-      sees only watches on their own things, never money; their log says when there are none.
+      sees only watches on their own things, never money; their log says when there are none. The
+      log shows today in full; Earlier adds each day before as one counted row that opens in place.
+      When Avalon Flow's computer doesn't answer, the last list this device had stays, with when it is
+      from and Try again.
     proof:
       - apps/server/src/kin/watches/KinWatches.test.ts
       - packages/client-runtime/src/kin/kinWatches.test.ts
@@ -1356,15 +1524,38 @@ features:
     roles: { owner: web, co_owner: web, lead: none, member: none }
     note: >-
       Set up on the computer. The phone's Settings says so; its Connections screens open only
-      from an old link.
+      from an old link. Company mail shows eight mailboxes, any needing a sign-in first, then
+      "Show N more mailboxes" opens the rest in place.
     proof:
       - apps/server/src/kin/connections/ConnectionsService.test.ts
       - packages/client-runtime/src/kin/kinConnections.test.ts
 
-  - id: own-mailbox
-    name: Your mailbox, each person's own
+  - id: mail-rules
+    name: Mail rules, a lead acting when mail like this arrives in a company mailbox
     tab: settings
-    web: [settings, section:Connections, section:Your mailbox]
+    web:
+      [settings, section:Connections, section:What agents do with company mail, section:Mail rules]
+    phone: [SettingsKin, KinMailRules, KinMailRule]
+    roles: { owner: both, co_owner: both, lead: none, member: none }
+    tools: [mail_rule]
+    note: >-
+      A lead proposes a rule as a card in the asker's direct chat; only that person's Turn on makes
+      it. Its runs post in that chat. Connections' Mail rules row says how many wait and opens every
+      company mailbox's rules: waiting, turned on, and paused folded, searchable once long, with
+      Pause, Resume, Remove, Preview, Run now, Change limit and its last 30 days, and rules removed
+      in the last 30 days read-only. A mailbox's own page lists its rules too. A teammate sees
+      none of it.
+    proof:
+      - apps/server/src/kin/arrivals/KinMailRules.test.ts
+      - apps/server/src/kin/connections/MailEndToEnd.test.ts
+      - packages/client-runtime/src/kin/kinMailRules.test.ts
+      - apps/mobile/src/features/chats/connections/kinMailRuleText.test.ts
+
+  - id: own-mailbox
+    name: Connect your own mailbox
+    synonyms: [Connect a mailbox, Add a mailbox]
+    tab: settings
+    web: [settings, section:Connections, section:Your own mail]
     phone: [SettingsKin, KinMyMailbox]
     roles: { owner: both, co_owner: both, lead: both, member: both }
     note: >-
@@ -1380,7 +1571,7 @@ features:
     name: Social accounts, our own and each client's
     tab: settings
     web: [settings, section:Connections, section:Social accounts]
-    phone: [KinConnections]
+    phone: [KinConnections, KinConnectionService]
     roles: { owner: web, co_owner: web, lead: none, member: none }
     note: One key per group, limited to one profile at the service; a broken connection says why.
     proof:
@@ -1392,7 +1583,7 @@ features:
     name: A picture service and its monthly limit
     tab: settings
     web: [settings, section:Connections, section:Pictures]
-    phone: [SettingsKin, KinConnections]
+    phone: [SettingsKin, KinConnections, KinConnectionService]
     roles: { owner: both, co_owner: both, lead: none, member: none }
     note: One key, kept on the host and never shown again; the count is kept with No limit too.
     proof:
@@ -1404,7 +1595,7 @@ features:
     name: Connect social accounts with a profile key
     tab: settings
     web: [settings, section:Connections, section:Social accounts, dialog:Connect social accounts]
-    phone: [KinConnections, KinSocialConnect]
+    phone: [KinConnections, KinConnectionService, KinSocialConnect]
     form: true
     roles: { owner: web, co_owner: web, lead: none, member: none }
     proof:
@@ -1414,35 +1605,48 @@ features:
   - id: social-link
     name: Send a connect link for an account
     tab: settings
-    web: [settings, section:Connections, section:Social accounts, dialog:A connect link]
-    phone: [KinConnections, KinSocialLink]
-    form: true
+    web: [settings, section:Connections, section:Social accounts, button:Send a connect link]
+    phone: [KinConnections, KinConnectionService, KinSocialLink]
     roles: { owner: web, co_owner: web, lead: none, member: none }
     proof: [apps/server/src/kin/social/Social.test.ts]
 
   - id: connection-add
-    name: Add a connection
+    name: Connect a company mailbox
+    synonyms: [Connect a mailbox, Add a mailbox]
     tab: settings
-    web: [settings, section:Connections, dialog:Add connection]
+    web: [settings, section:Connections, section:Company mail, button:Add company mail]
     phone: [KinConnections, KinConnectionAdd]
-    form: true
     roles: { owner: web, co_owner: web, lead: none, member: none }
-    proof: [packages/client-runtime/src/kin/kinConnections.test.ts]
+    proof:
+      - apps/web/src/kin/KinConnections.browser.test.tsx
+      - packages/client-runtime/src/kin/kinConnections.test.ts
+
+  - id: connection-service-add
+    name: Connect an external service
+    synonyms: [Connect a service]
+    tab: settings
+    web: [settings, section:Connections, section:Other services, button:Add service]
+    roles: { owner: web, co_owner: web, lead: none, member: none }
+    note: Add a supported service or use a custom MCP endpoint.
+    proof: [apps/web/src/kin/KinConnections.browser.test.tsx]
 
   - id: connection-edit
     name: Rename a connection, change its key or note
     tab: settings
-    web: [settings, section:Connections, section:Connection, dialog:Rename]
+    web: [settings, section:Connections, dialog:Rename service]
     phone: [KinConnections, KinConnection, KinConnectionEdit]
     form: true
     roles: { owner: web, co_owner: web, lead: none, member: none }
+    note: >-
+      A mail account's dialog reads Name in Avalon Flow; its page says when its sign-in stopped, and Sign
+      in again asks first, naming what it keeps. Connections shows a stopped sign-in first.
     proof: [apps/server/src/kin/connections/ConnectionsService.test.ts]
 
   - id: github-login
     name: Connect GitHub as the owner, and see who agents work as
     tab: settings
     web: [settings, section:Connections, dialog:Connect GitHub]
-    phone: [KinConnections, KinGitHubConnect]
+    phone: [KinConnections, KinConnectionService, KinGitHubConnect]
     form: true
     roles: { owner: web, co_owner: web, lead: none, member: none }
     tools: [kin_connection_offer]
@@ -1453,8 +1657,17 @@ features:
       - apps/server/src/kin/github/KinGitHubApp.test.ts
       - apps/web/src/kin/KinGitHubConnect.browser.test.tsx
 
+  - id: github-review-settings
+    name: Turn on GitHub reviews for a repo
+    synonyms: [Turn on GitHub reviews, Enable GitHub reviews]
+    tab: settings
+    web: [settings, section:Connections, section:GitHub, section:Repos Avalon Flow watches]
+    roles: { owner: web, co_owner: web, lead: none, member: none }
+    note: Choose which connected repositories Avalon Flow watches for pull requests.
+    proof: [apps/web/src/kin/KinGitHubConnect.browser.test.tsx]
+
   - id: github-work
-    name: The agent works on GitHub as Kin's GitHub App, or as the owner, through delegated tasks
+    name: The agent works on GitHub as Avalon Flow's GitHub App, or as the owner, through delegated tasks
     tab: chats
     web: [chat]
     phone: [tab:chats, KinChat]
@@ -1527,27 +1740,37 @@ features:
       - .agents/skills/verify-kin/scripts/github-delegated-task.sh
 
   - id: team
-    name: The team
+    name: See the team and remove a teammate
+    synonyms: [Remove a teammate, Take someone off the team]
     tab: settings
     web: [settings, section:Team]
     phone: [SettingsKin, KinTeam]
     roles: { owner: both, co_owner: both, lead: none, member: none }
     tools: [people_read]
+    note: >-
+      Each row says who someone is one way ("Co-owner · Design"). People's heading carries the
+      count. Past twenty people a search filters the list already held (beside the heading on the
+      web, in the phone's bar), and the end says it is everyone. Invites nobody has opened fold
+      into "Invited, not joined yet" after the people, each opening its page with Make a new link
+      and Cancel invite. A new company's Team is one Add teammate button and two lines. On the
+      phone the bar's add-person button adds a teammate.
     proof:
       - apps/server/src/kin/people/KinPeople.test.ts
       - packages/client-runtime/src/kin/kinTeam.test.ts
 
   - id: invite
-    name: Add a teammate
+    name: Add or invite a teammate
+    synonyms: [Add a teammate, Invite a teammate]
     tab: settings
     web: [settings, section:Team, dialog:Add teammate]
     phone: [SettingsKin, KinTeam, KinInvite]
     form: true
     roles: { owner: both, co_owner: both, lead: none, member: none }
     note: >-
-      With the name, the owner or a co-owner chooses what the new person will see (Money, Clients,
-      Docs), kept with the invite and given when they join; a name that matches someone already on
-      the team or an open invite is a warning, never a block.
+      It asks the name; what the new person will see (Money, Clients, Docs) starts at the usual
+      and sits behind More, whose line says it. The owner or a co-owner can change it there; it is
+      kept with the invite and given when they join. A name that matches someone already on the
+      team or an open invite is a warning, never a block.
     proof:
       - apps/server/src/kin/people/http.test.ts
       - apps/server/src/kin/people/KinPeople.test.ts
@@ -1590,9 +1813,17 @@ features:
 
   - id: linked-devices
     name: Link and remove your own devices
+    synonyms:
+      - Pair my phone
+      - Link a device
+      - Add a device
+      - Remove a device
+      - Remove my phone
     tab: settings
-    web: [home, sheet:Profile, section:Your devices]
+    web: [settings, section:Profile, section:Your devices, dialog:Link a device]
     phone: [SettingsKin, KinThisPhone, KinDevices]
+    form: true
+    depth_reason: The phone shows the pairing link inside the Your devices page, not in a sheet.
     roles: { owner: none, co_owner: both, lead: both, member: both }
     note: >-
       The owner pairs devices through T3 Code's Sharing & access, so a link is a teammate's.
@@ -1602,6 +1833,15 @@ features:
       - apps/server/src/kin/people/KinPeople.test.ts
       - packages/client-runtime/src/kin/kinDevices.test.ts
 
+  - id: owner-linked-devices
+    name: Link and remove the owner's own devices
+    synonyms: [Pair my phone, Link a device, Add a device, Remove a device, Remove my phone]
+    tab: settings
+    web: [settings, section:Sharing & access]
+    roles: { owner: web, co_owner: none, lead: none, member: none }
+    note: On the host computer, T3 Code creates pairing links and revokes paired sessions under Authorized clients.
+    proof: [apps/server/src/kin/people/KinPeople.test.ts]
+
   - id: this-phone
     name: The computers and teams this phone holds, and signing out of each
     tab: settings
@@ -1609,9 +1849,9 @@ features:
     roles: { owner: phone, co_owner: phone, lead: phone, member: phone }
     note: >-
       One Sign out of each team, naming the team and its computer. A computer a newer pairing of
-      the same Kin replaced (same computer name, company and person, the other one answering) is
+      the same Avalon Flow replaced (same computer name, company and person, the other one answering) is
       forgotten by itself; any other row without its own Sign out offers Forget. A browser signs
-      out of its one Kin from Settings.
+      out of its one Avalon Flow from Settings.
     proof: [packages/client-runtime/src/kin/kinDevice.test.ts]
 
   - id: appearance
@@ -1637,15 +1877,15 @@ features:
     proof: [packages/client-runtime/src/kin/kinProfiles.test.ts]
 
   - id: profile
-    name: Your profile, name, time zone, hours and how to talk to you
+    name: Change your profile, name, time zone, hours and how to talk to you
+    synonyms: [Change my name]
     tab: settings
-    web: [home, sheet:Profile]
+    web: [settings, section:Profile]
     phone: [SettingsKin, KinProfile, KinProfileEdit]
-    form: true
     roles: { owner: both, co_owner: both, lead: both, member: both }
     tools: [away_set]
     note: >-
-      Only the person sets how they like to be spoken to, their quiet hours, and whether Kin holds
+      Only the person sets how they like to be spoken to, their quiet hours, and whether Avalon Flow holds
       non-urgent messages outside their working hours; others see these read-only. Their own away
       date they also set by saying so in their own chat with an agent.
     proof:
@@ -1661,9 +1901,11 @@ features:
     web: [home, sheet:Profile, section:GitHub username, dialog:GitHub username]
     roles: { owner: web, co_owner: web, lead: web, member: web }
     note: >-
-      The host sends it only on a profile its reader may change and refuses one another person
-      already has, without saying whose. Settings → Profile on the web shows the same row. Agents
-      can't set it: people_update has no field for it.
+      The owner and co-owners set it, their own and a teammate's; a member or lead sees their own
+      read-only, saying who sets it, and the host lets them only clear it. The host sends it only
+      on a profile its reader may change and refuses one another person already has, without
+      saying whose. Settings → Profile on the web shows the same row. Agents can't set it:
+      people_update has no field for it.
     proof:
       - packages/client-runtime/src/kin/kinProfiles.test.ts
       - apps/web/src/kin/KinProfileSheet.browser.test.tsx
@@ -1683,6 +1925,7 @@ features:
 
   - id: coding-agent-keys
     name: Coding agent keys that act as you
+    synonyms: [Remove a coding agent key, Revoke a coding agent key]
     tab: settings
     web: [home, sheet:Profile, section:Coding agent keys]
     roles: { owner: web, co_owner: web, lead: web, member: web }
@@ -1745,7 +1988,7 @@ features:
       budgets, restart watches and save goals using the app's permissions. It sends the person's words to their agents in their own direct chats (marked as
       from their coding agent, never counted as their own word, answering nothing), and no agent's
       reply comes back through the key. Anything a person marked private, and everything under a
-      private client or project, stays in Kin for every key. A tool whose section is off or whose
+      private client or project, stays in Avalon Flow for every key. A tool whose section is off or whose
       switch the person lacks is not listed. Answering cards, money or mail leaving the company,
       people and access, connections and keys, the host and settings, and deleting or archiving have
       no tool, and the repository refuses any key-marked write that drops anything or touches a
@@ -1761,6 +2004,7 @@ features:
 
   - id: teammate-coding-agent-keys
     name: See and remove a teammate's coding agent keys
+    synonyms: [Remove a teammate's coding agent key, Revoke a teammate's coding agent key]
     tab: settings
     web: [home, sheet:Profile, section:Coding agent keys]
     roles: { owner: web, co_owner: web, lead: none, member: none }
@@ -1778,6 +2022,9 @@ features:
     web: [invite]
     phone: [KinJoin]
     roles: { owner: none, co_owner: both, lead: both, member: both }
+    note: >-
+      On the phone a used or expired link says so and offers "I have a new link", back to the
+      paste field. Chats then opens with one banner, "Joined as {name}", with Change name.
     proof:
       - apps/server/src/kin/people/http.test.ts
       - packages/client-runtime/src/kin/kinJoin.test.ts
@@ -1787,37 +2034,80 @@ features:
     tab: chats
     roles: { owner: none, co_owner: none, lead: none, member: none }
     tools: [number_record, numbers_read, numbers_watch]
+    note: >-
+      No screen on web or phone: a number's keeper tells its person in chat when it goes outside a
+      limit, and Needs you never lists it. Old Numbers addresses open Avalon Flow's home on web and Chats
+      on the phone.
     proof:
       - apps/server/src/kin/numbers/KinNumbers.test.ts
 
 unlisted:
+  "tool:kin_place": Reads paths across this whole map, not one feature in it.
+  "phone:KinCompanyChats": Landing for a retired approval notification; opens Chats for that company.
+  "web:numbers": Old address; Numbers left the app, and it opens Avalon Flow's home.
+  "rpc:kin.numbers.list": Served; Numbers has no screen, and agents read numbers through their tools.
+  "rpc:kin.numbers.values": Served; Numbers has no screen, and agents read values through their tools.
+  "rpc:kin.numbers.definitions": Served; Numbers has no screen, and agents set numbers up through their tools.
+  "rpc:kin.numbers.record": Served; Numbers has no screen, and agents record values through their tools.
+  "rpc:kin.numbers.save": Served; Numbers has no screen, and agents watch numbers through their tools.
+  "phone:KinBillsAdd": Where a photo or PDF shared into Avalon Flow lands; it opens the chat bills are added in at once.
   "web:team": Old address; opens the Settings modal on Team.
   "web:memory": Old address; opens the Settings modal on Memory.
-  "web:settings/approvals": The app's old address; opens Kin's Settings → Approvals.
-  "web:settings/company": The app's old address; opens Kin's Settings → Company details.
-  "web:settings/check-ins": The app's old address; opens Kin's Settings → Check-ins.
-  "web:settings/kin-connections": The app's old address; opens Kin's Settings → Connections.
-  "web:settings/deals": The app's settings address for Deals; opens Kin's Settings → Deals.
-  "web:settings/sections": The app's settings address for Sections; opens Kin's Settings → Sections.
-  "web:settings/kin-profile": Where app Settings search lands for quiet hours, working hours, away and GitHub username; opens Kin's Settings → Profile.
+  # /settings/approvals is only a compatibility redirect to Kin Settings.
+  "web:settings/company": The app's old address; opens Avalon Flow's Settings → Company details.
+  "web:settings/check-ins": The app's old address; opens Avalon Flow's Settings → Check-ins.
+  "web:settings/kin-connections": The app's old address; opens Avalon Flow's Settings → Connections.
+  "web:settings/deals": The app's settings address for Deals; opens Avalon Flow's Settings → Deals.
+  "web:settings/sections": The app's settings address for Sections; opens Avalon Flow's Settings → Sections.
+  "web:settings/kin-profile": Where app Settings search lands for quiet hours, working hours, away and GitHub username; opens Avalon Flow's Settings → Profile.
   "web:?v": Picks the version of the open doc; not a screen.
   "web:?card": The draft card a doc was opened from, so its reader reads that version without the Docs place; not a screen.
   "web:?tab": Switches the Clients place between its Clients, Deals and Projects lists; not a screen.
   "web:?person": Starts Tasks narrowed to what one person holds, from their page's See all in Tasks; not a screen.
   "web:?section": Scrolls the open doc to a section; not a screen.
   "web:?from": The base version of the compare view (`?changes`); not a screen.
+  "web:?figure": Which partner figure Money's entries page (`?money=entries`) shows; not a screen.
+  "web:?invalidLink": Keeps the one-line "doesn't exist or isn't shared with you" notice over the place after a link held a malformed key; not a screen.
   "rpc:kin.lead.access.list": Served; no client shows an agent's access grants yet.
   "rpc:kin.lead.access.grant": Served; no client grants an agent access yet.
   "rpc:kin.lead.access.revoke": Served; no client revokes an agent's access yet.
-  "rpc:kin.approvals.list": Deprecated; always answers unavailable, and no client ever called it (clients read approvals one at a time, kin.approvals.get). Kept until no supported build predates its deprecation.
+  "rpc:kin.approvals.list": Retired; answers no-longer-available until the minimum phone app is raised past the first build without approvals.
+  "rpc:kin.approvals.get": Retired; answers no-longer-available until the minimum phone app is raised past the first build without approvals.
+  "rpc:kin.approvals.challenge": Retired; answers no-longer-available until the minimum phone app is raised past the first build without approvals.
+  "rpc:kin.approvals.submitGrant": Retired; answers no-longer-available until the minimum phone app is raised past the first build without approvals.
+  "rpc:kin.approvals.reject": Retired; answers no-longer-available until the minimum phone app is raised past the first build without approvals.
+  "rpc:kin.approvals.keyChallenge": Retired; answers no-longer-available until the minimum phone app is raised past the first build without approvals.
+  "rpc:kin.approvals.registerKey": Retired; answers no-longer-available until the minimum phone app is raised past the first build without approvals.
+  "rpc:kin.approvals.revokeKey": Retired; answers no-longer-available until the minimum phone app is raised past the first build without approvals.
+  "rpc:kin.approvals.listKeys": Retired; returns empty keys and activity to an old phone during the same compatibility window.
   "rpc:kin.audit.list": Served; no client shows the audit log yet.
   "rpc:kin.audit.verify": Served; no client checks the audit log yet.
   "rpc:kin.levels.get": Served; no client shows levels yet.
   "rpc:kin.levels.lower": Served; no client changes levels yet.
-  "rpc:kin.levels.raise": Served; no client changes levels yet.
+  "rpc:kin.levels.raise": Retired; answers no-longer-available until the minimum phone app is raised past the first build without approvals.
   "rpc:kin.docs.clearRecipeLabel": Served; no client clears a recipe's label yet.
   "rpc:kin.work.statementPasswords": Served; no client manages statement passwords yet.
   "rpc:kin.work.statementForgetAccount": Served; no client forgets a statement account yet.
   "rpc:kin.people.setOwnerName": Called by the kin-verify seed (scripts/kin-verify/seed.ts); no client calls it.
-  "rpc:kin.refreshes.announce": Called by the host CLI (apps/server/src/kin/cli/announce.ts) from the owner's session.
+  "rpc:kin.refreshes.announce": The host CLI uses the owner's session; a co-owner client may announce too.
   "rpc:kin.open.read": Served; clients follow kin.open.subscribe instead, and an agent's list_waiting reads the same list on the host.
+  "rpc:kin.mailRules.create": Served; a rule is made only from its card in chat, by the tap, so no Settings form calls it.
+  "rpc:kin.files.list": Served when the host turns Files on (KIN_FILES_ENABLED); the Files screens (C1) and the agent tools (S2) are not built yet.
+  "rpc:kin.files.get": Served when the host turns Files on (KIN_FILES_ENABLED); the Files screens (C1) and the agent tools (S2) are not built yet.
+  "rpc:kin.files.search": Served when the host turns Files on (KIN_FILES_ENABLED); the Files screens (C1) and the agent tools (S2) are not built yet.
+  "rpc:kin.files.makeFolder": Served when the host turns Files on (KIN_FILES_ENABLED); the Files screens (C1) and the agent tools (S2) are not built yet.
+  "rpc:kin.files.upload": Served when the host turns Files on (KIN_FILES_ENABLED); the Files screens (C1) and the agent tools (S2) are not built yet.
+  "rpc:kin.files.move": Served when the host turns Files on (KIN_FILES_ENABLED); the Files screens (C1) and the agent tools (S2) are not built yet.
+  "rpc:kin.files.copy": Served when the host turns Files on (KIN_FILES_ENABLED); the Files screens (C1) and the agent tools (S2) are not built yet.
+  "rpc:kin.files.rename": Served when the host turns Files on (KIN_FILES_ENABLED); the Files screens (C1) and the agent tools (S2) are not built yet.
+  "rpc:kin.files.trash": Served when the host turns Files on (KIN_FILES_ENABLED); the Files screens (C1) and the agent tools (S2) are not built yet.
+  "rpc:kin.files.restore": Served when the host turns Files on (KIN_FILES_ENABLED); the Files screens (C1) and the agent tools (S2) are not built yet.
+  "rpc:kin.files.emptyTrash": Served when the host turns Files on (KIN_FILES_ENABLED); the Files screens (C1) and the agent tools (S2) are not built yet.
+  "rpc:kin.files.setAudience": Served when the host turns Files on (KIN_FILES_ENABLED); the Files screens (C1) and the agent tools (S2) are not built yet.
+  "rpc:kin.files.label": Served when the host turns Files on (KIN_FILES_ENABLED); the Files screens (C1) and the agent tools (S2) are not built yet.
+  "rpc:kin.files.undo": Served when the host turns Files on (KIN_FILES_ENABLED); the Files screens (C1) and the agent tools (S2) are not built yet.
+  "rpc:kin.files.activity": Served when the host turns Files on (KIN_FILES_ENABLED); the Files screens (C1) and the agent tools (S2) are not built yet.
+  "rpc:kin.files.subscribe": Served when the host turns Files on (KIN_FILES_ENABLED); the Files screens (C1) and the agent tools (S2) are not built yet.
+  "rpc:kin.files.chips": Served when the host turns Files on (KIN_FILES_ENABLED); the Files screens (C1) and the agent tools (S2) are not built yet.
+  "rpc:kin.files.reach": Served when the host turns Files on (KIN_FILES_ENABLED); the Files screens (C1) and the agent tools (S2) are not built yet.
+  "rpc:kin.files.check": Served when the host turns Files on (KIN_FILES_ENABLED); the Files screens (C1) and the agent tools (S2) are not built yet.

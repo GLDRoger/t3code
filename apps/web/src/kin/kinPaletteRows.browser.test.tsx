@@ -20,13 +20,6 @@ vi.mock(import("./kinPlacesAtom"), async (importOriginal) => {
   return { ...(await importOriginal()), kinPlacesAtom: () => places };
 });
 
-// Whether the host lists a number for this person; the owner level always has Numbers.
-const numbersSeen = vi.hoisted(() => ({ shown: false }));
-vi.mock(import("./useKinNumbers"), async (importOriginal) => ({
-  ...(await importOriginal()),
-  useKinNumbersShown: () => numbersSeen.shown,
-}));
-
 vi.mock(import("./KinNewLeadButton"), async (importOriginal) => ({
   ...(await importOriginal()),
   kinNewLeadTarget: () => ({ ...target, lead: null }),
@@ -116,8 +109,7 @@ const chatsPath = `/kin/${target.environmentId}/${target.orgId}/chat-chief`;
 const KIN_ROWS =
   /^(Chats|Tasks|Money|Clients|Docs|Numbers|Projects|Lists|Dates|Go to)\b|: model, character/;
 
-function setup(destinations: ReadonlyArray<KinDestination>, numbersShown = false) {
-  numbersSeen.shown = numbersShown;
+function setup(destinations: ReadonlyArray<KinDestination>) {
   useCommandPaletteStore.setState(useCommandPaletteStore.getInitialState(), true);
   groupsSeen.values = [];
   appAtomRegistry.set(placesSeen.atom as Atom.Writable<KinPlaces>, {
@@ -126,12 +118,12 @@ function setup(destinations: ReadonlyArray<KinDestination>, numbersShown = false
   });
 }
 
-async function renderPalette() {
+async function renderPalette(path = chatsPath) {
   const screen = await render(
     <AppAtomRegistryProvider>
       <CommandPalette>{null}</CommandPalette>
     </AppAtomRegistryProvider>,
-    { router: chatsPath },
+    { router: path },
   );
   openCommandPalette();
   await expect.element(page.getByRole("option", { name: /^Chats:/ })).toBeVisible();
@@ -150,7 +142,7 @@ const kinRowNames = () =>
 
 describe("Kin's rows in the command palette", () => {
   it("offers the owner each place once, with its shortcut, and no two rows share a value", async () => {
-    setup(["chats", "tasks", "money", "clients", "docs"], true);
+    setup(["chats", "tasks", "money", "clients", "docs"]);
     using _mac = onMac();
     await using _screen = await renderPalette();
 
@@ -160,7 +152,6 @@ describe("Kin's rows in the command palette", () => {
       "Money: who owes you, what came in and what went out⌘3",
       "Clients: what you owe them and what they owe you⌘4",
       "Docs: what your agents have written up⌘5",
-      "Numbers: the figures your company watches, and today's values⌘6",
       "Projects: how each one is going",
       "Lists: everything your agents keep track of",
       "Dates: everything due, across every list",
@@ -217,6 +208,55 @@ describe("Kin's rows in the command palette", () => {
       expect(screen.router!.state.location.pathname).toBe(
         `/kin/${target.environmentId}/${target.orgId}/chat-team-room`,
       ),
+    );
+  });
+
+  it("over Kin lists only Kin's commands and the shared ones, and Open settings opens Kin's", async () => {
+    setup(["chats", "tasks"]);
+    await using screen = await renderPalette();
+
+    expect(groupsSeen.values.at(-1)).toEqual([
+      "action:change-theme",
+      "action:change-appearance",
+      "action:kin-chats",
+      "action:kin-tasks",
+      "action:kin-agent:agent-chief",
+      "action:workspace-focus:1",
+      "action:workspace-focus:-1",
+      "action:settings",
+    ]);
+    await userEvent.type(page.getByRole("combobox"), "Open settings");
+    await userEvent.click(page.getByRole("option", { name: /^Open settings/ }));
+    await vi.waitFor(() =>
+      expect(screen.router!.state.location.href).toBe(`${chatsPath}?settings=`),
+    );
+  });
+
+  it("over a coding page puts Kin's commands after Open usage and keeps the palette's own", async () => {
+    setup(["chats", "tasks"]);
+    await using screen = await renderPalette("/usage");
+
+    expect(groupsSeen.values.at(-1)).toEqual([
+      "action:open-file-picker",
+      "action:search-project-contents",
+      "action:add-project",
+      "action:change-theme",
+      "action:change-appearance",
+      "action:theme-editor",
+      "action:use-in-another-app",
+      "action:usage",
+      "action:kin-chats",
+      "action:kin-tasks",
+      "action:kin-switch-list",
+      "action:kin-agent:agent-chief",
+      "action:workspace-focus:1",
+      "action:workspace-focus:-1",
+      "action:settings",
+    ]);
+    await userEvent.type(page.getByRole("combobox"), "Open settings");
+    await userEvent.click(page.getByRole("option", { name: /^Open settings/ }));
+    await vi.waitFor(() =>
+      expect(screen.router!.state.location.pathname.startsWith("/settings")).toBe(true),
     );
   });
 });

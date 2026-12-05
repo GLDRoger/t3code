@@ -6,6 +6,9 @@ import {
   AuthStandardClientScopes,
   AuthSessionId,
   KIN_DEVICE_LINKED_NOTICE,
+  KIN_INVITE_DEFAULT_TTL_HOURS,
+  KinRpcs,
+  kinRpcAccess,
   KinAgentId,
   KinMessageId,
   KinOrgId,
@@ -15,6 +18,7 @@ import {
   type KinChatId,
 } from "@t3tools/contracts";
 import * as ConfigProvider from "effect/ConfigProvider";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -31,6 +35,7 @@ import * as Groups from "../chat/KinGroups.ts";
 import { environment } from "../chat/TaskCard.testkit.ts";
 import { destination, turnAudience, turnPeople } from "../lead/Audience.ts";
 import * as LeadProvision from "../lead/KinLeadProvision.ts";
+import * as LevelGate from "../lead/LevelGate.ts";
 import * as Reach from "../lead/Reach.ts";
 import { readPeople } from "../lead/peopleRead.ts";
 import { buildSeat } from "../lead/seat.ts";
@@ -50,6 +55,11 @@ import { KinPushSender, type KinPushNotification } from "../push/KinPushSender.t
 import * as TasksKeys from "../tasksKey/TasksKeys.ts";
 import * as People from "./KinPeople.ts";
 import { MAILBOX_GONE } from "../connections/ConnectionsService.ts";
+import { authorizeRpc } from "../../auth/RpcAuthorization.ts";
+import type { AuthenticatedSession } from "../../auth/EnvironmentAuth.ts";
+import type { Services } from "../KinServer.ts";
+import { admits } from "../rpcHandlers.ts";
+import * as MemoryChanges from "../memory/MemoryChanges.ts";
 
 const database = layerKinAuthTest("kin-people-");
 const identities = KinIdentity.layer.pipe(
@@ -144,16 +154,29 @@ it.effect(
         handle: "expired",
         ttlHours: 1,
       });
-      yield* TestClock.adjust("1 hour");
+      yield* TestClock.adjust("59 minutes");
+      assert.include(
+        (yield* service.listInvites(ownerSession, input.orgId)).invites.map(
+          (invite) => invite.inviteId,
+        ),
+        expired.inviteId,
+      );
+      yield* TestClock.adjust("1 minute");
       assert.equal(
         (yield* service.accept({ secret: expired.secret }).pipe(Effect.flip))._tag,
         "KinChatError",
+      );
+      assert.notInclude(
+        (yield* service.listInvites(ownerSession, input.orgId)).invites.map(
+          (invite) => invite.inviteId,
+        ),
+        expired.inviteId,
       );
       assert.equal(
         (yield* service.accept({ secret: invite.secret + "x" }).pipe(Effect.flip))._tag,
         "KinChatError",
       );
-      const updated = yield* service.setGithubLogin(verified, {
+      const updated = yield* service.setGithubLogin(ownerSession, {
         orgId: input.orgId,
         personId: member.person.personId,
         githubLogin: "suraj",
@@ -239,6 +262,104 @@ it.effect(
         member.person.personId,
       );
     }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "new person links record pairing without granting any scope or widening the role gate",
+  () =>
+    Effect.gen(function* () {
+      const people = yield* People.KinPeople;
+      const identity = yield* KinIdentity;
+      const memory = yield* MemoryChanges.KinMemoryChanges;
+      const sessions = yield* SessionStore;
+      const sql = yield* SqlClient.SqlClient;
+      const { orgId } = identity.owner;
+      yield* pairSession(ownerSession.sessionId);
+      const book = {
+        text: "Use the silver ledger.",
+        revision: null,
+        changedAt: null,
+        changedBy: null,
+        lastSyncedAt: null,
+      };
+      yield* memory.attachWriter({
+        readRulesBook: () => Effect.succeed(book),
+        saveRulesBook: (input, check) =>
+          Effect.map(check, (changedBy) => ({ ...book, text: input.text, changedBy })),
+        undo: () => Effect.die("Unused"),
+        relabel: () => Effect.die("Unused"),
+        retire: () => Effect.die("Unused"),
+        restore: () => Effect.die("Unused"),
+        recordDecision: () => Effect.die("Unused"),
+        items: () => Effect.succeed([]),
+      });
+      const services = Option.some(
+        Context.make(KinIdentity, identity).pipe(
+          Context.add(SqlClient.SqlClient, sql),
+        ) as unknown as Context.Context<Services>,
+      );
+      const reach = (session: AuthenticatedSession) =>
+        Effect.forEach(KinRpcs, (method) =>
+          authorizeRpc(session.scopes, method._tag, {}).pipe(
+            Effect.andThen(admits(session, services, kinRpcAccess(method._tag))),
+            Effect.isSuccess,
+          ),
+        );
+      const invite = yield* people.createInvite(ownerSession, { orgId, displayName: "Meera" });
+      yield* sql`CREATE TEMP TRIGGER fail_pairing BEFORE INSERT ON kin_auth_paired_sessions
+        BEGIN SELECT RAISE(ABORT, 'fixture pairing failure'); END`;
+      assert.isTrue(yield* Effect.isFailure(people.accept({ secret: invite.secret })));
+      yield* sql`DROP TRIGGER fail_pairing`;
+      assert.deepStrictEqual(
+        yield* sql`SELECT consumed_at FROM kin_people_invites
+        WHERE invite_id = ${invite.inviteId}`,
+        [{ consumed_at: null }],
+      );
+      assert.lengthOf(
+        yield* sql`SELECT 1 FROM kin_session_bindings WHERE link_id = ${invite.inviteId}`,
+        0,
+      );
+      const first = yield* people.accept({ secret: invite.secret });
+      const original = yield* sessions.verify(first.accessToken);
+      const exercise = Effect.fn("PeopleTest.pairing")(function* (
+        session: AuthenticatedSession,
+        access: "member" | "co_owner",
+      ) {
+        assert.deepStrictEqual(session.scopes, [AuthKinChatScope]);
+        const [pairing] = yield* sql<{ via: string; createdAt: number }>`
+        SELECT via, created_at AS "createdAt" FROM kin_auth_paired_sessions WHERE session_id = ${session.sessionId}`;
+        assert.strictEqual(pairing?.via, "one-time-token");
+        const withRecord = yield* reach(session);
+        const read = memory.readRules(session, { orgId });
+        const save = memory.saveRules(session, { orgId, revision: null, text: "Keep the ledger." });
+        if (access === "co_owner") {
+          assert.deepStrictEqual(yield* read, book);
+          assert.strictEqual((yield* save).changedBy, "Meera");
+        } else {
+          assert.isTrue(yield* Effect.isFailure(read));
+          assert.isTrue(yield* Effect.isFailure(save));
+        }
+        yield* sql`DELETE FROM kin_auth_paired_sessions WHERE session_id = ${session.sessionId}`;
+        assert.deepStrictEqual(yield* reach(session), withRecord);
+        assert.isTrue(yield* Effect.isFailure(read));
+        assert.isTrue(yield* Effect.isFailure(save));
+      });
+
+      yield* exercise(original, "member");
+      assert.deepStrictEqual((yield* sessions.verify(first.accessToken)).scopes, original.scopes);
+      yield* people.setAccess(ownerSession, {
+        orgId,
+        personId: first.person.personId,
+        access: "co_owner",
+      });
+      assert.isTrue(yield* Effect.isFailure(memory.readRules(original, { orgId })));
+      const link = yield* people.linkDevice(original, { orgId });
+      const second = yield* people.accept({ secret: link.secret });
+      assert.strictEqual(second.person.personId, first.person.personId);
+      const paired = yield* sessions.verify(second.accessToken);
+      yield* exercise(paired, "co_owner");
+      assert.deepStrictEqual((yield* sessions.verify(second.accessToken)).scopes, paired.scopes);
+    }).pipe(Effect.provide(MemoryChanges.layer.pipe(Layer.provideMerge(layer)))),
 );
 
 it.effect("a teammate links, lists and removes only their own devices", () =>
@@ -347,7 +468,6 @@ it.effect("removing a device takes the devices linked from it and the links it l
                 ),
               ),
             ),
-          flushKeyPushes: Effect.succeed(0),
           settle: () => Effect.void,
           drainWithdrawals: Effect.void,
           recover: Effect.void,
@@ -787,6 +907,36 @@ it.effect("reserves invite handles and rechecks collisions at acceptance", () =>
     assert.match(timestamps[0]!.created_at, /^\d{4}-/);
   }).pipe(Effect.provide(layer)),
 );
+it.effect(
+  "only owner-level callers can set a GitHub username, and a member can clear their own",
+  () =>
+    Effect.gen(function* () {
+      const service = yield* People.KinPeople;
+      const {
+        owner: { orgId },
+      } = yield* KinIdentity;
+      yield* pairSession(ownerSession.sessionId);
+      const invite = yield* service.createInvite(ownerSession, { orgId, displayName: "Zoya" });
+      const member = yield* service.accept({ secret: invite.secret });
+      const sessions = yield* SessionStore;
+      const session = yield* sessions.verify(member.accessToken);
+      const target = { orgId, personId: member.person.personId };
+      const login = { ...target, githubLogin: "zoya-gh" };
+
+      assert.propertyVal(
+        yield* service.setGithubLogin(session, login).pipe(Effect.flip),
+        "reason",
+        "not_allowed",
+      );
+      assert.equal((yield* service.setGithubLogin(ownerSession, login)).githubLogin, "zoya-gh");
+      assert.isNull(
+        (yield* service.setGithubLogin(session, { ...target, githubLogin: null })).githubLogin,
+      );
+      yield* service.setAccess(ownerSession, { ...target, access: "co_owner" });
+      assert.equal((yield* service.setGithubLogin(session, login)).githubLogin, "zoya-gh");
+    }).pipe(Effect.provide(layer)),
+);
+
 it.effect("GitHub routing logins are unique per org ignoring case", () =>
   Effect.gen(function* () {
     const service = yield* People.KinPeople;
@@ -804,7 +954,7 @@ it.effect("GitHub routing logins are unique per org ignoring case", () =>
     const session = yield* sessions.verify(member.accessToken);
     assert.propertyVal(
       yield* service
-        .setGithubLogin(session, {
+        .setGithubLogin(ownerSession, {
           orgId,
           personId: member.person.personId,
           githubLogin: "ownerlogin",
@@ -813,12 +963,12 @@ it.effect("GitHub routing logins are unique per org ignoring case", () =>
       "reason",
       "not_allowed",
     );
-    yield* service.setGithubLogin(session, {
+    yield* service.setGithubLogin(ownerSession, {
       orgId,
       personId: member.person.personId,
       githubLogin: "member",
     });
-    yield* service.setGithubLogin(session, {
+    yield* service.setGithubLogin(ownerSession, {
       orgId,
       personId: member.person.personId,
       githubLogin: "MEMBER",
@@ -895,9 +1045,18 @@ it.effect("only the owner can list and revoke pending invites; revoked secrets a
     assert.equal(revoked.message, unknown.message);
     const expired = yield* service.createInvite(ownerSession, {
       orgId,
-      displayName: "Expired",
-      ttlHours: 1,
+      displayName: "Arjun",
     });
+    const capped = yield* service.createInvite(ownerSession, {
+      orgId,
+      displayName: "Zoya",
+      ttlHours: KIN_INVITE_DEFAULT_TTL_HOURS + 1,
+    });
+    yield* TestClock.adjust(`${KIN_INVITE_DEFAULT_TTL_HOURS - 1} hours`);
+    assert.sameMembers(
+      (yield* service.listInvites(ownerSession, orgId)).invites.map((row) => row.inviteId),
+      [expired.inviteId, capped.inviteId],
+    );
     yield* TestClock.adjust("1 hour");
     assert.deepEqual((yield* service.listInvites(ownerSession, orgId)).invites, []);
     assert.propertyVal(
@@ -1254,6 +1413,31 @@ it.effect(
         personId: meera.person.personId,
       });
       yield* service.revokeInvite(raviSession, { orgId, inviteId: link.inviteId });
+      const selfRemove = yield* service
+        .removeAccess(raviSession, { orgId, personId: ravi.person.personId })
+        .pipe(Effect.flip);
+      assert.include(selfRemove, {
+        reason: "not_allowed",
+        message: "Only the owner changes who is a co-owner.",
+      });
+      const ownLink = yield* service.linkDevice(raviSession, { orgId });
+      const ownLinked = yield* service.accept({ secret: ownLink.secret });
+      const ownDevice = yield* sessions.verify(ownLinked.accessToken);
+      assert.isTrue(
+        (yield* service.revokeDevice(raviSession, {
+          orgId,
+          personId: ravi.person.personId,
+          sessionId: ownDevice.sessionId,
+        })).revoked,
+      );
+      const removable = yield* service.createInvite(raviSession, { orgId, displayName: "Zoya" });
+      const memberToRemove = (yield* service.accept({ secret: removable.secret })).person;
+      assert.isTrue(
+        (yield* service.removeAccess(raviSession, {
+          orgId,
+          personId: memberToRemove.personId,
+        })).revoked,
+      );
       // ...but changes nobody's kind, their own included, and never acts on the owner.
       for (const change of [
         { personId: meera.person.personId, access: "co_owner" as const },
@@ -1279,12 +1463,29 @@ it.effect(
         "not_allowed",
       );
 
+      assert.propertyVal(
+        yield* service
+          .setOwnerName(raviSession, { orgId, displayName: "Not the owner" })
+          .pipe(Effect.flip),
+        "reason",
+        "not_allowed",
+      );
+
       // A removed co-owner comes back a co-owner, so only the owner's link brings her back.
       yield* service.setAccess(ownerSession, {
         orgId,
         personId: meera.person.personId,
         access: "co_owner",
       });
+      for (const action of [
+        service.removeAccess(raviSession, { orgId, personId: meera.person.personId }),
+        service.revokeDevice(raviSession, {
+          orgId,
+          personId: meera.person.personId,
+          sessionId: meeraSession.sessionId,
+        }),
+      ])
+        assert.propertyVal(yield* action.pipe(Effect.flip), "reason", "not_allowed");
       yield* service.removeAccess(ownerSession, { orgId, personId: meera.person.personId });
       assert.propertyVal(
         yield* service
@@ -1339,7 +1540,7 @@ const teamLayer = Layer.mergeAll(People.layer, Groups.layer).pipe(
   Layer.provideMerge(environment),
 );
 
-it.effect("with no Team agent, a linked device is told in the person's own direct chats", () =>
+it.effect("linked devices notify the owner only in Team and preserve the teammate notice", () =>
   Effect.gen(function* () {
     const service = yield* People.KinPeople;
     const identity = yield* KinIdentity;
@@ -1362,25 +1563,38 @@ it.effect("with no Team agent, a linked device is told in the person's own direc
     const ownerChat = yield* chats.createDirect(owner, { orgId, agentId: tech });
     yield* sql`INSERT INTO kin_leads (agent_id, org_id, name, level_since, models_json, worker_projects_json, owner_chat_id)
       VALUES (${tech}, ${orgId}, 'Tech lead', 0, '{}', '[]', ${ownerChat.chatId})`;
-    const mira = yield* service.accept({
-      secret: (yield* service.createInvite(ownerSession, { orgId, displayName: "Mira" })).secret,
+    const quill = yield* service.accept({
+      secret: (yield* service.createInvite(ownerSession, { orgId, displayName: "Quill Maple" }))
+        .secret,
     });
-    const person = { _tag: "person" as const, orgId, personId: mira.person.personId };
+    const person = { _tag: "person" as const, orgId, personId: quill.person.personId };
     yield* sql`INSERT INTO kin_lead_access (org_id, agent_id, person_id, granted_by, granted_at, revoked_at)
       VALUES (${orgId}, ${tech}, ${person.personId}, ${owner.personId}, 0, NULL)`;
     const direct = yield* chats.createDirect(person, { orgId, agentId: tech });
     const told = sql<{ chat_id: string; body: string }>`SELECT chat_id, body FROM kin_messages
       WHERE author_kind = 'system' AND body = ${KIN_DEVICE_LINKED_NOTICE}`;
+    const ownerNotices = sql<{ chat_id: string; message_id: string; body: string; silent: number }>`
+      SELECT chat_id, message_id, body, silent FROM kin_messages
+      WHERE author_kind = 'system' AND message_id LIKE 'device-linked-owner:%'`;
     assert.deepStrictEqual(yield* told, []);
-    const link = yield* service.linkDevice(yield* sessions.verify(mira.accessToken), { orgId });
+    const link = yield* service.linkDevice(yield* sessions.verify(quill.accessToken), { orgId });
     yield* service.accept({ secret: link.secret, label: "Laptop" });
     assert.deepStrictEqual(yield* told, [
       { chat_id: direct.chatId, body: KIN_DEVICE_LINKED_NOTICE },
     ]);
 
-    // The Team agent restricted from her: another device, or a replacement invite, still joins.
+    assert.deepStrictEqual(yield* ownerNotices, []);
+
+    // Team exists now, but a first join still doesn't notify the owner.
     yield* sql`INSERT INTO kin_team_agents (org_id, agent_id, set_by, set_at)
       VALUES (${orgId}, ${tech}, ${owner.personId}, 0)`;
+    yield* service.accept({
+      secret: (yield* service.createInvite(ownerSession, { orgId, displayName: "Pip Fern" }))
+        .secret,
+    });
+    assert.deepStrictEqual(yield* ownerNotices, []);
+
+    // A restriction from Team must not stop either notice.
     yield* Reach.setLimit({
       orgId,
       by: owner.personId,
@@ -1388,18 +1602,36 @@ it.effect("with no Team agent, a linked device is told in the person's own direc
       b: Reach.agent(tech),
       restricted: true,
     });
-    const phone = yield* service.linkDevice(yield* sessions.verify(mira.accessToken), { orgId });
-    yield* service.accept({ secret: phone.secret, label: "Phone" });
-    assert.lengthOf(yield* told, 2);
+    const phone = yield* service.linkDevice(yield* sessions.verify(quill.accessToken), { orgId });
+    const linked = yield* service.accept({ secret: phone.secret, label: "Phone" });
+    assert.deepStrictEqual(yield* told, [
+      { chat_id: direct.chatId, body: KIN_DEVICE_LINKED_NOTICE },
+      { chat_id: direct.chatId, body: KIN_DEVICE_LINKED_NOTICE },
+    ]);
+    const expectedOwnerNotices = [
+      {
+        chat_id: ownerChat.chatId,
+        message_id: `device-linked-owner:${linked.sessionId}`,
+        silent: 1,
+        body: "Quill Maple linked a new device to Avalon Flow. If that's unexpected, remove their access in Settings → Team.",
+      },
+    ];
+    assert.deepStrictEqual(yield* ownerNotices, expectedOwnerNotices);
+    assert.strictEqual(
+      (yield* service.accept({ secret: phone.secret }).pipe(Effect.result))._tag,
+      "Failure",
+    );
+    assert.deepStrictEqual(yield* ownerNotices, expectedOwnerNotices);
     const replacement = yield* service.createInvite(ownerSession, {
       orgId,
-      displayName: "Mira",
+      displayName: "Quill Maple",
       personId: person.personId,
     });
     assert.strictEqual(
       (yield* service.accept({ secret: replacement.secret })).person.personId,
       person.personId,
     );
+    assert.deepStrictEqual(yield* ownerNotices, expectedOwnerNotices);
   }).pipe(Effect.provide(teamLayer)),
 );
 
@@ -1610,8 +1842,7 @@ it.effect(
       );
       // Leaving lowers the group's floor only to what Tomas, still there, could always read; each
       // join said once that it left a question unanswered.
-      const unanswered =
-        "Tech lead didn't reply: someone joined before it answered. Send it again.";
+      const unanswered = "What was sent just before someone joined went unanswered. Send it again.";
       const turn = yield* wake();
       assert.deepStrictEqual(
         (yield* chats.read(turn, { chatId: group.chatId, afterSeq: 0, limit: 100 })).map(
@@ -1791,6 +2022,35 @@ it.effect(
       const [switched] = yield* sql<{ ring: number }>`SELECT answers_ring AS ring FROM kin_people
         WHERE person_id = ${asha.person.personId}`;
       assert.strictEqual(switched?.ring, 0);
+      // How long a read chat stays up before settling is hers alone to set and read; unset by default.
+      assert.propertyVal(
+        yield* service
+          .updateProfile(ownerSession, {
+            orgId,
+            personId: asha.person.personId,
+            chatsSettleAfterHours: 0,
+          })
+          .pipe(Effect.flip),
+        "reason",
+        "not_allowed",
+      );
+      assert.notProperty(yield* ashaAs(asha.session), "chatsSettleAfterHours");
+      for (const hoursChoice of [0, 6, 12, 24] as const) {
+        assert.propertyVal(
+          yield* service.updateProfile(asha.session, {
+            orgId,
+            personId: asha.person.personId,
+            chatsSettleAfterHours: hoursChoice,
+          }),
+          "chatsSettleAfterHours",
+          hoursChoice,
+        );
+        assert.propertyVal(yield* ashaAs(asha.session), "chatsSettleAfterHours", hoursChoice);
+        assert.notProperty(yield* ashaAs(ownerSession), "chatsSettleAfterHours");
+      }
+      const [storedSettle] = yield* sql<{ hours: number | null }>`SELECT
+        chats_settle_after_hours AS hours FROM kin_people WHERE person_id = ${asha.person.personId}`;
+      assert.strictEqual(storedSettle?.hours, 24);
       const renamed = yield* service.updateProfile(ownerSession, {
         orgId,
         personId: asha.person.personId,
@@ -2382,6 +2642,130 @@ it.effect(
     }).pipe(Effect.provide(teamLayer)),
 );
 
+it.effect.each([
+  { status: "completed" },
+  { status: "failed", final: true },
+  { status: "timed_out", final: true },
+] as const)(
+  "a co-owner made a member after the reply, while the turn still works, leaves that message answered",
+  (finish) =>
+    Effect.gen(function* () {
+      const people = yield* People.KinPeople;
+      const identity = yield* KinIdentity;
+      const repo = yield* Repository.KinChatRepository;
+      const chats = yield* Service.KinChatService;
+      const queue = yield* KinEventQueue.KinEventQueue;
+      const gate = yield* LevelGate.KinLevelGate;
+      const sql = yield* SqlClient.SqlClient;
+      const { owner } = identity;
+      const { orgId } = owner;
+      yield* pairSession(ownerSession.sessionId);
+      const agentId = KinAgentId.make("finance");
+      const threadId = ThreadId.make("finance-thread");
+      yield* repo.insertAgent({
+        orgId,
+        agentId,
+        ownerPersonId: owner.personId,
+        displayName: "Finance",
+        role: "lead",
+        createdAt: at,
+      });
+      yield* identity.registerAgentThread({ orgId, agentId, threadId });
+      const ownerChat = yield* chats.createDirect(owner, { orgId, agentId });
+      yield* sql`INSERT INTO kin_leads (agent_id, org_id, name, level, level_since, models_json,
+          worker_projects_json, owner_chat_id)
+        VALUES (${agentId}, ${orgId}, 'Finance', 'L1', 0, '{}', '[]', ${ownerChat.chatId})`;
+      const { person } = yield* people.accept({
+        secret: (yield* people.createInvite(ownerSession, { orgId, displayName: "Meera" })).secret,
+      });
+      const meera = { _tag: "person" as const, orgId, personId: person.personId };
+      yield* people.setAccess(ownerSession, { ...meera, access: "co_owner" });
+      const { chatId } = yield* chats.createDirect(meera, { orgId, agentId });
+      const first = ChatWake.wakeEvent(
+        yield* chats.send(meera, {
+          chatId,
+          body: "Is the invoice ready?",
+          clientMessageId: "first",
+        }),
+        agentId,
+        undefined,
+      );
+      yield* queue.enqueue(first);
+      const second = ChatWake.wakeEvent(
+        yield* chats.send(meera, {
+          chatId,
+          body: "When is payment due?",
+          clientMessageId: "second",
+        }),
+        agentId,
+        undefined,
+      );
+      yield* queue.enqueue(second);
+      yield* TestClock.adjust(2_000);
+      const wakeupId = KinWakeupId.make("finance-wakeup");
+      yield* Effect.scoped(queue.claim({ orgId, agentId, wakeupId, model: "test" }));
+      yield* sql`UPDATE kin_wakeups SET thread_id = ${threadId}, audience = 'owner_only'
+        WHERE org_id = ${orgId} AND wakeup_id = ${wakeupId}`;
+      const agent = Option.getOrThrow(yield* identity.agentForWakeup({ orgId, wakeupId }));
+      const reply = yield* gate.post(
+        agent,
+        { chatId, body: "The invoice is ready.", clientMessageId: "reply", intent: "answer" },
+        () =>
+          sql`UPDATE kin_events SET replied_at = 2000
+            WHERE org_id = ${orgId} AND wakeup_id = ${wakeupId} AND event_id = ${first.eventId}`.pipe(
+            Effect.asVoid,
+          ),
+      );
+
+      const events = sql`SELECT event_id AS "eventId", state, wakeup_id AS "wakeupId", attempts,
+          replied_at IS NOT NULL AS replied
+        FROM kin_events WHERE org_id = ${orgId} ORDER BY replied DESC, event_id`;
+      const answered = {
+        eventId: first.eventId,
+        state: "claimed",
+        wakeupId,
+        attempts: 0,
+        replied: 1,
+      };
+      const unanswered = {
+        eventId: second.eventId,
+        state: "claimed",
+        wakeupId,
+        attempts: 0,
+        replied: 0,
+      };
+      assert.deepStrictEqual(yield* events, [answered, unanswered]);
+      yield* people.setAccess(ownerSession, { orgId, personId: meera.personId, access: "member" });
+      assert.isTrue(
+        yield* Reach.reaches(orgId, Reach.person(meera.personId), Reach.agent(agentId)),
+      );
+      assert.lengthOf(
+        yield* sql`SELECT 1 FROM kin_wakeups WHERE org_id = ${orgId} AND wakeup_id = ${wakeupId}
+          AND status = 'running' AND aborted_at IS NOT NULL`,
+        1,
+      );
+      assert.deepStrictEqual(yield* events, [answered, unanswered]);
+
+      const finished = yield* queue.finish({ orgId, wakeupId, ...finish });
+      assert.deepStrictEqual(yield* events, [
+        { ...answered, state: "done" },
+        { ...unanswered, state: "queued", wakeupId: null },
+      ]);
+      assert.deepStrictEqual(finished, {
+        failedEventIds: [],
+        stranded: 0,
+        replied: 0,
+        retried: 0,
+        retryInMs: 0,
+      });
+      assert.deepStrictEqual(
+        yield* sql`SELECT message_id AS "messageId" FROM kin_messages
+          WHERE org_id = ${orgId} AND chat_id = ${chatId} AND author_kind <> 'human' ORDER BY seq`,
+        [{ messageId: reply.messageId }],
+      );
+    }).pipe(Effect.provide(LevelGate.layer.pipe(Layer.provideMerge(teamLayer)))),
+);
+
 const withRecords = People.layer.pipe(
   Layer.provideMerge(Records.layer),
   Layer.provideMerge(Service.layer),
@@ -2392,6 +2776,68 @@ const withRecords = People.layer.pipe(
   Layer.provideMerge(identities),
   Layer.provideMerge(database),
   Layer.provideMerge(environment),
+);
+
+it.effect("removing a teammate ends the requests they passed on", () =>
+  Effect.gen(function* () {
+    const service = yield* People.KinPeople;
+    const identity = yield* KinIdentity;
+    const { owner } = identity;
+    const sql = yield* SqlClient.SqlClient;
+    const repo = yield* Repository.KinChatRepository;
+    const chats = yield* Service.KinChatService;
+    const { orgId } = owner;
+    yield* pairSession(ownerSession.sessionId);
+    const tech = KinAgentId.make("tech");
+    yield* repo.insertAgent({
+      orgId,
+      agentId: tech,
+      ownerPersonId: owner.personId,
+      displayName: "Tech lead",
+      role: "lead",
+      createdAt: at,
+    });
+    yield* identity.registerAgentThread({
+      orgId,
+      agentId: tech,
+      threadId: ThreadId.make("tech-thread"),
+    });
+    const chat = yield* chats.createDirect(owner, { orgId, agentId: tech });
+    yield* sql`INSERT INTO kin_leads (agent_id, org_id, name, level_since, models_json,
+        worker_projects_json, owner_chat_id, thread_id)
+      VALUES (${tech}, ${orgId}, 'Tech lead', 0, '{}', '[]', ${chat.chatId}, 'tech-thread')`;
+    const passedOn = Effect.fn("KinPeopleTest.passedOn")(function* (
+      name: string,
+      question: string,
+    ) {
+      const { person } = yield* service.accept({
+        secret: (yield* service.createInvite(ownerSession, { orgId, displayName: name })).secret,
+      });
+      const { waiting } = yield* chats.notice({
+        orgId,
+        chatId: chat.chatId,
+        audience: "chat",
+        messageId: KinMessageId.make(`request-${person.personId}`),
+        from: tech,
+        waitingFor: owner.personId,
+        body: `${name} asked Tech lead:\n"${question}"`,
+        relay: { kind: "sent_by", agentId: tech, personId: person.personId, personName: name },
+      });
+      return { personId: person.personId, item: waiting! };
+    });
+    const zoya = yield* passedOn("Zoya", "Can the rollout move to Friday?");
+    const arjun = yield* passedOn("Arjun", "Can the demo move to Monday?");
+    assert.lengthOf(yield* repo.listOpenWaiting(owner), 2);
+    yield* service.removeAccess(ownerSession, { orgId, personId: zoya.personId });
+    assert.strictEqual(
+      Option.getOrThrow(yield* repo.getWaiting(zoya.item)).resolution,
+      "cancelled",
+    );
+    assert.deepStrictEqual(
+      (yield* repo.listOpenWaiting(owner)).map((item) => item.waitingId),
+      [arjun.item.waitingId],
+    );
+  }).pipe(Effect.provide(withRecords)),
 );
 
 it.effect("removing a person closes their open questions and leaves their tasks flagged", () =>

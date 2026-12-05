@@ -1,16 +1,24 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { KinOrgState } from "@t3tools/contracts";
+import type { KinLeadsListResult, KinOrgState } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { useState } from "react";
 
 import { kinListSend } from "../kinLists.ts";
 import type { KinScreenTarget } from "../kinScreenReads.ts";
-import { kinStopChatLine, kinStopReason, kinStopRow, type KinStopBusy } from "../kinStop.ts";
+import {
+  kinPausedAgents,
+  kinStopChatLine,
+  kinStopReason,
+  kinStopRow,
+  type KinPausedAgents,
+  type KinStopBusy,
+} from "../kinStop.ts";
 import { kinWorkReadState } from "../kinWorkForms.ts";
 import type { KinHookApp } from "./kinHookApp.ts";
 
 const noState = Atom.make(AsyncResult.initial<KinOrgState, unknown>());
+const noLeads = Atom.make(AsyncResult.initial<KinLeadsListResult, unknown>());
 
 /** The company stop switch on one app's client: its Settings row and a stopped chat's line. */
 export function makeKinStopHooks<R, ER>(app: KinHookApp<R, ER>) {
@@ -25,6 +33,7 @@ export function makeKinStopHooks<R, ER>(app: KinHookApp<R, ER>) {
     const read = kinWorkReadState(useAtomValue(atom));
     const canAct = useAtomValue(kinClient.orgPause.permissionAtom(environmentId));
     const profiles = useAtomValue(kinClient.profiles({ environmentId, input: { orgId } }));
+    const leads = useAtomValue(kinClient.leads({ environmentId, input: { orgId } }));
     const pause = useAtomCommand(kinClient.orgPause, { reportFailure: false });
     const resume = useAtomCommand(kinClient.orgResume, { reportFailure: false });
     const [busy, setBusy] = useState<KinStopBusy>(null);
@@ -49,6 +58,8 @@ export function makeKinStopHooks<R, ER>(app: KinHookApp<R, ER>) {
       problem,
       nameOf: (personId) =>
         people.find((profile) => profile.personId === personId)?.displayName ?? null,
+      everyAgentPaused: kinPausedAgents(Option.getOrNull(AsyncResult.value(leads))?.leads ?? [])
+        .every,
     });
     return {
       row,
@@ -71,5 +82,16 @@ export function makeKinStopHooks<R, ER>(app: KinHookApp<R, ER>) {
       : kinStopChatLine(Option.getOrNull(AsyncResult.value(result)), canResume);
   }
 
-  return { useKinStop, useKinStopLine };
+  /** Which agents are paused, for the chat list; null until read, or with no target. */
+  function useKinPausedAgents(target: KinScreenTarget | null): KinPausedAgents | null {
+    const leads = useAtomValue(
+      target === null
+        ? noLeads
+        : kinClient.leads({ environmentId: target.environmentId, input: { orgId: target.orgId } }),
+    );
+    const read = Option.getOrNull(AsyncResult.value(leads));
+    return read === null ? null : kinPausedAgents(read.leads);
+  }
+
+  return { useKinStop, useKinStopLine, useKinPausedAgents };
 }

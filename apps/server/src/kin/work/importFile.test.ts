@@ -27,6 +27,7 @@ import * as Sqlite from "../../persistence/Sqlite.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
 import { KinLevelGate } from "../lead/LevelGate.ts";
+import { withFixtureClock } from "../fixtureClock.testkit.ts";
 import * as KinPersistence from "../persistence/KinPersistence.ts";
 import * as ImportFile from "./importFile.ts";
 import * as KinImport from "./KinImport.ts";
@@ -70,12 +71,12 @@ const layer = KinImport.layer.pipe(
   Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "kin-import-file-" })),
   Layer.provideMerge(NodeServices.layer),
+  withFixtureClock(NOW),
 );
 
 /** Rhea owns Ambermill; Meera is a co-owner; Zoya sells with Clients on. */
 const seed = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
-  yield* TestClock.setTime(NOW);
   yield* sql`INSERT INTO kin_orgs VALUES (${orgId}, 'Invented Ambermill', ${at})`;
   yield* sql`INSERT INTO kin_trigger_settings (org_id, time_zone, morning_brief, evening_summary,
       dream, full_rebuild_weekday, owner_check_weekday, owner_check, quiet_hours_json)
@@ -167,12 +168,12 @@ describe("reading a CSV", () => {
     const cases: ReadonlyArray<readonly [Uint8Array, string]> = [
       [
         new TextEncoder().encode(rows(50_001)),
-        "The file has more than 50,000 rows; Kin takes up to 50,000 at a time. Split it into smaller files and import each.",
+        "The file has more than 50,000 rows; Avalon Flow takes up to 50,000 at a time. Split it into smaller files and import each.",
       ],
       [new Uint8Array(KIN_IMPORT_MAX_FILE_BYTES + 1).fill(65), ImportFile.TOO_BIG],
       [
         new Uint8Array([0x43, 0x6f, 0xff, 0xfe, 0xfd, 0x0a]),
-        "Kin reads files saved as CSV in UTF-8 or UTF-16, and this one is neither. Save it again as CSV UTF-8 and choose it again.",
+        "Avalon Flow reads files saved as CSV in UTF-8 or UTF-16, and this one is neither. Save it again as CSV UTF-8 and choose it again.",
       ],
       [new TextEncoder().encode("\n\n"), "The file is empty."],
       [new TextEncoder().encode(header), "The file has a header row and nothing under it."],
@@ -183,7 +184,7 @@ describe("reading a CSV", () => {
     }
     assert.strictEqual(
       ImportFile.TOO_BIG,
-      "The file is over 10 MB; Kin takes up to 10 MB at a time. Split it into smaller files and import each.",
+      "The file is over 10 MB; Avalon Flow takes up to 10 MB at a time. Split it into smaller files and import each.",
     );
   });
 });
@@ -433,6 +434,76 @@ describe("bringing a file in", () => {
         assert.strictEqual(
           (yield* ImportFile.apply([rhea], { ...input, batch: on.batch })).added.deals,
           1,
+        );
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("imports dotless and punctuated addresses while reporting a refused address", () =>
+    Effect.gen(function* () {
+      yield* seed;
+      const input = {
+        orgId,
+        file: fileOf(
+          "Company,Contact name,E-mail\nTidewater Freight,Rhea, rhea@team ;rhea(ops)@team.example;rhea:ops@team.example;rhea at team\n",
+        ),
+        mapping: { columns: ["client.name", "contact.name", "contact.email"] as const },
+      };
+      const checked = yield* ImportFile.check([rhea], input);
+      assert.deepStrictEqual(checked.leftOut, [
+        {
+          line: 2,
+          reason:
+            "rhea at team isn't an email address, so it stays out; the rest of the row comes in.",
+        },
+      ]);
+      const applied = yield* ImportFile.apply([rhea], { ...input, batch: checked.batch });
+      assert.strictEqual(applied.added.contacts, 1);
+      assert.deepStrictEqual(applied.leftOut, checked.leftOut);
+      const sql = yield* SqlClient.SqlClient;
+      const [contact] = yield* sql<{ fields: string }>`SELECT fields_json AS fields FROM kin_records
+        WHERE org_id = ${orgId} AND register_id = 'contacts' AND title = 'Rhea'`;
+      assert.deepStrictEqual(JSON.parse(contact!.fields), {
+        email: "rhea@team",
+        emails: ["rhea@team", "rhea(ops)@team.example", "rhea:ops@team.example"],
+      });
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect.each([
+    { stored: "zoya@team", incoming: "meera@team", match: false },
+    { stored: "arjun@gmail", incoming: "ravi@gmail", match: false },
+    { stored: "zoya@team", incoming: "zoya@team", match: true },
+  ])(
+    "checks unnamed CSV rows with dotless emails ($incoming, stored $stored)",
+    ({ stored, incoming, match }) =>
+      Effect.gen(function* () {
+        const { kestrel } = yield* seed;
+        yield* Clients.createContact([rhea], {
+          orgId,
+          party: kestrel,
+          name: "Contact at Invented Kestrel Freight",
+          email: stored,
+          clientRequestId: stored,
+        });
+        const checked = yield* ImportFile.check([rhea], {
+          orgId,
+          file: fileOf(`Company,Contact name,E-mail\n,Contact,${incoming}\n`),
+          mapping: { columns: ["client.name", "contact.name", "contact.email"] },
+        });
+        assert.deepStrictEqual(
+          checked.matches.map(({ key, by }) => [key, by]),
+          match ? [[kestrel, "email"]] : [],
+        );
+        assert.deepStrictEqual(
+          checked.leftOut,
+          match
+            ? []
+            : [
+                {
+                  line: 2,
+                  reason: "This row names no client, and no client Avalon Flow has uses its email.",
+                },
+              ],
         );
       }).pipe(Effect.provide(layer)),
   );
@@ -834,7 +905,7 @@ describe("bringing a file in", () => {
         assert.strictEqual(two.applied.matched, 1);
         assert.deepStrictEqual(
           two.applied.leftOut.map((left) => left.reason),
-          ["This row names no client and no email, so Kin can't tell whose it is."],
+          ["This row names no client and no email, so Avalon Flow can't tell whose it is."],
         );
         assert.deepStrictEqual(
           yield* underWhom,
@@ -929,7 +1000,7 @@ describe("bringing a file in", () => {
         // Sent whole again, the same file keeps its id.
         assert.deepStrictEqual((yield* ImportFile.check([rhea], { orgId, file })).upload, upload);
 
-        const gone = "not_found: Kin no longer has this file. Choose it again.";
+        const gone = "not_found: Avalon Flow no longer has this file. Choose it again.";
         const notChecked =
           "invalid_state: This isn't the file you checked. Check it again before importing.";
         const wrongHash = { ...held, upload: { ...upload, hash: "0".repeat(64) } };

@@ -32,7 +32,6 @@ import {
   KIN_DISMISSED_FIELD,
   KIN_TAKEN_DEFAULT_FIELD,
   kinWhenFormat,
-  kinWhenParts,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
@@ -43,10 +42,18 @@ import { squashAtomCommandFailure, type AtomCommandResult } from "../state/runti
 import { KIN_CHECK_CONNECTION, kinFailureText } from "./kinAnswers.ts";
 import type { KinPermission } from "./kinAccess.ts";
 import { kinRetiredAgentIds } from "./kinAgentRetire.ts";
+import {
+  KIN_DAY_MS,
+  kinCivilDate,
+  kinCivilDay,
+  kinCivilDaysBetween,
+  kinDaysBetween,
+} from "./kinDays.ts";
 import type { KinLink } from "./kinHost.ts";
 import { KIN_SCOPE_ALL, kinScopeNote, type KinViewerScope } from "./kinViewerScope.ts";
 import { kinLinkToOpen } from "./kinChatFeed.ts";
 import { kinLinkLabel } from "./kinLinks.ts";
+import type { KinDestination } from "./kinNavigation.ts";
 import {
   formatKinTime,
   kinAgentAvatar,
@@ -61,7 +68,9 @@ export const KIN_WORK_NEW = "New task";
 export const KIN_WORK_SEARCH_PLACEHOLDER = "Search tasks";
 export const KIN_WORK_LOAD_FAILED = "Couldn't load tasks";
 export const KIN_WORK_STALE = "Offline. Showing the last update.";
-export const KIN_WORK_REFRESH_FAILED = "Couldn't refresh. Showing the last update.";
+export const KIN_WORK_REFRESH_FAILED = "Avalon Flow isn't answering. Showing the last update.";
+/** The way back from an entry that isn't there, to the place it lives. */
+export const kinWorkBackTo = (place: string) => `Back to ${place}`;
 
 /**
  * The line over rows older than the host's: offline only when the link is down; a read that failed
@@ -72,12 +81,26 @@ export function kinWorkStaleNotice(
   /** When the rows shown were last read, as the chat's offline line says it; null unknown. */
   readAt: number | null = null,
   formatTime: (date: Date) => string = formatKinTime,
-): { readonly message: string; readonly retry: boolean } | null {
+): {
+  readonly message: string;
+  readonly retry: boolean;
+  /** Kin not answering reads warmer than being offline, so the two never look alike. */
+  readonly tone: "offline" | "unanswered";
+} | null {
   if (link === "connecting") return null;
-  if (link !== "offline") return { message: KIN_WORK_REFRESH_FAILED, retry: true };
+  if (link !== "offline")
+    return {
+      message:
+        readAt === null
+          ? KIN_WORK_REFRESH_FAILED
+          : `Avalon Flow isn't answering. ${kinLastUpdated(readAt, formatTime)}`,
+      retry: true,
+      tone: "unanswered",
+    };
   return {
     message: readAt === null ? KIN_WORK_STALE : `Offline. ${kinLastUpdated(readAt, formatTime)}`,
     retry: false,
+    tone: "offline",
   };
 }
 /** Kin's work pages, each reached from the sidebar. */
@@ -114,14 +137,153 @@ export const kinWorkOffline = (place: KinWorkPageName) => {
     detail: `${name} ${plural ? "come" : "comes"} back when the connection does.`,
   };
 };
-export const KIN_WORK_GONE = {
-  title: "This task isn't here any more",
-  detail: "Open Tasks to see what there is now.",
+const KIN_KEY_PREFIX = /^([A-Z][A-Z0-9]*)-\d+$/;
+
+export interface KinWorkEntryKind {
+  /** Singular noun as read in a sentence: "task", "invoice", "client", "Bank transaction", "entry". */
+  readonly noun: string;
+  /** Heading / bar title: "Task", "Invoice", "Client", "Bank transaction", "Entry". */
+  readonly title: string;
+  /** The web sidebar's and the phone dock's place that shows entries of this kind. */
+  readonly place: "Tasks" | "Money" | "Clients" | "Docs";
+}
+
+// Docs shows every list Money doesn't (`kinPlaceLists`), so an entry of a list people made is there.
+const KIN_ENTRY_FALLBACK_KIND: KinWorkEntryKind = {
+  noun: "entry",
+  title: "Entry",
+  place: "Docs",
 };
-export const KIN_WORK_ITEM_FAILED = {
-  title: "Couldn't load this task",
-  detail: KIN_CHECK_CONNECTION,
+
+const KIN_ENTRY_KINDS: Readonly<Record<string, KinWorkEntryKind>> = {
+  W: { noun: "task", title: "Task", place: "Tasks" },
+  INV: { noun: "invoice", title: "Invoice", place: "Money" },
+  EXP: { noun: "expense", title: "Expense", place: "Money" },
+  RCT: { noun: "receipt", title: "Receipt", place: "Money" },
+  QT: { noun: "quote", title: "Quote", place: "Money" },
+  CN: { noun: "credit note", title: "Credit note", place: "Docs" },
+  BNK: { noun: "Bank transaction", title: "Bank transaction", place: "Docs" },
+  BTX: { noun: "Bank transaction", title: "Bank transaction", place: "Docs" },
+  BANK: { noun: "Bank transaction", title: "Bank transaction", place: "Docs" },
+  BKTX: { noun: "Bank transaction", title: "Bank transaction", place: "Docs" },
+  BK9: { noun: "Bank transaction", title: "Bank transaction", place: "Docs" },
+  DT: { noun: "date", title: "Date", place: "Money" },
+  G: { noun: "goal", title: "Goal", place: "Money" },
+  C: { noun: "client", title: "Client", place: "Clients" },
+  CT: { noun: "contact", title: "Contact", place: "Clients" },
+  P: { noun: "project", title: "Project", place: "Clients" },
+  M: { noun: "milestone", title: "Milestone", place: "Clients" },
+  DL: { noun: "deal", title: "Deal", place: "Clients" },
+  D: { noun: "doc", title: "Doc", place: "Docs" },
 };
+
+/** What kind of entry a link key names from its prefix, else a plain entry. */
+export function kinWorkEntryKind(key: string | null | undefined): KinWorkEntryKind {
+  if (key == null) return KIN_ENTRY_FALLBACK_KIND;
+  const match = KIN_KEY_PREFIX.exec(key);
+  if (match === null) return KIN_ENTRY_FALLBACK_KIND;
+  return KIN_ENTRY_KINDS[match[1]!] ?? KIN_ENTRY_FALLBACK_KIND;
+}
+
+/** One plain line for a missing, malformed, or unshared link; never says which of those it is. */
+export const KIN_UNAVAILABLE_LINK = {
+  doc: "This doc doesn't exist or isn't shared with you.",
+  task: "This task doesn't exist or isn't shared with you.",
+  /** A key opened in Money, Clients or Docs: a bill, an invoice or any list's entry. */
+  entry: "This entry doesn't exist or isn't shared with you.",
+  client: "This client doesn't exist or isn't shared with you.",
+  project: "This project doesn't exist or isn't shared with you.",
+} as const;
+
+/** Shared missing/unshared sentence for a Work entry link, naming its kind when the key says it. */
+export function kinUnavailableEntryLine(key: string | null | undefined): string {
+  return `This ${kinWorkEntryKind(key).noun} doesn't exist or isn't shared with you.`;
+}
+
+const KIN_PLACE_DESTINATION: Readonly<Record<KinWorkEntryKind["place"], KinDestination>> = {
+  Tasks: "tasks",
+  Money: "money",
+  Clients: "clients",
+  Docs: "docs",
+};
+
+/** A missing-link screen's kind when the link carries no valid record key. */
+export type KinMissingLinkKind =
+  | "task"
+  | "client"
+  | "contact"
+  | "project"
+  | "milestone"
+  | "doc"
+  | "date"
+  | "entry";
+
+const KIN_MISSING_LINK_KINDS: Readonly<Record<KinMissingLinkKind, KinWorkEntryKind>> = {
+  task: KIN_ENTRY_KINDS.W!,
+  client: KIN_ENTRY_KINDS.C!,
+  contact: KIN_ENTRY_KINDS.CT!,
+  project: KIN_ENTRY_KINDS.P!,
+  milestone: KIN_ENTRY_KINDS.M!,
+  doc: KIN_ENTRY_KINDS.D!,
+  date: KIN_ENTRY_KINDS.DT!,
+  entry: KIN_ENTRY_FALLBACK_KIND,
+};
+
+function kinPlaceDetail(kind: KinWorkEntryKind): string {
+  return `Open ${kind.place} to see ${kind.noun === "client" || kind.noun === "contact" ? "who" : "what"} there is now.`;
+}
+
+function kinWorkPlaceDetail(
+  kind: KinWorkEntryKind,
+  open?: ReadonlyArray<KinDestination> | null,
+): string {
+  if (open === undefined) return kinPlaceDetail(kind);
+  if (open === null) return kinPlaceDetail(KIN_ENTRY_FALLBACK_KIND);
+  if (open.includes(KIN_PLACE_DESTINATION[kind.place])) return kinPlaceDetail(kind);
+  if (open.includes(KIN_PLACE_DESTINATION[KIN_ENTRY_FALLBACK_KIND.place])) {
+    return kinPlaceDetail(KIN_ENTRY_FALLBACK_KIND);
+  }
+  return "Open Chats to see what there is now.";
+}
+
+/**
+ * Where to look on a malformed link, from the same table as `kinWorkGone`. When `open` lists the
+ * viewer's destinations and the kind's place is off for them, falls back to Docs if open, else Chats.
+ */
+export function kinWorkMissingLinkDetail(
+  kind: KinMissingLinkKind | null,
+  open?: ReadonlyArray<KinDestination> | null,
+): string {
+  return kinWorkPlaceDetail(
+    kind === null ? KIN_ENTRY_FALLBACK_KIND : KIN_MISSING_LINK_KINDS[kind],
+    open,
+  );
+}
+
+/** Missing-entry page copy shared by web and phone, matching `kinUnavailableEntryLine`. */
+export function kinWorkGone(
+  key?: string | null,
+  open?: ReadonlyArray<KinDestination> | null,
+): {
+  readonly title: string;
+  readonly detail: string;
+} {
+  const kind = kinWorkEntryKind(key);
+  return {
+    title: kinUnavailableEntryLine(key),
+    detail: kinWorkPlaceDetail(kind, open),
+  };
+}
+
+export function kinWorkItemFailed(key?: string | null): {
+  readonly title: string;
+  readonly detail: string;
+} {
+  return {
+    title: `Couldn't load this ${kinWorkEntryKind(key).noun}`,
+    detail: KIN_CHECK_CONNECTION,
+  };
+}
 export const KIN_WORK_TITLE_MAX = 280;
 /** Where a title's counter shows: nothing typed is ever cut, so the limit is said before Save. */
 const KIN_WORK_TITLE_COUNT_FROM = 240;
@@ -134,8 +296,9 @@ export const kinWorkTitleCount = (title: string): string | null => {
 };
 export const kinWorkTitleTooLong = (title: string) => title.trim().length > KIN_WORK_TITLE_MAX;
 export const KIN_WORK_NOTES_MAX = 4_000;
+/** How long typing pauses before a search box asks the host. */
+export const KIN_TYPING_PAUSE_MS = 250;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 // Who is who
 
@@ -150,6 +313,8 @@ export interface KinWorkNames {
   readonly owner?: KinPersonId | null;
   /** The owner's time zone, where an all-day due date is a calendar day. Null until read. */
   readonly zone: string | null;
+  /** The reader's profile zone, where a timed due's day and clock read; absent or null, `zone`. */
+  readonly readerZone?: string | null;
 }
 
 export function kinWorkNames(input: {
@@ -157,6 +322,7 @@ export function kinWorkNames(input: {
   readonly orgId: KinOrgId;
   readonly people: ReadonlyArray<KinPerson> | null;
   readonly zone: string | null;
+  readonly readerZone?: string | null;
 }): KinWorkNames {
   const org = input.orgs?.orgs.find((held) => held.orgId === input.orgId);
   return {
@@ -175,6 +341,7 @@ export function kinWorkNames(input: {
     me: input.orgs?.me.find((me) => me.orgId === input.orgId)?.personId ?? null,
     owner: input.people?.find((person) => person.access === "owner")?.personId ?? null,
     zone: input.zone,
+    readerZone: input.readerZone ?? null,
   };
 }
 
@@ -545,14 +712,11 @@ export const kinWorkClock = (date: Date, zone: string | null) => {
   }
 };
 
-const civilDay = (year: number, month: number, day: number) =>
-  new Date(Date.UTC(year, month - 1, day));
 const civilDayOf = (day: Date) => day.toISOString().slice(0, 10);
-const daysBetween = (from: Date, to: Date) => Math.round((to.getTime() - from.getTime()) / DAY_MS);
 
 /** "today", "tomorrow", "yesterday", "Fri 14 Nov", or "14 Nov 2027" for another year. */
 function kinWorkDay(day: Date, today: Date): string {
-  const days = daysBetween(today, day);
+  const days = kinCivilDaysBetween(today.getTime(), day.getTime());
   if (days === 0) return "today";
   if (days === 1) return "tomorrow";
   if (days === -1) return "yesterday";
@@ -561,41 +725,35 @@ function kinWorkDay(day: Date, today: Date): string {
     : dayYearFormat.format(day);
 }
 
-/** The calendar day `date` falls on in `zone`, the company's, else on this device. */
-function dayInZone(date: Date, zone: string | null): Date {
-  const local = civilDay(date.getFullYear(), date.getMonth() + 1, date.getDate());
-  if (zone === null) return local;
-  try {
-    const part = kinWhenParts(date, zone);
-    return civilDay(part.year, part.month, part.day);
-  } catch {
-    return local;
-  }
-}
+type DueZones = Pick<KinWorkNames, "zone" | "readerZone">;
+// A due day is the company's calendar day for anyone; a due time reads on the reader's own clock.
+export const kinWorkDueZone = (allDay: boolean, names: DueZones) =>
+  allDay ? names.zone : (names.readerZone ?? names.zone);
 
 export const kinWorkDueText = (
   record: Pick<KinRecord, "dueAt" | "dueAllDay">,
-  names: Pick<KinWorkNames, "zone">,
+  names: DueZones,
   now: Date,
 ): string | null => {
   if (record.dueAt === null) return null;
   const due = new Date(record.dueAt);
   if (Number.isNaN(due.getTime())) return null;
-  // Due days and times are the owner's, and so is the today they are counted from.
-  const day = kinWorkDay(dayInZone(due, names.zone), dayInZone(now, names.zone));
-  return record.dueAllDay ? day : `${day}, ${kinWorkClock(due, names.zone)}`;
+  const zone = kinWorkDueZone(record.dueAllDay, names);
+  const day = kinWorkDay(kinCivilDay(due, zone), kinCivilDay(now, zone));
+  return record.dueAllDay ? day : `${day}, ${kinWorkClock(due, zone)}`;
 };
 
 /** Days from today to the due day (0 today, negative past), counted as `kinWorkDueText` says it. */
 export const kinWorkDueDays = (
   record: Pick<KinRecord, "dueAt" | "dueAllDay">,
-  names: Pick<KinWorkNames, "zone">,
+  names: DueZones,
   now: Date,
 ): number | null => {
   if (record.dueAt === null) return null;
   const due = new Date(record.dueAt);
   if (Number.isNaN(due.getTime())) return null;
-  return daysBetween(dayInZone(now, names.zone), dayInZone(due, names.zone));
+  const zone = kinWorkDueZone(record.dueAllDay, names);
+  return kinDaysBetween(now, due, zone);
 };
 
 /** Sentences joined for a label, never doubling the stop a title already ends with. */
@@ -1195,7 +1353,7 @@ export function kinWorkAudience(
   const people = view.project === null ? "People on it" : "People on it and the project";
   const current: KinWorkAudience = view.privacy.private ? "me" : view.shared ? "team" : "people";
   const owner = names === undefined ? null : ownerWord(names);
-  // Kept to whoever marked it: "Only me" to them, their name to anyone else who sees it.
+  // Kept to whoever marked it: "you" to them, their name to anyone else who sees it.
   const marker =
     names === undefined || current !== "me" ? null : markerWord(view.markedBy ?? null, names);
   const answer =
@@ -1209,7 +1367,7 @@ export function kinWorkAudience(
   const label = {
     people,
     team: "The whole team",
-    me: marker === null ? "Only me" : `Only ${marker}`,
+    me: "Private",
   };
   const now = { private: view.privacy.private && !view.privacy.inherited, shared: view.shared };
   // A choice is offered only when the host takes every change it makes.
@@ -1263,7 +1421,7 @@ const CATEGORY_LABEL = {
 } as const;
 
 export const kinWorkActorName = (actor: KinWorkActor, names: KinWorkNames) =>
-  actor._tag === "system" ? "Kin" : kinWorkName(actor, names);
+  actor._tag === "system" ? "Avalon Flow" : kinWorkName(actor, names);
 
 const principalFromText = (text: string | null): KinWorkPrincipal | null => {
   if (text === null) return null;
@@ -1293,9 +1451,13 @@ const kinWorkNameList = (shown: ReadonlyArray<string>): string =>
 /** "today", "yesterday" or "15 Nov" for an ISO time, on this device's calendar. */
 export const kinWorkDayOfTime = (iso: string, now: Date) => dayFromText(iso, now, null);
 
-/** A due date as the history wrote it, as the day it is where the owner is. */
-export const kinWorkDueDayText = (text: string | null, now: Date, zone: string | null) =>
-  dayFromText(text, now, zone);
+/** A due the history wrote, on the calendar the due itself reads in (`kinWorkDueZone`). */
+export const kinWorkDueDayText = (
+  text: string | null,
+  allDay: { readonly to: string | null } | undefined,
+  now: Date,
+  names: DueZones,
+) => dayFromText(text, now, kinWorkDueZone(dueSetAllDay(text, allDay, names.zone), names));
 
 /** A due time from the history, as the day it is where the owner is, like the due date itself. */
 const dayFromText = (text: string | null, now: Date, zone: string | null) => {
@@ -1303,7 +1465,21 @@ const dayFromText = (text: string | null, now: Date, zone: string | null) => {
   const date = new Date(text);
   return Number.isNaN(date.getTime())
     ? null
-    : kinWorkDay(dayInZone(date, zone), dayInZone(now, zone));
+    : kinWorkDay(kinCivilDay(date, zone), kinCivilDay(now, zone));
+};
+
+// History keeps the all-day flag only when it changed; an all-day due is the company day's last millisecond.
+const dueSetAllDay = (
+  to: string | null,
+  flag: { readonly to: string | null } | undefined,
+  zone: string | null,
+) => {
+  if (flag !== undefined) return flag.to === "true";
+  const at = to === null ? Number.NaN : Date.parse(to);
+  return (
+    !Number.isNaN(at) &&
+    civilDayOf(kinCivilDay(new Date(at), zone)) !== civilDayOf(kinCivilDay(new Date(at + 1), zone))
+  );
 };
 
 const ADDED = {
@@ -1421,7 +1597,7 @@ export function kinWorkChangeText(
     );
   const due = field("due");
   if (due !== undefined) {
-    const day = dayFromText(due.to, now, names.zone);
+    const day = kinWorkDueDayText(due.to, field("dueAllDay"), now, names);
     clauses.push(
       day === null
         ? "took the date off"
@@ -1859,7 +2035,7 @@ export function kinWorkAllDay(
   const date = at === null ? null : new Date(at);
   return date === null || !allDay || Number.isNaN(date.getTime())
     ? null
-    : civilDayOf(dayInZone(date, names.zone));
+    : civilDayOf(kinCivilDay(date, names.zone));
 }
 
 /** What a screen showing one task shows. */
@@ -1890,7 +2066,7 @@ export function kinWorkItemState(
   if (
     AsyncResult.isFailure(result) &&
     kinWorkFailuresOf(result.cause).some(
-      (error) => isKinChatError(error) && error.reason === "not_found",
+      (error) => (isKinChatError(error) && error.reason === "not_found") || kinWorkRefused(error),
     )
   )
     return { _tag: "gone" };
@@ -2095,7 +2271,10 @@ const dayPattern = /^\d{4}-\d{2}-\d{2}$/;
 /** A picked day read back for display: "Fri 14 Nov", counted from today in `zone`, the company's. */
 export function kinWorkDueLabel(day: string, now: Date, zone: string | null = null): string {
   const [year, month, date] = day.split("-").map((part) => Number.parseInt(part, 10));
-  const label = kinWorkDay(civilDay(year ?? 1970, month ?? 1, date ?? 1), dayInZone(now, zone));
+  const label = kinWorkDay(
+    kinCivilDate(year ?? 1970, month ?? 1, date ?? 1),
+    kinCivilDay(now, zone),
+  );
   return label.charAt(0).toUpperCase() + label.slice(1);
 }
 
@@ -2104,8 +2283,8 @@ export function kinWorkDueChoices(
   now: Date,
   zone: string | null = null,
 ): ReadonlyArray<{ readonly label: string; readonly day: string }> {
-  const today = dayInZone(now, zone);
-  const at = (days: number) => civilDayOf(new Date(today.getTime() + days * DAY_MS));
+  const today = kinCivilDay(now, zone);
+  const at = (days: number) => civilDayOf(new Date(today.getTime() + days * KIN_DAY_MS));
   const weekday = today.getUTCDay();
   const toFriday = 5 - weekday;
   const toMonday = ((8 - weekday) % 7) + (weekday === 1 ? 7 : 0);

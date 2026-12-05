@@ -8,7 +8,10 @@ import {
   kinMissingRates,
   kinRateInput,
   kinRateMicros,
+  kinRatesOf,
+  kinRowEstimate,
   kinSettled,
+  kinSettledPayment,
   kinOwedAbout,
   kinTotalsEstimate,
   type KinRates,
@@ -46,6 +49,25 @@ describe("kinCurrency", () => {
     expect(kinEstimate(inr(100), rates)).toBeNull();
     expect(kinEstimate({ minor: 100, currency: "EUR" }, rates)).toBeNull();
     expect(kinEstimate(usd(100), null)).toBeNull();
+  });
+
+  it("lets the host's reference rate estimate a row alone, never a total or a settlement", () => {
+    const both = kinRatesOf({
+      homeCurrency: "INR",
+      rates: rates.rates,
+      referenceRates: [
+        { currency: "USD", rate: "83", day: "2026-11-30", source: "ECB" },
+        { currency: "EUR", rate: "90", day: "2026-11-30", source: "ECB" },
+      ],
+    });
+    const eur = { minor: 10_000, currency: "EUR" };
+    // Nobody set a euro rate: what adds up or says "your rate" stays as it was.
+    expect(kinEstimate(eur, both)).toBeNull();
+    expect(kinTotalsEstimate([inr(100), eur], both)?.all).toBeNull();
+    expect(kinSettled(eur, inr(900_000), "2026-11-30", both)?.difference).toBeNull();
+    // One row's "about": a rate a person set wins, and the reference rate covers the rest.
+    expect(kinRowEstimate(usd(100), both)?.text).toBe("about ₹8,425");
+    expect(kinRowEstimate(eur, both)?.text).toBe("about ₹9,000");
   });
 
   it("adds currencies only into an estimate, and only when every one has a rate", () => {
@@ -109,10 +131,41 @@ describe("kinCurrency", () => {
     const settled = kinSettled(usd(1250), inr(103_500), "2026-11-12", rates);
     expect(settled?.received).toBe("₹1,03,500");
     expect(settled?.impliedRate).toEqual({ currency: "USD", rate: "82.8", asOf: "2026-11-12" });
-    expect(settled?.implied).toMatch(/^₹82.8 per \$1, as of /);
+    expect(settled?.implied).toBe("a rate of 82.80");
     expect(settled?.difference).toBe("₹1,813 less than the estimate at your rate (₹1,05,313).");
     expect(kinSettled(usd(1250), inr(103_500), "2026-11-12", null)?.difference).toBeNull();
     expect(kinSettled(inr(1), inr(1), "2026-11-12", rates)).toBeNull();
+
+    const livePaid = {
+      paymentId: "p1",
+      amount: usd(1000),
+      received: inr(83_500),
+      rate: "83.500000",
+      paidOn: "2026-11-04",
+      note: "",
+      recordedAt: "2026-11-04T00:00:00.000Z",
+      voidedAt: null,
+    };
+    for (const invoiceAmount of [usd(1000), usd(1250)]) {
+      const fromPayment = kinSettledPayment({ amount: invoiceAmount, payments: [livePaid] }, rates);
+      expect(fromPayment?.received).toBe("₹83,500");
+      expect(fromPayment?.impliedRate).toEqual({
+        currency: "USD",
+        rate: "83.5",
+        asOf: "2026-11-04",
+      });
+      expect(fromPayment?.implied).toBe("a rate of 83.50");
+      expect(fromPayment?.difference).toBe("₹750 less than the estimate at your rate (₹84,250).");
+    }
+    expect(
+      kinSettledPayment(
+        {
+          amount: usd(1000),
+          payments: [{ ...livePaid, voidedAt: "2026-11-05T00:00:00.000Z" }],
+        },
+        rates,
+      ),
+    ).toBeNull();
   });
 
   it("names a foreign invoice's currency and finds the bank row that settled it", () => {

@@ -1,6 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off -- synchronous SHA-256 for device ids.
-import * as NodeCrypto from "node:crypto";
-
 import {
   KinPushError,
   type AuthSessionId,
@@ -21,6 +18,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
+import { shortHash } from "../shortHash.ts";
 
 import type { AuthenticatedSession } from "../../auth/EnvironmentAuth.ts";
 import { revokedBySession } from "../auth/ProofKeySessions.ts";
@@ -45,8 +43,7 @@ export type KinPushDevice = {
 };
 
 /** What logs and clients see instead of a token: 12 hex characters of its SHA-256. */
-export const kinPushDeviceId = (token: string) =>
-  NodeCrypto.createHash("sha256").update(token).digest("hex").slice(0, 12);
+export const kinPushDeviceId = (token: string) => shortHash(token, 12);
 
 /** Past this, registering a token drops the person's least recently registered one. */
 export const KIN_PUSH_DEVICES_PER_PERSON = 10;
@@ -54,6 +51,16 @@ export const KIN_PUSH_DEVICES_PER_PERSON = 10;
 const isKinPushError = Schema.is(KinPushError);
 const fail = (reason: KinPushError["reason"], message: string) =>
   Effect.fail(new KinPushError({ reason, message }));
+
+export const personIn = (
+  caller: KinPushCaller,
+  orgId: KinOrgId,
+): Effect.Effect<PersonIdentity, KinPushError> => {
+  const person = caller.people.find((candidate) => candidate.orgId === orgId);
+  return person === undefined
+    ? fail("not_member", "Only a person in this org can get its notifications.")
+    : Effect.succeed(person);
+};
 
 export class KinPushDevices extends Context.Service<
   KinPushDevices,
@@ -100,15 +107,7 @@ const make = Effect.gen(function* () {
           ),
         );
 
-  const personIn = (caller: KinPushCaller, orgId: KinOrgId) => {
-    const person = caller.people.find((candidate) => candidate.orgId === orgId);
-    return person === undefined
-      ? fail("not_member", "Only a person in this org can get its notifications.")
-      : Effect.succeed(person);
-  };
-
-  // T3 revokes sessions in SessionStore; reading its table keeps auth free of Kin hooks,
-  // as ApproverKeys does. Runs before every send. Expired sessions stay: a live socket outlives
+  // Reading SessionStore before every send keeps auth free of Kin hooks. Expired sessions stay: a live socket outlives
   // the session it registered under. A repaired proof key keeps its pushes; the phone
   // re-registers on connect anyway (mobile spec).
   const revoked = revokedBySession(sql, {

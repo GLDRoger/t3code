@@ -1,3 +1,5 @@
+import { capText } from "../text.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
 import { laneFor } from "../reply/replyLane.ts";
 import type { PendingUploadOwner } from "../../assets/AttachmentUpload.ts";
 import * as Floor from "../floor/KinFloor.ts";
@@ -5,9 +7,11 @@ import { ServerEnvironment } from "../../environment/ServerEnvironment.ts";
 import { OrchestratorV2 } from "../../orchestration-v2/Orchestrator.ts";
 import * as TaskCard from "../widgets/taskCard.ts";
 import {
+  KIN_ASK_SUBMIT_ACTION,
   KIN_CHOICE_CARD_ACTION,
   KIN_CHOICE_DISMISS_ACTION,
   KIN_CHOICE_UNDISMISS_ACTION,
+  KIN_CHOICE_UNDO_ACTION,
   KIN_MESSAGE_FIGURES_MAX,
   KIN_MESSAGE_PAGES_MAX,
   KIN_FIGURE_SCHEME,
@@ -15,8 +19,11 @@ import {
   KIN_TEAM_ROOM_TEAM_ID,
   KIN_PEOPLE_CHAT_TEAM_PREFIX,
   kinIsPeopleChat,
+  KinAskSubmit,
+  type KinAskId,
   KinChatError,
   KinChatId,
+  type KinEventId,
   KinMemberId,
   KinMessageId,
   KinWaitingId,
@@ -25,6 +32,10 @@ import {
   KinDeferralCard,
   KIN_MEMORY_CHANGES_CARD,
   KIN_DOC_CARD,
+  KIN_MAIL_RULE_CARD_TYPE,
+  KIN_MAIL_RULE_CARD_ACTIONS,
+  KinMailRuleCardState,
+  type KinMessageFileRef,
   type KinMessageRefInput,
   KIN_SOCIAL_PACK_CARD,
   KIN_SOCIAL_WEEK_CARD,
@@ -51,6 +62,7 @@ import {
   type KinChatsSubscribeInput,
   type KinOrgsListResult,
   type KinChatSummary,
+  kinHasActiveWakeup,
   type KinPresenceState,
   type KinChatHistoryInput,
   type KinChatHistoryResult,
@@ -77,6 +89,7 @@ import {
   type KinWidget,
   KinCardAsker,
   KIN_ASKER_ONLY_REFUSAL,
+  KIN_MONEY_IN_CHECK_CARD,
 } from "@t3tools/contracts";
 import {
   KIN_VISUAL_CARD_TYPE,
@@ -85,7 +98,6 @@ import {
 } from "@t3tools/shared/kinVisual";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
-import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Struct from "effect/Struct";
 import * as Effect from "effect/Effect";
@@ -103,20 +115,36 @@ import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { validateState } from "../widgets/registry.ts";
 import * as DeferralCard from "../widgets/deferralCard.ts";
 import { KinEventQueue } from "../lead/KinEventQueue.ts";
+import { cardTapFailureId } from "../lead/cardTapDeliveries.ts";
 import * as ChartCard from "../widgets/chartCard.ts";
 import * as VisualCard from "../widgets/visualCard.ts";
 import * as CardPlans from "../widgets/cardPlans.ts";
+import * as Asks from "../questions/KinAsks.ts";
 import * as ChoiceCard from "../widgets/choiceCard.ts";
-import { answerByReply, askedForCard, questionForCard } from "../questions/openQuestions.ts";
+import {
+  answerByReaction,
+  answerByReply,
+  askedForCard,
+  questionForCard,
+} from "../questions/openQuestions.ts";
+import {
+  asPersonWaits,
+  KinDeferralGithubReader,
+  readGithubLinks,
+} from "../triggers/deferralGithub.ts";
 import { undoDeferral } from "../triggers/KinTriggerService.ts";
 import * as ScheduledTasks from "../widgets/scheduledTaskCard.ts";
+import { settleStandingReminder } from "../triggers/standingReminder.ts";
 import * as ReminderCard from "../widgets/reminderCard.ts";
 import * as SocialCards from "../social/cards.ts";
 import { answerChange } from "../work/companyProfile.ts";
 import { answerShellChange } from "../shell/changes.ts";
 import { KinRefreshHub, KinRefreshObserver, KinWorkRefresh } from "./KinRefreshHub.ts";
+import { replaceSystemNotice } from "./systemNotice.ts";
 import { docsForViewer } from "./privateDocs.ts";
 import { previewRow } from "./chatRowPreview.ts";
+import { filesSwitch } from "../files/switch.ts";
+import { chips as fileChips } from "../files/visibility.ts";
 import { withLinks } from "./messageLinks.ts";
 import * as Hub from "./KinChatHub.ts";
 import { KinPresence, syncQueued } from "../reply/KinPresence.ts";
@@ -125,16 +153,34 @@ import { KinStop } from "../lead/KinStop.ts";
 import { isOrgOwner } from "../lead/orgState.ts";
 import { docPageSources } from "../work/docFiles.ts";
 import { turnSensitive } from "../work/sensitiveReads.ts";
-import { PICTURE_DOC_ORIGIN, pictureFileReader } from "../work/teamView.ts";
+import {
+  KIN_OWNER_LEVEL,
+  PICTURE_DOC_ORIGIN,
+  pictureFileReader,
+  viewerOfPeople,
+} from "../work/teamView.ts";
+import { hasTurnChanges } from "../lead/turnChanges.ts";
 import * as Repository from "./KinChatRepository.ts";
 import type { WriteAudience } from "./KinChatRepository.ts";
 import { KinAttachmentStore } from "./KinAttachmentStore.ts";
-import type { AgentIdentity, PersonIdentity } from "./KinIdentity.ts";
+import { KinIdentity, type AgentIdentity, type PersonIdentity } from "./KinIdentity.ts";
+import { finishPersonJoin, onPersonJoined } from "../lead/ChatSharing.ts";
+import { roomReadable } from "./memberAccess.ts";
 import * as Reactions from "./reactions.ts";
 import * as LeadAccess from "../lead/LeadAccess.ts";
 import * as Reach from "../lead/Reach.ts";
-import { ownerLevel, ownsAgent } from "../people/KinAccess.ts";
+import { ownerLevel, ownerLevelSql, ownsAgent } from "../people/KinAccess.ts";
+import { HELD_ID } from "../triggers/heldDelivery.ts";
+import { holdFor, relayWakeup } from "../triggers/quietHold.ts";
+/** Matches the choice card's window and the wake-up catch-up: older messages are not worth a wake. */
+import { DAY_MS as SOFT_REPLY_WINDOW_MS } from "../durations.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
+import { arrivalNoteId, isDismissedArrival } from "./arrivalNotes.ts";
+import { keySentSql } from "./keySent.ts";
 import { memberReads } from "./sharing.ts";
+import { KinChatService } from "./KinChatServiceKey.ts";
+
+export { KinChatService } from "./KinChatServiceKey.ts";
 
 const decodeChoiceCard = Schema.decodeUnknownEffect(KinChoiceCardState);
 const decodeDocCard = Schema.decodeUnknownEffect(KinDocCardState);
@@ -143,7 +189,7 @@ type Identity = PersonIdentity | AgentIdentity;
 type Viewers = ReadonlyArray<PersonIdentity>;
 type Caller = Identity | Viewers;
 type PersonCaller = PersonIdentity | Viewers;
-type ServiceError = Repository.RepositoryError;
+export type ServiceError = Repository.RepositoryError;
 type SendInput = KinMessagesSendInput & {
   readonly intent?: KinAgentIntent;
   readonly floorGrant?: string | undefined;
@@ -153,7 +199,9 @@ type SendInput = KinMessagesSendInput & {
    * A message for the one person in this direct chat (`KinLevelGate.postTo`): words checked for
    * them, not the owner's, and admitted outside the chat's floor (`KinFloor.admitToPerson`).
    */
-  readonly placeReplyFigures?: true;
+  readonly placeReplyFigures?: true | "named";
+  readonly reply?: true;
+  readonly silent?: true;
   readonly forChat?: true;
   /** With `forChat`: another person's words the agent passes on (`kin_relay`). */
   readonly relay?: KinMessageRelay;
@@ -191,7 +239,7 @@ export type ChoiceAnswerHandler = (input: {
   readonly orgId: KinOrgId;
   readonly widget: KinWidget;
   readonly personId: KinPersonId;
-  readonly memberId: KinMemberId;
+  readonly memberId: KinMemberId | undefined;
   readonly option: { readonly label: string; readonly kind?: "yes" | "no" | undefined };
   /** The fixed action the option runs, sealed when the card was drawn (`cardActions.ts`). */
   readonly plan?: CardPlans.CardPlan;
@@ -203,6 +251,15 @@ export type ChoiceAnswerHandler = (input: {
   KinChoiceOutcome | undefined,
   KinChatError | Repository.RepositoryError | SqlError.SqlError | Schema.SchemaError
 >;
+const decodeMailRuleCard = Schema.decodeUnknownOption(KinMailRuleCardState);
+
+export type MailRuleTapHandler = (input: {
+  readonly identity: PersonIdentity;
+  readonly widget: KinWidget;
+  readonly revision: number;
+  readonly action: (typeof KIN_MAIL_RULE_CARD_ACTIONS)[number];
+  readonly tapId: KinMessageId;
+}) => Effect.Effect<KinMailRuleCardState, KinChatError | SqlError.SqlError>;
 /**
  * Server work a person's Dismiss on a choice card, or their Undo of it, carries out in its own
  * transaction: the open question it asks closes as dismissed or opens again (`dismissed.ts`).
@@ -224,356 +281,422 @@ type WaitingInput = Pick<
   "chatId" | "personId" | "messageId" | "widgetId" | "reason"
 >;
 
-export class KinChatService extends Context.Service<
-  KinChatService,
-  {
-    /** `refused`: after a refused tap on a choice card rolled back, as its own step. */
-    readonly attachChoiceAnswers: (
-      handler: ChoiceAnswerHandler,
-      refused?: ChoiceRefusedHandler,
-      dismissed?: ChoiceDismissHandler,
-    ) => Effect.Effect<void, never, Scope.Scope>;
-    /**
-     * Reads a deferral's committed item for a card tap, attached by the lead runtime that owns
-     * memory. The tap reads it before its transaction, so it never waits on the memory lock there.
-     */
-    readonly attachDeferralItems: (
-      read: DeferralItemReader,
-    ) => Effect.Effect<void, never, Scope.Scope>;
-    readonly notice: (input: {
+export type KinChatServiceShape = {
+  readonly attachMailRuleTap: (
+    handler: MailRuleTapHandler,
+  ) => Effect.Effect<void, never, Scope.Scope>;
+  /** `refused`: after a refused tap on a choice card rolled back, as its own step. */
+  readonly attachChoiceAnswers: (
+    handler: ChoiceAnswerHandler,
+    refused?: ChoiceRefusedHandler,
+    dismissed?: ChoiceDismissHandler,
+  ) => Effect.Effect<void, never, Scope.Scope>;
+  /**
+   * Reads a deferral's committed item for a card tap, attached by the lead runtime that owns
+   * memory. The tap reads it before its transaction, so it never waits on the memory lock there.
+   */
+  readonly attachDeferralItems: (
+    read: DeferralItemReader,
+    github?: typeof KinDeferralGithubReader.Service,
+  ) => Effect.Effect<void, never, Scope.Scope>;
+  readonly dismissArrival: (input: {
+    readonly orgId: KinOrgId;
+    readonly key: string;
+  }) => Effect.Effect<void, ServiceError>;
+  readonly dismissCardTapFailures: (input: {
+    readonly orgId: KinOrgId;
+    readonly chatId: KinChatId;
+    readonly eventIds: ReadonlyArray<KinEventId>;
+  }) => Effect.Effect<void, ServiceError>;
+  readonly replaceSystemNotice: (
+    input: Parameters<typeof replaceSystemNotice>[0],
+  ) => Effect.Effect<void, ServiceError>;
+  readonly notice: (input: {
+    readonly messageId: KinMessageId;
+    readonly orgId: KinOrgId;
+    readonly chatId: KinChatId;
+    readonly body: string;
+    /** Files Kin already stored, such as a worker's screenshots; never a member's upload. */
+    readonly attachments?: ReadonlyArray<KinAttachment>;
+    readonly askRef?: NonNullable<KinMessage["askRef"]>;
+    readonly waitingFor?: KinPersonId;
+    /** Who `body` is for (`WriteAudience`), checked against the chat in the write's transaction. */
+    readonly audience: WriteAudience;
+    /** Posted as this lead while it is in the chat, such as a relay held through quiet hours. */
+    readonly from?: KinAgentId;
+    /** A row one agent sent into another's chat, or the answer carried back (`KinMessageRelay`). */
+    readonly relay?: KinMessageRelay;
+    readonly discussionId?: KinDiscussionId;
+    /** Shown, but never pushed or counted as unread. */
+    readonly silent?: true;
+    /** The time `body` names, which each reader's client puts on their own clock. */
+    readonly when?: KinMessageWhen;
+    /** A page Kin wrote under the reader's greeting, such as a teammate's morning page. */
+    readonly form?: "brief";
+  }) => Effect.Effect<
+    { readonly message: KinMessage; readonly waiting: KinWaitingItem | null },
+    ServiceError
+  >;
+  readonly resolveNotice: (input: {
+    readonly orgId: KinOrgId;
+    readonly waitingId: KinWaitingId;
+    readonly resolution: "answered" | "closed";
+  }) => Effect.Effect<void, ServiceError>;
+  readonly orgs: (
+    identities: ReadonlyArray<PersonIdentity>,
+  ) => Effect.Effect<KinOrgsListResult, ServiceError>;
+  readonly subscribe: (
+    identity: PersonCaller,
+    input: KinChatSubscribeInput,
+  ) => Stream.Stream<KinChatStreamEvent, ServiceError>;
+  readonly subscribeChats: (
+    identities: ReadonlyArray<PersonIdentity>,
+    input: KinChatsSubscribeInput,
+  ) => Stream.Stream<KinChatListEvent, ServiceError>;
+  readonly mute: (
+    identity: PersonCaller,
+    input: KinChatsMuteInput,
+  ) => Effect.Effect<KinChatMember, ServiceError>;
+  /** Pins or unpins a chat on the caller's own list; nobody else's row changes. */
+  readonly pin: (
+    identity: PersonCaller,
+    input: KinChatsPinInput,
+  ) => Effect.Effect<KinChatMember, ServiceError>;
+  /**
+   * Empties a chat for everyone in it, for good; memory, members and settings stay. The
+   * organisation's owner clears a group; a direct chat with a lead is cleared by the one
+   * person in it. A lead's turn answering a deleted message stops without a reply.
+   */
+  readonly clear: (
+    identity: PersonCaller,
+    input: KinChatsClearInput,
+  ) => Effect.Effect<KinChatsClearResult, ServiceError>;
+  readonly leaveChat: (
+    identity: PersonIdentity,
+    input: { readonly chatId: KinChatId; readonly memberId: KinMemberId },
+  ) => Effect.Effect<void, ServiceError>;
+  readonly createDirect: (
+    identity: PersonCaller,
+    input: KinChatsCreateDirectInput,
+  ) => Effect.Effect<KinChat, ServiceError>;
+  readonly send: (identity: Caller, input: SendInput) => Effect.Effect<KinMessage, ServiceError>;
+  readonly markLapsedQuestion: (
+    input: Parameters<Repository.KinChatRepository["Service"]["markLapsedQuestion"]>[0],
+  ) => Effect.Effect<void, ServiceError>;
+  /** A wake-up's one reply in a chat grows by a later segment of the same turn, in place. */
+  readonly extendReply: (
+    agent: AgentIdentity,
+    input: {
+      readonly chatId: KinChatId;
       readonly messageId: KinMessageId;
-      readonly orgId: KinOrgId;
-      readonly chatId: KinChatId;
       readonly body: string;
-      /** Files Kin already stored, such as a worker's screenshots; never a member's upload. */
-      readonly attachments?: ReadonlyArray<KinAttachment>;
-      readonly waitingFor?: KinPersonId;
-      /** Who `body` is for (`WriteAudience`), checked against the chat in the write's transaction. */
-      readonly audience: WriteAudience;
-      /** Posted as this lead while it is in the chat, such as a relay held through quiet hours. */
-      readonly from?: KinAgentId;
-      /** A row one agent sent into another's chat, or the answer carried back (`KinMessageRelay`). */
-      readonly relay?: KinMessageRelay;
-      readonly discussionId?: KinDiscussionId;
-      /** Shown, but never pushed or counted as unread. */
-      readonly silent?: true;
-      /** The time `body` names, which each reader's client puts on their own clock. */
-      readonly when?: KinMessageWhen;
-      /** A page Kin wrote under the reader's greeting, such as a teammate's morning page. */
-      readonly form?: "brief";
-    }) => Effect.Effect<
-      { readonly message: KinMessage; readonly waiting: KinWaitingItem | null },
-      ServiceError
-    >;
-    readonly resolveNotice: (input: {
-      readonly orgId: KinOrgId;
-      readonly waitingId: KinWaitingId;
-      readonly resolution: "answered" | "closed";
-    }) => Effect.Effect<void, ServiceError>;
-    readonly orgs: (
-      identities: ReadonlyArray<PersonIdentity>,
-    ) => Effect.Effect<KinOrgsListResult, ServiceError>;
-    readonly subscribe: (
-      identity: PersonCaller,
-      input: KinChatSubscribeInput,
-    ) => Stream.Stream<KinChatStreamEvent, ServiceError>;
-    readonly subscribeChats: (
-      identities: ReadonlyArray<PersonIdentity>,
-      input: KinChatsSubscribeInput,
-    ) => Stream.Stream<KinChatListEvent, ServiceError>;
-    readonly mute: (
-      identity: PersonCaller,
-      input: KinChatsMuteInput,
-    ) => Effect.Effect<KinChatMember, ServiceError>;
-    /** Pins or unpins a chat on the caller's own list; nobody else's row changes. */
-    readonly pin: (
-      identity: PersonCaller,
-      input: KinChatsPinInput,
-    ) => Effect.Effect<KinChatMember, ServiceError>;
-    /**
-     * Empties a chat for everyone in it, for good; memory, members and settings stay. The
-     * organisation's owner clears a group; a direct chat with a lead is cleared by the one
-     * person in it. A lead's turn answering a deleted message stops without a reply.
-     */
-    readonly clear: (
-      identity: PersonCaller,
-      input: KinChatsClearInput,
-    ) => Effect.Effect<KinChatsClearResult, ServiceError>;
-    readonly leaveChat: (
-      identity: PersonIdentity,
-      input: { readonly chatId: KinChatId; readonly memberId: KinMemberId },
-    ) => Effect.Effect<void, ServiceError>;
-    readonly createDirect: (
-      identity: PersonCaller,
-      input: KinChatsCreateDirectInput,
-    ) => Effect.Effect<KinChat, ServiceError>;
-    readonly send: (identity: Caller, input: SendInput) => Effect.Effect<KinMessage, ServiceError>;
-    /** A wake-up's one reply in a chat grows by a later segment of the same turn, in place. */
-    readonly extendReply: (
-      agent: AgentIdentity,
-      input: {
-        readonly chatId: KinChatId;
-        readonly messageId: KinMessageId;
-        readonly body: string;
-        readonly lead?: true;
-        readonly money?: ReadonlyArray<string>;
-      },
-    ) => Effect.Effect<KinMessage, ServiceError>;
-    /** Whether this person is in the chat whose message carries the stored file. */
-    readonly attachmentReadable: (
-      caller: PersonCaller,
-      attachmentId: string,
-    ) => Effect.Effect<boolean, ServiceError>;
-    readonly read: (
-      identity: AgentIdentity,
-      input: {
-        readonly chatId: KinChatId;
-        readonly afterSeq?: number | undefined;
-        readonly beforeSeq?: number | undefined;
-        readonly limit?: number | undefined;
-      },
-    ) => Effect.Effect<ReadonlyArray<KinMessage>, ServiceError>;
-    readonly history: (
-      identity: Caller,
-      input: KinChatHistoryInput,
-    ) => Effect.Effect<KinChatHistoryResult, ServiceError>;
-    readonly markRead: (
-      identity: Caller,
-      input: KinMessagesMarkReadInput,
-    ) => Effect.Effect<void, ServiceError>;
-    readonly upsertWidget: (
-      identity: Identity,
-      input: WidgetUpsertInput,
-    ) => Effect.Effect<KinWidget, ServiceError>;
-    readonly createTaskCard: (input: {
-      readonly orgId: KinOrgId;
+      readonly lead?: true;
+      readonly money?: ReadonlyArray<string>;
+      /** An earlier turn's message: joined only while nothing but Kin's lines came after it. */
+      readonly onlyIfLast?: true;
+    },
+  ) => Effect.Effect<KinMessage, ServiceError>;
+  /** Whether this person is in the chat whose message carries the stored file. */
+  readonly attachmentReadable: (
+    caller: PersonCaller,
+    attachmentId: string,
+  ) => Effect.Effect<boolean, ServiceError>;
+  readonly read: (
+    identity: AgentIdentity,
+    input: {
       readonly chatId: KinChatId;
-      readonly audience: WriteAudience;
-      readonly authorAgentId: KinAgentId;
-      readonly threadId: ThreadId;
-      /** T3's id for the delegated task, which task_cancel takes; else the thread's. */
-      readonly taskId?: NodeId;
+      readonly afterSeq?: number | undefined;
+      readonly beforeSeq?: number | undefined;
+      readonly limit?: number | undefined;
+    },
+  ) => Effect.Effect<ReadonlyArray<KinMessage>, ServiceError>;
+  readonly history: (
+    identity: Caller,
+    input: KinChatHistoryInput,
+  ) => Effect.Effect<KinChatHistoryResult, ServiceError>;
+  readonly markRead: (
+    identity: Caller,
+    input: KinMessagesMarkReadInput,
+  ) => Effect.Effect<void, ServiceError>;
+  readonly upsertWidget: (
+    identity: Identity,
+    input: WidgetUpsertInput,
+  ) => Effect.Effect<KinWidget, ServiceError>;
+  readonly createTaskCard: (input: {
+    readonly orgId: KinOrgId;
+    readonly chatId: KinChatId;
+    readonly audience: WriteAudience;
+    readonly authorAgentId: KinAgentId;
+    readonly threadId: ThreadId;
+    /** T3's id for the delegated task, which task_cancel takes; else the thread's. */
+    readonly taskId?: NodeId;
+    readonly title: string;
+    readonly model: string | null;
+  }) => Effect.Effect<KinWidget, ServiceError, OrchestratorV2 | ServerEnvironment>;
+  readonly reviseChoice: (input: {
+    readonly orgId: KinOrgId;
+    readonly widgetId: KinWidgetId;
+    readonly expectedRevision: number;
+    readonly state: Pick<KinChoiceCardState, "question" | "detail" | "options">;
+    readonly rebind: (widget: KinWidget) => Effect.Effect<void, SqlError.SqlError>;
+  }) => Effect.Effect<KinWidget, ServiceError>;
+  /**
+   * Server-only: closes an unanswered choice card, as replaced by a newer one for the same
+   * thing, or with `outcome` saying what became of it (an open question's default taken).
+   */
+  readonly closeReplaced: (input: {
+    readonly orgId: KinOrgId;
+    readonly widgetId: KinWidgetId;
+    readonly outcome?: KinChoiceOutcome;
+    /** The newer card that replaces it: its answer is told on this one too. */
+    readonly by?: KinWidgetId;
+    /** Its title once closed, where the open one said it was still open. */
+    readonly question?: string;
+  }) => Effect.Effect<void, ServiceError>;
+  /**
+   * Server-only: a choice card `closeReplaced` closed with an outcome takes taps again, as it was
+   * asked, from `awaiting`. False when it is not such a card.
+   */
+  readonly reopenClosed: (input: {
+    readonly orgId: KinOrgId;
+    readonly widgetId: KinWidgetId;
+    readonly awaiting: ReadonlyArray<KinPersonId>;
+  }) => Effect.Effect<boolean, ServiceError>;
+  readonly reopenAnswered: (input: {
+    readonly orgId: KinOrgId;
+    readonly widgetId: KinWidgetId;
+    readonly revision: number;
+    readonly personId: KinPersonId;
+    readonly optionId: string;
+  }) => Effect.Effect<boolean, ServiceError>;
+  /** Server-only: what became of a send card's Confirm: sending, then sent or failed. */
+  readonly setSendOutcome: (input: {
+    readonly orgId: KinOrgId;
+    readonly widgetId: KinWidgetId;
+    readonly outcome: NonNullable<KinSendCard["outcome"]>;
+    /** "chat" when the chat turned shared since the Confirm: the caller passes no reason. */
+    readonly audience?: "owner" | "chat";
+  }) => Effect.Effect<KinWidget, ServiceError>;
+  /** Server-only: a draft's doc card was sent up; from then on it says to whom, once. */
+  readonly setDocCardSent: (input: {
+    readonly orgId: KinOrgId;
+    readonly widgetId: KinWidgetId;
+    readonly sent: NonNullable<NonNullable<KinDocCardState["draft"]>["sent"]>;
+  }) => Effect.Effect<KinWidget, ServiceError>;
+  /** Server-only: the owner asked for changes first on what a draft's card sent up; it is sendable again. */
+  readonly setDocCardChangesFirst: (input: {
+    readonly orgId: KinOrgId;
+    readonly widgetId: KinWidgetId;
+    readonly changesFirst: NonNullable<NonNullable<KinDocCardState["draft"]>["changesFirst"]>;
+  }) => Effect.Effect<KinWidget, ServiceError>;
+  /**
+   * Server-only: what a draft's card sent up changed before it was approved; it is sendable
+   * again, with the doc's title and client as they are now, which Send to checks.
+   */
+  readonly setDocCardChanged: (input: {
+    readonly orgId: KinOrgId;
+    readonly widgetId: KinWidgetId;
+    readonly changed: NonNullable<NonNullable<KinDocCardState["draft"]>["changed"]>;
+    readonly now?: {
       readonly title: string;
-      readonly model: string | null;
-    }) => Effect.Effect<KinWidget, ServiceError, OrchestratorV2 | ServerEnvironment>;
-    /**
-     * Server-only: closes an unanswered choice card, as replaced by a newer one for the same
-     * thing, or with `outcome` saying what became of it (an open question's default taken).
-     */
-    readonly closeReplaced: (input: {
+      readonly client: NonNullable<KinDocCardState["draft"]>["client"];
+    };
+  }) => Effect.Effect<KinWidget, ServiceError>;
+  /**
+   * Server-only, in the doc write's transaction: its draft cards take the doc's new text (a long
+   * one's opening, with `whole`), and open chats read each card again, as its viewer may see it
+   * now (`docsForViewer`).
+   */
+  readonly refreshDocCards: (input: {
+    readonly orgId: KinOrgId;
+    readonly recordId: string;
+    readonly text?: string;
+    readonly whole?: NonNullable<KinDocCardState["draft"]>["whole"];
+  }) => Effect.Effect<void, ServiceError>;
+  /** Server-only: refused unless this person may post a message in this chat now (`send`'s check). */
+  readonly mayPost: (
+    person: PersonIdentity,
+    chatId: KinChatId,
+  ) => Effect.Effect<void, ServiceError>;
+  /**
+   * Server-only: the owner switched an unanswered send card's From. Bound to the revision he
+   * saw, and keeps the card's posted time, so its expiry doesn't move.
+   */
+  readonly setSendCard: (input: {
+    readonly orgId: KinOrgId;
+    readonly widgetId: KinWidgetId;
+    readonly revision: number;
+    readonly detail: string;
+    readonly send: KinSendCard;
+  }) => Effect.Effect<KinWidget, ServiceError>;
+  readonly act: (
+    identity: PersonCaller,
+    input: KinWidgetsActInput,
+  ) => Effect.Effect<KinMessage, ServiceError>;
+  /**
+   * The person decided an approval card on their own tap (signed approve or reject): their read
+   * mark reaches the card's message, in a chat of theirs.
+   */
+  readonly answeredApproval: (
+    people: Viewers,
+    actionId: KinActionId,
+  ) => Effect.Effect<void, ServiceError>;
+  /** Whether `act` would let this person tap the card at all: an active writing member who reads it. */
+  readonly canTap: (
+    identity: PersonIdentity,
+    input: { readonly widgetId: KinWidgetId },
+  ) => Effect.Effect<void, ServiceError>;
+  /** Posts a lead's choice card under the same floor and flood rules as its text replies. */
+  /**
+   * Turns the caller's reaction on or off; one per member per message, so a new one replaces
+   * theirs. An owner's 👍/👎 answers a yes/no choice card like a tap, and on the lead's latest
+   * question wakes it as a soft reply; a 👎 elsewhere wakes it once. Privileged cards refuse.
+   */
+  readonly react: (
+    identity: Caller,
+    // `chatId` pins the message to one chat: `kin_react` passes its wake-up's lane.
+    input: KinMessagesReactInput & { readonly chatId?: KinChatId },
+  ) => Effect.Effect<KinReaction, ServiceError>;
+  readonly postAsk: (
+    identity: AgentIdentity,
+    input: {
+      readonly chatId: KinChatId;
+      readonly personId: KinPersonId;
+      readonly state: KinChoiceCardState;
+      readonly clientMessageId: string;
+      /** Kin's own unprompted card: it waits in Needs you but never rings. */
+      readonly silent?: true;
+    },
+  ) => Effect.Effect<KinWidget, ServiceError>;
+  readonly readAsk: (
+    caller: Viewers,
+    askId: KinAskId,
+  ) => Effect.Effect<{ askId: KinAskId; chatId: KinChatId; widget: KinWidget }, ServiceError>;
+  readonly mootAsks: (input: Asks.MootInput) => Effect.Effect<number, ServiceError>;
+  /** A card Kin asks through the ask record (`KinAsks.open`, host source), and where it is. */
+  readonly openHostAsk: (
+    input: HostAsk,
+  ) => Effect.Effect<
+    { askId: KinAskId; widgetId: KinWidgetId; messageId: KinMessageId; retry: boolean },
+    ServiceError
+  >;
+  readonly sweepAsks: (orgId: KinOrgId, now: number) => Effect.Effect<void, ServiceError>;
+  readonly ask: (
+    identity: AgentIdentity,
+    input: ChoiceCard.AskInput & {
+      readonly chatId: KinChatId;
+      readonly clientMessageId: string;
+      /** For the one person whose chat it is, its words already checked for them (`askTo`). */
+      readonly forChat?: true;
+      /** Kin's own unprompted card: it waits in Needs you but never rings. */
+      readonly silent?: true;
+    },
+  ) => Effect.Effect<KinWidget, ServiceError>;
+  /** A card Kin fills from stored rows, such as a doc card; no tap answers it. */
+  readonly showCard: (
+    identity: AgentIdentity,
+    input: {
+      readonly chatId: KinChatId;
+      readonly clientMessageId: string;
+      readonly type: typeof KIN_DOC_CARD;
+      readonly state: unknown;
+      /** The turn's own: `evidence` in a turn nobody's message woke, as a chart posts. */
+      readonly intent?: "answer" | "evidence";
+    },
+  ) => Effect.Effect<KinWidget, ServiceError>;
+  readonly showMailRule: (
+    identity: AgentIdentity,
+    input: {
+      readonly chatId: KinChatId;
+      readonly state: KinMailRuleCardState;
+      /** Older open proposals this one changes: each closes as replaced, so only one can be tapped. */
+      readonly replaces?: ReadonlyArray<KinWidgetId>;
+    },
+  ) => Effect.Effect<KinWidget, ServiceError>;
+  /** `kin_chart`'s card: the agent's own message in that chat, limited like any other post. */
+  readonly chart: (
+    identity: AgentIdentity,
+    input: ChartCard.ChartInput & {
+      readonly chatId: KinChatId;
+      readonly clientMessageId: string;
+      /** The intent the turn's text reply carries: an answer, or evidence when nobody asked. */
+      readonly intent: "answer" | "evidence";
+    },
+  ) => Effect.Effect<KinWidget | { readonly figure: string }, ServiceError>;
+  /** `kin_visual`'s card: the page is kept as a file of that chat and the card points at it. */
+  readonly visual: (
+    identity: AgentIdentity,
+    input: VisualCard.VisualInput & {
+      readonly chatId: KinChatId;
+      readonly clientMessageId: string;
+      readonly intent: "answer" | "evidence";
+    },
+  ) => Effect.Effect<KinWidget | { readonly figure: string }, ServiceError>;
+  /**
+   * `kin_picture`'s image and its doc's chip, on the turn's reply in that chat, or on a message
+   * of its own outside one. `attachmentId` is the image it carries: a retry's is the earlier one.
+   */
+  readonly picture: (
+    identity: AgentIdentity,
+    input: {
+      readonly chatId: KinChatId;
+      readonly clientMessageId: string;
+      readonly intent: "answer" | "evidence";
+      readonly attachment: KinAttachment;
+      readonly doc: Repository.PictureDoc;
+    },
+  ) => Effect.Effect<
+    { readonly placed: "reply" | "message"; readonly attachmentId: string },
+    ServiceError
+  >;
+  /**
+   * Before a batch of `kin_picture`'s images is made: the agent may post in the chat, and how
+   * many of them, in order, the reply (or the turn's messages, outside one) has room for, those
+   * placed already included. With room for none, it fails.
+   */
+  readonly pictureRoom: (
+    identity: AgentIdentity,
+    input: { readonly chatId: KinChatId; readonly clientMessageIds: ReadonlyArray<string> },
+  ) => Effect.Effect<number, ServiceError>;
+  readonly replyCard: (
+    agent: AgentIdentity,
+    chatId: KinChatId,
+  ) => Effect.Effect<KinMessageId | null, ServiceError>;
+  readonly settleFigures: (
+    agent: AgentIdentity,
+    chatId: KinChatId,
+    intent: "answer" | "evidence",
+  ) => Effect.Effect<void, ServiceError>;
+  readonly discardFigures: (input: {
+    orgId: KinOrgId;
+    agentId: KinAgentId;
+    wakeupId: NonNullable<AgentIdentity["wakeupId"]>;
+    chatId?: KinChatId;
+  }) => Effect.Effect<number, ServiceError>;
+  readonly setChoiceOutcome: (
+    agent: AgentIdentity,
+    input: { chatId: KinChatId; text: string },
+  ) => Effect.Effect<boolean, ServiceError>;
+  /** What the route serving a chat's page needs: the org it belongs to and that chat's files. */
+  readonly visualSources: (attachmentId: string) => Effect.Effect<
+    Option.Option<{
       readonly orgId: KinOrgId;
-      readonly widgetId: KinWidgetId;
-      readonly outcome?: KinChoiceOutcome;
-      /** The newer card that replaces it: its answer is told on this one too. */
-      readonly by?: KinWidgetId;
-      /** Its title once closed, where the open one said it was still open. */
-      readonly question?: string;
-    }) => Effect.Effect<void, ServiceError>;
-    /**
-     * Server-only: a choice card `closeReplaced` closed with an outcome takes taps again, as it was
-     * asked, from `awaiting`. False when it is not such a card.
-     */
-    readonly reopenClosed: (input: {
-      readonly orgId: KinOrgId;
-      readonly widgetId: KinWidgetId;
-      readonly awaiting: ReadonlyArray<KinPersonId>;
-    }) => Effect.Effect<boolean, ServiceError>;
-    /** Server-only: what became of a send card's Confirm: sending, then sent or failed. */
-    readonly setSendOutcome: (input: {
-      readonly orgId: KinOrgId;
-      readonly widgetId: KinWidgetId;
-      readonly outcome: NonNullable<KinSendCard["outcome"]>;
-      /** "chat" when the chat turned shared since the Confirm: the caller passes no reason. */
-      readonly audience?: "owner" | "chat";
-    }) => Effect.Effect<KinWidget, ServiceError>;
-    /** Server-only: a draft's doc card was sent up; from then on it says to whom, once. */
-    readonly setDocCardSent: (input: {
-      readonly orgId: KinOrgId;
-      readonly widgetId: KinWidgetId;
-      readonly sent: NonNullable<NonNullable<KinDocCardState["draft"]>["sent"]>;
-    }) => Effect.Effect<KinWidget, ServiceError>;
-    /** Server-only: the owner asked for changes first on what a draft's card sent up; it is sendable again. */
-    readonly setDocCardChangesFirst: (input: {
-      readonly orgId: KinOrgId;
-      readonly widgetId: KinWidgetId;
-      readonly changesFirst: NonNullable<NonNullable<KinDocCardState["draft"]>["changesFirst"]>;
-    }) => Effect.Effect<KinWidget, ServiceError>;
-    /**
-     * Server-only: what a draft's card sent up changed before it was approved; it is sendable
-     * again, with the doc's title and client as they are now, which Send to checks.
-     */
-    readonly setDocCardChanged: (input: {
-      readonly orgId: KinOrgId;
-      readonly widgetId: KinWidgetId;
-      readonly changed: NonNullable<NonNullable<KinDocCardState["draft"]>["changed"]>;
-      readonly now?: {
-        readonly title: string;
-        readonly client: NonNullable<KinDocCardState["draft"]>["client"];
-      };
-    }) => Effect.Effect<KinWidget, ServiceError>;
-    /**
-     * Server-only, in the doc write's transaction: its draft cards take the doc's new text (a long
-     * one's opening, with `whole`), and open chats read each card again, as its viewer may see it
-     * now (`docsForViewer`).
-     */
-    readonly refreshDocCards: (input: {
-      readonly orgId: KinOrgId;
-      readonly recordId: string;
-      readonly text?: string;
-      readonly whole?: NonNullable<KinDocCardState["draft"]>["whole"];
-    }) => Effect.Effect<void, ServiceError>;
-    /** Server-only: refused unless this person may post a message in this chat now (`send`'s check). */
-    readonly mayPost: (
-      person: PersonIdentity,
-      chatId: KinChatId,
-    ) => Effect.Effect<void, ServiceError>;
-    /**
-     * Server-only: the owner switched an unanswered send card's From. Bound to the revision he
-     * saw, and keeps the card's posted time, so its expiry doesn't move.
-     */
-    readonly setSendCard: (input: {
-      readonly orgId: KinOrgId;
-      readonly widgetId: KinWidgetId;
-      readonly revision: number;
-      readonly detail: string;
-      readonly send: KinSendCard;
-    }) => Effect.Effect<KinWidget, ServiceError>;
-    readonly act: (
-      identity: PersonCaller,
-      input: KinWidgetsActInput,
-    ) => Effect.Effect<KinMessage, ServiceError>;
-    /**
-     * The person decided an approval card on their own tap (signed approve or reject): their read
-     * mark reaches the card's message, in a chat of theirs.
-     */
-    readonly answeredApproval: (
-      people: Viewers,
-      actionId: KinActionId,
-    ) => Effect.Effect<void, ServiceError>;
-    /** Whether `act` would let this person tap the card at all: an active writing member who reads it. */
-    readonly canTap: (
-      identity: PersonIdentity,
-      input: { readonly widgetId: KinWidgetId },
-    ) => Effect.Effect<void, ServiceError>;
-    /** Posts a lead's choice card under the same floor and flood rules as its text replies. */
-    /**
-     * Turns the caller's reaction on or off; one per member per message, so a new one replaces
-     * theirs. An owner's 👍/👎 answers a yes/no choice card like a tap, and on the lead's latest
-     * question wakes it as a soft reply; a 👎 elsewhere wakes it once. Privileged cards refuse.
-     */
-    readonly react: (
-      identity: Caller,
-      // `chatId` pins the message to one chat: `kin_react` passes its wake-up's lane.
-      input: KinMessagesReactInput & { readonly chatId?: KinChatId },
-    ) => Effect.Effect<KinReaction, ServiceError>;
-    readonly ask: (
-      identity: AgentIdentity,
-      input: ChoiceCard.AskInput & {
-        readonly chatId: KinChatId;
-        readonly clientMessageId: string;
-        /** For the one person whose chat it is, its words already checked for them (`askTo`). */
-        readonly forChat?: true;
-        /** Kin's own unprompted card: it waits in Needs you but never rings. */
-        readonly silent?: true;
-      },
-    ) => Effect.Effect<KinWidget, ServiceError>;
-    /** A card Kin fills from stored rows, such as a doc card; no tap answers it. */
-    readonly showCard: (
-      identity: AgentIdentity,
-      input: {
-        readonly chatId: KinChatId;
-        readonly clientMessageId: string;
-        readonly type: typeof KIN_DOC_CARD;
-        readonly state: unknown;
-        /** The turn's own: `evidence` in a turn nobody's message woke, as a chart posts. */
-        readonly intent?: "answer" | "evidence";
-      },
-    ) => Effect.Effect<KinWidget, ServiceError>;
-    /** `kin_chart`'s card: the agent's own message in that chat, limited like any other post. */
-    readonly chart: (
-      identity: AgentIdentity,
-      input: ChartCard.ChartInput & {
-        readonly chatId: KinChatId;
-        readonly clientMessageId: string;
-        /** The intent the turn's text reply carries: an answer, or evidence when nobody asked. */
-        readonly intent: "answer" | "evidence";
-      },
-    ) => Effect.Effect<KinWidget | { readonly figure: string }, ServiceError>;
-    /** `kin_visual`'s card: the page is kept as a file of that chat and the card points at it. */
-    readonly visual: (
-      identity: AgentIdentity,
-      input: VisualCard.VisualInput & {
-        readonly chatId: KinChatId;
-        readonly clientMessageId: string;
-        readonly intent: "answer" | "evidence";
-      },
-    ) => Effect.Effect<KinWidget | { readonly figure: string }, ServiceError>;
-    /**
-     * `kin_picture`'s image and its doc's chip, on the turn's reply in that chat, or on a message
-     * of its own outside one. `attachmentId` is the image it carries: a retry's is the earlier one.
-     */
-    readonly picture: (
-      identity: AgentIdentity,
-      input: {
-        readonly chatId: KinChatId;
-        readonly clientMessageId: string;
-        readonly intent: "answer" | "evidence";
-        readonly attachment: KinAttachment;
-        readonly doc: Repository.PictureDoc;
-      },
-    ) => Effect.Effect<
-      { readonly placed: "reply" | "message"; readonly attachmentId: string },
-      ServiceError
-    >;
-    /**
-     * Before a batch of `kin_picture`'s images is made: the agent may post in the chat, and how
-     * many of them, in order, the reply (or the turn's messages, outside one) has room for, those
-     * placed already included. With room for none, it fails.
-     */
-    readonly pictureRoom: (
-      identity: AgentIdentity,
-      input: { readonly chatId: KinChatId; readonly clientMessageIds: ReadonlyArray<string> },
-    ) => Effect.Effect<number, ServiceError>;
-    readonly replyCard: (
-      agent: AgentIdentity,
-      chatId: KinChatId,
-    ) => Effect.Effect<KinMessageId | null, ServiceError>;
-    readonly settleFigures: (
-      agent: AgentIdentity,
-      chatId: KinChatId,
-      intent: "answer" | "evidence",
-    ) => Effect.Effect<void, ServiceError>;
-    readonly discardFigures: (input: {
-      orgId: KinOrgId;
-      agentId: KinAgentId;
-      wakeupId: NonNullable<AgentIdentity["wakeupId"]>;
-      chatId?: KinChatId;
-    }) => Effect.Effect<number, ServiceError>;
-    readonly setChoiceOutcome: (
-      agent: AgentIdentity,
-      input: { chatId: KinChatId; text: string },
-    ) => Effect.Effect<boolean, ServiceError>;
-    /** What the route serving a chat's page needs: the org it belongs to and that chat's files. */
-    readonly visualSources: (attachmentId: string) => Effect.Effect<
-      Option.Option<{
-        readonly orgId: KinOrgId;
-        readonly files: ReadonlyArray<{
-          readonly attachmentId: string;
-          readonly mimeType: string | null;
-        }>;
-      }>,
-      ServiceError
-    >;
-    readonly addWaiting: (
-      identity: Identity,
-      input: WaitingInput,
-    ) => Effect.Effect<KinWaitingItem, ServiceError>;
-    readonly resolveWaiting: (
-      identity: Identity,
-      input: { readonly waitingId: KinWaitingId; readonly resolution: string },
-    ) => Effect.Effect<KinWaitingItem, ServiceError>;
-  }
->()("t3/kin/chat/KinChatService") {}
+      readonly files: ReadonlyArray<{
+        readonly attachmentId: string;
+        readonly mimeType: string | null;
+      }>;
+    }>,
+    ServiceError
+  >;
+  readonly addWaiting: (
+    identity: Identity,
+    input: WaitingInput,
+  ) => Effect.Effect<KinWaitingItem, ServiceError>;
+  readonly resolveWaiting: (
+    identity: Identity,
+    input: { readonly waitingId: KinWaitingId; readonly resolution: string },
+  ) => Effect.Effect<KinWaitingItem, ServiceError>;
+};
 
 const decodeRead = Schema.decodeUnknownEffect(
   Schema.Struct({
@@ -606,19 +729,29 @@ const decodeSend = Schema.decodeEffect(KinMessagesSendInput);
 const decodeIntent = Schema.decodeEffect(KinAgentIntent);
 const decodeOwnerCheckCard = Schema.decodeUnknownEffect(KinOwnerCheckCard);
 const decodeDeferralCard = Schema.decodeUnknownEffect(KinDeferralCard);
+const decodeDeferralCardOption = Schema.decodeUnknownOption(KinDeferralCard);
 const decodeAct = Schema.decodeEffect(KinWidgetsActInput);
 const decodeReact = Schema.decodeEffect(KinMessagesReactInput);
 const decodeChoice = Schema.decodeUnknownEffect(KinChoiceCardState);
 /** Cards a reaction may land on; every other type (approval, level, review, deferral) refuses. */
 const REACTABLE_WIDGETS = new Set(["choice", "task", "routine"]);
+const SERVER_POST_ID_PREFIX = "kin-server-post:";
 const decodeAsker = Schema.decodeUnknownOption(Schema.Struct({ askedBy: KinCardAsker }));
 /** Who asked for a shared chat's own reminder or routine, from its card (`KinCardAsker`). */
-const chatOwnAsker = (widget: KinWidget) =>
-  widget.type === "reminder" || widget.type === "scheduled_task" || widget.type === "deferral"
+const chatOwnAsker = (widget: KinWidget) => {
+  if (widget.type === "deferral") {
+    const card = Option.getOrUndefined(decodeDeferralCardOption(widget.state));
+    return card?.onDue === "remind" ? card.askedBy : undefined;
+  }
+  return widget.type === "reminder" || widget.type === "scheduled_task"
     ? Option.getOrUndefined(decodeAsker(widget.state))?.askedBy
     : undefined;
-/** Matches the choice card's window and the wake-up catch-up: older messages are not worth a wake. */
-const SOFT_REPLY_WINDOW_MS = 24 * 60 * 60 * 1000;
+};
+const decodeAskSubmit = Schema.decodeUnknownEffect(KinAskSubmit);
+const askUnavailable = new KinChatError({
+  reason: "unavailable",
+  message: "Avalon Flow is unavailable.",
+});
 const encodeAction = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const DEFERRAL_DECISIONS: ReadonlySet<string> = new Set(["start_now", "monday", "cancel"]);
 const decodeTapBody = Schema.decodeUnknownOption(
@@ -628,28 +761,35 @@ const decodeTapBody = Schema.decodeUnknownOption(
       revision: Schema.Number,
       actionId: Schema.String,
       value: Schema.optional(Schema.Unknown),
+      ask: Schema.optional(Schema.Boolean),
     }),
   ),
 );
 const invalidState = new KinChatError({ reason: "invalid_state", message: "Invalid chat input." });
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
+const relayPerson = (message: KinMessage) =>
+  message.relay?.kind === "sent_by" ? message.relay.personId : undefined;
+
 /** How a dismissed card's waiting rows read as resolved. */
 const DISMISSED = "dismissed";
 /** An agent's question in words that its card in the same chat now asks. */
 const ON_CARD = "asked on its card";
-const notFound = new KinChatError({ reason: "not_found", message: "Kin record not found." });
+const notFound = new KinChatError({
+  reason: "not_found",
+  message: "Avalon Flow record not found.",
+});
 const isKinChatError = Schema.is(KinChatError);
 // Live inserts also advance change_seq, so refresh the client's frozen change cursor well under
 // resume's 200-message reset cap.
 const checkpointEvery = 100;
-/** The flood bound on one wake-up's posts in one chat, natural replies and kin_chat_post alike. */
 const PREVIEW_LOOKBACK = 20;
 const BOOKKEEPING_TEXT = /^(?:(?:Remembered|Forgot|Updated|Replaced|Memory): |Deferred to )/;
 const deferralCardOption = Schema.decodeUnknownOption(KinDeferralCard);
-export const KIN_WAKEUP_MESSAGE_LIMIT = 8;
+/** The wake-up's flood bound for tool posts in one chat. Finished replies bypass it. */
+const KIN_WAKEUP_MESSAGE_LIMIT = 8;
 /** Pictures one reply carries; a message's images are drawn as one gallery. */
 const KIN_REPLY_PICTURES_MAX = 4;
-export const KIN_WAKEUP_CHAR_LIMIT = 32_000;
+const KIN_WAKEUP_CHAR_LIMIT = 32_000;
 /** A person's mute with no end: it lasts until they unmute. */
 const KIN_MUTED_FOREVER = "9999-12-31T23:59:59.999Z";
 /** Guests never write; a muted agent stays silent until its mute ends. */
@@ -674,6 +814,31 @@ const cardTapError = (cause: KinChatError | SqlError.SqlError | Schema.SchemaErr
     : SqlError.isSqlError(cause)
       ? toPersistenceSqlError("KinChatService.cardTap")(cause)
       : new KinChatError({ reason: "invalid_state", message: "Invalid widget state." });
+
+/** What the host asks on a card of its own (`KinAsks.open`, host source), drawn by `render`. */
+type HostAsk = {
+  readonly source: "host";
+  readonly orgId: KinOrgId;
+  readonly agentId: KinAgentId;
+  readonly to: KinPersonId | { readonly level: "owner" };
+  readonly about: ReadonlyArray<string>;
+  readonly dueAt?: number;
+  /** When it stops taking answers, if not due + 7 days (`KinAsks.open`'s ceiling holds). */
+  readonly expiresAt?: number;
+  readonly clientId: string;
+  /** The chat an agent asked from; without one Kin asks for itself and wakes no agent. */
+  readonly askerChatId?: KinChatId;
+  readonly render: () => Pick<ChoiceCard.AskInput, "question" | "detail" | "options"> & {
+    readonly plans?: ReadonlyArray<
+      | { readonly plan: CardPlans.CardPlan; readonly label: string; readonly line: string }
+      | undefined
+    >;
+    readonly extras?: Pick<ChoiceCard.AskInput, "askedBy" | "whileOpen" | "draft" | "draftDoc">;
+  };
+};
+
+const askError = (cause: unknown) =>
+  isKinChatError(cause) ? cause : toPersistenceSqlError("KinChatService.askRecord")(cause);
 
 const dismissError = (
   cause: KinChatError | Repository.RepositoryError | SqlError.SqlError | Schema.SchemaError,
@@ -730,14 +895,26 @@ const waitingGone = (
 });
 
 const make = Effect.gen(function* () {
+  const filesOn = yield* filesSwitch;
   const floor = yield* Floor.KinFloor;
   const cards = yield* TaskCard.TaskCardIndex;
   const repo = yield* Repository.KinChatRepository;
+  const asks = yield* Asks.KinAsks;
   const hub = yield* Hub.KinChatHub;
   const presence = yield* Effect.serviceOption(KinPresence);
+  const settings = yield* Effect.serviceOption(ServerSettingsService);
+  const clearUpdates = Option.match(settings, {
+    onNone: () => Effect.succeed(false),
+    onSome: (service) =>
+      service.getSettings.pipe(
+        Effect.map((value) => value.kinClearUpdatesAfterReply),
+        Effect.orElseSucceed(() => false),
+      ),
+  });
   // Absent where no attachments directory exists; a send with files is then refused.
   const attachmentStore = yield* Effect.serviceOption(KinAttachmentStore);
   const stop = yield* Effect.serviceOption(KinStop);
+  const identities = yield* Effect.serviceOption(KinIdentity);
   // A deferral card's [Start now] hands its work to the lead's queue in the tap's transaction.
   const queue = yield* Effect.serviceOption(KinEventQueue);
   /** For a stream event; left out of a chat that was never cleared. */
@@ -748,9 +925,15 @@ const make = Effect.gen(function* () {
   // Absent outside the server's layer: a chat list then hears no change of role while open.
   const refreshes = yield* Effect.serviceOption(KinRefreshHub);
   let onChoice: ChoiceAnswerHandler | undefined;
+  let onMailRuleTap: MailRuleTapHandler | undefined;
   let onRefused: ChoiceRefusedHandler | undefined;
   let onDismiss: ChoiceDismissHandler | undefined;
-  let deferralItems: DeferralItemReader | undefined;
+  let deferralItems:
+    | {
+        readonly read: DeferralItemReader;
+        readonly github: typeof KinDeferralGithubReader.Service | undefined;
+      }
+    | undefined;
   const instanceClock = yield* Clock.Clock;
   const transaction = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     sql.withTransaction(effect).pipe(
@@ -762,6 +945,41 @@ const make = Effect.gen(function* () {
       ),
     );
   const now = DateTime.now.pipe(Effect.map(DateTime.formatIso));
+  const reopenChoice = Effect.fn("KinChatService.reopenChoice")(function* (
+    existing: KinWidget,
+    state: KinChoiceCardState,
+    awaiting: ReadonlyArray<KinPersonId>,
+  ) {
+    const at = yield* now;
+    const widget = yield* repo.updateWidget({
+      ...existing,
+      audience: "chat",
+      state,
+      awaiting,
+      expectedRevision: existing.revision,
+      closedAt: null,
+      updatedAt: at,
+    });
+    for (const personId of new Set(widget.awaiting)) {
+      const item: KinWaitingItem = {
+        orgId: existing.orgId,
+        chatId: widget.chatId,
+        waitingId: yield* decodeWaitingId(SecureRandom.uuidV4Unsafe()).pipe(Effect.orDie),
+        personId,
+        messageId: widget.messageId,
+        widgetId: widget.widgetId,
+        reason: "question",
+        createdAt: at,
+        resolvedAt: null,
+        resolution: null,
+      };
+      if (yield* repo.addWaiting(item)) {
+        const added = Option.getOrElse(yield* repo.getWaiting(item), () => item);
+        yield* hub.publish({ type: "waiting.updated", orgId: existing.orgId, item: added });
+      }
+    }
+    yield* hub.publish({ type: "widget.updated", orgId: existing.orgId, widget });
+  });
   const identityFor = Effect.fn("KinChatService.identityFor")(function* (
     caller: Caller,
     target: {
@@ -794,14 +1012,7 @@ const make = Effect.gen(function* () {
     const person = yield* identityFor(caller, target);
     return person._tag === "person" ? person : yield* notFound;
   });
-  /** The Team room's viewer rule: a membership row alone never lets a teammate read it. */
-  const roomReadable = (identity: PersonIdentity, chat: { readonly teamId: string | null }) =>
-    chat.teamId !== KIN_TEAM_ROOM_TEAM_ID
-      ? Effect.succeed(true)
-      : ownerLevel(identity.orgId, identity.personId).pipe(
-          Effect.provideService(SqlClient.SqlClient, sql),
-        );
-  const memberFor = Effect.fn("KinChatService.memberFor")(function* (
+  const activeMemberFor = Effect.fn("KinChatService.activeMemberFor")(function* (
     identity: Identity,
     chatId: KinChatId,
   ) {
@@ -815,8 +1026,18 @@ const make = Effect.gen(function* () {
           : row.principal._tag === "agent" && row.principal.agentId === identity.agentId),
     );
     if (member === undefined) return yield* notFound;
-    if (identity._tag === "person" && !(yield* roomReadable(identity, chat)))
+    if (
+      identity._tag === "person" &&
+      !(yield* roomReadable(identity, chat).pipe(Effect.provideService(SqlClient.SqlClient, sql)))
+    )
       return yield* notFound;
+    return member;
+  });
+  const memberFor = Effect.fn("KinChatService.memberFor")(function* (
+    identity: Identity,
+    chatId: KinChatId,
+  ) {
+    const member = yield* activeMemberFor(identity, chatId);
     if (identity._tag === "agent") {
       const agent = yield* requireRecord(repo.getAgent(identity));
       const thread = yield* requireRecord(repo.getAgentThread(identity));
@@ -1028,6 +1249,16 @@ const make = Effect.gen(function* () {
   const docFileReadable = (caller: PersonCaller, attachmentId: string) =>
     Effect.forEach("_tag" in caller ? [caller] : caller, (person) =>
       Effect.gen(function* () {
+        const [imported] = yield* sql<{ privateTo: string | null }>`SELECT
+            json_extract(file_json, '$.source.privateTo') AS "privateTo"
+          FROM kin_doc_versions
+          WHERE org_id = ${person.orgId} AND file_attachment_id = ${attachmentId}
+            AND json_extract(file_json, '$.source.kind') = 'mail'
+          LIMIT 1`;
+        if (imported !== undefined)
+          return imported.privateTo === null
+            ? yield* ownerLevel(person.orgId, person.personId)
+            : imported.privateTo === person.personId;
         const made = yield* sql`SELECT 1 FROM kin_doc_versions v
           JOIN kin_doc_jobs j ON j.org_id = v.org_id AND j.worker_id = v.worker_id
           LEFT JOIN kin_agents a ON a.org_id = j.org_id AND a.agent_id = j.agent_id
@@ -1146,6 +1377,61 @@ const make = Effect.gen(function* () {
     }
     return item;
   });
+  const resolveRelayedRequest = Effect.fn("KinChatService.resolveRelayedRequest")(function* (
+    message: KinMessage,
+    relayKey: string,
+  ) {
+    const sender = relayPerson(message);
+    const wakeupId = relayWakeup(relayKey);
+    if (sender === undefined || wakeupId === undefined || message.author._tag !== "agent") return;
+    const { orgId, chatId } = message;
+    const { agentId } = message.author;
+    const sendPrefix = Repository.storedClientId("send", "");
+    const [request] = yield* sql<{ waitingId: KinWaitingId }>`SELECT w.waiting_id AS "waitingId"
+      FROM kin_chats c
+      JOIN kin_chat_members recipient ON recipient.org_id = c.org_id AND recipient.chat_id = c.chat_id
+        AND recipient.principal_kind = 'person' AND recipient.left_at IS NULL
+        AND c.direct_key = recipient.person_id || ':' || ${agentId}
+      JOIN kin_waiting w ON w.org_id = c.org_id AND w.person_id = ${sender}
+        AND w.reason = 'question' AND w.widget_id IS NULL AND w.resolved_at IS NULL
+      JOIN kin_messages r ON r.org_id = w.org_id AND r.message_id = w.message_id
+        AND r.chat_id = w.chat_id AND r.status = 'posted' AND r.author_agent_id = ${agentId}
+        AND json_extract(r.relay_json, '$.kind') = 'sent_by'
+        AND json_extract(r.relay_json, '$.personId') = recipient.person_id
+      JOIN kin_events e ON e.org_id = w.org_id AND e.agent_id = ${agentId}
+        AND e.wakeup_id = ${wakeupId} AND json_extract(e.json, '$.origin') IS NULL
+      JOIN kin_messages m ON m.org_id = e.org_id AND m.message_id = json_extract(e.json, '$.messageId')
+        AND m.chat_id = w.chat_id AND m.seq > r.seq
+        AND m.status = 'posted' AND m.author_kind = 'human' AND m.author_person_id = w.person_id
+        AND m.origin_json IS NULL
+        AND ((e.tag = 'chat.message' AND m.kind = 'text' AND trim(m.body) <> '')
+          OR (e.tag = 'widget.action' AND m.kind = 'widget_action'
+            AND json_extract(e.json, '$.chatId') = m.chat_id
+            AND EXISTS (SELECT 1 FROM kin_widgets card WHERE card.org_id = m.org_id
+              AND card.widget_id = m.widget_id AND card.chat_id = w.chat_id)))
+      WHERE c.org_id = ${orgId} AND c.chat_id = ${chatId} AND c.kind = 'direct'
+        AND w.chat_id <> c.chat_id AND ${sql.literal(ownerLevelSql("w.org_id", "w.person_id"))}
+        AND NOT ${sql.literal(keySentSql("m.client_message_id"))}
+        AND NOT EXISTS (SELECT 1 FROM kin_handoffs h WHERE h.org_id = m.org_id
+          AND h.message_id = substr(m.client_message_id, ${sendPrefix.length + 1})
+          AND substr(m.client_message_id, 1, ${sendPrefix.length}) = ${sendPrefix})
+        AND NOT EXISTS (SELECT 1 FROM kin_messages sent WHERE sent.org_id = c.org_id
+          AND sent.chat_id = c.chat_id AND sent.author_agent_id = ${agentId}
+          AND sent.seq < ${message.seq}
+          AND (sent.client_message_id = ${Repository.storedClientId("send", relayKey)}
+            OR (substr(sent.message_id, 1, ${HELD_ID.length}) = ${HELD_ID}
+              AND EXISTS (SELECT 1 FROM kin_held_posts h
+                WHERE h.hold_id = substr(sent.message_id, ${HELD_ID.length + 1})
+                  AND h.org_id = c.org_id AND h.chat_id = c.chat_id AND h.kind = ${relayKey}
+                  AND h.agent_id = ${agentId}))))
+      ORDER BY CASE WHEN e.tag = 'chat.message' AND m.reply_to = r.message_id THEN 0 ELSE 1 END,
+        r.seq, w.waiting_id LIMIT 1`.pipe(
+      Effect.mapError(toPersistenceSqlError("KinChatService.resolveRelayedRequest")),
+    );
+    if (request !== undefined)
+      yield* resolve(yield* requireRecord(repo.getWaiting({ orgId, ...request })), "answered");
+  });
+
   const closeTerminalChoice = Effect.fn("KinChatService.closeTerminalChoice")(function* (
     widget: KinWidget,
     outcome: KinChoiceOutcome,
@@ -1181,7 +1467,8 @@ const make = Effect.gen(function* () {
     if (yield* repo.addWaiting(item)) {
       // As stored, so a card's row has its question.
       const added = Option.getOrElse(yield* repo.getWaiting(item), () => item);
-      yield* hub.publish({ type: "waiting.updated", orgId: identity.orgId, item: added });
+      const publish = hub.publish({ type: "waiting.updated", orgId: identity.orgId, item: added });
+      yield* added.askId === undefined ? publish : sql.afterCommit(publish);
       return added;
     }
     const existing = (yield* repo.listOpenWaiting({
@@ -1210,7 +1497,8 @@ const make = Effect.gen(function* () {
       if (
         Option.isSome(asked) &&
         asked.value.author._tag === "agent" &&
-        asked.value.author.agentId === input.agentId
+        asked.value.author.agentId === input.agentId &&
+        relayPerson(asked.value) === undefined
       )
         rows.push(item);
     }
@@ -1224,17 +1512,20 @@ const make = Effect.gen(function* () {
       readonly body: string;
       readonly attachments?: ReadonlyArray<KinAttachment> | undefined;
       readonly refs?: ReadonlyArray<KinMessageRefInput> | undefined;
+      readonly fileRefs?: ReadonlyArray<KinMessageFileRef> | undefined;
       readonly intent: KinAgentIntent | null;
       readonly mentions: ReadonlyArray<KinMemberId>;
       readonly replyTo: KinMessageId | null;
       readonly widgetId: KinWidgetId | null;
       readonly kind: "text" | "widget_action";
       readonly publish?: boolean;
-      readonly placeReplyFigures?: true | undefined;
+      readonly serverCard?: true;
+      readonly placeReplyFigures?: true | "named" | undefined;
       readonly pictureRefs?: ReadonlyArray<Repository.PictureDoc> | undefined;
       readonly floorRunId?: string | null;
       readonly clientId: { readonly kind: "send" | "act"; readonly id: string } | null;
       readonly forChat?: boolean;
+      readonly serverMailRule?: true;
       readonly relay?: KinMessageRelay | undefined;
       readonly passedOn?: KinMessageOrigin | undefined;
       /** False for a tap whose fixed action the server ran: it answers nothing else here. */
@@ -1249,16 +1540,24 @@ const make = Effect.gen(function* () {
       !(yield* callerReads(identity, member, input.replyTo))
     )
       return yield* notFound;
-    const messageId = yield* decodeMessageId(SecureRandom.uuidV4Unsafe()).pipe(Effect.orDie);
+    const id = SecureRandom.uuidV4Unsafe();
+    const messageId = yield* decodeMessageId(
+      input.serverCard === true ? `${SERVER_POST_ID_PREFIX}${id}` : id,
+    ).pipe(Effect.orDie);
     const message = yield* repo.insertMessage({
       orgId: identity.orgId,
-      audience: input.forChat === true ? "chat" : yield* authorAudience(identity),
+      audience:
+        input.serverMailRule === true
+          ? "owner"
+          : input.forChat === true
+            ? "chat"
+            : yield* authorAudience(identity),
       caller: identity._tag === "agent" ? identity.caller : undefined,
       wakeupId: identity._tag === "agent" ? identity.wakeupId : undefined,
       placeReplyFigures: input.placeReplyFigures,
       ...(input.pictureRefs === undefined ? {} : { pictureRefs: input.pictureRefs }),
       ...(identity._tag === "agent" && identity.hostPosted === true
-        ? { serverPosted: true as const }
+        ? { serverPosted: input.serverMailRule === true ? ("mail_rule" as const) : (true as const) }
         : {}),
       chatId: input.chatId,
       messageId,
@@ -1269,6 +1568,9 @@ const make = Effect.gen(function* () {
         ? {}
         : { attachments: input.attachments }),
       ...(input.refs === undefined || input.refs.length === 0 ? {} : { refs: input.refs }),
+      ...(input.fileRefs === undefined || input.fileRefs.length === 0
+        ? {}
+        : { fileRefs: input.fileRefs }),
       intent: input.intent,
       mentions: input.mentions,
       replyTo: input.replyTo,
@@ -1290,6 +1592,13 @@ const make = Effect.gen(function* () {
       yield* floor.open(message, yield* requireRecord(repo.getChat(member)));
     }
     if (input.publish === false) return message;
+    if (
+      identity._tag === "agent" &&
+      identity.wakeupId !== undefined &&
+      input.clientId?.kind === "send" &&
+      relayWakeup(input.clientId.id) === identity.wakeupId
+    )
+      yield* resolveRelayedRequest(message, input.clientId.id);
     yield* hub.publish({ type: "message.posted", orgId: identity.orgId, message });
     if (message.author._tag === "agent" && message.intent === "question") {
       const chat = yield* requireRecord(repo.getChat(member));
@@ -1325,7 +1634,12 @@ const make = Effect.gen(function* () {
         Effect.mapError(toPersistenceSqlError("KinChatService.answerByReply")),
       );
       for (const item of yield* repo.listOpenWaiting(identity)) {
-        if (item.chatId !== message.chatId || item.reason !== "question" || item.messageId === null)
+        if (
+          item.chatId !== message.chatId ||
+          item.reason !== "question" ||
+          item.messageId === null ||
+          item.askId !== undefined
+        )
           continue;
         // A card still taking taps waits for its tap, such as a send card's Confirm.
         if (item.widgetId !== null) {
@@ -1333,13 +1647,23 @@ const make = Effect.gen(function* () {
           if (
             Option.isSome(card) &&
             card.value.closedAt === null &&
-            !ChoiceCard.choiceExpired(card.value, Date.parse(yield* now))
+            ((Predicate.hasProperty(card.value.state, "askId") &&
+              card.value.state.askId !== undefined) ||
+              !ChoiceCard.choiceExpired(card.value, Date.parse(yield* now)))
           )
             continue;
         }
         const question = yield* requireRecord(
           repo.getMessage({ orgId: identity.orgId, messageId: item.messageId }),
         );
+        if (
+          relayPerson(question) !== undefined &&
+          (message.kind !== "text" ||
+            (yield* ownerLevel(identity.orgId, identity.personId).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+            )))
+        )
+          continue;
         if (question.seq < message.seq) yield* resolve(item, "answered");
       }
     }
@@ -1486,7 +1810,7 @@ const make = Effect.gen(function* () {
     if (widget.revision !== request.revision)
       return yield* new KinChatError({
         reason: "widget_changed",
-        message: "This card changed or was answered. Look at it again.",
+        message: REFUSAL_WORDS.cardChanged,
       });
     if (widget.closedAt !== null) {
       if (choice !== null)
@@ -1513,13 +1837,24 @@ const make = Effect.gen(function* () {
       if (!undone)
         return yield* new KinChatError({
           reason: "invalid_state",
-          message: "Too late to undo: Kin already acted on this deferral.",
+          message: "Too late to undo: Avalon Flow already acted on this deferral.",
         });
       const at = yield* now;
+      if (card.onDue === "remind")
+        yield* settleStandingReminder(
+          { orgId: identity.orgId, widgetId: widget.widgetId, at },
+          "undone",
+        ).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.provideService(Repository.KinChatRepository, repo),
+          Effect.provideService(Hub.KinChatHub, hub),
+          Effect.mapError(dismissError),
+        );
       const closed = yield* repo.updateWidget({
         ...widget,
         // A tap's results are the card's own words, shown to whoever may tap it.
         audience: "chat",
+        state: { ...card, closed: "undone" },
         expectedRevision: widget.revision,
         closedAt: at,
         updatedAt: at,
@@ -1530,7 +1865,10 @@ const make = Effect.gen(function* () {
     }
     if (deferral !== null) {
       if (Option.isNone(queue))
-        return yield* new KinChatError({ reason: "unavailable", message: "Kin is unavailable." });
+        return yield* new KinChatError({
+          reason: "unavailable",
+          message: "Avalon Flow is unavailable.",
+        });
       const refused = yield* DeferralCard.applyDeferralTap(
         widget,
         deferral,
@@ -1574,7 +1912,9 @@ const make = Effect.gen(function* () {
       if (reminder !== null) {
         const state = yield* ReminderCard.applyReminderTap(widget, reminder, nowMs).pipe(
           Effect.provideService(SqlClient.SqlClient, sql),
-          Effect.mapError(cardTapError),
+          Effect.provideService(Repository.KinChatRepository, repo),
+          Effect.provideService(Hub.KinChatHub, hub),
+          Effect.mapError(dismissError),
         );
         applied = state === null ? null : { state, closed: false };
       } else if (scheduled !== null)
@@ -1630,7 +1970,10 @@ const make = Effect.gen(function* () {
             Effect.mapError(cardTapError),
           );
     if (sealed !== undefined && onChoice === undefined)
-      return yield* new KinChatError({ reason: "unavailable", message: "Kin is unavailable." });
+      return yield* new KinChatError({
+        reason: "unavailable",
+        message: "Avalon Flow is unavailable.",
+      });
     const handled =
       choice === null || onChoice === undefined
         ? undefined
@@ -1705,6 +2048,225 @@ const make = Effect.gen(function* () {
     }
     return message;
   });
+  const undoChoice = Effect.fn("KinChatService.undoChoice")(function* (
+    identity: PersonIdentity,
+    member: KinChatMember,
+    widget: KinWidget,
+    request: KinWidgetsActInput,
+  ) {
+    const card = yield* decodeChoiceCard(widget.state).pipe(Effect.mapError(() => invalidState));
+    if (card.outcome?.undone !== undefined)
+      return yield* invalid("This action was already undone.");
+    if (card.answer === null || card.outcome?.undo === undefined)
+      return yield* invalid("This card has no action to undo.");
+    if (widget.revision !== request.revision)
+      return yield* new KinChatError({
+        reason: "widget_changed",
+        message: REFUSAL_WORDS.cardChanged,
+      });
+    const sealed = yield* CardPlans.planFor({
+      orgId: identity.orgId,
+      chatId: widget.chatId,
+      widgetId: widget.widgetId,
+      optionId: KIN_CHOICE_UNDO_ACTION,
+    }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.mapError(cardTapError));
+    if (onChoice === undefined || sealed?.plan?.kind !== "undo_repaid")
+      return yield* new KinChatError({
+        reason: "unavailable",
+        message: "Avalon Flow is unavailable.",
+      });
+    const outcome = yield* onChoice({
+      orgId: identity.orgId,
+      widget,
+      personId: identity.personId,
+      memberId: member.memberId,
+      option: card.outcome.undo,
+      plan: sealed.plan,
+      via: "tap",
+      now: yield* Clock.currentTimeMillis,
+    }).pipe(Effect.mapError(dismissError));
+    if (outcome === undefined) return yield* invalidState;
+    const at = yield* now;
+    const name = (yield* requireRecord(repo.getPerson(identity))).displayName;
+    const undone = yield* repo.updateWidget({
+      ...widget,
+      audience: "chat",
+      state: {
+        ...card,
+        outcome: {
+          ...outcome,
+          undone: { personId: identity.personId, name: capText(name, 200), at },
+        },
+      },
+      expectedRevision: widget.revision,
+      updatedAt: at,
+    });
+    yield* sql.afterCommit(
+      hub.publish({ type: "widget.updated", orgId: identity.orgId, widget: undone }),
+    );
+    return yield* requireRecord(repo.getMessage(widget));
+  });
+  const actOnMailRule = Effect.fn("KinChatService.actOnMailRule")(function* (
+    identity: PersonIdentity,
+    member: KinChatMember,
+    widget: KinWidget,
+    request: KinWidgetsActInput,
+  ) {
+    const action = KIN_MAIL_RULE_CARD_ACTIONS.find((action) => action === request.actionId);
+    if (action === undefined || request.value !== undefined) return yield* invalidState;
+    if (onMailRuleTap === undefined)
+      return yield* new KinChatError({
+        reason: "unavailable",
+        message: "Avalon Flow is unavailable.",
+      });
+    const body = yield* encodeAction({
+      widgetId: widget.widgetId,
+      revision: request.revision,
+      actionId: action,
+      text: action === "turn_on" ? "Turn on" : "Not now",
+      handled: true,
+    }).pipe(Effect.mapError(() => invalidState));
+    const previous = yield* repo.findClientMessage({
+      ...member,
+      kind: "act",
+      clientId: request.clientActionId,
+    });
+    // The same tap sent again, as an offline retry does, gets the answer the first one got.
+    if (Option.isSome(previous))
+      return previous.value.widgetId === widget.widgetId && previous.value.body === body
+        ? previous.value
+        : yield* notAllowed;
+    const message = yield* post(identity, member, {
+      chatId: widget.chatId,
+      kind: "widget_action",
+      body,
+      intent: null,
+      mentions: [],
+      replyTo: widget.messageId,
+      widgetId: widget.widgetId,
+      clientId: { kind: "act", id: request.clientActionId },
+      replies: false,
+      publish: false,
+    });
+    const state = yield* onMailRuleTap({
+      identity,
+      widget,
+      revision: request.revision,
+      action,
+      tapId: message.messageId,
+    }).pipe(Effect.mapError(cardTapError));
+    const at = yield* now;
+    const updated = yield* repo.updateWidget({
+      ...widget,
+      audience: "owner",
+      expectedRevision: widget.revision,
+      state,
+      closedAt: at,
+      updatedAt: at,
+    });
+    yield* sql.afterCommit(
+      Effect.andThen(
+        hub.publish({ type: "message.posted", orgId: identity.orgId, message }),
+        hub.publish({ type: "widget.updated", orgId: identity.orgId, widget: updated }),
+      ),
+    );
+    return message;
+  });
+  const actAsk = Effect.fn("KinChatService.actAsk")(function* (
+    identity: PersonIdentity,
+    widget: KinWidget,
+    request: KinWidgetsActInput,
+  ): Effect.fn.Return<KinMessage | KinChatError, ServiceError> {
+    const card = yield* decodeChoiceCard(widget.state).pipe(Effect.mapError(cardTapError));
+    if (card.askId === undefined) return yield* notFound;
+    const companyAsk = yield* asks
+      .ownerTap(widget, identity.personId)
+      .pipe(Effect.mapError(askError));
+    const inHome =
+      !companyAsk || Option.isSome(yield* repo.activeMember({ ...widget, principal: identity }));
+    const member = inHome ? (yield* tapTarget(identity, widget.widgetId)).member : undefined;
+    if (request.actionId === KIN_CHOICE_UNDO_ACTION)
+      return member === undefined
+        ? yield* notAllowed
+        : yield* undoChoice(identity, member, widget, request);
+    const input =
+      request.actionId === KIN_CHOICE_DISMISS_ACTION
+        ? { button: KIN_CHOICE_DISMISS_ACTION, dismiss: true as const }
+        : request.actionId === KIN_CHOICE_CARD_ACTION && typeof request.value === "string"
+          ? { button: request.value }
+          : request.actionId === KIN_ASK_SUBMIT_ACTION
+            ? yield* decodeAskSubmit(request.value).pipe(Effect.mapError(() => invalidState))
+            : undefined;
+    if (input === undefined) return yield* invalidState;
+    const handler = onChoice;
+    const tapAt = yield* Clock.currentTimeMillis;
+    const settled = yield* asks
+      .answer({
+        ...input,
+        orgId: identity.orgId,
+        askId: card.askId,
+        personId: identity.personId,
+        via: "tap",
+        revision: request.revision,
+        clientActionId: request.clientActionId,
+        ...(request.checkedSent === undefined ? {} : { checkedSent: request.checkedSent }),
+        run: (plan, checkedSent) =>
+          handler === undefined
+            ? Effect.fail(askUnavailable)
+            : handler({
+                orgId: identity.orgId,
+                widget,
+                personId: identity.personId,
+                memberId: member?.memberId,
+                option: { label: input.button },
+                plan,
+                via: "tap",
+                now: tapAt,
+                ...(checkedSent === undefined ? {} : { checkedSent }),
+              }).pipe(
+                Effect.mapError(askError),
+                Effect.filterOrFail(Predicate.isNotUndefined, () => askUnavailable),
+              ),
+      })
+      .pipe(Effect.mapError(askError));
+    if (isKinChatError(settled)) return settled;
+    if (member === undefined) return yield* requireRecord(repo.getMessage(widget));
+    if (settled.replayed) {
+      const previous = yield* repo.findClientMessage({
+        ...member,
+        kind: "act",
+        clientId: request.clientActionId,
+      });
+      return Option.isSome(previous) && previous.value.widgetId === widget.widgetId
+        ? previous.value
+        : yield* requireRecord(repo.getMessage(widget));
+    }
+    const body = yield* encodeAction({
+      widgetId: widget.widgetId,
+      revision: request.revision,
+      actionId: request.actionId,
+      // Not `text`: the agent reads that as the person's own words, and the card's result already tells it.
+      answer: settled.said,
+      handled: true,
+      ask: true,
+    }).pipe(Effect.mapError(() => invalidState));
+    const message = yield* post(identity, member, {
+      chatId: member.chatId,
+      kind: "widget_action",
+      body,
+      intent: null,
+      mentions: [],
+      replyTo: widget.messageId,
+      widgetId: widget.widgetId,
+      replies: false,
+      publish: false,
+      clientId: { kind: "act", id: request.clientActionId },
+    });
+    const at = (yield* requireRecord(repo.getMessage(widget))).seq;
+    yield* sql.afterCommit(markAnswered(member, at).pipe(Effect.ignore));
+    yield* sql.afterCommit(hub.publish({ type: "message.posted", orgId: identity.orgId, message }));
+    return message;
+  });
   /** A tap's own checks and effects, inside its transaction (`act` reads memory before it). */
   const actInside = Effect.fnUntraced(function* (
     caller: PersonCaller,
@@ -1713,7 +2275,16 @@ const make = Effect.gen(function* () {
   ) {
     const identity = yield* personFor(caller, input);
     const request = yield* decodeAct(input).pipe(Effect.mapError(() => invalidState));
+    const candidate = yield* requireRecord(
+      repo.getWidget({ ...identity, widgetId: request.widgetId }),
+    );
+    if (candidate.type === "choice" && Predicate.hasProperty(candidate.state, "askId")) {
+      const result = yield* actAsk(identity, candidate, request);
+      return isKinChatError(result) ? result : { askMessage: result };
+    }
     const { widget, member } = yield* tapTarget(identity, request.widgetId);
+    if (widget.type === KIN_MAIL_RULE_CARD_TYPE)
+      return yield* actOnMailRule(identity, member, widget, request);
     if (
       widget.type === "choice" &&
       widget.closedAt === null &&
@@ -1736,6 +2307,8 @@ const make = Effect.gen(function* () {
         request.actionId === KIN_CHOICE_UNDISMISS_ACTION)
     )
       return yield* dismissOn(identity, widget, request);
+    if (widget.type === "choice" && request.actionId === KIN_CHOICE_UNDO_ACTION)
+      return yield* undoChoice(identity, member, widget, request);
     if (widget.type === "approval")
       return yield* new KinChatError({
         reason: "use_approvals",
@@ -1806,16 +2379,39 @@ const make = Effect.gen(function* () {
     caller: PersonCaller,
     input: KinWidgetsActInput,
   ) {
-    const read = deferralItems;
-    if (read === undefined || !DEFERRAL_DECISIONS.has(input.actionId)) return undefined;
+    const attached = deferralItems;
+    if (attached === undefined || !DEFERRAL_DECISIONS.has(input.actionId)) return undefined;
     const identity = yield* personFor(caller, input).pipe(Effect.option);
     if (Option.isNone(identity)) return undefined;
     const itemId = kinDeferralItemIdFromWidgetId(identity.value.orgId, input.widgetId);
     if (itemId === null) return undefined;
-    return yield* read(identity.value.orgId, KinMemoryItemId.make(itemId)).pipe(
-      Effect.map((item): DeferralCard.DeferralCommitted | undefined => item),
+    const { orgId, personId } = identity.value;
+    const item = yield* attached.read(orgId, KinMemoryItemId.make(itemId)).pipe(
+      asPersonWaits,
       Effect.orElseSucceed(() => undefined),
     );
+    if (item === undefined || Option.isNone(item) || input.actionId !== "monday") return item;
+    const target = yield* tapTarget(identity.value, input.widgetId).pipe(Effect.option);
+    if (Option.isNone(target)) return item;
+    const { widget } = target.value;
+    const card = Option.getOrUndefined(decodeDeferralCardOption(widget.state));
+    if (
+      widget.type !== "deferral" ||
+      widget.revision !== input.revision ||
+      widget.closedAt !== null ||
+      card?.actions?.includes("monday") !== true ||
+      !(yield* ownerLevel(orgId, personId).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+        Effect.orElseSucceed(() => false),
+      ))
+    )
+      return item;
+    const reader = attached.github ?? (yield* KinDeferralGithubReader);
+    const githubAtMove = yield* readGithubLinks(orgId, item.value.head.links).pipe(
+      Effect.provideService(KinDeferralGithubReader, reader),
+      asPersonWaits,
+    );
+    return Option.some({ ...item.value, githubAtMove });
   });
   /** The cards a newer one replaced say what was chosen on it, once (`closeReplaced`'s `by`). */
   const tellReplaced = Effect.fn("KinChatService.tellReplaced")(function* (
@@ -1839,7 +2435,7 @@ const make = Effect.gen(function* () {
           ...card,
           replacedBy: {
             widgetId: newer.widgetId,
-            decided: { name: decided.name.slice(0, 200), label: decided.label.slice(0, 80) },
+            decided: { name: capText(decided.name, 200), label: capText(decided.label, 80) },
           },
         },
         expectedRevision: older.revision,
@@ -1877,11 +2473,14 @@ const make = Effect.gen(function* () {
     if (widget.revision !== request.revision)
       return yield* new KinChatError({
         reason: "widget_changed",
-        message: "This card changed or was answered. Look at it again.",
+        message: REFUSAL_WORDS.cardChanged,
       });
     if (card.send !== undefined) return yield* notAllowed;
     if (onDismiss === undefined)
-      return yield* new KinChatError({ reason: "unavailable", message: "Kin is unavailable." });
+      return yield* new KinChatError({
+        reason: "unavailable",
+        message: "Avalon Flow is unavailable.",
+      });
     const nowMs = yield* Clock.currentTimeMillis;
     // Unanswered cards are never rewritten in time: `updatedAt` stays when it was posted.
     if (!undo) {
@@ -1906,7 +2505,7 @@ const make = Effect.gen(function* () {
         audience: "chat",
         state: {
           ...card,
-          dismissed: { personId: identity.personId, name: name.slice(0, 200), at },
+          dismissed: { personId: identity.personId, name: capText(name, 200), at },
         },
         awaiting: [],
         expectedRevision: widget.revision,
@@ -1991,12 +2590,14 @@ const make = Effect.gen(function* () {
     if (agent.wakeupId === undefined) return false;
     const member = yield* memberFor(agent, input.chatId);
     yield* canWrite(agent, member);
-    const rows = yield* sql<{ widgetId: string }>`SELECT DISTINCT m.widget_id AS "widgetId"
+    const rows = yield* sql<{ widgetId: string; personId: KinPersonId }>`SELECT DISTINCT
+        m.widget_id AS "widgetId", m.author_person_id AS "personId"
         FROM kin_events e JOIN kin_messages m ON m.org_id = e.org_id
           AND m.message_id = json_extract(e.json, '$.messageId') AND m.kind = 'widget_action'
         JOIN kin_widgets w ON w.org_id = m.org_id AND w.widget_id = m.widget_id AND w.type = 'choice'
         WHERE e.org_id = ${agent.orgId} AND e.agent_id = ${agent.agentId} AND e.wakeup_id = ${agent.wakeupId}
           AND e.tag = 'widget.action' AND m.chat_id = ${input.chatId}
+          AND m.author_kind = 'human' AND m.author_person_id IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM kin_events h WHERE h.org_id = e.org_id
             AND h.agent_id = e.agent_id AND h.wakeup_id = e.wakeup_id AND h.tag = 'chat.message')
         LIMIT 2`.pipe(Effect.mapError(toPersistenceSqlError("KinChatService.setChoiceOutcome")));
@@ -2010,6 +2611,22 @@ const make = Effect.gen(function* () {
     const widget = found.value;
     const state = yield* decodeChoice(widget.state).pipe(Effect.mapError(cardTapError));
     if (state.answer === null || state.outcome !== undefined || state.send !== undefined)
+      return false;
+    // A widget outcome has no reply message for the turn's receipt to attach to.
+    const owner = yield* ownerLevel(agent.orgId, row.personId).pipe(
+      Effect.provideService(SqlClient.SqlClient, sql),
+    );
+    if (
+      yield* hasTurnChanges(
+        owner ? KIN_OWNER_LEVEL : viewerOfPeople([row.personId]),
+        agent.orgId,
+        agent.wakeupId,
+        agent.agentId,
+      ).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+        Effect.mapError(toPersistenceSqlError("KinChatService.setChoiceOutcome")),
+      )
+    )
       return false;
     const label = state.options.find((option) => option.optionId === state.answer?.optionId)?.label;
     if (label === undefined) return false;
@@ -2040,97 +2657,134 @@ const make = Effect.gen(function* () {
   );
   // Earlier versions posted Kin's own notes (a memory change, a reminder it set) as system rows.
   // No feed draws them, so none is a chat's last line.
-  const isBookkeeping = Effect.fn("KinChatService.isBookkeeping")(function* (message: KinMessage) {
-    if (message.author._tag !== "system") return false;
-    if (message.widgetId === null) return BOOKKEEPING_TEXT.test(message.body);
-    const widget = yield* repo.getWidget({ orgId: message.orgId, widgetId: message.widgetId });
-    if (Option.isNone(widget)) return false;
-    if (widget.value.type === KIN_MEMORY_CHANGES_CARD) return true;
-    if (widget.value.type !== "deferral") return false;
-    const phase = Option.getOrUndefined(deferralCardOption(widget.value.state))?.phase;
-    // A card still asking the owner something is theirs to see.
-    return !(widget.value.closedAt === null && (phase === "heads_up" || phase === "asked"));
-  });
-  /**
-   * A chat's row with its last message not yet linked. The list passes what it already read: the
-   * viewer's member row (checked readable), the chat and its unread count.
-   */
-  const unlinkedSummary = Effect.fn("KinChatService.unlinkedSummary")(function* (
-    identity: PersonIdentity,
-    chatId: KinChatId,
-    known?: {
-      readonly member: KinChatMember;
-      readonly chat: KinChat & { readonly lastSeq: number };
-      readonly unread: number | undefined;
+  const isBookkeeping = (
+    candidate: {
+      readonly systemText: string | null;
+      readonly systemWidgetId: KinWidgetId | null;
     },
-  ): Effect.fn.Return<KinChatSummary, ServiceError> {
-    const member = known?.member ?? (yield* memberFor(identity, chatId));
-    const chat =
-      known?.chat ?? (yield* requireRecord(repo.getChat({ orgId: identity.orgId, chatId })));
-    // Owners' history keeps dismissed messages, which no feed draws; the preview skips them.
-    const history = yield* repo.history({
-      ...chat,
-      beforeSeq: chat.lastSeq + 1,
+    widgets: ReadonlyMap<KinWidgetId, KinWidget>,
+  ) => {
+    if (candidate.systemWidgetId === null)
+      return candidate.systemText !== null && BOOKKEEPING_TEXT.test(candidate.systemText);
+    const widget = widgets.get(candidate.systemWidgetId);
+    if (widget === undefined) return false;
+    if (widget.type === KIN_MEMORY_CHANGES_CARD) return true;
+    if (widget.type !== "deferral") return false;
+    const phase = Option.getOrUndefined(deferralCardOption(widget.state))?.phase;
+    // A card still asking the owner something is theirs to see.
+    return !(widget.closedAt === null && (phase === "heads_up" || phase === "asked"));
+  };
+
+  const unlinkedRows = Effect.fn("KinChatService.unlinkedRows")(function* (
+    identity: PersonIdentity,
+    entries: ReadonlyArray<{
+      readonly chat: KinChat;
+      readonly member: KinChatMember;
+      readonly unread: number;
+    }>,
+  ) {
+    if (entries.length === 0) return [];
+    const { orgId, personId } = identity;
+    const history = yield* repo.previewCandidates({
+      orgId,
+      personId,
+      chatIds: entries.map(({ chat }) => chat.chatId),
       limit: PREVIEW_LOOKBACK,
-      viewerMemberId: member.memberId,
-      receipts: false,
-      links: false,
     });
-    let lastMessage: KinMessage | null = null;
-    for (const message of history.messages.toReversed()) {
-      if (message.status === "dismissed" || (yield* isBookkeeping(message))) continue;
-      lastMessage = message;
-      break;
-    }
-    const group = chat.kind !== "direct";
-    const author =
-      group &&
-      lastMessage?.author._tag === "human" &&
-      lastMessage.author.memberId !== member.memberId
-        ? yield* repo.getPerson({ orgId: chat.orgId, personId: lastMessage.author.personId })
-        : Option.none();
-    const shown =
-      lastMessage === null
-        ? null
-        : (yield* docsForViewer(identity.orgId, identity, {
-            messages: [lastMessage],
-            widgets: [],
-          }).pipe(
-            Effect.provideService(SqlClient.SqlClient, sql),
-            Effect.mapError(toPersistenceSqlError("KinChatService.privateDocs")),
-          )).messages[0]!;
-    // A chat between two people is called by the other one's name, for each of them.
-    const pair = kinIsPeopleChat(chat) ? yield* repo.listMembers(chat) : null;
-    const other =
-      pair === null
-        ? undefined
-        : pair.find(
-            (row) =>
-              row.principal._tag === "person" && row.principal.personId !== identity.personId,
-          );
-    const otherName =
-      other?.principal._tag === "person"
-        ? Option.getOrUndefined(
-            yield* repo.getPerson({ orgId: chat.orgId, personId: other.principal.personId }),
-          )?.displayName
+    const historyByChat = Map.groupBy(history, (message) => message.chatId);
+    const widgetIds = [
+      ...new Set(
+        history.flatMap((message) =>
+          message.status !== "dismissed" && message.systemWidgetId !== null
+            ? [message.systemWidgetId]
+            : [],
+        ),
+      ),
+    ];
+    const widgets = widgetIds.length === 0 ? [] : yield* repo.listWidgetsById({ orgId, widgetIds });
+    const byWidgetId = new Map(widgets.map((widget) => [widget.widgetId, widget]));
+    const messageIds = entries.flatMap(({ chat }) => {
+      const preview = historyByChat
+        .get(chat.chatId)
+        ?.find((message) => message.status !== "dismissed" && !isBookkeeping(message, byWidgetId));
+      return preview === undefined ? [] : [preview.messageId];
+    });
+    const messages =
+      messageIds.length === 0 ? [] : yield* repo.previewMessages({ orgId, personId, messageIds });
+    const viewed = yield* docsForViewer(orgId, identity, { messages, widgets: [] }).pipe(
+      Effect.provideService(SqlClient.SqlClient, sql),
+      Effect.mapError(toPersistenceSqlError("KinChatService.privateDocs")),
+    );
+    const lastByChat = new Map(viewed.messages.map((message) => [message.chatId, message]));
+    const memberChatIds = entries.flatMap(({ chat }) =>
+      chat.kind === "direct" || kinIsPeopleChat(chat) ? [chat.chatId] : [],
+    );
+    const members =
+      memberChatIds.length === 0
+        ? []
+        : yield* repo.listMembersInChats({ orgId, chatIds: memberChatIds });
+    const membersByChat = Map.groupBy(members, (member) => member.chatId);
+    const labels = entries.map(({ chat, member }) => {
+      const last = lastByChat.get(chat.chatId);
+      const author = last?.author;
+      // A chat between two people is called by the other one's name, for each of them.
+      const other = kinIsPeopleChat(chat)
+        ? membersByChat
+            .get(chat.chatId)
+            ?.find((row) => row.principal._tag === "person" && row.principal.personId !== personId)
+            ?.principal
         : undefined;
-    return {
-      ...chat,
-      ...(otherName === undefined ? {} : { title: otherName }),
-      // A list row never carries a group's member list, but a pair's two are who it is with.
-      members: pair ?? (group ? [member] : yield* repo.listMembers(chat)),
-      lastMessage: shown,
-      ...(Option.isSome(author) ? { lastAuthorName: author.value.displayName } : {}),
-      // The Team room never counts toward a badge: a quiet "new" dot at most.
-      ...(chat.teamId === KIN_TEAM_ROOM_TEAM_ID
-        ? { unread: 0, fresh: (known?.unread ?? (yield* repo.unreadCount(member))) > 0 }
-        : { unread: known?.unread ?? (yield* repo.unreadCount(member)) }),
-      working:
-        Option.isSome(presence) &&
-        presence.value
-          .lines(identity.orgId, chatId)
-          .some((line) => WORKING_PRESENCE.has(line.state)),
-    };
+      return {
+        authorId:
+          chat.kind !== "direct" && author?._tag === "human" && author.memberId !== member.memberId
+            ? author.personId
+            : undefined,
+        otherId: other?._tag === "person" ? other.personId : undefined,
+      };
+    });
+    const personIds = [
+      ...new Set(
+        labels.flatMap(({ authorId, otherId }) =>
+          [authorId, otherId].filter((id) => id !== undefined),
+        ),
+      ),
+    ];
+    const people = personIds.length === 0 ? [] : yield* repo.listPeople({ orgId, personIds });
+    const names = new Map(people.map((person) => [person.personId, person.displayName]));
+    const missed = entries.flatMap(({ chat }) =>
+      chat.lastMessageAt !== null && historyByChat.get(chat.chatId)?.[0]?.seq !== chat.lastSeq
+        ? [chat.chatId]
+        : [],
+    );
+    const latest =
+      missed.length === 0 ? [] : yield* repo.peopleActivity({ orgId, chatIds: missed });
+    const activity = new Map(latest.map((row) => [row.chatId, row]));
+    return entries.map(({ chat, member, unread }, index): KinChatSummary => {
+      const { authorId, otherId } = labels[index]!;
+      const authorName = authorId === undefined ? undefined : names.get(authorId);
+      const otherName = otherId === undefined ? undefined : names.get(otherId);
+      const corrected = activity.get(chat.chatId);
+      const lines = Option.isSome(presence) ? presence.value.lines(orgId, chat.chatId) : [];
+      const activeWakeups = lines
+        .filter(kinHasActiveWakeup)
+        .map(({ agentId, wakeupId }) => ({ agentId, wakeupId }));
+      return {
+        ...chat,
+        lastMessageAt: corrected === undefined ? chat.lastMessageAt : corrected.at,
+        ...(otherName === undefined ? {} : { title: otherName }),
+        // A group carries only the viewer's membership; a pair also says who it is with.
+        members:
+          chat.kind === "direct" || kinIsPeopleChat(chat)
+            ? (membersByChat.get(chat.chatId) ?? [])
+            : [member],
+        lastMessage: lastByChat.get(chat.chatId) ?? null,
+        ...(authorName === undefined ? {} : { lastAuthorName: authorName }),
+        // The Team room never counts toward a badge: a quiet "new" dot at most.
+        ...(chat.teamId === KIN_TEAM_ROOM_TEAM_ID ? { unread: 0, fresh: unread > 0 } : { unread }),
+        working: lines.some((line) => WORKING_PRESENCE.has(line.state)),
+        ...(activeWakeups.length === 0 ? {} : { activeWakeups }),
+      };
+    });
   });
   /** The rows' last messages linked for the viewer: one read of what they may open, for all. */
   const linkRows = Effect.fn("KinChatService.linkRows")(function* (
@@ -2149,13 +2803,19 @@ const make = Effect.gen(function* () {
         : { ...row, lastMessage: byId.get(row.lastMessage.messageId) ?? row.lastMessage },
     );
   });
-  const summary = Effect.fn("KinChatService.summary")(function* (
-    identity: PersonIdentity,
-    chatId: KinChatId,
-  ) {
-    const [row] = yield* linkRows(identity, [yield* unlinkedSummary(identity, chatId)]);
-    return row!;
-  });
+  const summary = Effect.fn("KinChatService.summary")(
+    function* (identity: PersonIdentity, chatId: KinChatId) {
+      const member = yield* memberFor(identity, chatId);
+      const chat = yield* requireRecord(repo.getChat(member));
+      const unread = yield* repo.unreadCount(member);
+      const [row] = yield* linkRows(
+        identity,
+        yield* unlinkedRows(identity, [{ chat, member, unread }]),
+      );
+      return row!;
+    },
+    (effect) => transaction(effect).pipe(NodeSqliteClient.readOnly),
+  );
   const snapshot = Effect.fn("KinChatService.snapshot")(
     function* (identities: ReadonlyArray<PersonIdentity>, others: boolean) {
       const chats: Array<KinChatSummary> = [];
@@ -2164,20 +2824,31 @@ const make = Effect.gen(function* () {
       const seeing = new Set<PersonIdentity>();
       for (const identity of identities) {
         const unread = yield* repo.unreadCounts(identity);
-        const rows: Array<KinChatSummary> = [];
-        for (const member of yield* repo.listMembersByPerson(identity)) {
-          if (member.leftAt !== null) continue;
-          const chat = yield* requireRecord(repo.getChat(member));
-          if (!(yield* roomReadable(identity, chat))) continue;
-          rows.push(
-            yield* unlinkedSummary(identity, member.chatId, {
-              member,
-              chat,
-              unread: unread.get(member.chatId),
-            }),
-          );
+        const members = (yield* repo.listMembersByPerson(identity)).filter(
+          (member) => member.leftAt === null,
+        );
+        const found =
+          members.length === 0
+            ? []
+            : yield* repo.listChats({
+                orgId: identity.orgId,
+                chatIds: members.map((member) => member.chatId),
+              });
+        const byId = new Map(found.map((chat) => [chat.chatId, chat]));
+        const room = found.find((chat) => chat.teamId === KIN_TEAM_ROOM_TEAM_ID);
+        const readsRoom =
+          room === undefined ||
+          (yield* roomReadable(identity, room).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+          ));
+        const entries = [];
+        for (const member of members) {
+          const chat = byId.get(member.chatId);
+          if (chat === undefined) return yield* notFound;
+          if (chat.teamId === KIN_TEAM_ROOM_TEAM_ID && !readsRoom) continue;
+          entries.push({ chat, member, unread: unread.get(chat.chatId) ?? 0 });
         }
-        chats.push(...(yield* linkRows(identity, rows)));
+        chats.push(...(yield* linkRows(identity, yield* unlinkedRows(identity, entries))));
         const sees = others && (yield* repo.seesOwnersWaiting(identity));
         if (sees) seeing.add(identity);
         waiting.push(
@@ -2193,9 +2864,12 @@ const make = Effect.gen(function* () {
   // The message itself, once any files are claimed: one transaction, no file work inside it.
   const sendClaimed = Effect.fn("KinChatService.sendClaimed")(function* (
     caller: Caller,
-    input: SendInput,
+    asked: SendInput,
     attachments: ReadonlyArray<KinAttachment>,
   ) {
+    // With Files dark, a mention of a file is a field this host doesn't have: dropped, as unread.
+    const { fileRefs: _dark, ...unmentioned } = asked;
+    const input: SendInput = filesOn ? asked : unmentioned;
     const identity = yield* identityFor(caller, input);
     const request = yield* decodeSend(input).pipe(Effect.mapError(() => invalidState));
     const member = yield* memberFor(identity, request.chatId);
@@ -2204,6 +2878,24 @@ const make = Effect.gen(function* () {
     // A lead posts text; only a person's message can be files alone, or point at a doc.
     if (identity._tag === "agent" && request.body.trim().length === 0) return yield* invalidState;
     if (identity._tag === "agent" && (request.refs?.length ?? 0) > 0) return yield* invalidState;
+    // A person mentions only files they may open; one they can't reads as one that isn't there.
+    // An agent's mentions come with its file tools.
+    if ((request.fileRefs?.length ?? 0) > 0) {
+      if (identity._tag === "agent") return yield* invalidState;
+      const drawn = yield* fileChips(
+        identity.orgId,
+        { _tag: "person", personId: identity.personId, ownTap: false },
+        (request.fileRefs ?? []).map((ref) => ref.id),
+      ).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+        Effect.mapError(() => invalidState),
+      );
+      if (drawn.some((chip) => chip._tag === "locked" || chip._tag === "gone"))
+        return yield* new KinChatError({
+          reason: "not_found",
+          message: "Avalon Flow couldn't find one of those files.",
+        });
+    }
     if (request.mentions !== undefined && request.mentions.length > 100) return yield* invalidState;
     if (
       (identity._tag === "agent" && input.intent === undefined) ||
@@ -2227,7 +2919,9 @@ const make = Effect.gen(function* () {
     )
       return yield* notFound;
     const chat = yield* requireRecord(repo.getChat(member));
-    if (identity._tag === "agent" && Option.isNone(existing)) {
+    const groupKey = input.reply === true ? Repository.replyGroupKey(input.clientMessageId) : null;
+    const continuation = groupKey !== null && groupKey !== input.clientMessageId;
+    if (identity._tag === "agent" && Option.isNone(existing) && input.reply !== true) {
       const used = yield* repo.wakeupPosts({
         orgId: identity.orgId,
         chatId: request.chatId,
@@ -2247,7 +2941,7 @@ const make = Effect.gen(function* () {
     if (toPerson && Option.isNone(existing)) yield* floor.admitToPerson(identity, chat.chatId);
     const authorization =
       identity._tag === "agent" && Option.isNone(existing) && !toPerson
-        ? yield* floor.authorize(identity, chat, intent ?? "answer", input.floorGrant)
+        ? yield* floor.authorize(identity, chat, intent ?? "answer", input.floorGrant, continuation)
         : { runId: null, owed: false };
     const message = yield* post(identity, member, {
       ...request,
@@ -2262,6 +2956,7 @@ const make = Effect.gen(function* () {
       clientId: { kind: "send", id: request.clientMessageId },
       forChat: toPerson,
       placeReplyFigures: input.placeReplyFigures,
+      silent: identity._tag === "agent" ? input.silent : undefined,
       relay: toPerson ? input.relay : undefined,
       passedOn: input.passedOn,
       ...(input.replies === false ? { replies: false as const } : {}),
@@ -2272,7 +2967,8 @@ const make = Effect.gen(function* () {
       Option.isNone(existing) &&
       identity._tag === "agent" &&
       authorization.runId === null &&
-      authorization.owed !== true
+      authorization.owed !== true &&
+      !continuation
     )
       yield* floor.recordNotice(identity, message);
     return message;
@@ -2283,16 +2979,27 @@ const make = Effect.gen(function* () {
     input: {
       readonly chatId: KinChatId;
       readonly clientMessageId: string;
-      readonly type: "choice" | "chart" | typeof KIN_DOC_CARD | typeof KIN_VISUAL_CARD_TYPE;
+      readonly type:
+        | "choice"
+        | "chart"
+        | typeof KIN_DOC_CARD
+        | typeof KIN_VISUAL_CARD_TYPE
+        | typeof KIN_MAIL_RULE_CARD_TYPE;
       readonly intent: KinAgentIntent;
       readonly state: Effect.Effect<unknown, KinChatError>;
       /** A stored file the card draws; read under the same rule as the message. */
       readonly file?: string;
+      readonly askPersonId?: KinPersonId;
       readonly forChat?: true;
       readonly silent?: true | undefined;
     },
   ) {
-    const member = yield* memberFor(identity, input.chatId);
+    const mailRule = input.type === KIN_MAIL_RULE_CARD_TYPE;
+    if (mailRule && identity.hostPosted !== true) return yield* notAllowed;
+    // A proposal can name a lead before its first turn has a runtime thread.
+    const member = yield* mailRule
+      ? activeMemberFor(identity, input.chatId)
+      : memberFor(identity, input.chatId);
     yield* canWrite(identity, member);
     const state = yield* input.state;
     const existing = yield* repo.findClientMessage({
@@ -2317,7 +3024,7 @@ const make = Effect.gen(function* () {
       agentId: identity.agentId,
       threadId: identity.threadId,
     });
-    if (used.messages >= KIN_WAKEUP_MESSAGE_LIMIT)
+    if (input.askPersonId === undefined && used.messages >= KIN_WAKEUP_MESSAGE_LIMIT)
       return yield* new KinChatError({
         reason: "limit",
         message: "This wake-up has posted all it may in this chat.",
@@ -2327,6 +3034,25 @@ const make = Effect.gen(function* () {
       identity.hostPosted === true
         ? { runId: null, owed: true }
         : yield* floor.authorize(identity, chat, input.intent);
+    // Only a question waits on the people in the chat.
+    const awaiting =
+      input.askPersonId === undefined
+        ? (input.type === "choice" ? yield* repo.listMembers(member) : []).flatMap((row) =>
+            row.leftAt === null && row.role !== "guest" && row.principal._tag === "person"
+              ? [row.principal.personId]
+              : [],
+          )
+        : [input.askPersonId];
+    // A question to people all on hold now posts quiet for good: whenever its push goes, it is a
+    // badge, as a message to them now would be held (`holdFor`). Nothing rings for it later.
+    const held =
+      awaiting.length > 0 &&
+      (yield* Effect.forEach(awaiting, (personId) =>
+        holdFor({ orgId: identity.orgId, personId, chatId: input.chatId }).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError(toPersistenceSqlError("KinChatService.postCard")),
+        ),
+      )).every((hold) => hold !== undefined);
     const message = yield* post(identity, member, {
       chatId: input.chatId,
       body: "",
@@ -2338,18 +3064,13 @@ const make = Effect.gen(function* () {
       floorRunId: authorization.runId,
       clientId: { kind: "send", id: input.clientMessageId },
       publish: false,
+      ...(identity.hostPosted === true ? { serverCard: true } : {}),
+      ...(mailRule ? { serverMailRule: true } : {}),
       ...(input.forChat === true ? { forChat: true } : {}),
-      silent: input.silent,
+      silent: input.silent ?? (held ? true : undefined),
     });
     if (authorization.runId === null && authorization.owed !== true)
       yield* floor.recordNotice(identity, message);
-    // Only a question waits on the people in the chat.
-    const awaiting = (input.type === "choice" ? yield* repo.listMembers(member) : []).flatMap(
-      (row) =>
-        row.leftAt === null && row.role !== "guest" && row.principal._tag === "person"
-          ? [row.principal.personId]
-          : [],
-    );
     const widget: KinWidget = {
       orgId: identity.orgId,
       chatId: input.chatId,
@@ -2368,7 +3089,11 @@ const make = Effect.gen(function* () {
     };
     yield* repo.insertWidget({
       ...widget,
-      audience: input.forChat === true ? "chat" : yield* authorAudience(identity),
+      audience: mailRule
+        ? "owner"
+        : input.forChat === true
+          ? "chat"
+          : yield* authorAudience(identity),
     });
     if (input.file !== undefined)
       yield* repo.attachCardFile({
@@ -2380,7 +3105,7 @@ const make = Effect.gen(function* () {
     const anchor = yield* requireRecord(
       repo.getMessage({ orgId: identity.orgId, messageId: message.messageId }),
     );
-    for (const personId of new Set(awaiting)) {
+    for (const personId of input.askPersonId === undefined ? new Set(awaiting) : []) {
       yield* add(identity, {
         chatId: widget.chatId,
         personId,
@@ -2551,8 +3276,50 @@ const make = Effect.gen(function* () {
     return input.attachment.id;
   });
 
-  return KinChatService.of({
+  const self: KinChatService["Service"] = KinChatService.of({
     // Trusted server callers only; deliberately absent from RPC and MCP.
+    dismissArrival: Effect.fn("KinChatService.dismissArrival")(function* ({ orgId, key }) {
+      const messageId = arrivalNoteId(key);
+      const changed = yield* sql`UPDATE kin_messages SET status = 'dismissed'
+        WHERE org_id = ${orgId} AND message_id = ${messageId}
+          AND author_kind = 'system' AND status = 'posted' AND when_json IS NOT NULL
+        RETURNING message_id`.pipe(
+        Effect.mapError(toPersistenceSqlError("KinChatService.dismissArrival")),
+      );
+      if (changed.length === 0) return;
+      const message = yield* requireRecord(repo.getMessage({ orgId, messageId }));
+      yield* hub.publish({ type: "message.changed", orgId, message });
+    }, transaction),
+    dismissCardTapFailures: Effect.fn("KinChatService.dismissCardTapFailures")(function* ({
+      orgId,
+      chatId,
+      eventIds,
+    }) {
+      if (eventIds.length === 0) return;
+      const changed = yield* sql<{
+        messageId: KinMessageId;
+      }>`UPDATE kin_messages SET status = 'dismissed'
+        WHERE org_id = ${orgId} AND chat_id = ${chatId}
+          AND message_id IN ${sql.in(eventIds.map(cardTapFailureId))}
+          AND author_kind = 'system' AND kind = 'system' AND status = 'posted'
+        RETURNING message_id AS "messageId"`.pipe(
+        Effect.mapError(toPersistenceSqlError("KinChatService.dismissCardTapFailures")),
+      );
+      for (const { messageId } of changed) {
+        const message = yield* requireRecord(repo.getMessage({ orgId, messageId }));
+        yield* hub.publish({ type: "message.changed", orgId, message });
+      }
+    }, transaction),
+    replaceSystemNotice: Effect.fn("KinChatService.replaceSystemNotice")(
+      function* (input: Parameters<typeof replaceSystemNotice>[0]) {
+        yield* replaceSystemNotice(input);
+      },
+      Effect.provideService(SqlClient.SqlClient, sql),
+      Effect.provideService(Repository.KinChatRepository, repo),
+      Effect.provideService(Hub.KinChatHub, hub),
+      Effect.mapError(dismissError),
+      transaction,
+    ),
     notice: Effect.fn("KinChatService.notice")(function* (input) {
       yield* requireRecord(repo.getChat(input));
       if (input.waitingFor !== undefined)
@@ -2621,6 +3388,7 @@ const make = Effect.gen(function* () {
         audience: input.audience,
         kind: agent === undefined ? "system" : "text",
         body: input.body,
+        ...(input.askRef === undefined ? {} : { askRef: input.askRef }),
         ...(input.attachments === undefined || input.attachments.length === 0
           ? {}
           : { attachments: input.attachments }),
@@ -2640,6 +3408,18 @@ const make = Effect.gen(function* () {
         createdAt: yield* now,
         editedAt: null,
       });
+      if (
+        input.waitingFor === undefined &&
+        agent !== undefined &&
+        relayPerson(message) !== undefined &&
+        messageId.startsWith(HELD_ID)
+      ) {
+        const [hold] = yield* sql<{ kind: string }>`SELECT kind FROM kin_held_posts
+          WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId} AND agent_id = ${input.from}
+            AND hold_id = ${messageId.slice(HELD_ID.length)} AND delivered_at IS NULL AND waits = 0
+          ORDER BY hold_id`.pipe(Effect.mapError(toPersistenceSqlError("KinChatService.notice")));
+        if (hold !== undefined) yield* resolveRelayedRequest(message, hold.kind);
+      }
       yield* sql.afterCommit(hub.publish({ type: "message.posted", orgId: input.orgId, message }));
       let waiting: KinWaitingItem | null = null;
       if (input.waitingFor !== undefined) {
@@ -2662,6 +3442,17 @@ const make = Effect.gen(function* () {
       }
       return { message, waiting };
     }, transaction),
+    attachMailRuleTap: Effect.fn("KinChatService.attachMailRuleTap")(function* (handler) {
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          onMailRuleTap = handler;
+        }),
+        () =>
+          Effect.sync(() => {
+            if (onMailRuleTap === handler) onMailRuleTap = undefined;
+          }),
+      );
+    }),
     attachChoiceAnswers: Effect.fn("KinChatService.attachChoiceAnswers")(
       function* (handler, refused, dismissed) {
         yield* Effect.acquireRelease(
@@ -2787,6 +3578,9 @@ const make = Effect.gen(function* () {
         });
       if (input.preview === true) return { keptFiles: yield* repo.docKeptFiles(chat) };
       const clearedAtMs = yield* Clock.currentTimeMillis;
+      yield* asks
+        .moot({ orgId: chat.orgId, reason: { kind: "chat_cleared", chatId: chat.chatId } })
+        .pipe(Effect.mapError(askError));
       const cleared = yield* repo.clearChat({
         orgId: chat.orgId,
         chatId: chat.chatId,
@@ -2795,6 +3589,7 @@ const make = Effect.gen(function* () {
       });
       for (const item of cleared.waiting)
         yield* hub.publish({ type: "waiting.updated", orgId: chat.orgId, item });
+      if (cleared.removedPins) yield* refresh.touch(chat.orgId, "pins");
       if (cleared.endedSuggestion) yield* refresh.touch(chat.orgId, "recommendations");
       yield* hub.publish({
         type: "chat.cleared",
@@ -2851,6 +3646,9 @@ const make = Effect.gen(function* () {
           const identity = yield* personFor(caller, input);
           const live = yield* hub.subscribeForViewer(identity, input.chatId);
           const member = yield* memberFor(identity, input.chatId);
+          const settingsChanges = Option.isSome(settings)
+            ? yield* settings.value.subscribeChanges
+            : undefined;
           const viewed = Effect.fn("KinChatService.viewed")(function* <
             T extends {
               readonly messages: ReadonlyArray<KinMessage>;
@@ -2870,6 +3668,7 @@ const make = Effect.gen(function* () {
               ...member,
               afterSeq: input.afterSeq ?? 0,
               afterChangeSeq: input.afterChangeSeq,
+              includeAccessStamp: true,
             }),
           );
           const backlog: KinChatStreamEvent = resumed.reset
@@ -2877,6 +3676,10 @@ const make = Effect.gen(function* () {
                 _tag: "reset",
                 lastSeq: resumed.lastSeq,
                 lastChangeSeq: resumed.lastChangeSeq,
+                presence: Option.match(presence, {
+                  onNone: () => [],
+                  onSome: (live) => live.lines(identity.orgId, input.chatId),
+                }),
                 ...(resumed.cleared === true ? { cleared: true } : {}),
                 ...clearedAt(resumed.clearedSeq),
               }
@@ -2896,6 +3699,8 @@ const make = Effect.gen(function* () {
                 ...(Option.isSome(presence)
                   ? yield* presence.value.snapshot(identity.orgId, input.chatId)
                   : {}),
+                accessStamp: resumed.accessStamp,
+                clearUpdates: yield* clearUpdates,
                 readSeq: Option.match(yield* repo.getReadState(member), {
                   onNone: () => 0,
                   onSome: (read) => read.lastReadSeq,
@@ -2906,6 +3711,8 @@ const make = Effect.gen(function* () {
             backlog._tag === "backlog" ? backlog.widgets.map((w) => [w.widgetId, w.revision]) : [],
           );
           let cursor = { lastSeq: resumed.lastSeq, lastChangeSeq: resumed.lastChangeSeq };
+          let lastClearUpdates =
+            backlog._tag === "backlog" ? backlog.clearUpdates : yield* clearUpdates;
           let delivered = 0;
           const checkpoint = Effect.fn("KinChatService.subscribeCheckpoint")(function* () {
             const next = yield* viewed(
@@ -2937,13 +3744,49 @@ const make = Effect.gen(function* () {
             );
             for (const m of messages) messageChanges.set(m.messageId, m.changeSeq ?? m.seq);
             for (const w of widgets) revisions.set(w.widgetId, w.revision);
-            return { _tag: "backlog", ...cursor, messages, widgets } satisfies KinChatStreamEvent;
+            lastClearUpdates = yield* clearUpdates;
+            return {
+              _tag: "backlog",
+              ...cursor,
+              messages,
+              widgets,
+              clearUpdates: lastClearUpdates,
+            } satisfies KinChatStreamEvent;
           });
+          const events = settingsChanges
+            ? live.pipe(
+                Stream.merge(
+                  settingsChanges.pipe(
+                    Stream.map((value) => ({
+                      type: "settings.clearUpdates" as const,
+                      value: value.kinClearUpdatesAfterReply,
+                    })),
+                  ),
+                  { haltStrategy: "left" },
+                ),
+              )
+            : live;
           return Stream.concat(
             Stream.succeed(backlog),
-            live.pipe(
+            events.pipe(
+              // Notifications queued during a snapshot can be older than the setting it read.
+              Stream.mapEffect((event) =>
+                event.type === "settings.clearUpdates" && event.value !== lastClearUpdates
+                  ? clearUpdates.pipe(Effect.map((value) => ({ ...event, value })))
+                  : Effect.succeed(event),
+              ),
               Stream.map((event) => {
                 switch (event.type) {
+                  case "settings.clearUpdates":
+                    if (event.value === lastClearUpdates) return Option.none();
+                    lastClearUpdates = event.value;
+                    return Option.some<KinChatStreamEvent>({
+                      _tag: "backlog",
+                      ...cursor,
+                      messages: [],
+                      widgets: [],
+                      clearUpdates: lastClearUpdates,
+                    });
                   case "message.posted":
                   case "message.changed": {
                     const change = event.message.changeSeq ?? event.message.seq;
@@ -3137,7 +3980,7 @@ const make = Effect.gen(function* () {
               // What of someone else's this stream showed: it leaves once it may no longer show.
               const shown = new Map(
                 initial.waiting.flatMap((item) =>
-                  item.orgId === viewer.orgId && item.waitsFor !== undefined
+                  item.orgId === viewer.orgId && item.personId !== viewer.personId
                     ? [[item.waitingId, item] as const]
                     : [],
                 ),
@@ -3211,6 +4054,7 @@ const make = Effect.gen(function* () {
                   event.type === "draft.updated" ||
                   (event.type === "message.changed" &&
                     event.message.withdrawn === undefined &&
+                    !isDismissedArrival(event.message) &&
                     event.message.editedAt === null)
                 )
                   return yield* notFound;
@@ -3341,6 +4185,23 @@ const make = Effect.gen(function* () {
                 leftAt: null,
                 mutedUntil: null,
               });
+        if (mine.leftAt !== null) {
+          const join = yield* onPersonJoined({
+            orgId: chat.orgId,
+            chatId: chat.chatId,
+            personId: person.personId,
+          }).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+            Effect.mapError(toPersistenceSqlError("KinChatService.directRejoin")),
+          );
+          yield* finishPersonJoin(chat, join, {
+            repo,
+            hub,
+            ...(Option.isSome(identities) ? { identity: identities.value } : {}),
+            ...(Option.isSome(stop) ? { stop: stop.value } : {}),
+            ...(Option.isSome(presence) ? { presence: presence.value } : {}),
+          }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+        }
         yield* hub.publish({
           type: "member.updated",
           orgId: chat.orgId,
@@ -3410,6 +4271,13 @@ const make = Effect.gen(function* () {
         return yield* docFileReadable(caller, attachmentId);
       },
     ),
+    markLapsedQuestion: Effect.fn("KinChatService.markLapsedQuestion")(function* (input) {
+      const message = yield* repo.markLapsedQuestion(input);
+      if (Option.isSome(message))
+        yield* sql.afterCommit(
+          hub.publish({ type: "message.changed", orgId: input.orgId, message: message.value }),
+        );
+    }),
     extendReply: Effect.fn("KinChatService.extendReply")(
       function* (agent, input) {
         if (agent.wakeupId === undefined) return yield* notAllowed;
@@ -3423,8 +4291,13 @@ const make = Effect.gen(function* () {
           wakeupId: agent.wakeupId,
           audience: yield* authorAudience(agent),
         });
+        // A message already shown, and rung, grows in place: no second ring for it.
         yield* sql.afterCommit(
-          hub.publish({ type: "message.posted", orgId: agent.orgId, message }),
+          hub.publish({
+            type: input.onlyIfLast === true ? "message.changed" : "message.posted",
+            orgId: agent.orgId,
+            message,
+          }),
         );
         return message;
       },
@@ -3635,6 +4508,36 @@ const make = Effect.gen(function* () {
       yield* sql.afterCommit(cards.track(widget));
       return widget;
     }, transaction),
+    reviseChoice: Effect.fn("KinChatService.reviseChoice")(function* (input) {
+      const existing = yield* requireRecord(repo.getWidget(input));
+      if (existing.type !== "choice") return yield* invalidState;
+      const card = yield* decodeChoiceCard(existing.state).pipe(
+        Effect.mapError(() => invalidState),
+      );
+      // An ask's words and its sealed actions change together, only through `KinAsks.revise`.
+      if (card.askId !== undefined) return yield* invalidState;
+      if (
+        existing.revision !== input.expectedRevision ||
+        existing.closedAt !== null ||
+        card.answer !== null
+      )
+        return yield* new KinChatError({
+          reason: "widget_changed",
+          message: REFUSAL_WORDS.cardChanged,
+        });
+      const widget = yield* repo.updateWidget({
+        ...existing,
+        audience: "chat",
+        state: yield* validateState("choice", { ...card, ...input.state }),
+        expectedRevision: input.expectedRevision,
+        updatedAt: yield* now,
+      });
+      yield* input
+        .rebind(widget)
+        .pipe(Effect.mapError(toPersistenceSqlError("KinChatService.reviseChoice")));
+      yield* sql.afterCommit(hub.publish({ type: "widget.updated", orgId: input.orgId, widget }));
+      return widget;
+    }, transaction),
     closeReplaced: Effect.fn("KinChatService.closeReplaced")(function* (input) {
       const existing = yield* repo.getWidget(input);
       if (Option.isNone(existing) || existing.value.type !== "choice") return;
@@ -3642,6 +4545,16 @@ const make = Effect.gen(function* () {
         Effect.mapError(() => invalidState),
       );
       if (card.answer !== null || existing.value.closedAt !== null) return;
+      // An ask's card closes with its ask, which ends quietly with it.
+      if (card.askId !== undefined)
+        return yield* asks
+          .endWithCard({
+            orgId: input.orgId,
+            askId: card.askId,
+            ...(input.outcome === undefined ? {} : { outcome: input.outcome }),
+            ...(input.by === undefined ? {} : { replacedBy: input.by }),
+          })
+          .pipe(Effect.mapError(askError));
       const at = yield* now;
       const widget = yield* repo.updateWidget({
         ...existing.value,
@@ -3665,7 +4578,7 @@ const make = Effect.gen(function* () {
         updatedAt: at,
       });
       for (const item of yield* repo.waitingForWidget(widget)) yield* resolve(item, "closed");
-      yield* hub.publish({ type: "widget.updated", orgId: input.orgId, widget });
+      yield* sql.afterCommit(hub.publish({ type: "widget.updated", orgId: input.orgId, widget }));
     }, transaction),
     reopenClosed: Effect.fn("KinChatService.reopenClosed")(function* (input) {
       const existing = yield* repo.getWidget(input);
@@ -3673,38 +4586,53 @@ const make = Effect.gen(function* () {
       const card = yield* decodeChoiceCard(existing.value.state).pipe(
         Effect.mapError(() => invalidState),
       );
-      if (card.answer !== null || existing.value.closedAt === null || card.outcome === undefined)
+      // An ended ask stays ended: its card is not opened again.
+      if (
+        card.askId !== undefined ||
+        card.answer !== null ||
+        existing.value.closedAt === null ||
+        card.outcome === undefined
+      )
         return false;
       const { outcome: _outcome, ...asked } = card;
-      const at = yield* now;
-      const widget = yield* repo.updateWidget({
-        ...existing.value,
-        audience: "chat",
-        state: asked,
-        awaiting: input.awaiting,
-        expectedRevision: existing.value.revision,
-        closedAt: null,
-        updatedAt: at,
-      });
-      for (const personId of new Set(widget.awaiting)) {
-        const item: KinWaitingItem = {
-          orgId: input.orgId,
-          chatId: widget.chatId,
-          waitingId: yield* decodeWaitingId(SecureRandom.uuidV4Unsafe()).pipe(Effect.orDie),
-          personId,
-          messageId: widget.messageId,
-          widgetId: widget.widgetId,
-          reason: "question",
-          createdAt: at,
-          resolvedAt: null,
-          resolution: null,
-        };
-        if (yield* repo.addWaiting(item)) {
-          const added = Option.getOrElse(yield* repo.getWaiting(item), () => item);
-          yield* hub.publish({ type: "waiting.updated", orgId: input.orgId, item: added });
-        }
-      }
-      yield* hub.publish({ type: "widget.updated", orgId: input.orgId, widget });
+      yield* reopenChoice(existing.value, asked, input.awaiting);
+      return true;
+    }, transaction),
+    reopenAnswered: Effect.fn("KinChatService.reopenAnswered")(function* (input) {
+      const existing = yield* repo.getWidget(input);
+      if (
+        Option.isNone(existing) ||
+        existing.value.type !== "choice" ||
+        existing.value.closedAt === null ||
+        existing.value.revision !== input.revision
+      )
+        return false;
+      const card = yield* decodeChoiceCard(existing.value.state).pipe(Effect.option);
+      if (
+        Option.isNone(card) ||
+        card.value.outcome !== undefined ||
+        card.value.answer?.via !== "tap" ||
+        card.value.answer.personId !== input.personId ||
+        card.value.answer.optionId !== input.optionId
+      )
+        return false;
+      const sealed = yield* CardPlans.planFor({ ...input, chatId: existing.value.chatId }).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+        Effect.mapError(cardTapError),
+      );
+      if (sealed !== undefined) return false;
+      const members = yield* repo.listMembers(existing.value);
+      if (
+        !members.some(
+          (member) =>
+            member.leftAt === null &&
+            member.principal._tag === "person" &&
+            member.principal.personId === input.personId,
+        )
+      )
+        return false;
+      const { decidedBy: _decidedBy, ...asked } = card.value;
+      yield* reopenChoice(existing.value, { ...asked, answer: null }, [input.personId]);
       return true;
     }, transaction),
     setSendOutcome: Effect.fn("KinChatService.setSendOutcome")(function* (input) {
@@ -3841,7 +4769,7 @@ const make = Effect.gen(function* () {
       )
         return yield* new KinChatError({
           reason: "widget_changed",
-          message: "This card changed or was answered. Look at it again.",
+          message: REFUSAL_WORDS.cardChanged,
         });
       const widget = yield* repo.updateWidget({
         ...existing,
@@ -3863,6 +4791,7 @@ const make = Effect.gen(function* () {
         });
       if (
         input.type === "owner_check" ||
+        input.type === KIN_MAIL_RULE_CARD_TYPE ||
         input.type === "deferral" ||
         // Only Kin draws Social's cards, from its stored drafts and the service's own names.
         input.type === KIN_SOCIAL_WEEK_CARD ||
@@ -3875,6 +4804,7 @@ const make = Effect.gen(function* () {
         input.type === "chart" ||
         // Only kin_visual posts one, and its page is stored once.
         input.type === KIN_VISUAL_CARD_TYPE ||
+        input.type === KIN_MONEY_IN_CHECK_CARD ||
         (input.type === "task" && input.widgetId === undefined)
       )
         return yield* notAllowed;
@@ -4001,21 +4931,25 @@ const make = Effect.gen(function* () {
       return yield* refusedAfter(
         actInside(caller, input, committed).pipe(
           Effect.tap((result) =>
-            isKinChatError(result) ? Effect.void : answeredCard(caller, input),
+            isKinChatError(result) || "askMessage" in result
+              ? Effect.void
+              : answeredCard(caller, input),
           ),
+          Effect.map((result) => ("askMessage" in result ? result.askMessage : result)),
         ),
         caller,
         input,
       );
     }),
-    attachDeferralItems: Effect.fn("KinChatService.attachDeferralItems")(function* (read) {
+    attachDeferralItems: Effect.fn("KinChatService.attachDeferralItems")(function* (read, github) {
+      const attached = { read, github };
       yield* Effect.acquireRelease(
         Effect.sync(() => {
-          deferralItems = read;
+          deferralItems = attached;
         }),
         () =>
           Effect.sync(() => {
-            if (deferralItems === read) deferralItems = undefined;
+            if (deferralItems === attached) deferralItems = undefined;
           }),
       );
     }),
@@ -4106,6 +5040,11 @@ const make = Effect.gen(function* () {
       let answered = false;
       if (request.on && identity._tag === "person" && widget?.type === "choice") {
         const card = yield* decodeChoice(widget.state).pipe(Effect.mapError(() => invalidState));
+        if (card.askId !== undefined)
+          return yield* new KinChatError({
+            reason: "not_allowed",
+            message: "Answer it on the card.",
+          });
         const option = Reactions.reactionOption(card, request.emoji);
         if (option !== undefined) {
           if (card.answer !== null)
@@ -4132,17 +5071,28 @@ const make = Effect.gen(function* () {
       const chat = yield* requireRecord(repo.getChat(member));
       const withSql = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
         effect.pipe(Effect.provideService(SqlClient.SqlClient, sql));
-      // In the owner's direct chat, a yes/no on the lead's latest message and a 👎 anywhere wake
-      // the lead once. A changed answer on the message that last woke it (a yes withdrawn, or yes
-      // to no and back) wakes it again, past the cooldown, a few times at most. Every other
-      // reaction is feedback it reads on its next wake-up.
+      // A card Kin drew (no wake-up or floor run of the agent's own) answers no reaction; these
+      // two kinds keep the wake-up they were asked in. A line Kin delivers later is the agent's.
+      const serverCard =
+        widget !== null &&
+        (message.messageId.startsWith(SERVER_POST_ID_PREFIX) ||
+          (message.sourceWakeupId === undefined && message.floorRunId === null) ||
+          (widget.type === "choice" &&
+            (message.clientMessageId?.startsWith("kin-ask-for:") === true ||
+              message.clientMessageId?.startsWith("kin-unconfirmed:") === true)));
+      // In the owner's direct chat, a yes/no on the lead's latest message (a yes only while
+      // waiting) and a 👎 anywhere wake the lead once. A changed answer (a yes withdrawn, or yes
+      // to no and back) on the message that last woke the lead wakes it again, past the cooldown,
+      // a few times at most. Every other reaction is feedback it reads on its next wake-up.
       const eligible =
         !answered &&
         identity._tag === "person" &&
         chat.kind === "direct" &&
         (yield* ownerSide(identity, member)) &&
         message.author._tag === "agent" &&
+        !serverCard &&
         nowMs - Date.parse(message.createdAt) < SOFT_REPLY_WINDOW_MS;
+      const personId = identity._tag === "person" ? identity.personId : null;
       const answer = Reactions.reactionAnswer(request.emoji);
       const past = eligible ? yield* withSql(Reactions.reactionWake(message)) : undefined;
       const woke =
@@ -4150,7 +5100,20 @@ const make = Effect.gen(function* () {
         (past === undefined
           ? request.on &&
             (request.emoji === Reactions.KIN_CLARIFY_REACTION ||
-              (answer !== null && (yield* isLatestLeadMessage(message)))) &&
+              (answer !== null &&
+                (yield* isLatestLeadMessage(message)) &&
+                (answer === "no" ||
+                  (widget?.type === "choice" && widget.closedAt === null) ||
+                  (yield* sql`SELECT 1 FROM kin_waiting
+                    WHERE org_id = ${key.orgId} AND chat_id = ${key.chatId}
+                      AND message_id = ${key.messageId} AND person_id = ${personId}
+                      AND resolved_at IS NULL
+                    UNION ALL SELECT 1 FROM kin_questions
+                    WHERE org_id = ${key.orgId} AND chat_id = ${key.chatId}
+                      AND message_id = ${key.messageId} AND person_id = ${personId}
+                      AND kind = 'text' AND state = 'open'
+                    LIMIT 1`.pipe(Effect.mapError(toPersistenceSqlError("KinChatService.react"))))
+                    .length > 0))) &&
             !(yield* withSql(Reactions.recentlyWoke({ ...key, now: nowMs })))
           : past.latest &&
             past.wakes < Reactions.KIN_REACTION_WAKES_PER_MESSAGE &&
@@ -4161,6 +5124,21 @@ const make = Effect.gen(function* () {
         yield* withSql(
           Reactions.recordWake({ ...key, answer: request.on ? answer : null, now: nowMs }),
         );
+      if (
+        woke &&
+        request.on &&
+        identity._tag === "person" &&
+        (answer !== null || request.emoji === Reactions.KIN_CLARIFY_REACTION)
+      )
+        yield* withSql(
+          answerByReaction({
+            orgId: identity.orgId,
+            chatId: message.chatId,
+            personId: identity.personId,
+            messageId: message.messageId,
+            now: nowMs,
+          }),
+        ).pipe(Effect.mapError(toPersistenceSqlError("KinChatService.answerByReaction")));
       const changedFrom = woke && past !== undefined && request.on ? past.emoji : undefined;
       if (woke && identity._tag === "person")
         // The lead answers this turn under its own floor run, as it would a message.
@@ -4204,6 +5182,38 @@ const make = Effect.gen(function* () {
         });
       return reaction;
     }, transaction),
+    postAsk: Effect.fn("KinChatService.postAsk")(function* (identity, input) {
+      if (identity.hostPosted !== true) return yield* notAllowed;
+      return yield* postCard(identity, {
+        chatId: input.chatId,
+        clientMessageId: input.clientMessageId,
+        askPersonId: input.personId,
+        silent: input.silent,
+        type: "choice",
+        intent: "question",
+        state: validateState("choice", input.state),
+      });
+    }, transaction),
+    readAsk: Effect.fn("KinChatService.readAsk")((caller, askId) =>
+      asks.read(askId, caller).pipe(Effect.mapError(askError)),
+    ),
+    mootAsks: Effect.fn("KinChatService.mootAsks")((input) =>
+      asks.moot(input).pipe(Effect.mapError(askError)),
+    ),
+    openHostAsk: Effect.fn("KinChatService.openHostAsk")(function* (input) {
+      const opened = yield* asks.open(input).pipe(Effect.provideService(KinChatService, self));
+      const [row] = yield* sql<{ widgetId: KinWidgetId; messageId: KinMessageId }>`SELECT
+          a.widget_id AS "widgetId", w.message_id AS "messageId"
+        FROM kin_asks a JOIN kin_widgets w ON w.org_id = a.org_id AND w.widget_id = a.widget_id
+        WHERE a.org_id = ${input.orgId} AND a.ask_id = ${opened.askId}`;
+      if (row === undefined) return yield* notFound;
+      return { askId: opened.askId, ...row, retry: opened.retry };
+    }, Effect.mapError(askError)),
+    sweepAsks: Effect.fn("KinChatService.sweepAsks")((orgId, at) =>
+      asks
+        .expire(orgId, at)
+        .pipe(Effect.andThen(asks.due(orgId, at)), Effect.asVoid, Effect.mapError(askError)),
+    ),
     ask: Effect.fn("KinChatService.ask")(
       (identity, input) =>
         Effect.andThen(
@@ -4441,6 +5451,37 @@ const make = Effect.gen(function* () {
         ),
       });
     }),
+    showMailRule: Effect.fn("KinChatService.showMailRule")(function* (identity, input) {
+      const card = yield* postCard(identity, {
+        chatId: input.chatId,
+        clientMessageId: `kin-mail-rule:${SecureRandom.uuidV4Unsafe()}`,
+        type: KIN_MAIL_RULE_CARD_TYPE,
+        intent: "answer",
+        state: validateState(KIN_MAIL_RULE_CARD_TYPE, input.state),
+        silent: true,
+      });
+      for (const widgetId of input.replaces ?? []) {
+        const older = Option.getOrUndefined(
+          yield* repo.getWidget({ orgId: identity.orgId, widgetId }),
+        );
+        if (older?.type !== KIN_MAIL_RULE_CARD_TYPE || older.closedAt !== null) continue;
+        const state = Option.getOrUndefined(decodeMailRuleCard(older.state));
+        if (state?.decision.status !== "proposed") continue;
+        const at = yield* now;
+        const closed = yield* repo.updateWidget({
+          ...older,
+          audience: "owner",
+          state: { ...state, decision: { status: "replaced" } } satisfies KinMailRuleCardState,
+          expectedRevision: older.revision,
+          closedAt: at,
+          updatedAt: at,
+        });
+        yield* sql.afterCommit(
+          hub.publish({ type: "widget.updated", orgId: identity.orgId, widget: closed }),
+        );
+      }
+      return card;
+    }, transaction),
     showCard: Effect.fn("KinChatService.showCard")(
       (identity, input) =>
         postCard(identity, {
@@ -4478,13 +5519,16 @@ const make = Effect.gen(function* () {
         repo.getWaiting({ orgId: identity.orgId, waitingId: input.waitingId }),
       );
       const member = yield* memberFor(identity, item.chatId);
-      if (member.role === "guest" || item.reason === "approval") return yield* notAllowed;
+      if (member.role === "guest" || item.reason === "approval" || item.askId !== undefined)
+        return yield* notAllowed;
       const message =
         item.messageId === null
           ? null
           : yield* requireRecord(
               repo.getMessage({ orgId: identity.orgId, messageId: item.messageId }),
             );
+      if (input.resolution === "answered" && message !== null && relayPerson(message) !== undefined)
+        return yield* notAllowed;
       if (message !== null && (yield* repo.approvalAtMessage(message))) return yield* notAllowed;
       for (const widgetId of new Set([item.widgetId, message?.widgetId ?? null])) {
         if (widgetId === null) continue;
@@ -4502,10 +5546,12 @@ const make = Effect.gen(function* () {
       return yield* resolve(item, input.resolution);
     }, transaction),
   });
+  return self;
 });
 
 export const layer = Layer.effect(KinChatService, make).pipe(
   Layer.provideMerge(TaskCard.layer),
+  Layer.provideMerge(Asks.layer),
   // Statement card taps open the floor from Work's RPCs, through `KinServer`'s services.
   Layer.provideMerge(Floor.layer),
 );

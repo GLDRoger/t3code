@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   initialKinFeedFollow,
+  kinFeedAtEnd,
   kinFollowsEnd,
   kinRepinsEnd,
   resolveKinFeedFollow,
@@ -78,12 +79,27 @@ describe("resolveKinFeedFollow", () => {
     expect(kinRepinsEnd(run([left, landed]), false)).toBe(false);
   });
 
+  it("arrives on entering the room a hiding control makes, and stays there until it goes", () => {
+    const list = (distanceFromEnd: number, contentLength = 1000) => ({
+      isAtEnd: distanceFromEnd === 0,
+      distanceFromEnd,
+      contentLength,
+    });
+    expect(kinFeedAtEnd(list(49), 48, null)).toBe(false);
+    expect(kinFeedAtEnd(list(48), 48, null)).toBe(true);
+    // The room is going but not yet measured: the reader is still at the end.
+    expect(kinFeedAtEnd(list(30), 0, 1000)).toBe(true);
+    expect(kinFeedAtEnd(list(30, 952), 0, 1000)).toBe(false);
+  });
+
   it("counts only messages that arrive after the person scrolled away", () => {
     // Opened on seq 40; 41-49 arrive while it follows, then the person scrolls up.
     const away = run([left, scrolled(49), left]);
     expect(away.seenSeq).toBe(49);
     expect(run([{ type: "seen", seq: 12 }], away)).toBe(away);
     expect(run([{ type: "seen", seq: 52 }], away).seenSeq).toBe(52);
+    // Opening on a row after a cached backlog catches seenSeq up so held messages don't light the pill.
+    expect(run([{ type: "land", seq: 58 }]).seenSeq).toBe(58);
   });
 
   it("holds the place through a page at the end, and a drag lets go of the hold", () => {

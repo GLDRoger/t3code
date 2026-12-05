@@ -14,7 +14,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { companyMoney, homeCurrency, readProfile } from "./companyProfile.ts";
+import { companyMoney, homeCurrency } from "./companyProfile.ts";
 import {
   aboutTotal,
   addUp,
@@ -28,6 +28,8 @@ import {
 } from "./money.ts";
 import {
   countedEntry,
+  endOfDay,
+  startOfDay,
   fieldDateAt,
   countedPayment,
   isSuggestion,
@@ -42,6 +44,7 @@ import {
   toRecord,
 } from "./recordRows.ts";
 import { LISTS, parseFields, TEAM_LIST_RESERVED } from "./lists.ts";
+import { effectiveRates, type EffectiveRate } from "./referenceRates.ts";
 import { companyCashOut, partnerRepaidDay, repaidDay } from "./reimbursement.ts";
 import { findBankList } from "./statements/bankList.ts";
 import {
@@ -401,10 +404,6 @@ export const moneySummary = Effect.fn("KinMoneyViews.summary")(function* (
   const seen = seenBy(sql, viewer);
   const zone = yield* ownerZone(orgId);
   const { homeCurrency: home, financialYearStartMonth } = yield* companyMoney(orgId);
-  const rates = yield* readProfile(orgId).pipe(
-    Effect.map((profile) => profile.rates),
-    Effect.orElseSucceed(() => []),
-  );
   const today = dayIn(now, zone);
   const thisMonth = monthOf(today);
   const lastMonth = shiftMonth(thisMonth, -1);
@@ -470,8 +469,17 @@ export const moneySummary = Effect.fn("KinMoneyViews.summary")(function* (
 
   // Received: payments on invoices, and advances on their own receipts, by the day they were paid,
   // already a day in the owner's zone. Other lists paid over time are money going out.
-  const paid = yield* sql<{ minor: number; currency: string; paidOn: string; withheld: number }>`
-    SELECT p.amount_minor AS minor, p.currency, p.paid_on AS "paidOn", p.withheld
+  const paid = yield* sql<{
+    minor: number;
+    currency: string;
+    paidOn: string;
+    withheld: number;
+    creditNote: number;
+    receivedMinor: number | null;
+    receivedCurrency: string | null;
+  }>`
+    SELECT p.amount_minor AS minor, p.currency, p.paid_on AS "paidOn", p.withheld, p.origin_key LIKE 'credit_note:%' AS "creditNote",
+      p.received_minor AS "receivedMinor", p.received_currency AS "receivedCurrency"
     FROM kin_record_payments p
     JOIN kin_records r ON r.org_id = p.org_id AND r.record_id = p.record_id
     WHERE p.org_id = ${orgId} AND ${countedPayment(sql)}
@@ -479,12 +487,23 @@ export const moneySummary = Effect.fn("KinMoneyViews.summary")(function* (
     ORDER BY p.paid_on, p.payment_id`;
   // TDS a client deducted settles the invoice, but no money came in: it is shown on its own.
   const payments = paid.filter((one) => one.withheld === 0);
-  const withheld = paid.filter((one) => one.withheld === 1);
+  const withheld = paid.filter((one) => one.withheld === 1 && one.creditNote === 0);
   const receivedIn = (month: string) =>
     addUp(
       payments.filter((one) => monthOf(one.paidOn) === month),
       home,
     );
+  // The estimate takes what arrived in the home currency as it arrived; only the rest needs a rate.
+  const arrivedIn = (month: string) =>
+    payments
+      .filter((one) => monthOf(one.paidOn) === month)
+      .map(({ minor, currency, receivedMinor, receivedCurrency }) => ({
+        minor,
+        currency,
+        ...(receivedMinor === null || receivedCurrency !== home || currency === home
+          ? {}
+          : { charged: { minor: receivedMinor, currency: home } }),
+      }));
   const tdsIn = (month: string) =>
     addUp(
       withheld.filter((one) => monthOf(one.paidOn) === month),
@@ -594,10 +613,45 @@ export const moneySummary = Effect.fn("KinMoneyViews.summary")(function* (
     home,
   );
   const received = { thisMonth: receivedIn(thisMonth), lastMonth: receivedIn(lastMonth) };
+  const arrived = { thisMonth: arrivedIn(thisMonth), lastMonth: arrivedIn(lastMonth) };
   const { members: thisMonthSpent, ...spentThisMonth } = spentIn(thisMonth);
   const { members: lastMonthSpent, ...spentLastMonth } = spentIn(lastMonth);
   const spent = { thisMonth: spentThisMonth, lastMonth: spentLastMonth };
-  const about = (totals: Parameters<typeof aboutTotal>[0]) => aboutTotal(totals, home, rates);
+  const bills = yield* sql<{ minor: number; currency: string; dueAt: number | null }>`SELECT
+    r.amount_minor AS minor, COALESCE(r.currency, ${home}) AS currency,
+    COALESCE(r.due_at, r.date_at) AS "dueAt"
+    FROM kin_records r WHERE r.org_id = ${orgId} AND r.register_id = 'expenses'
+      AND r.state = 'open' AND r.amount_minor IS NOT NULL AND ${companyCashOut(sql)}
+      AND ${countedEntry(sql)} AND ${seen}
+    ORDER BY r.key`;
+  const sixth = DateTime.formatIsoDate(DateTime.add(DateTime.makeUnsafe(today), { days: 6 }));
+  const through = endOfDay(sixth, zone);
+  const todayStart = startOfDay(today, zone);
+  const soon = bills.filter((one) => one.dueAt !== null && one.dueAt <= through);
+  // Estimates of now at today's rates; last month's at its last day's, as fetched while it ran.
+  const ratesFor = (
+    totals: ReadonlyArray<ReadonlyArray<{ readonly currency: string }>>,
+    day: string,
+    monthEnded?: number,
+  ) =>
+    effectiveRates(
+      orgId,
+      home,
+      totals.flat().map((one) => one.currency),
+      day,
+      monthEnded,
+    ).pipe(Effect.orElseSucceed(() => ({ rates: [], held: false })));
+  const current = yield* ratesFor(
+    [owedTotal, overdueTotal, arrived.thisMonth, thisMonthSpent],
+    today,
+  );
+  const ended = yield* ratesFor(
+    [arrived.lastMonth, lastMonthSpent],
+    DateTime.formatIsoDate(DateTime.subtract(DateTime.makeUnsafe(`${thisMonth}-01`), { days: 1 })),
+    monthStart(thisMonth, zone),
+  );
+  const about = (totals: Parameters<typeof aboutTotal>[0], table: typeof current) =>
+    aboutWith(totals, home, table);
   return {
     asOf: iso(now),
     timeZone: zone,
@@ -616,6 +670,17 @@ export const moneySummary = Effect.fn("KinMoneyViews.summary")(function* (
           (b.owed[0]?.minor ?? 0) - (a.owed[0]?.minor ?? 0),
       ),
     },
+    ...(bills.length === 0
+      ? {}
+      : {
+          toPay: {
+            total: addUp(bills, home),
+            dueSoon: addUp(soon, home),
+            bills: bills.length,
+            dueSoonBills: soon.length,
+            lateBills: soon.filter((one) => one.dueAt! < todayStart).length,
+          },
+        }),
     received,
     receivedThisFinancialYear: addUp(
       payments.filter((one) => one.paidOn >= fyStart),
@@ -653,19 +718,58 @@ export const moneySummary = Effect.fn("KinMoneyViews.summary")(function* (
     })),
     // Always present, so a live change that drops an estimate replaces the held one.
     about: {
-      owed: about(owedTotal),
-      overdue: about(overdueTotal),
-      receivedThisMonth: about(received.thisMonth),
-      receivedLastMonth: about(received.lastMonth),
-      spentThisMonth: about(thisMonthSpent),
-      spentLastMonth: about(lastMonthSpent),
+      owed: about(owedTotal, current),
+      overdue: about(overdueTotal, current),
+      receivedThisMonth: about(arrived.thisMonth, current),
+      receivedLastMonth: about(arrived.lastMonth, ended),
+      spentThisMonth: about(thisMonthSpent, current),
+      spentLastMonth: about(lastMonthSpent, ended),
     },
   } satisfies KinMoneySummary;
 });
 
+/**
+ * An estimate at the effective rates. Once the host holds reference rates it could have used, it
+ * says whose rates it used and the oldest reference day; before that it reads as it always did.
+ */
+const aboutWith = (
+  totals: Parameters<typeof aboutTotal>[0],
+  home: string,
+  table: { readonly rates: ReadonlyArray<EffectiveRate>; readonly held: boolean },
+): KinMoneyAbout | undefined => {
+  const about = aboutTotal(totals, home, table.rates);
+  if (about === undefined || !table.held) return about;
+  const counted = new Set(
+    totals.map((one) => (one.charged?.currency === home ? home : one.currency)),
+  );
+  const used = table.rates.filter((one) => counted.has(one.currency));
+  const kinds = new Set(used.map((one) => one.basis));
+  const [basis] = kinds;
+  if (basis === undefined) return about;
+  const [asOf] = used.flatMap((one) => (one.basis === "reference" ? [one.asOf] : [])).toSorted();
+  return {
+    ...about,
+    basis: kinds.size > 1 ? "mixed" : basis,
+    ...(asOf === undefined ? {} : { asOf }),
+  };
+};
+
 const shown = (totals: ReadonlyArray<KinMoney>) =>
   totals.length === 0 ? "none" : totals.map(formatMoney).join(" + ");
 const SECTION_CLIENTS = 5;
+
+/** Whose rates an estimate used, and the reference day; nothing names them before the host has any. */
+const ratesUsed = ({ basis, asOf }: KinMoneyAbout) =>
+  basis === undefined
+    ? {}
+    : {
+        rates:
+          basis === "mine"
+            ? "rates the owner typed"
+            : basis === "reference"
+              ? `a reference rate of ${asOf}`
+              : `rates the owner typed, and a reference rate of ${asOf} for the rest`,
+      };
 
 /** The summary's estimates as an agent quotes them; absent when every figure is one currency. */
 const aboutSection = (summary: KinMoneySummary) => {
@@ -677,6 +781,7 @@ const aboutSection = (summary: KinMoneySummary) => {
           home: one.home,
           total: formatMoneyPlain(one.total),
           ...(one.missing.length === 0 ? {} : { missing: one.missing }),
+          ...ratesUsed(one),
         };
   const months = (thisMonth: KinMoneyAbout | undefined, lastMonth: KinMoneyAbout | undefined) =>
     thisMonth === undefined && lastMonth === undefined

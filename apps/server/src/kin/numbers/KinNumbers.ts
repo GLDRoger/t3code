@@ -2,7 +2,6 @@ import { keyRequestSql } from "../chat/keySent.ts";
 import {
   KinAgentId,
   KinChatError,
-  KinNumberDecimal,
   KinNumberValueInput,
   KinPersonId,
   isKinCurrency,
@@ -30,7 +29,7 @@ import { accessOf } from "../people/KinAccess.ts";
 import { sectionOnFor } from "../shell/KinShell.ts";
 import { sectionOfList, type SectionId } from "../shell/sections.ts";
 import { homeCurrency } from "../work/companyProfile.ts";
-import { KinRecords, requestHashOf } from "../work/KinRecords.ts";
+import { requestHashOf } from "../work/KinRecords.ts";
 import { ownerLevelProgressOf, ownerLevelReceivedByCurrency } from "../work/goals.ts";
 import { parseFields, fieldText } from "../work/lists.ts";
 import { addUp, dayIn, monthOf } from "../work/money.ts";
@@ -50,14 +49,16 @@ type Viewer = PersonIdentity | Agent;
 type Reader = { readonly orgId: KinOrgId; readonly member?: KinPersonId };
 const missing = new KinChatError({
   reason: "not_found",
-  message: "Kin couldn't find that number.",
+  message: "Avalon Flow couldn't find that number.",
 });
 const denied = (message: string) => new KinChatError({ reason: "not_allowed", message });
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 const unavailable = (cause: unknown) =>
   Effect.logWarning("Kin numbers query failed", { cause }).pipe(
     Effect.andThen(
-      Effect.fail(new KinChatError({ reason: "unavailable", message: "Kin is unavailable." })),
+      Effect.fail(
+        new KinChatError({ reason: "unavailable", message: "Avalon Flow is unavailable." }),
+      ),
     ),
   );
 
@@ -518,7 +519,7 @@ export const record = Effect.fn("KinNumbers.record")(
         for (const [index, entry] of entries.entries()) {
           const { row, fields } = yield* definition(viewer, entry.number, true);
           if (fields.kind === "computed")
-            return yield* denied("Kin computes that number from its records.");
+            return yield* denied("Avalon Flow computes that number from its records.");
           if (
             viewer.member !== undefined &&
             (fields.kind !== "typed" || entry.source !== undefined)
@@ -587,42 +588,6 @@ export const record = Effect.fn("KinNumbers.record")(
   },
   Effect.catchTags({ SqlError: unavailable, PersistenceSqlError: unavailable }),
 );
-
-const isDecimal = Schema.is(KinNumberDecimal);
-
-/**
- * The owner or a co-owner sets or clears a watched number's limits: a decimal sets one, null
- * clears it, absent leaves it. The number as it then reads.
- */
-export const setLimit = Effect.fn("KinNumbers.setLimit")(function* (
-  person: PersonIdentity,
-  key: string,
-  limits: { readonly above?: string | null; readonly below?: string | null },
-) {
-  const role = yield* accessOf(person.orgId, person.personId);
-  if (role === undefined) return yield* missing;
-  if (!kinOwnerLevel(role))
-    return yield* denied("Only the owner or a co-owner sets a number's limits.");
-  if ([limits.above, limits.below].some((limit) => typeof limit === "string" && !isDecimal(limit)))
-    return yield* invalid("A limit is a plain decimal, such as 1000 or 2.5.");
-  yield* definition({ orgId: person.orgId }, key);
-  yield* (yield* KinRecords).update(
-    person.orgId,
-    {
-      actor: { _tag: "person", personId: person.personId },
-      via: "owner",
-      askedBy: person.personId,
-    },
-    key,
-    {
-      fields: {
-        ...(limits.above === undefined ? {} : { above: limits.above }),
-        ...(limits.below === undefined ? {} : { below: limits.below }),
-      },
-    },
-  );
-  return (yield* list(person, [key])).numbers[0];
-});
 
 export const visibleValueRevision = Effect.fn("KinNumbers.visibleValueRevision")(function* (
   person: PersonIdentity,

@@ -827,10 +827,14 @@ it.effect(
       const found = yield* service.search(scopeOf(leads.o), { kind: "deferral" });
       assert.deepInclude(found[0], { id: KinMemoryItemId.make("def-drop"), agent: finance });
 
-      // Not after outside text, whether read in this turn or followed from another.
+      // Not after outside text, whether read in this turn (the outside refusal comes first) or
+      // followed from another.
       yield* sql`INSERT INTO kin_wakeup_outside_reads (org_id, wakeup_id, read_at, source)
       VALUES (${orgId}, ${`wake-${leads.o}`}, 0, 'mail:invented')`;
-      assert.strictEqual((yield* Effect.flip(cancel(leads.o, "def-drop"))).message, notMine);
+      assert.strictEqual(
+        (yield* Effect.flip(cancel(leads.o, "def-drop"))).message,
+        OUTSIDE_REFUSAL,
+      );
       yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE org_id = ${orgId}`;
       yield* sql`INSERT INTO kin_event_outside (org_id, event_id, outside_from)
       VALUES (${orgId}, ${`follows:wake-${leads.o}`}, 'mail:invented')`;
@@ -902,7 +906,7 @@ it.effect(
       ] as const)
         assert.strictEqual(
           (yield* Effect.flip(rewrite("def-drop", change, op))).message,
-          "Another agent's reminder: use kin_cancel, which works on the owner's word in his own chat with you.",
+          "Another agent's reminder: use kin_cancel, which works on the owner's word in their own chat with you.",
         );
       // Nor a routine in its place without his own typed word.
       assert.strictEqual((yield* Effect.flip(routine("copied-said"))).message, notMine);

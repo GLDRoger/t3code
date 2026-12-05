@@ -25,7 +25,6 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { ServerConfig } from "../../config.ts";
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
-import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as ChatRepository from "../chat/KinChatRepository.ts";
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
@@ -38,7 +37,7 @@ import {
   renderSource,
   stampKey,
 } from "../lead/OutsideContent.ts";
-import * as KinPersistence from "../persistence/KinPersistence.ts";
+import { makeMigratedSqliteLayer } from "../persistence/migratedSqlite.testkit.ts";
 import * as KinShell from "../shell/KinShell.ts";
 import { setProjectNote } from "../tasksKey/acts.ts";
 import { commentMine, setStateMine } from "../tasksKey/tasks.ts";
@@ -96,8 +95,7 @@ const gate = Layer.mock(KinLevelGate)({
 });
 const layer = Layer.mergeAll(KinRecords.layer, identity, gate, KinShell.layer).pipe(
   Layer.provideMerge(KinEventQueue.layer),
-  Layer.provideMerge(KinPersistence.layer),
-  Layer.provideMerge(Sqlite.layerMemory),
+  Layer.provideMerge(makeMigratedSqliteLayer()),
   Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "kin-comments-" })),
   Layer.provideMerge(NodeServices.layer),
@@ -266,6 +264,49 @@ it.effect("a person's comment on an agent's task wakes it once, and a retry wake
     assert.include((yield* say(zoya, made.key, "Invented: I can help")).comment, { seq: 3 });
     assert.lengthOf(yield* commentWakes, 2);
   }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "a sheet says how many older changes and notes it leaves out, and Earlier pages both",
+  () =>
+    Effect.gen(function* () {
+      yield* seed;
+      const made = yield* task("plan the launch", { owner: { _tag: "person", personId: zoyaId } });
+      let rev = made.rev;
+      for (let round = 1; round <= 52; round++)
+        rev = (yield* OwnerWork.update([rhea], {
+          orgId,
+          key: made.key,
+          rev,
+          title: `Plan ${round}`,
+        })).rev;
+      for (let round = 1; round <= 53; round++)
+        yield* say(zoya, made.key, `Invented: note ${round}`);
+      for (const reader of [rhea, zoya]) {
+        const sheet = yield* OwnerWork.get([reader], { orgId, key: made.key });
+        assert.lengthOf(sheet.changes, 50);
+        assert.lengthOf(sheet.comments ?? [], 50);
+        assert.include(sheet, { olderChanges: 3, olderCommentCount: 3, olderComments: true });
+        const earlier = yield* Comments.page([reader], {
+          orgId,
+          key: made.key,
+          beforeSeq: sheet.comments![0]!.seq,
+          changesBeforeSeq: sheet.changes.at(-1)!.seq,
+        });
+        assert.deepStrictEqual(
+          earlier.comments.map((one) => one.body),
+          ["Invented: note 1", "Invented: note 2", "Invented: note 3"],
+        );
+        assert.include(earlier, { older: false, olderCount: 0, olderChanges: 0 });
+        assert.deepStrictEqual(
+          earlier.changes?.map((one) => one.kind),
+          ["updated", "updated", "created"],
+        );
+      }
+      // Without the changes cursor the page is as it always was.
+      const plain = yield* Comments.page([rhea], { orgId, key: made.key, beforeSeq: 100 });
+      assert.isUndefined(plain.changes);
+    }).pipe(Effect.provide(layer)),
 );
 
 it.effect("its author takes a comment back, an owner any, and nobody else", () =>
@@ -570,14 +611,16 @@ it.effect("suggestion participants hear only when kept, and departed people neve
     const made = yield* records.create(orgId, OwnerWork.ownerWriter(rhea), {
       list: "work",
       originKey: "fixture:printer-suggestion",
-      confirmed: false,
       title: "Invented: call the printer",
       owner: onTask(rheaId),
       fields: { alsoOn: [`person:${zoyaId}`, `person:${arjunId}`] },
     });
-    yield* OwnerWork.tellMoved(rhea, undefined, made.row);
-    assert.deepStrictEqual(yield* taskNews(made.row.key), []);
     const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE kin_records SET confirmed = 0 WHERE org_id = ${orgId}
+      AND record_id = ${made.row.recordId}`;
+    const suggestion = (yield* records.get(orgId, made.row.key))!;
+    yield* OwnerWork.tellMoved(rhea, undefined, suggestion);
+    assert.deepStrictEqual(yield* taskNews(made.row.key), []);
     yield* sql`UPDATE kin_people SET removed_at = ${at} WHERE org_id = ${orgId} AND person_id = ${arjunId}`;
     yield* OwnerWork.confirm([rhea], { orgId, key: made.row.key, rev: made.row.rev });
     assert.deepStrictEqual(yield* taskNews(made.row.key), [

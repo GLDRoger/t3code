@@ -74,7 +74,10 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
         });
       }
       const launch = buildPiRpcLaunch({
-        launchArgs: resolvedLaunchArgs.args,
+        launchArgs:
+          request.operation === "generateStructuredText"
+            ? ["--no-context-files", "--no-skills", "--no-prompt-templates"]
+            : resolvedLaunchArgs.args,
         environment,
         mcpSession: undefined,
         extensionPath: undefined,
@@ -148,6 +151,9 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
           }
         }
       });
+      if (turnError !== undefined) {
+        return yield* new TextGenerationError({ operation, detail: turnError });
+      }
       const data = yield* connection.request({ type: "get_last_assistant_text" });
       const text =
         typeof data === "object" &&
@@ -158,7 +164,7 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
       if (!text) {
         return yield* new TextGenerationError({
           operation,
-          detail: turnError ?? "Pi returned empty output.",
+          detail: "Pi returned empty output.",
         });
       }
       return yield* TextGenerationOperations.decodeJsonReply(request, "Pi", text);
@@ -191,5 +197,6 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
   return TextGenerationOperations.fromRunner(
     "PiTextGeneration",
     TextGenerationOperations.withoutInvestigation("Pi", runPiJson),
+    { toolFree: true },
   );
 });

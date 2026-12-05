@@ -1,3 +1,5 @@
+import { kinTasksNarrowedTo } from "@t3tools/client-runtime/kin/kinTasksList";
+import { kinDocsUnderOf } from "@t3tools/client-runtime/kin/kinDocs";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import {
   KIN_WORK_DEFAULT_FILTER,
@@ -8,6 +10,7 @@ import {
   kinWorkOffline,
   kinWorkOnlyOwner,
   type KinWorkRef,
+  type KinWorkViewId,
 } from "@t3tools/client-runtime/kin/kinWork";
 import { KIN_CLIENTS_OLDER_HOST } from "@t3tools/client-runtime/kin/kinWorkClients";
 import {
@@ -24,7 +27,6 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { View } from "react-native";
 
-import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppBar } from "../../components/ui/AppBar";
 import type { AppSymbolName } from "../../components/ui/AppSymbol";
 import { EmptyState } from "../../components/ui/EmptyState";
@@ -37,6 +39,8 @@ import { KinClientsList } from "./KinWorkLists";
 import { KinMoneyArea } from "./KinWorkMoney";
 import { KinListBanner } from "./components/KinListBanner";
 import { KinLoadFailed } from "./components/KinLoadFailed";
+import { KinLoading } from "./components/KinScreenState";
+import { KinMissingLink } from "./components/KinWorkPieces";
 import { useKinTab, kinTabFoot } from "./components/KinTab";
 import { useKinIsOwnerLevel, useKinViewerScope } from "./state/kinChatOnly";
 import { retryKinAccess } from "./state/kinClient";
@@ -50,12 +54,13 @@ import {
   type KinWorkTarget,
 } from "./state/useKinWork";
 import { useKinClientCounts, useKinDocsRecent } from "./state/useKinWorkHome";
-import { kinWorkRefParam, type KinWorkParams } from "./state/kinWorkParams";
+import { kinWorkRefParam, kinWorkViewParam, type KinWorkParams } from "./state/kinWorkParams";
 import { useKinSectionNamed, useKinSectionOn, useKinShell } from "./state/useKinShell";
 import {
   kinSectionNamed,
   kinSectionOffNotice,
   kinSectionOn,
+  type KinDockPlace,
 } from "@t3tools/client-runtime/kin/kinShell";
 
 const decodeEnvironmentId = Schema.decodeUnknownOption(EnvironmentId);
@@ -76,42 +81,81 @@ export function KinWorkEntry(target: KinWorkTarget) {
 function KinPlaceEntries(props: KinWorkTarget & { readonly live: KinWorkLive | null }) {
   const open = useKinOpenPlace(props);
   const summary = props.live?.summary ?? null;
-  const hostClients = kinWorkHostClients(summary);
-  const money = useKinMoneySummary(props, { enabled: true }).state;
-  const docs = useKinDocsRecent(props);
   // A place whose section the company turned off has no row.
   const moneyOn = useKinSectionOn(props.environmentId, "money");
   const clientsOn = useKinSectionOn(props.environmentId, "clients");
-  const counts = useKinClientCounts(props, hostClients && clientsOn);
-  const scope = useKinViewerScope(props.environmentId);
   return (
     <>
       <KinWorkEntryRow summary={kinWorkEntrySummary(summary)} onPress={() => open("tasks")} />
-      {!moneyOn || money._tag === "refused" || money._tag === "failed" ? null : (
-        <KinPlaceEntryRow
-          environmentId={props.environmentId}
-          place="money"
-          summary={money._tag === "ready" ? kinMoneyLine(money.value, scope) : null}
-          onPress={() => open("money")}
-        />
-      )}
-      {!hostClients || !clientsOn ? null : (
-        <KinPlaceEntryRow
-          environmentId={props.environmentId}
-          place="clients"
-          summary={counts === null ? null : kinClientsLine(counts.clients, counts.projects)}
-          onPress={() => open("clients")}
-        />
-      )}
-      {docs.refused ? null : (
-        <KinPlaceEntryRow
-          environmentId={props.environmentId}
-          place="docs"
-          summary={docs.docs === null ? null : kinDocsLine(docs.docs.total, docs.docs.changed)}
-          onPress={() => open("docs")}
-        />
+      {moneyOn ? <KinMoneyEntry {...props} /> : null}
+      {kinWorkHostClients(summary) && clientsOn ? <KinClientsEntry {...props} /> : null}
+      <KinDocsEntry {...props} />
+    </>
+  );
+}
+
+/**
+ * On a docked Chats list, a row for each of this person's places the company took out of the dock,
+ * opening it as a page. `places` are the ones the host says they reach.
+ */
+export function KinOutOfDockEntries(
+  props: KinWorkTarget & { readonly places: ReadonlyArray<KinDockPlace> },
+) {
+  return (
+    <>
+      {props.places.map((place) =>
+        place === "money" ? (
+          <KinMoneyEntry key={place} {...props} />
+        ) : place === "clients" ? (
+          <KinClientsEntry key={place} {...props} />
+        ) : (
+          <KinDocsEntry key={place} {...props} />
+        ),
       )}
     </>
+  );
+}
+
+function KinMoneyEntry(props: KinWorkTarget) {
+  const open = useKinOpenPlace(props);
+  const money = useKinMoneySummary(props, { enabled: true }).state;
+  const scope = useKinViewerScope(props.environmentId);
+  if (money._tag === "refused" || money._tag === "failed") return null;
+  return (
+    <KinPlaceEntryRow
+      environmentId={props.environmentId}
+      place="money"
+      summary={money._tag === "ready" ? kinMoneyLine(money.value, scope) : null}
+      onPress={() => open("money")}
+    />
+  );
+}
+
+function KinClientsEntry(props: KinWorkTarget) {
+  const open = useKinOpenPlace(props);
+  const named = useKinSectionNamed(props.environmentId);
+  const counts = useKinClientCounts(props, true);
+  return (
+    <KinPlaceEntryRow
+      environmentId={props.environmentId}
+      place="clients"
+      summary={counts === null ? null : named(kinClientsLine(counts.clients, counts.projects))}
+      onPress={() => open("clients")}
+    />
+  );
+}
+
+function KinDocsEntry(props: KinWorkTarget) {
+  const open = useKinOpenPlace(props);
+  const docs = useKinDocsRecent(props);
+  if (docs.refused) return null;
+  return (
+    <KinPlaceEntryRow
+      environmentId={props.environmentId}
+      place="docs"
+      summary={docs.docs === null ? null : kinDocsLine(docs.docs.total, docs.docs.changed)}
+      onPress={() => open("docs")}
+    />
   );
 }
 
@@ -167,12 +211,24 @@ export function KinWorkScreen({ route }: StaticScreenProps<KinWorkParams>) {
   const environmentId = Option.getOrNull(decodeEnvironmentId(route.params.environmentId));
   const orgId = Option.getOrNull(decodeOrgId(route.params.orgId));
   if (environmentId === null || orgId === null) {
+    const place = kinWorkPlaceParam(route.params.show);
+    const kind =
+      place.place === "money"
+        ? "date"
+        : place.place === "docs"
+          ? "doc"
+          : place.place === "clients"
+            ? place.projects
+              ? "project"
+              : "client"
+            : "task";
     return (
       <KinWorkMessage title={KIN_WORK_TITLE}>
-        <EmptyState
-          variant="plain"
+        <KinMissingLink
           title="This link doesn't open anything"
-          detail="Open Work from your Kin chats."
+          kind={kind}
+          environmentId={environmentId}
+          orgId={orgId}
         />
       </KinWorkMessage>
     );
@@ -185,6 +241,7 @@ export function KinWorkScreen({ route }: StaticScreenProps<KinWorkParams>) {
       party={kinWorkRefParam(route.params.party, route.params.partyName)}
       project={kinWorkRefParam(route.params.project, route.params.projectName)}
       person={Option.getOrNull(decodePerson(route.params.person))}
+      view={kinWorkViewParam(route.params.view)}
     />
   );
 }
@@ -221,6 +278,8 @@ export function KinPlace(
     readonly project: KinWorkRef | null;
     /** Narrows Tasks to what this person holds. */
     readonly person?: KinPersonId | null;
+    /** Tasks' view to start on. */
+    readonly view?: KinWorkViewId | undefined;
   },
 ) {
   const target = { environmentId: props.environmentId, orgId: props.orgId };
@@ -234,6 +293,10 @@ export function KinPlace(
   const ownerLevel = useKinIsOwnerLevel(props.environmentId);
   const clientsOn = kinSectionOn(shell, "clients");
   const title = kinSectionNamed(shell, KIN_WORK_HOME.places[place.place]);
+  const retry = () => {
+    retryKinAccess(target.environmentId);
+    appAtomRegistry.refresh(kinWorkLiveAtom(target));
+  };
   // The company turned this place's section off: it says so, for everyone.
   const sectionOff =
     place.place === "clients" || place.place === "money"
@@ -255,21 +318,36 @@ export function KinPlace(
         </KinWorkMessage>
       );
     }
-    if (place.place === "docs") return <KinDocsList {...shared} />;
-    if (place.place === "clients") return <KinClientsList {...shared} projects={place.projects} />;
+    if (place.place === "docs") {
+      const under = kinDocsUnderOf(props.party, props.project);
+      return (
+        <KinDocsList
+          key={`${target.environmentId}:${target.orgId}:${JSON.stringify(under)}`}
+          {...shared}
+          {...(under === null ? {} : { initialShow: { _tag: "under", under } })}
+        />
+      );
+    }
+    if (place.place === "clients")
+      return <KinClientsList {...shared} projects={place.projects} party={props.party} />;
     if (place.place === "money") return <KinMoneyArea {...shared} />;
     return (
       <KinTasksList
         {...shared}
         title={title}
         choices={hostClients && clientsOn ? choices : null}
-        initial={{
-          ...KIN_WORK_DEFAULT_FILTER,
-          party: props.party,
-          project: props.project,
-          ...(props.person == null ? {} : { owner: { _tag: "person", personId: props.person } }),
-          groupBy: "me",
-        }}
+        initial={
+          props.party !== null || props.project !== null
+            ? kinTasksNarrowedTo(props, props.view)
+            : {
+                ...KIN_WORK_DEFAULT_FILTER,
+                ...(props.person == null
+                  ? {}
+                  : { owner: { _tag: "person", personId: props.person } }),
+                ...(props.view === undefined ? {} : { view: props.view }),
+                groupBy: "me",
+              }
+        }
       />
     );
   }
@@ -280,23 +358,9 @@ export function KinPlace(
       ) : state._tag === "offline" ? (
         <EmptyState variant="plain" {...kinWorkOffline(place.place)} />
       ) : state._tag === "failed" ? (
-        <KinLoadFailed
-          title={KIN_WORK_LOAD_FAILED}
-          cause={null}
-          onRetry={() => {
-            retryKinAccess(target.environmentId);
-            appAtomRegistry.refresh(kinWorkLiveAtom(target));
-          }}
-        />
+        <KinLoadFailed title={KIN_WORK_LOAD_FAILED} cause={null} onRetry={retry} />
       ) : (
-        <View
-          className="items-center py-12"
-          accessible
-          accessibilityRole="progressbar"
-          accessibilityLabel={`Loading ${title}`}
-        >
-          <AppActivityIndicator />
-        </View>
+        <KinLoading label={`Loading ${title}`} onRetry={retry} />
       )}
     </KinWorkMessage>
   );

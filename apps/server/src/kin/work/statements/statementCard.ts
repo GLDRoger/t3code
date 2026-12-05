@@ -1,5 +1,3 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous review hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import {
   KIN_STATEMENT_CARD_ROWS,
   type KinStatementReviewCard,
@@ -11,6 +9,9 @@ import {
   kinWhenFormat,
 } from "@t3tools/contracts";
 
+import { sha256Hex as hash } from "../../shortHash.ts";
+import { oneLine } from "../../text.ts";
+import { REFUSAL_WORDS } from "../../refusalWords.ts";
 import { formatMoney } from "../money.ts";
 import type { KnownRow } from "./bankList.ts";
 import type { AlertCheck } from "./bankAlerts.ts";
@@ -34,6 +35,7 @@ export type Review = {
   readonly statement: Statement;
   readonly format: string | null;
   readonly source: "file" | "agent";
+  readonly withheldTax?: string | undefined;
   readonly known: ReadonlyMap<number, KnownRow>;
   /** Every row not already explained in Bank transactions. */
   readonly matches: ReadonlyMap<number, RowMatch>;
@@ -42,9 +44,8 @@ export type Review = {
   readonly alerts?: AlertCheck;
 };
 
-const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
 const clamp = (text: string, max: number) => {
-  const chars = Array.from(text.replace(/\s+/g, " ").trim());
+  const chars = Array.from(oneLine(text));
   return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : chars.join("");
 };
 const SHORT = kinWhenFormat("dateYear", { zone: "UTC", locale: KIN_TEXT_LOCALE });
@@ -52,7 +53,7 @@ const shortDay = (day: string) => SHORT.format(Date.parse(`${day}T00:00:00Z`));
 const money = (minor: number, currency: string) => formatMoney({ minor, currency });
 
 export const STATEMENT_REVIEW_TEXT =
-  "Kin read a bank statement and matched its rows. Review and confirm them on its card.";
+  "Avalon Flow read a bank statement and matched its rows. Review and confirm them on its card.";
 
 export const OPEN_INVOICE_NOTE = "An open invoice: pick it if this money is its payment";
 /** Every key Confirm marks, or the count and its first and last when they don't all fit. */
@@ -63,25 +64,46 @@ const repaysNote = (repays: ReadonlyArray<{ readonly key: string }>) => {
     : `Marks ${repays.length} expenses repaid: ${repays[0]!.key} … ${repays.at(-1)!.key}`;
 };
 
-const target = (candidate: Candidate, option: number, currency: string): KinStatementTarget => ({
-  option,
-  kind: candidate.kind,
-  key: candidate.key,
-  label: clamp(`${candidate.key} · ${candidate.title}`, 200),
-  ...(candidate.repays !== undefined
-    ? { note: repaysNote(candidate.repays) }
-    : candidate.fit === "tds" && candidate.tdsMinor !== undefined
-      ? { note: `Paid with ${money(candidate.tdsMinor, currency)} TDS deducted` }
-      : candidate.fit === "part"
-        ? { note: "Part payment" }
-        : candidate.fit === "foreign"
-          ? { note: "Same amount in its own currency" }
-          : candidate.fit === "recorded"
-            ? { note: "Payment already recorded: this links the bank row to it" }
-            : candidate.fit === "open"
-              ? { note: OPEN_INVOICE_NOTE }
-              : {}),
-});
+const target = (
+  candidate: Candidate,
+  option: number,
+  currency: string,
+  withheldTax: string | undefined,
+): KinStatementTarget => {
+  const base = {
+    option,
+    kind: candidate.kind,
+    key: candidate.key,
+    label: clamp(`${candidate.key} · ${candidate.title}`, 200),
+  };
+  if (candidate.alreadyRepaid && candidate.repays !== undefined)
+    return {
+      ...base,
+      label: clamp(
+        `${candidate.repays.map((one) => one.key).join(", ")} · ${candidate.title}`,
+        200,
+      ),
+      note: clamp(candidate.why[0]!, 200),
+    };
+  return {
+    ...base,
+    ...(candidate.repays !== undefined
+      ? { note: repaysNote(candidate.repays) }
+      : candidate.fit === "tds" && candidate.tdsMinor !== undefined
+        ? {
+            note: `Paid with ${money(candidate.tdsMinor, currency)} ${withheldTax === undefined ? "tax withheld by the client" : `${withheldTax} deducted`}`,
+          }
+        : candidate.fit === "part"
+          ? { note: "Part payment" }
+          : candidate.fit === "foreign"
+            ? { note: "Same amount in its own currency" }
+            : candidate.fit === "recorded"
+              ? { note: "Payment already recorded: this links the bank row to it" }
+              : candidate.fit === "open"
+                ? { note: OPEN_INVOICE_NOTE }
+                : {}),
+  };
+};
 
 /**
  * Rows this statement already recorded and an undo kept, such as a payment with a receipt: shown
@@ -104,7 +126,7 @@ export const rowsOf = (
   limit: number,
   held: Held = NONE,
 ) => {
-  const { statement } = review;
+  const { statement, withheldTax } = review;
   const currency = statement.currency;
   const all = sectionRows(review, section);
   const shown = (index: number) => {
@@ -126,14 +148,16 @@ export const rowsOf = (
       section === "matched"
         ? page.map(([index, match]) => ({
             ...shown(index),
-            target: target(match.candidates[0]!, 0, currency),
+            target: target(match.candidates[0]!, 0, currency, withheldTax),
           }))
         : [],
     choose:
       section === "choose"
         ? page.map(([index, match]) => ({
             ...shown(index),
-            options: match.candidates.map((one, option) => target(one, option, currency)),
+            options: match.candidates.map((one, option) =>
+              target(one, option, currency, withheldTax),
+            ),
           }))
         : [],
     unmatched:
@@ -195,7 +219,7 @@ const heldBackWhy = (review: Review) =>
       : review.statement.check.status === "off"
         ? "Nothing is ticked: the statement doesn't check out, so a row may be misread. Check each, then tick it."
         : review.statement.check.status === "unchecked"
-          ? "Nothing is ticked: Kin couldn't check these rows against the statement's own balances and text. Check each, then tick it."
+          ? "Nothing is ticked: Avalon Flow couldn't check these rows against the statement's own balances and text. Check each, then tick it."
           : undefined;
 const alertLines = (check: AlertCheck, currency: string) => [
   ...(check.merged === 0
@@ -343,9 +367,9 @@ export const changeSelection = (
       };
     }
     case "action": {
-      if (match?.group !== "unmatched") return "That row isn't one Kin left unmatched.";
+      if (match?.group !== "unmatched") return "That row isn't one Avalon Flow left unmatched.";
       if (change.action === "expense" && review.statement.rows[change.row]?.direction !== "debit")
-        return "Only money out can be recorded as an expense.";
+        return REFUSAL_WORDS.expenseOnly;
       return {
         ...next,
         actions: [
@@ -436,8 +460,8 @@ export const reviewCard = (
         : review.source === "agent"
           ? [
               statement.check.status === "adds_up"
-                ? "Kin's lead read these rows from the statement's pages, and Kin found each one in the PDF's own text."
-                : "Kin's lead read these rows from the statement's pages; Kin couldn't tie them all to the PDF's text.",
+                ? "Avalon Flow's lead read these rows from the statement's pages, and Avalon Flow found each one in the PDF's own text."
+                : "Avalon Flow's lead read these rows from the statement's pages; Avalon Flow couldn't tie them all to the PDF's text.",
             ]
           : []),
     ].map((line) => clamp(line, 300)),

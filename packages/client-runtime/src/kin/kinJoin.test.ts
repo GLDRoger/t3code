@@ -1,7 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import { AuthStandardClientScopes, EnvironmentId } from "@t3tools/contracts";
 
-import { KIN_JOIN_LINK_SPENT } from "../connection/errors.ts";
+import { KIN_JOIN_LINK_SPENT } from "./kinInviteOnboarding.ts";
 import { ConnectionBlockedError, ConnectionTransientError } from "../connection/model.ts";
 import {
   KIN_JOIN_FAILED,
@@ -13,6 +13,7 @@ import {
   kinDockTabs,
   kinHomeTabs,
   kinJoinFailureMessage,
+  kinJoinNeedsNewLink,
   kinJoinOffersApp,
   kinJoinStanding,
   kinJoinTarget,
@@ -72,6 +73,11 @@ describe("kinJoinFailureMessage", () => {
         new ConnectionBlockedError({ reason: "authentication", detail: KIN_JOIN_LINK_SPENT }),
       ),
     ).toBe(KIN_JOIN_LINK_SPENT);
+    // Only the link's own refusal offers a new link; a dropped connection keeps the same one.
+    expect([
+      kinJoinNeedsNewLink(KIN_JOIN_LINK_SPENT),
+      kinJoinNeedsNewLink(KIN_JOIN_UNREACHABLE),
+    ]).toEqual([true, false]);
     expect(
       kinJoinFailureMessage(
         new ConnectionTransientError({ reason: "network", detail: "Failed to fetch environment." }),

@@ -11,7 +11,8 @@ import {
   type KinLeadProfile,
 } from "@t3tools/contracts";
 import {
-  kinDomainLabel,
+  kinAgentArea,
+  kinAgentInHand,
   kinLeadContactAbout,
   kinLeadOwnerSeesLine,
   kinLeadTrackingDetail,
@@ -64,6 +65,7 @@ import { KinAvatar } from "./components/KinAvatar";
 import { KinAgentSections } from "./KinAgentSections";
 import { KinAgentReachSection } from "./KinReachSections";
 import { kinClient } from "./state/kinClient";
+import { kinWaiting } from "./state/kinWaiting";
 import { useKinWorkingAgents } from "./state/useKinInbox";
 import { useKinWorkDirectory } from "./state/useKinWork";
 import { kinRetiredWhenNow, useKinAgentRetire } from "./state/useKinAgentRetire";
@@ -397,6 +399,7 @@ function KinLeadClearChat(props: {
                 message: kinClearChatBody(
                   props.remembers,
                   AsyncResult.isSuccess(asked) ? asked.value.keptFiles : undefined,
+                  "unknown",
                 ),
                 confirmText: KIN_CLEAR_CHAT_ACTION,
                 destructive: true,
@@ -404,6 +407,7 @@ function KinLeadClearChat(props: {
                   void runClear({ environmentId, input: { chatId: chat.chatId } }).then(
                     (result) => {
                       if (!AsyncResult.isSuccess(result)) return;
+                      void kinWaiting.clearChat(environmentId, chat.chatId);
                       const kept = kinClearChatKept(result.value.keptFiles);
                       if (kept !== null) Dialog.alert(KIN_CLEAR_CHAT_DONE, kept);
                       navigation.goBack();
@@ -454,11 +458,10 @@ export function KinLeadProfileView({
   readonly access?: ReactNode;
 }) {
   const charter = lead.charter.trim();
-  const area = kinDomainLabel(lead.domain);
-  // A lead named after its area would say the same word twice.
   const retired = lead.retired;
+  const inHand = kinAgentInHand(lead.tracking);
   const detail = kinSentenceParts([
-    area.toLowerCase() === lead.name.trim().toLowerCase() ? null : area,
+    kinAgentArea(lead),
     retired !== undefined
       ? kinRetiredWhenNow(retired.at)
       : lead.paused !== undefined
@@ -493,17 +496,15 @@ export function KinLeadProfileView({
           </Text>
         </View>
       </ListSection>
-      <ListSection title={retired === undefined ? "In hand" : "On hold"}>
-        {lead.tracking.length === 0 ? (
+      <ListSection title={retired === undefined ? KIN_AGENT_PAGE.activity : "On hold"}>
+        {inHand.length === 0 ? (
           <View className="px-4 py-3">
             <Text textRole="body" className="text-foreground-muted">
-              {retired === undefined
-                ? "Nothing right now. Reminders, follow-ups and work it starts show up here."
-                : KIN_AGENT_PAGE.nothingWaiting}
+              {retired === undefined ? KIN_AGENT_PAGE.activityNone : KIN_AGENT_PAGE.nothingWaiting}
             </Text>
           </View>
         ) : (
-          lead.tracking.map((item, index) => (
+          inHand.map((item, index) => (
             // Titles can repeat and items carry no id; the host's order is stable.
             // oxlint-disable-next-line react/no-array-index-key
             <View key={index} className={index === 0 ? undefined : "border-t border-border-subtle"}>

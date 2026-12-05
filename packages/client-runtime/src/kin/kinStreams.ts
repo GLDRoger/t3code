@@ -1,6 +1,6 @@
 // @effect-diagnostics globalDate:off - Cache records stamp their save time as ISO text.
 import { EnvironmentSupervisor } from "../connection/index.ts";
-import { subscribe, subscribeDynamic } from "../rpc/index.ts";
+import { subscribe, subscribeDynamic, subscriptionRetryDelay } from "../rpc/index.ts";
 import { persistQuery } from "../state/queryPersistence.ts";
 import { queryPersistenceKey } from "../state/runtime.ts";
 import {
@@ -36,6 +36,7 @@ import {
   type KinChatClosedReason,
   type KinInboxEvent,
 } from "./kinInboxModel.ts";
+import { kinHeldAskCards } from "./kinLive.ts";
 
 /**
  * Forgets a chat's cached record when the viewer leaves it or loses access. Clients with a device
@@ -60,18 +61,27 @@ export const KIN_CHAT_LABEL = "kin:chat";
 const KIN_CACHE_SAVE_INTERVAL = Duration.millis(1500);
 
 const inboxCache = persistQuery(Schema.Struct({ inbox: KinInboxState, savedAt: Schema.String }));
-/** Offline the viewer sees their own waiting only: someone else's rows are kept live, never here. */
-const ownWaiting = <A extends { readonly inbox: KinInboxState }>(cached: A): A =>
-  cached.inbox.waiting.some((item) => item.waitsFor !== undefined)
-    ? {
-        ...cached,
-        inbox: {
-          ...cached.inbox,
-          waiting: cached.inbox.waiting.filter((item) => item.waitsFor === undefined),
-        },
-      }
-    : cached;
-const chatCache = persistQuery(Schema.Struct({ chat: KinChatState, savedAt: Schema.String }));
+/** Another person's rows and live wake-ups belong to the stream, not the offline cache. */
+const cacheableInbox = <A extends { readonly inbox: KinInboxState }>(cached: A): A => {
+  const { chats, waiting } = cached.inbox;
+  const own = waiting.some((item) => item.waitsFor !== undefined)
+    ? waiting.filter((item) => item.waitsFor === undefined)
+    : waiting;
+  const withoutWakeups = chats.some((chat) => chat.activeWakeups !== undefined)
+    ? chats.map(({ activeWakeups: _active, ...chat }) => chat)
+    : chats;
+  return own === waiting && withoutWakeups === chats
+    ? cached
+    : { ...cached, inbox: { chats: withoutWakeups, waiting: own } };
+};
+const chatCache = persistQuery(
+  Schema.Struct({
+    chat: KinChatState,
+    savedAt: Schema.String,
+    /** The host's `accessStamp` the cached links were drawn under; absent from older builds. */
+    accessStamp: Schema.optional(Schema.String),
+  }),
+);
 
 const isKinChatError = Schema.is(KinChatError);
 
@@ -83,12 +93,7 @@ const isKinRefusal = (
 ): error is KinChatError & { readonly reason: KinChatClosedReason } =>
   isKinChatError(error) && error.reason !== "unavailable";
 
-const KIN_RETRY_BASE_DELAY = Duration.seconds(1);
-const KIN_RETRY_MAX_DELAY = Duration.seconds(30);
-
-/** The wait before retry `attempt`, counting from 0: 1 s, doubling to 30 s. */
-const kinRetryDelay = (attempt: number) =>
-  Duration.min(Duration.times(KIN_RETRY_BASE_DELAY, 2 ** attempt), KIN_RETRY_MAX_DELAY);
+const kinRetryDelay = (attempt: number) => subscriptionRetryDelay("1 second", attempt);
 
 /** Waits for the next connected session after the current one. */
 const nextSession = EnvironmentSupervisor.EnvironmentSupervisor.pipe(
@@ -206,6 +211,53 @@ function leftChats(environmentId: EnvironmentId): PubSub.PubSub<KinChatId> {
   return pubsub;
 }
 
+// Local flips on this device reach every open chat on that host before its next backlog.
+const clearUpdatesByEnvironment = new Map<EnvironmentId, PubSub.PubSub<boolean>>();
+function clearUpdatesOf(environmentId: EnvironmentId): PubSub.PubSub<boolean> {
+  let pubsub = clearUpdatesByEnvironment.get(environmentId);
+  if (pubsub === undefined) {
+    pubsub = Effect.runSync(PubSub.unbounded<boolean>());
+    clearUpdatesByEnvironment.set(environmentId, pubsub);
+  }
+  clearUpdatesTabs();
+  return pubsub;
+}
+
+// Other tabs of this browser hear a saved flip too; the phone has no BroadcastChannel.
+let clearUpdatesChannel: BroadcastChannel | undefined;
+function clearUpdatesTabs(): BroadcastChannel | undefined {
+  if (clearUpdatesChannel !== undefined || typeof BroadcastChannel === "undefined") {
+    return clearUpdatesChannel;
+  }
+  clearUpdatesChannel = new BroadcastChannel("kin-clear-updates");
+  (clearUpdatesChannel as { unref?: () => void }).unref?.();
+  clearUpdatesChannel.addEventListener("message", (event: MessageEvent) => {
+    const { environmentId, clearUpdates } = (event.data ?? {}) as Record<string, unknown>;
+    const pubsub = clearUpdatesByEnvironment.get(environmentId as EnvironmentId);
+    if (pubsub !== undefined && typeof clearUpdates === "boolean") {
+      Effect.runSync(PubSub.publish(pubsub, clearUpdates));
+    }
+  });
+  return clearUpdatesChannel;
+}
+
+/**
+ * Runs a `kinClearUpdatesAfterReply` save and, only on success, applies the new value to every
+ * chat open on this device for that host.
+ */
+export async function applyKinClearUpdatesSave(
+  environmentId: EnvironmentId,
+  clearUpdates: boolean,
+  save: () => Promise<boolean>,
+): Promise<boolean> {
+  const saved = await save();
+  if (saved) {
+    Effect.runSync(PubSub.publish(clearUpdatesOf(environmentId), clearUpdates));
+    clearUpdatesTabs()?.postMessage({ environmentId, clearUpdates });
+  }
+  return saved;
+}
+
 const currentEnvironmentId = EnvironmentSupervisor.EnvironmentSupervisor.pipe(
   Effect.map((supervisor) => supervisor.target.environmentId),
 );
@@ -277,11 +329,11 @@ export function kinInboxStream(input: KinChatsSubscribeInput) {
     Effect.gen(function* () {
       const environmentId = yield* currentEnvironmentId;
       const key = queryPersistenceKey(KIN_INBOX_LABEL, input);
-      const cached = Option.map(yield* inboxCache.load(environmentId, key), ownWaiting);
+      const cached = Option.map(yield* inboxCache.load(environmentId, key), cacheableInbox);
       let state = Option.match(cached, { onNone: () => emptyKinInbox, onSome: (c) => c.inbox });
       let live = false;
       const saver = yield* throttledSave((value: { inbox: KinInboxState; savedAt: string }) =>
-        inboxCache.save(environmentId, key, ownWaiting(value)),
+        inboxCache.save(environmentId, key, cacheableInbox(value)),
       );
       const events: Stream.Stream<
         KinInboxEvent,
@@ -335,7 +387,11 @@ const kinCachedPartChanged = (a: KinChatState, b: KinChatState) =>
   a.changeSeq !== b.changeSeq ||
   a.reads !== b.reads ||
   a.reactions !== b.reactions ||
-  a.needsHistoryReload !== b.needsHistoryReload;
+  a.needsHistoryReload !== b.needsHistoryReload ||
+  a.clearUpdates !== b.clearUpdates ||
+  (a.presence !== b.presence &&
+    kinHeldAskCards(a.messages, a.presence)?.readThroughSeq !==
+      kinHeldAskCards(b.messages, b.presence)?.readThroughSeq);
 
 /** Reads one page of `kin.chat.history`; the client wires in its scope-checked command. */
 export type KinReadHistory<E, R> = (
@@ -360,9 +416,29 @@ export function makeKinChatStream<E, R>(
         let live = false;
         let shownAt = Option.match(cached, { onNone: () => null, onSome: (c) => c.savedAt });
         let savedMessages = Option.exists(cached, (c) => c.chat.messages.length > 0);
-        const saver = yield* throttledSave((value: { chat: KinChatState; savedAt: string }) =>
-          chatCache.save(environmentId, key, value),
+        let accessStamp = Option.getOrUndefined(cached)?.accessStamp;
+        const clearUpdatesSub = yield* PubSub.subscribe(clearUpdatesOf(environmentId));
+        const saver = yield* throttledSave(
+          (value: { chat: KinChatState; savedAt: string; accessStamp?: string }) =>
+            chatCache.save(environmentId, key, value),
         );
+        const save = (chat: KinChatState, savedAt: string) => {
+          const trimmed = trimKinChatForCache(chat);
+          // A reset empties the feed until history refills it; keep the cached messages.
+          if (trimmed.messages.length > 0 || !savedMessages) {
+            saver.offer({
+              chat: trimmed,
+              savedAt,
+              ...(accessStamp === undefined ? {} : { accessStamp }),
+            });
+            savedMessages = trimmed.messages.length > 0;
+          }
+        };
+        const restamp = (stamp: string) =>
+          Effect.sync(() => {
+            accessStamp = stamp;
+            save(state, shownAt ?? nowIso());
+          });
         const forget = Effect.suspend(() => {
           saver.discard();
           return KinCacheEviction.use((evict) => evict(environmentId, key));
@@ -375,34 +451,38 @@ export function makeKinChatStream<E, R>(
           shownClosed = false;
           const savedAt = nowIso();
           shownAt = savedAt;
-          // Drafts and presence are never cached, so their frames don't schedule a save.
-          if (next !== state && kinCachedPartChanged(state, next)) {
-            const trimmed = trimKinChatForCache(next);
-            // A reset empties the feed until history refills it; keep the cached messages.
-            if (trimmed.messages.length > 0 || !savedMessages) {
-              saver.offer({ chat: trimmed, savedAt });
-              savedMessages = trimmed.messages.length > 0;
-            }
-          }
+          // Live state is not cached, but a presence change can release the cached tail.
+          if (next !== state && kinCachedPartChanged(state, next)) save(next, savedAt);
           state = next;
           live = true;
           return [{ value: next, live: true, savedAt }];
         };
+        const onClearUpdates = (clearUpdates: boolean): ReadonlyArray<KinSynced<KinChatState>> => {
+          if ((state.clearUpdates ?? false) === clearUpdates) return [];
+          const next = { ...state, clearUpdates };
+          const savedAt = nowIso();
+          shownAt = savedAt;
+          save(next, savedAt);
+          state = next;
+          return [{ value: next, live, savedAt }];
+        };
 
-        const rereadLatest = Effect.suspend(() =>
-          readHistory({
-            chatId: input.chatId,
-            beforeSeq: state.contiguousSeq + 1,
-            limit: KIN_CACHED_MESSAGE_LIMIT,
-          }),
-        ).pipe(
-          Effect.map((page) => step(applyKinChatHistory(state, page))),
-          Effect.catchCause((cause) =>
-            Effect.logWarning("Kin latest page reload failed", cause).pipe(
-              Effect.as<ReadonlyArray<KinSynced<KinChatState>>>([]),
+        const rereadLatest = (applied: Effect.Effect<void> = Effect.void) =>
+          Effect.suspend(() =>
+            readHistory({
+              chatId: input.chatId,
+              beforeSeq: state.contiguousSeq + 1,
+              limit: KIN_CACHED_MESSAGE_LIMIT,
+            }),
+          ).pipe(
+            Effect.map((page) => step(applyKinChatHistory(state, page))),
+            Effect.tap(() => applied),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Kin latest page reload failed", cause).pipe(
+                Effect.as<ReadonlyArray<KinSynced<KinChatState>>>([]),
+              ),
             ),
-          ),
-        );
+          );
 
         const onEvent = Effect.fnUntraced(function* (event: KinChatStreamEvent) {
           // A cleared chat's cached messages go too, even though the feed is empty for now.
@@ -413,7 +493,17 @@ export function makeKinChatStream<E, R>(
             yield* PubSub.publish(leftChats(environmentId), input.chatId);
             return views;
           }
-          if (event._tag === "reset") views.push(...(yield* rereadLatest));
+          if (event._tag === "reset") views.push(...(yield* rereadLatest()));
+          else if (
+            event._tag === "backlog" &&
+            event.accessStamp !== undefined &&
+            event.accessStamp !== accessStamp
+          ) {
+            // Links are drawn per reader; a moved stamp means the cached ones may be stale. A
+            // first stamp says nothing about the cache, and a failed read keeps the old one.
+            if (accessStamp === undefined) yield* restamp(event.accessStamp);
+            else views.push(...(yield* rereadLatest(restamp(event.accessStamp))));
+          }
           return views;
         });
 
@@ -442,9 +532,13 @@ export function makeKinChatStream<E, R>(
                     Stream.changes,
                     Stream.drop(1),
                     Stream.filter(() => state.contiguousSeq > 0),
-                    Stream.mapEffect(() => rereadLatest),
+                    Stream.mapEffect(() => rereadLatest()),
                   ),
               // The chat's own subscription decides when this stream ends.
+              { haltStrategy: "left" },
+            ),
+            Stream.merge(
+              Stream.fromSubscription(clearUpdatesSub).pipe(Stream.map(onClearUpdates)),
               { haltStrategy: "left" },
             ),
             Stream.flattenIterable,

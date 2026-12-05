@@ -2,11 +2,13 @@
 import { useAtomValue } from "@effect/atom-react";
 import type {
   EnvironmentId,
+  KinOrgId,
   KinOwnerTimeZone,
   KinPartyPage,
   KinPartyRow,
   KinPeopleListInvitesResult,
   KinPeopleListResult,
+  KinPeopleProfilesResult,
   KinProjectPage,
   KinProjectRow,
   KinRecordDetail,
@@ -19,10 +21,10 @@ import { useEffect, useState } from "react";
 
 import { runKinCommand } from "../kinRunCommand.ts";
 import { kinAccessMeAtom } from "../kinAccess.ts";
-import { kinSectionOn } from "../kinShell.ts";
+import { kinSectionNamed, kinSectionOn } from "../kinShell.ts";
 import { kinHostLink, type KinRouteHost } from "../kinHost.ts";
 import type { KinScreenTarget } from "../kinScreenReads.ts";
-import { kinInvitedPeople } from "../kinTeam.ts";
+import { kinInvitedPeople, kinOpenCountsFollower } from "../kinTeam.ts";
 import {
   kinWorkNames,
   kinWorkScreenState,
@@ -30,6 +32,7 @@ import {
   kinWorkAnswerOf,
   type KinWorkAnswers,
   type KinWorkAnswersHeld,
+  type KinWorkRef,
   type KinWorkScreenState,
 } from "../kinWork.ts";
 import {
@@ -43,6 +46,7 @@ import {
   kinClientsQuery,
   kinClientsSameFilter,
   kinProjectPageKeys,
+  kinProjectTasksQuery,
   kinProjectsQuery,
   kinProjectsSameFilter,
   kinProjectClients,
@@ -68,7 +72,7 @@ import {
   mapPage,
   type KinPagedListState,
 } from "../kinWorkList.ts";
-import type { KinWorkLive } from "../kinWorkStream.ts";
+import { kinWorkListsMoved, type KinWorkLive } from "../kinWorkStream.ts";
 import type { KinHookApp } from "./kinHookApp.ts";
 
 /** The app's own host and environment reads Work's hooks go through. */
@@ -92,6 +96,8 @@ const noPeopleAtom: Atom.Atom<AsyncResult.AsyncResult<KinPeopleListResult, unkno
 const noZoneAtom: Atom.Atom<AsyncResult.AsyncResult<KinOwnerTimeZone, unknown>> = Atom.make(
   AsyncResult.initial(),
 );
+const noProfilesAtom: Atom.Atom<AsyncResult.AsyncResult<KinPeopleProfilesResult, unknown>> =
+  Atom.make(AsyncResult.initial());
 const noInvitesAtom: Atom.Atom<AsyncResult.AsyncResult<KinPeopleListInvitesResult, unknown>> =
   Atom.make(AsyncResult.initial());
 
@@ -121,6 +127,8 @@ export const kinPagedKeeper = <Filter extends { readonly text: string }, Row>():
   Filter,
   Row
 > => createKinListKeeper<Paged<Filter, Row>, KinPagedListState<Filter, Row>>(Date.now);
+
+const noTeamProfilesAtom = Atom.make(null);
 
 const NO_WORDS = { text: "" };
 
@@ -192,6 +200,8 @@ export function makeKinWorkHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinWorkUse
         reread: (key) =>
           registry.refresh(kinClient.workItem({ environmentId, input: { orgId, key } })),
         online: () => kinHostConnected(environmentId),
+        named: (text) =>
+          kinSectionNamed(registry.get(kinAccessMeAtom(app.runtime, environmentId))?.shell, text),
         ...(uses.keepAnswers === true
           ? { answers: kinWorkAnswersOf({ environmentId, orgId }) }
           : {}),
@@ -208,6 +218,28 @@ export function makeKinWorkHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinWorkUse
     const live = useAtomValue(allowed === "granted" ? kinWorkLiveAtom(target) : noLiveAtom);
     const host = useKinHostAt(target.environmentId);
     return kinWorkScreenState({ allowed, link: kinHostLink(host), live });
+  }
+
+  const followOpenCounts = kinOpenCountsFollower();
+
+  /** The open-task counts the profiles carry follow Work's task changes while Team is open. */
+  function useKinOpenCounts({ environmentId, orgId }: KinScreenTarget) {
+    const work = useKinWork({ environmentId, orgId });
+    const seq =
+      work._tag === "ready" && !work.stale ? kinWorkListsMoved(work.live, ["work"]) : null;
+    // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the profiles again when the host's Work stream says a task moved
+    useEffect(() => {
+      if (followOpenCounts(`${environmentId}:${orgId}`, seq))
+        registry.refresh(kinClient.profiles({ environmentId, input: { orgId } }));
+    }, [seq, environmentId, orgId]);
+  }
+
+  function useKinProfileResult(environmentId: EnvironmentId | null, orgId: KinOrgId | null) {
+    return useAtomValue(
+      environmentId === null || orgId === null
+        ? noTeamProfilesAtom
+        : kinClient.profiles({ environmentId, input: { orgId } }),
+    );
   }
 
   /**
@@ -244,12 +276,20 @@ export function makeKinWorkHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinWorkUse
     const people = listed?.people ?? null;
     const invited = useKinReinvited({ environmentId, orgId }, enabled);
     const { zone } = useKinWorkZone({ environmentId, orgId }, enabled);
+    const profiles = useAtomValue(
+      enabled ? kinClient.profiles({ environmentId, input: { orgId } }) : noProfilesAtom,
+    );
+    const me = orgs?.me.find((held) => held.orgId === orgId)?.personId;
+    const readerZone =
+      Option.getOrNull(AsyncResult.value(profiles))?.profiles.find(
+        (profile) => profile.personId === me,
+      )?.timeZone ?? null;
     return {
       orgs,
       people,
       joined: listed?.joined ?? null,
       invited,
-      names: kinWorkNames({ orgs, orgId, people, zone }),
+      names: kinWorkNames({ orgs, orgId, people, zone, readerZone }),
     };
   }
 
@@ -309,6 +349,8 @@ export function makeKinWorkHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinWorkUse
       /** The signed-in person (`useKinViewer`): another's kept list is never shown. */
       readonly viewer: string | null;
     },
+    /** False until the viewer may read this list: nothing is asked of the host before then. */
+    active = true,
   ) {
     const [kept] = useState(() =>
       keep === undefined ? null : keep.keeper.take(keep.key, make, keep.viewer),
@@ -323,6 +365,7 @@ export function makeKinWorkHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinWorkUse
     const keeper = keep?.keeper ?? null;
     // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- starts the list's reads from the host when it shows (or catches a kept one up), and abandons what is in flight when it leaves
     useEffect(() => {
+      if (!active) return;
       if (keeper === null || kept === null) {
         list.start();
         return list.dispose;
@@ -331,7 +374,7 @@ export function makeKinWorkHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinWorkUse
       if (resumed) keeper.resume(kept);
       else list.start();
       return () => keeper.hide(kept);
-    }, [keeper, kept, list, resumed]);
+    }, [active, keeper, kept, list, resumed]);
     // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tells the list's reader the host's latest change number, so it reads again only when the rows are behind
     useEffect(() => {
       if (seq !== null) list.changed(seq);
@@ -378,8 +421,11 @@ export function makeKinWorkHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinWorkUse
     { environmentId, orgId }: KinScreenTarget,
     seq: number | null,
     view: KinProjectsFilter["view"] = "open",
+    active = true,
+    /** Where it starts: one client's projects, when its page opened it. */
+    party: KinWorkRef | null = null,
   ) {
-    const initial = { ...KIN_PROJECTS_DEFAULT_FILTER, view };
+    const initial = { ...KIN_PROJECTS_DEFAULT_FILTER, view, ...(party === null ? {} : { party }) };
     return useKinPagedList<KinProjectsFilter, KinProjectRow>(
       initial,
       (onChange) =>
@@ -401,9 +447,10 @@ export function makeKinWorkHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinWorkUse
       seq,
       {
         keeper: projectLists,
-        key: JSON.stringify([environmentId, orgId, view]),
+        key: JSON.stringify([environmentId, orgId, view, party?.key ?? null]),
         viewer: useKinViewer(app.runtime, environmentId),
       },
+      active,
     );
   }
 
@@ -469,6 +516,23 @@ export function makeKinWorkHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinWorkUse
     }, [watch, shellRev, page]);
   }
 
+  const noClientAtom: Atom.Atom<AsyncResult.AsyncResult<KinPartyPage, unknown>> = Atom.make(
+    AsyncResult.initial(),
+  );
+
+  /** Whether the chosen client accounts for the tax themselves; false until read or when none. */
+  function useKinClientAccountsForTax(target: KinScreenTarget, key: KinRecordKey | null): boolean {
+    const atom =
+      key === null
+        ? noClientAtom
+        : kinClient.workClient({
+            environmentId: target.environmentId,
+            input: { orgId: target.orgId, key },
+          });
+    const value = Option.getOrNull(AsyncResult.value(useAtomValue(atom)));
+    return value?.party.accountsForTax === true;
+  }
+
   /** A client's page, kept current without reading it for changes that are someone else's. */
   function useKinClientPage(target: KinScreenTarget, key: KinRecordKey) {
     const atom = kinClient.workClient({
@@ -508,6 +572,19 @@ export function makeKinWorkHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinWorkUse
     const refresh = () => registry.refresh(atom);
     useKinWorkPageWatch(target, key, value === null ? null : held, refresh);
     return { state, refresh };
+  }
+
+  /** A project page's first `cap` open tasks and how many are open, read again as tasks change. */
+  function useKinProjectTasks(
+    { environmentId, orgId }: KinScreenTarget,
+    project: KinRecordKey,
+    cap: number,
+  ) {
+    const atom = kinClient.workProjectTasks({
+      environmentId,
+      input: kinProjectTasksQuery(orgId, project, cap),
+    });
+    return Option.getOrNull(AsyncResult.value(useAtomValue(atom)));
   }
 
   const kinWorkChoicesAtom = ({ environmentId, orgId }: KinScreenTarget) =>
@@ -592,6 +669,10 @@ export function makeKinWorkHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinWorkUse
         onChange: setState,
       }),
     );
+    // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps save reading the latest company country and section names if they arrive while the form is open
+    useEffect(() => {
+      form.configure({ check: options.check, send: options.send });
+    });
     // The form ignores a revision it has seen, so this sets state only when a newer read lands.
     if (options.editing != null && options.latest != null)
       form.latest(options.latest, options.editing.rev);
@@ -601,6 +682,8 @@ export function makeKinWorkHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinWorkUse
   return {
     kinWorkLiveAtom,
     useKinWork,
+    useKinOpenCounts,
+    useKinProfileResult,
     useKinReinvited,
     useKinWorkZone,
     useKinWorkDirectory,
@@ -610,8 +693,10 @@ export function makeKinWorkHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinWorkUse
     useKinClientsList,
     useKinProjectsList,
     useKinWorkHistory,
+    useKinClientAccountsForTax,
     useKinClientPage,
     useKinProjectPage,
+    useKinProjectTasks,
     kinWorkChoicesAtom,
     useKinWorkChoices,
     useKinPickerSearch,

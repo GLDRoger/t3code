@@ -14,10 +14,8 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 import * as Stream from "effect/Stream";
-import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../../config.ts";
-import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as Numbers from "../gendocs/numbering.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
@@ -34,6 +32,8 @@ import { KIN_OWNER_LEVEL } from "./teamView.ts";
 import { countedEntry } from "./recordRows.ts";
 import { presetList } from "./registers.ts";
 import { matchPartner, partnerPayees, partnersOwed, partnersUnsaid } from "./partnersOwed.ts";
+import { makeMigratedSqliteLayer } from "../persistence/migratedSqlite.testkit.ts";
+import { withFixtureClock } from "../fixtureClock.testkit.ts";
 
 // Invented org, people and amounts only.
 const orgId = KinOrgId.make("org");
@@ -50,14 +50,16 @@ const noteFile = Schema.decodeSync(KinAttachment)({
 const owner = { actor: { _tag: "person" as const, personId: ownerId }, via: "owner" as const };
 const me = { _tag: "person" as const, personId: ownerId };
 
+const sqlite = makeMigratedSqliteLayer();
 const layer = KinImport.layer.pipe(
   Layer.provideMerge(KinRecords.layer),
   Layer.provideMerge(KinEventQueue.layer),
   Layer.provideMerge(KinPersistence.layer),
-  Layer.provideMerge(Sqlite.layerMemory),
+  Layer.provideMerge(sqlite),
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "kin-import-" })),
   Layer.provideMerge(NodeServices.layer),
   Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
+  withFixtureClock(NOW),
 );
 
 const countStatements = <A, E, R>(
@@ -78,7 +80,6 @@ const countStatements = <A, E, R>(
 
 const seed = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
-  yield* TestClock.setTime(NOW);
   yield* sql`INSERT INTO kin_orgs VALUES (${orgId}, 'Invented Co', ${at})`;
   yield* sql`INSERT INTO kin_trigger_settings (org_id, time_zone, morning_brief, evening_summary,
       dream, full_rebuild_weekday, owner_check_weekday, owner_check, quiet_hours_json)
@@ -585,12 +586,29 @@ describe("KinImport", () => {
         fundedBy: "person:meera",
         reimbursement: "owed",
       });
+      const repaidAfter = (yield* records.get(orgId, repaid.key))!;
       assert.deepStrictEqual(yield* partnerPayees(orgId), [
         {
           id: "meera",
           name: "Meera",
           ids: [],
-          repaid: [{ currency: "INR", day: "2026-06-01", amountMinor: 420_000 }],
+          repaid: [
+            {
+              currency: "INR",
+              day: "2026-06-01",
+              amountMinor: 420_000,
+              marks: [
+                {
+                  recordId: repaidAfter.recordId,
+                  key: repaidAfter.key,
+                  rev: repaidAfter.rev,
+                  amountMinor: 420_000,
+                  day: "2026-05-20",
+                  bankRecordId: null,
+                },
+              ],
+            },
+          ],
         },
       ]);
       const owed = yield* partnersOwed(orgId, "INR");
@@ -1585,6 +1603,29 @@ describe("KinImport", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("undo keeps an imported list Kin has since taken as the bank register", () =>
+    Effect.gen(function* () {
+      yield* seed;
+      const sql = yield* SqlClient.SqlClient;
+      const imports = yield* KinImport.KinImport;
+      yield* imports.apply(orgId, ownerId, linesOf({ ...header, lists: [header.lists[1]] }, []));
+      yield* sql`UPDATE kin_registers SET name = 'Bank transactions'
+        WHERE org_id = ${orgId} AND register_id = 'expenses'`;
+      const { ensureBankList, findBankList } = yield* Effect.promise(
+        () => import("./statements/bankList.ts"),
+      );
+      assert.strictEqual((yield* ensureBankList(orgId, NOW)).id, "expenses");
+      const options = { includeChanged: false };
+      const plan = yield* imports.undo(orgId, ownerId, header.batch, { ...options, apply: false });
+      assert.deepStrictEqual(
+        plan.lists.map((one) => [one.list, one.action]),
+        [["expenses", "keep"]],
+      );
+      yield* imports.undo(orgId, ownerId, header.batch, { ...options, apply: true });
+      assert.strictEqual((yield* findBankList(orgId))?.id, "expenses");
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("undo never takes a number Kin issued back, nor a payment Kin recorded", () =>
     Effect.gen(function* () {
       yield* seed;
@@ -1609,7 +1650,7 @@ describe("KinImport", () => {
       });
       assert.deepStrictEqual(kept.kept, [
         { key: (yield* recordOf("c1"))!.key, reason: `${june.key} uses it` },
-        { key: june.key, reason: "Kin issued it OBK/26-27/001, which stays in its series" },
+        { key: june.key, reason: "Avalon Flow issued it OBK/26-27/001, which stays in its series" },
       ]);
       assert.deepStrictEqual(
         kept.lists.map((one) => [one.list, one.action]),
@@ -1648,8 +1689,11 @@ describe("KinImport", () => {
         undone.kept,
         [
           { key: acme.key, reason: [june.key, may.key].toSorted().join(", ") + " use it" },
-          { key: june.key, reason: "Kin issued it OBK/26-27/001, which stays in its series" },
-          { key: may.key, reason: "a payment recorded in Kin is on it" },
+          {
+            key: june.key,
+            reason: "Avalon Flow issued it OBK/26-27/001, which stays in its series",
+          },
+          { key: may.key, reason: "a payment recorded in Avalon Flow is on it" },
         ].toSorted((a, b) => (a.key < b.key ? -1 : 1)),
       );
       assert.deepStrictEqual(undone.removes, {
@@ -2089,7 +2133,7 @@ describe("KinImport", () => {
           ]),
         );
         const waits =
-          "This row has money, and Kin records none until the company's country is chosen in Settings, Company details. Import the file again once it is.";
+          "This row has money, and Avalon Flow records none until the company's country is chosen in Settings, Company details. Import the file again once it is.";
         assert.deepStrictEqual(
           first.problems.map((one) => [one.source, one.reason]),
           [

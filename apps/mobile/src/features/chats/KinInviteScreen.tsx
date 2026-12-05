@@ -5,6 +5,7 @@ import {
   KIN_TEAMMATE_NAME_MAX,
   KIN_TEAM_ADD_COPY,
   KIN_TEAM_COPY,
+  KIN_TEAM_GROUPS as GROUPS,
   KIN_TEAM_ONLY_OWNER,
   kinInviteTyped,
   kinRemovedNamesake,
@@ -30,7 +31,9 @@ import { ScreenContent } from "../../components/ui/ScreenContent";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { KinInviteLink } from "./components/KinInviteLink";
 import { useKinTeam, type KinTeamTarget } from "./state/useKinTeam";
+import { useKinSectionNamed } from "./state/useKinShell";
 import {
+  KinFoldSection,
   KinGateView,
   KinWorkFieldBox,
   KinWorkToggleRow,
@@ -60,7 +63,7 @@ export function KinInviteScreen({ route }: StaticScreenProps<KinInviteParams>) {
             <EmptyState
               variant="plain"
               title="This link doesn't open anything"
-              detail="Add a teammate from Team in your Kin chats."
+              detail="Add a teammate from Team in your Avalon Flow chats."
             />
           </ScreenScrollView>
         </ScreenContent>
@@ -74,12 +77,14 @@ function KinInviteForm(target: KinTeamTarget) {
   const nameField = useRef<ComponentRef<typeof TextInput>>(null);
   const navigation = useNavigation();
   const { allowed, gate, actions, list } = useKinTeam(target);
+  const named = useKinSectionNamed(target.environmentId);
   const [name, setName] = useState("");
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   // Held here and nowhere else; closing the sheet drops it.
   const [made, setMade] = useState<KinMadeInvite | null>(null);
   const [sees, setSees] = useState<KinPersonPlaceSwitches>(KIN_NEW_TEAMMATE_SEES);
+  const [more, setMore] = useState(false);
   const checked = kinTeammateNameCheck(name);
   const match = kinTeammateNameMatch(list, name);
   // Once the link is made there is nothing left to lose.
@@ -177,22 +182,34 @@ function KinInviteForm(target: KinTeamTarget) {
                 </Text>
               </View>
               {match === null ? null : <Notice message={match} />}
-              <ListSection title={KIN_TEAM_COPY.canSee} footer={KIN_TEAM_ADD_COPY.seesFooter}>
+              {/* What they see starts at the usual and waits behind More: adding someone is a name. */}
+              <KinFoldSection
+                title={GROUPS.more}
+                summary={named(GROUPS.seesDefault(sees))}
+                open={more}
+                onOpenChange={setMore}
+              >
+                <Text textRole="footnote" className="px-4 pt-3 text-foreground-muted">
+                  {KIN_TEAM_COPY.canSee}
+                </Text>
                 {KIN_PLACE_SWITCHES.map((entry, index) => (
                   <View
                     key={entry.place}
                     className={index === 0 ? undefined : "border-t border-border-subtle"}
                   >
                     <KinWorkToggleRow
-                      label={entry.label}
-                      description={entry.detail}
+                      label={named(entry.label)}
+                      description={named(entry.detail)}
                       value={sees[entry.place]}
                       disabled={saving}
                       onValueChange={(on) => setSees((held) => ({ ...held, [entry.place]: on }))}
                     />
                   </View>
                 ))}
-              </ListSection>
+                <Text textRole="footnote" className="px-4 py-3 text-foreground-muted">
+                  {KIN_TEAM_ADD_COPY.seesFooter}
+                </Text>
+              </KinFoldSection>
             </>
           )}
         </ScreenScrollView>

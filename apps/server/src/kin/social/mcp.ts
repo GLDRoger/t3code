@@ -1,3 +1,4 @@
+import { registerToolkit } from "../mcp/registerToolkit.ts";
 import { KinChatError, OrchestratorMcpFailure } from "@t3tools/contracts";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 import * as Context from "effect/Context";
@@ -5,7 +6,6 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Schema from "effect/Schema";
 
-import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import { McpInvocationContext } from "../../mcp/McpInvocationContext.ts";
 import { ThreadManagementService } from "../../orchestration-v2/ThreadManagementService.ts";
 import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
@@ -48,7 +48,7 @@ export const KinSocialToolkit = Toolkit.make(
   Tool.make("social_read", {
     ...shared,
     description:
-      "The connected social accounts, our own and each client's: each account, last week's posts with likes, comments, saves, shares and reach (best first), best times to post in the owner's zone, and Kin's calendar of drafts, scheduled posts and packs. group narrows it (\"our own\" or a client); since is a day (default 7 days ago). Reads are kept 6 hours; fresh: true reads again (X charges per read). With nothing connected it says so: then use social_pack.",
+      "The connected social accounts, our own and each client's: each account, last week's posts with likes, comments, saves, shares and reach (best first), best times to post in the owner's zone, and Avalon Flow's calendar of drafts, scheduled posts and packs. group narrows it (\"our own\" or a client); since is a day (default 7 days ago). Reads are kept 6 hours; fresh: true reads again (X charges per read). With nothing connected it says so: then use social_pack.",
     parameters: Schema.Struct({
       group: Schema.optional(Name),
       since: Schema.optional(Schema.String.check(Schema.isMaxLength(10))),
@@ -66,7 +66,7 @@ export const KinSocialToolkit = Toolkit.make(
   Tool.make("social_draft", {
     ...shared,
     description:
-      'Save a draft post in Kin: group ("our own" or the client), account (an accountId from social_read, a handle or a platform), caption, media (a file id from a chat, optional) and at (a time with its offset). Kin checks the caption and file against the platform and refuses an account outside the group. With postId: change that draft; with remove: true, drop it. Nothing is posted: drafts reach the owner only on social_week\'s card.',
+      'Save a draft post in Avalon Flow: group ("our own" or the client), account (an accountId from social_read, a handle or a platform), caption, media (a file id from a chat, optional) and at (a time with its offset). Avalon Flow checks the caption and file against the platform and refuses an account outside the group. With postId: change that draft; with remove: true, drop it. Nothing is posted: drafts reach the owner only on social_week\'s card.',
     parameters: Schema.Struct({
       postId: Schema.optional(Name),
       remove: Schema.optional(Schema.Boolean),
@@ -81,7 +81,7 @@ export const KinSocialToolkit = Toolkit.make(
   Tool.make("social_week", {
     ...shared,
     description:
-      "Put one group's drafts still to come on one card for the owner: each post with its preview, a remove per post and one Confirm. One card per group; never mix clients. Only his Confirm schedules them; until then nothing is posted, so never say it was.",
+      "Put one group's drafts still to come on one card for the owner: each post with its preview, a remove per post and one Confirm. One card per group; never mix clients. Only the owner's Confirm schedules them; until then nothing is posted, so never say it was.",
     parameters: Schema.Struct({
       group: Name,
       title: Schema.optional(Schema.String.check(Schema.isMaxLength(120))),
@@ -91,7 +91,7 @@ export const KinSocialToolkit = Toolkit.make(
   Tool.make("social_pack", {
     ...shared,
     description:
-      "A ready-to-post pack for a post Kin can't make itself (not connected, a WhatsApp channel, a personal account, a Story sticker): where, why, caption, media (optional file id) and at (a time with its offset). The owner gets a card with Copy and Save, and a reminder at that time in the chat named by chatId, from sourceEventId.",
+      "A ready-to-post pack for a post Avalon Flow can't make itself (not connected, a WhatsApp channel, a personal account, a Story sticker): where, why, caption, media (optional file id) and at (a time with its offset). The owner gets a card with Copy and Save, and a reminder at that time in the chat named by chatId, from sourceEventId.",
     parameters: Schema.Struct({
       where: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200)),
       why: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(300)),
@@ -151,4 +151,4 @@ const handlers = McpToolAccess.toLayer(KinSocialToolkit, {
   ),
 });
 
-export const registration = McpHttpServer.toolkitRegistration(KinSocialToolkit, handlers);
+export const registration = registerToolkit(KinSocialToolkit, handlers);

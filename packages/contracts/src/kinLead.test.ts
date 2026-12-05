@@ -1,7 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 
+import { KinCacheDailyInput } from "./kinHostCare.ts";
 import * as Kin from "./kinLead.ts";
+import { KinListStateCounts } from "./kinWork.ts";
 
 const at = "2026-11-07T00:00:00.000Z";
 const model = { instanceId: "codex", model: "example-model" };
@@ -42,6 +44,7 @@ const event = {
 };
 const limits = { leadUnits: 2_000_000, workerUnits: 6_000_000 };
 const budget = { orgId: "org-1", day: "2026-11-07", leadUnits: 0.1, workerUnits: 4, limits };
+const monthCounts = { all: 0, states: [], late: 0, thisMonth: 0 };
 const state = { orgId: "org-1", paused: false, pausedAt: null, pausedBy: null, reason: null };
 
 const eventSamples = {
@@ -171,11 +174,19 @@ const samples = {
     schema: Kin.KinBudget,
     values: [
       budget,
-      ...["2024-02-29", "2000-02-29", "0000-01-01", "9999-12-31"].map((day) => ({
+      ...["2026-02-28", "2024-02-29", "2000-02-29", "0000-01-01", "9999-12-31"].map((day) => ({
         ...budget,
         day,
       })),
     ],
+  },
+  KinCacheDailyInput: {
+    schema: KinCacheDailyInput,
+    values: [{ localDate: "2026-02-28" }, { localDate: "0000-01-01" }],
+  },
+  KinListStateCounts: {
+    schema: KinListStateCounts,
+    values: [{ ...monthCounts, month: "2026-02" }],
   },
   KinBudgetGetInput: { schema: Kin.KinBudgetGetInput, values: [{ orgId: "org-1" }] },
   KinLeadCreateInput: {
@@ -236,6 +247,11 @@ describe("Kin lead contracts", () => {
       "2026-1-01",
     ].map((day) => ({ schema: Kin.KinBudget, value: { ...budget, day } })),
     { schema: Kin.KinBudget, value: { ...budget, leadUnits: Infinity } },
+    { schema: KinCacheDailyInput, value: { localDate: "2026-02-30" } },
+    ...["2026-00", "2026-13", "2026-02-30"].map((month) => ({
+      schema: KinListStateCounts,
+      value: { ...monthCounts, month },
+    })),
     ...["Growth", "-growth", "growth marketing", "g".repeat(41), ""].map((domain) => ({
       schema: Kin.KinLeadCreateInput,
       value: { orgId: "org-1", name: "Growth", domain, charter: "" },
@@ -262,5 +278,44 @@ describe("Kin lead contracts", () => {
   ])("rejects invalid payload $value", ({ schema, value }) => {
     const codec: Schema.Codec<unknown> = schema;
     expect(() => Schema.decodeSync(codec)(value)).toThrow();
+  });
+});
+
+const decodeCard = Schema.decodeUnknownSync(Kin.KinDeferralCard);
+describe("KinDeferralCard across app versions", () => {
+  // The struct as it was before `note`, `lateSince` and `closed`: what an older app decodes with.
+  const { note: _note, lateSince: _late, closed: _closed, ...before } = Kin.KinDeferralCard.fields;
+  const decodeOlder = Schema.decodeUnknownSync(Schema.Struct(before));
+  const older = {
+    itemId: "item-1",
+    title: "Chase the Tidewater Freight invoice",
+    dueAt: at,
+    onDue: "start",
+    text: "Due at 5:30 am. Tap Monday to move it, or Cancel. This was due at 5:30 am.",
+    phase: "asked",
+    actions: ["monday", "cancel"],
+    askedBy: { personId: "meera", name: "Meera" },
+  };
+  const newer = {
+    ...older,
+    note: "Tap Monday to move it, or Cancel.",
+    lateSince: at,
+    closed: "cancelled",
+  };
+
+  it("an older app decodes a newer server's card, ignoring the new fields", () => {
+    expect(decodeOlder(newer)).toEqual(older);
+  });
+
+  it("a newer app decodes an older server's card without them", () => {
+    const card = decodeCard(older);
+    expect(card).toEqual(older);
+    expect(card.note ?? card.lateSince ?? card.closed).toBeUndefined();
+  });
+
+  it("a newer app decodes each close reason and nothing else", () => {
+    for (const closed of ["cancelled", "undone", "started", "done"])
+      expect(decodeCard({ ...newer, closed }).closed).toBe(closed);
+    expect(() => decodeCard({ ...newer, closed: "superseded" })).toThrow();
   });
 });

@@ -509,7 +509,10 @@ it("the connecting agent is told what stays a tap in Kin, and no tool offers to 
     assert.include(KinTasksKeyMcp.TASKS_KEY_INSTRUCTIONS, place);
   const updateDeal = KinTasksKeyMcp.TasksKeyToolkit.tools.update_deal;
   assert.notInclude(JSON.stringify(Tool.getJsonSchema(updateDeal)), '"lost"');
-  assert.include(Tool.getDescription(updateDeal) ?? "", "Marking a deal lost is done in Kin.");
+  assert.include(
+    Tool.getDescription(updateDeal) ?? "",
+    "Marking a deal lost is done in Avalon Flow.",
+  );
 });
 
 const decodeSavedGoal = Schema.decodeUnknownSync(Schema.Struct({ key: KinRecordKey }));
@@ -767,7 +770,7 @@ it.effect(
       const moneyLink = { key: invoice.key, url: "https://example.test/draft" };
       refusedLike(
         yield* rhea.use("add_link", moneyLink),
-        "A coding agent's key never deletes or archives anything, nor records or changes money: the person does that in Kin.",
+        "A coding agent's key never deletes or archives anything, nor records or changes money: the person does that in Avalon Flow.",
       );
       assert.deepStrictEqual(yield* links(invoice.recordId), [{ target: url }]);
 
@@ -916,7 +919,7 @@ it.effect(
       const denied = yield* Watches.again(orgId, member, "key-watch").pipe(Effect.flip);
       refusedLike(yield* arjun.use("restart_watch", { watchId: "key-watch" }), denied.message);
       const quiet = yield* rhea.use("restart_watch", { watchId: "quiet-watch" });
-      refusedLike(quiet, "Kin isn't watching that.");
+      refusedLike(quiet, "Avalon Flow isn't watching that.");
       assert.deepInclude(quiet.structuredContent, { reason: "not_found" });
       const [privateWatch] = yield* sql`SELECT state FROM kin_watches
         WHERE org_id = ${orgId} AND watch_id = 'quiet-watch'`;
@@ -972,6 +975,14 @@ it.effect(
         projectId: visible.recordId,
         amount: { minor: 2_000, currency: "INR" },
       });
+      yield* make("Invented Berlin desks paid", {
+        list: "expenses",
+        state: "done",
+        dateAt: now,
+        category: "office",
+        projectId: visible.recordId,
+        amount: { minor: 1_000, currency: "EUR" },
+      });
       const before = yield* MoneyAnswers.budgets(meera.app, { orgId });
       const expected = {
         ...before,
@@ -995,10 +1006,23 @@ it.effect(
         projectId: hidden.recordId,
         amount: { minor: 7_123_456, currency: "USD" },
       });
-      // Both kinds of private source change the app figures.
+      // A private EUR invoice settled in INR gives the screens an "about" at its rate.
+      yield* presetList(orgId, "invoices", now);
+      const privateInvoice = yield* make("Invented confidential invoice", {
+        list: "invoices",
+        sensitive: true,
+        amount: { minor: 50_000, currency: "EUR" },
+      });
+      yield* sql`INSERT INTO kin_record_payments (org_id, payment_id, record_id, amount_minor,
+          currency, paid_on, origin_key, created_at, created_by_kind, received_minor,
+          received_currency, rate)
+        VALUES (${orgId}, 'private-settled', ${privateInvoice.recordId}, 50_000, 'EUR',
+          '2026-11-10', 'private-settled', 0, 'person', 4_500_000, 'INR', '90.000000')`;
+      // Every kind of private source changes the app figures.
       const screen = yield* MoneyAnswers.budgets(meera.app, { orgId });
       assert.notDeepEqual(screen.budgets, before.budgets);
       assert.include(JSON.stringify(screen), "9125456");
+      assert.include(JSON.stringify(screen), "2026-11-10");
       const denied = yield* MoneyAnswers.budgets(zoya.app, { orgId }).pipe(Effect.flip);
       refusedLike(yield* zoya.use("budgets"), denied.message);
       const beforeRead = yield* sql`SELECT total_changes() AS changes`;
@@ -1132,18 +1156,18 @@ it.effect(
         ...input,
         itemId: privateItem.head.id,
       });
-      refusedLike(hidden, "Kin record not found.");
+      refusedLike(hidden, "Avalon Flow record not found.");
       const shadow = yield* rhea.use("undo_memory_change", {
         ...input,
         itemId: shadowItem.head.id,
       });
-      refusedLike(shadow, "Kin record not found.");
+      refusedLike(shadow, "Avalon Flow record not found.");
       const found = yield* rhea.use("search_memory", { text: "kiln" });
       assert.include(JSON.stringify(found.structuredContent), teamItem.head.id);
       assert.notInclude(JSON.stringify(found.structuredContent), privateItem.head.id);
       const undone = yield* rhea.use("undo_memory_change", input);
       assert.deepStrictEqual(undone.structuredContent, { itemId: teamItem.head.id });
-      refusedLike(yield* rhea.use("undo_memory_change", input), "Kin record not found.");
+      refusedLike(yield* rhea.use("undo_memory_change", input), "Avalon Flow record not found.");
       const { card } = yield* memory.undo(rhea.app, { orgId, ...input, itemId: appItem.head.id });
       assert.deepStrictEqual(
         card.items.map((one) => one.undo),

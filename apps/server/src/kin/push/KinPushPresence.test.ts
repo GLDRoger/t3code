@@ -5,8 +5,10 @@ import {
   KinAgentId,
   KinChatId,
   KinMemberId,
+  KinOrgId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -107,10 +109,24 @@ it.effect("marks the chat open for the watching session through the real handler
     const presence = Context.get(services, Presence.KinPushPresence);
     const handlers = yield* makeKinPushHandlers(session);
     const beat = yield* Deferred.make<void>();
+    const scheduled = yield* Deferred.make<void>();
+    const clock = yield* Clock.Clock;
     const watch = yield* handlers["kin.push.watch"]({ chatId }).pipe(
       Stream.runForEach(() => Deferred.succeed(beat, undefined)),
+      Effect.provideService(Clock.Clock, {
+        ...clock,
+        sleep: (duration) =>
+          clock.sleep(duration).pipe(
+            Effect.forkChild({ startImmediately: true }),
+            Effect.tap(() => Deferred.succeed(scheduled, undefined)),
+            Effect.flatMap(Fiber.join),
+          ),
+      }),
       Effect.forkChild,
     );
+    // The handler resolves membership before the first beat is scheduled.
+    yield* Deferred.await(scheduled);
+    assert.isTrue(yield* presence.isWatching(sessionId, chatId));
     yield* TestClock.adjust("5 seconds");
     yield* Deferred.await(beat);
     assert.isTrue(yield* presence.isWatching(sessionId, chatId));
@@ -121,7 +137,7 @@ it.effect("marks the chat open for the watching session through the real handler
   }).pipe(Effect.provide(root)),
 );
 
-it.effect("refuses to watch a chat the caller is not in, has left, or that is archived", () =>
+it.effect("refuses push streams for a chat or org the caller cannot access", () =>
   Effect.gen(function* () {
     const { services, repo, direct, person } = yield* seedDirect;
     const presence = Context.get(services, Presence.KinPushPresence);
@@ -185,5 +201,10 @@ it.effect("refuses to watch a chat the caller is not in, has left, or that is ar
       });
       assert.isFalse(yield* presence.isWatching(sessionId, chatId));
     }
+
+    const denied = yield* handlers["kin.push.desktopNotices"]({
+      orgId: KinOrgId.make("org-other"),
+    }).pipe(Stream.runHead, Effect.flip);
+    assert.include(denied, { _tag: "KinPushError", reason: "not_member" });
   }).pipe(Effect.provide(root)),
 );

@@ -1,17 +1,19 @@
+import { sha256Hex } from "../shortHash.ts";
+import { registerToolkit } from "./registerToolkit.ts";
 import type { ThreadId } from "@t3tools/contracts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous diagnostic hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import { McpProtocol } from "effect/ai";
 import * as Layer from "effect/Layer";
 import type * as Types from "effect/Types";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
-import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { HttpEffect, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { parseBearerToken } from "../../auth/EnvironmentAuth.ts";
 import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
-import { McpToolPolicy } from "./toolPolicy.ts";
+import { layerPolicy } from "./toolPolicy.ts";
+import * as ScheduledTaskFence from "./ScheduledTaskFence.ts";
 import {
   type McpThreadInvocationScope,
   type McpThreadCaller,
@@ -26,35 +28,28 @@ import { ThreadLaunchService } from "../../orchestration-v2/ThreadLaunchService.
 import { ThreadManagementService } from "../../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import { KinServer } from "../KinServer.ts";
+import { cacheSessionsOf } from "../host/cacheSessions.ts";
+import * as Deferred from "effect/Deferred";
 import { KinIdentity } from "../chat/KinIdentity.ts";
 import { KinChatToolkit, handlers } from "./KinChatToolkit.ts";
-import * as KinConnectionsMcp from "../connections/mcp.ts";
 import * as KinIssuedTokens from "./KinIssuedTokens.ts";
 import * as KinToolGate from "./KinToolGate.ts";
 
-export class KinAgentSessions extends Context.Service<
-  KinAgentSessions,
-  { readonly resolveAgent: McpSessionRegistry.McpSessionRegistryShape["resolve"] }
->()("t3/kin/mcp/layer/KinAgentSessions") {}
+import { KinAgentSessions } from "./KinAgentSessions.ts";
+import { KinBoot } from "../lead/sessionCarry.ts";
 
-const registration = McpHttpServer.toolkitRegistration(KinChatToolkit, handlers);
+const registration = registerToolkit(KinChatToolkit, handlers);
 
 const fromJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 const toJson = Schema.encodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 
-/**
- * A sha256 of each `tools/list` result a lead's session was served: two sessions' lines with the
- * same hash carried the same tool block, which the prompt cache needs. A streamed reply isn't read.
- */
-const logToolList = Effect.fnUntraced(function* (
+const toolList = Effect.fn("KinMcp.toolList")(function* (
   request: HttpServerRequest.HttpServerRequest,
   response: HttpServerResponse.HttpServerResponse,
-  thread: McpThreadCaller | undefined,
 ) {
   if (request.method !== "POST" || response.body._tag !== "Uint8Array") return;
   const message = yield* Effect.orElseSucceed(request.json, () => undefined);
   if (!Predicate.isReadonlyObject(message) || message.method !== "tools/list") return;
-  // An SSE frame per line of the JSON-RPC reply, which is one line.
   const text = new TextDecoder()
     .decode(response.body.body)
     .trim()
@@ -66,13 +61,29 @@ const logToolList = Effect.fnUntraced(function* (
   const encoded = toJson(result);
   if (Option.isNone(encoded)) return;
   const served = encoded.value;
+  return {
+    toolListSha256: sha256Hex(served),
+    toolListBytes: new TextEncoder().encode(served).length,
+    tools: result.tools.length,
+  };
+});
+
+const logToolList = Effect.fn("KinMcp.logToolList")(function* (
+  request: HttpServerRequest.HttpServerRequest,
+  response: HttpServerResponse.HttpServerResponse,
+  thread: McpThreadCaller | undefined,
+  registry: KinAgentSessions["Service"],
+) {
+  const list = yield* toolList(request, response);
+  if (list === undefined) return;
+  if (thread !== undefined)
+    registry.recordToolList(thread.threadId, thread.providerSessionId, list.toolListSha256);
   yield* Effect.logInfo("Kin endpoint tool list.", {
     threadId: thread?.threadId,
     providerSessionId: thread?.providerSessionId,
-    toolListSha256: NodeCrypto.createHash("sha256").update(served).digest("hex"),
-    toolListBytes: new TextEncoder().encode(served).length,
-    tools: result.tools.length,
+    ...list,
   });
+  return list;
 });
 class KinBearerScope extends Context.Service<KinBearerScope, McpThreadInvocationScope>()(
   "t3/kin/mcp/layer/KinBearerScope",
@@ -102,20 +113,99 @@ const auth = HttpRouter.middleware<{ provides: KinBearerScope | KinServer | KinI
       >,
     ) {
       const request = yield* HttpServerRequest.HttpServerRequest;
-      const scope = yield* registry.resolveAgent(parseBearerToken(request) ?? "");
+      const token = parseBearerToken(request) ?? "";
+      const cache = cacheSessionsOf(kin);
+      const lease = cache?.lookup(token);
+      const scope = lease?.scope ?? (yield* registry.resolveAgent(token));
       if (scope === undefined) return HttpServerResponse.empty({ status: 401 });
       if (Option.isNone(kin.services)) return HttpServerResponse.empty({ status: 503 });
       const identity = Context.get(kin.services.value, KinIdentity);
-      const admitted = yield* identity.resolveAgent(scope).pipe(Effect.option);
-      if (Option.isNone(admitted)) return HttpServerResponse.empty({ status: 403 });
+      const sessionId = request.headers["mcp-session-id"];
+      let method: string | undefined;
+      if (lease === undefined) {
+        const admitted = yield* identity.resolveAgent(scope).pipe(Effect.option);
+        if (Option.isNone(admitted)) return HttpServerResponse.empty({ status: 403 });
+      } else if (request.method === "DELETE") {
+        if (sessionId === undefined || lease.sessionId !== sessionId)
+          return HttpServerResponse.empty({ status: 403 });
+        method = "close";
+      } else {
+        if (request.method !== "POST") return HttpServerResponse.empty({ status: 403 });
+        const body = yield* Effect.orElseSucceed(request.json, () => undefined);
+        if (!Predicate.isReadonlyObject(body) || Array.isArray(body))
+          return HttpServerResponse.empty({ status: 403 });
+        const stateless =
+          request.headers["mcp-protocol-version"] === McpProtocol.v2026_07_28.protocolVersion;
+        method =
+          body.method === "server/discover" ||
+          body.method === "tools/list" ||
+          body.method === "initialize" ||
+          body.method === "notifications/initialized"
+            ? body.method
+            : undefined;
+        if (method === undefined) return HttpServerResponse.empty({ status: 403 });
+        if (stateless || method === "server/discover") {
+          // Stateless MCP has no session to bind; the transport checks the request metadata.
+          if (
+            !stateless ||
+            sessionId !== undefined ||
+            request.headers["mcp-method"] !== method ||
+            (method !== "server/discover" && method !== "tools/list")
+          )
+            return HttpServerResponse.empty({ status: 403 });
+        } else if (
+          method !== "initialize" &&
+          (sessionId === undefined || lease.sessionId !== sessionId)
+        ) {
+          return HttpServerResponse.empty({ status: 403 });
+        }
+        const admitted = yield* identity.admitUpkeep(scope).pipe(Effect.option);
+        if (Option.isNone(admitted)) return HttpServerResponse.empty({ status: 403 });
+        if (method === "initialize") {
+          if (sessionId !== undefined || lease.sessionId !== undefined || lease.initializing)
+            return HttpServerResponse.empty({ status: 403 });
+          lease.initializing = true;
+        }
+      }
       const response = yield* effect.pipe(
         Effect.provideService(KinBearerScope, scope),
         Effect.provideService(KinServer, kin),
         Effect.provideService(KinIdentity, identity),
+        Effect.onError(() =>
+          lease !== undefined && method === "initialize"
+            ? Effect.sync(() => {
+                lease.initializing = false;
+              })
+            : Effect.void,
+        ),
       );
-      yield* logToolList(request, response, scope.thread).pipe(
-        Effect.catchCause((cause) => Effect.logWarning("Kin tool list log failed", { cause })),
-      );
+      if (lease !== undefined) {
+        if (method === "initialize") {
+          // The transport attaches the negotiated id in its pre-response handler.
+          yield* HttpEffect.appendPreResponseHandler((_request, outgoing) =>
+            Effect.sync(() => {
+              lease.sessionId = outgoing.headers["mcp-session-id"];
+              lease.initializing = false;
+              return outgoing;
+            }),
+          );
+        }
+        yield* Effect.logDebug("kin.session.upkeep.mcp", { method, status: response.status });
+        const list = yield* toolList(request, response);
+        if (list !== undefined) {
+          const matches = list.toolListSha256 === lease.sha;
+          yield* Deferred.succeed(lease.ready, matches);
+          if (!matches) return HttpServerResponse.empty({ status: 409 });
+        }
+      } else {
+        const list = yield* logToolList(request, response, scope.thread, registry).pipe(
+          Effect.catchCause(() =>
+            Effect.logWarning("Kin tool list log failed").pipe(Effect.as(undefined)),
+          ),
+        );
+        if (list !== undefined && cache !== undefined)
+          yield* cache.observeList(scope, `Bearer ${token}`, list.toolListSha256);
+      }
       return response;
     }) satisfies Auth;
   }),
@@ -146,29 +236,29 @@ export const endpoint = <A, E, R>(registrations: Layer.Layer<A, E, R>) =>
     Layer.provide(auth),
   );
 
+const fenceT3Schedules = Layer.provide(ScheduledTaskFence.layer);
+
 /** `/mcp` is always `base`, T3's own; with Kin on, under Kin's policy for a lead's delegated tasks. */
 export const transport = (base: typeof McpHttpServer.layer) =>
   Layer.unwrap(
     Effect.gen(function* () {
       const kin = yield* KinServer;
-      if (Option.isNone(kin.services)) return base;
+      if (Option.isNone(kin.services)) return fenceT3Schedules(base);
       // T3's own tools are served here too, shown to a lead only as `AgentSession` allows:
       // never scheduling or thread-launch tools, which would start work outside Kin's chats.
       const host = yield* KinToolGate.helperModelHost;
+      const boot = yield* KinBoot;
       return Layer.merge(
         base.pipe(
-          Layer.provide(
-            Layer.succeed(McpToolPolicy, KinToolGate.workerPolicy(kin.services.value, host)),
-          ),
+          fenceT3Schedules,
+          Layer.provide(layerPolicy(KinToolGate.workerPolicy(kin.services.value, host))),
         ),
         endpoint(
           Layer.mergeAll(
-            McpHttpServer.layerTools,
+            fenceT3Schedules(McpHttpServer.layerTools),
             registration,
-            KinConnectionsMcp.registration.pipe(
-              Layer.provide(Layer.succeedContext(kin.services.value)),
-            ),
-            KinLead.layerRuntime.pipe(
+            KinLead.layerRuntimeWithConnections.pipe(
+              Layer.provide(Layer.succeed(KinBoot, boot)),
               // Agents' turns run on Kin's clock; T3's orchestration keeps the one its worker reads.
               Layer.provide(
                 Layer.mergeAll(
@@ -192,6 +282,11 @@ export const registry = <E, R>(base: Layer.Layer<McpSessionRegistry.McpSessionRe
       const base = yield* McpSessionRegistry.McpSessionRegistry;
       const kin = yield* KinServer;
       const agentSessions = new Map<string, ThreadId>();
+      const toolLists = new Map<ThreadId, string>();
+      const recordToolList = (threadId: ThreadId, sessionId: string, sha: string) => {
+        if (agentSessions.get(sessionId) === threadId) toolLists.set(threadId, sha);
+      };
+      const lastToolList = (threadId: ThreadId) => toolLists.get(threadId) ?? null;
       const tokens = yield* KinIssuedTokens.make;
       const isAgentThread = (thread: {
         readonly threadId: ThreadId;
@@ -230,11 +325,17 @@ export const registry = <E, R>(base: Layer.Layer<McpSessionRegistry.McpSessionRe
         revokeThread: Effect.fn("KinMcp.revokeThread")(function* (threadId) {
           yield* base.revokeThread(threadId);
           yield* tokens.revokeThread(threadId);
+          toolLists.delete(threadId);
           for (const [id, owner] of agentSessions) if (owner === threadId) agentSessions.delete(id);
         }),
         revokeAll: base.revokeAll.pipe(
           Effect.andThen(tokens.revokeAll),
-          Effect.tap(() => Effect.sync(() => agentSessions.clear())),
+          Effect.tap(() =>
+            Effect.sync(() => {
+              agentSessions.clear();
+              toolLists.clear();
+            }),
+          ),
         ),
         issue: Effect.fn("KinMcp.issue")(function* (request) {
           const issued = yield* base.issue(request);
@@ -259,7 +360,7 @@ export const registry = <E, R>(base: Layer.Layer<McpSessionRegistry.McpSessionRe
         }),
       });
       return Context.make(McpSessionRegistry.McpSessionRegistry, wrapped).pipe(
-        Context.add(KinAgentSessions, { resolveAgent }),
+        Context.add(KinAgentSessions, { resolveAgent, recordToolList, lastToolList }),
         Context.add(KinIssuedTokens.KinIssuedTokens, tokens.service),
       );
     }),

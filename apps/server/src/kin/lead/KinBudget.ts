@@ -1,3 +1,4 @@
+import { plural } from "../text.ts";
 import {
   KinBudget as Budget,
   KinBudgetLimits,
@@ -17,6 +18,7 @@ import {
   KIN_TEXT_LOCALE,
   canonicalTimeZone,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -27,6 +29,7 @@ import * as Schema from "effect/Schema";
 import { isSqlError } from "effect/sql/SqlError";
 import * as SqlClient from "effect/sql/SqlClient";
 import { toPersistenceSqlError, PersistenceSqlError } from "../../persistence/Errors.ts";
+import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import type { PersonIdentity } from "../chat/KinIdentity.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import * as Chat from "../chat/KinChatRepository.ts";
@@ -35,7 +38,10 @@ import * as MemoryCache from "../memory/MemoryCache.ts";
 import * as Queue from "./KinEventQueue.ts";
 import { CHIEF_OF_STAFF_DOMAIN, liveLead } from "./orgLeads.ts";
 import { isOrgOwner } from "./orgState.ts";
+import { trackedCardTapIds } from "./cardTapDeliveries.ts";
 import { ownerLevelSql } from "../people/KinAccess.ts";
+import { shortHash } from "../shortHash.ts";
+import { type PlanRoute, providerPlanReading } from "./providerPlanWindows.ts";
 
 type Priority = "P0" | "P1" | "P2" | "P3" | "P4";
 export type Usage = {
@@ -52,8 +58,6 @@ const validLedger = (ledger: TurnTokenUsage) =>
   validCount(ledger.inputTokens) &&
   validCount(ledger.outputTokens) &&
   (ledger.cachedInputTokens === undefined || validCount(ledger.cachedInputTokens));
-const completeLedger = (ledger: TurnTokenUsage | undefined) =>
-  ledger?.usageStatus === "complete" && validLedger(ledger);
 // A partial ledger counts what a running or stopped turn has used so far, which is still a floor.
 const countedLedger = (ledger: TurnTokenUsage | undefined) =>
   (ledger?.usageStatus === "complete" || ledger?.usageStatus === "partial") && validLedger(ledger);
@@ -88,14 +92,6 @@ export const unitsOf = (usage: ReadonlyArray<Usage>) => {
   const units = rawUnits(usage);
   return Number.isFinite(units) ? units : 0;
 };
-/** Whether `unitsOf` read a total: some provider turn's complete ledger, and no floor beside it. */
-export const fromCompleteLedgers = (usage: ReadonlyArray<Usage>) =>
-  usage.some((turn) => completeLedger(turn.turnTokenUsage)) &&
-  usage.every(
-    (turn) =>
-      completeLedger(turn.turnTokenUsage) ||
-      (!countedLedger(turn.turnTokenUsage) && !validCount(turn.usedTokens)),
-  );
 /** Whose work a limit held back: the owner's own, or a teammate's. */
 export type HeldBy = "org" | "teammates";
 type Admission = {
@@ -131,18 +127,25 @@ const usageJsonValue = (value: unknown): unknown => {
 };
 // No limit until the owner sets one: a limit nobody chose must never hold the company back.
 const defaults: KinBudgetLimits = { leadUnits: null, workerUnits: null, teammateUnits: null };
-export const USUAL_LIMITS = { leadUnits: 2_000_000, workerUnits: 6_000_000 };
+export const USUAL_LIMITS = { leadUnits: 5_000_000, workerUnits: 6_000_000 };
 const WARN_AT = 0.8;
+const RESET_JITTER_MINUTES = 6 * 60;
 const CHAT_TAGS = ["chat.message", "widget.action", "chat.reaction"];
 const decodeLimits = Schema.decodeUnknownEffect(KinBudgetLimits);
 const decodeStoredLimits = Schema.decodeUnknownEffect(Schema.fromJsonString(KinBudgetLimits));
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
-const notFound = new KinChatError({ reason: "not_found", message: "Kin budget record not found." });
+const notFound = new KinChatError({
+  reason: "not_found",
+  message: "Avalon Flow budget record not found.",
+});
 const notAllowed = new KinChatError({
   reason: "not_allowed",
-  message: "Kin budget operation not allowed.",
+  message: "Avalon Flow budget operation not allowed.",
 });
-const invalid = new KinChatError({ reason: "invalid_state", message: "Invalid Kin budget data." });
+const invalid = new KinChatError({
+  reason: "invalid_state",
+  message: "Invalid Avalon Flow budget data.",
+});
 const isChatError = Schema.is(KinChatError);
 const isPersistenceError = Schema.is(PersistenceSqlError);
 const mapError = (cause: unknown): BudgetError =>
@@ -233,6 +236,7 @@ export class KinBudget extends Context.Service<
     readonly charge: (input: {
       readonly orgId: KinOrgId;
       readonly wakeupId: KinWakeupId;
+      readonly planRoute?: PlanRoute;
       readonly usage: ReadonlyArray<Usage>;
     }) => Effect.Effect<Charge, BudgetError>;
     /** A delegated task's thread bills `workerUnits` only, on the day it was first charged. */
@@ -240,6 +244,7 @@ export class KinBudget extends Context.Service<
     readonly chargeDream: (input: {
       readonly orgId: KinOrgId;
       readonly threadId: ThreadId;
+      readonly planRoute?: PlanRoute;
       readonly usage: ReadonlyArray<Usage>;
     }) => Effect.Effect<{ readonly day: string; readonly units: number }, BudgetError>;
     readonly chargeTask: (input: {
@@ -336,7 +341,9 @@ const make = Effect.gen(function* () {
             COALESCE(SUM(json_extract(u.value, '$.turnTokenUsage.cachedInputTokens')), 0)
               AS "cachedInputTokens"
           FROM kin_budget_charges c, json_each(c.tokens_json) u
-          WHERE c.org_id = ${orgId} AND c.day = ${day}`
+          WHERE c.org_id = ${orgId} AND c.day = ${day}
+            AND NOT EXISTS (SELECT 1 FROM kin_wakeups w
+              WHERE w.org_id = c.org_id AND w.wakeup_id = c.wakeup_id AND w.kind = 'upkeep')`
       : [];
     return {
       orgId,
@@ -461,7 +468,6 @@ const make = Effect.gen(function* () {
     if (state?.sent != null) return;
     const { text: at, when } = yield* clock(orgId, nextReset);
     const held = yield* waiting(orgId);
-    const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
     const list = held.agents
       .map((row) => {
         const parts = [
@@ -503,6 +509,65 @@ const make = Effect.gen(function* () {
       yield* sql`UPDATE kin_budget SET ${sql(column)} = ${now}
         WHERE org_id = ${orgId} AND day = ${day} AND ${sql(column)} IS NULL`;
   });
+  const planNotices = Effect.fn("KinBudget.planNotices")(
+    function* (orgId: KinOrgId, route: PlanRoute) {
+      const registry = yield* Effect.serviceOption(ProviderRegistry);
+      if (Option.isNone(registry)) return;
+      const providers = yield* registry.value.getProviders;
+      const now = yield* Clock.currentTimeMillis;
+      const reading = providerPlanReading(
+        orgId,
+        providers.find((provider) => provider.instanceId === route.instanceId),
+        route.model,
+        now,
+      );
+      if (reading === undefined)
+        return yield* Effect.logDebug("Kin provider plan reading unavailable");
+      const { accountKey, providerName } = reading;
+      const warnings = reading.windows.filter(({ usedPercent }) => usedPercent >= WARN_AT * 100);
+      const isMarked = ({ kind, resetMinute }: (typeof warnings)[number]) =>
+        sql`SELECT 1 FROM kin_provider_plan_notices
+          WHERE org_id = ${orgId} AND provider_instance_id = ${route.instanceId}
+            AND account_key = ${accountKey} AND window_kind = ${kind}
+            AND reset_minute BETWEEN ${resetMinute - RESET_JITTER_MINUTES} AND ${resetMinute + RESET_JITTER_MINUTES}
+          LIMIT 1`.pipe(Effect.map((rows) => rows.length > 0));
+      const pending = yield* Effect.filter(warnings, (window) =>
+        Effect.map(isMarked(window), (marked) => !marked),
+      );
+      if (pending.length === 0) return;
+
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const lead = yield* liveLead(sql, orgId, { prefer: CHIEF_OF_STAFF_DOMAIN });
+          if (lead === undefined) return;
+          const zone = yield* cache.ownerTimeZone(orgId);
+          for (const window of pending) {
+            if (yield* isMarked(window)) continue;
+            const { kind, usedPercent, resetsAt, resetMinute } = window;
+            const period = kind === "weekly" ? "week" : "month";
+            const text = formatKinWhen(resetsAt, "dayTime", { zone, locale: KIN_TEXT_LOCALE });
+            const posted = yield* system({
+              orgId,
+              chatId: KinChatId.make(lead.ownerChatId),
+              audience: "owner",
+              messageId: `kin-plan-warning:${shortHash([orgId, route.instanceId, accountKey, kind, resetMinute].join("\0"), 32)}`,
+              body: `${providerName} has used ${Math.floor(usedPercent)}% of this ${period}'s plan. It resets ${text}.`,
+              now,
+              when: { at: DateTime.formatIso(DateTime.makeUnsafe(resetsAt)), zone, text },
+            });
+            if (posted)
+              yield* sql`INSERT INTO kin_provider_plan_notices
+              (org_id, provider_instance_id, account_key, window_kind, reset_minute, warned_at)
+              VALUES (${orgId}, ${route.instanceId}, ${accountKey}, ${kind}, ${resetMinute}, ${now})`;
+          }
+        }),
+      );
+    },
+    Effect.catchCauseIf(
+      (cause) => !Cause.hasInterruptsOnly(cause),
+      () => Effect.logWarning("Kin could not post a provider plan warning"),
+    ),
+  );
   const measure = Effect.fn("KinBudget.measure")(function* (
     usage: ReadonlyArray<Usage>,
     context: Readonly<Record<string, string>>,
@@ -631,6 +696,12 @@ const make = Effect.gen(function* () {
       function* (input) {
         if (input.events.length === 0) return;
         const { now } = yield* period(input.orgId);
+        const cardTaps = yield* trackedCardTapIds(
+          input.orgId,
+          input.events
+            .filter((event) => event._tag === "widget.action")
+            .map((event) => event.eventId),
+        ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
         yield* queue.release({
           orgId: input.orgId,
           wakeupId: input.wakeupId,
@@ -639,6 +710,12 @@ const make = Effect.gen(function* () {
           countAttempt: false,
           budgetDeferred: true,
         });
+        if (cardTaps.length > 0) {
+          // A card tap gets its card back. It must not become claimable at the budget reset.
+          yield* sql`UPDATE kin_events SET state = 'expired'
+            WHERE org_id = ${input.orgId} AND state = 'queued' AND budget_deferred = 1
+              AND event_id IN ${sql.in(cardTaps)}`;
+        }
         const [lead] = yield* sql<{ name: string; ownerChatId: string }>`
         SELECT name, owner_chat_id AS "ownerChatId" FROM kin_leads
         WHERE org_id = ${input.orgId} AND agent_id = ${input.agentId} ORDER BY agent_id`;
@@ -652,7 +729,7 @@ const make = Effect.gen(function* () {
           const chats = new Map<string, KinPersonId | undefined>();
           for (const event of input.events) {
             // Bills read in the background say it on their batch's card (`Bills.paused`).
-            if (event._tag === "bills.read") continue;
+            if (event._tag === "bills.read" || cardTaps.includes(event.eventId)) continue;
             const chatId =
               "chatId" in event && event.chatId !== undefined ? event.chatId : lead.ownerChatId;
             const asker =
@@ -696,7 +773,7 @@ const make = Effect.gen(function* () {
       const units = yield* measure(input.usage, { orgId: input.orgId, wakeupId: input.wakeupId });
       const tokensJson = yield* encodeJson(usageJsonValue(input.usage));
       const { day } = yield* period(input.orgId);
-      return yield* sql.withTransaction(
+      const charged = yield* sql.withTransaction(
         Effect.gen(function* () {
           const existing =
             yield* sql`SELECT 1 FROM kin_wakeups WHERE org_id = ${input.orgId} AND wakeup_id = ${input.wakeupId}`;
@@ -724,7 +801,9 @@ const make = Effect.gen(function* () {
             Math.max(0, before.leadUnits - before.teammates) + delta * (1 - teammate);
           if (limit !== null && limit > 0 && teammate === 0 && ownerSpent >= WARN_AT * limit)
             yield* ownerNotice(input.orgId, "warning");
-          yield* sql`UPDATE kin_wakeups SET tokens_json = ${tokensJson} WHERE org_id = ${input.orgId} AND wakeup_id = ${input.wakeupId}`;
+          // Upkeep keeps its raw SDK price sample; this charge owns the accounting ledger.
+          yield* sql`UPDATE kin_wakeups SET tokens_json = ${tokensJson} WHERE org_id = ${input.orgId}
+            AND wakeup_id = ${input.wakeupId} AND kind = 'turn'`;
           return {
             orgId: input.orgId,
             wakeupId: input.wakeupId,
@@ -734,12 +813,15 @@ const make = Effect.gen(function* () {
           };
         }),
       );
+      if (input.planRoute !== undefined && input.usage.length > 0)
+        yield* planNotices(input.orgId, input.planRoute);
+      return charged;
     }, Effect.mapError(mapError)),
     chargeDream: Effect.fn("KinBudget.chargeDream")(function* (input) {
       const units = yield* measure(input.usage, { orgId: input.orgId, threadId: input.threadId });
       const tokensJson = yield* encodeJson(usageJsonValue(input.usage));
       const { day } = yield* period(input.orgId);
-      return yield* sql.withTransaction(
+      const charged = yield* sql.withTransaction(
         Effect.gen(function* () {
           const [stored] = yield* sql<{
             day: string;
@@ -765,6 +847,9 @@ const make = Effect.gen(function* () {
           return { day: charged, units };
         }),
       );
+      if (input.planRoute !== undefined && input.usage.length > 0)
+        yield* planNotices(input.orgId, input.planRoute);
+      return charged;
     }, Effect.mapError(mapError)),
     chargeTask: Effect.fn("KinBudget.chargeTask")(function* (input) {
       const units = yield* measure(input.usage, { orgId: input.orgId, threadId: input.threadId });

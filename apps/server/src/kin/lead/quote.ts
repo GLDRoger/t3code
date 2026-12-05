@@ -1,3 +1,5 @@
+import { cutText } from "../text.ts";
+
 /** The most of a message body a lead is shown; past it the prompt cuts the text. */
 export const messageBodyLimit = 8_000;
 const textFieldLimit = 2_000;
@@ -6,7 +8,10 @@ const cut = (field: string, limit: number) => {
   if (field.length <= limit) return field;
   const code = field.charCodeAt(limit - 1);
   const end = code >= 0xd800 && code <= 0xdbff ? limit - 1 : limit;
-  return `${field.slice(0, end)}…[truncated ${field.length - end} chars]`;
+  return cutText(field, end, {
+    boundary: "codeUnit",
+    mark: (omitted) => `…[truncated ${omitted} chars]`,
+  });
 };
 
 // Markup, control, format (bidi, zero-width) and line-separator characters.
@@ -47,6 +52,17 @@ export function encoded(value: unknown, capText: CapText = false): string {
   return json.replace(unsafeOrEscape, (character) =>
     character.startsWith("\\") ? (controls[character] ?? character) : unicodeEscape(character),
   );
+}
+
+/** Bound the rendered field without splitting a JSON escape or a Unicode character. */
+export function encodedCappedText(field: string, limit: number): string {
+  let chars = limit;
+  let value = encoded(cut(field, chars));
+  while (value.length > limit + 30) {
+    chars = Math.floor(chars / 2);
+    value = encoded(cut(field, chars));
+  }
+  return value;
 }
 
 export const quoteLines = (label: string, lines: ReadonlyArray<string>) =>

@@ -7,6 +7,7 @@ import { startWakeupRun, authorityLayer } from "./WakeupAuthority.testkit.ts";
 import type { McpThreadCaller } from "../../mcp/McpInvocationContext.ts";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  KIN_TEAM_ROOM_TEAM_ID,
   KinOrgId,
   KinPersonId,
   KinAgentId,
@@ -33,6 +34,7 @@ import * as Tracer from "effect/Tracer";
 import * as Repository from "./KinChatRepository.ts";
 
 const decodeMessage = Schema.decodeSync(KinMessage);
+const encodeMessage = Schema.encodeSync(KinMessage);
 const decodeMessageId = Schema.decodeSync(KinMessageId);
 const decodeMemberId = Schema.decodeSync(KinMemberId);
 const decodePersonId = Schema.decodeSync(KinPersonId);
@@ -213,6 +215,9 @@ describe("KinChatRepository", () => {
           wakeupId,
           placeReplyFigures: true,
         });
+        assert.strictEqual(posted.sourceWakeupId, wakeupId);
+        const page = yield* repo.history({ orgId, chatId, beforeSeq: posted.seq + 1, limit: 10 });
+        assert.strictEqual(page.messages[0]?.sourceWakeupId, wakeupId);
         assert.notInclude(posted.body, "kin-figure:");
         if (lane === "current") {
           assert.deepStrictEqual(posted.embeds, [...figures].reverse());
@@ -228,6 +233,128 @@ describe("KinChatRepository", () => {
           assert.isTrue(Option.isNone(yield* repo.attachmentChat("kin-chat-first-html")));
         }
       }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("only an ordinary same-lane ask carries its wait flag to the reader", () =>
+    Effect.gen(function* () {
+      const repo = yield* seed;
+      const sql = yield* SqlClient.SqlClient;
+      const wakeupId = KinWakeupId.make("tidewater-turn");
+      yield* sql`INSERT INTO kin_leads (agent_id, org_id, name, level_since, models_json, worker_projects_json, owner_chat_id)
+        VALUES (${agentId}, ${orgId}, 'Lead', 0, '{}', '[]', ${chatId})`;
+      yield* sql`INSERT INTO kin_wakeups (wakeup_id, org_id, agent_id, thread_id, model, started_at, status, event_ids)
+        VALUES (${wakeupId}, ${orgId}, ${agentId}, ${threadId}, 'test', 0, 'running', '[]')`;
+      const key = `kin-ask:${wakeupId}:12345678901234567890123456789012`;
+      const author = {
+        _tag: "agent",
+        agentId,
+        memberId: agentMemberId,
+        ownerPersonId: personId,
+        threadId,
+      } as const;
+      const cases = [
+        { id: "ordinary", clientId: key, widget: "choice:ordinary", wait: true },
+        { id: "mail", clientId: "kin-connection-ask:mail", widget: "choice:mail" },
+        { id: "money", clientId: null, widget: "choice:card-kin-receipt:money" },
+        {
+          id: "money-ask",
+          clientId: `kin-ask:${wakeupId}:abcdef0123456789abcdef0123456789`,
+          widget: "choice:money-ask",
+          action: true,
+        },
+        { id: "approval", clientId: null, widget: "kin-approval:approval" },
+        {
+          id: "control",
+          clientId: `kin-quiet-run:${wakeupId}:1`,
+          widget: "choice:control",
+          host: true,
+        },
+        { id: "chart", clientId: "kin-chart:chart", widget: "chart:chart" },
+        { id: "out-of-lane", clientId: "kin-ask-for:out-of-lane", widget: "choice:out-of-lane" },
+        {
+          id: "other-wake",
+          clientId: key.replace(wakeupId, "another-turn"),
+          widget: "choice:other-wake",
+        },
+        { id: "human", clientId: key, widget: "choice:human", human: true },
+      ] as const;
+      for (const card of cases) {
+        const human = "human" in card;
+        const host = "host" in card;
+        const anchor = yield* repo.insertMessage({
+          ...message(card.id, human ? { body: "" } : { body: "", author, intent: "question" }),
+          ...(human || host ? {} : { wakeupId }),
+          ...(host ? { serverPosted: true } : {}),
+          clientMessageId: card.clientId === null ? null : { kind: "send", id: card.clientId },
+        });
+        yield* repo.insertWidget({
+          ...widget,
+          messageId: anchor.messageId,
+          widgetId: KinWidgetId.make(card.widget),
+          type: card.widget.startsWith("choice:") ? "choice" : card.id,
+          state: {
+            question: "Record the Tidewater Freight payment?",
+            detail: null,
+            options: [
+              {
+                optionId: "option-1",
+                label: "Record the payment",
+                ...("action" in card ? { action: { line: "Record payment on INV-1" } } : {}),
+              },
+              { optionId: "option-2", label: "Leave it open" },
+            ],
+            answer: null,
+          },
+          audience: "chat",
+        });
+        const waiting = {
+          orgId,
+          chatId,
+          personId,
+          waitingId: KinWaitingId.make(`waiting:${card.id}`),
+          messageId: anchor.messageId,
+          widgetId: KinWidgetId.make(card.widget),
+          createdAt: timestamp,
+          resolvedAt: null,
+          resolution: null,
+        } as const;
+        if (card.id === "approval")
+          assert.isTrue(yield* repo.addApprovalWaiting({ ...waiting, reason: "approval" }));
+        else assert.isTrue(yield* repo.addWaiting({ ...waiting, reason: "question" }));
+      }
+      const result = yield* repo.resume({ ...scope, afterSeq: 0 });
+      const decoded = result.messages.map((row) => decodeMessage(encodeMessage(row)));
+      assert.deepStrictEqual(
+        decoded.map((row) => [row.messageId, row.ordinaryTurnAsk, row.clientMessageId]),
+        cases.map((card) => [
+          card.id,
+          "wait" in card ? card.wait : undefined,
+          "human" in card ? key : undefined,
+        ]),
+      );
+      const waiting = yield* repo.listOpenWaiting({ orgId, personId });
+      assert.deepStrictEqual(
+        waiting.map((row) => [row.waitingId, row.ordinaryTurnAsk]),
+        cases
+          .map((card) => [`waiting:${card.id}`, "wait" in card ? { agentId, wakeupId } : undefined])
+          .sort(([a], [b]) => String(a).localeCompare(String(b))),
+      );
+      const ordinary = yield* repo.getWaiting({
+        orgId,
+        waitingId: KinWaitingId.make("waiting:ordinary"),
+      });
+      assert.deepStrictEqual(Option.getOrThrow(ordinary).ordinaryTurnAsk, { agentId, wakeupId });
+      yield* sql`UPDATE kin_chats SET team_id = ${KIN_TEAM_ROOM_TEAM_ID} WHERE org_id = ${orgId} AND chat_id = ${chatId}`;
+      const team = yield* repo.resume({ ...scope, afterSeq: 0 });
+      assert.isUndefined(
+        team.messages.find((row) => row.messageId === "ordinary")?.ordinaryTurnAsk,
+      );
+      assert.isUndefined(
+        (yield* repo.listOpenWaiting({ orgId, personId })).find(
+          (row) => row.waitingId === "waiting:ordinary",
+        )?.ordinaryTurnAsk,
+      );
+    }).pipe(Effect.provide(layer)),
   );
 
   it.effect(
@@ -261,6 +388,7 @@ describe("KinChatRepository", () => {
         assert.deepStrictEqual(Option.getOrThrow(yield* repo.getAgent({ orgId, agentId })), {
           ...agent,
           retiredAt: null,
+          pausedAt: null,
         });
         assert.deepStrictEqual(yield* repo.listAgents({ orgId }), [{ ...agent, retiredAt: null }]);
         assert.deepStrictEqual(
@@ -870,7 +998,7 @@ describe("KinChatRepository", () => {
         assert.strictEqual(failure._tag, "KinChatError");
         if (failure._tag === "KinChatError") {
           assert.strictEqual(failure.reason, "not_found");
-          assert.strictEqual(failure.message, "Kin record not found.");
+          assert.strictEqual(failure.message, "Avalon Flow record not found.");
         }
       }
       const hidden = { ...scope, orgId: orgA };

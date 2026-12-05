@@ -12,3 +12,6 @@ export function useKinTextGrows(): boolean {
 export function kinLines(lines: number, grows: boolean): number | undefined {
   return grows ? undefined : lines;
 }
+
+export const kinWholeWords = (text: string, grows: boolean) =>
+  grows ? { numberOfLines: text.trim().split(/\s+/).length, adjustsFontSizeToFit: true } : {};

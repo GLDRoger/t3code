@@ -7,6 +7,7 @@ import {
   KinPersonId,
   KinRecordId,
   type KinRecord,
+  type KinRecordChange,
   type KinRecordDetail,
   EnvironmentId,
   ThreadId,
@@ -20,13 +21,21 @@ import { describe, expect, it } from "vite-plus/test";
 
 import type { AtomCommandResult } from "../state/runtime.ts";
 import {
+  KIN_UNAVAILABLE_LINK,
   KIN_WORK_DEFAULT_FILTER,
   KIN_WORK_NO_DRAFT,
   KIN_WORK_TITLE_TOO_LONG,
+  kinUnavailableEntryLine,
+  kinWorkEntryKind,
+  kinWorkGone,
+  kinWorkItemFailed,
+  kinWorkMissingLinkDetail,
   kinWorkDueChoices,
   kinWorkDueDays,
+  kinWorkNames,
   kinWorkDueLabel,
   kinWorkDueText,
+  kinWorkChangeText,
   kinWorkTitleCount,
   createKinWorkActions,
   kinWorkDraftCheck,
@@ -56,7 +65,8 @@ import {
   type KinWorkNames,
 } from "./kinWork.ts";
 import { KIN_CHANGED } from "./kinAnswers.ts";
-import { kinDatesAgenda } from "./kinDates.ts";
+import { kinDatesAgenda, kinDatesMonth } from "./kinDates.ts";
+import { kinLeadTrackingDetail } from "./kinLeadPresentation.ts";
 
 const orgId = KinOrgId.make("invented-org");
 const me = { _tag: "person", personId: KinPersonId.make("invented-owner") } as const;
@@ -318,8 +328,8 @@ describe("kinWorkScreenState", () => {
 
 describe("kinWorkStaleNotice", () => {
   it.each([
-    ["offline", { message: KIN_WORK_STALE, retry: false }],
-    ["connected", { message: KIN_WORK_REFRESH_FAILED, retry: true }],
+    ["offline", { message: KIN_WORK_STALE, retry: false, tone: "offline" }],
+    ["connected", { message: KIN_WORK_REFRESH_FAILED, retry: true, tone: "unanswered" }],
     ["connecting", null],
   ] as const)("on a held page that is behind, with the link %s, says %j", (link, notice) => {
     expect(kinWorkStaleNotice(link)).toEqual(notice);
@@ -330,6 +340,13 @@ describe("kinWorkStaleNotice", () => {
     expect(kinWorkStaleNotice("offline", readAt, (date) => date.toISOString())).toEqual({
       message: "Offline. Last updated 2026-11-11T08:00:00.000Z.",
       retry: false,
+      tone: "offline",
+    });
+    // Kin not answering keeps the rows too, says their time, and offers one Try again.
+    expect(kinWorkStaleNotice("connected", readAt, (date) => date.toISOString())).toEqual({
+      message: "Avalon Flow isn't answering. Last updated 2026-11-11T08:00:00.000Z.",
+      retry: true,
+      tone: "unanswered",
     });
   });
 });
@@ -776,8 +793,8 @@ describe("kinWorkItemView", () => {
     );
     // She may make it private; un-marking and sharing stay the owner's.
     expect(hers.choices.map((one) => one.id)).toEqual(["people", "me"]);
-    // Picking it reads "Only me" to her as to the owner.
-    expect(hers.choices.find((one) => one.id === "me")?.label).toBe("Only me");
+    // Picking it reads "Private" to her as to the owner.
+    expect(hers.choices.find((one) => one.id === "me")?.label).toBe("Private");
     const marked = kinWorkAudience(at(true, false), lead, priyas);
     expect(marked.answer).toBe("Only Invented Owner, co-owners and whoever has it or is with it");
     expect(marked.choices).toEqual([]);
@@ -788,14 +805,14 @@ describe("kinWorkItemView", () => {
       answer: "Only you, co-owners and whoever has it or is with it",
       choices: [
         { id: "people", label: "People on it" },
-        { id: "me", label: "Only me" },
+        { id: "me", label: "Private" },
       ],
     });
     expect(
       kinWorkAudience(herMark, owner, { ...names, owner: me.personId }).choices.find(
         (one) => one.id === "me",
       )?.label,
-    ).toBe("Only Priya");
+    ).toBe("Private");
     expect(kinWorkAudience(at(true, false), owner, { ...names, owner: me.personId }).answer).toBe(
       "Only you, co-owners and whoever has it or is with it",
     );
@@ -942,6 +959,23 @@ describe("kinWorkItemState", () => {
     // A read from before the change still gives way to its answer.
     expect(shown(detail({ rev: 3, seq: 6 }), answer)).toBe(answer);
     expect(shown(detail({ rev: 4, seq: 6 }), answer)).toBe(answer);
+    // Not found and not allowed look identical so a reader can't tell them apart.
+    expect(
+      kinWorkItemState(
+        AsyncResult.failure(
+          Cause.fail(new KinChatError({ reason: "not_found", message: "missing" })),
+        ),
+        null,
+      ),
+    ).toEqual({ _tag: "gone" });
+    expect(
+      kinWorkItemState(
+        AsyncResult.failure(
+          Cause.fail(new KinChatError({ reason: "not_allowed", message: "refused" })),
+        ),
+        null,
+      ),
+    ).toEqual({ _tag: "gone" });
   });
 });
 
@@ -1093,28 +1127,75 @@ describe("kinWorkRow", () => {
     }
   });
 
+  // QA W5: a timed due reads on the reader's profile clock; an all-day due stays the company's day.
+  it("shows a timed due in the reader's own zone and an all-day due on the company's day", () => {
+    const now = new Date("2026-12-27T17:00:00.000Z");
+    const timed = record({ dueAt: "2026-12-28T04:30:00.000Z", dueAllDay: false });
+    const company = { ...names, zone: "Asia/Kolkata" };
+    const reader = kinWorkNames({
+      orgs: null,
+      orgId,
+      people: null,
+      zone: "Asia/Kolkata",
+      readerZone: "America/Los_Angeles",
+    });
+    expect(kinWorkDueText(timed, company, now)).toBe("tomorrow, 10:00 AM");
+    expect(kinWorkDueText(timed, reader, now)).toBe("today, 8:30 PM");
+    expect(kinWorkDueDays(timed, reader, now)).toBe(0);
+    expect(
+      kinLeadTrackingDetail(
+        { kind: "reminder", dueAt: timed.dueAt!, dueAllDay: false },
+        undefined,
+        now,
+        reader,
+      ),
+    ).toBe("Reminder, Sun, Dec 27, 8:30 PM");
+    // 28 Dec's last millisecond in Los Angeles is 29 Dec in Kolkata: the day is the company's.
+    const allDay = record({ dueAt: "2026-12-29T07:59:59.999Z", dueAllDay: true });
+    const westCompany = { ...reader, zone: "America/Los_Angeles", readerZone: "Asia/Kolkata" };
+    expect(kinWorkDueText(allDay, westCompany, now)).toBe("tomorrow");
+    // History says the due day as the row above it does, whether or not the all-day flag changed.
+    const setDue = (fields: KinRecordChange["fields"], where: KinWorkNames) =>
+      kinWorkChangeText(
+        { seq: 1, at: now.toISOString(), by: me, via: "owner", kind: "updated", fields },
+        where,
+        now,
+      );
+    const due = (to: string) => ({ field: "due", from: null, to });
+    expect(setDue([due(timed.dueAt!)], reader)).toMatch(/set it due today$/);
+    expect(setDue([due(timed.dueAt!)], company)).toMatch(/set it due tomorrow$/);
+    expect(setDue([due(allDay.dueAt!)], westCompany)).toMatch(/set it due tomorrow$/);
+    expect(
+      setDue([due(allDay.dueAt!), { field: "dueAllDay", from: "false", to: "true" }], westCompany),
+    ).toMatch(/set it due tomorrow$/);
+  });
+
   // The play-test's M-1: 4 Dec 10:16 UTC is 5 Dec 00:16 for a UTC+14 company, wherever it is read.
-  it("shows a timed due on the owner's day and clock, in the detail and the agenda alike", () => {
-    const where = { ...names, zone: "Etc/GMT-14" };
+  // Read from UTC+14 for a Los Angeles company: the timed due is the reader's, the all-day one the company's.
+  it("shows a timed due on the reader's day and clock, in the detail and the agenda alike", () => {
+    const where = { ...names, zone: "America/Los_Angeles", readerZone: "Etc/GMT-14" };
     const due = record({ dueAt: "2026-12-04T10:16:00.000Z", dueAllDay: false });
+    // 4 Dec's last millisecond in Los Angeles, after the timed due but on the day before it.
+    const allDay = record({ dueAt: "2026-12-05T07:59:59.999Z", dueAllDay: true });
     const today = new Date("2026-11-20T00:00:00.000Z");
     expect(kinWorkDueText(due, where, today)).toBe("Sat, Dec 5, 12:16 AM");
-    const [day] = kinDatesAgenda(
-      [
-        {
-          record: due,
-          listName: "Milestones",
-          stateLabel: "Open",
-          kind: "due",
-          label: "Due",
-          at: due.dueAt!,
-          allDay: false,
-        },
-      ],
+    const agenda = kinDatesAgenda(
+      [due, allDay].map((one) => ({
+        record: one,
+        listName: "Milestones",
+        stateLabel: "Open",
+        kind: "due" as const,
+        label: "Due",
+        at: one.dueAt!,
+        allDay: one.dueAllDay,
+      })),
       where,
       today,
     );
-    expect([day!.day, day!.rows[0]!.time]).toEqual(["2026-12-05", "12:16 AM"]);
+    expect(agenda.map((day) => [day.day, day.rows[0]!.time])).toEqual([
+      ["2026-12-04", null],
+      ["2026-12-05", "12:16 AM"],
+    ]);
     // A suggestion's dates stay, tagged as the lists tag it; stored issued, it reads Suggested.
     const suggested = {
       ...record({ dueAt: "2026-12-16T00:00:00.000Z" }),
@@ -1148,6 +1229,31 @@ describe("kinWorkRow", () => {
       "Invoices · Due · Suggested · Draft",
       "Invoices · Issued",
     ]);
+  });
+
+  it("heads the agenda and marks the month with the reader's today, as Tasks counts it", () => {
+    // At 20:00Z Kolkata is already on 28 Dec; the reader in Los Angeles is still on the 27th.
+    const where = { ...names, zone: "Asia/Kolkata", readerZone: "America/Los_Angeles" };
+    const due = record({ dueAt: "2026-12-28T04:30:00.000Z", dueAllDay: false });
+    const now = new Date("2026-12-27T20:00:00.000Z");
+    expect(kinWorkDueText(due, where, now)).toBe("today, 8:30 PM");
+    const row = {
+      record: due,
+      listName: "Milestones",
+      stateLabel: "Open",
+      kind: "due" as const,
+      label: "Due",
+      at: due.dueAt!,
+      allDay: false,
+    };
+    expect(kinDatesAgenda([row], where, now).map((day) => [day.day, day.label, day.past])).toEqual([
+      ["2026-12-27", "Today", false],
+    ]);
+    const marked = kinDatesMonth("2026-12", [row], where, now)
+      .weeks.flat()
+      .filter((cell) => cell.today)
+      .map((cell) => [cell.day, cell.rows.length]);
+    expect(marked).toEqual([["2026-12-27", 1]]);
   });
 
   it("says who it waits on only while it is waiting, and never doubles a title's full stop", () => {
@@ -1367,5 +1473,189 @@ describe("createKinWorkActions", () => {
     const outcome = await h.made.add({ title: "Invented" }, "request-1");
     expect(outcome).toMatchObject({ ok: false, changed: false });
     expect(outcome.ok ? "" : outcome.problem).not.toContain("dueAt");
+  });
+});
+
+describe("missing entry wording by link key", () => {
+  it.each([
+    {
+      key: "W-12",
+      title: "Task",
+      noun: "task",
+      goneTitle: "This task doesn't exist or isn't shared with you.",
+      goneDetail: "Open Tasks to see what there is now.",
+      failedTitle: "Couldn't load this task",
+    },
+    {
+      key: "INV-3",
+      title: "Invoice",
+      noun: "invoice",
+      goneTitle: "This invoice doesn't exist or isn't shared with you.",
+      goneDetail: "Open Money to see what there is now.",
+      failedTitle: "Couldn't load this invoice",
+    },
+    {
+      key: "C-4",
+      title: "Client",
+      noun: "client",
+      goneTitle: "This client doesn't exist or isn't shared with you.",
+      goneDetail: "Open Clients to see who there is now.",
+      failedTitle: "Couldn't load this client",
+    },
+    {
+      key: "BNK-9",
+      title: "Bank transaction",
+      noun: "Bank transaction",
+      goneTitle: "This Bank transaction doesn't exist or isn't shared with you.",
+      goneDetail: "Open Docs to see what there is now.",
+      failedTitle: "Couldn't load this Bank transaction",
+    },
+    {
+      key: "BTX-2",
+      title: "Bank transaction",
+      noun: "Bank transaction",
+      goneTitle: "This Bank transaction doesn't exist or isn't shared with you.",
+      goneDetail: "Open Docs to see what there is now.",
+      failedTitle: "Couldn't load this Bank transaction",
+    },
+    {
+      key: "RCT-1",
+      title: "Receipt",
+      noun: "receipt",
+      goneTitle: "This receipt doesn't exist or isn't shared with you.",
+      goneDetail: "Open Money to see what there is now.",
+      failedTitle: "Couldn't load this receipt",
+    },
+    {
+      key: "CN-1",
+      title: "Credit note",
+      noun: "credit note",
+      goneTitle: "This credit note doesn't exist or isn't shared with you.",
+      goneDetail: "Open Docs to see what there is now.",
+      failedTitle: "Couldn't load this credit note",
+    },
+    {
+      key: "CT-2",
+      title: "Contact",
+      noun: "contact",
+      goneTitle: "This contact doesn't exist or isn't shared with you.",
+      goneDetail: "Open Clients to see who there is now.",
+      failedTitle: "Couldn't load this contact",
+    },
+    {
+      key: "P-5",
+      title: "Project",
+      noun: "project",
+      goneTitle: "This project doesn't exist or isn't shared with you.",
+      goneDetail: "Open Clients to see what there is now.",
+      failedTitle: "Couldn't load this project",
+    },
+    {
+      key: "M-1",
+      title: "Milestone",
+      noun: "milestone",
+      goneTitle: "This milestone doesn't exist or isn't shared with you.",
+      goneDetail: "Open Clients to see what there is now.",
+      failedTitle: "Couldn't load this milestone",
+    },
+    {
+      key: "DL-8",
+      title: "Deal",
+      noun: "deal",
+      goneTitle: "This deal doesn't exist or isn't shared with you.",
+      goneDetail: "Open Clients to see what there is now.",
+      failedTitle: "Couldn't load this deal",
+    },
+    {
+      key: "DT-3",
+      title: "Date",
+      noun: "date",
+      goneTitle: "This date doesn't exist or isn't shared with you.",
+      goneDetail: "Open Money to see what there is now.",
+      failedTitle: "Couldn't load this date",
+    },
+    {
+      key: "G-1",
+      title: "Goal",
+      noun: "goal",
+      goneTitle: "This goal doesn't exist or isn't shared with you.",
+      goneDetail: "Open Money to see what there is now.",
+      failedTitle: "Couldn't load this goal",
+    },
+    {
+      key: "EQ-7",
+      title: "Entry",
+      noun: "entry",
+      goneTitle: "This entry doesn't exist or isn't shared with you.",
+      goneDetail: "Open Docs to see what there is now.",
+      failedTitle: "Couldn't load this entry",
+    },
+    {
+      key: null,
+      title: "Entry",
+      noun: "entry",
+      goneTitle: "This entry doesn't exist or isn't shared with you.",
+      goneDetail: "Open Docs to see what there is now.",
+      failedTitle: "Couldn't load this entry",
+    },
+  ])("names $noun for $key and agrees with web unavailable copy", (row) => {
+    expect(kinWorkEntryKind(row.key)).toMatchObject({ title: row.title, noun: row.noun });
+    expect(kinUnavailableEntryLine(row.key)).toBe(row.goneTitle);
+    expect(kinWorkGone(row.key)).toEqual({ title: row.goneTitle, detail: row.goneDetail });
+    expect(kinWorkItemFailed(row.key).title).toBe(row.failedTitle);
+  });
+
+  it("matches KIN_UNAVAILABLE_LINK verbatim for shared kinds", () => {
+    expect(kinUnavailableEntryLine("W-1")).toBe(KIN_UNAVAILABLE_LINK.task);
+    expect(kinUnavailableEntryLine("C-1")).toBe(KIN_UNAVAILABLE_LINK.client);
+    expect(kinUnavailableEntryLine("P-1")).toBe(KIN_UNAVAILABLE_LINK.project);
+    expect(kinUnavailableEntryLine("D-1")).toBe(KIN_UNAVAILABLE_LINK.doc);
+    expect(kinUnavailableEntryLine("EQ-1")).toBe(KIN_UNAVAILABLE_LINK.entry);
+  });
+
+  const ownerPlaces = ["chats", "tasks", "money", "clients", "docs"] as const;
+  const clientsOffPlaces = ["chats", "tasks", "money", "docs"] as const;
+  const moneyOffPlaces = ["chats", "tasks", "clients", "docs"] as const;
+  const memberClientsPlaces = ["chats", "tasks", "clients"] as const;
+  const memberTasksPlaces = ["chats", "tasks"] as const;
+  const chatOnlyPlaces = ["chats"] as const;
+
+  it.each([
+    { kind: "task", open: ownerPlaces, detail: "Open Tasks to see what there is now." },
+    { kind: "client", open: ownerPlaces, detail: "Open Clients to see who there is now." },
+    { kind: "contact", open: ownerPlaces, detail: "Open Clients to see who there is now." },
+    { kind: "project", open: ownerPlaces, detail: "Open Clients to see what there is now." },
+    { kind: "milestone", open: ownerPlaces, detail: "Open Clients to see what there is now." },
+    { kind: "doc", open: ownerPlaces, detail: "Open Docs to see what there is now." },
+    { kind: "date", open: ownerPlaces, detail: "Open Money to see what there is now." },
+    { kind: "entry", open: ownerPlaces, detail: "Open Docs to see what there is now." },
+    { kind: null, open: ownerPlaces, detail: "Open Docs to see what there is now." },
+    { kind: "project", open: clientsOffPlaces, detail: "Open Docs to see what there is now." },
+    { kind: "client", open: clientsOffPlaces, detail: "Open Docs to see what there is now." },
+    { kind: "date", open: moneyOffPlaces, detail: "Open Docs to see what there is now." },
+    { kind: "client", open: memberClientsPlaces, detail: "Open Clients to see who there is now." },
+    { kind: "doc", open: memberClientsPlaces, detail: "Open Chats to see what there is now." },
+    { kind: "task", open: memberTasksPlaces, detail: "Open Tasks to see what there is now." },
+    { kind: "project", open: memberTasksPlaces, detail: "Open Chats to see what there is now." },
+    { kind: "client", open: memberTasksPlaces, detail: "Open Chats to see what there is now." },
+    { kind: "doc", open: memberTasksPlaces, detail: "Open Chats to see what there is now." },
+    { kind: "date", open: memberTasksPlaces, detail: "Open Chats to see what there is now." },
+    { kind: null, open: memberTasksPlaces, detail: "Open Chats to see what there is now." },
+    { kind: "task", open: chatOnlyPlaces, detail: "Open Chats to see what there is now." },
+    { kind: "project", open: null, detail: "Open Docs to see what there is now." },
+  ] as const)(
+    "points malformed $kind link to an open place ($open) -> $detail",
+    ({ kind, open, detail }) => {
+      expect(kinWorkMissingLinkDetail(kind, open)).toBe(detail);
+    },
+  );
+
+  it("falls back in kinWorkGone when the entry's place is off for this viewer", () => {
+    expect(kinWorkGone("P-5", clientsOffPlaces).detail).toBe("Open Docs to see what there is now.");
+    expect(kinWorkGone("P-5", memberTasksPlaces).detail).toBe(
+      "Open Chats to see what there is now.",
+    );
+    expect(kinWorkGone("INV-3", moneyOffPlaces).detail).toBe("Open Docs to see what there is now.");
+    expect(kinWorkGone("W-12", chatOnlyPlaces).detail).toBe("Open Chats to see what there is now.");
   });
 });

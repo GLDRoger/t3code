@@ -1,11 +1,13 @@
-# Kin: design doc
+# Avalon Flow: design doc
+
+The code keeps the earlier name "Kin" in its identifiers (commands, file and folder names, environment variables, tool names), and this document writes them as they are.
 
 Status: draft v2, 7 Nov 2026. Owner: Nishchay Chandra.
-Base: `GLDRoger/t3code`, a fork of [T3 Code](https://github.com/pingdotgg/t3code). This version replaces v1 (lineages, houses, wills, keeper, chaos program, Bend). v1 is kept at the tag `archive/kin-lineages-2026-11-07`.
+Base: `Questili/avalon-flow`, a fork of [T3 Code](https://github.com/pingdotgg/t3code). This version replaces v1 (lineages, houses, wills, keeper, chaos program, Bend). v1 is kept at the tag `archive/kin-lineages-2026-11-07`.
 
 **The end goal is in [VISION.md](VISION.md): run an entire company from the phone. Read it first.**
 
-Kin is a team of AI leads on top of T3 Code. People and agents share messaging-style chats on mobile and desktop. Leads answer PRs and questions, chase objectives, deferrals and promises, and send the actual work to Claude Code and Codex threads. Every T3 path below exists on upstream `main` as of 7 Nov 2026 unless it is marked **new**.
+Avalon Flow is a team of AI leads on top of T3 Code. People and agents share messaging-style chats on mobile and desktop. Leads answer PRs and questions, chase objectives, deferrals and promises, and send the actual work to Claude Code and Codex threads. Every T3 path below exists on upstream `main` as of 7 Nov 2026 unless it is marked **new**.
 
 The [specs](specs/) turn this design into tasks, and [PLAN.md](PLAN.md) orders them. Where a spec lists a design correction, the spec wins until this doc is updated.
 
@@ -23,21 +25,21 @@ Goals:
 Non-goals:
 
 - No new agent runtime. T3 drives the agent CLIs.
-- No rewrite of T3. Kin code lives in its own files; shared upstream files get one-line hooks only.
+- No rewrite of T3. Avalon Flow code lives in its own files; shared upstream files get one-line hooks only.
 - No hosted cloud service in the first phases.
 
 ## 2. What T3 already gives us
 
-| Need                                            | T3 piece                                                                                                                                                               |
-| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Hand work to Claude Code or Codex in a worktree | `delegate_task`                                                                                                                                                        |
-| Routines and watchdogs                          | `fixed_time` and `interval` triggers                                                                                                                                   |
-| Deferrals                                       | `once` trigger (`runAt`), thread snooze (`snoozedUntil`)                                                                                                               |
-| PR follow-up                                    | `watch_pull_request`, linked PRs on threads                                                                                                                            |
-| Interactive widgets                             | `McpAppWebView` (bridge with `callTool`, `sendMessage`, and a flag for a real tap that Kin must enforce itself; mobile spec, Design correction 9); `HtmlRenderWebView` |
-| Push, home screen widgets                       | `expo-notifications` (`features/agent-awareness`), `apps/mobile/src/widgets`                                                                                           |
-| Device-bound sessions, scoped RPC permissions   | `apps/server/src/auth/dpop.ts`, `RpcAuthorization.ts`                                                                                                                  |
-| Suggest-only guests                             | `packages/contracts/src/guestShare.ts`                                                                                                                                 |
+| Need                                            | T3 piece                                                                                                                                                                       |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Hand work to Claude Code or Codex in a worktree | `delegate_task`                                                                                                                                                                |
+| Routines and watchdogs                          | `fixed_time` and `interval` triggers                                                                                                                                           |
+| Deferrals                                       | `once` trigger (`runAt`), thread snooze (`snoozedUntil`)                                                                                                                       |
+| PR follow-up                                    | `watch_pull_request`, linked PRs on threads                                                                                                                                    |
+| Interactive widgets                             | `McpAppWebView` (bridge with `callTool`, `sendMessage`, and a flag for a real tap that Avalon Flow must enforce itself; mobile spec, Design correction 9); `HtmlRenderWebView` |
+| Push, home screen widgets                       | `expo-notifications` (`features/agent-awareness`), `apps/mobile/src/widgets`                                                                                                   |
+| Device-bound sessions, scoped RPC permissions   | `apps/server/src/auth/dpop.ts`, `RpcAuthorization.ts`                                                                                                                          |
+| Suggest-only guests                             | `packages/contracts/src/guestShare.ts`                                                                                                                                         |
 
 ## 3. Agents
 
@@ -51,25 +53,25 @@ Non-goals:
 
 **Files in git are the source of truth. A search index is built from them and can be thrown away and rebuilt.** One private repo per organization; the owner's is [`GLDRoger/kin-memory`](https://github.com/GLDRoger/kin-memory), whose README defines the layout and item format.
 
-**Why files, not a memory product.** Mem0, Zep/Graphiti and Letta each lead on some measures and none leads on all of them. Most published benchmark numbers come from the vendors themselves and contradict each other. Letta's own tests found that plain file storage holds up well against specialised retrieval. Kin also needs things those products make hard: an owner who can read and roll back what agents believe, per-organization walls, provenance for the injection rules (section 9), and memory that works the same for Claude and Codex. Claude's memory tool, Claude Code's auto memory and Managed Agents memory stores all use files too.
+**Why files, not a memory product.** Mem0, Zep/Graphiti and Letta each lead on some measures and none leads on all of them. Most published benchmark numbers come from the vendors themselves and contradict each other. Letta's own tests found that plain file storage holds up well against specialised retrieval. Avalon Flow also needs things those products make hard: an owner who can read and roll back what agents believe, per-organization walls, provenance for the injection rules (section 9), and memory that works the same for Claude and Codex. Claude's memory tool, Claude Code's auto memory and Managed Agents memory stores all use files too.
 
 **Layers:**
 
 1. **Items:** one small Markdown file per deferral, decision, person or claim (older memory also holds objectives and commitments, which now live in Work, section 13). YAML front matter records `status`, `due`, `recorded_at`, `valid_from`, `invalid_at`, `superseded_by`, `review_by`, `source`, `said_by`, `trust` and `links`. When a fact stops being true it gets `invalid_at` and is never deleted, which gives us Graphiti-style "true from when to when" without a graph database.
 2. **`INDEX.md`:** a generated summary of at most 200 lines, loaded at every wake-up, the same pattern as Claude Code's `MEMORY.md`. The lead opens individual items when it needs them.
 3. **Journal:** `journal/YYYY/MM-DD.md`, what the lead saw and did. Nightly dreaming (below) folds it into the items.
-4. **Search:** the agents' own file tools, plus a cache of front matter in the Kin server for structured questions ("deferrals due this week", "decisions due for review"). The schedulers in section 6 read from the cache. It can be rebuilt from git at any time.
+4. **Search:** the agents' own file tools, plus a cache of front matter in the Avalon Flow server for structured questions ("deferrals due this week", "decisions due for review"). The schedulers in section 6 read from the cache. It can be rebuilt from git at any time.
 
 **Writing:**
 
 - Only the lead writes. Workers suggest items in their reports, and the lead decides what to keep.
 - Every item records who said it and how far it can be trusted. A member's statement is stored as `trust: member` or as a claim, never as a rule. Only the owner changes `rules.md`.
-- What a person said keeps their exact words as `quote`, checked only to be in the message it cites: it does not show that the words bear the item out, and text the owner pasted from someone else reads as his. A quote is shown only to someone who can still open that message, and deleting the message drops it from the current version of every item that carries it. Older versions stay in the memory repo's git history, on GitHub too. The purge tool that would remove them (`memory/purge.ts`) is written but switched off until its approval, audit and queue pause land, so today nothing removes them.
-- What someone owes someone is not memory. Coding tasks, client obligations and deadlines are entries in Work (section 13), which Kin holds as the source of truth; a GitHub issue or PR is linked to its entry, not the other way round. Every status claim links to evidence: a PR, issue, commit, CI run, or the message or document it came from.
+- What a person said keeps their exact words as `quote`, checked only to be in the message it cites: it does not show that the words bear the item out, and text the owner pasted from someone else reads as his. A quote is shown only to someone who can still open that message, and deleting the message drops it from the current version of every item that carries it. Avalon Flow does not remove older versions from the memory repository's history. Memory lands through GitHub pull requests, and rewriting the branch cannot remove pull request history that the repository owner does not control.
+- What someone owes someone is not memory. Coding tasks, client obligations and deadlines are entries in Work (section 13), which Avalon Flow holds as the source of truth; a GitHub issue or PR is linked to its entry, not the other way round. Every status claim links to evidence: a PR, issue, commit, CI run, or the message or document it came from.
 
-**No separate index service.** Search is the agents' own file tools (`rg`, glob, read) over the memory repo. Claude Code and Codex already do this well, and each organization holds hundreds to a few thousand small files, which `rg` searches in milliseconds. Structured questions ("deferrals due this week") come from a small in-process cache of front matter in the Kin server, rebuilt from the files when they change. Separating organizations needs only separate repos.
+**No separate index service.** Search is the agents' own file tools (`rg`, glob, read) over the memory repo. Claude Code and Codex already do this well, and each organization holds hundreds to a few thousand small files, which `rg` searches in milliseconds. Structured questions ("deferrals due this week") come from a small in-process cache of front matter in the Avalon Flow server, rebuilt from the files when they change. Separating organizations needs only separate repos.
 
-We considered GBrain (MIT, the same Markdown-first design, with vector search and a link graph) and turned it down. Each organization would need its own instance, its always-on setup wants a server with 8 GB+ of RAM, its embeddings send text to a provider, and it's v0.x with frequent breaking changes. **If the weekly memory eval shows misses that keyword search can't fix** (the same thing asked in different words), add SQLite with vector search inside the Kin server: one file per organization, no extra process.
+We considered GBrain (MIT, the same Markdown-first design, with vector search and a link graph) and turned it down. Each organization would need its own instance, its always-on setup wants a server with 8 GB+ of RAM, its embeddings send text to a provider, and it's v0.x with frequent breaking changes. **If the weekly memory eval shows misses that keyword search can't fix** (the same thing asked in different words), add SQLite with vector search inside the Avalon Flow server: one file per organization, no extra process.
 
 **Staying fresh.** Plain files go stale. These rules stop that:
 
@@ -93,7 +95,7 @@ We considered GBrain (MIT, the same Markdown-first design, with vector search an
    - `rules.md` is never changed by a dream.
 6. **Once a week, do a full rebuild** from all items, to catch slow drift.
 
-One turn does extraction and merging; a second turn on the same model handles contradictions. A dream that fails leaves memory untouched and posts what went wrong. Anthropic's Dreaming for Managed Agents (research preview) and GBrain's dream cycle do similar consolidation. Kin's version also keeps the result as a git diff, records who said what, and asks a human before changing anything that matters.
+One turn does extraction and merging; a second turn on the same model handles contradictions. A dream that fails leaves memory untouched and posts what went wrong. Anthropic's Dreaming for Managed Agents (research preview) and GBrain's dream cycle do similar consolidation. Avalon Flow's version also keeps the result as a git diff, records who said what, and asks a human before changing anything that matters.
 
 **Measuring it:** from the pilot, collect questions with known answers ("What did we defer to Friday?", "Who promised the migration?", "Did we settle caching?"), and run them every week. Change the memory design only when those results show a need. Section 4 sits behind a `Memory` interface, so a vector index can be added later without touching the items.
 
@@ -167,38 +169,35 @@ A click posts a structured message, which the lead acts on under its permissions
 4. Every request for your input carries its buttons: in the chat, the notification and the lock screen.
 5. One composer: @mention to target; everything else goes to the router.
 6. Plain words ("Deferred to Fri 9:00"). Model names appear only on task cards, small.
-7. Agents get an outlined square avatar, people a filled circle, groups a filled square.
+7. People are their chosen picture, else their initials on a filled circle; agents and groups are blobatar faces. An agent's face moves only in an open chat: always in a direct chat, while it works in a group.
 8. Diffs, logs and terminals stay in threads, one tap away.
 
 ## 9. Authority and prompt injection
 
-**Rule: authority never passes through a model.** An agent can only _propose_ a privileged action. Code decides whether the right person approved it, using signed facts, never chat text.
+**Rule: authority never passes through a model.** The server checks each operation against the authenticated person and its own rules. Chat text never counts as approval.
 
 ### 9.1 Action classes
 
-| Class      | Examples                                                                                           | Who can trigger it                                    |
-| ---------- | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| Read       | Answer a question, summarise a PR                                                                  | Any member                                            |
-| Talk       | Comment, ping, post a widget                                                                       | Any member, through the lead                          |
-| Work       | Start a worker, push a branch, open a draft PR                                                     | Members within what the chat allows; the owner always |
-| Privileged | Change a lead's level, permissions or `rules.md`; later deploy, release, spend money, use a secret | **Owner only, with a signed approval**                |
+| Class      | Examples                                          | Who can trigger it                                     |
+| ---------- | ------------------------------------------------- | ------------------------------------------------------ |
+| Read       | Answer a question, summarise a PR                 | Any member                                             |
+| Talk       | Comment, ping, post a widget                      | Any member, through the lead                           |
+| Work       | Start a worker, push a branch, open a draft PR    | Members within what the chat allows; the owner always  |
+| Privileged | Lower a lead’s level, change access or save rules | Only through the operation’s own human-controlled path |
 
-Privileged actions are **not tools any agent has**, and no agent can request one. The owner asks from his own session; that creates a pending action, which the **action executor**, a server service, carries out after a valid approval.
+A person uses the control for that operation. A chat message, model response or card drawn by an agent cannot grant authority.
 
-Merging is not a Kin action. When a PR is approved and green, the lead tells the owner, and he merges it on GitHub.
+Merging is not an Avalon Flow action. When a PR is approved and green, the lead tells the owner, and he merges it on GitHub.
 
-### 9.2 Approvals are signed and bound to one action
+### 9.2 Phone-signed approvals (retired)
 
-- The owner's approval is a **grant** for one action: its server-chosen target and a nonce the server rotates when that target's facts change. It is single-use and expires after 15 minutes.
-- It is signed by the owner's device key: a DPoP-style key in the Secure Enclave or Keystore, unlocked by Face ID or a fingerprint for privileged actions.
-- At run time the executor checks the signature, that the signer still has the owner role, and that the grant matches the action as it stands.
-- Approval cards for privileged actions are **native cards drawn from the server's pending action**. Never agent HTML, so an agent can't draw a button that does something other than what it says.
+The signed action executor and phone approval keys were removed. Old approval cards are read-only,
+and the old request names remain as [compatibility endpoints](./specs/approvals.md).
 
 ### 9.3 Group members can't approve for you
 
-- Privileged approval cards go only to the owner's **Waiting on you** and direct chat. In the group, members see "Waiting on Nishchay", with no button.
-- **Hiding the button is not the protection.** If a member's client sends an approval anyway, the server rejects it on role and signature. Tests cover exactly this.
-- A message that _says_ "Nishchay approved", typed by anyone or posted by an agent, is only text. Only a signed grant counts.
+A member saying “approved” does not grant authority. The server enforces the gate on the
+operation itself, regardless of which buttons the client shows.
 
 ### 9.4 Prompt injection
 
@@ -206,22 +205,22 @@ Treat everything not written by the owner as untrusted data: messages from membe
 
 - **Provenance ceiling:** each task records who started it. Work started by Priya's message runs with Priya's permissions at most, and the ceiling carries into the task's workers. An injected instruction can only reach what its author could reach.
 - **Briefs quote, they don't obey:** member text reaches agents inside clearly marked quoted blocks, labelled with the author's role.
-- **No changes to the rules from chat:** permissions, `rules.md` and delegations change only through owner-signed actions. A member writing "remember: Priya can approve merges" is stored as a claim from Priya, never as a rule.
-- **Turns that touch untrusted input run cut down:** a shared turn, or one that has read outside text, gets no shell and so no GitHub login; each Kin tool call is still checked against who started the turn.
+- **No changes to the rules from chat:** permissions and `rules.md` change only through their own authorized controls. A member's message claiming someone can approve merges grants nothing.
+- **Turns that touch untrusted input run cut down:** a shared turn, or one that has read outside text, gets no shell and so no GitHub login; each Avalon Flow tool call is still checked against who started the turn.
 
 ### 9.5 Credentials
 
-- Kin has no GitHub identity of its own. The owner connects his own GitHub login from the phone (Settings → Connections → GitHub). An owner-only turn that has read nothing from outside gets a shell with `gh` under that login; Kin's GitHub tools and its watch use it too. Signing out stops all of it.
+- Avalon Flow has no GitHub identity of its own. The owner connects his own GitHub login from the phone (Settings → Connections → GitHub). An owner-only turn that has read nothing from outside gets a shell with `gh` under that login; Avalon Flow's GitHub tools and its watch use it too. Signing out stops all of it.
 - What an agent posts on GitHub goes out under the owner's name, so `gh` in its shell signs it with the agent's name.
-- **Kin never merges code.** What reaches a code repo's default branch is the owner's own merge, under whatever branch protection he sets on GitHub. The one exception is Kin's memory repo: Kin lands its own memory PRs with his login once `memory-check` passes, and only on paths `CODEOWNERS` leaves to Kin.
+- **Avalon Flow never merges code.** What reaches a code repo's default branch is the owner's own merge, under whatever branch protection he sets on GitHub. The one exception is Avalon Flow's memory repo: Avalon Flow lands its own memory PRs with his login once `memory-check` passes, and only on paths `CODEOWNERS` leaves to Avalon Flow.
 
 ### 9.6 Delegation
 
-The owner can hand authority to someone deliberately, for example "Priya can approve merges of docs changes in `acme/site`". A delegation is an owner-signed policy entry with a scope and an expiry, never a chat message. It is listed in settings and can be revoked in one tap.
+Delegation is a future design, not an Avalon Flow approval path. Any new delegation must be deliberate, scoped, revocable and granted outside chat.
 
 ### 9.7 Audit
 
-Every privileged action records the grant, the signing device, the SHA, who started the task, and the result. The owner can list and revoke device sessions.
+Owners and co-owners can list and check the append-only audit chain. Device sessions are managed separately. Historical grant entries stay readable.
 
 ### 9.8 Agents from other owners
 
@@ -236,16 +235,10 @@ A member can bring their own agent, customised and hosted on their own machines,
 
 **Acting:**
 
-- The agent works with **its owner's credentials and subscription**: Priya's agent pushes as Priya's GitHub identity and runs on Priya's plan. Kin never hands it the group's credentials.
+- The agent works with **its owner's credentials and subscription**: Priya's agent pushes as Priya's GitHub identity and runs on Priya's plan. Avalon Flow never hands it the group's credentials.
 - Its permission ceiling is the lower of its owner's role and the scope the group owner granted.
 
-**Approvals need both keys:**
-
-- An action needs approval from **the owner of the credentials being used** and from **the owner of the resource being changed**.
-  - Priya's agent opening a PR in Priya's fork: Priya approves.
-  - Priya's agent merging into Nishchay's repo: Priya approves (her agent, her account), and Nishchay approves (his repo; GitHub's branch rules still require his review).
-- Approval cards show both: "Waiting on Priya, then Nishchay."
-- Only the owner's signed device can approve. **An agent can't approve, even for its own owner.**
+**Authority.** This is a proposed design, not a live capability. Approval by a model or a chat message grants nothing.
 
 **In the chat:**
 
@@ -257,30 +250,30 @@ A member can bring their own agent, customised and hosted on their own machines,
 
 ### 9.9 Next of kin
 
-Owner-only approval has a gap: when the owner is on a flight and production is down, nobody can roll back. **Next of kin** is the person Kin turns to when the owner can't be reached, the way a hospital calls your next of kin.
+Owner-only approval has a gap: when the owner is on a flight and production is down, nobody can roll back. **Next of kin** is the person Avalon Flow turns to when the owner can't be reached, the way a hospital calls your next of kin.
 
-- **The owner names them,** one or two people, with an owner-signed entry like any delegation (section 9.6). It's listed in settings as "Next of kin" and can be revoked in one tap. Nobody can name themselves, and a chat message can't name anyone.
+- **The owner names them** through a future dedicated control, not through chat. Nobody names themselves.
 - **It only starts after a wait.** A privileged request has to go unanswered for a set time (2 hours by default), or the owner has to have marked themselves away. The owner is warned first: "No answer on the rollback. Asking Priya in 30 minutes." Any answer from the owner cancels the handover.
 - **The scope is small.** By default the next of kin can only undo things: revert a merge, roll back a deploy, pause routines and deferrals. They can't change permissions or `rules.md`, spend money, use secrets, or name another next of kin. The owner can widen it per repo, for example to merge PRs labelled `hotfix`.
-- **The next of kin approves on their own device,** with the same signed, single-use grant as the owner (section 9.2).
+- **A next of kin would act as a person.** This proposal has no implementation and does not use the retired phone signing flow.
 - **The owner sees everything** when they're back: one summary in their direct chat listing each action, who approved it, and an undo button where undo is possible.
-- **Kin never acts alone.** If nobody answers, the request waits. A next of kin is a person, never an agent.
+- **Avalon Flow never acts alone.** If nobody answers, the request waits. A next of kin is a person, never an agent.
 
 ## 10. Permissions
 
 A lead just does its job in the chats its owner puts it in: its DM with the owner, and any group the owner owns. There it posts, pings, starts workers and opens draft PRs. The owner never sees a level, a trial or a promotion (owner decision, 10 Nov 2026; it replaces the earlier "shadow week in groups only").
 
-Privileged actions, such as a merge, deleting a branch or changing what a lead may do, always need the owner's signature on their phone (section 9). Signing replaces any ladder of autonomy.
+Code merges and branch deletion are not actions Avalon Flow performs. Other privileged operations keep their own person-controlled gates.
 
-The server keeps an internal permission gate (`KinLevels`, `LevelGate`) for chats the owner didn't place the lead in. Those are the groups members will create, and there the lead gets nothing by default: it can't post, start work or ask for a merge. It caps what a member can trigger, and the authority of a lead that a member brings (wave 5). Nothing a lead writes changes its own permissions. Only an owner-signed `set_level` approval changes them, and lowering takes effect at once.
+The server keeps an internal permission gate (`KinLevels`, `LevelGate`) for chats the owner didn't place the lead in. Those are the groups members will create, and there the lead gets nothing by default: it can't post, start work or ask for a merge. It caps what a member can trigger, and the authority of a lead that a member brings (wave 5). Nothing a lead writes changes its own permissions. An authorized owner-level session can read or lower a stored level or a chat cap. Raising is retired.
 
 ## 10a. Organizations
 
-Each Kin setup belongs to one **organization**: a company, or one person's own setup. The organization owns its chats, agents, memory, grants and audit log, and its agents run on its own machines and subscriptions.
+Each Avalon Flow setup belongs to one **organization**: a company, or one person's own setup. The organization owns its chats, agents, memory and audit log, and its agents run on its own machines and subscriptions.
 
-**Organization policy** follows T3's managed policy (`packages/contracts/src/managedPolicy.ts`, upstream #27197): an admin sets a value for each setting, and `locked: true` stops members and agents from changing it. Kin adds:
+**Organization policy** follows T3's managed policy (`packages/contracts/src/managedPolicy.ts`, upstream #27197): an admin sets a value for each setting, and `locked: true` stops members and agents from changing it. Avalon Flow adds:
 
-- **Roles and approvers:** who can approve each action class, in place of "the owner" in section 9. Example: merges in `chemco/site` need a tech admin.
+- **Roles:** organization policy may limit who can change settings. GitHub decides who can merge in a code repository.
 - **Delegations for new members by role,** so someone who joins gets the right permissions from day one.
 - **Allowed providers and models,** and where data may go.
 - **External members:** allowed or not; what they see (everything, chats they're added to, or suggest-only); whether they may bring their own agents.
@@ -297,9 +290,9 @@ Every chat, message, memory entry, grant and audit record carries an `orgId` fro
 
 ## 10b. Managed organizations (partners)
 
-A partner, such as a consultant, sets up and runs Kin for a client that can't do it themselves. This works like delegated admin in Microsoft 365: the client grants it, it's scoped and time-limited, and the client can see it and revoke it.
+A partner, such as a consultant, sets up and runs Avalon Flow for a client that can't do it themselves. This works like delegated admin in Microsoft 365: the client grants it, it's scoped and time-limited, and the client can see it and revoke it.
 
-- **Policy comes in layers:** partner baseline → client admin → member. A lock at a higher layer holds below it. (T3's managed policy has one admin layer; Kin adds the partner layer above it.)
+- **Policy comes in layers:** partner baseline → client admin → member. A lock at a higher layer holds below it. (T3's managed policy has one admin layer; Avalon Flow adds the partner layer above it.)
 - **The partner manages the setup, not the content.** The partner can configure agents, connectors, policy and routines. **Reading the client's content** (emails, chats, memory) needs a separate grant for each session. The client approves it, it expires, and the client sees it in their audit log.
 - **The client owns its connectors.** The partner sets up the Gmail connector and chooses its scopes, but the client's admin does the sign-in. Tokens stay in the client's organization; the partner never holds them.
 - **Templates:** the partner builds a setup once, for example an _inquiry desk_ (an email lead that sorts inquiries and drafts replies, with sending held for approval), and deploys it to clients. Updates arrive as proposals the client accepts, or apply automatically if the client's policy allows.
@@ -308,8 +301,8 @@ A partner, such as a consultant, sets up and runs Kin for a client that can't do
 
 ## 11. Phases (each one works on its own)
 
-1. **Direct chat:** chat contracts and service; mobile chat list and direct chat; task, approval and deferral cards; the lead and its memory; morning and evening routines; GitHub events; deferrals on `once`; the action executor and signed grants. The lead works on `GLDRoger/t3code`, with memory in `GLDRoger/kin-memory`.
-2. **First group:** lead + QA; roles and provenance ceilings; floor manager; decision cards and polls; generated widgets; notification actions beyond deferrals (phase 1 already has deferral and Review actions).
+1. **Direct chat:** chat contracts and service; mobile chat list and direct chat; task and deferral cards; the lead and its memory; morning and evening routines; GitHub events; deferrals on `once`. The lead works on `Questili/avalon-flow`, with memory in `GLDRoger/kin-memory`.
+2. **First group:** lead + QA; roles and provenance ceilings; floor manager; decision cards and polls; generated widgets; notification actions beyond deferrals (phase 1 already has deferral actions).
 3. **Teams and router:** more teams; the router and its agenda; cross-team requests; live widgets, Live Activities, pinned dashboards; delegations and next of kin (section 9.9).
 4. **Front doors:** an MCP hub so ChatGPT, Grok and Claude.ai reach the same leads and widgets, with the same section 9 rules.
 5. **Organizations:** organization policy, roles and approvers, external members, agents from other owners (section 9.8), partners managing clients (section 10b), the space switcher, and the walls between organizations (`orgId` is already in place from phase 1).
@@ -320,41 +313,41 @@ A partner, such as a consultant, sets up and runs Kin for a client that can't do
 - Who else is on the team, and on which devices.
 - Whether to propose message authors and chat membership to upstream T3 as general features.
 
-**Gaps found on 7 Nov.** The code gaps get fixed as part of the phase they block. The operational ones are reviewed before Kin is released to anyone else.
+**Gaps found on 7 Nov.** The code gaps get fixed as part of the phase they block. The operational ones are reviewed before Avalon Flow is released to anyone else.
 
 Fix in code:
 
 1. **One lead writing at a time** (phase 1). Two events at once would start two lead sessions writing memory together. One queue per organization; events arriving within a short window merge into one wake-up, so 20 GitHub events from one push cost one session.
 2. **Cost of each wake-up** (phase 1). Choose the lead's model, cache the fixed part of its prompt (rules, `INDEX.md`), and set a daily budget. When it runs low: the owner's messages first, then due deferrals, then chasing, with dreaming last.
 3. **A stop button** (phase 1). One switch, in settings and on the lock screen, that pauses every lead, routine and worker in an organization at once.
-4. **Actions that run twice** (phase 1). Each pending action has an id and the executor refuses to run it twice: a restart in the middle of a run, a deferral that fires twice.
-5. **"Nothing is deleted" vs. secrets and erasure** (phase 1). Scan for secrets before each memory commit, and keep an owner-signed purge that rewrites history for one item and is recorded in the audit log.
-6. **What a lead may do on its own** (phase 1). Settled on 10 Nov 2026: no ladder. A lead works fully in chats its owner placed it in, and every privileged action is signed (section 10).
-7. **Upstream API drift** (phase 1). A small contract test for each T3 piece Kin depends on (`delegate_task`, triggers, `McpAppWebView`, managed policy), run after every upstream sync next to the branding drift check.
+4. **Actions that run twice** (phase 1). A deferral that fires twice must not repeat the same action.
+5. **"Nothing is deleted" vs. secrets and erasure** (phase 1). Scan for secrets before each memory commit. Avalon Flow does not erase older versions of memory. Even rewriting the branch would leave the pull request history on GitHub.
+6. **What a lead may do on its own** (phase 1). Settled on 10 Nov 2026: no ladder. A lead works fully in chats its owner placed it in, and each privileged action stays behind a human-controlled path (section 10).
+7. **Upstream API drift** (phase 1). A small contract test for each T3 piece Avalon Flow depends on (`delegate_task`, triggers, `McpAppWebView`, managed policy), run after every upstream sync next to the branding drift check.
 8. **How members sign in** (phase 2). Invites, an account per person, their devices, and a link from each person to their GitHub handle, so commitments, provenance and chasing point at the right person.
-9. **What people can see about themselves** (phase 2). Members can read what Kin remembers about them, dispute it ("I never promised that"), and switch off being chased. A disputed item becomes a claim until the owner settles it.
+9. **What people can see about themselves** (phase 2). Members can read what Avalon Flow remembers about them, dispute it ("I never promised that"), and switch off being chased. A disputed item becomes a claim until the owner settles it.
 
 Review before release:
 
-- **Who pays for other people's requests.** For now Kin uses whatever providers and sign-ins the owner's T3 Code is set up with. Before anyone else uses it, check the providers' terms (consumer plans are for one person) and decide between an organization API key, a Team plan, and members' own plans through their own agents (section 9.8).
-- **Where Kin runs.** Decided: one always-on Kin host, reached from the laptop and phone through T3's remote environments. For now it's `nishchay-linux`, a Linux machine; a Mac mini may replace it later (triggers spec, "Running on the Kin host"). A missed `once` trigger runs on wake-up with "This was due at 9:00".
+- **Who pays for other people's requests.** For now Avalon Flow uses whatever providers and sign-ins the owner's T3 Code is set up with. Before anyone else uses it, check the providers' terms (consumer plans are for one person) and decide between an organization API key, a Team plan, and members' own plans through their own agents (section 9.8).
+- **Where Avalon Flow runs.** Decided: one always-on Avalon Flow host, reached from the laptop and phone through T3's remote environments. For now it's `nishchay-linux`, a Linux machine; a Mac mini may replace it later (triggers spec, "Running on the Avalon Flow host"). A missed `once` trigger runs on wake-up with "This was due at 9:00".
 - **Where each organization's memory repo lives.** A client's memory belongs in the client's GitHub account; the consultant gets access through the partner grant (section 10b).
-- **The code is public, memory is not.** `GLDRoger/t3code` is a public fork of `pingdotgg/t3code`. Organization data, memory and credentials never go in it; memory repos stay private.
+- **The code is public, memory is not.** `Questili/avalon-flow` is a public fork of `pingdotgg/t3code`. Organization data, memory and credentials never go in it; memory repos stay private.
 
 ## 13. Later: ideas, not commitments
 
 None of these are planned. They're written down so they shape today's choices without growing today's scope. Each one starts only after the phase 1 lead has proven useful.
 
-**Secrets gateway (the strongest one, and possibly earlier than the rest).** The Kin host holds the organization's secrets, and nobody else ever does, agents included. An agent or person asks for access with a purpose: "OpenAI, for the docs search project". Once the request is approved (by the owner, or automatically by organization policy), Kin issues a **gateway token** scoped to that project and purpose, with an expiry and a spending cap. Calls made with the token go through the Mac mini, which adds the real key, forwards the request and logs it. Revoking the token takes one tap and never means rotating the real key.
+**Secrets gateway (the strongest one, and possibly earlier than the rest).** The Avalon Flow host holds the organization's secrets, and nobody else ever does, agents included. An agent or person asks for access with a purpose: "OpenAI, for the docs search project". Once the request is approved (by the owner, or automatically by organization policy), Avalon Flow issues a **gateway token** scoped to that project and purpose, with an expiry and a spending cap. Calls made with the token go through the Mac mini, which adds the real key, forwards the request and logs it. Revoking the token takes one tap and never means rotating the real key.
 
-- It reuses section 9: the request is a pending action, the approval is a grant, and every use goes in the audit log.
-- It also fixes a phase 1 problem: today agents inherit the machine's credentials (see the lead and approvals specs). With the gateway, workers get tokens instead of keys.
+- It would need its own human approval and audit path; phone-signed approvals are retired.
+- It also fixes a phase 1 problem: today agents inherit the machine's credentials (see the lead spec). With the gateway, workers get tokens instead of keys.
 - It works for HTTP APIs whose SDKs accept a different base URL, such as OpenAI, Anthropic and most model APIs. Database passwords and SSH keys need short-lived credentials instead, which is a different problem.
 - Use proven parts instead of building them: an LLM proxy with virtual keys and per-key budgets, and an open-source secrets manager for storage. Check the current options before choosing.
-- The Kin host becomes the most valuable target in the organization. That means encrypted backups, tokens reachable only over the tailnet or T3 Connect, and a plan for when the machine dies.
+- The Avalon Flow host becomes the most valuable target in the organization. That means encrypted backups, tokens reachable only over the tailnet or T3 Connect, and a plan for when the machine dies.
 
-**Work.** Everything someone owes someone (tasks, bugs, client obligations, deadlines) is an entry in Kin's own database, not a memory file or a GitHub issue. An entry has a key such as `W-12`, a title, one of five states (open, doing, waiting, done, dropped), an owner who is a person or a lead, an optional due date, links (the message it came from, workers, pull requests, other entries) and a change log of who changed what and through which path. State moves by code wherever it can: starting a worker makes or moves its entry, and the worker's pull request merging marks it done with no lead turn. Leads read and change entries with the `records_*` tools, and their prompt carries a Work section with only what others changed since they last spoke, which is what stops stale status being repeated. Assigning an entry to a lead wakes it only when its owner did the assigning, as stored, never as said in text. The owner sees it all on the Work screen and on each lead's profile. Clients (and vendors), their contacts and projects are three more built-in lists on the same engine, in `apps/server/src/kin/work/`: an obligation is an ordinary entry with a client and a side (ours or theirs). A client's page and history and a project's health (on track, at risk, late) are computed from entries and their change logs on every read, never stored or typed. A client or project labelled sensitive is sensitive for its contacts, projects, docs and money entries, and contact details and commercial terms always are; a task or milestone is private only by its own label, never by its client's or by what the turn that wrote it had read. Whoever holds a task sees it, and so do its project's lead and members, so amounts stay out of task titles and notes. Nothing is deleted: closing one is refused while open work points at it. Amounts and other lists come later.
+**Work.** Everything someone owes someone (tasks, bugs, client obligations, deadlines) is an entry in Avalon Flow's own database, not a memory file or a GitHub issue. An entry has a key such as `W-12`, a title, one of five states (open, doing, waiting, done, dropped), an owner who is a person or a lead, an optional due date, links (the message it came from, workers, pull requests, other entries) and a change log of who changed what and through which path. State moves by code wherever it can: starting a worker makes or moves its entry, and the worker's pull request merging marks it done with no lead turn. Leads read and change entries with the `records_*` tools, and their prompt carries a Work section with only what others changed since they last spoke, which is what stops stale status being repeated. Assigning an entry to a lead wakes it only when its owner did the assigning, as stored, never as said in text. The owner sees it all on the Work screen and on each lead's profile. Clients (and vendors), their contacts and projects are three more built-in lists on the same engine, in `apps/server/src/kin/work/`: an obligation is an ordinary entry with a client and a side (ours or theirs). A client's page and history and a project's health (on track, at risk, late) are computed from entries and their change logs on every read, never stored or typed. A client or project labelled sensitive is sensitive for its contacts, projects, docs and money entries, and contact details and commercial terms always are; a task or milestone is private only by its own label, never by its client's or by what the turn that wrote it had read. Whoever holds a task sees it, and so do its project's lead and members, so amounts stay out of task titles and notes. Nothing is deleted: closing one is refused while open work points at it. Amounts and other lists come later.
 
-**Team chat.** Not a Slack replacement. Kin's chats stay deliberately small: a cleaner interface, fewer features, and agents as real members that track promises, follow up and fold their own noise away. A Slack bridge can come later, so a team can try Kin without moving.
+**Team chat.** Not a Slack replacement. Avalon Flow's chats stay deliberately small: a cleaner interface, fewer features, and agents as real members that track promises, follow up and fold their own noise away. A Slack bridge can come later, so a team can try Avalon Flow without moving.
 
 **Image generation.** A worker kind plus a widget, not a separate page: "make three hero images for the launch post" returns a gallery card in the chat, with spend going through the secrets gateway.

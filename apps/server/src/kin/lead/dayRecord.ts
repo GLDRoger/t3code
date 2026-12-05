@@ -4,6 +4,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { oneLine } from "../text.ts";
 import { sentMail } from "../connections/Sending.ts";
 import { formatMoney } from "../work/money.ts";
 import { countedPayment, dueText, ownerZone, recordName } from "../work/recordRows.ts";
@@ -59,7 +60,7 @@ const decodeFields = Schema.decodeUnknownOption(
   ),
 );
 const excerpt = (text: string) => {
-  const flat = text.replace(/\s+/g, " ").trim();
+  const flat = oneLine(text);
   const chars = Array.from(flat);
   return chars.length <= EXCERPT ? flat : `${chars.slice(0, EXCERPT - 1).join("")}…`;
 };
@@ -80,7 +81,7 @@ export const dayRecordEmpty = (day: DayRecord) =>
 
 /** What the evening facts say of a day with nothing in Kin's records. */
 export const QUIET_DAY =
-  "Nothing was finished, changed, noted, made, paid or mailed in Kin's records today.";
+  "Nothing was finished, changed, noted, made, paid or mailed in Avalon Flow's records today.";
 
 /** The day as the evening facts carry it: its lists that have lines, or `QUIET_DAY`. */
 export const shownDay = (day: DayRecord) =>
@@ -103,7 +104,9 @@ export const dayRecord = Effect.fn("KinDayRecord.read")(function* (input: {
   const principalName = (shown: string | null) =>
     shown === null ? "nobody" : toolNameOfText(shown, name);
   const nameOf = (kind: string, id: string | null) =>
-    id === null || (kind !== "person" && kind !== "agent") ? "Kin" : principalName(`${kind}:${id}`);
+    id === null || (kind !== "person" && kind !== "agent")
+      ? "Avalon Flow"
+      : principalName(`${kind}:${id}`);
 
   const changes = yield* sql<{
     recordId: string;

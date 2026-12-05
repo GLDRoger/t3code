@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   type KinAgentId,
   KinChatError,
@@ -8,15 +9,14 @@ import {
   type KinOrgId,
   KinPersonId,
 } from "@t3tools/contracts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { shortHash } from "../shortHash.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { ownerLevel } from "../people/KinAccess.ts";
 import type { RoutePlan } from "../widgets/cardPlans.ts";
 import { wakeEvent } from "./ChatWake.ts";
@@ -31,15 +31,13 @@ import { stampEvent } from "./OutsideContent.ts";
  * answers are fixed actions (`cardActions.ts`) that run here, as the owner's tap, with no turn.
  */
 
-const hashOf = (key: string) =>
-  NodeCrypto.createHash("sha256").update(key).digest("hex").slice(0, 32);
 /** The wake-up a routed request starts: one per teammate message, whoever retries. */
 export const forwardEventId = (messageId: string) =>
-  KinEventId.make(`forward-${hashOf(`forward:${messageId}`)}`);
+  KinEventId.make(`forward-${shortHash(`forward:${messageId}`, 32)}`);
 
 const isChatError = Schema.is(KinChatError);
 const unavailable = () =>
-  new KinChatError({ reason: "unavailable", message: "Kin is unavailable." });
+  new KinChatError({ reason: "unavailable", message: "Avalon Flow is unavailable." });
 
 /** A teammate's own stored message in their direct chat with a lead, and who they are. */
 export type TeammateAsk = {
@@ -59,7 +57,7 @@ export const routeShown = (plan: Pick<RoutePlan, "answer" | "personName" | "agen
     };
   const label = `Let ${plan.personName} talk to ${plan.agentName}`;
   return {
-    label: label.length <= LABEL_MAX ? label : `Let them talk to ${plan.agentName}`.slice(0, 80),
+    label: label.length <= LABEL_MAX ? label : capText(`Let them talk to ${plan.agentName}`, 80),
     line: `Let ${plan.personName} message ${plan.agentName}, and pass this request on`,
   };
 };
@@ -86,7 +84,7 @@ export const forward = Effect.fn("KinRouteCard.forward")(function* (input: {
     orgId,
     chatId: direct.chatId,
     audience: "chat",
-    messageId: KinMessageId.make(`kin-forward-${hashOf(key)}`),
+    messageId: KinMessageId.make(`kin-forward-${shortHash(key, 32)}`),
     body: `Passed on from your chat with ${input.from.name}. ${input.to.name} answers you here.`,
   });
   const copy = yield* chat.send(asker, {
@@ -112,7 +110,7 @@ export const forward = Effect.fn("KinRouteCard.forward")(function* (input: {
       Effect.mapError((error) =>
         isChatError(error)
           ? error
-          : new KinChatError({ reason: "unavailable", message: "Kin is unavailable." }),
+          : new KinChatError({ reason: "unavailable", message: "Avalon Flow is unavailable." }),
       ),
     );
   yield* stampEvent(orgId, eventId, input.outside);
@@ -120,7 +118,7 @@ export const forward = Effect.fn("KinRouteCard.forward")(function* (input: {
     orgId,
     chatId: message.chatId,
     audience: "chat",
-    messageId: KinMessageId.make(`kin-forwarded-${hashOf(key)}`),
+    messageId: KinMessageId.make(`kin-forwarded-${shortHash(key, 32)}`),
     body: `Passed on to ${input.to.name}, who answers you in your chat with it.`,
     silent: true,
   });
@@ -201,7 +199,7 @@ export const runRoute = Effect.fn("KinRouteCard.run")(function* (
       orgId,
       chatId: KinChatId.make(plan.chatId),
       audience: "chat",
-      messageId: KinMessageId.make(`kin-forward-declined-${hashOf(plan.messageId)}`),
+      messageId: KinMessageId.make(`kin-forward-declined-${shortHash(plan.messageId, 32)}`),
       body: "The owner didn't pass this request on this time.",
     });
     return { title: NOT_PASSED, text: `${person.name} was told it wasn't passed on.` };

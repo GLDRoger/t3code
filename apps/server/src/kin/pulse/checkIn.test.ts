@@ -1,36 +1,51 @@
-import { assert, describe, it, vi } from "@effect/vitest";
+import { assert, describe, expect, it, vi } from "@effect/vitest";
 import {
   KinAgentId,
   KinChatId,
+  KinEvent,
   KinMemoryItemId,
   KinOrgId,
   KinPersonId,
+  KinWakeupId,
   type KinPulseOutsideLine,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
+import * as Fiber from "effect/Fiber";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as ArrivalStore from "../arrivals/ArrivalStore.ts";
+import { classify, type ArrivalHeaders } from "../arrivals/classify.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
-import * as KinPersistence from "../persistence/KinPersistence.ts";
+import { markOutside, snapshotSource, storedStamp } from "../lead/OutsideContent.ts";
+import { runKinMigrations } from "../persistence/KinMigrations.ts";
 import { coveredToday, looseOffsetMs, queueCheckIn } from "./checkIn.ts";
-import { missedSlot } from "./checkInCatchUp.ts";
+import { toolAdmitted } from "../lead/SharedTools.ts";
+import { PulseHandleInput, runHandle } from "./mcp.ts";
+import { buildPulseSection, checkInIndex } from "./prompt.ts";
+import { toldBy } from "./told.ts";
+import { missedCheckIns, missedSlot } from "./checkInCatchUp.ts";
+import { nextCheckIn } from "./leftForCheckIn.ts";
 import * as KinSchedules from "../triggers/kinSchedules.ts";
 import { followOwnerZone, onHostClock } from "./checkInSeeds.ts";
 import * as KinPulse from "./KinPulse.ts";
 import { deliverHeld } from "../triggers/heldDelivery.ts";
 import { holdIfQuiet } from "../triggers/quietHold.ts";
+import { raiseAt } from "../questions/rules.ts";
 import { inHoursAt, nudge } from "./nudge.ts";
 import {
   mailLine,
-  matchLines,
   type OutsideRead,
   type OutsideSource,
   outsideKey,
   poll,
+  wakeMatches,
 } from "./outside.ts";
 
 // Invented company, people, mail and calendar only; nothing here reads a real database or service.
@@ -47,9 +62,10 @@ const MONDAY = Date.UTC(2026, 10, 16);
 const SLOT = MONDAY + 15 * HOUR + 25 * MINUTE;
 const stamp = "2026-10-01T00:00:00.000Z";
 const afternoon = KinMemoryItemId.make("checkin-afternoon");
+const decodeEventJson = Schema.decodeUnknownSync(Schema.fromJsonString(KinEvent));
 
 const layer = KinEventQueue.layer.pipe(
-  Layer.provideMerge(KinPersistence.layer),
+  Layer.provideMerge(Layer.effectDiscard(runKinMigrations())),
   Layer.provideMerge(Sqlite.layerMemory),
 );
 
@@ -125,6 +141,83 @@ const mail = (id: string, who: string, subject: string): KinPulseOutsideLine => 
   subject,
   where: null,
 });
+const mailbox = "company-mail";
+const companyMail = "hello@tidewater.example";
+const addMailbox = Effect.fn("test.addMailbox")(function* (connectionId = mailbox) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`INSERT INTO kin_connections (org_id, connection_id, preset, label, kind, url_host,
+      auth, reach, state, created_at, updated_at)
+    VALUES (${orgId}, ${connectionId}, 'google', 'Google', 'builtin', 'google.example',
+      'oauth', 'closed', 'active', 0, 0)`;
+});
+
+const storeArrival = Effect.fn("test.storeArrival")(function* (
+  line: KinPulseOutsideLine,
+  fromAddress: string,
+  options: {
+    readonly connectionId?: string;
+    readonly messageId?: string;
+    readonly receivedAt?: number;
+    readonly headers?: Partial<ArrivalHeaders>;
+  } = {},
+) {
+  const connectionId = options.connectionId ?? mailbox;
+  const threadId = line.thread!;
+  const messageId = options.messageId ?? line.id;
+  const classified = classify(
+    {
+      threadId,
+      from: line.who,
+      fromAddress,
+      to: line.to === undefined ? [] : [line.to],
+      cc: [],
+      subject: line.subject!,
+      authResults: [],
+      listUnsubscribe: false,
+      precedence: null,
+      autoSubmitted: null,
+      bulk: false,
+      hasFile: false,
+      ...options.headers,
+    },
+    yield* ArrivalStore.rowsFor(orgId, connectionId, [companyMail]),
+  );
+  assert.isTrue(
+    yield* ArrivalStore.claim(
+      orgId,
+      {
+        arrivalId: ArrivalStore.arrivalIdOf(orgId, connectionId, messageId),
+        connectionId,
+        messageId,
+        threadId,
+        mailKey: null,
+        fromAddress,
+        receivedAt: options.receivedAt ?? SLOT - MINUTE,
+        class: classified.class,
+        reason: classified.reason,
+        needsLook: classified.look !== undefined,
+        hasFile: null,
+        senderCheck: null,
+      },
+      SLOT,
+      false,
+    ),
+  );
+});
+
+const outsideMail = (id: string, who: string, subject: string, to?: string) => ({
+  ...mail(id, who, subject),
+  thread: id.split(":")[0]!,
+  ...(to === undefined ? {} : { to }),
+});
+
+const mailOutside = (lines: ReadonlyArray<KinPulseOutsideLine>, identified = lines) => ({
+  lines,
+  seen: [],
+  mailThreads: new Map(
+    identified.map((line) => [line, { connectionId: mailbox, threadId: line.thread! }]),
+  ),
+});
 const source = (lines: ReadonlyArray<KinPulseOutsideLine>): OutsideSource => ({
   read: () => Effect.succeed({ lines, seen: [] }),
   seen: () => Effect.void,
@@ -144,6 +237,226 @@ const checkIn = (dueAt: number, outside: OutsideRead = nothingOutside, at = dueA
     at,
     outside,
   });
+
+const zoya = KinPersonId.make("zoya");
+const arjun = KinPersonId.make("arjun");
+const declineAt = MONDAY + 11 * HOUR;
+const tomorrow = MONDAY + DAY + 12 * HOUR;
+const declineTurn = { orgId, agentId: chief, wakeupId: "decline-turn" };
+const declineOptions = { action: "declined", record: "W-8" };
+const handleInput = Schema.decodeUnknownOption(PulseHandleInput);
+const decline = Effect.fn("test.decline")(function* (options: unknown = declineOptions) {
+  const decoded = handleInput(options);
+  assert.isTrue(Option.isSome(decoded), "pulse_handle accepts declined");
+  assert.isTrue(yield* toolAdmitted(declineTurn, "pulse_handle", options));
+  return yield* runHandle(declineTurn, Option.getOrThrow(decoded));
+});
+
+const chatLine = Effect.fn("test.chatLine")(function* (input: {
+  id: string;
+  person?: KinPersonId;
+  to?: KinPersonId | KinAgentId;
+  seq: number;
+  at: number;
+  replyTo?: string;
+  clientId?: string;
+  memberId?: string;
+}) {
+  const sql = yield* SqlClient.SqlClient;
+  const { id, person, seq, at, replyTo, clientId } = input;
+  const recipient = input.to ?? person ?? zoya;
+  yield* sql`INSERT INTO kin_messages (message_id, org_id, chat_id, seq, author_kind,
+      author_person_id, author_agent_id, author_owner_person_id, author_thread_id,
+      author_member_id, author_role, kind, body, mentions_json, status, created_at, reply_to, client_message_id)
+    VALUES (${id}, ${orgId}, ${`chat-${recipient}`}, ${seq}, ${person ? "human" : "agent"},
+      ${person ?? null}, ${person ? null : chief}, ${person ? null : owner}, ${person ? null : "thread"},
+      ${input.memberId ?? (person ? `member-${person}` : `lead-${recipient}`)},
+      'member', 'text', 'Invented message', '[]', 'posted',
+      ${DateTime.formatIso(DateTime.makeUnsafe(at))}, ${replyTo ?? null}, ${clientId ?? null})`;
+});
+
+const seedDecline = Effect.fn("test.seedDecline")(function* (recipient = zoya) {
+  yield* seed;
+  yield* TestClock.setTime(declineAt);
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`UPDATE kin_people SET display_name = 'Rhea' WHERE org_id = ${orgId} AND person_id = ${owner}`;
+  yield* record({
+    key: "W-8",
+    list: "work",
+    title: "Freight mock-up",
+    ownerKind: "person",
+    ownerId: zoya,
+    dueAt: MONDAY - 4 * DAY,
+    fields: JSON.stringify({ alsoOn: [`person:${arjun}`] }),
+  });
+  for (const [person, name] of [
+    [zoya, "Zoya"],
+    [arjun, "Arjun"],
+  ] as const) {
+    const chat = `chat-${person}`;
+    yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, time_zone)
+      VALUES (${person}, ${orgId}, ${person}, ${name}, ${stamp}, 'UTC')`;
+    yield* sql`INSERT INTO kin_chats (chat_id, org_id, kind, direct_key, last_seq, created_at)
+      VALUES (${chat}, ${orgId}, 'direct', ${`${person}:${chief}`}, 0, ${stamp})`;
+    yield* sql`INSERT INTO kin_chat_members (member_id, org_id, chat_id, principal_kind, person_id,
+        agent_id, role, joined_at)
+      VALUES (${`member-${person}`}, ${orgId}, ${chat}, 'person', ${person}, NULL, 'member', ${stamp}),
+        (${`lead-${person}`}, ${orgId}, ${chat}, 'agent', NULL, ${chief}, 'member', ${stamp})`;
+  }
+  const factKey = yield* freightFact(declineAt);
+  const day = "2026-11-16";
+  yield* sql`INSERT INTO kin_pulse_nudges (org_id, person_id, day, agent_id, chat_id, fact_key, sent_at)
+    VALUES (${orgId}, ${recipient}, ${day}, ${chief}, ${`chat-${recipient}`}, ${factKey}, ${declineAt - HOUR})`;
+  yield* chatLine({
+    id: "nudge",
+    to: recipient,
+    seq: 1,
+    at: declineAt - HOUR,
+    clientId: `send:pulse-nudge:${recipient}:${day}`,
+  });
+  yield* chatLine({
+    id: "answer",
+    person: zoya,
+    seq: 2,
+    at: declineAt,
+    ...(recipient === zoya ? { replyTo: "nudge" } : {}),
+  });
+  yield* sql`INSERT INTO kin_wakeups (wakeup_id, org_id, agent_id, model, started_at, status,
+      event_ids, audience)
+    VALUES (${declineTurn.wakeupId}, ${orgId}, ${chief}, 'test', ${declineAt}, 'running', '[]', 'shared')`;
+  yield* sql`INSERT INTO kin_events (event_id, org_id, agent_id, tag, priority, json, received_at,
+      queued_at, state, wakeup_id)
+    VALUES ('decline-event', ${orgId}, ${chief}, 'chat.message', 'P0',
+    '{"_tag":"chat.message","chatId":"chat-zoya","messageId":"answer"}',
+    ${declineAt}, ${declineAt}, 'claimed', ${declineTurn.wakeupId})`;
+  return { sql, factKey };
+});
+
+const freightFact = Effect.fn("test.freightFact")(function* (at: number) {
+  const { facts } = yield* KinPulse.read({ orgId, at, viewer: { _tag: "people", people: [zoya] } });
+  const fact = facts.find((item) => item.subject.key === "W-8" && item.sense === "task_late");
+  assert.isDefined(fact);
+  return fact!.key;
+});
+
+const nudgeFreight = Effect.fn("test.nudgeFreight")(function* (at: number, person = "Zoya") {
+  const factKey = yield* freightFact(at);
+  return yield* nudge({
+    orgId,
+    agentId: chief,
+    at,
+    person,
+    factKey,
+    text: "W-8 was due. The freight review depends on it.",
+    chatFor: (id) => Effect.succeed(KinChatId.make(`chat-${id}`)),
+    post: () => Effect.undefined,
+  }).pipe(
+    Effect.as("sent"),
+    Effect.catchTags({ KinChatError: (error) => Effect.succeed(error.message) }),
+  );
+});
+
+it.effect("a nudge the person declined is not repeated until the thing changes", () =>
+  Effect.gen(function* () {
+    const { sql, factKey } = yield* seedDecline();
+    yield* decline({ action: "declined", factKey });
+    assert.include(yield* nudgeFreight(tomorrow), "Zoya turned down a nudge about this.");
+    assert.lengthOf(
+      yield* sql`SELECT 1 FROM kin_pulse_nudges WHERE org_id = ${orgId}
+      AND person_id = ${zoya} AND day = '2026-11-17'`,
+      0,
+    );
+    yield* sql`UPDATE kin_records SET due_at = due_at + ${HOUR} WHERE org_id = ${orgId} AND key = 'W-8'`;
+    assert.include(yield* nudgeFreight(tomorrow), "Zoya turned down a nudge about this.");
+    yield* sql`UPDATE kin_records SET due_at = due_at + ${DAY} WHERE org_id = ${orgId} AND key = 'W-8'`;
+    assert.strictEqual(yield* nudgeFreight(tomorrow), "sent");
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("another person can still be nudged about a declined thing", () =>
+  Effect.gen(function* () {
+    yield* seedDecline();
+    yield* decline();
+    assert.strictEqual(yield* nudgeFreight(tomorrow, "Arjun"), "sent");
+    assert.include(yield* nudgeFreight(tomorrow), "Zoya turned down a nudge about this.");
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each(["comment", "reply", "undo"] as const)(
+  "the person raising it ends the decline (%s)",
+  (raises) =>
+    Effect.gen(function* () {
+      const { sql } = yield* seedDecline();
+      if (raises === "reply")
+        yield* sql`UPDATE kin_messages SET reply_to = NULL WHERE org_id = ${orgId} AND message_id = 'answer'`;
+      yield* decline();
+      assert.include(yield* nudgeFreight(tomorrow), "Zoya turned down a nudge about this.");
+      if (raises === "comment")
+        yield* sql`INSERT INTO kin_record_comments (org_id, comment_id, record_id, seq, author_kind,
+          author_id, body, request_hash, created_at)
+          VALUES (${orgId}, 'comment', 'r-W-8', 1, 'person', ${zoya}, 'Invented note', 'test', ${declineAt + HOUR})`;
+      else if (raises === "reply") {
+        yield* chatLine({ id: "linked", seq: 3, at: declineAt + HOUR });
+        yield* sql`INSERT INTO kin_message_names (org_id, message_id, names_json)
+          VALUES (${orgId}, 'linked', '[{"key":"W-8","text":"Freight mock-up"}]')`;
+        yield* chatLine({
+          id: "raised",
+          person: zoya,
+          seq: 4,
+          at: declineAt + 2 * HOUR,
+          replyTo: "linked",
+        });
+      } else yield* runHandle(declineTurn, { record: "W-8", action: "undo" });
+      assert.strictEqual(yield* nudgeFreight(tomorrow), "sent");
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect("a check-in lists a standing decline once, with whose word it was", () =>
+  Effect.gen(function* () {
+    const { sql } = yield* seedDecline();
+    yield* decline();
+    const section = Effect.fn("test.declineSection")(function* (at: number) {
+      const [event] = yield* sql<{
+        id: string;
+      }>`SELECT event_id AS id FROM kin_events WHERE org_id = ${orgId}
+        AND received_at = ${at} AND tag = 'pulse' ORDER BY event_id`;
+      const checkInEvents = event === undefined ? [] : [event.id];
+      return yield* buildPulseSection({
+        orgId,
+        agentId: chief,
+        now: at,
+        wokeFor: [],
+        checkIn: yield* toldBy(orgId, checkInEvents),
+        checkInEvents,
+      });
+    });
+    assert.include(yield* checkIn(SLOT), { _tag: "queued" });
+    const first = yield* section(SLOT);
+    assert.deepStrictEqual(first?.setAside, [
+      "W-8 Freight mock-up: Zoya turned down a nudge about it, so no more nudges to Zoya about it until it changes or Zoya brings it up.",
+    ]);
+    assert.isTrue(
+      first?.byProject.some(({ facts }) =>
+        facts.some(({ about }) => about.includes("Freight mock-up")),
+      ),
+    );
+    yield* checkIn(SLOT + DAY);
+    assert.isUndefined((yield* section(SLOT + DAY))?.setAside);
+    yield* sql`UPDATE kin_records SET state = 'done' WHERE org_id = ${orgId} AND key = 'W-8'`;
+    assert.isUndefined((yield* section(SLOT))?.setAside);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("only the person who answered can decline", () =>
+  Effect.gen(function* () {
+    yield* seedDecline(arjun);
+    assert.isFalse(
+      yield* toolAdmitted(declineTurn, "pulse_handle", { record: "W-8", action: "set_aside" }),
+    );
+    const error = yield* Effect.flip(decline());
+    assert.include(error.message, "Only the person who answered the nudge can decline it.");
+  }).pipe(Effect.provide(layer)),
+);
 
 const pulseEvents = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -217,6 +530,179 @@ describe("pulse check-ins", () => {
   );
 
   it.effect(
+    "a check-in made after reading mail is queued with that read even without new mail",
+    () =>
+      Effect.gen(function* () {
+        yield* seed;
+        yield* record({
+          key: "W-1",
+          list: "work",
+          title: "Invented site copy",
+          dueAt: MONDAY - DAY,
+        });
+        const making = { orgId, wakeupId: "check-in-owner-turn" };
+        yield* markOutside(making, "invented-mail", [{ k: "mail" }]);
+        yield* snapshotSource(making, afternoon);
+        assert.equal((yield* checkIn(SLOT))._tag, "queued");
+        const [event] = yield* pulseEvents;
+        const pulse = decodeEventJson(event!.json);
+        assert(pulse._tag === "pulse");
+        assert.isUndefined(pulse.outside);
+        assert.equal(
+          yield* storedStamp(orgId, pulse.eventId),
+          yield* storedStamp(orgId, `memory-item:${afternoon}`),
+        );
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect.each([
+    { name: "waits for ten quiet minutes", expected: 7 * MINUTE, activity: "single" },
+    { name: "waits at most an hour", expected: HOUR, activity: "continuous" },
+    { name: "ignores other writes", expected: 0, activity: "other" },
+    { name: "stays in the evening's day", expected: 0, activity: "evening" },
+    { name: "keeps the usual loose minute in a quiet chat", expected: 0, activity: "quiet" },
+    { name: "survives restart once", expected: 7 * MINUTE, activity: "restart" },
+    { name: "holds from the end of quiet hours", expected: 7 * MINUTE, activity: "after-quiet" },
+    { name: "holds late on a long DST evening", expected: 7 * MINUTE, activity: "evening-dst" },
+  ])("a scheduled check-in $name", ({ expected, activity }) =>
+    Effect.gen(function* () {
+      yield* seed;
+      const sql = yield* SqlClient.SqlClient;
+      const chat = `chat-${chief}`;
+      yield* sql`INSERT INTO kin_chat_members (member_id, org_id, chat_id, principal_kind,
+          person_id, agent_id, role, joined_at)
+        VALUES (${`member-${owner}`}, ${orgId}, ${chat}, 'person', ${owner}, NULL, 'owner', ${stamp}),
+          (${`lead-${chief}`}, ${orgId}, ${chat}, 'agent', NULL, ${chief}, 'member', ${stamp}),
+          ('member-owner-finance', ${orgId}, ${`chat-${finance}`}, 'person', ${owner}, NULL, 'owner', ${stamp})`;
+      const dst = activity === "evening-dst";
+      const evening = activity === "evening" || dst;
+      if (evening)
+        yield* companyClock(dst ? "America/New_York" : "UTC", '{"from":"02:00","to":"03:00"}');
+      // Quiet hours past the slot's whole hour: the check-in first comes due when they end.
+      if (activity === "after-quiet") yield* companyClock("UTC", '{"from":"14:00","to":"17:00"}');
+      // 23:40 in New York on Sunday 1 November 2026, a 25-hour day: 04:40 UTC the next day.
+      const opens = dst ? Date.UTC(2026, 10, 2, 4, 40) : evening ? MONDAY + DAY - 3 * MINUTE : SLOT;
+      const due = evening
+        ? opens + 20_000
+        : activity === "after-quiet"
+          ? MONDAY + 17 * HOUR
+          : SLOT + looseOffsetMs(afternoon, "2026-11-16");
+      const personWrites = (seq: number, at: number) =>
+        chatLine({ id: `owner-${seq}`, to: chief, person: owner, seq, at });
+      yield* TestClock.setTime(opens);
+      yield* record({ key: "W-1", list: "work", title: "Invented site copy", dueAt: MONDAY - DAY });
+      if (activity === "other") {
+        yield* chatLine({ id: "agent", to: chief, seq: 1, at: due - 3 * MINUTE });
+        yield* chatLine({ id: "card", to: chief, person: owner, seq: 2, at: due - 2 * MINUTE });
+        yield* sql`UPDATE kin_messages SET kind = 'widget_action' WHERE message_id = 'card'`;
+        yield* chatLine({
+          id: "key",
+          to: chief,
+          person: owner,
+          seq: 3,
+          at: due - MINUTE,
+          clientId: "send:key:test:one",
+        });
+        yield* sql`INSERT INTO kin_messages (message_id, org_id, chat_id, seq, author_kind,
+            author_role, kind, body, mentions_json, status, created_at)
+          VALUES ('notice', ${orgId}, ${chat}, 4, 'system', 'member', 'system', 'Invented notice',
+            '[]', 'posted', ${DateTime.formatIso(DateTime.makeUnsafe(due - MINUTE))})`;
+        yield* chatLine({
+          id: "elsewhere",
+          to: finance,
+          person: owner,
+          seq: 1,
+          at: due - MINUTE,
+          memberId: "member-owner-finance",
+        });
+        // Forwarded, deleted or only suggested text, and a co-owner's, is not the owner talking.
+        for (const [seq, id] of [
+          [5, "forwarded"],
+          [6, "deleted"],
+          [7, "suggested"],
+        ] as const)
+          yield* chatLine({ id, to: chief, person: owner, seq, at: due - MINUTE });
+        yield* sql`INSERT INTO kin_chat_members (member_id, org_id, chat_id, principal_kind,
+            person_id, agent_id, role, joined_at)
+          VALUES (${`member-${mate}`}, ${orgId}, ${chat}, 'person', ${mate}, NULL, 'member', ${stamp})`;
+        yield* chatLine({ id: "co-owner", to: chief, person: mate, seq: 8, at: due - MINUTE });
+        yield* sql`UPDATE kin_messages SET origin_json = '{"chatId":"elsewhere"}'
+          WHERE message_id = 'forwarded'`;
+        yield* sql`UPDATE kin_messages SET status = message_id
+          WHERE message_id IN ('deleted', 'suggested')`;
+      }
+      const enqueue = evening
+        ? queueCheckIn({
+            orgId,
+            agentId: chief,
+            scheduleId: KinMemoryItemId.make("checkin-evening"),
+            title: "Evening check-in",
+            what: "Sum up today.",
+            dueAt: opens,
+            looseAt: null,
+            zone: "UTC",
+            at: opens,
+            outside: nothingOutside,
+            sumUp: true,
+          })
+        : checkIn(opens);
+      assert.strictEqual((yield* enqueue)._tag, "queued");
+      const queue = yield* KinEventQueue.KinEventQueue;
+      const claim = (current: typeof queue, id: string) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const wakeupId = KinWakeupId.make(id);
+            const events = yield* current.claim({ orgId, agentId: chief, wakeupId, model: "test" });
+            const started = yield* Clock.currentTimeMillis;
+            yield* current.finish({ orgId, wakeupId, status: "completed" });
+            return { started, events };
+          }),
+        );
+      if (activity !== "quiet" && activity !== "other") yield* personWrites(1, due - 3 * MINUTE);
+      const elapsed = due - opens;
+      if (activity === "restart") {
+        const first = yield* claim(queue, "before-restart").pipe(
+          Effect.timeoutOption(elapsed + 2 * MINUTE),
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust(elapsed + 2 * MINUTE);
+        assert.isTrue(Option.isNone(yield* Fiber.join(first)), "no turn before restart");
+        yield* Effect.gen(function* () {
+          assert.strictEqual((yield* enqueue)._tag, "duplicate");
+          const restarted = yield* KinEventQueue.KinEventQueue;
+          const run = yield* claim(restarted, "after-restart").pipe(Effect.forkChild);
+          yield* TestClock.adjust(5 * MINUTE);
+          const { started, events } = yield* Fiber.join(run);
+          assert.strictEqual(started, due + expected);
+          assert.lengthOf(events, 1);
+        }).pipe(Effect.provide(KinEventQueue.layer));
+        const [count] = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM kin_wakeups`;
+        assert.strictEqual(count?.n, 1);
+      } else {
+        const run = yield* claim(queue, "page").pipe(
+          Effect.timeoutOption(elapsed + expected + 2 * MINUTE),
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust(elapsed);
+        if (activity === "continuous") {
+          for (let offset = 2; offset < 60; offset += 5) {
+            const at = due + offset * MINUTE;
+            yield* TestClock.adjust(at - (yield* Clock.currentTimeMillis));
+            yield* personWrites(2 + (offset - 2) / 5, at);
+          }
+        }
+        yield* TestClock.adjust(due + expected - (yield* Clock.currentTimeMillis));
+        yield* TestClock.adjust(2 * MINUTE);
+        const result = yield* Fiber.join(run);
+        assert(Option.isSome(result), "check-in claimed by deadline");
+        const { started, events } = result.value;
+        assert.strictEqual(started, due + expected);
+        assert.lengthOf(events, 1);
+      }
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
     "a late start picks its minute inside the window; a catch-up after it fires at once",
     () =>
       Effect.gen(function* () {
@@ -277,6 +763,50 @@ describe("pulse check-ins", () => {
     );
     assert.strictEqual(opens, row.fires ? SLOT : undefined);
   });
+
+  const nextAfternoon = Effect.gen(function* () {
+    yield* seed;
+    const sql = yield* SqlClient.SqlClient;
+    yield* scheduleRow({ slug: "afternoon", at: "15:25", days: [0, 1, 2, 3, 4, 5, 6] });
+    yield* sql`UPDATE scheduled_tasks SET next_run_at = ${DateTime.formatIso(DateTime.makeUnsafe(SLOT + DAY))}`;
+    yield* TestClock.setTime(SLOT);
+    return sql;
+  });
+
+  it.effect("does not promise a next check-in while the company is stopped", () =>
+    Effect.gen(function* () {
+      const sql = yield* nextAfternoon;
+      assert.equal((yield* nextCheckIn(orgId, chief))?.title, "afternoon");
+      yield* sql`INSERT INTO kin_org_state (org_id, paused, paused_at, paused_by)
+        VALUES (${orgId}, 1, ${SLOT}, ${owner})`;
+      assert.isUndefined(yield* nextCheckIn(orgId, chief));
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("the schedule index marks a stopped check-in paused without changing its wording", () =>
+    Effect.gen(function* () {
+      const sql = yield* nextAfternoon;
+      const before = yield* checkInIndex(orgId, chief);
+      assert.lengthOf(before, 1);
+      yield* sql`INSERT INTO kin_org_state (org_id, paused, paused_at, paused_by)
+        VALUES (${orgId}, 1, ${SLOT}, ${owner})`;
+      assert.deepEqual(yield* checkInIndex(orgId, chief), [`${before[0]} (paused)`]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("catch-up skips a retired lead's check-in even if its native switch is on", () =>
+    Effect.gen(function* () {
+      const sql = yield* nextAfternoon;
+      const zone = KinSchedules.hostTimeZone();
+      const opens = KinSchedules.timeOnDayOf(SLOT, zone, "15:25");
+      yield* sql`UPDATE scheduled_tasks SET next_run_at = ${DateTime.formatIso(DateTime.makeUnsafe(opens + DAY))}`;
+      yield* sql`UPDATE kin_people SET work_hours_json =
+        '{"days":[0,1,2,3,4,5,6],"start":"00:00","end":"23:59"}' WHERE person_id = ${owner}`;
+      assert.lengthOf(yield* missedCheckIns(orgId, opens + MINUTE), 1);
+      yield* sql`UPDATE kin_agents SET retired_at = ${stamp} WHERE agent_id = ${chief}`;
+      assert.deepEqual(yield* missedCheckIns(orgId, opens + MINUTE), []);
+    }).pipe(Effect.provide(layer)),
+  );
 
   it.effect("a fact someone has in hand brings no check-in, and is told once when it is back", () =>
     Effect.gen(function* () {
@@ -725,6 +1255,7 @@ describe("pulse check-ins", () => {
       yield* companyClock("UTC", '{"from":"22:00","to":"08:00"}');
       const posted: Array<{ messageId: string; body: string }> = [];
       const chat = {
+        dismissArrival: () => Effect.die("No arrival note"),
         notice: (input: { readonly messageId: string; readonly body: string }) =>
           Effect.sync(() => {
             if (!posted.some((one) => one.messageId === input.messageId)) posted.push(input);
@@ -786,25 +1317,60 @@ describe("pulse check-ins", () => {
           emails: ["ravi@lumen.example", "ravi.home@lumen.example", "priya@lumen.example"],
         }),
       });
-      const result = yield* checkIn(SLOT, {
-        lines: [
-          mail("t1:a", "Shop <news@shop.example>", "Weekend sale"),
-          mail("t2:a", "Priya <Priya@lumen.example>", "Re: launch date"),
-          mail("t3:a", "Ravi <ravi.home@lumen.example>", "Re: launch date"),
-        ],
-        seen: [],
+      yield* addMailbox();
+      yield* addMailbox("other-mail");
+      const newsletter = outsideMail("t1:a", "Shop <news@shop.example>", "Weekend sale");
+      const priya = outsideMail("t2:a", "Priya <Priya@lumen.example>", "Re: launch date");
+      const ravi = outsideMail("t3:a", "Ravi <ravi.home@lumen.example>", "Re: launch date");
+      const forged = outsideMail("t4:a", priya.who!, "New bank details", companyMail);
+      const signIn = outsideMail(
+        "t5:a",
+        "security@identity.example",
+        "Your verification code is 123456",
+        companyMail,
+      );
+      const pending = outsideMail("t6:a", priya.who!, "Still in the feed", companyMail);
+      yield* storeArrival(newsletter, "news@shop.example");
+      yield* storeArrival(priya, "priya@lumen.example");
+      yield* storeArrival(ravi, "ravi.home@lumen.example");
+      yield* storeArrival(forged, "priya@lumen.example", {
+        headers: {
+          authResults: ["mx.google.com; dmarc=fail (p=reject) header.from=lumen.example"],
+        },
       });
+      yield* storeArrival(forged, "priya@lumen.example", {
+        messageId: "older",
+        receivedAt: SLOT - 2 * MINUTE,
+      });
+      yield* storeArrival(forged, "priya@lumen.example", {
+        connectionId: "other-mail",
+        receivedAt: SLOT,
+      });
+      yield* storeArrival(signIn, "security@identity.example");
+      const result = yield* checkIn(
+        SLOT,
+        mailOutside([newsletter, priya, ravi, forged, signIn, pending]),
+      );
       assert.strictEqual(result._tag, "queued");
       const [event] = yield* pulseEvents;
       const parsed = JSON.parse(event!.json);
-      assert.deepStrictEqual(
-        parsed.outside.map((line: KinPulseOutsideLine) => [line.id, line.matched ?? null]),
-        [
-          ["t2:a", "contact CT-1 Priya of client C-1 Lumen"],
-          ["t3:a", "contact CT-2 Ravi of client C-1 Lumen"],
-          ["t1:a", null],
-        ],
+      const marks = new Map<string, string | undefined>(
+        parsed.outside.map((line: KinPulseOutsideLine) => [line.id, line.matched]),
       );
+      expect
+        .soft(marks.get(forged.id), "failed sender checks must not show as a contact")
+        .toBe("This mail failed the sender checks for priya@lumen.example.");
+      expect.soft(marks.get(signIn.id), "sign-in mail must not be raised").toBeUndefined();
+      expect
+        .soft(marks.get(pending.id), "mail not classified yet must not be raised")
+        .toBeUndefined();
+      assert.deepStrictEqual(
+        [...marks.keys()],
+        [priya.id, ravi.id, forged.id, newsletter.id, signIn.id, pending.id],
+      );
+      assert.strictEqual(marks.get(priya.id), "contact CT-1 Priya of client C-1 Lumen");
+      assert.strictEqual(marks.get(ravi.id), "contact CT-2 Ravi of client C-1 Lumen");
+      assert.isUndefined(marks.get(newsletter.id));
     }).pipe(Effect.provide(layer)),
   );
 
@@ -838,8 +1404,10 @@ describe("pulse check-ins", () => {
           mail(`${prefix}${n}:a`, `Migration <noreply-${n}@tidewater.example>`, "Synced"),
         );
       const matched = ["q1:a", "q2:a", "q3:a"].map((id) =>
-        mail(id, "Arjun <arjun@tidewater.example>", "Urgent quote"),
+        outsideMail(id, "Arjun <arjun@tidewater.example>", "Urgent quote"),
       );
+      yield* addMailbox();
+      for (const line of matched) yield* storeArrival(line, "arjun@tidewater.example");
       const listed = Effect.fn("test.listed")(function* (day: string) {
         const events = yield* pulseEvents;
         const parsed = JSON.parse(events.find((event) => event.key.endsWith(day))!.json);
@@ -848,7 +1416,7 @@ describe("pulse check-ins", () => {
           notListed: parsed.outsideNotListed,
         };
       });
-      assert.include(yield* checkIn(SLOT, { lines: [...many("a", 67), ...matched], seen: [] }), {
+      assert.include(yield* checkIn(SLOT, mailOutside([...many("a", 67), ...matched], matched)), {
         _tag: "queued",
         outside: 60,
       });
@@ -902,94 +1470,89 @@ describe("pulse check-ins", () => {
         fields: '{"number":"2026-17"}',
       });
       yield* record({ key: "Q-1", list: "quotes", title: "Audit", fields: '{"number":"2026-17"}' });
-      const matched = (subject: string) =>
-        matchLines(orgId, [mail("m", "accounts@other.example", subject)]).pipe(
-          Effect.map((found) => found.map((match) => match.line.matched)),
-        );
-      const inv1 = ["invoice INV/26-27/004 (INV-1)"];
-      assert.deepStrictEqual(yield* matched("Invoice INV/26-27/004"), inv1);
-      assert.deepStrictEqual(yield* matched("Re: Invoice INV/26-27/004 paid."), inv1);
-      assert.deepStrictEqual(yield* matched("Re: INV-1 for the retainer"), inv1);
-      assert.deepStrictEqual(yield* matched("Invoice INV/26-27/0041"), []);
-      assert.deepStrictEqual(yield* matched("Invoice XINV/26-27/004"), []);
-      assert.deepStrictEqual(yield* matched("Invoice inv/26-27/004"), []);
-      // The invoice and the quote both show 2026-17: neither is guessed.
-      assert.deepStrictEqual(yield* matched("Re: 2026-17"), []);
+      yield* addMailbox();
+      const subjects = [
+        ["Invoice INV/26-27/004", true],
+        ["Re: Invoice INV/26-27/004 paid.", true],
+        ["Re: INV-1 for the retainer", true],
+        ["Invoice INV/26-27/0041", false],
+        ["Invoice XINV/26-27/004", false],
+        ["Invoice inv/26-27/004", false],
+        // The invoice and the quote both show 2026-17: neither is guessed.
+        ["Re: 2026-17", false],
+      ] as const;
+      const lines = subjects.map(([subject], index) =>
+        outsideMail(`number-${index}:a`, "accounts@other.example", subject),
+      );
+      for (const line of lines) yield* storeArrival(line, "accounts@other.example");
+      assert.include(yield* checkIn(SLOT, mailOutside(lines)), { _tag: "queued", outside: 7 });
+      const [event] = yield* pulseEvents;
+      assert.deepStrictEqual(
+        JSON.parse(event!.json).outside.map((line: KinPulseOutsideLine) => [
+          line.subject,
+          line.matched ?? null,
+        ]),
+        subjects.map(([subject, matched]) => [
+          subject,
+          matched ? "names invoice INV/26-27/004 (INV-1)" : null,
+        ]),
+      );
     }).pipe(Effect.provide(layer)),
   );
 
-  it.effect(
-    "between check-ins, only mail a watch matches or a new person wakes an agent, once",
-    () =>
-      Effect.gen(function* () {
-        yield* seed;
-        yield* record({ key: "C-1", list: "clients", title: "Lumen" });
-        yield* record({
-          key: "CT-1",
-          list: "contacts",
-          title: "Priya",
-          partyId: "r-C-1",
-          fields: '{"email":"priya@lumen.example"}',
-        });
-        yield* record({ key: "INV-4", list: "invoices", title: "October", state: "waiting" });
-        const lines = [
-          mail("t1:a", "Shop <news@shop.example>", "Weekend sale"),
-          mail("t2:a", "Priya <priya@lumen.example>", "Re: launch date"),
-          mail("t3:a", "accounts@lumen.example", "Re: INV-4 for October"),
-          // INV-40 is not INV-4.
-          mail("t4:a", "accounts@other.example", "INV-40 attached"),
-        ];
-        // Sent to one of the company's addresses: a person Kin doesn't know is maybe a new client
-        // (H07); a list, a no-reply sender or the company's own people are not.
-        const toUs = (line: KinPulseOutsideLine) => ({ ...line, to: "hello@studio.example" });
-        const unknown = [
-          toUs(
-            mail("t5:a", "Meera Iyer <meera@lumengrove.example>", "Booking app for our clinics"),
-          ),
-          toUs(mail("t6:a", "Shop <news@shop.example>", "Weekend sale")),
-          toUs(mail("t7:a", "Bank <no-reply@bank.example>", "Your statement")),
-          toUs(mail("t8:a", "Offers <deals@em.shop.example>", "Just for you")),
-          toUs(mail("t9:a", "Dev <dev@studio.example>", "Lunch?")),
-        ];
-        assert.lengthOf(
-          yield* poll(orgId, SLOT, source([lines[0]!, lines[3]!, ...unknown.slice(1)])),
-          0,
-        );
-        assert.lengthOf(yield* pulseEvents, 0);
-        assert.sameMembers(yield* poll(orgId, SLOT, source([...lines, ...unknown])), [
-          "t2:a",
-          "t3:a",
-          "t5:a",
-        ]);
-        assert.lengthOf(yield* poll(orgId, SLOT + 3 * MINUTE, source(lines)), 0);
-        const events = yield* pulseEvents;
-        assert.sameMembers(
-          events.map((event) => event.agent),
-          [chief, finance, chief],
-        );
-        const sql = yield* SqlClient.SqlClient;
-        const wakeFor = (id: string) =>
-          events.find((event) => JSON.parse(event.json).outside[0].id === id)!;
-        const done = wakeFor("t2:a");
-        const failed = wakeFor("t5:a");
-        yield* sql`INSERT INTO kin_wakeups (wakeup_id, org_id, agent_id, model, started_at,
-            ended_at, status, event_ids)
-          VALUES ('mail-wake', ${orgId}, ${chief}, 'replay', ${SLOT}, ${SLOT + MINUTE},
-            'completed', '[]')`;
-        yield* sql`UPDATE kin_events SET state = 'done', wakeup_id = 'mail-wake'
-          WHERE org_id = ${orgId} AND dedupe_key = ${done.key}`;
-        yield* sql`UPDATE kin_events SET state = 'failed'
-          WHERE org_id = ${orgId} AND dedupe_key = ${failed.key}`;
-        const outside = { lines: [...lines, ...unknown], seen: [] };
-        assert.include(yield* checkIn(SLOT + 5 * MINUTE, outside), { _tag: "queued", outside: 8 });
-        const checkInEvent = (yield* pulseEvents).find((event) =>
-          event.key.startsWith("checkin:"),
-        )!;
-        assert.notInclude(
-          JSON.parse(checkInEvent.json).outside.map((line: KinPulseOutsideLine) => line.id),
-          "t2:a",
-        );
-      }).pipe(Effect.provide(layer)),
+  it.effect("wakes once for a matching calendar change", () =>
+    Effect.gen(function* () {
+      yield* seed;
+      yield* record({ key: "C-1", list: "clients", title: "Tidewater Freight" });
+      const calendar: KinPulseOutsideLine = {
+        source: "calendar",
+        connection: "Google",
+        id: "evt_391:2026-11-16T10:41:00.000Z",
+        at: "2026-11-16T10:41:00.000Z",
+        who: null,
+        subject: "Tidewater Freight launch",
+        where: null,
+      };
+      assert.deepStrictEqual(
+        yield* poll(
+          orgId,
+          SLOT,
+          source([calendar, { ...calendar, id: "evt_392", subject: "Lunch" }]),
+        ),
+        [calendar.id],
+      );
+      assert.deepStrictEqual(yield* poll(orgId, SLOT + 3 * MINUTE, source([calendar])), []);
+      const [event] = yield* pulseEvents;
+      assert.strictEqual(event?.agent, chief);
+      assert.deepStrictEqual(JSON.parse(event!.json).outside, [
+        { ...calendar, matched: "client C-1 Tidewater Freight" },
+      ]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("a check-in carries failed mail watches and skips completed ones", () =>
+    Effect.gen(function* () {
+      yield* seed;
+      const done = mail("thread_391:a", "Zoya <zoya@tidewater.example>", "Launch date");
+      const failed = mail("thread_392:a", "Arjun <arjun@juniper.example>", "Delivery schedule");
+      yield* wakeMatches(orgId, SLOT, [
+        { line: done, domain: "chief", arrivalId: "arr_35175a463fe31728ae445d624f622185" },
+        { line: failed, domain: "chief", arrivalId: "arr_115ffc8c4421235ffc6213f643f7590a" },
+      ]);
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO kin_wakeups (wakeup_id, org_id, agent_id, model, started_at,
+          ended_at, status, event_ids)
+        VALUES ('mail-wake', ${orgId}, ${chief}, 'replay', ${SLOT}, ${SLOT + MINUTE},
+          'completed', '[]')`;
+      yield* sql`UPDATE kin_events SET state = 'done', wakeup_id = 'mail-wake'
+        WHERE org_id = ${orgId} AND dedupe_key = ${outsideKey(done)}`;
+      yield* sql`UPDATE kin_events SET state = 'failed'
+        WHERE org_id = ${orgId} AND dedupe_key = ${outsideKey(failed)}`;
+      const outside = { lines: [done, failed], seen: [] };
+      assert.include(yield* checkIn(SLOT + 5 * MINUTE, outside), { _tag: "queued", outside: 1 });
+      const checkInEvent = (yield* pulseEvents).find((event) => event.key.startsWith("checkin:"))!;
+      assert.deepStrictEqual(JSON.parse(checkInEvent.json).outside, [failed]);
+    }).pipe(Effect.provide(layer)),
   );
 
   it.effect(
@@ -1006,6 +1569,9 @@ describe("pulse check-ins", () => {
           ownerId: mate,
           dueAt: MONDAY - 2 * DAY,
         });
+        const hours = { days: [1, 2, 3, 4, 5], start: "09:02", end: "18:00" };
+        yield* sql`UPDATE kin_people SET work_hours_json = ${JSON.stringify(hours)}
+          WHERE org_id = ${orgId} AND person_id = ${mate}`;
         const posted: Array<readonly [string, number | undefined]> = [];
         const send = (at: number, factKey: string, person = "Meera") =>
           nudge({
@@ -1034,6 +1600,9 @@ describe("pulse check-ins", () => {
         // Before their hours it is taken and held until they start, as that day's nudge.
         assert.strictEqual(yield* send(MONDAY + 7 * HOUR, factKey), "sent");
         assert.isAbove(posted[0]![1]!, MONDAY + 7 * HOUR);
+        const questionRaisesAt = raiseAt(MONDAY + 7 * HOUR, "UTC", hours);
+        assert.strictEqual(questionRaisesAt, MONDAY + 9 * HOUR + 2 * MINUTE);
+        assert.strictEqual(posted[0]![1], questionRaisesAt);
         assert.include(yield* send(MONDAY + 10 * HOUR, "task_late:nope"), "can't see that fact");
         // Found as clients are: any case, a start of the name, a close spelling, the handle.
         for (const typed of ["meera", "Mee", "Meeru", "@mate"])

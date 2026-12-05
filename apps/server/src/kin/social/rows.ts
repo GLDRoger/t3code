@@ -2,7 +2,6 @@
 import * as NodeCrypto from "node:crypto";
 
 import {
-  KIN_SOCIAL_PLATFORM_LABELS,
   type KinOrgId,
   type KinSocialAccount,
   type KinSocialMedia,
@@ -16,14 +15,14 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { withArticle } from "../article.ts";
+import { shortHash } from "../shortHash.ts";
+import { PLATFORM_RULES } from "../textLimits.ts";
 import type { TextClock } from "../work/companyProfile.ts";
 
-/** What each platform takes, checked before a post reaches a card. Conservative on purpose. */
-export const PLATFORM_RULES: Record<
+/** What media each platform takes, checked before a post reaches a card. */
+const MEDIA_RULES: Record<
   KinSocialPlatform,
   {
-    readonly label: string;
-    readonly caption: number;
     /** What the platform won't post without. */
     readonly needs: "media" | "video" | null;
     readonly imageMb: number;
@@ -31,71 +30,51 @@ export const PLATFORM_RULES: Record<
   }
 > = {
   instagram: {
-    label: KIN_SOCIAL_PLATFORM_LABELS.instagram,
-    caption: 2200,
     needs: "media",
     imageMb: 8,
     videoMb: 300,
   },
   facebook: {
-    label: KIN_SOCIAL_PLATFORM_LABELS.facebook,
-    caption: 60000,
     needs: null,
     imageMb: 10,
     videoMb: 1000,
   },
   linkedin: {
-    label: KIN_SOCIAL_PLATFORM_LABELS.linkedin,
-    caption: 3000,
     needs: null,
     imageMb: 8,
     videoMb: 500,
   },
   twitter: {
-    label: KIN_SOCIAL_PLATFORM_LABELS.twitter,
-    caption: 280,
     needs: null,
     imageMb: 5,
     videoMb: 512,
   },
   threads: {
-    label: KIN_SOCIAL_PLATFORM_LABELS.threads,
-    caption: 500,
     needs: null,
     imageMb: 8,
     videoMb: 1000,
   },
   tiktok: {
-    label: KIN_SOCIAL_PLATFORM_LABELS.tiktok,
-    caption: 2200,
     needs: "media",
     imageMb: 20,
     videoMb: 1000,
   },
   youtube: {
-    label: KIN_SOCIAL_PLATFORM_LABELS.youtube,
-    caption: 5000,
     needs: "video",
     imageMb: 0,
     videoMb: 2000,
   },
   pinterest: {
-    label: KIN_SOCIAL_PLATFORM_LABELS.pinterest,
-    caption: 500,
     needs: "media",
     imageMb: 20,
     videoMb: 1000,
   },
   bluesky: {
-    label: KIN_SOCIAL_PLATFORM_LABELS.bluesky,
-    caption: 300,
     needs: null,
     imageMb: 1,
     videoMb: 50,
   },
   googlebusiness: {
-    label: KIN_SOCIAL_PLATFORM_LABELS.googlebusiness,
-    caption: 1500,
     needs: null,
     imageMb: 5,
     videoMb: 75,
@@ -110,23 +89,24 @@ export const mediaProblem = (
   caption: string,
   media: KinSocialMedia | null,
 ): string | undefined => {
-  const rule = PLATFORM_RULES[platform];
+  const { label, caption: captionMax } = PLATFORM_RULES[platform];
+  const rule = MEDIA_RULES[platform];
   const chars = [...caption].length;
-  if (chars > rule.caption)
-    return `${rule.label} takes at most ${rule.caption.toLocaleString("en")} characters; this caption has ${chars.toLocaleString("en")}.`;
+  if (chars > captionMax)
+    return `${label} takes at most ${captionMax.toLocaleString("en")} characters; this caption has ${chars.toLocaleString("en")}.`;
   if (media === null) {
-    if (rule.needs === "video") return `${rule.label} needs a video.`;
-    if (rule.needs === "media") return `${rule.label} needs a picture or a video.`;
+    if (rule.needs === "video") return `${label} needs a video.`;
+    if (rule.needs === "media") return `${label} needs a picture or a video.`;
     if (caption.trim() === "") return "A post needs a caption or a picture.";
     return undefined;
   }
   const video = VIDEO_TYPES.has(media.mimeType);
   if (!video && !IMAGE_TYPES.has(media.mimeType))
     return `${media.name} is ${withArticle(media.mimeType)} file; posts take JPEG, PNG, WebP or GIF pictures and MP4 or MOV videos.`;
-  if (rule.needs === "video" && !video) return `${rule.label} needs a video, not a picture.`;
+  if (rule.needs === "video" && !video) return `${label} needs a video, not a picture.`;
   const limitMb = video ? rule.videoMb : rule.imageMb;
   if (media.bytes > limitMb * 1024 * 1024)
-    return `${media.name} is ${(media.bytes / 1048576).toFixed(1)} MB; ${rule.label} takes ${video ? "videos" : "pictures"} up to ${limitMb} MB.`;
+    return `${media.name} is ${(media.bytes / 1048576).toFixed(1)} MB; ${label} takes ${video ? "videos" : "pictures"} up to ${limitMb} MB.`;
   return undefined;
 };
 
@@ -320,25 +300,20 @@ export const duePosts = Effect.fn("KinSocialRows.due")(function* (now: number) {
     ORDER BY at_ms, org_id, post_id LIMIT 100`;
 });
 
-export const sha256Hex = (bytes: Uint8Array) =>
-  NodeCrypto.createHash("sha256").update(bytes).digest("hex");
-
 export const newId = (prefix: string) => `${prefix}${NodeCrypto.randomBytes(10).toString("hex")}`;
 
 /** What Confirm signs: each post left on the card, exactly as it will go. */
 export const digestOf = (
   posts: ReadonlyArray<Pick<PostRow, "postId" | "accountId" | "caption" | "mediaJson" | "atMs">>,
 ) =>
-  NodeCrypto.createHash("sha256")
-    .update(
-      JSON.stringify(
-        [...posts]
-          .sort((a, b) => (a.postId < b.postId ? -1 : 1))
-          .map((post) => [post.postId, post.accountId, post.caption, post.mediaJson, post.atMs]),
-      ),
-    )
-    .digest("hex")
-    .slice(0, 32);
+  shortHash(
+    JSON.stringify(
+      [...posts]
+        .sort((a, b) => (a.postId < b.postId ? -1 : 1))
+        .map((post) => [post.postId, post.accountId, post.caption, post.mediaJson, post.atMs]),
+    ),
+    32,
+  );
 
 /** The same for every attempt at one confirmed post; a new Confirm is a new key. */
 export const idempotencyKey = (post: Pick<PostRow, "postId" | "digest">) =>

@@ -138,7 +138,7 @@ export function KinMemoryScreen({ route }: StaticScreenProps<KinMemoryParams>) {
             <EmptyState
               variant="plain"
               title="This link doesn't open anything"
-              detail="Open Memory from your Kin chats."
+              detail="Open Memory from your Avalon Flow chats."
             />
           </ScreenScrollView>
         </ScreenContent>
@@ -376,7 +376,8 @@ function KinMemoryForgotten(props: KinMemoryTarget & { readonly onRestored: () =
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
   const items = Option.getOrNull(AsyncResult.value(result))?.items ?? null;
-  if (items === null) return null;
+  // Nothing forgotten: no fold with nothing in it.
+  if (items === null || items.length === 0) return null;
   const bringBack = async (itemId: KinMemoryItemId) => {
     setBusy(true);
     setFailed(null);

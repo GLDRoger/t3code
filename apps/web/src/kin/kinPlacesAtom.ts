@@ -4,7 +4,7 @@ import type { EnvironmentId } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 
 import { connectionAtomRuntime } from "../connection/runtime";
-import { isChatOnlySession } from "../environments/primary";
+import { isChatOnlySession } from "./kinChatOnlySession";
 import { kinClient } from "./kinClient";
 
 /**

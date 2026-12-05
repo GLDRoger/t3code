@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 
 import { EnvironmentAuthorizationError, AuthKinChatScope } from "./auth.ts";
 import { IsoDateTime, NonNegativeInt, PositiveInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { KinNextPageCursor, KinPageInputFields, KinRequestId } from "./kinSchemas.ts";
 import { KinEmbed } from "./kinEmbed.ts";
 import { KinMemoryItemId, KinWorkerId } from "./kinLead.ts";
 import { KinSocialPlatform } from "./kinSocial.ts";
@@ -92,6 +93,15 @@ export type KinDocProvenance = typeof KinDocProvenance.Type;
  * stored row and the file's own bytes, never from what the worker reported.
  */
 export const KinDocFile = Schema.Struct({
+  source: Schema.optional(
+    Schema.Struct({
+      kind: Schema.Literal("mail"),
+      from: Schema.NullOr(Schema.String),
+      date: Schema.NullOr(Schema.String),
+      untrusted: Schema.Literal(true),
+      privateTo: Schema.optional(KinPersonId),
+    }),
+  ),
   attachmentId: TrimmedNonEmptyString,
   name: TrimmedNonEmptyString,
   mimeType: TrimmedNonEmptyString,
@@ -189,6 +199,7 @@ export const KinDocLatestSlim = Schema.Struct({
   kind: KinDocVersionKind,
   summary: KinText,
   provenance: Schema.Struct({ by: KinWorkActor }),
+  askedBy: Schema.optional(KinPersonId),
 });
 export type KinDocLatestSlim = typeof KinDocLatestSlim.Type;
 
@@ -196,6 +207,8 @@ export type KinDocLatestSlim = typeof KinDocLatestSlim.Type;
 export const KinDocListRow = Schema.Struct({
   ...KinDocRow.fields,
   latest: Schema.Union([KinDocVersion, KinDocLatestSlim]),
+  /** To owner-level readers: the teammate whose draft it is, while it reads "Me and owners". */
+  draftOf: Schema.optional(Schema.Struct({ name: Schema.String })),
 });
 export type KinDocListRow = typeof KinDocListRow.Type;
 
@@ -207,10 +220,20 @@ export type KinDocListRow = typeof KinDocListRow.Type;
 export const KinDocEmbed = KinEmbed;
 export type KinDocEmbed = KinEmbed;
 
+const DocReaders = Schema.Literals(["draft", "owners", "team"]);
+
 export const KinDocDetail = Schema.Struct({
   ...KinDocRow.fields,
   /** The version shown: the latest unless one was asked for. */
   version: KinDocVersion,
+  lookedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  sinceLooked: Schema.optional(
+    Schema.Struct({
+      total: NonNegativeInt,
+      from: PositiveInt,
+      versions: Schema.Array(KinDocLatestSlim).check(Schema.isMaxLength(3)),
+    }),
+  ),
   body: KinText,
   outline: Schema.Array(KinDocSection),
   links: Schema.Array(KinRecordLink),
@@ -237,14 +260,10 @@ export const KinDocDetail = Schema.Struct({
    * private and loses it once an owner labels it, unless the label is their own. Absent from older hosts.
    */
   draftOf: Schema.optional(Schema.Struct({ name: Schema.String })),
+  readers: Schema.optional(DocReaders),
+  readersCan: Schema.optional(Schema.Array(DocReaders)),
 });
 export type KinDocDetail = typeof KinDocDetail.Type;
-
-const PageCursor = Schema.String.check(Schema.isMaxLength(200));
-const PageLimit = Schema.Int.check(
-  Schema.isGreaterThanOrEqualTo(1),
-  Schema.isLessThanOrEqualTo(100),
-);
 
 /** Most recently changed first. Archived docs only with `archived: true`. */
 export const KinDocsListInput = Schema.Struct({
@@ -267,14 +286,13 @@ export const KinDocsListInput = Schema.Struct({
   whatWeSell: Schema.optional(Schema.Boolean),
   /** Rows carry `KinDocLatestSlim`; the full version stays on `kin.docs.get`. */
   acceptSlimLatest: Schema.optional(Schema.Boolean),
-  cursor: Schema.optional(PageCursor),
-  limit: Schema.optional(PageLimit),
+  ...KinPageInputFields,
 });
 export type KinDocsListInput = typeof KinDocsListInput.Type;
 export const KinDocsListResult = Schema.Struct({
   docs: Schema.Array(KinDocListRow),
   total: NonNegativeInt,
-  nextCursor: Schema.NullOr(Schema.String),
+  nextCursor: KinNextPageCursor,
   seq: NonNegativeInt,
   asOf: IsoDateTime,
 });
@@ -302,14 +320,13 @@ export type KinDocGetInput = typeof KinDocGetInput.Type;
 export const KinDocHistoryInput = Schema.Struct({
   orgId: KinOrgId,
   key: KinRecordKey,
-  cursor: Schema.optional(PageCursor),
-  limit: Schema.optional(PageLimit),
+  ...KinPageInputFields,
 });
 export type KinDocHistoryInput = typeof KinDocHistoryInput.Type;
 /** Newest first. */
 export const KinDocHistory = Schema.Struct({
   versions: Schema.Array(KinDocVersion),
-  nextCursor: Schema.NullOr(Schema.String),
+  nextCursor: KinNextPageCursor,
   seq: NonNegativeInt,
 });
 export type KinDocHistory = typeof KinDocHistory.Type;
@@ -363,9 +380,17 @@ export const KinDocEditSectionInput = Schema.Struct({
   /** Its new markdown; without a heading line the heading stays. */
   text: Schema.String.check(Schema.isMaxLength(200_000)),
   /** The same id and text again returns what that request made. */
-  clientRequestId: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
+  clientRequestId: KinRequestId,
 });
 export type KinDocEditSectionInput = typeof KinDocEditSectionInput.Type;
+
+export const KinDocReadersInput = Schema.Struct({
+  orgId: KinOrgId,
+  key: KinRecordKey,
+  to: DocReaders,
+  rev: Schema.optional(NonNegativeInt),
+});
+export type KinDocReadersInput = typeof KinDocReadersInput.Type;
 
 /**
  * A person deletes a doc, or brings a deleted one back with `deleted: false`, exactly as it was.
@@ -447,7 +472,7 @@ export const KinDocRenderInput = Schema.Struct({
   title: Schema.optional(KinTrimmedText.check(Schema.isMaxLength(120))),
   preview: Schema.optional(Schema.Boolean),
   /** The same id again returns what that request made. */
-  clientRequestId: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
+  clientRequestId: KinRequestId,
 });
 export type KinDocRenderInput = typeof KinDocRenderInput.Type;
 export const KinDocRenderResult = Schema.Struct({
@@ -598,6 +623,7 @@ export const KinSearchHit = Schema.Struct({
   recordId: KinRecordId,
   key: Schema.Union([KinRecordKey, KinMemoryItemId]),
   kind: KinSearchKind,
+  bankTransaction: Schema.optional(Schema.Literal(true)),
   title: KinTrimmedText,
   /** A few plain words around the match; never markup. */
   snippet: KinText,
@@ -615,6 +641,8 @@ export const KinSearchResult = Schema.Struct({
   hits: Schema.Array(KinSearchHit),
   indexed: Schema.Boolean,
   asOf: IsoDateTime,
+  /** True when what Kin remembers could not be read for this search, so no memory hit is among `hits`: say so; it is not "nothing found". */
+  memoryUnavailable: Schema.optional(Schema.Boolean),
 });
 export type KinSearchResult = typeof KinSearchResult.Type;
 
@@ -724,10 +752,12 @@ const KIN_DOCS_WS_METHODS = {
   setDefaultRecipe: "kin.docs.setDefaultRecipe",
   startWhatWeSell: "kin.docs.startWhatWeSell",
   editSection: "kin.docs.editSection",
+  readers: "kin.docs.readers",
   sendUp: "kin.docs.sendUp",
   delete: "kin.docs.delete",
 } as const;
 
+export type { KIN_DOCS_WS_METHODS };
 const error = Schema.Union([KinChatError, EnvironmentAuthorizationError]);
 // Owner only, on the server; a chat-only session is refused before any handler runs.
 export const KinDocsRpcs = [
@@ -801,6 +831,11 @@ export const KinDocsRpcs = [
     success: KinDocDetail,
     error,
   }),
+  Rpc.make(KIN_DOCS_WS_METHODS.readers, {
+    payload: KinDocReadersInput,
+    success: KinDocDetail,
+    error,
+  }),
   Rpc.make(KIN_DOCS_WS_METHODS.sendUp, {
     payload: KinDocSendUpInput,
     success: KinDocSendUpResult,
@@ -838,6 +873,7 @@ export const KIN_DOCS_RPC_SCOPES = {
   [KIN_DOCS_WS_METHODS.startWhatWeSell]: AuthKinChatScope,
   // Writes a version, as restore does; it starts no agent work.
   [KIN_DOCS_WS_METHODS.editSection]: AuthKinChatScope,
+  [KIN_DOCS_WS_METHODS.readers]: AuthKinChatScope,
   // Asks the agent's owner on a card, as a chat message to the agent would; it starts no turn.
   [KIN_DOCS_WS_METHODS.sendUp]: AuthKinChatScope,
   // Moves a doc in or out of Deleted, as filing it does; it starts no agent work.

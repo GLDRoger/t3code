@@ -81,18 +81,17 @@ const runOnHost = Effect.fn("kin.lead.runOnHost")(
     const kin = yield* KinEnabled.KinEnabled.pipe(Effect.provide(KinEnabled.layer));
     if (!kin.enabled)
       return yield* new KinLeadCliError({
-        message: "Kin is off on this host. Run with KIN_ENABLED=true, as the Kin server does.",
+        message: "Avalon Flow is off on this host. Run with KIN_ENABLED=true, as the server does.",
       });
     const logLevel = yield* GlobalFlag.LogLevel;
     const config = yield* resolveCliAuthConfig(flags, logLevel, { quietLogs: flags.json });
     const provision = yield* Effect.promise(() => import("../lead/KinLeadProvision.ts"));
-    const retiredActions = yield* Effect.promise(() => import("../approvals/retiredActions.ts"));
     const isRefusal = Schema.is(provision.KinLeadProvisionError);
     const changes = cliChanges();
     const result = yield* run(provision).pipe(
       Effect.tapError((error) => (isRefusal(error) ? Console.error(error.message) : Effect.void)),
       Effect.provide(
-        Layer.merge(provision.layer, retiredActions.hostLayer).pipe(
+        provision.layer.pipe(
           Layer.provideMerge(provision.settingsLayer),
           Layer.provideMerge(EnvironmentAuth.layerRuntime),
           Layer.provide(ServerConfig.layer(config)),
@@ -170,7 +169,7 @@ const createCommand = Command.make("create", {
   ),
   person: Flag.String("person").pipe(
     Flag.withSchema(KinPersonId),
-    Flag.withDescription("The Kin owner's person id, instead of --session."),
+    Flag.withDescription("The Avalon Flow owner's person id, instead of --session."),
     Flag.optional,
   ),
   name: Flag.String("name").pipe(
@@ -183,7 +182,7 @@ const createCommand = Command.make("create", {
   json: jsonFlag,
 }).pipe(
   Command.withDescription(
-    "Create an agent with a direct chat to its owner, where it posts and starts work; merges still need the owner's signed approval. An org can have many; a re-run with the same name and domain reports the existing agent.",
+    "Create an agent with a direct chat to its owner, where it posts and starts work. An org can have many; a re-run with the same name and domain reports the existing agent.",
   ),
   Command.withHandler((flags) =>
     runOnHost(flags, (provision) =>
@@ -233,7 +232,7 @@ const retireCommand = Command.make("retire", {
   json: jsonFlag,
 }).pipe(
   Command.withDescription(
-    "Retire an agent. Nothing is deleted and `kin lead restore` brings it back; its turns, tasks, timers and approval requests stop now.",
+    "Retire an agent. Nothing is deleted and `kin lead restore` brings it back; its turns, tasks and timers stop now.",
   ),
   Command.withHandler((flags) =>
     runOnHost(flags, (provision) =>
@@ -303,11 +302,11 @@ const charterCommand = Command.make("charter", {
 );
 
 export const kinCommand = Command.make("kin").pipe(
-  Command.withDescription("Kin host operator commands. Needs KIN_ENABLED=true."),
+  Command.withDescription("Avalon Flow host operator commands. Needs KIN_ENABLED=true."),
   Command.withSubcommands([
     Command.make("lead").pipe(
       Command.withDescription(
-        "Create, list and retire this host's Kin agents, and set their charters and characters.",
+        "Create, list and retire this host's Avalon Flow agents, and set their charters and characters.",
       ),
       Command.withSubcommands([
         createCommand,

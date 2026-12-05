@@ -6,7 +6,7 @@ import { kinWorkActorName, type KinWorkNames } from "./kinWork.ts";
 
 /** Web Settings: one row per template, each opening what can be done with it. */
 export const KIN_TEMPLATES_SETTINGS = {
-  detail: "How Kin makes your documents.",
+  detail: "How Avalon Flow makes your documents.",
   open: (title: string) => `Open template: ${title}`,
   done: "Done",
   privateLabel: "Keep what it makes private",
@@ -17,7 +17,7 @@ export const KIN_TEMPLATES = {
   loadFailed: "Couldn't load your templates",
   title: "Templates",
   detail:
-    "How Kin makes your documents. Agents write them; you can preview, undo or ask for changes.",
+    "How Avalon Flow makes your documents. Agents write them; you can preview, undo or ask for changes.",
   empty: "No templates yet. Ask an agent to set one up.",
   preview: "Preview",
   previewing: "Making a preview…",
@@ -41,7 +41,7 @@ export const KIN_TEMPLATES = {
   set: "Marked private.",
   isDefault: (list: string) => `Used for ${list.toLowerCase()}`,
   pickFor: (list: string) => `Use for ${list.toLowerCase()}`,
-  defaultSet: (list: string) => `Kin now makes ${list.toLowerCase()} with this template.`,
+  defaultSet: (list: string) => `Avalon Flow now makes ${list.toLowerCase()} with this template.`,
   askChange: "Change how invoices look",
   askChangeDraft: "I'd like to change how our invoices look: ",
   noPreviewEntry: "Preview needs an entry. Open one from its list and use Make invoice there.",
@@ -77,7 +77,7 @@ export interface KinTemplateGroup {
 
 const changedBy = (recipe: KinRecipe, names: KinWorkNames) =>
   recipe.changedBy._tag === "starter"
-    ? "Kin's starter"
+    ? "Avalon Flow's starter"
     : recipe.changedBy._tag === "agent"
       ? kinWorkActorName({ _tag: "agent", agentId: recipe.changedBy.agentId }, names)
       : kinWorkActorName({ _tag: "person", personId: recipe.changedBy.personId }, names);
@@ -177,8 +177,9 @@ export function kinDocLabelAction(doc: {
   readonly sensitiveInherited?: true | undefined;
   readonly kindLabel?: KinDocDetail["kindLabel"];
   readonly draftOf?: KinDocDetail["draftOf"];
+  readonly readers?: KinDocDetail["readers"];
 }) {
-  if (doc.sensitiveInherited === true) return null;
+  if (doc.sensitiveInherited === true || doc.readers === "draft") return null;
   const reader = doc.kindLabel?.reader;
   // The teammate it is drafted for: while they read it, under its kind's label or none, or not now.
   const keeps = reader !== undefined && reader.you !== true ? reader.name : doc.draftOf?.name;

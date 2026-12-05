@@ -1,7 +1,10 @@
 import { kinEntryFacts } from "@t3tools/client-runtime/kin/kinAttention";
+import { weekStartsOn } from "../timestampFormat";
 import { KinAsideNote } from "./KinAttention";
 import { useKinAttention } from "./useKinAttention";
 import { KinWatchLine } from "./KinWatchLine";
+import { KinSinceLookedLine, scrollIntoViewRespectingMotion } from "./KinSinceLookedLine";
+import type { KinSinceLookedView } from "@t3tools/client-runtime/kin/kinSinceLooked";
 import { kinPersonChoices } from "@t3tools/client-runtime/kin/kinMoneyForms";
 import { useKinOpensClients } from "./useKinOwnerLevel";
 import { KIN_DEFAULT_HOME_CURRENCY } from "@t3tools/contracts";
@@ -13,6 +16,7 @@ import {
   KIN_YES_NO,
   KIN_LISTS,
   kinEntryPrivateLine,
+  kinEntryWhoSees,
   kinAmountCheck,
   kinFieldCheck,
   kinListEntryView,
@@ -31,13 +35,22 @@ import {
 import { KIN_QUOTES_LIST, kinQuoteRow } from "@t3tools/client-runtime/kin/kinMoneyAnswers";
 import { KIN_WORK_COPY } from "@t3tools/client-runtime/kin/kinWorkChanges";
 import {
+  KIN_CREDIT_NOTES_LIST,
   KIN_INVOICE_NUMBER_FIELD,
   KIN_INVOICES,
+  kinCreditNoteView,
   kinInvoiceView,
+  kinIsCreditNote,
   kinIsInvoice,
   kinInvoiceFileDoc,
   kinInvoiceDraftNote,
+  kinInvoiceDue,
+  kinInvoiceHead,
+  kinInvoiceHistoryFold,
   kinIssuedAmountQuestion,
+  kinPaymentSaveLabel,
+  kinPaymentStart,
+  KIN_INVOICE_PAGE,
 } from "@t3tools/client-runtime/kin/kinInvoices";
 import type { KinFieldValue, KinFileRef, KinRecordDetail, KinRecordKey } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -52,7 +65,7 @@ import {
   RepeatIcon,
   XIcon,
 } from "lucide-react";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 
 import { useAssetUrls } from "../assets/assetUrls";
 import {
@@ -89,6 +102,7 @@ import { SheetDescription, SheetHeader, SheetTitle } from "../components/ui/shee
 import { cn, randomUUID } from "../lib/utils";
 import {
   KinInvoiceActions,
+  KinInvoiceCreditOffer,
   KinMakeDocumentStep,
   KinQuoteActions,
   KinInvoiceDocuments,
@@ -97,6 +111,7 @@ import {
   KinInvoicePayments,
   KinMoneyActionNotice,
 } from "./KinInvoice";
+import { KinCreditNoteActions, KinCreditNoteDraftForm } from "./KinCreditNote";
 import { KinSuggestionKeep } from "./KinMoneySuggested";
 import { KinInvoiceCurrency } from "./KinMoneyEstimate";
 import { KinNotesVersions } from "./KinConfirm";
@@ -117,10 +132,11 @@ import {
   useKinRates,
 } from "./useKinMoney";
 import { kinWorkChoicesAtom, type KinWorkDirectory, type KinWorkTarget } from "./useKinWork";
-import { useKinSectionNamed, useKinSectionOn } from "./useKinShell";
+import { useKinSectionNamed, useKinSectionOn, useKinShell } from "./useKinShell";
 import { kinListCanBeSection } from "@t3tools/client-runtime/kin/kinShell";
 import {
   KIN_BILL_TO,
+  kinBilledName,
   kinBillToFieldPatch,
   kinUseClientInstead,
 } from "@t3tools/client-runtime/kin/kinBillTo";
@@ -251,6 +267,7 @@ function DayMenu(props: {
           <MenuSubPopup>
             <Calendar
               mode="single"
+              {...(weekStartsOn === undefined ? {} : { weekStartsOn })}
               selected={picked}
               defaultMonth={picked ?? props.now}
               onSelect={(date) => {
@@ -279,12 +296,12 @@ function PaymentForm(props: {
   readonly onCancel: () => void;
 }) {
   const left = props.entry.balance?.left ?? null;
-  const [draft, setDraft] = useState<KinPaymentDraft>({
-    amount: "",
-    paidOn: props.today,
-    note: "",
-    tds: "",
-  });
+  // It starts at what is still owed; a part payment is typed over it.
+  const [draft, setDraft] = useState<KinPaymentDraft>(() =>
+    left === null
+      ? { amount: "", paidOn: props.today, note: "", tds: "" }
+      : kinPaymentStart(left, props.today),
+  );
   const [problem, setProblem] = useState<string | null>(null);
   const ids = { amount: useId(), day: useId(), note: useId(), tds: useId() };
   if (left === null) return null;
@@ -293,7 +310,7 @@ function PaymentForm(props: {
       className="flex flex-col gap-3 rounded-lg border border-border p-3"
       onSubmit={(event) => {
         event.preventDefault();
-        const checked = kinPaymentCheck(draft, left);
+        const checked = kinPaymentCheck(draft, left, props.entry.balance?.owed);
         if (!checked.ok) return setProblem(checked.problem);
         setProblem(null);
         void props.onSave(draft).then((saved) => {
@@ -310,8 +327,10 @@ function PaymentForm(props: {
             autoComplete="off"
             autoFocus
             value={draft.amount}
+            onFocus={(event) => event.currentTarget.select()}
             onChange={(event) => setDraft({ ...draft, amount: event.target.value })}
           />
+          <span className="text-xs text-muted-foreground">{KIN_INVOICE_PAGE.payNoteFull}</span>
         </div>
         <div className="flex flex-col gap-1.5">
           <Label htmlFor={ids.day}>{KIN_LISTS.entry.payDay}</Label>
@@ -331,6 +350,7 @@ function PaymentForm(props: {
             id={ids.tds}
             inputMode="decimal"
             autoComplete="off"
+            placeholder={KIN_INVOICE_PAGE.tdsNone}
             value={draft.tds}
             onChange={(event) => setDraft({ ...draft, tds: event.target.value })}
           />
@@ -363,7 +383,7 @@ function PaymentForm(props: {
           {KIN_WORK_COPY.cancel}
         </Button>
         <Button type="submit" size="sm" disabled={props.busy} aria-busy={props.busy}>
-          {KIN_LISTS.entry.paySave}
+          {kinPaymentSaveLabel(draft, left)}
         </Button>
       </div>
     </form>
@@ -547,6 +567,7 @@ export function KinListEntry(
     readonly give?: React.ReactNode;
     /** That its section is off, for an entry opened by its link; null while it is on. */
     readonly offLine?: string | null;
+    readonly sinceLooked?: KinSinceLookedView | null;
     readonly onOpenClient: (key: KinRecordKey) => void;
     readonly onOpenProject: (key: KinRecordKey) => void;
     readonly onOpenDoc: (key: KinRecordKey) => void;
@@ -556,10 +577,12 @@ export function KinListEntry(
   const { item, view, environmentId } = props;
   const clientsOn = useKinSectionOn(environmentId, "clients");
   const named = useKinSectionNamed(environmentId);
+  const shell = useKinShell(environmentId);
   // Clients off: an entry's client and project are names alone, with no link or picker.
   const billing = clientsOn;
   const opensClients = useKinOpensClients(environmentId) && billing;
   const [naming, setNaming] = useState(false);
+  const historyRef = useRef<HTMLDivElement>(null);
   const lists = useKinLists(props, { enabled: true, archived: true });
   const context = useKinListContext(props, props.directory);
   const def = kinListsOf(lists).find((one) => one.list === item.list) ?? null;
@@ -569,22 +592,26 @@ export function KinListEntry(
     ? kinInvoiceView(item, def, props.now, props.directory.names)
     : null;
   const quote = item.list === KIN_QUOTES_LIST ? kinQuoteRow(item, null, props.now) : null;
+  const creditNote = kinIsCreditNote(item) ? kinCreditNoteView(item) : null;
+  const creditNoteLocked = creditNote !== null && creditNote.state !== "draft";
   const money = useKinMoneyActions(props);
   const rates = useKinRates(props, invoice !== null || quote !== null);
   const changes = useKinEntryChanges(props, item.key);
   const agent = useKinAskAgent(props);
   const mayUpdate = useAtomValue(kinClient.workUpdate.permissionAtom(environmentId));
   const ownerLevel = useKinOwnerLevel(environmentId);
+  const whoSees = kinEntryWhoSees(item, def, shell, ownerLevel);
   // A project's lead drafts its entries' words and figures (`can.edit`); state, files and the
   // rest are owner-level, which the host says by letting this reader set its client.
-  const canChange = mayUpdate && view.can.party;
-  const canDraft = mayUpdate && view.can.edit;
+  const canChange = mayUpdate && view.can.party && !creditNoteLocked;
+  const canDraft = mayUpdate && view.can.edit && !creditNoteLocked;
   // A company's own list: its status and who has it, as far as the host lets this reader.
   const ownList = def !== null && kinListCanBeSection({ ...def, archivedAt: null });
   const moves = canChange || (ownList && mayUpdate && view.can.states.length > 0);
   const give = ownList ? (props.give ?? null) : null;
   const canPay = useAtomValue(kinClient.workPaymentRecord.permissionAtom(environmentId));
   const [paying, setPaying] = useState(false);
+  const [draftingCreditNote, setDraftingCreditNote] = useState(false);
   const [takingBack, setTakingBack] = useState<string | null>(null);
   // The amount box waits on this question's answer: the reason it wasn't saved, or null.
   const [askingAmount, setAskingAmount] = useState<{
@@ -598,7 +625,10 @@ export function KinListEntry(
   const previewKey = `kin-entry:${environmentId}:${item.key}`;
   const { busy } = changes;
   const pay = (draft: KinPaymentDraft) => {
-    const checked = entry.balance === null ? null : kinPaymentCheck(draft, entry.balance.left);
+    const checked =
+      entry.balance === null
+        ? null
+        : kinPaymentCheck(draft, entry.balance.left, entry.balance.owed);
     if (checked === null || !checked.ok) return Promise.resolve(false);
     return changes.pay({
       amount: checked.amount,
@@ -609,9 +639,73 @@ export function KinListEntry(
     });
   };
   const draftNote = kinInvoiceDraftNote(item, invoice, def);
-  // A draft takes no payment: its Mark paid and Record payment wait for Issue, and say so.
-  const payLater = draftNote !== null && entry.finish?.pays != null ? draftNote : null;
-  const finish = payLater === null ? entry.finish : null;
+  // A draft invoice takes no payment: it says what Issue does, under its amount. Any invoice is
+  // paid only through Record payment, which covers a part and the whole.
+  const finish = invoice !== null ? null : entry.finish;
+  const recordsPayment =
+    invoice !== null && draftNote === null && entry.finish?.pays != null && entry.balance !== null;
+  const invoiceHead = invoice === null ? null : kinInvoiceHead(invoice, kinBilledName(item));
+  const due = invoice === null ? null : kinInvoiceDue(item, invoice);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  // The entry's amount, as the headline, or as a row where an invoice leads with what is due.
+  const amountBlock = (headline: boolean) =>
+    amountEdit !== null && canDraft ? (
+      <KinCountryFirstField environmentId={environmentId} label={KIN_LISTS.entry.amount}>
+        <div>
+          <KinEntryText
+            headline={headline}
+            numeric
+            label={KIN_LISTS.entry.amount}
+            shown={entry.amount}
+            draft={amountEdit.draft}
+            placeholder={KIN_LISTS.entry.amountPlaceholder}
+            disabled={busy}
+            ask={changes.ask}
+            onSave={async (text) => {
+              const checked = kinAmountCheck(
+                text,
+                amountEdit.currency,
+                amountEdit.received,
+                amountEdit.belowZero,
+              );
+              if (!checked.ok) return checked.problem;
+              const save = () => changes.edit(item.rev, { amount: checked.value }, text.trim());
+              const question = kinIssuedAmountQuestion(item, checked.value, shell);
+              if (question === null) return save();
+              return new Promise<string | null>((done) =>
+                setAskingAmount({ question, save, done }),
+              );
+            }}
+          />
+        </div>
+      </KinCountryFirstField>
+    ) : entry.amount === null ? null : (
+      <p
+        className={
+          headline
+            ? "text-2xl font-semibold tracking-tight text-foreground tabular-nums"
+            : "text-sm text-foreground tabular-nums"
+        }
+      >
+        {entry.amount}
+      </p>
+    );
+  const stateItems = entry.states
+    .filter((choice) => canChange || choice.current || view.can.states.includes(choice.state))
+    .map((choice) => (
+      <MenuItem
+        key={choice.state}
+        disabled={choice.current}
+        onClick={() => void changes.update(item.rev, { state: choice.state })}
+      >
+        <KinWorkStateIcon state={choice.state} />
+        {choice.label}
+      </MenuItem>
+    ));
+  const history =
+    invoice === null
+      ? { shown: view.history, earlier: null, hide: null }
+      : kinInvoiceHistoryFold(view.history, historyOpen);
   const { amountEdit } = entry;
   const held = Option.getOrNull(AsyncResult.value(useAtomValue(kinWorkChoicesAtom(props))));
   const clients = held?.clients ?? [];
@@ -634,26 +728,300 @@ export function KinListEntry(
       <KinMakeDocumentStep
         {...props}
         itemKey={item.key}
-        list={def?.list ?? (making === "pdf" ? "quotes" : "invoices")}
+        list={
+          def?.list ??
+          (creditNote !== null ? KIN_CREDIT_NOTES_LIST : making === "pdf" ? "quotes" : "invoices")
+        }
         {...(making === "pdf" ? { title: KIN_INVOICES.makePdf } : {})}
         currency={item.amount?.currency ?? def?.currency ?? KIN_DEFAULT_HOME_CURRENCY}
         actions={money}
         party={item.party ?? null}
-        backLabel={invoice?.heading ?? item.title}
+        backLabel={invoice?.heading ?? creditNote?.heading ?? item.title}
         onClose={() => setMaking(null)}
       />
     );
+  const details = (
+    <>
+      <dl className="grid grid-cols-[auto_1fr] items-center gap-x-4 gap-y-2 text-sm">
+        {entry.dateLabel === null ? null : (
+          <>
+            <dt className="text-muted-foreground">{entry.dateLabel}</dt>
+            <dd className="flex min-w-0 items-center text-foreground">
+              {canChange ? (
+                <DayMenu
+                  label={entry.dateLabel}
+                  text={entry.date}
+                  day={entry.dateDay}
+                  now={props.now}
+                  zone={names.zone}
+                  disabled={busy}
+                  onPick={(day) =>
+                    void changes.update(
+                      item.rev,
+                      day === null ? { dateAt: null } : { dateAt: day, dateAllDay: true },
+                    )
+                  }
+                />
+              ) : (
+                (entry.date ?? KIN_LISTS.entry.noDate)
+              )}
+            </dd>
+          </>
+        )}
+        {entry.dueLabel === null ? null : (
+          <>
+            <dt className="text-muted-foreground">{entry.dueLabel}</dt>
+            <dd className="flex min-w-0 items-center text-foreground">
+              {canChange && !entry.closed ? (
+                <DayMenu
+                  label={entry.dueLabel}
+                  text={entry.due}
+                  day={entry.dueDay}
+                  now={props.now}
+                  zone={names.zone}
+                  disabled={busy}
+                  onPick={(day) =>
+                    void changes.update(
+                      item.rev,
+                      day === null ? { dueAt: null } : { dueAt: day, dueAllDay: true },
+                    )
+                  }
+                />
+              ) : (
+                (entry.due ?? KIN_LISTS.entry.noDate)
+              )}
+            </dd>
+          </>
+        )}
+        {entry.facts
+          .map((said) => ({
+            ...said,
+            label: said.id === "party" ? named(said.label) : said.label,
+          }))
+          .map((fact) => {
+            const { billTo } = entry;
+            if (
+              fact.id === "party" &&
+              billTo !== null &&
+              item.party === undefined &&
+              (billTo.typed || naming || !clientsOn)
+            )
+              return (
+                <BillToRows
+                  key={fact.id}
+                  billTo={billTo}
+                  canName={canDraft && billTo.editable}
+                  canUseClient={canChange && billTo.editable && clientsOn && billTo.typed}
+                  useClientLabel={named(KIN_BILL_TO.useClient)}
+                  opening={naming}
+                  busy={busy}
+                  clients={clients.map((row) => ({ value: row.key, label: row.name }))}
+                  onSave={async (key, value) => {
+                    const failed = await changes.edit(item.rev, {
+                      fields: kinBillToFieldPatch(key, value),
+                    });
+                    if (failed === null) setNaming(false);
+                    return failed;
+                  }}
+                  onCancelName={() => setNaming(false)}
+                  onUseClient={(key) => void changes.update(item.rev, kinUseClientInstead(key))}
+                />
+              );
+            const opens = open(fact);
+            const picks =
+              canChange &&
+              fact.id !== "owner" &&
+              !(creditNote !== null && fact.id === "party") &&
+              (fact.id === "category" || billing);
+            const offersName =
+              fact.id === "party" &&
+              billTo !== null &&
+              item.party === undefined &&
+              canDraft &&
+              billTo.editable;
+            if (!picks && fact.value === null) return null;
+            return (
+              <div key={fact.id} className="contents">
+                <dt className="text-muted-foreground">{fact.label}</dt>
+                <dd className="flex min-w-0 flex-wrap items-center gap-1 text-foreground">
+                  {picks ? (
+                    <KinEntryPick
+                      label={fact.label}
+                      shown={fact.value}
+                      current={fact.current}
+                      disabled={busy}
+                      choices={
+                        fact.id === "category"
+                          ? fact.choices
+                          : (fact.id === "project" ? projects : clients).map((row) => ({
+                              value: row.key,
+                              label: row.name,
+                            }))
+                      }
+                      onPick={(value) =>
+                        void changes.update(
+                          item.rev,
+                          fact.id === "category"
+                            ? { listCategory: value as never }
+                            : fact.id === "project"
+                              ? { project: value }
+                              : { party: value },
+                        )
+                      }
+                    />
+                  ) : opens === null ? (
+                    <span className="truncate">{fact.value}</span>
+                  ) : null}
+                  {opens === null ? null : (
+                    <Button size="xs" variant="ghost" className="max-w-full" onClick={opens}>
+                      <span className="truncate">{picks ? "Open" : fact.value}</span>
+                    </Button>
+                  )}
+                  {offersName ? (
+                    <Button size="xs" variant="ghost" onClick={() => setNaming(true)}>
+                      {KIN_BILL_TO.byName}
+                    </Button>
+                  ) : null}
+                </dd>
+              </div>
+            );
+          })}
+        {entry.repeat === null ? null : (
+          <>
+            <dt className="text-muted-foreground">{KIN_LISTS.entry.repeats}</dt>
+            <dd className="flex min-w-0 flex-wrap items-center gap-2 text-foreground">
+              <span className="inline-flex items-center gap-1.5">
+                <RepeatIcon aria-hidden className="size-3.5 text-muted-foreground" />
+                {entry.repeat}
+              </span>
+              {canChange ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={busy}
+                  onClick={() => void changes.update(item.rev, { repeat: null })}
+                >
+                  {KIN_LISTS.entry.stopRepeat}
+                </Button>
+              ) : null}
+            </dd>
+          </>
+        )}
+        {entry.fields
+          .filter(
+            (field) =>
+              (invoice === null && creditNote === null) || field.key !== KIN_INVOICE_NUMBER_FIELD,
+          )
+          .map((field) => (
+            <div key={field.key} className="contents">
+              <dt className="flex items-center gap-1.5 self-start pt-0.5 text-muted-foreground">
+                {field.label}
+                {field.private ? <KinWorkPrivateMark /> : null}
+              </dt>
+              <dd className="flex min-w-0 flex-col items-start gap-1.5 text-foreground">
+                <InvoiceFileDoc
+                  doc={kinInvoiceFileDoc(field, invoice ?? creditNote)}
+                  onOpenDoc={props.onOpenDoc}
+                />
+                {canDraft &&
+                !field.retired &&
+                (canChange || field.type !== "file") &&
+                !(creditNote !== null && field.key === "invoice") &&
+                !(item.list === "receipts" && field.key === KIN_INVOICE_NUMBER_FIELD) ? (
+                  <FieldEdit
+                    {...props}
+                    field={field}
+                    currency={amountEdit?.currency ?? def?.currency ?? KIN_DEFAULT_HOME_CURRENCY}
+                    busy={busy}
+                    zone={names.zone}
+                    previewKey={previewKey}
+                    people={people}
+                    clients={clients}
+                    projects={projects}
+                    onSet={(value) => changes.update(item.rev, { fields: { [field.key]: value } })}
+                    onEdit={(value) => changes.edit(item.rev, { fields: { [field.key]: value } })}
+                  />
+                ) : creditNote !== null &&
+                  field.key === "invoice" &&
+                  creditNote.invoiceKey !== null ? (
+                  <div>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => props.onOpenKey(creditNote.invoiceKey!)}
+                    >
+                      {creditNote.invoiceName ?? field.text}
+                    </Button>
+                  </div>
+                ) : field.files.length > 0 ? (
+                  <EntryFiles {...props} files={field.files} previewKey={previewKey} />
+                ) : field.opens !== null && (field.opens.list === "projects" || opensClients) ? (
+                  <div>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() =>
+                        field.opens?.list === "projects"
+                          ? props.onOpenProject(field.opens.key)
+                          : field.opens === null
+                            ? undefined
+                            : props.onOpenClient(field.opens.key)
+                      }
+                    >
+                      {field.text}
+                    </Button>
+                  </div>
+                ) : (
+                  <span
+                    className={cn(
+                      "whitespace-pre-wrap",
+                      field.text === null && "text-muted-foreground",
+                    )}
+                  >
+                    {field.text ?? "–"}
+                  </span>
+                )}
+                {field.retired ? (
+                  <span className="text-xs text-muted-foreground">
+                    {KIN_LISTS.entry.retiredField}
+                  </span>
+                ) : null}
+              </dd>
+            </div>
+          ))}
+      </dl>
+      {view.privacy.private && ownerLevel && !view.shared ? (
+        <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          <KinWorkPrivateMark />
+          {kinEntryPrivateLine(item.owner, props.directory.names)}
+        </p>
+      ) : null}
+      {whoSees !== null ? (
+        <p className="text-xs text-muted-foreground">{whoSees.line}</p>
+      ) : view.can.share ? (
+        <KinWorkShareRow
+          environmentId={environmentId}
+          orgId={props.orgId}
+          itemKey={item.key}
+          shared={view.shared}
+          disabled={busy}
+          copy={KIN_ENTRY_SHARE}
+        />
+      ) : null}
+    </>
+  );
   return (
     <>
       <SheetHeader>
         <div className="flex flex-col gap-1 pe-8">
-          <SheetDescription>{entry.heading}</SheetDescription>
-          <SheetTitle>{invoice?.heading ?? item.title}</SheetTitle>
-          {invoice?.description == null ? null : (
-            <p className="text-sm text-muted-foreground">{invoice.description}</p>
-          )}
+          <SheetDescription>{invoiceHead?.quiet ?? entry.heading}</SheetDescription>
+          <SheetTitle>{invoiceHead?.title ?? creditNote?.heading ?? item.title}</SheetTitle>
           <KinAsideNote {...props} record={item.key} names={props.directory.names} />
           <KinWatchLine environmentId={environmentId} orgId={props.orgId} recordKey={item.key} />
+          <KinSinceLookedLine
+            view={props.sinceLooked ?? null}
+            onOpen={() => scrollIntoViewRespectingMotion(historyRef.current)}
+          />
           {props.offLine == null ? null : (
             <p role="note" className="text-pretty text-sm text-muted-foreground">
               {props.offLine}
@@ -663,52 +1031,46 @@ export function KinListEntry(
       </SheetHeader>
       <div className="flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto px-6 pb-6">
         <div className="flex flex-col gap-3">
-          {amountEdit !== null && canDraft ? (
-            <KinCountryFirstField environmentId={environmentId} label={KIN_LISTS.entry.amount}>
-              <div>
-                <KinEntryText
-                  headline
-                  numeric
-                  label={KIN_LISTS.entry.amount}
-                  shown={entry.amount}
-                  draft={amountEdit.draft}
-                  placeholder={KIN_LISTS.entry.amountPlaceholder}
-                  disabled={busy}
-                  ask={changes.ask}
-                  onSave={async (text) => {
-                    const checked = kinAmountCheck(
-                      text,
-                      amountEdit.currency,
-                      amountEdit.received,
-                      amountEdit.belowZero,
-                    );
-                    if (!checked.ok) return checked.problem;
-                    const save = () =>
-                      changes.edit(item.rev, { amount: checked.value }, text.trim());
-                    const question = kinIssuedAmountQuestion(item, checked.value);
-                    if (question === null) return save();
-                    return new Promise<string | null>((done) =>
-                      setAskingAmount({ question, save, done }),
-                    );
-                  }}
-                />
-              </div>
-            </KinCountryFirstField>
-          ) : entry.amount === null ? null : (
-            <p className="text-2xl font-semibold tracking-tight text-foreground tabular-nums">
-              {entry.amount}
+          {due === null ? (
+            amountBlock(true)
+          ) : (
+            <div className="flex flex-col gap-0.5">
+              <p className="text-2xl font-semibold tracking-tight text-foreground tabular-nums">
+                {due.figure}{" "}
+                <span className="text-sm font-normal text-muted-foreground">
+                  {KIN_INVOICE_PAGE.due}
+                </span>
+              </p>
+              {entry.due === null ? null : (
+                <p
+                  className={cn(
+                    "text-sm",
+                    entry.late ? "text-destructive-foreground" : "text-muted-foreground",
+                  )}
+                >
+                  {KIN_INVOICE_PAGE.dueLine(entry.due, entry.late)}
+                </p>
+              )}
+              {due.line === null ? null : (
+                <p className="text-sm text-muted-foreground tabular-nums">{due.line}</p>
+              )}
+            </div>
+          )}
+          {draftNote === null || invoice === null ? null : (
+            <p className="text-sm text-muted-foreground">
+              {KIN_INVOICE_PAGE.issueLine(invoice.prefix)}
             </p>
           )}
           <div className="flex flex-wrap items-center gap-2 text-sm text-foreground">
             <KinWorkStateIcon state={entry.state} />
-            <span>{quote?.stateLabel ?? entry.stateLabel}</span>
+            <span>{quote?.stateLabel ?? creditNote?.stateLabel ?? entry.stateLabel}</span>
             {invoice?.void === true ? (
               entry.stateLabel === KIN_INVOICES.void ? null : (
                 <Badge size="sm" variant="secondary">
                   {KIN_INVOICES.void}
                 </Badge>
               )
-            ) : entry.late && quote === null ? (
+            ) : entry.late && quote === null && creditNote === null && due === null ? (
               <Badge size="sm" variant="error">
                 {KIN_LISTS.late}
               </Badge>
@@ -725,8 +1087,15 @@ export function KinListEntry(
           {invoice !== null ? (
             <>
               <KinInvoiceCurrency {...props} item={item} rates={rates} settled={invoice.settled} />
-              <KinInvoiceFigures invoice={invoice} />
+              {due === null ? <KinInvoiceFigures invoice={invoice} /> : null}
               <KinInvoiceSent invoice={invoice} />
+              <KinInvoiceCreditOffer
+                {...props}
+                itemKey={item.key}
+                invoice={invoice}
+                actions={money}
+                busy={busy}
+              />
             </>
           ) : entry.balance === null ? null : (
             <dl className="grid grid-cols-2 gap-x-6 text-sm">
@@ -742,7 +1111,35 @@ export function KinListEntry(
               </div>
             </dl>
           )}
-          {quote !== null ? (
+          {invoice !== null ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {!recordsPayment || !canPay || paying || !canChange ? null : (
+                <Button size="sm" disabled={busy} onClick={() => setPaying(true)}>
+                  {KIN_INVOICE_PAGE.recordPayment}
+                </Button>
+              )}
+              <KinInvoiceActions
+                {...props}
+                itemKey={item.key}
+                invoice={invoice}
+                def={def}
+                actions={money}
+                busy={busy}
+                party={item.party ?? null}
+                onMake={() => setMaking("invoice")}
+                onCreditNote={() => setDraftingCreditNote(true)}
+                status={
+                  !moves ? null : (
+                    <MenuSub>
+                      <MenuSubTrigger>{KIN_LISTS.entry.status}</MenuSubTrigger>
+                      <MenuSubPopup>{stateItems}</MenuSubPopup>
+                    </MenuSub>
+                  )
+                }
+              />
+              {give}
+            </div>
+          ) : quote !== null ? (
             <KinQuoteActions
               {...props}
               item={item}
@@ -754,11 +1151,17 @@ export function KinListEntry(
               onState={(state) => void changes.update(item.rev, { state })}
               onMakePdf={() => setMaking("pdf")}
             />
+          ) : creditNote !== null ? (
+            <KinCreditNoteActions
+              {...props}
+              item={item}
+              note={creditNote}
+              actions={money}
+              busy={busy}
+              onMakePdf={() => setMaking("pdf")}
+            />
           ) : !moves && give === null ? null : (
             <div className="flex flex-wrap items-center gap-2">
-              {payLater === null ? null : (
-                <p className="w-full text-sm text-muted-foreground">{payLater}</p>
-              )}
               {finish === null || !canChange ? null : (
                 <Button
                   size="sm"
@@ -788,23 +1191,7 @@ export function KinListEntry(
                     {KIN_LISTS.entry.status}
                     <ChevronDownIcon />
                   </MenuTrigger>
-                  <MenuPopup align="start">
-                    {entry.states
-                      .filter(
-                        (choice) =>
-                          canChange || choice.current || view.can.states.includes(choice.state),
-                      )
-                      .map((choice) => (
-                        <MenuItem
-                          key={choice.state}
-                          disabled={choice.current}
-                          onClick={() => void changes.update(item.rev, { state: choice.state })}
-                        >
-                          <KinWorkStateIcon state={choice.state} />
-                          {choice.label}
-                        </MenuItem>
-                      ))}
-                  </MenuPopup>
+                  <MenuPopup align="start">{stateItems}</MenuPopup>
                 </Menu>
               )}
               {give}
@@ -813,18 +1200,6 @@ export function KinListEntry(
           {canChange && kinSuggestion(item) ? (
             <KinSuggestionKeep {...props} item={item} def={def} />
           ) : null}
-          {invoice === null ? null : (
-            <KinInvoiceActions
-              {...props}
-              itemKey={item.key}
-              invoice={invoice}
-              def={def}
-              actions={money}
-              busy={busy}
-              party={item.party ?? null}
-              onMake={() => setMaking("invoice")}
-            />
-          )}
           <KinMoneyActionNotice actions={money} onOpenDoc={props.onOpenDoc} />
           {paying ? (
             <PaymentForm
@@ -835,262 +1210,48 @@ export function KinListEntry(
               onCancel={() => setPaying(false)}
             />
           ) : null}
+          {draftingCreditNote && invoice?.creditNoteMax != null ? (
+            <KinCreditNoteDraftForm
+              owed={invoice.creditNoteMax}
+              busy={busy || money.busy}
+              onSave={async (input) => {
+                const made = await money.draftCreditNote(item.key, input);
+                if (made === null) return false;
+                setDraftingCreditNote(false);
+                props.onOpenKey(made.key);
+                return true;
+              }}
+              onCancel={() => setDraftingCreditNote(false)}
+            />
+          ) : null}
           {changes.problem === null ? null : (
             <Alert variant="error">
               <AlertDescription>{changes.problem}</AlertDescription>
             </Alert>
           )}
-          <dl className="grid grid-cols-[auto_1fr] items-center gap-x-4 gap-y-2 text-sm">
-            {entry.dateLabel === null ? null : (
-              <>
-                <dt className="text-muted-foreground">{entry.dateLabel}</dt>
-                <dd className="flex min-w-0 items-center text-foreground">
-                  {canChange ? (
-                    <DayMenu
-                      label={entry.dateLabel}
-                      text={entry.date}
-                      day={entry.dateDay}
-                      now={props.now}
-                      zone={names.zone}
-                      disabled={busy}
-                      onPick={(day) =>
-                        void changes.update(
-                          item.rev,
-                          day === null ? { dateAt: null } : { dateAt: day, dateAllDay: true },
-                        )
-                      }
-                    />
-                  ) : (
-                    (entry.date ?? KIN_LISTS.entry.noDate)
-                  )}
-                </dd>
-              </>
-            )}
-            {entry.dueLabel === null ? null : (
-              <>
-                <dt className="text-muted-foreground">{entry.dueLabel}</dt>
-                <dd className="flex min-w-0 items-center text-foreground">
-                  {canChange && !entry.closed ? (
-                    <DayMenu
-                      label={entry.dueLabel}
-                      text={entry.due}
-                      day={entry.dueDay}
-                      now={props.now}
-                      zone={names.zone}
-                      disabled={busy}
-                      onPick={(day) =>
-                        void changes.update(
-                          item.rev,
-                          day === null ? { dueAt: null } : { dueAt: day, dueAllDay: true },
-                        )
-                      }
-                    />
-                  ) : (
-                    (entry.due ?? KIN_LISTS.entry.noDate)
-                  )}
-                </dd>
-              </>
-            )}
-            {entry.facts
-              .map((said) => ({
-                ...said,
-                label: said.id === "party" ? named(said.label) : said.label,
-              }))
-              .map((fact) => {
-                const { billTo } = entry;
-                if (
-                  fact.id === "party" &&
-                  billTo !== null &&
-                  item.party === undefined &&
-                  (billTo.typed || naming || !clientsOn)
-                )
-                  return (
-                    <BillToRows
-                      key={fact.id}
-                      billTo={billTo}
-                      canName={canDraft && billTo.editable}
-                      canUseClient={canChange && billTo.editable && clientsOn && billTo.typed}
-                      useClientLabel={named(KIN_BILL_TO.useClient)}
-                      opening={naming}
-                      busy={busy}
-                      clients={clients.map((row) => ({ value: row.key, label: row.name }))}
-                      onSave={async (key, value) => {
-                        const failed = await changes.edit(item.rev, {
-                          fields: kinBillToFieldPatch(key, value),
-                        });
-                        if (failed === null) setNaming(false);
-                        return failed;
-                      }}
-                      onCancelName={() => setNaming(false)}
-                      onUseClient={(key) => void changes.update(item.rev, kinUseClientInstead(key))}
-                    />
-                  );
-                const opens = open(fact);
-                const picks =
-                  canChange && fact.id !== "owner" && (fact.id === "category" || billing);
-                const offersName =
-                  fact.id === "party" &&
-                  billTo !== null &&
-                  item.party === undefined &&
-                  canDraft &&
-                  billTo.editable;
-                if (!picks && fact.value === null) return null;
-                return (
-                  <div key={fact.id} className="contents">
-                    <dt className="text-muted-foreground">{fact.label}</dt>
-                    <dd className="flex min-w-0 flex-wrap items-center gap-1 text-foreground">
-                      {picks ? (
-                        <KinEntryPick
-                          label={fact.label}
-                          shown={fact.value}
-                          current={fact.current}
-                          disabled={busy}
-                          choices={
-                            fact.id === "category"
-                              ? fact.choices
-                              : (fact.id === "project" ? projects : clients).map((row) => ({
-                                  value: row.key,
-                                  label: row.name,
-                                }))
-                          }
-                          onPick={(value) =>
-                            void changes.update(
-                              item.rev,
-                              fact.id === "category"
-                                ? { listCategory: value as never }
-                                : fact.id === "project"
-                                  ? { project: value }
-                                  : { party: value },
-                            )
-                          }
-                        />
-                      ) : opens === null ? (
-                        <span className="truncate">{fact.value}</span>
-                      ) : null}
-                      {opens === null ? null : (
-                        <Button size="xs" variant="ghost" onClick={opens}>
-                          {picks ? "Open" : fact.value}
-                        </Button>
-                      )}
-                      {offersName ? (
-                        <Button size="xs" variant="ghost" onClick={() => setNaming(true)}>
-                          {KIN_BILL_TO.byName}
-                        </Button>
-                      ) : null}
-                    </dd>
-                  </div>
-                );
-              })}
-            {entry.repeat === null ? null : (
-              <>
-                <dt className="text-muted-foreground">{KIN_LISTS.entry.repeats}</dt>
-                <dd className="flex min-w-0 flex-wrap items-center gap-2 text-foreground">
-                  <span className="inline-flex items-center gap-1.5">
-                    <RepeatIcon aria-hidden className="size-3.5 text-muted-foreground" />
-                    {entry.repeat}
-                  </span>
-                  {canChange ? (
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      disabled={busy}
-                      onClick={() => void changes.update(item.rev, { repeat: null })}
-                    >
-                      {KIN_LISTS.entry.stopRepeat}
-                    </Button>
-                  ) : null}
-                </dd>
-              </>
-            )}
-            {entry.fields
-              .filter((field) => invoice === null || field.key !== KIN_INVOICE_NUMBER_FIELD)
-              .map((field) => (
-                <div key={field.key} className="contents">
-                  <dt className="flex items-center gap-1.5 self-start pt-0.5 text-muted-foreground">
-                    {field.label}
-                    {field.private ? <KinWorkPrivateMark /> : null}
-                  </dt>
-                  <dd className="flex min-w-0 flex-col items-start gap-1.5 text-foreground">
-                    <InvoiceFileDoc
-                      doc={kinInvoiceFileDoc(field, invoice)}
-                      onOpenDoc={props.onOpenDoc}
-                    />
-                    {canDraft && !field.retired && (canChange || field.type !== "file") ? (
-                      <FieldEdit
-                        {...props}
-                        field={field}
-                        currency={
-                          amountEdit?.currency ?? def?.currency ?? KIN_DEFAULT_HOME_CURRENCY
-                        }
-                        busy={busy}
-                        zone={names.zone}
-                        previewKey={previewKey}
-                        people={people}
-                        clients={clients}
-                        projects={projects}
-                        onSet={(value) =>
-                          changes.update(item.rev, { fields: { [field.key]: value } })
-                        }
-                        onEdit={(value) =>
-                          changes.edit(item.rev, { fields: { [field.key]: value } })
-                        }
-                      />
-                    ) : field.files.length > 0 ? (
-                      <EntryFiles {...props} files={field.files} previewKey={previewKey} />
-                    ) : field.opens !== null &&
-                      (field.opens.list === "projects" || opensClients) ? (
-                      <div>
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          onClick={() =>
-                            field.opens?.list === "projects"
-                              ? props.onOpenProject(field.opens.key)
-                              : field.opens === null
-                                ? undefined
-                                : props.onOpenClient(field.opens.key)
-                          }
-                        >
-                          {field.text}
-                        </Button>
-                      </div>
-                    ) : (
-                      <span
-                        className={cn(
-                          "whitespace-pre-wrap",
-                          field.text === null && "text-muted-foreground",
-                        )}
-                      >
-                        {field.text ?? "–"}
-                      </span>
-                    )}
-                    {field.retired ? (
-                      <span className="text-xs text-muted-foreground">
-                        {KIN_LISTS.entry.retiredField}
-                      </span>
-                    ) : null}
-                  </dd>
-                </div>
-              ))}
-          </dl>
-          {view.privacy.private && ownerLevel && !view.shared ? (
-            <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              <KinWorkPrivateMark />
-              {kinEntryPrivateLine(item.owner, props.directory.names)}
-            </p>
-          ) : null}
-          {view.can.share ? (
-            <KinWorkShareRow
-              environmentId={environmentId}
-              orgId={props.orgId}
-              itemKey={item.key}
-              shared={view.shared}
-              disabled={busy}
-              copy={KIN_ENTRY_SHARE}
-            />
-          ) : null}
+          {invoice === null ? details : null}
         </div>
-        {entry.otherFiles.length === 0 ? null : (
+        {invoice === null ? null : (
+          <Section
+            title={KIN_INVOICE_PAGE.details}
+            fold={{ summary: KIN_INVOICE_PAGE.detailsLine }}
+          >
+            <div className="flex flex-col gap-4 px-2">
+              {due === null ? null : (
+                <>
+                  {amountBlock(false)}
+                  <KinInvoiceFigures invoice={invoice} />
+                </>
+              )}
+              {details}
+              {entry.otherFiles.length === 0 ? null : (
+                <EntryFiles {...props} files={entry.otherFiles} previewKey={previewKey} />
+              )}
+              <KinInvoiceDocuments invoice={invoice} onOpenDoc={props.onOpenDoc} />
+            </div>
+          </Section>
+        )}
+        {invoice !== null || entry.otherFiles.length === 0 ? null : (
           <Section title={KIN_LISTS.entry.files}>
             <EntryFiles {...props} files={entry.otherFiles} previewKey={previewKey} />
           </Section>
@@ -1105,8 +1266,8 @@ export function KinListEntry(
               canPay={canPay}
               busy={busy}
               onTakeBack={setTakingBack}
+              onOpenKey={props.onOpenKey}
             />
-            <KinInvoiceDocuments invoice={invoice} onOpenDoc={props.onOpenDoc} />
           </>
         ) : entry.balance === null ? null : (
           <Section title={KIN_LISTS.entry.payments}>
@@ -1168,21 +1329,35 @@ export function KinListEntry(
           </Section>
         )}
         {props.links}
-        <Section title={KIN_LISTS.entry.history}>
-          <ol className="flex flex-col gap-1.5">
-            {view.history.map((line) => (
-              <li key={line.key} className="flex gap-3 text-sm">
-                <span className="w-14 shrink-0 text-xs leading-5 text-muted-foreground tabular-nums">
-                  {line.when}
-                </span>
-                <span className="min-w-0 flex-1 text-foreground">{line.text}</span>
-              </li>
-            ))}
-          </ol>
-          {view.historyNote === null ? null : (
-            <p className="text-xs text-muted-foreground">{view.historyNote}</p>
-          )}
-        </Section>
+        <div ref={historyRef}>
+          <Section title={KIN_LISTS.entry.history}>
+            <ol className="flex flex-col gap-1.5">
+              {history.shown.map((line) => (
+                <li key={line.key} className="flex gap-3 text-sm">
+                  <span className="w-14 shrink-0 text-xs leading-5 text-muted-foreground tabular-nums">
+                    {line.when}
+                  </span>
+                  <span className="min-w-0 flex-1 text-foreground">{line.text}</span>
+                </li>
+              ))}
+            </ol>
+            {history.earlier === null && history.hide === null ? null : (
+              <div>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  aria-expanded={historyOpen}
+                  onClick={() => setHistoryOpen(!historyOpen)}
+                >
+                  {history.earlier ?? history.hide}
+                </Button>
+              </div>
+            )}
+            {view.historyNote === null || history.earlier !== null ? null : (
+              <p className="text-xs text-muted-foreground">{view.historyNote}</p>
+            )}
+          </Section>
+        </div>
         {agent === null ? null : (
           <div>
             <Button

@@ -21,15 +21,19 @@ import {
   ProviderInstanceId,
   ProviderDriverKind,
   ProviderThreadId,
+  type OrchestrationV2ProviderFailure,
   ProviderTurnId,
   RuntimeRequestId,
   TurnItemId,
   type ProviderApprovalDecision,
   type RuntimeMode,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as CheckpointStore from "../../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../../config.ts";
 import * as Layer from "effect/Layer";
@@ -37,6 +41,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -51,13 +56,24 @@ import * as Budget from "./KinBudget.ts";
 import * as MemoryCache from "../memory/MemoryCache.ts";
 import * as Hub from "../chat/KinChatHub.ts";
 import * as WakeupRunner from "./WakeupRunner.ts";
+import { fingerprintPrompt } from "./sessionCarry.ts";
 import * as KinStop from "./KinStop.ts";
 import * as KinLeadRegistry from "./KinLeadRegistry.ts";
 import * as KinEventQueue from "./KinEventQueue.ts";
 import * as KinIssuedTokens from "../mcp/KinIssuedTokens.ts";
-import { recordAudience, turnAudience } from "./Audience.ts";
-import { KinLeadPrompt, KinLeadPromptError, type KinLeadPromptInput } from "./LeadPrompt.ts";
+import { recordAudience, turnAudience, turnChat } from "./Audience.ts";
+import { quoteLines } from "./quote.ts";
+import {
+  CARRIED_TURN_NOTE,
+  KinLeadPrompt,
+  KinLeadPromptError,
+  PROMPT_HEADINGS,
+  QUOTE_LABELS,
+  renderSessionDelta,
+  type KinLeadPromptInput,
+} from "./LeadPrompt.ts";
 import { KinTurnContent } from "./turn/content.ts";
+import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ThreadLaunch from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as TaskFolders from "../../workspace/TaskFolders.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
@@ -95,7 +111,7 @@ export const selection = {
 };
 const project = {
   id: ProjectId.make("kin:org"),
-  title: "Kin · Org",
+  title: "Avalon Flow · Org",
   workspaceRoot: "/private/tmp",
   repositoryIdentity: null,
   faviconPath: null,
@@ -121,8 +137,8 @@ export const seed = Effect.gen(function* () {
   const models = yield* encodeJson(selection);
   yield* sql`INSERT INTO kin_leads (agent_id, org_id, name, level_since, models_json, worker_projects_json, owner_chat_id) VALUES ('lead', 'org', 'Lead', 0, ${models}, '[]', 'owner-chat')`;
 });
-export const event = (id: string) =>
-  decodeEvent({
+export const event = (id: string) => {
+  const built = decodeEvent({
     _tag: "routine",
     orgId,
     agentId,
@@ -132,6 +148,9 @@ export const event = (id: string) =>
     provenance: { _tag: "system" },
     routine: "owner_check",
   });
+  if (built._tag !== "routine") throw new Error("Expected a routine event.");
+  return built;
+};
 
 /** One tool call by the running turn (`work`), back once T3 has recorded it. */
 export const toolCall = Effect.fn("test.toolCall")(function* (
@@ -151,6 +170,89 @@ export const toolCall = Effect.fn("test.toolCall")(function* (
       Stream.runDrain,
     );
 });
+// A human message in the lead's lane, the chat its notices and replies go to.
+export const laneMessage = (
+  id: string,
+  chatId = "owner-chat",
+  personId = "owner",
+  memberId = "owner-member",
+) =>
+  decodeEvent({
+    _tag: "chat.message",
+    orgId,
+    agentId,
+    eventId: id,
+    receivedAt: "2026-11-08T00:00:00.000Z",
+    dedupeKey: id,
+    provenance: { _tag: "human", personId, memberId },
+    chatId,
+    messageId: id,
+  });
+export const run = Effect.fn("test.run")(function* () {
+  const runner = yield* WakeupRunner.WakeupRunner;
+  const fiber = yield* runner.runOnce(orgId, agentId).pipe(Effect.forkChild);
+  yield* TestClock.adjust("20 seconds");
+  return fiber;
+});
+export const seedDirectChats = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  for (const chat of ["direct", "other-direct"])
+    yield* sql`INSERT INTO kin_chats (chat_id, org_id, kind, direct_key, last_seq, created_at)
+      VALUES (${chat}, 'org', 'direct', ${`owner:${chat}`}, 0, '2026-11-08T00:00:00.000Z')`;
+});
+/** The owner's stored message behind a lane event, so only the owner reads the turn. */
+export const ownerSays = Effect.fn("test.ownerSays")(function* (id: string, chatId = "owner-chat") {
+  const sql = yield* SqlClient.SqlClient;
+  const at = "2026-11-08T00:00:00.000Z";
+  yield* sql`INSERT OR IGNORE INTO kin_chat_members (member_id, org_id, chat_id, principal_kind, person_id, role, joined_at)
+    VALUES (${`${chatId}-owner`}, 'org', ${chatId}, 'person', 'owner', 'owner', ${at})`;
+  yield* sql`INSERT OR IGNORE INTO kin_messages (message_id, org_id, chat_id, seq, author_kind,
+      author_person_id, author_member_id, author_role, kind, body, mentions_json, status, created_at)
+    VALUES (${id}, 'org', ${chatId},
+      (SELECT COALESCE(MAX(seq), 0) + 1 FROM kin_messages WHERE chat_id = ${chatId}), 'human', 'owner',
+      ${`${chatId}-owner`}, 'owner', 'text', 'Invented question', '[]', 'posted', ${at})`;
+  return laneMessage(id, chatId, "owner", `${chatId}-owner`);
+});
+export const wake = Effect.fn("test.wake")(function* (id: string, chatId = "direct") {
+  yield* (yield* KinEventQueue.KinEventQueue).enqueue(yield* ownerSays(id, chatId));
+  yield* Fiber.join(yield* run());
+});
+
+export const seedCarry = Effect.gen(function* () {
+  yield* seed;
+  yield* seedDirectChats;
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`UPDATE kin_orgs SET name = 'Tidewater Freight' WHERE org_id = ${orgId}`;
+  yield* sql`UPDATE kin_people SET display_name = 'Rhea', access = 'owner' WHERE org_id = ${orgId}`;
+  yield* sql`INSERT INTO kin_people (org_id, person_id, handle, display_name, access, created_at)
+    VALUES (${orgId}, 'meera', 'meera', 'Meera', 'co_owner', '2026-11-26'),
+      (${orgId}, 'zoya', 'zoya', 'Zoya', 'member', '2026-11-26')`;
+  yield* sql`UPDATE kin_leads SET owner_chat_id = 'direct' WHERE org_id = ${orgId}`;
+  yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, created_at)
+    VALUES (${orgId}, 'clients', 'Clients', 'CL', 0)`;
+  yield* sql`INSERT INTO kin_records (org_id, record_id, key, register_id, title, owner_kind,
+    owner_id, created_by_kind, origin_key, created_at, updated_at)
+    VALUES (${orgId}, 'harborview', 'CL-7', 'clients', 'Harborview Cold Storage',
+      'person', 'owner', 'person', 'harborview', 0, 0),
+      (${orgId}, 'depot', 'CL-8', 'clients', 'Pier Depot',
+        'person', 'owner', 'person', 'depot', 0, 0)`;
+  return sql;
+});
+export const harborviewChanged = Effect.fn("test.harborviewChanged")(function* (count = 1) {
+  const sql = yield* SqlClient.SqlClient;
+  for (let i = 1; i <= count; i++)
+    yield* sql`INSERT INTO kin_record_changes
+      (org_id, record_id, rev, at, actor_kind, actor_id, via, kind, fields_json)
+      VALUES (${orgId}, ${i % 2 === 1 ? "harborview" : "depot"}, ${i}, ${yield* Clock.currentTimeMillis},
+        'person', 'meera', 'owner', 'updated',
+        ${yield* encodeJson(
+          Array.from({ length: count === 1 ? 1 : 30 }, (_, field) => ({
+            field: `term ${field}`,
+            to: `Net 15 ${"warehouse ".repeat(70)}`,
+          })),
+        )})`;
+});
+
 type HarnessOptions = {
   readonly sharedWith?: ReadonlyArray<ThreadId>;
   readonly releaseEntered?: Deferred.Deferred<void>;
@@ -160,14 +262,23 @@ type HarnessOptions = {
   readonly entered?: Deferred.Deferred<void>;
   readonly failed?: boolean;
   readonly beforeTurn?: ProviderAdapter.ProviderAdapterV2SessionRuntime["startTurn"];
-  readonly replyText?: string;
+  readonly replyText?: string | ((runOrdinal: number) => string | undefined);
+  readonly toolOutputs?:
+    | ReadonlyArray<{ readonly tool: string; readonly output: string }>
+    | ((threadId: ThreadId) => ReadonlyArray<{ readonly tool: string; readonly output: string }>);
+  readonly turnText?: (input: KinLeadPromptInput) => string | undefined;
+  readonly recentChat?: boolean;
   /** The failed turn's failure code, as an adapter names it. */
   readonly failureCode?: string;
+  readonly failureClass?: OrchestrationV2ProviderFailure["class"];
   /** The failed turn's failure text; a full disk names itself here. */
   readonly failureMessage?: string;
   readonly writer?: Layer.Layer<Writer.MemoryWriter, never, SqlClient.SqlClient>;
   readonly piUsage?: boolean;
+  readonly cacheWrites?: ReadonlyMap<number, number>;
+  readonly compactsOn?: number;
   readonly prepare?: Memory.Memory["Service"]["prepareWakeup"];
+  readonly memoryChanges?: Pick<Memory.Memory["Service"], "changedItems" | "standingChange">;
   /** Reads a memory item; by default no item exists. */
   readonly readItem?: Memory.Memory["Service"]["readItemQuietly"];
   /** Each turn opens a command approval and ends only once it is answered. */
@@ -182,13 +293,16 @@ type HarnessOptions = {
   /** Runtime requests are opened with this capability instead of `live`. */
   readonly requestCapability?: "not_resumable";
   /** Each turn stays open until it is interrupted, then ends `interrupted`. */
-  readonly untilInterrupted?: boolean;
+  readonly untilInterrupted?: boolean | ((runOrdinal: number) => boolean);
+  readonly holdInterrupt?: Deferred.Deferred<void>;
   /** Replaces the in-memory database, for example with a file in a state directory. */
   readonly database?: Database;
   /** Runs inside each turn before it completes, as the provider's tool calls would. */
   readonly onTurn?: (input: { readonly threadId: ThreadId }) => Effect.Effect<void>;
   /** Each turn reports itself running, then completes only once this does. */
-  readonly holdRunning?: Deferred.Deferred<void>;
+  readonly holdRunning?:
+    | Deferred.Deferred<void>
+    | ((runOrdinal: number) => Deferred.Deferred<void> | undefined);
   /** Each item is one tool call a running turn makes (`holdRunning`, `untilInterrupted`). */
   readonly work?: Queue.Queue<void>;
   /** Messages the provider received as steers into a running turn. */
@@ -204,8 +318,13 @@ type HarnessOptions = {
   readonly steering?: Deferred.Deferred<void>;
   /** Every prompt the runner builds, in order. */
   readonly prompts?: Array<KinLeadPromptInput>;
+  readonly standingRules?: () => string;
+  readonly includeRulebook?: boolean;
+  readonly standingParts?: () => ReadonlyArray<string>;
+  readonly memoryIndex?: () => string;
   /** Called on every `readyLeads` pass the runner makes. */
   readonly onReadyLeads?: () => void;
+  readonly afterSteerClaim?: Effect.Effect<void>;
   /** The project id bootstrap returns, read on each call. */
   readonly projectId?: () => ProjectId;
   /**
@@ -219,13 +338,19 @@ type HarnessOptions = {
   readonly onDomainSubscribe?: () => void;
   /** More of T3's events the runner hears, as if a turn outside the fake provider made them. */
   readonly domainEvents?: Queue.Queue<OrchestrationV2DomainEvent>;
+  /** Replaces turn-content preparation, the last step before a wake is dispatched. */
+  readonly prepareContent?: KinTurnContent["Service"]["prepare"];
 };
 
-export function harness(options: HarnessOptions = {}) {
-  return harnessWith(options, Layer.empty);
+export function harness(options: HarnessOptions = {}, fixtureDatabase?: Database) {
+  return harnessWith(options, Layer.empty, fixtureDatabase);
 }
 
-export function harnessWith<A, E, R>(options: HarnessOptions, extra: Layer.Layer<A, E, R>) {
+export function harnessWith<A, E, R>(
+  options: HarnessOptions,
+  extra: Layer.Layer<A, E, R>,
+  fixtureDatabase?: Database,
+) {
   // Only the runner's own reads count: T3's launch reads the thread it just created.
   const counted = Layer.effect(
     ThreadManagement.ThreadManagementService,
@@ -248,18 +373,21 @@ export function harnessWith<A, E, R>(options: HarnessOptions, extra: Layer.Layer
   return WakeupRunner.layer.pipe(
     Layer.provide(counted),
     Layer.provideMerge(extra),
-    Layer.provideMerge(orchestrationHarness(options)),
+    Layer.provideMerge(orchestrationHarness(options, fixtureDatabase)),
   );
 }
 
 /** The fake-provider orchestration stack without the wake-up runner. */
-export function orchestrationHarness(options: HarnessOptions = {}) {
-  const { stack, kin, database } = parts(options);
-  return Layer.mergeAll(kin, stack).pipe(Layer.provideMerge(database));
+export function orchestrationHarness(options: HarnessOptions = {}, fixtureDatabase?: Database) {
+  const database = options.database ?? fixtureDatabase ?? defaultDatabase;
+  const { stack, kin } = parts(options, database);
+  return Layer.mergeAll(kin, stack).pipe(
+    Layer.provideMerge(database),
+    Layer.provide(NodeCrypto.layer),
+  );
 }
 
-function parts(options: HarnessOptions) {
-  const database: Database = options.database ?? defaultDatabase;
+function parts(options: HarnessOptions, database: Database) {
   let nativeOrdinal = 0;
   const claude = options.claude ?? true;
   const driver = ProviderDriverKind.make(claude ? "claudeAgent" : "codex");
@@ -395,7 +523,11 @@ function parts(options: HarnessOptions) {
                   },
                 },
               });
-            if (options.untilInterrupted) {
+            if (
+              typeof options.untilInterrupted === "function"
+                ? options.untilInterrupted(input.runOrdinal)
+                : options.untilInterrupted
+            ) {
               open.set(id, input);
               if (options.work !== undefined)
                 yield* working(input, id, () => open.has(id)).pipe(Effect.forkDetach);
@@ -422,7 +554,61 @@ function parts(options: HarnessOptions) {
                 },
               });
             const finish = Effect.gen(function* () {
-              if (options.replyText !== undefined)
+              const outputs =
+                typeof options.toolOutputs === "function"
+                  ? options.toolOutputs(input.threadId)
+                  : options.toolOutputs;
+              for (const [offset, result] of (outputs ?? []).entries())
+                yield* Queue.offer(events, {
+                  type: "turn_item.updated",
+                  driver,
+                  turnItem: {
+                    id: TurnItemId.make(`output:${id}:${offset}`),
+                    threadId: input.threadId,
+                    runId: input.runId,
+                    nodeId: input.rootNodeId,
+                    providerThreadId: input.providerThread.id,
+                    providerTurnId: id,
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: input.runOrdinal * 100 + offset,
+                    status: "completed",
+                    title: null,
+                    startedAt: time,
+                    completedAt: time,
+                    updatedAt: time,
+                    type: "dynamic_tool",
+                    toolName: result.tool,
+                    input: {},
+                    output: result.output,
+                  },
+                });
+              if (options.compactsOn === input.runOrdinal) {
+                const turnItem: Extract<OrchestrationV2TurnItem, { type: "compaction" }> = {
+                  id: TurnItemId.make(`compact:${id}`),
+                  threadId: input.threadId,
+                  runId: input.runId,
+                  nodeId: input.rootNodeId,
+                  providerThreadId: input.providerThread.id,
+                  providerTurnId: id,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: input.runOrdinal * 100 + 99,
+                  status: "completed",
+                  title: null,
+                  startedAt: time,
+                  completedAt: time,
+                  updatedAt: time,
+                  type: "compaction",
+                  driver,
+                };
+                yield* Queue.offer(events, { type: "turn_item.updated", driver, turnItem });
+              }
+              const replyText =
+                typeof options.replyText === "function"
+                  ? options.replyText(input.runOrdinal)
+                  : options.replyText;
+              if (replyText !== undefined)
                 yield* Queue.offer(events, {
                   type: "turn_item.updated",
                   driver,
@@ -443,7 +629,7 @@ function parts(options: HarnessOptions) {
                     updatedAt: time,
                     type: "assistant_message",
                     messageId: MessageId.make(`reply:${id}`),
-                    text: options.replyText,
+                    text: replyText,
                     streaming: false,
                   },
                 });
@@ -467,6 +653,11 @@ function parts(options: HarnessOptions) {
                           usageScope: "main_agent",
                           usageStatus: "complete",
                           hasSubagents: false,
+                          ...(options.cacheWrites === undefined
+                            ? {}
+                            : {
+                                cacheCreationTokens: options.cacheWrites.get(input.runOrdinal) ?? 0,
+                              }),
                           inputTokens: 20,
                           cachedInputTokens: 5,
                           outputTokens: 10,
@@ -492,7 +683,7 @@ function parts(options: HarnessOptions) {
                       status: "failed" as const,
                       failureItemOrdinal: 1,
                       failure: {
-                        class: "provider_error" as const,
+                        class: options.failureClass ?? "provider_error",
                         message: options.failureMessage ?? "Fixture provider failure",
                         code: options.failureCode ?? null,
                         retryable: false,
@@ -502,8 +693,12 @@ function parts(options: HarnessOptions) {
                 threadDisposition: "reusable",
               });
             });
-            if (options.holdRunning !== undefined)
-              return yield* Deferred.await(options.holdRunning).pipe(
+            const holdRunning =
+              typeof options.holdRunning === "function"
+                ? options.holdRunning(input.runOrdinal)
+                : options.holdRunning;
+            if (holdRunning !== undefined)
+              return yield* Deferred.await(holdRunning).pipe(
                 Effect.raceFirst(working(input, id, () => true)),
                 Effect.andThen(finish),
                 Effect.forkDetach,
@@ -527,6 +722,7 @@ function parts(options: HarnessOptions) {
               ),
             ),
           interruptTurn: Effect.fn("test.interruptTurn")(function* ({ providerTurnId }) {
+            if (options.holdInterrupt !== undefined) yield* Deferred.await(options.holdInterrupt);
             const turn = open.get(providerTurnId);
             if (turn === undefined) return;
             open.delete(providerTurnId);
@@ -662,19 +858,31 @@ function parts(options: HarnessOptions) {
     settings,
   );
   const launch = ThreadLaunch.layer.pipe(
-    Layer.provide(Layer.mergeAll(external, management, receipts, orchestration, IdAllocator.layer)),
+    Layer.provide(
+      Layer.mergeAll(
+        external,
+        management,
+        receipts,
+        orchestration,
+        IdAllocator.layer,
+        ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layer), Layer.provide(database)),
+        NodeServices.layer,
+      ),
+    ),
   );
   const queueLayer =
-    options.onReadyLeads === undefined
+    options.onReadyLeads === undefined && options.afterSteerClaim === undefined
       ? KinEventQueue.layer
       : Layer.effect(
           KinEventQueue.KinEventQueue,
           Effect.map(KinEventQueue.KinEventQueue, (queue) => ({
             ...queue,
             readyLeads: (orgId: Parameters<typeof queue.readyLeads>[0]) =>
-              Effect.sync(() => options.onReadyLeads!()).pipe(
+              Effect.sync(() => options.onReadyLeads?.()).pipe(
                 Effect.andThen(queue.readyLeads(orgId)),
               ),
+            steer: (input) =>
+              queue.steer(input).pipe(Effect.tap(() => options.afterSteerClaim ?? Effect.void)),
           })),
         ).pipe(Layer.provide(KinEventQueue.layer));
   const kin = Layer.mergeAll(
@@ -713,14 +921,95 @@ function parts(options: HarnessOptions) {
       KinLeadPrompt,
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
+        const build = Effect.fn("test.buildLeadPrompt")(
+          function* (input: KinLeadPromptInput) {
+            yield* recordAudience(input, yield* turnAudience(input));
+            input.observePrompt?.(
+              fingerprintPrompt(
+                options.standingParts?.() ?? ["invented standing"],
+                options.memoryIndex?.() ?? "invented index",
+              ),
+            );
+            options.prompts?.push(input);
+            return "Wake up";
+          },
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.orDie,
+        );
         return KinLeadPrompt.of({
-          // Records who reads the turn as the real builder does; the runner chooses its thread by it.
-          build: (input) =>
-            Effect.gen(function* () {
-              yield* recordAudience(input, yield* turnAudience(input));
-              options.prompts?.push(input);
-              return "Wake up";
-            }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie),
+          build,
+          inspectStanding: () =>
+            Effect.sync(
+              () =>
+                fingerprintPrompt(options.standingParts?.() ?? ["invented standing"], undefined)
+                  .standing,
+            ),
+          buildSession: Effect.fn("test.buildLeadSession")(function* (input) {
+            const full = yield* build(input);
+            const index = yield* encodeJson(options.memoryIndex?.() ?? "invented index").pipe(
+              Effect.orDie,
+            );
+            const recent = options.recentChat
+              ? yield* Effect.gen(function* () {
+                  const chatId = (yield* turnChat(input))?.chatId ?? null;
+                  return yield* sql<{ seq: number; changeSeq: number; body: string }>`
+                    SELECT seq, change_seq AS "changeSeq", body FROM kin_messages
+                    WHERE org_id = ${input.orgId} AND chat_id = ${chatId} AND (author_agent_id = ${input.agentId} OR author_kind = 'human')
+                      AND status = 'posted' ORDER BY seq`;
+                }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie)
+              : [];
+            const sections = {
+              header: "Tidewater Freight",
+              ...(recent.length === 0
+                ? {}
+                : {
+                    recentChat: `${PROMPT_HEADINGS.recentChat}
+
+${quoteLines(
+  QUOTE_LABELS.recentChat,
+  recent.map(({ body }) => body),
+)}`,
+                  }),
+            };
+            return {
+              full:
+                options.includeRulebook &&
+                (yield* turnAudience(input).pipe(
+                  Effect.provideService(SqlClient.SqlClient, sql),
+                  Effect.orDie,
+                )) === "owner_only"
+                  ? `# Standing rules\n\n${options.standingRules?.() ?? "invented standing"}\n\n${full}`
+                  : full,
+              message: options.turnText?.(input) ?? "Tidewater message",
+              confinedDelta: () => sections.header,
+              standing: "Tidewater standing",
+              standingRules: options.standingRules?.() ?? "invented standing",
+              standingKey: "tidewater",
+              confinedStandingKey: (options.standingParts?.() ?? ["Tidewater standing"]).join("\n"),
+              sections,
+              index,
+              delta:
+                input.previous === undefined
+                  ? "Tidewater Freight"
+                  : options.memoryIndex === undefined && !options.recentChat
+                    ? `${CARRIED_TURN_NOTE}
+
+Tidewater Freight`
+                    : renderSessionDelta(
+                        {
+                          sections,
+                          index,
+                          recentChatSeqs: recent.map(({ seq }) => seq),
+                          recentChatChangeSeqs: recent.map(({ changeSeq }) => changeSeq),
+                        },
+                        input.previous,
+                      ).delta,
+              indexChanged: 0,
+              compactInstructions: "",
+              workChanges: undefined,
+              fullWorkChanges: undefined,
+            };
+          }),
           steer: (input) =>
             (options.steering === undefined
               ? Effect.void
@@ -741,7 +1030,10 @@ function parts(options: HarnessOptions) {
         });
       }),
     ),
-    Layer.succeed(KinTurnContent, KinTurnContent.of({ prepare: Effect.succeed })),
+    Layer.succeed(
+      KinTurnContent,
+      KinTurnContent.of({ prepare: options.prepareContent ?? Effect.succeed }),
+    ),
     Layer.mock(Memory.Memory)({
       prepareWakeup:
         options.prepare ??
@@ -751,7 +1043,18 @@ function parts(options: HarnessOptions) {
             indexAsOf: DateTime.makeUnsafe(timestamp),
             read: "/private/tmp",
           })),
+      checkoutPaths: () => Effect.succeed({ writer: "/private/tmp", read: "/private/tmp" }),
       ensureCheckouts: () => Effect.succeed({ writer: "/private/tmp", read: "/private/tmp" }),
+      rememberPublished: () => Effect.die("Unused"),
+      readRulesBook: () => Effect.die("Unused"),
+      readRules: () => Effect.sync(() => options.standingRules?.() ?? "invented standing"),
+      standingChange:
+        options.memoryChanges?.standingChange ??
+        (() => Clock.currentTimeMillis.pipe(Effect.map((at) => ({ at })))),
+      ...(options.memoryChanges?.changedItems === undefined
+        ? {}
+        : { changedItems: options.memoryChanges.changedItems }),
+      query: () => Effect.succeed([]),
       readPromptSnapshot: () =>
         Effect.succeed({ rules: "rules", index: "index", items: [], bodies: new Map() }),
       readItemQuietly:

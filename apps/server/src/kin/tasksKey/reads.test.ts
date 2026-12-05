@@ -462,6 +462,11 @@ it.effect("money and memory reach only those whose own screens open them", () =>
       assert.isFalse(yield* readsMoney(one.key));
       assert.strictEqual((yield* errorOf(moneySummary(one.key))).reason, "not_allowed");
     }
+    yield* sql`DROP TABLE kin_memory_labels`;
+    assert.include(yield* errorOf(searchMemory(seeded.rhea.key, "kiln")), {
+      reason: "unavailable",
+      message: "Avalon Flow memory is unavailable. Try again.",
+    });
   }).pipe(Effect.provide(MemoryChanges.layer.pipe(Layer.provideMerge(layer)))),
 );
 
@@ -726,7 +731,7 @@ it.effect(
         WHERE record_id = ${seeded.spec.recordId}`;
       assert.strictEqual(
         (yield* errorOf(readDoc(rhea.key, { key: seeded.spec.key }))).message,
-        `${seeded.spec.key} is a file, not text, so it has nothing to read here. Open it in Kin.`,
+        `${seeded.spec.key} is a file, not text, so it has nothing to read here. Open it in Avalon Flow.`,
       );
     }).pipe(Effect.provide(layer)),
 );

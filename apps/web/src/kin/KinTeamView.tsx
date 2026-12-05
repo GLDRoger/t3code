@@ -7,6 +7,9 @@ import {
   kinTeammateProjects,
 } from "@t3tools/client-runtime/kin/kinWorkClients";
 import {
+  KIN_TEAM_LIST,
+  KIN_TEAM_SEARCH_FROM,
+  kinTeamSearch,
   KIN_TEAM_ADD,
   KIN_TEAM_PAGE,
   KIN_TEAMMATE_PAGE,
@@ -23,14 +26,14 @@ import {
   kinTeammateAgentsLine,
   kinTeammateKind,
   kinTeammateKindEditable,
-  kinOpenCountsFollower,
   type KinMadeInvite,
   type KinTeamActions,
   type KinTeamList,
   type KinTeammate,
   KIN_TEAM_COPY,
+  KIN_TEAM_GROUPS as GROUPS,
+  kinTeamGroups,
 } from "@t3tools/client-runtime/kin/kinTeam";
-import { kinWorkListsMoved } from "@t3tools/client-runtime/kin/kinWorkStream";
 import { executeAtomQuery, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { kinAccessAtom } from "@t3tools/client-runtime/kin/kinAccess";
 import type {
@@ -50,6 +53,7 @@ import { PlusIcon, XIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { Button } from "../components/ui/button";
+import { Input } from "../components/ui/input";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../components/ui/menu";
 import { Switch } from "../components/ui/switch";
 import { connectionAtomRuntime } from "../connection/runtime";
@@ -72,13 +76,15 @@ import { KinTalkToSection } from "./KinTeamAgent";
 import { KinPersonReach, KinReachList } from "./KinReach";
 import { KIN_REACH_COPY } from "@t3tools/client-runtime/kin/kinReach";
 import { useKinHostAt } from "./useKinHost";
-import { useKinWork, useKinWorkDirectory } from "./useKinWork";
+import { useKinSectionNamed, useKinShell } from "./useKinShell";
+import { useKinOpenCounts, useKinWorkDirectory } from "./useKinWork";
 import { useKinGate } from "./useKinHost";
 import { KinGateView } from "./KinWorkParts";
 import { KinSettingsChoice, useKinSettingsSave } from "./settings/KinSettingsControls";
 import { KinSettingsSubpage } from "./settings/KinSettingsSubpage";
 import {
   KinSettingsEmpty,
+  KinSettingsFold,
   KinSettingsLoadFailed,
   KinSettingsLoading,
   KinSettingsPage,
@@ -95,7 +101,6 @@ interface KinTeamTarget {
 const teamAtoms = ({ environmentId, orgId }: KinTeamTarget) => ({
   peopleAtom: kinClient.people({ environmentId, input: { orgId } }),
   invitesAtom: kinClient.invites({ environmentId, input: { orgId } }),
-  profilesAtom: kinClient.profiles({ environmentId, input: { orgId } }),
 });
 
 async function refreshKinTeam(target: KinTeamTarget) {
@@ -108,27 +113,17 @@ async function refreshKinTeam(target: KinTeamTarget) {
   ]);
 }
 
-const followOpenCounts = kinOpenCountsFollower();
-
-/** The open-task counts the profiles carry follow Work's task changes while Team is open. */
-function useKinOpenCounts({ environmentId, orgId }: KinTeamTarget) {
-  const work = useKinWork({ environmentId, orgId });
-  const seq = work._tag === "ready" && !work.stale ? kinWorkListsMoved(work.live, ["work"]) : null;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the profiles again when the host's Work stream says a task moved
-  useEffect(() => {
-    if (followOpenCounts(`${environmentId}:${orgId}`, seq))
-      appAtomRegistry.refresh(kinClient.profiles({ environmentId, input: { orgId } }));
-  }, [seq, environmentId, orgId]);
-}
-
 /** The people and unopened links, once both have been read; what was last read stays up. */
 function useKinTeam(target: KinTeamTarget) {
   const { environmentId, orgId } = target;
   useKinOpenCounts(target);
-  const { peopleAtom, invitesAtom, profilesAtom } = teamAtoms(target);
+  const { peopleAtom, invitesAtom } = teamAtoms(target);
   const people = useAtomValue(peopleAtom);
   const invites = useAtomValue(invitesAtom);
-  const profiles = Option.getOrNull(AsyncResult.value(useAtomValue(profilesAtom)))?.profiles;
+  const profiles = useKinProfiles(environmentId, orgId)?.pipe(
+    AsyncResult.value,
+    Option.getOrNull,
+  )?.profiles;
   const host = useKinHostAt(environmentId);
   const { personId } = kinFeedViewer(
     host._tag === "host" && host.probe._tag === "ready" ? host.probe.orgs : null,
@@ -205,6 +200,8 @@ function KinTeamBody(props: KinTeamTarget) {
   const [made, setMade] = useState<KinInviteDialogState | null>(null);
   const [adding, setAdding] = useState(false);
   const [openKey, setOpenKey] = useState<string | null>(null);
+  const [invitesOpen, setInvitesOpen] = useState(false);
+  const [query, setQuery] = useState("");
   const addRequested = useAtomValue(kinTeamAddRequestAtom);
   const mayRestrict = useAtomValue(kinClient.reachSet.permissionAtom(environmentId));
   const reach = useAtomValue(kinClient.reach({ environmentId, input: { orgId } }));
@@ -220,6 +217,30 @@ function KinTeamBody(props: KinTeamTarget) {
   const rows = list === null ? null : kinTeamView(list, edits, team.ownerPersonId);
   const open = rows?.find((row) => row.key === openKey) ?? null;
   const alone = rows !== null && rows.every((row) => row.state === "you");
+  const grouped = kinTeamGroups(rows ?? []);
+  const teammateRow = (row: KinTeammate) => (
+    <KinSettingsRow
+      key={row.key}
+      leading={<KinAvatar avatar={row.avatar} size="sm" />}
+      title={row.name}
+      detail={row.line === "" ? undefined : row.line}
+      status={
+        row.status === null ? undefined : (
+          <KinSettingsStatus tone="quiet">{row.status}</KinSettingsStatus>
+        )
+      }
+      openLabel={KIN_TEAM_PAGE.open(row.name)}
+      onOpen={() => {
+        // Your own row is your profile; there is no access of yours to manage here.
+        if (row.state === "you" && row.personId !== null)
+          openKinProfile({ environmentId, orgId, personId: row.personId });
+        else setOpenKey(row.key);
+      }}
+    />
+  );
+  // A long team gets a search; the list is already all here, so it filters in place.
+  const searchable = grouped.people.length > KIN_TEAM_SEARCH_FROM;
+  const shown = searchable ? kinTeamSearch(grouped.people, query) : grouped.people;
   const limits = Option.getOrNull(AsyncResult.value(reach))?.limits ?? null;
   // Nobody restricted: said once on People. Restrictions, or a failed read, get their own list.
   const reachNone = mayRestrict && limits !== null && limits.length === 0;
@@ -255,18 +276,33 @@ function KinTeamBody(props: KinTeamTarget) {
       </KinSettingsSubpage>
     );
   return (
-    <KinSettingsPage
-      purpose={KIN_TEAM_PAGE.purpose}
-      action={
-        <Button size="sm" variant="outline" onClick={() => setAdding(true)}>
-          <PlusIcon />
-          {KIN_TEAM_ADD}
-        </Button>
-      }
-    >
-      <KinTalkToSection environmentId={environmentId} orgId={orgId} />
+    <KinSettingsPage purpose={KIN_TEAM_PAGE.purpose}>
       <KinSettingsSection
-        title={KIN_TEAM_PAGE.people}
+        title={rows === null ? KIN_TEAM_PAGE.people : KIN_TEAM_LIST.heading(grouped.people.length)}
+        {...(alone
+          ? {}
+          : {
+              action: (
+                <div className="flex items-center gap-2">
+                  {searchable ? (
+                    <div className="w-48">
+                      <Input
+                        type="search"
+                        size="sm"
+                        aria-label={KIN_TEAM_LIST.search}
+                        placeholder={KIN_TEAM_LIST.search}
+                        value={query}
+                        onChange={(event) => setQuery(event.currentTarget.value)}
+                      />
+                    </div>
+                  ) : null}
+                  <Button size="xs" variant="outline" onClick={() => setAdding(true)}>
+                    <PlusIcon />
+                    {KIN_TEAM_ADD}
+                  </Button>
+                </div>
+              ),
+            })}
         {...(reachNone
           ? { description: KIN_TEAM_PAGE.reachNone, searchId: "kin-who-can-message" }
           : {})}
@@ -282,31 +318,48 @@ function KinTeamBody(props: KinTeamTarget) {
           )
         ) : (
           <>
-            {rows.map((row) => (
-              <KinSettingsRow
-                key={row.key}
-                leading={<KinAvatar avatar={row.avatar} size="sm" />}
-                title={row.name}
-                detail={row.line === "" ? undefined : row.line}
-                status={
-                  row.status === null ? undefined : (
-                    <KinSettingsStatus tone="quiet">{row.status}</KinSettingsStatus>
-                  )
-                }
-                openLabel={KIN_TEAM_PAGE.open(row.name)}
-                onOpen={() => {
-                  // Your own row is your profile; there is no access of yours to manage here.
-                  if (row.state === "you" && row.personId !== null)
-                    openKinProfile({ environmentId, orgId, personId: row.personId });
-                  else setOpenKey(row.key);
-                }}
-              />
-            ))}
-            {alone ? <KinSettingsEmpty>{KIN_TEAM_PAGE.alone}</KinSettingsEmpty> : null}
+            {alone ? (
+              // A new company: one thing to do, not a lone owner row.
+              <div className="flex flex-col items-center gap-2 px-6 py-8 text-center">
+                <p className="text-sm font-medium text-foreground">{GROUPS.aloneTitle}</p>
+                <p className="max-w-sm text-pretty text-sm text-muted-foreground">
+                  {GROUPS.aloneDetail}
+                </p>
+                <Button size="sm" className="mt-2" onClick={() => setAdding(true)}>
+                  <PlusIcon />
+                  {KIN_TEAM_ADD}
+                </Button>
+              </div>
+            ) : shown.length === 0 ? (
+              <KinSettingsEmpty>{KIN_TEAM_LIST.noMatch}</KinSettingsEmpty>
+            ) : (
+              shown.map(teammateRow)
+            )}
           </>
         )}
       </KinSettingsSection>
+      {/* An honest end for a long list, so nobody wonders whether more are below. */}
+      {searchable ? (
+        <p className="-mt-6 px-1 text-xs text-muted-foreground">
+          {query.trim() === ""
+            ? KIN_TEAM_LIST.everyone(grouped.people.length)
+            : KIN_TEAM_LIST.matching(shown.length, grouped.people.length)}
+        </p>
+      ) : null}
+      {grouped.invited.length === 0 ? null : (
+        <KinSettingsFold
+          title={GROUPS.invited}
+          count={grouped.invited.length}
+          open={invitesOpen}
+          onOpenChange={setInvitesOpen}
+          hideLabel={GROUPS.hideInvites}
+        >
+          {grouped.invited.map(teammateRow)}
+        </KinSettingsFold>
+      )}
       {reachList ? <KinReachList environmentId={environmentId} orgId={orgId} /> : null}
+      {/* Agents everyone can use mean nothing until there is someone besides you. */}
+      {alone ? null : <KinTalkToSection environmentId={environmentId} orgId={orgId} />}
       {inviteDialog}
     </KinSettingsPage>
   );
@@ -332,10 +385,13 @@ function KinTeammatePage(props: {
   const offered = kinTeammateActions(teammate, props.viewer);
   const [kindAsked, setKindAsked] = useState<KinPeopleSetAccessInput["access"] | null>(null);
   const kind = kinTeammateKind(teammate);
+  const shell = useKinShell(props.environmentId);
+  const named = useKinSectionNamed(props.environmentId);
+  const kindDetail = KIN_ACCESS_CHOICES.find((choice) => choice.access === kind)?.detail;
   const kindCopy =
     kindAsked === null
       ? null
-      : kinAccessChangeCopy(teammate.name, kindAsked, teammate.backAs !== null);
+      : kinAccessChangeCopy(teammate.name, kindAsked, teammate.backAs !== null, shell);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
@@ -381,7 +437,7 @@ function KinTeammatePage(props: {
       {kinTeammateKindEditable(teammate, props.viewer) ? (
         <KinSettingsSection
           title={teammate.backAs === null ? KIN_TEAM_COPY.canDo : KIN_TEAM_COPY.canDoBack}
-          description={KIN_ACCESS_CHOICES.find((choice) => choice.access === kind)?.detail}
+          description={kindDetail === undefined ? undefined : named(kindDetail)}
           problem={props.problem}
         >
           <KinSettingsRow
@@ -652,6 +708,7 @@ function KinTeammatePlaces(props: {
   readonly orgId: KinOrgId;
 }) {
   const { places, personId, environmentId, orgId } = props;
+  const named = useKinSectionNamed(environmentId);
   const setPlaces = useAtomCommand(kinClient.personSetPlaces, { reportFailure: false });
   // What the owner just switched, shown until the host's next read agrees or refuses.
   const [asked, setAsked] = useState<Partial<KinPersonPlaceSwitches>>({});
@@ -678,12 +735,12 @@ function KinTeammatePlaces(props: {
       {KIN_PLACE_SWITCHES.map((entry) => (
         <KinSettingsRow
           key={entry.place}
-          title={entry.label}
+          title={named(entry.label)}
           wrap
-          detail={entry.detail}
+          detail={named(entry.detail)}
           control={
             <Switch
-              aria-label={entry.label}
+              aria-label={named(entry.label)}
               checked={asked[entry.place] ?? places[entry.place]}
               disabled={asked[entry.place] !== undefined}
               onCheckedChange={(on) => void flip(entry.place, on)}

@@ -9,6 +9,7 @@ import {
   type ModelSelection,
   type ProviderOptionDescriptor,
   type ServerProviderModel,
+  formatKinBudgetUnits,
   formatKinWhen,
   kinCharacterSeat,
   KIN_PROVIDER_FACTS,
@@ -82,18 +83,18 @@ export const KIN_AGENT_PAGE = {
   character: "Character",
   characterRule:
     "A character changes how it sounds and what it cares about. It never changes what it may do or see.",
-  characterEmpty: "Kin gives it a character on its next start.",
-  kinPart: "Kin's part",
-  kinPartDetail: "Kin keeps this part up to date.",
+  characterEmpty: "Avalon Flow gives it a character on its next start.",
+  kinPart: "Avalon Flow's part",
+  kinPartDetail: "Avalon Flow keeps this part up to date.",
   ownPart: "Your part",
   ownPartHint:
     "What this agent should know about your company, and anything you want done differently. Your part wins where the two differ.",
   ownPartEmpty: "Nothing of your own yet.",
   editCharacter: "Edit",
   characterHistory: "History",
-  rewrite: "Ask it to rewrite itself",
+  rewrite: "Rewrite its character",
   checkIns: "Check-ins",
-  checkInsNone: "It speaks when spoken to: no check-ins.",
+  checkInsNone: "No check-ins.",
   reach: "What it can reach",
   reachNone: "No outside accounts are connected.",
   reachDetail: "Every agent uses the same connections, only in your own chats with it.",
@@ -102,6 +103,7 @@ export const KIN_AGENT_PAGE = {
   playbooksDetail:
     "Playbooks are how this agent does a kind of work. Open one to read it; the owner or a co-owner changes them in Docs.",
   activity: "In hand",
+  activityNone: "Nothing right now. Reminders, follow-ups and work it starts show up here.",
   pause: "Pause",
   resume: "Resume",
   pausedLine: (name: string) =>
@@ -186,7 +188,7 @@ export function kinAgentReadyCharacterLine(draft: {
   const seat = domain === null ? null : kinCharacterSeat(domain);
   return seat === null
     ? null
-    : `Kin gives ${name} a ready-made ${SEAT_WORDS[seat]} character; change it on your computer.`;
+    : `Avalon Flow gives ${name} a ready-made ${SEAT_WORDS[seat]} character; change it on your computer.`;
 }
 
 /** Kin's advice on reasoning effort, the same on every client and for any provider. */
@@ -280,13 +282,7 @@ export function kinAgentUsageLine(used: KinAgentPage["usedThisMonth"]): string {
   if (used.turns === 0) return "No replies yet this month.";
   const replies = `${used.turns} ${used.turns === 1 ? "reply" : "replies"} this month`;
   if (used.tokens === 0) return `${replies}.`;
-  const tokens =
-    used.tokens >= 1_000_000
-      ? `${(used.tokens / 1_000_000).toFixed(1)}M`
-      : used.tokens >= 1_000
-        ? `${Math.round(used.tokens / 1_000)}k`
-        : String(used.tokens);
-  return `${replies}, about ${tokens} tokens.`;
+  return `${replies}, about ${formatKinBudgetUnits(used.tokens)} tokens.`;
 }
 
 /** When its unprompted messages wait: the company's quiet hours. */
@@ -314,12 +310,13 @@ export const KIN_AGENT_CHANGES = {
   undone: "Put back.",
   linkUndone: "Link removed.",
   sinceDetail:
-    "Changed again after this, so Kin won't put it back over that. Open it to change it.",
+    "Changed again after this, so Avalon Flow won't put it back over that. Open it to change it.",
   linkedSinceDetail:
-    "It has links now, so Kin won't take it back on its own. Open it to change it.",
+    "It has links now, so Avalon Flow won't take it back on its own. Open it to change it.",
   linkGone: "Already removed.",
-  manualDetail: "Kin can't put this one back on its own, such as an amount or a doc's text.",
-  manualAddDetail: "Kin can't take this one back on its own. Open it to change it.",
+  manualDetail:
+    "Avalon Flow can't put this one back on its own, such as an amount or a doc's text.",
+  manualAddDetail: "Avalon Flow can't take this one back on its own. Open it to change it.",
   unseenEnd: "an entry you can't see",
   failed: "Couldn't undo that.",
 } as const;

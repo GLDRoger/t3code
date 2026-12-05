@@ -1,6 +1,5 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { T, useGT } from "gt-react-native";
-import { KIN_ONLY } from "../../lib/kinOnly";
 import { ListRow } from "../../components/ui/ListRow";
 import * as Dialog from "../../components/ui/Dialog";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
@@ -26,12 +25,16 @@ import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { AppText as Text, AppTextInput, type AppTextInputProps } from "../../components/ui/AppText";
 import { FrostedCutout } from "../../components/ui/FrostedCutout";
 import { buildPairingUrl, extractPairingUrlFromQrPayload, parsePairingUrl } from "./pairing";
-import { readKinJoinLink } from "@t3tools/shared/remote";
+import { kinOnlyConnectCopy, openJoinLink } from "../chats/kinConnectScreen";
 import { useRemoteConnections } from "../../state/use-remote-environment-registry";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { hasCloudPublicConfig } from "../cloud/publicConfig";
 import { CloudEnvironmentRows } from "./CloudEnvironmentRows";
-import { autoConnectReport, devAutoConnectAttemptAtom } from "./devAutoConnect";
+import {
+  autoConnectReport,
+  devAutoConnectAttemptAtom,
+  pairingLinksAllowed,
+} from "./devAutoConnect";
 import { linkedEnvironmentPrefillAtom } from "./linkedEnvironmentPrefill";
 import { splitEnvironmentSections } from "./environmentSections";
 import { leaveSettingsPage } from "../settings/settings-navigation";
@@ -51,8 +54,8 @@ export function ConnectionsNewRouteScreen({
   route,
 }: StaticScreenProps<ConnectionsNewRouteParams | undefined>) {
   const params = route.params ?? {};
-  // Dev-only prefill prevents production links from supplying an attacker-chosen host and token.
-  const routePairingUrl = __DEV__ ? (params.pairingUrl?.trim() ?? "") : "";
+  // Store builds ignore the prefill so a link can never supply an attacker-chosen host and token.
+  const routePairingUrl = pairingLinksAllowed() ? (params.pairingUrl?.trim() ?? "") : "";
   const known = useAtomValue(linkedEnvironmentPrefillAtom);
   const linked = known !== null && known.environmentId === params.linked ? known : null;
   // A new prefill link replaces whatever the form held.
@@ -76,6 +79,7 @@ function PairingForm({
   readonly linked: { readonly label: string; readonly host: string | null } | null;
 }) {
   const gt = useGT();
+  const kinOnly = kinOnlyConnectCopy(gt);
   const { connectionPairingUrl, onChangeConnectionPairingUrl, onConnectPress } =
     useRemoteConnections();
   const navigation = useNavigation();
@@ -133,11 +137,11 @@ function PairingForm({
     }
     if (permission.canAskAgain) return;
     Dialog.alert(
-      gt("Camera access needed"),
-      gt("Camera access was denied for this app. Open Settings to enable it."),
+      gt`Camera access needed`,
+      gt`Camera access was denied for this app. Open Settings to enable it.`,
       [
-        { text: gt("Cancel"), style: "cancel" },
-        { text: gt("Open Settings"), onPress: () => void Linking.openSettings() },
+        { text: gt`Cancel`, style: "cancel" },
+        { text: gt`Open Settings`, onPress: () => void Linking.openSettings() },
       ],
     );
   };
@@ -151,11 +155,8 @@ function PairingForm({
 
     try {
       const pairingUrl = extractPairingUrlFromQrPayload(data);
-      const joinLink = readKinJoinLink(pairingUrl);
-      if (joinLink !== null) {
-        // A teammate's link has its own screen, which says what joining does before it is spent.
+      if (openJoinLink(navigation, pairingUrl)) {
         setScannerLocked(false);
-        navigation.dispatch(StackActions.replace("KinJoin", { link: joinLink }));
         return;
       }
       const { host, code } = parsePairingUrl(pairingUrl);
@@ -167,10 +168,10 @@ function PairingForm({
     } catch (error) {
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
       Dialog.alert(
-        gt("Invalid QR code"),
+        gt`Invalid QR code`,
         error instanceof Error
           ? (errorDisplayMessage(error, m) ?? error.message)
-          : gt("Scanned QR code was not recognized."),
+          : gt`Scanned QR code was not recognized.`,
       );
       setTimeout(() => {
         setScannerLocked(false);
@@ -179,11 +180,11 @@ function PairingForm({
   };
 
   const handleSubmit = async () => {
-    const joinLink = codeInput.trim() === "" ? readKinJoinLink(hostInput) : null;
-    if (joinLink !== null) {
-      navigation.dispatch(StackActions.replace("KinJoin", { link: joinLink }));
-      return;
-    }
+    const refuseJoinLink = (problem: string) => {
+      setOwnAttempt(true);
+      setSubmitError(problem);
+    };
+    if (openJoinLink(navigation, hostInput, refuseJoinLink)) return;
     const pairingUrl = buildPairingUrl(hostInput, codeInput);
     setOwnAttempt(true);
     setSubmitError(null);
@@ -198,14 +199,13 @@ function PairingForm({
         : Haptics.NotificationFeedbackType.Error,
     );
     if (outcome.ok) {
+      if (kinOnly && navigation.canGoBack()) return navigation.goBack();
       // Replacing with Home would nest it inside any sheet below; return to the opener.
       if (!navigation.canGoBack()) {
         navigation.dispatch(StackActions.replace("Home"));
       } else {
         // Added from the Settings list, the new environment shows on Environments.
-        // A Kin-only app has no Environments page to land on.
-        if (KIN_ONLY) navigation.goBack();
-        else leaveSettingsPage(navigation, workspaceHasColumns(), "SettingsEnvironments");
+        leaveSettingsPage(navigation, workspaceHasColumns(), "SettingsEnvironments");
       }
     }
   };
@@ -213,21 +213,14 @@ function PairingForm({
   return (
     <SettingsScreen
       title={
-        KIN_ONLY
-          ? // oxlint-disable-next-line t3code/no-untranslated-copy -- Kin's copy stays English until Kin is translated
-            "Connect to your Kin"
-          : linked
-            ? gt("Connect to {environment}", { environment: linked.label })
-            : gt("Add environment")
+        kinOnly?.title ??
+        (linked ? gt`Connect to ${{ environment: linked.label }}` : gt`Add environment`)
       }
       actions={[
         {
           accessibilityLabel: connecting
-            ? gt("Connecting", { $context: "connection status" })
-            : KIN_ONLY
-              ? // oxlint-disable-next-line t3code/no-untranslated-copy -- Kin's copy stays English until Kin is translated
-                "Connect"
-              : gt("Add environment"),
+            ? gt({ context: "connection status" })`Connecting`
+            : (kinOnly?.action ?? gt`Add environment`),
           loading: connecting,
           icon: "checkmark",
           tintColor: headerIconColor,
@@ -241,6 +234,7 @@ function PairingForm({
       <ScrollView
         nestedScrollEnabled
         contentInsetAdjustmentBehavior="automatic"
+        automaticallyAdjustKeyboardInsets
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
         className="flex-1"
@@ -252,8 +246,7 @@ function PairingForm({
       >
         <View collapsable={false} className="gap-6.5">
           <PairingScanCard
-            // oxlint-disable-next-line t3code/no-untranslated-copy -- Kin's copy stays English until Kin is translated
-            {...(KIN_ONLY ? { caption: "Scan the code the computer running your Kin shows" } : {})}
+            caption={kinOnly?.caption}
             cameraActive={cameraPermission?.granted === true && screenFocused && !scanComplete}
             onScan={handleQrScan}
             onScanPress={() => {
@@ -273,7 +266,7 @@ function PairingForm({
               )}
             >
               <PairingInputRow
-                label={gt("Address")}
+                label={gt`Address`}
                 keyboardType="url"
                 placeholder="192.168.1.100:3773"
                 value={hostInput}
@@ -281,8 +274,8 @@ function PairingForm({
               />
               <View className="ml-4 border-t border-border-subtle" />
               <PairingInputRow
-                label={gt("Code", { $context: "pairing code field" })}
-                placeholder={gt("Pairing code")}
+                label={gt({ context: "pairing code field" })`Code`}
+                placeholder={gt`Pairing code`}
                 returnKeyType="go"
                 value={codeInput}
                 onChangeText={handleCodeChange}
@@ -299,21 +292,14 @@ function PairingForm({
               )}
             >
               {pairingConnectionError ??
-                (KIN_ONLY
-                  ? // oxlint-disable-next-line t3code/no-untranslated-copy -- Kin's copy stays English until Kin is translated
-                    "The address and code come from the computer your Kin runs on."
-                  : linked
-                    ? gt(
-                        "Create a pairing code on {environment}, in its Settings → Sharing & access or with `t3 auth pairing create`, and enter it here.",
-                        { environment: linked.label },
-                      )
-                    : gt(
-                        "For machines on your local network or tailnet. The machine keeps its own provider credentials.",
-                      ))}
+                kinOnly?.footer ??
+                (linked
+                  ? gt`Create a pairing code on ${{ environment: linked.label }}, in its Settings → Sharing & access or with \`t3 auth pairing create\`, and enter it here.`
+                  : gt`For machines on your local network or tailnet. The machine keeps its own provider credentials.`)}
             </Text>
           </View>
 
-          {hasCloudPublicConfig() && !KIN_ONLY ? <T3ConnectSection /> : null}
+          {hasCloudPublicConfig() && !kinOnly ? <T3ConnectSection /> : null}
         </View>
       </ScrollView>
     </SettingsScreen>
@@ -325,8 +311,8 @@ const SCAN_RETICLE_SIZE = 150;
 const SCAN_RETICLE_TOP = 36;
 const SCAN_RETICLE_RADIUS = 28;
 
-export function PairingScanCard(props: {
-  readonly caption?: string;
+function PairingScanCard(props: {
+  readonly caption?: string | undefined;
   readonly cameraActive: boolean;
   readonly onScan: (result: { readonly data: string }) => void;
   readonly onScanPress: () => void;
@@ -336,7 +322,7 @@ export function PairingScanCard(props: {
   return (
     <Pressable
       accessibilityRole={props.cameraActive ? undefined : "button"}
-      accessibilityLabel={props.cameraActive ? undefined : gt("Scan QR code")}
+      accessibilityLabel={props.cameraActive ? undefined : gt`Scan QR code`}
       disabled={props.cameraActive}
       onPress={props.onScanPress}
       className={cn(
@@ -408,9 +394,7 @@ export function PairingScanCard(props: {
         </View>
         <Text className={cn("text-center text-sm", light ? "text-black/70" : "text-white/80")}>
           {props.caption ??
-            gt("Scan the code from {command} or desktop Connections settings", {
-              command: "t3 pair",
-            })}
+            gt`Scan the code from ${{ command: "t3 pair" }} or desktop Connections settings`}
         </Text>
       </View>
     </Pressable>
@@ -442,8 +426,8 @@ function T3ConnectSection() {
         />
       ) : (
         <ListRow
-          label={gt("Sign in to {product}", { product: "T3 Connect" })}
-          description={gt("Reach your machines from anywhere, no network setup.")}
+          label={gt`Sign in to ${{ product: "T3 Connect" }}`}
+          description={gt`Reach your machines from anywhere, no network setup.`}
           disabled={!isLoaded}
           onPress={() => navigation.navigate("SettingsAuth")}
         />
@@ -472,9 +456,12 @@ function PairingInputRow({
         accessibilityLabel={label}
         autoCapitalize="none"
         autoCorrect={false}
+        lineBreakModeIOS="middle"
         textAlignVertical="center"
         className="min-h-[48px] flex-1 self-stretch rounded-none border-0 bg-transparent p-0 text-base leading-[23px]"
       />
     </View>
   );
 }
+
+export { PairingScanCard };

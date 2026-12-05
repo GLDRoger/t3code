@@ -1,6 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
+  EventId,
   KinAgentId,
   KinChatId,
   KinMemberId,
@@ -8,8 +9,11 @@ import {
   KinPersonId,
   KinWakeupId,
   MessageId,
+  NodeId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
@@ -20,9 +24,11 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as DateTime from "effect/DateTime";
+import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as EventSink from "../../orchestration-v2/EventSink.ts";
 import * as EffectWorker from "../../orchestration-v2/EffectWorker.ts";
 import * as ThreadLaunch from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
@@ -135,8 +141,16 @@ describe("KinStop", () => {
           assert.include(ThreadManagement.ACTIVE_RUN_STATUSES, yield* live(dreamThread));
           assert.include(ThreadManagement.ACTIVE_RUN_STATUSES, yield* live(localThread));
 
+          yield* sql`INSERT INTO kin_chats (org_id, chat_id, kind, last_seq, created_at)
+            VALUES (${orgId}, 'pause-room', 'team_group', 0, '2026-11-09T00:00:00.000Z')`;
+          yield* sql`UPDATE kin_agent_threads SET chat_id = 'pause-room' WHERE thread_id = ${localThread}`;
+          yield* sql`INSERT INTO kin_session_seen (org_id, agent_id, thread_id, chat_id, wakeup_id,
+            provider_thread_id, native_session_id, snapshot_json)
+            VALUES (${orgId}, ${agentId}, ${leadThread}, 'owner-chat', ${running!.wakeupId}, 'owner', 'native-owner', '{}'),
+              (${orgId}, ${agentId}, ${localThread}, 'pause-room', ${running!.wakeupId}, 'room', 'native-room', '{"audience":"stamp"}')`;
           const paused = yield* stop.pause(owner, { orgId, reason: "Testing" });
           assert.include(paused, { paused: true, pausedBy: owner[0]!.personId, reason: "Testing" });
+          assert.isEmpty(yield* sql`SELECT * FROM kin_session_seen WHERE org_id = ${orgId}`);
           yield* worker.drain();
           yield* Fiber.join(wakeup);
 
@@ -176,9 +190,20 @@ describe("KinStop", () => {
   );
 
   // QA: Stop pressed twice answered true both times, so a client couldn't tell it was done.
-  it.effect("an owner's stop answers true once, then false while the wake-up winds down", () =>
+  it.effect.each([
+    ["an owner's stop answers true once, then says who stopped it only when it ends", "stop"],
+    ["a card stop force-stops the run after the interrupt is ignored for 30 seconds", "card"],
+    ["a reply that completes before the interrupt takes effect is not called stopped", "complete"],
+    ["a stopped run posts once when its reply wind-down fails", "wind-down"],
+    ["a run that fails after Stop posts once and consumes the request", "provider-failed"],
+  ] as const)("%s", ([, mode]) =>
     Effect.gen(function* () {
       const entered = yield* Queue.unbounded<ThreadId>();
+      const finish = yield* Deferred.make<void>();
+      const interrupt = yield* Deferred.make<void>();
+      const cardWaitStarted = yield* Deferred.make<void>();
+      const asked = mode === "card";
+      const finishesNaturally = mode === "complete" || mode === "provider-failed";
       // Whatever a failure would set off: a trouble's notice, or a line in the chat.
       const failures: Array<string> = [];
       const care = Layer.succeed(
@@ -209,11 +234,13 @@ describe("KinStop", () => {
             chatId: KinChatId.make("owner-chat"),
             mode: "reply" as const,
             owed: true,
+            voice: "text",
             leadName: "Lead",
           }),
         preparing: () => Effect.void,
         begin: () => Effect.void,
-        complete: () => Effect.void,
+        complete: () =>
+          mode === "wind-down" ? Effect.die("fixture reply wind-down failed") : Effect.void,
         end: () => Effect.void,
         failed: (input) => Effect.sync(() => void failures.push(`line ${input.outcome}`)),
       });
@@ -224,48 +251,272 @@ describe("KinStop", () => {
         const runner = yield* WakeupRunner.WakeupRunner;
         const stop = yield* KinStop.KinStop;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-        yield* stop.attach(yield* KinStop.makeFanOut(Option.none()));
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const forceStops: Array<string> = [];
+        const fanOut = yield* KinStop.makeFanOut(Option.none()).pipe(
+          Effect.provideService(
+            ThreadManagement.ThreadManagementService,
+            asked
+              ? {
+                  ...threads,
+                  waitForThread: (input) =>
+                    Deferred.succeed(cardWaitStarted, undefined).pipe(
+                      Effect.andThen(threads.waitForThread(input)),
+                    ),
+                  stopDelegatedTasks: (input) =>
+                    Effect.sync(() => void forceStops.push("tasks")).pipe(
+                      Effect.andThen(threads.stopDelegatedTasks(input)),
+                    ),
+                  forceStopThread: (input) =>
+                    Effect.sync(() => void forceStops.push("agent")).pipe(
+                      Effect.andThen(threads.forceStopThread(input)),
+                    ),
+                }
+              : threads,
+          ),
+        );
+        yield* stop.attach(fanOut);
         yield* queue.enqueue(event("work"));
         yield* queue.enqueue(event("more-work"));
-        const run = yield* runner.runOnce(orgId, agentId).pipe(Effect.forkChild);
+        const run = yield* runner.runOnce(orgId, agentId).pipe(Effect.exit, Effect.forkChild);
         yield* TestClock.adjust("20 seconds");
-        yield* Queue.take(entered);
+        const threadId = yield* Queue.take(entered);
+        yield* threads
+          .streamStoredEventsFrom({
+            threadId,
+            afterSequence: 0,
+            eventType: "provider-turn.updated",
+          })
+          .pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "provider-turn.updated" && event.payload.status === "running",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+          );
         const [running] = yield* sql<{ wakeupId: KinWakeupId }>`SELECT wakeup_id AS "wakeupId"
           FROM kin_wakeups WHERE org_id = ${orgId} AND status = 'running' ORDER BY wakeup_id`;
         const input = { orgId, wakeupId: running!.wakeupId };
-        assert.deepStrictEqual(yield* stop.interrupt(owner, input), { interrupted: true });
-        assert.deepStrictEqual(yield* stop.interrupt(owner, input), { interrupted: false });
+        if (asked) {
+          const taskId = NodeId.make("earlier-task");
+          const earlierRun = RunId.make("earlier-run");
+          const now = yield* DateTime.now;
+          const run = (yield* threads.getThreadProjection(threadId)).runs[0]!;
+          yield* (yield* EventSink.EventSinkV2).write({
+            events: [
+              {
+                id: EventId.make("earlier-task-completed"),
+                type: "subagent.updated",
+                threadId,
+                runId: earlierRun,
+                nodeId: taskId,
+                occurredAt: now,
+                payload: {
+                  id: taskId,
+                  threadId,
+                  runId: earlierRun,
+                  parentNodeId: NodeId.make("earlier-node"),
+                  origin: "app_owned",
+                  createdBy: "agent",
+                  driver: ProviderDriverKind.make("claudeAgent"),
+                  providerInstanceId: run.providerInstanceId,
+                  providerThreadId: null,
+                  childThreadId: null,
+                  nativeTaskRef: null,
+                  prompt: "Earlier work",
+                  title: null,
+                  model: null,
+                  status: "completed",
+                  result: "Done.",
+                  startedAt: null,
+                  completedAt: now,
+                  updatedAt: now,
+                },
+              },
+            ],
+          });
+          yield* stop.stopAsked(orgId, input.wakeupId, owner[0]!.personId);
+          yield* stop.stopAsked(orgId, input.wakeupId, owner[0]!.personId);
+          yield* Deferred.await(cardWaitStarted);
+          yield* TestClock.adjust("29 seconds");
+          assert.deepStrictEqual(forceStops, []);
+          assert.deepStrictEqual(
+            yield* sql`SELECT status FROM kin_wakeups WHERE org_id = ${orgId}`,
+            [{ status: "running" }],
+          );
+          yield* TestClock.adjust("1 second");
+          assert.deepStrictEqual(forceStops, ["tasks", "agent"]);
+          yield* Deferred.succeed(interrupt, undefined);
+        } else {
+          assert.deepStrictEqual(yield* stop.interrupt(owner, input), { interrupted: true });
+          assert.deepStrictEqual(yield* stop.interrupt(owner, input), { interrupted: false });
+          if (mode === "stop") {
+            const other = KinPersonId.make("co-owner");
+            yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+              VALUES (${other}, ${orgId}, 'other', 'Other Owner', ${DateTime.formatIso(yield* DateTime.now)}, 'co_owner')`;
+            assert.deepStrictEqual(
+              yield* stop.interrupt([{ _tag: "person", orgId, personId: other }], input),
+              { interrupted: false },
+            );
+            assert.deepStrictEqual(
+              yield* sql`SELECT status FROM kin_wakeups WHERE org_id = ${orgId} ORDER BY wakeup_id`,
+              [{ status: "running" }],
+            );
+            assert.deepStrictEqual(
+              yield* sql`SELECT body FROM kin_messages WHERE org_id = ${orgId} ORDER BY seq`,
+              [],
+            );
+          }
+          yield* Deferred.succeed(finish, undefined);
+          if (finishesNaturally)
+            yield* threads
+              .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "run.updated" })
+              .pipe(
+                Stream.filter(
+                  ({ event }) =>
+                    event.type === "run.updated" &&
+                    event.payload.status === (mode === "complete" ? "completed" : "failed"),
+                ),
+                Stream.take(1),
+                Stream.runDrain,
+              );
+          if (mode !== "complete") yield* Deferred.succeed(interrupt, undefined);
+        }
+        if (mode === "complete") {
+          assert.strictEqual((yield* Fiber.join(run))._tag, "Success");
+          assert.strictEqual(yield* lastRunStatus(threadId), "completed");
+          assert.deepStrictEqual(
+            yield* sql`SELECT body FROM kin_messages WHERE org_id = ${orgId} ORDER BY seq`,
+            [],
+          );
+          assert.deepStrictEqual(
+            yield* sql`SELECT status FROM kin_wakeups WHERE org_id = ${orgId} ORDER BY wakeup_id`,
+            [{ status: "completed" }],
+          );
+          yield* Deferred.succeed(interrupt, undefined);
+          yield* worker.drain();
+          assert.isEmpty(
+            yield* sql`SELECT 1 FROM kin_events WHERE org_id = ${orgId}
+            AND json_type(json, '$._stopRequest') IS NOT NULL ORDER BY event_id`,
+          );
+          return;
+        }
         yield* worker.drain();
-        yield* Fiber.join(run);
+        assert.strictEqual(
+          (yield* Fiber.join(run))._tag,
+          mode === "wind-down" ? "Failure" : "Success",
+        );
+        if (mode === "wind-down") assert.strictEqual(yield* lastRunStatus(threadId), "interrupted");
+        if (mode === "provider-failed")
+          assert.strictEqual(yield* lastRunStatus(threadId), "failed");
+        if (mode === "stop") yield* TestClock.adjust("15 seconds");
         assert.deepStrictEqual(yield* stop.interrupt(owner, input), { interrupted: false });
-        // A deliberate stop is no failure, and the chat says who stopped it, once.
+        // The chat says who stopped it, once.
         assert.deepStrictEqual(
           yield* sql`SELECT status FROM kin_wakeups WHERE org_id = ${orgId} ORDER BY wakeup_id`,
-          [{ status: "interrupted" }],
+          [{ status: mode === "wind-down" ? "failed" : "interrupted" }],
         );
         assert.deepStrictEqual(
           yield* sql`SELECT chat_id, body FROM kin_messages WHERE org_id = ${orgId} ORDER BY seq`,
           [{ chat_id: "owner-chat", body: "Owner stopped Lead." }],
         );
+        assert.isEmpty(
+          yield* sql`SELECT 1 FROM kin_events WHERE org_id = ${orgId}
+          AND json_type(json, '$._stopRequest') IS NOT NULL ORDER BY event_id`,
+        );
         // Its batch is over: not split to run alone, no try spent, nothing held for a trouble.
         assert.deepStrictEqual(
           yield* sql`SELECT event_id, state, attempts, json_extract(json, '$._retryAlone') AS alone,
-            held_by FROM kin_events WHERE org_id = ${orgId} ORDER BY event_id`,
+            held_by, json_extract(json, '$._personStopped') AS stopped FROM kin_events WHERE org_id = ${orgId} ORDER BY event_id`,
           [
-            { event_id: "more-work", state: "done", attempts: 0, alone: null, held_by: null },
-            { event_id: "work", state: "done", attempts: 0, alone: null, held_by: null },
+            {
+              event_id: "more-work",
+              state: "done",
+              attempts: 0,
+              alone: null,
+              held_by: null,
+              stopped: 1,
+            },
+            {
+              event_id: "work",
+              state: "done",
+              attempts: 0,
+              alone: null,
+              held_by: null,
+              stopped: 1,
+            },
           ],
         );
         assert.deepStrictEqual(failures, []);
       }).pipe(
         Effect.provide(
           harness({
-            untilInterrupted: true,
+            untilInterrupted: !finishesNaturally,
+            ...(finishesNaturally ? { holdRunning: finish } : {}),
+            failed: mode === "provider-failed",
+            holdInterrupt: interrupt,
             onTurn: ({ threadId }) => Queue.offer(entered, threadId).pipe(Effect.asVoid),
           }).pipe(Layer.provide(Layer.mergeAll(care, bridge))),
         ),
       );
     }).pipe(provideDeterministicTestRuntime),
+  );
+
+  it.effect("startup posts a missed stopped line exactly once at the run's recorded end", () =>
+    Effect.gen(function* () {
+      yield* seed;
+      const sql = yield* SqlClient.SqlClient;
+      const stop = yield* KinStop.KinStop;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const queue = yield* KinEventQueue.KinEventQueue;
+      const input = { orgId, wakeupId: KinWakeupId.make("wake-before-restart") };
+      const threadId = ThreadId.make("thread-before-restart");
+      yield* queue.enqueue(event("work"));
+      const claim = yield* Effect.scoped(
+        queue.claim({ ...input, agentId, model: "test-model" }),
+      ).pipe(Effect.forkChild);
+      yield* TestClock.adjust("20 seconds");
+      assert.lengthOf(yield* Fiber.join(claim), 1);
+      yield* launchThread(threadId);
+      yield* threads
+        .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "provider-turn.updated" })
+        .pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "provider-turn.updated" && event.payload.status === "running",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+        );
+      const run = (yield* threads.getThreadProjection(threadId)).runs[0]!;
+      yield* sql`UPDATE kin_wakeups SET thread_id = ${threadId}, run_id = ${run.id}
+        WHERE org_id = ${orgId} AND wakeup_id = ${input.wakeupId}`;
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* stop.attach(yield* KinStop.makeFanOut(Option.none()));
+          assert.deepStrictEqual(yield* stop.interrupt(owner, input), { interrupted: true });
+        }),
+      );
+      yield* worker.drain();
+      const [ended] = (yield* threads.getThreadProjection(threadId)).runs;
+      assert.strictEqual(ended?.status, "interrupted");
+      const notices = sql`SELECT seq, author_kind AS "author", body, created_at AS "at"
+        FROM kin_messages WHERE org_id = ${orgId} ORDER BY seq`;
+      assert.deepStrictEqual(yield* notices, []);
+      yield* TestClock.adjust("1 minute");
+      yield* Effect.scoped(stop.attach(yield* KinStop.makeFanOut(Option.none())));
+      yield* Effect.scoped(stop.attach(yield* KinStop.makeFanOut(Option.none())));
+      assert.deepStrictEqual(yield* notices, [
+        {
+          seq: 1,
+          author: "system",
+          body: "Owner stopped Lead.",
+          at: DateTime.formatIso(ended!.completedAt!),
+        },
+      ]);
+    }).pipe(Effect.provide(harness({ untilInterrupted: true })), provideDeterministicTestRuntime),
   );
 
   it.effect("a stop on a turn a trouble holds drops it and says so once", () =>
@@ -482,9 +733,9 @@ describe("KinStop", () => {
           { body: KinStop.PAUSED_NOTICE },
           {
             body: [
-              "Kin resumed. 11 queued events expired.",
+              "Avalon Flow resumed. 11 queued events expired.",
               "Renewals (from Meera)",
-              ...Array.from({ length: 9 }, () => "Chief of staff (from Kin)"),
+              ...Array.from({ length: 9 }, () => "Chief of staff (from Avalon Flow)"),
               "and 1 more",
             ].join("\n"),
           },

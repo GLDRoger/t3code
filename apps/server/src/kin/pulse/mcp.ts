@@ -26,8 +26,9 @@ import { McpSchema, Tool, Toolkit } from "effect/ai";
 import { McpInvocationContext } from "../../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
 import { ThreadManagementService } from "../../orchestration-v2/ThreadManagementService.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
+import { mailboxPerson } from "../connections/turnMailbox.ts";
 import { KinServer } from "../KinServer.ts";
 import { agentServices } from "../mcp/KinChatToolkit.ts";
 import { isHeld } from "../lead/LevelGate.ts";
@@ -36,6 +37,7 @@ import { SHARED_REFUSAL, effectiveAudience, turnAsker, turnPeople } from "../lea
 import { KinChatRepository } from "../chat/KinChatRepository.ts";
 import { accessOf, accessSql } from "../people/KinAccess.ts";
 import { type Lead, leadTool } from "../work/leadWork.ts";
+import { declineLine, liftDecline, recordDecline } from "./declines.ts";
 import { ownerZone, startOfDay } from "../work/recordRows.ts";
 import { dayIn } from "../work/money.ts";
 import { leadNamer } from "../work/toolNames.ts";
@@ -64,12 +66,14 @@ export const PulseHandleInput = Schema.Struct({
   }),
   record: Schema.optional(KinRecordKey).annotate({
     description:
-      "Instead of factKey: a record's key (C-7, P-2, INV-9) to set aside or lift, also when nothing about it is open yet.",
+      "Instead of factKey: a record's key (C-7, P-2, INV-9), also when nothing about it is open yet.",
   }),
-  action: Schema.optional(KinPulseHandleAction).annotate({
-    description:
-      "got_it (default): you or someone has it in hand; it comes back after until, or 3 days. not_a_problem: drop it until what it is about changes; an overdue invoice comes back at its next chase. set_aside: a person said to leave it; its record is set aside until the day in until, or until someone lifts it. undo: take any of these back.",
-  }),
+  action: Schema.optional(Schema.Literals([...KinPulseHandleAction.literals, "declined"])).annotate(
+    {
+      description:
+        "got_it (default): in hand; back after until, or 3 days. not_a_problem: dropped until it changes (an overdue invoice returns at its next chase). set_aside: a person said to leave it; until the day in until, or until lifted. undo: takes any back. declined: the person this turn answers turned down a nudge about it; no more nudges to them until it changes or they raise it.",
+    },
+  ),
   until: Schema.optional(
     Schema.Union([
       KinDay,
@@ -81,10 +85,10 @@ export const PulseHandleInput = Schema.Struct({
     ]),
   ).annotate({
     description:
-      "For got_it: hide it until this day (owner's time zone) or time with offset. For set_aside: the day the person named; leave it out for until they say.",
+      "got_it: hidden until this day or time. set_aside: the day the person named; leave it out for until they say.",
   }),
   note: Schema.optional(Schema.String.check(Schema.isMaxLength(500))).annotate({
-    description: "One line on what is being done, for whoever reads it next.",
+    description: "One line on what is being done.",
   }),
 });
 
@@ -126,12 +130,18 @@ export const PulseNudgeResult = Schema.Struct({
 });
 
 /** The owner in their own turn; in a turn others read, the people behind it, or a refusal. */
-const viewerOf = Effect.fn("KinPulseTools.viewer")(function* (lead: Lead) {
+const viewerOf = Effect.fn("KinPulseTools.viewer")(function* (
+  lead: Pick<Lead, "orgId" | "agentId" | "wakeupId">,
+) {
   if ((yield* effectiveAudience(lead)) === "owner_only") return { _tag: "owner" } as const;
   const behind = yield* turnPeople(lead);
   if (behind === undefined || behind.people.length === 0)
     return yield* new KinChatError({ reason: "not_allowed", message: SHARED_REFUSAL });
-  return { _tag: "people", people: behind.people } as const;
+  return {
+    _tag: "people",
+    people: behind.people,
+    excludeOwnMail: behind.people.length !== 1 || (yield* mailboxPerson(lead)) !== behind.people[0],
+  } as const;
 });
 
 const WAITS_KIND: Record<string, string> = {
@@ -144,9 +154,10 @@ const WAITS_KIND: Record<string, string> = {
 };
 
 /**
- * In a co-owner's own turn at the owner's level, what waits on the owner, by the one rule a
- * co-owner sees it by (`listOwnersOpenWaiting`): so the agent says whom it waits for, and that
- * only they answer it. Undefined for anyone else's turn.
+ * In a co-owner's own turn at the owner's level, what waits on the owner alone (the rows of
+ * `listOwnersOpenWaiting` with `waitsFor`): so the agent says whom it waits for, and that only
+ * they answer it. An owner-level ask there is hers too, told as hers (`openAskLines`).
+ * Undefined for anyone else's turn.
  */
 const waitsForOwner = Effect.fnUntraced(function* (lead: Lead) {
   if ((yield* effectiveAudience(lead)) !== "owner_only") return undefined;
@@ -161,7 +172,9 @@ const waitsForOwner = Effect.fnUntraced(function* (lead: Lead) {
     orgId: lead.orgId,
     personId: KinPersonId.make(asker),
   };
-  const theirs = yield* repo.listOwnersOpenWaiting(identity);
+  const theirs = (yield* repo.listOwnersOpenWaiting(identity)).filter(
+    (item) => item.waitsFor !== undefined,
+  );
   const sql = yield* SqlClient.SqlClient;
   const [named] = yield* sql<{ name: string }>`SELECT p.display_name AS name FROM kin_people p
     WHERE p.org_id = ${lead.orgId} AND p.removed_at IS NULL
@@ -206,7 +219,9 @@ const NOT_ON_WORD =
   "Only a person can set something aside or lift it: in their own message to you, or from Needs attention. This turn was not woken by a person's own message, so nothing changed.";
 
 /** The company's hold on an owner-level person's word; a teammate's own on theirs. */
-const holdingOf = Effect.fn("KinPulseTools.holding")(function* (lead: Lead) {
+const holdingOf = Effect.fn("KinPulseTools.holding")(function* (
+  lead: Pick<Lead, "orgId" | "agentId" | "wakeupId">,
+) {
   const word = yield* wordOf({
     orgId: lead.orgId,
     agentId: lead.agentId,
@@ -226,11 +241,54 @@ const saidOf = (aside: KinPulseAside | null, recordKey: string, zone: string) =>
   if (aside === null)
     return `${recordKey} is not set aside now: what is open about it comes back once at the next check-in.`;
   const day = aside.until === null ? null : dayIn(DateTime.toEpochMillis(aside.until), zone);
-  return `Set aside: ${subjectText(aside)}, ${day === null ? "until someone lifts it" : `until ${day}`}${aside.mine ? ", for that person only" : ""}. Before then Kin tells nothing about it and no question card can be raised about it; ${day === null ? "once lifted" : `on ${day}`} it comes back once at the check-in.`;
+  return `Set aside: ${subjectText(aside)}, ${day === null ? "until someone lifts it" : `until ${day}`}${aside.mine ? ", for that person only" : ""}. Before then Avalon Flow tells nothing about it and no question card can be raised about it; ${day === null ? "once lifted" : `on ${day}`} it comes back once at the check-in.`;
 };
 
-const runHandle = Effect.fnUntraced(function* (lead: Lead, input: typeof PulseHandleInput.Type) {
+export const runHandle = Effect.fnUntraced(function* (
+  lead: Pick<Lead, "orgId" | "agentId" | "wakeupId">,
+  input: typeof PulseHandleInput.Type,
+) {
   const at = yield* Clock.currentTimeMillis;
+  const viewer = yield* viewerOf(lead);
+  const action = input.action ?? "got_it";
+  if (action === "declined" || action === "undo") {
+    const { orgId } = lead;
+    const current =
+      action === "undo" && input.factKey === undefined
+        ? []
+        : (yield* KinPulse.read({
+            orgId,
+            at,
+            viewer,
+            includeHandled: true,
+            limit: 200,
+            ...(input.factKey === undefined ? {} : { factKeys: new Set([input.factKey]) }),
+          })).facts;
+    const target = {
+      ...lead,
+      at,
+      people: viewer._tag === "people" ? viewer.people : undefined,
+      recordKey: input.record,
+      factKey: input.factKey,
+      current,
+    };
+    if (action === "declined") {
+      const decline = yield* recordDecline(target);
+      return {
+        setAside: null,
+        said: decline === null ? "That nudge decline has already ended." : declineLine(decline),
+      };
+    }
+    const lifted = yield* liftDecline(target);
+    if (lifted !== null)
+      return {
+        setAside: null,
+        said: `${lifted.name} can be nudged about ${lifted.recordKey} again.`,
+      };
+    if (viewer._tag !== "owner")
+      return yield* new KinChatError({ reason: "not_allowed", message: SHARED_REFUSAL });
+  }
+  const by = { _tag: "agent" as const, agentId: lead.agentId };
   const until =
     input.until === undefined
       ? undefined
@@ -240,9 +298,6 @@ const runHandle = Effect.fnUntraced(function* (lead: Lead, input: typeof PulseHa
             onNone: () => undefined,
             onSome: DateTime.toEpochMillis,
           });
-  const viewer = yield* viewerOf(lead);
-  const by = { _tag: "agent" as const, agentId: lead.agentId };
-  const action = input.action ?? "got_it";
   const holding = yield* holdingOf(lead);
   const zone = yield* ownerZone(lead.orgId);
   if (input.factKey === undefined) {
@@ -293,7 +348,10 @@ const runNudge = Effect.fnUntraced(function* (lead: Lead, input: typeof PulseNud
     return yield* new KinChatError({ reason: "not_allowed", message: SHARED_REFUSAL });
   const kin = yield* KinServer;
   if (Option.isNone(kin.services))
-    return yield* new KinChatError({ reason: "disabled", message: "Kin is not running here." });
+    return yield* new KinChatError({
+      reason: "disabled",
+      message: "Avalon Flow is not running here.",
+    });
   const chat = Context.get(kin.services.value, KinChatService);
   const { agent, postTo } = yield* agentServices;
   const sent = yield* nudge({
@@ -337,7 +395,7 @@ const runNudge = Effect.fnUntraced(function* (lead: Lead, input: typeof PulseNud
   return {
     person: sent.person,
     day: sent.day,
-    note: `${sent.held === undefined ? "Sent" : `Held until they start: Kin delivers it at ${theirTime(sent.held.at, sent.held.zone, KIN_TEXT_LOCALE)},`} in ${sent.person}'s chat with you. Their answer arrives there; if none comes, replan or tell the owner rather than nudging again.`,
+    note: `${sent.held === undefined ? "Sent" : `Held until they start: Avalon Flow delivers it at ${theirTime(sent.held.at, sent.held.zone, KIN_TEXT_LOCALE)},`} in ${sent.person}'s chat with you. Their answer arrives there; if none comes, replan or tell the owner rather than nudging again.`,
   };
 });
 
@@ -373,21 +431,21 @@ export const KinPulseToolkit = Toolkit.make(
   Tool.make("pulse_read", {
     ...shared,
     description:
-      "What needs attention now, computed from Kin's records: late or stalled tasks, overdue invoices, unanswered quotes, renewals, budgets, stuck tasks; each fact with a key, its consequence and who should act. Use it, not memory, for what is late, overdue or due today. Read-only.",
+      "What needs attention now, computed from Avalon Flow's records: late or stalled tasks, overdue invoices, unanswered quotes, renewals, budgets, stuck tasks; each fact with a key, its consequence and who should act. Use it, not memory, for what is late, overdue or due today. Read-only.",
     parameters: PulseReadInput,
     success: PulseReadResult,
   }).annotate(McpSchema.EnabledWhen, enabled),
   Tool.make("pulse_handle", {
     ...shared,
     description:
-      'Once you have acted on a pulse fact or decided it needs nothing: mark it got_it (optionally until a date) or not a problem so it stops coming back; undo takes that back. When a person, in their own message or tap this turn, says to leave something until a day or until they say ("leave INV-9 for a month", "they\'ll pay in two weeks, don\'t remind me"), set_aside its fact or its record, with until for a day and without for until lifted. Do it yourself in that turn, for any record you can read, also one another agent looks after: never hand it off, as a hand-off can\'t carry their word. If it is refused, tell them plainly it is not set aside and that they can set it aside from Needs attention. A client or project covers everything under it. That is the whole promise: Kin tells nothing and raises no question about it before then, so make no deferral or reminder for the same day, and tell them only what the result says. undo on their word lifts it. In any other turn it is refused.',
+      "Once a pulse fact is dealt with, or a person said to leave it: got_it (optionally until a day) or not_a_problem stops it coming back; undo takes either back. When a person's own message or tap this turn says to leave something until a day or until they say (\"leave INV-9 for a month\", \"they'll pay in two weeks, don't remind me\"), set_aside its fact or record, with until for a day and without for until lifted. Do it yourself, in that turn, also for a record another agent looks after: never hand it off, as a hand-off can't carry their word. A client or project covers everything under it, and Avalon Flow raises nothing about it before then: make no reminder for the same day, and tell them only what the result says. If it is refused, tell them plainly it is not set aside and that they can do it from Needs attention. In any other turn it is refused.",
     parameters: PulseHandleInput,
     success: Schema.Union([KinPulseFact, PulseAsideResult]),
   }).annotate(McpSchema.EnabledWhen, enabled),
   Tool.make("pulse_nudge", {
     ...shared,
     description:
-      "Nudge a teammate about one of their open Work facts: Kin posts your one line in their chat with you. Only with a concrete consequence (a date missed, someone blocked, a client waiting). Refused while your last nudge to them is unanswered: then replan, take it over or tell the owner.",
+      "Nudge a teammate about one of their open Work facts: Avalon Flow posts your one line in their chat with you. Only with a concrete consequence (a date missed, someone blocked, a client waiting). Refused while your last nudge to them is unanswered: then replan, take it over or tell the owner.",
     parameters: PulseNudgeInput,
     success: PulseNudgeResult,
   }).annotate(McpSchema.EnabledWhen, enabled),

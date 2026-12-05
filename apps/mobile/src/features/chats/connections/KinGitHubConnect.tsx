@@ -6,7 +6,6 @@ import {
   createKinGitHubRepoActions,
   createKinGitHubAppRepoActions,
   createKinGitHubAppSetupActions,
-  createKinGitHubGuardActions,
   createKinGitHubLookActions,
   KIN_GITHUB_APP_SETUP_COPY as SETUP,
   KIN_GITHUB_AGENTS_COPY as AGENTS,
@@ -14,7 +13,6 @@ import {
   KIN_GITHUB_COPY as COPY,
   KIN_GITHUB_GUARD_COPY as GUARD,
   KIN_GITHUB_INSTANT_COPY as INSTANT,
-  type KinGitHubGuardOutcome,
   KIN_GITHUB_WATCH_COPY as WATCH,
   kinGitHubAccountRepos,
   kinGitHubAccountRows,
@@ -25,6 +23,8 @@ import {
   kinGitHubInstantRow,
   kinGitHubRow,
   kinGitHubSheet,
+  kinGitHubTriageAction,
+  kinGitHubTriageLine,
   kinGitHubWatchLine,
 } from "@t3tools/client-runtime/kin/kinGitHub";
 import { KIN_SET_UP_ON_COMPUTER } from "@t3tools/client-runtime/kin/kinNavigation";
@@ -37,8 +37,8 @@ import type {
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
-import { useRef, useState } from "react";
-import { Linking, type TextInputInstance, View } from "react-native";
+import { type ReactNode, useRef, useState } from "react";
+import { Linking, Platform, type TextInputInstance, View } from "react-native";
 
 import { AppActivityIndicator } from "../../../components/ui/AppActivityIndicator";
 import { AppBar } from "../../../components/ui/AppBar";
@@ -57,7 +57,9 @@ import { SecretTextInput } from "../../../components/ui/SecretTextInput";
 import { useNowMinuteMs } from "../../../lib/clock";
 import { tryCopyTextWithHaptic } from "../../../lib/copyTextWithHaptic";
 import { useAtomCommand } from "../../../state/use-atom-command";
+import { makeKinGitHubHooks } from "@t3tools/client-runtime/kin/react/kinGitHubHooks";
 import { kinClient } from "../state/kinClient";
+import { kinHookApp } from "../state/kinHookApp";
 import {
   decodeConnectionsTarget,
   KinConnectionsMissing,
@@ -126,37 +128,45 @@ export function KinGitHubSection(props: {
     <View className="gap-2">
       {problem === null ? null : <ErrorBanner message={problem} />}
       <ListSection title={COPY.title} footer={row.action === "connect" ? row.detail : COPY.intro}>
-        <ListRow
-          icon={
-            row.tone === "error"
-              ? "exclamationmark.triangle"
-              : row.tone === "ok"
-                ? "checkmark.circle"
-                : "link"
-          }
-          label={row.title}
-          description={row.action === "connect" ? undefined : row.detail}
-          detail={row.label}
-          onPress={() =>
-            row.action === "disconnect"
-              ? confirmDisconnect()
-              : navigation.navigate("KinGitHubConnect", props.params)
-          }
-        />
-        {row.action === "connect" || row.action === "reconnect" || row.action === "waiting" ? (
+        {row.action === "connect" ? (
           <ListActionRow
-            label={
-              row.action === "reconnect"
-                ? COPY.reconnect
-                : row.action === "waiting"
-                  ? COPY.enterCode
-                  : COPY.connect
-            }
+            tone="accent"
+            icon="link"
+            label={COPY.sheetTitle}
             onPress={() => navigation.navigate("KinGitHubConnect", props.params)}
           />
+        ) : (
+          <ListRow
+            icon={
+              row.tone === "error"
+                ? "exclamationmark.triangle"
+                : row.tone === "ok"
+                  ? "checkmark.circle"
+                  : "link"
+            }
+            label={row.title}
+            description={row.detail}
+            detail={row.label}
+            onPress={() =>
+              row.action === "disconnect"
+                ? confirmDisconnect()
+                : navigation.navigate("KinGitHubConnect", props.params)
+            }
+          />
+        )}
+        {row.action === "reconnect" || row.action === "waiting" ? (
+          <View className="border-t border-border-subtle">
+            <ListActionRow
+              tone="accent"
+              label={row.action === "reconnect" ? COPY.reconnect : COPY.enterCode}
+              onPress={() => navigation.navigate("KinGitHubConnect", props.params)}
+            />
+          </View>
         ) : null}
         {login === null ? null : (
-          <ListActionRow label={COPY.disconnect} tone="danger" onPress={confirmDisconnect} />
+          <View className="border-t border-border-subtle">
+            <ListActionRow label={COPY.disconnect} tone="danger" onPress={confirmDisconnect} />
+          </View>
         )}
       </ListSection>
       {status.account?.problem === null && status.watch !== undefined ? (
@@ -185,18 +195,26 @@ function AgentIdentity(props: {
   const [picking, setPicking] = useState<string | null>(null);
   return (
     <>
-      <ListSection title={AGENTS.title} footer={view.detail}>
-        <ListRowLayout label={view.headline} />
-        <AppSetUp target={props.target} view={view} />
+      <AppSetUp
+        target={props.target}
+        view={view}
+        footer={[
+          view.headline,
+          view.detail,
+          view.setUpLine,
+          view.canCreate ? KIN_SET_UP_ON_COMPUTER.githubApp : null,
+        ]
+          .filter((line) => line !== null)
+          .join(" ")}
+      >
         {installUrl === null ? null : (
-          <View className="border-t border-border-subtle">
-            <ListActionRow
-              label={AGENTS.install}
-              onPress={() => void Linking.openURL(installUrl)}
-            />
-          </View>
+          <ListActionRow
+            tone="accent"
+            label={AGENTS.install}
+            onPress={() => void Linking.openURL(installUrl)}
+          />
         )}
-      </ListSection>
+      </AppSetUp>
       {rows.length === 0 ? null : (
         <ListSection title={AGENTS.accountsTitle} {...(hint === null ? {} : { footer: hint })}>
           {rows.map((row, index) => {
@@ -209,12 +227,14 @@ function AgentIdentity(props: {
                 <ListRowLayout label={row.account} detail={row.label} description={row.detail} />
                 {row.pickable ? (
                   <ListActionRow
+                    tone="accent"
                     label={picking === row.key ? PICK.hide : PICK.choose(row.watched)}
                     onPress={() => setPicking(picking === row.key ? null : row.key)}
                   />
                 ) : null}
                 {action === null ? null : (
                   <ListActionRow
+                    tone="accent"
                     label={action.label}
                     onPress={() => void Linking.openURL(action.url)}
                   />
@@ -241,6 +261,7 @@ function AgentIdentity(props: {
           />
           {instantAction === null ? null : (
             <ListActionRow
+              tone="accent"
               label={instantAction.label}
               onPress={() => void Linking.openURL(instantAction.url)}
             />
@@ -280,6 +301,7 @@ function CheckAgain(props: { readonly target: KinConnectionsTarget }) {
   return (
     <>
       <ListActionRow
+        tone="accent"
         label={AGENTS.checkAgain}
         onPress={() => {
           setSaid(null);
@@ -291,9 +313,12 @@ function CheckAgain(props: { readonly target: KinConnectionsTarget }) {
   );
 }
 
+/** Who agents work as, said under the section; only what can be tapped is a row. */
 function AppSetUp(props: {
   readonly target: KinConnectionsTarget;
   readonly view: ReturnType<typeof kinGitHubAgentsView>;
+  readonly footer: string;
+  readonly children: ReactNode;
 }) {
   const { environmentId, orgId } = props.target;
   const { view } = props;
@@ -326,25 +351,32 @@ function AppSetUp(props: {
           ]);
         }),
     });
+  const install =
+    props.children !== null && props.children !== undefined && props.children !== false;
+  if (forgetting === null && !install && problem === null)
+    return (
+      <View className="gap-2">
+        <Text
+          textRole="footnote"
+          className={`font-t3-medium text-foreground-muted ${Platform.OS === "android" ? "px-4" : "px-2"}`}
+        >
+          {AGENTS.title}
+        </Text>
+        <Text textRole="footnote" className="px-4 text-foreground-muted">
+          {props.footer}
+        </Text>
+      </View>
+    );
   return (
-    <>
-      {view.setUpLine === null ? null : (
-        <View className="border-t border-border-subtle">
-          <ListRowLayout label={view.setUpLine} />
-        </View>
-      )}
+    <ListSection title={AGENTS.title} footer={props.footer}>
       {problem === null ? null : (
-        <View className="border-t border-border-subtle px-3 py-2">
+        <View className="px-3 py-2">
           <ErrorBanner message={problem} />
         </View>
       )}
-      {view.canCreate ? (
-        <View className="border-t border-border-subtle">
-          <ListRowLayout label={KIN_SET_UP_ON_COMPUTER.githubApp} />
-        </View>
-      ) : null}
+      {props.children}
       {forgetting === null ? null : (
-        <View className="border-t border-border-subtle">
+        <View className={install || problem !== null ? "border-t border-border-subtle" : undefined}>
           <ListActionRow
             label={SETUP.disconnect}
             tone="danger"
@@ -352,7 +384,7 @@ function AppSetUp(props: {
           />
         </View>
       )}
-    </>
+    </ListSection>
   );
 }
 
@@ -377,6 +409,7 @@ function WatchedRepos(props: {
       <ListSection title={WATCH.reposTitle} footer={open ? `${line}\n\n${WATCH.reposHint}` : line}>
         {open ? <RepoRows target={target} onProblem={setProblem} /> : null}
         <ListActionRow
+          tone="accent"
           label={open ? WATCH.hideRepos : WATCH.showRepos(watch.repos)}
           onPress={() => setOpen(!open)}
         />
@@ -412,7 +445,12 @@ function AccountRepos(props: {
   const all = Option.getOrNull(AsyncResult.value(result))?.repos ?? null;
   if (all === null)
     return AsyncResult.isFailure(result) ? (
-      <ListActionRow label={KIN_RETRY} description={WATCH.loadFailed} onPress={reload} />
+      <ListActionRow
+        tone="accent"
+        label={KIN_RETRY}
+        description={WATCH.loadFailed}
+        onPress={reload}
+      />
     ) : (
       <View className="items-center py-3">
         <AppActivityIndicator />
@@ -451,7 +489,7 @@ function AccountRepos(props: {
         </View>
       ) : null}
       {off.length === 0 ? null : (
-        <ListActionRow label={PICK.addAll} onPress={() => run(off, true)} />
+        <ListActionRow tone="accent" label={PICK.addAll} onPress={() => run(off, true)} />
       )}
       {on.length === 0 ? null : (
         <ListActionRow label={PICK.removeAll} tone="danger" onPress={() => run(on, false)} />
@@ -475,6 +513,7 @@ function AccountRepos(props: {
       {problem === null ? null : <ErrorBanner message={problem} />}
       {problem === null || settingsUrl === null ? null : (
         <ListActionRow
+          tone="accent"
           label={PICK.openOnGitHub}
           onPress={() => void Linking.openURL(settingsUrl)}
         />
@@ -483,30 +522,10 @@ function AccountRepos(props: {
   );
 }
 
+const { useKinGitHubGuard } = makeKinGitHubHooks(kinHookApp);
+
 function useGuardActions(target: KinConnectionsTarget) {
-  const { environmentId, orgId } = target;
-  const reload = useAtomRefresh(kinClient.githubRepos({ environmentId, input: { orgId } }));
-  const reloadStatus = useAtomRefresh(kinClient.github({ environmentId, input: { orgId } }));
-  const set = useAtomCommand(kinClient.githubGuardSet, { reportFailure: false });
-  const [busy, setBusy] = useState(false);
-  const [outcome, setOutcome] = useState<KinGitHubGuardOutcome | null>(null);
-  const change = createKinGitHubGuardActions({
-    orgId,
-    set: (input) => set({ environmentId, input }),
-    refresh: () => {
-      reload();
-      reloadStatus();
-    },
-  });
-  const run = (repos: ReadonlyArray<string>, on: boolean, all = false) => {
-    if (busy || repos.length === 0) return;
-    setBusy(true);
-    setOutcome(null);
-    void change(repos, on, all).then((answer) => {
-      setBusy(false);
-      setOutcome(answer);
-    });
-  };
+  const { busy, outcome, run } = useKinGitHubGuard(target);
   const notice =
     outcome === null || (outcome.summary === null && outcome.problems.length === 0) ? null : (
       <Notice
@@ -534,6 +553,7 @@ function ProtectAll(props: {
     <>
       <ListSection footer={GUARD.truth}>
         <ListActionRow
+          tone="accent"
           label={GUARD.protectAll}
           description={GUARD.open(props.open)}
           loading={guard.busy}
@@ -557,6 +577,8 @@ function repoNote(repo: KinGitHubRepo): string | undefined {
   if (repo.agentsAs !== undefined) parts.push(repo.agentsAs === "app" ? WATCH.asApp : WATCH.asYou);
   if (repo.fork) parts.push(WATCH.fork);
   if (repo.mentions) parts.push(WATCH.mentions);
+  const triage = kinGitHubTriageLine(repo);
+  if (triage !== null) parts.push(triage);
   const guard = kinGitHubGuardLine(repo);
   if (guard !== null) parts.push(guard);
   return parts.length === 0 ? undefined : parts.join(" · ");
@@ -579,10 +601,30 @@ function RepoRows(props: {
   const settle = (outcome: Awaited<ReturnType<typeof actions.everything>>) =>
     props.onProblem(outcome.ok ? null : outcome.problem);
   const guard = useGuardActions(props.target);
+  const canChange = useAtomValue(kinClient.githubReposSet.permissionAtom(environmentId));
+  const [triageBusy, setTriageBusy] = useState<ReadonlySet<string>>(() => new Set());
+  const runTriage = (repo: KinGitHubRepo, on: boolean) => {
+    if (triageBusy.has(repo.repo)) return;
+    props.onProblem(null);
+    setTriageBusy((prev) => new Set(prev).add(repo.repo));
+    void actions.triage(repo, on).then((outcome) => {
+      setTriageBusy((prev) => {
+        const next = new Set(prev);
+        next.delete(repo.repo);
+        return next;
+      });
+      settle(outcome);
+    });
+  };
   const repos = Option.getOrNull(AsyncResult.value(result))?.repos ?? null;
   if (repos === null)
     return AsyncResult.isFailure(result) ? (
-      <ListActionRow label={KIN_RETRY} description={WATCH.loadFailed} onPress={reload} />
+      <ListActionRow
+        tone="accent"
+        label={KIN_RETRY}
+        description={WATCH.loadFailed}
+        onPress={reload}
+      />
     ) : (
       <View className="items-center py-3">
         <AppActivityIndicator />
@@ -598,6 +640,7 @@ function RepoRows(props: {
       {guard.notice}
       {repos.map((repo) => {
         const action = kinGitHubGuardAction(repo.guard);
+        const triage = kinGitHubTriageAction(repo, canChange);
         return (
           <View key={repo.repo}>
             <KinWorkToggleRow
@@ -608,10 +651,20 @@ function RepoRows(props: {
             />
             {action === null ? null : (
               <ListActionRow
+                tone="accent"
                 label={action === "protect" ? GUARD.protect : GUARD.remove}
                 description={repo.repo}
                 disabled={guard.busy}
                 onPress={() => guard.run([repo.repo], action === "protect")}
+              />
+            )}
+            {triage === null ? null : (
+              <ListActionRow
+                tone="accent"
+                label={triage === "stop" ? WATCH.stopTriage : WATCH.startTriage}
+                description={repo.repo}
+                loading={triageBusy.has(repo.repo)}
+                onPress={() => runTriage(repo, triage === "start")}
               />
             )}
           </View>
@@ -619,6 +672,7 @@ function RepoRows(props: {
       })}
       {repos.some((repo) => !repo.watched) ? (
         <ListActionRow
+          tone="accent"
           label={WATCH.watchEverything}
           onPress={() => void actions.everything().then(settle)}
         />
@@ -722,10 +776,12 @@ function ConnectSheet(props: { readonly target: KinConnectionsTarget }) {
                       </Text>
                     </View>
                     <ListActionRow
+                      tone="accent"
                       label={COPY.copy}
                       onPress={() => void tryCopyTextWithHaptic(step.code, { target: "code" })}
                     />
                     <ListActionRow
+                      tone="accent"
                       label={COPY.openGitHub}
                       onPress={() => void Linking.openURL(step.url)}
                     />
@@ -763,6 +819,7 @@ function ConnectSheet(props: { readonly target: KinConnectionsTarget }) {
                   ) : null}
                   <ListSection>
                     <ListActionRow
+                      tone="accent"
                       label={withToken ? COPY.codeInstead : COPY.tokenInstead}
                       disabled={busy}
                       onPress={() => {

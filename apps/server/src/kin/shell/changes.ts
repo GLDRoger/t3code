@@ -10,7 +10,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { ownerLevel } from "../people/KinAccess.ts";
-import { get, listOfSection, set } from "./KinShell.ts";
+import { canDockBuiltIn, get, listOfSection, set } from "./KinShell.ts";
 import { BUILT_IN_SECTIONS, kinTitle } from "./words.ts";
 
 /**
@@ -125,6 +125,8 @@ const changesOf = (
         to: after.noun ?? "client",
         ...(before.noun === undefined ? {} : { from: before.noun }),
       });
+    if (canDockBuiltIn(id) && (after.dock !== false) !== (before.dock !== false))
+      changes.push({ kind: after.dock !== false ? "dock" : "undock", what });
     return changes;
   }),
   ...listChangesOf(current, next, names),
@@ -292,7 +294,7 @@ export const answerShellChange = Effect.fn("KinShellChanges.answer")(function* (
   if (!(yield* ownerLevel(input.orgId, personId).pipe(Effect.orDie)))
     return yield* new KinChatError({
       reason: "not_allowed",
-      message: "Only the owner or a co-owner changes how Kin is set up for the company.",
+      message: "Only the owner or a co-owner changes how Avalon Flow is set up for the company.",
     });
   if (input.via === "reaction")
     return yield* new KinChatError({
@@ -307,13 +309,13 @@ export const answerShellChange = Effect.fn("KinShellChanges.answer")(function* (
   if (!input.confirmed) {
     yield* sql`UPDATE kin_profile_changes SET declined_at = ${input.now}
       WHERE org_id = ${input.orgId} AND change_id = ${row.changeId}`;
-    return { title: "Not changed", text: "You said no, so Kin stays set up as it was." };
+    return { title: "Not changed", text: "You said no, so Avalon Flow stays set up as it was." };
   }
   if ((yield* get(input.orgId)).rev !== row.baseRev)
     return yield* new KinChatError({
       reason: "conflict",
       message:
-        "How Kin is set up changed since this card was made, so nothing was changed. Ask for the change again.",
+        "How Avalon Flow is set up changed since this card was made, so nothing was changed. Ask for the change again.",
     });
   const { after } = yield* decodeChange(row.patch).pipe(Effect.orDie);
   yield* set(input.orgId, personId, row.baseRev, after);

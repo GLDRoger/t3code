@@ -4,12 +4,14 @@ import { useAtomValue } from "@effect/atom-react";
 import {
   KIN_LISTS,
   KIN_LIST_LABEL_MAX,
+  KIN_LIST_WATCH,
   KIN_LIST_WATCHES_CHANGE,
   kinCategoryLabel,
   kinListCanOpenToTeam,
   kinListCanTogglePayments,
   kinListChips,
   kinListColumns,
+  kinListOffersClients,
   kinListEditDraftOf,
   kinListEditInput,
   kinListFooter,
@@ -19,17 +21,27 @@ import {
   kinListNothing,
   kinListRow,
   kinListStateLabel,
+  kinListCheckDraftOf,
+  kinListCheckFields,
+  kinListCheckInput,
+  kinListCheckWords,
+  kinListRemindChoices,
   kinListWatches,
+  kinListWatchesEditable,
+  type KinListCheckDraft,
   type KinListFilter,
   type KinListRowView,
 } from "@t3tools/client-runtime/kin/kinLists";
 import { KIN_MONEY_FORMS } from "@t3tools/client-runtime/kin/kinMoneyForms";
 import type { KinWorkRef } from "@t3tools/client-runtime/kin/kinWork";
+import { kinWorkDayOf } from "@t3tools/client-runtime/kin/kinWork";
+import { kinMoneyListChips } from "@t3tools/client-runtime/kin/kinMoney";
 import type { KinWorkLive } from "@t3tools/client-runtime/kin/kinWorkStream";
 import type {
   KinListDefinition,
   KinListGroupBy,
   KinListId,
+  KinListUpdateInput,
   KinRecordKey,
 } from "@t3tools/contracts";
 import { PlusIcon, Settings2Icon, TableIcon, XIcon } from "lucide-react";
@@ -56,14 +68,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "../components/ui/select";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "../components/ui/table";
+import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
 import { Toggle, ToggleGroup } from "../components/ui/toggle-group";
 import { cn } from "../lib/utils";
 import {
@@ -77,6 +82,7 @@ import { KinNewExpenseDialog, KinNewInvoiceDialog } from "./KinMoneyForms";
 import { KinBillsAddedLink } from "./KinBills";
 import { KinWorkStateIcon } from "./KinWorkStateIcon";
 import { kinClient } from "./kinClient";
+import { KinPinnedTable } from "./KinPinnedTable";
 import { KinPlaceCombobox } from "./KinPlaceCombobox";
 import {
   useKinListChanges,
@@ -84,10 +90,11 @@ import {
   useKinListEntries,
   useKinLists,
 } from "./useKinMoney";
+import { useNowMinuteMs } from "./useKinClock";
 import { useKinWorkChoices, type KinWorkDirectory, type KinWorkTarget } from "./useKinWork";
 import { useKinAttention } from "./useKinAttention";
 import { useKinOwnerLevel } from "./useKinOwnerLevel";
-import { useKinSectionNamed, useKinSectionOn } from "./useKinShell";
+import { useKinSectionNamed, useKinSectionOn, useKinShell } from "./useKinShell";
 
 const ANY = "any";
 const NONE = "none";
@@ -201,8 +208,12 @@ function KinListEntries(
   const searchId = useId();
   const watches = kinListWatches(def);
   const ownerLevel = useKinOwnerLevel(props.environmentId);
+  const shell = useKinShell(props.environmentId);
   // Late, due today or off its check, in the host's own words: the pulse read Tasks shares.
   const facts = kinEntryFacts(useKinAttention(props));
+  // Money's own lists open on its few tabs; every other list keeps a chip per status.
+  const month = kinWorkDayOf(new Date(useNowMinuteMs())).slice(0, 7);
+  const chips = kinMoneyListChips(def, filter, month) ?? kinListChips(def, filter);
   return (
     <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-8 scrollbar-gutter-both">
       <div
@@ -221,7 +232,9 @@ function KinListEntries(
                 {KIN_LISTS.archived}. {KIN_LISTS.edit.archiveDetail}
               </p>
             )}
-            {watches.length === 0 ? null : (
+            {kinListWatchesEditable(def, shell, canEdit) ? (
+              <KinListWatchControls {...props} def={def} />
+            ) : watches.length === 0 ? null : (
               <div className="flex flex-col text-xs text-muted-foreground">
                 {watches.map((line) => (
                   <p key={line}>{line}</p>
@@ -254,13 +267,13 @@ function KinListEntries(
             variant="pill"
             size="sm"
             aria-label={KIN_LISTS.entry.status}
-            value={[kinListChips(def, filter).find((chip) => chip.selected)?.id ?? "all"]}
+            value={[chips.find((chip) => chip.selected)?.id ?? "all"]}
             onValueChange={(value) => {
-              const chip = kinListChips(def, filter).find((held) => held.id === value[0]);
+              const chip = chips.find((held) => held.id === value[0]);
               if (chip !== undefined) entries.setFilter(chip.filter);
             }}
           >
-            {kinListChips(def, filter).map((chip) => (
+            {chips.map((chip) => (
               <Toggle key={chip.id} value={chip.id}>
                 {chip.label}
               </Toggle>
@@ -338,7 +351,7 @@ function KinListEntries(
               </SelectPopup>
             </Select>
           )}
-          {!clientsOn ? null : (
+          {!clientsOn || !kinListOffersClients(state.records, filter) ? null : (
             <div className="w-full min-w-0 sm:w-44">
               <KinPlaceCombobox
                 target={props}
@@ -475,7 +488,7 @@ function KinListEntries(
           ) : rows.length === 0 ? (
             <KinWorkNotice {...nothing} />
           ) : layout === "table" ? (
-            <Table pinFirstColumn>
+            <KinPinnedTable>
               <TableHeader>
                 <TableRow>
                   {columns.map((column) => (
@@ -526,7 +539,7 @@ function KinListEntries(
                   </TableRow>
                 ))}
               </TableBody>
-            </Table>
+            </KinPinnedTable>
           ) : (
             <ul className="flex flex-col">
               {rows.map((row) => (
@@ -637,6 +650,185 @@ export function KinListRow(props: {
 }
 
 /** A list's own settings: what it and its statuses are called, which details it keeps, and putting it away. */
+// A fixed number in a check, not a field: field keys start with a letter.
+const A_NUMBER = "#number";
+
+/** What Kin watches on a section list, set by the owner level here: its reminder day and its check. */
+function KinListWatchControls(props: KinWorkTarget & { readonly def: KinListDefinition }) {
+  const { def, orgId } = props;
+  const changes = useKinListChanges(props);
+  const [draft, setDraft] = useState<KinListCheckDraft | null>(null);
+  const remind = kinListRemindChoices(def);
+  const numbers = kinListCheckFields(def);
+  const rule = kinListCheckWords(def);
+  const send = (patch: Pick<KinListUpdateInput, "remindOn" | "check">) =>
+    changes.send({ orgId, list: def.list, rev: def.rev, accept: ["remindOn", "check"], ...patch });
+  const save = async (held: KinListCheckDraft) => {
+    const checked = kinListCheckInput(held);
+    if (!checked.ok) return changes.setProblem(checked.problem);
+    if (await send({ check: checked.check })) setDraft(null);
+  };
+  const others = draft === null ? [] : numbers.filter((field) => field.key !== draft.field);
+  return (
+    <div className="flex flex-col gap-1.5 pt-1 text-xs text-muted-foreground">
+      <div className="flex flex-wrap items-center gap-2">
+        <span>{KIN_LIST_WATCH.remindOn}</span>
+        <Select
+          value={remind.current}
+          disabled={changes.busy}
+          onValueChange={(id) => {
+            const choice = remind.choices.find((one) => one.id === id);
+            if (choice !== undefined && id !== remind.current)
+              void send({ remindOn: choice.remindOn });
+          }}
+        >
+          <SelectTrigger size="xs" className="w-auto min-w-0" aria-label={KIN_LIST_WATCH.remindOn}>
+            <SelectValue>
+              {remind.choices.find((one) => one.id === remind.current)?.label}
+            </SelectValue>
+          </SelectTrigger>
+          <SelectPopup alignItemWithTrigger={false}>
+            {remind.choices.map((choice) => (
+              <SelectItem key={choice.id} value={choice.id}>
+                {choice.label}
+              </SelectItem>
+            ))}
+          </SelectPopup>
+        </Select>
+      </div>
+      {numbers.length === 0 && rule === null ? null : draft === null ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <span>{KIN_LIST_WATCH.warnWhen}</span>
+          <span className="text-foreground">{rule ?? KIN_LIST_WATCH.notSet}</span>
+          {numbers.length === 0 ? null : (
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={changes.busy}
+              onClick={() => {
+                changes.dismiss();
+                setDraft(kinListCheckDraftOf(def));
+              }}
+            >
+              {KIN_LIST_WATCH.change}
+            </Button>
+          )}
+          {rule === null ? null : (
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={changes.busy}
+              onClick={() => void send({ check: null })}
+            >
+              {KIN_LIST_WATCH.stop}
+            </Button>
+          )}
+        </div>
+      ) : (
+        <form
+          className="flex flex-wrap items-center gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void save(draft);
+          }}
+        >
+          <span>{KIN_LIST_WATCH.warnWhen}</span>
+          <Select
+            value={draft.field}
+            disabled={changes.busy}
+            onValueChange={(field) =>
+              field !== null &&
+              setDraft({ ...draft, field, other: draft.other === field ? "" : draft.other })
+            }
+          >
+            <SelectTrigger size="xs" className="w-auto min-w-0" aria-label={KIN_LIST_WATCH.field}>
+              <SelectValue>
+                {numbers.find((field) => field.key === draft.field)?.label ?? draft.field}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectPopup alignItemWithTrigger={false}>
+              {numbers.map((field) => (
+                <SelectItem key={field.key} value={field.key}>
+                  {field.label}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+          <Select
+            value={draft.side}
+            disabled={changes.busy}
+            onValueChange={(side) =>
+              (side === "below" || side === "above") && setDraft({ ...draft, side })
+            }
+          >
+            <SelectTrigger size="xs" className="w-auto min-w-0" aria-label={KIN_LIST_WATCH.side}>
+              <SelectValue>{KIN_LIST_WATCH[draft.side]}</SelectValue>
+            </SelectTrigger>
+            <SelectPopup alignItemWithTrigger={false}>
+              <SelectItem value="below">{KIN_LIST_WATCH.below}</SelectItem>
+              <SelectItem value="above">{KIN_LIST_WATCH.above}</SelectItem>
+            </SelectPopup>
+          </Select>
+          <Select
+            value={draft.other === "" ? A_NUMBER : draft.other}
+            disabled={changes.busy}
+            onValueChange={(other) =>
+              other !== null && setDraft({ ...draft, other: other === A_NUMBER ? "" : other })
+            }
+          >
+            <SelectTrigger size="xs" className="w-auto min-w-0" aria-label={KIN_LIST_WATCH.compare}>
+              <SelectValue>
+                {others.find((field) => field.key === draft.other)?.label ?? KIN_LIST_WATCH.aNumber}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectPopup alignItemWithTrigger={false}>
+              <SelectItem value={A_NUMBER}>{KIN_LIST_WATCH.aNumber}</SelectItem>
+              {others.map((field) => (
+                <SelectItem key={field.key} value={field.key}>
+                  {field.label}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+          {draft.other === "" ? (
+            <div className="w-24">
+              <Input
+                size="sm"
+                inputMode="decimal"
+                aria-label={KIN_LIST_WATCH.number}
+                value={draft.number}
+                disabled={changes.busy}
+                autoComplete="off"
+                onChange={(event) => setDraft({ ...draft, number: event.target.value })}
+              />
+            </div>
+          ) : null}
+          <Button type="submit" size="xs" disabled={changes.busy}>
+            {KIN_LIST_WATCH.save}
+          </Button>
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost"
+            disabled={changes.busy}
+            onClick={() => {
+              changes.dismiss();
+              setDraft(null);
+            }}
+          >
+            {KIN_LIST_WATCH.cancel}
+          </Button>
+        </form>
+      )}
+      {changes.problem === null ? null : (
+        <Alert variant="error">
+          <AlertDescription>{changes.problem}</AlertDescription>
+        </Alert>
+      )}
+    </div>
+  );
+}
+
 function KinListSettings(
   props: KinWorkTarget & { readonly def: KinListDefinition; readonly onClose: () => void },
 ) {
@@ -726,12 +918,12 @@ function KinListSettings(
                   {def.categories.map((held) => (
                     <div key={held} className="flex items-center gap-2">
                       <span className="w-28 shrink-0 truncate text-xs text-muted-foreground">
-                        {held}
+                        {kinCategoryLabel(held, null)}
                       </span>
                       <Input
-                        aria-label={`Name for ${held}`}
+                        aria-label={`Name for ${kinCategoryLabel(held, null)}`}
                         value={draft.categoryLabels[held] ?? ""}
-                        placeholder={held}
+                        placeholder={kinCategoryLabel(held, null)}
                         maxLength={KIN_LIST_LABEL_MAX}
                         disabled={locked || changes.busy}
                         autoComplete="off"

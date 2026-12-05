@@ -1,3 +1,4 @@
+import { sha256Hex } from "../shortHash.ts";
 import {
   KinEvent,
   KinEventId,
@@ -13,25 +14,25 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
+import { itemSource, stampEvent } from "../lead/OutsideContent.ts";
 import {
   everyOf,
   LOOSE_AFTER_MINUTES,
   LOOSE_BEFORE_MINUTES,
   looseSpanMinutes,
   looseWindowStartAt,
-  readNativeTask,
+  listScheduleStates,
   readSchedule,
   timeOnDayOf,
 } from "../triggers/kinSchedules.ts";
 import { dayIn } from "../work/money.ts";
 import { endOfDay, ownerZone, startOfDay } from "../work/recordRows.ts";
 import * as KinPulse from "./KinPulse.ts";
-import { matchLines, outsideKey, type OutsideRead } from "./outside.ts";
+import { markMailLines, matchLines, outsideKey, type OutsideRead } from "./outside.ts";
 import { importedSince } from "./personMorning.ts";
+import { openDeclines, reserveDeclines } from "./declines.ts";
 import { leftOpen, reserveLeft } from "./leftForCheckIn.ts";
 import { markTold, toldBy, untold } from "./told.ts";
 import * as KinShell from "../shell/KinShell.ts";
@@ -39,7 +40,7 @@ import { sectionOfList } from "../shell/sections.ts";
 import { agentQuietUntil } from "../triggers/quietHold.ts";
 import { DAY_MS, MINUTE_MS } from "../durations.ts";
 
-const sha = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
+const sha = sha256Hex;
 
 /**
  * How far into its window a loose slot fires: fixed per schedule and day, so a restart that
@@ -61,6 +62,7 @@ const OUTSIDE_CAP = 60;
 const MORNING = "checkin-morning";
 const WEEKLY = "checkin-weekly";
 const EVENING = "checkin-evening";
+const CONVERSATION_HOLD_CAP_MS = 60 * MINUTE_MS;
 const WEEKDAYS = [1, 2, 3, 4, 5];
 const decodeHours = Schema.decodeUnknownOption(Schema.fromJsonString(KinWorkHours));
 
@@ -75,11 +77,9 @@ const weeklyDue = Effect.fn("KinPulse.weeklyDue")(function* (
   zones: { readonly host: string; readonly company: string },
 ) {
   const sql = yield* SqlClient.SqlClient;
-  const row = yield* readSchedule(sql, orgId, WEEKLY);
-  if (row === undefined || row.deletedAt !== null || row.checkIn !== 1) return false;
-  const task = yield* readNativeTask(sql, row.taskId);
-  if (task === undefined || (row.pendingEnabled ?? task.enabled) !== 1) return false;
-  const every = everyOf(task, row.looseAt);
+  const [weekly] = yield* listScheduleStates(sql, orgId, WEEKLY);
+  if (weekly?.task === undefined || weekly.row.checkIn !== 1 || !weekly.on) return false;
+  const every = everyOf(weekly.task, weekly.row.looseAt);
   if (every === undefined) return false;
   return [-1, 0, 1].some((by) => {
     const slot = timeOnDayOf(at + by * DAY_MS, zones.host, every.at);
@@ -273,9 +273,14 @@ export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
   const remaining = outside.filter(
     (line) => line.source !== "mail" || !handled.has(outsideKey(line)),
   );
-  const matched = yield* matchLines(orgId, remaining);
+  const matched = yield* matchLines(
+    orgId,
+    remaining.filter((line) => line.source === "calendar"),
+  );
   const byId = new Map(remaining.map((line) => [outsideKey(line), line]));
   for (const { line } of matched) byId.set(outsideKey(line), line);
+  const marked = yield* markMailLines(orgId, byId.values(), input.outside.mailThreads);
+  for (const line of marked) byId.set(outsideKey(line), line);
   const sent = [...byId.values()]
     .toSorted((a, b) => Number(b.matched !== undefined) - Number(a.matched !== undefined))
     .slice(0, OUTSIDE_CAP);
@@ -297,7 +302,14 @@ export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
     (fact) => fact.subject.recordId === undefined || !imported.has(fact.subject.recordId),
   );
   const left = yield* leftOpen(orgId, input.agentId, agent.owner);
-  if (tell.length === 0 && sent.length === 0 && left.length === 0 && input.scheduleId !== WEEKLY) {
+  const declines = { ...told, replacing: heldPast.map(({ eventId }) => eventId) };
+  if (
+    tell.length === 0 &&
+    sent.length === 0 &&
+    left.length === 0 &&
+    input.scheduleId !== WEEKLY &&
+    (yield* openDeclines(declines)).length === 0
+  ) {
     const weekDay = DateTime.toParts(
       DateTime.makeZonedUnsafe(minute ?? at, { timeZone: company }),
     ).weekDay;
@@ -356,14 +368,31 @@ export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
           ...(sent.length === 0 ? {} : { outside: sent }),
           ...(notListed > 0 ? { outsideNotListed: notListed } : {}),
         }),
-        notBefore === undefined ? undefined : { notBefore },
+        {
+          ...(notBefore === undefined ? {} : { notBefore }),
+          ...(day === undefined
+            ? {}
+            : {
+                // From when it first comes due: its minute, or the end of the quiet hours it waits out.
+                checkInPause: {
+                  until: (notBefore ?? at) + CONVERSATION_HOLD_CAP_MS,
+                  ...(input.scheduleId === EVENING ? { dayEndsAt: endOfDay(day, company) } : {}),
+                },
+              }),
+        },
       )
       .pipe(
         Effect.tap((result) =>
           result.duplicate
             ? Effect.void
-            : markTold({ ...told, eventId, facts: tell }).pipe(
+            : readSchedule(sql, orgId, input.scheduleId).pipe(
+                Effect.flatMap((schedule) =>
+                  itemSource(orgId, input.scheduleId, schedule?.sourceEvent),
+                ),
+                Effect.flatMap((source) => stampEvent(orgId, eventId, source)),
+                Effect.andThen(markTold({ ...told, eventId, facts: tell })),
                 Effect.andThen(reserveLeft({ ...told, eventId, holdIds: left })),
+                Effect.andThen(reserveDeclines({ ...declines, eventId })),
                 Effect.andThen(
                   heldPast.length === 0
                     ? Effect.void

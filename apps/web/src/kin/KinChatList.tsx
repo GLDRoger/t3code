@@ -1,19 +1,22 @@
 import { KIN_HOST_OFFLINE } from "@t3tools/client-runtime/kin/kinAnswers";
 import { KIN_CHAT_COPY } from "@t3tools/client-runtime/kin/kinChatFeed";
-import { KIN_DEVICE_COPY } from "@t3tools/client-runtime/kin/kinDevice";
 import { KIN_MONEY } from "@t3tools/client-runtime/kin/kinMoney";
+import { useKinWaitingCount } from "@t3tools/client-runtime/kin/react/kinWaitingHooks";
 import {
   kinChatListAgents,
   kinChatListFold,
   kinChatListRowLabel,
   kinChatListRows,
   kinChatsKeptUp,
+  kinChatsSettleAfterHours,
   KIN_CHATS_SETTLED,
   KIN_CHATS_AGENTS_TITLE,
   KIN_TEAMMATE_WELCOME,
   type KinChatListRow,
   kinRoomLine,
   KIN_CHATS_EMPTY,
+  KIN_CHATS_PIN,
+  kinChatListRowPinnable,
 } from "@t3tools/client-runtime/kin/kinChatListRows";
 import {
   KIN_WAITING_TITLE,
@@ -21,12 +24,11 @@ import {
   type KinWaitsForGroup,
 } from "@t3tools/client-runtime/kin/kinInboxModel";
 import {
-  formatKinTime,
   kinDirectory,
+  kinMeIn,
   kinWaitingBannerView,
   kinWaitingRowView,
   type KinDirectory,
-  type KinInboxScreenState,
 } from "@t3tools/client-runtime/kin/kinScreenState";
 import {
   KIN_RETIRED_LABEL,
@@ -42,6 +44,7 @@ import type {
   KinChatSummary,
   KinLeadsListResult,
   KinOrgId,
+  KinPersonId,
   KinWaitingItem,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -49,7 +52,8 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import { Link, useParams } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 import { BellOffIcon, ChevronDownIcon, ChevronRightIcon, BotIcon, PinIcon } from "lucide-react";
-import { useState, useSyncExternalStore } from "react";
+import { msg, useMessages } from "gt-react";
+import { type MouseEvent as ReactMouseEvent, useState } from "react";
 
 import { Alert, AlertDescription } from "../components/ui/alert";
 import { Badge } from "../components/ui/badge";
@@ -58,45 +62,41 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../components/
 import { useSidebar } from "../components/ui/sidebar";
 import { Skeleton } from "../components/ui/skeleton";
 import { toastManager } from "../components/ui/toast";
+import { contextMenuSourceOf } from "../contextMenuSource";
 import { useLocalStorage } from "../hooks/useLocalStorage";
+import { readLocalApi } from "../localApi";
+import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
+import { useRelativeTimeState } from "../hooks/useRelativeTimeState";
+import { useClientSettings } from "../hooks/useSettings";
+import { formatChatTimestampTooltip } from "../timestampFormat";
+import { useAtomCommand } from "../state/use-atom-command";
 import { cn } from "../lib/utils";
+import { kinChatRowWords } from "./kinChatRowTime";
+import { useKinPageVisible } from "./KinSinceLookedLine";
 import { ApproveOnPhone } from "./ApproveOnPhone";
 import { KinRestoreButton, useKinRestore } from "./KinAgentRetire";
 import { KinAvatar } from "./KinAvatar";
 import { kinClient } from "./kinClient";
+import { useKinProfiles } from "./kinPictures";
 import { kinNewLeadTarget, openKinLeadForm } from "./KinNewLeadButton";
 import type { KinLeadFormTarget } from "./kinLeadForm";
 import { useNowMinuteMs } from "./useKinClock";
 import { KinWaitingAsk } from "./KinWaitingAsk";
+import { kinWaiting } from "./kinWaiting";
 import { KinWaitsForFolds } from "./KinWaitsFor";
 import { kinWaitingAskView } from "@t3tools/client-runtime/kin/kinWaitingAsk";
 import { KinStandInLine } from "./KinStandInLine";
-import { kinAccessCopy } from "./kinTeammateMark";
+import { KinConnectServer } from "./KinConnectServer";
+import { kinDeadEndCopy } from "./kinTeammateMark";
 import { useKinInboxShown } from "./useKinAttention";
+import { useKinPausedAgents } from "./useKinStop";
 import { kinHostKeptTarget, useKinInbox } from "./useKinHost";
 import { useKinOpenAgentChat } from "./useKinOpenChat";
 import { kinAgentAvatar } from "@t3tools/client-runtime/kin/kinScreenState";
 
-const STATE_COPY: Record<
-  Exclude<KinInboxScreenState["_tag"], "ready" | "loading" | "error">,
-  { readonly title: string; readonly detail: string }
-> = {
-  offline: {
-    title: KIN_HOST_OFFLINE,
-    detail: "Your chats come back when the connection does.",
-  },
-  noHost: {
-    title: "Kin isn't set up here",
-    detail: "Connect to a server that runs Kin to see your chats.",
-  },
-  unauthorized: {
-    title: KIN_DEVICE_COPY.cantReadChats("browser"),
-    detail: KIN_DEVICE_COPY.pairAgain,
-  },
-  noIdentity: {
-    title: "Kin doesn't know who you are on this server yet",
-    detail: "Ask whoever runs Kin here to add you, then come back.",
-  },
+const OFFLINE_COPY = {
+  title: KIN_HOST_OFFLINE,
+  detail: "Your chats come back when the connection does.",
 };
 
 /** Every Kin chat in one list. It is the sidebar in Kin, and the page itself on a narrow window. */
@@ -105,7 +105,9 @@ export function KinChatList() {
   const openChatId = "chatId" in params ? (params.chatId ?? null) : null;
   const held = useKinInbox();
   const { host, retry, reread } = held;
-  const state = useKinInboxShown(held.state, kinHostKeptTarget(host));
+  const keptTarget = kinHostKeptTarget(host);
+  const state = useKinInboxShown(held.state, keptTarget);
+  const paused = useKinPausedAgents(keptTarget);
   const nowMs = useNowMinuteMs();
   const { isMobile, setOpenMobile } = useSidebar();
   if (state._tag === "loading") {
@@ -135,8 +137,12 @@ export function KinChatList() {
       </div>
     );
   }
+  // On a wide window the page beside this list carries the rest and the button.
+  if (state._tag === "noHost") {
+    return <KinConnectServer inList />;
+  }
   if (state._tag !== "ready") {
-    const copy = kinAccessCopy(state._tag, STATE_COPY[state._tag]);
+    const copy = state._tag === "offline" ? OFFLINE_COPY : kinDeadEndCopy(state._tag);
     return (
       <Empty size="compact">
         <EmptyHeader>
@@ -149,7 +155,7 @@ export function KinChatList() {
   const directory = kinDirectory(host);
   const inbox = state.inbox.value;
   const view = selectKinInboxView(inbox);
-  const rows = kinChatListRows(view, directory);
+  const rows = kinChatListRows(view, directory, paused);
   const liveRows = rows.filter((row) => !row.retired);
   const retiredRows = rows.filter((row) => row.retired);
   const stale = state.offline;
@@ -168,6 +174,7 @@ export function KinChatList() {
         <KinStandInLine className="px-2 py-1 text-xs text-muted-foreground" />
       )}
       <KinWaiting
+        meIn={(orgId) => kinMeIn(host, orgId)}
         waiting={view.waiting}
         waitsFor={view.waitsFor}
         chats={inbox.chats}
@@ -191,6 +198,7 @@ export function KinChatList() {
           rows={liveRows}
           me={directory.me}
           environmentId={state.environmentId}
+          orgId={keptTarget?.orgId ?? null}
           target={mine}
           openChatId={openChatId}
           now={now}
@@ -226,12 +234,6 @@ const NOBODY_KEPT: ReadonlySet<KinChatId> = new Set();
 type LeadsResult = AsyncResult.AsyncResult<KinLeadsListResult, unknown>;
 const noLeadsAtom: Atom.Atom<LeadsResult> = Atom.make<LeadsResult>(AsyncResult.initial());
 
-const subscribeVisibility = (onChange: () => void) => {
-  document.addEventListener("visibilitychange", onChange);
-  return () => document.removeEventListener("visibilitychange", onChange);
-};
-const pageVisible = () => document.visibilityState === "visible";
-
 /**
  * The chats on top, then "Settled (N)" over the rest, opened or closed as this browser last left
  * it. Who is up is worked out when the page comes back into view; while it is in view a row only
@@ -241,6 +243,7 @@ function KinFoldedChats(props: {
   readonly rows: ReadonlyArray<KinChatListRow>;
   readonly me: ReadonlySet<string>;
   readonly environmentId: EnvironmentId;
+  readonly orgId: KinOrgId | null;
   readonly target: KinLeadFormTarget | null;
   readonly openChatId: string | null;
   readonly now: Date;
@@ -259,15 +262,24 @@ function KinFoldedChats(props: {
       ),
     ),
   );
-  const inView = useSyncExternalStore(subscribeVisibility, pageVisible, () => true);
-  const [kept, setKept] = useState({ inView: false, ids: NOBODY_KEPT });
+  const profilesResult = useKinProfiles(props.environmentId, props.orgId);
+  const profiles =
+    profilesResult === null ? null : Option.getOrNull(AsyncResult.value(profilesResult));
+  const myProfile = profiles?.profiles.find((one) => props.me.has(one.personId)) ?? null;
+  const settleAfterHours = kinChatsSettleAfterHours(myProfile);
+  const inView = useKinPageVisible();
+  const [kept, setKept] = useState({ inView: false, settleAfterHours, ids: NOBODY_KEPT });
   const entering = inView && !kept.inView;
+  const refold = entering || kept.settleAfterHours !== settleAfterHours;
   const fold = kinChatListFold(props.rows, {
     mainAgentId: leads?.teamAgentId ?? null,
-    keptUp: entering ? NOBODY_KEPT : kept.ids,
+    keptUp: refold ? NOBODY_KEPT : kept.ids,
+    now: props.now.getTime(),
+    settleAfterHours,
   });
-  const keptNext = kinChatsKeptUp(entering ? NOBODY_KEPT : kept.ids, fold.up);
-  if (inView !== kept.inView || keptNext !== kept.ids) setKept({ inView, ids: keptNext });
+  const keptNext = kinChatsKeptUp(refold ? NOBODY_KEPT : kept.ids, fold.up);
+  if (inView !== kept.inView || settleAfterHours !== kept.settleAfterHours || keptNext !== kept.ids)
+    setKept({ inView, settleAfterHours, ids: keptNext });
   const [open, setOpen] = useLocalStorage(SETTLED_OPEN_KEY, false, Schema.Boolean);
   const [toggled, setToggled] = useState<boolean | null>(null);
   // The open chat's row is in sight until the fold is closed by hand.
@@ -281,7 +293,7 @@ function KinFoldedChats(props: {
       environmentId={props.environmentId}
       active={row.chat.chatId === props.openChatId}
       pinned={!fold.fixed.has(row.chat.chatId) && row.pinnedAt !== null}
-      now={props.now}
+      pinnable={kinChatListRowPinnable(row, fold.fixed, props.me)}
       onOpen={props.onOpen}
     />
   );
@@ -406,7 +418,6 @@ function KinRetiredChats(props: {
             row={row}
             environmentId={environmentId}
             active={row.chat.chatId === props.openChatId}
-            now={props.now}
             onOpen={props.onOpen}
           />
         ))}
@@ -514,19 +525,66 @@ function KinChatListItem(props: {
   readonly active: boolean;
   /** Pinned to the top by this person; the rows always on top show no pin. */
   readonly pinned?: boolean;
-  readonly now: Date;
+  /** Offers Pin or Unpin on a right click. */
+  readonly pinnable?: boolean;
   readonly onOpen: () => void;
 }) {
   const { row } = props;
   const { view, chat } = row;
   const unread = view.unread > 0;
-  const time = (date: Date) => formatKinTime(date, props.now);
+  const messages = useMessages();
+  // Read at the exact instant, as the phone row is, and re-rendered only when the words change.
+  const relative = useRelativeTimeState(view.sentAt);
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
+  const time =
+    view.sentAt === null || relative.status !== "relative"
+      ? null
+      : {
+          words: kinChatRowWords(relative, messages),
+          date: formatChatTimestampTooltip(view.sentAt, timestampFormat, messages),
+        };
+  const label = kinChatListRowLabel(row, () =>
+    time === null ? "" : `${time.words}, ${time.date}`,
+  );
+  // Messages this device keeps to send after the agent's reply: "2 waiting" or "2 held".
+  const waiting = useKinWaitingCount(kinWaiting, {
+    environmentId: props.environmentId,
+    chatId: chat.chatId,
+  });
+  const canPin = useAtomValue(kinClient.pin.permissionAtom(props.environmentId));
+  const runPin = useAtomCommand(kinClient.pin, KIN_CHATS_PIN.failed);
+  const pinned = props.pinned === true;
+  const api = readLocalApi();
+  const togglePin = async (current: boolean, at: ReactMouseEvent) => {
+    const clicked = await api?.contextMenu.show(
+      [
+        current
+          ? { id: "unpin" as const, label: messages(msg("Unpin")), icon: "pin-off" }
+          : { id: "pin" as const, label: messages(msg("Pin")), icon: "pin" },
+      ],
+      { x: at.clientX, y: at.clientY },
+      contextMenuSourceOf(at),
+    );
+    if (clicked === undefined || clicked === null) return;
+    await runPin({
+      environmentId: props.environmentId,
+      input: { chatId: chat.chatId, pinned: clicked === "pin" },
+    });
+  };
+  const openPinMenu =
+    !canPin || props.pinnable !== true || api === undefined
+      ? undefined
+      : (event: ReactMouseEvent) => {
+          event.preventDefault();
+          void togglePin(pinned, event);
+        };
   return (
     <li>
       <Link
         to="/kin/$environmentId/$orgId/$chatId"
         params={{ environmentId: props.environmentId, orgId: chat.orgId, chatId: chat.chatId }}
-        aria-label={kinChatListRowLabel(row, time)}
+        onContextMenu={openPinMenu}
+        aria-label={waiting === null ? label : `${label}, ${waiting}`}
         aria-current={props.active ? "page" : undefined}
         data-active={props.active}
         onClick={props.onOpen}
@@ -546,16 +604,25 @@ function KinChatListItem(props: {
             {props.pinned === true ? (
               <PinIcon aria-hidden className="size-3 shrink-0 text-sidebar-muted-foreground" />
             ) : null}
-            {view.sentAt === null ? null : (
-              <span className="shrink-0 text-xs text-sidebar-muted-foreground tabular-nums">
-                {time(new Date(view.sentAt))}
-              </span>
+            {time === null ? null : (
+              <SharedTooltipTrigger
+                render={
+                  <span className="shrink-0 text-xs text-sidebar-muted-foreground tabular-nums" />
+                }
+                label={time.date}
+              >
+                {time.words}
+              </SharedTooltipTrigger>
             )}
           </span>
           <span className="flex items-center gap-1.5">
             {row.retired ? (
               <span className="min-w-0 flex-1 truncate text-xs text-sidebar-muted-foreground">
                 {KIN_RETIRED_LABEL}
+              </span>
+            ) : waiting !== null ? (
+              <span className="min-w-0 flex-1 truncate text-xs text-sidebar-muted-foreground">
+                {waiting}
               </span>
             ) : row.working ? (
               <span className="min-w-0 flex-1 truncate text-xs text-info-foreground">Working…</span>
@@ -622,6 +689,8 @@ function KinRoomLine(props: {
  * that the viewer may see, to look at only.
  */
 function KinWaiting(props: {
+  /** The viewer's person in a company: who answers, which for an owner-level ask isn't the row's. */
+  readonly meIn: (orgId: string) => KinPersonId | null;
   readonly waiting: ReadonlyArray<KinWaitingItem>;
   readonly waitsFor: ReadonlyArray<KinWaitsForGroup>;
   readonly chats: ReadonlyArray<KinChatSummary>;
@@ -631,7 +700,7 @@ function KinWaiting(props: {
 }) {
   const [open, setOpen] = useState(false);
   const nowMs = useNowMinuteMs();
-  const banner = kinWaitingBannerView(props.waiting, props.waitsFor);
+  const banner = kinWaitingBannerView(props.waiting, props.waitsFor, props.chats);
   if (banner === null) return null;
   return (
     <div className="mb-1 flex flex-col">
@@ -646,9 +715,11 @@ function KinWaiting(props: {
         {open ? <ChevronDownIcon /> : <ChevronRightIcon />}
         <span className="flex min-w-0 flex-1 flex-col items-start text-start">
           <span className="font-medium">{KIN_WAITING_TITLE}</span>
-          <span className="line-clamp-2 text-xs font-normal text-muted-foreground">
-            {banner.summary}
-          </span>
+          {banner.summary === "" ? null : (
+            <span className="line-clamp-2 text-xs font-normal text-muted-foreground">
+              {banner.summary}
+            </span>
+          )}
         </span>
         {banner.count === 0 ? null : <Badge size="sm">{banner.count}</Badge>}
       </Button>
@@ -656,36 +727,52 @@ function KinWaiting(props: {
         <ul className="flex flex-col p-1">
           {props.waiting.map((item) => {
             const row = kinWaitingRowView(item, props.chats, props.directory.agentNames);
-            const ask = kinWaitingAskView(item, nowMs);
-            return (
-              <li key={item.waitingId}>
-                <Link
-                  to="/kin/$environmentId/$orgId/$chatId"
-                  params={{
-                    environmentId: props.environmentId,
-                    orgId: item.orgId,
-                    chatId: item.chatId,
-                  }}
-                  search={item.messageId === null ? {} : { message: item.messageId }}
-                  className="flex flex-col gap-0.5 rounded-md px-2 py-1.5 outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                >
-                  <span className="text-xs font-medium text-foreground">
-                    {row.label} · {row.chatTitle}
-                  </span>
+            const ask = row.asking === null ? kinWaitingAskView(item, nowMs) : null;
+            const body = (
+              <>
+                <span className="text-xs font-medium text-foreground">
+                  {row.label} · {row.chatTitle}
+                </span>
+                {row.text === null && !row.opensChat ? null : (
                   <span className="line-clamp-2 text-xs text-muted-foreground">
                     {row.text ?? KIN_CHAT_COPY.openChatWith(row.chatTitle)}
                   </span>
-                  {row.excerpt === null ? null : (
-                    <span className="line-clamp-3 whitespace-pre-line text-xs text-foreground">
-                      {row.excerpt}
-                    </span>
-                  )}
-                  {item.reason === "approval" ? <ApproveOnPhone /> : null}
-                </Link>
+                )}
+                {row.excerpt === null ? null : (
+                  <span className="line-clamp-3 whitespace-pre-line text-xs text-foreground">
+                    {row.excerpt}
+                  </span>
+                )}
+                {row.asking === null ? null : (
+                  <span className="text-xs text-muted-foreground">{row.asking}</span>
+                )}
+                {item.reason === "approval" ? <ApproveOnPhone /> : null}
+              </>
+            );
+            return (
+              <li key={item.waitingId}>
+                {row.opensChat ? (
+                  <Link
+                    to="/kin/$environmentId/$orgId/$chatId"
+                    params={{
+                      environmentId: props.environmentId,
+                      orgId: item.orgId,
+                      chatId: item.chatId,
+                    }}
+                    search={item.messageId === null ? {} : { message: item.messageId }}
+                    className="flex flex-col gap-0.5 rounded-md px-2 py-1.5 outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  >
+                    {body}
+                  </Link>
+                ) : (
+                  // A co-owner's owner-level ask lives in the owner's chat: answered here, not opened.
+                  <div className="flex flex-col gap-0.5 px-2 py-1.5">{body}</div>
+                )}
                 {ask === null ? null : (
                   <KinWaitingAsk
                     ask={ask}
                     item={item}
+                    viewerPersonId={props.meIn(item.orgId)}
                     environmentId={props.environmentId}
                     onReread={props.onReread}
                   />

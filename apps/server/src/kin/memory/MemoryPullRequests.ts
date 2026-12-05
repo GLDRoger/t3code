@@ -117,7 +117,7 @@ interface MemoryPullRequestInput {
    * the repo's guard rails up to date: only the owner may approve it, so it stays open, its head
    * untouched (a push would dismiss his approval), and every landing run tries to merge it again.
    */
-  readonly kind: "batch" | "guard-rails";
+  readonly kind: "batch" | "guard-rails" | "standing-rules";
 }
 
 export interface OpenMemoryPullRequest {
@@ -278,7 +278,7 @@ export const make = Effect.fn("MemoryPullRequests.make")(function* (options: {
     });
     if ((yield* asApp()) === undefined && (yield* api.connected()) === null)
       return yield* refuse(
-        "neither Kin's GitHub App nor the owner's GitHub login reaches this repo",
+        "neither Avalon Flow's GitHub App nor the owner's GitHub login reaches this repo",
       );
     const send = (request: ApiRequest, as: "default" | "owner") =>
       as === "owner"
@@ -305,7 +305,7 @@ export const make = Effect.fn("MemoryPullRequests.make")(function* (options: {
       const closed = yield* call("pulls.close", "PATCH", `/pulls/${number}`, { state: "closed" });
       if (closed.status !== 200) return yield* refuse(`GitHub did not close PR #${number}`);
       yield* call("issues.comment", "POST", `/issues/${number}/comments`, {
-        body: `Kin closed this memory PR: ${reason}.`,
+        body: `Avalon Flow closed this memory PR: ${reason}.`,
       }).pipe(Effect.ignore);
     });
     // The owner's login merges what the App may not, such as a change to a workflow file.
@@ -325,6 +325,7 @@ export const make = Effect.fn("MemoryPullRequests.make")(function* (options: {
       input.repo,
     );
     const guardRails = input.kind === "guard-rails";
+    const reviewable = input.kind !== "batch";
     const describe = (answer: { status: number; message: string }) =>
       `HTTP ${answer.status}${answer.message ? `: ${answer.message}` : ""}`;
     const openFromBranch = call(
@@ -334,8 +335,8 @@ export const make = Effect.fn("MemoryPullRequests.make")(function* (options: {
     ).pipe(Effect.map((listed) => Option.getOrUndefined(decodePulls(listed.body))?.[0]));
 
     // The guard-rails PR is opened once and found again on every later run.
-    let pull = guardRails ? yield* openFromBranch : undefined;
-    if (guardRails && pull === undefined) {
+    let pull = reviewable ? yield* openFromBranch : undefined;
+    if (reviewable && pull === undefined) {
       const listed = yield* call(
         "pulls.list",
         "GET",
@@ -350,8 +351,10 @@ export const make = Effect.fn("MemoryPullRequests.make")(function* (options: {
         head: input.branch,
         base: input.base,
         body: guardRails
-          ? `Kin's memory repo guard rails, as its server now ships them: \`.github/CODEOWNERS\` and \`.github/workflows/memory-check.yml\`, nothing else. Kin pushed \`${input.sha}\` and merges this itself once you approve it and \`${MEMORY_CHECK_NAME}\` passes. It never pushes to this branch again, so your approval stays; if the head differs, close it.`
-          : `Kin merges this once \`${MEMORY_CHECK_NAME}\` passes on the commit it pushed.`,
+          ? `Avalon Flow's memory repo guard rails, as its server now ships them: \`.github/CODEOWNERS\` and \`.github/workflows/memory-check.yml\`, nothing else. Avalon Flow pushed \`${input.sha}\` and merges this itself once you approve it and \`${MEMORY_CHECK_NAME}\` passes. It never pushes to this branch again, so your approval stays; if the head differs, close it.`
+          : input.kind === "standing-rules"
+            ? `Standing rules saved by the company owner in Avalon Flow. Avalon Flow merges the exact commit once \`${MEMORY_CHECK_NAME}\` and the repository’s review requirements are satisfied.`
+            : `Avalon Flow merges this once \`${MEMORY_CHECK_NAME}\` passes on the commit it pushed.`,
         maintainer_can_modify: false,
       });
       pull = opened.status === 201 ? Option.getOrUndefined(decodePull(opened.body)) : undefined;
@@ -370,7 +373,7 @@ export const make = Effect.fn("MemoryPullRequests.make")(function* (options: {
       );
     // A batch PR is closed on any refusal; the guard-rails PR waits, open, for what can change it.
     const hold = (reason: string, waitsOnOwner = false) =>
-      guardRails
+      reviewable
         ? Effect.succeed({ _tag: "held", url, reason, waitsOnOwner } as const)
         : refuseAndClose(reason, waitsOnOwner);
 
@@ -395,11 +398,11 @@ export const make = Effect.fn("MemoryPullRequests.make")(function* (options: {
         `/pulls?state=all&head=${fromBranch(input.branch)}&per_page=${PAGE}`,
       );
       const pulls = listed.status === 200 ? decodePulls(listed.body) : Option.none();
-      if (Option.isNone(pulls)) return "GitHub did not list the PRs from Kin's branch";
+      if (Option.isNone(pulls)) return "GitHub did not list the PRs from Avalon Flow's branch";
       if (pastOnePage(listed, pulls.value.length))
-        return "GitHub listed more PRs from Kin's branch than one page holds";
+        return "GitHub listed more PRs from Avalon Flow's branch than one page holds";
       if (pulls.value.length !== 1 || pulls.value[0]?.number !== number)
-        return "another PR was opened from Kin's branch";
+        return "another PR was opened from Avalon Flow's branch";
       const answer = yield* call(
         "issues.events",
         "GET",
@@ -419,7 +422,7 @@ export const make = Effect.fn("MemoryPullRequests.make")(function* (options: {
     });
 
     if (!(yield* headIsOurs))
-      return yield* refuseAndClose("the PR's head is not the commit Kin pushed");
+      return yield* refuseAndClose("the PR's head is not the commit Avalon Flow pushed");
     yield* refuseUnbound;
 
     const awaitCheck = Effect.gen(function* () {

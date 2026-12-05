@@ -1,3 +1,4 @@
+import { makeKinSinceLookedHooks } from "@t3tools/client-runtime/kin/react/kinSinceLookedHooks";
 import { makeKinWorkHooks } from "@t3tools/client-runtime/kin/react/kinWorkHooks";
 
 import { environmentCatalog } from "../connection/catalog";
@@ -15,6 +16,8 @@ export {
 export const {
   kinWorkLiveAtom,
   useKinWork,
+  useKinOpenCounts,
+  useKinProfileResult,
   useKinReinvited,
   useKinWorkDirectory,
   useKinWorkItemWatch,
@@ -23,14 +26,24 @@ export const {
   useKinClientsList,
   useKinProjectsList,
   useKinWorkHistory,
+  useKinClientAccountsForTax,
   useKinClientPage,
   useKinProjectPage,
+  useKinProjectTasks,
   kinWorkChoicesAtom,
   useKinWorkChoices,
   useKinPickerSearch,
   useKinWorkForm,
   useKinWorkChanges,
+  useKinWorkZone,
 } = makeKinWorkHooks(kinHookApp, {
   useKinHostAt,
   catalogValueAtom: environmentCatalog.catalogValueAtom,
 });
+
+export const {
+  useKinRecordLooked,
+  useKinPinnedEntryLook,
+  useKinPinnedDocLook,
+  useKinPinnedProjectLook,
+} = makeKinSinceLookedHooks(kinHookApp);

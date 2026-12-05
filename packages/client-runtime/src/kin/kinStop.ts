@@ -1,8 +1,10 @@
-import type { KinOrgState } from "@t3tools/contracts";
+import type { KinLeadProfile, KinOrgState } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
+import { kinAgentGroups } from "./kinAgentRetire.ts";
 import { KIN_RETRY, kinFailure } from "./kinAnswers.ts";
 import { formatKinDeferralTime } from "./kinDeferralPresentation.ts";
+import { KIN_AGENTS_PAGE } from "./kinLeadPresentation.ts";
 import type { KinWorkReadState } from "./kinWorkForms.ts";
 
 /** The company stop switch (`kin.org.*`): its Settings row and the line a stopped chat shows. */
@@ -19,7 +21,7 @@ export const KIN_STOP = {
   ask: {
     title: "Stop all agents?",
     detail:
-      "Every agent stops now, for everyone, and scheduled work due while they are stopped is skipped. Messages wait up to a day for Resume, and nothing anyone Confirms goes out while they are stopped.",
+      "Every agent stops now, for everyone. Scheduled work due meanwhile is skipped. Messages wait up to a day, and nothing goes out until you resume.",
     reasonLabel: "Reason (optional)",
     reasonHint: "Only owners and co-owners see the reason.",
     confirm: "Stop all agents",
@@ -32,6 +34,25 @@ export const KIN_STOP = {
 } as const;
 
 export const KIN_STOP_REASON_MAX = 200;
+
+/** One company's active agents paused on their own pages, and whether that is every one of them. */
+export interface KinPausedAgents {
+  readonly orgId?: string | undefined;
+  readonly agents: ReadonlySet<string>;
+  readonly every: boolean;
+}
+
+export function kinPausedAgents(leads: ReadonlyArray<KinLeadProfile>): KinPausedAgents {
+  const active = kinAgentGroups(leads).active;
+  const agents = new Set(
+    active.flatMap((lead) => (lead.paused === undefined ? [] : [lead.agentId])),
+  );
+  return {
+    orgId: leads[0]?.orgId,
+    agents,
+    every: active.length > 0 && agents.size === active.length,
+  };
+}
 
 export type KinStopBusy = "stop" | "resume" | null;
 
@@ -64,6 +85,8 @@ export function kinStopRow(input: {
   /** Why the last stop or resume didn't go through (`kinListSend`), until the next one. */
   readonly problem: string | null;
   readonly nameOf: (personId: string) => string | null;
+  /** Each active agent is paused on its own page: none works, though the switch is off. */
+  readonly everyAgentPaused?: boolean;
   readonly timeZone?: string;
 }): KinStopRowView {
   const { read, canAct, busy, problem } = input;
@@ -76,7 +99,7 @@ export function kinStopRow(input: {
   if (!state.paused)
     return {
       _tag: "running",
-      lines: [KIN_STOP.running],
+      lines: [input.everyAgentPaused === true ? KIN_AGENTS_PAGE.paused : KIN_STOP.running],
       reason: null,
       action: canAct
         ? {

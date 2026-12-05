@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, expect, it } from "@effect/vitest";
 import { KinAgentId, KinWakeupId, KinMemoryItemId, KinOrgId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Clock from "effect/Clock";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
@@ -20,22 +21,21 @@ import * as Sqlite from "../../persistence/Sqlite.ts";
 import { ownerOnlyWakeup } from "../lead/Audience.testkit.ts";
 import * as Memory from "./Memory.ts";
 import * as Chat from "../chat/KinChatRepository.ts";
-import { KinLeadPrompt } from "../lead/LeadPrompt.ts";
+import { KinLeadPrompt, SESSION_CHANGES_CAP } from "../lead/LeadPrompt.ts";
 import * as MemoryCache from "./MemoryCache.ts";
 import * as MemoryConfig from "./MemoryConfig.ts";
+import * as Writer from "./MemoryWriter.ts";
+import * as Scan from "./secretScan.ts";
 import { devMemoryRepository } from "./devMemory.ts";
 import * as ServerConfig from "../../config.ts";
 import { fixtureItem } from "./__fixtures__/items.ts";
 import { fakeRepository } from "./__fixtures__/repository.ts";
 import { unsetOwnerZone } from "../work/recordRows.ts";
 
-const memoryTestLayer = Memory.layer.pipe(
-  Layer.provide(
-    Layer.succeed(Memory.MemoryRecoveryHooks, {
-      notify: (notice) => Effect.logWarning("Memory recovery", notice),
-    }),
-  ),
-);
+const memoryRecoveryLayer = Layer.succeed(Memory.MemoryRecoveryHooks, {
+  notify: (notice) => Effect.logWarning("Memory recovery", notice),
+});
+const memoryTestLayer = Memory.layer.pipe(Layer.provide(memoryRecoveryLayer));
 const orgA = KinOrgId.make("demo-a");
 const orgB = KinOrgId.make("demo-b");
 const itemId = KinMemoryItemId.make("def-001");
@@ -63,6 +63,108 @@ const memoryLayer = (base: string, repo: string) =>
     Layer.provide(gitLayer),
     Layer.provide(NodeServices.layer),
   );
+
+it.effect("reads every touched memory path with one log, including edits that were undone", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const base = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const writer = `${base}/a/memory`;
+    yield* fs.makeDirectory(`${writer}/.git/objects`, { recursive: true });
+    const real = yield* VcsProcess.VcsProcess;
+    const run = (args: ReadonlyArray<string>) =>
+      real.run({
+        operation: "Test.memoryHistory",
+        command: "git",
+        cwd: writer,
+        args,
+      });
+    yield* run(["init", "--initial-branch=main"]);
+    yield* fs.makeDirectory(`${writer}/claims`);
+    const title = `${writer}/claims/harborview-terms.md`;
+    const commit = (subject: string) =>
+      run([
+        "-c",
+        "user.name=Meera",
+        "-c",
+        "user.email=meera@example.invalid",
+        "commit",
+        "-am",
+        subject,
+      ]);
+    yield* fs.writeFileString(title, "Original Harborview renewal terms");
+    yield* run(["add", "--", "claims"]);
+    yield* commit("Before");
+    const before = (yield* run(["rev-parse", "HEAD"])).stdout.trim();
+    yield* fs.writeFileString(title, "Changed Harborview renewal terms");
+    yield* commit("kin(finance): owner edits item");
+    yield* fs.writeFileString(title, "Original Harborview renewal terms");
+    yield* commit("kin(finance): owner undoes edit");
+    for (let index = 1; index < 500; index++)
+      yield* fs.writeFileString(`${writer}/claims/item-${index}.md`, "Invented");
+    yield* run(["add", "--", "claims"]);
+    yield* commit("Tidewater Freight");
+    const after = (yield* run(["rev-parse", "HEAD"])).stdout.trim();
+    const calls: string[][] = [];
+    const service = memoryTestLayer.pipe(
+      Layer.provide(configLayer(base, "unused")),
+      Layer.provide(
+        Layer.succeed(VcsProcess.VcsProcess, {
+          run: (input) => {
+            calls.push([...input.args]);
+            return real.run(input);
+          },
+        }),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const memory = yield* Memory.Memory;
+      const one = yield* memory.changedItems!(orgA, before, after, {
+        limit: 31,
+        excludeSubjects: new Set(["Tidewater Freight"]),
+      });
+      expect(one.items).toMatchObject([
+        { path: "claims/harborview-terms.md", subject: "kin(finance): owner undoes edit" },
+      ]);
+      const all = yield* memory.changedItems!(orgA, before, after, {
+        limit: 31,
+        excludeSubjects: new Set(),
+      });
+      expect(all.items).toHaveLength(31);
+      expect(all.overflow).toBe(469);
+      expect(calls).toHaveLength(2);
+      expect(calls.every((args) => args.includes("log"))).toBe(true);
+      const bad = yield* memory.changedItems!(orgA, "--all", after, {
+        limit: 31,
+        excludeSubjects: new Set(),
+      }).pipe(Effect.flip);
+      expect(bad).toMatchObject({ _tag: "MemoryChangeHeadInvalid" });
+      expect(calls).toHaveLength(2);
+
+      // A path-filtered log can walk past commits that never touched Memory.
+      yield* real.run({
+        operation: "Test.memoryHistory",
+        command: "git",
+        cwd: writer,
+        args: ["fast-import", "--quiet"],
+        stdin: Array.from(
+          { length: 2_000 },
+          (_, n) =>
+            `commit refs/heads/main\ncommitter Meera <meera@example.invalid> ${n + 2_000_000_000} +0000\n` +
+            `data 6\nUpdate\n${n === 0 ? `from ${after}\n` : ""}M 100644 inline notes.txt\ndata 1\n${n % 2}\n\n`,
+        ).join(""),
+      });
+      const distantHead = (yield* run(["rev-parse", "HEAD"])).stdout.trim();
+      const distant = yield* memory.changedItems!(orgA, before, distantHead, {
+        limit: SESSION_CHANGES_CAP + 1,
+        excludeSubjects: new Set(),
+      });
+      expect(calls).toHaveLength(3);
+      expect(calls[2]).toContain(`--max-count=${(SESSION_CHANGES_CAP + 1) * 4}`);
+      expect(distant.items).toEqual([]);
+      expect(distant.overflow).toBeGreaterThan(0);
+    }).pipe(Effect.provide(service));
+  }).pipe(Effect.provide(Layer.mergeAll(gitLayer, NodeServices.layer, databaseLayer))),
+);
 
 it.live.each([
   { name: "committed lead edits", binary: false, indexDirectory: false, missingIndex: false },
@@ -212,6 +314,10 @@ it.live.each([
         expect(promptSnapshot).toMatchObject({
           rules: yield* fs.readFileString(`${source}/rules.md`),
           index: yield* memory.readIndex(orgA),
+        });
+        const storedRuleCommit = yield* git(["log", "-1", "--format=%ct", "--", "rules.md"]);
+        expect(yield* memory.standingChange(orgA, prepared.head)).toEqual({
+          at: Number(storedRuleCommit.stdout.trim()) * 1_000,
         });
         expect(promptSnapshot.items.map((item) => item.id).toSorted()).toEqual([
           "com-001",
@@ -530,13 +636,24 @@ it.effect(
             fixtureItem({
               id: `extra-${n}`,
               recorded_at: "2027-02-27T00:00:00.000Z",
-              title: "Multiline\nfixture",
-            }),
+              title: n === 202 ? "Multiline\nCargo tally" : "Multiline\nfixture",
+              ...(n === 203 ? { what: "Cargo tally" } : {}),
+            }).replace(
+              "Invented fixture body.",
+              n === 204 ? "Cargo tally." : "Invented fixture body.",
+            ),
           );
         }
         yield* memory.record(orgA, "main", yield* memory.anchor(orgA, "main"), repository.commit());
         yield* memory.prepareWakeup(orgA);
         yield* memory.rebuildIndex(orgA);
+        const tally = (yield* memory.query(orgA, { text: "cArGo TaLLy" })).map(({ id }) => id);
+        expect.soft(tally.toSorted()).toEqual(["extra-202", "extra-203", "extra-204"]);
+        const limited = yield* memory.query(orgA, { text: "cArGo TaLLy", limit: 2 });
+        expect.soft(limited).toHaveLength(2);
+        expect
+          .soft(limited.every(({ id }) => ["extra-202", "extra-203", "extra-204"].includes(id)))
+          .toBe(true);
         expect((yield* memory.readIndex(orgA)).trimEnd().split("\n")).toHaveLength(200);
         expect(yield* memory.readIndex(orgA)).toContain("more");
         const before = yield* memory.readIndex(orgA);
@@ -544,21 +661,25 @@ it.effect(
         const checks = repository.counts();
         yield* memory.prepareWakeup(orgA);
         expect(yield* memory.readIndex(orgA)).toBe(before);
-        // A wake-up validates the writer; fsck and the remote are the background sync's.
+        // An old pin starts one background sync; the next local read stays on that pin.
         expect([repository.counts().fsck, repository.counts().remote]).toEqual([
           checks.fsck,
-          checks.remote,
+          checks.remote + 1,
         ]);
         expect(repository.counts().validations).toBeGreaterThan(checks.validations);
+        // The poll still scans the checkout, including fetched objects, and never adopts a bad head.
         repository.failFsck(true);
+        const trusted = yield* memory.anchor(orgA, "main");
+        yield* TestClock.adjust("5 minutes");
         expect((yield* memory.syncCheckout(orgA).pipe(Effect.flip))._tag).toBe("MemoryError");
+        expect(yield* memory.anchor(orgA, "main")).toBe(trusted);
         expect(repository.counts().fsck).toBe(checks.fsck + 1);
-        // Until a sync passes, every wake-up re-runs it and refuses to start.
         expect((yield* memory.prepareWakeup(orgA).pipe(Effect.flip))._tag).toBe("MemoryError");
-        expect(repository.counts().fsck).toBe(checks.fsck + 2);
+        expect(repository.counts().fsck).toBe(checks.fsck + 1);
         repository.failFsck(false);
+        yield* memory.syncCheckout(orgA);
         yield* memory.prepareWakeup(orgA);
-        expect(repository.counts().fsck).toBe(checks.fsck + 3);
+        expect(repository.counts().fsck).toBe(checks.fsck + 2);
         yield* TestClock.adjust("1 hour");
         const refreshed = yield* memory.prepareWakeup(orgA);
         expect(yield* memory.readIndex(orgA)).not.toBe(before);
@@ -592,6 +713,12 @@ it.effect(
         expect(duplicateRead._tag).toBe("Failure");
         if (duplicateRead._tag === "Failure")
           expect(duplicateRead.failure._tag).toBe("MemoryDuplicateId");
+        const path = KinMemoryItemId.make("deferrals/duplicate.md");
+        const duplicatePath = yield* memory.readItem(orgA, path).pipe(Effect.result);
+        expect.soft(duplicatePath).toEqual(duplicateRead);
+        expect((yield* memory.readItemQuietly(orgA, path).pipe(Effect.flip))._tag).toBe(
+          "MemoryNotFound",
+        );
         yield* memory.rebuildIndex(orgA);
         expect(yield* memory.readIndex(orgA)).toContain("[duplicate id]");
         const beforeFallback = yield* memory.query(orgA, {});
@@ -835,6 +962,39 @@ it.effect("a snapshot read takes no lock and makes no git call, trigger sync or 
   }).pipe(Effect.provide(Layer.merge(NodeServices.layer, databaseLayer)), Effect.scoped),
 );
 
+it.effect("a read of an unchanged head checks no checkout path under the memory lock", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const repository = fakeRepository(fs);
+    repository.files.set("deferrals/def-001.md", fixtureItem({}));
+    yield* fs.makeDirectory(`${root}/a/memory-read/deferrals`, { recursive: true });
+    yield* fs.makeDirectory(`${root}/a/memory/.git/objects`, { recursive: true });
+    yield* fs.makeDirectory(`${root}/a/memory/.git/refs`, { recursive: true });
+    let pathChecks = 0;
+    const countingFs = Layer.succeed(FileSystem.FileSystem, {
+      ...fs,
+      exists: (path) => Effect.suspend(() => (pathChecks++, fs.exists(path))),
+      lstat: (path) => Effect.suspend(() => (pathChecks++, fs.lstat(path))),
+    });
+    const layer = memoryTestLayer.pipe(
+      Layer.provide(configLayer(root, "unused")),
+      Layer.provide(repository.layer),
+      Layer.provide(Layer.merge(NodeServices.layer, countingFs)),
+    );
+    yield* Effect.gen(function* () {
+      const memory = yield* Memory.Memory;
+      yield* memory.anchor(orgA, "main", repository.head());
+      const loaded = yield* memory.items(orgA);
+      expect(pathChecks).toBeGreaterThan(0);
+      pathChecks = 0;
+      // Every await under the lock is an event-loop turn a busy server makes the next read wait.
+      expect(yield* memory.items(orgA)).toEqual(loaded);
+      expect(pathChecks).toBe(0);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(Layer.merge(NodeServices.layer, databaseLayer)), Effect.scoped),
+);
+
 it.live("a dev server with no memory repository set makes a seeded local one, once", () =>
   Effect.gen(function* () {
     const vcs = yield* VcsProcess.VcsProcess;
@@ -907,6 +1067,303 @@ const fixtureRepository = Effect.fn("Test.fixtureRepository")(function* () {
   yield* commit(source);
   return { root, source, git, commit };
 });
+
+it.live("a marker left before the checkouts dropped blocks every writer push until reconcile", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const { root, source, git } = yield* fixtureRepository();
+    const remote = `${root}/remote.git`;
+    yield* git(root, ["clone", "--bare", "--", source, remote]);
+    const remoteGit = (args: ReadonlyArray<string>) => git(root, [`--git-dir=${remote}`, ...args]);
+    const config = configLayer(`${root}/state`, `file://${remote}`);
+    const writerLayer = Writer.layer.pipe(
+      Layer.provideMerge(memoryTestLayer.pipe(Layer.provide(config))),
+      Layer.provide(config),
+      Layer.provide(Scan.layer),
+      Layer.provide(memoryRecoveryLayer),
+      Layer.provide(Layer.succeed(Writer.MemoryWriterHooks, { notify: () => Effect.void })),
+      Layer.provide(
+        Layer.succeed(Writer.MemoryWriterAuthority, {
+          resolve: (orgId, wakeupId) =>
+            Effect.succeed({
+              orgId,
+              wakeupId,
+              agentId: KinAgentId.make("fixture-lead"),
+              level: "L1",
+              timeZone: "UTC",
+              startedAt: "2026-11-08T00:00:00.000Z",
+              eventIds: [],
+              sources: new Map(),
+            }),
+        }),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const memory = yield* Memory.Memory;
+      const writer = yield* Writer.MemoryWriter;
+      const paths = yield* memory.ensureCheckouts(orgA);
+      yield* memory.prepareWakeup(orgA);
+      const oldMain = yield* remoteGit(["rev-parse", "refs/heads/main"]);
+      // A crash after the marker rename and before the checkouts are dropped.
+      yield* fs.writeFileString(
+        `${root}/state/a/purge-in-flight`,
+        JSON.stringify({ oldHead: oldMain }),
+      );
+      expect(yield* fs.exists(paths.writer)).toBe(true);
+      const guarded = {
+        failure: {
+          _tag: "MemorySyncConflict",
+          operation: "push",
+          reason: expect.stringMatching(/purge is in flight/),
+        },
+      };
+      yield* writer.stage(orgA, "wake1", {
+        path: "claims/staged.md",
+        content: fixtureItem({
+          id: "claim-staged",
+          kind: "claim",
+          title: "Invented staged",
+          links: [],
+        }),
+      });
+      expect(
+        yield* writer.commitWakeup(orgA, "wake1", "completed").pipe(Effect.result),
+      ).toMatchObject(guarded);
+      expect(
+        yield* writer
+          .commitDream(orgA, {
+            branch: "dream/2026-11-08",
+            base: oldMain,
+            files: new Map(),
+            message: "dream",
+          })
+          .pipe(Effect.result),
+      ).toMatchObject(guarded);
+      expect(
+        yield* writer.deleteDreamBranch(orgA, "dream/2026-11-08").pipe(Effect.result),
+      ).toMatchObject(guarded);
+      expect(yield* remoteGit(["rev-parse", "refs/heads/main"])).toBe(oldMain);
+      expect(yield* remoteGit(["for-each-ref", "--format=%(refname)", "refs/heads/dream/"])).toBe(
+        "",
+      );
+
+      yield* memory.withHistoryRewrite(orgA, (history) => history.reclone());
+      expect(yield* memory.purgeInFlight(orgA)).toBeUndefined();
+    }).pipe(Effect.provide(writerLayer));
+  }).pipe(
+    Effect.provide(Layer.mergeAll(gitLayer, NodeServices.layer, databaseLayer)),
+    Effect.scoped,
+  ),
+);
+
+it.effect.each(["healthy", "slow"] as const)("turn-start memory sync with a %s remote", (speed) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const vcs = yield* VcsProcess.VcsProcess;
+    const { root, source, git, commit } = yield* fixtureRepository();
+    const remote = `${root}/freshness.git`;
+    yield* git(root, ["clone", "--bare", "--", source, remote]);
+    const entered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    let pauseRemote = false;
+    const intercepted = Layer.succeed(VcsProcess.VcsProcess, {
+      run: Effect.fn("MemoryTest.remoteDelay")(function* (input) {
+        if (pauseRemote && input.args.includes("ls-remote")) {
+          yield* Deferred.succeed(entered, undefined);
+          yield* Deferred.await(release);
+        }
+        return yield* vcs.run(input);
+      }),
+    });
+    yield* Effect.gen(function* () {
+      const memory = yield* Memory.Memory;
+      const initial = yield* memory.prepareWakeup(orgA, "first");
+      yield* fs.writeFileString(`${source}/rules.md`, "Use the copper ledger.\n");
+      const remoteHead = yield* commit(source);
+      yield* git(source, ["push", "--", remote, "main"]);
+      yield* TestClock.adjust("31 seconds");
+      if (speed === "slow") {
+        pauseRemote = true;
+        const turn = yield* memory.prepareWakeup(orgA, "second").pipe(Effect.forkScoped);
+        yield* Effect.raceFirst(
+          Deferred.await(entered),
+          Fiber.await(turn).pipe(Effect.andThen(Effect.die("No background remote check started."))),
+        );
+        yield* TestClock.adjust("1500 millis");
+        const pinned = yield* Fiber.join(turn);
+        expect(pinned.head).toBe(initial.head);
+        expect((yield* memory.readPromptSnapshot(orgA, pinned.head)).rules).not.toContain("copper");
+        yield* Deferred.succeed(release, undefined);
+        yield* memory.syncCheckout(orgA);
+      }
+      const next = yield* memory.prepareWakeup(orgA, "third");
+      expect(next.head).toBe(remoteHead);
+      expect((yield* memory.readPromptSnapshot(orgA, next.head)).rules).toBe(
+        "Use the copper ledger.\n",
+      );
+    }).pipe(
+      Effect.provide(
+        memoryTestLayer.pipe(
+          Layer.provide(configLayer(`${root}/state`, remote)),
+          Layer.provide(intercepted),
+        ),
+      ),
+    );
+  }).pipe(
+    Effect.provide(Layer.mergeAll(gitLayer, NodeServices.layer, databaseLayer)),
+    Effect.scoped,
+  ),
+);
+
+it.effect.each(["transient", "persistent"] as const)(
+  "a %s failed integrity audit gets one prompt background retry",
+  (kind) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const repo = fakeRepository(fs);
+      repo.files.set("rules.md", "Use the teal ledger.\n");
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let auditCalls = 0;
+      const intercepted = Layer.effect(
+        VcsProcess.VcsProcess,
+        Effect.map(VcsProcess.VcsProcess, (vcs) => ({
+          run: Effect.fn("MemoryTest.gateAuditRetry")(function* (
+            input: VcsProcess.VcsProcessInput,
+          ) {
+            if (input.args.includes("fsck") && ++auditCalls === 3) {
+              yield* Deferred.succeed(entered, undefined);
+              yield* Deferred.await(release);
+            }
+            const result = yield* vcs.run(input);
+            if (input.args.includes("clone"))
+              yield* fs.makeDirectory(`${input.args.at(-1)}/.git/refs`).pipe(Effect.orDie);
+            return result;
+          }),
+        })),
+      ).pipe(Layer.provide(repo.layer));
+      const clock = yield* Clock.Clock;
+      let retryTimers = 0;
+      const advance = (amount: Duration.Input) =>
+        TestClock.adjust(amount).pipe(Effect.provideService(Clock.Clock, clock));
+      yield* Effect.gen(function* () {
+        const memory = yield* Memory.Memory;
+        const first = yield* memory.prepareWakeup(orgA);
+        const prepare = memory.prepareWakeup(orgA);
+        expect(auditCalls).toBe(1);
+
+        yield* advance("5 minutes");
+        repo.failFsck(true);
+        expect((yield* memory.syncCheckout(orgA).pipe(Effect.flip))._tag).toBe("MemoryError");
+        expect((yield* prepare.pipe(Effect.flip))._tag).toBe("MemoryError");
+        expect(retryTimers).toBe(1);
+        yield* advance("29999 millis");
+        expect(auditCalls).toBe(2);
+        if (kind === "transient") repo.failFsck(false);
+        expect((yield* prepare.pipe(Effect.flip))._tag).toBe("MemoryError");
+
+        yield* advance("1 millis");
+        yield* Deferred.await(entered);
+        expect((yield* prepare.pipe(Effect.flip))._tag).toBe("MemoryError");
+        const settled = yield* memory
+          .syncCheckout(orgA)
+          .pipe(Effect.result, Effect.forkScoped({ startImmediately: true }));
+        yield* Deferred.succeed(release, undefined);
+        expect((yield* Fiber.join(settled))._tag).toBe(
+          kind === "transient" ? "Success" : "Failure",
+        );
+        if (kind === "transient") expect((yield* prepare).head).toBe(first.head);
+        else expect((yield* prepare.pipe(Effect.flip))._tag).toBe("MemoryError");
+        yield* advance("269999 millis");
+        expect(auditCalls).toBe(3);
+        expect(retryTimers).toBe(1);
+        if (kind === "persistent") {
+          yield* advance("1 millis");
+          expect((yield* memory.syncCheckout(orgA).pipe(Effect.flip))._tag).toBe("MemoryError");
+          expect(auditCalls).toBe(4);
+          expect(retryTimers).toBe(2);
+        }
+      }).pipe(
+        Effect.provide(
+          memoryTestLayer.pipe(
+            Layer.provide(configLayer(root, "unused")),
+            Layer.provide(intercepted),
+          ),
+        ),
+        Effect.provideService(Clock.Clock, {
+          ...clock,
+          sleep: (duration) => {
+            if (Duration.toMillis(duration) === 30_000) retryTimers++;
+            return clock.sleep(duration);
+          },
+        }),
+      );
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, databaseLayer)), Effect.scoped),
+);
+
+it.effect("the scheduled integrity check rejects corruption in newly fetched history", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const vcs = yield* VcsProcess.VcsProcess;
+    const { root, source, git, commit } = yield* fixtureRepository();
+    const remote = `${root}/audit.git`;
+    yield* git(root, ["clone", "--bare", "--", source, remote]);
+    const auditing = yield* Deferred.make<void>();
+    const auditMayFinish = yield* Deferred.make<void>();
+    let damagedBlob: string | undefined;
+    const corrupt = Layer.succeed(VcsProcess.VcsProcess, {
+      run: Effect.fn("MemoryTest.corruptFetchedObject")(function* (input) {
+        if (input.args.includes("fsck") && damagedBlob !== undefined) {
+          yield* Deferred.succeed(auditing, undefined);
+          yield* Deferred.await(auditMayFinish);
+          const object = `${input.cwd}/.git/objects/${damagedBlob.slice(0, 2)}/${damagedBlob.slice(2)}`;
+          yield* fs.remove(object).pipe(Effect.orDie);
+          yield* fs.writeFileString(object, "Invented damage.").pipe(Effect.orDie);
+          damagedBlob = undefined;
+        }
+        return yield* vcs.run(input);
+      }),
+    });
+    yield* Effect.gen(function* () {
+      const memory = yield* Memory.Memory;
+      const initial = yield* memory.prepareWakeup(orgA, "first");
+      const historic = "history-only.txt";
+      yield* fs.writeFileString(`${source}/${historic}`, "Invented prior history.");
+      yield* commit(source);
+      const blob = yield* git(source, ["rev-parse", `HEAD:${historic}`]);
+      yield* fs.remove(`${source}/${historic}`);
+      yield* fs.writeFileString(`${source}/rules.md`, "Use the teal ledger.\n");
+      const external = yield* commit(source);
+      yield* git(source, ["push", "--", remote, "main"]);
+      expect(external).not.toBe(initial.head);
+      damagedBlob = blob;
+      yield* TestClock.adjust("5 minutes");
+      const audit = yield* memory.syncCheckout(orgA).pipe(Effect.flip, Effect.forkScoped);
+      yield* Deferred.await(auditing);
+      const turn = yield* memory.prepareWakeup(orgA, "during-audit");
+      expect(turn.head).toBe(initial.head);
+      yield* Deferred.succeed(auditMayFinish, undefined);
+      expect(yield* Fiber.join(audit)).toMatchObject({ _tag: "MemoryError", operation: "git" });
+      expect(damagedBlob).toBeUndefined();
+      expect(yield* memory.anchor(orgA, "main")).toBe(initial.head);
+      expect(yield* memory.prepareWakeup(orgA, "second").pipe(Effect.flip)).toMatchObject({
+        _tag: "MemoryError",
+        operation: "git",
+      });
+    }).pipe(
+      Effect.provide(
+        memoryTestLayer.pipe(
+          Layer.provide(configLayer(`${root}/state`, remote)),
+          Layer.provide(corrupt),
+        ),
+      ),
+    );
+  }).pipe(
+    Effect.provide(Layer.mergeAll(gitLayer, NodeServices.layer, databaseLayer)),
+    Effect.scoped,
+  ),
+);
 
 it.live(
   "materializes a large journal checkout in one blob read, staged on the state filesystem",

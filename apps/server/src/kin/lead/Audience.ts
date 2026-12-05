@@ -3,6 +3,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import { ownerLevelPeople, ownerLevelSql } from "../people/KinAccess.ts";
+import { outsideTriage } from "./outsideTriage.ts";
 import { outsideReview } from "./outsideReview.ts";
 
 /**
@@ -17,7 +18,7 @@ export type TurnAudience = "owner_only" | "shared";
  * Events that answer in the chat they name: a finished task names the chat its work was asked in,
  * a teammate's task their direct chat with the lead, an answer the chat that asked for it, and a
  * pulse made for one person (`draftWake.ts`) their direct chat with the lead, and bills to read
- * the chat of their batch's card.
+ * the chat of their batch's card, and a review someone asked for their direct chat with the lead.
  */
 export const CHAT_ANSWER_TAGS = [
   "chat.message",
@@ -28,6 +29,7 @@ export const CHAT_ANSWER_TAGS = [
   "deferral.due",
   "pulse",
   "bills.read",
+  "github",
 ];
 
 /**
@@ -62,7 +64,8 @@ export const turnAudience = Effect.fn("KinAudience.turnAudience")(
   }) {
     const sql = yield* SqlClient.SqlClient;
     // A stranger's pull request is reviewed as the team would read it.
-    if ((yield* outsideReview(input)) !== undefined) return "shared" as const;
+    if ((yield* outsideTriage(input)) !== undefined || (yield* outsideReview(input)) !== undefined)
+      return "shared" as const;
     const [lead] = yield* sql<{ owner: string; ownerChatId: string }>`
       SELECT a.owner_person_id AS owner, l.owner_chat_id AS "ownerChatId" FROM kin_leads l
       JOIN kin_agents a ON a.org_id = l.org_id AND a.agent_id = l.agent_id
@@ -73,6 +76,7 @@ export const turnAudience = Effect.fn("KinAudience.turnAudience")(
     const level = (yield* ownerLevelPeople(input.orgId)).add(lead.owner);
     const events = yield* sql<{
       tag: string;
+      mailRule: string | null;
       chatId: string | null;
       originChatId: string | null;
       originPersonId: string | null;
@@ -84,6 +88,7 @@ export const turnAudience = Effect.fn("KinAudience.turnAudience")(
       subjectType: string | null;
     }>`
       SELECT e.tag, json_extract(e.json, '$.chatId') AS "chatId",
+        json_extract(e.json, '$.rule.ruleId') AS "mailRule",
         json_extract(e.json, '$.origin.chatId') AS "originChatId",
         json_extract(e.json, '$.origin.personId') AS "originPersonId",
         json_extract(e.json, '$.provenance._tag') AS provenance,
@@ -118,7 +123,9 @@ export const turnAudience = Effect.fn("KinAudience.turnAudience")(
       } else if (
         (event.tag === "record.changed" ||
           event.tag === "task.finished" ||
-          event.tag === "deferral.due") &&
+          event.tag === "deferral.due" ||
+          event.tag === "github" ||
+          (event.tag === "pulse" && event.mailRule !== null)) &&
         event.chatId !== null
       ) {
         if (event.subjectType === "reminder" || event.subjectType === "scheduled_task")
@@ -246,10 +253,7 @@ export const turnAsker = Effect.fn("KinAudience.turnAsker")(function* (turn: Tur
   return askers.length === 1 ? (askers[0] ?? null) : null;
 });
 
-/**
- * Whether the lead's owner alone is behind the turn: then it runs on the lead's one owner thread.
- * A co-owner's owner-tier turn runs on its chat's own, so the owner's chats stay his.
- */
+/** Whether anyone besides the lead's owner reads or asks, including in the source chat. */
 export const ownerAlone = Effect.fn("KinAudience.ownerAlone")(function* (turn: Turn) {
   const behind = yield* peopleBehind(turn);
   if (behind === undefined) return false;
@@ -491,7 +495,8 @@ export const OTHERS_CHAT = "You read only chats everyone you are working for her
 export const AUDIENCE_MOVED =
   "Someone else joined this chat while you were working, so nothing was sent.";
 /** The one line a tool refused in a chat other people can read answers with. */
-export const SHARED_REFUSAL = "I can't do that in a chat other people can read.";
+export const SHARED_REFUSAL =
+  "Nothing was done or saved: other people read this chat, and this needs a chat only the owner and co-owners read.";
 /** Why a full session's hook refused a shell, edit, web or sub-agent call: the model reads it. */
 export const SESSION_REFUSAL = {
   shared:
@@ -507,4 +512,4 @@ export const SESSION_REFUSAL = {
 export const SHARED_ELSEWHERE =
   "In a chat with other people you post only in the chat you were asked in. Nothing was sent.";
 export const PRIVATE_DESTINATION =
-  "Other people are in that chat, so nothing was sent there. Kin told the owner.";
+  "Other people are in that chat, so nothing was sent there. Avalon Flow told the owner.";

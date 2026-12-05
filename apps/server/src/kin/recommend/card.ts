@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KinAgentId,
   KinChatError,
@@ -14,9 +15,11 @@ import { KinConnections } from "../connections/ConnectionsService.ts";
 import { KinBudget } from "../lead/KinBudget.ts";
 import * as LeadProvision from "../lead/KinLeadProvision.ts";
 import { isOrgPaused } from "../lead/orgState.ts";
-import { accessSql } from "../people/KinAccess.ts";
+import { isOwnerLevelSql } from "../people/KinAccess.ts";
+import * as BankSenders from "../work/statements/bankSenders.ts";
 import type { RecommendPlan } from "../widgets/cardPlans.ts";
 import { DECLINE_QUIET_MS, onlyOwner, ruleContext, storedRows } from "./ledger.ts";
+import { accountList } from "./bankSenderCopy.ts";
 import { type RecommendChange, agentNow, connectionNow, limitNow, ruleFor } from "./rules.ts";
 
 const LABEL_MAX = 80;
@@ -24,11 +27,13 @@ const NOT_NOW = "Not now";
 const LEFT_AS_IS = "You left it as it is. Settings, under Recommendations, can ask again.";
 
 const labelled = (label: string, fallback: string) =>
-  label.length <= LABEL_MAX ? label : fallback.slice(0, LABEL_MAX);
+  label.length <= LABEL_MAX ? label : capText(fallback, LABEL_MAX);
 
 /** The verb on Do it, from the stored names. */
 const doLabel = (change: RecommendChange) => {
   switch (change.kind) {
+    case "bank_sender":
+      return labelled(`Yes, it's ${change.bankName}`, "Yes");
     case "lead_access":
       return labelled(
         `Give ${change.personName} direct access to ${change.agentName}`,
@@ -57,6 +62,8 @@ export const RAN_OUT = {
 
 const doLine = (change: RecommendChange) => {
   switch (change.kind) {
+    case "bank_sender":
+      return `Count alerts about accounts ending ${change.accounts.join(", ")}`;
     case "lead_access":
       return `${change.personName} can message ${change.agentName} from now on; nothing is passed on now`;
     case "daily_limit":
@@ -71,12 +78,14 @@ const doLine = (change: RecommendChange) => {
 /** The card's button and the line under it, for each answer: written by Kin. */
 export const recommendShown = (plan: Pick<RecommendPlan, "answer" | "change">) =>
   plan.answer === "not_now"
-    ? { label: NOT_NOW, line: "Leave it as it is" }
+    ? plan.change.kind === "bank_sender"
+      ? { label: "No", line: "Don't count alerts from this address" }
+      : { label: NOT_NOW, line: "Leave it as it is" }
     : { label: doLabel(plan.change), line: doLine(plan.change) };
 
 const isChatError = Schema.is(KinChatError);
 const unavailable = () =>
-  new KinChatError({ reason: "unavailable", message: "Kin is unavailable." });
+  new KinChatError({ reason: "unavailable", message: "Avalon Flow is unavailable." });
 
 /**
  * What a tap may no longer mean, either answer: what the card is about is no longer as it said
@@ -87,11 +96,17 @@ const subjectMoved = Effect.fn("KinRecommendCard.subjectMoved")(function* (
   change: RecommendChange,
 ) {
   const sql = yield* SqlClient.SqlClient;
-  const renamed = "the names on this card have changed since Kin drew it";
+  const renamed = "the names on this card have changed since Avalon Flow drew it";
   switch (change.kind) {
+    case "bank_sender": {
+      const sender = (yield* BankSenders.list(orgId)).find((one) => one.address === change.address);
+      return sender?.state === "candidate" && sender.bankName === change.bankName
+        ? null
+        : "this address is no longer waiting for approval";
+    }
     case "lead_access": {
       const [person] = yield* sql<{ name: string; ownerLevel: number }>`SELECT
-          p.display_name AS name, ${sql.literal(accessSql("p"))} IN ('owner', 'co_owner') AS "ownerLevel"
+          p.display_name AS name, ${sql.literal(isOwnerLevelSql("p"))} AS "ownerLevel"
         FROM kin_people p WHERE p.org_id = ${orgId} AND p.person_id = ${change.personId}`;
       const [agent] = yield* sql<{ name: string }>`SELECT name FROM kin_leads
         WHERE org_id = ${orgId} AND agent_id = ${change.agentId}`;
@@ -106,7 +121,7 @@ const subjectMoved = Effect.fn("KinRecommendCard.subjectMoved")(function* (
       if (limit.leadUnits === change.fromLeadUnits && limit.workerUnits === change.fromWorkerUnits)
         return null;
       return limit.name === null
-        ? "the daily limit was set to its own amount since Kin drew this card"
+        ? "the daily limit was set to its own amount since Avalon Flow drew this card"
         : `the daily limit is now ${limit.name}`;
     }
     case "connection_resume": {
@@ -115,7 +130,7 @@ const subjectMoved = Effect.fn("KinRecommendCard.subjectMoved")(function* (
       if (now === undefined || now.removedAt !== null) return `${name} is no longer connected`;
       if (now.pausedAt === null) return `${name} isn't paused any more`;
       if (now.pausedAt !== change.pausedAt)
-        return `${name} was resumed and paused again since Kin drew this card`;
+        return `${name} was resumed and paused again since Avalon Flow drew this card`;
       return now.name === change.connectionName ? null : renamed;
     }
     case "agent_resume": {
@@ -124,9 +139,9 @@ const subjectMoved = Effect.fn("KinRecommendCard.subjectMoved")(function* (
       if (now === undefined || now.retired) return `${name} is no longer there`;
       if (now.pausedAt === null) return `${name} isn't paused any more`;
       if (now.pausedAt !== change.pausedAt)
-        return `${name} was resumed and paused again since Kin drew this card`;
+        return `${name} was resumed and paused again since Avalon Flow drew this card`;
       if (yield* isOrgPaused(orgId))
-        return `Kin is stopped for the whole company, so ${name} wouldn't start`;
+        return `Avalon Flow is stopped for the whole company, so ${name} wouldn't start`;
       return now.name === change.agentName ? null : renamed;
     }
   }
@@ -141,19 +156,30 @@ const stillHolds = Effect.fn("KinRecommendCard.stillHolds")(function* (
 ) {
   const ctx = yield* ruleContext(orgId, ownerId, at);
   const asked = ruleFor(ctx, plan.change);
-  if (asked.rule !== plan.rule) return "Kin no longer makes this suggestion";
+  if (asked.rule !== plan.rule) return "Avalon Flow no longer makes this suggestion";
   const verdict = (yield* asked.verdicts).find((one) =>
     one._tag === "fires" ? one.candidate.subject === plan.subject : one.subject === plan.subject,
   );
   if (verdict === undefined) return "it changed";
-  return verdict._tag === "silent" ? verdict.reason : null;
+  if (verdict._tag === "silent") return verdict.reason;
+  if (plan.change.kind === "bank_sender") {
+    const current = verdict.candidate.change;
+    if (
+      current.kind !== "bank_sender" ||
+      current.accounts.join(",") !== plan.change.accounts.join(",")
+    )
+      return "the account endings on this card have changed";
+    if (current.siblingAddress !== plan.change.siblingAddress)
+      return "the other approved addresses for this bank have changed";
+  }
+  return null;
 });
 
 /** The change itself, through the method the setting's own place calls, as the owner who tapped. */
 const make = Effect.fn("KinRecommendCard.make")(function* (
   orgId: KinOrgId,
   personId: KinPersonId,
-  change: RecommendChange,
+  change: Exclude<RecommendChange, { readonly kind: "bank_sender" }>,
 ) {
   const people = [{ _tag: "person" as const, orgId, personId }];
   switch (change.kind) {
@@ -233,6 +259,35 @@ export const runRecommend = Effect.fn("KinRecommendCard.run")(function* (
   if (reason !== null) {
     yield* settle("stale", null);
     return { title: "Nothing changed", text: `Nothing changed: ${reason}.` };
+  }
+  if (plan.change.kind === "bank_sender") {
+    const { address, accounts } = plan.change;
+    const decline = plan.answer === "not_now";
+    const decided = yield* (
+      decline
+        ? BankSenders.decline(orgId, tap.personId, address)
+        : BankSenders.approve(orgId, tap.personId, address, accounts)
+    ).pipe(
+      Effect.as(true),
+      Effect.catchIf(
+        (error) => isChatError(error) && error.reason === "conflict",
+        () => Effect.succeed(false),
+      ),
+    );
+    if (!decided) {
+      yield* settle("stale", null);
+      return { title: "Nothing changed", text: "This was already answered." };
+    }
+    yield* settle(decline ? "declined" : "done", null);
+    return decline
+      ? {
+          title: "No",
+          text: "Avalon Flow won't ask about this address again. To count its alerts, add it in Settings under Bank alert addresses.",
+        }
+      : {
+          title: "Done",
+          text: `Avalon Flow will count alerts from ${address} about the ${accountList(accounts)}.`,
+        };
   }
   if (plan.answer === "not_now") {
     const [declined] = yield* sql<{ count: number }>`SELECT COUNT(*) AS count

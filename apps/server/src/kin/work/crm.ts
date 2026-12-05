@@ -14,6 +14,7 @@ import {
   type KinPartyKind,
   type KinPartyPage,
   type KinPartyRow,
+  KinPersonId,
   type KinProjectDetail,
   type KinProjectHealth,
   type KinProjectPage,
@@ -30,6 +31,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { stageLine, stagesOf } from "./dealStages.ts";
 import {
+  accountsForTax,
   fieldList,
   fieldText,
   isMoney,
@@ -48,6 +50,7 @@ import {
   projectSpecChanges,
 } from "./projectSpine.ts";
 import {
+  allSeeMoney,
   crmSeenBy,
   crmSeesAs,
   KIN_OWNER_LEVEL,
@@ -55,6 +58,9 @@ import {
   personSees,
   personSeesAs,
   seenBy,
+  seesProjectTerms,
+  teamChangeFields,
+  teamSeesChange,
   type KinViewer,
 } from "./teamView.ts";
 import {
@@ -65,13 +71,16 @@ import {
   partyKind,
   principal,
   ownerZone,
+  owedInvoices,
   type RecordRow,
   recordSeq,
   selectRecords,
   toRecord,
+  usableCredits,
 } from "./recordRows.ts";
 import { contactAll, contactSensitive } from "./contactDetails.ts";
-import { dayIn } from "./money.ts";
+import { homeCurrency } from "./companyProfile.ts";
+import { addUp, dayIn } from "./money.ts";
 import { playbookClientValues, playbookThresholds } from "./playbooks.ts";
 import { fromsOf } from "./promises.ts";
 import { spellingsOf } from "./tags.ts";
@@ -81,11 +90,12 @@ import {
   lastContacts,
   lastProjectDone,
   quietFor,
-  touchesOf,
+  touchesCounted,
 } from "./touches.ts";
-import { WEEK_MS } from "../durations.ts";
+import { DAY_MS, WEEK_MS } from "../durations.ts";
 import { ownerLevelSql } from "../people/KinAccess.ts";
 import * as KinShell from "../shell/KinShell.ts";
+import { daysBetween } from "../dayText.ts";
 
 /**
  * The light CRM's read model: the client page, the project page and their history, computed on
@@ -242,6 +252,13 @@ const partyRowsWhere = Effect.fn("KinCrm.partyRows")(function* (
           WHERE n = 1 ORDER BY party_id`;
   const nextBy = new Map(next.map((row) => [row.partyId, row]));
   const last = yield* lastContacts(orgId, ids, now, viewer);
+  const owing =
+    ids.length === 0 ? [] : yield* owedInvoices({ orgId, now, seen: crmSeenBy(sql, viewer) });
+  const home = owing.length === 0 ? "" : yield* homeCurrency(orgId);
+  const owedBy = new Map<string, ReadonlyArray<(typeof owing)[number]>>();
+  for (const invoice of owing)
+    if (invoice.partyId !== null)
+      owedBy.set(invoice.partyId, [...(owedBy.get(invoice.partyId) ?? []), invoice]);
   const campaigns = yield* campaignsNamed(
     orgId,
     rows.map((row) => fieldText(parseFields(row.fieldsJson), "source")),
@@ -252,6 +269,9 @@ const partyRowsWhere = Effect.fn("KinCrm.partyRows")(function* (
     const fields = parseFields(row.fieldsJson);
     const source = fieldText(fields, "source");
     const tags = fieldList(fields, "tags");
+    const owed = owedBy.get(row.recordId) ?? [];
+    // Overdue as Money's summary counts it: the invoice's own `overdue`.
+    const late = owed.filter((one) => one.overdue);
     return {
       recordId: KinRecordId.make(row.recordId),
       key: row.key,
@@ -267,6 +287,23 @@ const partyRowsWhere = Effect.fn("KinCrm.partyRows")(function* (
       theyOwe: row.theyOwe ?? 0,
       late: row.late ?? 0,
       overdue: row.overdue ?? 0,
+      ...(owed.length === 0
+        ? {}
+        : {
+            owed: addUp(
+              owed.map((one) => one.balance),
+              home,
+            ),
+          }),
+      ...(late.length === 0
+        ? {}
+        : {
+            owedOverdue: addUp(
+              late.map((one) => one.balance),
+              home,
+            ),
+            oldestOverdueDays: Math.max(...late.map((one) => one.daysOverdue)),
+          }),
       lastContactAt: last.has(row.recordId) ? iso(last.get(row.recordId)!) : null,
       next:
         soonest === undefined
@@ -284,6 +321,7 @@ const partyRowsWhere = Effect.fn("KinCrm.partyRows")(function* (
 });
 
 type ProjectRowSql = {
+  readonly matching: number;
   readonly recordId: string;
   readonly key: string;
   readonly title: string;
@@ -359,7 +397,7 @@ const projectRowsWhere = Effect.fn("KinCrm.projectRows")(function* (
       p.owner_kind AS "ownerKind", p.owner_id AS "ownerId", p.state, p.due_at AS "dueAt",
       p.due_all_day AS "dueAllDay", p.sensitive, p.rev, n.open, n.late, n."waitingLong",
       i.overdue AS "overdueInvoices", lc.at AS "lastContactAt", ${quietFrom} AS "quietFrom",
-      ${quiet} AS quiet
+      ${quiet} AS quiet, COUNT(*) OVER () AS matching
     FROM kin_records p
     LEFT JOIN kin_records pa ON pa.org_id = p.org_id AND pa.record_id = p.party_id
     LEFT JOIN (
@@ -402,6 +440,8 @@ const projectRowsWhere = Effect.fn("KinCrm.projectRows")(function* (
       ...(noContact === undefined ? {} : { noContact }),
     } satisfies KinProjectDetail["healthBecause"];
     return {
+      /** Every project the filter matches, past `limit` too. */
+      matching: row.matching,
       row: {
         recordId: KinRecordId.make(row.recordId),
         key: row.key,
@@ -710,6 +750,7 @@ export const partyDetail = Effect.fn("KinCrm.partyDetail")(function* (
     terms: fieldText(fields, "terms"),
     address: fieldText(fields, "address"),
     gstin: fieldText(fields, "gstin"),
+    ...(viewer._tag === "ownerLevel" ? { accountsForTax: accountsForTax(fields) } : {}),
     placeOfSupply: fieldText(fields, "placeOfSupply"),
     sensitiveFields: [...sensitiveFields("clients")],
     createdAt: iso(row.createdAt),
@@ -737,9 +778,7 @@ export const projectDetail = Effect.fn("KinCrm.projectDetail")(function* (
   );
   const fields = parseFields(row.fieldsJson);
   // Someone in it who doesn't lead it gets no price or terms, which the notes often carry.
-  const leads =
-    viewer._tag === "ownerLevel" ||
-    viewer.people.every((one) => row.ownerKind === "person" && row.ownerId === one);
+  const leads = seesProjectTerms(viewer, row);
   const billing = leads ? fieldText(fields, "billing") : null;
   const value = leads ? fields.value : undefined;
   const day = (key: string) => {
@@ -786,13 +825,29 @@ const capped = Effect.fn("KinCrm.capped")(function* (
   return { records: rows.map((row) => toRecord(row, now)), total: count?.total ?? 0 };
 });
 
+const CLIENT_LINES = new Set([
+  "address",
+  "source",
+  "tags",
+  "role",
+  "email",
+  "phone",
+  "emails",
+  "phones",
+]);
+
 /**
  * One timeline from the change logs of an anchor and everything pointing at it: a client's
  * contacts, projects and entries, or a project's entries. Newest first, before `beforeSeq`.
  */
 export const history = Effect.fn("KinCrm.history")(function* (
   anchor: RecordRow,
-  input: { readonly beforeSeq?: number; readonly sinceAt?: number; readonly limit: number },
+  input: {
+    readonly beforeSeq?: number;
+    readonly sinceAt?: number;
+    readonly excludeBy?: KinPersonId;
+    readonly limit: number;
+  },
   viewer: KinViewer,
   seen: typeof seenBy = seenBy,
 ) {
@@ -802,14 +857,20 @@ export const history = Effect.fn("KinCrm.history")(function* (
     listOf(anchor.registerId) === "projects"
       ? sql`r.project_id = ${anchor.recordId}`
       : sql`r.party_id = ${anchor.recordId}`;
+  const teammateProject = viewer._tag === "people" && listOf(anchor.registerId) === "projects";
+  const teammateClient = viewer._tag === "people" && anchor.registerId === "clients";
   const filter = sql.and([
     sql`r.org_id = ${orgId}`,
     sql`(r.record_id = ${anchor.recordId} OR ${pointing})`,
     // A doc's history is its versions (`kin.docs.history`); clients older than Docs can't read it.
     sql`r.register_id != 'docs'`,
     seen(sql, viewer),
+    ...(teammateProject ? [teamSeesChange(sql, viewer)] : []),
     ...(input.beforeSeq === undefined ? [] : [sql`c.seq < ${input.beforeSeq}`]),
     ...(input.sinceAt === undefined ? [] : [sql`c.at >= ${input.sinceAt}`]),
+    ...(input.excludeBy === undefined
+      ? []
+      : [sql`NOT (c.actor_kind = 'person' AND c.actor_id IS ${input.excludeBy})`]),
   ]);
   const from = sql`FROM kin_records r JOIN kin_record_changes c
     ON c.org_id = r.org_id AND c.record_id = r.record_id WHERE ${filter}`;
@@ -825,35 +886,53 @@ export const history = Effect.fn("KinCrm.history")(function* (
     key: string;
     title: string;
     registerId: string;
+    askedBy: string | null;
+    teamFields?: string | null;
+    total?: number;
   }>`SELECT c.seq, c.at, c.actor_kind AS "actorKind", c.actor_id AS "actorId", c.via, c.kind,
       c.fields_json AS "fieldsJson", r.record_id AS "recordId", r.key, r.title,
-      r.register_id AS "registerId"
+      r.register_id AS "registerId", c.asked_by_person_id AS "askedBy"
+      ${teammateProject || teammateClient ? sql`, ${teamChangeFields(sql, viewer)} AS "teamFields"` : sql``}
+      ${input.sinceAt === undefined ? sql`` : sql`, (SELECT COUNT(*) ${from}) AS total`}
     ${from} ORDER BY c.seq DESC LIMIT ${input.limit}`;
   const stages = rows.some((row) => row.registerId === "deals")
     ? (yield* stagesOf(orgId)).stages
     : [];
-  const items = rows.map((row): KinWorkHistoryItem => ({
-    seq: row.seq,
-    at: iso(row.at),
-    by: actorOf(row.actorKind, row.actorId),
-    via: row.via,
-    kind: row.kind,
-    fields: parseChanges(row.fieldsJson)
-      .filter((change) => change.field.trim() !== "")
-      // A deal's stage is the company's id; the line reads its name.
-      .map((change) =>
-        row.registerId === "deals" && change.field === "stage" ? stageLine(stages, change) : change,
-      ),
-    record: {
-      ...ref(row.recordId, row.key, row.title),
-      list: workListOf(row.registerId),
-      ...listNameOf(row.registerId),
-    },
-  }));
-  const total =
-    input.sinceAt === undefined
-      ? undefined
-      : ((yield* sql<{ total: number }>`SELECT COUNT(*) AS total ${from}`)[0]?.total ?? 0);
+  const items = rows.map((row): KinWorkHistoryItem => {
+    const allFields =
+      row.teamFields === undefined || (teammateClient && row.registerId === "deals");
+    const clientFields =
+      teammateClient && (row.recordId === anchor.recordId || row.registerId === "contacts");
+    const teamFields = row.teamFields?.split(",") ?? [];
+    return {
+      seq: row.seq,
+      at: iso(row.at),
+      by: actorOf(row.actorKind, row.actorId),
+      ...(input.excludeBy !== undefined && row.askedBy !== null
+        ? { askedBy: KinPersonId.make(row.askedBy) }
+        : {}),
+      via: row.via,
+      kind: row.kind,
+      fields: parseChanges(row.fieldsJson)
+        .filter((change) =>
+          allFields
+            ? change.field.trim() !== ""
+            : teamFields.includes(change.field) || (clientFields && CLIENT_LINES.has(change.field)),
+        )
+        // A deal's stage is the company's id; the line reads its name.
+        .map((change) =>
+          row.registerId === "deals" && change.field === "stage"
+            ? stageLine(stages, change)
+            : change,
+        ),
+      record: {
+        ...ref(row.recordId, row.key, row.title),
+        list: workListOf(row.registerId),
+        ...listNameOf(row.registerId),
+      },
+    };
+  });
+  const total = input.sinceAt === undefined ? undefined : (rows[0]?.total ?? 0);
   return { items, total };
 });
 
@@ -875,6 +954,13 @@ const privateHides = Effect.fn("KinCrm.privateHides")(function* (
   return rows.map((row) => row.name);
 });
 
+/** A capped list's total, sent only past what was sent, so a page that fits reads as before. */
+const more = <K extends string>(
+  key: K,
+  shown: number,
+  total: number,
+): { readonly [k in K]?: number } => (total > shown ? ({ [key]: total } as Record<K, number>) : {});
+
 export const partyPage = Effect.fn("KinCrm.partyPage")(function* (
   row: RecordRow,
   now: number,
@@ -882,6 +968,8 @@ export const partyPage = Effect.fn("KinCrm.partyPage")(function* (
   viewer: KinViewer,
   /** Who reads it, for a promise's chat they may open; none for an agent. */
   readers: ReadonlyArray<string> = [],
+  /** A teammate without Clients: only the contacts and projects they see themselves. */
+  nameOnly: KinPersonId | null = null,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const orgId = row.orgId as KinOrgId;
@@ -894,9 +982,13 @@ export const partyPage = Effect.fn("KinCrm.partyPage")(function* (
       sql`r.state IN ${sql.in(OPEN)}`,
       crmSeenBy(sql, viewer),
     ]);
-  const contacts = yield* sql<RecordRow>`${selectRecords(sql)}
+  // Counted in the same query as the rows, so a total is only ever of what this reader sees.
+  const contacts = yield* sql<RecordRow & { readonly matching: number }>`${selectRecords(
+    sql,
+    sql`, COUNT(*) OVER () AS matching`,
+  )}
     WHERE r.org_id = ${orgId} AND r.register_id = 'contacts' AND r.party_id = ${row.recordId}
-      AND ${crmSeenBy(sql, viewer)}
+      AND ${crmSeenBy(sql, viewer)} AND ${nameOnly === null ? sql`1 = 1` : personSees(sql, nameOnly)}
     ORDER BY r.state != 'open', lower(r.title), r.key LIMIT ${KIN_RECORDS_PAGE_CAP}`;
   const projectRows = yield* projectRowsWhere(
     orgId,
@@ -906,6 +998,7 @@ export const partyPage = Effect.fn("KinCrm.partyPage")(function* (
       ...(viewer._tag === "ownerLevel"
         ? []
         : viewer.people.map((person) => crmSeesAs(sql, person, "p"))),
+      ...(nameOnly === null ? [] : [personSeesAs(sql, nameOnly, "p")]),
       keyedAs(sql, viewer, "p"),
     ],
     "target",
@@ -933,14 +1026,22 @@ export const partyPage = Effect.fn("KinCrm.partyPage")(function* (
       return from === undefined ? record : { ...record, from };
     }),
   });
+  const log = yield* touchesCounted(orgId, row.recordId, now, TOUCHES_SHOWN, viewer);
   const contract = yield* contractOf(orgId, row.recordId, viewer, now);
+  const credit = yield* usableCredits(orgId, row.recordId, viewer);
   return {
     party: yield* partyDetail(row, now, viewer),
+    ...(credit.length === 0
+      ? {}
+      : { credit: credit.map(({ key, amount, receivedOn }) => ({ key, amount, receivedOn })) }),
     contacts: contacts.map(toContact),
+    ...more("contactsTotal", contacts.length, contacts[0]?.matching ?? 0),
     projects: projectRows.map((project) => project.row),
+    ...more("projectsTotal", projectRows.length, projectRows[0]?.matching ?? 0),
     weOwe: withFrom(weOwe),
     theyOwe: withFrom(theyOwe),
-    touches: yield* touchesOf(orgId, row.recordId, now, TOUCHES_SHOWN, viewer),
+    touches: log.touches,
+    ...more("touchesTotal", log.touches.length, log.total),
     ...(contract === undefined ? {} : { contract }),
     ...(viewer._tag === "ownerLevel" && row.sensitive === 0
       ? { privateHides: yield* privateHides(orgId, row.recordId) }
@@ -991,15 +1092,11 @@ const noticeDaysOf = (text: string | null) => {
   return Number.isInteger(days) && days >= 1 ? days : null;
 };
 
-/** Whole calendar days from one `YYYY-MM-DD` to another. */
-const daysBetween = (from: string, to: string) =>
-  Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000);
-
 /** The last day to give notice: `renewsOn` less `noticeDays` calendar days; none without them. */
 export const noticeDay = (renewsOn: string, noticeDays: string | null | undefined) => {
   const days = noticeDaysOf(noticeDays ?? null);
   if (days === null) return undefined;
-  const at = Date.parse(`${renewsOn}T00:00:00Z`) - days * 86_400_000;
+  const at = Date.parse(`${renewsOn}T00:00:00Z`) - days * DAY_MS;
   return DateTime.formatIsoDateUtc(DateTime.makeUnsafe(at));
 };
 
@@ -1008,16 +1105,16 @@ const pullNumber = (url: string) => {
   return found === undefined ? undefined : Number.parseInt(found, 10);
 };
 
-export const projectPage = Effect.fn("KinCrm.projectPage")(function* (
+const projectTasks = (sql: SqlClient.SqlClient, row: RecordRow, viewer: KinViewer) =>
+  sql`r.org_id = ${row.orgId} AND r.register_id = 'work'
+    AND r.project_id = ${row.recordId} AND ${seenBy(sql, viewer)}`;
+
+export const projectCounts = Effect.fn("KinCrm.projectCounts")(function* (
   row: RecordRow,
   now: number,
-  seq: number,
   viewer: KinViewer,
 ) {
   const sql = yield* SqlClient.SqlClient;
-  const orgId = row.orgId as KinOrgId;
-  const inProject = sql`r.org_id = ${orgId} AND r.register_id = 'work'
-    AND r.project_id = ${row.recordId} AND ${seenBy(sql, viewer)}`;
   const [counts] = yield* sql<{
     open: number | null;
     doing: number | null;
@@ -1029,7 +1126,28 @@ export const projectPage = Effect.fn("KinCrm.projectPage")(function* (
       SUM(r.state = 'waiting') AS waiting, SUM(r.state = 'done') AS done,
       SUM(r.state = 'dropped') AS dropped,
       SUM(r.due_at IS NOT NULL AND r.due_at < ${now} AND r.state IN ${sql.in(OPEN)}) AS late
-    FROM kin_records r WHERE ${inProject}`;
+    FROM kin_records r WHERE ${projectTasks(sql, row, viewer)}`;
+  return {
+    open: counts?.open ?? 0,
+    doing: counts?.doing ?? 0,
+    waiting: counts?.waiting ?? 0,
+    done: counts?.done ?? 0,
+    dropped: counts?.dropped ?? 0,
+    late: counts?.late ?? 0,
+  };
+});
+
+export const projectPage = Effect.fn("KinCrm.projectPage")(function* (
+  row: RecordRow,
+  now: number,
+  seq: number,
+  viewer: KinViewer,
+  look?: { readonly personId: KinPersonId; readonly mark: number },
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const orgId = row.orgId as KinOrgId;
+  const inProject = projectTasks(sql, row, viewer);
+  const counts = yield* projectCounts(row, now, viewer);
   const since = yield* sql<{ recordId: string; since: number }>`SELECT r.record_id AS "recordId",
       ${waitingSince(sql, "r")} AS since
     FROM kin_records r WHERE ${inProject} AND r.state = 'waiting'
@@ -1071,30 +1189,31 @@ export const projectPage = Effect.fn("KinCrm.projectPage")(function* (
     return [{ url: pull.url, number, record: ref(pull.recordId, pull.key, pull.title) }];
   });
   const week = yield* history(row, { sinceAt: now - WEEK_MS, limit: 20 }, viewer);
-  const milestones = yield* milestonesOf(orgId, row.recordId, now, viewer);
+  const sinceLooked =
+    look === undefined
+      ? undefined
+      : yield* history(row, { sinceAt: look.mark + 1, excludeBy: look.personId, limit: 3 }, viewer);
+  const milestones = yield* milestonesOf(orgId, { projectId: row.recordId }, now, viewer);
+  const showMoney = viewer._tag === "ownerLevel" || (yield* allSeeMoney(orgId, viewer.people));
   return {
     project: yield* projectDetail(row, now, viewer),
-    counts: {
-      open: counts?.open ?? 0,
-      doing: counts?.doing ?? 0,
-      waiting: counts?.waiting ?? 0,
-      done: counts?.done ?? 0,
-      dropped: counts?.dropped ?? 0,
-      late: counts?.late ?? 0,
-    },
+    counts,
     blocked: waiting.map(({ entry, since: at }) => {
-      const record = toRecord(entry, now);
+      const record = toRecord(entry, now, showMoney);
       const on: KinBlockedOn | null =
         record.waitingOn ??
         (record.party === undefined ? null : { _tag: "party" as const, ...record.party });
       return { record, on, since: iso(at) };
     }),
-    nextDue: next === undefined ? null : toRecord(next, now),
+    nextDue: next === undefined ? null : toRecord(next, now, showMoney),
     pullRequests,
     changedThisWeek: { items: week.items, total: week.total ?? week.items.length },
+    ...(sinceLooked?.total
+      ? { sinceLooked: { items: sinceLooked.items, total: sinceLooked.total } }
+      : {}),
     milestones,
     people: yield* peopleOf(row, now, viewer),
-    meetings: yield* meetingsOf(orgId, row.recordId, now, viewer),
+    meetings: yield* meetingsOf(orgId, row.recordId, now, viewer, showMoney),
     specChanged: yield* projectSpecChanges(orgId, row.recordId, viewer),
     money: yield* moneyOf(orgId, row.recordId, viewer),
     seq,

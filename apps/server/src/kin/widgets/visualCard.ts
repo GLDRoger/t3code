@@ -7,6 +7,7 @@ import {
 } from "@t3tools/shared/kinVisual";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { oneLine } from "../text.ts";
 
 /**
  * What `kin_visual` takes. Only shapes are checked here: `visualPage` applies the limits, so a
@@ -64,7 +65,7 @@ function hasLookalike(html: string) {
 
 /** The page as it will be stored, or a refusal that tells the agent what to change. */
 export const visualPage = Effect.fn("KinVisualCard.page")(function* (input: VisualInput) {
-  const title = input.title.replace(/\s+/g, " ").trim();
+  const title = oneLine(input.title);
   if (title === "") return yield* invalid("A visual needs a title that says what it shows.");
   if (title.length > KIN_VISUAL_MAX_TITLE_LENGTH)
     return yield* invalid(
@@ -79,7 +80,7 @@ export const visualPage = Effect.fn("KinVisualCard.page")(function* (input: Visu
     );
   if (hasLookalike(input.html))
     return yield* invalid(
-      "A page can't draw Confirm, Approve, Send or Pay: Kin shows those itself under your reply. Take the button out.",
+      "A page can't draw Confirm, Approve, Send or Pay: Avalon Flow shows those itself under your reply. Take the button out.",
     );
   return {
     title,

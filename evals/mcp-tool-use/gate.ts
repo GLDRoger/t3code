@@ -1,4 +1,9 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as Schema from "effect/Schema";
+import { KIN_LAYOUTS, KIN_PLACEMENTS } from "./kin-session-wire.ts";
+import { kinRunPlacement } from "./kin.ts";
 
 /**
  * The baseline gate: a case is "worse" when a one-sided Fisher exact test on its pass counts
@@ -8,6 +13,9 @@ export const ALPHA = 0.005;
 
 /** What a run ran on, written as `run.json` beside `results.jsonl`. */
 export const RunManifest = Schema.Struct({
+  kinLayout: Schema.optional(Schema.Literals(KIN_LAYOUTS)),
+  kinPlacement: Schema.optional(Schema.Literals(KIN_PLACEMENTS)),
+  arm: Schema.optional(Schema.Literals(["tools", "raw"])),
   commit: Schema.String,
   model: Schema.String,
   effort: Schema.String,
@@ -30,10 +38,15 @@ export const RunManifest = Schema.Struct({
   ),
 });
 export type RunManifest = typeof RunManifest.Type;
+const RunManifestJson = Schema.fromJsonString(RunManifest);
+export const decodeManifest = Schema.decodeUnknownSync(RunManifestJson);
+export const decodeManifestEffect = Schema.decodeUnknownEffect(RunManifestJson);
 
 /** Settings two runs must share to be compared. The starting sample count may differ. */
 const SHARED = [
   "model",
+  "kinLayout",
+  "arm",
   "effort",
   "harness",
   "shellModel",
@@ -115,14 +128,30 @@ export interface Run {
   readonly rows: ReadonlyArray<Sampled & { readonly id: string }>;
 }
 
-const shown = (key: (typeof SHARED)[number], manifest: RunManifest) =>
-  key === "maxSteps" && manifest.maxSteps === 0 ? "no limit" : manifest[key];
+const sharedValue = (key: (typeof SHARED)[number], manifest: RunManifest) =>
+  key === "kinLayout"
+    ? (manifest.kinLayout ?? "legacy")
+    : key === "arm"
+      ? (manifest.arm ?? "tools")
+      : key === "maxSteps" && manifest.maxSteps === 0
+        ? "no limit"
+        : manifest[key];
+
+const placementOf = (manifest: RunManifest) =>
+  kinRunPlacement(manifest.harness === "claude" ? "claudeAgent" : "codex", manifest.kinPlacement);
 
 /** Why two runs cannot be compared; empty when they can. */
 export const refusals = (baseline: RunManifest, candidate: RunManifest) => [
-  ...SHARED.filter((key) => baseline[key] !== candidate[key]).map(
-    (key) => `${key} differs: baseline ${shown(key, baseline)}, candidate ${shown(key, candidate)}`,
+  ...SHARED.filter((key) => sharedValue(key, baseline) !== sharedValue(key, candidate)).map(
+    (key) =>
+      `${key} differs: baseline ${sharedValue(key, baseline)}, candidate ${sharedValue(key, candidate)}`,
   ),
+  ...(placementOf(baseline) !== placementOf(candidate) &&
+  (baseline.commit !== candidate.commit ||
+    baseline.commit.endsWith("-dirty") ||
+    baseline.commit === "unknown")
+    ? ["Avalon Flow instruction placement comparisons require the same clean checkout"]
+    : []),
   ...Object.entries(candidate.cases).flatMap(([id, { case: hash }]) => {
     const before = baseline.cases[id];
     if (before === undefined) return [`case ${id} is not in the baseline`];
@@ -135,6 +164,9 @@ export const refusals = (baseline: RunManifest, candidate: RunManifest) => [
  * a second candidate, and counts as a regression only if it is still worse with both batches.
  */
 export const compare = (baseline: Run, candidates: ReadonlyArray<Run>) => {
+  const baselinePlacement = placementOf(baseline.manifest);
+  const candidatePlacements = candidates.map(({ manifest }) => placementOf(manifest));
+  const candidatePlacement = candidatePlacements[0];
   const requests = new Map<string, string>();
   const mixed = candidates.flatMap(({ manifest }) =>
     Object.entries(manifest.cases).flatMap(([id, { request }]) => {
@@ -149,6 +181,9 @@ export const compare = (baseline: Run, candidates: ReadonlyArray<Run>) => {
     ...new Set([
       ...candidates.flatMap(({ manifest }) => refusals(baseline.manifest, manifest)),
       ...mixed,
+      ...(new Set(candidatePlacements).size > 1
+        ? ["candidate runs use different Avalon Flow instruction placements"]
+        : []),
     ]),
   ];
   const before = tallies(baseline.rows);
@@ -164,6 +199,8 @@ export const compare = (baseline: Run, candidates: ReadonlyArray<Run>) => {
   const noData = cases.filter((row) => row.verdict === "no data");
   return {
     refused,
+    baselinePlacement,
+    candidatePlacement,
     cases,
     notRun,
     batches: candidates.length,
@@ -190,6 +227,12 @@ export const report = (result: ReturnType<typeof compare>) => {
   );
   return [
     `Verdict: ${result.pass ? "pass" : "FAIL"}. ${count("worse")} worse, ${count("better")} better, ${count("unstable")} unstable on both, ${count("same")} same, ${count("no data")} no data, of ${result.cases.length} cases.`,
+    ...(result.candidatePlacement !== undefined &&
+    result.baselinePlacement !== result.candidatePlacement
+      ? [
+          `Avalon Flow instruction placement: ${result.baselinePlacement} → ${result.candidatePlacement}`,
+        ]
+      : []),
     ...(result.sameText ? ["Both sides sent identical requests: every difference is noise."] : []),
     ...(result.notRun.length > 0
       ? [`Not in the candidate run: ${result.notRun.length} baseline cases.`]
@@ -202,7 +245,7 @@ export const report = (result: ReturnType<typeof compare>) => {
     `Worse and better mean a one-sided Fisher exact p <= ${ALPHA}, unless the case is unstable on both sides.`,
     ...(worse.length > 0 && result.batches === 1
       ? [
-          `A worse case counts once it reproduces: run it again with \`pnpm kin:candidate --baseline <baseline> --case ${worse.map((row) => row.id).join(",")} --samples 8 --top-up 8 --out <confirm>\` (same --model and flags), then compare with both --candidate folders.`,
+          `A worse case counts once it reproduces: run it again with \`pnpm kin:candidate --baseline <baseline> --case ${worse.map((row) => row.id).join(",")} --samples 8 --top-up 8 --out <confirm>\` (same --model and flags, including --kin-placement), then compare with both --candidate folders.`,
         ]
       : []),
     "",
@@ -213,3 +256,25 @@ export const report = (result: ReturnType<typeof compare>) => {
     ),
   ].join("\n");
 };
+
+/** Files beside the runner that neither run samples nor grade them. */
+export const NOT_GRADER: ReadonlySet<string> = new Set([
+  "gate.ts",
+  "compare.ts",
+  "regrade.ts",
+  "trim-capture.ts",
+  "estimate.ts",
+  "kin-checks.ts",
+]);
+export const graderSourcesForRun = () =>
+  NodeFS.readdirSync(import.meta.dirname)
+    .filter(
+      (name) =>
+        (name.endsWith(".ts") && !name.endsWith(".test.ts") && !NOT_GRADER.has(name)) ||
+        name.endsWith(".txt"),
+    )
+    .toSorted()
+    .map((name) => NodeFS.readFileSync(new URL(name, import.meta.url), "utf8"));
+
+export const hash = (text: string | Uint8Array) =>
+  NodeCrypto.createHash("sha256").update(text).digest("hex").slice(0, 16);

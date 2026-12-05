@@ -6,6 +6,7 @@ import {
   type KinChatSummary,
   type KinLeadsListResult,
   type KinMessage,
+  type KinWaitingItem,
 } from "@t3tools/contracts";
 
 import {
@@ -18,6 +19,7 @@ import { kinFeedMessages } from "./kinCardPresentation.ts";
 import {
   buildKinFeedRows,
   kinEarlierPage,
+  kinNoAgentNoticeOver,
   kinUnseenCount,
   latestKinSeq,
   mergeKinFeed,
@@ -31,7 +33,8 @@ import { kinFollowsEnd, type KinFeedFollow } from "./kinFeedFollow.ts";
 import { kinMentionCandidates } from "./kinGroups.ts";
 import { emptyKinChat, type KinChatState } from "./kinInboxModel.ts";
 import { kinIntroVisible } from "./kinIntro.ts";
-import { kinChatReadOnly } from "./kinLeadPresentation.ts";
+import { kinChatReadOnly, kinNoticesOnlyChat } from "./kinLeadPresentation.ts";
+import { kinHeldAskCards } from "./kinLive.ts";
 import { splitKinOutbox, type KinOutboxEntry } from "./kinOutbox.ts";
 import { kinPeopleChatWith } from "./kinPeopleChat.ts";
 import {
@@ -148,7 +151,8 @@ export function kinChatScreen(input: {
             restorable:
               lead !== null && lead.retired !== undefined && input.canRestore ? lead : null,
           },
-    readOnly: kinChatReadOnly(summary, viewer.personId),
+    readOnly: kinChatReadOnly(summary, viewer.personId) || kinNoticesOnlyChat(summary),
+    noticesOnly: kinNoticesOnlyChat(summary),
     pairWith,
     agentName: summary === undefined ? null : kinDirectAgentName(summary, viewer.agentNames),
     title:
@@ -213,15 +217,36 @@ type KinChatFeedInput = {
    * Team-room discussion's id, which opens on its first row.
    */
   readonly landOn: string | null;
+  /**
+   * The stream has answered since the chat opened. Until then only the saved copy shows, which
+   * can't hold what a push just named, so a `landOn` it lacks isn't read back for.
+   */
+  readonly caughtUp: boolean;
   readonly ownsLead: boolean;
   readonly agentName: string | null;
   readonly retired: boolean;
   readonly readOnly: boolean;
   /** Where the "New" line was placed; absent or null draws none. */
   readonly newLine?: KinNewLineHold | null;
+  /** The client offers a reply's buttons in its message menu, not under the reply. */
+  readonly buttonsInMenu?: boolean;
+  /** The viewer's open waiting items from the inbox; absent or null until it is read. */
+  readonly waiting?: ReadonlyArray<Pick<KinWaitingItem, "messageId">> | null;
 };
 
+const NEW_LINE_KEY = "new-line";
 const NEW_LINE_LABEL = "New";
+const LAND_VIEW_POSITION = 0.3;
+const NEW_LINE_VIEW_POSITION = 0.08;
+
+/** Where a chat opens once its rows have loaded: a requested message/discussion, or its "New" line. */
+export type KinChatOpenRow = {
+  readonly kind: "land" | "new-line";
+  /** Stable id for "opened once": the requested `landOn` id, or `"new-line"`. */
+  readonly key: string;
+  readonly index: number;
+  readonly viewPosition: number;
+};
 
 /** The highest seq a chat row shows; 0 for rows that show none. */
 function kinChatRowSeq(row: KinChatRow): number {
@@ -240,21 +265,25 @@ function kinChatRowSeq(row: KinChatRow): number {
       );
     case "day":
     case "draft":
+    case "footer":
     case "pending":
       return 0;
   }
 }
 
-/** The "New" line, drawn as a divider before the row that holds `seq`. */
+/** The "New" line, drawn as a divider before the row that holds `seq`, and its row index (-1 if none). */
 function withNewLine(rows: ReadonlyArray<KinChatRow>, seq: number | null) {
-  if (seq === null) return rows;
+  if (seq === null) return { rows, newLineIndex: -1 };
   const index = rows.findIndex((row) => kinChatRowSeq(row) >= seq);
-  if (index < 0) return rows;
-  return [
-    ...rows.slice(0, index),
-    { type: "day" as const, key: "new-line", label: NEW_LINE_LABEL },
-    ...rows.slice(index),
-  ];
+  if (index < 0) return { rows, newLineIndex: -1 };
+  return {
+    rows: [
+      ...rows.slice(0, index),
+      { type: "day" as const, key: NEW_LINE_KEY, label: NEW_LINE_LABEL },
+      ...rows.slice(index),
+    ],
+    newLineIndex: index,
+  };
 }
 
 /**
@@ -267,14 +296,22 @@ export function kinChatFeedRows(input: KinChatFeedInput) {
   const streamed = mergeKinFeed(live, input.earlier);
   const { acked, pending, echoed } = splitKinOutbox(input.outbox, streamed.messages);
   const { messages } = mergeKinFeed(streamed, { ...emptyKinChat, messages: acked });
+  const held = kinHeldAskCards(messages, live.presence);
+  const waiting = input.waiting ?? null;
+  const visibleMessages = messages.filter(
+    (message) =>
+      held?.ids.has(message.messageId) !== true && !kinNoAgentNoticeOver(message, waiting),
+  );
   const widgets = new Map(streamed.widgets.map((widget) => [widget.widgetId, widget]));
   const feedRows = buildKinFeedRows(
-    kinFeedMessages(messages, widgets),
+    kinFeedMessages(visibleMessages, widgets),
     input.viewer,
     input.expandedRuns,
     input.dayStart,
     live.drafts,
     input.chatId === input.teamRoomId,
+    live.clearUpdates,
+    input.buttonsInMenu === true,
   );
   const display = kinFeedDisplay({
     rows: feedRows,
@@ -295,8 +332,8 @@ export function kinChatFeedRows(input: KinChatFeedInput) {
       ),
     ),
   );
-  const newLineSeq = kinNewLineSeq(messages, input.newLine ?? null, input.viewer.personId);
-  const linedRows = withNewLine(groupedRows, newLineSeq);
+  const newLineSeq = kinNewLineSeq(visibleMessages, input.newLine ?? null, input.viewer.personId);
+  const { rows: linedRows, newLineIndex } = withNewLine(groupedRows, newLineSeq);
   const rows: ReadonlyArray<KinChatRow> =
     pending.length === 0
       ? linedRows
@@ -321,9 +358,25 @@ export function kinChatFeedRows(input: KinChatFeedInput) {
               : row.type === "cards" &&
                 [row.question, ...row.tasks].some((card) => card?.message.messageId === landOn),
         );
+  const openRow: KinChatOpenRow | null =
+    landOn !== null
+      ? landIndex >= 0
+        ? { kind: "land", key: landOn, index: landIndex, viewPosition: LAND_VIEW_POSITION }
+        : null
+      : newLineIndex >= 0
+        ? {
+            kind: "new-line",
+            key: NEW_LINE_KEY,
+            index: newLineIndex,
+            viewPosition: NEW_LINE_VIEW_POSITION,
+          }
+        : null;
   const earlierPage = kinEarlierPage(input.chatId, messages, input.exhausted, live.clearedSeq);
   // Older than what has loaded: page back to it rather than open at the end.
-  const landPage = landOn !== null && landIndex < 0 ? earlierPage : null;
+  const landPage =
+    landOn !== null && landIndex < 0 && input.caughtUp && held?.ids.has(landOn) !== true
+      ? earlierPage
+      : null;
   const showIntro = kinIntroVisible({
     // Nobody is there to greet in a retired agent's chat.
     ownsLead: input.ownsLead && !input.retired,
@@ -341,6 +394,7 @@ export function kinChatFeedRows(input: KinChatFeedInput) {
   return {
     streamed,
     messages,
+    visibleMessages,
     widgets,
     /** Outbox entries the stream now carries, for the outbox to forget. */
     echoed,
@@ -353,7 +407,10 @@ export function kinChatFeedRows(input: KinChatFeedInput) {
     landIndex,
     /** The page to read next to reach `landOn`; null once it has loaded or nothing is left. */
     landPage,
-    latestSeq: latestKinSeq(messages),
+    /** The row to open the feed on, or null to open at its end. */
+    openRow,
+    // A monotone read mark cannot skip the hidden row, even if later rows are visible.
+    latestSeq: held?.readThroughSeq ?? latestKinSeq(messages),
     earlierPage,
     showIntro,
     // After a reset the feed is empty until the latest page reloads; that's not an empty chat.
@@ -379,6 +436,9 @@ export function kinChatFeedFollow(
 /** A chat's feed rows and where it scrolls, as one view. */
 export function kinChatFeedView(input: KinChatFeedInput & { readonly follow: KinFeedFollow }) {
   const rows = kinChatFeedRows(input);
-  return { ...rows, ...kinChatFeedFollow(rows.messages, input.follow, input.viewer.personId) };
+  return {
+    ...rows,
+    ...kinChatFeedFollow(rows.visibleMessages, input.follow, input.viewer.personId),
+  };
 }
 export type KinChatFeedView = ReturnType<typeof kinChatFeedView>;

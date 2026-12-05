@@ -1,8 +1,8 @@
+import { capText } from "../text.ts";
 import {
   KinOrgId,
   KinTriggerId,
   ModelSelection,
-  type KinRoutine,
   type KinTriggerFireId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -24,6 +24,7 @@ import { isSqlError } from "effect/sql/SqlError";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
+import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import { nextScheduledRunAt } from "../../scheduledTasks/Schedule.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import { VcsProcess } from "../../vcs/VcsProcess.ts";
@@ -32,6 +33,13 @@ import { CHIEF_OF_STAFF_DOMAIN, liveLead } from "../lead/orgLeads.ts";
 import { isOrgPaused } from "../lead/orgState.ts";
 import { isCheckoutPath } from "../memory/checkoutPaths.ts";
 import { spent } from "../memory/keeping.ts";
+import {
+  MEMORY_WRITE_FAILURE_WORDS,
+  memoryWriteFailure,
+  observeMemoryWrite,
+  saveMemoryWriteFailure,
+  type MemoryWriteFailure,
+} from "../memory/writeFailure.ts";
 import { readableFiles } from "../memory/quoteAccess.ts";
 import * as Memory from "../memory/Memory.ts";
 import * as MemoryCache from "../memory/MemoryCache.ts";
@@ -45,6 +53,13 @@ import { checkDream, DreamJson } from "./checkDream.ts";
 import { keepLabels } from "./labels.ts";
 import * as DreamSession from "./DreamSession.ts";
 import { collectMaterial, type DreamMaterial } from "./material.ts";
+import {
+  DREAM_DRAIN_LIMIT,
+  dreamFireWindow,
+  dreamRetryPending,
+  dreamRoutines,
+  dreamSettings,
+} from "./retryWindow.ts";
 
 export class DreamRunnerError extends Schema.TaggedError<DreamRunnerError>()("DreamRunnerError", {
   orgId: KinOrgId,
@@ -66,6 +81,7 @@ export type DreamOutcome =
       readonly dreamId: string;
       readonly branch: string;
       readonly failures: ReadonlyArray<string>;
+      readonly writeFailure?: MemoryWriteFailure;
     }
   | { readonly _tag: "cancelled"; readonly dreamId: string; readonly branch: string }
   | { readonly _tag: "busy" };
@@ -84,7 +100,6 @@ export class DreamRunner extends Context.Service<
   }
 >()("t3/kin/dreaming/DreamRunner") {}
 
-const dreamRoutines: ReadonlyArray<KinRoutine> = ["dream", "dream_full"];
 const scratch = ".kin-dream";
 const decodeModel = Schema.decodeUnknownEffect(Schema.fromJsonString(ModelSelection));
 const decodeDream = Schema.decodeUnknownEffect(Schema.fromJsonString(DreamJson));
@@ -92,6 +107,7 @@ const encodeDream = Schema.encodeEffect(Schema.fromJsonString(DreamJson));
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const FAILED_NIGHTS_NOTICE = 3;
+const DREAM_RETRY_AFTER_MS = 2 * 60 * 60 * 1000;
 /**
  * The owner's choice: whether a night that read its material and landed nothing (no model ran,
  * or it changed nothing) counts that material as dreamed. Off, it is offered again next night.
@@ -102,17 +118,17 @@ const DREAM_RUNS_ON_A_SPENT_BUDGET = false;
 const emptyDream: DreamJson = { changes: [], merges: [], supersessions: [], contradictions: [] };
 /** Where a failed night says why, a night that landed says what it left out. */
 const leftOutLine = (leftOut: ReadonlyArray<string>) =>
-  leftOut.length === 0 ? null : leftOut.join("\n").slice(0, 4000);
+  leftOut.length === 0 ? null : capText(leftOut.join("\n"), 4000);
 const zoned = (ms: number, timeZone: string) => DateTime.makeZonedUnsafe(ms, { timeZone });
 
 const extractPrompt = (input: { orgId: string; head: string; full: boolean }) =>
-  `You are Kin's nightly dream for organization ${input.orgId}. Your working directory is a scratch copy of the memory repository at main ${input.head}.
+  `You are Avalon Flow's nightly dream for organization ${input.orgId}. Your working directory is a scratch copy of the memory repository at main ${input.head}. Older material and items that say "Kin" mean Avalon Flow, which was called Kin until December 2026; leave their wording as it is.
 
 Read ${scratch}/material.json. It lists every original since the last good dream${input.full ? ", plus every current item" : ""}. Cite entries by their "ref".
 
 1. Extract durable facts, meaning only what will still matter weeks from now and could not be cheaply found again: lasting facts about the company, clients, people and projects, how the owner wants things done, decisions with their reasons, and promises with their dates. Never make an item of a to-do, a follow-up minutes or hours away, where work stands or what someone is waiting for, anything readable again from a repo, PR or check, or small talk; one item holds one thing. Put them into item files under objectives/, commitments/, deferrals/, decisions/, people/, claims/ or relationships/, and fold journal/ entries. Merge duplicate items with trust agent or external and mark the replaced ones with invalid_at and superseded_by.
 1b. Keep one relationship item per client with trust agent (kind relationship, links ["client:C-3"] with its key), from that client's touches, chats and work: who they are and who decides, how they like to work, what was promised and what annoyed them (with dates), the dynamic with us and why, and what they might want next. Never put to-dos, status, meeting dates, amounts owed or last contact in it. Revise yours as they change; what a person said about them stays in its own item, as rule 4 says. Commercial terms and what they are charged go in a second relationship item with sensitive true.
-1c. Entries of kind edit show what a person changed in an agent's draft, before and after. When more than one shows the same kind of change to a draft's wording, not its facts, write it once, in one person item under people/, as that person's preference for drafts, with one of those entries as its source and its said_by and trust, and all of them in dream.json. It is kept as theirs, so it says only what the edits show and in how many, without names or details from them. Cite an edit entry for nothing else but a fact the person typed: its "changed" lists their words ("now") in place of the draft's ("was"). A fact their words state (a rate, a date, a name) is one item with their said_by and trust and quote = one whole "now", saying what they typed and nothing else the draft says. The rest of a draft is not a fact yet: no other item, a relationship one included, cites the edit.
+1c. Entries of kind edit show what a person changed in an agent's draft, before and after. When more than one shows the same kind of change to a draft's wording, not its facts, write it once, in one person item under people/, as that person's preference for drafts, with one of those entries as its source and its said_by and trust, and all of them in dream.json. It is kept as theirs, so it says only what the edits show and in how many, without names or details from them. Cite an edit entry for nothing else but a fact the person typed: its "changed" lists their words ("now") in place of the draft's ("was"). Write each fact the person typed (a rate, a date, a name) in one item with the entry's said_by and trust and quote = one whole "now", with that quote as the entire body. The rest of a draft is not a fact yet: no other item, a relationship one included, cites the edit.
 2. Edit only item files and journal/. Never delete a file. Never edit rules.md or INDEX.md. Do not run git.
 3. A new item, or one whose source changes, takes source = the material ref, and said_by and trust = that entry's saidBy and trust. When that entry is a chat message a person wrote, the item also takes quote = their exact words from it that say it, at most 400 characters. Never change an item's quote.
 4. An item with trust owner or member holds what a person said: leave it exactly as it is, and never supersede, close or move it. You may write your own item that cites it, as your own conclusion: source = its material ref, trust agent (external if that item's is), and no quote. The same goes for any item you make from another item, a reminder included.
@@ -136,6 +152,7 @@ const make = Effect.gen(function* () {
   const cache = yield* MemoryCache.MemoryCache;
   const session = yield* DreamSession.DreamSession;
   const budget = yield* KinBudget.KinBudget;
+  const providerRegistry = yield* Effect.serviceOption(ProviderRegistry);
   const inbox = yield* KinTriggerInbox.KinTriggerInbox;
   const store = yield* KinTriggerStore.KinTriggerStore;
   const ticks = yield* Scheduler.Scheduler;
@@ -146,6 +163,7 @@ const make = Effect.gen(function* () {
     KinOrgId,
     { dreamId: string; signal: Deferred.Deferred<void>; claimed: boolean; decided: boolean }
   >();
+  const recovered = new Set<KinOrgId>();
   const fail = (orgId: KinOrgId) =>
     Effect.mapError(
       (cause: unknown) =>
@@ -155,17 +173,11 @@ const make = Effect.gen(function* () {
         }),
     );
 
-  const settings = Effect.fn("DreamRunner.settings")(function* (orgId: KinOrgId) {
-    const [row] = yield* sql<{
-      fullRebuildWeekday: number;
-      dream: string;
-    }>`SELECT full_rebuild_weekday AS "fullRebuildWeekday", dream FROM kin_trigger_settings WHERE org_id = ${orgId} ORDER BY org_id`;
-    return {
-      timeZone: yield* cache.ownerTimeZone(orgId),
-      fullRebuildWeekday: row?.fullRebuildWeekday ?? 0,
-      dream: row?.dream ?? "03:00",
-    };
-  });
+  const settings = (orgId: KinOrgId) =>
+    dreamSettings(orgId).pipe(
+      Effect.provideService(SqlClient.SqlClient, sql),
+      Effect.provideService(MemoryCache.MemoryCache, cache),
+    );
 
   const newDreamId = Effect.fn("DreamRunner.newDreamId")(function* (ownerDate: string) {
     let suffix = "";
@@ -219,6 +231,23 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const reportFailedStreak = Effect.fn("DreamRunner.reportFailedStreak")(function* (
+    orgId: KinOrgId,
+    ownerDate: string,
+    branch: string,
+  ) {
+    const recent = yield* sql<{
+      status: string;
+      ownerDate: string;
+    }>`SELECT status, owner_date AS "ownerDate"
+      FROM kin_dream_runs WHERE org_id = ${orgId} AND status IN ('failed', 'succeeded')
+      ORDER BY owner_date DESC LIMIT ${FAILED_NIGHTS_NOTICE + 1}`;
+    if (recent[0]?.ownerDate !== ownerDate) return;
+    const streak = recent.findIndex((row) => row.status !== "failed");
+    if ((streak === -1 ? recent.length : streak) === FAILED_NIGHTS_NOTICE)
+      yield* notices.notify({ orgId, branch, reason: "Dream failed three nights in a row" });
+  });
+
   const settle = Effect.fn("DreamRunner.settle")(function* (
     orgId: KinOrgId,
     dreamId: string,
@@ -236,7 +265,11 @@ const make = Effect.gen(function* () {
       return;
     }
     const failure =
-      outcome._tag === "failed" ? outcome.failures.join("\n").slice(0, 4000) : "Cancelled";
+      outcome._tag !== "failed"
+        ? "Cancelled"
+        : outcome.writeFailure === undefined
+          ? capText(outcome.failures.join("\n"), 4000)
+          : saveMemoryWriteFailure(outcome.writeFailure);
     if (Option.isSome(writer))
       yield* writer.value
         .deleteDreamBranch(orgId, branch)
@@ -245,44 +278,65 @@ const make = Effect.gen(function* () {
             Effect.logError("Kin dream branch cleanup failed", { orgId, branch, cause }),
           ),
         );
-    yield* sql`UPDATE kin_dream_runs SET status = ${outcome._tag === "failed" ? "failed" : "cancelled"},
+    const [run] = yield* sql<{
+      ownerDate: string;
+    }>`UPDATE kin_dream_runs SET status = ${outcome._tag === "failed" ? "failed" : "cancelled"},
       failure = ${failure}, ended_at = ${now}
-      WHERE org_id = ${orgId} AND dream_id = ${dreamId} AND status = 'running' RETURNING dream_id`;
+      WHERE org_id = ${orgId} AND dream_id = ${dreamId} AND status = 'running'
+      RETURNING owner_date AS "ownerDate"`;
     if (outcome._tag !== "failed") return;
-    // A failed night retries itself with the same material, so the owner hears only of a streak.
-    yield* Effect.logWarning("Kin dream failed; the next one retries its material", {
+    yield* Effect.logWarning("Kin dream failed; it retries its material", {
       orgId,
       dreamId,
       failure,
     });
-    const recent = yield* sql<{ status: string }>`SELECT status FROM kin_dream_runs
-      WHERE org_id = ${orgId} AND status IN ('failed', 'succeeded')
-      ORDER BY owner_date DESC LIMIT ${FAILED_NIGHTS_NOTICE + 1}`;
-    const streak = recent.findIndex((row) => row.status !== "failed");
-    // Exactly the third failed night in a row: a longer streak was already told. This is the
-    // operator's log line; the owner's notice is the hourly `checkDreamNotice`.
-    if ((streak === -1 ? recent.length : streak) === FAILED_NIGHTS_NOTICE)
-      yield* notices.notify({ orgId, branch, reason: "Dream failed three nights in a row" });
+    if (
+      run !== undefined &&
+      !(yield* dreamRetryPending(orgId, { ...run, status: "failed" }, now).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+      ))
+    )
+      yield* reportFailedStreak(orgId, run.ownerDate, branch);
+  });
+
+  const checkScratchParent = Effect.fn("DreamRunner.checkScratchParent")(function* (
+    dreams: string,
+  ) {
+    if ((yield* fs.realPath(dreams)) !== dreams)
+      return yield* Effect.die(new Error("The dreams folder is not a real directory"));
+  });
+
+  const removeCheckout = Effect.fn("DreamRunner.removeCheckout")(
+    function* (root: string) {
+      const parent = path.dirname(root);
+      if (!(yield* fs.exists(parent))) return;
+      yield* checkScratchParent(parent);
+      yield* fs.remove(root, { recursive: true, force: true });
+    },
+    Effect.ignoreCause({ log: true }),
+  );
+
+  const acquireCheckout = Effect.fn("DreamRunner.acquireCheckout")(function* (
+    orgId: KinOrgId,
+    dreamId: string,
+  ) {
+    const { writer } = yield* memory.ensureCheckouts(orgId);
+    const dreams = path.join(yield* fs.realPath(path.dirname(writer)), "dreams");
+    yield* fs.makeDirectory(dreams, { recursive: true });
+    yield* checkScratchParent(dreams);
+    const root = path.join(dreams, dreamId);
+    return yield* Effect.acquireRelease(
+      fs.makeDirectory(root).pipe(Effect.as(root)),
+      removeCheckout,
+    );
   });
 
   const prepareCheckout = Effect.fn("DreamRunner.prepareCheckout")(function* (
-    orgId: KinOrgId,
-    dreamId: string,
+    root: string,
     files: ReadonlyMap<string, Buffer>,
     material: DreamMaterial,
   ) {
-    const paths = yield* memory.ensureCheckouts(orgId);
-    const dreams = path.join(path.dirname(paths.writer), "dreams");
-    const root = path.join(dreams, dreamId);
-    const existing = yield* fs.lstat(dreams).pipe(Effect.option);
-    if (Option.isSome(existing)) {
-      if (existing.value.type !== "Directory")
-        return yield* Effect.die(new Error("The dreams folder is not a real directory"));
-      // Only this org's live dream uses `dreams/`; anything else was left by a crash.
-      for (const entry of yield* fs.readDirectory(dreams))
-        yield* fs.remove(path.join(dreams, entry), { recursive: true, force: true });
-    }
-    yield* fs.makeDirectory(path.join(root, scratch), { recursive: true });
+    yield* fs.makeDirectory(path.join(root, scratch));
     for (const [relative, bytes] of files) {
       const target = path.join(root, relative);
       yield* fs.makeDirectory(path.dirname(target), { recursive: true });
@@ -300,7 +354,6 @@ const make = Effect.gen(function* () {
       path.join(root, scratch, "material.json"),
       yield* encodeJson(material),
     );
-    return root;
   });
 
   const readCheckout = Effect.fn("DreamRunner.readCheckout")(function* (root: string) {
@@ -367,7 +420,7 @@ const make = Effect.gen(function* () {
         yield* Effect.logInfo("Kin nightly pass retired spent notes", { orgId, retired });
     },
     (effect, orgId) =>
-      effect.pipe(
+      observeMemoryWrite(notices.writeEpisode, orgId, "spent-notes", effect).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("Kin nightly pass could not retire spent notes", { orgId, cause }),
         ),
@@ -378,9 +431,31 @@ const make = Effect.gen(function* () {
   const charge = Effect.fn("DreamRunner.charge")(
     function* (orgId: KinOrgId, threadId: ThreadId) {
       const { providerTurns } = yield* threads.getThreadRecords(threadId, ["providerTurns"]);
-      yield* budget.chargeDream({
+      const ran = providerTurns.filter(
+        (turn) => turn.startedAt !== null && turn.runAttemptId !== null,
+      );
+      const run =
+        Option.isNone(providerRegistry) || ran.length === 0
+          ? undefined
+          : yield* threads.getThreadRecords(threadId, ["runs"], { latestRunLimit: 1 }).pipe(
+              Effect.map(({ runs }) => runs[0]),
+              Effect.catch(() =>
+                Effect.logDebug("Kin dream plan route unavailable").pipe(Effect.as(undefined)),
+              ),
+            );
+      const usedRun =
+        run && ran.some((turn) => turn.runAttemptId === run.activeAttemptId) ? run : undefined;
+      const chargeDream = budget.chargeDream({
         orgId,
         threadId,
+        ...(usedRun === undefined
+          ? {}
+          : {
+              planRoute: {
+                instanceId: usedRun.providerInstanceId,
+                model: usedRun.modelSelection.model,
+              },
+            }),
         usage: providerTurns.map((turn) => ({
           providerTurnId: turn.id,
           ...(turn.turnTokenUsage === undefined ? {} : { turnTokenUsage: turn.turnTokenUsage }),
@@ -388,6 +463,9 @@ const make = Effect.gen(function* () {
           usedTokens: turn.tokenUsage?.usedTokens,
         })),
       });
+      yield* Option.isSome(providerRegistry)
+        ? chargeDream.pipe(Effect.provideService(ProviderRegistry, providerRegistry.value))
+        : chargeDream;
     },
     (effect, orgId, threadId) =>
       effect.pipe(
@@ -413,7 +491,7 @@ const make = Effect.gen(function* () {
       failures,
     });
     const paused = isOrgPaused(orgId).pipe(Effect.provideService(SqlClient.SqlClient, sql));
-    const pausedFailure = "Kin was paused during the dream";
+    const pausedFailure = "Avalon Flow was paused during the dream";
     if (Option.isNone(writer)) return failed(["The memory writer is not available"]);
     yield* retireSpent(orgId, writer.value);
     const base = yield* writer.value.dreamBase(orgId);
@@ -463,8 +541,9 @@ const make = Effect.gen(function* () {
         leftOut: [],
       } satisfies DreamOutcome;
     }
-    const root = yield* prepareCheckout(orgId, dreamId, files, material);
     return yield* Effect.gen(function* () {
+      const root = yield* acquireCheckout(orgId, dreamId);
+      yield* prepareCheckout(root, files, material);
       const turn = Effect.fn("DreamRunner.turn")(function* (
         name: "extract" | "resolve",
         model: ModelSelection,
@@ -619,7 +698,7 @@ const make = Effect.gen(function* () {
         dream: checked.dream,
         leftOut: checked.leftOut,
       } satisfies DreamOutcome;
-    }).pipe(Effect.ensuring(fs.remove(root, { recursive: true, force: true }).pipe(Effect.ignore)));
+    }).pipe(Effect.scoped);
   });
 
   const attempt = Effect.fn("DreamRunner.attempt")(function* (
@@ -644,13 +723,19 @@ const make = Effect.gen(function* () {
           (cause) => !Cause.hasInterruptsOnly(cause),
           (cause) => {
             const error = Cause.squash(cause);
+            const writeFailure = memoryWriteFailure(error);
             return Effect.logWarning("Kin dream failed", { orgId, dreamId, cause }).pipe(
               Effect.as<DreamOutcome>({
                 _tag: "failed",
                 dreamId,
                 branch,
+                ...(writeFailure === undefined ? {} : { writeFailure }),
                 failures: [
-                  error instanceof Error ? `${error.name}: ${error.message}` : "The dream failed",
+                  writeFailure !== undefined
+                    ? MEMORY_WRITE_FAILURE_WORDS[writeFailure]
+                    : error instanceof Error
+                      ? `${error.name}: ${error.message}`
+                      : "The dream failed",
                 ],
               }),
             );
@@ -704,6 +789,16 @@ const make = Effect.gen(function* () {
       branch: string;
     }>`SELECT dream_id AS "dreamId", branch FROM kin_dream_runs
       WHERE org_id = ${orgId} AND status = 'running' ORDER BY started_at, dream_id`;
+    const removeRecordedCheckout = Effect.fn("DreamRunner.removeRecordedCheckout")(
+      function* (dreamId: string) {
+        if (!/^dream_[0-9]{8}_[0-9a-hjkmnp-tv-z]{12}$/.test(dreamId)) return;
+        const { writer } = yield* memory.checkoutPaths(orgId);
+        const parent = path.dirname(writer);
+        if (!(yield* fs.exists(parent))) return;
+        yield* removeCheckout(path.join(yield* fs.realPath(parent), "dreams", dreamId));
+      },
+      Effect.ignoreCause({ log: true }),
+    );
     for (const row of rows) {
       if (live.get(orgId)?.dreamId === row.dreamId) continue;
       yield* settle(orgId, row.dreamId, row.branch, {
@@ -712,7 +807,15 @@ const make = Effect.gen(function* () {
         branch: row.branch,
         failures: ["The server restarted during the dream"],
       });
+      if (recovered.has(orgId)) yield* removeRecordedCheckout(row.dreamId);
     }
+    if (recovered.has(orgId)) return;
+    const finished = yield* sql<{
+      dreamId: string;
+    }>`SELECT dream_id AS "dreamId" FROM kin_dream_runs
+      WHERE org_id = ${orgId} AND status <> 'running' ORDER BY started_at, dream_id`;
+    for (const row of finished) yield* removeRecordedCheckout(row.dreamId);
+    recovered.add(orgId);
   });
 
   const ensureTriggers = Effect.fn("DreamRunner.ensureTriggers")(function* (orgId: KinOrgId) {
@@ -753,40 +856,47 @@ const make = Effect.gen(function* () {
     function* (orgId: KinOrgId) {
       yield* recoverStale(orgId);
       const config = yield* settings(orgId);
-      const pending = yield* inbox.listPending(orgId, 100, dreamRoutines);
+      const pending = yield* inbox.listPending(orgId, DREAM_DRAIN_LIMIT, dreamRoutines);
       for (const fire of pending.toSorted(
         (a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt) || (a.fireId < b.fireId ? -1 : 1),
       )) {
-        if (fire.payload.kind !== "time" || fire.payload.subject.type !== "routine") continue;
-        const routine = fire.payload.subject.routine;
-        if (routine !== "dream" && routine !== "dream_full") continue;
+        const window = dreamFireWindow(fire, config);
+        if (window === undefined) continue;
         const consume = (fireId: KinTriggerFireId) => inbox.markConsumed(orgId, [fireId]);
-        const due = zoned(Date.parse(fire.dueAt), config.timeZone);
-        const parts = DateTime.toParts(due);
-        if (routine === "dream" && parts.weekDay === config.fullRebuildWeekday) {
+        if (window.suppressed) {
           yield* consume(fire.fireId);
           continue;
         }
-        let cutoff = DateTime.setParts(due, { hour: 8, minute: 0, second: 0, millisecond: 0 });
-        if (DateTime.toEpochMillis(cutoff) <= DateTime.toEpochMillis(due))
-          cutoff = DateTime.add(cutoff, { days: 1 });
-        if ((yield* Clock.currentTimeMillis) >= DateTime.toEpochMillis(cutoff)) {
+        const { ownerDate, cutoff, full } = window;
+        const now = yield* Clock.currentTimeMillis;
+        const [previous] = yield* sql<{ status: string; endedAt: number | null; branch: string }>`
+          SELECT status, ended_at AS "endedAt", branch FROM kin_dream_runs
+          WHERE org_id = ${orgId} AND owner_date = ${ownerDate}`;
+        if (now >= cutoff) {
           yield* Effect.logInfo("Kin dream skipped: past 08:00 owner time", {
             orgId,
             fireId: fire.fireId,
           });
           yield* consume(fire.fireId);
+          if (
+            previous?.status === "failed" &&
+            previous.endedAt !== null &&
+            previous.endedAt < cutoff
+          )
+            yield* reportFailedStreak(orgId, ownerDate, previous.branch);
           continue;
         }
-        const paused =
-          yield* sql`SELECT 1 FROM kin_org_state WHERE org_id = ${orgId} AND paused = 1 ORDER BY org_id`;
-        if (paused.length > 0) continue;
+        if (
+          previous?.status === "failed" &&
+          previous.endedAt !== null &&
+          now < previous.endedAt + DREAM_RETRY_AFTER_MS
+        )
+          continue;
+        if (yield* isOrgPaused(orgId).pipe(Effect.provideService(SqlClient.SqlClient, sql)))
+          continue;
         if (!DREAM_RUNS_ON_A_SPENT_BUDGET && !(yield* budget.admit(orgId, "P4")).allowed) continue;
-        const outcome = yield* run(orgId, {
-          full: routine === "dream_full",
-          ownerDate: DateTime.formatIsoDate(due),
-        });
-        if (outcome._tag === "busy") continue;
+        const outcome = yield* run(orgId, { full, ownerDate });
+        if (outcome._tag === "busy" || outcome._tag === "failed") continue;
         yield* consume(fire.fireId);
       }
     },

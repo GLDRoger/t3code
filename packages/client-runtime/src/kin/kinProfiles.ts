@@ -14,18 +14,18 @@ import {
 import * as Schema from "effect/Schema";
 
 import { kinFailure } from "./kinAnswers.ts";
-import { kinZoneName } from "./kinTimeZone.ts";
+import { kinClockSpan, kinClockText, kinZoneName, kinZoneSearchText } from "./kinTimeZone.ts";
 
 export { KIN_PROFILE_NAME_MAX, KIN_PROFILE_SKILLS_MAX, KIN_PROFILE_TALK_MAX };
 
 export const KIN_PROFILE_COPY = {
-  runsWorkspace: "Runs this workspace",
+  runsWorkspace: "Owner",
   skillsExample: "For example: SwiftUI, App Store releases",
   title: "Profile",
   mine: "Your profile",
   edit: "Edit profile",
   /** Settings → Profile's one sentence. */
-  purpose: "How your teammates and agents see you, and when Kin can reach you.",
+  purpose: "How your teammates and agents see you, and when Avalon Flow can reach you.",
   editOf: (what: string) => `Edit ${what.toLowerCase()}`,
   saveProfile: "Save profile",
   pictureLabel: "Picture",
@@ -43,6 +43,8 @@ export const KIN_PROFILE_COPY = {
   talkHint: "Agents read this before they write to you. Only you can change it.",
   noTalk: "Not said yet",
   hoursLabel: "Working hours",
+  /** The hours' own row under Working hours, beside Time zone. */
+  hoursRow: "Hours",
   timeZoneLabel: "Time zone",
   quietLabel: "Quiet hours",
   quietHint:
@@ -56,6 +58,8 @@ export const KIN_PROFILE_COPY = {
   noTags: "No roles yet",
   /** Web's profile rows: one word for every empty value. */
   rowEmpty: "Not set",
+  /** An empty value the reader can fill, in the value's place: "Add skills". */
+  addOf: (what: string) => `Add ${what.toLowerCase()}`,
   pictureAdd: "Add picture",
   pictureChange: "Change picture",
   pictureRemove: "Remove picture",
@@ -71,16 +75,18 @@ export const KIN_PROFILE_COPY = {
 export const KIN_GITHUB_LOGIN = {
   label: "GitHub username",
   none: "Not set",
-  mineHint: "Kin uses it to find your pull requests when you ask an agent to review them.",
-  theirHint: "Kin uses it to find their pull requests when they ask an agent to review them.",
+  mineHint: "Avalon Flow uses it to find your pull requests when you ask an agent to review them.",
+  theirHint:
+    "Avalon Flow uses it to find their pull requests when they ask an agent to review them.",
+  ownerSets: "The owner or a co-owner sets this on your page in Team.",
   set: "Add GitHub username…",
   change: "Change",
   remove: "Remove",
   removeTitle: "Remove the GitHub username?",
   removeDetail: (mine: boolean) =>
     mine
-      ? "Kin stops finding your pull requests until you add it again."
-      : "Kin stops finding their pull requests until it's added again.",
+      ? "Avalon Flow stops finding your pull requests until you add it again."
+      : "Avalon Flow stops finding their pull requests until it's added again.",
   save: "Save",
   saveUsername: "Save username",
   saving: "Saving…",
@@ -140,8 +146,8 @@ export function kinParseRoleTags(text: string): ReadonlyArray<string> {
   return tags.slice(0, KIN_ROLE_TAGS_MAX);
 }
 
-/** "Mon–Fri 10:00–19:00", or the days listed when they don't run on. */
-export function kinHoursLine(hours: KinWorkHours | null): string | null {
+/** "Mon–Fri 10:00 AM – 7:00 PM", or the days listed when they don't run on. */
+export function kinHoursLine(hours: KinWorkHours | null, locale?: string): string | null {
   if (hours === null || hours.days.length === 0) return null;
   const days = [...new Set(hours.days)].sort((a, b) => a - b);
   const run =
@@ -150,12 +156,15 @@ export function kinHoursLine(hours: KinWorkHours | null): string | null {
   const named = run
     ? `${KIN_DAY_LABELS[days[0] ?? 0]}–${KIN_DAY_LABELS[days.at(-1) ?? 0]}`
     : days.map((day) => KIN_DAY_LABELS[day]).join(", ");
-  return `${named} ${hours.start}–${hours.end}`;
+  return `${named} ${kinClockSpan(hours.start, hours.end, locale)}`;
 }
 
 /** A Team row's or chat profile's second line: their roles, or nothing. */
 export function kinRoleLine(tags: ReadonlyArray<string>): string {
-  return tags.join(", ");
+  // Tags are stored as typed; an all-lowercase one reads as a label ("Design"), "iOS" stays.
+  return tags
+    .map((tag) => (tag === tag.toLowerCase() ? tag.charAt(0).toUpperCase() + tag.slice(1) : tag))
+    .join(", ");
 }
 
 /** Anyone edits their own profile; the owner edits anyone's. The host checks the same. */
@@ -212,11 +221,20 @@ function kinProfileHolding(profile: KinPersonProfile, holding: KinProfileHolding
   };
 }
 
-/** "22:00–07:00 · Holds non-urgent messages outside working hours". */
-export function kinQuietLine(profile: KinPersonProfile, holding: KinProfileHolding): string {
+/**
+ * "The company's, 10:00 PM – 7:00 AM · Holds non-urgent messages outside working hours"; their own
+ * hours read as the times alone.
+ */
+export function kinQuietLine(
+  profile: KinPersonProfile,
+  holding: KinProfileHolding,
+  locale?: string,
+): string {
   const held = kinProfileHolding(profile, holding);
   return [
-    `${held.quiet.from}–${held.quiet.to}`,
+    profile.quietHours === undefined
+      ? `The company's, ${kinClockSpan(held.quiet.from, held.quiet.to, locale)}`
+      : kinClockSpan(held.quiet.from, held.quiet.to, locale),
     held.holdOutside && profile.workHours !== null ? KIN_PROFILE_COPY.holding : null,
   ]
     .filter((part) => part !== null)
@@ -226,18 +244,21 @@ export function kinQuietLine(profile: KinPersonProfile, holding: KinProfileHoldi
 /** Settings › Notifications: the quiet hours that apply to someone, and the one switch for them. */
 export const KIN_QUIET_NOTIFICATIONS = {
   title: "Quiet hours",
-  arrive: "Notifications in them arrive quietly: no sound, and they wait in your notifications.",
-  answers: "Replies to what I asked still ring",
-  answersDetail:
-    "When you asked during these quiet hours or in the three hours before. Off, quiet hours keep everything quiet.",
+  arrive: "Notifications arrive without sound and wait for you.",
+  answers: "Let replies to my questions ring",
+  answersDetail: "A reply still rings if you asked during quiet hours or up to three hours before.",
   failed: "Couldn't save that.",
 } as const;
 
-/** "The company's quiet hours, 22:00 to 07:00", or "Your own quiet hours, …" when they set some. */
-export function kinQuietSource(profile: KinPersonProfile, holding: KinProfileHolding): string {
+/** "The company's quiet hours, 10:00 PM to 7:00 AM", or "Your quiet hours, …" once they set some. */
+export function kinQuietSource(
+  profile: KinPersonProfile,
+  holding: KinProfileHolding,
+  locale?: string,
+): string {
   const { quiet } = kinProfileHolding(profile, holding);
-  const whose = profile.quietHours === undefined ? "The company's" : "Your own";
-  return `${whose} quiet hours, ${quiet.from} to ${quiet.to}`;
+  const whose = profile.quietHours === undefined ? "The company's quiet hours" : "Your quiet hours";
+  return `${whose}, ${kinClockText(quiet.from, locale)} to ${kinClockText(quiet.to, locale)}`;
 }
 
 /** Whether a reply to what they asked rings in their quiet hours: on unless they turned it off. */
@@ -300,7 +321,8 @@ const COMMON_TIME_ZONES = [
 const platformTimeZones = (): ReadonlyArray<string> => {
   try {
     const listed = Intl.supportedValuesOf("timeZone");
-    return listed.length > 0 ? listed : COMMON_TIME_ZONES;
+    // Browsers list no UTC; the fallback list ends with it, so every platform offers it.
+    return listed.length > 0 ? [...listed, "UTC"] : COMMON_TIME_ZONES;
   } catch {
     return COMMON_TIME_ZONES;
   }
@@ -321,7 +343,7 @@ export function kinTimeZoneChoices(held: string, query: string): ReadonlyArray<s
     ...new Set([deviceTimeZone(), held, ...platformTimeZones()].map(kinZoneName)),
   ].filter((zone) => zone.trim() !== "");
   return all
-    .filter((zone) => words === "" || zone.toLowerCase().replace(/[_/]+/g, " ").includes(words))
+    .filter((zone) => words === "" || kinZoneSearchText(zone).includes(words))
     .slice(0, KIN_TIME_ZONES_SHOWN);
 }
 
@@ -467,14 +489,25 @@ export function kinTeamAgentLabel(
 /** The seed an avatar of this person carries, wherever it shows. */
 export const kinPersonSeed = (personId: string) => `person:${personId}`;
 
-/** The pictures people chose, by avatar seed, for every avatar slot to read. */
-export function createKinPictures() {
-  let bySeed: ReadonlyMap<string, string> = new Map();
+/** What a person's avatar draws: their picture when they chose one, else their name's initials. */
+export interface KinPersonFace {
+  readonly name: string;
+  readonly picture: string | null;
+}
+
+/** People's names and chosen pictures, by avatar seed, for every avatar slot to read. */
+export function createKinPeopleFaces() {
+  let bySeed: ReadonlyMap<string, KinPersonFace> = new Map();
   const listeners = new Set<() => void>();
+  const same = (a: KinPersonFace | undefined, b: KinPersonFace) =>
+    a !== undefined && a.name === b.name && a.picture === b.picture;
   return {
     /** Replaces them all; a no-op when nothing changed, so readers don't repaint. */
-    set: (next: ReadonlyMap<string, string>) => {
-      if (next.size === bySeed.size && [...next].every(([seed, url]) => bySeed.get(seed) === url))
+    set: (next: ReadonlyMap<string, KinPersonFace>) => {
+      if (
+        next.size === bySeed.size &&
+        [...next].every(([seed, face]) => same(bySeed.get(seed), face))
+      )
         return;
       bySeed = next;
       for (const listener of listeners) listener();

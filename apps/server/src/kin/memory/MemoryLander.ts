@@ -31,10 +31,12 @@ import {
 } from "./guardRails.ts";
 import { kinShapeFailure } from "./lint.ts";
 import { MemoryPullRequests, type MemoryPullRequestRefused } from "./MemoryPullRequests.ts";
-import { readTree, verifyTree } from "./objects.ts";
+import { commitMemoryIndex, readTree } from "./objects.ts";
+import type { MemoryWriteFailure } from "./writeFailure.ts";
 
 /** The commit of the open guard-rails PR, kept so its head never changes under the owner. */
 const GUARD_RAILS_REF = "refs/kin/guard-rails";
+const STANDING_RULES_BATCH = "refs/kin/standing-rules-batch";
 const GUARD_RAILS_BRANCH = `${WRITE_BRANCH_PREFIX}guard-rails/`;
 // Left by servers from before Kin wrote every memory folder alone; folded in once at start.
 const LEGACY_REVIEW_REFS = "refs/kin/review/";
@@ -60,7 +62,7 @@ const unexpected = (cause: Cause.Cause<unknown>) => {
     return typeof value === "string" ? value : undefined;
   };
   const detail = [field("_tag"), field("reason") ?? field("operation")].filter(Boolean).join(": ");
-  return `Kin hit an error while landing memory${detail ? ` (${detail})` : ""}`;
+  return `Avalon Flow hit an error while landing memory${detail ? ` (${detail})` : ""}`;
 };
 
 /** Told after every landing run, for tests and logs; never on the wake-up path. */
@@ -78,7 +80,7 @@ export class MemoryLander extends Context.Service<
   MemoryLander,
   {
     /** Wakes the org's lander and returns at once; signals during a landing ride the next batch. */
-    readonly signal: (orgId: KinOrgId) => Effect.Effect<void>;
+    readonly signal: (orgId: KinOrgId, shadow?: string) => Effect.Effect<void>;
     /** Closes `kin/write/*` PRs no landing waits on; wakes the lander while its guard-rails PR waits. */
     readonly sweep: (
       orgId: KinOrgId,
@@ -121,6 +123,8 @@ const make = Effect.gen(function* () {
   const foldedIn = new Set<KinOrgId>();
   // One server owns a state directory (`serverOwnership.ts`), so no second process lands this repo.
   const signals = new Map<KinOrgId, Queue.Queue<void>>();
+  const pendingShadows = new Map<KinOrgId, Set<string>>();
+  const reviewingRules = new Set<KinOrgId>();
 
   const provide = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem | VcsProcess>) =>
     effect.pipe(
@@ -133,8 +137,9 @@ const make = Effect.gen(function* () {
     args: ReadonlyArray<string>,
     env: NodeJS.ProcessEnv = {},
     stdin?: string,
+    onStdoutChunk?: (chunk: Uint8Array) => void,
   ) =>
-    memoryGit(cwd, args, stdin, env).pipe(
+    memoryGit(cwd, args, stdin, env, onStdoutChunk).pipe(
       Effect.provideService(MemoryConfig, config),
       provide,
       Effect.mapError((cause) => new MemoryError({ orgId, operation: "land", cause })),
@@ -180,7 +185,7 @@ const make = Effect.gen(function* () {
       readonly told?: boolean;
       /** GitHub's guard-rail files the refusal is held against, when only the owner can clear it. */
       readonly owner?: string;
-      readonly ownerNotice?: string;
+      readonly failure?: MemoryWriteFailure;
     } = {},
   ) {
     const held = stuck.get(orgId);
@@ -194,9 +199,12 @@ const make = Effect.gen(function* () {
       yield* recovery.notify({
         orgId,
         branch: main,
-        reason: `Memory write not merged: ${reason}${options.url ? ` (${options.url})` : ""}. Memory is still saved on this server; the GitHub copy is behind until Kin lands it, which it tries again with the next memory change or restart`,
-        ...(options.ownerNotice === undefined ? {} : { owner: options.ownerNotice }),
+        reason: `Memory write not merged: ${reason}${options.url ? ` (${options.url})` : ""}. Memory is still saved on this server; the GitHub copy is behind until Avalon Flow lands it, which it tries again with the next memory change or restart`,
       });
+    const reported =
+      options.failure ??
+      (options.told === true || options.owner !== undefined ? undefined : "remote");
+    yield* recovery.writeEpisode?.(orgId, "online-copy", reported, options.url) ?? Effect.void;
     return { _tag: "stuck", reason } as const;
   });
 
@@ -213,40 +221,29 @@ const make = Effect.gen(function* () {
           .makeTempDirectoryScoped()
           .pipe(Effect.mapError((cause) => new MemoryError({ orgId, operation: "land", cause })));
         const env = { ...(yield* identity()), GIT_INDEX_FILE: `${temporary}/index` };
-        const expected = new Map(
-          (yield* provide(readTree(orgId, writer, remote))).map((entry) => [
-            entry.relative,
-            { mode: entry.mode, sha: entry.sha },
-          ]),
+        const indexedGit = (args: ReadonlyArray<string>, stdin?: string) =>
+          git(orgId, writer, args, env, stdin);
+        const expected = new Map<string, { mode: string; sha: string }>(
+          (yield* provide(readTree(orgId, writer, remote))).map((entry) => [entry.relative, entry]),
         );
-        yield* git(orgId, writer, ["read-tree", remote], env);
+        yield* indexedGit(["read-tree", remote]);
         for (const [path, text] of [
           [CODEOWNERS_PATH, files.codeowners],
           [MEMORY_CHECK_PATH, files.workflow],
         ] as const) {
-          const blob = yield* git(
-            orgId,
-            writer,
-            ["hash-object", "-w", "--no-filters", "--stdin"],
-            env,
-            text,
-          );
-          yield* git(
-            orgId,
-            writer,
-            ["update-index", "--add", "--cacheinfo", `100644,${blob},${path}`],
-            env,
-          );
+          const blob = yield* indexedGit(["hash-object", "-w", "--no-filters", "--stdin"], text);
+          yield* indexedGit(["update-index", "--add", "--cacheinfo", `100644,${blob},${path}`]);
           expected.set(path, { mode: "100644", sha: blob });
         }
-        const tree = yield* git(orgId, writer, ["write-tree"], env);
-        yield* provide(verifyTree(orgId, writer, tree, expected));
-        return yield* git(
-          orgId,
-          writer,
-          ["commit-tree", tree, "-p", remote],
-          env,
-          "kin: bring the memory repo's guard rails up to date\n",
+        return yield* provide(
+          commitMemoryIndex(
+            orgId,
+            writer,
+            indexedGit,
+            expected,
+            remote,
+            "kin: bring the memory repo's guard rails up to date\n",
+          ),
         );
       }),
     );
@@ -335,7 +332,7 @@ const make = Effect.gen(function* () {
       yield* tellOwner(orgId, "guard-rails:push", {
         branch: main,
         reason:
-          "GitHub refused Kin's push of the guard-rails branch; Kin tries again with the next landing run",
+          "GitHub refused Avalon Flow's push of the guard-rails branch; it tries again with the next landing run",
       });
       return "waiting" as const;
     }
@@ -356,7 +353,7 @@ const make = Effect.gen(function* () {
         yield* git(orgId, writer, ["update-ref", "-d", GUARD_RAILS_REF, commit]);
       yield* tellOwner(orgId, `guard-rails:${commit}:${failure.reason}`, {
         branch: branchOf(commit),
-        reason: `Kin's guard-rails PR did not merge: ${failure.reason}${failure.url ? ` (${failure.url})` : ""}`,
+        reason: `Avalon Flow's guard-rails PR did not merge: ${failure.reason}${failure.url ? ` (${failure.url})` : ""}`,
       });
       return "waiting" as const;
     }
@@ -385,8 +382,8 @@ const make = Effect.gen(function* () {
       upgrading.delete(orgId);
       yield* tellOwner(orgId, `guard-rails:${commit}:closed`, {
         branch: branchOf(commit),
-        reason: `Kin's guard-rails PR was closed without merging (${outcome.url})`,
-        owner: `The change to the memory repo's rules on GitHub was closed without merging, so some memory stays on this server only. Kin offers it again after its next restart: ${outcome.url}`,
+        reason: `Avalon Flow's guard-rails PR was closed without merging (${outcome.url})`,
+        owner: `The change to the memory repo's rules on GitHub was closed without merging, so some memory stays on this server only. Avalon Flow offers it again after its next restart: ${outcome.url}`,
       });
       return "waiting" as const;
     }
@@ -396,16 +393,16 @@ const make = Effect.gen(function* () {
       `guard-rails:${commit}:${outcome.waitsOnOwner ? "review" : outcome.reason}`,
       {
         branch: branchOf(commit),
-        reason: `Kin's guard-rails PR waits: ${outcome.reason} (${outcome.url})`,
+        reason: `Avalon Flow's guard-rails PR waits: ${outcome.reason} (${outcome.url})`,
         // Asked when Kin opened it; a restart finding it still unapproved asks nothing new.
         ...(askedBefore
           ? {}
           : {
               owner: outcome.waitsOnOwner
-                ? `Approve one change to the memory repo's rules on GitHub: ${outcome.url}. It lets Kin save every kind of memory there on its own; until then some of it stays on this server only. Kin merges it itself once you approve.`
+                ? `Approve one change to the memory repo's rules on GitHub: ${outcome.url}. It lets Avalon Flow save every kind of memory there on its own; until then some of it stays on this server only. Avalon Flow merges it itself once you approve.`
                 : outcome.reason.startsWith("GitHub refused the merge")
-                  ? `GitHub won't let Kin merge its change to the memory repo's rules (${outcome.reason}). Merge it there yourself: ${outcome.url}`
-                  : `Kin's change to the memory repo's rules on GitHub can't merge yet: ${outcome.reason}. ${outcome.url}`,
+                  ? `GitHub won't let Avalon Flow merge its change to the memory repo's rules (${outcome.reason}). Merge it there yourself: ${outcome.url}`
+                  : `Avalon Flow's change to the memory repo's rules on GitHub can't merge yet: ${outcome.reason}. ${outcome.url}`,
             }),
       },
     );
@@ -498,32 +495,23 @@ const make = Effect.gen(function* () {
                 Effect.mapError((cause) => new MemoryError({ orgId, operation: "land", cause })),
               );
             const env = { ...(yield* identity()), GIT_INDEX_FILE: `${temporary}/index` };
-            yield* git(orgId, writer, ["read-tree", local], env);
-            yield* git(
-              orgId,
-              writer,
+            const indexedGit = (args: ReadonlyArray<string>, stdin?: string) =>
+              git(orgId, writer, args, env, stdin);
+            yield* indexedGit(["read-tree", local]);
+            yield* indexedGit(
               ["update-index", "--index-info"],
-              env,
               kept.map((entry) => `${entry.mode} ${entry.sha}\t${entry.relative}`).join("\n") +
                 "\n",
             );
-            const tree = yield* git(orgId, writer, ["write-tree"], env);
-            yield* provide(
-              verifyTree(
+            return yield* provide(
+              commitMemoryIndex(
                 orgId,
                 writer,
-                tree,
-                new Map(
-                  [...entries].map(([path, entry]) => [path, { mode: entry.mode, sha: entry.sha }]),
-                ),
+                indexedGit,
+                entries,
+                local,
+                "kin: keep memory changes that waited for review\n",
               ),
-            );
-            return yield* git(
-              orgId,
-              writer,
-              ["commit-tree", tree, "-p", local],
-              env,
-              "kin: keep memory changes that waited for review\n",
             );
           }),
         );
@@ -549,8 +537,8 @@ const make = Effect.gen(function* () {
           repo: target.github,
           number: pull.number,
           reason: kept
-            ? "Kin saves memory without review now, so it kept these changes on its server; its next memory PR brings them to main"
-            : "Kin saves memory without review now, and its server doesn't have this PR's commit, so nothing from it was kept",
+            ? "it saves memory without review now, so it kept these changes on its server; its next memory PR brings them to main"
+            : "it saves memory without review now, and its server doesn't have this PR's commit, so nothing from it was kept",
         })
         .pipe(
           Effect.catch(() =>
@@ -564,11 +552,24 @@ const make = Effect.gen(function* () {
         yield* recovery.notify({
           orgId,
           branch: pull.branch,
-          reason: `Kin closed ${pull.url}, an old memory review PR whose commit this server doesn't have`,
-          owner: `Kin closed an old memory review, ${pull.url}, without keeping its changes: this server no longer has them.`,
+          reason: `Avalon Flow closed ${pull.url}, an old memory review PR whose commit this server doesn't have`,
+          owner: `Avalon Flow closed an old memory review, ${pull.url}, without keeping its changes: this server no longer has them.`,
         });
     }
     yield* done;
+  });
+
+  const rulesBatch = (orgId: KinOrgId, writer: string) =>
+    git(orgId, writer, ["rev-parse", "--verify", "--quiet", STANDING_RULES_BATCH]).pipe(
+      Effect.option,
+    );
+  const forgetRulesBatch = Effect.fn("MemoryLander.forgetRulesBatch")(function* (
+    orgId: KinOrgId,
+    writer: string,
+    batch: string,
+  ) {
+    yield* git(orgId, writer, ["update-ref", "--no-deref", "-d", STANDING_RULES_BATCH, batch]);
+    reviewingRules.delete(orgId);
   });
 
   const landOnce = Effect.fn("MemoryLander.landOnce")(function* (
@@ -578,36 +579,77 @@ const make = Effect.gen(function* () {
   ) {
     if (Option.isNone(pullRequests)) return { _tag: "idle" } as const;
     const { writer, local, remote } = state;
+    const waitingRules = yield* rulesBatch(orgId, writer);
     if (remote !== undefined && remote.descends) {
       const upgrade = yield* upgradeGuardRails(orgId, writer, remote.head, target);
       // GitHub's head moved: the next batch starts from a fresh sync.
       if (upgrade === "merged") return { _tag: "upgraded" } as const;
     }
     if (remote !== undefined && !remote.pending) {
+      if (Option.isSome(waitingRules)) yield* forgetRulesBatch(orgId, writer, waitingRules.value);
       stuck.delete(orgId);
+      yield* recovery.writeEpisode?.(orgId, "online-copy", undefined) ?? Effect.void;
       return { _tag: "idle" } as const;
     }
-    const held = stuck.get(orgId);
+    const held = Option.isSome(waitingRules) ? undefined : stuck.get(orgId);
     if (held?.owner !== undefined && remote !== undefined) {
       if ((yield* guardRailsKey(orgId, writer, remote.head)) === held.owner)
         return { _tag: "waiting" } as const;
     } else if (held?.local === local) return { _tag: "waiting" } as const;
-    if (remote === undefined) return yield* refuse(orgId, local, "Kin could not reach GitHub");
-    // Sync told the owner when it could not combine the two.
-    if (!remote.descends)
-      return yield* refuse(orgId, local, "GitHub's copy changed in a way Kin could not combine", {
-        told: true,
-      });
-    // One commit on GitHub's head with this server's tree, so the PR holds just what GitHub lacks.
-    const tree = yield* git(orgId, writer, ["rev-parse", `${local}^{tree}`]);
-    const message = `kin: memory from this server up to ${local.slice(0, 12)}\n\nKin-Local: ${local}\n`;
-    const batch = yield* git(
-      orgId,
-      writer,
-      ["commit-tree", tree, "-p", remote.head],
-      yield* identity(),
-      message,
-    );
+    if (remote === undefined)
+      return yield* refuse(orgId, local, "Avalon Flow could not reach GitHub");
+    if (!remote.descends) {
+      const reason = "GitHub's copy changed in a way Avalon Flow could not combine";
+      stuck.set(orgId, { local, reason });
+      return { _tag: "stuck", reason } as const;
+    }
+    const base = Option.isSome(waitingRules)
+      ? yield* git(orgId, writer, ["rev-parse", `${waitingRules.value}^`])
+      : remote.head;
+    const standingRules =
+      Option.isSome(waitingRules) ||
+      (yield* git(orgId, writer, ["diff-tree", "--name-only", base, local, "--", "rules.md"])) ===
+        "rules.md";
+    const prior = Option.isSome(waitingRules)
+      ? yield* git(orgId, writer, ["log", "-1", "--format=%B", waitingRules.value])
+      : undefined;
+    const source =
+      prior === undefined
+        ? local
+        : /^Kin-Local: ([a-f0-9]{40}(?:[a-f0-9]{24})?)$/m.exec(prior)?.[1];
+    if (source === undefined)
+      return yield* refuse(orgId, local, "Avalon Flow couldn’t read the pending rules revision");
+    const tree = yield* git(orgId, writer, ["rev-parse", `${source}^{tree}`]);
+    const message =
+      prior ??
+      `${standingRules ? "Update standing rules in Avalon Flow" : `kin: memory from this server up to ${source.slice(0, 12)}`}\n\nKin-Local: ${source}\n`;
+    const batch = Option.isSome(waitingRules)
+      ? waitingRules.value
+      : yield* git(orgId, writer, ["commit-tree", tree, "-p", base], yield* identity(), message);
+    if (standingRules && Option.isNone(waitingRules))
+      yield* git(orgId, writer, [
+        "update-ref",
+        "--no-deref",
+        STANDING_RULES_BATCH,
+        batch,
+        "0".repeat(batch.length),
+      ]);
+    if (standingRules) reviewingRules.add(orgId);
+    if (Option.isSome(waitingRules)) {
+      const descends = (older: string, newer: string) =>
+        git(orgId, writer, ["merge-base", "--is-ancestor", older, newer]).pipe(Effect.isSuccess);
+      if (
+        (yield* git(orgId, writer, ["rev-parse", `${batch}^{tree}`])) !== tree ||
+        !(yield* descends(source, local)) ||
+        !(yield* descends(base, source)) ||
+        !(yield* descends(base, remote.head))
+      )
+        return yield* refuse(
+          orgId,
+          local,
+          "The pending standing rules revision does not match this repository",
+        );
+    }
     const branch = `${WRITE_BRANCH_PREFIX}land/${batch.slice(0, 12)}`;
     const pushed = yield* git(orgId, writer, [
       "push",
@@ -616,7 +658,7 @@ const make = Effect.gen(function* () {
       `${batch}:refs/heads/${branch}`,
     ]).pipe(Effect.result);
     if (pushed._tag === "Failure")
-      return yield* refuse(orgId, local, "GitHub refused Kin's push of the memory branch");
+      return yield* refuse(orgId, local, "GitHub refused Avalon Flow's push of the memory branch");
     const landed = yield* pullRequests.value
       .land({
         orgId,
@@ -626,28 +668,45 @@ const make = Effect.gen(function* () {
         sha: batch,
         title: message.split("\n")[0] ?? message,
         message,
-        kind: "batch",
+        kind: standingRules ? "standing-rules" : "batch",
       })
       .pipe(Effect.result);
     if (landed._tag === "Failure") {
       const { reason, url, waitsOnOwner } = landed.failure;
       if (waitsOnOwner !== true)
-        return yield* refuse(orgId, local, reason, url === undefined ? {} : { url });
+        return yield* refuse(orgId, local, reason, {
+          ...(url === undefined ? {} : { url }),
+          failure: "review",
+        });
       // Only the owner can clear this, so no later commit tries it again: a change to GitHub's
       // guard-rail files (such as the guard-rails PR merging) or a restart does.
       return yield* refuse(orgId, local, reason, {
         ...(url === undefined ? {} : { url }),
         owner: yield* guardRailsKey(orgId, writer, remote.head),
         // The guard-rails PR's own notice already asks the owner for what clears this.
-        ...(upgrading.has(orgId)
-          ? {}
-          : {
-              ownerNotice: `Memory is saved here, but GitHub's copy is behind: GitHub wants a review before Kin's memory PRs merge${url ? ` (${url})` : ""}, and Kin's own memory needs none. Check the memory repo's rules and ${CODEOWNERS_PATH} on GitHub; Kin tries again once those files change or the server restarts.`,
-            }),
+        ...(upgrading.has(orgId) ? {} : { failure: "review-needed" as const }),
+      });
+    }
+    if (landed.success._tag === "held" && standingRules) {
+      yield* (
+        recovery.writeEpisode?.(
+          orgId,
+          "online-copy",
+          landed.success.waitsOnOwner ? "review-needed" : "review",
+          landed.success.url,
+        ) ?? Effect.void
+      );
+      return { _tag: "waiting" } as const;
+    }
+    if (landed.success._tag === "closed" && standingRules) {
+      yield* forgetRulesBatch(orgId, writer, batch);
+      return yield* refuse(orgId, local, "The standing rules pull request was closed", {
+        url: landed.success.url,
+        failure: "review",
       });
     }
     if (landed.success._tag !== "merged")
-      return yield* refuse(orgId, local, "GitHub kept the memory PR open");
+      return yield* refuse(orgId, local, "GitHub kept the memory PR open", { failure: "review" });
     const { url, commit } = landed.success;
     // With GitHub's head unmoved, the squash must hold exactly the tree Kin pushed.
     yield* git(orgId, writer, ["fetch", "--", target.repoUrl, commit]);
@@ -655,22 +714,27 @@ const make = Effect.gen(function* () {
       yield* git(orgId, writer, ["rev-parse", `${commit}^`]),
       yield* git(orgId, writer, ["rev-parse", `${commit}^{tree}`]),
     ];
-    if (parent === remote.head && merged !== tree)
-      return yield* refuse(orgId, local, "GitHub merged a different tree than Kin pushed", { url });
+    if (parent === base && merged !== tree)
+      return yield* refuse(orgId, local, "GitHub merged a different tree than Avalon Flow pushed", {
+        url,
+        failure: "review",
+      });
     // One ref to one commit, so both halves move together: GitHub's squash, then the local
     // commit whose tree it carries. The next sync merges the squash in from that tree.
     const landedAs = yield* git(
       orgId,
       writer,
-      ["commit-tree", tree, "-p", commit, "-p", local],
+      ["commit-tree", tree, "-p", commit, "-p", source],
       yield* identity(),
-      `kin: landed ${local} as ${commit}\n`,
+      `kin: landed ${source} as ${commit}\n`,
     );
     const before = yield* git(orgId, writer, ["rev-parse", "--verify", "--quiet", LANDED_REF]).pipe(
       Effect.option,
     );
     yield* git(orgId, writer, ["update-ref", LANDED_REF, landedAs]);
+    if (standingRules) yield* forgetRulesBatch(orgId, writer, batch);
     stuck.delete(orgId);
+    yield* recovery.writeEpisode?.(orgId, "online-copy", undefined) ?? Effect.void;
     yield* git(orgId, writer, ["push", "--", target.repoUrl, `:refs/heads/${branch}`]).pipe(
       Effect.catch(() =>
         Effect.logWarning("Could not delete a merged memory PR branch", { orgId }),
@@ -747,6 +811,8 @@ const make = Effect.gen(function* () {
       "--quiet",
       GUARD_RAILS_REF,
     ]).pipe(Effect.option);
+    const waitingRules = yield* rulesBatch(orgId, writer);
+    if (Option.isSome(waitingRules)) reviewingRules.add(orgId);
     const { pulls: open } = yield* pullRequests.value
       .openPulls({ orgId, repo: target.github })
       .pipe(Effect.mapError(refused));
@@ -756,13 +822,22 @@ const make = Effect.gen(function* () {
         (sha) => pull.head === sha && pull.branch === `${GUARD_RAILS_BRANCH}${sha.slice(0, 12)}`,
       );
       // Old review PRs are the fold-in's to close, once it has kept what they hold.
-      if (kept || LEGACY_REVIEW_BRANCH.test(pull.branch)) continue;
+      if (
+        kept ||
+        LEGACY_REVIEW_BRANCH.test(pull.branch) ||
+        Option.exists(
+          waitingRules,
+          (sha) =>
+            pull.head === sha && pull.branch === `${WRITE_BRANCH_PREFIX}land/${sha.slice(0, 12)}`,
+        )
+      )
+        continue;
       yield* pullRequests.value
         .close({
           orgId,
           repo: target.github,
           number: pull.number,
-          reason: "no Kin memory write is waiting on it",
+          reason: "no memory write is waiting on it",
         })
         .pipe(
           Effect.catch(() =>
@@ -775,40 +850,139 @@ const make = Effect.gen(function* () {
     }
   });
 
-  if (Option.isSome(pullRequests))
-    for (const { orgId } of config.repositories) {
-      const queue = yield* Queue.dropping<void>(1);
-      signals.set(orgId, queue);
-      // At start, changes an older server held for review are folded in and PRs a crash left open
-      // are closed before anything lands, so none is duplicated; then whatever is unlanded goes out.
-      const resume = sweep(orgId).pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("Kin memory PR sweep failed at start", {
-            orgId,
-            cause: Cause.pretty(cause),
-          }),
-        ),
-        Effect.andThen(land(orgId, true)),
-      );
-      // A defect in one run must not end the loop: later signals would land nothing.
-      const run = (atStart: boolean) =>
-        memory.withLandingLock(orgId, atStart ? resume : land(orgId)).pipe(
-          Effect.catchCauseIf(
-            (cause) => !Cause.hasInterruptsOnly(cause),
-            (cause) =>
-              Effect.logError("Kin memory lander run ended abnormally", {
-                orgId,
-                cause: Cause.pretty(cause),
-              }),
-          ),
-        );
-      yield* run(true).pipe(
-        Effect.andThen(Queue.take(queue).pipe(Effect.andThen(run(false)), Effect.forever)),
-        Effect.forkScoped,
-      );
+  const publishDirect = Effect.fn("MemoryLander.publishDirect")(function* (
+    orgId: KinOrgId,
+    repoUrl: string,
+  ) {
+    let failed: { readonly head: string; readonly refused: boolean } | undefined;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const state = yield* memory.landingState(orgId);
+      if (state === undefined || state.remote === undefined || !state.remote.descends) return;
+      if (!state.remote.pending) {
+        yield* recovery.writeEpisode?.(orgId, "online-copy", undefined) ?? Effect.void;
+        return;
+      }
+      if (state.remote.head === failed?.head) {
+        if (failed.refused)
+          yield* (
+            recovery.writeEpisode?.(orgId, "online-copy", "direct-push-refused") ?? Effect.void
+          );
+        break;
+      }
+      const ref = `refs/heads/${main}`;
+      const refspec = `${state.local}:${ref}`;
+      let status = "";
+      const decoder = new TextDecoder();
+      // The expected tip rejects a rewind; only Git's per-ref remote rejection proves a refusal.
+      const pushed = yield* gitRaw(
+        orgId,
+        state.writer,
+        [
+          "push",
+          "--porcelain",
+          `--force-with-lease=${ref}:${state.remote.head}`,
+          "--",
+          repoUrl,
+          refspec,
+        ],
+        { LC_ALL: "C" },
+        undefined,
+        (chunk) => {
+          if (status.length < 4096)
+            status += decoder.decode(chunk.subarray(0, 4096 - status.length), { stream: true });
+        },
+      ).pipe(Effect.isSuccess);
+      if (pushed) {
+        yield* memory.rememberPublished(orgId, state.remote.head, state.local);
+        yield* recovery.writeEpisode?.(orgId, "online-copy", undefined) ?? Effect.void;
+        return;
+      }
+      failed = {
+        head: state.remote.head,
+        refused: status.split("\n").some((line) => {
+          const [flag, target, summary] = line.split("\t");
+          return (
+            flag === "!" &&
+            target === refspec &&
+            (summary?.startsWith("[remote rejected] ") ?? false)
+          );
+        }),
+      };
     }
+    yield* Effect.logWarning("Memory journal publication will retry at the next sync", { orgId });
+  });
 
-  const signal = Effect.fn("MemoryLander.signal")(function* (orgId: KinOrgId) {
+  const publishShadows = Effect.fn("MemoryLander.publishShadows")(function* (
+    orgId: KinOrgId,
+    repoUrl: string,
+  ) {
+    const branches = pendingShadows.get(orgId);
+    if (branches === undefined || branches.size === 0) return;
+    if ((yield* memory.purgeInFlight(orgId)) !== undefined) return;
+    const generation = yield* memory.historyGeneration(orgId);
+    const { writer } = yield* memory.checkoutPaths(orgId);
+    for (const branch of branches) {
+      const head = yield* memory.anchor(orgId, branch);
+      if (
+        !(yield* git(orgId, writer, ["push", "--", repoUrl, `${head}:refs/heads/${branch}`]).pipe(
+          Effect.isSuccess,
+        ))
+      ) {
+        yield* Effect.logWarning("Shadow journal publication will retry at the next sync", {
+          orgId,
+          branch,
+        });
+        continue;
+      }
+      if (
+        generation === (yield* memory.historyGeneration(orgId)) &&
+        head === (yield* memory.anchor(orgId, branch))
+      )
+        branches.delete(branch);
+    }
+  });
+
+  for (const { orgId, repoUrl } of config.repositories) {
+    const queue = yield* Queue.dropping<void>(1);
+    signals.set(orgId, queue);
+    pendingShadows.set(orgId, new Set());
+    const start = Option.isSome(pullRequests);
+    // Only PR mode examines GitHub for orphaned PRs when the host starts.
+    const resume = sweep(orgId).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Kin memory PR sweep failed at start", {
+          orgId,
+          cause: Cause.pretty(cause),
+        }),
+      ),
+      Effect.andThen(land(orgId, true)),
+    );
+    const publish = Effect.gen(function* () {
+      yield* publishShadows(orgId, repoUrl);
+      if (config.directMainPush === true && Option.isNone(pullRequests))
+        yield* publishDirect(orgId, repoUrl);
+      if (start) yield* land(orgId);
+      else yield* hooks.settled(orgId, { _tag: "idle" });
+    });
+    const run = (atStart: boolean) =>
+      memory.withLandingLock(orgId, atStart ? resume : publish).pipe(
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          (cause) =>
+            Effect.logError("Kin memory lander run ended abnormally", {
+              orgId,
+              cause: Cause.pretty(cause),
+            }),
+        ),
+      );
+    yield* (start ? run(true) : Effect.void).pipe(
+      Effect.andThen(Queue.take(queue).pipe(Effect.andThen(run(false)), Effect.forever)),
+      Effect.forkScoped,
+    );
+  }
+
+  const signal = Effect.fn("MemoryLander.signal")(function* (orgId: KinOrgId, shadow?: string) {
+    if (shadow !== undefined) pendingShadows.get(orgId)?.add(shadow);
     const queue = signals.get(orgId);
     if (queue !== undefined) yield* Queue.offer(queue, undefined);
   });
@@ -818,7 +992,13 @@ const make = Effect.gen(function* () {
     // Every 5 minutes: the owner's approval on GitHub changes nothing Kin hears of otherwise.
     sweep: Effect.fn("MemoryLander.sweepLocked")(function* (orgId) {
       yield* memory.withLandingLock(orgId, sweep(orgId));
-      if (upgrading.has(orgId)) yield* signal(orgId);
+      if (
+        config.directMainPush === true ||
+        upgrading.has(orgId) ||
+        reviewingRules.has(orgId) ||
+        (pendingShadows.get(orgId)?.size ?? 0) > 0
+      )
+        yield* signal(orgId);
     }),
   });
 });

@@ -1,15 +1,22 @@
 // @effect-diagnostics nodeBuiltinImport:off -- fixtures are committed files and ZIPs built byte by byte.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeZlib from "node:zlib";
 
 import { assert, describe, it } from "@effect/vitest";
+import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Redacted from "effect/Redacted";
+import { vi } from "vite-plus/test";
 
 import { readStatementFile, TOO_LARGE } from "./statementFiles.ts";
 import { pdf, threePageStatement } from "./statementPdf.testkit.ts";
-import { READER_LIMITS, readIsolated, runReader } from "./statementReader.ts";
+import { READER_LIMITS, readerEnv, readIsolated, runReader } from "./statementReader.ts";
 import { checkBalances, currencyIn, parseAmount, parseDay, readTable } from "./statementTable.ts";
+
+vi.mock("node:child_process", { spy: true });
 
 // Every statement here is invented: Lakeview Studio, its clients and its accounts are made up.
 const fixture = (name: string) =>
@@ -233,6 +240,7 @@ describe("statement values", () => {
     ["02-Oct-26", "2026-10-02"],
     ["02 Oct 2026", "2026-10-02"],
     ["2026-10-02", "2026-10-02"],
+    ["2026/10/02", "2026-10-02"],
     ["02/10/2026 14:31", "2026-10-02"],
     ["31/02/26", undefined],
     ["N275260001234567", undefined],
@@ -263,6 +271,68 @@ describe("statement values", () => {
     assert.deepStrictEqual(parseAmount(said), { minor, negative, marker });
   });
 });
+
+it("bounds the native PDF runtime without inheriting server settings or secrets", () => {
+  const env = readerEnv(
+    {
+      PATH: "/test-bin",
+      TOKIO_WORKER_THREADS: "128",
+      NODE_OPTIONS: "--inspect",
+      FIXTURE_SERVER_SECRET: "never sent to the reader",
+    },
+    "/statement-scratch",
+    512,
+  );
+  assert.propertyVal(env, "TOKIO_WORKER_THREADS", "2");
+  assert.strictEqual(env.NODE_OPTIONS, "--max-old-space-size=512");
+  assert.notProperty(env, "FIXTURE_SERVER_SECRET");
+});
+
+it.live("interrupts and reaps the reader before stopping its scope and removing scratch", () =>
+  Effect.gen(function* () {
+    if ((yield* HostProcess.Platform) === "win32") return;
+    const scope = yield* AgentScope;
+    const order: Array<string> = [];
+    const reader = yield* Effect.forkChild(
+      runReader(new Uint8Array(8 * 1024 * 1024), "INR").pipe(
+        Effect.provideService(AgentScope, {
+          ...scope,
+          wrap: () =>
+            Effect.succeed({
+              command: "/bin/sh",
+              args: ["-c", "kill -STOP $$"],
+              unit: "test-reader.scope",
+            }),
+          stop: () => Effect.sync(() => void order.push("scope stopped")),
+        }),
+      ),
+      { startImmediately: true },
+    );
+    const spawn = vi.mocked(NodeChildProcess.spawn);
+    const child: NodeChildProcess.ChildProcess = spawn.mock.results.at(-1)!.value;
+    const scratch = spawn.mock.lastCall?.[2]?.cwd;
+    if (typeof scratch !== "string") return assert.fail("missing reader scratch directory");
+    const exited = new Promise((resolve) =>
+      child.once("exit", (_code, signal) => {
+        order.push("child exited");
+        resolve({ signal, scratchExisted: NodeFS.existsSync(scratch) });
+      }),
+    );
+    yield* Effect.promise(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          child.once("spawn", resolve).once("error", reject);
+        }),
+    );
+    yield* Fiber.interrupt(reader);
+    assert.deepStrictEqual(order, ["child exited", "scope stopped"]);
+    assert.deepStrictEqual(yield* Effect.promise(() => exited), {
+      signal: "SIGKILL",
+      scratchExisted: true,
+    });
+    assert.isFalse(NodeFS.existsSync(scratch));
+  }),
+);
 
 describe("hostile statement files", () => {
   const xls = (records: ReadonlyArray<readonly [number, Buffer]>) => cfb(biff(records));

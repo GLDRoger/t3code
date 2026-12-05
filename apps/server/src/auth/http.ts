@@ -30,7 +30,6 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Layer from "effect/Layer";
-import * as Result from "effect/Result";
 import * as Cookies from "effect/http/Cookies";
 import * as HttpEffect from "effect/http/HttpEffect";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
@@ -42,6 +41,7 @@ import { traceAuthenticatedRelayRequest, traceRelayRequest } from "../cloud/trac
 import { deriveAuthClientMetadata } from "./utils.ts";
 import { checkRequestDpopProof } from "./dpop.ts";
 import { requestUrl } from "../requestUrl.ts";
+import { makeSignOut } from "../kin/auth/signOut.ts";
 
 const CREDENTIAL_RESPONSE_HEADERS = {
   "cache-control": "no-store",
@@ -562,36 +562,7 @@ export const layer = HttpApiBuilder.group(
           ),
         ),
       )
-      .handle(
-        "signOut",
-        // Any session may end itself (a teammate's browser on a shared computer); ending others
-        // stays behind the access scope.
-        Effect.fn("environment.auth.signOut")(
-          function* (args) {
-            yield* annotateEnvironmentRequest(args.endpoint.name);
-            const session = yield* EnvironmentAuthenticatedPrincipal;
-            const revoked = yield* serverAuth.revokeSession(session.sessionId);
-            const cookieOptions = { httpOnly: true, path: "/", sameSite: "lax" } as const;
-            const { legacyCookieName } = sessions;
-            const expired = yield* Effect.fromResult(
-              Cookies.expireCookie(Cookies.empty, sessions.cookieName, cookieOptions).pipe(
-                Result.flatMap((cookies) =>
-                  legacyCookieName === undefined
-                    ? Result.succeed(cookies)
-                    : Cookies.expireCookie(cookies, legacyCookieName, cookieOptions),
-                ),
-              ),
-            ).pipe(Effect.catch(() => failEnvironmentInternal("browser_session_cookie_failed")));
-            yield* HttpEffect.appendPreResponseHandler((_request, response) =>
-              Effect.succeed(HttpServerResponse.mergeCookies(response, expired)),
-            );
-            return { revoked };
-          },
-          Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
-            failEnvironmentInternal("client_session_revoke_failed", error),
-          ),
-        ),
-      )
+      .handle("signOut", yield* makeSignOut(serverAuth, sessions))
       .handle(
         "approveConnectDevice",
         Effect.fn("environment.auth.approveConnectDevice")(

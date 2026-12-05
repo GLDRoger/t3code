@@ -26,6 +26,7 @@ import {
 } from "@t3tools/shared/managedPolicyFile";
 
 import { telemetryChannel } from "../config.ts";
+import { loadPolicyFloor, policyFloor, policyFloorLayer } from "./hostPolicyFloor.ts";
 import * as ManagedLimits from "./managedLimits.ts";
 import * as ManagedProviders from "./managedProviders.ts";
 import * as ManagedSettings from "./managedSettings.ts";
@@ -35,6 +36,7 @@ export class ManagedPolicy extends Context.Service<
   {
     /** Where the policy is read from, whether or not a file exists there. */
     readonly path: string;
+    readonly hasInstalledPolicy: boolean;
     readonly document: ManagedPolicyDocument | undefined;
     readonly settings: ManagedSettings.ManagedSettings;
     readonly providers: ManagedProviders.ManagedProviders;
@@ -47,9 +49,9 @@ type LimitsSummary = NonNullable<ManagedPolicySummary["limits"]>;
 
 const encodeDocumentJson = Schema.encodeEffect(Schema.fromJsonString(ManagedPolicyDocument));
 
-/** What `t3 policy show` compares to tell whether a running server loaded the installed policy. */
+/** What `t3 policy show` compares to tell whether a running server loaded the effective policy. */
 export const loadedPolicy = Effect.fn("ManagedPolicy.loadedPolicy")(function* (
-  policy: Pick<ManagedPolicy["Service"], "path" | "document">,
+  policy: Pick<ManagedPolicy["Service"], "path" | "document" | "hasInstalledPolicy">,
 ) {
   if (policy.document === undefined) return null;
   const json = yield* encodeDocumentJson(policy.document).pipe(Effect.orDie);
@@ -58,7 +60,7 @@ export const loadedPolicy = Effect.fn("ManagedPolicy.loadedPolicy")(function* (
     new TextEncoder().encode(json),
   );
   return {
-    source: policy.path,
+    source: policy.hasInstalledPolicy ? policy.path : policyFloor.summarySource,
     organization: policy.document.organization,
     fingerprint: Hex.encode(digest).slice(0, 12),
   };
@@ -70,7 +72,7 @@ export const loadedPolicy = Effect.fn("ManagedPolicy.loadedPolicy")(function* (
  */
 export function deniedBy(
   policy: Pick<ManagedPolicy["Service"], "document">,
-  capability: "webhookTasks" | "telemetry" | "previewTunnel",
+  capability: "webhookTasks" | "telemetry" | "previewTunnel" | "worktreeLayoutCommands",
 ): string | undefined {
   return policy.document?.limits?.[capability] === false ? policy.document.organization : undefined;
 }
@@ -78,11 +80,14 @@ export function deniedBy(
 /** Build the service from a decoded document; fails when the document cannot be enforced. */
 export const fromDocument = Effect.fn("ManagedPolicy.fromDocument")(function* (
   path: string,
-  document: ManagedPolicyDocument | undefined,
+  installed: ManagedPolicyDocument | undefined,
+  floor?: typeof policyFloor.apply,
 ) {
+  const document = floor === undefined ? installed : floor(installed);
   if (document === undefined) {
     return ManagedPolicy.of({
       path,
+      hasInstalledPolicy: false,
       document: undefined,
       settings: ManagedSettings.unmanagedSettings,
       providers: ManagedProviders.unmanagedProviders,
@@ -90,6 +95,13 @@ export const fromDocument = Effect.fn("ManagedPolicy.fromDocument")(function* (
     });
   }
   const maxRuntimeMode = document.limits?.maxRuntimeMode;
+  // Reject malformed installed settings even when the floor would replace them.
+  if (floor !== undefined && installed?.settings !== undefined) {
+    const fileSettings = ManagedSettings.makeManagedSettings(installed.settings, maxRuntimeMode);
+    if (fileSettings._tag === "Invalid") {
+      return yield* new ManagedPolicyFileError({ path, reason: fileSettings.reason });
+    }
+  }
   const settings = ManagedSettings.makeManagedSettings(document.settings ?? {}, maxRuntimeMode);
   if (settings._tag === "Invalid") {
     return yield* new ManagedPolicyFileError({ path, reason: settings.reason });
@@ -110,6 +122,7 @@ export const fromDocument = Effect.fn("ManagedPolicy.fromDocument")(function* (
   const lockedInstanceFields = providers?.providers.lockedInstanceFields ?? {};
   return ManagedPolicy.of({
     path,
+    hasInstalledPolicy: installed !== undefined,
     document,
     settings: settings.settings,
     providers: providers?.providers ?? ManagedProviders.unmanagedProviders,
@@ -136,6 +149,7 @@ function summarizeLimits(
     telemetry,
     browserCookieImport,
     previewTunnel,
+    worktreeLayoutCommands,
     providers,
     updates,
   } = document.limits ?? {};
@@ -148,6 +162,7 @@ function summarizeLimits(
     ...(telemetry === undefined ? {} : { telemetry }),
     ...(browserCookieImport === undefined ? {} : { browserCookieImport }),
     ...(previewTunnel === undefined ? {} : { previewTunnel }),
+    ...(worktreeLayoutCommands === undefined ? {} : { worktreeLayoutCommands }),
     ...(providers?.allowedDrivers === undefined && Object.keys(lockedInstanceFields).length === 0
       ? {}
       : {
@@ -169,7 +184,7 @@ function summarizeLimits(
   };
 }
 
-/** Read and validate the policy at `path`; a missing file means no policy. */
+/** Read and validate a policy file in isolation, without the running host's policy. */
 export const load = Effect.fn("ManagedPolicy.load")(function* (path: string) {
   return yield* fromDocument(path, yield* readManagedPolicyFile(path));
 });
@@ -184,22 +199,23 @@ const make = Effect.gen(function* () {
         )
       : Option.none<string>();
   const platform = yield* HostProcess.Platform;
-  const policy = yield* Option.match(devPath, {
-    onSome: load,
+  const installed = yield* Option.match(devPath, {
+    onSome: (source) =>
+      readManagedPolicyFile(source).pipe(Effect.map((document) => ({ source, document }))),
     onNone: () =>
-      readManagedPolicy(
-        platform,
-        ManagedProviders.knownDriverLabels().map(({ driver }) => driver),
-      ).pipe(
-        Effect.flatMap((found) =>
-          fromDocument(found?.source ?? managedPolicyPath(platform), found?.document),
-        ),
-      ),
+      readManagedPolicy(platform, [
+        ...ManagedProviders.knownDriverLabels().map(({ driver }) => driver),
+        "grok",
+      ]),
   });
-  const path = policy.path;
+  const policy = yield* fromDocument(
+    installed?.source ?? managedPolicyPath(platform),
+    installed?.document,
+    yield* loadPolicyFloor,
+  );
   if (policy.summary !== undefined) {
     yield* Effect.logInfo("Managed policy applies.", {
-      path,
+      path: policy.hasInstalledPolicy ? policy.path : policyFloor.logSource,
       organization: policy.summary.organization,
       lockedSettings: policy.summary.lockedSettings,
     });
@@ -211,6 +227,7 @@ const make = Effect.gen(function* () {
 const requireForFfi = NodeModule.createRequire(import.meta.url);
 
 export const layer = Layer.effect(ManagedPolicy, make).pipe(
+  Layer.provide(policyFloorLayer),
   Layer.provide(
     layerWindowsRegistry(async () => requireForFfi("ffi-rs") as typeof import("ffi-rs")),
   ),

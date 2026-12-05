@@ -22,40 +22,64 @@ import {
   kinInvoiceTax,
   kinInvoiceTaxText,
   kinInvoiceTyped,
+  kinLineTax,
   type KinBillToDraft,
   type KinExpenseDraft,
   type KinInvoiceDraft,
 } from "@t3tools/client-runtime/kin/kinMoneyForms";
 import { KIN_BILL_TO, kinBillToOffered } from "@t3tools/client-runtime/kin/kinBillTo";
 import {
+  KIN_BILLS,
+  kinBillCurrencies,
+  kinBillFixFirstNeed,
+  kinBillFixInput,
+  kinBillFixNeeds,
+  kinBillFixStillNeeded,
+  type KinBillFixDraft,
+  type KinBillFixField,
+} from "@t3tools/client-runtime/kin/kinBills";
+import { kinCurrencyName } from "@t3tools/client-runtime/kin/kinCurrency";
+import {
   KIN_GST_STATE_NAMES,
   KIN_WORK_FORM_COPY,
   kinIndiaFields,
 } from "@t3tools/client-runtime/kin/kinWorkForms";
-import { kinWorkDayOf, kinWorkDueLabel } from "@t3tools/client-runtime/kin/kinWork";
+import {
+  kinWorkDayOf,
+  kinWorkDueLabel,
+  type KinWorkRef,
+} from "@t3tools/client-runtime/kin/kinWork";
+import { kinWorkRefOf } from "@t3tools/client-runtime/kin/kinWorkClients";
 import {
   EnvironmentId,
   KIN_DEFAULT_HOME_CURRENCY,
+  KinBillSha256,
   KinOrgId,
   KinRecordKey,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
-import { useRef, useState } from "react";
+import { useRef, useState, type ComponentRef } from "react";
 import { View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
 import { EmptyState } from "../../components/ui/EmptyState";
+import { FilePreviewModal, type FilePreviewSource } from "../../components/ui/FilePreviewModal";
 import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { ListSection } from "../../components/ui/ListSection";
 import { Menu } from "../../components/ui/Menu";
 import { Notice } from "../../components/ui/Notice";
+import type { ScreenScrollView } from "../../components/ui/ScreenScrollView";
+import { useBarOverlap } from "../../components/ui/useBarInset";
 import { useNowMinuteMs } from "../../lib/clock";
 import { uuidv4 } from "../../lib/uuid";
+import { KinDayField } from "./components/KinDayField";
+import { KinWorkPlacePicker } from "./components/KinWorkPlacePicker";
 import { KinWorkFrame, KinWorkTextField } from "./components/KinWorkPieces";
+import { KinBillPicture } from "./KinBills";
 import { KinLinesFields } from "./KinMoneyAnswers";
 import {
   kinListsOf,
@@ -65,14 +89,27 @@ import {
   useKinLists,
   useKinWorkFiles,
 } from "./state/useKinMoney";
-import { kinExpenseStartOf, type KinExpenseNewParams } from "./state/kinBillsPick";
+import {
+  kinBillFixPictureOf,
+  kinBillFixStartOf,
+  kinExpenseStartOf,
+  type KinBillFixParams,
+  type KinExpenseNewParams,
+} from "./state/kinBillsPick";
+import { useKinBillFix } from "./state/useKinBills";
 import { useKinNewExpense, useKinNewInvoice } from "./state/useKinMoneyAnswers";
-import { kinWorkChoicesAtom, useKinWorkDirectory, type KinWorkTarget } from "./state/useKinWork";
+import {
+  kinWorkChoicesAtom,
+  useKinClientAccountsForTax,
+  useKinWorkDirectory,
+  type KinWorkTarget,
+} from "./state/useKinWork";
 import { useKinSectionNamed, useKinSectionOn } from "./state/useKinShell";
 
 const decodeEnvironmentId = Schema.decodeUnknownOption(EnvironmentId);
 const decodeOrgId = Schema.decodeUnknownOption(KinOrgId);
 const decodeKey = Schema.decodeUnknownOption(KinRecordKey);
+const decodeBill = Schema.decodeUnknownOption(KinBillSha256);
 
 const targetOf = (params: { readonly environmentId: string; readonly orgId: string }) => {
   const environmentId = Option.getOrNull(decodeEnvironmentId(params.environmentId));
@@ -284,6 +321,7 @@ function InvoiceForm(
   const [draft, setDraft] = useState<KinInvoiceDraft>(opened);
   const [problem, setProblem] = useState<string | null>(null);
   const [more, setMore] = useState(false);
+  const [picked, setPicked] = useState<KinWorkRef | null>(null);
   const [requestId] = useState(uuidv4);
   const [made, setMade] = useState<{
     readonly key: KinRecordKey;
@@ -308,11 +346,17 @@ function InvoiceForm(
   const tax = profile.state._tag === "ready" ? kinInvoiceTax(profile.state.value) : null;
   const gst = tax?._tag === "gst";
   const taxText = tax === null ? null : kinInvoiceTaxText(tax);
+  const billedClient = byName ? null : (draft.party ?? projectClient);
+  const clientAccountsForTax = useKinClientAccountsForTax(props, billedClient);
+  const rawLineTax = kinLineTax(tax, { gstRate: draft.gstRate, clientAccountsForTax });
+  const lineTax = rawLineTax.show
+    ? rawLineTax
+    : { show: false as const, note: rawLineTax.note === null ? null : named(rawLineTax.note) };
   const now = new Date(useNowMinuteMs());
   const today = kinWorkDayOf(now);
   const locked = saving.busy || made !== null;
   const guard = useFormGuard(
-    made === null && kinInvoiceTyped(draft, opened),
+    kinInvoiceTyped(draft, opened),
     saving.busy,
     KIN_MONEY_FORMS.discard.invoice,
   );
@@ -330,10 +374,11 @@ function InvoiceForm(
   const save = async () => {
     const checked = kinInvoiceInput(props.orgId, draft, {
       currency,
-      gst: gst && tax.registered,
+      gst: gst && tax.registered && !clientAccountsForTax,
       clientRequestId: requestId,
       byName,
       india,
+      tax: lineTax.show,
       projectClient,
     });
     if (!checked.ok) return setProblem(checked.problem);
@@ -406,13 +451,24 @@ function InvoiceForm(
               detail={named(KIN_MONEY_FORMS.invoice.party)}
             />
           ) : (
-            <PickRow
+            // The one client picker: typing asks the host about every client, not the page held here.
+            <KinWorkPlacePicker
+              target={props}
+              noun="client"
+              icon="person.2"
               label={named(KIN_MONEY_FORMS.invoice.party)}
-              value={draft.party ?? ""}
-              shown={client?.name ?? named(KIN_MONEY_FORMS.invoice.pickClient)}
-              options={clients.map((one) => ({ id: one.key, title: one.name }))}
+              none={named(KIN_MONEY_FORMS.invoice.pickClient)}
+              held={
+                draft.party === null
+                  ? null
+                  : { key: draft.party, title: client?.name ?? picked?.title ?? draft.party }
+              }
+              choices={clients.map(kinWorkRefOf)}
               disabled={locked}
-              onPick={(key) => set({ party: clients.find((one) => one.key === key)?.key ?? null })}
+              onPick={(ref) => {
+                setPicked(ref);
+                set({ party: ref?.key ?? null });
+              }}
             />
           )}
         </ListSection>
@@ -432,6 +488,7 @@ function InvoiceForm(
         disabled={locked}
         codes={gst}
         detail={KIN_MONEY_FORMS.invoice.linesDetail}
+        tax={lineTax}
         onChange={(lines) => set({ lines })}
       />
       {beforeTax === null ? null : (
@@ -440,7 +497,7 @@ function InvoiceForm(
         </Text>
       )}
       <Slip line={slip} />
-      {gst && tax.registered ? (
+      {!lineTax.show && lineTax.note !== null ? null : gst && tax.registered ? (
         <KinWorkTextField
           label={KIN_MONEY_FORMS.invoice.gstRate}
           value={draft.gstRate}
@@ -618,6 +675,16 @@ function ExpenseForm(
       <Slip line={slip} />
       <ListSection>
         <PickRow
+          label={KIN_MONEY_FORMS.expense.currency}
+          value={draft.currency || currency}
+          shown={kinCurrencyName(draft.currency || currency)}
+          options={kinBillCurrencies(currency, opened.currency).map((one) => ({
+            id: one,
+            title: kinCurrencyName(one),
+          }))}
+          onPick={(picked) => set({ currency: picked === currency ? "" : picked })}
+        />
+        <PickRow
           label={KIN_MONEY_FORMS.expense.paidOn}
           icon="clock"
           value={draft.paidOn}
@@ -701,6 +768,218 @@ function ExpenseForm(
           </Text>
         </>
       ) : null}
+    </KinWorkFrame>
+  );
+}
+
+/** Fix and keep on the phone: a bill not read cleanly, its read filled in, kept on save. */
+export function KinBillFixScreen({ route }: StaticScreenProps<KinBillFixParams>) {
+  const navigation = useNavigation();
+  const target = targetOf(route.params);
+  const bill = Option.getOrNull(decodeBill(route.params.bill));
+  if (target === null || bill === null)
+    return (
+      <KinWorkFrame title={KIN_BILLS.fix.title} onClose={() => navigation.goBack()}>
+        <EmptyState variant="plain" {...KIN_BILLS.gone} />
+      </KinWorkFrame>
+    );
+  return <BillFixForm {...target} bill={bill} params={route.params} />;
+}
+
+function BillFixForm(
+  props: KinWorkTarget & { readonly bill: KinBillSha256; readonly params: KinBillFixParams },
+) {
+  const navigation = useNavigation();
+  const now = new Date(useNowMinuteMs());
+  const home = useKinHomeCurrency(props) ?? KIN_DEFAULT_HOME_CURRENCY;
+  const [opened] = useState(() => kinBillFixStartOf(props.params, home));
+  const [draft, setDraft] = useState<KinBillFixDraft>(opened);
+  const [problem, setProblem] = useState<{
+    readonly field: KinBillFixField;
+    readonly text: string;
+  } | null>(null);
+  const fix = useKinBillFix(props);
+  const lists = useKinLists(props, { enabled: true });
+  const categories = kinExpenseChoices(
+    lists.state._tag === "ready"
+      ? kinListsOf(lists).find((one) => one.list === "expenses")
+      : undefined,
+  ).categories;
+  const saved = useRef(false);
+  const typed = JSON.stringify(draft) !== JSON.stringify(opened);
+  usePreventRemove(typed || fix.busy, ({ data }) => {
+    if (saved.current) return navigation.dispatch(data.action);
+    if (fix.busy) return;
+    Dialog.alert(KIN_MONEY_FORMS.discard.expense, KIN_MONEY_FORMS.discard.detail, [
+      { text: KIN_MONEY_FORMS.discard.keep, style: "cancel" },
+      {
+        text: KIN_MONEY_FORMS.discard.discard,
+        style: "destructive",
+        onPress: () => navigation.dispatch(data.action),
+      },
+    ]);
+  });
+  const needList = kinBillFixNeeds(draft);
+  const needs = new Set<string>(needList);
+  const [opensOn] = useState(() => kinBillFixFirstNeed(opened));
+  const copy = KIN_BILLS.fix;
+  const field = KIN_BILLS.field;
+  const needed = (key: keyof KinBillFixDraft) => (needs.has(key) ? copy.needed : undefined);
+  const set = (patch: Partial<KinBillFixDraft>) => {
+    setDraft((current) => ({ ...current, ...patch }));
+    setProblem(null);
+  };
+  const days = [0, 1, 2].map((back) => {
+    const day = new Date(now);
+    day.setDate(day.getDate() - back);
+    return { day: kinWorkDayOf(day), label: kinWorkDueLabel(kinWorkDayOf(day), now) };
+  });
+  const scroll = useRef<ComponentRef<typeof ScreenScrollView>>(null);
+  const tops = useRef<Partial<Record<KinBillFixField, number>>>({});
+  const bar = useBarOverlap();
+  const save = async () => {
+    const checked = kinBillFixInput(draft);
+    if (!checked.ok) {
+      setProblem({ field: checked.field, text: checked.problem });
+      // Drawn beside its field, which may sit above the screen at large text: brought into view.
+      return scroll.current?.scrollTo({
+        y: Math.max(0, (tops.current[checked.field] ?? 0) - bar - 8),
+        animated: true,
+      });
+    }
+    if (!(await fix.save(props.bill, checked.entered))) return;
+    saved.current = true;
+    navigation.goBack();
+  };
+  const at = (key: KinBillFixField) => ({
+    className: "gap-2",
+    onLayout: (event: { readonly nativeEvent: { readonly layout: { readonly y: number } } }) => {
+      tops.current[key] = event.nativeEvent.layout.y;
+    },
+  });
+  const beside = (key: KinBillFixField) =>
+    problem?.field === key ? <Notice message={problem.text} tone="danger" /> : null;
+  const picture = kinBillFixPictureOf(props.params);
+  const stillNeeded = kinBillFixStillNeeded(needList);
+  const [preview, setPreview] = useState<FilePreviewSource | null>(null);
+  const category = categories.find((one) => one.value === draft.category);
+  // Only a refusal about no one field shows at the top, right under Keep in the bar.
+  const shown = fix.problem;
+  return (
+    <KinWorkFrame
+      title={copy.title}
+      form
+      scrollRef={scroll}
+      showTop={shown}
+      onClose={() => navigation.goBack()}
+      confirm={{
+        label: copy.keep,
+        onPress: () => void save(),
+        loading: fix.busy,
+        disabled: fix.busy,
+      }}
+    >
+      <Text textRole="footnote" className="px-2 text-foreground-muted">
+        {copy.hint}
+      </Text>
+      {shown === null ? null : <Notice message={shown} tone="danger" />}
+      {picture === null ? null : (
+        <KinBillPicture
+          {...picture}
+          name={props.params.receiptName}
+          environmentId={props.environmentId}
+          large
+          onPreview={setPreview}
+        />
+      )}
+      {stillNeeded === null ? null : (
+        <Text textRole="footnote" className="px-2 text-warning-foreground">
+          {stillNeeded}
+        </Text>
+      )}
+      <View {...at("vendor")}>
+        <KinWorkTextField
+          label={field.vendor}
+          value={draft.vendor}
+          maxLength={200}
+          wraps
+          autoFocus={opensOn === "vendor"}
+          hint={needed("vendor")}
+          onChangeText={(vendor) => set({ vendor })}
+        />
+        {beside("vendor")}
+      </View>
+      <View {...at("date")}>
+        <ListSection>
+          <KinDayField
+            label={field.date}
+            icon="clock"
+            day={draft.date === "" ? null : draft.date}
+            zone={null}
+            now={now}
+            none={null}
+            hint={needed("date") ?? null}
+            choices={days}
+            latest={days[0]!.day}
+            onPick={(date) => set({ date: date ?? "" })}
+          />
+        </ListSection>
+        {beside("date")}
+      </View>
+      <View {...at("amount")}>
+        <KinWorkTextField
+          label={field.amount}
+          value={draft.amount}
+          placeholder={KIN_MONEY_FORMS.expense.amountPlaceholder}
+          keyboard="numbers"
+          autoFocus={opensOn === "amount"}
+          hint={needed("amount")}
+          onChangeText={(amount) => set({ amount })}
+        />
+        {beside("amount")}
+      </View>
+      <ListSection>
+        <PickRow
+          label={copy.currency}
+          value={draft.currency}
+          shown={kinCurrencyName(draft.currency)}
+          options={kinBillCurrencies(home, opened.currency).map((one) => ({
+            id: one,
+            title: kinCurrencyName(one),
+          }))}
+          onPick={(currency) => set({ currency })}
+        />
+      </ListSection>
+      <View {...at("tax")}>
+        <KinWorkTextField
+          label={field.tax}
+          value={draft.tax}
+          keyboard="numbers"
+          onChangeText={(tax) => set({ tax })}
+        />
+        {beside("tax")}
+      </View>
+      {categories.length === 0 ? null : (
+        <ListSection>
+          <PickRow
+            label={field.category}
+            value={draft.category}
+            shown={category?.label ?? KIN_MONEY_FORMS.expense.noCategory}
+            options={[
+              { id: "", title: KIN_MONEY_FORMS.expense.noCategory },
+              ...categories.map((one) => ({ id: one.value, title: one.label })),
+            ]}
+            onPick={(picked) => set({ category: picked })}
+          />
+        </ListSection>
+      )}
+      <KinWorkTextField
+        label={field.number}
+        value={draft.number}
+        maxLength={200}
+        onChangeText={(number) => set({ number })}
+      />
+      <FilePreviewModal source={preview} onRequestClose={() => setPreview(null)} />
     </KinWorkFrame>
   );
 }

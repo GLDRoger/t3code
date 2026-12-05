@@ -14,7 +14,10 @@ import {
   AuthSettingsWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  EnvironmentAuthorizationError,
   KinChatError,
+  kinAccessAllows,
+  kinRpcAccess,
   KinMemberId,
   KinPersonId,
   KinTaskCardState,
@@ -22,9 +25,11 @@ import {
   KinWaitingId,
   AuthStandardClientScopes,
   KinAgentId,
+  KinWakeupId,
   KinChatId,
   KinMessageId,
   KinChatAndBudgetRpcs,
+  KinFilesRpcs,
   KinOrgId,
   ProviderInstanceId,
   ThreadId,
@@ -35,7 +40,9 @@ import {
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -44,6 +51,7 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
+import * as Rpc from "effect/rpc/Rpc";
 import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcServer from "effect/rpc/RpcServer";
@@ -58,7 +66,8 @@ import * as Chat from "./layer.ts";
 import { KinIdentity } from "./KinIdentity.ts";
 import { KinChatService } from "./KinChatService.ts";
 import * as Repository from "./KinChatRepository.ts";
-import { makeKinHandlers } from "../rpcHandlers.ts";
+import * as Presence from "../reply/KinPresence.ts";
+import { decodeKinAfterAccess, makeKinHandlers, servedGroup } from "../rpcHandlers.ts";
 
 const decodeTaskState = Schema.decodeEffect(KinTaskCardState);
 
@@ -105,8 +114,337 @@ const seed = Effect.gen(function* () {
     createdAt: "1970-01-01T00:00:00.000Z",
   });
   const direct = yield* chat.createDirect(person, { ...person, agentId });
-  return { identity, chat, repo, person, direct, context };
+  return { identity, chat, repo, person, direct, context, agentId };
 });
+
+// A client that sends whatever it is handed, as a raw socket can.
+const rawGroup = RpcGroup.make(
+  ...Array.from(group.requests.values(), (rpc) => rpc.setPayload(Schema.Unknown)),
+);
+/** A real socket server built as `ws.ts` builds it, and a raw client on it. */
+const serveRaw = (
+  handlers: Effect.Success<ReturnType<typeof makeKinHandlers>>,
+  scopes: ReadonlyArray<AuthEnvironmentScope> = AuthStandardClientScopes,
+) =>
+  Effect.gen(function* () {
+    const wire = decodeKinAfterAccess(group);
+    const route = Layer.effectDiscard(
+      Effect.gen(function* () {
+        const router = yield* HttpRouter.HttpRouter;
+        yield* router.add("GET", "/ws", yield* RpcServer.toHttpEffectWebsocket(wire));
+      }),
+    ).pipe(
+      Layer.provide(wire.toLayer({ ...handlers, "server.probe": () => Effect.succeed({}) })),
+      Layer.provide(RpcSerialization.layerJson),
+      Layer.provide(RpcAuthorization.layer(scopes)),
+    );
+    const server = yield* Layer.build(
+      HttpRouter.serve(route, { disableListenLog: true }).pipe(
+        Layer.provideMerge(NodeHttpServer.layerTest),
+      ),
+    );
+    const address = Context.get(server, HttpServer.HttpServer).address;
+    if (address._tag === "UnixPathAddress") return assert.fail("Expected an internet socket");
+    const transport = yield* Layer.build(
+      RpcClient.layerProtocolSocket({ retryTransientErrors: false }).pipe(
+        Layer.provide(NodeSocket.layerWebSocket(`ws://127.0.0.1:${address.port}/ws`)),
+        Layer.provide(RpcSerialization.layerJson),
+      ),
+    );
+    return yield* RpcClient.make(rawGroup).pipe(Effect.provide(transport));
+  });
+
+// Files lands dark: off, its methods are not in the socket's group, so each answers as a method
+// no host has, with or without the chat grant, and whatever its payload.
+const nowhere = Rpc.make("kin.nowhere.here", { payload: Schema.Unknown });
+const withFiles = RpcGroup.make(
+  ...KinChatAndBudgetRpcs,
+  ...KinFilesRpcs,
+  ...probe.requests.values(),
+).middleware(RpcScopeAuthorization);
+it.effect(
+  "with Files dark, each Files method answers exactly as a method the host doesn't have",
+  () =>
+    Effect.gen(function* () {
+      yield* seed;
+      const handlers = yield* makeKinHandlers(session);
+      const wire = servedGroup(decodeKinAfterAccess(withFiles), false);
+      const answers: Array<string> = [];
+      for (const scopes of [AuthStandardClientScopes, []]) {
+        const route = Layer.effectDiscard(
+          Effect.gen(function* () {
+            const router = yield* HttpRouter.HttpRouter;
+            yield* router.add("GET", "/ws", yield* RpcServer.toHttpEffectWebsocket(wire));
+          }),
+        ).pipe(
+          Layer.provide(wire.toLayer({ ...handlers, "server.probe": () => Effect.succeed({}) })),
+          Layer.provide(RpcSerialization.layerJson),
+          Layer.provide(RpcAuthorization.layer(scopes)),
+        );
+        const server = yield* Layer.build(
+          HttpRouter.serve(route, { disableListenLog: true }).pipe(
+            Layer.provideMerge(NodeHttpServer.layerTest),
+          ),
+        );
+        const address = Context.get(server, HttpServer.HttpServer).address;
+        if (address._tag === "UnixPathAddress") return assert.fail("Expected an internet socket");
+        const transport = yield* Layer.build(
+          RpcClient.layerProtocolSocket({ retryTransientErrors: false }).pipe(
+            Layer.provide(NodeSocket.layerWebSocket(`ws://127.0.0.1:${address.port}/ws`)),
+            Layer.provide(RpcSerialization.layerJson),
+          ),
+        );
+        const client = yield* RpcClient.make(
+          RpcGroup.make(
+            ...Array.from(withFiles.requests.values(), (rpc) => rpc.setPayload(Schema.Unknown)),
+            nowhere,
+          ),
+        ).pipe(Effect.provide(transport));
+        const said = (tag: string, exit: Exit.Exit<unknown, unknown>) =>
+          Exit.isFailure(exit) && Exit.hasDies(exit)
+            ? String(Cause.squash(exit.cause)).replace(tag, "<tag>")
+            : `answered: ${tag}`;
+        answers.push(
+          said("kin.nowhere.here", yield* Effect.exit(client["kin.nowhere.here"]({}))),
+          said("kin.files.list", yield* Effect.exit(client["kin.files.list"]({ orgId: "org" }))),
+          said("kin.files.undo", yield* Effect.exit(client["kin.files.undo"](42))),
+          said(
+            "kin.files.subscribe",
+            yield* Effect.exit(Stream.runHead(client["kin.files.subscribe"]({ orgId: "org" }))),
+          ),
+        );
+      }
+      assert.deepStrictEqual(answers, Array(8).fill("Unknown request tag: <tag>"));
+    }).pipe(Effect.provide(root.pipe(Layer.provideMerge(Sqlite.layerMemory)))),
+);
+
+// With Files dark, a send reads exactly as on a host without Files, file mentions included.
+it.effect(
+  "P4-R1a. with Files dark, a send's file mentions are answered as on a host without Files",
+  () =>
+    Effect.gen(function* () {
+      const { direct } = yield* seed;
+      const owner = yield* serveRaw(yield* makeKinHandlers(session));
+      const sent = yield* Effect.exit(
+        owner["kin.messages.send"]({
+          chatId: direct.chatId,
+          clientMessageId: "dark-mention",
+          body: "Hello",
+          fileRefs: [{ id: "not-a-file" }],
+        }),
+      );
+      assert.strictEqual(
+        Exit.isSuccess(sent) ? sent.value.body : Cause.pretty(sent.cause),
+        "Hello",
+      );
+    }).pipe(Effect.provide(root.pipe(Layer.provideMerge(Sqlite.layerMemory)))),
+);
+it.effect(
+  "P4-R1b. with Files dark, a blank send is refused alike with or without a file mention",
+  () =>
+    Effect.gen(function* () {
+      const { direct } = yield* seed;
+      const owner = yield* serveRaw(yield* makeKinHandlers(session));
+      const refusalOf = (exit: Exit.Exit<unknown, unknown>) =>
+        Exit.isSuccess(exit) ? "sent" : Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+      const blank = refusalOf(
+        yield* Effect.exit(
+          owner["kin.messages.send"]({
+            chatId: direct.chatId,
+            clientMessageId: "dark-a",
+            body: " ",
+          }),
+        ),
+      );
+      const blankWithFile = refusalOf(
+        yield* Effect.exit(
+          owner["kin.messages.send"]({
+            chatId: direct.chatId,
+            clientMessageId: "dark-b",
+            body: " ",
+            fileRefs: [{ id: "F-1234567890" }],
+          }),
+        ),
+      );
+      assert.deepStrictEqual(blankWithFile, blank);
+    }).pipe(Effect.provide(root.pipe(Layer.provideMerge(Sqlite.layerMemory)))),
+);
+
+// The Mac's narrow check: with Files dark, a mention stored while it was on reads as none.
+it.effect(
+  "A2. dark history leaves out a mention stored while Files was on, and keeps it stored",
+  () =>
+    Effect.gen(function* () {
+      const { direct, person } = yield* seed;
+      const chat = yield* serveRaw(yield* makeKinHandlers(session));
+      const sql = yield* SqlClient.SqlClient;
+      const sent = yield* chat["kin.messages.send"]({
+        chatId: direct.chatId,
+        clientMessageId: "history-fixture",
+        body: "Review",
+      });
+      // Invented row in the form a previously enabled host leaves it.
+      yield* sql`UPDATE kin_messages SET file_refs_json = '[{"id":"F-1"}]'
+      WHERE message_id = ${sent.messageId}`;
+      yield* sql`INSERT INTO kin_files (org_id, file_id, serial, kind, parent_id, name, name_key,
+        disk_name, disk_key, audience, created_at, changed_at, changed_by_kind)
+      VALUES (${person.orgId}, 'F-2', 1, 'folder', NULL, '', '', '', '', 'team', 0, 0, 'system'),
+        (${person.orgId}, 'F-1', 2, 'file', 'F-2', 'Review.txt', 'review.txt', 'Review.txt',
+          'review.txt', NULL, 0, 0, 'system')`;
+      const page = yield* chat["kin.chat.history"]({
+        chatId: direct.chatId,
+        beforeSeq: sent.seq + 1,
+        limit: 10,
+      });
+      const observed = page.messages.find((message) => message.messageId === sent.messageId);
+      assert.isDefined(observed);
+      assert.deepStrictEqual(
+        { fileRefs: observed?.fileRefs, files: observed?.files },
+        { fileRefs: undefined, files: undefined },
+      );
+      const [stored] = yield* sql<{ refs: string | null }>`SELECT file_refs_json AS refs
+      FROM kin_messages WHERE message_id = ${sent.messageId}`;
+      assert.strictEqual(stored?.refs, '[{"id":"F-1"}]');
+    }).pipe(Effect.provide(root.pipe(Layer.provideMerge(Sqlite.layerMemory)))),
+);
+
+it.effect("refuses bad input plainly over the wire, and only after the access check", () =>
+  Effect.gen(function* () {
+    const { direct, person } = yield* seed;
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+      VALUES ('meera', ${person.orgId}, 'meera', 'Meera', '1970-01-01T00:00:00.000Z', 'member')`;
+    const kin = yield* Kin.KinServer;
+    const services = Option.getOrThrow(kin.services);
+    const identity = Context.get(services, KinIdentity);
+    const asMember = Effect.provideService(Kin.KinServer, {
+      ...kin,
+      services: Option.some(
+        Context.add(services, KinIdentity, {
+          ...identity,
+          resolve: () =>
+            Effect.succeed([
+              { _tag: "person", orgId: person.orgId, personId: KinPersonId.make("meera") },
+            ]),
+        }),
+      ),
+    });
+    const owner = yield* serveRaw(yield* makeKinHandlers(session));
+    const member = yield* serveRaw(yield* makeKinHandlers(session).pipe(asMember));
+    // Each is a typed refusal the client decodes, never a `Die` naming the schema's keys.
+    const refusal = (exit: Exit.Exit<unknown, unknown>) => {
+      if (Exit.isSuccess(exit)) return assert.fail("Expected a refusal");
+      const failure = Cause.findErrorOption(exit.cause);
+      if (Option.isNone(failure))
+        return assert.fail(`Expected a typed error: ${Cause.pretty(exit.cause)}`);
+      return failure.value;
+    };
+    const unreadable = {
+      _tag: "EnvironmentAuthorizationError",
+      message: "Avalon Flow couldn't read that request.",
+    };
+    for (const client of [owner, member]) {
+      const exits = yield* Effect.all([
+        Effect.exit(client["kin.leads.list"]({})),
+        Effect.exit(
+          client["kin.messages.send"]({ chatId: direct.chatId, clientMessageId: "bad", body: 42 }),
+        ),
+        Effect.exit(client["kin.chat.history"]({ chatId: direct.chatId, beforeSeq: 0, limit: 10 })),
+      ]);
+      for (const exit of exits) assert.include(refusal(exit), unreadable);
+      const stream = client["kin.chat.subscribe"]({ chatId: direct.chatId, afterSeq: "x" });
+      assert.include(refusal(yield* Effect.exit(Stream.runHead(stream))), unreadable);
+    }
+    // A call its caller may not make, by role or by scope, gets the same refusal whatever its payload.
+    const unscoped = yield* serveRaw(yield* makeKinHandlers(session), [AuthOrchestrationReadScope]);
+    for (const [client, message] of [
+      [member, "Only the owner or a co-owner can do that."],
+      [unscoped, undefined],
+    ] as const) {
+      const malformed = refusal(yield* Effect.exit(client["kin.budget.get"]({})));
+      const wellFormed = refusal(
+        yield* Effect.exit(client["kin.budget.get"]({ orgId: person.orgId })),
+      );
+      assert.deepStrictEqual(malformed, wellFormed);
+      assert.include(wellFormed, { _tag: "EnvironmentAuthorizationError" });
+      if (message === undefined) assert.notInclude(wellFormed, unreadable);
+      else assert.include(wellFormed, { message });
+    }
+    // Valid calls answer as they always have.
+    assert.isArray((yield* owner["kin.leads.list"]({ orgId: person.orgId })).leads);
+    const sent = yield* owner["kin.messages.send"]({
+      chatId: direct.chatId,
+      clientMessageId: "good",
+      body: "Hello",
+    });
+    assert.strictEqual(sent.body, "Hello");
+    const history = yield* owner["kin.chat.history"]({
+      chatId: direct.chatId,
+      beforeSeq: sent.seq + 1,
+      limit: 10,
+    });
+    assert.deepStrictEqual(
+      history.messages.map((message) => message.body),
+      ["Hello"],
+    );
+  }).pipe(Effect.provide(root.pipe(Layer.provideMerge(Sqlite.layerMemory)))),
+);
+
+type Refused =
+  | Effect.Effect<unknown, EnvironmentAuthorizationError>
+  | Stream.Stream<unknown, EnvironmentAuthorizationError>;
+it.effect("reads no part of a denied request's payload, unary or streamed", () =>
+  Effect.gen(function* () {
+    const { person } = yield* seed;
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+      VALUES ('meera', ${person.orgId}, 'meera', 'Meera', '1970-01-01T00:00:00.000Z', 'member')`;
+    const kin = yield* Kin.KinServer;
+    const services = Option.getOrThrow(kin.services);
+    const identity = Context.get(services, KinIdentity);
+    const handlers = (yield* makeKinHandlers(session).pipe(
+      Effect.provideService(Kin.KinServer, {
+        ...kin,
+        services: Option.some(
+          Context.add(services, KinIdentity, {
+            ...identity,
+            resolve: () =>
+              Effect.succeed([
+                { _tag: "person", orgId: person.orgId, personId: KinPersonId.make("meera") },
+              ]),
+          }),
+        ),
+      }),
+    )) as unknown as Record<string, (payload: unknown, options: unknown) => Refused>;
+    let reads = 0;
+    const spy = new Proxy(
+      {},
+      {
+        get: () => void reads++,
+        has: () => (reads++, false),
+        ownKeys: () => (reads++, []),
+        getOwnPropertyDescriptor: () => void reads++,
+        getPrototypeOf: () => (reads++, Object.prototype),
+      },
+    );
+    // As the socket hands them over: the payload undecoded.
+    const options = { rpc: { payloadSchema: Schema.Unknown } };
+    const denied = Object.keys(handlers).filter(
+      (tag) => !kinAccessAllows("member", kinRpcAccess(tag) ?? "org_owner"),
+    );
+    let streams = 0;
+    for (const tag of denied) {
+      const result = handlers[tag]!(spy, options);
+      const exit = Stream.isStream(result)
+        ? (streams++, yield* Effect.exit(Stream.runHead(result)))
+        : yield* Effect.exit(result);
+      assert.isTrue(Exit.isFailure(exit), tag);
+      assert.strictEqual(reads, 0, `${tag} read its payload before refusing`);
+    }
+    assert.isAbove(streams, 0);
+    assert.isAbove(denied.length, streams);
+  }).pipe(Effect.provide(root.pipe(Layer.provideMerge(Sqlite.layerMemory)))),
+);
 
 it.effect("serves real WS sends, subscriptions and afterSeq resume with org isolation", () =>
   Effect.gen(function* () {
@@ -307,7 +645,7 @@ it.effect("serves real WS sends, subscriptions and afterSeq resume with org isol
     for (const [method, request] of denials)
       assert.include(
         yield* request.pipe(Effect.flip),
-        { reason: "not_found", message: "Kin record not found." },
+        { reason: "not_found", message: "Avalon Flow record not found." },
         method,
       );
     const sql = yield* SqlClient.SqlClient;
@@ -461,7 +799,18 @@ it.effect("keeps transport handlers out of persistence", () =>
 
 it.effect("resets large backlogs and bounds a resume to the current snapshot", () =>
   Effect.gen(function* () {
-    const { chat, person, direct, repo, context } = yield* seed;
+    const { chat, person, direct, repo, context, agentId } = yield* seed;
+    const presence = yield* Presence.KinPresence;
+    const at = "1970-01-01T00:00:00.000Z";
+    const line = {
+      agentId,
+      wakeupId: KinWakeupId.make("tidewater-turn"),
+      state: "working",
+      label: null,
+      startedAt: at,
+      since: at,
+    } as const;
+    yield* presence.set(person.orgId, direct.chatId, line);
     for (let i = 0; i < 201; i++)
       yield* chat.send(person, {
         chatId: direct.chatId,
@@ -472,8 +821,9 @@ it.effect("resets large backlogs and bounds a resume to the current snapshot", (
       Option.getOrThrow(
         yield* Stream.runHead(chat.subscribe(person, { chatId: direct.chatId, afterSeq: 0 })),
       ),
-      { _tag: "reset", lastSeq: 201, lastChangeSeq: 201 },
+      { _tag: "reset", lastSeq: 201, lastChangeSeq: 201, presence: [line] },
     );
+    yield* presence.clear(person.orgId, direct.chatId, agentId);
     const resume = Option.getOrThrow(
       yield* Stream.runHead(chat.subscribe(person, { chatId: direct.chatId, afterSeq: 1 })),
     );
@@ -495,7 +845,7 @@ it.effect("resets large backlogs and bounds a resume to the current snapshot", (
           }),
         ),
       ),
-      { _tag: "reset", lastSeq: 201, lastChangeSeq: 402 },
+      { _tag: "reset", lastSeq: 201, lastChangeSeq: 402, presence: [] },
     );
     // A client keeps its change cursor frozen while live, so the stream must refresh it.
     const events = yield* Stream.toQueue(
@@ -701,7 +1051,10 @@ it.effect("drops a failed waiting read without ending the chat list stream", () 
               ...repo,
               getWaiting: () =>
                 Effect.fail(
-                  new KinChatError({ reason: "not_found", message: "Kin record not found." }),
+                  new KinChatError({
+                    reason: "not_found",
+                    message: "Avalon Flow record not found.",
+                  }),
                 ),
             }),
           ),

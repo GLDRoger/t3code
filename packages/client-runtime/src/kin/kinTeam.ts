@@ -14,18 +14,21 @@ import {
   type KinPersonPlaceSwitches,
   type KinPersonPlaces,
   type KinPersonProfile,
+  type KinShell,
   kinIsLocalOnlyHost,
   kinOwnerLevel,
   kinWhenFormat,
 } from "@t3tools/contracts";
-import { KIN_INVITE_LINK_PATH } from "@t3tools/shared/remote";
+import { inspectKinJoinLink, KIN_INVITE_LINK_PATH } from "@t3tools/shared/kinJoinLink";
 import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
+import { msg } from "gt-i18n";
 
 import { squashAtomCommandFailure, type AtomCommandResult } from "../state/runtime.ts";
 import type { KinAvatarView } from "./kinScreenState.ts";
 import { kinRoleLine } from "./kinProfiles.ts";
 import { kinFailureText } from "./kinAnswers.ts";
+import { kinSectionNamed } from "./kinShell.ts";
 
 export const KIN_TEAM_TITLE = "Team";
 export const KIN_TEAM_ADD = "Add teammate";
@@ -47,7 +50,7 @@ export const KIN_TEAM_ADD_COPY = {
     `The connection dropped before the link could be shown. Make a new link for ${name} from Team once you're back online.`,
   title: "Add a teammate",
   detail: (kinOnly: boolean) =>
-    `Kin makes a link for you to send them. Opening it lets them chat with you, your agents and the groups you add them to. ${kinTeamPrivacy(kinOnly)}`,
+    `Avalon Flow makes a link for you to send them. Opening it lets them chat with you, your agents and the groups you add them to. ${kinTeamPrivacy(kinOnly)}`,
   nameLabel: "Their name",
   nameHint: "This is how they appear in chats.",
   submit: "Make link",
@@ -88,11 +91,6 @@ export function kinTeammateNameMatch(
     ? null
     : `${invited.displayName} already has an invite that hasn't been opened. Make the link only if this is someone else.`;
 }
-
-export const KIN_TEAM_EMPTY = {
-  title: "No teammates yet",
-  detail: "Add someone by name and Kin gives you a link to send them.",
-} as const;
 
 export const KIN_TEAM_ONLY_OWNER = {
   title: "Only the owner can open this",
@@ -151,7 +149,7 @@ export interface KinTeammate {
   readonly removed: boolean;
   /** Removed, the level a new link brings them back at, as only the owner reads it. */
   readonly backAs: KinPeopleSetAccessInput["access"] | null;
-  /** The Team list's one secondary line: their roles and kind ("design · Co-owner"); "" when none. */
+  /** The Team list's one secondary line: their kind and roles ("Co-owner · Design"); "" when none. */
   readonly line: string;
   /** Said on the Team list only when they can't be reached as usual; null when all is well. */
   readonly status: KinTeammateStatus | null;
@@ -160,13 +158,12 @@ export interface KinTeammate {
 /** What the Team list says beside someone who isn't simply here: quiet words, never a badge. */
 export type KinTeammateStatus = "Away" | "Invited" | "No access";
 
-/** "3 open, 1 late", "2 open" or "Nothing open". */
-const kinLoadLine = (load: { readonly open: number; readonly late: number }) =>
-  load.open === 0
-    ? "Nothing open"
-    : load.late === 0
-      ? `${load.open} open`
-      : `${load.open} open, ${load.late} late`;
+/** "3 open tasks, 1 late", "1 open task" or "Nothing open". */
+const kinLoadLine = (load: { readonly open: number; readonly late: number }) => {
+  if (load.open === 0) return "Nothing open";
+  const open = load.open === 1 ? "1 open task" : `${load.open} open tasks`;
+  return load.late === 0 ? open : `${open}, ${load.late} late`;
+};
 
 /**
  * Open-task counts come with the profiles, which avatars keep alive and only people changes move.
@@ -235,7 +232,7 @@ const KIN_ACCESS_LABELS: Record<KinPersonAccess, string> = {
   member: "Member",
 };
 
-/** "design · Co-owner", "You", "Leads Atlas": who they are, never whether they joined. */
+/** "Co-owner · Design", "You", "Leads Atlas": who they are, never whether they joined. */
 const kinTeammateLine = (
   roles: string,
   state: KinTeammateState,
@@ -250,7 +247,7 @@ const kinTeammateLine = (
         : access === "co_owner"
           ? KIN_ACCESS_LABELS.co_owner
           : "";
-  return [roles, kind].filter((part) => part !== "").join(" · ") || kinLeadsLine(places);
+  return [kind, roles].filter((part) => part !== "").join(" · ") || kinLeadsLine(places);
 };
 
 /** Everyone on the team, joined or not, with the owner first. */
@@ -300,7 +297,7 @@ export function kinTeamView(
     rows.push({
       key: `person:${person.personId}`,
       name: person.displayName,
-      avatar: { kind: "person", seed: `person:${person.personId}` },
+      avatar: { kind: "person", seed: `person:${person.personId}`, name: person.displayName },
       personId: person.personId,
       inviteId: you || state === "owner" ? null : (invite?.inviteId ?? null),
       state,
@@ -343,7 +340,7 @@ export function kinTeamView(
     rows.push({
       key: `invite:${invite.inviteId}`,
       name: invite.displayName,
-      avatar: { kind: "person", seed: `invite:${invite.inviteId}` },
+      avatar: { kind: "person", seed: `invite:${invite.inviteId}`, name: invite.displayName },
       personId: null,
       inviteId: invite.inviteId,
       state: "invited",
@@ -473,13 +470,13 @@ export function kinInviteLink(httpBaseUrl: string, secret: string): string {
 }
 
 export const KIN_INVITE_LOCAL_ONLY_NOTE =
-  "This link uses an address that only works on this device, so it won't open on anyone else's. Open Kin at the address your team can reach, then make the link there.";
+  "This link uses an address that only works on this device, so it won't open on anyone else's. Open Avalon Flow at the address your team can reach, then make the link there.";
 
-/**
- * A link for another device or person: on the host's public address (`kin.access.me`
- * `publicUrl`) when it has one, else on the address this device reaches Kin at. `note` is said
- * beside it only when that final link opens nowhere but this machine.
- */
+export const KIN_INVITE_PUBLIC_HTTP_NOTE = msg(
+  "This link will be refused because it starts with http://. Open Avalon Flow at an https:// address, then make the link there.",
+);
+
+/** Prefer the host's public address, and warn when the resulting link won't open. */
 export function kinShareLink(
   address: { readonly publicUrl: string | undefined; readonly httpBaseUrl: string },
   secret: string,
@@ -487,7 +484,12 @@ export function kinShareLink(
   const link = kinInviteLink(address.publicUrl ?? address.httpBaseUrl, secret);
   return {
     link,
-    note: kinIsLocalOnlyHost(new URL(link).hostname) ? KIN_INVITE_LOCAL_ONLY_NOTE : null,
+    note:
+      inspectKinJoinLink(link, { exact: true })._tag === "Insecure"
+        ? KIN_INVITE_PUBLIC_HTTP_NOTE
+        : kinIsLocalOnlyHost(new URL(link).hostname)
+          ? KIN_INVITE_LOCAL_ONLY_NOTE
+          : null,
   };
 }
 
@@ -503,7 +505,7 @@ export function kinInviteLinkCopy(invite: {
   const name = invite.displayName;
   return {
     title: `Send this link to ${name}`,
-    detail: `Anyone with this link can join as ${name} until it is used. It works once, until ${formatKinInviteDay(invite.expiresAt)}. Kin doesn't send it for you and won't show it again; if it gets lost, make a new one here.${invite.replaced ? " The earlier link no longer works." : ""}`,
+    detail: `Anyone with this link can join as ${name} until it is used. It works once, until ${formatKinInviteDay(invite.expiresAt)}. Avalon Flow doesn't send it for you and won't show it again; if it gets lost, make a new one here.${invite.replaced ? " The earlier link no longer works." : ""}`,
   };
 }
 
@@ -600,6 +602,7 @@ export function kinAccessChangeCopy(
   name: string,
   access: KinPeopleSetAccessInput["access"],
   back = false,
+  shell?: KinShell | null,
 ): { readonly title: string; readonly detail: string; readonly confirm: string } {
   if (back)
     return access === "co_owner"
@@ -616,7 +619,7 @@ export function kinAccessChangeCopy(
   return access === "co_owner"
     ? {
         title: `Make ${name} a co-owner?`,
-        detail: `${name} will see Tasks, Money, Clients, Docs and Settings, use every agent in their own chats with it, and confirm what you can. Only you can change who is a co-owner.`,
+        detail: `${name} ${kinSectionNamed(shell, "will see Tasks, Money, Clients, Docs and Settings, use every agent in their own chats with it, and confirm what you can. Only you can change who is a co-owner.")}`,
         confirm: "Make co-owner",
       }
     : {
@@ -682,7 +685,8 @@ const isChatError = Schema.is(KinChatError);
 
 /** Why a team change didn't happen, in the owner's words. `doing` reads "make this link". */
 function kinTeamProblem(error: unknown, doing: string): string {
-  if (isChatError(error) && error.reason === "disabled") return "Kin is turned off on this server.";
+  if (isChatError(error) && error.reason === "disabled")
+    return "Avalon Flow is turned off on this server.";
   return kinFailureText(error, `Couldn't ${doing}.`, {
     refused: `Only the owner can ${doing}.`,
     gone: "That person or link is no longer here.",
@@ -840,18 +844,46 @@ export const KIN_TEAM_COPY = {
   profileRow: "Their skills, how to talk to them, and their hours",
 } as const;
 
+/** Past this many people Team has a search; fewer read at a glance. */
+export const KIN_TEAM_SEARCH_FROM = 20;
+
+/** Team's list once it is long: its search, its count and its honest end, web and phone. */
+export const KIN_TEAM_LIST = {
+  heading: (count: number) => `People · ${count}`,
+  search: "Search people",
+  everyone: (count: number) =>
+    count === 1 ? "1 person. That's everyone." : `${count} people. That's everyone.`,
+  matching: (shown: number, count: number) => `${shown} of ${count} people match`,
+  noMatch: "No one on the team matches.",
+} as const;
+
+/** The people a Team search shows: every typed word in their name, roles or line, in any case. */
+export function kinTeamSearch<R extends Pick<KinTeammate, "name" | "roles" | "line" | "detail">>(
+  rows: ReadonlyArray<R>,
+  query: string,
+): ReadonlyArray<R> {
+  const words = query
+    .toLocaleLowerCase()
+    .split(/\s+/)
+    .filter((word) => word !== "");
+  if (words.length === 0) return rows;
+  return rows.filter((row) => {
+    const text = `${row.name} ${row.roles} ${row.line} ${row.detail}`.toLocaleLowerCase();
+    return words.every((word) => text.includes(word));
+  });
+}
+
 /** Settings → Team, the page and its list, in the owner's words. */
 export const KIN_TEAM_PAGE = {
-  purpose: "The people in your company, and the agents everyone can talk to.",
-  talkTo: "Talk to",
+  purpose: "The people in your company, and the agents everyone can use.",
+  talkTo: "Agents everyone can use",
   people: "People",
   teamAgentDetail: "The agent everyone on your team can chat with",
   teamAgentRestricted: "Everyone can chat with it, except people you've restricted",
-  companyChatDetail: "One chat for the whole team; this agent answers when nobody is named",
+  companyChatDetail: "One chat for the whole team; the team agent answers when nobody is named",
   suggested: (name: string) => `${name} (suggested)`,
   /** The People section's line while nobody is restricted from messaging anyone. */
-  reachNone: "Everyone can message everyone. To restrict someone, open them.",
-  alone: "Only you so far. Add a teammate and Kin gives you a link to send them.",
+  reachNone: "Everyone can message everyone. To limit who someone can message, open their row.",
   loadFailed: "Couldn't load your team.",
   open: (name: string) => `Open ${name}`,
 } as const;
@@ -868,3 +900,36 @@ export const KIN_TEAMMATE_PAGE = {
   removeDetail: "Signs them out everywhere. A new link brings them back.",
   remove: "Remove",
 } as const;
+
+/** Team, read as groups: the people on it, then the invites nobody has opened yet, folded. */
+export const KIN_TEAM_GROUPS = {
+  invited: "Invited, not joined yet",
+  hideInvites: "Hide invites",
+  /** A new company's Team, with only its owner: one thing to do. */
+  aloneTitle: "Add the people you work with",
+  aloneDetail:
+    "You're the only one here so far. Each person gets a link to join and sees only what you let them.",
+  /** Add teammate asks the name; what they see starts at the usual and sits behind More. */
+  more: "More",
+  less: "Less",
+  seesDefault: (sees: KinPersonPlaceSwitches) => {
+    const places = KIN_PLACE_SWITCHES.filter((entry) => sees[entry.place]).map((entry) =>
+      entry.label.replace("Can see ", ""),
+    );
+    const last = places[places.length - 1];
+    return last === undefined
+      ? "Member · sees shared tasks only"
+      : `Member · can also see ${places.length === 1 ? last : `${places.slice(0, -1).join(", ")} and ${last}`}`;
+  },
+} as const;
+
+/** The people on the team, and apart from them the invites nobody has opened yet. */
+export function kinTeamGroups(rows: ReadonlyArray<KinTeammate>): {
+  readonly people: ReadonlyArray<KinTeammate>;
+  readonly invited: ReadonlyArray<KinTeammate>;
+} {
+  return {
+    people: rows.filter((row) => row.state !== "invited"),
+    invited: rows.filter((row) => row.state === "invited"),
+  };
+}

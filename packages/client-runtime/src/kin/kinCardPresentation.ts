@@ -3,7 +3,9 @@ import {
   KIN_BILL_BATCH_CARD,
   KIN_DOC_CARD,
   KIN_HOST_TROUBLE_CARD,
+  KIN_MAIL_RULE_CARD_TYPE,
   KIN_MEMORY_CHANGES_CARD,
+  KIN_MONEY_IN_CHECK_CARD,
   KIN_SOCIAL_PACK_CARD,
   KIN_SOCIAL_WEEK_CARD,
   KIN_STATEMENT_PASSWORD_CARD,
@@ -16,6 +18,7 @@ import {
   type EnvironmentId,
   type KinMessage,
   type KinOrgId,
+  type KinPersonId,
   type KinRoutineSection,
   type KinWidget,
   kinWhenFormat,
@@ -30,6 +33,8 @@ import { kinChartCardView, type KinChartView } from "./kinChart.ts";
 import { kinDocCardView, type KinDocCardView } from "./kinDocs.ts";
 import { kinHostTroubleCardView } from "./kinHostCare.ts";
 import { kinLinkLabel, kinSafeWebUrl } from "./kinLinks.ts";
+import { kinMailRuleCardView } from "./kinMailRules.ts";
+import { kinMoneyInCheckView, type KinMoneyInCheckView } from "./kinMoneyInCheck.ts";
 import { kinSentences } from "./kinScreenState.ts";
 import { kinZoneLabel } from "./kinTimeZone.ts";
 import {
@@ -39,6 +44,7 @@ import {
   type KinSocialWeekView,
 } from "./kinSocial.ts";
 import { kinChoiceCardView, type KinChoiceCardView } from "./kinChoicePresentation.ts";
+import { kinCountryCardView, type KinCountryCardView } from "./kinCompanyProfile.ts";
 import {
   formatKinDeferralTime,
   KIN_DEFERRAL_ACTIONS,
@@ -64,6 +70,12 @@ type TaskStatus = KinTaskCardState["status"];
 
 export type KinTaskTone = "active" | "attention" | "done" | "muted";
 
+/** One line of words under a task's title: `note` is the provider's own, smaller than `detail`. */
+export interface KinTaskLine {
+  readonly role: "detail" | "note";
+  readonly text: string;
+}
+
 export interface KinTaskCardView {
   readonly title: string;
   readonly status: TaskStatus;
@@ -71,9 +83,8 @@ export interface KinTaskCardView {
   readonly tone: KinTaskTone;
   /** True only while the task runs; drives the static working bar. */
   readonly working: boolean;
-  readonly detail: string | null;
-  /** The provider's own words under a failure Kin can't name, smaller than `detail`. */
-  readonly detailNote: string | null;
+  /** The words every task card and row shows under its title, in order. */
+  readonly lines: ReadonlyArray<KinTaskLine>;
   readonly model: string | null;
   /** Null when there is no thread, or this phone doesn't know its environment. */
   readonly open: { readonly environmentId: string; readonly threadId: string } | null;
@@ -86,6 +97,7 @@ export type KinCardView =
   | { readonly kind: "task"; readonly task: KinTaskCardView }
   | { readonly kind: "deferral"; readonly deferral: KinDeferralCardView }
   | { readonly kind: "choice"; readonly choice: KinChoiceCardView }
+  | { readonly kind: "country"; readonly country: KinCountryCardView }
   | { readonly kind: "chart"; readonly chart: KinChartView }
   | { readonly kind: "visual"; readonly orgId: KinOrgId; readonly visual: KinVisualCardState }
   | { readonly kind: "digest"; readonly digest: KinDigestCardView }
@@ -95,10 +107,13 @@ export type KinCardView =
   | { readonly kind: "statement_review"; readonly review: KinStatementReviewView }
   | { readonly kind: "statement_password"; readonly password: KinStatementPasswordView }
   | { readonly kind: "bill_batch"; readonly bills: KinBillBatchCardView }
+  | { readonly kind: "money_in_check"; readonly check: KinMoneyInCheckView }
   | { readonly kind: "social_week"; readonly week: KinSocialWeekView }
   | { readonly kind: "social_pack"; readonly pack: KinSocialPackView }
   /** Drawn with the reader's clock (`kinHostTroubleCardView`), so it carries the widget. */
   | { readonly kind: "host_trouble"; readonly widget: KinWidget }
+  /** Drawn with the reader's clock and level (`kinMailRuleCardView`), so it carries the widget. */
+  | { readonly kind: "mail_rule"; readonly widget: KinWidget }
   | { readonly kind: "missing" }
   /** A card this build can't draw: its own plain words, or nothing when it has none. */
   | { readonly kind: "unknown"; readonly text: string | null };
@@ -196,8 +211,10 @@ function kinTaskCardView(
     statusLabel: label,
     tone,
     working: state.status === "working",
-    detail,
-    detailNote,
+    lines: [
+      ...(detail === null ? [] : [{ role: "detail" as const, text: detail }]),
+      ...(detailNote === null ? [] : [{ role: "note" as const, text: detailNote }]),
+    ],
     model,
     open,
     unknownEnvironment: state.threadId !== null && !known,
@@ -308,6 +325,7 @@ export function kinReminderCardView(
   timeZone?: string,
   /** False for a teammate: only taps the host takes from them are offered. Unknown offers all. */
   ownerLevel?: boolean,
+  viewer: KinPersonId | null = null,
 ): KinDeferralCardView | null {
   const decoded = decodeReminder(widget.state);
   if (Option.isNone(decoded)) return null;
@@ -322,7 +340,7 @@ export function kinReminderCardView(
         : card.status === "snoozed" && card.snoozedUntil !== undefined
           ? [`Snoozed until ${formatKinDeferralTime(Date.parse(card.snoozedUntil), timeZone)}.`]
           : [`Due ${formatKinDeferralTime(Date.parse(card.dueAt), timeZone)}.`];
-  const asked = kinAskedByLine(card.askedBy);
+  const asked = kinAskedByLine(card.askedBy, viewer);
   if (asked !== null) lines.push(asked);
   return {
     widgetId: widget.widgetId,
@@ -528,6 +546,8 @@ export function kinCardView(
   /** Whether the viewer is owner-level; unknown offers every tap. */
   ownerLevel?: boolean,
   modelName: KinModelName = () => null,
+  /** The signed-in person, so a card they asked for doesn't tell them so. */
+  viewer: KinPersonId | null = null,
 ): KinCardView {
   const view = kinLiveCardView(
     widget,
@@ -535,6 +555,7 @@ export function kinCardView(
     isKnownEnvironment,
     ownerLevel,
     modelName,
+    viewer,
   );
   if (heldFor === null || view.kind !== "deferral" || !HELD_TYPES.has(widget?.type ?? ""))
     return view;
@@ -565,6 +586,7 @@ function kinLiveCardView(
   isKnownEnvironment: (environmentId: EnvironmentId) => boolean,
   ownerLevel: boolean | undefined,
   modelName: KinModelName,
+  viewer: KinPersonId | null,
 ): KinCardView {
   if (widget === undefined) return { kind: "missing" };
   if (widget.widgetClass !== "native") return unknown(widget);
@@ -579,11 +601,11 @@ function kinLiveCardView(
         : unknown(widget);
     }
     case "deferral": {
-      const deferral = kinDeferralCardView(widget, undefined, ownerLevel);
+      const deferral = kinDeferralCardView(widget, undefined, ownerLevel, viewer);
       return deferral === null ? unknown(widget) : { kind: "deferral", deferral };
     }
     case "reminder": {
-      const deferral = kinReminderCardView(widget, undefined, ownerLevel);
+      const deferral = kinReminderCardView(widget, undefined, ownerLevel, viewer);
       return deferral === null ? unknown(widget) : { kind: "deferral", deferral };
     }
     case "scheduled_task": {
@@ -593,6 +615,10 @@ function kinLiveCardView(
     case "choice": {
       const choice = kinChoiceCardView(widget);
       return choice === null ? unknown(widget) : { kind: "choice", choice };
+    }
+    case "country": {
+      const country = kinCountryCardView(widget);
+      return country === null ? unknown(widget) : { kind: "country", country };
     }
     case "chart": {
       const chart = kinChartCardView(widget);
@@ -630,6 +656,10 @@ function kinLiveCardView(
       const bills = kinBillBatchCardView(widget);
       return bills === null ? unknown(widget) : { kind: "bill_batch", bills };
     }
+    case KIN_MONEY_IN_CHECK_CARD: {
+      const check = kinMoneyInCheckView(widget);
+      return check === null ? unknown(widget) : { kind: "money_in_check", check };
+    }
     case KIN_MEMORY_CHANGES_CARD: {
       const changes = kinMemoryChangesView(widget);
       return changes === null ? unknown(widget) : { kind: "memory_changes", changes };
@@ -646,6 +676,10 @@ function kinLiveCardView(
       return kinHostTroubleCardView(widget, String) === null
         ? unknown(widget)
         : { kind: "host_trouble", widget };
+    case KIN_MAIL_RULE_CARD_TYPE:
+      return kinMailRuleCardView(widget, { nowMs: 0 }) === null
+        ? unknown(widget)
+        : { kind: "mail_rule", widget };
     default:
       return unknown(widget);
   }
@@ -659,7 +693,7 @@ export const KIN_CARD_COPY = {
   allowHostDetail:
     "The visual asked for this itself; nobody checked the host. Once allowed, every visual in this workspace can load from it and send it anything a visual shows. Allow only a host you trust. You can remove it later under Team.",
   saveFileFailed: "Couldn't save this file",
-  svgUnsafe: (error: string) => `Kin couldn't save this SVG safely: ${error}.`,
+  svgUnsafe: (error: string) => `Avalon Flow couldn't save this SVG safely: ${error}.`,
   visualFailed: "Couldn't load this visual.",
   visualGone: "This visual is no longer available.",
   visualAllowAll: "Allow for every visual",

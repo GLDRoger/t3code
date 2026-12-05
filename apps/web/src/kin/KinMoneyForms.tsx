@@ -13,11 +13,25 @@ import {
   kinInvoiceTax,
   kinInvoiceTaxText,
   kinInvoiceTyped,
+  kinLineTax,
   type KinBillToDraft,
   type KinExpenseDraft,
   type KinInvoiceDraft,
 } from "@t3tools/client-runtime/kin/kinMoneyForms";
 import { KIN_BILL_TO, kinBillToOffered } from "@t3tools/client-runtime/kin/kinBillTo";
+import {
+  KIN_BILLS,
+  kinBillCurrencies,
+  kinBillFixFirstNeed,
+  kinBillFixInput,
+  kinBillFixNeeds,
+  kinBillFixStillNeeded,
+  kinBillName,
+  type KinBillFixDraft,
+  type KinBillFixField,
+  type KinBillRowView,
+} from "@t3tools/client-runtime/kin/kinBills";
+import { kinCurrencyName } from "@t3tools/client-runtime/kin/kinCurrency";
 import {
   KIN_GST_STATE_NAMES,
   KIN_WORK_FORM_COPY,
@@ -28,9 +42,14 @@ import type { KinWorkRef } from "@t3tools/client-runtime/kin/kinWork";
 import { kinWorkDayOf } from "@t3tools/client-runtime/kin/kinWork";
 import { KIN_WORK_COPY } from "@t3tools/client-runtime/kin/kinWorkChanges";
 import { KIN_DEFAULT_HOME_CURRENCY, type KinFileRef, type KinRecordKey } from "@t3tools/contracts";
-import { ChevronDownIcon } from "lucide-react";
-import { useId, useState } from "react";
+import { ChevronDownIcon, FileIcon } from "lucide-react";
+import { useId, useRef, useState } from "react";
 
+import {
+  ExpandedImageDialogHost,
+  openExpandedImagePreview,
+} from "../components/chat/ExpandedImageDialog";
+import { AttachmentImage } from "../components/media/AttachmentImage";
 import { Alert, AlertAction, AlertDescription } from "../components/ui/alert";
 import {
   AlertDialog,
@@ -60,10 +79,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from "../components/ui/select";
+import { Spinner } from "../components/ui/spinner";
 import { Textarea } from "../components/ui/textarea";
 import { randomUUID } from "../lib/utils";
 import { KinLinesEditor } from "./KinMoneyAnswers";
 import { KinPlaceCombobox } from "./KinPlaceCombobox";
+import { useKinBillFix } from "./useKinBills";
 import { useNowMinuteMs } from "./useKinClock";
 import {
   kinListsOf,
@@ -74,7 +95,12 @@ import {
   useKinWorkFiles,
 } from "./useKinMoney";
 import { useKinNewExpense, useKinNewInvoice } from "./useKinMoneyAnswers";
-import { useKinWorkChoices, useKinWorkDirectory, type KinWorkTarget } from "./useKinWork";
+import {
+  useKinClientAccountsForTax,
+  useKinWorkChoices,
+  useKinWorkDirectory,
+  type KinWorkTarget,
+} from "./useKinWork";
 import { useKinSectionNamed, useKinSectionOn } from "./useKinShell";
 
 const NONE = "none";
@@ -89,9 +115,12 @@ function FormDialog(props: {
   readonly saveLabel: string;
   readonly onSave: () => void;
   readonly onClose: () => void;
+  /** The field the form opens on, instead of its first control. */
+  readonly initialFocus?: () => HTMLElement | null;
   readonly children: React.ReactNode;
 }) {
   const [asking, setAsking] = useState(false);
+  const { initialFocus } = props;
   const close = () => {
     if (props.busy) return;
     if (props.typed) setAsking(true);
@@ -105,12 +134,15 @@ function FormDialog(props: {
           if (!open) close();
         }}
       >
-        <DialogPopup className="max-w-2xl">
+        <DialogPopup
+          className="max-w-2xl"
+          {...(initialFocus === undefined ? {} : { initialFocus: () => initialFocus() ?? true })}
+        >
           <form
             className="contents"
             onSubmit={(event) => {
               event.preventDefault();
-              props.onSave();
+              if (!props.busy) props.onSave();
             }}
           >
             <DialogHeader>
@@ -127,7 +159,14 @@ function FormDialog(props: {
                 {KIN_WORK_COPY.cancel}
               </Button>
               <Button type="submit" disabled={props.busy} aria-busy={props.busy}>
-                {props.saveLabel}
+                {props.busy ? (
+                  <>
+                    <Spinner aria-hidden />
+                    {KIN_WORK_COPY.saving}
+                  </>
+                ) : (
+                  props.saveLabel
+                )}
               </Button>
             </DialogFooter>
           </form>
@@ -153,9 +192,14 @@ function FormDialog(props: {
   );
 }
 
-function Problem(props: { readonly text: string | null }) {
+function Problem(props: { readonly text: string | null; readonly seen?: boolean }) {
   return props.text === null ? null : (
-    <Alert variant="error">
+    <Alert
+      variant="error"
+      {...(props.seen === true
+        ? { ref: (node: HTMLElement | null) => node?.scrollIntoView({ block: "nearest" }) }
+        : {})}
+    >
       <AlertDescription>{props.text}</AlertDescription>
     </Alert>
   );
@@ -332,6 +376,12 @@ export function KinNewInvoiceDialog(
   const tax = profile.state._tag === "ready" ? kinInvoiceTax(profile.state.value) : null;
   const gst = tax?._tag === "gst";
   const taxText = tax === null ? null : kinInvoiceTaxText(tax);
+  const billedClient = byName ? null : (draft.party ?? (projectClient as KinRecordKey | null));
+  const clientAccountsForTax = useKinClientAccountsForTax(props, billedClient);
+  const rawLineTax = kinLineTax(tax, { gstRate: draft.gstRate, clientAccountsForTax });
+  const lineTax = rawLineTax.show
+    ? rawLineTax
+    : { show: false as const, note: rawLineTax.note === null ? null : named(rawLineTax.note) };
   const ids = { what: useId(), rate: useId(), due: useId(), notes: useId() };
   const today = kinWorkDayOf(new Date(useNowMinuteMs()));
   const clientRef =
@@ -344,10 +394,11 @@ export function KinNewInvoiceDialog(
   const save = async () => {
     const checked = kinInvoiceInput(props.orgId, draft, {
       currency,
-      gst: gst && tax.registered,
+      gst: gst && tax.registered && !clientAccountsForTax,
       clientRequestId: requestId,
       byName,
       india,
+      tax: lineTax.show,
       projectClient,
     });
     if (!checked.ok) return setProblem(checked.problem);
@@ -383,7 +434,7 @@ export function KinNewInvoiceDialog(
     <FormDialog
       title={KIN_MONEY_FORMS.invoice.title}
       detail={KIN_MONEY_FORMS.invoice.detail}
-      typed={made === null && kinInvoiceTyped(draft, opened)}
+      typed={kinInvoiceTyped(draft, opened)}
       busy={saving.busy}
       discardTitle={KIN_MONEY_FORMS.discard.invoice}
       saveLabel={
@@ -438,6 +489,7 @@ export function KinNewInvoiceDialog(
         disabled={locked}
         codes={gst}
         detail={KIN_MONEY_FORMS.invoice.linesDetail}
+        tax={lineTax}
         onChange={(lines) => set({ lines })}
       />
       {kinInvoiceBeforeTax(draft.lines, currency) === null ? null : (
@@ -446,7 +498,7 @@ export function KinNewInvoiceDialog(
         </p>
       )}
       <Slip line={slip} />
-      {gst && tax.registered ? (
+      {!lineTax.show && lineTax.note !== null ? null : gst && tax.registered ? (
         <div className="flex flex-col gap-1.5">
           <Label htmlFor={ids.rate}>{KIN_MONEY_FORMS.invoice.gstRate}</Label>
           <Input
@@ -543,6 +595,269 @@ export function KinNewInvoiceDialog(
   );
 }
 
+/** The currency a plain amount is in: the company's unless another is picked. */
+function CurrencyPick(props: {
+  readonly id: string;
+  readonly label: React.ReactNode;
+  readonly value: string;
+  readonly options: ReadonlyArray<string>;
+  readonly onPick: (currency: string) => void;
+}) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <Label htmlFor={props.id}>{props.label}</Label>
+      <Select
+        value={props.value}
+        onValueChange={(picked) => {
+          if (picked !== null) props.onPick(picked);
+        }}
+      >
+        <SelectTrigger id={props.id} className="w-full">
+          <SelectValue>{kinCurrencyName(props.value)}</SelectValue>
+        </SelectTrigger>
+        <SelectPopup>
+          {props.options.map((one) => (
+            <SelectItem key={one} value={one}>
+              {kinCurrencyName(one)}
+            </SelectItem>
+          ))}
+        </SelectPopup>
+      </Select>
+    </div>
+  );
+}
+
+/**
+ * Fix and keep: a bill not read cleanly, its picture above every figure read filled in and each
+ * one still needed marked, kept as an expense with the person's figures on save.
+ */
+export function KinBillFixDialog(
+  props: KinWorkTarget & {
+    readonly view: KinBillRowView;
+    /** The bill's smaller copy the form draws, and what opens on a tap. */
+    readonly src: string | null;
+    readonly original: string | null;
+    readonly start: KinBillFixDraft;
+    readonly categories: ReadonlyArray<{ readonly value: string; readonly label: string }>;
+    readonly home: string;
+    readonly onClose: () => void;
+  },
+) {
+  const [draft, setDraft] = useState(props.start);
+  const [problem, setProblem] = useState<{
+    readonly field: KinBillFixField;
+    readonly text: string;
+  } | null>(null);
+  const fix = useKinBillFix(props);
+  const needList = kinBillFixNeeds(draft);
+  const needs = new Set<string>(needList);
+  const [opensOn] = useState(() => kinBillFixFirstNeed(props.start));
+  const inputs = useRef<Partial<Record<KinBillFixField, HTMLInputElement | null>>>({});
+  const copy = KIN_BILLS.fix;
+  const field = KIN_BILLS.field;
+  const ids = {
+    vendor: useId(),
+    date: useId(),
+    amount: useId(),
+    currency: useId(),
+    tax: useId(),
+    category: useId(),
+    number: useId(),
+  };
+  const set = (patch: Partial<KinBillFixDraft>) => {
+    setDraft((current) => ({ ...current, ...patch }));
+    setProblem(null);
+  };
+  const label = (key: keyof KinBillFixDraft, text: string) => (
+    <Label htmlFor={ids[key]}>
+      {text}
+      {needs.has(key) ? (
+        <span className="font-normal text-warning-foreground">{copy.needed}</span>
+      ) : null}
+    </Label>
+  );
+  const input = (key: KinBillFixField) => ({
+    id: ids[key],
+    ref: (node: HTMLInputElement | null) => {
+      inputs.current[key] = node;
+    },
+    "aria-invalid": problem?.field === key ? true : undefined,
+  });
+  const beside = (key: KinBillFixField) =>
+    problem?.field === key ? <Problem text={problem.text} seen /> : null;
+  const save = async () => {
+    const checked = kinBillFixInput(draft);
+    if (!checked.ok) return setProblem({ field: checked.field, text: checked.problem });
+    if (await fix.save(props.view.row.sha256, checked.entered)) props.onClose();
+  };
+  const previewKey = `kin-bill-fix:${props.view.key}`;
+  const stillNeeded = kinBillFixStillNeeded(needList);
+  return (
+    <FormDialog
+      title={copy.title}
+      detail={copy.hint}
+      typed={JSON.stringify(draft) !== JSON.stringify(props.start)}
+      busy={fix.busy}
+      discardTitle={KIN_MONEY_FORMS.discard.expense}
+      saveLabel={copy.keep}
+      onSave={() => void save()}
+      onClose={props.onClose}
+      {...(opensOn === null ? {} : { initialFocus: () => inputs.current[opensOn] ?? null })}
+    >
+      <BillPicture {...props} previewKey={previewKey} />
+      {stillNeeded === null ? null : (
+        <p className="text-sm text-warning-foreground">{stillNeeded}</p>
+      )}
+      <div className="flex flex-col gap-1.5">
+        {label("vendor", field.vendor)}
+        <Input
+          {...input("vendor")}
+          maxLength={200}
+          autoComplete="off"
+          aria-required
+          value={draft.vendor}
+          onChange={(event) => set({ vendor: event.target.value })}
+        />
+        {beside("vendor")}
+      </div>
+      <div className="flex flex-col gap-1.5">
+        {label("date", field.date)}
+        <Input
+          {...input("date")}
+          type="date"
+          aria-required
+          value={draft.date}
+          onChange={(event) => set({ date: event.target.value })}
+        />
+        {beside("date")}
+      </div>
+      <div className="grid grid-cols-2 gap-3">
+        <div className="flex flex-col gap-1.5">
+          {label("amount", field.amount)}
+          <Input
+            {...input("amount")}
+            autoComplete="off"
+            aria-required
+            placeholder={KIN_MONEY_FORMS.expense.amountPlaceholder}
+            value={draft.amount}
+            onChange={(event) => set({ amount: event.target.value })}
+          />
+        </div>
+        <CurrencyPick
+          id={ids.currency}
+          label={copy.currency}
+          value={draft.currency}
+          options={kinBillCurrencies(props.home, props.start.currency)}
+          onPick={(currency) => set({ currency })}
+        />
+      </div>
+      {beside("amount")}
+      <div className="grid grid-cols-2 gap-3">
+        <div className="flex flex-col gap-1.5">
+          {label("tax", field.tax)}
+          <Input
+            {...input("tax")}
+            autoComplete="off"
+            value={draft.tax}
+            onChange={(event) => set({ tax: event.target.value })}
+          />
+        </div>
+        <div className="flex flex-col gap-1.5">
+          {label("number", field.number)}
+          <Input
+            id={ids.number}
+            maxLength={200}
+            autoComplete="off"
+            value={draft.number}
+            onChange={(event) => set({ number: event.target.value })}
+          />
+        </div>
+      </div>
+      {beside("tax")}
+      {props.categories.length === 0 ? null : (
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor={ids.category}>{field.category}</Label>
+          <Select
+            value={draft.category === "" ? NONE : draft.category}
+            onValueChange={(picked) =>
+              set({ category: picked === NONE || picked === null ? "" : picked })
+            }
+          >
+            <SelectTrigger id={ids.category} className="w-full">
+              <SelectValue>
+                {props.categories.find((one) => one.value === draft.category)?.label ??
+                  KIN_MONEY_FORMS.expense.noCategory}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectPopup>
+              <SelectItem value={NONE}>{KIN_MONEY_FORMS.expense.noCategory}</SelectItem>
+              {props.categories.map((one) => (
+                <SelectItem key={one.value} value={one.value}>
+                  {one.label}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+        </div>
+      )}
+      {/* A refusal about no one field sits last, right above Keep. */}
+      <Problem text={fix.problem} seen />
+      <ExpandedImageDialogHost threadKey={previewKey} />
+    </FormDialog>
+  );
+}
+
+/**
+ * The bill itself above its form, so a missing figure is read off it while typing: a photo large
+ * enough to read that opens the full picture on a tap, or a file's row that opens it.
+ */
+function BillPicture(props: {
+  readonly view: KinBillRowView;
+  readonly src: string | null;
+  readonly original: string | null;
+  readonly previewKey: string;
+}) {
+  const { view, src } = props;
+  const name = kinBillName(view.row);
+  const opens = props.original ?? src;
+  if (view.asFile)
+    return (
+      <a
+        {...(opens === null ? {} : { href: opens, download: view.file.name })}
+        aria-label={`Download ${name}`}
+        aria-disabled={opens === null}
+        className="flex min-w-0 items-center gap-2 py-1 text-sm text-foreground underline-offset-4 hover:underline"
+      >
+        <FileIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+        <span className="min-w-0 truncate">{name}</span>
+      </a>
+    );
+  return src === null ? (
+    <span className="block h-72 w-full rounded-lg border border-border/80 bg-muted" />
+  ) : (
+    <button
+      type="button"
+      aria-label={`Open ${name}`}
+      onClick={() =>
+        openExpandedImagePreview(props.previewKey, {
+          images: [{ src: opens ?? src, name, mimeType: view.file.mimeType }],
+          index: 0,
+        })
+      }
+      className="block h-72 w-full shrink-0 cursor-zoom-in overflow-hidden rounded-lg border border-border/80 bg-muted outline-none ring-ring focus-visible:ring-2 focus-visible:ring-inset"
+    >
+      <AttachmentImage
+        name={view.file.name}
+        mimeType={view.picture.mimeType}
+        src={src}
+        alt={name}
+        decoding="async"
+        className="block size-full object-contain"
+      />
+    </button>
+  );
+}
+
 /** A new expense typed by hand; the first one starts the company's Expenses list. */
 export function KinNewExpenseDialog(
   props: KinWorkTarget & {
@@ -578,10 +893,12 @@ export function KinNewExpenseDialog(
     start === undefined || chatFiles.some((file) => file.attachmentId === start.attachmentId)
       ? chatFiles
       : [start, ...chatFiles];
+  const currencies = kinBillCurrencies(currency, opened.currency);
   const ids = {
     what: useId(),
     amount: useId(),
     amountHint: useId(),
+    currency: useId(),
     day: useId(),
     vendor: useId(),
     category: useId(),
@@ -670,15 +987,22 @@ export function KinNewExpenseDialog(
             {KIN_MONEY_FORMS.expense.amountRefundHint}
           </p>
         </div>
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor={ids.day}>{KIN_MONEY_FORMS.expense.paidOn}</Label>
-          <Input
-            id={ids.day}
-            type="date"
-            value={draft.paidOn}
-            onChange={(event) => set({ paidOn: event.target.value })}
-          />
-        </div>
+        <CurrencyPick
+          id={ids.currency}
+          label={KIN_MONEY_FORMS.expense.currency}
+          value={draft.currency || currency}
+          options={currencies}
+          onPick={(picked) => set({ currency: picked === currency ? "" : picked })}
+        />
+      </div>
+      <div className="flex flex-col gap-1.5">
+        <Label htmlFor={ids.day}>{KIN_MONEY_FORMS.expense.paidOn}</Label>
+        <Input
+          id={ids.day}
+          type="date"
+          value={draft.paidOn}
+          onChange={(event) => set({ paidOn: event.target.value })}
+        />
       </div>
       <Slip line={slip} />
       {draft.paidOn > today ? (

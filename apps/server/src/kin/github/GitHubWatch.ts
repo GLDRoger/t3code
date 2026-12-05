@@ -1,11 +1,20 @@
 import {
+  githubWakeHasShell,
+  KinAgentId,
   KinChatError,
+  type KinChatId,
   KinEvent,
   KinEventId,
+  KinMessageId,
   KinOrgId,
   type KinGithubTrigger,
   type KinPersonId,
+  type KinWakeupId,
 } from "@t3tools/contracts";
+import {
+  isRateLimited,
+  retryAtFrom,
+} from "@t3tools/source-control-github/server/GitHubRequestPolicy";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -19,23 +28,30 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { ServerConfig } from "../../config.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
+import { KinChatHub } from "../chat/KinChatHub.ts";
+import { KinChatRepository } from "../chat/KinChatRepository.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { pullRequestAbout } from "../questions/rules.ts";
 import { KinGitHubLogin } from "../connections/GitHubLogin.ts";
 import { KinServer } from "../KinServer.ts";
+import { turnChat } from "../lead/Audience.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
 import { ENGINEERING_DOMAIN, liveLead } from "../lead/orgLeads.ts";
 import { KinRecords } from "../work/KinRecords.ts";
 import { githubClosed } from "../work/githubEntries.ts";
 import { agentPostKeys, agentPostLines, signed } from "./agentMark.ts";
 import { headKey, receiptOf } from "./boundReview.ts";
-import { UNFINISHED } from "./askedFor.ts";
+import { postedLine, UNFINISHED } from "./askedFor.ts";
 import { AGENT_POSTS_FILE, GH_APP_FOLDER } from "./ghSign.ts";
 import {
   type DecideContext,
   decideTriggers,
+  GITHUB_TRIGGER_WORDS,
   isAgentsOwn,
-  KIN_LABEL,
+  isTriage,
+  isWakeLabel,
+  TRIAGE_REPLIES,
+  triageReplies,
   type ThreadComment,
   type ThreadSnapshot,
   type Trigger,
@@ -46,12 +62,23 @@ import {
   knownRepos,
   type KnownRepo,
   repoList,
+  triageIsOn,
+  triageStates,
   watchRow,
   type WatchRow,
 } from "./githubWatchStore.ts";
 import { gitHubApp } from "./KinGitHubApp.ts";
 import { KinGitHubHook } from "./appHook.ts";
+import {
+  CHECKS_OFFER,
+  checkAuthorLinked,
+  checksAt,
+  checksFollowUp,
+  checksLine,
+  claimChecksOffer,
+} from "./headChecks.ts";
 import { HOUR_MS, MINUTE_MS } from "../durations.ts";
+import { iso } from "../dayText.ts";
 
 /**
  * Watches GitHub with the owner's own login: notifications and his own events, both conditional, so
@@ -76,12 +103,12 @@ const POSTS_KEPT_MS = 7 * 24 * HOUR_MS;
 const HANDLED_KEPT_MS = 30 * 24 * HOUR_MS;
 const PRUNE_EVERY_MS = 24 * HOUR_MS;
 export const WAKES_PER_LOOK = 10;
-/** Automatic wakes an hour, per org, for people who can't write to the repo. */
-export const OUTSIDE_WAKES_PER_HOUR = 10;
+/** Automatic wakes an hour for outside activity per org and for issue triage per repo. */
+export const AUTO_WAKES_PER_HOUR = 10;
 const THREADS_PER_LOOK = 30;
 /** Replies an agent makes in one issue or PR in an hour before it stops and says so. */
 export const PER_THREAD_HOURLY = 5;
-const DIFF_CAP = 30_000;
+export const DIFF_CAP = 30_000;
 /** A moved head is re-reviewed once nothing has changed on the PR for this long. */
 const STILL_MS = 5 * MINUTE_MS;
 /** How long after Kin's last review of a repo's PR the watch still lists that repo's PRs. */
@@ -93,7 +120,7 @@ const IDLE_KEPT_MS = 30 * MINUTE_MS;
 const PERMISSION_KEPT_MS = 10 * MINUTE_MS;
 
 export const capNote = (count: number) =>
-  `I've replied ${count} times here in an hour, so I'm stopping for now; say /kin again to continue.`;
+  `I've replied ${count} times here in an hour, so I'm stopping for now; say /${GITHUB_TRIGGER_WORDS[0]} again to continue.`;
 
 export interface ApiAnswer {
   /** 0 when gh couldn't reach GitHub or holds no login. */
@@ -101,6 +128,8 @@ export interface ApiAnswer {
   readonly headers: Readonly<Record<string, string>>;
   readonly body: unknown;
   readonly text: string;
+  /** gh's output was cut at Kin's limit: the body is only its start. */
+  readonly truncated?: true;
 }
 
 const parseJson = (text: string): { readonly ok: boolean; readonly value: unknown } => {
@@ -182,7 +211,8 @@ export const ghApiLayer = Layer.effect(
           args,
           request.body === undefined ? undefined : toJson(request.body),
         );
-        return parseGhApi(run.out);
+        const answer = parseGhApi(run.out);
+        return run.truncated === true ? { ...answer, truncated: true as const } : answer;
       }),
     });
   }),
@@ -191,15 +221,15 @@ export const ghApiLayer = Layer.effect(
 /** The plain words for a failed look, and how to fix it. */
 const problemOf = (answer: ApiAnswer) => {
   if (answer.status === 401 || /bad credentials|HTTP 401/i.test(answer.text))
-    return "GitHub signed Kin out. Reconnect GitHub in Settings → Connections.";
+    return "GitHub signed Avalon Flow out. Reconnect GitHub in Settings → Connections.";
   if (answer.status === 403 || answer.status === 404)
     return "This GitHub login can't read notifications. Reconnect GitHub, or use a token with the repo and notifications scopes.";
   if (answer.status === 0)
-    return "Kin couldn't reach GitHub just now. It tries again in a few minutes.";
-  return `GitHub answered ${answer.status}. Kin tries again in a few minutes.`;
+    return "Avalon Flow couldn't reach GitHub just now. It tries again in a few minutes.";
+  return `GitHub answered ${answer.status}. Avalon Flow tries again in a few minutes.`;
 };
 
-const Login = Schema.Struct({ login: Schema.String });
+const Login = Schema.Struct({ login: Schema.String, type: Schema.optional(Schema.String) });
 const Notification = Schema.Struct({
   reason: Schema.String,
   updated_at: Schema.optional(Schema.String),
@@ -250,7 +280,7 @@ const Pull = Schema.Struct({
     sha: Schema.String,
     repo: Schema.NullOr(Schema.Struct({ full_name: Schema.String })),
   }),
-  base: Schema.Struct({ ref: Schema.String }),
+  base: Schema.Struct({ ref: Schema.String, sha: Schema.optional(Schema.String) }),
   updated_at: Schema.optional(Schema.String),
   additions: Schema.optional(Schema.Int),
   deletions: Schema.optional(Schema.Int),
@@ -289,6 +319,15 @@ const decodeMemberships = Schema.decodeUnknownOption(
 );
 const decodeIssue = Schema.decodeUnknownOption(Issue);
 const decodePull = Schema.decodeUnknownOption(Pull);
+const decodeReviewPull = Schema.decodeUnknownOption(
+  Schema.Struct({ ...Pull.fields, user: Schema.optional(Schema.NullOr(Login)) }),
+);
+const decodeOpenIssues = Schema.decodeUnknownOption(Schema.Array(Issue));
+const decodeIssueSearch = Schema.decodeUnknownOption(
+  Schema.Struct({
+    items: Schema.Array(Schema.Struct({ ...Issue.fields, repository_url: Schema.String })),
+  }),
+);
 const decodeComments = Schema.decodeUnknownOption(Schema.Array(Comment));
 const decodeChecks = Schema.decodeUnknownOption(CheckRuns);
 const decodePermission = Schema.decodeUnknownOption(Permission);
@@ -307,8 +346,13 @@ const decodeOpenPulls = Schema.decodeUnknownOption(
 const toJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodeEvent = Schema.decodeUnknownEffect(KinEvent);
 
-const FAILED = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure"]);
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+export const FAILED = new Set([
+  "failure",
+  "timed_out",
+  "cancelled",
+  "action_required",
+  "startup_failure",
+]);
 const parsed = (text: string) => {
   const at = Date.parse(text);
   return Number.isFinite(at) ? at : 0;
@@ -327,7 +371,21 @@ interface Thread {
   activeAt?: number;
 }
 
-/** Reads one issue or PR and what is new on it since `since`. */
+export const isGitHubRateLimited = (
+  { status, headers, text }: ApiAnswer,
+  errors?: Parameters<typeof isRateLimited>[0]["graphqlErrors"],
+) =>
+  isRateLimited({
+    status,
+    headers,
+    body: text,
+    ...(errors?.length ? { graphqlErrors: errors } : {}),
+  });
+
+export const refusedFor = (answer: ApiAnswer, now: number) =>
+  isGitHubRateLimited(answer) ? { until: retryAtFrom(answer.headers, now) } : undefined;
+
+/** Reads one issue or PR and what is new on it since `since`; `refused` when GitHub refused it. */
 export const readThread = Effect.fn("KinGitHubWatch.snapshot")(function* (
   get: (path: string) => Effect.Effect<ApiAnswer>,
   thread: Thread,
@@ -335,6 +393,8 @@ export const readThread = Effect.fn("KinGitHubWatch.snapshot")(function* (
 ) {
   const base = `repos/${thread.repo}`;
   const issueAnswer = yield* get(`${base}/issues/${thread.number}`);
+  const refused = refusedFor(issueAnswer, yield* Clock.currentTimeMillis);
+  if (refused !== undefined) return { refused };
   const issue = issueAnswer.status === 200 ? decodeIssue(issueAnswer.body) : Option.none();
   if (Option.isNone(issue)) return undefined;
   const pull = issue.value.pull_request !== undefined;
@@ -342,6 +402,8 @@ export const readThread = Effect.fn("KinGitHubWatch.snapshot")(function* (
   let pullTag: string | undefined;
   if (pull) {
     const answer = yield* get(`${base}/pulls/${thread.number}`);
+    const pullRefused = refusedFor(answer, yield* Clock.currentTimeMillis);
+    if (pullRefused !== undefined) return { refused: pullRefused };
     pullFacts = answer.status === 200 ? decodePull(answer.body) : Option.none();
     pullTag = answer.headers.etag;
   }
@@ -357,6 +419,7 @@ export const readThread = Effect.fn("KinGitHubWatch.snapshot")(function* (
         kind,
         body: comment.body ?? "",
         author: comment.user?.login ?? "ghost",
+        bot: comment.user?.type === "Bot",
         association: comment.author_association,
         createdAt: parsed(comment.created_at),
         ...(comment.path === undefined ? {} : { path: comment.path }),
@@ -375,6 +438,7 @@ export const readThread = Effect.fn("KinGitHubWatch.snapshot")(function* (
       title: issue.value.title,
       body: issue.value.body ?? "",
       author: issue.value.user?.login ?? "ghost",
+      authorBot: issue.value.user?.type === "Bot",
       association: issue.value.author_association,
       open: issue.value.state === "open",
       draft: facts?.draft === true,
@@ -390,6 +454,7 @@ export const readThread = Effect.fn("KinGitHubWatch.snapshot")(function* (
               headRef: facts.head.ref,
               baseRef: facts.base.ref,
               headSha: facts.head.sha,
+              ...(facts.base.sha === undefined ? {} : { baseSha: facts.base.sha }),
               fork: (facts.head.repo?.full_name ?? "").toLowerCase() !== thread.repo.toLowerCase(),
               ...(facts.updated_at === undefined ? {} : { updatedAt: parsed(facts.updated_at) }),
             },
@@ -417,17 +482,27 @@ export const writesTo = Effect.fn("KinGitHubWatch.writesTo")(function* (
   return WRITE_ROLES.has(found.value.permission) || WRITE_ROLES.has(found.value.role_name ?? "");
 });
 
-/** Who last applied the `kin` label to an issue or PR, from its first page of events. */
-const labelActor = Effect.fn("KinGitHubWatch.labelActor")(function* (
+/** The latest applier of each active wake label, newest first, from the first page of events. */
+const labelActors = Effect.fn("KinGitHubWatch.labelActor")(function* (
   get: (path: string) => Effect.Effect<ApiAnswer>,
-  repo: string,
-  number: number,
+  { repo, number, labels }: ThreadSnapshot,
 ) {
-  const answer = yield* get(`repos/${repo}/issues/${number}/events?per_page=100`);
+  const pageSize = 100;
+  const answer = yield* get(`repos/${repo}/issues/${number}/events?per_page=${pageSize}`);
   const found = answer.status === 200 ? decodeIssueEvents(answer.body) : Option.none();
-  return Option.getOrElse(found, () => []).findLast(
-    (event) => event.event === "labeled" && event.label?.name.toLowerCase() === KIN_LABEL,
-  )?.actor?.login;
+  if (Option.isNone(found)) return undefined;
+  const active = new Set(labels.filter(isWakeLabel).map((label) => label.toLowerCase()));
+  const logins: string[] = [];
+  for (let index = found.value.length - 1; index >= 0 && active.size > 0; index--) {
+    const event = found.value[index];
+    if (event?.event !== "labeled" || event.label === undefined) continue;
+    if (active.delete(event.label.name.toLowerCase()) && event.actor?.login !== undefined)
+      logins.push(event.actor.login);
+  }
+  return {
+    logins,
+    latest: found.value.length < pageSize && !/rel="next"/i.test(answer.headers.link ?? ""),
+  };
 });
 
 /** A re-review's head Kin last reviewed, and whether its diff is the whole PR's. */
@@ -442,6 +517,7 @@ const triggerFacts = (
   ownerLogin: string,
   diff: string | undefined,
   reReview: ReReview | undefined,
+  ownerAuthored: true | undefined,
 ): KinGithubTrigger => ({
   key: trigger.key,
   kind: trigger.kind,
@@ -452,6 +528,7 @@ const triggerFacts = (
   author: trigger.author,
   association: trigger.association,
   inside: trigger.inside,
+  ...(ownerAuthored === true ? { ownerAuthored } : {}),
   text: trigger.text,
   ...(trigger.path === undefined ? {} : { path: trigger.path }),
   ...(trigger.line === undefined ? {} : { line: trigger.line }),
@@ -464,6 +541,7 @@ const triggerFacts = (
           deletions: thread.pull.deletions,
           headRef: thread.pull.headRef,
           baseRef: thread.pull.baseRef,
+          ...(thread.pull.baseSha === undefined ? {} : { baseSha: thread.pull.baseSha }),
           fork: thread.pull.fork,
           ownersOwn: thread.author.toLowerCase() === ownerLogin.toLowerCase(),
           headSha: thread.pull.headSha,
@@ -474,26 +552,194 @@ const triggerFacts = (
   ...(trigger.kind === "checks" ? { failing: trigger.text.split(", ") } : {}),
 });
 
-/** A PR's diff as the server reads it for a turn with no shell, clipped; at `at`, that head's. */
+/**
+ * What a triage turn judges a duplicate by: the repo's newest open issues and PRs, plus what
+ * GitHub's search finds, open or closed, for any of the title's telling words. No matching here.
+ */
+const NEWEST = 10;
+const SEARCHED = 5;
+const RELATED = 12;
+const OPENING = 300;
+const SEARCH_WORDS = 6;
+const PLAIN_WORDS = new Set(
+  "about after again also always before being both cannot could does doesn from have here into just like more much never only other over same should some still than that their them then there these they this those very what when where which while will with without would your".split(
+    " ",
+  ),
+);
+// In an inside turn only a teammate's text is shown; a stranger's issue is shown by its title.
+const INSIDE_TEXT = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+
+/** The title's longest words, past short and plain ones: what a reworded title most likely keeps. */
+const tellingWords = (title: string) =>
+  [
+    ...new Set(
+      (
+        title
+          .slice(0, 120)
+          .toLowerCase()
+          .match(/[\p{L}\p{N}]+/gu) ?? []
+      ).filter((word) => word.length > 3 && !PLAIN_WORDS.has(word)),
+    ),
+  ]
+    .toSorted((a, b) => b.length - a.length)
+    .slice(0, SEARCH_WORDS);
+
+const readRelatedIssues = Effect.fn("KinGitHubWatch.relatedIssues")(function* (
+  get: (path: string) => Effect.Effect<ApiAnswer>,
+  { repo, number, title }: ThreadSnapshot,
+  inside: boolean,
+) {
+  const listed = yield* get(`repos/${repo}/issues?state=open&per_page=${NEWEST + 1}`);
+  const newest = listed.status === 200 ? decodeOpenIssues(listed.body) : Option.none();
+  const words = tellingWords(title);
+  const repositoryUrl = `https://api.github.com/repos/${repo.toLowerCase()}`;
+  const searched =
+    words.length === 0
+      ? Option.none()
+      : yield* get(
+          `search/issues?q=${encodeURIComponent(`repo:${repo} in:title ${words.join(" OR ")}`)}&per_page=${SEARCHED}`,
+        ).pipe(
+          Effect.map((answer) =>
+            answer.status === 200
+              ? Option.map(decodeIssueSearch(answer.body), ({ items }) =>
+                  items.filter((item) => item.repository_url.toLowerCase() === repositoryUrl),
+                )
+              : Option.none(),
+          ),
+        );
+  if (Option.isNone(newest) && Option.isNone(searched)) return undefined;
+  const open = Option.getOrElse(newest, () => []).filter((item) => item.number !== number);
+  const found = Option.getOrElse(searched, () => []).filter(
+    (item) => item.number !== number && !open.some((one) => one.number === item.number),
+  );
+  const hits = found.slice(0, SEARCHED);
+  // Search hits are what the newest list can't show, so they keep their place under the cap.
+  const items = [...open.slice(0, Math.min(NEWEST, RELATED - hits.length)), ...hits];
+  return items.map((item) => {
+    const body =
+      !inside || INSIDE_TEXT.has(item.author_association) ? (item.body ?? "").trim() : "";
+    const opening = body.slice(0, pieceEnd(body, OPENING));
+    return {
+      number: item.number,
+      title: item.title.slice(0, pieceEnd(item.title, 120)),
+      kind: item.pull_request === undefined ? ("issue" as const) : ("pull" as const),
+      state: item.state,
+      ...(opening === "" ? {} : { opening }),
+      author: item.user?.login,
+    };
+  });
+});
+
+const readConversation = Effect.fn("KinGitHubWatch.conversation")(function* (
+  get: (path: string) => Effect.Effect<ApiAnswer>,
+  { repo, number, comments }: ThreadSnapshot,
+  context: DecideContext,
+  inside: boolean,
+  writes?: (login: string) => Effect.Effect<boolean>,
+) {
+  const answer = yield* get(`repos/${repo}/issues/${number}/comments?per_page=100`);
+  const found = answer.status === 200 ? decodeComments(answer.body) : Option.none();
+  const byId = new Map(comments.map((comment) => [comment.id, comment]));
+  for (const comment of Option.getOrElse(found, () => []))
+    byId.set(comment.id, {
+      id: comment.id,
+      kind: "issue",
+      author: comment.user?.login ?? "ghost",
+      association: comment.author_association,
+      bot: comment.user?.type === "Bot",
+      createdAt: parsed(comment.created_at),
+      body: comment.body ?? "",
+    });
+  let left = 12_000;
+  const conversation: NonNullable<KinGithubTrigger["conversation"]>[number][] = [];
+  for (const comment of [...byId.values()].toSorted(
+    (a, b) => b.createdAt - a.createdAt || b.id - a.id,
+  )) {
+    if (left <= 0) break;
+    const login = comment.author.toLowerCase();
+    // A marker can be copied, so history in an inside turn needs a trusted login.
+    if (
+      inside &&
+      login !== context.ownerLogin.toLowerCase() &&
+      login !== context.botLogin?.toLowerCase() &&
+      !(writes === undefined ? context.writes(comment.author) : yield* writes(comment.author))
+    )
+      continue;
+    const text = comment.body.slice(0, pieceEnd(comment.body, Math.min(2_000, left)));
+    if (text.length === 0) continue;
+    left -= text.length;
+    conversation.push({
+      author: comment.author,
+      kin: isAgentsOwn(comment.body, comment.author, context.botLogin, context.agentPosts),
+      text,
+    });
+  }
+  return conversation.reverse();
+});
+
+const triageHistory = Effect.fn("KinGitHubWatch.triageHistory")(function* (
+  orgId: KinOrgId,
+  ref: string,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const prefix = `triage_reply:${ref}:`;
+  const [row] = yield* sql<{ kinSaid: number | null; replies: number }>`
+    SELECT MAX(CASE WHEN outcome = 'posted' THEN at END) AS "kinSaid",
+           COUNT(CASE WHEN outcome = 'woke' THEN 1 END) AS replies
+    FROM kin_github_handled WHERE org_id = ${orgId} AND
+      (trigger_key = ${`triaged:${ref}`} OR
+        (trigger_key >= ${prefix} AND trigger_key < ${`triage_reply:${ref};`}))`;
+  return { kinSaid: row?.kinSaid ?? undefined, repliesLeft: TRIAGE_REPLIES - (row?.replies ?? 0) };
+});
+
+/**
+ * A PR's diff as GitHub gives it, from `base` (a commit, so every read compares the same) to that
+ * head; `partial` when GitHub's answer ran past what Kin keeps of it.
+ */
+export const wholeDiff = (
+  get: (path: string, headers?: Record<string, string>) => Effect.Effect<ApiAnswer>,
+  repo: string,
+  at: { readonly base: string; readonly headSha: string },
+) =>
+  get(`repos/${repo}/compare/${encodeURIComponent(at.base)}...${at.headSha}`, {
+    Accept: "application/vnd.github.diff",
+  }).pipe(
+    Effect.map((answer) =>
+      answer.status === 200 ? { text: answer.text, partial: answer.truncated === true } : undefined,
+    ),
+  );
+
+/** Where a piece of `text` read up to `at` ends: never between the two halves of one character. */
+export const pieceEnd = (text: string, at: number) =>
+  at > 0 && at < text.length && /[\uD800-\uDBFF]/.test(text[at - 1]!) ? at - 1 : at;
+
+/** Where a diff a turn reads goes on past its prompt: `kin_github_diff` reads on from there. */
+export const diffGoesOn = (rest: number, from: number) =>
+  `…[the diff goes on for ${rest} more characters: read them with kin_github_diff, from ${from}]`;
+/** Where Kin's read of a diff stopped short of its end. */
+const DIFF_CUT_SHORT =
+  "…[GitHub's answer stopped here, so Avalon Flow couldn't read the rest of this diff: your review is partial]";
+
+/** A PR's diff as the server reads it for a turn with no shell, its first `DIFF_CAP` characters. */
 export const readDiff = (
   get: (path: string, headers?: Record<string, string>) => Effect.Effect<ApiAnswer>,
   repo: string,
-  number: number,
-  at?: { readonly baseRef: string; readonly headSha: string },
+  at: { readonly base: string; readonly headSha: string; readonly canReadOn?: boolean },
 ) =>
-  get(
-    at === undefined
-      ? `repos/${repo}/pulls/${number}`
-      : `repos/${repo}/compare/${encodeURIComponent(at.baseRef)}...${at.headSha}`,
-    { Accept: "application/vnd.github.diff" },
-  ).pipe(
-    Effect.map((answer) =>
-      answer.status === 200
-        ? answer.text.length <= DIFF_CAP
-          ? answer.text
-          : `${answer.text.slice(0, DIFF_CAP)}\n…[diff cut at ${DIFF_CAP} characters]`
-        : undefined,
-    ),
+  wholeDiff(get, repo, at).pipe(
+    Effect.map((read) => {
+      if (read === undefined) return undefined;
+      const { text, partial } = read;
+      if (text.length > DIFF_CAP) {
+        const cut = pieceEnd(text, DIFF_CAP);
+        const note =
+          at.canReadOn === false
+            ? "…[Avalon Flow only shows the first part of this diff here.]"
+            : diffGoesOn(text.length - cut, cut);
+        return `${text.slice(0, cut)}\n${note}`;
+      }
+      return partial ? `${text}\n${DIFF_CUT_SHORT}` : text;
+    }),
   );
 
 /** The head a first review (`review:<repo>#<n>`) read, kept under that head's own key. */
@@ -560,6 +806,31 @@ const reReviewOf = (
   return trigger === undefined ? undefined : { trigger, from: last.head };
 };
 
+const hasAutomaticAllowance = Effect.fn("KinGitHubWatch.automaticAllowance")(function* (
+  orgId: KinOrgId,
+  repo: string,
+  trigger: Trigger,
+  now: number,
+  outside: boolean,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  if (outside) {
+    const [spent] = yield* sql<{ count: number }>`SELECT COUNT(*) AS count
+      FROM kin_github_handled WHERE org_id = ${orgId}
+        AND trigger_key >= 'outside:' AND trigger_key < 'outside;' AND at > ${now - HOUR_MS}`;
+    if ((spent?.count ?? 0) >= AUTO_WAKES_PER_HOUR) return false;
+  }
+  if (isTriage(trigger.kind)) {
+    const [spent] = yield* sql<{ count: number }>`SELECT COUNT(*) AS count
+      FROM kin_github_handled WHERE org_id = ${orgId} AND repo = ${repo}
+        AND outcome = 'woke' AND at > ${now - HOUR_MS}
+        AND ((trigger_key >= ${`triage:${repo}#`} AND trigger_key < ${`triage:${repo}$`})
+          OR (trigger_key >= ${`triage_reply:${repo}#`} AND trigger_key < ${`triage_reply:${repo}$`}))`;
+    if ((spent?.count ?? 0) >= AUTO_WAKES_PER_HOUR) return false;
+  }
+  return true;
+});
+
 /**
  * Stores the trigger once and, when it may, wakes its agent in the same transaction: the watch's
  * every trigger, and a review someone asked for in Kin (`askedBy`). An ask the caps refuse claims
@@ -576,7 +847,12 @@ export const claimTrigger = Effect.fn("KinGitHubWatch.handle")(function* (input:
   readonly happenedAt: number;
   readonly diff: string | undefined;
   readonly askedBy?: KinPersonId | undefined;
+  /** With `askedBy`: the ask's chat and turn, where its result is told. */
+  readonly asked?: { readonly chatId: KinChatId; readonly wakeupId: KinWakeupId } | undefined;
   readonly reReview?: ReReview | undefined;
+  readonly related?: KinGithubTrigger["related"];
+  readonly conversation?: KinGithubTrigger["conversation"];
+  readonly ownerAuthored?: true | undefined;
 }) {
   const sql = yield* SqlClient.SqlClient;
   const queue = yield* KinEventQueue.KinEventQueue;
@@ -584,6 +860,7 @@ export const claimTrigger = Effect.fn("KinGitHubWatch.handle")(function* (input:
   const repo = thread.repo.toLowerCase();
   return yield* sql.withTransaction(
     Effect.gen(function* () {
+      if (isTriage(trigger.kind) && !(yield* triageIsOn(orgId, repo))) return "off" as const;
       const [already] = yield* sql<{ outcome: string; at: number }>`SELECT outcome, at
         FROM kin_github_handled WHERE org_id = ${orgId} AND trigger_key = ${trigger.key}`;
       const retry = already !== undefined && askedBy !== undefined && reclaimable(already, now);
@@ -613,21 +890,21 @@ export const claimTrigger = Effect.fn("KinGitHubWatch.handle")(function* (input:
       // Past the look's cap, it waits for the next look, which reads from the same point.
       if (now - input.happenedAt <= STALE_MS && input.woken >= WAKES_PER_LOOK)
         return "later" as const;
-      // Wakes for people who can't write share one hour across the poll and every look: past
-      // it, unclaimed, for a later look; a teammate's allowance is untouched.
       const outside = askedBy === undefined && !trigger.inside;
-      if (outside && now - input.happenedAt <= STALE_MS) {
-        const [spent] = yield* sql<{ count: number }>`SELECT COUNT(*) AS count
-          FROM kin_github_handled WHERE org_id = ${orgId}
-            AND trigger_key >= 'outside:' AND trigger_key < 'outside;' AND at > ${now - HOUR_MS}`;
-        if ((spent?.count ?? 0) >= OUTSIDE_WAKES_PER_HOUR) return "later" as const;
+      const stale = now - input.happenedAt > STALE_MS;
+      // Automatic wakes past their hour's allowance stay unclaimed until a later look.
+      if (!stale && !(yield* hasAutomaticAllowance(orgId, repo, trigger, now, outside)))
+        return "later" as const;
+      if (!stale && trigger.kind === "triage_reply") {
+        const { kinSaid, repliesLeft } = yield* triageHistory(orgId, `${repo}#${thread.number}`);
+        if (kinSaid === undefined || kinSaid >= input.happenedAt || repliesLeft <= 0)
+          return "seen" as const;
       }
-      const outcome =
-        now - input.happenedAt > STALE_MS
-          ? "stale"
-          : (recent?.count ?? 0) >= PER_THREAD_HOURLY
-            ? "capped"
-            : "woke";
+      const outcome = stale
+        ? "stale"
+        : (recent?.count ?? 0) >= PER_THREAD_HOURLY
+          ? "capped"
+          : "woke";
       if (askedBy !== undefined && outcome !== "woke") return outcome;
       yield* retry
         ? sql`UPDATE kin_github_handled SET outcome = ${outcome}, agent_id = ${input.agentId},
@@ -649,7 +926,14 @@ export const claimTrigger = Effect.fn("KinGitHubWatch.handle")(function* (input:
             ${FIRST_REVIEW_HEAD}, ${now})
           ON CONFLICT (org_id, trigger_key) DO UPDATE SET outcome = excluded.outcome,
             agent_id = excluded.agent_id, at = excluded.at, review_url = NULL`;
-      const facts = triggerFacts(thread, trigger, input.ownerLogin, input.diff, input.reReview);
+      const facts = triggerFacts(
+        thread,
+        trigger,
+        input.ownerLogin,
+        input.diff,
+        input.reReview,
+        input.ownerAuthored,
+      );
       const delivery = retry ? `ask:${trigger.key}:${now}` : `poll:${trigger.key}`;
       yield* queue.enqueue(
         yield* decodeEvent({
@@ -663,10 +947,16 @@ export const claimTrigger = Effect.fn("KinGitHubWatch.handle")(function* (input:
           eventName: trigger.kind,
           repo: thread.repo,
           summary: `${trigger.kind} on ${thread.repo}#${thread.number} by ${trigger.author}`,
-          // GitHub text is outside input unless its author can write to the repo.
           provenance: { _tag: "system" },
-          trigger: facts,
+          trigger: {
+            ...facts,
+            ...(input.related === undefined ? {} : { related: input.related }),
+            ...(input.conversation === undefined ? {} : { conversation: input.conversation }),
+          },
           ...(askedBy === undefined ? {} : { askedBy }),
+          ...(askedBy === undefined || input.asked === undefined
+            ? {}
+            : { chatId: input.asked.chatId, askedIn: [input.asked.wakeupId] }),
         }),
       );
       return outcome;
@@ -796,7 +1086,6 @@ export const make = Effect.gen(function* () {
     yield* sql`DELETE FROM kin_github_handled WHERE org_id = ${orgId} AND at < ${now - HANDLED_KEPT_MS}
       AND (trigger_key LIKE 'seen:%' OR outcome IN ('stale', 'note'))`;
   });
-  const botLogin = botLoginOf(app);
   /** Kin's own writes on a repo: as the App where it is installed, else as the owner. */
   const writer = Effect.fn("KinGitHubWatch.writer")(function* (repo: string) {
     const asApp = Option.isSome(app) ? yield* app.value.on(repo) : undefined;
@@ -952,8 +1241,10 @@ export const make = Effect.gen(function* () {
     readonly startedAt: number;
     readonly since: number;
     readonly watched: ReadonlyMap<string, { readonly repo: string; readonly mentions: boolean }>;
+    readonly triage: ReadonlyMap<string, { readonly outcome: "on" | "off"; readonly at: number }>;
     readonly agents: ReadonlyArray<{ readonly agentId: string; readonly name: string }>;
     readonly bot: string | undefined;
+    readonly appOn: (repo: string) => Effect.Effect<boolean | undefined>;
     readonly posts: ReadonlySet<string> | undefined;
     readonly lead: { readonly agentId: string; readonly name: string } | undefined;
   }
@@ -970,17 +1261,51 @@ export const make = Effect.gen(function* () {
     row: WatchRow,
   ) {
     const repos = yield* repoList(orgId);
+    const watched = new Map(
+      repos.filter((repo) => repo.watched).map((repo) => [repo.repo.toLowerCase(), repo]),
+    );
+    const service = Option.getOrUndefined(app);
+    const appState = yield* service?.state() ?? Effect.undefined;
+    const covered = new Set(
+      appState?._tag === "ok"
+        ? appState.app.installations.flatMap((installation) =>
+            installation.suspended ? [] : [...installation.repos],
+          )
+        : [],
+    );
+    const checked = new Map<string, boolean | undefined>();
+    let warned = false;
+    const appOn = Effect.fn("KinGitHubWatch.appOn")(function* (repo: string) {
+      if (checked.has(repo)) return checked.get(repo);
+      const present =
+        appState?._tag === "broken" ||
+        (appState?._tag === "ok" && appState.coverageUnverified === true)
+          ? undefined
+          : !covered.has(repo) || service === undefined
+            ? false
+            : (yield* service.on(repo)) === undefined
+              ? undefined
+              : true;
+      checked.set(repo, present);
+      if (present === undefined && !warned) {
+        warned = true;
+        yield* Effect.logWarning("Kin deferred outside issue triage", {
+          kind: "app_coverage_unavailable",
+        });
+      }
+      return present;
+    });
     return {
       orgId,
       now,
       account,
       startedAt: row.startedAt,
       since: row.sinceAt - OVERLAP_MS,
-      watched: new Map(
-        repos.filter((repo) => repo.watched).map((repo) => [repo.repo.toLowerCase(), repo]),
-      ),
+      watched,
+      triage: yield* triageStates(orgId, [...watched.keys()], now),
       agents: yield* agentsOf(orgId),
-      bot: yield* botLogin,
+      bot: appState?._tag === "ok" ? appState.app.botLogin : undefined,
+      appOn,
       posts: yield* agentPosts,
       lead: yield* liveLead(sql, orgId, { prefer: ENGINEERING_DOMAIN }),
     } satisfies LookContext;
@@ -1075,18 +1400,16 @@ export const make = Effect.gen(function* () {
     from: string,
   ) {
     if (thread.pull === undefined) return null;
-    const { headSha, baseRef } = thread.pull;
+    const { headSha, baseRef, baseSha } = thread.pull;
     // A three-dot compare is from where the heads meet: what changed since only when the new
     // head builds on the reviewed one.
     const range = yield* get(`repos/${thread.repo}/compare/${from}...${headSha}`);
     const ahead =
       range.status === 200 &&
       Option.exists(decodeCompare(range.body), (found) => found.status === "ahead");
-    const since = ahead
-      ? yield* readDiff(get, thread.repo, thread.number, { baseRef: from, headSha })
-      : undefined;
+    const since = ahead ? yield* readDiff(get, thread.repo, { base: from, headSha }) : undefined;
     if (since !== undefined) return { diff: since, reReview: { from, whole: false } };
-    const whole = yield* readDiff(get, thread.repo, thread.number, { baseRef, headSha });
+    const whole = yield* readDiff(get, thread.repo, { base: baseSha ?? baseRef, headSha });
     return whole === undefined ? null : { diff: whole, reReview: { from, whole: true } };
   });
 
@@ -1099,7 +1422,7 @@ export const make = Effect.gen(function* () {
     const { orgId, now, account, since, agents, bot, posts, lead } = context;
     const { held } = tally;
     const read = yield* readThread(get, thread, since);
-    if (read === undefined) return;
+    if (read === undefined || "refused" in read) return;
     let current: ThreadSnapshot = read.thread;
     const at = `${current.repo.toLowerCase()}#${current.number}`;
     if (current.item === "pull" && read.merged && Option.isSome(records))
@@ -1178,6 +1501,14 @@ export const make = Effect.gen(function* () {
               (found) => found.key,
             ),
           );
+    const repo = current.repo.toLowerCase();
+    const triage = context.triage.get(repo);
+    const triageFrom =
+      current.item === "issue" && current.open && triage?.outcome === "on" ? triage.at : undefined;
+    const history = triageFrom === undefined ? undefined : yield* triageHistory(orgId, at);
+    const kinCommented =
+      triageFrom !== undefined &&
+      current.comments.some((comment) => isAgentsOwn(comment.body, comment.author, bot, posts));
     const fresh = current.comments.filter((comment) => !seen.has(seenKey(comment)));
     current = { ...current, comments: fresh };
     const base = {
@@ -1190,6 +1521,10 @@ export const make = Effect.gen(function* () {
       botLogin: bot,
       agentPosts: posts,
       kinsPull,
+      triageFrom,
+      kinCommented,
+      ...history,
+      appOn: triageFrom === undefined ? false : yield* context.appOn(repo),
     };
     // Someone who can't write is re-reviewed only from a head whose review GitHub took.
     const last =
@@ -1201,8 +1536,20 @@ export const make = Effect.gen(function* () {
         ? yield* lastReviewed(orgId, current.repo, current.number, true)
         : undefined;
     // Who can write is asked of GitHub only for what this look could still claim.
-    const everyone: DecideContext = { ...base, writes: () => true, labeledBy: "" };
+    const everyone: DecideContext = {
+      ...base,
+      appOn: base.appOn ?? true,
+      writes: () => true,
+      labeledBy: "",
+    };
     const possible = [...decideTriggers(current, everyone)];
+    // A stranger's apparent call can hide a triage candidate in the all-writers pass.
+    if (triageFrom !== undefined)
+      possible.push(
+        ...decideTriggers(current, { ...everyone, writes: () => false }).filter(({ kind }) =>
+          isTriage(kind),
+        ),
+      );
     const possibleAgain = reReviewOf(current, last, everyone, now);
     if (possibleAgain !== undefined) possible.push(possibleAgain.trigger);
     const handled =
@@ -1216,10 +1563,15 @@ export const make = Effect.gen(function* () {
           );
     const open = possible.filter((one) => !handled.has(one.key));
     const logins = new Set(open.map((one) => one.author));
-    const labeledBy = open.some((one) => one.kind === "label")
-      ? yield* labelActor(get, current.repo, current.number)
+    const replyComments = open.some((one) => one.kind === "triage_reply")
+      ? triageReplies(current.comments, base)
+      : [];
+    if (open.some(({ kind }) => isTriage(kind))) logins.add(current.author);
+    for (const comment of replyComments) logins.add(comment.author);
+    const label = open.some((one) => one.kind === "label")
+      ? yield* labelActors(get, current)
       : undefined;
-    if (labeledBy !== undefined) logins.add(labeledBy);
+    for (const login of label?.logins ?? []) logins.add(login);
     const writers = new Set<string>();
     for (const login of logins)
       if (yield* canWrite(orgId, current.repo, login, account.login, now))
@@ -1227,9 +1579,23 @@ export const make = Effect.gen(function* () {
     const decide: DecideContext = {
       ...base,
       writes: (login) => writers.has(login.toLowerCase()),
-      labeledBy,
+      labeledBy: label?.logins.find((login) => writers.has(login.toLowerCase())),
+      labelActorKnown: label?.latest === true,
+    };
+    const triggerTime = ({ kind, reactTo }: Trigger) => {
+      if (reactTo.type === "comment")
+        return current.comments.find(({ id }) => id === reactTo.id)?.createdAt ?? now;
+      return kind === "review" || kind === "triage" ? current.createdAt : now;
     };
     const triggers = decideTriggers(current, decide);
+    if (base.appOn === undefined)
+      for (const trigger of decideTriggers(current, { ...decide, appOn: true })) {
+        if (!isTriage(trigger.kind) || trigger.inside || handled.has(trigger.key)) continue;
+        if (now - triggerTime(trigger) > STALE_MS) continue;
+        tally.later = true;
+        if (trigger.kind === "triage_reply")
+          for (const comment of replyComments) held.add(comment.id);
+      }
     const again =
       current.item === "pull"
         ? reReviewOf(current, decide.writes(current.author) ? last : lastPosted, decide, now)
@@ -1241,25 +1607,60 @@ export const make = Effect.gen(function* () {
       const agentId = agents.some((agent) => agent.agentId === trigger.agentId)
         ? trigger.agentId
         : lead.agentId;
-      const happenedAt =
-        trigger.reactTo.type === "comment"
-          ? (current.comments.find(
-              (comment) => comment.id === (trigger.reactTo as { id: number }).id,
-            )?.createdAt ?? now)
-          : trigger.kind === "review"
-            ? current.createdAt
-            : now;
+      const happenedAt = triggerTime(trigger);
       const moved =
         again?.trigger === trigger ? yield* changesSince(current, again.from) : undefined;
       // Changes GitHub wouldn't give are read again on the next look; nothing is claimed.
       if (moved === null) continue;
-      // A stranger's PR is read for them: their turn gets no shell to fetch it.
+      const triage = isTriage(trigger.kind);
+      const triageContext =
+        triage &&
+        now - happenedAt <= STALE_MS &&
+        tally.woken < WAKES_PER_LOOK &&
+        (yield* hasAutomaticAllowance(orgId, repo, trigger, now, !trigger.inside));
+      const related = triageContext
+        ? yield* readRelatedIssues(get, current, trigger.inside)
+        : undefined;
+      const triageConversation =
+        triageContext && trigger.kind === "triage_reply"
+          ? yield* readConversation(get, read.thread, decide, trigger.inside)
+          : undefined;
+      const ownerLogin = account.login.toLowerCase();
+      const byOwner = (login: string | undefined) => login?.toLowerCase() === ownerLogin;
+      const ownerAuthored =
+        trigger.ownerActed === true &&
+        byOwner(current.author) &&
+        current.item === "issue" &&
+        (related?.every((item) => byOwner(item.author)) ?? true) &&
+        (triageConversation?.every((comment) => byOwner(comment.author)) ?? true)
+          ? true
+          : undefined;
+      const hasShell = githubWakeHasShell({
+        inside: trigger.inside,
+        ownerAuthored,
+        item: current.item,
+      });
       const diff =
         moved !== undefined
           ? moved.diff
-          : !trigger.inside && current.item === "pull"
-            ? yield* readDiff(get, current.repo, current.number)
+          : !hasShell && current.pull !== undefined
+            ? yield* readDiff(get, current.repo, {
+                base: current.pull.baseSha ?? current.pull.baseRef,
+                headSha: current.pull.headSha,
+                canReadOn:
+                  !trigger.inside || trigger.kind === "review" || trigger.kind === "review_request",
+              })
             : undefined;
+      const conversation =
+        !triage &&
+        trigger.inside &&
+        !hasShell &&
+        now - happenedAt <= STALE_MS &&
+        tally.woken < WAKES_PER_LOOK
+          ? yield* readConversation(get, read.thread, decide, true, (login) =>
+              canWrite(orgId, repo, login, account.login, now),
+            )
+          : triageConversation;
       const outcome = yield* handle({
         orgId,
         thread: current,
@@ -1271,10 +1672,15 @@ export const make = Effect.gen(function* () {
         happenedAt: moved === undefined ? happenedAt : (current.pull?.updatedAt ?? now),
         diff,
         reReview: moved?.reReview,
+        ownerAuthored,
+        related: related?.map(({ author: _, ...item }) => item),
+        conversation,
       });
       if (outcome === "later") {
         tally.later = true;
         if (trigger.reactTo.type === "comment") held.add(trigger.reactTo.id);
+        if (trigger.kind === "triage_reply")
+          for (const comment of replyComments) held.add(comment.id);
       }
       if (outcome === "woke") {
         tally.woken += 1;
@@ -1536,7 +1942,7 @@ const ownerReview = Effect.fn("KinGitHubWatch.review")(
         _tag: "refused",
         reason: "not_allowed",
         message:
-          "That repo isn't the company's. Ask the owner in chat before posting there, then post with gh in a turn he started.",
+          "That repo isn't the company's. Ask the owner in chat before posting there, then post with gh in a turn the owner started.",
       } satisfies Sent as Sent;
     const pullAnswer = yield* get(`repos/${ours.repo}/issues/${input.number}`);
     const issue = pullAnswer.status === 200 ? decodeIssue(pullAnswer.body) : Option.none();
@@ -1618,7 +2024,7 @@ const ownerReview = Effect.fn("KinGitHubWatch.review")(
       Effect.succeed<Sent>({
         _tag: "refused",
         reason: "unavailable",
-        message: "Kin couldn't read its repo list.",
+        message: "Avalon Flow couldn't read its repo list.",
       }),
   }),
 );
@@ -1692,27 +2098,236 @@ export const sendReview = Effect.fn("KinGitHubWatch.sendReview")(function* (
   });
 });
 
-/** What `kin_github_review` answers for a review GitHub took. */
-export const postedResult = (sent: Extract<Sent, { _tag: "posted" }>) => ({
-  status: "posted" as const,
-  url: sent.url,
-  next: sent.asOwner
-    ? "Posted on the PR as the owner: Kin's GitHub App can't write there. Tell the owner in one line with the link, and that it went out as him."
-    : "Posted on the PR. Tell the owner in one line with the link.",
-});
+const decodePostedComment = Schema.decodeUnknownOption(
+  Schema.Struct({
+    html_url: Schema.String,
+    created_at: Schema.String,
+  }),
+);
+
+// Words under eval: change them only with the triage cases.
+const COMMENT_SEND = {
+  notCompany: "That repo isn't the company's. Nothing was posted.",
+  app: (repo: string) => `Avalon Flow's GitHub App isn't installed on ${repo}. Nothing was posted.`,
+  disconnected: "GitHub isn't connected. The owner connects it in Settings, Connections.",
+  rejected: (status: number) => `GitHub didn't post the comment (HTTP ${status}).`,
+  unavailable: "Avalon Flow couldn't read its repo list. Nothing was posted.",
+};
+
+type SentIssueComment =
+  | { readonly _tag: "posted"; readonly url: string; readonly createdAt: number }
+  | {
+      readonly _tag: "refused";
+      readonly reason: "not_allowed" | "unavailable";
+      readonly message: string;
+    }
+  | { readonly _tag: "unknown" };
+
+export const sendIssueComment = Effect.fn("KinGitHubWatch.sendIssueComment")(
+  function* (
+    orgId: KinOrgId,
+    input: {
+      readonly repo: string;
+      readonly number: number;
+      readonly body: string;
+      readonly outside: boolean;
+    },
+  ) {
+    const api = yield* KinGitHubApi;
+    const ours = yield* companyRepo(orgId, input.repo);
+    if (ours === undefined)
+      return {
+        _tag: "refused",
+        reason: "not_allowed",
+        message: COMMENT_SEND.notCompany,
+      } satisfies SentIssueComment as SentIssueComment;
+    const app = yield* gitHubApp;
+    const asApp = Option.isSome(app) ? yield* app.value.on(ours.repo) : undefined;
+    if (input.outside && asApp === undefined)
+      return {
+        _tag: "refused",
+        reason: "not_allowed",
+        message: COMMENT_SEND.app(input.repo),
+      } satisfies SentIssueComment as SentIssueComment;
+    const request = {
+      path: `repos/${ours.repo}/issues/${input.number}/comments`,
+      method: "POST",
+      body: { body: input.body },
+    } as const;
+    const owner = Effect.fn("KinGitHubWatch.sendIssueCommentAsOwner")(function* () {
+      if ((yield* api.connected()) === null) return undefined;
+      return yield* api.call(request);
+    });
+    let answer = asApp === undefined ? yield* owner() : yield* asApp.call(request);
+    if (!input.outside && asApp !== undefined && (answer?.status === 403 || answer?.status === 404))
+      answer = (yield* owner()) ?? answer;
+    if (answer === undefined)
+      return {
+        _tag: "refused",
+        reason: "unavailable",
+        message: COMMENT_SEND.disconnected,
+      } satisfies SentIssueComment as SentIssueComment;
+    if (answer.status >= 400 && answer.status < 500)
+      return {
+        _tag: "refused",
+        reason: "unavailable",
+        message: COMMENT_SEND.rejected(answer.status),
+      } satisfies SentIssueComment as SentIssueComment;
+    const posted =
+      answer.status >= 200 && answer.status < 300
+        ? decodePostedComment(answer.body)
+        : Option.none();
+    const createdAt = Option.isSome(posted) ? Date.parse(posted.value.created_at) : NaN;
+    return Option.isSome(posted) && Number.isFinite(createdAt)
+      ? ({
+          _tag: "posted",
+          url: posted.value.html_url,
+          createdAt,
+        } satisfies SentIssueComment as SentIssueComment)
+      : ({ _tag: "unknown" } satisfies SentIssueComment as SentIssueComment);
+  },
+  Effect.catchTags({
+    SqlError: () =>
+      Effect.succeed<SentIssueComment>({
+        _tag: "refused",
+        reason: "unavailable",
+        message: COMMENT_SEND.unavailable,
+      }),
+  }),
+);
+
+/**
+ * What `kin_github_review` answers for a review GitHub took. A review someone asked for is told to
+ * them in their chat (`askedFor.ts`); Kin's own review of one pull request (`boundReview`) tells the
+ * owner only of a block, as its turn's closing line says (`eventPrompt.ts`).
+ */
+export const postedResult = (
+  sent: Extract<Sent, { _tag: "posted" }>,
+  review?: "asked" | "kins" | "outside",
+  checks?: string,
+) => {
+  const asOwner = sent.asOwner ? " as the owner: Avalon Flow's GitHub App can't write there" : "";
+  return {
+    status: "posted" as const,
+    url: sent.url,
+    next:
+      (review === "asked"
+        ? `Posted on the PR${asOwner}. Tell the person who asked, in one or two sentences, what it found, with the link.`
+        : review === "kins"
+          ? `Posted on the PR${asOwner}. If nothing in it blocks, end with kin_skip; if it blocks, send the owner the one sentence your instructions shape, with the link.`
+          : review === "outside"
+            ? "Posted on the PR as a comment. Avalon Flow tells the owner itself if it blocks; write nothing more."
+            : sent.asOwner
+              ? "Posted on the PR as the owner: Avalon Flow's GitHub App can't write there. Tell the owner in one line with the link, and that it went out as them."
+              : "Posted on the PR. Tell the owner in one line with the link.") +
+      (checks === undefined || review === "outside" || review === "kins"
+        ? ""
+        : ` Avalon Flow added this line to the review: "${checks}" Say it as written; you ran no tests.`),
+  };
+};
 
 /**
  * `kin_github_review` with the owner's GitHub connected: posted at once on the company's repos and
  * then told, never a card. Undefined while GitHub isn't connected.
  */
 export const ownerGitHubReview = Effect.fn("KinGitHubWatch.ownerGitHubReview")(function* (
-  lead: { readonly orgId: KinOrgId; readonly agentId: string },
+  lead: { readonly orgId: KinOrgId; readonly agentId: string; readonly wakeupId?: string },
   input: Parameters<typeof sendReview>[1],
   commitId?: string,
 ) {
-  const sent = yield* sendReview(lead, input, commitId);
+  const api = yield* KinGitHubApi;
+  const account = yield* api.connected();
+  if (account === null) return undefined;
+  if (input.body === undefined)
+    return yield* new KinChatError({ reason: "invalid_state", message: "A review needs a body." });
+  const ours = yield* companyRepo(lead.orgId, input.repo);
+  if (ours === undefined)
+    return yield* new KinChatError({
+      reason: "not_allowed",
+      message:
+        "That repo isn't the company's. Ask the owner in chat before posting there, then post with gh in a turn the owner started.",
+    });
+  const repo = ours.repo;
+  const get = (path: string) => api.call({ path });
+  const answer = yield* get(`repos/${repo}/pulls/${input.number}`);
+  const pull =
+    answer.status === 200 && !answer.truncated
+      ? Option.getOrUndefined(decodeReviewPull(answer.body))
+      : undefined;
+  const head = commitId ?? pull?.head.sha;
+  if (!head)
+    return yield* new KinChatError({
+      reason: "unavailable",
+      message: "Avalon Flow couldn't read the pull request's head. Nothing was posted.",
+    });
+  const author = pull?.user?.login;
+  const inside =
+    pull?.head.sha === head &&
+    pull.head.repo?.full_name.toLowerCase() === repo.toLowerCase() &&
+    author !== undefined &&
+    (yield* checkAuthorLinked(lead.orgId, author)) &&
+    (author.toLowerCase() === account.login.toLowerCase() ||
+      (yield* writesTo(get, repo, author)) === true);
+  const checks = yield* checksAt(lead.orgId, repo, head);
+  const line = checksLine(checks, head, inside);
+  const mayOffer = yield* checksFollowUp({ ...lead, repo, headSha: head, checks });
+  const sent = yield* sendReview(lead, { ...input, repo, body: `${input.body}\n\n${line}` }, head);
   if (sent === undefined) return undefined;
-  if (sent._tag === "posted") return postedResult(sent);
+  if (sent._tag === "posted") {
+    const wakeupId = lead.wakeupId;
+    if (wakeupId !== undefined) {
+      const { orgId, agentId } = lead;
+      const reviewedHead = head;
+      yield* Effect.gen(function* () {
+        const chat = yield* turnChat({ orgId, agentId: KinAgentId.make(agentId), wakeupId });
+        if (chat?.asked !== true) return;
+        const chats = yield* Effect.serviceOption(KinChatRepository);
+        if (Option.isNone(chats)) return;
+        const hub = yield* Effect.serviceOption(KinChatHub);
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const [ownerChat] = yield* sql<{ chatId: KinChatId }>`SELECT c.chat_id AS "chatId"
+            FROM kin_leads l JOIN kin_chats c ON c.org_id = l.org_id AND c.chat_id = l.owner_chat_id
+            JOIN kin_agents a ON a.org_id = l.org_id AND a.agent_id = l.agent_id
+            WHERE l.org_id = ${orgId} AND l.agent_id = ${agentId} AND c.chat_id = ${chat.chatId}
+              AND c.kind = 'direct' AND c.archived_at IS NULL
+              AND EXISTS (SELECT 1 FROM kin_chat_members m WHERE m.org_id = c.org_id
+                AND m.chat_id = c.chat_id AND m.principal_kind = 'person'
+                AND m.person_id = a.owner_person_id AND m.left_at IS NULL)`;
+            if (ownerChat === undefined) return;
+            const offer = mayOffer && (yield* claimChecksOffer(orgId, repo));
+            const message = yield* chats.value.insertMessage({
+              orgId,
+              chatId: ownerChat.chatId,
+              audience: "chat",
+              messageId: KinMessageId.make(`kin-review-owner:${sent.url}`),
+              author: { _tag: "system" },
+              kind: "system",
+              body: `${postedLine(`${repo}#${input.number}`, reviewedHead, sent.url)}\n\n${line}${offer ? `\n\n${CHECKS_OFFER}` : ""}`,
+              intent: null,
+              mentions: [],
+              replyTo: null,
+              widgetId: null,
+              floorRunId: null,
+              status: "posted",
+              sentBy: null,
+              clientMessageId: null,
+              createdAt: DateTime.formatIso(yield* DateTime.now),
+              editedAt: null,
+            });
+            if (Option.isSome(hub))
+              yield* sql.afterCommit(hub.value.publish({ type: "message.posted", orgId, message }));
+          }),
+        );
+      }).pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("Kin couldn't tell the owner about the review", { error: error._tag }),
+        ),
+      );
+    }
+    return postedResult(sent, undefined, line);
+  }
   return yield* new KinChatError({
     reason: sent._tag === "refused" ? sent.reason : "unavailable",
     message: sent.message,

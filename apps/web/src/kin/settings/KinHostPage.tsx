@@ -14,7 +14,6 @@ import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
 import { useState } from "react";
 
-import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { cn } from "../../lib/utils";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -30,6 +29,7 @@ import {
   KinSettingsSection,
   KinSettingsStatus,
 } from "./KinSettingsLayout";
+import { KinPhoneAppsSection } from "./KinPhoneAppsSection";
 import type { KinSettingsTarget } from "./kinSettingsTarget";
 
 type Tap = { readonly busy: boolean; readonly done: string | null; readonly failed: string | null };
@@ -186,10 +186,14 @@ function HostPage(props: { readonly environmentId: EnvironmentId; readonly orgId
         <KinSettingsRow
           title={view.running}
           detail={
-            again.tap.done ?? (view.failing.length === 0 ? KIN_HOST_COPY.nothingFailing : null)
+            again.tap.done ??
+            view.waiting ??
+            (view.failing.length === 0 ? KIN_HOST_COPY.nothingFailing : null)
           }
         />
       </KinSettingsSection>
+
+      <KinPhoneAppsSection environmentId={props.environmentId} now={now} />
 
       <KinSettingsSection title={KIN_HOST_COPY.about}>
         <KinSettingsFacts
@@ -228,12 +232,20 @@ function SpaceBlock(props: { readonly space: KinHostSpaceView; readonly done: st
   return (
     <div className="flex flex-col gap-3 px-4 py-3">
       <div className="flex items-center justify-between gap-3">
-        <span className="text-sm font-medium text-foreground tabular-nums">{space.line}</span>
-        {space.level === "ok" ? null : (
-          <Badge variant={space.level === "out" ? "error" : "warning"}>
-            {space.level === "out" ? KIN_HOST_COPY.out : KIN_HOST_COPY.low}
-          </Badge>
-        )}
+        <span
+          className={cn(
+            "text-sm font-medium tabular-nums",
+            space.level === "out"
+              ? "text-destructive-foreground"
+              : space.level === "low"
+                ? "text-warning-foreground"
+                : "text-foreground",
+          )}
+        >
+          {space.level === "ok"
+            ? space.line
+            : `${space.level === "out" ? KIN_HOST_COPY.out : KIN_HOST_COPY.low}: ${space.line}`}
+        </span>
       </div>
       <div
         role="meter"
@@ -248,6 +260,9 @@ function SpaceBlock(props: { readonly space: KinHostSpaceView; readonly done: st
           style={{ width: `${percent}%` }}
         />
       </div>
+      {space.level === "ok" ? null : (
+        <p className="text-xs text-muted-foreground">{KIN_HOST_COPY.lowDetail}</p>
+      )}
       {space.parts.length === 0 ? (
         space.partsNote === null ? null : (
           <p className="text-xs text-muted-foreground">{space.partsNote}</p>

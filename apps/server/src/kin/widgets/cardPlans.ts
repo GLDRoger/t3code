@@ -1,7 +1,12 @@
+import type { KinChoiceOutcome } from "@t3tools/contracts";
 import {
   type KinChatId,
   KinMessageId,
+  KinMailRuleCardState,
+  KinMoney,
   type KinOrgId,
+  KinPersonId,
+  KinRecordState,
   KinTrimmedText,
   type KinWidgetId,
 } from "@t3tools/contracts";
@@ -10,7 +15,76 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-/** The fixed actions a `kin_ask` option may run (`cardActions.ts`), and what each names. */
+export const ASK_RUNS = {
+  done: "task.done",
+  drop: "task.drop",
+  create_list: "list.create",
+} as const;
+
+export const MONEY_ACTIONS = {
+  record_payment: "money.record_payment",
+  apply_credit: "money.apply_credit",
+  record_bill: "money.record_bill",
+  mark_repaid: "money.mark_repaid",
+  mark_bill_paid: "money.mark_bill_paid",
+  correct_payment: "money.correct_payment",
+  invoice_amount: "money.invoice_amount",
+} as const;
+
+/** A connection's Confirm card: sealed only by the host, owner level without being money. */
+const MAIL_ACTIONS = {
+  "mail.send": "mail_send",
+  "mail.cancel": "mail_cancel",
+} as const;
+
+/**
+ * The actions on cards Kin asks for itself. Only the host seals them, from the card's own record,
+ * and none carries a draw, so no agent's ask can carry one.
+ */
+export const KIN_CARD_ACTIONS = {
+  "bills.sender": "bill_sender",
+  "people.leaver": "leaver",
+  "facts.waited": "waited_answer",
+  "facts.move_due": "move_due",
+  "facts.keep_due": "keep_due",
+  "recommend.suggestion": "recommend",
+} as const;
+
+/**
+ * The action catalogue's name index (`actionCatalogue.ts`): every name a button may carry, and the
+ * one plan kind it runs. The catalogue holds exactly these names; nothing else can be tapped.
+ */
+export const ASK_ACTIONS = {
+  ...KIN_CARD_ACTIONS,
+  [ASK_RUNS.done]: "done",
+  [ASK_RUNS.drop]: "drop",
+  [ASK_RUNS.create_list]: "create_list",
+  [MONEY_ACTIONS.record_payment]: "record_payment",
+  [MONEY_ACTIONS.apply_credit]: "apply_credit",
+  [MONEY_ACTIONS.record_bill]: "record_bill",
+  [MONEY_ACTIONS.mark_repaid]: "mark_repaid",
+  "money.undo_repaid": "undo_repaid",
+  [MONEY_ACTIONS.mark_bill_paid]: "mark_bill_paid",
+  [MONEY_ACTIONS.correct_payment]: "correct_payment",
+  [MONEY_ACTIONS.invoice_amount]: "invoice_amount",
+  ...MAIL_ACTIONS,
+} as const;
+export type ActionName = keyof typeof ASK_ACTIONS;
+
+export const isCompanyAskPlan = (plan: CardPlan) => Object.hasOwn(MONEY_ACTIONS, plan.kind);
+
+const stalePlan = Symbol("staleCardPlan");
+const staleFact = Symbol("staleCardFact");
+/** A stale outcome; `retell` is the Pulse fact to tell again, re-armed even where the tap rolls back. */
+export const markStalePlan = (outcome: KinChoiceOutcome, retell?: string) => ({
+  ...outcome,
+  [stalePlan]: true,
+  ...(retell === undefined ? {} : { [staleFact]: retell }),
+});
+export const isStalePlan = (outcome: KinChoiceOutcome) => stalePlan in outcome;
+export const staleRetell = (outcome: KinChoiceOutcome): string | undefined =>
+  staleFact in outcome ? (outcome as { readonly [staleFact]: string })[staleFact] : undefined;
+
 const CARD_ACTIONS = [
   "done",
   "drop",
@@ -18,16 +92,14 @@ const CARD_ACTIONS = [
   "create_list",
   "take_default",
   "record_payment",
+  "apply_credit",
   "mark_repaid",
+  "record_bill",
+  "mark_bill_paid",
 ] as const;
 export const CardActionInput = Schema.Struct({
   kind: Schema.Literals(CARD_ACTIONS),
-  target: KinTrimmedText.check(Schema.isMaxLength(200)).annotate({
-    description:
-      "done, drop: a task key such as W-4. start: a due deferral's id. create_list: a list_define proposal id for a new list. take_default: the id of an open question of yours. record_payment: a Bank transactions credit's key (BNK-1) when Kin ranks one invoice first for it, else the credit's key, a space and the key or number of an invoice Kin ranks first for it (BNK-1 INV-1). mark_repaid: a Bank transactions debit's key (BNK-4) that Kin reads as paying a partner back.",
-  }),
-}).annotate({
-  description: "What Kin itself does when this option is tapped; Kin writes its button.",
+  target: KinTrimmedText.check(Schema.isMaxLength(200)),
 });
 export type CardActionInput = typeof CardActionInput.Type;
 
@@ -50,6 +122,8 @@ const RecordPlan = Schema.Struct({
   key: Schema.String,
   title: Schema.String,
   rev: Schema.Number,
+  /** A meeting whose time has passed: its buttons say what happened, not the verb. */
+  heldMeeting: Schema.optional(Schema.Literal(true)),
   draw: CardDraw,
 });
 const StartPlan = Schema.Struct({
@@ -75,26 +149,57 @@ const ListPlan = Schema.Struct({
  * pair when drawn: the credit at its revision, the invoice at what it owed then (`seen`), and what
  * the card said from the records: the invoice's printed number, its client and what stays owed.
  */
-const PaymentPlan = Schema.Struct({
+/** An invoice as a payment card showed it: its revision, its client and its printed number. */
+const InvoiceSeal = Schema.Struct({
+  rev: Schema.Number,
+  clientId: Schema.NullOr(Schema.String),
+  number: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+const PaymentTerms = Schema.Struct({
   kind: Schema.Literal("record_payment"),
   recordId: Schema.String,
   key: Schema.String,
   title: Schema.String,
   number: Schema.String,
-  client: Schema.NullOr(Schema.String),
+  client: Schema.Union([
+    Schema.NullOr(Schema.String),
+    Schema.Struct({ id: Schema.String, name: Schema.String }),
+  ]),
+  splits: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        recordId: Schema.String,
+        key: Schema.String,
+        number: Schema.String,
+        seen: Schema.String,
+        rev: Schema.optionalKey(Schema.Number),
+        amountMinor: Schema.Number,
+        owedAfterMinor: Schema.Number,
+        /** This invoice as drawn, as `invoiceAt` is for the ranked one. */
+        at: Schema.optionalKey(InvoiceSeal),
+      }),
+    ),
+  ),
+  leftMinor: Schema.optionalKey(Schema.Number),
   seen: Schema.String,
   bankRecordId: Schema.String,
   bankKey: Schema.String,
   rev: Schema.Number,
   amountMinor: Schema.Number,
   currency: Schema.String,
+  received: Schema.optionalKey(KinMoney),
+  rate: Schema.optionalKey(Schema.String),
   day: Schema.String,
   /** Tax the client withheld, when the matcher read the credit as the amount less it. */
   withheldMinor: Schema.NullOr(Schema.Number),
   /** What the invoice still owes once this is recorded: zero settles it. */
   owedAfterMinor: Schema.Number,
-  draw: CardDraw,
+  invoiceRev: Schema.optionalKey(Schema.Number),
+  /** The ranked invoice as drawn: its revision, client and number, all read again at the tap. */
+  invoiceAt: Schema.optionalKey(InvoiceSeal),
 });
+export type PaymentTerms = typeof PaymentTerms.Type;
+const PaymentPlan = Schema.Struct({ ...PaymentTerms.fields, draw: CardDraw });
 export type PaymentPlan = typeof PaymentPlan.Type;
 /**
  * A Bank transactions debit that pays a partner back, as Kin's matcher read it when drawn: the
@@ -122,10 +227,159 @@ const RepaidPlan = Schema.Struct({
     }),
   ),
   owedAfterMinor: Schema.Number,
+  expense: Schema.optionalKey(
+    Schema.Struct({
+      recordId: Schema.String,
+      key: Schema.String,
+      rev: Schema.Number,
+      open: Schema.Boolean,
+      day: Schema.NullOr(Schema.String),
+    }),
+  ),
+  asExpense: Schema.optionalKey(Schema.Literal(true)),
   draw: CardDraw,
 });
 export type RepaidPlan = typeof RepaidPlan.Type;
-const RunPlan = Schema.Union([RecordPlan, StartPlan, ListPlan, PaymentPlan, RepaidPlan]);
+const RepaidUndoRecord = Schema.Struct({
+  recordId: Schema.String,
+  key: Schema.String,
+  rev: Schema.Number,
+  change: Schema.Number,
+});
+export const RepaidUndoPlan = Schema.Struct({
+  kind: Schema.Literal("undo_repaid"),
+  personId: KinPersonId,
+  bank: Schema.Struct({
+    ...RepaidUndoRecord.fields,
+    state: KinRecordState,
+    category: Schema.NullOr(Schema.String),
+  }),
+  expenses: Schema.Array(
+    Schema.Struct({
+      ...RepaidUndoRecord.fields,
+      reimbursement: Schema.NullOr(Schema.String),
+      repaidOn: Schema.NullOr(Schema.String),
+      evidence: Schema.Boolean,
+      relates: Schema.Boolean,
+    }),
+  ),
+});
+export type RepaidUndoPlan = typeof RepaidUndoPlan.Type;
+const ApplyPlan = Schema.Struct({
+  kind: Schema.Literal("apply_credit"),
+  key: Schema.String,
+  receipt: Schema.String,
+  client: Schema.String,
+  receiptRev: Schema.Number,
+  invoiceRev: Schema.Number,
+  paymentId: Schema.String,
+  number: Schema.String,
+  amount: KinMoney,
+  receivedOn: Schema.String,
+  owedAfterMinor: Schema.Number,
+  draw: CardDraw,
+});
+export type ApplyPlan = typeof ApplyPlan.Type;
+const BillPlan = Schema.Struct({
+  kind: Schema.Literal("record_bill"),
+  recordId: Schema.String,
+  key: Schema.String,
+  rev: Schema.Number,
+  vendor: Schema.String,
+  amountMinor: Schema.Number,
+  currency: Schema.String,
+  dueDay: Schema.NullOr(Schema.String),
+  draw: CardDraw,
+});
+export type BillPlan = typeof BillPlan.Type;
+const BillPaidPlan = Schema.Struct({
+  kind: Schema.Literal("mark_bill_paid"),
+  recordId: Schema.String,
+  key: Schema.String,
+  rev: Schema.Number,
+  amountMinor: Schema.Number,
+  currency: Schema.String,
+  day: Schema.String,
+  bill: Schema.Struct({
+    recordId: Schema.String,
+    key: Schema.String,
+    rev: Schema.Number,
+    vendor: Schema.String,
+  }),
+  draw: CardDraw,
+});
+export type BillPaidPlan = typeof BillPaidPlan.Type;
+/**
+ * A recorded payment corrected on one card: release one's receipt proposal (`receiptProposals.ts`)
+ * holds the request and the figures the card showed; the tap runs that proposal's correction.
+ */
+const CorrectFigure = Schema.Struct({
+  minor: Schema.Number,
+  currency: Schema.String,
+  paidOn: Schema.String,
+  key: Schema.String,
+});
+const CorrectPlan = Schema.Struct({
+  kind: Schema.Literal("correct_payment"),
+  proposalId: Schema.String,
+  key: Schema.String,
+  paymentId: Schema.String,
+  /**
+   * The old payment from Kin's records and its replacement, as the card states them. A card
+   * drawn before it stated them has neither, and its tap closes it unrun.
+   */
+  was: Schema.optionalKey(CorrectFigure),
+  now: Schema.optionalKey(CorrectFigure),
+  draw: CardDraw,
+});
+export type CorrectPlan = typeof CorrectPlan.Type;
+/**
+ * An issued invoice's amount changed from `from` to `to`, as the card showed it: the invoice at its
+ * revision, with what was paid on it then. Its number and history stay as they are.
+ */
+const InvoiceAmountPlan = Schema.Struct({
+  kind: Schema.Literal("invoice_amount"),
+  recordId: Schema.String,
+  key: Schema.String,
+  number: Schema.String,
+  rev: Schema.Number,
+  /** Null when the issued invoice had no amount yet. */
+  from: Schema.NullOr(KinMoney),
+  to: KinMoney,
+  paidMinor: Schema.Number,
+  /** Of `paidMinor`, the money received, without credit notes or TDS; absent on older cards. */
+  receivedMinor: Schema.optionalKey(Schema.Number),
+  payments: Schema.Number,
+  /** Its tax as drawn, which the change leaves as it is; null for none. */
+  tax: Schema.optionalKey(Schema.NullOr(KinMoney)),
+  /** Its state as drawn, and the state the write leaves it in (`settledState`). */
+  state: Schema.optionalKey(KinRecordState),
+  after: Schema.optionalKey(KinRecordState),
+  draw: CardDraw,
+});
+export type InvoiceAmountPlan = typeof InvoiceAmountPlan.Type;
+/**
+ * What a connection's Confirm card does on a tap: send, or drop, the one proposal in
+ * `kin_connection_asks` it names. Sealed by the host when it posts the card, never by an agent.
+ */
+const MailPlan = Schema.Struct({
+  kind: Schema.Literals(["mail_send", "mail_cancel"]),
+  connectionAskId: Schema.String,
+});
+export type MailPlan = typeof MailPlan.Type;
+/** A connection's Confirm or Cancel: Kin's own, never drawn again for an agent or a default. */
+export const isMailPlan = (plan: { readonly kind: string }): plan is MailPlan =>
+  plan.kind === "mail_send" || plan.kind === "mail_cancel";
+const RunPlan = Schema.Union([
+  RecordPlan,
+  StartPlan,
+  ListPlan,
+  PaymentPlan,
+  RepaidPlan,
+  ApplyPlan,
+  BillPlan,
+  BillPaidPlan,
+]);
 export type RunPlan = typeof RunPlan.Type;
 const DefaultPlan = Schema.Struct({
   kind: Schema.Literal("take_default"),
@@ -179,6 +433,13 @@ export type TakenPlan = typeof TakenPlan.Type;
 /** The one setting a recommendation's Do it changes, as the setting's own place would. */
 export const RecommendChange = Schema.Union([
   Schema.Struct({
+    kind: Schema.Literal("bank_sender"),
+    address: Schema.String,
+    bankName: Schema.String,
+    accounts: Schema.Array(Schema.String),
+    siblingAddress: Schema.optional(Schema.String),
+  }),
+  Schema.Struct({
     kind: Schema.Literal("lead_access"),
     personId: Schema.String,
     personName: Schema.String,
@@ -220,6 +481,25 @@ const RecommendPlan = Schema.Struct({
 });
 export type RecommendPlan = typeof RecommendPlan.Type;
 export type RecommendChange = typeof RecommendChange.Type;
+const MailRulePlan = Schema.Struct({
+  kind: Schema.Literal("mail_rule"),
+  personId: KinPersonId,
+  shown: Schema.Struct({
+    mailbox: KinMailRuleCardState.fields.mailbox,
+    lead: KinMailRuleCardState.fields.lead,
+    contentSha256: KinMailRuleCardState.fields.contentSha256,
+    monthlyCap: KinMailRuleCardState.fields.monthlyCap,
+    expiresAt: KinMailRuleCardState.fields.expiresAt,
+  }),
+});
+export type MailRulePlan = typeof MailRulePlan.Type;
+
+const BillSenderPlan = Schema.Struct({
+  kind: Schema.Literal("bill_sender"),
+  address: Schema.String,
+  state: Schema.Literals(["approved", "declined"]),
+});
+export type BillSenderPlan = typeof BillSenderPlan.Type;
 /**
  * On Kin's note that the asker took a question's answer from its person's words: Undo opens the
  * question again, Keep leaves it. Bound to that one answer by when it closed. Never drawn.
@@ -245,20 +525,129 @@ const LeaverPlan = Schema.Struct({
   to: Schema.NullOr(Schema.Struct({ personId: Schema.String, name: Schema.String })),
 });
 export type LeaverPlan = typeof LeaverPlan.Type;
+/**
+ * What every card Kin posts about one pulse fact names (`pulse/factCards.ts`): the fact it stands
+ * on, the card's round on it, the one person who may answer, and the agent whose chat it is in.
+ */
+const FactCardFields = {
+  factKey: Schema.String,
+  round: Schema.Number,
+  personId: Schema.String,
+  personName: Schema.String,
+  agentId: Schema.String,
+  recordId: Schema.String,
+  key: Schema.String,
+  title: Schema.String,
+  rev: Schema.Number,
+};
+/**
+ * The person a task has waited on too long answers: what it waited on is done, it will be by a
+ * day (`until`, the end of `day`), or it doesn't wait on them. Never drawn by an agent.
+ */
+const WaitedPlan = Schema.Struct({
+  kind: Schema.Literal("waited_answer"),
+  answer: Schema.Literals(["done", "by", "not_mine"]),
+  ...FactCardFields,
+  /** The person who holds the task: told of each answer. */
+  holder: Schema.Struct({ personId: Schema.String, name: Schema.String }),
+  until: Schema.NullOr(Schema.Number),
+  day: Schema.NullOr(Schema.String),
+});
+export type WaitedPlan = typeof WaitedPlan.Type;
+/**
+ * A task's holder answers that it has been in progress with no change: still on it, which holds
+ * the fact until `until` (on `day`, in their words), or done. Never drawn by an agent.
+ */
+const StallPlan = Schema.Struct({
+  kind: Schema.Literal("stall_answer"),
+  answer: Schema.Literals(["still", "done"]),
+  ...FactCardFields,
+  until: Schema.Number,
+  day: Schema.String,
+});
+export type StallPlan = typeof StallPlan.Type;
+/**
+ * A milestone slipping behind its open tasks: move its due day from `from` to `to`, its last open
+ * task's, or leave it. `factKey` names the milestone and its day, whether late or at risk.
+ */
+const DuePlan = Schema.Struct({
+  kind: Schema.Literals(["move_due", "keep_due"]),
+  ...FactCardFields,
+  from: Schema.Number,
+  to: Schema.Number,
+  fromDay: Schema.String,
+  toDay: Schema.String,
+});
+export type DuePlan = typeof DuePlan.Type;
+/**
+ * A contract's notice day (`recordId` its project): let it renew, as agreed. Giving notice is the
+ * card's plain answer, which wakes its agent to draft the mail. Never drawn by an agent.
+ */
+const NoticePlan = Schema.Struct({
+  kind: Schema.Literal("notice_renew"),
+  ...FactCardFields,
+  noticeBy: Schema.String,
+  renewsOn: Schema.String,
+});
+export type NoticePlan = typeof NoticePlan.Type;
+
+const InvoiceChoicePlan = Schema.Struct({
+  kind: Schema.Literal("invoice_choice"),
+  ...FactCardFields,
+  payment: Schema.NullOr(Schema.Struct({ ...PaymentTerms.fields, invoiceRev: Schema.Number })),
+});
+export type InvoiceChoicePlan = typeof InvoiceChoicePlan.Type;
+
+const QuietPlan = Schema.Struct({
+  kind: Schema.Literals(["quiet_keep", "quiet_stop"]),
+  wakeupId: Schema.String,
+  agentId: Schema.String,
+  askers: Schema.Array(Schema.String),
+  ask: Schema.Literals([1, 2]),
+});
+export type QuietPlan = typeof QuietPlan.Type;
+export const isQuiet = Schema.is(QuietPlan);
 export const CardPlan = Schema.Union([
   RecordPlan,
   StartPlan,
   ListPlan,
   PaymentPlan,
+  ApplyPlan,
   RepaidPlan,
+  RepaidUndoPlan,
   DefaultPlan,
   RoutePlan,
   TakenPlan,
   RecommendPlan,
+  MailRulePlan,
+  BillSenderPlan,
   AnsweredPlan,
   LeaverPlan,
+  WaitedPlan,
+  StallPlan,
+  DuePlan,
+  NoticePlan,
+  InvoiceChoicePlan,
+  BillPlan,
+  BillPaidPlan,
+  QuietPlan,
+  CorrectPlan,
+  InvoiceAmountPlan,
+  MailPlan,
 ]);
 export type CardPlan = typeof CardPlan.Type;
+export type FactCardPlan = WaitedPlan | StallPlan | DuePlan | NoticePlan | InvoiceChoicePlan;
+const FACT_CARD_KINDS: ReadonlySet<string> = new Set<FactCardPlan["kind"]>([
+  "waited_answer",
+  "stall_answer",
+  "move_due",
+  "keep_due",
+  "notice_renew",
+  "invoice_choice",
+]);
+/** Kin's own card about a pulse fact: it answers nothing else and no agent draws or redraws it. */
+export const isFactCard = (plan: CardPlan): plan is FactCardPlan => FACT_CARD_KINDS.has(plan.kind);
+export const FACT_CARD_KIND_LIST = [...FACT_CARD_KINDS];
 const PlanJson = Schema.fromJsonString(CardPlan);
 const encodePlan = Schema.encodeEffect(PlanJson);
 const decodePlan = Schema.decodeUnknownOption(PlanJson);

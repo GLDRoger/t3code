@@ -1,4 +1,5 @@
 import type { NavigationState, PartialState } from "@react-navigation/native";
+import { inspectKinJoinLink, type KinJoinLinkRead } from "@t3tools/shared/kinJoinLink";
 
 /**
  * The Expo dev client launches the app via
@@ -6,11 +7,24 @@ import type { NavigationState, PartialState } from "@react-navigation/native";
  * the launcher, not app navigation. Without this filter it falls through
  * to the NotFound wildcard route on every dev launch.
  */
-export function shouldHandleAppLink(url: string, cloudConfigured: boolean): boolean {
+export function shouldHandleAppLink(
+  url: string,
+  cloudConfigured: boolean,
+  onJoinRefused?: (problem: Exclude<KinJoinLinkRead["_tag"], "Link">) => void,
+): boolean {
   // Only the route: a thread link's ?prompt= may mention either lifecycle URL.
   const route = url.split(/[?#]/)[0] ?? "";
+  if (
+    /^[a-z][\w+.-]*:\/\/+kin\/join\/*$/i.test(route) ||
+    /^(?:https?:\/\/[^/]+|exps?:\/\/[^/]+\/--)\/kin\/join\/*$/i.test(route)
+  ) {
+    const read = inspectKinJoinLink(url, { exact: true });
+    if (read._tag === "Link") return true;
+    onJoinRefused?.(read._tag);
+    return false;
+  }
   return (
-    !route.includes("expo-development-client") &&
+    !route.includes("://expo-development-client") &&
     !route.includes("://expo-sharing") &&
     // A service's sign-in hands its result back here; the open sign-in sheet takes it.
     !route.includes("://kin-oauth") &&
@@ -27,6 +41,12 @@ export function shouldHandleAppLink(url: string, cloudConfigured: boolean): bool
  */
 const CLOUD_ONLY_LINK_PATH =
   /^[a-z][\w+.-]*:\/*(?:[^/]*\/--\/)?(?:connect-onboarding|settings\/(?:auth|waitlist))\/*$/i;
+
+/**
+ * A file path param spanning every remaining segment. React Navigation 7 has no `:param*`
+ * wildcard; it reads that as a one-segment param named `path*`.
+ */
+export const FILE_PATH_LINK_PARAM = ":path(.+)";
 
 /** Keep the published draft URLs while using the root thread screen. */
 export function restoreDraftLinkState(

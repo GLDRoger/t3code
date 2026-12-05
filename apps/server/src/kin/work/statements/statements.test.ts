@@ -5,8 +5,11 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, expect, it, vi } from "@effect/vitest";
+import { demoteBeforeSave } from "../ownerWork.testkit.ts";
+import { ownerOnly } from "../ownerWork.ts";
 import {
+  AuthKinChatScope,
   AuthSessionId,
   AuthStandardClientScopes,
   EnvironmentId,
@@ -40,7 +43,6 @@ import * as ServerSecretStore from "../../../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../../../config.ts";
 import type { McpInvocationScope } from "../../../mcp/McpInvocationContext.ts";
 import * as Sqlite from "../../../persistence/Sqlite.ts";
-import * as KeySeal from "../../approvals/KeySeal.ts";
 import { pairSession } from "../../auth/ProofKeySessions.testkit.ts";
 import * as KinChatHub from "../../chat/KinChatHub.ts";
 import * as KinChatRepository from "../../chat/KinChatRepository.ts";
@@ -48,6 +50,7 @@ import * as KinFloor from "../../floor/KinFloor.ts";
 import { KinIdentity } from "../../chat/KinIdentity.ts";
 import * as ChatWake from "../../lead/ChatWake.ts";
 import * as KinEventQueue from "../../lead/KinEventQueue.ts";
+import { outsideStamp, stampKey } from "../../lead/OutsideContent.ts";
 import { kinHostDependencies } from "../../lead/layer.testkit.ts";
 import * as Kin from "../../layer.ts";
 import { sharedToolAllowed } from "../../lead/SharedTools.ts";
@@ -61,15 +64,19 @@ import * as OwnerStatements from "../ownerStatements.ts";
 import { defineList, PRESETS, presetDefinition } from "../registers.ts";
 import { makeKinWorkHandlers } from "../rpcHandlers.ts";
 import { readStatementFile } from "./statementFiles.ts";
-import { answerCurrencyCard } from "./statementReview.ts";
+import { answerCurrencyCard, recordedPayments } from "./statementReview.ts";
 import { type RowRead, threePageStatement } from "./statementPdf.testkit.ts";
 import { gatherFacts } from "../../gendocs/facts.ts";
 import { parseRecipe, sourceOf } from "../../gendocs/recipe.ts";
 import { STARTER_FILES } from "../../gendocs/starter.ts";
 import { dayIn, formatMoney } from "../money.ts";
+import { setProfile } from "../companyProfile.ts";
+import * as Region from "../region.ts";
 import { ownerZone } from "../recordRows.ts";
 import { KIN_OWNER_LEVEL } from "../teamView.ts";
 import { queueTap, tellLead } from "./statementWake.ts";
+import { makeMigratedSqliteLayer } from "../../persistence/migratedSqlite.testkit.ts";
+import { withFixtureClock } from "../../fixtureClock.testkit.ts";
 
 // An invented company, Lakeview Studio, with invented clients, invoices and statements.
 // The ids Kin's identity bootstraps, so the server's own layer below knows this owner too.
@@ -116,13 +123,14 @@ const logged: Array<string> = [];
 const logger = Logger.make(({ message, cause }) => {
   logged.push(JSON.stringify(message), String(cause));
 });
+const sqlite = makeMigratedSqliteLayer();
 const layer = Layer.mergeAll(KinRecords.layer, identity, KinChatHub.layer, KinFloor.layer).pipe(
   Layer.provideMerge(KinChatRepository.layer),
   Layer.provideMerge(ServerSecretStore.layer),
   Layer.provideMerge(KinEventQueue.layer),
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "kin-statements-" })),
   Layer.provideMerge(KinPersistence.layer),
-  Layer.provideMerge(Sqlite.layerMemory),
+  Layer.provideMerge(sqlite),
   Layer.provideMerge(NodeServices.layer),
   Layer.provideMerge(
     Layer.succeed(
@@ -132,6 +140,7 @@ const layer = Layer.mergeAll(KinRecords.layer, identity, KinChatHub.layer, KinFl
   ),
   Layer.provideMerge(Logger.layer([logger])),
   Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
+  withFixtureClock(NOW),
 );
 
 const fixture = (name: string) =>
@@ -206,7 +215,6 @@ const turn = (
 const seed = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const records = yield* KinRecords.KinRecords;
-  yield* TestClock.setTime(NOW);
   yield* sql`INSERT OR IGNORE INTO kin_orgs VALUES (${orgId}, 'Lakeview Studio', ${at})`;
   yield* sql`INSERT INTO kin_trigger_settings (org_id, time_zone, morning_brief, evening_summary,
       dream, full_rebuild_weekday, owner_check_weekday, owner_check, quiet_hours_json)
@@ -357,7 +365,7 @@ const bankRows = Effect.gen(function* () {
 
 describe("bank statements", () => {
   it.effect(
-    "reads a statement in the owner's turn, marks it sensitive and posts one review card",
+    "reads a statement in the owner's turn, marks it sensitive and outside-read and posts one review card",
     () =>
       Effect.gen(function* () {
         const keys = yield* seed;
@@ -379,6 +387,10 @@ describe("bank statements", () => {
         assert.lengthOf(
           yield* sql`SELECT 1 FROM kin_wakeup_sensitive_reads WHERE wakeup_id = 'wake-1'`,
           1,
+        );
+        assert.strictEqual(
+          stampKey((yield* outsideStamp({ orgId, wakeupId: "wake-1" })) ?? ""),
+          "bank-statement",
         );
         const { card, awaiting, type } = yield* reviewCardOf(result.statement);
         assert.strictEqual(type, "statement_review");
@@ -419,6 +431,29 @@ describe("bank statements", () => {
         });
         assert.lengthOf(detail.rows, 1);
         assert.notMatch(detail.rows[0]!.reference!, /••/);
+        yield* setProfile(orgId, owner.actor, { country: "GB", homeCurrency: "INR" }, undefined);
+        const withoutLabel = opened(
+          yield* LeadStatements.read(scope, {
+            sourceEventId: "event-1",
+            attachment: "statement-layout-a.pdf",
+          }),
+        );
+        assert.include(
+          withoutLabel.matched.map((one) => one.to),
+          `${keys.tds} (paid with ₹10,000.00 of tax withheld)`,
+        );
+        assert.notInclude(JSON.stringify([withoutLabel.matched, withoutLabel.choose]), "TDS");
+        yield* turn(2);
+        const nextTurn = { orgId, wakeupId: "wake-2" };
+        const empty = yield* LeadStatements.rows(scope, {
+          statement: result.statement,
+          offset: result.rows,
+        });
+        assert.isEmpty(empty.rows);
+        assert.isUndefined(yield* outsideStamp(nextTurn));
+        const nextPage = yield* LeadStatements.rows(scope, { statement: result.statement });
+        assert.isNotEmpty(nextPage.rows);
+        assert.strictEqual(stampKey((yield* outsideStamp(nextTurn)) ?? ""), "bank-statement");
         // Nothing is recorded by reading.
         assert.lengthOf(yield* bankRows, 0);
         assert.lengthOf(yield* sql`SELECT 1 FROM kin_record_payments`, 0);
@@ -493,12 +528,13 @@ describe("bank statements", () => {
       assert.include(moneyOff.message, "Money is turned off for this company");
       assert.lengthOf(yield* bankRows, 0);
       yield* sql`UPDATE kin_company_shell SET shell_json = '[]', rev = 2 WHERE org_id = ${orgId}`;
+      const withheldRow = card.matched.find((one) => one.target.key === keys.tds)!;
+      assert.strictEqual(withheldRow.target.note, "Paid with ₹10,000.00 TDS deducted");
+      yield* setProfile(orgId, owner.actor, { country: "GB", homeCurrency: "INR" }, undefined);
       const applied = yield* OwnerStatements.apply(people, confirmOf(later));
       assert.strictEqual(applied.card.status, "applied");
-      assert.include(
-        applied.card.result!.join(" "),
-        "Recorded 2 payments on invoices, 1 with TDS deducted.",
-      );
+      assert.include(applied.card.result!, "Recorded 2 payments on invoices, 1 with tax withheld.");
+      assert.notInclude(applied.card.result!.join(" "), "TDS");
       const exact = (yield* records.get(orgId, keys.exact))!;
       const tds = (yield* records.get(orgId, keys.tds))!;
       const aws = (yield* records.get(orgId, keys.aws))!;
@@ -512,10 +548,10 @@ describe("bank statements", () => {
         }>`SELECT amount_minor AS minor, note FROM kin_record_payments
           WHERE record_id = ${tds.recordId} ORDER BY amount_minor`).map((one) => [
           one.minor,
-          one.note.slice(0, 12),
+          one.minor === 1_000_000 ? one.note : one.note.slice(0, 12),
         ]),
         [
-          [1_000_000, "TDS deducted"],
+          [1_000_000, `Tax withheld by the client on ${withheldRow.date}`],
           [9_000_000, "HDFC Bank ••"],
         ],
       );
@@ -627,6 +663,10 @@ describe("bank statements", () => {
         });
       // Before the statement it is the owner's word, and Kin can't see the bank.
       assert.deepStrictEqual(yield* seen(), [["person"], null]);
+      const unbacked = recordedPayments(orgId, "2026-10-01").pipe(
+        Effect.map((payments) => payments.map((payment) => payment.key)),
+      );
+      assert.include(yield* unbacked, keys.exact);
       yield* OwnerStatements.apply(people, yield* confirmAll(card));
       const payments = () =>
         sql<{ voided: number | null }>`SELECT voided_at AS voided FROM kin_record_payments p
@@ -635,10 +675,12 @@ describe("bank statements", () => {
       const through = (yield* seen())[1];
       assert.isString(through);
       assert.deepStrictEqual(yield* seen(), [["statement"], through]);
+      assert.notInclude(yield* unbacked, keys.exact);
       yield* OwnerStatements.undo(people, { orgId, statementId: result.statement });
       assert.deepStrictEqual(yield* payments(), [{ voided: null }]);
       // Undone, the line no longer backs it: it is the owner's word again.
       assert.deepStrictEqual(yield* seen(), [["person"], null]);
+      assert.include(yield* unbacked, keys.exact);
     }).pipe(Effect.provide(layer)),
   );
 
@@ -902,6 +944,17 @@ describe("bank statements", () => {
         yield* confirmAll((yield* reviewCardOf(first.statement)).card),
       );
       assert.lengthOf(yield* bankRows, 20);
+      const co = { ...people[0]!, personId: KinPersonId.make("co") };
+      yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+        VALUES (${co.personId}, ${orgId}, 'co', 'Co', ${at}, 'co_owner')`;
+      {
+        using _beforeSave = demoteBeforeSave(sql, orgId, co.personId);
+        const raced = yield* Effect.result(
+          OwnerStatements.reread([co], { orgId, statementId: first.statement }),
+        );
+        assert.strictEqual(raced._tag, "Failure");
+        if (raced._tag === "Failure") assert.strictEqual(raced.failure, ownerOnly);
+      }
       // Read again, it is still those rows: confirmed again, no row is added beside them.
       yield* OwnerStatements.reread(people, { orgId, statementId: first.statement });
       assert.strictEqual(
@@ -1091,6 +1144,124 @@ describe("bank statements", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect.each([
+    "unlock",
+    "unlock and remember",
+    "unlock unreadable",
+    "forget password",
+    "forget account",
+    "list kept passwords",
+  ] as const)("refuses a co-owner demoted before a statement can %s", (action) =>
+    Effect.gen(function* () {
+      yield* seed;
+      const unreadable = action === "unlock unreadable";
+      const locked = unreadable
+        ? inState(
+            yield* read(
+              1,
+              "unreadable.csv",
+              new TextEncoder().encode("Invented invalid statement"),
+            ),
+            "unreadable",
+          )
+        : inState(yield* read(1, "statement-layout-a-locked.pdf"), "needs_password");
+      const sql = yield* SqlClient.SqlClient;
+      const co = { ...people[0]!, personId: KinPersonId.make("co") };
+      yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+          VALUES (${co.personId}, ${orgId}, 'co', 'Co', ${at}, 'co_owner')`;
+      const ref = { orgId, statementId: locked.statement };
+      const unlock = { ...ref, password: Redacted.make(PASSWORD), remember: true };
+      if (unreadable)
+        yield* sql`UPDATE kin_bank_statements SET status = 'needs_password'
+          WHERE org_id = ${orgId} AND statement_id = ${locked.statement}`;
+      const unlocking = action === "unlock" || action === "unlock and remember" || unreadable;
+      if (!unlocking) yield* OwnerStatements.unlock(people, unlock);
+      const secrets = yield* ServerSecretStore.ServerSecretStore;
+      const storedSecrets = Effect.gen(function* () {
+        const names = yield* sql<{
+          name: string;
+        }>`SELECT secret_name AS name FROM kin_statement_passwords
+          WHERE org_id = ${orgId} ORDER BY secret_name`;
+        return yield* Effect.forEach(names, ({ name }) =>
+          secrets.get(name).pipe(Effect.map(Option.isSome)),
+        );
+      });
+      const beforeSecrets = yield* storedSecrets;
+      const passwords = yield* OwnerStatements.passwords(people, { orgId });
+      const write = {
+        unlock: OwnerStatements.unlock([co], { ...unlock, remember: false }),
+        "unlock and remember": OwnerStatements.unlock([co], unlock),
+        "unlock unreadable": OwnerStatements.unlock([co], { ...unlock, remember: false }),
+        "forget password": OwnerStatements.forgetPassword([co], ref),
+        "forget account": OwnerStatements.forgetAccount([co], {
+          orgId,
+          account: passwords.accounts[0]?.account ?? "",
+        }),
+        "list kept passwords": OwnerStatements.passwords([co], { orgId }),
+      }[action];
+      // Unlock takes a try and clears its budget before remembering or settling the result.
+      using _beforeSave = demoteBeforeSave(sql, orgId, co.personId, unlocking ? 2 : 0);
+      const outcome = yield* Effect.result<
+        unknown,
+        Effect.Error<typeof write>,
+        Effect.Services<typeof write>
+      >(write);
+      assert.strictEqual(outcome._tag, "Failure");
+      if (outcome._tag === "Failure") assert.strictEqual(outcome.failure, ownerOnly);
+      assert.deepStrictEqual(yield* OwnerStatements.passwords(people, { orgId }), passwords);
+      assert.deepStrictEqual(yield* storedSecrets, beforeSecrets);
+      const [stored] = yield* sql`SELECT status FROM kin_bank_statements
+          WHERE statement_id = ${locked.statement}`;
+      assert.strictEqual(stored?.status, unlocking ? "needs_password" : "read");
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("settles the unlock before a demotion after remembering the password can land", () =>
+    Effect.gen(function* () {
+      yield* seed;
+      const locked = inState(yield* read(1, "statement-layout-a-locked.pdf"), "needs_password");
+      const sql = yield* SqlClient.SqlClient;
+      const co = { ...people[0]!, personId: KinPersonId.make("co") };
+      yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+        VALUES (${co.personId}, ${orgId}, 'co', 'Co', ${at}, 'co_owner')`;
+      const secrets = yield* ServerSecretStore.ServerSecretStore;
+      const set = secrets.set;
+      const demote = sql`UPDATE kin_people SET access = 'member'
+        WHERE org_id = ${orgId} AND person_id = ${co.personId}`.pipe(Effect.asVoid, Effect.orDie);
+      using _afterRemember = vi
+        .spyOn(secrets, "set")
+        .mockImplementation((name, value) =>
+          name.startsWith("kin-statement-")
+            ? set(name, value).pipe(Effect.andThen(sql.afterCommit(demote)))
+            : set(name, value),
+        );
+      const outcome = yield* Effect.result(
+        OwnerStatements.unlock([co], {
+          orgId,
+          statementId: locked.statement,
+          password: Redacted.make(PASSWORD),
+          remember: true,
+        }),
+      );
+      const [statement] = yield* sql`SELECT status FROM kin_bank_statements
+        WHERE org_id = ${orgId} AND statement_id = ${locked.statement}`;
+      const [card] = yield* sql`SELECT json_extract(state_json, '$.status') AS status
+        FROM kin_widgets WHERE org_id = ${orgId} AND type = 'statement_password'`;
+      const [person] = yield* sql`SELECT access FROM kin_people WHERE person_id = ${co.personId}`;
+      const kept = yield* OwnerStatements.passwords(people, { orgId });
+      assert.deepStrictEqual(
+        {
+          unlock: outcome._tag,
+          kept: kept.accounts.length,
+          statement: statement?.status,
+          card: card?.status,
+          access: person?.access,
+        },
+        { unlock: "Success", kept: 1, statement: "read", card: "opened", access: "member" },
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect(
     "asks for a locked PDF's password on a card, and the password is stored nowhere else",
     () =>
@@ -1212,6 +1383,11 @@ describe("bank statements", () => {
           { concurrency: "unbounded" },
         );
         assert.isAtMost(statuses.filter((one) => one === "wrong").length, 4);
+        assert.deepStrictEqual(
+          yield* sql`SELECT budget_key AS "key" FROM kin_statement_password_budget
+            WHERE budget_key LIKE 'card:file:%'`,
+          [{ key: "card:file:ff8f4d693c0ef8a2748327d7a0d0b0e6:lead-chat" }],
+        );
         assert.deepStrictEqual(yield* unlock(first.statement, PASSWORD), "limit");
         // Read again, or the same file sent again in the chat, starts nothing over.
         yield* OwnerStatements.reread(people, { orgId, statementId: first.statement });
@@ -1387,10 +1563,7 @@ describe("bank statements", () => {
         const sql = yield* SqlClient.SqlClient;
         const first = inState(yield* read(1, NAME, threePageStatement().bytes), "reading");
         const before = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM kin_widgets`;
-        const done = yield* OwnerStatements.rereadStatement({
-          orgId,
-          statementId: first.statement,
-        });
+        const done = yield* OwnerStatements.rereadStatement(people[0]!, first.statement);
         assert.strictEqual(done.status, "reading");
         const tap = OwnerStatements.rereadTap(done, orgId)!;
         assert.isNull(tap.widgetId);
@@ -1489,10 +1662,7 @@ describe("bank statements", () => {
           assert.isTrue(shown.some((row) => row.matched === "transfer between own accounts"));
 
           // From the host, as `kin statement reread` does it: read again, tell the lead, queue it.
-          const done = yield* OwnerStatements.rereadStatement({
-            orgId,
-            statementId: first.statement,
-          });
+          const done = yield* OwnerStatements.rereadStatement(people[0]!, first.statement);
           assert.strictEqual(done.status, "reading");
           const tap = OwnerStatements.rereadTap(done, orgId)!;
           const told = yield* sql.withTransaction(tellLead(tap));
@@ -2176,25 +2346,35 @@ describe("bank statement safety", () => {
         const records = yield* KinRecords.KinRecords;
         const sql = yield* SqlClient.SqlClient;
         const result = yield* read(1, "statement-layout-a.pdf");
-        yield* OwnerStatements.apply(
+        const first = yield* OwnerStatements.apply(
           people,
           yield* confirmAll((yield* reviewCardOf(result.statement)).card),
         );
+        assert.include(first.card.result!, "Recorded 2 payments on invoices, 1 with TDS deducted.");
         yield* OwnerStatements.undo(people, { orgId, statementId: result.statement });
         assert.lengthOf(yield* livePayments, 0);
-        // Kin matches it again: undo cleared nothing that a refresh can reset.
-        yield* LeadStatements.read(scope, {
-          sourceEventId: "event-1",
-          attachment: "statement-layout-a.pdf",
-          refresh: true,
+        const regionOf = Region.regionOf;
+        using _label = vi.spyOn(Region, "regionOf").mockImplementation((country) => {
+          const region = regionOf(country);
+          return region?.withheldTax === "TDS" ? { ...region, withheldTax: "WHT" } : region;
         });
+        // Kin matches it again: undo cleared nothing that a refresh can reset.
+        const refreshed = opened(
+          yield* LeadStatements.read(scope, {
+            sourceEventId: "event-1",
+            attachment: "statement-layout-a.pdf",
+            refresh: true,
+          }),
+        );
+        expect
+          .soft(refreshed.matched.map((one) => one.to))
+          .toContain(`${keys.tds} (paid with ₹10,000.00 WHT deducted)`);
         const fresh = (yield* reviewCardOf(result.statement)).card;
         assert.strictEqual(fresh.status, "undone");
         const applied = yield* OwnerStatements.apply(people, yield* confirmAll(fresh));
-        assert.include(
-          applied.card.result!.join(" "),
-          "Recorded 2 payments on invoices, 1 with TDS deducted.",
-        );
+        expect
+          .soft(applied.card.result)
+          .toContain("Recorded 2 payments on invoices, 1 with WHT deducted.");
         assert.deepStrictEqual(
           (yield* livePayments).map((one) => [one.key, one.minor]),
           [
@@ -2383,6 +2563,42 @@ describe("bank statement safety", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("pays a kept mailed bill with no day on the debit's day, and undo takes it back", () =>
+    Effect.gen(function* () {
+      yield* seed;
+      yield* TestClock.setTime(Date.parse("2026-10-01T06:00:00.000Z"));
+      const records = yield* KinRecords.KinRecords;
+      // As a bill from mail stands once kept: To pay, with no due or paid day.
+      const { row: bill } = yield* records.create(orgId, owner, {
+        list: "expenses",
+        originKey: "bill:mailed",
+        title: "Inkspot Cloud, Oct 1",
+        owner: { _tag: "person", personId: ownerId },
+        state: "open",
+        amount: { minor: 118_000, currency: "INR" },
+        fields: { vendor: "Inkspot Cloud" },
+      });
+      assert.include(bill, { state: "open", dateAt: null, confirmed: 1 });
+      const result = yield* read(
+        1,
+        "inkspot.csv",
+        csvOf([["2026-10-03", "UPI-INKSPOT CLOUD-pay@invbank", 118_000, null]]),
+      );
+      const { card } = yield* reviewCardOf(result.statement);
+      assert.deepStrictEqual(
+        card.matched.map((one) => one.target.key),
+        [bill.key],
+      );
+      yield* OwnerStatements.apply(people, yield* confirmAll(card));
+      assert.include(yield* records.get(orgId, bill.key), {
+        state: "done",
+        dateAt: Date.parse("2026-10-03T18:29:59.999Z"),
+      });
+      yield* OwnerStatements.undo(people, { orgId, statementId: result.statement });
+      assert.include(yield* records.get(orgId, bill.key), { state: "open", dateAt: null });
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("matches an older expense on a statement listed newest first", () =>
     Effect.gen(function* () {
       yield* seed;
@@ -2487,7 +2703,7 @@ describe("bank statement safety", () => {
         });
         assert.deepStrictEqual(yield* refusal(confirm), [
           "conflict",
-          `Nothing was applied: the amount of ${second.key} changed since this card was made. Ask Kin to read the statement again.`,
+          `Nothing was applied: the amount of ${second.key} changed since this card was made. Ask Avalon Flow to read the statement again.`,
         ]);
         // Paid by someone else now, or put back as it was: the card still showed another entry.
         yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at)
@@ -2618,17 +2834,16 @@ describe("bank statement safety", () => {
           });
         const marked = yield* statementOf(4, "marked.csv", 370_000);
         assert.deepStrictEqual(
-          [marked.card.matched, marked.card.unmatched.map((one) => [one.suggestion, one.why])],
+          marked.card.matched.map(({ target }) => [target.key, target.label, target.note]),
           [
-            [],
             [
-              [
-                "later",
-                "Looks like Meera Rao's repayment already marked on 2026-10-14, so it isn't recorded again",
-              ],
+              domain.key,
+              `${domain.key}, ${refund.key} · Meera Rao`,
+              "Looks like Meera Rao's repayment already marked on 2026-10-14, so it isn't recorded again",
             ],
           ],
         );
+        assert.deepStrictEqual(marked.card.unmatched, []);
       }).pipe(Effect.provide(layer)),
   );
 
@@ -2674,7 +2889,7 @@ describe("bank statement safety", () => {
           [refused.reason, refused.message],
           [
             "conflict",
-            `Nothing was applied: ${lamp.key} is now a partner's to be paid back since this card was made. Ask Kin to read the statement again.`,
+            `Nothing was applied: ${lamp.key} is now a partner's to be paid back since this card was made. Ask Avalon Flow to read the statement again.`,
           ],
         );
         yield* records.update(orgId, owner, lamp.key, { fields: { fundedBy: null } });
@@ -2860,109 +3075,204 @@ describe("statement card taps over the server's RPCs", () => {
     scopes: AuthStandardClientScopes,
   };
   // The layer the server builds: Kin's services are its own, none handed in by this test.
-  const served = Kin.layerWithSeal(KeySeal.layerTest()).pipe(
+  const served = Kin.layer.pipe(
     Layer.provideMerge(kinHostDependencies),
     Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
     Layer.provideMerge(Sqlite.layerMemory),
     Layer.provideMerge(Logger.layer([logger])),
   );
 
-  it.effect("wakes the lead on Unlock, Confirm, Undo and Read again, twice while it reads", () =>
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      const services = Option.getOrThrow((yield* Kin.KinServer).services);
-      const queue = Context.get(services, KinEventQueue.KinEventQueue);
-      const woken = yield* Queue.unbounded<KinEvent>();
-      // The lead's wake-ups, on the server's own hub and queue, as `KinLead.layerRuntime` runs them.
-      yield* Layer.build(
-        ChatWake.layer.pipe(
-          Layer.provide(
-            Layer.succeed(KinEventQueue.KinEventQueue, {
-              ...queue,
-              enqueue: (event) =>
-                queue.enqueue(event).pipe(Effect.tap(() => Queue.offer(woken, event))),
-            }),
+  it.effect.each(["owner", "co-owner", "reusable development token"] as const)(
+    "wakes the lead on Unlock, Confirm, Undo and Read again, with the real tap author (%s)",
+    (kind) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const services = Option.getOrThrow((yield* Kin.KinServer).services);
+        const queue = Context.get(services, KinEventQueue.KinEventQueue);
+        const woken = yield* Queue.unbounded<KinEvent>();
+        // The lead's wake-ups, on the server's own hub and queue, as `KinLead.layerRuntime` runs them.
+        yield* Layer.build(
+          ChatWake.layer.pipe(
+            Layer.provide(
+              Layer.succeed(KinEventQueue.KinEventQueue, {
+                ...queue,
+                enqueue: (event) =>
+                  queue.enqueue(event).pipe(Effect.tap(() => Queue.offer(woken, event))),
+              }),
+            ),
+            Layer.provide(Layer.succeedContext(services)),
           ),
-          Layer.provide(Layer.succeedContext(services)),
-        ),
-      );
-      // The lead's own side, which the owner's taps answer, runs as the other tests run it.
-      const asLead = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-        effect.pipe(Effect.provide(identity), Effect.provideContext(services));
-      yield* asLead(seed);
-      yield* pairSession(session.sessionId);
-      const rpc = yield* makeKinWorkHandlers(session);
-      logged.length = 0;
-      const wakes = Effect.fn("test.wakes")(function* (statementId: string, actionId: string) {
-        assert.notInclude(logged.join("\n"), "couldn't tell the lead");
-        const event = yield* Queue.take(woken);
-        assert.deepInclude(event, { _tag: "widget.action", agentId: lead, actionId });
-        const [tap] = yield* sql<{ body: string }>`SELECT body FROM kin_messages
-          WHERE message_id = ${event._tag === "widget.action" ? event.messageId : ""}`;
-        assert.include(JSON.parse(tap!.body).text, `on statement ${statementId}`);
-      });
+        );
+        // The lead's own side, which the owner's taps answer, runs as the other tests run it.
+        const asLead = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+          effect.pipe(Effect.provide(identity), Effect.provideContext(services));
+        yield* asLead(seed);
+        yield* pairSession(session.sessionId);
+        const rpc = yield* makeKinWorkHandlers(session);
+        const coOwnerId = KinPersonId.make("meera");
+        const memberId = KinPersonId.make("zoya");
+        const bind = Effect.fn("StatementsTest.bind")(function* (
+          personId: KinPersonId,
+          access: "member" | "co_owner",
+        ) {
+          const bound = {
+            ...session,
+            sessionId: AuthSessionId.make(personId),
+            subject: personId,
+            scopes: [AuthKinChatScope],
+          };
+          yield* sql`INSERT INTO kin_people (org_id, person_id, handle, display_name, created_at, access)
+          VALUES (${orgId}, ${personId}, ${personId}, ${personId}, ${at}, ${access})`;
+          yield* sql`INSERT INTO kin_session_bindings (org_id, session_id, person_id, bound_at)
+          VALUES (${orgId}, ${bound.sessionId}, ${personId}, 0)`;
+          return yield* makeKinWorkHandlers(bound);
+        });
+        const member = yield* bind(memberId, "member");
+        const coOwner = yield* bind(coOwnerId, "co_owner");
+        const devSession = {
+          ...session,
+          sessionId: AuthSessionId.make("reusable-dev-token"),
+          subject: "reusable-dev-token",
+        };
+        yield* sql`INSERT INTO kin_auth_paired_sessions (session_id, via, created_at)
+        VALUES (${devSession.sessionId}, 'reusable-dev-token', 0)`;
+        const dev = yield* makeKinWorkHandlers(devSession);
+        const acting = kind === "co-owner" ? coOwner : kind === "owner" ? rpc : dev;
+        const author = kind === "co-owner" ? coOwnerId : ownerId;
+        logged.length = 0;
+        const wakes = Effect.fn("test.wakes")(function* (
+          statementId: string,
+          actionId: string,
+          actor = ownerId,
+        ) {
+          assert.notInclude(logged.join("\n"), "couldn't tell the lead");
+          const event = yield* Queue.take(woken);
+          assert.deepInclude(event, { _tag: "widget.action", agentId: lead, actionId });
+          const [tap] = yield* sql<{ body: string; author: string; direct: string }>`
+          SELECT m.body, m.author_person_id AS author, c.direct_key AS direct
+          FROM kin_messages m JOIN kin_chats c ON c.org_id = m.org_id AND c.chat_id = m.chat_id
+          WHERE m.org_id = ${orgId} AND message_id = ${event._tag === "widget.action" ? event.messageId : ""}`;
+          assert.include(JSON.parse(tap!.body).text, `on statement ${statementId}`);
+          assert.strictEqual(tap!.author, actor);
+          if (actor === coOwnerId) assert.strictEqual(tap!.direct, `${coOwnerId}:${lead}`);
+        });
 
-      const locked = yield* asLead(read(1, "statement-layout-a-locked.pdf"));
-      assert.strictEqual(locked.status, "needs_password");
-      assert.deepStrictEqual(
-        yield* rpc["kin.work.statementUnlock"]({
+        const locked = yield* asLead(read(1, "statement-layout-a-locked.pdf"));
+        assert.strictEqual(locked.status, "needs_password");
+        assert.deepStrictEqual(
+          yield* rpc["kin.work.statementUnlock"]({
+            orgId,
+            statementId: locked.statement,
+            password: Redacted.make(PASSWORD),
+            remember: false,
+          }),
+          { status: "opened" },
+        );
+        yield* wakes(locked.statement, "unlock");
+        const { card } = yield* asLead(reviewCardOf(locked.statement));
+        const rowsInput = {
           orgId,
           statementId: locked.statement,
-          password: Redacted.make(PASSWORD),
-          remember: false,
-        }),
-        { status: "opened" },
-      );
-      yield* wakes(locked.statement, "unlock");
-      const { card } = yield* asLead(reviewCardOf(locked.statement));
-      yield* rpc["kin.work.statementApply"](yield* asLead(confirmAll(card)));
-      yield* wakes(locked.statement, "confirm");
-      yield* rpc["kin.work.statementUndo"]({ orgId, statementId: locked.statement });
-      yield* wakes(locked.statement, "undo");
+          hash: card.hash,
+          section: "matched" as const,
+          offset: 0,
+          limit: 100,
+        };
+        const selectInput = { ...rowsInput, change: { _tag: "tickAll" as const, ticked: true } };
+        if (kind === "co-owner") {
+          assert.propertyVal(
+            yield* member["kin.work.statementRows"](rowsInput).pipe(Effect.flip),
+            "reason",
+            "not_allowed",
+          );
+          assert.propertyVal(
+            yield* member["kin.work.statementSelect"](selectInput).pipe(Effect.flip),
+            "reason",
+            "not_allowed",
+          );
+        }
+        assert.isAbove((yield* acting["kin.work.statementRows"](rowsInput)).total, 0);
+        const checked = yield* acting["kin.work.statementSelect"](selectInput);
+        const confirm = yield* asLead(confirmAll(checked.card));
+        const undoInput = { orgId, statementId: locked.statement };
+        if (kind === "co-owner") {
+          assert.propertyVal(
+            yield* member["kin.work.statementApply"](confirm).pipe(Effect.flip),
+            "reason",
+            "not_allowed",
+          );
+          assert.propertyVal(
+            yield* member["kin.work.statementUndo"](undoInput).pipe(Effect.flip),
+            "reason",
+            "not_allowed",
+          );
+          yield* sql`UPDATE kin_agents SET owner_person_id = ${memberId} WHERE org_id = ${orgId} AND agent_id = ${lead}`;
+          assert.propertyVal(
+            yield* acting["kin.work.statementApply"](confirm).pipe(Effect.flip),
+            "reason",
+            "not_allowed",
+          );
+          assert.propertyVal(
+            yield* acting["kin.work.statementUndo"](undoInput).pipe(Effect.flip),
+            "reason",
+            "not_allowed",
+          );
+          yield* sql`UPDATE kin_agents SET owner_person_id = ${ownerId} WHERE org_id = ${orgId} AND agent_id = ${lead}`;
+        }
+        const authored = sql<{ count: number }>`SELECT COUNT(*) AS count FROM kin_record_changes
+          WHERE org_id = ${orgId} AND actor_kind = 'person' AND actor_id = ${author}`;
+        const before = (yield* authored)[0]!.count;
+        yield* acting["kin.work.statementApply"](confirm);
+        yield* wakes(locked.statement, "confirm", author);
+        const applied = (yield* authored)[0]!.count;
+        assert.isAbove(applied, before);
+        yield* acting["kin.work.statementUndo"](undoInput);
+        yield* wakes(locked.statement, "undo", author);
+        assert.isAbove((yield* authored)[0]!.count, applied);
 
-      // A statement its lead read into a card, then Read again twice: the host's lost wake-up, retried.
-      const statement = threePageStatement();
-      const name = "account-apr-jun.pdf";
-      const reading = inState(yield* asLead(read(2, name, statement.bytes)), "reading");
-      opened(
-        yield* asLead(
-          LeadStatements.read(scope, {
-            sourceEventId: "event-2",
-            attachment: name,
-            pages: statement.pages,
-          }),
-        ),
-      );
-      const waiting = "Waiting on its agent to read 3 pages (0 given so far).";
-      for (const _ of [1, 2]) {
-        yield* TestClock.adjust("1 second");
-        assert.deepStrictEqual(
-          yield* rpc["kin.work.statementReread"]({ orgId, statementId: reading.statement }),
-          { status: "reading" },
-        );
-        yield* wakes(reading.statement, "read_again");
-        assert.strictEqual(
-          yield* OwnerStatements.standingOf(orgId, reading.statement).pipe(
-            Effect.provideContext(services),
+        // A statement its lead read into a card, then Read again twice: the host's lost wake-up, retried.
+        const statement = threePageStatement();
+        const name = "account-apr-jun.pdf";
+        const reading = inState(yield* asLead(read(2, name, statement.bytes)), "reading");
+        opened(
+          yield* asLead(
+            LeadStatements.read(scope, {
+              sourceEventId: "event-2",
+              attachment: name,
+              pages: statement.pages,
+            }),
           ),
-          waiting,
         );
-      }
-      assert.deepStrictEqual(
-        yield* sql<{ statements: number; cards: number; recorded: number }>`SELECT
+        const waiting = "Waiting on its agent to read 3 pages (0 given so far).";
+        for (const _ of [1, 2]) {
+          yield* TestClock.adjust("1 second");
+          assert.deepStrictEqual(
+            yield* rpc["kin.work.statementReread"]({ orgId, statementId: reading.statement }),
+            { status: "reading" },
+          );
+          yield* wakes(reading.statement, "read_again");
+          assert.strictEqual(
+            yield* OwnerStatements.standingOf(orgId, reading.statement).pipe(
+              Effect.provideContext(services),
+            ),
+            waiting,
+          );
+        }
+        assert.deepStrictEqual(
+          yield* sql<{ statements: number; cards: number; recorded: number }>`SELECT
           (SELECT COUNT(*) FROM kin_bank_statements) AS statements,
           (SELECT COUNT(*) FROM kin_widgets WHERE type = 'statement_review') AS cards,
           (SELECT COUNT(*) FROM kin_bank_statement_entries) AS recorded`,
-        [{ statements: 2, cards: 2, recorded: 0 }],
-      );
-      assert.lengthOf(
-        yield* sql`SELECT 1 FROM kin_events WHERE tag = 'widget.action' AND state = 'queued'`,
-        5,
-      );
-    }).pipe(
-      Effect.provide(served),
-      // Before Kin's timers start: moving the clock past them later runs every tick between.
-      (test) => TestClock.setTime(NOW).pipe(Effect.andThen(test)),
-    ),
+          [{ statements: 2, cards: 2, recorded: 0 }],
+        );
+        assert.lengthOf(
+          yield* sql`SELECT 1 FROM kin_events WHERE tag = 'widget.action' AND state = 'queued'`,
+          5,
+        );
+      }).pipe(
+        Effect.provide(served),
+        // Before Kin's timers start: moving the clock past them later runs every tick between.
+        (test) => TestClock.setTime(NOW).pipe(Effect.andThen(test)),
+      ),
   );
 });

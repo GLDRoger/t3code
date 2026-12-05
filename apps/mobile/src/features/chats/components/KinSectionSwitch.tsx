@@ -1,5 +1,6 @@
 import {
   KIN_LIST_SECTIONS,
+  KIN_PLACE_DOCK,
   KIN_SECTION_SWITCHES,
   KIN_SECTIONS_PAGE,
   KIN_SWITCHABLE_SECTIONS,
@@ -12,18 +13,24 @@ import {
   kinSectionRenamed,
   kinDockRoom,
   kinListSectionDocked,
+  kinPlaceDockDetail,
+  kinPlaceDockLabel,
+  kinPlaceDockSwitch,
   kinListCanBeSection,
   kinListSectionId,
   kinListSections,
+  type KinDockPlace,
   type KinListSection,
   type KinSectionChange,
   type KinSwitchableSection,
 } from "@t3tools/client-runtime/kin/kinShell";
 import { kinFailureText, kinRetryText } from "@t3tools/client-runtime/kin/kinAnswers";
+import { kinHeldFollowUps, kinHeldFollowUpsLine } from "@t3tools/client-runtime/kin/kinWatches";
 import { KIN_SET_UP, kinSetUpChief } from "@t3tools/client-runtime/kin/kinSetUp";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { KIN_SET_UP_MESSAGE_PREFIX, type KinShell } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
+import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
 import { Fragment, useState } from "react";
 import { View } from "react-native";
@@ -32,8 +39,10 @@ import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import { ListSection } from "../../../components/ui/ListSection";
 import { ListActionRow } from "../../../components/ui/ListActionRow";
+import { ListRowLayout } from "../../../components/ui/ListRowLayout";
 import { ListToggleRow } from "../../../components/ui/ListToggleRow";
 import { Notice } from "../../../components/ui/Notice";
+import { RowPressable } from "../../../components/ui/RowPressable";
 import { appAtomRegistry } from "../../../state/atom-registry";
 import { kinClient } from "../state/kinClient";
 import { deliverKinOutbox, kinOutbox } from "../state/kinOutboxDelivery";
@@ -43,42 +52,22 @@ import { useKinSectionCanSet, useKinSectionSet, useKinShell } from "../state/use
 import type { KinWorkTarget } from "../state/useKinWork";
 import { KinWorkLoading, KinWorkTextField } from "./KinWorkPieces";
 import { runKinCommand } from "@t3tools/client-runtime/kin/kinRunCommand";
+import {
+  kinFollowUpsAtom,
+  useKinHeldShell,
+  type KinHeldShell,
+} from "@t3tools/client-runtime/kin/react/kinShellHooks";
 
-/**
- * The shell as this screen holds it: the host's, or a save's answer until `kin.access.me` reads it
- * back, so a switch never flicks back. Null while the host hasn't said; undefined from an older host.
- */
 function useHeldShell(target: KinWorkTarget) {
-  const shell = useKinShell(target.environmentId);
-  const set = useKinSectionSet(target);
-  const [saved, setSaved] = useState<KinShell | null>(null);
-  const held =
-    shell === undefined
-      ? undefined
-      : shell === null || (saved !== null && saved.rev > shell.rev)
-        ? saved
-        : shell;
-  return {
-    held,
-    /** Saves one change; the host's words on failure, null once saved. */
-    change: async (from: KinShell, change: KinSectionChange): Promise<string | null> => {
-      const outcome = await set(from, change);
-      if (outcome.ok) {
-        setSaved(outcome.value);
-        return null;
-      }
-      if (outcome.changed) setSaved(null);
-      return outcome.problem;
-    },
-  };
+  return useKinHeldShell(useKinShell(target.environmentId), useKinSectionSet(target), () =>
+    appAtomRegistry.refresh(kinFollowUpsAtom(kinClient, target)),
+  );
 }
-
-type Held = ReturnType<typeof useHeldShell>;
 
 /** One section's switch, with its failure said above it, in place, until the next change. */
 function KinSectionRow(props: {
   readonly id: KinSwitchableSection;
-  readonly held: Held;
+  readonly held: KinHeldShell;
   readonly shell: KinShell;
   readonly titled: "name" | "sentence";
   readonly footer?: string;
@@ -88,6 +77,13 @@ function KinSectionRow(props: {
   const [problem, setProblem] = useState<string | null>(null);
   const heldOff = kinSectionHeldOffLine(props.shell, props.id);
   const detail = kinSectionNamed(props.shell, heldOff ?? words.detail);
+  const send = async (change: KinSectionChange) => {
+    setBusy(true);
+    setProblem(null);
+    setProblem(await props.held.change(props.shell, change));
+    setBusy(false);
+  };
+  const id = props.id;
   return (
     <>
       {problem === null ? null : (
@@ -99,11 +95,57 @@ function KinSectionRow(props: {
           description={detail}
           // Held off by another section: the line says which; nothing to send from here.
           disabled={busy || heldOff !== null}
+          labelWholeWords
           value={kinSectionOn(props.shell, props.id)}
-          onValueChange={async (next) => {
+          onValueChange={(next) => void send({ id: props.id, on: next })}
+        />
+        {/* Its place in the phone's dock, on Sections only. */}
+        {props.titled === "name" && (id === "money" || id === "clients") ? (
+          <KinPlaceDockToggle id={id} shell={props.shell} busy={busy} onChange={send} />
+        ) : null}
+      </ListSection>
+    </>
+  );
+}
+
+/** The dock switch of Money, Clients or Docs: off while the section is, or while the dock is full. */
+function KinPlaceDockToggle(props: {
+  readonly id: KinDockPlace;
+  readonly shell: KinShell;
+  readonly busy: boolean;
+  readonly onChange: (change: KinSectionChange) => void;
+}) {
+  const dock = kinPlaceDockSwitch(props.shell, props.id);
+  return (
+    <ListToggleRow
+      label={kinPlaceDockLabel(props.shell, props.id)}
+      description={dock.full ? KIN_PLACE_DOCK.full : kinPlaceDockDetail(props.shell, props.id)}
+      disabled={props.busy || dock.disabled}
+      labelWholeWords
+      value={dock.docked}
+      onValueChange={(next) => props.onChange({ id: props.id, dock: next })}
+    />
+  );
+}
+
+/** Docs is always on: on Sections it has only its place in the phone's dock. */
+function KinDocsDockRow(props: { readonly held: KinHeldShell; readonly shell: KinShell }) {
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  return (
+    <>
+      {problem === null ? null : (
+        <Notice message={problem} tone="danger" onDismiss={() => setProblem(null)} />
+      )}
+      <ListSection title={kinSectionName(props.shell, "docs")}>
+        <KinPlaceDockToggle
+          id="docs"
+          shell={props.shell}
+          busy={busy}
+          onChange={async (change) => {
             setBusy(true);
             setProblem(null);
-            setProblem(await props.held.change(props.shell, { id: props.id, on: next }));
+            setProblem(await props.held.change(props.shell, change));
             setBusy(false);
           }}
         />
@@ -114,7 +156,7 @@ function KinSectionRow(props: {
 
 /**
  * A section's switch alone on its own page (Settings › Deals), for the owner level only: what
- * turning it off does, that nothing is deleted, and that older phone apps keep the place. While off,
+ * turning it off does, and that nothing is deleted. While off,
  * a line says the settings below aren't used.
  */
 export function KinSectionSwitch(props: KinWorkTarget & { readonly id: KinSwitchableSection }) {
@@ -131,7 +173,7 @@ export function KinSectionSwitch(props: KinWorkTarget & { readonly id: KinSwitch
         held={held}
         shell={shell}
         titled="sentence"
-        footer={`${words.kept} ${words.olderPhones}`}
+        footer={words.kept}
       />
       {kinSectionOn(shell, props.id) ? null : (
         <Text textRole="footnote" className="px-2 text-foreground-muted">
@@ -142,10 +184,11 @@ export function KinSectionSwitch(props: KinWorkTarget & { readonly id: KinSwitch
   );
 }
 
-/** Clients' own name: "Call it…", and the way back to Kin's. */
-function KinSectionRename(props: { readonly held: Held; readonly shell: KinShell }) {
+/** Clients' own name in one row; Rename opens the form, with the way back to Kin's. */
+function KinSectionRename(props: { readonly held: KinHeldShell; readonly shell: KinShell }) {
   const words = KIN_SECTIONS_PAGE.rename;
   const renamed = kinSectionRenamed(props.shell);
+  const [editing, setEditing] = useState(false);
   const [name, setName] = useState(renamed ? kinSectionName(props.shell, "clients") : "");
   const [noun, setNoun] = useState(renamed ? kinSectionNoun(props.shell, "clients") : "");
   const [busy, setBusy] = useState(false);
@@ -158,6 +201,27 @@ function KinSectionRename(props: { readonly held: Held; readonly shell: KinShell
     setBusy(false);
     setProblem(failed);
   };
+  if (!editing)
+    return (
+      <ListSection>
+        <RowPressable
+          accessibilityRole="button"
+          accessibilityLabel={`${words.rename}: ${kinSectionName(props.shell, "clients")}`}
+          onPress={() => setEditing(true)}
+          className="bg-grouped-card"
+        >
+          <ListRowLayout
+            label={words.nameRow}
+            description={kinSectionName(props.shell, "clients")}
+            accessory={
+              <Text textRole="body" className="text-accent-foreground">
+                {words.rename}
+              </Text>
+            }
+          />
+        </RowPressable>
+      </ListSection>
+    );
   return (
     <ListSection title={words.title} footer={words.detail}>
       <View className="gap-3 p-3">
@@ -168,6 +232,7 @@ function KinSectionRename(props: { readonly held: Held; readonly shell: KinShell
           placeholder={words.namePlaceholder}
           maxLength={40}
           disabled={busy}
+          autoFocus
           onChangeText={setName}
         />
         <KinWorkTextField
@@ -200,6 +265,13 @@ function KinSectionRename(props: { readonly held: Held; readonly shell: KinShell
               onPress={() => save("", "")}
             />
           ) : null}
+          <Button
+            label={words.cancel}
+            size="compact"
+            tone="outline"
+            disabled={busy}
+            onPress={() => setEditing(false)}
+          />
         </View>
       </View>
     </ListSection>
@@ -210,6 +282,11 @@ function KinSectionRename(props: { readonly held: Held; readonly shell: KinShell
 export function KinSectionsSettings(props: KinWorkTarget) {
   const may = useKinSectionCanSet(props.environmentId);
   const held = useHeldShell(props);
+  // A failed read says nothing extra; the switches still work.
+  const waiting = kinHeldFollowUps(
+    Option.getOrNull(AsyncResult.value(useAtomValue(kinFollowUpsAtom(kinClient, props))))
+      ?.followUps ?? [],
+  );
   // The host sets sections for the owner level only; anyone else reaching the address sees none.
   if (!may) return null;
   if (held.held === undefined)
@@ -226,23 +303,30 @@ export function KinSectionsSettings(props: KinWorkTarget) {
         {KIN_SECTIONS_PAGE.intro}
       </Text>
       <KinSetUpRow {...props} />
-      {KIN_SWITCHABLE_SECTIONS.map((id) => (
-        <Fragment key={id}>
-          <KinSectionRow id={id} held={held} shell={shell} titled="name" />
-          {/* With Clients; a fresh form per saved name, so "Use Kin's name" empties the fields. */}
-          {id === "clients" ? (
-            <KinSectionRename
-              key={`${kinSectionName(shell, "clients")}/${kinSectionNoun(shell, "clients")}`}
+      {KIN_SWITCHABLE_SECTIONS.map((id) => {
+        const line = kinSectionOn(shell, id) ? null : kinHeldFollowUpsLine(waiting[id]);
+        return (
+          <Fragment key={id}>
+            <KinSectionRow
+              id={id}
               held={held}
               shell={shell}
+              titled="name"
+              {...(line === null ? {} : { footer: line })}
             />
-          ) : null}
-        </Fragment>
-      ))}
+            {/* With Clients; a fresh form per saved name, so "Use Kin's name" empties the fields. */}
+            {id === "clients" ? (
+              <KinSectionRename
+                key={`${kinSectionName(shell, "clients")}/${kinSectionNoun(shell, "clients")}`}
+                held={held}
+                shell={shell}
+              />
+            ) : null}
+          </Fragment>
+        );
+      })}
+      <KinDocsDockRow held={held} shell={shell} />
       <KinListSectionsSettings {...props} held={held} shell={shell} />
-      <Text textRole="footnote" className="px-2 text-foreground-muted">
-        {KIN_SECTIONS_PAGE.olderPhones}
-      </Text>
     </>
   );
 }
@@ -312,7 +396,7 @@ function KinSetUpRow(props: KinWorkTarget) {
  * there is room, and the way out of the sidebar; then the lists that can be shown as one.
  */
 function KinListSectionsSettings(
-  props: KinWorkTarget & { readonly held: Held; readonly shell: KinShell },
+  props: KinWorkTarget & { readonly held: KinHeldShell; readonly shell: KinShell },
 ) {
   const lists = useKinLists(props, { enabled: true });
   const defs = kinListsOf(lists);

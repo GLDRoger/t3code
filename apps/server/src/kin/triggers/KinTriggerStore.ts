@@ -24,6 +24,7 @@ import {
   PersistenceSqlError,
   toPersistenceSqlError,
 } from "../../persistence/Errors.ts";
+import { DAY_MS } from "../durations.ts";
 import { recordSkips, slotsBetween } from "../host/offlineSkips.ts";
 
 export class KinTriggerFireConflict extends Schema.TaggedError<KinTriggerFireConflict>()(
@@ -337,7 +338,7 @@ const make = Effect.gen(function* () {
       function* (now) {
         const at = yield* decodeMillis(now);
         const rows = yield* sql`
-        DELETE FROM kin_trigger_fires WHERE fired_at < ${at - 30 * 24 * 60 * 60 * 1000}
+        DELETE FROM kin_trigger_fires WHERE fired_at < ${at - 30 * DAY_MS}
         RETURNING fire_id
       `;
         return rows.length;

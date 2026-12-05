@@ -1,3 +1,5 @@
+import { sha256Hex } from "../shortHash.ts";
+import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous content hash; Digest would add a service to every caller.
 import * as NodeCrypto from "node:crypto";
 import * as NodeZlib from "node:zlib";
@@ -25,14 +27,11 @@ const LOGO_CAPS = { bytes: 10 * 1024 * 1024, side: 12_000 } as const;
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 
 type Sniffed = { readonly mimeType: KinCompanyLogo["mimeType"]; readonly extension: string };
-const startsWith = (bytes: Uint8Array, prefix: ReadonlyArray<number>) =>
-  prefix.every((byte, index) => bytes[index] === byte);
-const PNG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-
 /** What the bytes are, of the logo types; a declared type is the sender's word, not this. */
 export const sniffImage = (bytes: Uint8Array): Sniffed | undefined => {
-  if (startsWith(bytes, PNG)) return { mimeType: "image/png", extension: "png" };
-  if (startsWith(bytes, [0xff, 0xd8, 0xff])) return { mimeType: "image/jpeg", extension: "jpg" };
+  const mimeType = imageMimeTypeFromBytes(bytes);
+  if (mimeType === "image/png") return { mimeType, extension: "png" };
+  if (mimeType === "image/jpeg") return { mimeType, extension: "jpg" };
   const head = new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(0, 4096));
   return /^(?:﻿)?\s*(?:<\?xml[^>]*>\s*)?(?:<!--[\s\S]*?-->\s*)*<svg[\s>]/i.test(head)
     ? { mimeType: "image/svg+xml", extension: "svg" }
@@ -99,7 +98,7 @@ const checkLogo = (
     return { sniffed, ...svgSize(text) };
   }
   if (size === undefined || size.width === 0 || size.height === 0)
-    return { error: "Kin couldn't read its size, so it may be damaged" };
+    return { error: "Avalon Flow couldn't read its size, so it may be damaged" };
   if (size.width > LOGO_CAPS.side || size.height > LOGO_CAPS.side)
     return {
       error: `it is ${size.width} × ${size.height} pixels; a logo is at most ${LOGO_CAPS.side} on a side`,
@@ -317,11 +316,11 @@ export const takeLogo = Effect.fn("KinBrand.takeLogo")(function* (
   const broken = yield* decodeProblem(read.bytes, checked.sniffed.mimeType);
   if (broken !== undefined)
     return yield* invalid(`That logo can't be used: ${broken}. Nothing changed.`);
-  const sha256 = NodeCrypto.createHash("sha256").update(read.bytes).digest("hex");
+  const sha256 = sha256Hex(read.bytes);
   const base = createDeterministicAttachmentId("kin-chat", `${orgId}:logo:${sha256}`);
   const fs = yield* FileSystem.FileSystem;
   const { attachmentsDir } = yield* ServerConfig;
-  if (base === null) return yield* invalid("Kin couldn't keep that logo. Nothing changed.");
+  if (base === null) return yield* invalid("Avalon Flow couldn't keep that logo. Nothing changed.");
   const ownId = `${base}-${checked.sniffed.extension}`;
   const target = `${attachmentsDir}/${ownId}.${checked.sniffed.extension}`;
   if (!(yield* fs.exists(target))) {
@@ -353,10 +352,6 @@ export const logoFile = Effect.fn("KinBrand.logoFile")(function* (logo: KinCompa
   );
   if ("error" in read) return null;
   const sniffed = sniffImage(read.bytes);
-  if (
-    sniffed?.mimeType !== logo.mimeType ||
-    NodeCrypto.createHash("sha256").update(read.bytes).digest("hex") !== logo.sha256
-  )
-    return null;
+  if (sniffed?.mimeType !== logo.mimeType || sha256Hex(read.bytes) !== logo.sha256) return null;
   return { bytes: read.bytes, extension: sniffed.extension };
 });

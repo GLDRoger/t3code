@@ -12,12 +12,14 @@ import { KinMemoryChanges } from "./MemoryChanges.ts";
 const group = RpcGroup.make(...KinMemoryRpcs);
 const disabled = new KinChatError({
   reason: "disabled",
-  message: "Kin is not running on this host.",
+  message: "Avalon Flow is not running on this host.",
 });
 const defect = (cause: unknown) =>
   Effect.logWarning("Kin RPC defect.", cause).pipe(
     Effect.andThen(
-      Effect.fail(new KinChatError({ reason: "unavailable", message: "Kin is unavailable." })),
+      Effect.fail(
+        new KinChatError({ reason: "unavailable", message: "Avalon Flow is unavailable." }),
+      ),
     ),
   );
 
@@ -65,6 +67,18 @@ export const makeKinMemoryHandlers = Effect.fn("makeKinMemoryHandlers")(function
       const people = yield* Context.get(services, KinIdentity).resolve(session);
       return yield* Context.get(services, KinMemoryChanges).restore(people, input);
     }, Effect.catchDefect(defect)),
+    "kin.memory.readRules": (input) =>
+      Option.isNone(kin) || Option.isNone(kin.value.services)
+        ? Effect.fail(disabled)
+        : Context.get(kin.value.services.value, KinMemoryChanges)
+            .readRules(session, input)
+            .pipe(Effect.catchDefect(defect)),
+    "kin.memory.saveRules": (input) =>
+      Option.isNone(kin) || Option.isNone(kin.value.services)
+        ? Effect.fail(disabled)
+        : Context.get(kin.value.services.value, KinMemoryChanges)
+            .saveRules(session, input)
+            .pipe(Effect.catchDefect(defect)),
     "kin.memory.setTeamMemory": Effect.fn("KinMemory.rpc.setTeamMemory")(function* (input) {
       if (Option.isNone(kin) || Option.isNone(kin.value.services)) return yield* disabled;
       const services = kin.value.services.value;

@@ -38,6 +38,7 @@ import {
   KIN_LEFT_FIELD,
   KIN_RECORD_CHANGES_CAP,
 } from "@t3tools/contracts";
+import { titleKey } from "./nameMatch.ts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -46,6 +47,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 
+import { oneLine } from "../text.ts";
 import * as KinWatches from "../watches/KinWatches.ts";
 import { KinIdentity, type PersonIdentity } from "../chat/KinIdentity.ts";
 import { type AssignNotice, movedNotices } from "./assignNotices.ts";
@@ -244,19 +246,12 @@ const quoteFor = Effect.fn("KinDeals.quoteFor")(function* (
 /** A concern as stored: its label, or its label, ": " and what was heard. */
 const concernOf = (item: string): KinDealConcern => {
   const at = item.indexOf(": ");
-  const label = (at < 0 ? item : item.slice(0, at)).replace(/\s+/g, " ").trim();
-  const heard =
-    at < 0
-      ? ""
-      : item
-          .slice(at + 2)
-          .replace(/\s+/g, " ")
-          .trim();
+  const label = oneLine(at < 0 ? item : item.slice(0, at));
+  const heard = at < 0 ? "" : oneLine(item.slice(at + 2));
   return heard === "" ? { label } : { label, heard };
 };
 /** Two labels that read the same are one concern. */
-const foldConcern = (label: string) =>
-  label.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
+const foldConcern = (label: string) => oneLine(label.normalize("NFKC")).toLowerCase();
 const CONCERN_LABEL_MAX = 80;
 const CONCERN_HEARD_MAX = 200;
 const CONCERNS_MAX = 10;
@@ -1835,9 +1830,8 @@ export const setQuietDays = Effect.fn("KinDeals.setQuietDays")(function* (
 });
 
 const encodeStages = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(KinDealStageSchema)));
-const fold = (name: string) => name.trim().toLowerCase().replace(/\s+/g, " ");
 const slug = (name: string) =>
-  fold(name)
+  titleKey(name)
     .normalize("NFKD")
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
@@ -1868,9 +1862,9 @@ export const setStages = Effect.fn("KinDeals.setStages")(function* (
         });
       const names = new Set<string>();
       for (const stage of input.stages) {
-        if (names.has(fold(stage.name)))
+        if (names.has(titleKey(stage.name)))
           return yield* invalid(`Two stages are called ${stage.name.trim()}.`);
-        names.add(fold(stage.name));
+        names.add(titleKey(stage.name));
       }
       const taken = new Set(current.stages.map((stage) => stage.id));
       const next: Array<KinDealStage> = [];
@@ -1991,7 +1985,7 @@ const leaverReceiver = Effect.fn("KinDeals.leaverReceiver")(function* (
   const [row] = yield* sql<{ name: string; removed: number; clients: number }>`SELECT
       display_name AS name, removed_at IS NOT NULL AS removed, sees_clients AS clients
     FROM kin_people WHERE org_id = ${orgId} AND person_id = ${personId}`.pipe(workFailure);
-  if (row === undefined) return yield* refused("Kin can't find who should take them.");
+  if (row === undefined) return yield* refused("Avalon Flow can't find who should take them.");
   if (row.removed === 1)
     return yield* refused(`${row.name} is no longer on the team. Choose someone else.`);
   if (!(yield* mayActAsOwner(orgId, personId, owner).pipe(workFailure)) && row.clients !== 1)

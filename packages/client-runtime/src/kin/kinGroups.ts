@@ -45,7 +45,8 @@ const isChatError = Schema.is(KinChatError);
 /** Why a group change didn't happen, in the owner's words. `doing` reads "rename this group". */
 export function kinGroupProblem(error: unknown, doing: string): string {
   if (isChatError(error) && error.reason === "limit") return "This group is full.";
-  if (isChatError(error) && error.reason === "disabled") return "Kin is turned off on this server.";
+  if (isChatError(error) && error.reason === "disabled")
+    return "Avalon Flow is turned off on this server.";
   return kinFailureText(error, `Couldn't ${doing}.`, {
     refused: `Only the group's owner can ${doing}.`,
     gone: "That group, agent or person is no longer here.",
@@ -67,10 +68,10 @@ export interface KinGroupMemberView {
   readonly retired: boolean;
 }
 
-const avatarOf = (principal: KinPrincipal): KinAvatarView =>
+const avatarOf = (principal: KinPrincipal, name: string): KinAvatarView =>
   principal._tag === "agent"
     ? kinAgentAvatar(principal.agentId)
-    : { kind: "person", seed: `person:${principal.personId}` };
+    : { kind: "person", seed: `person:${principal.personId}`, name };
 
 /** A message author's avatar: the same face their chat row and details show. */
 export const kinAuthorAvatar = (
@@ -120,7 +121,7 @@ export function kinGroupMemberViews(
                 : member.role === "owner"
                   ? "Owner"
                   : null,
-          avatar: avatarOf(principal),
+          avatar: avatarOf(principal, member.displayName),
           principal,
           answers,
           retired,

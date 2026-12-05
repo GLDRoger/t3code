@@ -2,7 +2,7 @@ import { KIN_THIS_PHONE_COPY } from "@t3tools/client-runtime/kin/kinDevice";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigation, useRoute } from "@react-navigation/native";
 import type { KinHost } from "@t3tools/client-runtime/kin/kinHost";
-import { KIN_PROFILE_COPY, kinRoleLine } from "@t3tools/client-runtime/kin/kinProfiles";
+import { KIN_PROFILE_COPY } from "@t3tools/client-runtime/kin/kinProfiles";
 import { KIN_MY_MAILBOX_COPY } from "@t3tools/client-runtime/kin/kinConnections";
 import {
   KIN_NOTIFICATIONS_OPENS,
@@ -25,6 +25,10 @@ import { SettingsSection } from "../settings/components/SettingsSection";
 import { useSettingsPageBack } from "../settings/useSettingsPageBack";
 import { useKinTab, kinTabFoot } from "./components/KinTab";
 import { KinBriefsSection } from "./KinBriefs";
+import { KinMailRulesSettingsRow } from "./connections/KinMailRules";
+import { KinRulesSettingsRow } from "./KinRulesScreen";
+import { KinChatsSettleRows } from "./KinChatsSettleRows";
+import { kinClient } from "./state/kinClient";
 import { KinQuietHoursRows } from "./KinQuietHoursRows";
 import { useKinIsHome } from "./state/kinHome";
 import { openKinNotificationSettings } from "./notifications/installKinNotifications";
@@ -79,6 +83,10 @@ const COMPANY_ROWS: Partial<
   host: { icon: "server.rack", route: "KinHost", title: KIN_SETTINGS_PAGE_TITLES.host },
 };
 
+export function useKinSettingsOverride() {
+  return useKinIsHome() ? <KinSettings /> : undefined;
+}
+
 export function KinSettings(props: {
   /** The coding app's Settings already holds environments, sign-out and the app's own pages. */
   readonly inCodingApp?: boolean;
@@ -113,7 +121,11 @@ export function KinSettings(props: {
     host._tag === "host" && orgId !== null && ownerLevel
       ? { environmentId: host.environmentId, orgId }
       : null;
-  const rows = kinPhoneSettingsRows({ ownerLevel: company !== null });
+  // The owner and co-owners, as the host gates `kin.memory.saveRules`.
+  const rules = useAtomValue(
+    kinClient.memorySaveRules.permissionAtom(host._tag === "host" ? host.environmentId : null),
+  );
+  const rows = kinPhoneSettingsRows({ ownerLevel: company !== null, rules });
   // What Kin checked is everyone's: a teammate's holds the watches on their own things.
   const here =
     host._tag === "host" && orgId !== null ? { environmentId: host.environmentId, orgId } : null;
@@ -127,7 +139,7 @@ export function KinSettings(props: {
   return (
     <View collapsable={false} className="flex-1 bg-screen">
       <AppBar
-        title={inCodingApp ? "Kin" : "Settings"}
+        title={inCodingApp ? "Avalon Flow" : "Settings"}
         {...(inCodingApp
           ? settingsBack === undefined
             ? {}
@@ -156,7 +168,7 @@ export function KinSettings(props: {
                       labelWholeWords
                       icon="person.crop.circle"
                       label={mine.displayName}
-                      value={kinRoleLine(mine.roleTags) || KIN_PROFILE_COPY.mine}
+                      value={KIN_PROFILE_COPY.mine}
                       onPress={() =>
                         navigation.navigate("KinProfile", {
                           environmentId: host.environmentId,
@@ -208,27 +220,11 @@ export function KinSettings(props: {
               }
             })}
           </SettingsSection>
-          {host._tag !== "host" ||
-          orgId === null ||
-          profiles === null ||
-          myPersonId === null ? null : (
-            <KinQuietHoursRows
-              environmentId={host.environmentId}
-              orgId={orgId}
-              profiles={profiles}
-              personId={myPersonId}
-            />
-          )}
-          {host._tag !== "host" || orgId === null ? null : (
-            <KinBriefsSection
-              environmentId={host.environmentId}
-              orgId={orgId}
-              checkIns={company !== null}
-            />
-          )}
           {here === null || rows.company.length === 0 ? null : (
             <SettingsSection title="Company">
               {rows.company.map((page) => {
+                if (page === "mailRules") return <KinMailRulesSettingsRow key={page} {...here} />;
+                if (page === "rules") return <KinRulesSettingsRow key={page} {...here} />;
                 const row = COMPANY_ROWS[page];
                 if (row === undefined) return null;
                 return (
@@ -250,6 +246,32 @@ export function KinSettings(props: {
                 {KIN_SET_UP_ON_COMPUTER.line}
               </Text>
             </>
+          )}
+          {host._tag !== "host" ||
+          orgId === null ||
+          profiles === null ||
+          myPersonId === null ? null : (
+            <>
+              <KinQuietHoursRows
+                environmentId={host.environmentId}
+                orgId={orgId}
+                profiles={profiles}
+                personId={myPersonId}
+              />
+              <KinChatsSettleRows
+                environmentId={host.environmentId}
+                orgId={orgId}
+                profiles={profiles}
+                personId={myPersonId}
+              />
+            </>
+          )}
+          {host._tag !== "host" || orgId === null ? null : (
+            <KinBriefsSection
+              environmentId={host.environmentId}
+              orgId={orgId}
+              checkIns={company !== null}
+            />
           )}
           <SettingsSection>
             <SettingsRow

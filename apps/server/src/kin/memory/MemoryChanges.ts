@@ -1,9 +1,16 @@
 import {
+  AuthKinChatScope,
   KIN_MEMORY_CHANGES_CARD,
   KinChatError,
   KinChatId,
   KinMemoryChangeCard,
   KinMessageId,
+  KinMemoryRulesChanged,
+  KinMemoryRulesPairAgain,
+  type KinMemoryRulesTooLarge,
+  type KinMemoryReadRulesInput,
+  type KinMemoryRules,
+  type KinMemorySaveRulesInput,
   type KinAgentId,
   type KinMemoryConfirmSuggestionsInput,
   type KinMemoryConfirmSuggestionsResult,
@@ -25,6 +32,7 @@ import {
   type KinPersonId,
   type KinWidgetId,
 } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -36,12 +44,15 @@ import type * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
+import { cutText, oneLine } from "../text.ts";
+import type { AuthenticatedSession } from "../../auth/EnvironmentAuth.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import * as Hub from "../chat/KinChatHub.ts";
 import * as Repository from "../chat/KinChatRepository.ts";
 import { KinIdentity, type PersonIdentity } from "../chat/KinIdentity.ts";
-import { ownerLevel } from "../people/KinAccess.ts";
+import { DREAM_LEFT_OUT_PREFIX } from "../dreaming/checkDream.ts";
+import { mayDo, ownerLevel } from "../people/KinAccess.ts";
 import { endedBy } from "./frontMatter.ts";
 import { CHAT_SOURCE, readableSources } from "./quoteAccess.ts";
 import type { MemoryItem } from "./MemoryCache.ts";
@@ -62,6 +73,8 @@ export type KinMemoryUndo = MemoryWriter["Service"]["undoChange"];
 /** What the owner's own memory actions need of the lead runtime, which owns memory and its writer. */
 export interface KinMemoryPort {
   readonly undo: KinMemoryUndo;
+  readonly readRulesBook?: MemoryWriter["Service"]["readRulesBook"];
+  readonly saveRulesBook?: MemoryWriter["Service"]["saveRulesBook"];
   readonly relabel: MemoryWriter["Service"]["relabel"];
   readonly retire: MemoryWriter["Service"]["retire"];
   readonly restore: MemoryWriter["Service"]["restore"];
@@ -126,7 +139,7 @@ export class KinMemoryChanges extends Context.Service<
     /**
      * Current items that hold every word, newest first, for search; the owner level only, and
      * nothing for anyone else or while memory isn't running here. `teamOnly` keeps to what the
-     * team may know, before the limit.
+     * team may know, before the limit. A failed read fails with "unavailable".
      */
     readonly search: (
       people: ReadonlyArray<PersonIdentity>,
@@ -138,7 +151,21 @@ export class KinMemoryChanges extends Context.Service<
         /** From the items as last loaded (`KinMemoryPort.snapshot`): no lock, sync or repair. */
         readonly snapshot?: boolean;
       },
-    ) => Effect.Effect<ReadonlyArray<KinMemoryHit>>;
+    ) => Effect.Effect<ReadonlyArray<KinMemoryHit>, KinChatError>;
+    readonly readRules: (
+      session: AuthenticatedSession,
+      input: KinMemoryReadRulesInput,
+    ) => Effect.Effect<
+      KinMemoryRules,
+      KinChatError | KinMemoryRulesPairAgain | KinMemoryRulesTooLarge
+    >;
+    readonly saveRules: (
+      session: AuthenticatedSession,
+      input: KinMemorySaveRulesInput,
+    ) => Effect.Effect<
+      KinMemoryRules,
+      KinChatError | KinMemoryRulesChanged | KinMemoryRulesPairAgain | KinMemoryRulesTooLarge
+    >;
     /** The owner's switch for team memory in chats with teammates; owner level only. */
     readonly setTeamMemory: (
       people: ReadonlyArray<PersonIdentity>,
@@ -172,26 +199,29 @@ const decodeCard = Schema.decodeUnknownEffect(KinMemoryChangeCard);
 const encodeCard = Schema.encodeEffect(KinMemoryChangeCard);
 const refused = (reason: KinChatError["reason"], message: string) =>
   new KinChatError({ reason, message });
-const notFound = refused("not_found", "Kin record not found.");
+const notFound = refused("not_found", "Avalon Flow record not found.");
 const notAllowed = refused("not_allowed", "Only the agent's owner can undo its memory changes.");
+const rulesNotAllowed = refused(
+  "not_allowed",
+  "Only the owner or a co-owner can see or change standing rules.",
+);
 const ownerOnly = refused("not_allowed", "Only the owner can see or change this.");
-const unavailable = refused("unavailable", "Kin memory is unavailable. Try again.");
+const unavailable = refused("unavailable", "Avalon Flow memory is unavailable. Try again.");
 const stale = refused("conflict", "This changed again since, so it wasn't undone.");
 const changed = refused("conflict", "This item changed since it was listed. Look at it again.");
 const isKinChatError = Schema.is(KinChatError);
 const PREVIEW_MAX = 200;
 type Provenance = NonNullable<KinMemoryListItem["provenance"]>;
 /** The item's own one-line account, else the start of what it says. */
-const previewOf = ({ head, body }: MemoryItem) => {
-  const text = (head.what ?? body).replace(/\s+/g, " ").trim();
-  return text.length > PREVIEW_MAX ? `${text.slice(0, PREVIEW_MAX - 1).trimEnd()}…` : text;
-};
+const previewOf = ({ head, body }: MemoryItem) =>
+  cutText(oneLine(head.what ?? body), PREVIEW_MAX, { trimEnd: true });
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const repo = yield* Repository.KinChatRepository;
   const hub = yield* Hub.KinChatHub;
-  const { owner } = yield* KinIdentity;
+  const identity = yield* KinIdentity;
+  const { owner } = identity;
   let port: KinMemoryPort | undefined;
   const refresh = yield* KinRefreshObserver;
   // The labels these write are what the memory page reads, so their commits tell its refresh.
@@ -259,6 +289,54 @@ const make = Effect.gen(function* () {
     );
   const forgottenOnes = (items: ReadonlyArray<MemoryItem>, now: number) =>
     items.filter(({ head }) => endedBy(head, now) && head.superseded_by === null);
+  const rulesOwner = Effect.fn("KinMemoryChanges.rulesOwner")(
+    function* (session: AuthenticatedSession, orgId: KinOrgId) {
+      if (orgId !== owner.orgId) return yield* rulesNotAllowed;
+      const caller = (yield* identity.resolve(session)).find((person) => person.orgId === orgId);
+      if (
+        caller === undefined ||
+        !(yield* mayDo(orgId, caller.personId, "owner_level").pipe(
+          Effect.mapError(() => rulesNotAllowed),
+        ))
+      )
+        return yield* rulesNotAllowed;
+      const now = DateTime.formatIso(yield* DateTime.now);
+      // Only the pairing exchange records this provenance. Issued keys and agent MCP sessions do not.
+      const [person] = yield* sql<{ name: string; via: string; admitted: number }>`
+      SELECT p.display_name AS name, paired.via,
+        paired.via IN ('one-time-token', 'desktop-bootstrap') AS admitted
+      FROM auth_sessions s
+      JOIN kin_auth_paired_sessions paired ON paired.session_id = s.session_id
+      JOIN kin_people p ON p.org_id = ${orgId} AND p.person_id = ${caller.personId}
+      WHERE s.session_id = ${session.sessionId} AND s.subject = ${session.subject}
+        AND s.method = ${session.method} AND s.revoked_at IS NULL AND s.expires_at > ${now}
+        AND p.removed_at IS NULL`.pipe(Effect.mapError(() => rulesNotAllowed));
+      if (person?.admitted !== 1) {
+        // A Kin link's session: only accepting a link records it, so an older one has no row.
+        if (session.scopes.includes(AuthKinChatScope))
+          return yield* new KinMemoryRulesPairAgain({
+            message:
+              "This device was linked before Avalon Flow recorded how devices join, so it can't open standing rules. Link it again with a new link. The owner can send you one.",
+          });
+        return yield* person?.via === "migration"
+          ? new KinMemoryRulesPairAgain({
+              message:
+                "This device was signed in before Avalon Flow recorded how devices were paired; pair it again to see or change standing rules.",
+            })
+          : rulesNotAllowed;
+      }
+      return person.name;
+    },
+    (check) =>
+      NodeSqliteClient.readOnly(
+        sql
+          .withTransaction(check)
+          .pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+            Effect.catchTags({ SqlError: () => Effect.fail(rulesNotAllowed) }),
+          ),
+      ),
+  );
   const ownerOf = Effect.fn("KinMemoryChanges.ownerOf")(function* (
     people: ReadonlyArray<PersonIdentity>,
     orgId: KinOrgId,
@@ -458,18 +536,33 @@ const make = Effect.gen(function* () {
   return KinMemoryChanges.of({
     undo,
     list: Effect.fn("KinMemoryChanges.list")(function* (people, input) {
-      const { person, port } = yield* ownerOf(people, input.orgId);
+      // Its pure reads skip the one writer every socket's non-read RPC queues on.
+      const { person, port } = yield* ownerOf(people, input.orgId).pipe(NodeSqliteClient.readOnly);
       const all = yield* port.items(input.orgId);
       const at = yield* Clock.currentTimeMillis;
       const items = input.forgotten === true ? forgottenOnes(all, at) : current(all, at);
       const labels = yield* storedLabels(input.orgId).pipe(
+        NodeSqliteClient.readOnly,
         Effect.flatMap((stored) => bindSuggestions(input.orgId, items, stored)),
         provideSql,
       );
-      const provenance = yield* provenanceOf(input.orgId, person.personId, items);
+      const provenance = yield* provenanceOf(input.orgId, person.personId, items).pipe(
+        NodeSqliteClient.readOnly,
+      );
+      const [run] = yield* sql<{ ownerDate: string; failure: string | null }>`
+        SELECT owner_date AS "ownerDate", failure FROM kin_dream_runs
+        WHERE org_id = ${input.orgId} AND status = 'succeeded'
+        ORDER BY owner_date DESC
+        LIMIT 1`.pipe(NodeSqliteClient.readOnly);
+      const count =
+        run?.failure?.split("\n").filter((line) => line.startsWith(DREAM_LEFT_OUT_PREFIX)).length ??
+        0;
       return {
         items: items.map((item) => listed(item, labels, provenance)),
         teamMemory: labels.teamMemory,
+        ...(run !== undefined && count > 0
+          ? { nightlyLeftOut: { ownerDate: run.ownerDate, count } }
+          : {}),
       };
     }, failed),
     setVisibility: Effect.fn("KinMemoryChanges.setVisibility")(function* (people, input) {
@@ -574,13 +667,14 @@ const make = Effect.gen(function* () {
       const { port } = allowed.success;
       const all =
         input.snapshot === true
-          ? ((yield* port.snapshot?.(input.orgId) ?? Effect.undefined) ?? [])
+          ? yield* port.snapshot?.(input.orgId) ?? Effect.undefined
           : yield* port.items(input.orgId).pipe(
               Effect.tapError((error) =>
                 Effect.logWarning("Kin memory search failed", { errorTag: error._tag }),
               ),
-              Effect.orElseSucceed((): ReadonlyArray<MemoryItem> => []),
+              Effect.mapError(() => unavailable),
             );
+      if (all === undefined) return [];
       const now = yield* Clock.currentTimeMillis;
       const labels =
         input.teamOnly === true
@@ -589,26 +683,22 @@ const make = Effect.gen(function* () {
               Effect.tapError((error) =>
                 Effect.logWarning("Kin memory search failed", { errorTag: error._tag }),
               ),
-              Effect.option,
+              Effect.mapError(() => unavailable),
             )
           : undefined;
-      if (labels !== undefined && labels._tag === "None") return [];
       return current(all, now)
         .flatMap((item): ReadonlyArray<KinMemoryHit> => {
-          if (labels !== undefined && visibility(item, labels.value) !== "team") return [];
+          if (labels !== undefined && visibility(item, labels) !== "team") return [];
           const text = `${item.head.title}\n${item.head.what ?? ""}\n${item.body}`;
           const lower = text.toLowerCase();
           if (!words.every((word) => lower.includes(word))) return [];
-          const body = (item.head.what ?? item.body).replace(/\s+/g, " ").trim();
+          const body = oneLine(item.head.what ?? item.body);
           const recordedAt = Date.parse(item.head.recorded_at);
           return [
             {
               itemId: item.head.id,
               title: item.head.title,
-              snippet:
-                body.length > SEARCH_SNIPPET
-                  ? `${body.slice(0, SEARCH_SNIPPET - 1).trimEnd()}…`
-                  : body,
+              snippet: cutText(body, SEARCH_SNIPPET, { trimEnd: true }),
               sensitive: item.head.sensitive !== false,
               recordedAt: Number.isFinite(recordedAt) ? recordedAt : 0,
               saidBy: item.head.said_by,
@@ -625,6 +715,32 @@ const make = Effect.gen(function* () {
         })
         .toSorted((a, b) => b.recordedAt - a.recordedAt || a.itemId.localeCompare(b.itemId))
         .slice(0, input.limit);
+    }),
+    readRules: Effect.fn("KinMemoryChanges.readRules")(function* (session, input) {
+      yield* rulesOwner(session, input.orgId);
+      if (port?.readRulesBook === undefined) return yield* unavailable;
+      const book = yield* port.readRulesBook(input.orgId).pipe(Effect.result);
+      yield* rulesOwner(session, input.orgId);
+      return yield* Effect.fromResult(book).pipe(
+        Effect.mapError((error) => (error._tag === "KinMemoryRulesTooLarge" ? error : unavailable)),
+      );
+    }),
+    saveRules: Effect.fn("KinMemoryChanges.saveRules")(function* (session, input) {
+      const check = rulesOwner(session, input.orgId);
+      yield* check;
+      if (port?.saveRulesBook === undefined) return yield* unavailable;
+      return yield* port
+        .saveRulesBook(input, check)
+        .pipe(
+          Effect.mapError((error) =>
+            error._tag === "KinMemoryRulesChanged" ||
+            error._tag === "KinMemoryRulesPairAgain" ||
+            error._tag === "KinMemoryRulesTooLarge" ||
+            error._tag === "KinChatError"
+              ? error
+              : unavailable,
+          ),
+        );
     }),
     setTeamMemory: Effect.fn("KinMemoryChanges.setTeamMemory")(function* (people, input) {
       const { person } = yield* ownerOf(people, input.orgId);

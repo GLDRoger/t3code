@@ -15,7 +15,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { SqlError, UnknownError } from "effect/sql/SqlError";
 
 import { KinRefreshObserver, KinWorkRefresh } from "../chat/KinRefreshHub.ts";
-import { accessSql } from "../people/KinAccess.ts";
+import { isOwnerLevelSql } from "../people/KinAccess.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import { listSectionRefused, type SectionId } from "./sections.ts";
 
 const BUILT_INS = [
@@ -25,6 +26,9 @@ const BUILT_INS = [
   "invoices",
   "docs",
 ] as const satisfies readonly SectionId[];
+const BUILT_IN_DOCK_SECTIONS = ["docs", "money", "clients"] as const satisfies readonly SectionId[];
+export const canDockBuiltIn = (id: string) => BUILT_IN_DOCK_SECTIONS.some((one) => one === id);
+
 export const defaultShell = (): Shell => ({
   rev: 0,
   sections: BUILT_INS.map((id) => ({ id, on: true })),
@@ -166,10 +170,12 @@ const conflict = new KinChatError({
  * the same rules before making its card.
  */
 export const shellRefusal = (input: readonly KinShellSection[]): string | undefined => {
-  for (const { id, on, name, noun } of ordered(input)) {
+  for (const { id, on, name, noun, dock } of ordered(input)) {
     if (input.filter((section) => section.id === id).length > 1)
       return "A section can only be set once.";
     if (id === "docs" && !on) return "Docs can't be turned off.";
+    if (dock !== undefined && listOfSection(id) === undefined && !canDockBuiltIn(id))
+      return "Only Money, Clients and Docs have a place in the dock.";
     for (const label of [name, noun]) {
       if (label === undefined) continue;
       if (hasControl(label)) return "A name is one line of plain text.";
@@ -183,13 +189,17 @@ const dockRefusal = (sections: readonly KinShellSection[], held: readonly KinShe
   const docked = (section: KinShellSection) =>
     listOfSection(section.id) !== undefined && section.on && section.dock === true;
   const next = sections.filter(docked);
-  const room =
-    5 - (3 + Number(storedOn({ sections }, "money")) + Number(storedOn({ sections }, "clients")));
+  const builtInsDocked = BUILT_IN_DOCK_SECTIONS.filter((id) => {
+    const section = sections.find((one) => one.id === id);
+    return section?.on !== false && section?.dock !== false;
+  });
+  const room = 5 - (2 + builtInsDocked.length);
   if (
     next.length > room &&
-    next.some((one) => !held.some((before) => before.id === one.id && docked(before)))
+    (next.some((one) => !held.some((before) => before.id === one.id && docked(before))) ||
+      held.some((before) => before.dock === false && builtInsDocked.some((id) => id === before.id)))
   )
-    return "The dock holds five places. Turn one off first.";
+    return "The dock holds five places. Take one out of the dock first.";
   return undefined;
 };
 
@@ -211,16 +221,17 @@ export const listSectionsRefusal = Effect.fn("KinShell.listSectionsRefusal")(fun
     id: string;
     name: string;
     payments: number | null;
+    bankRegister: number;
     archivedAt: number | null;
   }>`SELECT register_id AS id, name, archived_at AS "archivedAt",
-      json_extract(definition_json, '$.payments') AS payments
+      json_extract(definition_json, '$.payments') AS payments, bank_register AS "bankRegister"
     FROM kin_registers WHERE org_id = ${orgId} AND built_in = 0
       AND register_id IN ${sql.in(lists)} ORDER BY register_id`;
   for (const id of lists) {
     const list = defined.find((one) => one.id === id && one.archivedAt === null);
     if (list === undefined) return `There is no list ${id} to show as a section.`;
     if (listSectionRefused(list))
-      return `${list.name} has its place in Kin already, so it can't be a section of its own.`;
+      return `${list.name} has its place in Avalon Flow already, so it can't be a section of its own.`;
   }
   return dockRefusal(sections, held);
 });
@@ -339,13 +350,12 @@ export const set = Effect.fn("KinShell.set")(function* (
   return yield* sql
     .withTransaction(
       Effect.gen(function* () {
-        const [allowed] = yield* sql`SELECT 1 FROM kin_people p
-      WHERE p.org_id = ${orgId} AND p.person_id = ${personId} AND p.removed_at IS NULL
-      AND ${sql.literal(accessSql("p"))} IN ('owner', 'co_owner')`;
+        const [allowed] = yield* sql`SELECT 1 FROM kin_people p WHERE p.org_id = ${orgId}
+      AND p.person_id = ${personId} AND p.removed_at IS NULL AND ${sql.literal(isOwnerLevelSql("p"))}`;
         if (allowed === undefined)
           return yield* new KinChatError({
             reason: "not_allowed",
-            message: "Only the owner or a co-owner can do that.",
+            message: REFUSAL_WORDS.ownerOnly,
           });
         const [stored] = yield* sql<{
           rev: number;
@@ -370,7 +380,7 @@ export const set = Effect.fn("KinShell.set")(function* (
           Effect.fail(
             new KinChatError({
               reason: "unavailable",
-              message: "Kin couldn't save this company's sections.",
+              message: "Avalon Flow couldn't save this company's sections.",
             }),
           ),
         SchemaError: () =>

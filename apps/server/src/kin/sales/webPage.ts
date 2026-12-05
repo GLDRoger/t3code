@@ -1,5 +1,5 @@
+import { capText } from "../text.ts";
 import * as NodeDns from "node:dns";
-import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import { KinChatError } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -11,7 +11,7 @@ import * as HttpClient from "effect/http/HttpClient";
 
 import { normalizeHostname } from "@t3tools/shared/hostClassification";
 
-import { guardedLookup, urlRefusal } from "../connections/EgressGuard.ts";
+import { layerWithGuardedLookup, urlRefusal } from "../connections/EgressGuard.ts";
 import { ownHosts } from "../publicAddress.ts";
 import { clean } from "../connections/ResultText.ts";
 import {
@@ -131,7 +131,7 @@ const make = Effect.gen(function* () {
           const cut = text.length > PAGE_TEXT_CHARS;
           return {
             title: "",
-            text: cut ? text.slice(0, PAGE_TEXT_CHARS) : text,
+            text: cut ? capText(text, PAGE_TEXT_CHARS) : text,
             links: [],
             cut,
           };
@@ -180,12 +180,7 @@ const make = Effect.gen(function* () {
 export const layerFromClient = Layer.effect(KinWebPages, make);
 
 /** The socket's resolver, a fake one in tests, with the guard's address check on every connection. */
-export const layerWithLookup = (resolve: Parameters<typeof guardedLookup>[0]) =>
-  layerFromClient.pipe(
-    Layer.provide(
-      NodeHttpClient.layerUndiciOptions({ connect: { lookup: guardedLookup(resolve) } }),
-    ),
-  );
+export const layerWithLookup = (resolve: Parameters<typeof layerWithGuardedLookup>[0]) =>
+  layerFromClient.pipe(Layer.provide(layerWithGuardedLookup(resolve)));
 
-/** undici, which follows no redirects, resolving through the guard. */
 export const layer = layerWithLookup(NodeDns.lookup);

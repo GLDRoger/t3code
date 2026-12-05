@@ -20,7 +20,7 @@ const holdsMoney = (list: string, money: ListMoney) =>
 const KEY_REFUSED = new KinChatError({
   reason: "not_allowed",
   message:
-    "A coding agent's key never deletes or archives anything, nor records or changes money: the person does that in Kin.",
+    "A coding agent's key never deletes or archives anything, nor records or changes money: the person does that in Avalon Flow.",
 });
 
 /** An invoice in its open, unnumbered draft state: what `draft_invoice` makes. */
@@ -53,16 +53,21 @@ export const keyRefusal = (write: {
 
 /**
  * A list the company made itself: none of Kin's own (Work, Clients, Deals, Docs and the rest), no
- * money list and no preset; what a key's entry tools work on.
+ * money list, no preset and not the bank's, however named; what a key's entry tools work on.
  */
-const NOT_OWN: ReadonlyArray<string> = [...TEAM_LIST_RESERVED, ...PRESET_IDS, ...MONEY_LISTS];
-export const companyList = (list: string, money: ListMoney) =>
-  !NOT_OWN.includes(list) && !holdsMoney(list, money);
+const NOT_OWN: ReadonlyArray<string> = [
+  ...TEAM_LIST_RESERVED,
+  ...PRESET_IDS,
+  ...MONEY_LISTS,
+  "credit_notes",
+];
+export const companyList = (list: string, money: ListMoney, bank: boolean) =>
+  !bank && !NOT_OWN.includes(list) && !holdsMoney(list, money);
 /** SQL over trusted names, for `sql.literal`: entry `r` is in a list the company made itself. */
 export const companyListSql = (r: string) =>
   `(${r}.register_id NOT IN (${NOT_OWN.map((id) => `'${id}'`).join(", ")})
     AND EXISTS (SELECT 1 FROM kin_registers g WHERE g.org_id = ${r}.org_id
-      AND g.register_id = ${r}.register_id
+      AND g.register_id = ${r}.register_id AND g.bank_register = 0
       AND COALESCE(json_extract(g.definition_json, '$.payments'), 0) <> 1
       AND COALESCE(json_extract(g.definition_json, '$.amount'), 0) <> 1))`;
 export const moneyOf = (def: {

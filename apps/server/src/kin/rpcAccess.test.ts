@@ -1,35 +1,73 @@
 import { assert, it } from "@effect/vitest";
 import {
+  AuthAdministrativeClientScopes,
+  AuthDiagnosticsReadScope,
   AuthKinChatScope,
   AuthKinTasksScope,
+  AuthOrchestrationOperateScope,
   AuthSessionId,
+  CLIENT_GUARDED_RPC_SCOPES,
+  KIN_RPC_AGGREGATES,
   KinChatError,
   KinOrgId,
-  KinPersonId,
   KinRpcs,
+  RpcScopeAuthorization,
   kinRpcAccess,
   WsRpcGroup,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Headers from "effect/http/Headers";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
+import { RpcGroup, RpcMessage, RpcServer } from "effect/rpc";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
-import { authorizeRpc } from "../auth/RpcAuthorization.ts";
-import { layerKinAuthTest } from "./auth/ProofKeySessions.testkit.ts";
-import { KinIdentity } from "./chat/KinIdentity.ts";
+import {
+  authorizeRpc,
+  layer as rpcAuthorizationLayer,
+  rpcAuthorizationError,
+} from "../auth/RpcAuthorization.ts";
+import {
+  RpcInstrumentation,
+  rpcInstrumentationLayer,
+} from "../observability/RpcInstrumentation.ts";
+import { layerKinAuthTest, pairSession } from "./auth/ProofKeySessions.testkit.ts";
+import { KinIdentity, KinIdentityConfig } from "./chat/KinIdentity.ts";
+import * as Repository from "./chat/KinChatRepository.ts";
 import type { Services } from "./KinServer.ts";
-import { admits, forPerson } from "./rpcHandlers.ts";
+import { KIN_READ_RPCS } from "./readRpcs.ts";
+import { admits, forPerson, servedWsRpcGroup } from "./rpcHandlers.ts";
 import { countryFirstMessage } from "./work/companyProfile.ts";
 
+it.effect("decodes mail rule limits only from 1 through 1000", () =>
+  Effect.sync(() => {
+    const method = KinRpcs.find((rpc) => rpc._tag === "kin.mailRules.setLimit");
+    assert.isDefined(method);
+    // The socket decodes Kin payloads with the JSON codec, after the access check.
+    const decode = Schema.decodeUnknownExit(
+      Schema.toCodecJson(method!.payloadSchema as Schema.Codec<unknown, unknown>),
+    );
+    const accepts = (payload: unknown) => decode(payload)._tag === "Success";
+    const input = { orgId, ruleId: "juniper-invoices" };
+    for (const monthlyCap of [1, 1000]) assert.isTrue(accepts({ ...input, monthlyCap }));
+    for (const monthlyCap of [0, 1001, 1.5, "5", -1, Number.MAX_SAFE_INTEGER, "Infinity", null])
+      assert.isFalse(accepts({ ...input, monthlyCap }), String(monthlyCap));
+  }),
+);
+
 const orgId = KinOrgId.make("kin-default");
-const owner = { _tag: "person" as const, orgId, personId: KinPersonId.make("kin-default-owner") };
 const session = (person: string): AuthenticatedSession => ({
   sessionId: AuthSessionId.make(person),
   subject: person,
   method: "browser-session-cookie",
-  scopes: [AuthKinChatScope],
+  scopes: person === "kin-default-owner" ? AuthAdministrativeClientScopes : [AuthKinChatScope],
 });
 
 // What a member reaches: their own chats and one with any teammate, Work shared with them and what needs them in it, their
@@ -37,12 +75,18 @@ const session = (person: string): AuthenticatedSession => ({
 // them only their places.
 const MEMBER = [
   "kin.access.me",
+  // Whether this phone app is new enough: never refused, or an old phone couldn't learn it must update.
+  "kin.app.requirement",
+  "kin.asks.get",
   // Their own briefs; the service shows and changes only the ones they receive.
   "kin.briefs.list",
   "kin.briefs.save",
   "kin.chat.history",
   "kin.chat.members",
+  "kin.chat.pin",
+  "kin.chat.pins",
   "kin.chat.subscribe",
+  "kin.chat.unpin",
   "kin.chat.working",
   "kin.chats.clear",
   "kin.chats.createDirect",
@@ -53,6 +97,7 @@ const MEMBER = [
   // Their own mailbox only: `KinConnections.mine*` finds the caller's own row and no one
   // else's (`MailEndToEnd.test.ts` pins that the owner level can't reach it either).
   "kin.connections.mine",
+  "kin.connections.mineCalendar",
   "kin.connections.mineRemove",
   "kin.connections.mineSignInFinish",
   "kin.connections.mineSignInStart",
@@ -66,9 +111,28 @@ const MEMBER = [
   "kin.docs.get",
   "kin.docs.history",
   "kin.docs.list",
+  // `setReaders` checks the draft's writer and the owner level against stored rows.
+  "kin.docs.readers",
   // A teammate's own draft card: `sendUp` checks the card, the chat and the doc from stored rows.
   "kin.docs.sendUp",
   "kin.docs.subscribe",
+  // Files: the gate lets a person through, and `KinFiles` decides every item from stored rows:
+  // what their folders' audiences don't give them reads as not found (`files/KinFiles.test.ts`).
+  "kin.files.activity",
+  "kin.files.chips",
+  "kin.files.copy",
+  "kin.files.get",
+  "kin.files.list",
+  "kin.files.makeFolder",
+  "kin.files.move",
+  "kin.files.reach",
+  "kin.files.rename",
+  "kin.files.restore",
+  "kin.files.search",
+  "kin.files.subscribe",
+  "kin.files.trash",
+  "kin.files.undo",
+  "kin.files.upload",
   "kin.goals.list",
   "kin.leads.list",
   "kin.messages.markRead",
@@ -94,6 +158,7 @@ const MEMBER = [
   "kin.pulse.read",
   "kin.pulse.subscribe",
   // Only their own topics: `KinPushTopics.settledOf` reads the caller's rows and no one else's.
+  "kin.push.desktopNotices",
   "kin.push.reconcile",
   "kin.push.registerDevice",
   "kin.push.unregisterDevice",
@@ -106,10 +171,12 @@ const MEMBER = [
   "kin.triggers.getTimeZone",
   // What Kin keeps watch on: the service shows and acts on only the watches this person may see.
   "kin.watches.again",
+  "kin.watches.followUps",
   "kin.watches.list",
   "kin.watches.log",
   "kin.watches.look",
   "kin.watches.stop",
+  "kin.watches.stopFollowUp",
   "kin.widgets.act",
   "kin.work.assign",
   "kin.work.comment",
@@ -140,6 +207,7 @@ const MEMBER = [
   "kin.work.list",
   "kin.work.lists",
   "kin.work.logTouch",
+  "kin.work.looked",
   "kin.work.marketing",
   "kin.work.money",
   "kin.work.moveDeal",
@@ -159,22 +227,39 @@ const MEMBER = [
   "kin.work.updateParty",
 ];
 
-it.layer(layerKinAuthTest("kin-rpc-access-"))("KIN_RPC_ACCESS", (it) => {
+const accessLayer = KinIdentity.layer.pipe(
+  Layer.provide(
+    Layer.succeed(KinIdentityConfig, {
+      orgName: "Tidewater Freight",
+      ownerHandle: "rhea",
+      ownerDisplayName: "Rhea",
+    }),
+  ),
+  Layer.provide(Repository.layer),
+  Layer.provideMerge(layerKinAuthTest("kin-rpc-access-")),
+);
+it.layer(accessLayer)("KIN_RPC_ACCESS", (it) => {
   it.effect(
     "lets the owner do everything, a co-owner all but change kinds, a member only their own, read per call",
     () =>
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        yield* sql`INSERT INTO kin_orgs VALUES (${orgId}, 'Invented Co', '2026-11-15T00:00:00.000Z')`;
+        const identity = yield* KinIdentity;
+        yield* pairSession(session("kin-default-owner").sessionId);
         yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
-          VALUES ('kin-default-owner', ${orgId}, 'asha', 'Asha', '2026-11-15T00:00:00.000Z', 'owner'),
-            ('ravi', ${orgId}, 'ravi', 'Ravi', '2026-11-15T00:00:00.000Z', 'co_owner'),
+          VALUES ('ravi', ${orgId}, 'ravi', 'Ravi', '2026-11-15T00:00:00.000Z', 'co_owner'),
             ('meera', ${orgId}, 'meera', 'Meera', '2026-11-15T00:00:00.000Z', 'member')`;
-        const identity = {
-          owner,
-          resolve: (held: AuthenticatedSession) =>
-            Effect.succeed([{ ...owner, personId: KinPersonId.make(held.subject) }]),
-        } as unknown as KinIdentity["Service"];
+        yield* sql`INSERT INTO kin_session_bindings (session_id, org_id, person_id, bound_at)
+          VALUES ('ravi', ${orgId}, 'ravi', 0), ('meera', ${orgId}, 'meera', 0)`;
+        const devSessions = ["reusable-dev-token", "reusable-dev-token-child"].map((subject) => ({
+          ...session(subject),
+          scopes: AuthAdministrativeClientScopes,
+        }));
+        for (const dev of devSessions) {
+          yield* sql`INSERT INTO kin_auth_paired_sessions (session_id, via, created_at)
+            VALUES (${dev.sessionId}, 'reusable-dev-token', 0)`;
+          assert.deepStrictEqual(yield* identity.resolve(dev), [identity.owner]);
+        }
         // The gate reads only the identity and the database.
         const services = Option.some(
           Context.make(KinIdentity, identity).pipe(
@@ -194,27 +279,183 @@ it.layer(layerKinAuthTest("kin-rpc-access-"))("KIN_RPC_ACCESS", (it) => {
           if (yield* allowed("meera", method)) table.member.push(method);
         }
         assert.deepStrictEqual(table.owner, methods);
+        const daily = "kin.host.cacheDaily";
+        assert.include(table.owner, daily);
+        assert.notInclude(table.member, daily);
+        assert.strictEqual(yield* allowed("stranger", daily), false);
+        assert.strictEqual(Reflect.get(CLIENT_GUARDED_RPC_SCOPES, daily), AuthDiagnosticsReadScope);
+        for (const scope of [AuthKinTasksScope, AuthKinChatScope]) {
+          assert.strictEqual(
+            (yield* authorizeRpc([scope], daily, {}).pipe(Effect.exit))._tag,
+            "Failure",
+          );
+        }
+        yield* authorizeRpc([AuthDiagnosticsReadScope], daily, {});
+        const ownerLevelRows = [
+          "kin.memory.readRules",
+          "kin.memory.saveRules",
+          "kin.work.exportLink",
+          "kin.recommendations.list",
+          "kin.recommendations.askAgain",
+          "kin.host.cacheDaily",
+          "kin.refreshes.announce",
+          "kin.work.statementApply",
+          "kin.work.statementUndo",
+          "kin.work.statementSelect",
+          "kin.work.statementRows",
+        ] as const;
+        const unpairedApiSession = {
+          ...session("unpaired-api"),
+          method: "bearer-access-token" as const,
+          scopes: AuthAdministrativeClientScopes,
+        };
+        for (const method of ownerLevelRows) {
+          yield* authorizeRpc(unpairedApiSession.scopes, method, {});
+          assert.isTrue(
+            yield* Effect.isFailure(admits(unpairedApiSession, services, kinRpcAccess(method))),
+            method,
+          );
+          for (const dev of devSessions) {
+            // The paired development credential already reaches the base role gate as the owner.
+            // Standing rules still have a separate service-layer provenance check.
+            yield* authorizeRpc(dev.scopes, method, {});
+            yield* admits(dev, services, "org_owner");
+            yield* admits(dev, services, kinRpcAccess(method));
+          }
+          for (const scopes of [[], [AuthKinTasksScope]]) {
+            assert.strictEqual(
+              (yield* authorizeRpc(scopes, method, {}).pipe(Effect.exit))._tag,
+              "Failure",
+              method,
+            );
+          }
+        }
+        assert.deepStrictEqual(
+          ownerLevelRows.filter(
+            (method) =>
+              kinRpcAccess(method) !== "owner_level" ||
+              !table.coOwner.includes(method) ||
+              table.member.includes(method),
+          ),
+          [],
+        );
         assert.deepStrictEqual(
           methods.filter((method) => !table.coOwner.includes(method)),
-          [
-            "kin.people.setAccess",
-            "kin.people.setOwnerName",
-            // What Kin suggested to the owner, and his answers: his alone.
-            "kin.recommendations.askAgain",
-            "kin.recommendations.list",
-            "kin.refreshes.announce",
-            // Download everything is the owner's alone.
-            "kin.work.exportLink",
-          ],
+          ["kin.people.setAccess", "kin.people.setOwnerName"],
         );
         assert.deepStrictEqual(table.member, MEMBER);
+        assert.isFalse(
+          KIN_READ_RPCS.has("kin.connections.mineCalendar"),
+          "Calendar token rotation needs the existing writer transaction.",
+        );
+        for (const method of [
+          "kin.work.undoCreditPayment",
+          "kin.work.unapplyCredit",
+          "kin.work.draftCreditNote",
+        ] as const) {
+          assert.strictEqual(kinRpcAccess(method), "owner_level");
+          assert.strictEqual(CLIENT_GUARDED_RPC_SCOPES[method], AuthKinChatScope);
+        }
+        for (const method of [
+          "kin.bankSenders.list",
+          "kin.bankSenders.add",
+          "kin.bankSenders.remove",
+          "kin.billSenders.list",
+          "kin.billSenders.approve",
+          "kin.billSenders.decline",
+          "kin.billSenders.remove",
+          "kin.billSenders.add",
+          "kin.billSenders.readSince",
+        ]) {
+          assert.include(table.owner, method);
+          assert.include(table.coOwner, method);
+          assert.notInclude(table.member, method);
+          assert.isFalse(yield* allowed("agent:finance", method));
+          assert.strictEqual(Reflect.get(CLIENT_GUARDED_RPC_SCOPES, method), AuthKinChatScope);
+        }
+        for (const method of [
+          "kin.mailRules.create",
+          "kin.mailRules.pause",
+          "kin.mailRules.setLimit",
+          "kin.mailRules.resume",
+          "kin.mailRules.remove",
+          "kin.mailRules.list",
+          "kin.mailRules.history",
+          "kin.mailRules.preview",
+          "kin.mailRules.runNow",
+        ] as const) {
+          assert.include(table.coOwner, method);
+          assert.notInclude(table.member, method);
+          assert.strictEqual(kinRpcAccess(method), "owner_level");
+          assert.strictEqual(CLIENT_GUARDED_RPC_SCOPES[method], AuthKinChatScope);
+        }
+        for (const method of ["kin.chat.pins", "kin.chat.pin", "kin.chat.unpin"] as const) {
+          assert.strictEqual(kinRpcAccess(method), "person");
+          assert.strictEqual(CLIENT_GUARDED_RPC_SCOPES[method], AuthKinChatScope);
+        }
+        assert.strictEqual(KIN_RPC_AGGREGATES["kin.mailRules.setLimit"], "kin-connections");
+        // Files: deleting for good, who may open a folder or a file, and the disk check are the
+        // owner level's own; no API key without a person, no tasks key, no teammate reaches them.
+        const filesOwnerLevel = [
+          "kin.files.emptyTrash",
+          "kin.files.setAudience",
+          "kin.files.label",
+          "kin.files.check",
+        ] as const;
+        for (const method of filesOwnerLevel) {
+          assert.strictEqual(kinRpcAccess(method), "owner_level");
+          assert.strictEqual(CLIENT_GUARDED_RPC_SCOPES[method], AuthKinChatScope);
+          assert.include(table.owner, method);
+          assert.include(table.coOwner, method);
+          assert.notInclude(table.member, method);
+          assert.isFalse(yield* allowed("stranger", method));
+          assert.isFalse(yield* allowed("agent:finance", method));
+          assert.isTrue(
+            yield* Effect.isFailure(admits(unpairedApiSession, services, kinRpcAccess(method))),
+            method,
+          );
+          for (const scopes of [[], [AuthKinTasksScope]])
+            assert.strictEqual(
+              (yield* authorizeRpc(scopes, method, {}).pipe(Effect.exit))._tag,
+              "Failure",
+              method,
+            );
+        }
+        const filesMethods = methods.filter((method) => method.startsWith("kin.files."));
+        assert.lengthOf(filesMethods, 19);
+        for (const method of filesMethods) {
+          assert.strictEqual(Reflect.get(CLIENT_GUARDED_RPC_SCOPES, method), AuthKinChatScope);
+          assert.strictEqual(
+            KIN_RPC_AGGREGATES[method as keyof typeof KIN_RPC_AGGREGATES],
+            "kin-files",
+          );
+          assert.strictEqual(
+            (yield* authorizeRpc([AuthKinTasksScope], method, {}).pipe(Effect.exit))._tag,
+            "Failure",
+            method,
+          );
+        }
+        assert.deepStrictEqual(
+          filesMethods.filter((method) => !filesOwnerLevel.includes(method as never)),
+          MEMBER.filter((method) => method.startsWith("kin.files.")),
+        );
         // Bills become the company's expenses: the owner level's, never a member's.
         const bills = methods.filter((method) => method.startsWith("kin.bills."));
-        assert.lengthOf(bills, 6);
+        assert.lengthOf(bills, 7);
+        assert.include(bills, "kin.bills.keepEntered");
+        assert.propertyVal(CLIENT_GUARDED_RPC_SCOPES, "kin.bills.keepEntered", AuthKinChatScope);
         assert.deepStrictEqual(
           bills.filter((method) => !table.coOwner.includes(method) || MEMBER.includes(method)),
           [],
         );
+        // The phones in use are the owner level's, to decide when to raise the minimum.
+        assert.strictEqual(kinRpcAccess("kin.app.requirement"), "person");
+        assert.strictEqual(kinRpcAccess("kin.app.builds"), "owner_level");
+        assert.include(table.coOwner, "kin.app.builds");
+        assert.notInclude(table.member, "kin.app.builds");
+        assert.isFalse(yield* allowed("meera", "kin.app.builds"));
+        assert.include(table.coOwner, "kin.work.answerCountryCard");
+        assert.notInclude(table.member, "kin.work.answerCountryCard");
         // Every method is in the table, so a new one can't slip past the gate unlisted.
         assert.deepStrictEqual(
           methods.filter((method) => kinRpcAccess(method) === undefined),
@@ -317,7 +558,96 @@ it.effect("a coding agent key reaches no RPC: every method T3 and Kin serve refu
       ).pipe(Effect.exit);
       if (result._tag === "Success") admitted.push(method);
     }
+    const entered = {
+      orgId,
+      sha256: "a".repeat(64),
+      clientRequestId: "fix",
+      entered: { vendor: "Harbor Cafe", date: "2026-11-20", amount: "12", currency: "EUR" },
+    };
+    assert.strictEqual(
+      (yield* authorizeRpc([AuthKinTasksScope], "kin.bills.keepEntered", entered).pipe(Effect.exit))
+        ._tag,
+      "Failure",
+    );
     assert.isAbove(WsRpcGroup.requests.size, KinRpcs.length);
     assert.deepStrictEqual(admitted, []);
+  }),
+);
+
+const socketGroupWithFiles = servedWsRpcGroup.pipe(
+  Effect.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_FILES_ENABLED: true }))),
+);
+
+it.effect("the served socket preserves scope middleware and defers only Kin payload decoding", () =>
+  Effect.gen(function* () {
+    const wire = yield* socketGroupWithFiles;
+    const raw = [...wire.requests.values()]
+      .filter((rpc) => (rpc.payloadSchema as Schema.Top) === Schema.Unknown)
+      .map((rpc) => rpc._tag);
+    assert.deepStrictEqual(raw.toSorted(), KinRpcs.map((rpc) => rpc._tag).toSorted());
+    const missingScope = raw.filter(
+      (tag) => !wire.requests.get(tag)?.middlewares.has(RpcScopeAuthorization),
+    );
+    assert.strictEqual(
+      missingScope.length,
+      0,
+      `served Kin RPCs missing scope authorization (first: ${missingScope[0]})`,
+    );
+    const expected = WsRpcGroup.middleware(RpcInstrumentation);
+    assert.strictEqual(wire.requests.size, expected.requests.size);
+    for (const [tag, rpc] of wire.requests) {
+      const was = expected.requests.get(tag)!;
+      assert.deepStrictEqual([...rpc.middlewares], [...was.middlewares], tag);
+      if (!raw.includes(rpc._tag)) assert.strictEqual(rpc.payloadSchema, was.payloadSchema);
+    }
+  }),
+);
+
+it.effect("the served socket refuses host-only RPCs for a chat-only teammate", () =>
+  Effect.gen(function* () {
+    const wire = yield* socketGroupWithFiles;
+    const restricted = RpcGroup.make(
+      ...[...wire.requests.values()].filter(
+        (rpc) => rpc._tag === "kin.host.cacheDaily" || rpc._tag === "kin.refreshes.announce",
+      ),
+    );
+    const exits = yield* Queue.unbounded<Exit.Exit<unknown, unknown>>();
+    const reached = Effect.fail(
+      new KinChatError({ reason: "invalid_state", message: "Handler reached" }),
+    );
+    const server = yield* RpcServer.makeNoSerialization(restricted, {
+      onFromServer: (response) =>
+        response._tag === "Exit" ? Queue.offer(exits, response.exit) : Effect.void,
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          restricted.toLayer({
+            "kin.host.cacheDaily": () => reached,
+            "kin.refreshes.announce": () => reached,
+          }),
+          rpcAuthorizationLayer(session("ravi").scopes),
+          rpcInstrumentationLayer,
+        ),
+      ),
+    );
+
+    const failures: Record<string, unknown> = {};
+    const methods = ["kin.host.cacheDaily", "kin.refreshes.announce"] as const;
+    for (const [index, tag] of methods.entries()) {
+      yield* server.write(0, {
+        _tag: "Request",
+        id: RpcMessage.RequestId(String(index + 1)),
+        tag,
+        // The socket accepts raw payloads even though the client type is specific.
+        payload: null as never,
+        headers: Headers.empty,
+      });
+      const exit = yield* Queue.take(exits);
+      failures[tag] = Exit.isFailure(exit) ? Cause.squash(exit.cause) : exit;
+    }
+    assert.deepStrictEqual(failures, {
+      "kin.host.cacheDaily": rpcAuthorizationError(AuthDiagnosticsReadScope),
+      "kin.refreshes.announce": rpcAuthorizationError(AuthOrchestrationOperateScope),
+    });
   }),
 );

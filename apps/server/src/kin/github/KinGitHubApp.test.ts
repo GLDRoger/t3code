@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off -- a throwaway RSA key for verifying the App JWT.
+import * as NodeCrypto from "node:crypto";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { KinOrgId, KinPersonId } from "@t3tools/contracts";
@@ -14,6 +17,7 @@ import * as Sqlite from "../../persistence/Sqlite.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import * as KinPersistence from "../persistence/KinPersistence.ts";
+import { assertSignedJwt } from "../signJwt.testkit.ts";
 import { emptyWorld, FakeGitHub, ghApiOutput, ghApiStderr } from "./fakeGitHub.ts";
 import { setAppRepos } from "./appRepos.ts";
 import { KinGitHubApi, parseGhApi } from "./GitHubWatch.ts";
@@ -50,7 +54,11 @@ const seed = Effect.gen(function* () {
 });
 
 /** A Kin with the App set up as `host` says, over a fake GitHub that starts at T0. */
-const setup = (host: { readonly appId?: string; readonly key?: boolean }, installed = true) =>
+const setup = (
+  host: Parameters<typeof appHost>[0],
+  installed = true,
+  onAuthorization?: (authorization: string | undefined) => void,
+) =>
   Effect.gen(function* () {
     yield* seed;
     yield* TestClock.setTime(T0);
@@ -62,7 +70,7 @@ const setup = (host: { readonly appId?: string; readonly key?: boolean }, instal
       Effect.provide(
         Layer.mergeAll(
           appHost(host),
-          fakeHttp(github),
+          fakeHttp(github, onAuthorization),
           Layer.mock(KinIdentity)({
             owner: { orgId, personId: KinPersonId.make("owner") } as never,
             isAgentThread: () => false,
@@ -95,6 +103,32 @@ const layer = KinPersistence.layer.pipe(
 );
 
 describe("Kin's GitHub App", () => {
+  it.effect("signs the App's outgoing REST request with a backdated RS256 JWT", () =>
+    Effect.gen(function* () {
+      const { privateKey, publicKey } = NodeCrypto.generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+      });
+      const privateKeyPem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+      const authorization: Array<string | undefined> = [];
+      const { app } = yield* setup({ appId: "9001", privateKeyPem }, true, (value) => {
+        authorization.push(value);
+      });
+
+      if (app.hook === undefined) return assert.fail("expected App hook service");
+      assert.strictEqual((yield* app.hook.about("9001"))?.status, 200);
+      assert.strictEqual(authorization.length, 1);
+      const bearer = authorization[0];
+      if (bearer === undefined || !bearer.startsWith("Bearer "))
+        return assert.fail("expected App bearer token");
+      assertSignedJwt(
+        bearer.slice("Bearer ".length),
+        publicKey,
+        { alg: "RS256", typ: "JWT" },
+        { iat: T0 / 1000 - 60, exp: T0 / 1000 + 540, iss: "9001" },
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("without an App, agents act as the owner and their shell holds nothing of one", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -140,6 +174,22 @@ describe("Kin's GitHub App", () => {
         assert.strictEqual((yield* app.state())._tag, "ok");
         assert.strictEqual(yield* read(`${folder}/identity`), `${BOT_LOGIN}\n${BOT_EMAIL}\n`);
       }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("an App renamed on GitHub keeps working under its new name after a restart", () =>
+    Effect.gen(function* () {
+      const { app, github, folder, restart } = yield* setup({ appId: "9001" });
+      yield* app.refresh();
+      github.world.app!.slug = "invented-flow";
+      const restarted = yield* restart;
+      yield* restarted.refresh();
+      const state = yield* restarted.state();
+      assert.strictEqual(
+        state._tag === "ok" ? state.app.botLogin : state._tag,
+        "invented-flow[bot]",
+      );
+      assert.match((yield* read(`${folder}/identity`)) ?? "", /^invented-flow\[bot\]\n/);
+    }).pipe(Effect.provide(layer)),
   );
 
   it.effect("gives agents' shells the App's identity and a token it renews before it lapses", () =>

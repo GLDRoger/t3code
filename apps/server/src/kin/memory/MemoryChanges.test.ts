@@ -2,6 +2,9 @@ import { pairSession } from "../auth/ProofKeySessions.testkit.ts";
 import { assert, it } from "@effect/vitest";
 import {
   AuthSessionId,
+  AuthKinChatScope,
+  AuthKinTasksScope,
+  KinOrgId,
   AuthStandardClientScopes,
   KIN_MEMORY_CHANGES_CARD,
   KinAgentId,
@@ -22,14 +25,17 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as Sqlite from "../../persistence/Sqlite.ts";
-import * as Audit from "../approvals/Audit.ts";
-import * as PendingActions from "../approvals/PendingActions.ts";
+import type { AuthenticatedSession } from "../../auth/EnvironmentAuth.ts";
 import * as Chat from "../chat/layer.ts";
 import { KinChatService } from "../chat/KinChatService.ts";
 import * as Repository from "../chat/KinChatRepository.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
+import { DREAM_LEFT_OUT_PREFIX } from "../dreaming/checkDream.ts";
 import * as Kin from "../layer.ts";
 import { dormantLeadDependencies } from "../lead/layer.testkit.ts";
+import { makeKinHandlers } from "../rpcHandlers.ts";
+import { KinRecords } from "../work/KinRecords.ts";
+import * as OwnerDocs from "../work/ownerDocs.ts";
 import { KinMemoryChanges, type KinMemoryUndo } from "./MemoryChanges.ts";
 import { authorise, fingerprint, suggest } from "./sensitivity.ts";
 
@@ -44,16 +50,171 @@ const root = Kin.layer.pipe(
   Layer.provide(dormantLeadDependencies),
   Layer.provideMerge(Chat.layer),
   Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: true }))),
-  Layer.provideMerge(
-    Layer.merge(PendingActions.layer, PendingActions.ledgerLayer).pipe(
-      Layer.provideMerge(Audit.layer),
-    ),
-  ),
   Layer.provideMerge(Sqlite.layerMemory),
 );
 const decodeCard = Schema.decodeUnknownSync(KinMemoryChangeCard);
 const encodeCard = Schema.encodeSync(KinMemoryChangeCard);
 const decodeHead = Schema.decodeUnknownSync(MemoryItemHead);
+
+it.effect.each([
+  "owner client",
+  "renewed owner phone",
+  "owner desktop",
+  "reusable dev token",
+  "reusable dev token child",
+  "migration owner device",
+  "migration co-owner device",
+  "unmarked co-owner device",
+  "removed teammate",
+  "co-owner client",
+  "teammate client",
+  "lead",
+  "agent MCP",
+  "schedule",
+  "owner coding-agent key",
+  "general API key",
+  "revoked owner client",
+  "expired owner client",
+  "wrong company",
+] as const)("standing rules require a paired owner or co-owner client: %s", (kind) =>
+  Effect.gen(function* () {
+    const services = Option.getOrThrow((yield* Kin.KinServer).services);
+    const memory = Context.get(services, KinMemoryChanges);
+    const { owner } = Context.get(services, KinIdentity);
+    const { orgId } = owner;
+    const sql = yield* SqlClient.SqlClient;
+    const phone = kind === "renewed owner phone";
+    const unmarked = kind === "unmarked co-owner device";
+    const coOwner = kind === "co-owner client" || kind === "migration co-owner device" || unmarked;
+    const dev = kind === "reusable dev token" || kind === "reusable dev token child";
+    const migration = kind === "migration owner device" || kind === "migration co-owner device";
+    const teammate = coOwner || kind === "teammate client" || kind === "removed teammate";
+    const caller: AuthenticatedSession = {
+      ...session,
+      subject: kind === "owner coding-agent key" ? "kin-coding-agent" : kind,
+      method: phone
+        ? "dpop-access-token"
+        : kind.endsWith("key") || kind === "agent MCP" || kind === "owner desktop"
+          ? "bearer-access-token"
+          : "browser-session-cookie",
+      ...(phone ? { proofKeyThumbprint: "fixture-phone-proof" } : {}),
+      scopes: teammate
+        ? [AuthKinChatScope]
+        : kind === "owner coding-agent key"
+          ? [AuthKinTasksScope]
+          : AuthStandardClientScopes,
+    };
+    yield* sql`INSERT INTO auth_sessions (session_id, subject, method, scopes, issued_at, expires_at, revoked_at)
+      VALUES (${caller.sessionId}, ${caller.subject}, ${caller.method}, ${JSON.stringify(caller.scopes)}, '1970-01-01T00:00:00.000Z',
+        ${kind === "expired owner client" ? "1969-12-31T23:59:59.000Z" : "2099-01-01T00:00:00.000Z"},
+        ${kind === "revoked owner client" ? "1970-01-01T00:00:00.000Z" : null})`;
+    if (teammate) {
+      const person = KinPersonId.make("fixture-teammate");
+      yield* sql`INSERT INTO kin_people (org_id, person_id, handle, display_name, created_at, access)
+        VALUES (${orgId}, ${person}, 'fern', 'Fern Cove', '1970-01-01T00:00:00.000Z',
+          ${coOwner ? "co_owner" : "member"})`;
+      if (kind === "removed teammate")
+        yield* sql`UPDATE kin_people SET removed_at = '1970-01-01T00:00:00.000Z' WHERE person_id = ${person}`;
+      yield* sql`INSERT INTO kin_session_bindings (org_id, session_id, person_id, bound_at)
+        VALUES (${orgId}, ${caller.sessionId}, ${person}, 0)`;
+    }
+    if (
+      kind === "owner client" ||
+      kind === "co-owner client" ||
+      kind === "teammate client" ||
+      kind.endsWith("owner client") ||
+      kind === "wrong company" ||
+      phone
+    )
+      yield* pairSession(caller.sessionId);
+    if (phone) {
+      yield* sql`UPDATE auth_sessions SET expires_at = '1970-01-01T00:00:00.000Z',
+        proof_key_thumbprint = ${caller.proofKeyThumbprint} WHERE session_id = ${caller.sessionId}`;
+      yield* sql`UPDATE auth_sessions SET expires_at = '2099-01-01T00:00:00.000Z'
+        WHERE session_id = ${caller.sessionId}`;
+    }
+    const via = dev
+      ? "reusable-dev-token"
+      : migration
+        ? "migration"
+        : kind === "owner desktop"
+          ? "desktop-bootstrap"
+          : undefined;
+    if (via !== undefined)
+      yield* sql`INSERT INTO kin_auth_paired_sessions (session_id, via, created_at)
+        VALUES (${caller.sessionId}, ${via}, 0)`;
+    let writes = 0;
+    const book = {
+      text: "Use the silver ledger.",
+      revision: null,
+      changedAt: null,
+      changedBy: null,
+      lastSyncedAt: null,
+    };
+    yield* memory.attachWriter({
+      readRulesBook: () => Effect.succeed(book),
+      saveRulesBook: (input, authenticate) =>
+        authenticate.pipe(
+          Effect.map((name) => {
+            writes++;
+            return { ...book, text: input.text, changedBy: name };
+          }),
+        ),
+      undo: () => Effect.die("Unused"),
+      relabel: () => Effect.die("Unused"),
+      retire: () => Effect.die("Unused"),
+      restore: () => Effect.die("Unused"),
+      recordDecision: () => Effect.die("Unused"),
+      items: () => Effect.succeed([]),
+    });
+    if (kind === "removed teammate")
+      assert.deepStrictEqual(yield* Context.get(services, KinIdentity).resolve(caller), []);
+    const target = kind === "wrong company" ? KinOrgId.make("fixture-other") : orgId;
+    const wire = yield* makeKinHandlers(caller);
+    const read = wire["kin.memory.readRules"]({ orgId: target });
+    const save = wire["kin.memory.saveRules"]({
+      orgId: target,
+      text: "New rules.",
+      revision: null,
+    });
+    if (
+      kind === "owner client" ||
+      phone ||
+      kind === "owner desktop" ||
+      (coOwner && !migration && !unmarked)
+    ) {
+      assert.deepStrictEqual(yield* read, book);
+      const saved = yield* save;
+      assert.strictEqual(saved.text, "New rules.");
+      if (coOwner) assert.strictEqual(saved.changedBy, "Fern Cove");
+      assert.strictEqual(writes, 1);
+    } else if (migration || dev || unmarked) {
+      for (const error of [yield* read.pipe(Effect.flip), yield* save.pipe(Effect.flip)]) {
+        if (coOwner) {
+          assert.strictEqual(error._tag, "KinMemoryRulesPairAgain");
+          assert.strictEqual(
+            error.message,
+            "This device was linked before Avalon Flow recorded how devices join, so it can't open standing rules. Link it again with a new link. The owner can send you one.",
+          );
+        } else if (migration) {
+          assert.strictEqual(error._tag, "KinMemoryRulesPairAgain");
+          assert.strictEqual(
+            error.message,
+            "This device was signed in before Avalon Flow recorded how devices were paired; pair it again to see or change standing rules.",
+          );
+        } else {
+          if (error._tag !== "KinChatError") return assert.fail("Expected plain access refusal");
+          assert.strictEqual(error.reason, "not_allowed");
+        }
+      }
+      assert.strictEqual(writes, 0);
+    } else {
+      assert.strictEqual((yield* read.pipe(Effect.exit))._tag, "Failure");
+      assert.strictEqual((yield* save.pipe(Effect.exit))._tag, "Failure");
+      assert.strictEqual(writes, 0);
+    }
+  }).pipe(Effect.scoped, Effect.provide(root)),
+);
 
 it.effect("only the owner can undo an item on an earlier memory change card", () =>
   Effect.gen(function* () {
@@ -474,6 +635,69 @@ it.effect("only the owner sees what the leads remember and chooses who may know 
   }).pipe(Effect.scoped, Effect.provide(root)),
 );
 
+it.effect("a search while memory can't be read fails as unavailable, never as nothing found", () =>
+  Effect.gen(function* () {
+    const kin = yield* Kin.KinServer;
+    const services = Option.getOrThrow(kin.services);
+    const memory = Context.get(services, KinMemoryChanges);
+    const records = Context.get(services, KinRecords);
+    yield* pairSession(session.sessionId);
+    const [owner] = yield* Context.get(services, KinIdentity).resolve(session);
+    assert.isDefined(owner);
+    const { orgId } = owner;
+    const teammate = { _tag: "person" as const, orgId, personId: KinPersonId.make("zoya") };
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at)
+      VALUES (${teammate.personId}, ${orgId}, 'zoya', 'Zoya', '1970-01-01T00:00:00.000Z')`;
+    let unreadable = true;
+    yield* memory.attachWriter({
+      undo: () => Effect.die("Unused"),
+      retire: () => Effect.die("Unused"),
+      restore: () => Effect.die("Unused"),
+      recordDecision: () => Effect.die("Unused"),
+      relabel: () => Effect.die("Unused"),
+      items: () => (unreadable ? Effect.fail({ _tag: "MemoryRepoError" }) : Effect.succeed([])),
+    });
+
+    const input = { orgId, text: "invented terms", limit: 5 };
+    const failed = yield* memory.search([owner], input).pipe(Effect.result);
+    assert.strictEqual(failed._tag, "Failure");
+    if (failed._tag === "Failure") assert.include(failed.failure, { reason: "unavailable" });
+    assert.deepStrictEqual(yield* memory.search([teammate], input), []);
+    assert.deepStrictEqual(yield* memory.search([owner], { ...input, text: "  " }), []);
+
+    const { row } = yield* records.create(
+      orgId,
+      {
+        actor: { _tag: "person", personId: owner.personId },
+        via: "owner",
+        askedBy: owner.personId,
+      },
+      {
+        originKey: "invented-terms",
+        title: "Invented terms",
+        owner: { _tag: "person", personId: owner.personId },
+      },
+    );
+    const searchInput = { ...input, everything: true as const };
+    const result = yield* OwnerDocs.search([owner], searchInput).pipe(Effect.provide(services));
+    assert.deepStrictEqual(
+      result.hits.map((hit) => hit.recordId),
+      [row.recordId],
+    );
+    assert.propertyVal(result, "memoryUnavailable", true);
+    assert.notProperty(
+      yield* OwnerDocs.search([teammate], searchInput).pipe(Effect.provide(services)),
+      "memoryUnavailable",
+    );
+    unreadable = false;
+    assert.notProperty(
+      yield* OwnerDocs.search([owner], searchInput).pipe(Effect.provide(services)),
+      "memoryUnavailable",
+    );
+  }).pipe(Effect.scoped, Effect.provide(root)),
+);
+
 // Review of 69b673e063: a dream suggested X while X was only on its branch; the owner listed Y
 // alone; the branch merged, and the old listing's yes-to-all let the team know X, never shown.
 it.effect(
@@ -668,5 +892,61 @@ it.effect("a yes takes only the items and words the owner was shown", () =>
       Object.fromEntries(after.items.map((each) => [each.itemId, each.visibility])),
       { y: "team", x: "suggested" },
     );
+  }).pipe(Effect.scoped, Effect.provide(root)),
+);
+
+it.effect("the Memory page's read says how many items the last landed night left out", () =>
+  Effect.gen(function* () {
+    const kin = yield* Kin.KinServer;
+    const services = Option.getOrThrow(kin.services);
+    const sql = yield* SqlClient.SqlClient;
+    yield* pairSession(session.sessionId);
+    const [owner] = yield* Context.get(services, KinIdentity).resolve(session);
+    assert.isDefined(owner);
+    const { orgId } = owner;
+    const memory = Context.get(services, KinMemoryChanges);
+    yield* memory.attachWriter({
+      undo: () => Effect.die("Unused"),
+      retire: () => Effect.die("Unused"),
+      restore: () => Effect.die("Unused"),
+      recordDecision: () => Effect.die("Unused"),
+      relabel: () => Effect.die("Unused"),
+      items: () => Effect.succeed([]),
+    });
+    const insertRun = (ownerDate: string, status: "succeeded" | "failed", failure: string | null) =>
+      sql`INSERT INTO kin_dream_runs (org_id, owner_date, dream_id, full, status, branch, head,
+          material_from, material_until, failure, started_at, ended_at)
+        VALUES (${orgId}, ${ownerDate}, ${`dream_${ownerDate}`}, 0, ${status}, ${`dream/${ownerDate}`},
+          ${status === "succeeded" ? "abc" : null}, 0, 1, ${failure}, 1, 2)`;
+    const list = () => memory.list([owner], { orgId });
+
+    assert.notProperty(yield* list(), "nightlyLeftOut");
+    yield* insertRun(
+      "2026-11-23",
+      "succeeded",
+      ["claims/rate.md", "claims/delivery.md"]
+        .map(
+          (path) =>
+            `${DREAM_LEFT_OUT_PREFIX}${path}: an item from an edit quotes only what the person typed in it`,
+        )
+        .join("\n"),
+    );
+    const nightlyLeftOut = { ownerDate: "2026-11-23", count: 2 };
+    assert.deepInclude(yield* list(), { nightlyLeftOut });
+    assert.deepInclude(yield* memory.list([owner], { orgId, forgotten: true }), { nightlyLeftOut });
+
+    yield* insertRun("2026-11-24", "failed", "Memory update failed.");
+    assert.deepInclude(yield* list(), { nightlyLeftOut });
+
+    yield* insertRun("2026-11-25", "succeeded", null);
+    assert.notProperty(yield* list(), "nightlyLeftOut");
+
+    const personId = KinPersonId.make("zoya");
+    yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at)
+      VALUES (${personId}, ${orgId}, 'zoya', 'Zoya', '2026-11-23T00:00:00.000Z')`;
+    const member = { _tag: "person" as const, orgId, personId };
+    assert.include(yield* memory.list([member], { orgId }).pipe(Effect.flip), {
+      reason: "not_allowed",
+    });
   }).pipe(Effect.scoped, Effect.provide(root)),
 );

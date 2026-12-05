@@ -118,8 +118,8 @@ export const KIN_DEALS = {
   loadFailed: "Deals didn't load.",
   gone: "This deal is gone, or no longer yours to see.",
   olderHost: {
-    title: "Deals need a newer Kin",
-    detail: "The computer Kin runs on is older than this app. Update it to see deals here.",
+    title: "Deals need a newer Avalon Flow",
+    detail: "The computer Avalon Flow runs on is older than this app. Update it to see deals here.",
   },
   refused: {
     title: "Deals aren't yours to see",
@@ -199,9 +199,7 @@ export const KIN_DEAL_STAGES = {
   title: "Deals",
   detail: "How every deal in the company moves. Only you and co-owners change this.",
   stages: "Stages",
-  ends: "Always at the end",
-  wonHint: "turns a prospect into a client",
-  lostHint: "asks why, in a word",
+  ends: "Closing stages",
   add: "Add a stage",
   rename: "Rename",
   remove: "Remove…",

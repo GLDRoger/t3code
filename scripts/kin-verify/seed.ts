@@ -4,7 +4,7 @@ import * as NodePath from "node:path";
 
 import { acceptInvite, agentOf, database, ownerToken, originOf, runTurn } from "./actors.ts";
 import { benchImport, benchTurns } from "./benchSeed.ts";
-import { lookbookTurns } from "./lookbookSeed.ts";
+import { lookbookImport, lookbookMoney, lookbookTurns } from "./lookbookSeed.ts";
 import {
   type Instance,
   ORG,
@@ -382,6 +382,10 @@ export async function seed(
       dueOn: day(60),
     });
     if (name === "bench") benchImport(instance);
+    if (name === "lookbook") {
+      lookbookImport(instance);
+      await lookbookMoney(instance, owner, (key) => people[key]!.personId);
+    }
   } finally {
     owner.close();
   }

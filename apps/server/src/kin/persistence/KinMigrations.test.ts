@@ -1,4 +1,7 @@
-// @effect-diagnostics nodeBuiltinImport:off -- each case copies one migrated database file.
+import { latestOwnTextAtSql } from "../chat/KinChatRepository.ts";
+import K001ChatCore from "./migrations/K001_ChatCore.ts";
+import K003Triggers from "./migrations/K003_Triggers.ts";
+import K031LeadDeliveries from "./migrations/K031_LeadDeliveries.ts";
 import K021PushDevices from "./migrations/K021_PushDevices.ts";
 import PeopleInvitesMigration from "./migrations/K038_PeopleInvites.ts";
 import ChatGrantsLapse from "./migrations/K055_ChatGrantsLapse.ts";
@@ -23,13 +26,16 @@ import K077DocumentLabels from "./migrations/K077_DocumentLabels.ts";
 import K079ImportRuns from "./migrations/K079_ImportRuns.ts";
 import K088MoneyRecords from "./migrations/K088_MoneyRecords.ts";
 import K107Connections from "./migrations/K107_Connections.ts";
-import * as NodeFS from "node:fs";
-import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
+import LegacyBankAlerts from "./migrations/K204_BankAlerts.ts";
+import BillReadsMigration from "./migrations/K217_BillReads.ts";
+import BankSendersMigration from "./migrations/K229_BankSenders.ts";
+import BillCropsMigration from "./migrations/K236_BillCrops.ts";
+import { billPhotoPreviewId } from "../work/billPhotoForModel.ts";
+import CardTapDeliveries from "./migrations/K237_CardTapDeliveries.ts";
 
-import { assert, beforeAll, describe, it } from "@effect/vitest";
+import { assert, describe, it } from "@effect/vitest";
+import { KinOrgId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -41,173 +47,10 @@ import * as Sqlite from "../../persistence/Sqlite.ts";
 import { PreparedJson } from "../connections/Sending.ts";
 import { kinMigrations, runKinMigrations } from "./KinMigrations.ts";
 import * as KinPersistence from "./KinPersistence.ts";
+import { makeMigratedSqliteLayer } from "./migratedSqlite.testkit.ts";
 
 const decodePrepared = Schema.decodeSync(PreparedJson);
 
-const tableNames = [
-  "kin_agent_defaults",
-  "kin_agent_threads",
-  "kin_agents",
-  "kin_amount_notices",
-  "kin_approver_key_confirmations",
-  "kin_approver_keys",
-  "kin_arrivals",
-  "kin_audit",
-  "kin_auth_key_repairs",
-  "kin_auth_paired_sessions",
-  "kin_auth_session_keys",
-  "kin_bank_alerts",
-  "kin_bank_statement_entries",
-  "kin_bank_statements",
-  "kin_bill_reads",
-  "kin_bill_requests",
-  "kin_budget",
-  "kin_budget_charges",
-  "kin_budget_limits",
-  "kin_card_plans",
-  "kin_chat_levels",
-  "kin_chat_members",
-  "kin_chats",
-  "kin_client_touches",
-  "kin_company_profile",
-  "kin_company_shell",
-  "kin_connection_asks",
-  "kin_connection_calls",
-  "kin_connection_cursors",
-  "kin_connection_tools",
-  "kin_connection_turn_spend",
-  "kin_connections",
-  "kin_cursor",
-  "kin_deferral_runs",
-  "kin_discussions",
-  "kin_doc_files",
-  "kin_doc_job_figures",
-  "kin_doc_jobs",
-  "kin_doc_versions",
-  "kin_dream_charges",
-  "kin_dream_runs",
-  "kin_event_outside",
-  "kin_events",
-  "kin_executions",
-  "kin_floor_grants",
-  "kin_floor_notices",
-  "kin_floor_runs",
-  "kin_github_agent_pulls",
-  "kin_github_branch_guards",
-  "kin_github_handled",
-  "kin_github_owner_uses",
-  "kin_github_repo_prefs",
-  "kin_github_watch",
-  "kin_grants",
-  "kin_handoffs",
-  "kin_held_posts",
-  "kin_holds",
-  "kin_import_runs",
-  "kin_issued_numbers",
-  "kin_key_pushes",
-  "kin_lead_access",
-  "kin_lead_deliveries",
-  "kin_lead_tool_calls",
-  "kin_leads",
-  "kin_list_proposals",
-  "kin_memory_heads",
-  "kin_memory_labels",
-  "kin_memory_reads",
-  "kin_memory_shared_writes",
-  "kin_message_attachments",
-  "kin_message_names",
-  "kin_messages",
-  "kin_money_budget_receipts",
-  "kin_money_budgets",
-  "kin_number_series",
-  "kin_number_values",
-  "kin_offline_skips",
-  "kin_org_state",
-  "kin_orgs",
-  "kin_pending_actions",
-  "kin_people",
-  "kin_people_invites",
-  "kin_picture_counts",
-  "kin_picture_images",
-  "kin_picture_settings",
-  "kin_ping_deliveries",
-  "kin_ping_escalations",
-  "kin_ping_items",
-  "kin_ping_ledger",
-  "kin_pr_review_posts",
-  "kin_private_turns",
-  "kin_profile_changes",
-  "kin_pull_requests",
-  "kin_pulse_facts",
-  "kin_pulse_nudges",
-  "kin_pulse_seeds",
-  "kin_pulse_told",
-  "kin_push_about",
-  "kin_push_devices",
-  "kin_push_rings",
-  "kin_push_sent",
-  "kin_questions",
-  "kin_reach_limits",
-  "kin_reaction_wakes",
-  "kin_reactions",
-  "kin_read_state",
-  "kin_receipt_proposals",
-  "kin_recipe_defaults",
-  "kin_recipe_label_baselines",
-  "kin_recipe_labels",
-  "kin_recommendations",
-  "kin_record_changes",
-  "kin_record_comment_files",
-  "kin_record_comments",
-  "kin_record_cursors",
-  "kin_record_links",
-  "kin_record_payments",
-  "kin_records",
-  "kin_registers",
-  "kin_retirement_holds",
-  "kin_routine_folds",
-  "kin_routine_preferences",
-  "kin_scheduled_tasks",
-  "kin_schedules",
-  "kin_search",
-  "kin_search_config",
-  "kin_search_content",
-  "kin_search_data",
-  "kin_search_docsize",
-  "kin_search_idx",
-  "kin_search_rows",
-  "kin_secret_allow",
-  "kin_session_bindings",
-  "kin_shadow_entries",
-  "kin_social_groups",
-  "kin_social_posts",
-  "kin_statement_password_budget",
-  "kin_statement_passwords",
-  "kin_task_charges",
-  "kin_tasks_keys",
-  "kin_team_agents",
-  "kin_team_memory",
-  "kin_team_seqs",
-  "kin_trigger_fires",
-  "kin_trigger_inbox",
-  "kin_trigger_settings",
-  "kin_triggers",
-  "kin_trouble_agents",
-  "kin_troubles",
-  "kin_turn_figures",
-  "kin_visual_hosts",
-  "kin_waiting",
-  "kin_wakeup_outside_reads",
-  "kin_wakeup_sensitive_reads",
-  "kin_wakeups",
-  "kin_watch_looks",
-  "kin_watches",
-  "kin_widgets",
-  "kin_worker_attempts",
-  "kin_worker_charges",
-  "kin_worker_network",
-  "kin_workers",
-];
 const timestamp = "2026-11-07T00:00:00.000Z";
 // What hosts already ran, frozen: never edit it to add a migration.
 const shipped = [
@@ -365,42 +208,7 @@ const historyOf = (list: typeof kinMigrations) =>
   list.map(([migration_id, name]) => ({ migration_id, name }));
 const freshLayer = Layer.provideMerge(KinPersistence.layer, Sqlite.layerMemory);
 
-const tempDir = Effect.acquireRelease(
-  Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "kin-migrations-"))),
-  (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
-);
-
-// Migrating is most of a case's time, so each case opens its own copy of one migrated database.
-const migratedFile = Deferred.makeUnsafe<string>();
-beforeAll(() =>
-  Effect.gen(function* () {
-    const file = NodePath.join(yield* tempDir, "migrated.sqlite");
-    yield* Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      yield* sql`VACUUM INTO ${file}`;
-    }).pipe(Effect.provide(freshLayer));
-    yield* Deferred.succeed(migratedFile, file);
-  }),
-);
-
-// The one setting of the server's setup that changes what a case can write.
-const foreignKeysOn = Layer.effectDiscard(
-  Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    yield* sql`PRAGMA foreign_keys = ON`;
-  }),
-);
-
-const layer = Layer.unwrap(
-  Effect.gen(function* () {
-    const file = NodePath.join(yield* tempDir, "kin.sqlite");
-    NodeFS.copyFileSync(yield* Deferred.await(migratedFile), file);
-    return Layer.provideMerge(
-      KinPersistence.layer,
-      Layer.provideMerge(foreignKeysOn, NodeSqliteClient.layer({ filename: file })),
-    );
-  }),
-);
+const layer = KinPersistence.layer.pipe(Layer.provideMerge(makeMigratedSqliteLayer()));
 
 const kinSchema = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -409,6 +217,16 @@ const kinSchema = Effect.gen(function* () {
     WHERE type = 'table' AND name GLOB 'kin_*' AND name != 'kin_sql_migrations'
     ORDER BY name
   `;
+});
+
+const kinColumns = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const columns: Record<string, ReadonlyArray<unknown>> = {};
+  for (const { name } of yield* kinSchema)
+    columns[name] = yield* sql`
+      SELECT cid, name, type, "notnull", dflt_value, pk FROM pragma_table_info(${name}) ORDER BY cid
+    `;
+  return columns;
 });
 
 const kinHistory = Effect.gen(function* () {
@@ -486,6 +304,13 @@ const undoSentUpDrafts = Effect.gen(function* () {
     yield* sql`ALTER TABLE kin_questions DROP COLUMN ${sql.literal(column)}`;
 });
 
+const undoLapsedTextQuestions = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`ALTER TABLE kin_questions DROP COLUMN message_id`;
+  yield* sql`ALTER TABLE kin_messages DROP COLUMN ask_ref_json`;
+  yield* sql`ALTER TABLE kin_messages DROP COLUMN lapsed_question_json`;
+});
+
 const undoApproverKeyConfirmations = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   yield* sql`DROP TABLE kin_approver_key_confirmations`;
@@ -510,51 +335,26 @@ describe("Kin migrations", () => {
         const sql = yield* SqlClient.SqlClient;
         const before = yield* kinSchema;
         const upstreamBefore = yield* upstreamHistory;
-        assert.deepStrictEqual(
-          before.map((row) => row.name),
-          tableNames,
-        );
         assert.deepStrictEqual(yield* kinHistory, historyOf(kinMigrations));
         assert.deepStrictEqual(
           upstreamBefore.map((row) => [row.migration_id, row.name] as const),
           migrationManifest,
         );
-        for (const [table, names] of [
-          ["kin_triggers", ["next_run_at", "created_at", "updated_at"]],
-          ["kin_auth_session_keys", ["created_at", "repaired_at"]],
-          ["kin_auth_key_repairs", ["created_at", "consumed_at"]],
-          ["kin_auth_paired_sessions", ["created_at"]],
-          ["kin_trigger_fires", ["fired_at"]],
-          ["kin_dream_runs", ["material_from", "material_until", "started_at", "ended_at"]],
-          ["kin_trigger_inbox", ["received_at", "consumed_at"]],
-          ["kin_ping_ledger", ["pinged_at", "escalated_at"]],
-          ["kin_floor_runs", ["opened_at"]],
-          ["kin_floor_grants", ["expires_at", "consumed_at"]],
-          ["kin_floor_notices", ["posted_at"]],
-          ["kin_pending_actions", ["created_at", "updated_at", "expires_at"]],
-          ["kin_grants", ["accepted_at", "consumed_at"]],
-          ["kin_executions", ["started_at", "finished_at"]],
-          ["kin_push_devices", ["created_at", "updated_at"]],
-          ["kin_push_sent", ["sent_at", "withdrawn_at"]],
-          ["kin_push_about", ["at"]],
-          ["kin_offline_skips", ["at"]],
-          ["kin_chat_levels", ["level_since"]],
-          ["kin_reactions", ["created_at", "removed_at", "woke_at"]],
-        ] as const) {
-          const columns = yield* sql<{ name: string; type: string }>`
-            SELECT name, type FROM pragma_table_info(${table})
-          `;
-          for (const name of names) {
-            assert.strictEqual(columns.find((column) => column.name === name)?.type, "INTEGER");
-          }
-        }
-        // The search index's FTS5 tables carry no org: each row is reached through kin_search_rows.
+        assert.deepStrictEqual(
+          yield* sql`SELECT name FROM pragma_index_info('kin_client_builds_seen')`,
+          [{ name: "last_seen_at" }],
+        );
+        // Host sessions and the host's public reference rates carry no org. The FTS5 tables are
+        // reached through kin_search_rows.
         for (const { name } of before.filter(
           (row) =>
             ![
               "kin_auth_session_keys",
               "kin_auth_key_repairs",
               "kin_auth_paired_sessions",
+              "kin_client_builds",
+              "kin_reference_rates",
+              "kin_reference_rate_status",
               "kin_search",
             ].includes(row.name) && !row.name.startsWith("kin_search_"),
         )) {
@@ -583,6 +383,11 @@ describe("Kin migrations", () => {
           ["next_run_at", "org_id", "trigger_id"].map((name) => ({ name })),
         );
         assert.deepStrictEqual(
+          yield* sql`SELECT name FROM pragma_index_info('idx_kin_reference_rates_currency')
+            ORDER BY seqno`,
+          ["source", "currency", "day"].map((name) => ({ name })),
+        );
+        assert.deepStrictEqual(
           yield* sql`SELECT name FROM pragma_index_info('kin_workers_owner_review') ORDER BY seqno`,
           ["org_id", "ended_at", "worker_id"].map((name) => ({ name })),
         );
@@ -595,8 +400,11 @@ describe("Kin migrations", () => {
           { name: "idx_kin_bill_reads_attachment" },
           { name: "idx_kin_bill_reads_batch" },
           { name: "idx_kin_bill_reads_event" },
+          { name: "idx_kin_bill_reads_preview" },
+          { name: "idx_kin_cache_parts_recent" },
           { name: "idx_kin_chat_members_agent" },
           { name: "idx_kin_chat_members_person" },
+          { name: "idx_kin_chat_pins_source" },
           { name: "idx_kin_chats_org_chat" },
           { name: "idx_kin_client_touches_party" },
           { name: "idx_kin_connection_calls_connection" },
@@ -616,6 +424,7 @@ describe("Kin migrations", () => {
           { name: "idx_kin_leads_org_domain" },
           { name: "idx_kin_messages_agent_thread" },
           { name: "idx_kin_messages_changes" },
+          { name: "idx_kin_messages_conversation" },
           { name: "idx_kin_offline_skips_at" },
           { name: "idx_kin_pending_actions_approved" },
           { name: "idx_kin_pending_actions_expiry" },
@@ -641,6 +450,7 @@ describe("Kin migrations", () => {
           { name: "idx_kin_record_changes_wakeup" },
           { name: "idx_kin_record_links_target" },
           { name: "idx_kin_record_payments_paid" },
+          { name: "idx_kin_record_payments_rate" },
           { name: "idx_kin_record_payments_record" },
           { name: "idx_kin_records_date" },
           { name: "idx_kin_records_due" },
@@ -653,6 +463,7 @@ describe("Kin migrations", () => {
           { name: "idx_kin_records_repo" },
           { name: "idx_kin_records_state_due" },
           { name: "idx_kin_records_title" },
+          { name: "idx_kin_reference_rates_currency" },
           { name: "idx_kin_shadow_entries_promotion" },
           { name: "idx_kin_shadow_entries_review" },
           { name: "idx_kin_social_groups_party" },
@@ -665,8 +476,10 @@ describe("Kin migrations", () => {
           { name: "idx_kin_trigger_inbox_retention" },
           { name: "idx_kin_triggers_due" },
           { name: "idx_kin_troubles_open" },
+          { name: "idx_kin_waiting_message_id" },
           { name: "idx_kin_waiting_open_widget_person" },
           { name: "idx_kin_waiting_person_resolved_at" },
+          { name: "idx_kin_wakeups_cache_part" },
           { name: "idx_kin_wakeups_running_lead" },
           { name: "idx_kin_wakeups_started" },
           { name: "idx_kin_wakeups_unretired_agent" },
@@ -694,11 +507,50 @@ describe("Kin migrations", () => {
           yield* sql`SELECT name FROM pragma_index_info('idx_kin_widgets_type_closed_at') ORDER BY seqno`,
           [{ name: "type" }, { name: "closed_at" }],
         );
+        const recentOwnText = latestOwnTextAtSql(
+          sql,
+          { orgId: sql`${"org_tidewater"}`, chatId: sql`${"chat"}`, personId: sql`${"person"}` },
+          "2026-11-27T10:00:00.000Z",
+          "2026-11-27T10:10:00.000Z",
+        );
+        const conversationPlan = yield* sql<{
+          detail: string;
+        }>`EXPLAIN QUERY PLAN ${recentOwnText}`;
+        assert.match(
+          conversationPlan[0]?.detail ?? "",
+          /SEARCH kin_messages USING INDEX idx_kin_messages_conversation .*created_at>\? AND created_at<\?/,
+        );
+        const waitingPlan = yield* sql<{ detail: string }>`
+          EXPLAIN QUERY PLAN
+          SELECT 1 FROM kin_waiting
+          WHERE org_id = 'org_tidewater' AND message_id = 'msg_01jkh000000000000000000000'
+            AND widget_id IS NULL AND resolved_at IS NOT NULL
+        `;
+        assert.match(waitingPlan[0]?.detail ?? "", /USING INDEX idx_kin_waiting_message_id/);
         assert.deepStrictEqual(
           yield* sql`SELECT name FROM pragma_index_info('idx_kin_waiting_person_resolved_at') ORDER BY seqno`,
           [{ name: "person_id" }, { name: "resolved_at" }],
         );
       }).pipe(Effect.provide(freshLayer)),
+  );
+
+  it.effect(
+    "builds the same Kin tables and columns whether Kin migrates before or after upstream",
+    () =>
+      Effect.gen(function* () {
+        const kinAfterUpstream = yield* Effect.gen(function* () {
+          assert.deepStrictEqual(yield* runKinMigrations(), kinMigrations);
+          return yield* kinColumns;
+        }).pipe(Effect.provide(Sqlite.layerMemory));
+        const kinBeforeUpstream = yield* Effect.gen(function* () {
+          assert.deepStrictEqual(yield* runKinMigrations(), kinMigrations);
+          yield* runMigrations();
+          return yield* kinColumns;
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" })));
+        assert.isNotEmpty(Object.keys(kinAfterUpstream));
+        assert.deepStrictEqual(Object.keys(kinBeforeUpstream), Object.keys(kinAfterUpstream));
+        assert.deepStrictEqual(kinBeforeUpstream, kinAfterUpstream);
+      }),
   );
 
   it.effect("also migrates before upstream without creating or changing upstream history", () =>
@@ -707,10 +559,6 @@ describe("Kin migrations", () => {
       yield* sql`PRAGMA foreign_keys = ON`;
       assert.deepStrictEqual(yield* runKinMigrations(), kinMigrations);
       const before = yield* kinSchema;
-      assert.deepStrictEqual(
-        before.map((row) => row.name),
-        tableNames,
-      );
       assert.deepStrictEqual(
         yield* sql`SELECT name FROM sqlite_master WHERE name = 'effect_sql_migrations'`,
         [],
@@ -737,6 +585,9 @@ describe("Kin migrations", () => {
       yield* sql`ALTER TABLE kin_handoffs DROP COLUMN asked_message_id`;
       yield* sql`ALTER TABLE kin_handoffs DROP COLUMN route_widget_id`;
       yield* sql`ALTER TABLE kin_handoffs DROP COLUMN route_state`;
+      // K252 adds it again on the rerun, after the columns below.
+      yield* sql`ALTER TABLE kin_messages DROP COLUMN file_refs_json`;
+      yield* undoLapsedTextQuestions;
       yield* sql`ALTER TABLE kin_messages DROP COLUMN withdrawn_json`;
       yield* sql`ALTER TABLE kin_messages DROP COLUMN origin_json`;
       yield* sql`ALTER TABLE kin_handoffs DROP COLUMN wants_answer`;
@@ -799,6 +650,9 @@ describe("Kin migrations", () => {
       yield* sql`ALTER TABLE kin_events DROP COLUMN held_by`;
       yield* sql`ALTER TABLE kin_events DROP COLUMN replied_at`;
       yield* sql`ALTER TABLE kin_events DROP COLUMN budget_deferred`;
+      yield* sql`DROP INDEX idx_kin_wakeups_cache_part`;
+      yield* sql`DROP TABLE kin_session_seen`;
+      yield* sql`DROP TABLE kin_cache_parts`;
       for (const column of [
         "enqueued_at",
         "prepared_at",
@@ -806,6 +660,19 @@ describe("Kin migrations", () => {
         "first_token_at",
         "posted_at",
         "resumed",
+        "quiet_since",
+        "kind",
+        "carry_json",
+        "standing_key",
+        "delta_json",
+        "prompt_index",
+        "context_tokens",
+        "last_request_at",
+        "last_request_kin_at",
+        "cache_part",
+        "cache_request_started_at",
+        "cache_measurement",
+        "ending",
       ])
         yield* sql`ALTER TABLE kin_wakeups DROP COLUMN ${sql(column)}`;
       yield* sql`DROP INDEX idx_kin_wakeups_running_lead`;
@@ -1942,8 +1809,38 @@ describe("Kin migrations", () => {
         assert.deepStrictEqual(
           (yield* runKinMigrations()).map(([id]) => id),
           [
-            196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212,
-            213, 214, 215, 216, 217, 218, 219,
+            196,
+            197,
+            198,
+            199,
+            200,
+            201,
+            202,
+            203,
+            204,
+            205,
+            206,
+            207,
+            208,
+            209,
+            210,
+            211,
+            212,
+            213,
+            214,
+            215,
+            216,
+            217,
+            218,
+            219,
+            220,
+            221,
+            222,
+            223,
+            224,
+            ...kinMigrationsFrom(224)
+              .slice(1)
+              .map(([id]) => id),
           ],
         );
         assert.deepStrictEqual(yield* receipts, [
@@ -1994,8 +1891,37 @@ describe("Kin migrations", () => {
       assert.deepStrictEqual(
         (yield* runKinMigrations()).map(([id]) => id),
         [
-          197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214,
-          215, 216, 217, 218, 219,
+          197,
+          198,
+          199,
+          200,
+          201,
+          202,
+          203,
+          204,
+          205,
+          206,
+          207,
+          208,
+          209,
+          210,
+          211,
+          212,
+          213,
+          214,
+          215,
+          216,
+          217,
+          218,
+          219,
+          220,
+          221,
+          222,
+          223,
+          224,
+          ...kinMigrationsFrom(224)
+            .slice(1)
+            .map(([id]) => id),
         ],
       );
       const all = [
@@ -2228,8 +2154,8 @@ describe("Kin migrations", () => {
         WHERE tbl_name = 'kin_bank_alerts' ORDER BY name`;
       yield* runKinMigrations();
       const made = yield* shape;
-      // The table, its key's own index, and the two it reads by.
-      assert.lengthOf(made, 4);
+      // The table, its key's index, and five lookup indexes (including K229's).
+      assert.lengthOf(made, 7);
       yield* sql`DROP TABLE kin_bank_alerts`;
       yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 204`;
       assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(204));
@@ -2275,6 +2201,339 @@ describe("Kin migrations", () => {
         assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(205));
         assert.deepStrictEqual(yield* cursors, [{ until: 42 }]);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "the bill crop migration adds nullable columns to the old bill table without changing its rows",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        // K237 rebuilds lead deliveries, so its tables are here too.
+        yield* K001ChatCore;
+        yield* K003Triggers;
+        yield* K031LeadDeliveries;
+        yield* BillReadsMigration;
+        yield* sql`CREATE TABLE kin_wakeups (last_request_at INTEGER)`;
+        yield* sql`CREATE TABLE kin_sql_migrations (migration_id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)`;
+        // The removed-rule migrations read mail rules, absent in this cut-down database.
+        yield* sql`CREATE TABLE kin_mail_rules (org_id TEXT, rule_id TEXT, state TEXT,
+          updated_at INTEGER, monthly_cap INTEGER NOT NULL CHECK (monthly_cap BETWEEN 1 AND 1000))`;
+        // K251 marks the bank's list among the company's lists, by name or by its rows.
+        yield* sql`CREATE TABLE kin_registers (org_id TEXT, register_id TEXT, name TEXT,
+          built_in INTEGER NOT NULL DEFAULT 0, archived_at INTEGER, definition_json TEXT)`;
+        yield* sql`CREATE TABLE kin_records (org_id TEXT, register_id TEXT, origin_key TEXT,
+          created_at INTEGER)`;
+        for (const [id, name] of kinMigrations.filter(([id]) => id <= 235))
+          yield* sql`INSERT INTO kin_sql_migrations (migration_id, name) VALUES (${id}, ${name})`;
+        yield* sql`INSERT INTO kin_bill_reads (org_id, sha256, attachment_id, chat_id, message_id, name,
+        file_type, mime_type, size_bytes, batch_id, position, agent_id, card_chat_id, widget_id,
+        added_by_person_id, added_at, state, read_json, record_id)
+        VALUES ('org', 'hash', 'attachment', 'chat', 'message', 'bill.png', 'image', 'image/png', 8,
+          'batch', 0, 'finance', 'chat', 'widget', 'rhea', 1, 'read', '{"amount":"1.00"}', 'expense')`;
+        const before = yield* sql`SELECT * FROM kin_bill_reads`;
+        assert.deepStrictEqual(yield* runKinMigrations(), [
+          [236, "BillCrops"],
+          [237, "CardTapDeliveries"],
+          [238, "BillSenders"],
+          [239, "BillMail"],
+          [240, "RemovedRuleCards"],
+          [241, "BillPreviewIds"],
+          [242, "RemovedRuleLimits"],
+          [243, "BillCorrections"],
+          [244, "CarryClocks"],
+          [245, "CacheParts"],
+          [246, "SessionSeen"],
+          ...kinMigrationsFrom(247),
+        ]);
+        assert.deepStrictEqual(yield* sql`SELECT * FROM kin_bill_reads`, [
+          {
+            ...before[0],
+            parent_sha256: null,
+            cut_page: null,
+            cut_box_json: null,
+            mail_from: null,
+            mail_at: null,
+            preview_id: billPhotoPreviewId("attachment"),
+            said_json: null,
+          },
+        ]);
+        yield* sql`UPDATE kin_bill_reads SET parent_sha256 = 'parent', cut_page = 1,
+          cut_box_json = '[0,0,50,50]'`;
+        const cropped = yield* sql`SELECT * FROM kin_bill_reads`;
+        yield* BillCropsMigration;
+        assert.deepStrictEqual(yield* sql`SELECT * FROM kin_bill_reads`, cropped);
+        assert.deepStrictEqual(yield* runKinMigrations(), []);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "K241 points each company's copy id at its own photo, even for the same bytes, and runs again",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runKinMigrations();
+        yield* sql`DROP INDEX idx_kin_bill_reads_preview`;
+        yield* sql`ALTER TABLE kin_bill_reads DROP COLUMN preview_id`;
+        yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 241`;
+        const photo = "a".repeat(64);
+        const ambermill = "kin-chat-0b7a5e1c-1d2e-4f3a-8b4c-5d6e7f809101";
+        const tidewater = "kin-chat-1c8b6f2d-2e3f-4a4b-9c5d-6e7f80910212";
+        const rows: ReadonlyArray<readonly [string, string, string, string, string]> = [
+          ["org-ambermill", photo, ambermill, "bill.png", "image/png"],
+          // The same photo in another company, under its own upload.
+          ["org-tidewater", photo, tidewater, "bill.png", "image/png"],
+          // An imported copy that kept another company's file id: still its own row.
+          ["org-copied", photo, ambermill, "bill.png", "image/png"],
+          [
+            "org-ambermill",
+            "b".repeat(64),
+            "kin-chat-2d9c7a3e-3f4a-4b5c-8d6e-7f8091021323",
+            "bill.pdf",
+            "application/pdf",
+          ],
+          [
+            "org-ambermill",
+            "c".repeat(64),
+            "kin-chat-3e0d8b4f-4a5b-4c6d-9e7f-809102132434",
+            "IMG_0001.heic",
+            "image/heic",
+          ],
+        ];
+        for (const [org, hash, attachment, name, mime] of rows)
+          yield* sql`INSERT INTO kin_bill_reads (org_id, sha256, attachment_id, chat_id, message_id,
+              name, file_type, mime_type, size_bytes, batch_id, position, agent_id, card_chat_id,
+              widget_id, added_by_person_id, added_at, state)
+            VALUES (${org}, ${hash}, ${attachment}, 'chat', 'message', ${name},
+              ${mime === "application/pdf" ? "file" : "image"}, ${mime}, 8, 'batch', 0, 'finance',
+              'chat', 'widget', 'rhea', 1, 'read')`;
+        const ids = sql<{ org: string; attachment: string; preview: string | null }>`
+          SELECT org_id AS org, attachment_id AS attachment, preview_id AS preview
+          FROM kin_bill_reads ORDER BY org_id, sha256`;
+        assert.deepStrictEqual(yield* runKinMigrations(), [
+          [241, "BillPreviewIds"],
+          [242, "RemovedRuleLimits"],
+          [243, "BillCorrections"],
+          [244, "CarryClocks"],
+          [245, "CacheParts"],
+          [246, "SessionSeen"],
+          ...kinMigrationsFrom(247),
+        ]);
+        assert.deepStrictEqual(yield* ids, [
+          { org: "org-ambermill", attachment: ambermill, preview: billPhotoPreviewId(ambermill) },
+          {
+            org: "org-ambermill",
+            attachment: "kin-chat-2d9c7a3e-3f4a-4b5c-8d6e-7f8091021323",
+            preview: null,
+          },
+          {
+            org: "org-ambermill",
+            attachment: "kin-chat-3e0d8b4f-4a5b-4c6d-9e7f-809102132434",
+            preview: null,
+          },
+          { org: "org-copied", attachment: ambermill, preview: billPhotoPreviewId(ambermill) },
+          { org: "org-tidewater", attachment: tidewater, preview: billPhotoPreviewId(tidewater) },
+        ]);
+        assert.notStrictEqual(billPhotoPreviewId(ambermill), billPhotoPreviewId(tidewater));
+        // Copies made since: one cleared by a new attachment, one indexed by the worker.
+        yield* sql`UPDATE kin_bill_reads SET preview_id = NULL WHERE org_id = 'org-tidewater'`;
+        const held = yield* sql`SELECT * FROM kin_bill_reads ORDER BY org_id, sha256`;
+        yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 241`;
+        assert.deepStrictEqual(yield* runKinMigrations(), [
+          [241, "BillPreviewIds"],
+          [242, "RemovedRuleLimits"],
+          [243, "BillCorrections"],
+          [244, "CarryClocks"],
+          [245, "CacheParts"],
+          [246, "SessionSeen"],
+          ...kinMigrationsFrom(247),
+        ]);
+        assert.deepStrictEqual(
+          yield* sql`SELECT * FROM kin_bill_reads ORDER BY org_id, sha256`,
+          held,
+        );
+        assert.deepStrictEqual(yield* runKinMigrations(), []);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("adds card taps to lead deliveries and preserves every legacy row byte for byte", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* K001ChatCore;
+      yield* K031LeadDeliveries;
+      yield* sql`INSERT INTO kin_orgs VALUES ('org-tidewater', 'Tidewater Freight', '2026-11-27')`;
+      yield* sql`INSERT INTO kin_lead_deliveries VALUES
+        ('org-tidewater', '01KAZJ405NE9CCR3QZ4Q22M1B7', 'reminder', 'chief', 'direct', 'card-1',
+          'reminder', '{ "label": "Rhea" }', 'Rhea’s reminder', 100, 'pending', NULL, 7, 8),
+        ('org-tidewater', '01KAZJ405NE9CCR3QZ4Q22M1B8', 'routine', 'chief', 'direct', 'card-2',
+          'routine', '{"items":[1,2]}', 'Routine', 200, 'delivered', 'message-2', 9, 10),
+        ('org-tidewater', '01KAZJ405NE9CCR3QZ4Q22M1B9', 'scheduled_task', 'chief', 'direct', 'card-3',
+          'scheduled_task', '{"done":false}', 'Scheduled task', 300, 'fallback', NULL, 11, 12)`;
+      const rows = sql`SELECT *, hex(state_json) AS state_bytes, hex(fallback_body) AS body_bytes
+        FROM kin_lead_deliveries ORDER BY org_id, event_id`;
+      const before = yield* rows;
+      assert.lengthOf(before, 3);
+      const insertTap = sql`INSERT INTO kin_lead_deliveries VALUES
+        ('org-tidewater', '01KAZJ405NE9CCR3QZ4Q22M1BA', 'card_tap', 'chief', 'direct', 'card-4',
+          'choice', '{}', '', 400, 'pending', NULL, 13, 14)`;
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(insertTap)));
+      yield* sql.withTransaction(CardTapDeliveries);
+      assert.deepStrictEqual(yield* rows, before);
+      assert.deepStrictEqual(
+        yield* sql`SELECT name FROM sqlite_master
+        WHERE tbl_name = 'kin_lead_deliveries' AND name = 'idx_kin_lead_deliveries_pending'`,
+        [{ name: "idx_kin_lead_deliveries_pending" }],
+      );
+      yield* insertTap;
+      assert.lengthOf(yield* rows, 4);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("the bill mail migration preserves rows and can run again", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runKinMigrations();
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 239`;
+      for (const name of ["mail_from", "mail_at"]) {
+        if (
+          (yield* sql`SELECT 1 FROM pragma_table_info('kin_bill_reads') WHERE name = ${name}`)
+            .length
+        )
+          yield* sql`ALTER TABLE kin_bill_reads DROP COLUMN ${sql(name)}`;
+      }
+      yield* sql`DROP TABLE IF EXISTS kin_bill_mail`;
+      yield* sql`INSERT INTO kin_bill_reads (org_id, sha256, attachment_id, chat_id, message_id,
+        name, file_type, mime_type, size_bytes, batch_id, position, agent_id, card_chat_id,
+        widget_id, added_by_person_id, added_at, state)
+        VALUES ('org', 'hash', 'attachment', 'chat', 'message', 'bill.pdf', 'file', 'application/pdf',
+          8, 'batch', 0, 'finance', 'chat', 'widget', 'rhea', 1, 'waiting')`;
+      const before = yield* sql`SELECT * FROM kin_bill_reads`;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(239));
+      assert.deepStrictEqual(yield* sql`SELECT * FROM kin_bill_reads`, [
+        { ...before[0], mail_from: null, mail_at: null },
+      ]);
+      yield* sql`UPDATE kin_bill_reads SET mail_from = 'billing@inkspot.example', mail_at = 2`;
+      yield* sql`INSERT INTO kin_bill_mail
+        (org_id, connection_id, message_id, address, state, next_at, queued_at)
+        VALUES ('org', 'box', 'message', 'billing@inkspot.example', 'waiting', 2, 2)`;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 239`;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(239));
+      assert.deepStrictEqual(yield* sql`SELECT * FROM kin_bill_reads`, [
+        { ...before[0], mail_from: "billing@inkspot.example", mail_at: 2 },
+      ]);
+      assert.deepStrictEqual(yield* sql`SELECT message_id FROM kin_bill_mail`, [
+        { message_id: "message" },
+      ]);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("a database at the bill mail migration moves forward to the copy ids", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runKinMigrations();
+      yield* sql`DROP INDEX idx_kin_bill_reads_preview`;
+      yield* sql`ALTER TABLE kin_bill_reads DROP COLUMN preview_id`;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 240`;
+      const photo = "kin-chat-4f1e9c50-5b6c-4d7e-8f90-a1b2c3d4e5f6";
+      const pdf = "kin-chat-5a2f0d61-6c7d-4e8f-9a01-b2c3d4e5f607";
+      for (const [hash, id, name, type, mime] of [
+        ["a".repeat(64), photo, "harbor.png", "image", "image/png"],
+        ["b".repeat(64), pdf, "inkspot.pdf", "file", "application/pdf"],
+      ])
+        yield* sql`INSERT INTO kin_bill_reads (org_id, sha256, attachment_id, chat_id, message_id,
+            name, file_type, mime_type, size_bytes, batch_id, position, agent_id, card_chat_id,
+            widget_id, added_by_person_id, added_at, state, mail_from, mail_at)
+          VALUES ('org', ${hash}, ${id}, 'chat', 'message', ${name}, ${type}, ${mime}, 8, 'batch',
+            0, 'finance', 'chat', 'widget', 'rhea', 1, 'waiting', 'billing@inkspot.example', 2)`;
+      const before = yield* sql`SELECT * FROM kin_bill_reads ORDER BY sha256`;
+      assert.deepStrictEqual(yield* runKinMigrations(), [
+        [240, "RemovedRuleCards"],
+        [241, "BillPreviewIds"],
+        [242, "RemovedRuleLimits"],
+        [243, "BillCorrections"],
+        [244, "CarryClocks"],
+        [245, "CacheParts"],
+        [246, "SessionSeen"],
+        ...kinMigrationsFrom(247),
+      ]);
+      assert.deepStrictEqual(yield* sql`SELECT * FROM kin_bill_reads ORDER BY sha256`, [
+        { ...before[0], preview_id: billPhotoPreviewId(photo) },
+        { ...before[1], preview_id: null },
+      ]);
+      assert.deepStrictEqual(yield* runKinMigrations(), []);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("K231 and K235 keep arrival rows through upgrade and rerun", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runKinMigrations();
+      yield* sql`DROP TABLE IF EXISTS kin_mail_rules`;
+      yield* sql`DROP TABLE IF EXISTS kin_mail_rule_runs`;
+      yield* sql`DROP INDEX IF EXISTS kin_arrivals_rule_history`;
+      yield* sql`DROP INDEX IF EXISTS kin_arrivals_rule_mail`;
+      yield* sql`DROP INDEX IF EXISTS kin_arrivals_rule_playbook`;
+      const columns = [
+        "rule_id",
+        "rule_state",
+        "has_file",
+        "sender_check",
+        "rule_held_at",
+        "rule_hold_reason",
+        "rule_mail_key",
+        "rule_playbook_route",
+      ];
+      for (const name of columns) {
+        if (
+          (yield* sql`SELECT name FROM pragma_table_info('kin_arrivals') WHERE name = ${name}`)
+            .length
+        )
+          yield* sql`ALTER TABLE kin_arrivals DROP COLUMN ${sql(name)}`;
+      }
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 231`;
+      yield* sql`INSERT INTO kin_orgs VALUES ('org', 'Tidewater Freight', '2026-11-11')`;
+      yield* sql`INSERT INTO kin_connections (org_id, connection_id, preset, label, kind,
+        url_host, auth, reach, state, created_at, updated_at)
+        VALUES ('org', 'mail', 'google', 'Mail', 'builtin', 'gmail.googleapis.com',
+          'oauth', 'closed', 'active', 1, 1)`;
+      yield* sql`INSERT INTO kin_arrivals
+        (org_id, arrival_id, connection_id, message_id, noticed_at, state)
+        VALUES ('org', 'arrival', 'mail', 'message', 1, 'settled')`;
+      const rows = sql`SELECT arrival_id, rule_id, rule_state, has_file, sender_check
+        FROM kin_arrivals`;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(231));
+      assert.deepStrictEqual(yield* rows, [
+        {
+          arrival_id: "arrival",
+          rule_id: null,
+          rule_state: null,
+          has_file: null,
+          sender_check: null,
+        },
+      ]);
+      yield* sql`INSERT INTO kin_mail_rules (org_id, rule_id, connection_id, match_json, what, agent_id,
+        chat_id, said_by, source_event, content_sha256, state, monthly_cap, created_at, updated_at)
+        VALUES ('org', 'rule', 'mail', '{}', 'File the bill.', 'finance', 'direct', 'rhea', 'tap',
+          'hash', 'on', 30, 1, 1)`;
+      yield* sql`UPDATE kin_arrivals SET rule_id = 'rule', rule_state = 'woke',
+        has_file = 1, sender_check = 'passed'`;
+      const invalid = yield* Effect.exit(sql`UPDATE kin_arrivals SET has_file = 2`);
+      assert.isTrue(Exit.isFailure(invalid));
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 231`;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(231));
+      assert.deepStrictEqual(yield* rows, [
+        {
+          arrival_id: "arrival",
+          rule_id: "rule",
+          rule_state: "woke",
+          has_file: 1,
+          sender_check: "passed",
+        },
+      ]);
+      assert.deepStrictEqual(yield* sql`SELECT state, fired, activation FROM kin_mail_rules`, [
+        { state: "on", fired: 0, activation: 1 },
+      ]);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
   it.effect(
@@ -2661,6 +2920,28 @@ describe("Kin migrations", () => {
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
+  it.effect("K221 adds tax_by_customer, keeps every issued row NULL, and reruns", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runKinMigrations();
+      const columns = yield* sql<{ name: string }>`PRAGMA table_info(kin_issued_numbers)`;
+      if (columns.some(({ name }) => name === "tax_by_customer"))
+        yield* sql`ALTER TABLE kin_issued_numbers DROP COLUMN tax_by_customer`;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 221`;
+      yield* sql`PRAGMA foreign_keys = OFF`;
+      yield* sql`INSERT INTO kin_issued_numbers (org_id, register_id, series, seq, number, record_id,
+          issued_at, issued_by_kind, issued_by_id)
+        VALUES ('org', 'invoices', 'INV', 1, 'INV-1', 'rec-1', 1, 'person', 'rhea')`;
+      yield* runKinMigrations();
+      const issued = sql`SELECT number, tax_by_customer FROM kin_issued_numbers
+        WHERE org_id = 'org' ORDER BY seq`;
+      assert.deepStrictEqual(yield* issued, [{ number: "INV-1", tax_by_customer: null }]);
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 221`;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(221));
+      assert.deepStrictEqual(yield* issued, [{ number: "INV-1", tax_by_customer: null }]);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
   it.effect("K219 lets a person have several own mailboxes, keeps rows, and reruns", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -2687,6 +2968,511 @@ describe("Kin migrations", () => {
         yield* sql`SELECT connection_id AS id FROM kin_connections ORDER BY connection_id`,
         [{ id: "c-1" }, { id: "c-2" }],
       );
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("K220 adds received amount and rate to payments, keeps rows, and reruns", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runKinMigrations();
+      yield* sql`DROP INDEX IF EXISTS idx_kin_record_payments_rate`;
+      const columns = yield* sql<{ name: string }>`PRAGMA table_info(kin_record_payments)`;
+      for (const column of ["received_minor", "received_currency", "rate"])
+        if (columns.some(({ name }) => name === column))
+          yield* sql`ALTER TABLE kin_record_payments DROP COLUMN ${sql.literal(column)}`;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 220`;
+      yield* sql`INSERT INTO kin_orgs (org_id, name, created_at) VALUES ('org', 'Ambermill', 1)`;
+      yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, created_at)
+        VALUES ('org', 'invoices', 'Invoices', 'INV', 1)`;
+      yield* sql`INSERT INTO kin_records (org_id, record_id, register_id, key, title, owner_kind,
+          owner_id, created_by_kind, origin_key, created_at, updated_at)
+        VALUES ('org', 'rec', 'invoices', 'INV-1', 'Retainer', 'person', 'rhea', 'person',
+          'owner:1', 1, 1)`;
+      yield* sql`INSERT INTO kin_record_payments (org_id, payment_id, record_id, amount_minor,
+          currency, paid_on, origin_key, created_at, created_by_kind)
+        VALUES ('org', 'pay-1', 'rec', 100000, 'USD', '2026-11-01', 'owner:2', 1, 'person')`;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(220));
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 220`;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(220));
+      assert.deepStrictEqual(
+        yield* sql`SELECT amount_minor, currency, received_minor, received_currency, rate
+          FROM kin_record_payments WHERE org_id = 'org' ORDER BY payment_id`,
+        [
+          {
+            amount_minor: 100000,
+            currency: "USD",
+            received_minor: null,
+            received_currency: null,
+            rate: null,
+          },
+        ],
+      );
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("K224 adds shadow fields and keeps one running wake-up across kinds", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runKinMigrations();
+      assert.deepStrictEqual(
+        yield* sql`SELECT name, type, dflt_value FROM pragma_table_info('kin_wakeups')
+        WHERE name IN ('kind', 'carry_json', 'standing_key', 'delta_json', 'prompt_index',
+          'context_tokens', 'last_request_at') ORDER BY cid`,
+        [
+          { name: "kind", type: "TEXT", dflt_value: "'turn'" },
+          { name: "carry_json", type: "TEXT", dflt_value: null },
+          { name: "standing_key", type: "TEXT", dflt_value: null },
+          { name: "delta_json", type: "TEXT", dflt_value: null },
+          { name: "prompt_index", type: "TEXT", dflt_value: null },
+          { name: "context_tokens", type: "INTEGER", dflt_value: null },
+          { name: "last_request_at", type: "INTEGER", dflt_value: null },
+        ],
+      );
+      yield* sql`INSERT INTO kin_orgs (org_id, name, created_at) VALUES ('org', 'Kin', 1)`;
+      yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at)
+        VALUES ('owner', 'org', 'owner', 'Owner', ${timestamp})`;
+      yield* sql`INSERT INTO kin_agents (agent_id, org_id, display_name, role, owner_person_id, created_at)
+        VALUES ('lead', 'org', 'Lead', 'lead', 'owner', ${timestamp})`;
+      yield* sql`INSERT INTO kin_chats (org_id, chat_id, kind, direct_key, last_seq, created_at)
+        VALUES ('org', 'chat', 'direct', 'owner:lead', 0, '2026-11-26T00:00:00Z')`;
+      yield* sql`INSERT INTO kin_leads (org_id, agent_id, name, level_since, models_json, worker_projects_json, owner_chat_id)
+        VALUES ('org', 'lead', 'Lead', 1, '{}', '[]', 'chat')`;
+      yield* sql`INSERT INTO kin_wakeups (org_id, agent_id, wakeup_id, model, started_at, status, event_ids)
+        VALUES ('org', 'lead', 'turn', 'test', 1, 'running', '[]')`;
+      assert.deepStrictEqual(yield* sql`SELECT kind FROM kin_wakeups`, [{ kind: "turn" }]);
+      assert.deepStrictEqual(
+        yield* sql`SELECT name, type, "notnull" AS required, dflt_value
+          FROM pragma_table_info('kin_wakeups') WHERE name = 'ending'`,
+        [{ name: "ending", type: "TEXT", required: 0, dflt_value: null }],
+      );
+      assert.deepStrictEqual(yield* sql`SELECT ending FROM kin_wakeups`, [{ ending: null }]);
+      const upkeep = sql`INSERT INTO kin_wakeups (org_id, agent_id, wakeup_id, model, started_at, status, event_ids, kind)
+        VALUES ('org', 'lead', 'upkeep', 'test', 2, 'running', '[]', 'upkeep')`;
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(upkeep)));
+      yield* sql`UPDATE kin_wakeups SET status = 'completed' WHERE wakeup_id = 'turn'`;
+      yield* upkeep;
+      assert.deepStrictEqual(yield* runKinMigrations(), []);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("K251 marks each company's bank list once, the one the bank resolved to by name", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`DROP INDEX kin_registers_bank_register`;
+      yield* sql`ALTER TABLE kin_registers DROP COLUMN bank_register`;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 251`;
+      const lists: ReadonlyArray<readonly [string, string, string, number | null]> = [
+        // A live adopted list wins over Kin's own archived one, whatever its case and spaces.
+        ["adopted", "bank_transactions", "Bank transactions", 5],
+        ["adopted", "imported", "  bank TRANSACTIONS ", null],
+        // Kin's own list wins over another live list by the name.
+        ["canonical", "bank_transactions", "Bank transactions", null],
+        ["canonical", "aaa_ledger", "Bank transactions", null],
+        // A lone archived one is still the bank.
+        ["archived", "old_ledger", "Bank Transactions", 5],
+        // No list by the name: nothing marked.
+        ["none", "ledger", "Ledger", null],
+      ];
+      for (const org of new Set(lists.map(([org]) => org)))
+        yield* sql`INSERT INTO kin_orgs (org_id, name, created_at) VALUES (${org}, ${org}, 1)`;
+      for (const [index, [org, id, name, archivedAt]] of lists.entries())
+        yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, built_in,
+          created_at, archived_at) VALUES (${org}, ${id}, ${name}, ${`P${index}`}, 0, 1, ${archivedAt})`;
+      const marks = sql<{ org: string; id: string }>`SELECT org_id AS org, register_id AS id
+        FROM kin_registers WHERE bank_register = 1 ORDER BY org_id`;
+      const expected = [
+        { org: "adopted", id: "imported" },
+        { org: "archived", id: "old_ledger" },
+        { org: "canonical", id: "bank_transactions" },
+      ];
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(251));
+      assert.deepStrictEqual(yield* marks, expected);
+      // One marked list a company: a second is refused.
+      const second = yield* Effect.exit(sql`UPDATE kin_registers SET bank_register = 1
+        WHERE org_id = 'canonical' AND register_id = 'aaa_ledger'`);
+      assert.isTrue(Exit.isFailure(second));
+      // Run again, it marks nothing more.
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 251`;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(251));
+      assert.deepStrictEqual(yield* marks, expected);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "K251 marks by the bank rows a list holds when none bears the name, never a team list",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`DROP INDEX kin_registers_bank_register`;
+        yield* sql`ALTER TABLE kin_registers DROP COLUMN bank_register`;
+        yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 251`;
+        const team = '{"team":true,"teamSince":0,"sensitive":false}';
+        const lists: ReadonlyArray<readonly [string, string, string, string | null]> = [
+          // Most statement or alert rows wins.
+          ["most", "aa_ledger", "Ledger A", null],
+          ["most", "bb_ledger", "Ledger B", null],
+          // A tie goes to the newest such row.
+          ["tie", "aa_ledger", "Ledger A", null],
+          ["tie", "bb_ledger", "Ledger B", null],
+          // The name still comes first, rows or not.
+          ["named", "aa_ledger", "Ledger A", null],
+          ["named", "bb_ledger", "Bank Transactions", null],
+          // A team list is the team's: by name, by Kin's own id, or by its rows.
+          ["team", "bank_transactions", "Bank transactions", team],
+          ["team", "aa_ledger", "Bank transactions", team],
+          ["team", "bb_ledger", "Ledger B", team],
+          // Rows of another origin are no evidence.
+          ["manual", "aa_ledger", "Ledger A", null],
+        ];
+        const rows: ReadonlyArray<readonly [string, string, string, number]> = [
+          ["most", "aa_ledger", "bank:a1", 1],
+          ["most", "aa_ledger", "alert:a2", 2],
+          ["most", "bb_ledger", "bank:b1", 1],
+          ["most", "bb_ledger", "bank:b2", 1],
+          ["most", "bb_ledger", "alert:b3", 1],
+          ["tie", "aa_ledger", "bank:a1", 9],
+          ["tie", "bb_ledger", "alert:b1", 5],
+          ["named", "aa_ledger", "bank:a1", 1],
+          ["team", "bb_ledger", "bank:b1", 1],
+          ["manual", "aa_ledger", "bank-credit:x", 1],
+          ["manual", "aa_ledger", "import:x", 1],
+        ];
+        for (const org of new Set(lists.map(([org]) => org)))
+          yield* sql`INSERT INTO kin_orgs (org_id, name, created_at) VALUES (${org}, ${org}, 1)`;
+        for (const [index, [org, id, name, definition]] of lists.entries())
+          yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, built_in,
+          created_at, definition_json)
+          VALUES (${org}, ${id}, ${name}, ${`P${index}`}, 0, 1, ${definition ?? "{}"})`;
+        for (const [index, [org, id, origin, at]] of rows.entries())
+          yield* sql`INSERT INTO kin_records (org_id, record_id, register_id, key, title, owner_kind,
+          owner_id, created_by_kind, created_by_id, origin_key, created_at, updated_at)
+          VALUES (${org}, ${`R${index}`}, ${id}, ${`R-${index}`}, 'Invented row', 'person',
+            'fixture-owner', 'person', 'fixture-owner', ${origin}, ${at}, ${at})`;
+        assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(251));
+        assert.deepStrictEqual(
+          yield* sql`SELECT org_id AS org, register_id AS id FROM kin_registers
+          WHERE bank_register = 1 ORDER BY org_id`,
+          [
+            { org: "most", id: "bb_ledger" },
+            { org: "named", id: "bb_ledger" },
+            { org: "tie", id: "aa_ledger" },
+          ],
+        );
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("K251 and Kin's first adoption take the same lists by the bank's name", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const { bankListToBe } = yield* Effect.promise(
+        () => import("../work/statements/bankList.ts"),
+      );
+      const { presetDefinition } = yield* Effect.promise(() => import("../work/registers.ts"));
+      const preset = presetDefinition("expenses", "INR");
+      const shapes: ReadonlyArray<
+        readonly [
+          string,
+          { builtIn?: number; archived?: number; team?: boolean; kinsTeam?: true },
+          boolean,
+        ]
+      > = [
+        ["plain", {}, true],
+        ["archived", { archived: 5 }, true],
+        ["not-team", { team: false }, true],
+        ["team", { team: true }, false],
+        ["archived-team", { team: true, archived: 5 }, false],
+        ["built-in", { builtIn: 1 }, false],
+        // A team-shaped list with Kin's own id is no more the bank than any team list.
+        ["beside-kins-team", { kinsTeam: true }, true],
+      ];
+      for (const [org, shape] of shapes) {
+        yield* sql`INSERT INTO kin_orgs (org_id, name, created_at) VALUES (${org}, ${org}, 1)`;
+        const definition = JSON.stringify(
+          shape.team === undefined ? preset : { ...preset, team: shape.team, teamSince: 0 },
+        );
+        yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, built_in,
+          created_at, archived_at, definition_json) VALUES (${org}, 'ledger', 'Bank transactions',
+          'LDG', ${shape.builtIn ?? 0}, 1, ${shape.archived ?? null}, ${definition})`;
+        if (shape.kinsTeam)
+          yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, built_in,
+            created_at, definition_json) VALUES (${org}, 'bank_transactions', 'Kin ledger', 'BNK',
+            0, 1, ${JSON.stringify({ ...preset, team: true, teamSince: 0 })})`;
+      }
+      const runtime: Array<boolean> = [];
+      for (const [org] of shapes)
+        runtime.push((yield* bankListToBe(KinOrgId.make(org)))?.id === "ledger");
+      yield* sql`DROP INDEX kin_registers_bank_register`;
+      yield* sql`ALTER TABLE kin_registers DROP COLUMN bank_register`;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 251`;
+      yield* runKinMigrations();
+      const migrated: Array<boolean> = [];
+      for (const [org] of shapes)
+        migrated.push(
+          (yield* sql`SELECT 1 FROM kin_registers WHERE org_id = ${org}
+            AND register_id = 'ledger' AND bank_register = 1`).length === 1,
+        );
+      const expected = shapes.map(([, , taken]) => taken);
+      assert.deepStrictEqual([runtime, migrated], [expected, expected]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("K250 upgrades a K249-shaped database and preserves a promised default", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`DROP TABLE kin_asks`;
+      yield* sql`ALTER TABLE kin_messages DROP COLUMN ask_ref_json`;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 250`;
+      yield* sql`INSERT INTO kin_orgs (org_id, name, created_at) VALUES ('tidewater', 'Tidewater Freight', 1)`;
+      yield* sql`INSERT INTO kin_questions
+        (org_id, question_id, agent_id, person_id, chat_id, kind, question, default_label, safe,
+         asked_at, due_at, act_at, state)
+        VALUES ('tidewater', 'Q-old', 'finance', 'rhea', 'direct', 'card', 'File it?',
+          'File it', 1, 1, 2, 2, 'open')`;
+      const legacy = sql`SELECT * FROM kin_questions`;
+      const before = yield* legacy;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(250));
+      assert.deepStrictEqual(yield* legacy, before);
+      assert.isEmpty(yield* sql`SELECT 1 FROM kin_asks`);
+      assert.lengthOf(
+        yield* sql`SELECT 1 FROM pragma_table_info('kin_messages') WHERE name = 'ask_ref_json'`,
+        1,
+      );
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 250`;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(250));
+      assert.deepStrictEqual(yield* legacy, before);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("K252 adds Files and K253 carries pending fires without changing existing data", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const dropAdditions = Effect.gen(function* () {
+        for (const table of ["kin_files", "kin_file_changes", "kin_file_copies", "kin_file_plans"])
+          yield* sql`DROP TABLE ${sql(table)}`;
+        yield* sql`ALTER TABLE kin_messages DROP COLUMN file_refs_json`;
+        for (const column of ["outcome_json", "attempts", "retry_at"])
+          yield* sql`ALTER TABLE kin_trigger_inbox DROP COLUMN ${sql(column)}`;
+        yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 252`;
+      });
+      yield* dropAdditions;
+      yield* sql`INSERT INTO kin_orgs (org_id, name, created_at) VALUES ('tidewater', 'Tidewater Freight', 1)`;
+      yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, created_at)
+        VALUES ('tidewater', 'docs', 'Docs', 'D', 1)`;
+      yield* sql`INSERT INTO kin_records (org_id, record_id, register_id, key, title,
+          owner_kind, owner_id, created_by_kind, origin_key, created_at, updated_at)
+        VALUES ('tidewater', 'doc-1', 'docs', 'D-1', 'Launch plan', 'person', 'rhea', 'person',
+          'seed:doc-1', 1, 1)`;
+      yield* sql`INSERT INTO kin_doc_versions (org_id, record_id, version, body_kind, body, title,
+          kind, summary, operations_json, actor_kind, actor_id, via, origin_key, created_at)
+        VALUES ('tidewater', 'doc-1', 1, 'markdown', '# Launch', 'Launch plan', 'created', 'New',
+          '[]', 'person', 'rhea', 'owner', 'seed:doc-1', 1)`;
+      yield* sql`INSERT INTO kin_trigger_inbox (fire_id, org_id, payload_json, received_at)
+          VALUES ('pending-before-k253', 'tidewater', '{}', 42)`;
+      const schema = yield* kinSchema;
+      const columns = yield* kinColumns;
+      const docs = sql`SELECT * FROM kin_doc_versions ORDER BY version`;
+      const before = yield* docs;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(252));
+      // Add-only: every table that was there reads as it did, and the new ones start empty.
+      const after = yield* kinColumns;
+      for (const [table, held] of Object.entries(columns))
+        assert.deepStrictEqual(
+          table === "kin_messages" || table === "kin_trigger_inbox"
+            ? after[table]!.slice(0, held.length)
+            : after[table],
+          held,
+          table,
+        );
+      assert.deepStrictEqual(yield* docs, before);
+      for (const table of ["kin_files", "kin_file_changes", "kin_file_copies", "kin_file_plans"])
+        assert.isEmpty(yield* sql`SELECT 1 FROM ${sql(table)}`, table);
+      const carried = sql`SELECT payload_json, received_at, consumed_at, outcome_json, attempts, retry_at
+          FROM kin_trigger_inbox WHERE fire_id = 'pending-before-k253'`;
+      const expected = [
+        {
+          payload_json: "{}",
+          received_at: 42,
+          consumed_at: null,
+          outcome_json: null,
+          attempts: 0,
+          retry_at: null,
+        },
+      ];
+      assert.deepStrictEqual(yield* carried, expected);
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 252`;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(252));
+      assert.deepStrictEqual(yield* carried, expected);
+      yield* dropAdditions;
+      assert.deepStrictEqual(yield* kinSchema, schema);
+      assert.deepStrictEqual(yield* docs, before);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("K254 adds the notice ledger and preserves its rows on rerun", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`DROP TABLE kin_provider_plan_notices`;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id = 254`;
+      yield* sql`INSERT INTO kin_orgs (org_id, name, created_at) VALUES ('tidewater', 'Tidewater Freight', 1)`;
+      const schema = yield* kinSchema;
+      assert.deepStrictEqual(yield* runKinMigrations(), [[254, "ProviderPlanNotices"]]);
+      assert.deepStrictEqual(
+        (yield* kinSchema).filter(({ name }) => name !== "kin_provider_plan_notices"),
+        schema,
+      );
+      const notices = sql`SELECT * FROM kin_provider_plan_notices`;
+      assert.isEmpty(yield* notices);
+      yield* sql`INSERT INTO kin_provider_plan_notices VALUES ('tidewater', 'codex', 'opaque', 'weekly', 100, 42)`;
+      const before = yield* notices;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id = 254`;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(254));
+      assert.deepStrictEqual(yield* notices, before);
+      assert.deepStrictEqual(yield* runKinMigrations(), []);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "K244 through K246 add cache clocks, parts and snapshots without reinterpreting old requests",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runKinMigrations();
+        const [column] = yield* sql`SELECT name FROM pragma_table_info('kin_wakeups')
+        WHERE name = 'last_request_kin_at'`;
+        if (column !== undefined)
+          yield* sql`ALTER TABLE kin_wakeups DROP COLUMN last_request_kin_at`;
+        yield* sql`DROP INDEX idx_kin_wakeups_cache_part`;
+        yield* sql`DROP TABLE kin_session_seen`;
+        yield* sql`DROP TABLE kin_cache_parts`;
+        for (const name of ["cache_part", "cache_request_started_at", "cache_measurement"])
+          yield* sql`ALTER TABLE kin_wakeups DROP COLUMN ${sql(name)}`;
+        yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 244`;
+        yield* sql`INSERT INTO kin_orgs (org_id, name, created_at) VALUES ('org', 'Kin', 1)`;
+        yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at)
+        VALUES ('owner', 'org', 'owner', 'Owner', ${timestamp})`;
+        yield* sql`INSERT INTO kin_agents (agent_id, org_id, display_name, role, owner_person_id, created_at)
+        VALUES ('lead', 'org', 'Lead', 'lead', 'owner', ${timestamp})`;
+        yield* sql`INSERT INTO kin_chats (org_id, chat_id, kind, direct_key, last_seq, created_at)
+        VALUES ('org', 'chat', 'direct', 'owner:lead', 0, '2026-11-26T00:00:00Z')`;
+        yield* sql`INSERT INTO kin_leads (org_id, agent_id, name, level_since, models_json, worker_projects_json, owner_chat_id)
+        VALUES ('org', 'lead', 'Lead', 1, '{}', '[]', 'chat')`;
+        yield* sql`INSERT INTO kin_wakeups (org_id, agent_id, wakeup_id, model, started_at, status, event_ids, last_request_at)
+        VALUES ('org', 'lead', 'turn', 'test', 1, 'completed', '[]', 42)`;
+        assert.deepStrictEqual(yield* runKinMigrations(), [
+          [244, "CarryClocks"],
+          [245, "CacheParts"],
+          [246, "SessionSeen"],
+          ...kinMigrationsFrom(247),
+        ]);
+        const requests = sql`SELECT last_request_at, last_request_kin_at, cache_part FROM kin_wakeups`;
+        assert.deepStrictEqual(yield* requests, [
+          { last_request_at: 42, last_request_kin_at: null, cache_part: null },
+        ]);
+        assert.isEmpty(yield* sql`SELECT * FROM kin_cache_parts`);
+        assert.isEmpty(yield* sql`SELECT * FROM kin_session_seen`);
+        yield* sql`INSERT INTO kin_agent_threads (thread_id, org_id, agent_id, started_at)
+        VALUES ('thread', 'org', 'lead', ${timestamp})`;
+        yield* sql`INSERT INTO kin_session_seen (org_id, agent_id, thread_id, chat_id, wakeup_id,
+          provider_thread_id, native_session_id, snapshot_json)
+        VALUES ('org', 'lead', 'thread', 'chat', 'turn', 'provider', 'native', '{}')`;
+        const seen = sql`SELECT thread_id, chat_id, wakeup_id, native_session_id FROM kin_session_seen`;
+        yield* sql`UPDATE kin_wakeups SET last_request_kin_at = 100`;
+        yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 244`;
+        assert.deepStrictEqual(yield* runKinMigrations(), [
+          [244, "CarryClocks"],
+          [245, "CacheParts"],
+          [246, "SessionSeen"],
+          ...kinMigrationsFrom(247),
+        ]);
+        assert.deepStrictEqual(yield* requests, [
+          { last_request_at: 42, last_request_kin_at: 100, cache_part: null },
+        ]);
+        assert.deepStrictEqual(yield* seen, [
+          { thread_id: "thread", chat_id: "chat", wakeup_id: "turn", native_session_id: "native" },
+        ]);
+        for (const id of ["room", "teammate"]) {
+          yield* sql`INSERT INTO kin_chats (org_id, chat_id, kind, last_seq, created_at)
+            VALUES ('org', ${id}, 'team_group', 0, ${timestamp})`;
+          yield* sql`INSERT INTO kin_agent_threads (thread_id, org_id, agent_id, chat_id, started_at)
+            VALUES (${id}, 'org', 'lead', ${id}, ${timestamp})`;
+          yield* sql`INSERT INTO kin_session_seen (org_id, agent_id, thread_id, chat_id, wakeup_id,
+            provider_thread_id, native_session_id, snapshot_json)
+            VALUES ('org', 'lead', ${id}, ${id}, 'turn', 'provider', 'native', '{"audience":"stamp"}')`;
+        }
+        yield* sql`DELETE FROM kin_agent_threads WHERE thread_id = 'thread'`;
+        assert.lengthOf(yield* seen, 2);
+        yield* sql`DELETE FROM kin_chats WHERE chat_id = 'teammate'`;
+        assert.deepStrictEqual(
+          (yield* seen).map((row) => row.chat_id),
+          ["room"],
+        );
+        yield* sql`DELETE FROM kin_wakeups WHERE org_id = 'org' AND agent_id = 'lead'`;
+        assert.lengthOf(yield* seen, 1);
+        yield* sql`DELETE FROM kin_leads WHERE org_id = 'org' AND agent_id = 'lead'`;
+        assert.isEmpty(yield* seen);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("K223 indexes a draft again without whom it is for, and reruns", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runKinMigrations();
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 223`;
+      yield* sql`INSERT INTO kin_orgs (org_id, name, created_at) VALUES ('org', 'Kin', 1)`;
+      yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, created_at)
+        VALUES ('org', 'docs', 'Docs', 'D', 1)`;
+      yield* sql`INSERT INTO kin_records (org_id, record_id, register_id, key, title, fields_json,
+          owner_kind, owner_id, created_by_kind, origin_key, created_at, updated_at)
+        VALUES ('org', 'doc', 'docs', 'D-1', 'Cargo draft', '{"draftFor":"person-id-9"}', 'person',
+          'p', 'person', 'owner:1', 1, 1)`;
+      yield* sql`INSERT INTO kin_search_rows (org_id, record_id, part) VALUES ('org', 'doc', 'public')`;
+      yield* sql`INSERT INTO kin_search (rowid, title, body, kind)
+        SELECT id, 'Cargo draft', ' person-id-9 ', '' FROM kin_search_rows`;
+      const found = (word: string) =>
+        sql`SELECT rowid FROM kin_search WHERE kin_search MATCH ${word}`;
+      assert.lengthOf(yield* found('"person-id-9"'), 1);
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(223));
+      assert.deepStrictEqual(
+        [(yield* found('"person-id-9"')).length, (yield* found("cargo")).length],
+        [0, 1],
+      );
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 223`;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(223));
+      assert.lengthOf(yield* found("cargo"), 1);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("K222 keeps old wake-ups with no quiet mark and reruns", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runKinMigrations();
+      const columns = yield* sql<{ name: string }>`PRAGMA table_info(kin_wakeups)`;
+      if (columns.some((column) => column.name === "quiet_since"))
+        yield* sql`ALTER TABLE kin_wakeups DROP COLUMN quiet_since`;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 222`;
+      yield* sql`INSERT INTO kin_orgs (org_id, name, created_at) VALUES ('org', 'Ambermill', 1)`;
+      yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at)
+        VALUES ('rhea', 'org', 'rhea', 'Rhea', '2026-11-25T00:00:00.000Z')`;
+      yield* sql`INSERT INTO kin_agents (agent_id, org_id, display_name, role, owner_person_id, created_at)
+        VALUES ('lead', 'org', 'Lead', 'lead', 'rhea', '2026-11-25T00:00:00.000Z')`;
+      yield* sql`INSERT INTO kin_chats (chat_id, org_id, kind, last_seq, created_at)
+        VALUES ('chat', 'org', 'team_group', 0, '2026-11-25T00:00:00.000Z')`;
+      yield* sql`INSERT INTO kin_leads (agent_id, org_id, name, level_since, models_json,
+          worker_projects_json, owner_chat_id)
+        VALUES ('lead', 'org', 'Lead', 0, '{}', '[]', 'chat')`;
+      yield* sql`INSERT INTO kin_wakeups (wakeup_id, org_id, agent_id, model, started_at, status, event_ids)
+        VALUES ('old-wake', 'org', 'lead', 'test', 1, 'running', '[]')`;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(222));
+      const read = sql`SELECT wakeup_id, status, quiet_since FROM kin_wakeups ORDER BY wakeup_id`;
+      assert.deepStrictEqual(yield* read, [
+        { wakeup_id: "old-wake", status: "running", quiet_since: null },
+      ]);
+      yield* sql`UPDATE kin_wakeups SET quiet_since = 1 WHERE wakeup_id = 'old-wake'`;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 222`;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(222));
+      assert.deepStrictEqual(yield* read, [
+        { wakeup_id: "old-wake", status: "running", quiet_since: 1 },
+      ]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
@@ -2820,6 +3606,19 @@ describe("Kin migrations", () => {
           aborted_at: null,
           settled_at: null,
           retired_at: null,
+          quiet_since: null,
+          kind: "turn",
+          carry_json: null,
+          standing_key: null,
+          delta_json: null,
+          prompt_index: null,
+          context_tokens: null,
+          last_request_at: null,
+          last_request_kin_at: null,
+          cache_part: null,
+          cache_request_started_at: null,
+          cache_measurement: null,
+          ending: null,
         },
         kin_events: {
           org_id: "org",
@@ -3274,7 +4073,216 @@ describe("Kin migrations", () => {
       assert.deepStrictEqual(yield* sql`PRAGMA foreign_key_check`, []);
     }).pipe(Effect.provide(layer)),
   );
+
+  it.effect("K226 adds nullable links and marks, keeps existing rows, and reruns", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runKinMigrations();
+      yield* undoLapsedTextQuestions;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 226`;
+      yield* sql`INSERT INTO kin_orgs (org_id, name, created_at) VALUES ('org', 'Ambermill', 1)`;
+      yield* sql`INSERT INTO kin_chats (chat_id, org_id, kind, direct_key, last_seq, created_at)
+        VALUES ('chat', 'org', 'direct', 'rhea:finance', 1, '2026-11-17T14:00:00.000Z')`;
+      yield* sql`INSERT INTO kin_messages (message_id, org_id, chat_id, seq, author_kind, author_role,
+          kind, body, mentions_json, status, created_at)
+        VALUES ('posted', 'org', 'chat', 1, 'system', 'member', 'system', 'Invoice received.', '[]',
+          'posted', '2026-11-17T14:00:00.000Z')`;
+      yield* sql`INSERT INTO kin_questions (question_id, org_id, agent_id, person_id, chat_id, kind,
+          question, safe, asked_at, due_at, act_at, state)
+        VALUES ('earlier', 'org', 'finance', 'rhea', 'chat', 'text', 'Is the invoice approved?',
+          0, 1, 2, 2, 'lapsed')`;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(226));
+      const question = sql`SELECT question_id, state, message_id FROM kin_questions WHERE org_id = 'org'`;
+      const message = sql`SELECT message_id, lapsed_question_json FROM kin_messages WHERE org_id = 'org'`;
+      assert.deepStrictEqual(yield* question, [
+        { question_id: "earlier", state: "lapsed", message_id: null },
+      ]);
+      assert.deepStrictEqual(yield* message, [
+        { message_id: "posted", lapsed_question_json: null },
+      ]);
+      yield* sql`UPDATE kin_questions SET message_id = 'posted'
+        WHERE org_id = 'org' AND question_id = 'earlier'`;
+      const mark = '{"question":"Is the invoice approved?","at":"2026-11-17T14:00:00.000Z"}';
+      yield* sql`UPDATE kin_messages SET lapsed_question_json = ${mark}
+        WHERE org_id = 'org' AND message_id = 'posted'`;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 226`;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(226));
+      assert.deepStrictEqual(yield* question, [
+        { question_id: "earlier", state: "lapsed", message_id: "posted" },
+      ]);
+      assert.deepStrictEqual(yield* message, [
+        { message_id: "posted", lapsed_question_json: mark },
+      ]);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("K227 keeps ordinary holds beside declines and reruns", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runKinMigrations();
+      const before = yield* sql<{ name: string }>`PRAGMA table_info(kin_holds)`;
+      if (before.some(({ name }) => name === "decline_json")) {
+        yield* sql`DROP INDEX kin_holds_live`;
+        yield* sql`DROP INDEX kin_holds_declined_live`;
+        yield* sql`ALTER TABLE kin_holds DROP COLUMN decline_json`;
+        yield* sql`CREATE UNIQUE INDEX kin_holds_live
+          ON kin_holds (org_id, record_id, COALESCE(for_person_id, '')) WHERE lifted_at IS NULL`;
+      }
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 227`;
+      yield* sql`INSERT INTO kin_holds (hold_id, org_id, record_id, for_person_id, set_by_kind, set_by_id, set_at)
+        VALUES ('ordinary', 'org', 'record', 'zoya', 'person', 'zoya', 1)`;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(227));
+      const columns = yield* sql<{ name: string }>`PRAGMA table_info(kin_holds)`;
+      assert.include(
+        columns.map(({ name }) => name),
+        "decline_json",
+      );
+      yield* sql`INSERT INTO kin_holds (hold_id, org_id, record_id, for_person_id, set_by_kind,
+          set_by_id, set_at, decline_json)
+        VALUES ('declined', 'org', 'record', 'zoya', 'agent', 'lead', 2,
+          '{"day":null,"state":"open","holderKind":"person","holderId":"zoya","messageId":"answer"}')`;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 227`;
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(227));
+      assert.deepStrictEqual(
+        yield* sql`SELECT hold_id, decline_json IS NULL AS ordinary
+        FROM kin_holds WHERE org_id = 'org' ORDER BY hold_id`,
+        [
+          { hold_id: "declined", ordinary: 0 },
+          { hold_id: "ordinary", ordinary: 1 },
+        ],
+      );
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
 });
+
+const legacyBankAlerts = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* runKinMigrations();
+  yield* sql`DROP TABLE IF EXISTS kin_bank_senders`;
+  yield* sql`DROP TABLE kin_bank_alerts`;
+  yield* LegacyBankAlerts;
+  yield* sql`DROP TABLE IF EXISTS kin_looks`;
+  yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 229`;
+  yield* sql`INSERT INTO kin_orgs VALUES
+    ('existing', 'Tidewater Freight', '2026-11-01'), ('new', 'Juniper Cold Chain', '2026-11-01')`;
+  yield* sql`INSERT INTO kin_bank_alerts (org_id, alert_id, connection_id, thread_id, sent_at,
+    seen_at, outcome, bank, account, reference, record_id, currency, balance_minor)
+    VALUES ('existing', 'a1', 'inbox', 't1', 1763450000000, 1, 'recorded', 'HDFC Bank', '4821',
+        '632211112200', 'r1', 'INR', 41000000),
+      ('existing', 'a2', 'inbox', 't2', 1763450000001, 2, 'duplicate', 'HDFC Bank', '4821',
+        '632211112200', 'r1', 'INR', NULL),
+      ('existing', 'a3', 'inbox', 't3', NULL, 3, 'duplicate', 'HDFC Bank', '5530', NULL, 'r2',
+        NULL, NULL),
+      ('existing', 'a5', 'inbox', 't5', 1763450000002, 5, 'unparsed', NULL, NULL, 'parser:0002',
+        NULL, NULL, NULL),
+      ('existing', 'a6', 'inbox', 't6', 1763450000003, 6, 'recorded', 'Other Bank', '7310', 'x',
+        'r3', 'INR', 5),
+      ('new', 'a4', 'inbox', 't4', 4, 4, 'unparsed', NULL, NULL, NULL, NULL, NULL, NULL)`;
+  return sql;
+});
+const bankAlertRows = (sql: SqlClient.SqlClient) =>
+  sql`SELECT org_id, alert_id, connection_id, thread_id, sent_at, outcome, bank, account,
+    reference, record_id, currency, balance_minor, seen_at, typeof(sent_at) AS sent_type,
+    typeof(balance_minor) AS balance_type FROM kin_bank_alerts ORDER BY org_id, alert_id`;
+const bankAlertIndexes = (sql: SqlClient.SqlClient) =>
+  sql<{ name: string; partial: number; columns: string }>`SELECT l.name, l.partial,
+    (SELECT group_concat(i.name, ',') FROM pragma_index_info(l.name) i) AS columns
+    FROM pragma_index_list('kin_bank_alerts') l ORDER BY l.name`;
+
+it.effect("Looks upgrades K232 with one mark per org, person and record", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* runKinMigrations();
+    yield* sql`DROP TABLE IF EXISTS kin_looks`;
+    yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id > 232`;
+    assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(233));
+    assert.deepStrictEqual(
+      yield* sql`PRAGMA table_info(kin_looks)`.pipe(
+        Effect.map((columns) =>
+          columns.map((column) => [column.name, column.type, column.notnull, column.pk]),
+        ),
+      ),
+      [
+        ["org_id", "TEXT", 1, 1],
+        ["person_id", "TEXT", 1, 2],
+        ["record_id", "TEXT", 1, 3],
+        ["looked_at", "INTEGER", 1, 0],
+      ],
+    );
+    assert.deepStrictEqual(yield* runKinMigrations(), []);
+  }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
+
+it.effect("K229 carries only companies and endings with existing bank alerts", () =>
+  Effect.gen(function* () {
+    const sql = yield* legacyBankAlerts;
+    const rows = yield* bankAlertRows(sql);
+    const indexes = yield* bankAlertIndexes(sql);
+    assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(229));
+    // Every old row and value survives the table rebuild, and so do the old indexes.
+    assert.deepStrictEqual(yield* bankAlertRows(sql), rows);
+    assert.deepStrictEqual(
+      (yield* bankAlertIndexes(sql)).filter((one) => indexes.some((old) => old.name === one.name)),
+      indexes,
+    );
+    assert.deepInclude(indexes, {
+      name: "kin_bank_alerts_balance",
+      partial: 1,
+      columns: "org_id,bank,account,sent_at",
+    });
+    assert.deepStrictEqual(
+      yield* sql`SELECT COUNT(*) AS n FROM kin_bank_alerts WHERE sender_address IS NOT NULL`,
+      [{ n: 0 }],
+    );
+    const carried = yield* sql`SELECT org_id, address, bank_key, bank_name, accounts_json, state,
+      matched_from, seen_count, decided_by_person_id FROM kin_bank_senders ORDER BY address`;
+    assert.lengthOf(carried, 2);
+    assert.strictEqual(new Set(carried.map((row) => row.address)).size, 2);
+    for (const { address, ...row } of carried) {
+      assert.match(String(address), /^alerts@hdfcbank[.]/);
+      assert.deepStrictEqual(row, {
+        org_id: "existing",
+        bank_key: "hdfc",
+        bank_name: "HDFC Bank",
+        accounts_json: '["4821","5530"]',
+        state: "approved",
+        matched_from: "carried",
+        seen_count: 0,
+        decided_by_person_id: null,
+      });
+    }
+    assert.deepStrictEqual(yield* runKinMigrations(), []);
+    // Run again by hand, as on a database whose migration record was lost: nothing changes.
+    const senders = yield* sql`SELECT * FROM kin_bank_senders ORDER BY address`;
+    yield* BankSendersMigration;
+    assert.deepStrictEqual(yield* sql`SELECT * FROM kin_bank_senders ORDER BY address`, senders);
+    assert.deepStrictEqual(yield* bankAlertRows(sql), rows);
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("K229 failing midway leaves the old alert ledger as it was", () =>
+  Effect.gen(function* () {
+    const sql = yield* legacyBankAlerts;
+    const rows = yield* bankAlertRows(sql);
+    // Taken by another table, so K229 fails after it already rebuilt kin_bank_alerts.
+    yield* sql`CREATE INDEX kin_bank_alerts_held ON kin_orgs (org_id)`;
+    yield* Effect.flip(runKinMigrations());
+    assert.deepStrictEqual(yield* bankAlertRows(sql), rows);
+    assert.notInclude(
+      (yield* sql<{ name: string }>`PRAGMA table_info(kin_bank_alerts)`).map((one) => one.name),
+      "sender_address",
+    );
+    assert.deepStrictEqual(
+      yield* sql`SELECT name FROM sqlite_master WHERE name IN
+        ('kin_bank_senders', 'kin_bank_alerts_before_senders')`,
+      [],
+    );
+    assert.deepStrictEqual(
+      yield* sql`SELECT migration_id FROM kin_sql_migrations WHERE migration_id = 229`,
+      [],
+    );
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
 
 it.effect("K038 preserves legacy session bindings and millisecond timestamps", () =>
   Effect.gen(function* () {

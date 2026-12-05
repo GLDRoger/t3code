@@ -1,4 +1,5 @@
-import type { KinMailAddress, KinOwnerClientService } from "@t3tools/contracts";
+import { capText, cutText } from "../text.ts";
+import { kinEmailOk, type KinMailAddress, type KinOwnerClientService } from "@t3tools/contracts";
 import type { McpSchema } from "effect/ai";
 import type * as Effect from "effect/Effect";
 import type * as HttpClient from "effect/http/HttpClient";
@@ -16,16 +17,19 @@ export const MAIL_TOOL = {
   list: "mail_list_threads",
   search: "mail_search",
   read: "mail_read_thread",
+  saveAttachment: "mail_save_attachment",
   send: "mail_send",
   reply: "mail_reply",
   events: "calendar_list_events",
   event: "calendar_get_event",
   saveEvent: "calendar_save_event",
+  deleteEvent: "calendar_delete_event",
 } as const;
 export const MAIL_SEND_TOOL_NAMES: ReadonlySet<string> = new Set([
   MAIL_TOOL.send,
   MAIL_TOOL.reply,
   MAIL_TOOL.saveEvent,
+  MAIL_TOOL.deleteEvent,
 ]);
 /** Reads that answer for every account of a provider at once when the agent names the provider. */
 export const ACROSS_ACCOUNTS: ReadonlySet<string> = new Set([
@@ -69,6 +73,15 @@ export const receivedAfter = (receivedAt: number | null | undefined, floor: numb
 export const ACTIVITY_MAIL = 100;
 export const ACTIVITY_EVENTS = 200;
 
+/** Ordered Gmail headers, or Microsoft headers tagged by the Graph adapter. */
+export type MailAuthResults =
+  | ReadonlyArray<string>
+  | {
+      readonly receiver: "microsoft";
+      readonly results: ReadonlyArray<string>;
+      readonly isDraft?: boolean;
+    };
+
 export type MailActivity = {
   /** Where the vendor's change feed stopped, for the next read; null for a vendor that keeps none. */
   readonly cursor: string | null;
@@ -81,6 +94,7 @@ export type MailActivity = {
     readonly from: string | null;
     readonly date: string | null;
     readonly unread: boolean;
+    readonly authResults?: MailAuthResults;
     readonly automatedNotice?: true;
   }>;
   readonly calendar: ReadonlyArray<{
@@ -120,13 +134,15 @@ export type MailArrival = {
   readonly date: string | null;
   /** The RFC 5322 Message-ID, the same in every mailbox that got the message. */
   readonly internetId: string | null;
-  readonly authResults: ReadonlyArray<string>;
+  readonly authResults: MailAuthResults;
   readonly listUnsubscribe: boolean;
   readonly precedence: string | null;
   readonly autoSubmitted: string | null;
   /** The vendor filed it as bulk (Gmail's Promotions, Social or Forums). */
   readonly bulk: boolean;
   readonly hasFile: boolean;
+  /** A named PDF or image, determined from part metadata without loading any bytes. */
+  readonly hasBillFile?: true;
 };
 export type MailAutomation = Pick<
   MailArrival,
@@ -151,9 +167,17 @@ export type Sent = {
   readonly eventId: string | null;
 };
 
+export type SentMailHeader = {
+  readonly sentAt: number;
+  readonly to: ReadonlyArray<string>;
+  readonly cc: ReadonlyArray<string>;
+  readonly subject: string;
+};
+
 type Call<A> = Effect.Effect<A, KinGatewayError>;
 
 export type MailFile = {
+  readonly attachmentId?: string;
   readonly name: string;
   readonly type: string;
   readonly bytes: number | null;
@@ -161,7 +185,9 @@ export type MailFile = {
 
 /** One message as a vendor's mapping reads it. The shared tools see mail only through this. */
 export type MailMessage = {
+  readonly providerMessageId?: string;
   readonly threadId: string;
+  readonly webLink?: string;
   /** The sender as the mail shows it, such as `Ana <ana@example.com>`. */
   readonly from: string | null;
   readonly fromAddress: string | null;
@@ -180,10 +206,25 @@ export type MailMessage = {
   readonly unread: boolean;
   readonly messageId: string | null;
   readonly references: string | null;
-  readonly authResults: ReadonlyArray<string>;
+  readonly authResults: MailAuthResults;
   readonly automation?: MailAutomation;
   /** Only on a whole read of the thread. */
   readonly body: { readonly text: string; readonly attachments: ReadonlyArray<MailFile> } | null;
+};
+
+export const AGENDA_LIMIT = 300;
+
+export type MailAgendaWindow = { readonly from: string; readonly to: string };
+
+export type MailAgendaEvent = {
+  readonly id: string;
+  readonly title: string | null;
+  readonly start: string;
+  readonly end: string | null;
+  readonly allDay: boolean;
+  readonly zone: string | null;
+  readonly link: string | null;
+  readonly repeats: boolean;
 };
 
 export type MailCalendarEvent = {
@@ -203,11 +244,22 @@ export type MailCalendarEvent = {
   readonly status: string | null;
   readonly notes: string;
   readonly meeting: string | null;
+  readonly recurrence: "single" | "occurrence" | "series" | null;
+  readonly revision: string | null;
+  readonly notifiesGuests: boolean;
   readonly updated: string | null;
 };
 
 /** Threads, newest first, each with its messages oldest first. */
 export type MailThreads = ReadonlyArray<ReadonlyArray<MailMessage>>;
+
+export type MailAttachment = {
+  readonly name: string;
+  readonly mimeType: string;
+  readonly bytes: Uint8Array;
+  readonly from: string | null;
+  readonly date: string | null;
+};
 
 export type MailContext = {
   readonly http: HttpClient.HttpClient;
@@ -256,17 +308,33 @@ export interface MailVendor {
     readonly extra: Readonly<Record<string, string>>;
   };
   readonly canSend: (granted: string | undefined) => boolean;
+  readonly readsCalendar: (granted: string | undefined) => boolean;
   /** A page of threads: the inbox when `query` is null, else what the vendor's search found. */
   readonly threads: (
     context: MailContext,
-    page: { readonly query: string | null; readonly max: number; readonly pageToken?: string },
+    page: {
+      readonly query: string | null;
+      readonly max: number;
+      readonly pageToken?: string;
+      readonly headersOnly?: true;
+    },
   ) => Call<{ readonly threads: MailThreads; readonly nextPage: string | null }>;
   /** A thread's messages, oldest first, bodies included; none when the account hasn't it. */
+  readonly attachment: (
+    context: MailContext,
+    messageId: string,
+    attachmentId: string,
+  ) => Call<MailAttachment>;
+  readonly message: (context: MailContext, messageId: string) => Call<MailMessage | null>;
   readonly thread: (
     context: MailContext,
     threadId: string,
     files: boolean,
   ) => Call<ReadonlyArray<MailMessage>>;
+  readonly agenda: (
+    context: Pick<MailContext, "http" | "token">,
+    window: MailAgendaWindow,
+  ) => Call<ReadonlyArray<MailAgendaEvent>>;
   readonly events: (
     context: MailContext,
     query: {
@@ -309,11 +377,17 @@ export interface MailVendor {
   /** The Inbox's change record after `position`: ids only, one page. */
   readonly changes: (context: MailContext, position: string) => Call<MailChanges>;
   /** One message's headers; null when the account no longer has it. */
-  readonly arrival: (context: MailContext, messageId: string) => Call<MailArrival | null>;
+  readonly arrival: (
+    context: MailContext,
+    messageId: string,
+    partHints?: (arrival: MailArrival) => boolean,
+  ) => Call<MailArrival | null>;
   readonly account: MailProvider["account"];
   readonly sendAs: MailProvider["sendAs"];
+  readonly sentSince: MailProvider["sentSince"];
   readonly sendMessage: MailProvider["sendMessage"];
   readonly saveEvent: MailProvider["saveEvent"];
+  readonly deleteEvent: MailProvider["deleteEvent"];
 }
 
 /**
@@ -323,7 +397,7 @@ export interface MailVendor {
  */
 export interface MailProvider {
   /** The connection preset this provider serves; also the name that reads every account. */
-  readonly preset: string;
+  readonly preset: KinOwnerClientService;
   readonly name: string;
   /** Shown on the send card: "Send this email from Gmail?". */
   readonly mailService: string;
@@ -340,7 +414,9 @@ export interface MailProvider {
   };
   /** Whether the granted scopes allow sending; an older sign-in may lack them. */
   readonly canSend: (granted: string | undefined) => boolean;
+  readonly readsCalendar: (granted: string | undefined) => boolean;
   /** Reads, and the tools that send (always Ask me), named as in MAIL_TOOL. */
+  readonly attachment: MailVendor["attachment"];
   readonly tools: ReadonlyArray<ListedTool>;
   readonly sendTools: ReadonlyArray<ListedTool>;
   /** The address the sign-in belongs to. */
@@ -350,6 +426,11 @@ export interface MailProvider {
     http: HttpClient.HttpClient,
     token: string,
   ) => Call<ReadonlyArray<KinMailAddress>>;
+  readonly agenda: (
+    http: HttpClient.HttpClient,
+    token: string,
+    window: MailAgendaWindow,
+  ) => Call<ReadonlyArray<MailAgendaEvent>>;
   /** Runs one read tool; every item says its account and which address received it. */
   readonly call: (
     http: HttpClient.HttpClient,
@@ -380,7 +461,23 @@ export interface MailProvider {
     http: HttpClient.HttpClient,
     token: string,
     messageId: string,
+    partHints?: (arrival: MailArrival) => boolean,
   ) => Call<MailArrival | null>;
+  readonly message: (
+    http: HttpClient.HttpClient,
+    token: string,
+    mailbox: Mailbox,
+    messageId: string,
+  ) => Call<MailMessage | null>;
+  /** Server use only: one page of search hits, with header and receipt metadata. */
+  readonly search: (
+    http: HttpClient.HttpClient,
+    token: string,
+    mailbox: Mailbox,
+    query: string,
+    max: number,
+    pageToken?: string,
+  ) => ReturnType<MailVendor["threads"]>;
   /** Server use only: a thread's messages with their text, as `mail_read_thread` reads them. */
   readonly messages: (
     http: HttpClient.HttpClient,
@@ -395,6 +492,12 @@ export interface MailProvider {
     mailbox: Mailbox,
     threadId: string,
   ) => Call<ReplyTarget>;
+  readonly sentSince: (
+    http: HttpClient.HttpClient,
+    token: string,
+    since: number,
+    max: number,
+  ) => Call<ReadonlyArray<SentMailHeader>>;
   /** Sends a whole RFC 822 message, in its thread when `threadId` is set. */
   readonly sendMessage: (
     http: HttpClient.HttpClient,
@@ -403,6 +506,18 @@ export interface MailProvider {
   ) => Call<Sent>;
   /** Adds or changes an event on the account's calendar and invites its guests. */
   readonly saveEvent: (http: HttpClient.HttpClient, token: string, event: MailEvent) => Call<Sent>;
+  readonly calendarEvent: (
+    http: HttpClient.HttpClient,
+    token: string,
+    mailbox: Mailbox,
+    calendarId: string,
+    eventId: string,
+  ) => Call<MailCalendarEvent>;
+  readonly deleteEvent: (
+    http: HttpClient.HttpClient,
+    token: string,
+    event: { readonly calendarId: string; readonly eventId: string; readonly revision: string },
+  ) => Call<Sent>;
   /** A calendar's name as the account shows it, or null when it has none. */
   readonly calendarName: (
     http: HttpClient.HttpClient,
@@ -412,14 +527,13 @@ export interface MailProvider {
   ) => Call<string | null>;
 }
 
-const PLAIN = /^[^\s<>@,;"]+@[^\s<>@,;"]+$/;
 /** Every address in a header such as `Ana <ana@example.com>, bo@example.com`. */
 export const addressesIn = (value: string | null): ReadonlyArray<string> =>
   (value ?? "").split(",").flatMap((one) => {
     const inside = (/<([^<>]+)>/.exec(one)?.[1] ?? one).trim();
-    return PLAIN.test(inside) ? [inside] : [];
+    return kinEmailOk(inside) ? [inside] : [];
   });
-export const isPlainAddress = (value: string) => PLAIN.test(value);
+export { kinEmailOk as isPlainAddress };
 export const ownAddress = (mailbox: Mailbox, address: string) =>
   mailbox.addresses.some((own) => own.toLowerCase() === address.toLowerCase()) ||
   mailbox.account?.toLowerCase() === address.toLowerCase();
@@ -434,16 +548,18 @@ export const receivedAmong = (mailbox: Mailbox, recipients: ReadonlyArray<string
 const QUOTE_CHARS = 4_000;
 /** The first few lines of a message, for the card's thread box. */
 export const firstLines = (body: string) =>
-  body
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line !== "" && !line.startsWith(">"))
-    .slice(0, 3)
-    .join(" ")
-    .slice(0, 300);
+  capText(
+    body
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line !== "" && !line.startsWith(">"))
+      .slice(0, 3)
+      .join(" "),
+    300,
+  );
 /** The last message quoted under a reply: "On <date>, <who> wrote:" and `> ` lines. */
 export const quoteOf = (date: string | null, who: string, body: string) => {
-  const cut = body.length > QUOTE_CHARS ? `${body.slice(0, QUOTE_CHARS)}\n[…]` : body;
+  const cut = cutText(body, QUOTE_CHARS, { boundary: "codeUnit", mark: () => "\n[…]" });
   const lines = cut
     .trimEnd()
     .split("\n")

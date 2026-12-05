@@ -4,9 +4,12 @@ import {
   KIN_STREAMS,
   AuthSessionId,
   AuthStandardClientScopes,
+  KinChatError,
+  KinConnectionId,
   KinOrgId,
   KinPersonId,
   ProviderInstanceId,
+  type KinMyMailbox,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -24,7 +27,7 @@ import * as NodePath from "node:path";
 import { pairSession } from "../auth/ProofKeySessions.testkit.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as ServerSettings from "../../serverSettings.ts";
-import * as RetiredActions from "../approvals/retiredActions.ts";
+import { KinConnections } from "../connections/ConnectionsService.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
 import * as Provision from "../lead/KinLeadProvision.ts";
 import * as KinShell from "../shell/KinShell.ts";
@@ -32,12 +35,13 @@ import * as KinRecords from "../work/KinRecords.ts";
 import * as Money from "../work/ownerMoney.ts";
 import { defineList, proposalFor } from "../work/registers.ts";
 import * as WorkStream from "../work/workStream.ts";
+import { undoBatch } from "../work/importUndo.ts";
 import { newCompanyProfileJson, setProfile } from "../work/companyProfile.ts";
 import { KinIdentity } from "./KinIdentity.ts";
 import * as RefreshHub from "./KinRefreshHub.ts";
 import { announceRefreshes, subscribeRefreshes } from "./refreshes.ts";
 
-const layer = Layer.mergeAll(Provision.layer, RetiredActions.hostLayer).pipe(
+const layer = Provision.layer.pipe(
   Layer.provideMerge(RefreshHub.layer),
   Layer.provideMerge(Sqlite.layerMemory),
   Layer.provideMerge(ServerSettings.layerTest({})),
@@ -137,6 +141,7 @@ describe("KinRefreshHub", () => {
           capacity: "unbounded",
         });
         const start = yield* Queue.take(ownerSees);
+        assert.strictEqual(start.pins, 0);
         assert.deepStrictEqual(yield* Queue.take(priyaSees), {
           timeZone: 0,
           people: 0,
@@ -145,6 +150,7 @@ describe("KinRefreshHub", () => {
           workLists: 0,
           stop: 0,
           watches: 0,
+          pins: 0,
           shell: 0,
           numbers: 0,
           company: 0,
@@ -198,6 +204,7 @@ describe("KinRefreshHub", () => {
           workLists: 0,
           stop: 0,
           watches: 0,
+          pins: 0,
           shell: 0,
           numbers: 0,
           company: 0,
@@ -224,6 +231,15 @@ describe("KinRefreshHub", () => {
         yield* sql.withTransaction((yield* RefreshHub.KinRefreshObserver).touch(me.orgId, "stop"));
         yield* TestClock.adjust(RefreshHub.KIN_REFRESH_SETTLE);
         assert.deepStrictEqual(yield* Queue.take(priyaSees), { ...moved, company: 1, stop: 1 });
+        // A bill's smaller copy is ready (`work/bills.ts`, outside any transaction): Money's
+        // topic moves for the owner, and the teammate hears nothing at all.
+        const heard = [...(yield* Queue.takeAll(ownerSees))].at(-1) ?? start;
+        yield* (yield* RefreshHub.KinRefreshObserver).touch(me.orgId, "moneyStatements");
+        yield* TestClock.adjust(RefreshHub.KIN_REFRESH_SETTLE);
+        assert.deepInclude(yield* Queue.take(ownerSees), {
+          moneyStatements: (heard.moneyStatements ?? 0) + 1,
+        });
+        assert.strictEqual(yield* Queue.size(priyaSees), 0);
         yield* KinShell.KinShell.use((shell) =>
           shell.set(me.orgId, me.personId, 0, [{ id: "deals", on: false }]),
         ).pipe(Effect.provide(KinShell.layer));
@@ -342,6 +358,148 @@ describe("KinRefreshHub", () => {
     }).pipe(Effect.scoped, Effect.provide(paired)),
   );
 
+  it.effect("a member hears connections only when their own connections read changed", () => {
+    const mailboxes = new Map<KinPersonId, KinMyMailbox>();
+    const connections = Layer.mock(KinConnections)({
+      mine: (people, { orgId }) =>
+        Effect.sync(() => {
+          const person = people.find((person) => person.orgId === orgId);
+          return (
+            (person && mailboxes.get(person.personId)) ?? {
+              orgId,
+              mailbox: null,
+              mailboxes: [],
+              services: [
+                { service: "google", label: "Google", ready: true },
+                { service: "microsoft", label: "Microsoft", ready: false },
+              ],
+              signInAddress: "https://ambermill.example/sign-in",
+            }
+          );
+        }),
+    });
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const { touch } = yield* RefreshHub.KinRefreshObserver;
+      const { owner: rhea } = yield* KinIdentity;
+      const { orgId } = rhea;
+      const zoya = { ...rhea, personId: KinPersonId.make("zoya") };
+      const arjun = { ...rhea, personId: KinPersonId.make("arjun") };
+      yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+        VALUES (${zoya.personId}, ${orgId}, 'zoya', 'Zoya', '2026-11-09T00:00:00.000Z', 'member'),
+          (${arjun.personId}, ${orgId}, 'arjun', 'Arjun', '2026-11-09T00:00:00.000Z', 'member')`;
+      const zoyaRefreshes = subscribeRefreshes([zoya], { orgId });
+      const zoyaQueue = yield* Stream.toQueue(zoyaRefreshes, { capacity: "unbounded" });
+      const arjunQueue = yield* Stream.toQueue(subscribeRefreshes([arjun], { orgId }), {
+        capacity: "unbounded",
+      });
+      const rheaQueue = yield* Stream.toQueue(subscribeRefreshes([rhea], { orgId }), {
+        capacity: "unbounded",
+      });
+      const zoyaFirst = yield* Queue.take(zoyaQueue);
+      const arjunFirst = yield* Queue.take(arjunQueue);
+      const rheaFirst = yield* Queue.take(rheaQueue);
+      assert.strictEqual(zoyaFirst.connections, 0);
+      assert.strictEqual(arjunFirst.connections, 0);
+      assert.strictEqual(rheaFirst.connections, 0);
+
+      const connect = (personId: KinPersonId, first: KinMyMailbox) => {
+        const mailbox = {
+          connectionId: KinConnectionId.make(`${personId}-mail`),
+          preset: "google",
+          account: `${personId}@ambermill.example`,
+          state: "active",
+        } satisfies KinMyMailbox["mailbox"];
+        mailboxes.set(personId, { ...first, mailbox, mailboxes: [mailbox] });
+      };
+      const { mine } = yield* KinConnections;
+      const burst = sql
+        .withTransaction(touch(orgId, "connections"))
+        .pipe(Effect.andThen(TestClock.adjust(RefreshHub.KIN_REFRESH_SETTLE)));
+      connect(zoya.personId, yield* mine([zoya], { orgId }));
+      yield* burst;
+      const zoyaNext = yield* Queue.take(zoyaQueue);
+      assert.strictEqual(zoyaNext.connections, (zoyaFirst.connections ?? 0) + 1);
+      assert.strictEqual(yield* Queue.size(arjunQueue), 0);
+      assert.strictEqual((yield* Queue.take(rheaQueue)).connections, 1);
+
+      yield* burst;
+      assert.strictEqual(yield* Queue.size(zoyaQueue), 0);
+      assert.strictEqual(yield* Queue.size(arjunQueue), 0);
+      assert.strictEqual((yield* Queue.take(rheaQueue)).connections, 2);
+
+      connect(arjun.personId, yield* mine([arjun], { orgId }));
+      yield* burst;
+      assert.strictEqual(
+        (yield* Queue.take(arjunQueue)).connections,
+        (arjunFirst.connections ?? 0) + 1,
+      );
+      assert.strictEqual(yield* Queue.size(zoyaQueue), 0);
+      assert.strictEqual((yield* Queue.take(rheaQueue)).connections, 3);
+
+      assert.deepStrictEqual(yield* Stream.runHead(zoyaRefreshes), Option.some(zoyaNext));
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(paired, connections)));
+  });
+
+  it.effect("a member whose own connections read fails hears nothing of anyone's change", () => {
+    let readFails = false;
+    let mailbox: KinMyMailbox["mailbox"] = null;
+    const unavailable = new KinChatError({
+      reason: "unavailable",
+      message: "Avalon Flow is unavailable.",
+    });
+    const connections = Layer.mock(KinConnections)({
+      mine: (_people, { orgId }) =>
+        Effect.suspend(() =>
+          readFails
+            ? Effect.fail(unavailable)
+            : Effect.succeed({
+                orgId,
+                mailbox,
+                mailboxes: mailbox === null ? [] : [mailbox],
+                services: [{ service: "google", label: "Google", ready: true }],
+                signInAddress: "https://ambermill.example/sign-in",
+              } satisfies KinMyMailbox),
+        ),
+    });
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const { touch } = yield* RefreshHub.KinRefreshObserver;
+      const { owner: rhea } = yield* KinIdentity;
+      const { orgId } = rhea;
+      const zoya = { ...rhea, personId: KinPersonId.make("zoya") };
+      yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+        VALUES (${zoya.personId}, ${orgId}, 'zoya', 'Zoya', '2026-11-09T00:00:00.000Z', 'member')`;
+      const refreshes = subscribeRefreshes([zoya], { orgId });
+      const queue = yield* Stream.toQueue(refreshes, { capacity: "unbounded" });
+      const first = yield* Queue.take(queue);
+      assert.strictEqual(first.connections, 0);
+      const burst = sql
+        .withTransaction(touch(orgId, "connections"))
+        .pipe(Effect.andThen(TestClock.adjust(RefreshHub.KIN_REFRESH_SETTLE)));
+
+      readFails = true;
+      yield* burst;
+      assert.strictEqual(yield* Queue.size(queue), 0);
+      yield* burst;
+      assert.strictEqual(yield* Queue.size(queue), 0);
+      assert.deepStrictEqual(yield* Stream.runHead(refreshes), Option.some(first));
+
+      readFails = false;
+      yield* burst;
+      assert.strictEqual(yield* Queue.size(queue), 0);
+      mailbox = {
+        connectionId: KinConnectionId.make("zoya-mail"),
+        preset: "google",
+        account: "zoya@ambermill.example",
+        state: "active",
+      };
+      yield* burst;
+      assert.strictEqual((yield* Queue.take(queue)).connections, (first.connections ?? 0) + 1);
+      assert.strictEqual(yield* Queue.size(queue), 0);
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(paired, connections)));
+  });
+
   it.effect("moves the lists a new company made while waiting when its country is saved", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -448,6 +606,102 @@ describe("KinRefreshHub", () => {
       }).pipe(Effect.scoped, Effect.provide(withRecords)),
   );
 
+  it.effect(
+    "refreshes a clients-won pin for a member whose Work stream cannot name the client",
+    () =>
+      Effect.gen(function* () {
+        const { owner: rhea } = yield* KinIdentity;
+        const { orgId } = rhea;
+        const sql = yield* SqlClient.SqlClient;
+        const records = yield* KinRecords.KinRecords;
+        const zoya = { ...rhea, personId: KinPersonId.make("kin-person-zoya") };
+        yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at)
+        VALUES (${zoya.personId}, ${orgId}, 'zoya', 'Zoya', '2026-11-01T00:00:00.000Z')`;
+        const changes = yield* Stream.toQueue(records.changes(orgId), { capacity: "unbounded" });
+        const opening = yield* Queue.take(changes);
+        const refreshes = yield* Stream.toQueue(subscribeRefreshes([zoya], { orgId }), {
+          capacity: "unbounded",
+        });
+        const before = yield* Queue.take(refreshes);
+        const ownerWork = yield* WorkStream.makeWorkStream([rhea], { orgId, acceptRows: true });
+        const memberWork = yield* WorkStream.makeWorkStream([zoya], { orgId, acceptRows: true });
+        yield* ownerWork.start(opening.seq);
+        yield* memberWork.start(opening.seq);
+        const writer = { actor: { _tag: "system" as const }, via: "import" as const };
+        const chatId = "kin-chat-tidewater-freight";
+        yield* sql`INSERT INTO kin_chats (chat_id, org_id, kind, last_seq, created_at)
+          VALUES (${chatId}, ${orgId}, 'team_group', 0, '2026-11-01T00:00:00.000Z')`;
+        // With no clients-won goal pinned, a client write tells a member nothing.
+        yield* records.create(orgId, writer, {
+          list: "clients",
+          title: "Tidewater Freight",
+          originKey: "import:tidewater:kin-client-tidewater",
+          owner: { _tag: "person", personId: rhea.personId },
+        });
+        yield* Queue.take(changes);
+        yield* undoBatch(orgId, rhea.personId, "tidewater", { apply: true, includeChanged: false });
+        const won = yield* records.create(orgId, writer, {
+          list: "goals",
+          title: "Clients won this quarter",
+          originKey: "kin-goal-clients-won",
+          owner: { _tag: "person", personId: rhea.personId },
+          fields: { measure: "clients_won", target: "4" },
+        });
+        yield* Queue.take(changes);
+        yield* TestClock.adjust(RefreshHub.KIN_REFRESH_SETTLE);
+        assert.strictEqual(yield* Queue.size(refreshes), 0);
+        yield* sql`INSERT INTO kin_chat_pins VALUES ('kin-chat-pin-clients-won', ${orgId}, ${chatId},
+          ${won.row.recordId}, ${rhea.personId}, 0)`;
+        yield* records.create(
+          orgId,
+          { actor: { _tag: "system" }, via: "import" },
+          {
+            list: "clients",
+            title: "Juniper Cold Chain",
+            originKey: "import:juniper:kin-client-juniper",
+            owner: { _tag: "person", personId: rhea.personId },
+          },
+        );
+        const changed = yield* Queue.take(changes);
+        assert.isTrue(
+          (yield* ownerWork.batch(ownerWork.pendingOf(changed))).some(
+            (event) => event._tag === "upsert" && event.record.key === "C-2",
+          ),
+        );
+        assert.deepStrictEqual(memberWork.pendingOf(changed), []);
+        yield* TestClock.adjust(RefreshHub.KIN_REFRESH_SETTLE);
+        assert.strictEqual(yield* Queue.size(refreshes), 1);
+        assert.strictEqual((yield* Queue.take(refreshes)).pins, (before.pins ?? 0) + 1);
+        yield* undoBatch(orgId, rhea.personId, "juniper", { apply: true, includeChanged: false });
+        yield* TestClock.adjust(RefreshHub.KIN_REFRESH_SETTLE);
+        assert.strictEqual(yield* Queue.size(refreshes), 1);
+        assert.strictEqual((yield* Queue.take(refreshes)).pins, (before.pins ?? 0) + 2);
+
+        const goal = yield* records.create(orgId, writer, {
+          list: "goals",
+          title: "Juniper Cold Chain referrals",
+          originKey: "kin-goal-juniper",
+          owner: { _tag: "person", personId: rhea.personId },
+          fields: { measure: "manual", target: "100", current: "62" },
+        });
+        yield* Queue.take(changes);
+        yield* sql`INSERT INTO kin_chat_pins VALUES ('kin-chat-pin-referrals', ${orgId}, ${chatId},
+          ${goal.row.recordId}, ${rhea.personId}, 0)`;
+        yield* records.update(
+          orgId,
+          writer,
+          goal.row.key,
+          { fields: { current: "63" } },
+          goal.row.rev,
+        );
+        const newGoal = yield* Queue.take(changes);
+        assert.deepStrictEqual(memberWork.pendingOf(newGoal), []);
+        yield* TestClock.adjust(RefreshHub.KIN_REFRESH_SETTLE);
+        assert.strictEqual(yield* Queue.size(refreshes), 1);
+        assert.strictEqual((yield* Queue.take(refreshes)).pins, (before.pins ?? 0) + 3);
+      }).pipe(Effect.scoped, Effect.provide(withRecords)),
+  );
+
   // Every write to a table behind one of these reads is in a file that tells the hub. A new file
   // that writes one fails here until it touches the topic and is listed.
   it("finds no write to a refreshed table outside the files that touch its topic", () => {
@@ -481,6 +735,7 @@ describe("KinRefreshHub", () => {
       kin_trigger_settings: ["triggers/routines.ts"],
       kin_visual_hosts: ["chat/KinVisualHosts.ts"],
       kin_money_budgets: ["work/budgets.ts"],
+      kin_bill_reads: ["work/bills.ts"],
       kin_github_watch: ["github/GitHubWatch.ts"],
       kin_github_branch_guards: ["github/branchGuard.ts"],
       kin_github_owner_uses: [
@@ -492,12 +747,20 @@ describe("KinRefreshHub", () => {
       // Pause and resume touch `stop`. The heartbeat and pending offline notices have no stop state.
       kin_org_state: ["lead/KinStop.ts", "host/offlineCatchUp.ts"],
       // A zone change renames due-keyed facts; KinRoutines.configure touches pulse (pinned below).
-      kin_pulse_facts: ["pulse/KinPulse.ts", "work/allDayZone.ts"],
+      // An invoice choice marks the fact of a credit its own transaction explains, which no read senses.
+      // A stale card's close clears its fact's `woke_at`, which only the next Pulse pass reads.
+      kin_pulse_facts: [
+        "pulse/KinPulse.ts",
+        "pulse/retell.ts",
+        "work/allDayZone.ts",
+        "work/statements/invoiceCredits.ts",
+      ],
       // Lists read only rows a company defined (`built_in = 0`). The deals files write the built-in
       // deals row's stages and pipeline flag, and KinRecords a built-in row and the next number,
-      // which no list read selects.
+      // which no list read selects. The bank list's mark moves `workLists` as it is set.
       kin_registers: [
         "work/registers.ts",
+        "work/statements/bankList.ts",
         "work/ownerMoney.ts",
         "work/companyProfile.ts",
         "work/importUndo.ts",

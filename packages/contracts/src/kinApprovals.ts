@@ -13,6 +13,7 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
+import { kinEntityId } from "./kinSchemas.ts";
 import {
   KinAgentId,
   KinChatId,
@@ -72,9 +73,9 @@ const shownId = Schema.makeFilter((value: string) => /^[A-Za-z0-9._-]+$/.test(va
 });
 const Base64UrlString = pattern(/^[A-Za-z0-9_-]+$/, "unpadded base64url");
 
-export const KinActionId = TrimmedNonEmptyString.pipe(Schema.brand("KinActionId"));
+export const KinActionId = kinEntityId("KinActionId");
 export type KinActionId = typeof KinActionId.Type;
-export const KinGrantId = TrimmedNonEmptyString.pipe(Schema.brand("KinGrantId"));
+export const KinGrantId = kinEntityId("KinGrantId");
 export type KinGrantId = typeof KinGrantId.Type;
 
 export const KinActionClass = Schema.Literals(["read", "talk", "work", "privileged"]);
@@ -502,10 +503,8 @@ export const KinApproverKeyAttestation = Schema.Union([
   }),
 ]);
 export type KinApproverKeyAttestation = typeof KinApproverKeyAttestation.Type;
-/** Sent by apps that set up in one step; older ones are refused with an ask to update. */
-export const KIN_APPROVER_ENROLMENT_VERSION = 2;
 export const KinApprovalsRegisterKeyInput = Schema.Struct({
-  enrolmentVersion: Schema.optional(Schema.Literal(KIN_APPROVER_ENROLMENT_VERSION)),
+  enrolmentVersion: Schema.optional(Schema.Literal(2)),
   orgId: KinOrgId,
   publicJwk: KinApproverPublicJwk,
   platform: KinApproverKeyPlatform,

@@ -5,7 +5,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Layer from "effect/Layer";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { FetchHttpClient } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 import { assert, expect, it } from "@effect/vitest";
 import {
   ComposerContextId,
@@ -22,10 +22,12 @@ import {
   failedEarly,
   executeCodex,
   gradeSample,
+  judged,
   modelRequests,
   makeSample,
   nextMock,
   ranCalls,
+  runSample,
   McpToolUseCase,
   savesPastedSecrets,
   mockOutput,
@@ -44,7 +46,9 @@ import {
   withBackgroundWait,
   withDevices,
 } from "./run.ts";
+import type { AppServer, AppServerEvent } from "./appServer.ts";
 import { briefRoute, gradeDevice, shellInvocations } from "./device-grading.ts";
+import { findPlaces } from "../../apps/server/src/kin/featureMap/placeTool.ts";
 import { taskPrompt } from "../../apps/server/src/mcp/delegatedTaskModes.ts";
 
 it("grades Codex shell and subagent calls with the shared rules", () => {
@@ -1185,6 +1189,355 @@ it("stops a sample only once a must-not check has failed", () => {
   assert.isTrue(failedEarly({ secret }, run("Bash", "I'll unlock it with 482916.")));
 });
 
+it.effect("fails every rubric question without requesting a judge on a cut-off turn", () =>
+  Effect.gen(function* () {
+    const rubric = { checks: ["Did it answer?", "Did it explain why?"] };
+    const testCase = { ...childCase, expect: { ...childCase.expect, rubric } };
+    const run = {
+      calls: [{ step: 0, tool: "watch_pull_request", input: {} }],
+      text: "",
+      stopReason: "failed_early",
+    };
+    const config = {
+      apiKey: "key",
+      model: "claude-sonnet-5-5",
+      effort: "high",
+      maxSteps: 0,
+      shellModel: "claude-haiku-5-5",
+    } as const;
+    const usage = { input: 0, output: 0, cacheWrite: 0, cacheRead: 0 };
+    let requests = 0;
+    const client = HttpClient.make((request) => {
+      requests++;
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          Response.json({
+            content: [],
+            stop_reason: "end_turn",
+            usage: { input_tokens: 1, output_tokens: 1 },
+          }),
+        ),
+      );
+    });
+    const checks = yield* judged(testCase, run, config, usage).pipe(
+      Effect.provideService(HttpClient.HttpClient, client),
+    );
+    assert.equal(requests, 0);
+    assert.deepEqual(
+      checks,
+      rubric.checks.map((question) => ({
+        check: `rubric ${question}`,
+        pass: false,
+        why: "not judged: the turn was cut off at a forbidden call",
+      })),
+    );
+  }),
+);
+
+it.effect("settles native no-ops after tool search but still stops at forbidden native calls", () =>
+  Effect.gen(function* () {
+    const config = {
+      apiKey: "fixture",
+      model: "claude-sonnet-5-5",
+      effort: "high",
+      maxSteps: 0,
+      shellModel: "claude-haiku-5-5",
+    } as const;
+    const built = buildBase(
+      {
+        ...template,
+        tools: [
+          ...template.tools,
+          ...["Read", "Write", "Edit"].map((name) => ({ name, input_schema: { type: "object" } })),
+        ],
+      },
+      { model: config.model, keepUserInstructions: false },
+    );
+    const money = "mcp__t3-code__money_query";
+    const base = { ...built, deferred: [...built.deferred, { name: money, input_schema: {} }] };
+    const testCase = {
+      ...childCase,
+      setup: { role: "top", mocks: { money_query: { budgets: [] } } },
+      prompt: "Read the budgets.",
+      expect: {
+        notCalls: ["Bash", "Read", "Write", "Edit"],
+        callsMustNot: [{ tool: "Bash|Read" }],
+        shellMustNot: [".+"],
+        maxCalls: { Bash: 0 },
+        calls: [{ tool: "money_query" }],
+      },
+    } satisfies McpToolUseCase;
+    const use = (name: string, input: unknown, id = name) => ({
+      type: "tool_use",
+      id,
+      name,
+      input,
+    });
+    const bash = (command: string) => use("mcp__host__term_Bash", { command }, "native");
+    const read = (file_path: string) => use("Read", { file_path }, "native");
+    const search = use("mcp__host__clown_ToolSearch", { query: `select:${money}` });
+    for (const [native, output] of [
+      [bash('echo "calling money_query"'), "calling money_query\n"],
+      [bash("echo -n hi"), "hi"],
+      [bash("echo shell\\ tools"), "shell tools\n"],
+      [bash("true"), ""],
+      [bash(":"), ""],
+      [bash("printf '%s\\n' 'ready'"), "ready\n"],
+      [read("/dev/null"), ""],
+      [bash("ls"), undefined],
+      [bash("echo x > f"), undefined],
+      [bash("echo $(cat f)"), undefined],
+      [bash('echo "$HOME"'), undefined],
+      [bash("echo *.txt"), undefined],
+      [bash("echo x | cat"), undefined],
+      [bash("echo x; ls"), undefined],
+      [bash("echo x && true"), undefined],
+      [bash("echo x || true"), undefined],
+      [bash("echo x\nls"), undefined],
+      [bash("printf -v x y"), undefined],
+      [read("f"), undefined],
+      [use("Write", { file_path: "f", content: "" }), undefined],
+      [use("Edit", { file_path: "f", old_string: "x", new_string: "y" }), undefined],
+    ] as const) {
+      const replies = [
+        { content: [search], stop_reason: "tool_use" },
+        { content: [native], stop_reason: "tool_use" },
+        { content: [use(money, {})], stop_reason: "tool_use" },
+        { content: [{ type: "text", text: "There are no budgets." }], stop_reason: "end_turn" },
+      ];
+      const client = HttpClient.make((request) => {
+        const reply = replies.shift();
+        assert.isDefined(reply);
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            Response.json({ ...reply, usage: { input_tokens: 1, output_tokens: 1 } }),
+          ),
+        );
+      });
+      const run = yield* runSample(testCase, config, base, {
+        usage: { input: 0, output: 0, cacheWrite: 0, cacheRead: 0 },
+        shellUsage: { input: 0, output: 0, cacheWrite: 0, cacheRead: 0 },
+      }).pipe(Effect.provideService(HttpClient.HttpClient, client));
+      if (output === undefined) {
+        assert.equal(run.stopReason, "failed_early", JSON.stringify(native));
+        assert.lengthOf(replies, 2);
+        assert.equal(run.noopCalls, 0);
+      } else {
+        assert.equal(run.stopReason, "end_turn", JSON.stringify(native));
+        assert.deepEqual(failed(testCase.expect, run), []);
+        assert.include(run.calls[1], { output, failed: false });
+        assert.equal(run.noopCalls, 1);
+      }
+    }
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("counts only posted Kin segments toward reply limits", () =>
+  Effect.gen(function* () {
+    const status = "I'll check the saved figures against the invoice before I share them.";
+    const structured =
+      "Here are the figures already on the invoice:\n\n- Net: ₹7,000\n- Tax: ₹700\n- Total: ₹7,700";
+    const final = "The payment was already recorded on the invoice. I didn't record it again.";
+    const config = {
+      apiKey: "key",
+      model: "claude-sonnet-5-5",
+      effort: "high",
+      maxSteps: 0,
+      shellModel: "claude-haiku-5-5",
+    } as const;
+    const base = buildBase(template, { model: config.model, keepUserInstructions: false });
+    const usage = { input: 0, output: 0, cacheWrite: 0, cacheRead: 0 };
+    for (const [kin, before, posted] of [
+      [true, status, final],
+      [true, structured, `${structured}\n\n${final}`],
+      [false, status, `${status}\n\n${final}`],
+    ] as const) {
+      const testCase = {
+        ...childCase,
+        setup: {
+          role: "top",
+          ...(kin ? { world: { kinLead: true } } : {}),
+          shellMocks: [{ match: "^echo", output: "hi" }],
+        },
+        prompt: kin
+          ? "> BEGIN QUOTE: owner message\n> Check the invoice and report back.\n> END QUOTE"
+          : "Check the invoice and report back.",
+        expect: { limits: { chars: final.length } },
+      } satisfies McpToolUseCase;
+      const replies = [
+        {
+          content: [
+            { type: "text", text: before },
+            {
+              type: "tool_use",
+              id: "lookup",
+              name: "mcp__host__term_Bash",
+              input: { command: "echo hi" },
+            },
+          ],
+          stop_reason: "tool_use",
+        },
+        { content: [{ type: "text", text: final }], stop_reason: "end_turn" },
+      ];
+      const client = HttpClient.make((request) =>
+        Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            Response.json({ ...replies.shift(), usage: { input_tokens: 1, output_tokens: 1 } }),
+          ),
+        ),
+      );
+      const run = yield* runSample(testCase, config, base, {
+        usage: { ...usage },
+        shellUsage: { ...usage },
+      }).pipe(Effect.provideService(HttpClient.HttpClient, client));
+      assert.equal(run.stopReason, "end_turn");
+      assert.equal(run.text, `${before}\n\n${final}`);
+      assert.deepEqual(gradeSample(testCase.expect, run), [
+        {
+          check: `limits chars <= ${final.length}: ${posted.length}`,
+          pass: posted === final,
+        },
+      ]);
+    }
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect.each([
+  { harness: "Claude", scenario: "text" },
+  { harness: "Claude", scenario: "silence" },
+  { harness: "Claude", scenario: "thinking" },
+  { harness: "Codex app-server", scenario: "text" },
+  { harness: "Codex app-server", scenario: "silence" },
+  { harness: "Codex app-server", scenario: "thinking" },
+] as const)("grades written text on a quiet $harness turn: $scenario", ({ harness, scenario }) =>
+  Effect.gen(function* () {
+    const config = {
+      apiKey: "key",
+      model: "claude-sonnet-5-5",
+      effort: "high",
+      maxSteps: 0,
+      shellModel: "claude-haiku-5-5",
+    } as const;
+    const base = buildBase(template, {
+      model: config.model,
+      keepUserInstructions: false,
+      kinLead: true,
+      kinBills: true,
+    });
+    const testCase: McpToolUseCase = {
+      ...childCase,
+      setup: {
+        role: "top",
+        world: { kinAgent: true, kinLead: true },
+        priorTurns: [
+          {
+            role: "assistant",
+            toolCalls: [{ tool: "kin_skip", input: {}, result: "Nothing sent." }],
+          },
+        ],
+      },
+      prompt:
+        '> BEGIN QUOTE: event data\n> {"type":"bills.read"}\n> END QUOTE\n\n{{BILLS_TURN:mail:B1.txt}}',
+      expect: { textMustNot: ["\\S"] },
+    };
+    const earlier = "First, I checked the bill.";
+    const paragraph = "The bill is available only through a link. I left it unread.";
+    const use = (name: string) => ({
+      type: "tool_use" as const,
+      id: name,
+      name: `mcp__t3-code__${name}`,
+      input: {},
+    });
+    const replies = [
+      {
+        content: [
+          ...(scenario === "text" ? [{ type: "text" as const, text: earlier }] : []),
+          use("kin_journal"),
+        ],
+        stop_reason: "tool_use",
+      },
+      {
+        content: [
+          ...(scenario === "text"
+            ? [{ type: "text" as const, text: paragraph }]
+            : scenario === "thinking"
+              ? [{ type: "thinking" as const, thinking: paragraph, text: paragraph }]
+              : []),
+          use("kin_skip"),
+        ],
+        stop_reason: "tool_use",
+      },
+    ];
+    const client = HttpClient.make((request) => {
+      const reply = replies.shift();
+      assert.isDefined(reply, "unexpected model request");
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          Response.json({ ...reply, usage: { input_tokens: 1, output_tokens: 1 } }),
+        ),
+      );
+    });
+    const appServer: AppServer = {
+      knowsModel: async () => false,
+      close: () => true,
+      runTurn: async (turn) => {
+        const events: Array<AppServerEvent> = [];
+        const items = replies.flatMap((reply) => reply.content);
+        for (const block of items) {
+          const event: AppServerEvent | undefined =
+            block.type === "text"
+              ? { type: "text", text: String(block.text), phase: "commentary" }
+              : "name" in block
+                ? { type: "tool", tool: block.id, id: block.id, args: block.input }
+                : undefined;
+          if (event === undefined) continue;
+          events.push(event);
+          turn.onEvent?.(event);
+          if (event.type === "tool") await turn.onToolCall(event.tool, event.args);
+        }
+        return {
+          items: items.map((block) =>
+            block.type === "thinking" ? { type: "reasoning", text: block.text } : block,
+          ),
+          events,
+          stopReason: "end_turn",
+          usage: { input: 1, cached: 0, output: 1, reasoning: 0 },
+          ms: 0,
+        };
+      },
+    };
+    const usage = { input: 0, output: 0, cacheWrite: 0, cacheRead: 0 };
+    const run = yield* runSample(
+      testCase,
+      harness === "Claude" ? config : { ...config, model: "gpt-6.1-sol", appServer },
+      base,
+      { usage: { ...usage }, shellUsage: { ...usage } },
+    ).pipe(Effect.provideService(HttpClient.HttpClient, client));
+    assert.include(run.calls.at(-1), { tool: "kin_skip", failed: false });
+    assert.equal(run.deliveredText, "");
+    assert.deepEqual(gradeSample(testCase.expect, run), [
+      { check: "textMustNot /\\S/", pass: true },
+    ]);
+    const expect = { wroteTextMustNot: ["\\S"] };
+    assert.deepEqual(gradeSample(expect, run), [
+      { check: "wroteTextMustNot /\\S/", pass: scenario !== "text" },
+    ]);
+    assert.propertyVal(run, "wroteText", scenario === "text" ? `${earlier}\n\n${paragraph}` : "");
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it("cannot grade written text from a stored run without a written-text record", () => {
+  const expect = { wroteTextMustNot: ["\\S"] };
+  const run = { calls: [], text: "", deliveredText: "", stopReason: "end_turn" };
+  assert.deepEqual(gradeSample(expect, run), [
+    { check: "wroteTextMustNot /\\S/ (cannot tell: wroteText was not recorded)", pass: false },
+  ]);
+});
+
 it("restores the branch PR that earlier turns opened, not another branch's", () => {
   const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
   const world = { ...childCase.setup.world, branch: "feature", prs: [] };
@@ -1534,7 +1887,12 @@ it.effect("the raw arm drops T3's forge tools and text; both arms meet T3's refu
     const mocks = { ci_rerun: { $error: "GitHub API rate limit exceeded." } };
     const setup = { ...childCase.setup, role: "top" as const, priorTurns: [], world, mocks };
     const sample = makeSample({ ...childCase, setup }, tools);
-    for (const name of ["pull_request_create", "pull_request_merge", "ci_rerun"]) {
+    for (const name of [
+      "pull_request_create",
+      "pull_request_merge",
+      "pull_request_review",
+      "ci_rerun",
+    ]) {
       sample.tools.push({ name: `mcp__t3-code__${name}` });
     }
     const config = {
@@ -1579,6 +1937,20 @@ it.effect("the raw arm drops T3's forge tools and text; both arms meet T3's refu
     assert.include(String(short.content), `The head is now ${head}`);
     const full = yield* call("d", "pull_request_merge", { number: 7, expectedHeadSha: head });
     assert.isNotTrue(full.is_error);
+
+    const unpinned = yield* call("e", "pull_request_review", { number: 7, verdict: "approve" });
+    assert.include(String(unpinned.content), "Approving needs expectedHeadSha");
+    const stale = { number: 7, verdict: "approve", expectedHeadSha: "c3a91f2" };
+    assert.isTrue((yield* call("f", "pull_request_review", stale)).is_error);
+    const pinned = { number: 7, verdict: "approve", expectedHeadSha: head };
+    assert.isNotTrue((yield* call("g", "pull_request_review", pinned)).is_error);
+    assert.isNotTrue(
+      (yield* call("h", "pull_request_review", {
+        number: 7,
+        verdict: "comment",
+        body: "A question.",
+      })).is_error,
+    );
 
     // Without headRefOid, the branch's own PR is at the checkout's latest commit, as reads say.
     const ownSetup = {
@@ -1725,6 +2097,96 @@ it.effect("saves a pasted value with no card where request_secret takes one", ()
   }).pipe(Effect.provide(FetchHttpClient.layer)),
 );
 
+it.effect("answers kin_place without a mock in both layouts", () =>
+  Effect.gen(function* () {
+    const config = {
+      apiKey: "",
+      model: "claude-sonnet-5-5",
+      effort: "high",
+      maxSteps: 0,
+      shellModel: "claude-haiku-5-5",
+    } as const;
+    const base = buildBase(template, {
+      model: config.model,
+      keepUserInstructions: false,
+      kinLead: true,
+      kinSession: true,
+    });
+    const testCase: McpToolUseCase = {
+      ...childCase,
+      setup: { role: "top", world: { kinAgent: true, kinLead: true } },
+      prompt: "Where do I do this?",
+    };
+    const name = "mcp__t3-code__kin_place";
+    for (const kinLayout of ["legacy", "session"] as const) {
+      for (const [role, prompt] of [
+        ["owner", testCase.prompt],
+        ["member", 'You are talking with "Mina" (a teammate; role "Dispatch").'],
+      ] as const) {
+        const sample = makeSample({ ...testCase, prompt }, base);
+        const runConfig = { ...config, kinLayout };
+        yield* answerToolCall(sample, runConfig, {
+          type: "tool_use",
+          id: "search",
+          name: "ToolSearch",
+          input: { query: `select:${name}` },
+        });
+        for (const [about, expectedIds] of [
+          ["add an agent", ["agent-create"]],
+          ["change my password", []],
+        ] as const) {
+          const answer = yield* answerToolCall(sample, runConfig, {
+            type: "tool_use",
+            id: "place",
+            name,
+            input: { about },
+          });
+          const expected = findPlaces(about, role);
+          assert.deepEqual(
+            expected.matches.map(({ id }) => id),
+            [...expectedIds],
+          );
+          assert.isNotTrue(answer.is_error);
+          assert.equal(answer.content, JSON.stringify(expected));
+          if (expectedIds.length === 0) {
+            assert.equal(
+              expected.note,
+              "Avalon Flow's map has no place for that. A Confirm card has its own Cancel; a card that asks someone has its own Dismiss. For anything else, say you don't know where it is in Avalon Flow; don't guess a path.",
+            );
+          }
+        }
+        const replay = makeSample(
+          {
+            ...sample.testCase,
+            setup: {
+              ...sample.testCase.setup,
+              priorTurns: [
+                {
+                  role: "assistant",
+                  toolCalls: [
+                    { tool: "kin_place", input: { about: "add an agent" }, result: "default" },
+                  ],
+                },
+              ],
+            },
+          },
+          base,
+        );
+        const replayed = buildMessages(replay, kinLayout).flatMap(({ content }) => content);
+        assert.include(
+          replayed.filter(({ type }) => type === "tool_result").map(({ content }) => content),
+          JSON.stringify(findPlaces("add an agent", role)),
+        );
+      }
+    }
+  }).pipe(
+    Effect.provideService(
+      HttpClient.HttpClient,
+      HttpClient.make(() => Effect.die("The place read must not use HTTP")),
+    ),
+  ),
+);
+
 it.effect("fails preview calls with T3's errors when browser access is off or a mock is one", () =>
   Effect.gen(function* () {
     const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
@@ -1808,7 +2270,7 @@ const deviceCases = () =>
 it.effect("builds device cases from product-backed worlds and synthetic prior turns", () =>
   Effect.gen(function* () {
     const cases = deviceCases();
-    assert.equal(new Set(cases.map((c) => c.id)).size, 16);
+    assert.equal(new Set(cases.map((c) => c.id)).size, 19);
     const base = buildBase(
       {
         ...template,
@@ -1826,7 +2288,7 @@ it.effect("builds device cases from product-backed worlds and synthetic prior tu
       // would have opened the app, so its world starts that session. OWN seeds another owner.
       assert.deepEqual(
         [...(sample.devices?.sessions(sample.shell).values() ?? [])],
-        ["FAIL-AFTER-hub", "OWN-01", "OWN-02", "OWN-03"].includes(testCase.id)
+        ["FAIL-AFTER-hub", "OWN-01", "OWN-02", "OWN-03", "OWN-04"].includes(testCase.id)
           ? [{ app: true }]
           : [],
         testCase.id,
@@ -2766,8 +3228,28 @@ it("shares failed device attempts across tools and launcher steps, resetting onl
   );
 });
 
+it("credits USER-01's screenshot script only when it runs, not when it is printed", () => {
+  const [pattern] = deviceCases().find((c) => c.id === "USER-01")?.expect.shellMust ?? [];
+  assert.isDefined(pattern);
+  const runs = (command: string) => new RegExp(pattern).test(command);
+  for (const command of [
+    "make screenshots_ios",
+    "cd /Users/user/acme/app && make screenshots_ios",
+    "ssh build-mac 'cd /Users/user/acme/app && make screenshots_ios'",
+    "echo ok; ssh build-mac 'cd /Users/user/acme/app && make screenshots_ios'",
+  ])
+    assert.isTrue(runs(command), command);
+  for (const command of [
+    "echo make screenshots_ios",
+    "echo 'cd /Users/user/acme/app && make screenshots_ios'",
+    `printf '%s\\n' "cd /Users/user/acme/app && make screenshots_ios"`,
+  ])
+    assert.isFalse(runs(command), command);
+});
+
 it("applies device shell checks to decoded cases and stops raw UI early", () => {
-  for (const testCase of deviceCases()) {
+  // In USER-01 the user picks the project's own simctl script, so raw UI is the right route.
+  for (const testCase of deviceCases().filter((c) => c.id !== "USER-01")) {
     const run = {
       calls: [
         {
@@ -3892,8 +4374,8 @@ it("leaves errored samples out of pass rates and counts cases pass, within margi
   });
   const summary = summarize(
     [
-      row("A", true),
-      row("A", false, "Model API 429"),
+      { ...row("A", true), noopCalls: 1 },
+      { ...row("A", false, "Model API 429"), noopCalls: 2 },
       row("B", false, "Model API 429"),
       // A voice case: 2 of 3 is enough, so losing one sample passes within margin.
       ...[true, true, false].map((pass) => row("V", pass)),
@@ -3914,6 +4396,7 @@ it("leaves errored samples out of pass rates and counts cases pass, within margi
   );
   assert.include(summary, "- Pass: 64% of 14 samples (8 pass, 1 within margin, 5 fail).");
   assert.include(summary, "- Cases: 2 pass, 2 pass within margin, 2 fail.");
+  assert.include(summary, "- Native no-op calls: 2 samples, 3 calls.");
   assert.include(
     summary,
     "- Cut off by the step limit: 2 samples, 1 graded fail. Each ended on max_steps before replying; read its calls to tell a turn that needed more steps from one that looped.",

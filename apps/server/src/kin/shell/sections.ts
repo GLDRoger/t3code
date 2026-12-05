@@ -19,8 +19,8 @@ export const SECTIONS = {
     kin_chat_post: null,
     kin_widget_upsert: null,
     kin_ask: null,
-    kin_ask_close: null,
-    kin_ask_person: null,
+    kin_send: null,
+    kin_skip: null,
     kin_react: null,
     message_withdraw: null,
     message_replace: null,
@@ -30,6 +30,7 @@ export const SECTIONS = {
     kin_leads: null,
     agent_update: null,
     kin_computer: null,
+    kin_place: null,
     people_read: null,
     people_update: null,
     away_set: null,
@@ -47,6 +48,9 @@ export const SECTIONS = {
     kin_schedule: null,
     kin_cancel: null,
     kin_github_review: null,
+    kin_github_comment: null,
+    kin_github_diff: null,
+    kin_github_read: null,
     kin_github_review_ask: null,
     kin_github_link: null,
     kin_github_watch: null,
@@ -75,9 +79,11 @@ export const SECTIONS = {
     doc_restore: null,
     list_define: null,
     payment_record: "invoices",
+    money_propose: "money",
     deal_stages: "deals",
     money_summary: "money",
     money_query: "money",
+    money_in_check: "money",
     budget_set: "money",
     number_record: null,
     numbers_read: null,
@@ -88,6 +94,10 @@ export const SECTIONS = {
     statement_read: "money",
     statement_rows: "money",
     bills_add: "money",
+    bills_list: "money",
+    bill_set: "money",
+    bill_recut: "money",
+    bill_cut: "money",
     bill_read: "money",
     kin_document: null,
     kin_picture: null,
@@ -97,6 +107,7 @@ export const SECTIONS = {
     kin_receipt: "money",
     kin_connection_tools: null,
     kin_connection_call: null,
+    mail_rule: null,
     kin_connection_offer: null,
     kin_connection_note: null,
     social_read: null,
@@ -215,14 +226,11 @@ export const SECTIONS = {
     worker_failed: null,
     task_stuck: null,
     work_held: null,
+    mail_gap: null,
     client_quiet: "clients",
     client_cold: "clients",
     client_waiting_on_us: "clients",
     goal_behind: null,
-    pr_open_long: null,
-    pr_failing: null,
-    pr_review_waiting: null,
-    pr_ready: null,
     milestone_late: "clients",
     milestone_at_risk: "clients",
     project_no_plan: "clients",
@@ -233,6 +241,7 @@ export const SECTIONS = {
     holder_removed: null,
     statement_missing: "money",
     bank_alerts_unreadable: "money",
+    bank_sender_waiting: "money",
     payment_seen: "invoices",
     repaid_seen: "money",
     deal_no_next_step: "deals",
@@ -246,7 +255,12 @@ export const SECTIONS = {
     sense_overflow: null,
     // A project's contract renewal, which needs no deal (`KIN_PROMISE_SENSES`).
     notice_due: null,
-  } satisfies Record<KinPulseSense, SectionId | null>,
+    bill_due: "money",
+    bill_paid_seen: "money",
+  } satisfies Record<
+    Exclude<KinPulseSense, "pr_open_long" | "pr_failing" | "pr_review_waiting" | "pr_ready">,
+    SectionId | null
+  >,
 };
 
 const section = (table: Readonly<Record<string, SectionId | null>>, id: string) =>
@@ -266,13 +280,18 @@ export const sectionOfSense = (senseId: string) => section(SECTIONS.senses, sens
 
 type SectionRegister = {
   readonly id: string;
-  readonly name: string | null;
   readonly payments: number | null;
+  /** `kin_registers.bank_register`: the bank's list is Money's whatever it is called. */
+  readonly bankRegister: number | null;
 };
 
-export const sectionOfRegister = ({ id, name, payments }: SectionRegister): SectionId | null => {
+export const sectionOfRegister = ({
+  id,
+  payments,
+  bankRegister,
+}: SectionRegister): SectionId | null => {
   if (id === "invoices" || id === "quotes") return "invoices";
-  if (id === "payments" || payments === 1 || name?.trim().toLowerCase() === "bank transactions")
+  if (id === "payments" || id === "bank_transactions" || payments === 1 || bankRegister === 1)
     return "money";
   if (id === "dates" || id === "subscriptions") return null;
   return sectionOfList(id);
@@ -283,7 +302,8 @@ export const listSectionRefused = (row: SectionRegister) =>
   Object.hasOwn(SECTIONS.lists, row.id) || sectionOfRegister(row) !== null;
 
 export const registerSectionColumns = (sql: SqlClient.SqlClient) =>
-  sql`r.register_id AS id, g.name, json_extract(g.definition_json, '$.payments') AS payments`;
+  sql`r.register_id AS id, json_extract(g.definition_json, '$.payments') AS payments,
+    g.bank_register AS "bankRegister"`;
 
 export const looksLikeRecordReference = (value: string, explicit = false) =>
   value.length > 0 && value.length <= 40 && !/[\r\n]/.test(value) && (explicit || /\d/.test(value));

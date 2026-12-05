@@ -22,7 +22,7 @@ import { AsyncResult } from "effect/reactivity";
 import { memo, useState } from "react";
 
 import { Button } from "../components/ui/button";
-import { isChatOnlySession } from "../environments/primary";
+import { isChatOnlySession } from "./kinChatOnlySession";
 import { namedClipboardTarget, useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useAtomCommand } from "../state/use-atom-command";
 import { CardFrame } from "./KinCards";
@@ -113,7 +113,8 @@ export const KinHostTroubleCard = memo(function KinHostTroubleCard(props: {
       case "open_daily_limit":
         return openKinSettings(router.history, "company", undefined, "kin-daily-limit");
       case "open_connection":
-        return openKinSettings(router.history, "connections");
+        // Connections opens at the named one, or on its list when it is gone.
+        return openKinSettings(router.history, "connections", view.connectionId ?? undefined);
       case "copy_details":
         return view.detail === null ? undefined : copyToClipboard(view.detail, undefined);
     }

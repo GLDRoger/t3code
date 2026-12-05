@@ -126,7 +126,7 @@ export function Host() {
           message: presented.request.message ?? undefined,
           confirmText: "",
         }}
-        alertActions={presented.request.buttons ?? [{ text: gt("OK") }]}
+        alertActions={presented.request.buttons ?? [{ text: gt`OK` }]}
         dismissable={presented.request.options?.cancelable ?? false}
         onAlertAction={(action) => {
           dismiss(presented.id);
@@ -146,6 +146,7 @@ export function Host() {
         presented.kind === "text-input" ? presented.request.initialValue : undefined
       }
       inputPlaceholder={presented.kind === "text-input" ? presented.request.placeholder : undefined}
+      inputKeyboard={presented.kind === "text-input" ? presented.request.keyboard : undefined}
       onCancel={handleCancel}
       onConfirm={handleConfirm}
     />
@@ -165,7 +166,7 @@ function DialogPresentation(props: DialogPresentationProps) {
     props.onConfirm(value);
   };
   const actions = props.alertActions ?? [
-    { text: props.request.cancelText ?? gt("Cancel"), onPress: props.onCancel },
+    { text: props.request.cancelText ?? gt`Cancel`, onPress: props.onCancel },
     {
       text: props.request.confirmText,
       style: props.request.destructive ? ("destructive" as const) : ("default" as const),
@@ -239,7 +240,10 @@ function DialogPresentation(props: DialogPresentationProps) {
                 value={inputState}
                 selection={inputSelection}
                 textStyle={inputTypography}
-                keyboardOptions={{ imeAction: "done" }}
+                keyboardOptions={{
+                  imeAction: "done",
+                  ...(props.inputKeyboard === "number" ? { keyboardType: "number" } : {}),
+                }}
                 keyboardActions={{
                   onDone: confirm,
                 }}
@@ -294,6 +298,7 @@ interface DialogPresentationProps {
   >;
   readonly inputInitialValue?: string;
   readonly inputPlaceholder?: string;
+  readonly inputKeyboard?: TextInputDialogRequest["keyboard"];
   readonly onCancel: () => void;
   readonly onConfirm: (inputValue?: string) => void;
 }

@@ -23,6 +23,7 @@ import {
   type KinSocialPlatform,
   type KinSocialView,
   type KinSocialWeekCardAction,
+  type KinShell,
   type KinWidget,
   type KinWidgetsActInput,
 } from "@t3tools/contracts";
@@ -32,7 +33,8 @@ import * as Schema from "effect/Schema";
 
 import { squashAtomCommandFailure, type AtomCommandResult } from "../state/runtime.ts";
 import { kinFailureText } from "./kinAnswers.ts";
-import type { KinConnectionTone } from "./kinConnections.ts";
+import { KIN_KEY_KEPT, type KinConnectionTone } from "./kinConnections.ts";
+import { kinSectionNamed } from "./kinShell.ts";
 import {
   createKinCardActions,
   kinActionFailureNotice,
@@ -48,12 +50,12 @@ export const KIN_SOCIAL_COPY = {
   saveFile: "Save the file",
   postPicture: (name: string) => `Picture for this post: ${name}`,
   accountsFor: (label: string) =>
-    `In Kin, these become the accounts for ${label}, and its posts can only go to them.`,
+    `In Avalon Flow, these become the accounts for ${label}, and its posts can only go to them.`,
   openSignedIn: "Open it on the phone or computer signed in to the account.",
-  forwardLink: "Kin doesn't message your client. Forward the link yourself.",
+  forwardLink: "Avalon Flow doesn't message your client. Forward the link yourself.",
   title: "Social accounts",
   intro:
-    "Your company's accounts and each client's, through one posting service. Social drafts the week; nothing goes out until you confirm.",
+    "Your company's accounts and each client's, through one posting service. Your agents draft the week's posts; nothing goes out until you confirm.",
   add: "Connect accounts",
   addOwn: "Our own accounts",
   addClient: "A client's accounts",
@@ -62,7 +64,7 @@ export const KIN_SOCIAL_COPY = {
   keyLabel: "Profile key",
   keyPlaceholder: "Paste the key",
   keyHint: (service: string) =>
-    `Make a key in ${service} limited to this one profile, so it can't reach anyone else's accounts. It goes to your Kin and is never shown again.`,
+    `${service} is the posting service Avalon Flow uses. Keep the key to this one profile, so it can't reach anyone else's accounts. ${KIN_KEY_KEPT}`,
   openService: (service: string) => `Open ${service}`,
   check: "Check the key",
   checking: "Checking…",
@@ -77,7 +79,7 @@ export const KIN_SOCIAL_COPY = {
   reconnect: "New key",
   refresh: "Check again",
   remove: "Remove",
-  removeTitle: (label: string) => `Remove ${label}'s accounts from Kin?`,
+  removeTitle: (label: string) => `Remove ${label}'s accounts from Avalon Flow?`,
   removeDetail:
     "Drafts and posts waiting for Confirm are dropped. Posts already scheduled stay scheduled at the service; cancel them there if you need to.",
   link: "Send a connect link",
@@ -89,7 +91,7 @@ export const KIN_SOCIAL_COPY = {
   copy: "Copy link",
   copied: "Copied",
   share: "Share",
-  noClients: "Add the client in Kin first; each client's accounts connect on their own.",
+  noClients: "Add the client in Avalon Flow first; each client's accounts connect on their own.",
   loadFailed: "Couldn't load your social accounts",
   loading: "Loading…",
   empty: "Nothing connected yet. Social can still draft, and hands you ready-to-post packs.",
@@ -287,6 +289,7 @@ export const kinSocialPostActions = (
 export interface KinSocialWeekView {
   readonly widgetId: KinWidget["widgetId"];
   readonly revision: number;
+  readonly group: KinSocialWeekGroup;
   readonly eyebrow: string;
   readonly title: string;
   readonly posts: ReadonlyArray<KinSocialPostView>;
@@ -324,6 +327,14 @@ const STATE_WORDS: Record<
 };
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
+
+type KinSocialWeekGroup = { readonly kind: "own" | "client"; readonly label: string };
+
+/** Whose week it is, over the card: "Our own accounts", or "Tidewater Freight · client". */
+export const kinSocialWeekEyebrow = (group: KinSocialWeekGroup, shell?: KinShell | null) =>
+  group.kind === "own"
+    ? "Our own accounts"
+    : `${group.label} · ${kinSectionNamed(shell, "client")}`;
 
 /** The week's posts for one group, in the owner's zone, with only the taps that still work. */
 export function kinSocialWeekView(widget: KinWidget): KinSocialWeekView | null {
@@ -378,7 +389,8 @@ export function kinSocialWeekView(widget: KinWidget): KinSocialWeekView | null {
   return {
     widgetId: widget.widgetId,
     revision: widget.revision,
-    eyebrow: card.group.kind === "own" ? "Our own accounts" : `${card.group.label} · client`,
+    group: { kind: card.group.kind, label: card.group.label },
+    eyebrow: kinSocialWeekEyebrow(card.group),
     title: card.title,
     posts,
     status,
@@ -437,7 +449,7 @@ export function kinSocialPackView(widget: KinWidget): KinSocialPackView | null {
         ? null
         : pack.reminderId === null
           ? null
-          : `Kin reminds you at ${pack.when}.`,
+          : `Avalon Flow reminds you at ${pack.when}.`,
     posted: pack.posted !== null,
   };
 }

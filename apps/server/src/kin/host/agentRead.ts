@@ -62,7 +62,9 @@ const kinComputerView = (status: KinHostStatus): typeof OwnerComputerResult.Type
       openedAt: card.openedAt,
       what: words.what,
       doing: words.doing,
-      personCanTap: words.actions.map((action) => KIN_TROUBLE_ACTION_LABELS[action]),
+      personCanTap: words.actions.map(
+        (action) => words.actionLabels?.[action] ?? KIN_TROUBLE_ACTION_LABELS[action],
+      ),
     };
   }),
   space:
@@ -88,7 +90,10 @@ export const readKinComputer = Effect.fn("KinHostCare.readForTurn")(function* (
   if ((yield* effectiveAudience(turn)) === "owner_only") {
     const care = yield* Effect.serviceOption(KinHostCare);
     if (Option.isNone(care))
-      return yield* new KinChatError({ reason: "unavailable", message: "Kin is unavailable." });
+      return yield* new KinChatError({
+        reason: "unavailable",
+        message: "Avalon Flow is unavailable.",
+      });
     const status = yield* care.value.status(turn.orgId);
     yield* sensitiveShown(turn);
     return kinComputerView(status);
@@ -107,8 +112,8 @@ export const readKinComputer = Effect.fn("KinHostCare.readForTurn")(function* (
     ORDER BY e.received_at DESC, e.event_id DESC LIMIT 1`;
   if (held === undefined) return none;
   const problem = held.told
-    ? "Kin's computer has a problem its owner has been told about"
-    : "Kin's computer has a problem";
+    ? "Avalon Flow's computer has a problem its owner has been told about"
+    : "Avalon Flow's computer has a problem";
   return {
     message: held.waiting
       ? `${problem}; your request will run when it is fixed.`

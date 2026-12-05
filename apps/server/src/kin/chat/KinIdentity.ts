@@ -23,6 +23,7 @@ import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import type { McpThreadCaller, McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
 import { newCompanyProfileJson } from "../work/companyProfile.ts";
 import * as KinChatRepository from "./KinChatRepository.ts";
+import { KIN_NUDGE_MESSAGE_PREFIX } from "./wakeupRuns.ts";
 
 export class KinIdentityConfig extends Context.Service<
   KinIdentityConfig,
@@ -35,7 +36,9 @@ export class KinIdentityConfig extends Context.Service<
   static readonly layer = Layer.effect(
     KinIdentityConfig,
     Config.all({
-      orgName: Config.schema(TrimmedNonEmptyString, "KIN_ORG_NAME").pipe(Config.withDefault("Kin")),
+      orgName: Config.schema(TrimmedNonEmptyString, "KIN_ORG_NAME").pipe(
+        Config.withDefault("Avalon Flow"),
+      ),
       ownerHandle: Config.schema(TrimmedNonEmptyString, "KIN_OWNER_HANDLE").pipe(
         Config.withDefault("owner"),
       ),
@@ -57,17 +60,20 @@ type IdentityError = KinChatRepository.RepositoryError;
 /**
  * Lead-thread message ids only Kin's server sends, always as `system`/`server`. A wake-up owns
  * its root run and adopts the later runs its runner or reply bridge started: a steer that
- * landed after the turn ended, and the rescue turn (see `hasRunningWakeup`).
+ * landed after the turn ended, and the rescue or nudge (see `hasRunningWakeup`).
  */
 export const wakeupMessageId = (wakeupId: KinWakeupId) => `kin-wakeup-msg:${wakeupId}`;
 export const steerMessagePrefix = (wakeupId: KinWakeupId) => `kin-steer-msg:${wakeupId}:`;
 export const steerMessageId = (wakeupId: KinWakeupId, n: number) =>
   `${steerMessagePrefix(wakeupId)}${n}`;
 export const rescueMessageId = (wakeupId: KinWakeupId) => `kin-rescue-msg:${wakeupId}`;
+export const nudgeMessageId = (wakeupId: KinWakeupId) => `${KIN_NUDGE_MESSAGE_PREFIX}${wakeupId}`;
 export const isSteerMessage = (wakeupId: KinWakeupId, messageId: string) =>
   messageId.startsWith(steerMessagePrefix(wakeupId));
 export const isAdoptedRunMessage = (wakeupId: KinWakeupId, messageId: string) =>
-  messageId === rescueMessageId(wakeupId) || isSteerMessage(wakeupId, messageId);
+  messageId === rescueMessageId(wakeupId) ||
+  messageId === nudgeMessageId(wakeupId) ||
+  isSteerMessage(wakeupId, messageId);
 // A host holds one company: bootstrap makes org `kin-default` and refuses any other. `orgId`
 // stays on every identity and row as a seam; new code needs no per-org loops or maps.
 export type PersonIdentity = {
@@ -108,6 +114,8 @@ export class KinIdentity extends Context.Service<
     readonly resolveAgent: (
       scope: McpInvocationScope,
     ) => Effect.Effect<AgentIdentity, IdentityError>;
+    /** Only the MCP roster lease can use an idle thread, never a tool caller. */
+    readonly admitUpkeep: (scope: McpInvocationScope) => Effect.Effect<void, IdentityError>;
     /**
      * The server's own identity for a running wake-up's lead, read from stored rows only: the
      * running `kin_wakeups` row, its active agent thread and an unretired agent.
@@ -162,6 +170,29 @@ export class KinIdentity extends Context.Service<
                 ).pipe(Effect.as(false)),
               ),
             );
+      const activeAgent = Effect.fn("KinIdentity.activeAgent")(function* (
+        scope: McpInvocationScope,
+      ) {
+        const caller = scope.thread;
+        if (caller === undefined || caller.subagent === true)
+          return yield* new KinChatError({
+            reason: "not_allowed",
+            message: "Avalon Flow agent identity required.",
+          });
+        const row = yield* repository.findAgentThread(caller.threadId);
+        if (Option.isNone(row) || row.value.endedAt !== null)
+          return yield* new KinChatError({
+            reason: "not_allowed",
+            message: "Avalon Flow agent thread is not active.",
+          });
+        const agent = yield* repository.getAgent(row.value);
+        if (Option.isNone(agent) || agent.value.retiredAt !== null)
+          return yield* new KinChatError({
+            reason: "not_allowed",
+            message: "Avalon Flow agent identity required.",
+          });
+        return { caller, thread: row.value, agent: agent.value };
+      });
       return KinIdentity.of({
         owner: { _tag: "person", orgId: owner.orgId, personId: owner.personId },
         resolve: Effect.fn("KinIdentity.resolve")(function* (session) {
@@ -207,38 +238,28 @@ export class KinIdentity extends Context.Service<
           return [{ _tag: "person", orgId: owner.orgId, personId: owner.personId }];
         }),
         resolveAgent: Effect.fn("KinIdentity.resolveAgent")(function* (scope) {
-          const caller = scope.thread;
-          if (caller === undefined || caller.subagent === true)
+          const { caller, thread, agent } = yield* activeAgent(scope);
+          if (!(yield* repository.hasRunningWakeup({ ...thread, caller })))
             return yield* new KinChatError({
               reason: "not_allowed",
-              message: "Kin agent identity required.",
-            });
-          const row = yield* repository.findAgentThread(caller.threadId);
-          if (Option.isNone(row) || row.value.endedAt !== null) {
-            return yield* new KinChatError({
-              reason: "not_allowed",
-              message: "Kin agent thread is not active.",
-            });
-          }
-          if (!(yield* repository.hasRunningWakeup({ ...row.value, caller })))
-            return yield* new KinChatError({
-              reason: "not_allowed",
-              message: "Kin wake-up is not running.",
-            });
-          const agent = yield* repository.getAgent(row.value);
-          if (Option.isNone(agent) || agent.value.retiredAt !== null)
-            return yield* new KinChatError({
-              reason: "not_allowed",
-              message: "Kin agent identity required.",
+              message: "Avalon Flow wake-up is not running.",
             });
           return {
             _tag: "agent",
             caller,
-            orgId: row.value.orgId,
-            agentId: agent.value.agentId,
-            ownerPersonId: agent.value.ownerPersonId,
+            orgId: thread.orgId,
+            agentId: agent.agentId,
+            ownerPersonId: agent.ownerPersonId,
             threadId: caller.threadId,
           };
+        }),
+        admitUpkeep: Effect.fn("KinIdentity.admitUpkeep")(function* (scope) {
+          const { agent } = yield* activeAgent(scope);
+          if (agent.pausedAt !== null)
+            return yield* new KinChatError({
+              reason: "not_allowed",
+              message: "Avalon Flow agent is paused.",
+            });
         }),
         agentForWakeup: Effect.fn("KinIdentity.agentForWakeup")(
           function* (input) {
@@ -292,7 +313,7 @@ export class KinIdentity extends Context.Service<
             if (Option.isNone(row))
               return yield* new KinChatError({
                 reason: "not_found",
-                message: "Kin record not found.",
+                message: "Avalon Flow record not found.",
               });
             const ended = yield* repository.endAgentThread({
               ...input,

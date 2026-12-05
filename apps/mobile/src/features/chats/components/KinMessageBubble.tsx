@@ -3,6 +3,7 @@ import {
   KIN_REACTION_EMOJI,
   type EnvironmentId,
   type KinAttachment,
+  type KinMessage,
   type KinPersonId,
   type KinReactionEmoji,
   type KinWidget,
@@ -32,6 +33,7 @@ import {
   kinImageText,
   kinMessageLabel,
   kinMessageLinks,
+  kinNoteParts,
   kinPlainText,
   kinWithdrawnLine,
   type KinFeedRow,
@@ -61,8 +63,8 @@ import {
 import { kinAuthorAvatar } from "@t3tools/client-runtime/kin/kinGroups";
 import { kinMessageSummary } from "@t3tools/client-runtime/kin/kinAttachments";
 import { kinTurnReceiptOpen, kinTurnReceiptLine } from "@t3tools/client-runtime/kin/kinTurnReceipt";
-import { kinReplyButtons, type KinReplyButton } from "@t3tools/client-runtime/kin/kinReplyButtons";
 import { kinCardDraws, KIN_CARD_COPY } from "@t3tools/client-runtime/kin/kinCardPresentation";
+import { kinAskInPlace, kinAskRefStatus } from "@t3tools/client-runtime/kin/kinAskBlocks";
 import {
   kinDraftMarkdown,
   kinMessageCopyText,
@@ -79,6 +81,8 @@ import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { kinOutbox } from "../state/kinOutboxDelivery";
 import { KinVisualInView } from "../widgets/KinVisual";
 import { KinWidgetView } from "../widgets/KinWidgetView";
+import { KIN_ASK_PHONE_COPY } from "../widgets/KinAskBlocks";
+import { KinAskSheet } from "./KinAskSheet";
 import { KinCardGroup } from "../widgets/KinCardGroup";
 import { KinAvatar } from "./KinAvatar";
 import { kinLines, useKinTextGrows } from "./kinTextGrows";
@@ -100,6 +104,8 @@ const OWN_WIDTH_CLASS_NAME = "max-w-[85%]";
 const OTHER_WIDTH_CLASS_NAME = "max-w-[88%]";
 const OWN_BUBBLE_CLASS_NAME = "rounded-[20px] bg-user-bubble px-4 py-2.5";
 const OTHER_BUBBLE_CLASS_NAME = "rounded-[20px] bg-grouped-card px-4 py-2.5";
+// An agent's progress update: in the column its next bubble's words take, with no fill.
+const UPDATE_CLASS_NAME = "px-4 py-1";
 // Tight inside one author's run, a clear step between authors.
 const rowSpacing = (continues: boolean) => (continues ? "pt-0.5" : "pt-3");
 
@@ -217,6 +223,8 @@ function KinMessageBubbleRow(props: {
   readonly markdownStyle: NativeMarkdownTextStyle;
   /** The same, recoloured for text on the user bubble. */
   readonly ownMarkdownStyle: NativeMarkdownTextStyle;
+  /** The same in muted text, for an agent's progress update. */
+  readonly updateMarkdownStyle: NativeMarkdownTextStyle;
   /** Gets any link the author wrote; the screen opens web links only (`kinLinkToOpen`). */
   readonly onLinkPress: (href: string) => void;
   /** The widget `row.message.widgetId` points at, if the feed holds it. */
@@ -258,6 +266,7 @@ function KinMessageBubbleRow(props: {
   const suggested = message.status === "suggested";
   const changed = kinChangedMark(message, formatTime);
   const hasBody = !deleted && message.body.trim().length > 0;
+  const update = hasBody && !row.own && message.progress === true;
   const window = useWindowDimensions();
   // A wide table scrolls sideways in the bubble; its bar shows only mid-swipe, so a line says so.
   // Width in body characters: the bubble's share of the screen less its padding, ~0.55em each.
@@ -267,20 +276,23 @@ function KinMessageBubbleRow(props: {
   // The bubble reads as one element, so its links are reachable as VoiceOver actions.
   const links = hasBody ? kinMessageLinks(message.body) : [];
   const inApp = hasBody ? (message.links ?? []) : [];
-  const layout = row.own || !hasBody ? "bubble" : kinMessageLayout(message);
+  const layout = row.own || !hasBody || update ? "bubble" : kinMessageLayout(message);
   const hasCard =
     !deleted &&
     message.widgetId !== null &&
     kinCardDraws(props.widget, props.environmentId, hasBody);
+  // A private ask's line: the asked person taps it to read the card here; everyone else, the line.
+  const inPlace = deleted ? null : kinAskInPlace(message, { personId: props.viewerPersonId });
+  const askId = inPlace?.kind === "card" ? message.askRef?.askId : undefined;
+  const askStatus = deleted ? null : kinAskRefStatus(message);
+  const [asking, setAsking] = useState(false);
+  const openAsk = askId === undefined ? undefined : () => setAsking(true);
   const attachments = deleted ? [] : (message.attachments ?? []);
   const refs = deleted ? [] : (message.refs ?? []);
   // Files alone need no empty bubble under them.
   const hasBubble =
     (!hasCard && attachments.length === 0) || hasBody || suggested || message.editedAt !== null;
   const mine = new Set(props.reactions.flatMap((chip) => (chip.mine ? [chip.emoji] : [])));
-  const receipt = deleted ? null : kinTurnReceiptLine(message.turnChanges);
-  const grows = useKinTextGrows();
-  const buttons = kinReplyButtons(message);
   // The sheet's actions, reachable without the long press.
   const sheetActions = [
     ...(onReact === null || deleted
@@ -290,6 +302,7 @@ function KinMessageBubbleRow(props: {
           label: `${mine.has(emoji) ? "Remove" : "React"} ${KIN_REACTION_NAMES[emoji]}`,
         }))),
     ...(hasBody ? [{ name: "copy", label: "Copy" }] : []),
+    ...(openAsk === undefined ? [] : [{ name: "activate" }]),
   ];
 
   // A page's card is its foot, across the page's width.
@@ -356,7 +369,15 @@ function KinMessageBubbleRow(props: {
     hasBubble && page === null ? (
       <View
         accessible
-        accessibilityLabel={kinMessageLabel(row, formatTime(message.createdAt))}
+        accessibilityLabel={[kinMessageLabel(row, formatTime(message.createdAt)), askStatus]
+          .filter((part) => part !== null)
+          .join(" ")}
+        {...(openAsk === undefined
+          ? {}
+          : {
+              accessibilityRole: "button" as const,
+              accessibilityHint: KIN_ASK_PHONE_COPY.openHint,
+            })}
         accessibilityActions={[
           ...inApp.map((link, index) => ({
             name: `kin-${index}`,
@@ -367,6 +388,7 @@ function KinMessageBubbleRow(props: {
         ]}
         onAccessibilityAction={(event) => {
           const name = event.nativeEvent.actionName;
+          if (name === "activate") return openAsk?.();
           if (name === "copy") {
             copyTextWithHaptic(kinMessageCopyText(message), { target: "kin-message" });
             return;
@@ -384,13 +406,22 @@ function KinMessageBubbleRow(props: {
           const link = links[Number(name.slice("link-".length))];
           if (link !== undefined) props.onLinkPress(link.href);
         }}
-        className={cn("gap-1", row.own ? OWN_BUBBLE_CLASS_NAME : OTHER_BUBBLE_CLASS_NAME)}
+        className={cn(
+          "gap-1",
+          update ? UPDATE_CLASS_NAME : row.own ? OWN_BUBBLE_CLASS_NAME : OTHER_BUBBLE_CLASS_NAME,
+        )}
       >
         {hasBody ? (
           <KinLinkedText
             markdown={message.body}
             links={message.links}
-            textStyle={row.own ? props.ownMarkdownStyle : props.markdownStyle}
+            textStyle={
+              row.own
+                ? props.ownMarkdownStyle
+                : update
+                  ? props.updateMarkdownStyle
+                  : props.markdownStyle
+            }
             // A long press opens the sheet, whose Select text offers selection instead.
             selectable={onOpenActions === null}
             onLinkPress={props.onLinkPress}
@@ -423,20 +454,30 @@ function KinMessageBubbleRow(props: {
             {suggested ? KIN_CHAT_COPY.suggestion : changed}
           </Text>
         ) : null}
+        {askStatus === null ? null : (
+          <Text textRole="caption" className="font-t3-medium text-foreground-muted">
+            {askStatus}
+          </Text>
+        )}
       </View>
     ) : null;
 
   const pressablePage =
-    page === null ? null : onOpenActions === null ? (
+    page === null ? null : onOpenActions === null && openAsk === undefined ? (
       page
     ) : (
-      // The page's own headings and text stay VoiceOver's, in order; this only takes the long press.
+      // The page's own headings and text stay VoiceOver's, in order; this takes the presses.
       <Pressable
         accessible={false}
-        onLongPress={() => {
-          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-          onOpenActions();
-        }}
+        onPress={openAsk}
+        onLongPress={
+          onOpenActions === null
+            ? undefined
+            : () => {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                onOpenActions();
+              }
+        }
         className="w-full"
       >
         {page}
@@ -484,16 +525,21 @@ function KinMessageBubbleRow(props: {
       ) : (
         pressablePage
       )}
-      {bubble === null ? null : onOpenActions === null ? (
+      {bubble === null ? null : onOpenActions === null && openAsk === undefined ? (
         <View className={row.own ? OWN_WIDTH_CLASS_NAME : OTHER_WIDTH_CLASS_NAME}>{bubble}</View>
       ) : (
-        // The bubble inside stays the VoiceOver element; this only takes the long press.
+        // The bubble inside stays the VoiceOver element; this takes the press and long press.
         <Pressable
           accessible={false}
-          onLongPress={() => {
-            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-            onOpenActions();
-          }}
+          onPress={openAsk}
+          onLongPress={
+            onOpenActions === null
+              ? undefined
+              : () => {
+                  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                  onOpenActions();
+                }
+          }
           className={cn(
             "active:opacity-60",
             row.own ? OWN_WIDTH_CLASS_NAME : OTHER_WIDTH_CLASS_NAME,
@@ -503,25 +549,18 @@ function KinMessageBubbleRow(props: {
         </Pressable>
       )}
       {hasCard && page === null ? <View className="w-[85%]">{card}</View> : null}
-      {buttons.length === 0 ? null : (
-        <KinReplyButtons buttons={buttons} onOpenTarget={onOpenTarget} />
-      )}
-      {receipt === null ? null : (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={kinTurnReceiptOpen(receipt)}
-          hitSlop={8}
-          onPress={props.onOpenReceipt}
-          className="max-w-full px-1 active:opacity-60"
-        >
-          <Text
-            textRole="caption"
-            numberOfLines={kinLines(1, grows)}
-            className="text-foreground-muted"
-          >
-            {receipt}
-          </Text>
-        </Pressable>
+      {asking && askId !== undefined ? (
+        <KinAskSheet
+          askId={askId}
+          ended={message.askRef?.ended?.ending ?? null}
+          environmentId={props.environmentId}
+          viewerPersonId={props.viewerPersonId}
+          onOpenLink={props.onLinkPress}
+          onClose={() => setAsking(false)}
+        />
+      ) : null}
+      {row.footerInFeed === true ? null : (
+        <KinReplyFooter message={message} onOpenReceipt={props.onOpenReceipt} />
       )}
       {props.reactions.length > 0 ? (
         <View className={cn("flex-row flex-wrap gap-1.5 px-1", row.own && "justify-end")}>
@@ -546,23 +585,33 @@ function KinMessageBubbleRow(props: {
   );
 }
 
-/** Up to three buttons under an agent's reply, each opening what it named; they wrap, never cut. */
-function KinReplyButtons(props: {
-  readonly buttons: ReadonlyArray<KinReplyButton>;
-  readonly onOpenTarget: ReturnType<typeof useKinOpenTarget>;
+/** What changed in a reply's turn, under it; what the reply names opens from its message menu. */
+export function KinReplyFooter(props: {
+  readonly message: KinMessage;
+  readonly onOpenReceipt: () => void;
+  readonly standalone?: boolean;
 }) {
-  return (
-    <View className="max-w-full flex-row flex-wrap gap-2 px-1 pt-1">
-      {props.buttons.map((button) => (
-        <Button
-          key={button.id}
-          label={button.label}
-          tone="outline"
-          {...(button.note === null ? {} : { accessibilityHint: button.note })}
-          onPress={() => props.onOpenTarget(button.to)}
-        />
-      ))}
-    </View>
+  const { message } = props;
+  const grows = useKinTextGrows();
+  const receipt = message.status === "deleted" ? null : kinTurnReceiptLine(message.turnChanges);
+  if (receipt === null) return null;
+  const content = (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={kinTurnReceiptOpen(receipt)}
+      hitSlop={8}
+      onPress={props.onOpenReceipt}
+      className="max-w-full px-1 active:opacity-60"
+    >
+      <Text textRole="caption" numberOfLines={kinLines(1, grows)} className="text-foreground-muted">
+        {receipt}
+      </Text>
+    </Pressable>
+  );
+  return props.standalone ? (
+    <View className={cn("items-start gap-1 px-4", rowSpacing(true))}>{content}</View>
+  ) : (
+    content
   );
 }
 
@@ -635,18 +684,54 @@ export function KinSystemLine(props: {
   readonly onOpen: (open: KinNoticeOpen) => void;
   /** Opens the Team-room discussion the line names; null when there is no room to open. */
   readonly onOpenDiscussion: ((discussionId: string) => void) | null;
+  /** Opens a web address in the line, as one in an agent's message opens. */
+  readonly onLinkPress: (href: string) => void;
+  /** Opens Agents, for the notice that no agent is running. */
+  readonly onOpenAgents: () => void;
 }) {
-  const { open, discussionId } = props.row;
+  const { open, discussionId, title } = props.row;
   const onOpenDiscussion = props.onOpenDiscussion;
+  if (title !== null)
+    return (
+      <View className="px-4 py-2">
+        <View className="items-start gap-3 rounded-[20px] border border-border bg-card-alt p-4">
+          <View className="gap-1">
+            <Text textRole="headline" className="font-t3-bold text-foreground">
+              {title}
+            </Text>
+            <Text textRole="body" className="text-foreground-muted">
+              {props.row.text}
+            </Text>
+          </View>
+          {props.row.openAgents ? (
+            <Button label="Open agents" size="compact" onPress={props.onOpenAgents} />
+          ) : null}
+        </View>
+      </View>
+    );
   return (
     <View className="items-center gap-2 px-8 py-2">
       <Text textRole="caption" className="text-center text-foreground-muted">
-        {props.row.text}
+        {kinNoteParts(props.row.text).map((part, index) => {
+          const { href } = part;
+          return href === null ? (
+            part.text
+          ) : (
+            <Text
+              // oxlint-disable-next-line react/no-array-index-key -- a note's parts never move
+              key={index}
+              accessibilityRole="link"
+              className="underline"
+              onPress={() => props.onLinkPress(href)}
+            >
+              {part.text}
+            </Text>
+          );
+        })}
       </Text>
       {open === null ? null : (
         <Chip
           label={open.label}
-          size="small"
           icon={open.kind === "project" ? "folder.fill" : "checkmark.circle"}
           onPress={() => props.onOpen(open)}
         />
@@ -654,7 +739,6 @@ export function KinSystemLine(props: {
       {discussionId === null || onOpenDiscussion === null ? null : (
         <Chip
           label={KIN_CARD_COPY.openDiscussion}
-          size="small"
           icon="bubble.left.and.bubble.right"
           onPress={() => onOpenDiscussion(discussionId)}
         />
@@ -662,7 +746,6 @@ export function KinSystemLine(props: {
       {props.onRetry === null ? null : (
         <Chip
           label="Retry"
-          size="small"
           icon="arrow.clockwise"
           accessibilityLabel="Retry. Sends your last message again."
           onPress={props.onRetry}
@@ -786,7 +869,7 @@ export function KinRelayBubble(props: {
         >
           <AgentMessageFoldHeader
             environmentId={props.environmentId}
-            label={label}
+            senderTitle={label}
             summary={row.summary}
             expanded={expanded}
             onToggle={() => setExpanded((value) => !value)}

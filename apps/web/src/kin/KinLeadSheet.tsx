@@ -48,6 +48,7 @@ import { KinPinSwitch } from "./KinPinSwitch";
 import { useKinWorkingAgents } from "./useKinHost";
 import { announceKinClearKept, useKinClearPreview } from "./useKinClearPreview";
 import { useNowMinuteMs } from "./useKinClock";
+import { kinWaiting } from "./kinWaiting";
 
 function Section(props: { readonly title: string; readonly children: React.ReactNode }) {
   return (
@@ -75,6 +76,7 @@ export function KinLeadSheet(props: {
   readonly environmentId: EnvironmentId;
   readonly chatId: KinChatId;
   readonly muted: boolean;
+  readonly hasPins?: boolean;
   /** The viewer's pin on this chat; null where none is offered, as on the main agent's chat. */
   readonly pinned: boolean | null;
   /** The viewer is the one person in this chat, so it is theirs to clear. */
@@ -122,6 +124,7 @@ export function KinLeadSheet(props: {
       return setClearState("failed");
     }
     setClearState("idle");
+    void kinWaiting.clearChat(environmentId, props.chatId);
     // The chat behind the sheet is empty; only files a doc kept need saying.
     announceKinClearKept(result.value.keptFiles);
     props.onOpenChange(false);
@@ -176,7 +179,7 @@ export function KinLeadSheet(props: {
           {canMute ? (
             <Section title="Notifications">
               <div className="flex items-center justify-between gap-3">
-                <Label htmlFor={muteId}>Mute this chat</Label>
+                <Label htmlFor={muteId}>Mute notifications</Label>
                 <Switch
                   id={muteId}
                   checked={props.muted}
@@ -202,7 +205,7 @@ export function KinLeadSheet(props: {
             <Section title="Chat">
               <Button
                 size="sm"
-                variant="destructive-outline"
+                variant="outline"
                 className="self-start"
                 disabled={clearState === "clearing"}
                 onClick={() => {
@@ -231,7 +234,11 @@ export function KinLeadSheet(props: {
           <AlertDialogHeader>
             <AlertDialogTitle>{KIN_CLEAR_CHAT_TITLE}</AlertDialogTitle>
             <AlertDialogDescription>
-              {kinClearChatBody(about.kind === "own" ? about.lead.name : null, clearPreview.kept)}
+              {kinClearChatBody(
+                about.kind === "own" ? about.lead.name : null,
+                clearPreview.kept,
+                props.hasPins ? "some" : "none",
+              )}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

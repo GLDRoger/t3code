@@ -8,7 +8,12 @@ import type {
   ModelSelection,
   ServerProviderModel,
 } from "@t3tools/contracts";
-import { KIN_PROVIDER_FACTS, kinCantDo, kinProviderFacts } from "@t3tools/contracts";
+import {
+  DEFAULT_KIN_BACKGROUND_MODEL_SELECTION,
+  KIN_PROVIDER_FACTS,
+  kinCantDo,
+  kinProviderFacts,
+} from "@t3tools/contracts";
 import { formatModelSlugName } from "@t3tools/shared/model";
 
 import { formatKinDeferralTime } from "./kinDeferralPresentation.ts";
@@ -157,7 +162,7 @@ export function kinLeadTrackingDetail(
   const when =
     item.dueAllDay === true && item.dueAt !== undefined
       ? `due ${kinWorkDueText({ dueAt: item.dueAt, dueAllDay: true }, { zone: timeZone ?? names?.zone ?? null }, now)}`
-      : formatKinDeferralTime(due, timeZone);
+      : formatKinDeferralTime(due, timeZone ?? names?.readerZone ?? names?.zone ?? undefined);
   return kind === null ? when : `${kind}, ${when}`;
 }
 
@@ -169,7 +174,7 @@ export function kinLeadModelName(model: string, providers: KinModelProviders): s
   return kinListedModelName(model, providers) ?? formatModelSlugName(model);
 }
 
-type KinModelProviders =
+export type KinModelProviders =
   | ReadonlyArray<{
       readonly models: ReadonlyArray<Pick<ServerProviderModel, "slug" | "name" | "aliases">>;
     }>
@@ -208,7 +213,14 @@ export const KIN_OTHER_PROVIDER_AGENTS = {
   row: `Let agents run on ${switched.map((facts) => facts.label).join(" and ")} models`,
   rowDetail: `Set ${switched.map((facts) => facts.label).join(" and ")} up first, under This computer, Providers and models.`,
   title: "Agents on other providers",
-  detail: `An experiment: agents may also run on ${switched.map((facts) => facts.label).join(" and ")} models. As on Claude, in your own chats they have a shell, files and the web, each step checked by Kin, and in chats others read only their Kin tools. Set the provider up under Settings, Providers first.`,
+  detail: `An experiment: agents may also run on ${switched.map((facts) => facts.label).join(" and ")} models. As on Claude, in your own chats they have a shell, files and the web, each step checked by Avalon Flow, and in chats others read only their own tools. Set the provider up under Settings, Providers first.`,
+};
+
+/** The host's switch on Settings → Agents, web and phone: a reply clears its turn's progress updates. */
+export const KIN_CLEAR_UPDATES = {
+  section: "Chats",
+  row: "Hide progress updates once the agent replies",
+  rowDetail: "For everyone's chats. Updates stay when no reply comes. Nothing is deleted.",
 };
 
 /** What an agent on this provider can't do, from the providers table; null when nothing. */
@@ -259,7 +271,7 @@ export function kinLeadSaveProblem(error: unknown, creating: boolean): string {
         ? "This device isn't allowed to add agents on this server."
         : "Only the person who set up this agent can change it.";
     case "conflict":
-      return "You already have an agent with this name and area.";
+      return "Another agent already has this name.";
     case "limit":
       return "This server has as many agents as it allows.";
     case "not_found":
@@ -305,6 +317,14 @@ export function kinChatReadOnly(
   );
 }
 
+/** The chat the host opens for its own notices when the owner has no agent to post them in. */
+export const kinNoticesOnlyChat = (chat: Pick<KinChatSummary, "chatId"> | undefined) =>
+  chat?.chatId.startsWith("kin-notices:") === true;
+
+/** Where the composer was in Kin's notices chat: nobody there reads a reply. */
+export const KIN_NOTICES_ONLY_LINE =
+  "Avalon Flow posts notices here. To ask for something, message an agent.";
+
 /** The one line where the composer was, in a chat the viewer can only read: with an agent or a person. */
 export function kinChatReadOnlyLine(other: {
   readonly kind: "agent" | "person";
@@ -328,9 +348,19 @@ export function kinAgentRowLine(
   const intro = lead.intro?.trim() ?? "";
   if (intro !== "") return intro;
   if ((lead.roleTags ?? []).length > 0) return (lead.roleTags ?? []).join(", ");
+  return kinAgentArea(lead);
+}
+
+/** An agent's area under its name, or null when the name already says it ("Chief of staff"). */
+export function kinAgentArea(lead: Pick<KinLeadProfile, "name" | "domain">): string | null {
   const area = kinDomainLabel(lead.domain);
   return area === "" || lead.name.toLowerCase().includes(area.toLowerCase()) ? null : area;
 }
+
+/** What an agent has in hand: its routines are listed under Check-ins, so they aren't repeated. */
+export const kinAgentInHand = <T extends Pick<KinLeadTracking, "kind">>(
+  tracking: ReadonlyArray<T>,
+): ReadonlyArray<T> => tracking.filter((item) => item.kind !== "scheduled");
 
 /** Settings → Agents. */
 export const KIN_AGENTS_PAGE = {
@@ -339,14 +369,57 @@ export const KIN_AGENTS_PAGE = {
   open: (name: string) => `Open ${name}`,
   working: "Working",
   paused: "Paused",
-  forNew: "For new agents",
-  model: "Model",
+  forNew: "Models",
+  model: "Model for new agents",
   defaultsTitle: "Choose what new agents run on",
   defaultsLabel: "Model",
-  /** The row's line while nobody has chosen: what they start on meanwhile. */
-  unchosen: (line: string) => `${line}, as your first agent`,
   save: "Save model",
 } as const;
+
+/** Settings → Agents, web and desktop: the model reading bills and verified-done checks run on. */
+export const KIN_BACKGROUND_MODEL = {
+  row: "Model for background checks",
+  /** The row's value; `line` is the model's line, so no model is named here in fixed words. */
+  detail: (line: string, kind: "default" | "chosen") =>
+    kind === "default" ? `${line}, the default` : line,
+  each: "Each agent's own model",
+  cantRun: (line: string) => `${line} can't run here now; each agent's own model fills in.`,
+  cantRunStatus: "Can't run now",
+  title: "Choose the model for background checks",
+  description:
+    "Reading bills, and marking work done once GitHub shows it finished, run on this model. Anything written for a person, check-ins and briefs always use each agent's own model.",
+  choices: "Run background checks on",
+  useDefault: (line: string) => `The default, ${line}`,
+  another: "Another model",
+  eachChoice: "Each agent's own model",
+  model: "Model",
+  save: "Save model",
+} as const;
+
+/**
+ * The host's background checks model in its three states: the built-in default (no setting),
+ * a chosen model, or each agent's own (`null`). `runs` is false only once the offered models
+ * have loaded (`offered` not null) and none matches.
+ */
+export function kinBackgroundModel(
+  setting: ModelSelection | null | undefined,
+  offered: ReadonlyArray<ModelSelection> | null,
+):
+  | {
+      readonly kind: "default" | "chosen";
+      readonly selection: ModelSelection;
+      readonly runs: boolean;
+    }
+  | { readonly kind: "each" } {
+  if (setting === null) return { kind: "each" };
+  const selection = setting ?? DEFAULT_KIN_BACKGROUND_MODEL_SELECTION;
+  const runs =
+    offered === null ||
+    offered.some(
+      (model) => model.instanceId === selection.instanceId && model.model === selection.model,
+    );
+  return { kind: setting === undefined ? "default" : "chosen", selection, runs };
+}
 
 /** The owner's list of agents, and what a teammate is shown of one. */
 export const KIN_AGENTS_COPY = {

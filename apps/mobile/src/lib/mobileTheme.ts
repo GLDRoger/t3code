@@ -14,8 +14,7 @@ import {
   STANDARD_THEME_PREVIEW_COLORS,
   type ThemePreviewColors,
 } from "@t3tools/shared/themePreview";
-
-import { KIN_ONLY } from "./kinOnly";
+import { kinOnlyThemeIds, kinOnlyThemeOptions } from "./kinOnly";
 
 export const DEFAULT_MOBILE_THEME_ID = MOBILE_DEFAULT_THEME_ID;
 export const MOBILE_THEME_IDS = [...SHARED_MOBILE_THEME_IDS, "material-you"] as const;
@@ -27,19 +26,17 @@ export type MobileThemeIds = Readonly<Record<MobileThemeAppearance, MobileThemeI
 export const MOBILE_THEME_OPTIONS: ReadonlyArray<{
   readonly id: MobileThemeId;
   readonly label: string;
-}> = [
-  // The app's own look, named for the app it is in.
-  // oxlint-disable-next-line t3code/no-untranslated-copy -- Kin's copy stays English until Kin is translated
-  { id: DEFAULT_MOBILE_THEME_ID, label: KIN_ONLY ? "Kin" : "T3 Code" },
+}> = kinOnlyThemeOptions([
+  { id: DEFAULT_MOBILE_THEME_ID, label: "T3 Code" },
   { id: "material-you", label: "Material You" },
   ...BUILT_IN_THEMES.map((theme) => ({ id: theme.id as MobileThemeId, label: theme.label })),
-];
+]);
 
 export type MobileThemeVariable = keyof ReturnType<typeof createMobileThemeVariables>;
 export type MobileThemeVariables = Readonly<Record<MobileThemeVariable, string>>;
 
 function normalizeMobileThemeId(value: unknown): MobileThemeId {
-  return typeof value === "string" && (MOBILE_THEME_IDS as readonly string[]).includes(value)
+  return typeof value === "string" && kinOnlyThemeIds(MOBILE_THEME_IDS).includes(value)
     ? (value as MobileThemeId)
     : DEFAULT_MOBILE_THEME_ID;
 }
@@ -391,7 +388,11 @@ export function createMobileThemeVariables(
     "--color-primary-shadow": "#000000",
     "--color-secondary": c.secondary,
     "--color-secondary-foreground": c.secondaryForeground,
-    "--color-secondary-border": c.border,
+    // An outline button's only edge: a dark palette's hairline can match the card it sits on.
+    "--color-secondary-border":
+      appearance === "dark"
+        ? themeColorWithContrast(c.border, [groupedCard, c.canvas], 1.6)
+        : c.border,
     "--color-switch-active-track": c.messageAction,
     "--color-switch-active-thumb": c.messageActionForeground,
     "--color-switch-inactive-track": c.secondary,

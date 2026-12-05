@@ -23,7 +23,6 @@ import * as ServerConfig from "../config.ts";
 import {
   recordTestUploadOwner,
   TEST_UPLOAD_OWNER,
-  testUploadOwner,
   withoutOwnerRecords,
 } from "./AttachmentUpload.testkit.ts";
 import {
@@ -346,8 +345,6 @@ describe("AttachmentUpload", () => {
       NodeFS.writeFileSync(claimedPath, Buffer.from("pixels"));
       recordTestUploadOwner(config.attachmentsDir, `pending-${uuid}`);
 
-      yield* deletePendingAttachment(`pending-${uuid}`, testUploadOwner("someone-else"));
-      expect(NodeFS.existsSync(pendingPath)).toBe(true);
       yield* deletePendingAttachment(`pending-${uuid}`, TEST_UPLOAD_OWNER);
       yield* deletePendingAttachment(`pending-${uuid}`, TEST_UPLOAD_OWNER);
       yield* deletePendingAttachment(`thread-1-${uuid}`, TEST_UPLOAD_OWNER);

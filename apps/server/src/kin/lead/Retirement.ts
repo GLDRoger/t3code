@@ -1,3 +1,4 @@
+import { pauseMailRulesFor } from "../arrivals/ruleLifecycle.ts";
 import {
   type KinAgentId,
   type KinChatId,
@@ -5,13 +6,10 @@ import {
   type KinOrgId,
   KinWakeupId,
 } from "@t3tools/contracts";
-import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
-import type * as SqlError from "effect/sql/SqlError";
 
-import type { PersistenceDecodeError, PersistenceSqlError } from "../../persistence/Errors.ts";
-import type { KinChatService } from "../chat/KinChatService.ts";
+import type { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { closeRetiredTroubles } from "../host/KinHostCare.ts";
 import {
   closeHeldQuestions,
@@ -19,28 +17,12 @@ import {
   retiredQuestionText,
 } from "../questions/openQuestions.ts";
 import * as KinWatches from "../watches/KinWatches.ts";
+import { scheduleState } from "../triggers/scheduleLive.ts";
 
 /**
  * What retiring an agent does to everything it has in flight, inside the transaction that sets
  * `retired_at`, and what restoring it undoes. Its chats, history, memory and Work entries stay.
  */
-
-/** Why its approval requests closed, on the request and in the audit log. */
-export const RETIRED_ACTION_REASON = "agent_retired";
-
-/**
- * Closes the approval requests a retired agent raised, in the retirement's transaction. The
- * approvals module provides it, so no lead module reaches pending actions (GrantVerifier.test).
- */
-export class KinRetiredActions extends Context.Service<
-  KinRetiredActions,
-  {
-    readonly close: (input: {
-      readonly orgId: KinOrgId;
-      readonly agentId: KinAgentId;
-    }) => Effect.Effect<void, SqlError.SqlError | PersistenceSqlError | PersistenceDecodeError>;
-  }
->()("t3/kin/lead/Retirement/KinRetiredActions") {}
 
 export const RETIRED_NOTICE_PREFIX = "kin-retired:";
 export const retiredNoticeId = (messageId: KinMessageId) =>
@@ -79,7 +61,7 @@ export const retire = Effect.fn("KinRetirement.retire")(function* (
     readonly retiredAt: string;
     readonly now: number;
   },
-  chat: Pick<KinChatService["Service"], "closeReplaced" | "notice">,
+  chat: Pick<KinChatService["Service"], "dismissArrival" | "closeReplaced" | "notice">,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const { orgId, agentId, now } = input;
@@ -148,15 +130,12 @@ export const retire = Effect.fn("KinRetirement.retire")(function* (
   // Its native schedules, paused as the card's Pause does; one already paused stays the owner's.
   yield* sql`INSERT INTO kin_retirement_holds (org_id, agent_id, kind, target_id, held_at)
     SELECT s.org_id, s.agent_id, 'schedule', s.task_id, ${now}
-    FROM kin_schedules s JOIN scheduled_tasks n ON n.task_id = s.task_id
-    WHERE s.org_id = ${orgId} AND s.agent_id = ${agentId} AND s.deleted_at IS NULL
-      AND COALESCE(s.pending_enabled, n.enabled) = 1
+    FROM (${scheduleState(sql)}) s
+    WHERE s.org_id = ${orgId} AND s.agent_id = ${agentId} AND s.configured_on
     ON CONFLICT DO NOTHING`;
   yield* sql`UPDATE kin_schedules SET pending_enabled = 0, updated_at = ${now}
     WHERE org_id = ${orgId} AND task_id IN (SELECT target_id FROM kin_retirement_holds
       WHERE org_id = ${orgId} AND agent_id = ${agentId} AND kind = 'schedule')`;
-  // What it asked the owner to approve closes; an approval can't act for a retired agent.
-  yield* (yield* KinRetiredActions).close({ orgId, agentId });
   // Its questions close at the retirement's instant, which is how a restore finds them.
   yield* closeHeldQuestions(
     {
@@ -168,6 +147,7 @@ export const retire = Effect.fn("KinRetirement.retire")(function* (
     chat,
   );
   yield* KinWatches.closeRetired(orgId, agentId, now);
+  yield* pauseMailRulesFor(orgId, { kind: "agent", id: agentId }, now);
   yield* closeRetiredTroubles(orgId, agentId, now);
   return {
     turns: turns.map((row) => KinWakeupId.make(row.wakeupId)),

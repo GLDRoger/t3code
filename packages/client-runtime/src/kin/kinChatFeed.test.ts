@@ -6,7 +6,7 @@ import type {
   KinPresence,
   KinWidget,
 } from "@t3tools/contracts";
-import { KinMemberId } from "@t3tools/contracts";
+import { KinMemberId, KinWakeupId, KinWidgetId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
@@ -36,6 +36,10 @@ import {
   kinEarlierPage,
   kinMessageLabel,
   kinMessageLinks,
+  kinNoteMarkdown,
+  kinNoteParts,
+  kinFoldDecision,
+  kinFoldTalk,
   kinMarkReadRearms,
   kinRowSeq,
   kinSeqToMarkRead,
@@ -49,9 +53,11 @@ import {
   type KinFeedRow,
   type KinFeedViewer,
 } from "./kinChatFeed.ts";
+import { kinChatFeedRows } from "./kinChatScreen.ts";
 import type { KinHost } from "./kinHost.ts";
 import { KIN_SLOW_START_AFTER_MS, kinPresenceLine, kinPresenceNeedsClock } from "./kinLive.ts";
 import { kinMessageLayout, kinPageHead, kinPageView } from "./kinMessagePage.ts";
+import { kinReplyButtons } from "./kinReplyButtons.ts";
 import { kinSentences } from "./kinScreenState.ts";
 import {
   applyKinChatEvent,
@@ -203,6 +209,10 @@ describe("rows", () => {
       open: false,
     });
     expect(fold.type === "fold" && fold.authors).toEqual(["Tech lead", "Agent"]);
+    expect(fold.type === "fold" && [kinFoldTalk(fold), kinFoldDecision(fold)]).toEqual([
+      "Tech lead and Agent talked it over",
+      "Settled on a fixed timeout.",
+    ]);
     expect(fold.key).toBe("fold:run-0");
     // On screen, a folded run counts as seen through its last message.
     expect(kinRowSeq(fold)).toBe(24);
@@ -227,6 +237,58 @@ describe("rows", () => {
       discussionId: "TD-1",
       open,
     });
+  });
+
+  it("keeps the Team-room card with its own reply inside the discussion fold", () => {
+    const discussionId = "TD-1" as NonNullable<KinMessage["discussionId"]>;
+    const discussion = { floorRunId: `team:${discussionId}`, discussionId };
+    const sourceWakeupId = KinWakeupId.make("standup-ask");
+    const person = { ...ownMessage(1), body: "Work out Monday's standup with the team." };
+    const card = agentMessage(2, {
+      floorRunId: "6379903d-38e8-455d-8100-f0b1e845a6f9",
+      sourceWakeupId,
+      body: "",
+      widgetId: KinWidgetId.make("choice"),
+    });
+    const reply = agentMessage(3, {
+      ...discussion,
+      sourceWakeupId,
+      body: "Monday's agenda is written. Pick a time for standup.",
+    });
+    const peer = agentMessage(4, {
+      ...discussion,
+      sourceWakeupId: KinWakeupId.make("finance-answer"),
+      author: { ...reply.author, agentId: KIN_FIXTURE_QA } as KinMessage["author"],
+      body: "The Orbit Dental Care invoice is ready for review.",
+    });
+    const closing = agentMessage(5, {
+      ...discussion,
+      sourceWakeupId: KinWakeupId.make("standup-close"),
+      intent: "decision",
+      body: "Calling it for Monday.",
+    });
+    const order = (messages: ReadonlyArray<KinMessage>, closed = false) =>
+      messageRows(
+        messages,
+        viewer,
+        closed ? new Set([discussion.floorRunId]) : new Set(),
+        new Date(person.createdAt),
+        [],
+        true,
+      ).map((row) => row.key);
+    const rows = [person, card, reply, peer, closing];
+    const fold = `fold:${discussion.floorRunId}`;
+    expect([
+      order(rows, true),
+      order(rows),
+      order([person, card, { ...peer, sourceWakeupId }, reply, closing]),
+      order([person, card, { ...reply, floorRunId: "unrelated" }, peer, closing]),
+    ]).toEqual([
+      [person.messageId, fold],
+      [person.messageId, fold, reply.messageId, card.messageId, peer.messageId, closing.messageId],
+      [person.messageId, card.messageId, fold, peer.messageId, reply.messageId, closing.messageId],
+      [person.messageId, card.messageId, reply.messageId, fold, peer.messageId, closing.messageId],
+    ]);
   });
 
   it("keeps a deleted agent message inside its run's fold", () => {
@@ -307,7 +369,7 @@ describe("rows", () => {
     expect(label(new Map([["m-ravi", "Ravi"]]))).toEqual(["Ravi"]);
   });
 
-  it("shows a card tap as the button's label, never its JSON, card or a choice it answered", () => {
+  it("shows a card tap as the button's label and its card's title, never its JSON, card or a choice it answered", () => {
     const tap = (messageId: string, body: string) =>
       ({
         ...all.find((m) => m.author._tag === "human")!,
@@ -327,6 +389,7 @@ describe("rows", () => {
             text: 'Tapped "Confirm" on statement st_1. Recorded 1 payment on invoices.',
           }),
         ),
+        tap("ask", JSON.stringify({ actionId: "submit", ask: true, answer: "Monday" })),
         tap("ship", JSON.stringify({ text: 'Chose "Ship it" on "Ship?"' })),
         tap(
           "reminder",
@@ -339,8 +402,8 @@ describe("rows", () => {
       new Set(),
     );
     expect(rows.map((row) => row.type === "message" && row.message.body)).toEqual([
-      "Ship it",
-      "Done",
+      "Ship it · Ship?",
+      'Done · Say "hi" to Sam',
       "Start now",
       "Tapped a button",
     ]);
@@ -413,6 +476,43 @@ describe("rows", () => {
     });
   });
 
+  it("a hand-off row already in the cache is not drawn", () => {
+    const handoff = (seq: number, messageId: string, overrides: Partial<KinMessage> = {}) =>
+      agentMessage(seq, {
+        messageId: messageId as KinMessage["messageId"],
+        kind: "system",
+        author: { _tag: "system" },
+        relay: { kind: "sent_by", agentId: KIN_FIXTURE_AGENT },
+        ...overrides,
+      });
+    const rows = messageRows(
+      [
+        agentMessage(1),
+        handoff(2, "kin-handoff:a1"),
+        handoff(3, "kin-handoff-back:a1", {
+          relay: { kind: "reply_from", agentId: KIN_FIXTURE_AGENT },
+        }),
+        handoff(4, "kin-handoff:b2", { relay: undefined }),
+        handoff(5, "kin-handoff:c3", {
+          relay: {
+            kind: "sent_by",
+            agentId: KIN_FIXTURE_AGENT,
+            personId: "zoya" as KinPersonId,
+            personName: "Zoya",
+          },
+        }),
+        handoff(6, "kin-handoff:d4", { discussionId: "d-1" as KinMessage["discussionId"] }),
+      ],
+      viewer,
+      new Set(),
+    );
+    expect(rows.flatMap((row) => ("message" in row ? [row.message.messageId] : []))).toEqual([
+      "m1",
+      "kin-handoff:c3",
+      "kin-handoff:d4",
+    ]);
+  });
+
   it("draws Kin's morning page as a page under the greeting, never as a notice line", () => {
     const page = agentMessage(3, {
       kind: "system",
@@ -423,7 +523,7 @@ describe("rows", () => {
     });
     const rows = messageRows([agentMessage(1), page], viewer, new Set());
     const row = rows.find((one) => "message" in one && one.message.seq === 3);
-    expect(row).toMatchObject({ type: "message", authorLabel: "Kin" });
+    expect(row).toMatchObject({ type: "message", authorLabel: "Avalon Flow" });
     expect(kinMessageLayout(page)).toBe("page");
     expect(kinPageHead(page, "Zoya")?.greeting).toBe("Good morning, Zoya");
     expect(kinPageView(page.body, true).sections.map((section) => section.title)).toEqual([
@@ -596,6 +696,38 @@ describe("rows", () => {
     expect(systemRows([asked, notice(6, "kin-retrying:w1"), agentMessage(7)])).toMatchObject([
       { key: "kin-retrying:w1", retry: null },
     ]);
+    // The no-agent notice leads with its heading and offers the way to Agents.
+    const noAgent = {
+      ...notice(6, "kin-no-lead:o1:since:1"),
+      body: "No agent is running\n\nNobody is watching for you right now.",
+    };
+    expect(systemRows([noAgent])).toMatchObject([
+      {
+        title: "No agent is running",
+        text: "Nobody is watching for you right now.",
+        openAgents: true,
+      },
+    ]);
+    // Any other notice keeps its whole text and its buttons, however its first paragraph reads.
+    expect(
+      systemRows([
+        { ...notice(6, "kin-level-lowered:e1"), body: "Posted the review\n\nTwo comments." },
+      ]),
+    ).toMatchObject([{ title: null, text: "Posted the review\n\nTwo comments." }]);
+    // An unexpected withheld reply reads as one short line beside Retry.
+    const withheld = {
+      ...notice(6, "kin-no-reply:w1"),
+      body: "Tech lead's reply couldn't be posted: Avalon Flow couldn't post it for a reason it didn't expect, and logged why. Ask again, and if this line comes back, tell whoever looks after Avalon Flow.",
+    };
+    expect(systemRows([asked, withheld])).toMatchObject([
+      { text: "Tech lead's reply didn't arrive.", retry: "Is the deploy green?" },
+    ]);
+    // Once the host settles it as having worked, the line goes.
+    const healed = {
+      ...notice(6, "kin-retrying:w1"),
+      body: "Tech lead couldn't start: something went wrong. Tried again and it worked.",
+    };
+    expect(systemRows([asked, healed, agentMessage(7)])).toEqual([]);
     // Giving up replaces the "trying again" lines before it and is the one that offers Retry.
     expect(
       systemRows([
@@ -609,6 +741,97 @@ describe("rows", () => {
     expect(
       systemRows([asked, notice(6, "kin-no-reply:w1"), notice(7, "kin-no-reply:w2")]),
     ).toMatchObject([{ retry: null }, { retry: "Is the deploy green?" }]);
+    // A failed tap's retry is the card's own tap, so no typed message is offered again.
+    const tap = (seq: number, body: object) =>
+      ({
+        ...asked,
+        messageId: `tap-${seq}`,
+        seq,
+        kind: "widget_action",
+        body: JSON.stringify(body),
+      }) as KinMessage;
+    expect(
+      systemRows([
+        asked,
+        tap(6, { text: 'Tapped "Done" on the reminder "Send the Tidewater Freight quote"' }),
+        notice(7, "kin-retrying:w1"),
+      ]),
+    ).toMatchObject([{ retry: null }]);
+    expect(
+      systemRows([
+        asked,
+        tap(6, { actionId: "choose", text: 'Chose "Yes" on "Ship?"' }),
+        notice(7, "kin-failed:w1"),
+      ]),
+    ).toMatchObject([{ retry: null }]);
+    // A typed message after the tap is the one the failed turn was about.
+    expect(
+      systemRows([
+        tap(4, { text: 'Tapped "Done" on the reminder "Send the quote"' }),
+        asked,
+        notice(7, "kin-failed:w1"),
+      ]),
+    ).toMatchObject([{ retry: "Is the deploy green?" }]);
+    // The host's retry that only updates a card ("Done.") ends "trying again" too.
+    const card = (changeSeq: number) =>
+      agentMessage(3, { body: "", widgetId: KinWidgetId.make("deferral:d1"), changeSeq });
+    const trying = { ...notice(6, "kin-retrying:w1"), changeSeq: 10 };
+    expect(systemRows([card(20), asked, trying])).toMatchObject([{ retry: null }]);
+    expect(systemRows([card(4), asked, trying])).toMatchObject([{ retry: "Is the deploy green?" }]);
+    // A typed message with files is still resent; the host brings its files back.
+    const withFiles = {
+      ...asked,
+      attachments: [{ id: "a1", name: "quote.pdf", mimeType: "application/pdf", sizeBytes: 10 }],
+    } as unknown as KinMessage;
+    expect(systemRows([withFiles, notice(6, "kin-failed:w1")])).toMatchObject([
+      { retry: "Is the deploy green?" },
+    ]);
+  });
+
+  it("finds the web addresses in one of Kin's own notes, to open as links", () => {
+    expect(
+      kinNoteParts(
+        "Connect GitHub at https://github.com/settings/apps. Then try again (https://t3.codes).",
+      ),
+    ).toEqual([
+      { text: "Connect GitHub at ", href: null },
+      { text: "https://github.com/settings/apps", href: "https://github.com/settings/apps" },
+      { text: ". Then try again (", href: null },
+      { text: "https://t3.codes", href: "https://t3.codes/" },
+      { text: ").", href: null },
+    ]);
+    expect(kinNoteParts("Tech lead couldn't start. Trying again in a moment.")).toEqual([
+      { text: "Tech lead couldn't start. Trying again in a moment.", href: null },
+    ]);
+    expect(kinNoteMarkdown("Open https://t3.codes/a_b (2 * 3).")).toBe(
+      "Open [https://t3\\.codes/a\\_b](https://t3.codes/a_b) \\(2 \\* 3\\)\\.",
+    );
+    expect(kinNoteMarkdown("Tech lead couldn't start.")).toBeNull();
+    // Only web addresses open; a plain-http or other scheme stays words.
+    expect(kinNoteParts("See tel:+15550100 or http://intranet.example")).toEqual([
+      { text: "See tel:+15550100 or http://intranet.example", href: null },
+    ]);
+  });
+
+  it("names the card a tap bubble answered", () => {
+    const tap = (text: string) =>
+      ({
+        ...ownMessage(5),
+        kind: "widget_action",
+        body: JSON.stringify({ text }),
+      }) as KinMessage;
+    const body = (text: string) =>
+      messageRows([tap(text)], viewer, new Set()).map(
+        (row) => row.type === "message" && row.message.body,
+      );
+    expect(body('Tapped "Snooze" on the reminder "Send the Tidewater Freight quote"')).toEqual([
+      "Snooze · Send the Tidewater Freight quote",
+    ]);
+    expect(body('Tapped "Start now" on "Draft the Tidewater Freight brief"')).toEqual([
+      "Start now · Draft the Tidewater Freight brief",
+    ]);
+    // A tap whose words name no card by its title keeps the label alone.
+    expect(body('Tapped "Approve" on Rhea\'s posts')).toEqual(["Approve"]);
   });
 
   it("starts each local day and each quiet gap with a divider, restarting author lines", () => {
@@ -700,6 +923,283 @@ describe("streaming replies", () => {
     ]);
   });
 
+  it("puts Tidewater Freight's reply before its cards while streaming and after reload", () => {
+    const sourceWakeupId = KinWakeupId.make("tidewater-turn");
+    const card = (seq: number, type: string) => ({
+      ...agentMessage(seq, { body: "", widgetId: KinWidgetId.make(type) }),
+      sourceWakeupId,
+    });
+    const question = card(2, "choice");
+    const doc = card(3, "doc");
+    const text = {
+      ...agentMessage(4, {
+        clientMessageId: "reply:tidewater",
+        body: "Rhea, Zoya has two pickup options for Tidewater Freight.",
+      }),
+      sourceWakeupId,
+    };
+    const next = card(5, "choice-next");
+    const otherTurn = {
+      ...card(6, "choice-other"),
+      sourceWakeupId: KinWakeupId.make("later-turn"),
+    };
+    const prior = ownMessage(1);
+    const delta = {
+      _tag: "draft" as const,
+      draftId: "tidewater",
+      agentId: KIN_FIXTURE_AGENT,
+      offset: 0,
+      text: text.body,
+      sourceWakeupId,
+    };
+    const live = applyKinChatEvent(feed([prior, question, doc]), delta, text.createdAt);
+    const order = (rows: ReadonlyArray<KinMessage>, drafts = emptyKinChat.drafts) =>
+      shape(messageRows(rows, viewer, new Set(), streamingAt, drafts)).map((row) =>
+        typeof row === "string" ? row : row[0],
+      );
+    expect([
+      order(live.messages),
+      order(live.messages, live.drafts),
+      order([prior, question, doc, text, next, otherTurn]),
+      order([prior, question, { ...otherTurn, seq: 3 }, text]),
+      order([
+        prior,
+        {
+          ...question,
+          sourceWakeupId: otherTurn.sourceWakeupId,
+          body: "The earlier turn already answered.",
+        },
+        text,
+      ]),
+    ]).toEqual([
+      ["fixture-1", "m2", "m3"],
+      ["fixture-1", "reply:tidewater", "m2", "m3"],
+      ["fixture-1", "reply:tidewater", "m2", "m3", "m5", "m6"],
+      ["fixture-1", "m2", "m6", "reply:tidewater"],
+      ["fixture-1", "m2", "reply:tidewater"],
+    ]);
+  });
+
+  it("only a posted reply from the card's exact turn makes it readable before presence ends", () => {
+    const wakeupId = KinWakeupId.make("juniper-turn");
+    const card = agentMessage(2, {
+      sourceWakeupId: wakeupId,
+      body: "",
+      widgetId: KinWidgetId.make("choice:juniper"),
+      ordinaryTurnAsk: true,
+    });
+    const progress = agentMessage(3, {
+      sourceWakeupId: wakeupId,
+      body: "Checking Juniper Cold Chain's order.",
+      progress: true,
+    });
+    const words = agentMessage(4, { sourceWakeupId: wakeupId, body: "The order is ready." });
+    const other = {
+      ...words,
+      author: { ...words.author, agentId: KIN_FIXTURE_QA } as KinMessage["author"],
+    };
+    const presence: KinPresence = {
+      agentId: KIN_FIXTURE_AGENT,
+      wakeupId,
+      state: "writing",
+      label: null,
+      startedAt: words.createdAt,
+      since: words.createdAt,
+    };
+    const read = (tail: KinMessage, line = presence) =>
+      kinChatFeedRows({
+        chatId: KIN_FIXTURE_CHAT_ID,
+        live: { ...feed([ownMessage(1), card, progress, tail]), presence: [line] },
+        earlier: emptyKinChat,
+        exhausted: true,
+        outbox: [],
+        viewer,
+        expandedRuns: new Set(),
+        dayStart: streamingAt,
+        teamRoomId: null,
+        direct: true,
+        formatTime: () => "",
+        landOn: null,
+        caughtUp: true,
+        ownsLead: true,
+        agentName: null,
+        retired: false,
+        readOnly: false,
+      }).latestSeq;
+    expect([
+      read(other),
+      read({ ...words, sourceWakeupId: KinWakeupId.make("not-this-turn") }),
+      read({ ...words, chatId: "other-chat" as KinMessage["chatId"] }),
+      read(words),
+      read(other, { ...presence, agentId: KIN_FIXTURE_QA }),
+    ]).toEqual([1, 1, 1, 4, 4]);
+  });
+
+  it("draws a reply's buttons and receipt after its last separate card", () => {
+    const sourceWakeupId = KinWakeupId.make("tidewater-footer");
+    const question = agentMessage(2, {
+      sourceWakeupId,
+      body: "",
+      widgetId: KinWidgetId.make("choice"),
+    });
+    const doc = agentMessage(3, { sourceWakeupId, body: "", widgetId: KinWidgetId.make("doc") });
+    const text = agentMessage(4, {
+      sourceWakeupId,
+      body: "I updated the Tidewater Freight draft.",
+      links: [
+        {
+          text: "Tidewater Freight draft",
+          to: { _tag: "record", key: "D-12", kind: "doc" },
+          note: null,
+        },
+      ],
+      turnChanges: {
+        count: 1,
+        more: 0,
+        items: [
+          {
+            key: "D-12",
+            title: "Tidewater Freight draft",
+            what: "updated",
+            change: { agentId: KIN_FIXTURE_AGENT, seq: 1 },
+            undoable: true,
+            undone: false,
+          },
+        ],
+      },
+    });
+    const footer = `footer:${text.messageId}`;
+    const draw = (messages: ReadonlyArray<KinMessage>) => messageRows(messages, viewer, new Set());
+    expect(draw([question, doc, text]).map((row) => row.key)).toEqual([
+      text.messageId,
+      question.messageId,
+      doc.messageId,
+      footer,
+    ]);
+    expect(draw([question, doc, text])).toMatchObject([
+      { type: "message", footerInFeed: true, message: text },
+      { type: "message" },
+      { type: "message" },
+      { type: "footer", message: text },
+    ]);
+    expect(draw([question, text, doc]).map((row) => row.key)).toEqual([
+      text.messageId,
+      question.messageId,
+      doc.messageId,
+      footer,
+    ]);
+    expect(draw([{ ...text, widgetId: doc.widgetId }]).map((row) => row.key)).toEqual([
+      text.messageId,
+    ]);
+    expect(draw([text]).map((row) => row.key)).toEqual([text.messageId]);
+    // The phone opens what a reply names from its menu: the receipt still follows the card.
+    expect(
+      messageRows([question, doc, text], viewer, new Set(), undefined, [], false, false, true).at(
+        -1,
+      ),
+    ).toMatchObject({ type: "footer", key: footer });
+  });
+
+  it("collects a reply group's buttons once after the last bubble or card", () => {
+    const sourceWakeupId = KinWakeupId.make("invented-reply");
+    const realBase = "send:reply:turn-item:provider:claudeAgent:native-item:item-1";
+    const sendBase = "send:kin-send:wake-1";
+    const linked = (
+      seq: number,
+      links: NonNullable<KinMessage["links"]>,
+      body: string,
+      clientMessageId?: string,
+    ) =>
+      agentMessage(seq, {
+        sourceWakeupId,
+        ...(clientMessageId === undefined ? {} : { clientMessageId }),
+        body,
+        links,
+      });
+    const recordLink = (key: string, text: string, kind: "doc" | "task" | "client" = "doc") => ({
+      text,
+      to: { _tag: "record" as const, key, kind },
+      note: null,
+    });
+    const w2 = recordLink("W-2", "Patient onboarding copy and walkthrough", "task");
+    const clinic = recordLink("C-1", "Lumen Grove Clinics", "client");
+    const d11 = recordLink("D-11", "Checklist: chasing INV/26-27/004", "doc");
+    const inv = recordLink("INV-4", "INV/26-27/004", "doc");
+    const draw = (messages: ReadonlyArray<KinMessage>) => messageRows(messages, viewer, new Set());
+
+    // Three bubbles naming the same record twice (bubbles 1 & 3) and one client once (bubble 2),
+    // tested with real `send:reply:…` ids and with viewer-stripped ids (`clientMessageId: undefined`).
+    for (const ids of [
+      [realBase, `${realBase}~b2`, `${realBase}~b3`, `${realBase}~b4`],
+      [sendBase, `${sendBase}~b2`, `${sendBase}~b3`, `${sendBase}~b4`],
+      [undefined, undefined, undefined, undefined],
+    ] as const) {
+      const first = linked(2, [w2], "First paragraph about W-2.", ids[0]);
+      const second = linked(3, [clinic], "Second paragraph about Lumen Grove Clinics.", ids[1]);
+      const third = linked(4, [w2], "Third paragraph mentioning W-2 again.", ids[2]);
+      const later = {
+        ...linked(5, [d11], "Separate later turn.", ids[3]),
+        sourceWakeupId: KinWakeupId.make("other-turn"),
+      };
+      const footer = {
+        type: "footer",
+        key: `footer:${third.messageId}`,
+        message: third,
+        buttons: [
+          { id: "record:W-2", label: "Open Patient onboarding copy and walkthrough" },
+          { id: "record:C-1", label: "Open Lumen Grove Clinics" },
+        ],
+      };
+      const group = [first, second, third].map((message) => ({
+        type: "message",
+        footerInFeed: true,
+        message,
+      }));
+      expect(draw([first, second, third, later])).toMatchObject([
+        ...group,
+        footer,
+        { type: "message", message: later },
+      ]);
+      expect(draw([first]).map((row) => row.type)).toEqual(["message"]);
+      // Where the buttons live in each message's menu, nothing stands under the group.
+      expect(
+        messageRows(
+          [first, second, third],
+          viewer,
+          new Set(),
+          undefined,
+          [],
+          false,
+          false,
+          true,
+        ).map((row) => row.type),
+      ).toEqual(["message", "message", "message"]);
+    }
+
+    // Two bubbles plus a doc card: one combined footer row after the doc card.
+    const docCard = agentMessage(1, {
+      sourceWakeupId,
+      body: "",
+      widgetId: KinWidgetId.make("doc"),
+    });
+    const b1 = linked(2, [clinic], "Orbit Dental checklist overview.", realBase);
+    const b2 = linked(3, [inv], "INV/26-27/004 is 12 days overdue.", `${realBase}~b2`);
+    expect(draw([docCard, b1, b2])).toMatchObject([
+      { type: "message", footerInFeed: true, message: b1 },
+      { type: "message", footerInFeed: true, message: b2 },
+      { type: "message", message: docCard },
+      {
+        type: "footer",
+        key: `footer:${b2.messageId}`,
+        message: b2,
+        buttons: [
+          { id: "record:C-1", label: "Open Lumen Grove Clinics" },
+          { id: "record:INV-4", label: "Open INV/26-27/004" },
+        ],
+      },
+    ]);
+  });
+
   it("keeps a draft's key and author line when its message lands, so the bubble stays put", () => {
     const before = [ownMessage(1), reply(2, "a", "First.")];
     const streaming = messageRows(before, viewer, new Set(), streamingAt, [draft(3, "b", "Sec")]);
@@ -714,6 +1214,94 @@ describe("streaming replies", () => {
       ["fixture-1", false],
       ["reply:a", true],
     ]);
+  });
+});
+
+describe("progress updates", () => {
+  const turn = KinWakeupId.make("3f1c9a52-7d4e-4b8a-9c21-6e0f5a7b2d13");
+  const update = (seq: number, body: string, overrides: Partial<KinMessage> = {}) =>
+    agentMessage(seq, { sourceWakeupId: turn, progress: true, body, ...overrides });
+  const replyKey = "send:reply:turn-item:provider:claudeAgent:native-item:item-7";
+  const bubble = (seq: number, body: string, key: string | undefined) =>
+    agentMessage(seq, {
+      sourceWakeupId: turn,
+      body,
+      ...(key === undefined ? {} : { clientMessageId: key }),
+    });
+  const card = agentMessage(3, {
+    sourceWakeupId: turn,
+    body: "",
+    widgetId: KinWidgetId.make("choice:tidewater-mismatches"),
+  });
+  const asked = { ...ownMessage(1), body: "Reconcile Tidewater Freight's November invoices." };
+  const first = update(2, "Reading the bank feed and November's invoices first.");
+  const second = update(4, "Found 3 mismatches; checking which are timing.");
+  const keys = (messages: ReadonlyArray<KinMessage>, clearUpdates: boolean) =>
+    messageRows(messages, viewer, new Set(), undefined, [], false, clearUpdates).map(
+      (row) => row.key,
+    );
+
+  // Viewers get the keys stripped (`messageForViewer`), so both shapes must draw alike.
+  it.each([
+    ["keyed", replyKey, `${replyKey}~b2`],
+    ["as a person reads them", undefined, undefined],
+  ] as const)(
+    "keeps the turn's order, and clears its updates once the reply posts (%s)",
+    (_, k1, k2) => {
+      const b1 = bubble(5, "Two of the three are timing; INV-0433 is short by $120.", k1);
+      const b2 = bubble(6, "I flagged INV-0433 for Rhea.", k2);
+      const turnRows = [asked, first, card, second, b1, b2];
+      const withReply = [asked.messageId, b1.messageId, b2.messageId, card.messageId];
+      const stopped = agentMessage(7, {
+        author: { _tag: "system" },
+        messageId: `kin-partway:${turn}` as KinMessage["messageId"],
+        body: "Tech lead stopped partway.",
+      });
+      expect([
+        keys(turnRows, false),
+        keys(turnRows, true),
+        keys([asked, first, card, second], false),
+        keys([asked, first, card, second], true),
+        keys([asked, first, card, second, stopped], true),
+        keys([asked, first, card, second, { ...b1, status: "deleted" }], true),
+        keys(
+          [asked, first, card, second, { ...b1, sourceWakeupId: KinWakeupId.make("a-later-turn") }],
+          true,
+        ),
+      ]).toEqual([
+        [
+          asked.messageId,
+          first.messageId,
+          second.messageId,
+          b1.messageId,
+          b2.messageId,
+          card.messageId,
+        ],
+        withReply,
+        [asked.messageId, first.messageId, second.messageId, card.messageId],
+        [asked.messageId, first.messageId, second.messageId, card.messageId],
+        [asked.messageId, first.messageId, second.messageId, card.messageId, stopped.messageId],
+        [asked.messageId, first.messageId, second.messageId, card.messageId, b1.messageId],
+        [asked.messageId, first.messageId, second.messageId, card.messageId, b1.messageId],
+      ]);
+    },
+  );
+
+  it("never joins a reply's group, so the reply's buttons are its own", () => {
+    const linked = update(2, "Checking INV-0433 against the bank feed.", {
+      links: [{ text: "INV-0433", to: { _tag: "record", key: "INV-12", kind: "doc" }, note: null }],
+    });
+    const reply = bubble(3, "INV-0433 is short by $120.", undefined);
+    const rows = messageRows([linked, reply], viewer, new Set());
+    expect(rows.map((row) => row.type)).toEqual(["message", "message"]);
+    expect(rows[0]).not.toHaveProperty("footerInFeed");
+    expect(rows[1]).toMatchObject({ continues: true });
+    expect(kinReplyButtons(linked)).toEqual([]);
+  });
+
+  it("is never counted as unseen", () => {
+    const messages = [asked, first, second, bubble(5, "Done.", replyKey)];
+    expect(kinUnseenCount(messages, 1, KIN_FIXTURE_OWNER)).toBe(1);
   });
 });
 
@@ -734,7 +1322,7 @@ describe("kinPresenceLine", () => {
   it("names each state in one static line; a note or tool label wins", () => {
     expect(kinPresenceLine(undefined, start)).toBeNull();
     expect(text(presence(), 0)).toBe("Thinking…");
-    expect(text(presence({ state: "writing" }), 0)).toBe("Writing…");
+    expect(text(presence({ state: "writing" }), 0)).toBe("Writing a reply…");
     expect(text(presence({ state: "working" }), 0)).toBe("Working…");
     expect(text(presence({ state: "working", label: "Checking memory" }), 0)).toBe(
       "Checking memory",
@@ -835,6 +1423,11 @@ describe("message labels", () => {
       "own messages and emphasis",
       ownRow("Thanks. Let's keep the **fixed timeout** for now"),
       "You. Thanks. Let's keep the fixed timeout for now. 9:30.",
+    ],
+    [
+      "a progress update says it is one",
+      row({ progress: true, body: "Checking the bank feed" }),
+      "Tech lead, agent, update. Checking the bank feed. 9:30.",
     ],
     [
       "link text, not its address",
@@ -1191,12 +1784,12 @@ describe("kinChatScreenState", () => {
 
   it("keeps the loaded feed when its stream fails, with the error above it", () => {
     const loaded = synced(feed(all.slice(0, 3)));
-    const failed = AsyncResult.failure(Cause.fail(new Error("Kin went away")), {
+    const failed = AsyncResult.failure(Cause.fail(new Error("Avalon Flow went away")), {
       previousSuccess: Option.some(loaded),
     });
     expect(kinChatScreenState(host(true), failed)).toMatchObject({
       _tag: "ready",
-      error: "Kin went away",
+      error: "Avalon Flow went away",
     });
     expect(kinChatScreenState(host(false), failed)).toMatchObject({ _tag: "ready", error: null });
     expect(kinChatScreenState(host(true), synced(feed([])))).toMatchObject({ error: null });

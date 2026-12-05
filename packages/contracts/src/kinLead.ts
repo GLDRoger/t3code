@@ -15,8 +15,11 @@ import {
   TrimmedNonEmptyString,
   TrimmedString,
 } from "./baseSchemas.ts";
+import { kinEntityId } from "./kinSchemas.ts";
+import { KIN_BILLS_PER_TURN, KinBillBox } from "./kinBills.ts";
 import {
   KinAgentId,
+  KinAskId,
   KinAuthor,
   KinChatId,
   KinMessageId,
@@ -28,17 +31,17 @@ import {
   KinWidgetId,
 } from "./kinChat.ts";
 import { KinCountryCode } from "./kinFinance.ts";
-import { KinCurrency } from "./kinMoney.ts";
+import { KinCurrency, KinDayShape, KinFourDigitDay } from "./kinMoney.ts";
 import { TimeOfDay, TimeZone } from "./kinTime.ts";
 import { KinRecordId, KinRecordKey, KinRecordState, KinWorkPrincipal } from "./kinWork.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import { ScheduledTaskWebhookDeliveryId } from "./scheduledTask.ts";
 
-export const KinEventId = TrimmedNonEmptyString.pipe(Schema.brand("KinEventId"));
+export const KinEventId = kinEntityId("KinEventId");
 export type KinEventId = typeof KinEventId.Type;
-export const KinWorkerId = TrimmedNonEmptyString.pipe(Schema.brand("KinWorkerId"));
+export const KinWorkerId = kinEntityId("KinWorkerId");
 export type KinWorkerId = typeof KinWorkerId.Type;
-export const KinMemoryItemId = TrimmedNonEmptyString.pipe(Schema.brand("KinMemoryItemId"));
+export const KinMemoryItemId = kinEntityId("KinMemoryItemId");
 export type KinMemoryItemId = typeof KinMemoryItemId.Type;
 
 export const CanonicalUtcTimestamp = Schema.String.check(
@@ -512,6 +515,7 @@ export const MemoryItemFrontMatter = Schema.Struct({
   // that they bear the item out. Server-written; absent before quotes and on unworded events.
   quote: Schema.optional(Schema.String),
   links: Schema.Array(Schema.String),
+  sender_mail_voice: Schema.optional(Schema.Boolean),
   // Whether only the owner's own turns may see the item. Absent on an item nobody has labelled
   // yet, which reads as sensitive.
   sensitive: Schema.optional(Schema.Boolean),
@@ -554,6 +558,9 @@ export const KinDeferralCard = Schema.Struct({
   dueAt: Schema.toEncoded(CanonicalUtcTimestamp),
   onDue: Schema.Literals(["remind", "start", "ask", "chase"]),
   text: Schema.String,
+  note: Schema.optional(Schema.String),
+  lateSince: Schema.optional(Schema.toEncoded(CanonicalUtcTimestamp)),
+  closed: Schema.optional(Schema.Literals(["cancelled", "undone", "started", "done"])),
   // Absent on the confirm card; heads_up and asked are decisions; started is done.
   phase: Schema.optional(Schema.Literals(["heads_up", "asked", "started"])),
   graceEndsAt: Schema.optional(Schema.toEncoded(CanonicalUtcTimestamp)),
@@ -691,7 +698,7 @@ export type KinRoutineSection = typeof KinRoutineSection.Type;
 /** The server-drawn card on a morning brief or evening summary; one row per listed fact. */
 export const KinRoutineCard = Schema.Struct({
   routine: Schema.Literals(["morning_brief", "evening_summary"]),
-  day: Schema.String.check(Schema.isPattern(/^\d{4}-\d{2}-\d{2}$/)),
+  day: KinDayShape,
   rows: Schema.Array(
     Schema.Struct({
       section: KinRoutineSection,
@@ -748,21 +755,30 @@ export type KinPulseOutsideLine = typeof KinPulseOutsideLine.Type;
 
 /**
  * What on GitHub starts an agent's work, decided by Kin's code from GitHub's own data: a PR to
- * review, a call in a comment or body, the `kin` label, a review asked of the owner, or failing
- * checks on a PR an agent opened. `inside` is GitHub's author association (owner, member or
- * collaborator); text from anyone else is outside content.
+ * review, a call in a comment or body, a wake label, a review asked of the owner, or failing
+ * checks on a PR an agent opened. `inside` tracks write access, not shell authority.
  */
 export const KinGithubTrigger = Schema.Struct({
   key: TrimmedNonEmptyString,
-  kind: Schema.Literals(["review", "call", "label", "review_request", "checks"]),
+  kind: Schema.Literals([
+    "review",
+    "call",
+    "label",
+    "review_request",
+    "checks",
+    "triage",
+    "triage_reply",
+  ]),
   item: Schema.Literals(["issue", "pull"]),
   number: Schema.Int,
   url: Schema.String,
   title: Schema.String,
-  /** Who caused it: the comment's, body's or PR's author on GitHub. */
+  /** Whose text caused it, which need not be the GitHub actor. */
   author: Schema.String,
   association: Schema.String,
   inside: Schema.Boolean,
+  /** The watch could attribute the actor and the issue's shown text to the connected owner login. */
+  ownerAuthored: Schema.optional(Schema.Literal(true)),
   /** The words that called the agent, or the PR's body; clipped. */
   text: Schema.String,
   /** A line comment's place on the PR. */
@@ -782,7 +798,9 @@ export const KinGithubTrigger = Schema.Struct({
       ownersOwn: Schema.Boolean,
       /** The head commit Kin read; a review someone asked for is posted against it. */
       headSha: Schema.optional(Schema.String),
-      /** For an outside PR, whose turn gets no shell: the diff as the server read it, clipped. */
+      /** The base commit when Kin read it: the diff is read from it, so every read is the same. */
+      baseSha: Schema.optional(Schema.String),
+      /** For a review without a shell: the diff as the server read it, clipped. */
       diff: Schema.optional(Schema.String),
       /**
        * A re-review after new commits: the head Kin last reviewed, and whether `diff` is the whole
@@ -791,10 +809,41 @@ export const KinGithubTrigger = Schema.Struct({
       reReview: Schema.optional(Schema.Struct({ from: Schema.String, whole: Schema.Boolean })),
     }),
   ),
+  related: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        number: Schema.Int,
+        title: Schema.String,
+        kind: Schema.Literals(["issue", "pull"]),
+        state: Schema.String,
+        /** How its text begins, so a report in other words can be seen as the same. */
+        opening: Schema.optional(Schema.String),
+      }),
+    ),
+  ),
+  conversation: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        author: Schema.String,
+        kin: Schema.Boolean,
+        text: Schema.String,
+      }),
+    ),
+  ),
   /** Failing check names, for `checks`. */
   failing: Schema.optional(Schema.Array(Schema.String)),
 });
 export type KinGithubTrigger = typeof KinGithubTrigger.Type;
+
+/** Anyone who can write may push to a pull request's branch, so no pull request wake has a shell. */
+export const githubWakeHasShell = (
+  trigger: Pick<KinGithubTrigger, "inside" | "ownerAuthored" | "item">,
+  askedBy?: string,
+) =>
+  trigger.inside &&
+  trigger.ownerAuthored === true &&
+  trigger.item === "issue" &&
+  askedBy === undefined;
 
 export const KinEvent = Schema.Union([
   Schema.TaggedStruct("chat.message", {
@@ -835,6 +884,9 @@ export const KinEvent = Schema.Union([
     trigger: Schema.optional(KinGithubTrigger),
     /** The person who asked for this review in Kin (`kin_github_review_ask`); told its outcome. */
     askedBy: Schema.optional(KinPersonId),
+    /** With `askedBy`: their direct chat with the agent, where the review's result is told. */
+    chatId: Schema.optional(KinChatId),
+    askedIn: KinEventAskedIn,
   }),
   Schema.TaggedStruct("deferral.due", {
     ...EventBase,
@@ -867,6 +919,21 @@ export const KinEvent = Schema.Union([
         at: Schema.optional(NonNegativeInt),
         // Asked for another chat, it lapsed unanswered: the turn there carries on without it.
         lapsed: Schema.optional(Schema.Literal(true)),
+      }),
+      Schema.Struct({
+        type: Schema.Literal("ask"),
+        askId: KinAskId,
+        ending: Schema.Literals([
+          "answered",
+          "withdrawn",
+          "replaced",
+          "expired",
+          "moot",
+          "due",
+          // A tap whose record changed before it ran: nothing was done.
+          "stale",
+        ]),
+        receipt: Schema.optionalKey(Schema.Literal(true)),
       }),
       // One run of a scheduled task; `runId` names the fire or Run now tap that started it.
       Schema.Struct({
@@ -946,6 +1013,13 @@ export const KinEvent = Schema.Union([
     outsideNotListed: Schema.optional(PositiveInt),
     // The one mail that woke it, as `kin_arrivals` keeps it (`arrivals/ArrivalStore.ts`).
     arrivalId: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
+    rule: Schema.optional(
+      Schema.Struct({
+        ruleId: Schema.String.check(Schema.isMaxLength(128)),
+        manual: Schema.optional(Schema.Literal(true)),
+        activation: Schema.optional(PositiveInt),
+      }),
+    ),
     // A wake for one person's own follow-up (`pulse/draftWake.ts`): it answers in their direct
     // chat with this agent, `origin` naming them, so the turn is theirs alone. From stored rows.
     chatId: Schema.optional(KinChatId),
@@ -991,9 +1065,14 @@ export const KinEvent = Schema.Union([
     ...EventBase,
     chatId: KinChatId,
     batchId: TrimmedNonEmptyString.check(Schema.isMaxLength(80)),
+    photosPrepared: Schema.optionalKey(Schema.Literal(true)),
+    whole: Schema.optionalKey(Schema.Literal(true)),
+    note: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(300))),
+    keptBoxes: Schema.optionalKey(Schema.Array(KinBillBox)),
+    dismissedBoxes: Schema.optionalKey(Schema.Array(KinBillBox)),
     bills: Schema.Array(Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/))).check(
       Schema.isMinLength(1),
-      Schema.isMaxLength(10),
+      Schema.isMaxLength(KIN_BILLS_PER_TURN),
     ),
   }),
   Schema.TaggedStruct("resume", {
@@ -1026,6 +1105,13 @@ export const KinBudgetLimits = Schema.Struct({
   teammateUnits: Schema.optional(Schema.NullOr(KinBudgetUnits)),
 });
 export type KinBudgetLimits = typeof KinBudgetLimits.Type;
+export const formatKinBudgetUnits = (n: number) =>
+  n >= 1_000_000
+    ? `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`
+    : n >= 1_000
+      ? `${Math.round(n / 1_000)}k`
+      : `${Math.round(n)}`;
+
 /** The daily limits Settings offers, smallest first, as multiples of the host's usual one. */
 export const KIN_DAILY_LIMIT_STEPS = [
   { times: 0.5, label: "Half the usual" },
@@ -1035,17 +1121,7 @@ export const KIN_DAILY_LIMIT_STEPS = [
 ] as const;
 export const KinBudget = Schema.Struct({
   orgId: KinOrgId,
-  day: Schema.String.check(
-    Schema.isPattern(/^\d{4}-\d{2}-\d{2}$/),
-    Schema.makeFilter(
-      (value) =>
-        Option.exists(
-          DateTime.make(`${value}T00:00:00.000Z`),
-          (dateTime) => DateTime.formatIsoDate(dateTime) === value,
-        ),
-      { expected: "a real YYYY-MM-DD calendar date" },
-    ),
-  ),
+  day: KinFourDigitDay,
   leadUnits: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
   workerUnits: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
   /** The owner's view: today's lead units on turns the owner asked for, within `leadUnits`. */

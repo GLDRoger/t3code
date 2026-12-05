@@ -1,10 +1,17 @@
 import { KIN_PROMISES } from "@t3tools/client-runtime/kin/kinPromises";
 import { KIN_WORK_COPY } from "@t3tools/client-runtime/kin/kinWorkChanges";
-import type { KinWorkRef } from "@t3tools/client-runtime/kin/kinWork";
+import {
+  kinWorkDayOf,
+  kinWorkName,
+  kinWorkPrincipalKey,
+  kinWorkSamePrincipal,
+  type KinWorkRef,
+} from "@t3tools/client-runtime/kin/kinWork";
 import { KIN_MARKETING } from "@t3tools/client-runtime/kin/kinMarketing";
 import {
   KIN_CLIENTS,
   kinClientPrivateNote,
+  kinFormDayText,
   KIN_PROJECT_PEOPLE,
   KIN_PROJECTS,
 } from "@t3tools/client-runtime/kin/kinWorkClients";
@@ -45,11 +52,14 @@ import type {
   KinRecordKey,
   KinWorkPrincipal,
 } from "@t3tools/contracts";
-import { PlusIcon, XIcon } from "lucide-react";
+import { CalendarIcon, PlusIcon, XIcon } from "lucide-react";
 import { useId, useRef, useState } from "react";
 
+import { weekStartsOn } from "../timestampFormat";
 import { Alert, AlertDescription } from "../components/ui/alert";
+import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
+import { Calendar } from "../components/ui/calendar";
 import {
   Dialog,
   DialogFooter,
@@ -60,6 +70,7 @@ import {
 } from "../components/ui/dialog";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
+import { Popover, PopoverPopup, PopoverTrigger } from "../components/ui/popover";
 import {
   Select,
   SelectItem,
@@ -90,9 +101,13 @@ import {
   type KinWorkDirectory,
   type KinWorkTarget,
 } from "./useKinWork";
-import { useKinSectionNamed, useKinSectionWords } from "./useKinShell";
+import { useKinSectionNamed, useKinSectionWords, useKinShell } from "./useKinShell";
 
 const COPY = KIN_WORK_FORM_COPY;
+
+// The problem line is last in a scrolling form: on a short screen it appears below the fold.
+// Module-level so React calls it once per mount, not on every render.
+const bringIntoView = (node: HTMLElement | null) => node?.scrollIntoView({ block: "nearest" });
 
 export function FormShell(props: {
   readonly title: string;
@@ -134,7 +149,9 @@ export function FormShell(props: {
             <div className="flex flex-col gap-4">
               {props.children}
               {props.problem === null ? null : (
-                <KinWorkProblem problem={props.problem} onOpenExisting={props.onOpenExisting} />
+                <div key={props.problem.text} ref={bringIntoView}>
+                  <KinWorkProblem problem={props.problem} onOpenExisting={props.onOpenExisting} />
+                </div>
               )}
             </div>
           </DialogPanel>
@@ -166,9 +183,70 @@ const fieldHintId = (id: string) => `${id}-hint`;
 /** One labelled field, with what someone else changed it to while the owner was typing. */
 /** A one-paragraph field that wraps as it grows: Return submits the form, as in a one-line field. */
 export function oneParagraph(event: React.KeyboardEvent<HTMLTextAreaElement>) {
-  if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+  if (
+    event.key !== "Enter" ||
+    event.shiftKey ||
+    event.nativeEvent.isComposing ||
+    event.keyCode === 229
+  )
+    return;
   event.preventDefault();
   event.currentTarget.form?.requestSubmit();
+}
+
+/** A day picked from the calendar and written as words, so "01/12" never reads two ways. */
+function KinDayField(props: {
+  readonly id: string;
+  readonly value: string | null;
+  readonly disabled?: boolean;
+  readonly onChange: (day: string | null) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const { value } = props;
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger
+        render={
+          <Button
+            id={props.id}
+            type="button"
+            variant="outline"
+            {...(props.disabled === undefined ? {} : { disabled: props.disabled })}
+          />
+        }
+      >
+        <CalendarIcon aria-hidden />
+        <span className="min-w-0 flex-1 truncate text-start">
+          {value === null ? KIN_WORK_COPY.pickDate : kinFormDayText(value)}
+        </span>
+      </PopoverTrigger>
+      <PopoverPopup align="start">
+        <Calendar
+          mode="single"
+          {...(weekStartsOn === undefined ? {} : { weekStartsOn })}
+          selected={value === null ? undefined : new Date(`${value}T00:00:00`)}
+          {...(value === null ? {} : { defaultMonth: new Date(`${value}T00:00:00`) })}
+          onSelect={(date) => {
+            setOpen(false);
+            props.onChange(date === undefined ? null : kinWorkDayOf(date));
+          }}
+        />
+        {value === null ? null : (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              setOpen(false);
+              props.onChange(null);
+            }}
+          >
+            {KIN_WORK_COPY.noDate}
+          </Button>
+        )}
+      </PopoverPopup>
+    </Popover>
+  );
 }
 
 export function Field(props: {
@@ -220,7 +298,10 @@ function ContactDetails(props: {
             <Input
               id={at === 0 ? props.id : undefined}
               aria-label={at === 0 ? undefined : `${label} ${at + 1}`}
-              type={email ? "email" : "tel"}
+              // The shared rule decides, so a stored address the browser rejects can still be saved unchanged.
+              {...(email
+                ? { type: "text", inputMode: "email", autoCapitalize: "none", spellCheck: false }
+                : { type: "tel" })}
               value={value}
               maxLength={KIN_WORK_FORM_LIMITS.short}
               autoComplete="off"
@@ -308,6 +389,8 @@ export function KinClientDialog(
   const COPY = useKinSectionWords(props.environmentId, KIN_WORK_FORM_COPY);
   const named = useKinSectionNamed(props.environmentId);
   const { environmentId, orgId, editing } = props;
+  const shell = useKinShell(environmentId);
+  const india = kinIndiaFields(useKinCompanyCountry(props));
   const ownerLevel = useKinOwnerLevel(environmentId);
   const member = props.member ?? !ownerLevel;
   const create = useAtomCommand(kinClient.workClientCreate, { reportFailure: false });
@@ -321,12 +404,16 @@ export function KinClientDialog(
     editing: editing === null ? null : { key: editing.key, rev: editing.rev },
     latest: editing === null ? null : kinClientDraftOf(editing),
     nameOf: (draft) => draft.name,
-    check: kinClientDraftCheck,
+    check: (draft) => kinClientDraftCheck(draft, { india, shell }),
     send: (change) =>
       change.type === "create"
         ? create({
             environmentId,
-            input: { orgId, ...kinClientCreateInput(change.draft), clientRequestId: requestId },
+            input: {
+              orgId,
+              ...kinClientCreateInput(change.draft, { india }),
+              clientRequestId: requestId,
+            },
           })
         : update({
             environmentId,
@@ -334,7 +421,7 @@ export function KinClientDialog(
               orgId,
               key: change.key,
               rev: change.rev,
-              ...kinClientUpdateInput(change.changed),
+              ...kinClientUpdateInput(change.changed, { india }),
             },
           }),
     reread: () => {
@@ -370,9 +457,29 @@ export function KinClientDialog(
     vendor: COPY.party.kindVendor,
   };
   const newProspect = editing === null && draft.kind === "prospect";
+  // A new client asks for its name, type and main contact; the rest waits behind More details.
+  const [more, setMore] = useState(editing !== null);
+  const kindChoice = (
+    <div className="flex flex-col gap-1.5">
+      <Label>{COPY.party.kind}</Label>
+      <ToggleGroup
+        aria-label={COPY.party.kind}
+        value={[draft.kind]}
+        onValueChange={(value) => {
+          const kind = kinds.find((one) => one === value[0]);
+          if (kind !== undefined) form.edit({ kind });
+        }}
+      >
+        {kinds.map((kind) => (
+          <Toggle key={kind} value={kind}>
+            {kindLabel[kind]}
+          </Toggle>
+        ))}
+      </ToggleGroup>
+    </div>
+  );
   // Said on the field itself: on the owner's long form the problem line sits below the fold.
   const nameMissing = state.problem?.text === COPY.party.contactNameMissing;
-  const india = kinIndiaFields(useKinCompanyCountry(props));
   const marketing = useKinMarketing(props);
   const gstinNote = kinClientGstinNote(draft);
   const place = draft.abroad ? ABROAD : draft.placeOfSupply || NO_PLACE;
@@ -381,7 +488,12 @@ export function KinClientDialog(
     if (!outcome.saved) return;
     appAtomRegistry.refresh(kinWorkChoicesAtom(props));
     const saved = outcome.value?.key ?? key;
-    if (saved !== null) props.onSaved(saved);
+    if (saved !== null) {
+      appAtomRegistry.refresh(
+        kinClient.workClient({ environmentId, input: { orgId, key: saved } }),
+      );
+      props.onSaved(saved);
+    }
   };
   return (
     <FormShell
@@ -413,45 +525,7 @@ export function KinClientDialog(
           onChange={(event) => form.edit({ name: event.target.value })}
         />
       </Field>
-      {kinds.length === 0 ? null : (
-        <div className="flex flex-col gap-1.5">
-          <Label>{COPY.party.kind}</Label>
-          <ToggleGroup
-            aria-label={COPY.party.kind}
-            value={[draft.kind]}
-            onValueChange={(value) => {
-              const kind = kinds.find((one) => one === value[0]);
-              if (kind !== undefined) form.edit({ kind });
-            }}
-          >
-            {kinds.map((kind) => (
-              <Toggle key={kind} value={kind}>
-                {kindLabel[kind]}
-              </Toggle>
-            ))}
-          </ToggleGroup>
-        </div>
-      )}
-      <div className="grid gap-4 sm:grid-cols-2">
-        <Field id={ids.source} label={COPY.party.source} moved={moved.source}>
-          <KinCameFromField
-            id={ids.source}
-            value={draft.source}
-            choices={marketing.cameFrom}
-            placeholder={COPY.party.sourcePlaceholder}
-            onChange={(source) => form.edit({ source })}
-          />
-        </Field>
-        <Field id={ids.tags} label={COPY.party.tags} moved={moved.tags}>
-          <Input
-            id={ids.tags}
-            value={draft.tags}
-            placeholder={COPY.party.tagsPlaceholder}
-            autoComplete="off"
-            onChange={(event) => form.edit({ tags: event.target.value })}
-          />
-        </Field>
-      </div>
+      {kinds.length === 0 || editing !== null ? null : kindChoice}
       {editing !== null ? null : (
         <fieldset className="flex flex-col gap-4">
           <legend className="mb-1 text-base/4.5 font-medium text-foreground sm:text-sm/4">
@@ -473,6 +547,7 @@ export function KinClientDialog(
                 <p
                   id={`${ids.contactName}-problem`}
                   role="alert"
+                  ref={bringIntoView}
                   className="text-xs text-destructive-foreground"
                 >
                   {COPY.party.contactNameMissing}
@@ -504,7 +579,39 @@ export function KinClientDialog(
           <p className="-mt-2 text-xs text-muted-foreground">{COPY.contact.detailsHint}</p>
         </fieldset>
       )}
-      {member ? null : (
+      {more ? null : (
+        <div>
+          <Button type="button" size="xs" variant="ghost" onClick={() => setMore(true)}>
+            <PlusIcon />
+            {COPY.party.moreDetails}
+            <span className="text-muted-foreground">{COPY.party.moreDetailsSummary}</span>
+          </Button>
+        </div>
+      )}
+      {!more || kinds.length === 0 || editing === null ? null : kindChoice}
+      {!more ? null : (
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field id={ids.source} label={COPY.party.source} moved={moved.source}>
+            <KinCameFromField
+              id={ids.source}
+              value={draft.source}
+              choices={marketing.cameFrom}
+              placeholder={COPY.party.sourcePlaceholder}
+              onChange={(source) => form.edit({ source })}
+            />
+          </Field>
+          <Field id={ids.tags} label={COPY.party.tags} moved={moved.tags}>
+            <Input
+              id={ids.tags}
+              value={draft.tags}
+              placeholder={COPY.party.tagsPlaceholder}
+              autoComplete="off"
+              onChange={(event) => form.edit({ tags: event.target.value })}
+            />
+          </Field>
+        </div>
+      )}
+      {member || !more ? null : (
         <>
           <Field
             id={ids.terms}
@@ -617,32 +724,59 @@ export function KinClientDialog(
                 </Alert>
               )}
             </>
-          ) : null}
+          ) : (
+            <Field
+              id={ids.gstin}
+              label={COPY.party.taxNumber}
+              hint={COPY.party.taxNumberHint}
+              moved={moved.gstin}
+            >
+              <Input
+                id={ids.gstin}
+                value={draft.gstin}
+                maxLength={100}
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(event) => form.edit({ gstin: event.target.value })}
+              />
+            </Field>
+          )}
+          <PrivateSwitch
+            label={COPY.party.accountsForTax}
+            note={COPY.party.accountsForTaxHint}
+            checked={draft.accountsForTax}
+            disabled={state.saving}
+            onChange={(accountsForTax) => form.edit({ accountsForTax })}
+          />
         </>
       )}
-      <Field id={ids.notes} label={COPY.party.notes} moved={moved.notes}>
-        <Textarea
-          id={ids.notes}
-          rows={3}
-          value={draft.notes}
-          maxLength={KIN_WORK_FORM_LIMITS.notes}
-          placeholder={COPY.party.notesPlaceholder}
-          onChange={(event) => form.edit({ notes: event.target.value })}
-        />
-      </Field>
+      {!more ? null : (
+        <Field id={ids.notes} label={COPY.party.notes} moved={moved.notes}>
+          <Textarea
+            id={ids.notes}
+            rows={3}
+            value={draft.notes}
+            maxLength={KIN_WORK_FORM_LIMITS.notes}
+            placeholder={COPY.party.notesPlaceholder}
+            onChange={(event) => form.edit({ notes: event.target.value })}
+          />
+        </Field>
+      )}
       {member ? (
         <p className="text-xs text-muted-foreground">{COPY.party.memberHint}</p>
-      ) : (
+      ) : !more ? null : (
         <PrivateSwitch
-          label={KIN_CLIENTS.privateLabel}
-          note={kinClientPrivateNote({
-            private: draft.private,
-            wasPrivate: editing?.sensitive ?? false,
-            hides: props.privateHides,
-          })}
-          checked={draft.private}
+          label={KIN_CLIENTS.visibleLabel}
+          note={named(
+            kinClientPrivateNote({
+              private: draft.private,
+              wasPrivate: editing?.sensitive ?? false,
+              hides: props.privateHides,
+            }),
+          )}
+          checked={!draft.private}
           disabled={state.saving}
-          onChange={(checked) => form.edit({ private: checked })}
+          onChange={(visible) => form.edit({ private: !visible })}
         />
       )}
     </FormShell>
@@ -849,7 +983,8 @@ export function KinProjectDialog(
     readonly onClose: () => void;
   },
 ) {
-  const { environmentId, orgId, editing } = props;
+  const { environmentId, orgId, editing, directory } = props;
+  const named = useKinSectionNamed(environmentId);
   const [members, setMembers] = useState<ReadonlyArray<KinWorkPrincipal>>([]);
   // The form keeps the `send` it was made with, so it reads who is picked at save time.
   const picked = useRef<ReadonlyArray<KinWorkPrincipal>>([]);
@@ -956,13 +1091,11 @@ export function KinProjectDialog(
           )}
         </div>
         <Field id={ids.target} label={COPY.project.target} moved={moved.target ?? undefined}>
-          <Input
+          <KinDayField
             id={ids.target}
-            type="date"
-            value={draft.target ?? ""}
-            onChange={(event) =>
-              form.edit({ target: event.target.value === "" ? null : event.target.value })
-            }
+            value={draft.target}
+            disabled={state.saving}
+            onChange={(day) => form.edit({ target: day })}
           />
         </Field>
       </div>
@@ -1008,13 +1141,11 @@ export function KinProjectDialog(
           </Field>
         </KinCountryFirstField>
         <Field id={ids.startsOn} label={COPY.project.startsOn} moved={moved.startsOn ?? undefined}>
-          <Input
+          <KinDayField
             id={ids.startsOn}
-            type="date"
-            value={draft.startsOn ?? ""}
-            onChange={(event) =>
-              form.edit({ startsOn: event.target.value === "" ? null : event.target.value })
-            }
+            value={draft.startsOn}
+            disabled={state.saving}
+            onChange={(day) => form.edit({ startsOn: day })}
           />
         </Field>
         {draft.billing === "retainer" || draft.renewsOn !== null ? (
@@ -1023,13 +1154,11 @@ export function KinProjectDialog(
             label={COPY.project.renewsOn}
             moved={moved.renewsOn ?? undefined}
           >
-            <Input
+            <KinDayField
               id={ids.renewsOn}
-              type="date"
-              value={draft.renewsOn ?? ""}
-              onChange={(event) =>
-                form.edit({ renewsOn: event.target.value === "" ? null : event.target.value })
-              }
+              value={draft.renewsOn}
+              disabled={state.saving}
+              onChange={(day) => form.edit({ renewsOn: day })}
             />
           </Field>
         ) : null}
@@ -1049,27 +1178,56 @@ export function KinProjectDialog(
           </Field>
         )}
       </div>
-      {editing === null && props.directory !== undefined ? (
+      {editing === null && directory !== undefined ? (
         <div className="flex flex-col gap-1.5">
-          <Label>{KIN_PROJECT_PEOPLE.choose}</Label>
+          <Label>{KIN_PROJECTS.people}</Label>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {members.map((who) => {
+              const name = kinWorkName(who, directory.names);
+              return (
+                <Badge key={kinWorkPrincipalKey(who)} variant="outline">
+                  {name}
+                  <button
+                    type="button"
+                    aria-label={KIN_PROJECT_PEOPLE.remove(name)}
+                    disabled={state.saving}
+                    onClick={() => pick(members.filter((one) => !kinWorkSamePrincipal(one, who)))}
+                    className="rounded-sm outline-none ring-ring focus-visible:ring-2 focus-visible:ring-inset"
+                  >
+                    <XIcon aria-hidden className="size-3" />
+                  </button>
+                </Badge>
+              );
+            })}
+            <Popover>
+              <PopoverTrigger
+                render={<Button type="button" size="sm" variant="ghost" disabled={state.saving} />}
+              >
+                <PlusIcon />
+                {KIN_PROJECT_PEOPLE.add}
+              </PopoverTrigger>
+              <PopoverPopup align="start" className="w-80">
+                <div className="flex max-h-80 flex-col overflow-y-auto">
+                  <KinProjectPeoplePicker
+                    people={directory.people}
+                    names={directory.names}
+                    on={[]}
+                    picked={members}
+                    disabled={state.saving}
+                    onChange={pick}
+                  />
+                </div>
+              </PopoverPopup>
+            </Popover>
+          </div>
           <p className="text-xs text-muted-foreground">
             {draft.private ? KIN_PROJECT_PEOPLE.privateDetail : KIN_PROJECT_PEOPLE.detail}
           </p>
-          <div className="max-h-64 overflow-y-auto rounded-md border border-border p-1">
-            <KinProjectPeoplePicker
-              people={props.directory.people}
-              names={props.directory.names}
-              on={[]}
-              picked={members}
-              disabled={state.saving}
-              onChange={pick}
-            />
-          </div>
         </div>
       ) : null}
       <PrivateSwitch
         label={KIN_MARKETING.campaign}
-        note={KIN_MARKETING.campaignHint}
+        note={named(KIN_MARKETING.campaignHint)}
         checked={draft.campaign}
         disabled={state.saving}
         onChange={(campaign) => form.edit({ campaign })}
@@ -1195,11 +1353,10 @@ export function KinMilestoneDialog(
         />
       </Field>
       <Field id={ids.due} label="Due">
-        <Input
+        <KinDayField
           id={ids.due}
-          type="date"
-          value={due}
-          onChange={(event) => setDue(event.target.value)}
+          value={due === "" ? null : due}
+          onChange={(day) => setDue(day ?? "")}
         />
       </Field>
     </FormShell>

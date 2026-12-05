@@ -3,6 +3,7 @@ import {
   KIN_MESSAGE_LINKS_CAP,
   type KinChatMember,
   type KinMessage,
+  type KinMessageFileChip,
   type KinMessageLink,
   type KinMessageLinkTarget,
   type KinOrgId,
@@ -20,10 +21,14 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { oneLine } from "../text.ts";
+import { chips as fileChips } from "../files/visibility.ts";
+import { shortHash } from "../shortHash.ts";
 import { turnChanges } from "../lead/turnChanges.ts";
-import { ownerLevel } from "../people/KinAccess.ts";
+import { accessSql, isOwnerLevelSql, ownerLevel } from "../people/KinAccess.ts";
 import {
   KIN_OWNER_LEVEL,
+  linkRecordGrants,
   seenBy,
   viewerOfPeople,
   listNumberSeenBy,
@@ -160,6 +165,62 @@ const noteOf = (row: {
     ? `${row.title} · ${STATE_WORDS[row.state] ?? row.state}`
     : row.title;
 
+const directAgentChats = (sql: SqlClient.SqlClient, orgId: KinOrgId, personId: KinPersonId) =>
+  sql`FROM kin_chats c
+    JOIN kin_chat_members me ON me.org_id = c.org_id AND me.chat_id = c.chat_id
+      AND me.principal_kind = 'person' AND me.person_id = ${personId} AND me.left_at IS NULL
+    JOIN kin_chat_members am ON am.org_id = c.org_id AND am.chat_id = c.chat_id
+      AND am.principal_kind = 'agent' AND am.left_at IS NULL
+    JOIN kin_agents a ON a.org_id = c.org_id AND a.agent_id = am.agent_id AND a.retired_at IS NULL
+    WHERE c.org_id = ${orgId} AND c.kind = 'direct' AND c.archived_at IS NULL`;
+
+export const linkAccessStamp = Effect.fn("KinMessageLinks.accessStamp")(function* (
+  orgId: KinOrgId,
+  personId: KinPersonId,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const [row] = yield* sql<{ grants: string }>`
+    WITH reader AS (
+      SELECT ${sql.literal(accessSql("p"))} AS access, ${sql.literal(isOwnerLevelSql("p"))} AS owner_level,
+        sees_clients, sees_docs, sees_money
+        FROM kin_people p WHERE p.org_id = ${orgId} AND p.person_id = ${personId}
+    ), openAgentChats AS (
+      SELECT c.chat_id ${directAgentChats(sql, orgId, personId)}
+    ), closedAgentChats AS (
+      SELECT DISTINCT c.chat_id FROM kin_chat_members me
+        JOIN kin_chats c ON c.org_id = me.org_id AND c.chat_id = me.chat_id
+        WHERE me.org_id = ${orgId} AND me.person_id = ${personId} AND c.kind = 'direct'
+          AND EXISTS (SELECT 1 FROM kin_chat_members am WHERE am.org_id = c.org_id
+            AND am.chat_id = c.chat_id AND am.principal_kind = 'agent')
+          AND c.chat_id NOT IN (SELECT chat_id FROM openAgentChats)
+    )
+    SELECT json_array(
+      access, sees_clients, sees_docs, sees_money,
+      (SELECT json_group_array(id ORDER BY id) FROM (
+        SELECT DISTINCT json_extract(j.value, '$.id') AS id
+        FROM kin_company_shell sh, json_each(sh.shell_json) j
+        WHERE sh.org_id = ${orgId} AND (
+          (json_extract(j.value, '$.id') = 'money' AND json_type(j.value, '$.on') = 'false')
+          OR (json_extract(j.value, '$.id') IN ('clients', 'deals')
+            AND json_extract(j.value, '$.on') = 0)
+        )
+      )),
+      (SELECT json_group_array(chat_id ORDER BY chat_id) FROM closedAgentChats),
+      CASE WHEN NOT owner_level THEN (
+        SELECT json_group_array(json_array(kind, grant_id) ORDER BY kind, grant_id)
+        FROM (
+          ${linkRecordGrants(sql, orgId, personId)}
+          UNION ALL
+          SELECT 'groupChat', json_array(me.chat_id, me.joined_seq) FROM kin_chat_members me
+            JOIN kin_chats c ON c.org_id = me.org_id AND c.chat_id = me.chat_id
+            WHERE me.org_id = ${orgId} AND me.person_id = ${personId}
+              AND me.left_at IS NULL AND c.kind IN ('team_group', 'project_group')
+        )
+      ) END
+    ) AS grants FROM reader`;
+  return shortHash(row?.grants ?? "null", 16);
+});
+
 /** What this viewer may open, read once for a batch of messages. */
 const linkSources = Effect.fn("KinMessageLinks.sources")(function* (
   orgId: KinOrgId,
@@ -173,15 +234,7 @@ const linkSources = Effect.fn("KinMessageLinks.sources")(function* (
   const sql = yield* SqlClient.SqlClient;
   // Their own direct chats with agents: the chat a name like "Finance" opens.
   const agents = yield* sql<{ name: string; chatId: string }>`SELECT a.display_name AS name,
-      c.chat_id AS "chatId"
-    FROM kin_chats c
-    JOIN kin_chat_members me ON me.org_id = c.org_id AND me.chat_id = c.chat_id
-      AND me.principal_kind = 'person' AND me.person_id = ${personId} AND me.left_at IS NULL
-    JOIN kin_chat_members am ON am.org_id = c.org_id AND am.chat_id = c.chat_id
-      AND am.principal_kind = 'agent' AND am.left_at IS NULL
-    JOIN kin_agents a ON a.org_id = c.org_id AND a.agent_id = am.agent_id AND a.retired_at IS NULL
-    WHERE c.org_id = ${orgId} AND c.kind = 'direct' AND c.archived_at IS NULL
-    ORDER BY c.created_at`;
+      c.chat_id AS "chatId" ${directAgentChats(sql, orgId, personId)} ORDER BY c.created_at`;
   const people = yield* sql<{ name: string; personId: string }>`SELECT display_name AS name,
       person_id AS "personId" FROM kin_people
     WHERE org_id = ${orgId} AND removed_at IS NULL AND person_id <> ${personId}`;
@@ -271,9 +324,7 @@ const linkSources = Effect.fn("KinMessageLinks.sources")(function* (
     names: names.filter((one) => counts.get(one.name) === 1),
     keys: new Map(
       keyed.map((row) => {
-        const name = (typeof row.number === "string" ? row.number : row.title)
-          .replace(/\s+/g, " ")
-          .trim();
+        const name = oneLine(typeof row.number === "string" ? row.number : row.title);
         return [row.key, { ...record(row), ...(name === "" ? {} : { name }) }];
       }),
     ),
@@ -286,7 +337,6 @@ const BARE_THREAD =
 // Only a link's thread id matters here; a v1 link names no environment.
 const ANY_ENVIRONMENT = EnvironmentId.make("kin");
 const HELPER_TASK = "a helper task";
-const plainTitle = (title: string) => title.replace(/\s+/g, " ").trim();
 const bareThreadId = (token: string) =>
   token.startsWith("t3-thread:") ? (parseThreadLinkHref(token)?.threadId ?? null) : token;
 
@@ -332,8 +382,8 @@ export const nameThreads = Effect.fn("KinMessageLinks.nameThreads")(function* (
         ORDER BY t.thread_id`;
   const titles = new Map<string, string>();
   for (const row of [...agents, ...cards])
-    if (row.title !== null && plainTitle(row.title) !== "")
-      titles.set(row.threadId, plainTitle(row.title));
+    if (row.title !== null && oneLine(row.title) !== "")
+      titles.set(row.threadId, oneLine(row.title));
   const titleOf = (threadId: string) => {
     const title = titles.get(threadId);
     if (title !== undefined) return title;
@@ -414,7 +464,7 @@ export const nameKeys = Effect.fn("KinMessageLinks.nameKeys")(function* (
   // From the end, so earlier indexes stay put.
   for (const match of matches.toReversed()) {
     const row = byKey.get(match[1]!)!;
-    const name = row.number ?? row.title.replace(/\s+/g, " ").trim();
+    const name = row.number ?? oneLine(row.title);
     const from = match.index;
     const to = from + match[1]!.length;
     const before = out.slice(0, from);
@@ -479,10 +529,12 @@ export const withLinks = Effect.fn("KinMessageLinks.withLinks")(function* (
   options: { readonly receipts: boolean } = { receipts: true },
 ) {
   if (reader?._tag !== "person") return messages;
+  const withFiles = drawFiles(orgId, reader.personId);
   const texts = messages.filter(
     (message) => message.kind === "text" && message.status !== "deleted",
   );
-  if (texts.length === 0) return yield* withdrawnSaid(orgId, reader.personId, messages);
+  if (texts.length === 0)
+    return yield* withFiles(yield* withdrawnSaid(orgId, reader.personId, messages));
   const owner = yield* ownerLevel(orgId, reader.personId);
   const viewer = owner ? KIN_OWNER_LEVEL : viewerOfPeople([reader.personId]);
   const sql = yield* SqlClient.SqlClient;
@@ -526,18 +578,49 @@ export const withLinks = Effect.fn("KinMessageLinks.withLinks")(function* (
         agentTexts.map((message) => message.messageId),
       )
     : new Map<string, KinTurnChanges>();
-  return (yield* withdrawnSaid(orgId, reader.personId, messages, owner)).map((message) => {
-    if (message.kind !== "text" || message.status === "deleted") return message;
-    // A person's own words keep their keys as typed; an agent's read as names.
-    const links: ReadonlyArray<KinMessageLink> =
-      message.author._tag === "agent"
-        ? match(message.body)
-        : match(message.body).map(({ name: _name, ...link }) => link);
-    const turn = receipts.get(message.messageId);
-    return {
-      ...message,
-      ...(links.length === 0 ? {} : { links }),
-      ...(turn === undefined ? {} : { turnChanges: turn }),
-    };
-  });
+  const said = yield* withdrawnSaid(orgId, reader.personId, messages, owner);
+  return yield* withFiles(
+    said.map((message) => {
+      if (message.kind !== "text" || message.status === "deleted") return message;
+      // A person's own words keep their keys as typed; an agent's read as names.
+      const links: ReadonlyArray<KinMessageLink> =
+        message.author._tag === "agent"
+          ? match(message.body)
+          : match(message.body).map(({ name: _name, ...link }) => link);
+      const turn = receipts.get(message.messageId);
+      return {
+        ...message,
+        ...(links.length === 0 ? {} : { links }),
+        ...(turn === undefined ? {} : { turnChanges: turn }),
+      };
+    }),
+  );
 });
+
+/**
+ * Each mentioned file as this reader may see it now: its current name and place, in Trash, or
+ * locked with no name. Read from the index alone, so a slow disk never holds up a chat.
+ */
+const drawFiles =
+  (orgId: KinOrgId, personId: KinPersonId) => (messages: ReadonlyArray<KinMessage>) =>
+    Effect.gen(function* () {
+      const ids = [
+        ...new Set(messages.flatMap((message) => (message.fileRefs ?? []).map((ref) => ref.id))),
+      ];
+      if (ids.length === 0) return messages;
+      const drawn = new Map(
+        (yield* fileChips(orgId, { _tag: "person", personId, ownTap: false }, ids)).map(
+          (chip) => [chip.id, chip] as const,
+        ),
+      );
+      return messages.map((message) =>
+        message.fileRefs === undefined || message.fileRefs.length === 0
+          ? message
+          : {
+              ...message,
+              files: message.fileRefs.map(
+                (ref): KinMessageFileChip => drawn.get(ref.id) ?? { _tag: "locked", id: ref.id },
+              ),
+            },
+      );
+    });

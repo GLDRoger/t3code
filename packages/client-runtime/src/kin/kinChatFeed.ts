@@ -3,6 +3,7 @@ import { kinNow } from "./kinNow.ts";
 import { kinMessageText } from "./kinMessagePage.ts";
 import {
   EnvironmentAuthorizationError,
+  KIN_TEXT_LOCALE,
   KinTaskCardState,
   type EnvironmentId,
   type KinChatHistoryInput,
@@ -11,6 +12,7 @@ import {
   type KinOrgsListResult,
   type KinPersonId,
   type KinRecordKey,
+  type KinWaitingItem,
   type KinWidget,
   kinIsBrief,
   kinThreadLinksAsWords,
@@ -23,6 +25,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
 
+import { formatConjunctionList } from "../listFormat.ts";
 import { kinAttachmentSummary } from "./kinAttachments.ts";
 import { kinMessageOnMyClock } from "./kinAway.ts";
 import { kinHostLink, type KinRouteHost } from "./kinHost.ts";
@@ -32,9 +35,10 @@ import {
   type KinChatClosedReason,
   type KinChatState,
 } from "./kinInboxModel.ts";
-import { kinTapAnswersChoice, kinTapText } from "./kinTap.ts";
+import { kinTapAnswersChoice, kinTapLine } from "./kinTap.ts";
 import { kinLinkLabel, kinSafeWebUrl } from "./kinLinks.ts";
-import { kinReplyKey, type KinHeldDraft } from "./kinLive.ts";
+import { kinAskTurnKey, kinPostedReplyWakeup, kinReplyKey, type KinHeldDraft } from "./kinLive.ts";
+import { kinReplyButtons, type KinReplyButton } from "./kinReplyButtons.ts";
 import { kinPlainTables, kinSentences } from "./kinScreenState.ts";
 import type { KinSynced } from "./kinStreams.ts";
 
@@ -81,7 +85,7 @@ export function kinChatScreenState(
   }
   const loaded = chat === null ? null : Option.getOrNull(AsyncResult.value(chat));
   if (host.probe._tag === "error" && loaded === null) {
-    return { _tag: "error", message: "Couldn't reach Kin.", retry: "orgs" };
+    return { _tag: "error", message: "Couldn't reach Avalon Flow.", retry: "orgs" };
   }
   const offline = kinHostLink(host) === "offline";
   if (chat === null || chat._tag === "Initial") {
@@ -92,7 +96,7 @@ export function kinChatScreenState(
     const error = Cause.squash(chat.cause);
     if (isAuthorizationError(error)) return { _tag: "unauthorized" };
     const text = error instanceof Error && error.message.length > 0 ? error.message : null;
-    message = text ?? "Kin didn't answer.";
+    message = text ?? "Avalon Flow didn't answer.";
   }
   if (loaded !== null) {
     const { value } = loaded;
@@ -110,7 +114,7 @@ export function kinChatScreenState(
   }
   if (offline) return { _tag: "offline" };
   if (!host.connected) return { _tag: "loading" };
-  return { _tag: "error", message: message ?? "Kin didn't answer.", retry: "chat" };
+  return { _tag: "error", message: message ?? "Avalon Flow didn't answer.", retry: "chat" };
 }
 
 /** Why a chat can't be shown, in words: never the host's reason code. */
@@ -126,8 +130,8 @@ export function kinChatGoneCopy(reason: "left" | KinChatClosedReason): {
       };
     case "disabled":
       return {
-        title: "Kin is turned off on this server",
-        detail: "Ask whoever runs Kin here to turn it back on, then come back.",
+        title: "Avalon Flow is turned off on this server",
+        detail: "Ask whoever runs Avalon Flow here to turn it back on, then come back.",
       };
     case "limit":
       return {
@@ -143,7 +147,7 @@ export function kinChatGoneCopy(reason: "left" | KinChatClosedReason): {
     default:
       return {
         title: "This chat isn't available",
-        detail: "Kin couldn't open this chat. Go back to your chats and open it again.",
+        detail: "Avalon Flow couldn't open this chat. Go back to your chats and open it again.",
       };
   }
 }
@@ -224,6 +228,7 @@ export type KinFeedRow =
       readonly type: "message";
       readonly key: string;
       readonly message: KinMessage;
+      readonly footerInFeed?: true;
       readonly own: boolean;
       /** Who wrote it, for others' messages; the author line shows only when `showAuthor`. */
       readonly authorLabel: string;
@@ -231,6 +236,12 @@ export type KinFeedRow =
       readonly showAuthor: boolean;
       /** The row above is a bubble by the same author, so this one sits tight under it. */
       readonly continues: boolean;
+    }
+  | {
+      readonly type: "footer";
+      readonly key: string;
+      readonly message: KinMessage;
+      readonly buttons?: ReadonlyArray<KinReplyButton>;
     }
   /** A reply still streaming. Its key is its durable message's, so the bubble stays in place. */
   | {
@@ -245,8 +256,12 @@ export type KinFeedRow =
       readonly type: "system";
       readonly key: string;
       readonly message: KinMessage;
+      /** A notice's heading, when the host gave it one as its own first paragraph. */
+      readonly title: string | null;
       /** What the line reads; a no-reply notice drops its "send it again" ask. */
       readonly text: string;
+      /** The notice that no agent is running offers the way to Agents. */
+      readonly openAgents: boolean;
       /** The viewer's message to send again when the lead didn't answer it; null offers nothing. */
       readonly retry: string | null;
       /** The task or project a hand-off notice is about, to open from the line; null for none. */
@@ -295,6 +310,22 @@ export type KinFeedRow =
       readonly lastSeq: number;
     };
 
+type KinFoldFeedRow = Extract<KinFeedRow, { readonly type: "fold" }>;
+
+/** "Tech lead and Agent talked it over": who a folded run's agents are, and whether they still are. */
+export const kinFoldTalk = (row: Pick<KinFoldFeedRow, "authors" | "open">) =>
+  `${row.authors.length === 0 ? "Agents" : formatConjunctionList(row.authors, KIN_TEXT_LOCALE)} ${row.open ? "are still talking it over" : "talked it over"}`;
+
+/** A folded run's decision, as its first line in plain text; the decision itself is markdown. */
+export const kinFoldDecision = (row: Pick<KinFoldFeedRow, "decision">) =>
+  row.decision === null
+    ? null
+    : (row.decision
+        .split("\n")
+        .find((line) => line.trim().length > 0)
+        ?.replace(/[*_`#>]/g, "")
+        .trim() ?? "");
+
 const ROLE_LABELS = { owner: "Owner", member: "Member", guest: "Guest" } as const;
 
 function kinAuthorLabel(message: KinMessage, viewer: KinFeedViewer): string {
@@ -302,7 +333,7 @@ function kinAuthorLabel(message: KinMessage, viewer: KinFeedViewer): string {
   if (author._tag === "agent") return viewer.agentNames.get(author.agentId) ?? "Agent";
   if (author._tag === "human")
     return viewer.memberNames?.get(author.memberId) ?? ROLE_LABELS[message.authorRole];
-  return "Kin";
+  return "Avalon Flow";
 }
 
 /**
@@ -370,14 +401,63 @@ const kinNoticeOpen = (message: Pick<KinMessage, "messageId" | "body">) => {
   } satisfies KinNoticeOpen;
 };
 
+// The no-agent notice leads with a heading paragraph ("No agent is running\n\nNobody is …").
+const NOTICE_HEADING = /^([^\n.:!?]{1,60})\n\n([\s\S]+)$/;
+const noticeHeading = (body: string) => {
+  const found = NOTICE_HEADING.exec(body);
+  return found === null ? { title: null, text: body } : { title: found[1]!, text: found[2]! };
+};
+// `hostBackup.ts` posts it while no agent is awake.
+const NO_AGENT_NOTICE = "kin-no-lead:";
+/**
+ * A no-agent notice the host has closed because an agent is awake again, so its present tense
+ * is false. `waiting` is the viewer's open items from the inbox; null while unread keeps it.
+ */
+export const kinNoAgentNoticeOver = (
+  message: Pick<KinMessage, "messageId">,
+  waiting: ReadonlyArray<Pick<KinWaitingItem, "messageId">> | null,
+) =>
+  message.messageId.startsWith(NO_AGENT_NOTICE) &&
+  waiting !== null &&
+  !waiting.some((item) => item.messageId === message.messageId);
+
 // The host's notices for a reply that never came (KinReplyBridge); their ids carry the wake-up.
-const RETRY_NOTICES = ["kin-no-reply:", "kin-partway:", "kin-retrying:", "kin-failed:"];
+const FAILED_NOTICES = ["kin-no-reply:", "kin-partway:", "kin-failed:"];
 const retryNotice = (message: KinMessage) =>
-  RETRY_NOTICES.some((prefix) => message.messageId.startsWith(prefix));
+  kinFailedTurnNotice(message) || message.messageId.startsWith("kin-retrying:");
+/** The host's notice for a turn that ended without its reply; "trying again" is not one. */
+export const kinFailedTurnNotice = (message: Pick<KinMessage, "messageId">) =>
+  FAILED_NOTICES.some((prefix) => message.messageId.startsWith(prefix));
+/**
+ * What each retry notice could send again: the viewer's words when the last thing they sent before
+ * it was typed. The notice names only its wake-up, so this is the feed's best reading; after a tap
+ * it offers nothing, since the host gives a tap back to its card to be tapped again.
+ */
+function retryInputs(messages: ReadonlyArray<KinMessage>, personId: KinPersonId | null) {
+  const inputs = new Map<string, string | null>();
+  let last: string | null = null;
+  for (const message of messages) {
+    const own = message.author._tag === "human" && message.author.personId === personId;
+    // Retry resends words, and the host brings back their files; a picture alone has none.
+    if (own && message.kind === "text" && message.status === "posted")
+      last = message.body.trim() === "" ? null : message.body;
+    else if (own && message.kind === "widget_action") last = null;
+    else if (retryNotice(message)) inputs.set(message.messageId, last);
+  }
+  return inputs;
+}
 // "Trying again" stops offering Retry once the agent speaks: the host's own retry worked.
 const hostRetrying = (message: KinMessage) => message.messageId.startsWith("kin-retrying:");
+// The host rewrites a "trying again" line this way once its retry worked; a healed failure says nothing.
+const healedRetry = (message: KinMessage) =>
+  hostRetrying(message) && message.body.endsWith("Tried again and it worked.");
 // Hosts before Retry asked the owner to resend in the notice itself.
 const RETRY_HINT = /\s*Send your message again[^.]*\.\s*$/;
+// The host's reason for a reply it withheld unexpectedly says nothing the owner can act on but Retry.
+const WITHHELD_UNEXPECTED =
+  /'s reply couldn't be posted: (?:Kin|Avalon Flow) couldn't post it for a reason it didn't expect[\s\S]*$/;
+const noticeText = (body: string) =>
+  body.replace(RETRY_HINT, "").replace(WITHHELD_UNEXPECTED, "'s reply didn't arrive.");
 
 // A deleted message stays in its run, so deleting one doesn't split the fold in two.
 const foldRunId = (message: KinMessage) =>
@@ -391,7 +471,7 @@ const messageRowKey = (message: KinMessage) =>
     ? message.clientMessageId
     : message.messageId;
 
-// A card tap shows as the button's label, never its JSON, and never repeats the card it answered.
+// A card tap shows as the button's label and the card's title, never its JSON or the card itself.
 const shownMessage = (message: KinMessage): KinMessage => {
   // Bills added from Money ride on their card's message; they show in its review list.
   if (isSystem(message) && message.widgetId?.startsWith("bills:") === true)
@@ -400,7 +480,7 @@ const shownMessage = (message: KinMessage): KinMessage => {
   if (isSystem(message) && message.widgetId !== null)
     return message.body === "" ? message : { ...message, body: "" };
   if (message.kind !== "widget_action") return message;
-  return { ...message, body: kinTapText(message.body), widgetId: null };
+  return { ...message, body: kinTapLine(message.body), widgetId: null };
 };
 
 // Rows for unchanged messages keep their identity, so one new message doesn't redraw every bubble.
@@ -454,10 +534,297 @@ const authorKey = (message: KinMessage) =>
       ? `agent:${message.author.agentId}`
       : message.author.memberId;
 
+// The server's `isAgentHandoff` (apps/server/src/kin/chat/sharing.ts); the two must say the same.
+// What one agent passed another is that agent's input: a device may still hold rows sent before.
+const handoffPrefixes = ["kin-handoff:", "kin-handoff-back:"] as const;
+const isAgentHandoff = (message: KinMessage) =>
+  message.discussionId === undefined &&
+  message.relay?.personId === undefined &&
+  handoffPrefixes.some((prefix) => message.messageId.startsWith(prefix));
+
+type FeedEntry = KinMessage | KinHeldDraft;
+
+const FLOOR_RUN_ID = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
+
+// A Team-room ask spends a floor grant; team_say writes into the discussion's synthetic run.
+function teamCardScope(card: KinMessage, reply: KinMessage) {
+  return (
+    card.discussionId === undefined &&
+    card.floorRunId !== null &&
+    FLOOR_RUN_ID.test(card.floorRunId) &&
+    reply.discussionId !== undefined &&
+    reply.floorRunId === `team:${reply.discussionId}`
+  );
+}
+
+function sameCardTurn(card: KinMessage, entry: FeedEntry) {
+  if (entry.sourceWakeupId === undefined || entry.sourceWakeupId !== card.sourceWakeupId)
+    return false;
+  if ("draftId" in entry)
+    return (
+      card.author._tag === "agent" &&
+      card.author.agentId === entry.agentId &&
+      card.floorRunId === null &&
+      card.discussionId === undefined
+    );
+  return (
+    entry.kind === "text" &&
+    entry.status === "posted" &&
+    entry.author._tag === "agent" &&
+    card.author._tag === "agent" &&
+    entry.author.agentId === card.author.agentId &&
+    entry.author.threadId === card.author.threadId &&
+    entry.orgId === card.orgId &&
+    entry.chatId === card.chatId &&
+    ((entry.floorRunId === card.floorRunId && entry.discussionId === card.discussionId) ||
+      teamCardScope(card, entry)) &&
+    entry.relay === undefined
+  );
+}
+
+function isStandaloneCard(message: KinMessage) {
+  return (
+    message.sourceWakeupId !== undefined &&
+    message.author._tag === "agent" &&
+    message.kind === "text" &&
+    message.status === "posted" &&
+    message.relay === undefined &&
+    message.widgetId !== null &&
+    message.body.trim() === ""
+  );
+}
+
+// Move only card-only rows, and never across another turn. Keep each card in its original order.
+function replyBeforeCards(
+  messages: ReadonlyArray<KinMessage>,
+  drafts: ReadonlyArray<KinHeldDraft>,
+) {
+  const entries: ReadonlyArray<FeedEntry> =
+    drafts.length === 0 ? messages : [...messages, ...drafts];
+  const ordered: FeedEntry[] = [];
+  const teamCardRuns = new Map<KinMessage, string>();
+  let cards: KinMessage[] = [];
+  for (const entry of entries) {
+    const draft = "draftId" in entry;
+    const card = !draft && isStandaloneCard(entry);
+    if (
+      cards.length > 0 &&
+      (!sameCardTurn(cards[0]!, entry) ||
+        (!draft && !card && (entry.widgetId !== null || entry.body.trim() === "")))
+    ) {
+      ordered.push(...cards);
+      cards = [];
+    }
+    if (card) cards.push(entry);
+    else {
+      ordered.push(entry);
+      if (!draft && cards.length > 0 && teamCardScope(cards[0]!, entry)) {
+        for (const held of cards) teamCardRuns.set(held, entry.floorRunId!);
+        ordered.push(...cards);
+        cards = [];
+      }
+    }
+  }
+  ordered.push(...cards);
+  return { ordered: placeDeferredAsks(ordered), teamCardRuns };
+}
+
+// An unrelated row can break the ordinary grouping; only these asks still belong below their words.
+function placeDeferredAsks(entries: ReadonlyArray<FeedEntry>): ReadonlyArray<FeedEntry> {
+  const asks: Array<{ entry: KinMessage; index: number }> = [];
+  for (const [index, entry] of entries.entries()) {
+    if (!("draftId" in entry) && entry.ordinaryTurnAsk === true && isStandaloneCard(entry))
+      asks.push({ entry, index });
+  }
+  if (asks.length === 0) return entries;
+  const lastReply = new Map<string, number>();
+  for (const [index, entry] of entries.entries()) {
+    if ("draftId" in entry || kinPostedReplyWakeup(entry) === undefined) continue;
+    const turn = kinAskTurnKey(entry);
+    if (turn !== null) lastReply.set(turn, index);
+  }
+  const moved = new Set<number>();
+  const after = new Map<number, KinMessage[]>();
+  for (const { entry, index } of asks) {
+    const turn = kinAskTurnKey(entry);
+    const at = turn === null ? undefined : lastReply.get(turn);
+    if (at === undefined || at <= index) continue;
+    moved.add(index);
+    const group = after.get(at);
+    if (group === undefined) after.set(at, [entry]);
+    else group.push(entry);
+  }
+  return moved.size === 0
+    ? entries
+    : entries.flatMap((entry, index) =>
+        moved.has(index) ? [] : [entry, ...(after.get(index) ?? [])],
+      );
+}
+
+type ReplyFooterRow = Extract<KinFeedRow, { type: "footer" }>;
+
+const deferredFooters = new WeakMap<
+  MessageRow,
+  { readonly body: MessageRow; readonly footer: ReplyFooterRow }
+>();
+
+function deferredFooter(row: MessageRow) {
+  let held = deferredFooters.get(row);
+  if (held === undefined) {
+    held = {
+      body: { ...row, footerInFeed: true },
+      footer: { type: "footer", key: `footer:${row.key}`, message: row.message },
+    };
+    deferredFooters.set(row, held);
+  }
+  return held;
+}
+
+// Mirrors `replyGroupKey` in apps/server/src/kin/chat/KinChatRepository.ts (used by
+// apps/server/src/kin/chat/ownMessages.ts). `messageForViewer` in
+// apps/server/src/kin/chat/messageView.ts strips `clientMessageId` for human viewers, so
+// consecutive same-turn text bubbles without keys also group by `sourceWakeupId`.
+const CONTINUATION_SUFFIX = /~b(?:[2-9]|[1-9][0-9]+)$/;
+const REPLY_KEY_PREFIX = /^(?:send:)?(?:reply:|kin-send:)/;
+
+function continuesReply(previous: KinMessage, next: KinMessage) {
+  if (
+    next.seq !== previous.seq + 1 ||
+    previous.progress === true ||
+    next.progress === true ||
+    previous.author._tag !== "agent" ||
+    previous.status !== "posted" ||
+    previous.kind !== "text" ||
+    previous.widgetId !== null ||
+    next.widgetId !== null ||
+    previous.form === "brief" ||
+    next.form === "brief" ||
+    previous.turnChanges !== undefined ||
+    previous.body.trim() === "" ||
+    next.body.trim() === "" ||
+    previous.floorRunId !== next.floorRunId ||
+    previous.discussionId !== next.discussionId ||
+    !sameCardTurn(previous, next)
+  )
+    return false;
+  const key = previous.clientMessageId;
+  const continuation = next.clientMessageId;
+  if (key === undefined && continuation === undefined) return true;
+  return (
+    key !== undefined &&
+    REPLY_KEY_PREFIX.test(key) &&
+    continuation !== undefined &&
+    CONTINUATION_SUFFIX.test(continuation) &&
+    continuation.replace(CONTINUATION_SUFFIX, "") === key.replace(CONTINUATION_SUFFIX, "")
+  );
+}
+
+function cardFooterAnchors(rows: ReadonlyArray<KinFeedRow>) {
+  const anchors = new Map<number, number>();
+  for (let index = 1; index < rows.length; index += 1) {
+    const card = rows[index]!;
+    const reply = rows[index - 1]!;
+    if (
+      card.type !== "message" ||
+      !isStandaloneCard(card.message) ||
+      reply.type !== "message" ||
+      reply.message.body.trim() === "" ||
+      !sameCardTurn(card.message, reply.message)
+    )
+      continue;
+    const firstCard = index;
+    while (index + 1 < rows.length) {
+      const next = rows[index + 1]!;
+      if (
+        next.type !== "message" ||
+        !isStandaloneCard(next.message) ||
+        !sameCardTurn(next.message, reply.message)
+      )
+        break;
+      index += 1;
+    }
+    for (let i = firstCard - 1; i >= 0; i -= 1) {
+      const words = rows[i]!;
+      if (
+        words.type !== "message" ||
+        words.message.body.trim() === "" ||
+        !sameCardTurn(card.message, words.message)
+      )
+        break;
+      anchors.set(i, index);
+    }
+  }
+  return anchors;
+}
+
+// Do this after folding: neither a collapsed discussion nor an intervening row lends out footers.
+function placeReplyFooters(rows: ReadonlyArray<KinFeedRow>, buttonsInMenu: boolean) {
+  const replyButtons = (message: Parameters<typeof kinReplyButtons>[0]) =>
+    buttonsInMenu ? [] : kinReplyButtons(message);
+  const anchors = cardFooterAnchors(rows);
+  const footers = new Map<number, ReplyFooterRow[]>();
+  const out: KinFeedRow[] = [];
+  for (let index = 0; index < rows.length; index += 1) {
+    const first = rows[index]!;
+    if (first.type === "message") {
+      let last = first;
+      let group: MessageRow[] | undefined;
+      while (index + 1 < rows.length) {
+        const next = rows[index + 1]!;
+        if (next.type !== "message" || !continuesReply(last.message, next.message)) break;
+        (group ??= [first]).push(next);
+        last = next;
+        index += 1;
+      }
+      const anchor = anchors.get(index);
+      if (group !== undefined) {
+        for (const row of group) out.push(deferredFooter(row).body);
+        const buttons = replyButtons({
+          ...last.message,
+          links: group.flatMap((row) => row.message.links ?? []),
+        });
+        if (buttons.length > 0 || (last.message.turnChanges?.count ?? 0) > 0) {
+          const footer: ReplyFooterRow = {
+            ...deferredFooter(last).footer,
+            buttons,
+          };
+          if (anchor === undefined) out.push(footer);
+          else addFooter(anchor, footer);
+        }
+      } else if (
+        anchor !== undefined &&
+        ((first.message.turnChanges?.count ?? 0) > 0 || replyButtons(first.message).length > 0)
+      ) {
+        const held = deferredFooter(first);
+        out.push(held.body);
+        addFooter(anchor, held.footer);
+      } else out.push(first);
+    } else out.push(first);
+    const after = footers.get(index);
+    if (after !== undefined) out.push(...after);
+  }
+  return out;
+
+  function addFooter(anchor: number, footer: ReplyFooterRow) {
+    const existing = footers.get(anchor);
+    if (existing === undefined) footers.set(anchor, [footer]);
+    else existing.push(footer);
+  }
+}
+
+// Only a posted reply clears a turn's updates: a turn that failed, was stopped or skipped keeps them.
+function repliedTurns(messages: ReadonlyArray<KinMessage>) {
+  const turns = new Set<string>();
+  for (const message of messages) {
+    const wakeupId = kinPostedReplyWakeup(message);
+    if (wakeupId !== undefined) turns.add(wakeupId);
+  }
+  return turns;
+}
+
 /**
- * Feed rows, oldest first, then streaming drafts. A floor run of two or more consecutive agent
- * messages from more than one agent folds into one line (chat spec, interface rule 3); an
- * expanded run lists its messages after that line. One agent's run shows as grouped bubbles.
+ * A floor run of two or more consecutive messages from more than one agent folds into one line;
+ * an expanded run lists its messages after that line. One agent's run shows as grouped bubbles.
  */
 export function buildKinFeedRows(
   messages: ReadonlyArray<KinMessage>,
@@ -470,14 +837,28 @@ export function buildKinFeedRows(
    * `expandedRuns` lists the ones the viewer closed.
    */
   openRuns = false,
+  /** The host's `clearUpdates`: a turn's progress updates go once its reply is posted. */
+  clearUpdates = false,
+  /** A reply's buttons live in its message menu, so a footer row holds only its receipt. */
+  buttonsInMenu = false,
 ): ReadonlyArray<KinFeedRow> {
+  const replied = clearUpdates ? repliedTurns(messages) : null;
   const visible = messages
     .filter(
       (message) =>
         message.status !== "dismissed" &&
+        !(
+          message.progress === true &&
+          message.sourceWakeupId !== undefined &&
+          replied?.has(message.sourceWakeupId) === true
+        ) &&
+        !isAgentHandoff(message) &&
+        !healedRetry(message) &&
         !(message.kind === "widget_action" && kinTapAnswersChoice(message.body)),
     )
     .map((message) => kinMessageOnMyClock(message));
+  const { ordered, teamCardRuns } = replyBeforeCards(visible, drafts);
+  const runOf = (message: KinMessage) => teamCardRuns.get(message) ?? foldRunId(message);
   const rows: KinFeedRow[] = [];
   const foldKeys = new Set<string>();
   let previousAuthor: string | null = null;
@@ -485,6 +866,8 @@ export function buildKinFeedRows(
   let previousAt: string | null = null;
 
   const startDay = (message: KinMessage) => {
+    // An older card under a newer reply does not start a backwards time divider.
+    if (message.widgetId !== null && previousAt !== null && message.createdAt < previousAt) return;
     const day = kinLocalDayKey(message.createdAt);
     const gap = gapBefore(previousAt, message.createdAt);
     previousAt = message.createdAt;
@@ -495,7 +878,16 @@ export function buildKinFeedRows(
     rows.push(dayRow(message, key, now));
   };
 
-  let lastOwnText: string | null = null;
+  const retries = retryInputs(messages, viewer.personId);
+  // A card keeps its place when it changes, so a host retry that only updated one ("Done.") shows
+  // as that card's change coming after the notice.
+  const lastCardChange = visible.reduce(
+    (latest, message) =>
+      message.widgetId === null ? latest : Math.max(latest, message.changeSeq ?? -1),
+    -1,
+  );
+  const cardChangedSince = (notice: KinMessage) =>
+    notice.changeSeq !== undefined && lastCardChange > notice.changeSeq;
   const openRetries: number[] = [];
   const closeRetries = (which: (row: SystemRow) => boolean) => {
     for (let at = openRetries.length - 1; at >= 0; at--) {
@@ -555,19 +947,26 @@ export function buildKinFeedRows(
       !kinIsBrief(message.body, message.form)
     ) {
       const notice = retryNotice(message);
-      const retry = notice ? lastOwnText : null;
+      const retry =
+        notice && !(hostRetrying(message) && cardChangedSince(message))
+          ? (retries.get(message.messageId) ?? null)
+          : null;
       if (notice) {
         for (const index of retryingRows) superseded.add(index);
         retryingRows = hostRetrying(message) ? [rows.length] : [];
         closeRetries(() => true);
       }
       if (retry !== null) openRetries.push(rows.length);
+      const noAgent = message.messageId.startsWith(NO_AGENT_NOTICE);
       rows.push({
         type: "system",
         key: message.messageId,
         message,
         // The client offers Retry, so the host's "send it again" ask is dropped.
-        text: notice ? message.body.replace(RETRY_HINT, "") : message.body,
+        ...(noAgent
+          ? noticeHeading(message.body)
+          : { title: null, text: notice ? noticeText(message.body) : message.body }),
+        openAgents: noAgent,
         retry,
         open: kinNoticeOpen(message),
         discussionId: message.discussionId ?? null,
@@ -577,12 +976,8 @@ export function buildKinFeedRows(
     }
     retryingRows = [];
     const own = message.author._tag === "human" && message.author.personId === viewer.personId;
-    if (own && message.kind === "text" && message.status === "posted") {
-      // Retry resends words, and the host brings back their files; a picture alone has none.
-      lastOwnText = message.body.trim() === "" ? null : message.body;
-      // Writing again answers the notice, so it stops offering to resend.
-      closeRetries(() => true);
-    }
+    // Writing again answers the notice, so it stops offering to resend.
+    if (own && message.kind === "text" && message.status === "posted") closeRetries(() => true);
     if (message.author._tag === "agent") closeRetries((row) => hostRetrying(row.message));
     const author = authorKey(message);
     rows.push(
@@ -597,50 +992,7 @@ export function buildKinFeedRows(
     previousAuthor = author;
   };
 
-  for (let index = 0; index < visible.length;) {
-    const first = visible[index]!;
-    const runId = foldRunId(first);
-    let end = index + 1;
-    if (runId !== null) {
-      while (end < visible.length && foldRunId(visible[end]!) === runId) end += 1;
-    }
-    const run = visible.slice(index, end);
-    if (runId === null || new Set(run.map(authorKey)).size < 2) {
-      run.forEach(pushMessage);
-      index = end;
-      continue;
-    }
-    startDay(first);
-    previousAt = run[run.length - 1]!.createdAt;
-    const authors = [...new Set(run.map((message) => kinAuthorLabel(message, viewer)))];
-    const decision =
-      run.findLast((message) => message.intent === "decision" && message.status !== "deleted")
-        ?.body ?? null;
-    const last = run[run.length - 1]!;
-    const expanded = expandedRuns.has(runId) !== openRuns;
-    // Keyed by run so a page prepended into the run keeps the row; a run split by another
-    // author falls back to its first message.
-    const key = foldKeys.has(`fold:${runId}`)
-      ? `fold:${runId}:${first.messageId}`
-      : `fold:${runId}`;
-    foldKeys.add(key);
-    rows.push({
-      type: "fold",
-      key,
-      runId,
-      count: run.length,
-      authors,
-      decision,
-      discussionId: last.discussionId ?? null,
-      open: last.discussionId !== undefined && last.discussionOpen === true,
-      expanded,
-      lastSeq: last.seq,
-    });
-    previousAuthor = null;
-    if (expanded) run.forEach(pushMessage);
-    index = end;
-  }
-  for (const draft of drafts) {
+  const pushDraft = (draft: KinHeldDraft) => {
     const day = kinLocalDayKey(draft.startedAt);
     const gap = gapBefore(previousAt, draft.startedAt);
     previousAt = draft.startedAt;
@@ -663,8 +1015,68 @@ export function buildKinFeedRows(
       continues: previousAuthor === author,
     });
     previousAuthor = author;
+  };
+
+  for (let index = 0; index < ordered.length;) {
+    const first = ordered[index]!;
+    if ("draftId" in first) {
+      pushDraft(first);
+      index += 1;
+      continue;
+    }
+    const runId = runOf(first);
+    if (runId === null) {
+      pushMessage(first);
+      index += 1;
+      continue;
+    }
+    const run: KinMessage[] = [first];
+    let end = index + 1;
+    while (end < ordered.length) {
+      const entry = ordered[end]!;
+      if ("draftId" in entry || runOf(entry) !== runId) break;
+      run.push(entry);
+      end += 1;
+    }
+    if (new Set(run.map(authorKey)).size < 2) {
+      run.forEach(pushMessage);
+      index = end;
+      continue;
+    }
+    startDay(first);
+    const authors = [...new Set(run.map((message) => kinAuthorLabel(message, viewer)))];
+    const decision =
+      run.findLast((message) => message.intent === "decision" && message.status !== "deleted")
+        ?.body ?? null;
+    const last = run.reduce((latest, message) => (message.seq > latest.seq ? message : latest));
+    const expanded = expandedRuns.has(runId) !== openRuns;
+    // Keyed by run so a page prepended into the run keeps the row; a run split by another
+    // author falls back to its first message.
+    const key = foldKeys.has(`fold:${runId}`)
+      ? `fold:${runId}:${first.messageId}`
+      : `fold:${runId}`;
+    foldKeys.add(key);
+    rows.push({
+      type: "fold",
+      key,
+      runId,
+      count: run.length,
+      authors,
+      decision,
+      discussionId: last.discussionId ?? null,
+      open: last.discussionId !== undefined && last.discussionOpen === true,
+      expanded,
+      lastSeq: last.seq,
+    });
+    previousAuthor = null;
+    if (expanded) run.forEach(pushMessage);
+    else previousAt = last.createdAt;
+    index = end;
   }
-  return superseded.size === 0 ? rows : rows.filter((_, index) => !superseded.has(index));
+  return placeReplyFooters(
+    superseded.size === 0 ? rows : rows.filter((_, index) => !superseded.has(index)),
+    buttonsInMenu,
+  );
 }
 
 /** The local calendar day of an ISO time, as `2026-11-08`. */
@@ -745,6 +1157,43 @@ export function kinLinkToOpen(href: string): string | null {
   return kinSafeWebUrl(href)?.href ?? null;
 }
 
+const NOTE_URL = /https:\/\/[^\s<>()]+[^\s<>().,;:!?'"]/g;
+
+/** One of Kin's own notes as words and the web addresses in them, each to open as a link. */
+export function kinNoteParts(
+  text: string,
+): ReadonlyArray<{ readonly text: string; readonly href: string | null }> {
+  const parts: Array<{ text: string; href: string | null }> = [];
+  let at = 0;
+  for (const match of text.matchAll(NOTE_URL)) {
+    const href = kinLinkToOpen(match[0]);
+    if (href === null) continue;
+    if (match.index > at) parts.push({ text: text.slice(at, match.index), href: null });
+    parts.push({ text: match[0], href });
+    at = match.index + match[0].length;
+  }
+  if (at < text.length || parts.length === 0) parts.push({ text: text.slice(at), href: null });
+  return parts;
+}
+
+const escapeNoteText = (text: string) => text.replace(/[\\`*_[\]{}()#+.!|~<>&-]/g, "\\$&");
+
+/**
+ * A note with a web address as Markdown whose only markup is its links, so the chat opens them as
+ * it opens an agent's; null for a note with none, which stays plain words.
+ */
+export function kinNoteMarkdown(text: string): string | null {
+  const parts = kinNoteParts(text);
+  if (parts.every((part) => part.href === null)) return null;
+  return parts
+    .map((part) =>
+      part.href === null
+        ? escapeNoteText(part.text)
+        : `[${escapeNoteText(part.text)}](${part.href})`,
+    )
+    .join("");
+}
+
 /**
  * Agents write message bodies, and loading `![](https://x.example/p.png?d=…)` would send data out
  * the moment the chat opens. Every image resolves to an empty source: the renderer keeps its
@@ -799,7 +1248,11 @@ export function kinMessageLabel(row: MessageRow, time: string): string {
   const deleted = message.status === "deleted";
   const withdrawn = kinWithdrawnLine(row);
   if (withdrawn !== null) return kinSentences([withdrawn, time]);
-  const parts = [row.own ? "You" : `${row.authorLabel}, ${row.authorKind}`];
+  const parts = [
+    row.own
+      ? "You"
+      : `${row.authorLabel}, ${row.authorKind}${message.progress === true ? ", update" : ""}`,
+  ];
   if (deleted) parts.push("Message deleted");
   else {
     parts.push(kinPlainText(kinMessageText(message, (title) => title)));
@@ -838,6 +1291,7 @@ export function kinRowSeq(row: KinFeedRow): number {
       return row.lastSeq;
     case "day":
     case "draft":
+    case "footer":
       return 0;
   }
 }
@@ -856,7 +1310,9 @@ export function kinUnseenCount(
     const message = messages[index]!;
     if (message.seq <= seenSeq) break;
     const own = message.author._tag === "human" && message.author.personId === viewerPersonId;
-    if (!own && message.status !== "dismissed" && !isSystem(message)) count += 1;
+    // An update is shown without a notification, so it is never news to catch up on.
+    if (!own && message.status !== "dismissed" && !isSystem(message) && message.progress !== true)
+      count += 1;
   }
   return count;
 }
@@ -982,9 +1438,12 @@ export const KIN_CHAT_COPY = {
   none: "No messages yet",
   sayHello: (agentName: string) => `Say hello to ${agentName}`,
   stopAgain: "Try stopping again",
+  stopAgent: (name: string) => `Stop ${name}`,
+  stopAll: "Stop all",
   earlierFailed: "Couldn't load earlier messages.",
-  empty: "Messages in this chat show up here.",
-  awayHolds: (away: string) => `${away}. Kin holds what can wait until then.`,
+  empty: "Everyone in this chat reads what you write here.",
+  emptyDirect: "It reads every message here.",
+  awayHolds: (away: string) => `${away}. Avalon Flow holds what can wait until then.`,
   unseen: (count: number) =>
     `${count} new ${count === 1 ? "message" : "messages"}. Scroll to the latest.`,
   suggestion: "Suggestion, not sent yet",

@@ -9,6 +9,7 @@ import {
   KinRecordKey,
   OrchestratorMcpFailure,
 } from "@t3tools/contracts";
+import { typedName } from "../work/nameMatch.ts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -32,6 +33,9 @@ const NumberRecordInput = Schema.Struct({
   values: Schema.Array(
     Schema.Struct({
       ...KinNumberValueInput.fields,
+      value: KinNumberValueInput.fields.value.annotate({
+        description: "A plain number: 4210, not 4,210.",
+      }),
       number: KinToolText(80, "Its key (G-1) or name."),
       source: KinNumberSource,
     }),
@@ -75,10 +79,10 @@ export const recordWatched = leadTool(
       : [];
     const keyed = [];
     for (const value of values) {
-      const wanted = value.number.trim().toLowerCase();
+      const wanted = typedName(value.number);
       const key = isKey(value.number)
         ? value.number
-        : named.find((number) => number.name.trim().toLowerCase() === wanted)?.key;
+        : named.find((number) => typedName(number.name) === wanted)?.key;
       if (key === undefined)
         return yield* new KinChatError({
           reason: "not_found",
@@ -111,7 +115,7 @@ const isKinChatError = Schema.is(KinChatError);
 const failure = (error: unknown) =>
   isKinChatError(error)
     ? error
-    : new KinChatError({ reason: "unavailable", message: "Kin is unavailable." });
+    : new KinChatError({ reason: "unavailable", message: "Avalon Flow is unavailable." });
 
 export const numbersHandlers = {
   number_record: McpToolAccess.actsAsCaller(

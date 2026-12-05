@@ -24,7 +24,6 @@ import {
   SelectValue,
 } from "../components/ui/select";
 import { KinConfirm } from "./KinConfirm";
-import { kinNewLeadTarget } from "./KinNewLeadButton";
 import {
   KinSettingsChoice,
   KinSettingsField,
@@ -39,14 +38,8 @@ import {
 } from "./settings/KinSettingsLayout";
 import { KinSectionInactive, KinSectionSwitch } from "./settings/KinSectionSwitch";
 import { useKinDealQuietDaysSet, useKinDealStages, useKinDealStagesSet } from "./useKinDeals";
-import { useKinHost } from "./useKinHost";
+import { useKinSectionNamed } from "./useKinShell";
 import type { KinWorkTarget } from "./useKinWork";
-
-/** Settings → Deals: the company's stages, with Won and Lost as fixed ends. */
-export function KinDealsSetting() {
-  const target = kinNewLeadTarget(useKinHost());
-  return target === null ? null : <KinDealStagesSettings {...target} />;
-}
 
 export function KinDealStagesSettings(props: KinWorkTarget) {
   const { state, refresh } = useKinDealStages(props);
@@ -54,7 +47,7 @@ export function KinDealStagesSettings(props: KinWorkTarget) {
   const searchId = searchableSetting("kin-deals").id;
   if (state._tag !== "ready")
     return (
-      <KinSettingsPage top={<KinSectionSwitch {...props} id="deals" />}>
+      <KinSettingsPage>
         <KinSectionInactive environmentId={props.environmentId} id="deals">
           <KinSettingsSection title={KIN_DEAL_STAGES.stages} searchId={searchId}>
             {state._tag === "loading" ? (
@@ -71,6 +64,7 @@ export function KinDealStagesSettings(props: KinWorkTarget) {
             )}
           </KinSettingsSection>
         </KinSectionInactive>
+        <KinSectionSwitch {...props} id="deals" />
       </KinSettingsPage>
     );
   return <Stages {...props} held={state.value} searchId={searchId} />;
@@ -82,11 +76,11 @@ function Stages(
   props: KinWorkTarget & { readonly held: KinDealStagesResult; readonly searchId: string },
 ) {
   const { held } = props;
+  const named = useKinSectionNamed(props.environmentId);
   const [editing, setEditing] = useState<Editing | null>(null);
   const canAdd = held.can && held.stages.length < 12;
   return (
     <KinSettingsPage
-      top={<KinSectionSwitch {...props} id="deals" />}
       purpose={held.can ? KIN_DEAL_STAGES.detail : KIN_DEAL_STAGES_SETTINGS.purposeReadOnly}
     >
       <KinSectionInactive environmentId={props.environmentId} id="deals">
@@ -124,7 +118,7 @@ function Stages(
             leading={<TrophyIcon aria-hidden className="size-4 text-success-foreground" />}
             title="Won"
             wrap
-            detail={KIN_DEAL_STAGES_SETTINGS.wonDetail}
+            detail={named(KIN_DEAL_STAGES_SETTINGS.wonDetail)}
           />
           <KinSettingsRow
             leading={<XIcon aria-hidden className="size-4 text-destructive-foreground" />}
@@ -135,6 +129,8 @@ function Stages(
         </KinSettingsSection>
         <QuietDays {...props} />
       </KinSectionInactive>
+      {/* Last: the page is for the stages; turning Deals off is the rare change. */}
+      <KinSectionSwitch {...props} id="deals" />
       {editing === null ? null : (
         <StageDialog
           {...props}

@@ -2,6 +2,7 @@
 import { EnvironmentAuthorizationError, EnvironmentId, KinChatError } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
+import { mFallback } from "gt-i18n";
 import { describe, expect, it } from "vite-plus/test";
 
 import { AVAILABLE_CONNECTION_STATE, type SupervisorConnectionState } from "../connection/model.ts";
@@ -10,13 +11,17 @@ import type { KinHost, KinProbe } from "./kinHost.ts";
 import { emptyKinInbox, type KinInboxState } from "./kinInboxModel.ts";
 import {
   formatKinTime,
+  KIN_DEAD_END,
   kinChatRowLabel,
   kinChatRowView,
   kinChatTitle,
   kinDirectory,
+  kinMeIn,
   kinInboxNotice,
   kinInboxScreenState,
+  kinLoadPhase,
   kinOwnedLeadAgentId,
+  KIN_SLOW_LOAD_MS,
   kinPreviewText,
   kinTableWiderThan,
   kinReconnectStep,
@@ -151,7 +156,13 @@ describe("kinInboxScreenState", () => {
   it("names a transient probe failure plainly", () => {
     expect(
       kinInboxScreenState(host({ _tag: "error", message: "timeout", transient: true }), null),
-    ).toEqual({ _tag: "error", message: "Couldn't reach Kin.", retry: "orgs" });
+    ).toEqual({ _tag: "error", message: "Couldn't reach Avalon Flow.", retry: "orgs" });
+  });
+
+  it("a load says it's taking long after ten seconds", () => {
+    expect(kinLoadPhase(0, 9_999)).toBe("loading");
+    expect(kinLoadPhase(0, KIN_SLOW_LOAD_MS)).toBe("slow");
+    expect(kinLoadPhase(5_000, 15_000)).toBe("slow");
   });
 });
 
@@ -258,6 +269,26 @@ describe("chat list rows", () => {
     [
       { kind: "widget_action", body: '{"text":"Tapped \\"Done\\" on the reminder \\"Stretch\\""}' },
       "Done",
+    ],
+    // An answered ask card: the answer's words, or (from hosts before they carried them) that it was.
+    [
+      { kind: "widget_action", body: '{"actionId":"submit","ask":true,"answer":"Monday"}' },
+      "Monday",
+    ],
+    [
+      {
+        kind: "widget_action",
+        body: '{"actionId":"choose","ask":true,"answer":"Juniper"}',
+      },
+      "Juniper",
+    ],
+    [
+      { kind: "widget_action", body: '{"actionId":"choose","ask":true,"handled":true}' },
+      "Answered",
+    ],
+    [
+      { kind: "widget_action", body: '{"actionId":"dismiss","ask":true,"handled":true}' },
+      "Dismissed",
     ],
     [{ kind: "system", widgetId: "memory-changes:lead:1", body: "Remembered: x" }, "Saved a note"],
     [{ kind: "system", widgetId: "deferral:org:1", body: "Deferred to Fri" }, "Set a reminder"],
@@ -563,8 +594,10 @@ describe("kinWaitingRowView", () => {
       label: "Question",
       chatTitle: "Atlas",
       text: "Merge #212 now?",
+      asking: null,
       excerpt: null,
       waitsFor: null,
+      opensChat: true,
       createdAt: "2026-11-08T09:30:00.000Z",
     });
   });
@@ -602,6 +635,19 @@ describe("kinWaitingRowView", () => {
     expect(kinWaitsForDetail(item("m-2"))).toEqual([]);
   });
 
+  it("a co-owner's owner-level row answers as her and opens no chat she can't read", () => {
+    const owners = { ...(item(null, "chat-rhea") as object), askId: "ASK-14" } as never;
+    expect(kinWaitingRowView(owners, chats, agentNames).opensChat).toBe(false);
+    expect(kinWaitingRowView(item("m-2"), chats, agentNames).opensChat).toBe(true);
+    const coOwner = host({
+      _tag: "ready",
+      orgs: { orgs: [], me: [{ orgId: "org", personId: "meera" }] } as never,
+    });
+    expect(kinMeIn(coOwner, "org")).toBe("meera");
+    expect(kinMeIn(coOwner, "elsewhere")).toBeNull();
+    expect(kinMeIn(connecting(), "org")).toBeNull();
+  });
+
   it("has no text when the inbox doesn't carry the message", () => {
     expect(kinWaitingRowView(item("m-1"), chats, agentNames).text).toBeNull();
     // A card's message has no body; its question says what waits.
@@ -617,4 +663,20 @@ describe("kinWaitingRowView", () => {
       text: null,
     });
   });
+});
+
+describe("KIN_DEAD_END", () => {
+  it.each(Object.entries(KIN_DEAD_END))(
+    "%s says one thing on every screen, in the person's words",
+    (_tag, copy) => {
+      const words = [
+        copy.title,
+        copy.detail,
+        copy.action,
+        copy.linkFrom,
+        copy.linkFromBrowser,
+      ].flatMap((text) => (text === undefined ? [] : [mFallback(text)]));
+      for (const text of words) expect(text).not.toMatch(/environment|T3|Codex|Claude|\bpair/i);
+    },
+  );
 });

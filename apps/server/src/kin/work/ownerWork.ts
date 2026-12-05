@@ -3,6 +3,7 @@ import {
   KIN_RECORD_CHANGES_CAP,
   KinChatError,
   type KinOrgId,
+  type KinRecordKey,
   type KinRecord,
   type KinRecordCan,
   type KinRecordDetail,
@@ -16,6 +17,7 @@ import {
   type KinWorkLinkAddInput,
   type KinWorkLinkRemoveInput,
   type KinWorkListInput,
+  type KinWorkLookedInput,
   type KinWorkNudgeInput,
   type KinWorkPrincipal,
   type KinWorkShareInput,
@@ -33,9 +35,9 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import type { PersonIdentity } from "../chat/KinIdentity.ts";
 import { sectionOnFor } from "../shell/KinShell.ts";
-import { mayActAsOwner, ownerLevelSql } from "../people/KinAccess.ts";
+import { mayActAsOwner, ownerLevelSql, requireOwnerLevel } from "../people/KinAccess.ts";
 import { KinIdentity } from "../chat/KinIdentity.ts";
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { readableFrom } from "../chat/sharing.ts";
 import {
   type CodingAgentConnection,
@@ -55,15 +57,20 @@ import {
 } from "./KinRecords.ts";
 import { CodingAgentCall } from "./keyCall.ts";
 import { fieldList, LISTS, type ListName, parseFields, TEAM_LIST_RESERVED } from "./lists.ts";
+import * as Looks from "./looks.ts";
 import { milestoneLinks, principalText } from "./projectSpine.ts";
 import { keyNamedFor, personSeesRecord, sheetExtras } from "./recordComments.ts";
 import { movePage, nudge as nudgeHolder } from "./workMoves.ts";
+import { bankMatches } from "./bankMatches.ts";
+import { dayIn, monthOf, shiftMonth } from "./money.ts";
+import { findBankList } from "./statements/bankList.ts";
 import { checkedFrom, dealFor, dealLink, theirsHolder } from "./promises.ts";
-import { isBuiltIn, listDef, listEntryFor, unknownList } from "./registers.ts";
+import { isBankRegister, isBuiltIn, listDef, listEntryFor, unknownList } from "./registers.ts";
 import { type AssignNotice, movedNotices, tellOnTasks, toldWhenBack } from "./assignNotices.ts";
 import { teamAgent as theTeamAgent } from "../lead/LeadAccess.ts";
 import {
   afterReadingFor,
+  creditForInvoice,
   chatLinksFor,
   endOfDay,
   isClosed,
@@ -71,11 +78,13 @@ import {
   keyWithheld,
   iso,
   notFound,
+  ownerOnly,
   ownerZone,
   principal,
   principalId,
   type RecordRow,
   samePrincipal,
+  startOfDay,
   toRecord,
   unavailable,
   workFailure,
@@ -83,6 +92,7 @@ import {
 import {
   KIN_OWNER_LEVEL,
   TEAM_REFUSED,
+  allSeeMoney,
   viewerOfPeople,
   inProject,
   ledProjects,
@@ -94,23 +104,22 @@ import {
   teamRecordIn,
   linkedFromOf,
   personSees,
+  stableBinding,
   recordFieldAccess,
+  seesProjectTerms,
   placesOf,
   teamLists,
   teamSeq,
   teamVisible,
 } from "./teamView.ts";
-import { DAY_MS, WEEK_MS } from "../durations.ts";
+import { WEEK_MS } from "../durations.ts";
 
 /**
  * What people's clients read and do in Work. The owner reads and does everything; a teammate
  * reads the tasks `teamView.ts` gives them and changes their own, and nothing else here.
  */
 
-export const ownerOnly = new KinChatError({
-  reason: "not_allowed",
-  message: "Only the owner or a co-owner can do that in Work.",
-});
+export { ownerOnly } from "./recordRows.ts";
 
 const notTheirProject = new KinChatError({
   reason: "not_allowed",
@@ -158,14 +167,26 @@ export const placeRefusals = Effect.fn("KinWork.placeRefusals")(function* (
 });
 export const writerOf = (viewer: Viewer): Writer =>
   viewer.teammate ? { ...ownerWriter(viewer.person), teammate: true } : ownerWriter(viewer.person);
-/** A teammate's write and its answer run in one transaction: what it checks holds as it commits. */
-export const asViewer = Effect.fn("KinWork.asViewer")(function* <A, R>(
-  viewer: Viewer,
-  write: Effect.Effect<A, KinChatError, R>,
+export const ownerAtSave = Effect.fn("KinWork.ownerAtSave")(function* (
+  person: PersonIdentity,
+  owner: PersonIdentity,
 ) {
-  if (!viewer.teammate) return yield* write;
+  if (person.orgId !== owner.orgId) return yield* ownerOnly;
+  yield* requireOwnerLevel(person.orgId, person.personId, owner, ownerOnly).pipe(workFailure);
+});
+
+/** The write and its answer run in one transaction; an owner-level caller is asked again inside it. */
+export const asViewer = Effect.fn("KinWork.asViewer")(function* <A, R>(
+  viewer: Viewer | PersonIdentity,
+  write: Effect.Effect<A, { readonly _tag: string }, R>,
+) {
   const sql = yield* SqlClient.SqlClient;
-  return yield* sql.withTransaction(write).pipe(workFailure);
+  const person = "person" in viewer ? viewer.person : viewer;
+  const guard =
+    "teammate" in viewer && viewer.teammate
+      ? Effect.void
+      : Effect.flatMap(KinIdentity, ({ owner }) => ownerAtSave(person, owner));
+  return yield* guard.pipe(Effect.andThen(write), sql.withTransaction, workFailure);
 });
 
 /**
@@ -314,8 +335,11 @@ const cansOf = Effect.fn("KinWork.cansOf")(function* (
   entries: ReadonlyArray<CanEntry>,
 ) {
   const defs = new Map<string, Effect.Success<ReturnType<typeof listDef>>>();
-  for (const registerId of new Set(entries.map((entry) => entry.registerId)))
+  const banks = new Set<string>();
+  for (const registerId of new Set(entries.map((entry) => entry.registerId))) {
     defs.set(registerId, yield* listDef(orgId, registerId).pipe(workFailure));
+    if (yield* isBankRegister(orgId, registerId).pipe(workFailure)) banks.add(registerId);
+  }
   const known = entries.flatMap((entry) => {
     const def = defs.get(entry.registerId);
     return def === undefined ? [] : [{ ...entry, states: def.states }];
@@ -344,7 +368,7 @@ const cansOf = Effect.fn("KinWork.cansOf")(function* (
           !samePrincipal(entry.owner, { _tag: "person", personId: viewer.person.personId }),
         mark: edits,
         unmark: edits,
-        share: !UNSHARED.has(entry.registerId),
+        share: !UNSHARED.has(entry.registerId) && !banks.has(entry.registerId),
         confirm: edits && !entry.confirmed && entry.state !== "dropped",
         repeat: entry.registerId === "work",
         links: edits,
@@ -461,8 +485,14 @@ export const list = Effect.fn("KinWork.list")(function* (
   input: KinWorkListInput,
   connection?: CodingAgentConnection,
 ) {
-  if (connection === undefined)
-    return yield* listAs(yield* viewerOf(people, input.orgId), input, { orAlsoOn: true });
+  if (connection === undefined) {
+    const viewer = yield* viewerOf(people, input.orgId);
+    // A client's terms are the owner level's: a teammate's invoice falls due by its own date only.
+    return yield* listAs(viewer, input, {
+      orAlsoOn: true,
+      ...(input.list === "invoices" ? { invoiceDue: viewer.teammate ? "stored" : "terms" } : {}),
+    });
+  }
   const held: KinWorkListInput = {
     orgId: input.orgId,
     owner: { _tag: "person", personId: connection.personId },
@@ -497,7 +527,7 @@ export const listSeen = Effect.fn("KinWork.listSeen")(function* (
 const listAs = Effect.fn("KinWork.listAs")(function* (
   viewer: Viewer,
   input: KinWorkListInput,
-  internal: Pick<QueryInput, "order" | "withoutSensitive" | "orAlsoOn"> = {},
+  internal: Pick<QueryInput, "order" | "withoutSensitive" | "orAlsoOn" | "invoiceDue"> = {},
 ) {
   // A task's amount is the owner's, so sums and money filters over tasks are too.
   if (
@@ -561,9 +591,7 @@ const listAs = Effect.fn("KinWork.listAs")(function* (
       ? {}
       : { category: input.listCategory }),
     ...(input.party === null ? { partyId: null } : {}),
-    ...(input.dateFrom === undefined
-      ? {}
-      : { dateFrom: endOfDay(input.dateFrom, zone) - DAY_MS + 1 }),
+    ...(input.dateFrom === undefined ? {} : { dateFrom: startOfDay(input.dateFrom, zone) }),
     ...(input.dateTo === undefined ? {} : { dateTo: endOfDay(input.dateTo, zone) + 1 }),
     ...(input.paidFrom === undefined ? {} : { paidFrom: input.paidFrom }),
     ...(input.paidTo === undefined ? {} : { paidTo: input.paidTo }),
@@ -573,8 +601,7 @@ const listAs = Effect.fn("KinWork.listAs")(function* (
           spent: {
             from: input.spentFrom ?? "0000-01-01",
             to: input.spentTo ?? "9999-12-31",
-            fromAt:
-              input.spentFrom === undefined ? 0 : endOfDay(input.spentFrom, zone) - DAY_MS + 1,
+            fromAt: input.spentFrom === undefined ? 0 : startOfDay(input.spentFrom, zone),
             toAt:
               input.spentTo === undefined
                 ? Number.MAX_SAFE_INTEGER
@@ -588,6 +615,7 @@ const listAs = Effect.fn("KinWork.listAs")(function* (
     ...(input.repo === undefined ? {} : { repo: input.repo }),
     ...(input.text === undefined ? {} : { text: input.text }),
     ...(viewer.teammate ? { team: viewer.person.personId } : {}),
+    ...(internal.invoiceDue === undefined ? {} : { invoiceDue: internal.invoiceDue }),
     at,
   };
   const byMove = input.byMove === true && (input.list === undefined || input.list === "work");
@@ -613,7 +641,11 @@ const listAs = Effect.fn("KinWork.listAs")(function* (
       : yield* records.query(input.orgId, {
           ...filter,
           // "Due this week" and the like read by when, so tomorrow's comes before Tuesday's.
-          ...(input.dueBy === undefined ? {} : { order: "dueFirst" as const }),
+          ...(input.dueBy !== undefined
+            ? { order: "dueFirst" as const }
+            : input.newestFirst === true
+              ? { order: "newest" as const }
+              : {}),
           ...internal,
           offset: cursor.offset,
           limit,
@@ -628,9 +660,32 @@ const listAs = Effect.fn("KinWork.listAs")(function* (
           input.totalsBy === "none" ? undefined : input.totalsBy,
           true,
         );
+  const firstPage = !nothing && input.cursor === undefined && !byMove;
+  const stateCounts =
+    firstPage && input.stateCounts === true && input.list !== undefined
+      ? yield* tabCounts(input.orgId, input.list, { ...filter, ...internal })
+      : undefined;
+  // Per client and bank matches name entries of other lists: the owner level's, as Money is.
+  const parties =
+    firstPage &&
+    input.partyTotals === true &&
+    input.list !== undefined &&
+    !isBuiltIn(input.list) &&
+    !viewer.teammate
+      ? yield* partyTotalsOf(input.orgId, input.list, filter)
+      : undefined;
+  const shownRows = yield* shownRecords(viewer, input.orgId, page.rows, at);
+  const days =
+    input.invoiceDays === true && input.list === "invoices"
+      ? invoiceDaysOf(page.rows, new Set(shownRows.map((one) => one.key)))
+      : undefined;
+  const matched =
+    !nothing && input.matches === true && !viewer.teammate && page.rows.length > 0
+      ? yield* matchesOf(input.orgId, input.list, page.rows)
+      : undefined;
   const next = cursor.offset + page.rows.length;
   const answer = {
-    records: yield* shownRecords(viewer, input.orgId, page.rows, at),
+    records: shownRows,
     total: page.total,
     nextCursor: next < page.total ? `o:${next}:${at}` : null,
     seq: page.seq,
@@ -638,8 +693,171 @@ const listAs = Effect.fn("KinWork.listAs")(function* (
     ...(totals === undefined || totals.withheld === true ? {} : { totals: listTotals(totals) }),
     ...("moves" in page && page.moves !== undefined ? { moves: page.moves } : {}),
     ...("counts" in page && page.counts !== undefined ? { counts: page.counts } : {}),
+    ...(stateCounts === undefined ? {} : { stateCounts }),
+    ...(parties === undefined
+      ? {}
+      : {
+          parties: parties.parties,
+          ...(parties.omitted > 0 ? { partiesOmitted: parties.omitted } : {}),
+        }),
+    ...(matched === undefined ? {} : { matched }),
+    ...(days === undefined || days.length === 0 ? {} : { days }),
   };
   return input.acceptCompactRows === true ? kinCompactWorkList(answer) : answer;
+});
+
+/** Each tab's count: the filter as it is but for its state and late, as the tab would ask. */
+const tabCounts = Effect.fn("KinWork.tabCounts")(function* (
+  orgId: KinOrgId,
+  list: string,
+  filter: QueryInput,
+) {
+  const records = yield* KinRecords;
+  const def = yield* listDef(orgId, list).pipe(workFailure);
+  // A tab is a state, late, or for Expenses this month's spending: none keeps another's window.
+  const { states: _states, open: _open, late: _late, spent: _spent, ...rest } = filter;
+  const count = (narrow: Pick<QueryInput, "states" | "late" | "spent">) =>
+    records
+      .query(orgId, { ...rest, ...narrow, offset: 0, limit: 1 })
+      .pipe(Effect.map((page) => page.total));
+  const thisMonth = list === "expenses" ? yield* monthWindow(orgId, filter.at ?? 0) : undefined;
+  return {
+    all: yield* count({}),
+    states: yield* Effect.forEach(def?.states ?? [], (state) =>
+      count({ states: [state] }).pipe(Effect.map((n) => ({ state, count: n }))),
+    ),
+    late: yield* count({ late: true }),
+    ...(thisMonth === undefined
+      ? {}
+      : {
+          thisMonth: yield* count({
+            states: ["done"],
+            spent: {
+              from: thisMonth.from,
+              to: thisMonth.to,
+              fromAt: thisMonth.fromAt,
+              toAt: thisMonth.toAt,
+            },
+          }),
+          month: thisMonth.month,
+        }),
+  };
+});
+
+/** This month in the owner's zone, as a spent window: what Expenses' month tab asks. */
+const monthWindow = Effect.fn("KinWork.monthWindow")(function* (orgId: KinOrgId, at: number) {
+  const zone = yield* ownerZone(orgId).pipe(workFailure);
+  const month = monthOf(dayIn(at, zone));
+  const first = `${month}-01`;
+  // From the company's midnight, as Money's home counts the month: a day can run 23 or 25 hours.
+  const fromAt = startOfDay(first, zone);
+  const toAt = startOfDay(`${shiftMonth(month, 1)}-01`, zone);
+  return { month, from: first, to: dayIn(toAt - 1, zone), fromAt, toAt };
+});
+
+/** Per client: how many entries, what is owed, and of that what is overdue as Money counts it. */
+const partyTotalsOf = Effect.fn("KinWork.partyTotals")(function* (
+  orgId: KinOrgId,
+  list: string,
+  filter: QueryInput,
+) {
+  const records = yield* KinRecords;
+  // Every client's figures before one cap, so a client shown has all of its overdue.
+  const owed = yield* records.totals(orgId, filter, "party", true, true);
+  if (owed.withheld === true) return undefined;
+  const late = yield* records.totals(
+    orgId,
+    { ...filter, late: true, ...(list === "invoices" ? { kept: true } : {}) },
+    "party",
+    false,
+    true,
+  );
+  const overdue = new Map((late.groups ?? []).map((group) => [group.group, group.owed ?? []]));
+  // The cap and its count are of named clients; entries with none are one bucket of their own.
+  const named = (owed.groups ?? []).filter((group) => group.group !== null);
+  const shown = [
+    ...named.slice(0, PARTIES_SHOWN),
+    ...(owed.groups ?? []).filter((group) => group.group === null),
+  ];
+  const omitted = named.length - Math.min(named.length, PARTIES_SHOWN);
+  const ids = shown.flatMap((group) => (group.group === null ? [] : [group.group]));
+  const sql = yield* SqlClient.SqlClient;
+  const titled =
+    ids.length === 0
+      ? []
+      : yield* sql<{ id: string; key: string; title: string }>`SELECT record_id AS id, key, title
+          FROM kin_records WHERE org_id = ${orgId} AND record_id IN ${sql.in(ids)}
+          ORDER BY record_id`.pipe(workFailure);
+  const refs = new Map(titled.map((one) => [one.id, { key: one.key, title: one.title }]));
+  const parties = shown.flatMap((group) => {
+    const party = group.group === null ? null : refs.get(group.group);
+    if (party === undefined) return [];
+    return [
+      {
+        party,
+        count: group.count,
+        owed: group.owed ?? [],
+        overdue: overdue.get(group.group) ?? [],
+      },
+    ];
+  });
+  return { parties, omitted };
+});
+
+/** Clients a list's first page carries; `partiesOmitted` counts the rest. */
+const PARTIES_SHOWN = 50;
+
+/**
+ * For the invoice rows shown: when an issued one with no due date of its own falls due by its
+ * client's terms, and the day a paid one was paid.
+ */
+const invoiceDaysOf = (rows: ReadonlyArray<RecordRow>, shown: ReadonlySet<string>) =>
+  rows.flatMap((row) => {
+    if (row.registerId !== "invoices" || !shown.has(row.key)) return [];
+    const dueAt =
+      row.dueAt === null && row.invoiceDueAt !== undefined && row.invoiceDueAt !== null
+        ? iso(row.invoiceDueAt)
+        : undefined;
+    const paidOn = row.paidOn ?? undefined;
+    const credited =
+      row.state === "done" &&
+      paidOn === undefined &&
+      row.paidOn !== undefined &&
+      (row.credited ?? 0) > 0;
+    if (dueAt === undefined && paidOn === undefined && !credited) return [];
+    return [
+      {
+        key: row.key,
+        ...(dueAt === undefined ? {} : { dueAt }),
+        ...(paidOn === undefined ? {} : { paidOn }),
+        ...(credited ? { credited: true as const } : {}),
+      },
+    ];
+  });
+
+/** For the bank list's rows only: the entries each explained one links. */
+const matchesOf = Effect.fn("KinWork.matches")(function* (
+  orgId: KinOrgId,
+  list: string | undefined,
+  rows: ReadonlyArray<RecordRow>,
+) {
+  const bank = yield* findBankList(orgId).pipe(workFailure);
+  if (bank === undefined || list !== bank.id) return undefined;
+  const found = yield* bankMatches(
+    orgId,
+    rows.filter((row) => row.state === "done").map((row) => row.recordId),
+  ).pipe(workFailure);
+  const keys = new Map(rows.map((row) => [row.recordId, row.key]));
+  const grouped = new Map<string, Array<{ key: string; title: string }>>();
+  for (const one of found) {
+    const to = grouped.get(one.bank) ?? [];
+    to.push({ key: one.key, title: one.title });
+    grouped.set(one.bank, to);
+  }
+  return [...grouped].flatMap(([id, to]) => {
+    const key = keys.get(id);
+    return key === undefined ? [] : [{ key, to }];
+  });
 });
 
 /**
@@ -713,7 +931,12 @@ export const shownRecords = Effect.fn("KinWork.shownRecords")(function* (
 
 /** A client's terms and tax details: the owner level's, now and in its changes. */
 const CONTACT_DETAILS: ReadonlySet<string> = new Set(KIN_SENSITIVE_FIELDS.contacts);
-const OWNERS_CLIENT_FIELDS: ReadonlySet<string> = new Set(["terms", "gstin", "placeOfSupply"]);
+const OWNERS_CLIENT_FIELDS: ReadonlySet<string> = new Set([
+  "terms",
+  "gstin",
+  "placeOfSupply",
+  "accountsForTax",
+]);
 
 /** A task read whole, naming its client only while this person may see it (`taskClients`). */
 const withClient = <A extends { readonly party?: { readonly recordId: string } | undefined }>(
@@ -769,6 +992,35 @@ const found = Effect.fn("KinWork.found")(function* (
 
 export { found };
 /** With a coding agent's connection, also only an entry its key reaches; any other is unknown. */
+/** The most of a task's history one sheet reads, past which older changes go uncounted. */
+const KIN_TASK_HISTORY_READ_MAX = 1_000;
+
+/** The newest page of a sheet's changes, before `beforeSeq` when given, and how many precede it. */
+const changesPageOf = <A extends Pick<KinRecordDetail, "changes">>(
+  read: A,
+  beforeSeq: number | undefined,
+): A & Pick<KinRecordDetail, "olderChanges"> => {
+  const before =
+    beforeSeq === undefined ? read.changes : read.changes.filter((one) => one.seq < beforeSeq);
+  const changes = before.slice(0, KIN_RECORD_CHANGES_CAP);
+  const older = before.length - changes.length;
+  return { ...read, changes, ...(older === 0 ? {} : { olderChanges: older }) };
+};
+
+/** The page of an entry's changes before `beforeSeq`, as its sheet shows them to this person. */
+export const changesPage = Effect.fn("KinWork.changesPage")(function* (
+  people: ReadonlyArray<PersonIdentity>,
+  input: { readonly orgId: KinOrgId; readonly key: KinRecordKey; readonly beforeSeq: number },
+) {
+  const sheet = yield* getAs(
+    yield* viewerOf(people, input.orgId),
+    { orgId: input.orgId, key: input.key },
+    undefined,
+    input.beforeSeq,
+  );
+  return { changes: sheet.changes, older: sheet.olderChanges ?? 0 };
+});
+
 export const get = Effect.fn("KinWork.get")(function* (
   people: ReadonlyArray<PersonIdentity>,
   input: KinWorkGetInput,
@@ -780,10 +1032,36 @@ export const get = Effect.fn("KinWork.get")(function* (
   );
 });
 
+export const looked = Effect.fn("KinWork.looked")(function* (
+  people: ReadonlyArray<PersonIdentity>,
+  input: KinWorkLookedInput,
+) {
+  if ((yield* CodingAgentCall) !== undefined) return yield* notFound("with that id");
+  const sql = yield* SqlClient.SqlClient;
+  const upTo = yield* millis(input.upTo, "upTo");
+  yield* sql
+    .withTransaction(
+      Effect.gen(function* () {
+        const { person, teammate } = yield* viewerOf(people, input.orgId);
+        yield* Looks.look(
+          input.orgId,
+          person.personId,
+          input.recordId,
+          upTo,
+          teammate ? viewerOfPeople([person.personId]) : KIN_OWNER_LEVEL,
+        );
+      }),
+    )
+    .pipe(workFailure);
+  return {};
+});
+
 const getAs = Effect.fn("KinWork.getAs")(function* (
   viewer: Viewer,
   input: KinWorkGetInput,
   connection?: CodingAgentConnection,
+  /** Only its changes before this one, for the next page of its history. */
+  changesBeforeSeq?: number,
 ) {
   const records = yield* KinRecords;
   const seq = viewer.teammate
@@ -795,13 +1073,30 @@ const getAs = Effect.fn("KinWork.getAs")(function* (
     !(yield* connectionReaches(connection, row.recordId).pipe(workFailure))
   )
     return yield* notFound("key" in input ? input.key : "with that id");
-  const shown = yield* shownTo(
+  const people = [viewer.person.personId];
+  const projectHistory =
+    row.registerId === "projects" &&
+    viewer.teammate &&
+    !seesProjectTerms(viewerOfPeople(people), row)
+      ? (yield* allSeeMoney(input.orgId, people).pipe(workFailure))
+        ? "withoutNotes"
+        : "team"
+      : undefined;
+  // A task's sheet reads its whole history as this viewer may see it, then sends one page and how
+  // many came before it: a count off the raw rows would differ from what a teammate is shown.
+  const task = row.registerId === "work";
+  const read = yield* shownTo(
     viewer,
-    yield* records.detail(row, KIN_RECORD_CHANGES_CAP),
+    yield* records.detail(
+      row,
+      task ? KIN_TASK_HISTORY_READ_MAX : KIN_RECORD_CHANGES_CAP,
+      projectHistory,
+    ),
     row,
     input,
     seq,
   );
+  const shown = task ? changesPageOf(read, changesBeforeSeq) : read;
   const { milestone, tasks } = yield* milestoneLinks(
     row,
     viewer.teammate ? viewerOfPeople([viewer.person.personId]) : KIN_OWNER_LEVEL,
@@ -818,8 +1113,13 @@ const getAs = Effect.fn("KinWork.getAs")(function* (
     ? yield* teamVisible(input.orgId, viewer.person.personId, linked).pipe(workFailure)
     : undefined;
   const sees = (recordId: string) => seen === undefined || seen.has(recordId);
+  const mark =
+    connection === undefined && (yield* CodingAgentCall) === undefined
+      ? yield* Looks.lookedAt(input.orgId, viewer.person.personId, row.recordId).pipe(workFailure)
+      : undefined;
   return {
     ...shown,
+    ...(mark === undefined ? {} : { lookedAt: mark === null ? null : iso(mark) }),
     ...(milestone === undefined ||
     !sees(milestone.recordId) ||
     (viewer.teammate && plainTask(row, led))
@@ -846,7 +1146,7 @@ const getAs = Effect.fn("KinWork.getAs")(function* (
 const shownTo = Effect.fn("KinWork.shownTo")(function* (
   viewer: Viewer,
   read: Effect.Success<ReturnType<KinRecords["Service"]["detail"]>>,
-  row: Pick<RecordRow, "registerId" | "projectId">,
+  row: RecordRow,
   ref: { readonly key: string } | { readonly recordId: string },
   seq?: number,
   /** Their own write just made it private: they saw it until then, so the answer still reads. */
@@ -863,9 +1163,10 @@ const shownTo = Effect.fn("KinWork.shownTo")(function* (
     return yield* notFound("key" in ref ? ref.key : "with that id");
   const withheld =
     viewer.teammate && access?.full !== 1 && !TEAM_LIST_RESERVED.includes(row.registerId);
+  const { credited: _credited, ...uncredited } = read;
   const safe = withheld
     ? listEntryFor(
-        read,
+        uncredited,
         row.registerId,
         yield* listDef(read.orgId, row.registerId).pipe(workFailure),
         false,
@@ -894,7 +1195,19 @@ const shownTo = Effect.fn("KinWork.shownTo")(function* (
       viewer.teammate ? viewerOfPeople([viewer.person.personId]) : KIN_OWNER_LEVEL,
     ).pipe(workFailure)),
   };
-  if (!viewer.teammate) return { ...detail, ...extras, can };
+  if (!viewer.teammate) {
+    const offer = yield* creditForInvoice(read.orgId, row).pipe(workFailure);
+    return {
+      ...detail,
+      ...extras,
+      can,
+      ...(offer === undefined
+        ? {}
+        : {
+            creditOffer: { receipt: offer.key, amount: offer.amount, receivedOn: offer.receivedOn },
+          }),
+    };
+  }
   const { personId } = viewer.person;
   const number = seq ?? (yield* teamSeq(detail.orgId, personId).pipe(workFailure));
   const whole = !plainTask(row, yield* ledIds(viewer));
@@ -976,7 +1289,7 @@ export const summaryOf = Effect.fn("KinWork.summaryOf")(function* (
       SUM(r.state = 'doing') AS doing, SUM(r.state = 'waiting') AS waiting,
       SUM(r.due_at IS NOT NULL AND r.due_at < ${now}) AS late,
       SUM(r.due_at IS NOT NULL AND r.due_at >= ${now} AND r.due_at < ${now + WEEK_MS}) AS "dueThisWeek"
-    FROM kin_records r WHERE r.org_id = ${input.orgId} AND r.register_id = 'work'
+    FROM kin_records r WHERE r.org_id = ${stableBinding(sql, input.orgId)} AND r.register_id = 'work'
       AND r.state NOT IN ('done', 'dropped') AND ${team}
     GROUP BY r.owner_kind, r.owner_id ORDER BY COUNT(*) DESC, r.owner_kind, r.owner_id`.pipe(
     Effect.mapError(() => unavailable),
@@ -1689,14 +2002,22 @@ export const share = Effect.fn("KinWork.share")(function* (
       Effect.forEach([...new Set(input.keys)], (key) =>
         found(input.orgId, { key }).pipe(
           Effect.flatMap((row) =>
-            UNSHARED.has(row.registerId)
-              ? Effect.fail(
-                  new KinChatError({
-                    reason: "invalid_state",
-                    message: `${key.slice(0, 40)} isn't shared on its own: tasks, docs and list entries are.`,
-                  }),
-                )
-              : records.update(input.orgId, ownerWriter(person), key, { team: input.shared }),
+            Effect.gen(function* () {
+              // The bank's lines are the owner level's alone, however its list is named.
+              if (yield* isBankRegister(input.orgId, row.registerId))
+                return yield* new KinChatError({
+                  reason: "invalid_state",
+                  message: `${key.slice(0, 40)} is a bank line: those stay with the owner and co-owners.`,
+                });
+              if (UNSHARED.has(row.registerId))
+                return yield* new KinChatError({
+                  reason: "invalid_state",
+                  message: `${key.slice(0, 40)} isn't shared on its own: tasks, docs and list entries are.`,
+                });
+              return yield* records.update(input.orgId, ownerWriter(person), key, {
+                team: input.shared,
+              });
+            }),
           ),
         ),
       ),

@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 
 import { AuthKinChatScope, EnvironmentAuthorizationError } from "./auth.ts";
 import { IsoDateTime, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { KinRequestId } from "./kinSchemas.ts";
 import {
   KinAttachment,
   KinChatError,
@@ -11,8 +12,9 @@ import {
   KinPersonId,
   KinWidgetId,
 } from "./kinChat.ts";
-import { KinDay, KinFileRef, KinSignedMoney } from "./kinMoney.ts";
-import { KinRecordKey } from "./kinWork.ts";
+import { KIN_BILL_SENDER_RPC_SCOPES } from "./kinBillSenders.ts";
+import { KinCurrency, KinDay, KinFileRef, KinSignedMoney } from "./kinMoney.ts";
+import { KinRecordKey, KinRecordState } from "./kinWork.ts";
 
 /**
  * Bills in bulk: an owner-level person's bill photos and PDFs, each read once in a quiet turn and
@@ -21,12 +23,19 @@ import { KinRecordKey } from "./kinWork.ts";
  */
 
 export const KIN_BILL_BATCH_CARD = "bill_batch";
+export const KIN_BILLS_PER_TURN = 12;
+
+/** A rectangle on the upright original photo's 0–1000 grid. */
+export const KinBillBox = Schema.Tuple([Schema.Int, Schema.Int, Schema.Int, Schema.Int]).check(
+  Schema.makeFilter(
+    ([x, y, w, h]) => x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= 1000 && y + h <= 1000,
+  ),
+);
 /** Files one add takes, as one chat message does. */
 const KIN_BILLS_MAX_FILES = 100;
 
 const Text = Schema.String.check(Schema.isMaxLength(300));
 const Label = Schema.String.check(Schema.isMaxLength(200));
-const RequestId = TrimmedNonEmptyString.check(Schema.isMaxLength(120));
 
 /** A bill's file, by the sha256 of its bytes as Kin stored them. */
 export const KinBillSha256 = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
@@ -48,20 +57,46 @@ export const KinBillState = Schema.Literals([
 ]);
 export type KinBillState = typeof KinBillState.Type;
 
-/** What the reading agent read off the bill, as printed: a blank it left blank stays absent. */
+/** What the reading agent read off the bill, with the company's currency if none was printed. */
 export const KinBillRead = Schema.Struct({
   /** Who was paid. */
   vendor: Schema.optional(Label),
   date: Schema.optional(KinDay),
   /** The printed figures as plain numbers (`1200.50`), never converted, in `currency`. */
   amount: Schema.optional(Label),
-  currency: Schema.optional(Schema.String.check(Schema.isPattern(/^[A-Z]{3}$/))),
+  currency: Schema.optional(KinCurrency),
+  /** The printed currency symbol or word, when the bill did not print a code. */
+  currencyMark: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(8))),
+  /** Set by Kin only when the bill did not print its currency. */
+  currencyAssumed: Schema.optional(Schema.Literal(true)),
   tax: Schema.optional(Label),
   category: Schema.optional(Label),
   /** The bill's own printed number. */
   number: Schema.optional(Label),
 });
 export type KinBillRead = typeof KinBillRead.Type;
+
+export const KinBillSaid = Schema.Struct({
+  vendor: KinBillRead.fields.vendor,
+  date: KinBillRead.fields.date,
+  amount: KinBillRead.fields.amount,
+  currency: Schema.optional(KinCurrency),
+  tax: KinBillRead.fields.tax,
+  category: KinBillRead.fields.category,
+  number: KinBillRead.fields.number,
+  paidBy: Schema.optional(KinPersonId),
+});
+export type KinBillSaid = typeof KinBillSaid.Type;
+export const KinBillSaidBy = Schema.Struct({
+  vendor: Schema.optional(KinPersonId),
+  date: Schema.optional(KinPersonId),
+  amount: Schema.optional(KinPersonId),
+  currency: Schema.optional(KinPersonId),
+  tax: Schema.optional(KinPersonId),
+  category: Schema.optional(KinPersonId),
+  number: Schema.optional(KinPersonId),
+  paidBy: Schema.optional(KinPersonId),
+});
 
 const BatchCounts = Schema.Struct({
   read: NonNegativeInt,
@@ -73,6 +108,11 @@ const BatchCounts = Schema.Struct({
   already: NonNegativeInt,
 });
 
+const Keepable = Schema.Struct({
+  count: NonNegativeInt,
+  revision: Schema.String.check(Schema.isPattern(/^[0-9a-f]{24}$/)),
+});
+
 /**
  * The batch's one card, in the adding person's direct chat with the reading agent, updated in
  * place while Kin reads and once at the end. `text` always says the whole of it in words.
@@ -81,6 +121,7 @@ export const KinBillBatchCard = Schema.Struct({
   /** The card's fixed words: what older clients show, and all its push carries. */
   text: Text,
   batchId: KinBillBatchId,
+  from: Schema.optional(Schema.Literal("mail")),
   status: Schema.Literals(["reading", "done"]),
   /** Every image or PDF the add took, the already-added ones included. */
   total: NonNegativeInt,
@@ -95,6 +136,27 @@ export const KinBillBatchCard = Schema.Struct({
    * absent once reading goes on.
    */
   pausedUntil: Schema.optional(IsoDateTime),
+  /** Exact unkept amounts, largest category first within each currency. */
+  totals: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        currency: KinCurrency,
+        categories: Schema.Array(
+          Schema.Struct({
+            category: Label,
+            amount: Schema.String.check(Schema.isPattern(/^-?\d+(?:\.\d+)?$/)),
+          }),
+        ),
+      }),
+    ),
+  ),
+  needs: Schema.optional(
+    Schema.Array(Schema.Struct({ name: Label, reason: Text })).check(Schema.isMaxLength(5)),
+  ),
+  needsMore: Schema.optional(NonNegativeInt),
+  said: Schema.optional(Schema.Array(Text).check(Schema.isMaxLength(10))),
+  saidMore: Schema.optional(Text),
+  keepable: Schema.optional(Keepable),
 });
 export type KinBillBatchCard = typeof KinBillBatchCard.Type;
 
@@ -105,7 +167,7 @@ export const KinBillsAddInput = Schema.Struct({
     Schema.isMinLength(1),
     Schema.isMaxLength(KIN_BILLS_MAX_FILES),
   ),
-  clientRequestId: RequestId,
+  clientRequestId: KinRequestId,
 });
 export type KinBillsAddInput = typeof KinBillsAddInput.Type;
 
@@ -135,7 +197,14 @@ export const KinBillsAddResult = Schema.Struct({
     }),
   ),
   /** Files that are neither an image nor a PDF, each with why. */
-  refused: Schema.Array(Schema.Struct({ name: Label, reason: Text })),
+  refused: Schema.Array(
+    Schema.Struct({
+      name: Label,
+      reason: Text,
+      /** The id this add sent the file under, so a client can tell which chosen file it is. */
+      attachmentId: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
+    }),
+  ),
 });
 export type KinBillsAddResult = typeof KinBillsAddResult.Type;
 
@@ -145,6 +214,8 @@ export const KinBillsListInput = Schema.Struct({
   batchId: Schema.optional(KinBillBatchId),
   /** The `next` of the page before. */
   cursor: Schema.optional(NonNegativeInt),
+  /** The batches with a bill waiting on a person first, then the rest; each part newest first. */
+  needsFirst: Schema.optional(Schema.Literal(true)),
 });
 export type KinBillsListInput = typeof KinBillsListInput.Type;
 
@@ -172,10 +243,22 @@ export type KinBillBatchSummary = typeof KinBillBatchSummary.Type;
 export const KinBillRow = Schema.Struct({
   sha256: KinBillSha256,
   batchId: KinBillBatchId,
+  /** A batch-local name. The file keeps its own name. */
+  name: Schema.optional(Label),
   /** Opened with `assets.createUrl`, as any file on an entry. */
   file: KinFileRef,
+  mail: Schema.optional(
+    Schema.Struct({
+      from: TrimmedNonEmptyString.check(Schema.isMaxLength(254)),
+      receivedAt: IsoDateTime,
+    }),
+  ),
+  preview: Schema.optional(KinFileRef),
   state: KinBillState,
   read: KinBillRead,
+  /** What a person supplied, over the reader's values. */
+  said: Schema.optional(KinBillSaid),
+  saidBy: Schema.optional(KinBillSaidBy),
   /** In plain words, what could not be read. */
   problem: Schema.optional(Text),
   /**
@@ -193,6 +276,7 @@ export const KinBillRow = Schema.Struct({
       key: KinRecordKey,
       rev: NonNegativeInt,
       title: Schema.String,
+      state: Schema.optional(KinRecordState),
       /** Its own figures, which a kept or dropped bill shows in place of what was read. */
       vendor: Schema.optional(Label),
       date: Schema.optional(KinDay),
@@ -217,7 +301,9 @@ export type KinBillsListResult = typeof KinBillsListResult.Type;
 export const KinBillsKeepReadInput = Schema.Struct({
   orgId: KinOrgId,
   batchId: KinBillBatchId,
-  clientRequestId: RequestId,
+  clientRequestId: KinRequestId,
+  /** If present, only the set drawn with this count and revision may be kept. */
+  expect: Schema.optional(Keepable),
 });
 export type KinBillsKeepReadInput = typeof KinBillsKeepReadInput.Type;
 export const KinBillsKeepReadResult = Schema.Struct({
@@ -233,15 +319,30 @@ export const KinBillsKeepReadResult = Schema.Struct({
   ),
 });
 export type KinBillsKeepReadResult = typeof KinBillsKeepReadResult.Type;
+export class KinBillsKeepReadChanged extends Schema.TaggedError<KinBillsKeepReadChanged>()(
+  "KinBillsKeepReadChanged",
+  { message: Schema.String },
+) {}
 
 export const KinBillsAddAnywayInput = Schema.Struct({
   orgId: KinOrgId,
   sha256: KinBillSha256,
-  clientRequestId: RequestId,
+  clientRequestId: KinRequestId,
 });
 export type KinBillsAddAnywayInput = typeof KinBillsAddAnywayInput.Type;
 export const KinBillsAddAnywayResult = Schema.Struct({ expense: KinRecordKey });
 export type KinBillsAddAnywayResult = typeof KinBillsAddAnywayResult.Type;
+
+export const KinBillsKeepEnteredInput = Schema.Struct({
+  ...KinBillsAddAnywayInput.fields,
+  entered: KinBillRead,
+});
+export type KinBillsKeepEnteredInput = typeof KinBillsKeepEnteredInput.Type;
+export const KinBillsKeepEnteredResult = Schema.Union([
+  KinBillsAddAnywayResult,
+  Schema.Struct({ duplicateOf: KinRecordKey }),
+]);
+export type KinBillsKeepEnteredResult = typeof KinBillsKeepEnteredResult.Type;
 
 export const KinBillsDismissInput = Schema.Struct({ orgId: KinOrgId, sha256: KinBillSha256 });
 export type KinBillsDismissInput = typeof KinBillsDismissInput.Type;
@@ -263,6 +364,7 @@ const KIN_BILL_WS_METHODS = {
   list: "kin.bills.list",
   keepRead: "kin.bills.keepRead",
   addAnyway: "kin.bills.addAnyway",
+  keepEntered: "kin.bills.keepEntered",
   dismiss: "kin.bills.dismiss",
   readAgain: "kin.bills.readAgain",
 } as const;
@@ -283,11 +385,16 @@ export const KinBillRpcs = [
   Rpc.make(KIN_BILL_WS_METHODS.keepRead, {
     payload: KinBillsKeepReadInput,
     success: KinBillsKeepReadResult,
-    error,
+    error: Schema.Union([KinChatError, EnvironmentAuthorizationError, KinBillsKeepReadChanged]),
   }),
   Rpc.make(KIN_BILL_WS_METHODS.addAnyway, {
     payload: KinBillsAddAnywayInput,
     success: KinBillsAddAnywayResult,
+    error,
+  }),
+  Rpc.make(KIN_BILL_WS_METHODS.keepEntered, {
+    payload: KinBillsKeepEnteredInput,
+    success: KinBillsKeepEnteredResult,
     error,
   }),
   Rpc.make(KIN_BILL_WS_METHODS.dismiss, {
@@ -303,10 +410,12 @@ export const KinBillRpcs = [
 ] as const;
 
 export const KIN_BILL_RPC_SCOPES = {
+  ...KIN_BILL_SENDER_RPC_SCOPES,
   [KIN_BILL_WS_METHODS.add]: AuthKinChatScope,
   [KIN_BILL_WS_METHODS.list]: AuthKinChatScope,
   [KIN_BILL_WS_METHODS.keepRead]: AuthKinChatScope,
   [KIN_BILL_WS_METHODS.addAnyway]: AuthKinChatScope,
+  [KIN_BILL_WS_METHODS.keepEntered]: AuthKinChatScope,
   [KIN_BILL_WS_METHODS.dismiss]: AuthKinChatScope,
   [KIN_BILL_WS_METHODS.readAgain]: AuthKinChatScope,
 } as const;

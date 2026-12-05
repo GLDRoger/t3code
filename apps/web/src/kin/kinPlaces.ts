@@ -1,4 +1,5 @@
 import { kinIsDealKey } from "@t3tools/client-runtime/kin/kinDeals";
+import { kinSearchHitRecord } from "@t3tools/client-runtime/kin/kinDocs";
 import { kinInMoney } from "@t3tools/client-runtime/kin/kinMoney";
 import type { KinClientsTab } from "@t3tools/client-runtime/kin/kinWorkClients";
 import {
@@ -10,7 +11,6 @@ import {
   KinRecordKey,
   KinWidgetId,
   type KinMessageLinkTarget,
-  type KinSearchKind,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
@@ -49,32 +49,13 @@ export function kinRecordPlace(to: { readonly kind: KinRecordKind; readonly key:
   }
 }
 
-const SEARCH_HIT_RECORD: Record<Exclude<KinSearchKind, "memory">, KinRecordKind> = {
-  work: "task",
-  contacts: "task",
-  clients: "client",
-  projects: "project",
-  docs: "doc",
-  invoices: "entry",
-  quotes: "entry",
-  expenses: "entry",
-  receipts: "entry",
-};
-
 /** Where a search hit opens, at the doc section found; null for memory, which opens in Settings. */
-export function kinSearchHitPlace(hit: {
-  readonly kind: KinSearchKind;
-  readonly key: KinRecordKey;
-  readonly section: { readonly id: string } | null;
-  readonly clientKey: KinRecordKey | null;
-}) {
-  if (hit.kind === "memory") return null;
-  // A contact has no page of its own: its client's opens.
-  if (hit.kind === "contacts" && hit.clientKey !== null)
-    return kinRecordPlace({ kind: "client", key: hit.clientKey });
-  const place = kinRecordPlace({ kind: SEARCH_HIT_RECORD[hit.kind], key: hit.key });
-  return place.to === KIN_PLACE_PATH.docs && hit.section !== null
-    ? { ...place, search: { ...place.search, section: hit.section.id } }
+export function kinSearchHitPlace(hit: Parameters<typeof kinSearchHitRecord<KinRecordKey>>[0]) {
+  const record = kinSearchHitRecord(hit);
+  if (record === null) return null;
+  const place = kinRecordPlace(record);
+  return place.to === KIN_PLACE_PATH.docs && record.section !== null
+    ? { ...place, search: { ...place.search, section: record.section } }
     : place;
 }
 
@@ -102,7 +83,16 @@ export type KinRecordWhere =
   | { readonly dates: true }
   | { readonly subscriptions: true }
   | { readonly bills: KinBillBatchId | null }
+  | KinMoneyWhere
   | KinDocWhere;
+
+/** A page Money's home opens, as the phone's; `entries` names the partner figure it shows. */
+const KIN_MONEY_PAGES = ["bank", "month", "outlook", "look", "more", "entries"] as const;
+export type KinMoneyPageName = (typeof KIN_MONEY_PAGES)[number];
+export type KinMoneyWhere = { readonly money: KinMoneyPageName; readonly figure?: string };
+
+/** A link param whose value wasn't a valid key, flagged once by `validateSearch`. */
+export type KinInvalidLink = "doc" | "task" | "client" | "project";
 
 export interface KinPlaceSearch {
   /** The open task, shown over whatever else is open. */
@@ -114,6 +104,9 @@ export interface KinPlaceSearch {
   subscriptions?: true;
   /** Bills added in bulk: one batch's list, or `true` for every batch. */
   bills?: KinBillBatchId | true;
+  /** One of Money's own pages, and the partner figure an `entries` page shows. */
+  money?: KinMoneyPageName;
+  figure?: string;
   /** The open doc: the version read, the section arrived at, or the versions compared. */
   doc?: KinRecordKey;
   v?: number;
@@ -129,6 +122,10 @@ export interface KinPlaceSearch {
   tab?: "deals" | "projects";
   /** Tasks opens narrowed to what this person holds, as their page's "See all in Tasks" asks. */
   person?: KinPersonId;
+  /** Docs shown as the map instead of the list. */
+  view?: "map";
+  /** Set only when a link param held a malformed non-empty value; never kept on navigation. */
+  invalidLink?: KinInvalidLink;
 }
 
 /** `import` is Clients' Import a file, which opens in the place itself. */
@@ -139,9 +136,23 @@ export interface KinAgentSearch {
   agent?: KinAgentId;
 }
 
+/**
+ * TanStack Router spreads validated search over raw URL params; writing `undefined` for any owned
+ * key that failed clears the raw value so it cannot leak to the page.
+ */
+export function validatedSearch<T extends object>(
+  raw: Record<string, unknown>,
+  keys: ReadonlyArray<keyof T & string>,
+  keep: T,
+): T {
+  const out: Record<string, unknown> = Object.fromEntries(Object.entries(keep));
+  for (const key of keys) if (key in raw && !(key in out)) out[key] = undefined;
+  return out as T;
+}
+
 const isAgent = Schema.is(KinAgentId);
 export const validateKinAgentSearch = (raw: Record<string, unknown>): KinAgentSearch =>
-  isAgent(raw.agent) ? { agent: raw.agent } : {};
+  validatedSearch(raw, ["agent"], isAgent(raw.agent) ? { agent: raw.agent } : {});
 
 /** The address with an agent's page open over it; Settings closes as it opens. */
 export const withKinAgentPage = <T extends object>(search: T, agent: KinAgentId) => {
@@ -155,6 +166,12 @@ const isList = Schema.is(KinListId);
 const isSection = Schema.is(KinDocSectionId);
 const isCard = Schema.is(KinWidgetId);
 const isBatch = Schema.is(KinBillBatchId);
+const isMoneyPage = (raw: unknown): raw is KinMoneyPageName =>
+  KIN_MONEY_PAGES.some((page) => page === raw);
+const isFigure = (raw: unknown): raw is string =>
+  typeof raw === "string" && raw.trim() !== "" && raw.length <= 400;
+const isEmptyParam = (raw: unknown) =>
+  raw === undefined || raw === "" || (typeof raw === "string" && raw.trim() === "");
 const versionOf = (raw: unknown) => {
   const version = Number(raw);
   return Number.isSafeInteger(version) && version > 0 ? version : undefined;
@@ -162,11 +179,47 @@ const versionOf = (raw: unknown) => {
 // The address says "client"; reading it by name keeps it apart from an RPC client in lint's eyes.
 const CLIENT = "client";
 
+const PLACE_SEARCH_KEYS: ReadonlyArray<keyof KinPlaceSearch> = [
+  "task",
+  "list",
+  CLIENT,
+  "project",
+  "dates",
+  "subscriptions",
+  "bills",
+  "money",
+  "figure",
+  "doc",
+  "v",
+  "card",
+  "section",
+  "changes",
+  "from",
+  "history",
+  "open",
+  "tab",
+  "person",
+  "view",
+  "invalidLink",
+];
+
+const isInvalidLink = (raw: unknown): raw is KinInvalidLink =>
+  raw === "doc" || raw === "task" || raw === "client" || raw === "project";
+
+function invalidLinkOf(raw: Record<string, unknown>): KinInvalidLink | undefined {
+  if (!isEmptyParam(raw.doc) && !isKey(raw.doc)) return "doc";
+  if (!isEmptyParam(raw[CLIENT]) && !isKey(raw[CLIENT])) return "client";
+  if (!isEmptyParam(raw.project) && !isKey(raw.project)) return "project";
+  if (!isEmptyParam(raw.task) && !isKey(raw.task)) return "task";
+  return isInvalidLink(raw.invalidLink) ? raw.invalidLink : undefined;
+}
+
 export function validateKinPlaceSearch(raw: Record<string, unknown>): KinPlaceSearch {
   const v = versionOf(raw.v);
   const changes = versionOf(raw.changes);
   const from = versionOf(raw.from);
-  return {
+  const invalidLink = invalidLinkOf(raw);
+  return validatedSearch<KinPlaceSearch>(raw, PLACE_SEARCH_KEYS, {
     ...(isKey(raw.task) ? { task: raw.task } : {}),
     ...(isList(raw.list) ? { list: raw.list } : {}),
     ...(isKey(raw[CLIENT]) ? { client: raw[CLIENT] } : {}),
@@ -179,6 +232,10 @@ export function validateKinPlaceSearch(raw: Record<string, unknown>): KinPlaceSe
       : isBatch(raw.bills)
         ? { bills: raw.bills }
         : {}),
+    ...(isMoneyPage(raw.money) ? { money: raw.money } : {}),
+    ...(isMoneyPage(raw.money) && raw.money === "entries" && isFigure(raw.figure)
+      ? { figure: raw.figure }
+      : {}),
     ...(isKey(raw.doc) ? { doc: raw.doc } : {}),
     ...(v === undefined ? {} : { v }),
     ...(isCard(raw.card) ? { card: raw.card } : {}),
@@ -191,7 +248,9 @@ export function validateKinPlaceSearch(raw: Record<string, unknown>): KinPlaceSe
       : {}),
     ...(raw.tab === "projects" || raw.tab === "deals" ? { tab: raw.tab } : {}),
     ...(isPerson(raw.person) ? { person: raw.person } : {}),
-  };
+    ...(raw.view === "map" ? { view: "map" as const } : {}),
+    ...(invalidLink === undefined ? {} : { invalidLink }),
+  });
 }
 
 export function kinRecordOf(search: KinPlaceSearch): KinRecordWhere | null {
@@ -219,6 +278,12 @@ export function kinRecordOf(search: KinPlaceSearch): KinRecordWhere | null {
   // The router lays the raw search under the validated one: a value it dropped is still here.
   if (search.bills === true) return { bills: null };
   if (isBatch(search.bills)) return { bills: search.bills };
+  if (isMoneyPage(search.money))
+    return search.money === "entries" && isFigure(search.figure)
+      ? { money: "entries", figure: search.figure }
+      : search.money === "entries"
+        ? null
+        : { money: search.money };
   return null;
 }
 
@@ -230,6 +295,10 @@ export function kinSearchOf(record: KinRecordWhere | null): KinPlaceSearch {
   if ("dates" in record) return { dates: true };
   if ("subscriptions" in record) return { subscriptions: true };
   if ("bills" in record) return { bills: record.bills ?? true };
+  if ("money" in record)
+    return record.figure === undefined
+      ? { money: record.money }
+      : { money: record.money, figure: record.figure };
   return {
     doc: record.doc,
     ...(record.version === undefined ? {} : { v: record.version }),
@@ -261,7 +330,8 @@ export function kinTaskAddress(place: KinPlace, search: KinPlaceSearch, task: Ki
 export function kinPlaceOfRecord(record: KinRecordWhere | null): KinPlace {
   if (record === null) return "tasks";
   if ("party" in record || "project" in record) return "clients";
-  if ("dates" in record || "subscriptions" in record || "bills" in record) return "money";
+  if ("dates" in record || "subscriptions" in record || "bills" in record || "money" in record)
+    return "money";
   if ("list" in record) return kinInMoney(record) ? "money" : "docs";
   return "docs";
 }

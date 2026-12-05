@@ -1,3 +1,4 @@
+import { KIN_CLIENT_PAGE } from "@t3tools/client-runtime/kin/kinWorkClients";
 import { LegendList } from "@legendapp/list/react-native";
 import { useNavigation } from "@react-navigation/native";
 import {
@@ -236,7 +237,8 @@ export function KinDealsView(
     readonly ask: AppBarAction | null;
   },
 ) {
-  const clientsTitle = useKinSectionNamed(props.environmentId)(KIN_CLIENTS.title);
+  const named = useKinSectionNamed(props.environmentId);
+  const clientsTitle = named(KIN_CLIENTS.title);
   const navigation = useNavigation();
   const tab = useKinTab();
   const { environmentId, orgId } = props;
@@ -478,7 +480,7 @@ export function KinDealsView(
                 <EmptyState
                   variant="card"
                   title={nothing.title}
-                  detail={nothing.detail}
+                  detail={named(nothing.detail)}
                   {...(add === null || filter.state !== "open"
                     ? {}
                     : {
@@ -718,6 +720,8 @@ export function KinClientDeals(
     readonly party: { readonly key: KinRecordKey; readonly title: string };
     readonly closed: boolean;
     readonly names: KinWorkNames;
+    /** One counted row that unfolds in place, as a client's page shows its deals. */
+    readonly fold?: boolean;
   },
 ) {
   const navigation = useNavigation();
@@ -727,6 +731,30 @@ export function KinClientDeals(
   const now = new Date(useNowMinuteMs());
   if (state._tag !== "ready") return null;
   const section = kinDealsSection(state.value.deals, props.names, now, party.key);
+  if (props.fold === true) {
+    const first = section.rows[0];
+    return (
+      <KinFoldSection
+        title={KIN_DEALS.section}
+        summary={
+          first === undefined
+            ? KIN_DEALS.sectionNone
+            : KIN_CLIENT_PAGE.dealsSummary(first, state.value.deals.length)
+        }
+      >
+        {section.rows.map((row) => (
+          <KinDealRowButton
+            key={row.key}
+            inset
+            row={row}
+            pill={row.pill}
+            onPress={() => openRecord("KinDeal", { environmentId, orgId, deal: row.key })}
+          />
+        ))}
+        {section.more === 0 ? null : <ListRowLayout label={`${section.more} more`} disabled />}
+      </KinFoldSection>
+    );
+  }
   return (
     <ListSection title={KIN_DEALS.section}>
       {section.rows.length === 0 ? (

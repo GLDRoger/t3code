@@ -1,5 +1,6 @@
 import { KinShellRpcs, KIN_SHELL_RPC_SCOPES } from "./kinShell.ts";
 import * as Rpc from "effect/rpc/Rpc";
+import * as RpcSchema from "effect/rpc/RpcSchema";
 import * as Schema from "effect/Schema";
 import {
   KinAgentCharacterSetInput,
@@ -35,6 +36,7 @@ import { KinLevelRpcs, KIN_LEVEL_RPC_SCOPES } from "./kinLevels.ts";
 import { KinMemoryRpcs, KIN_MEMORY_RPC_SCOPES } from "./kinMemory.ts";
 import { KinWorkRpcs, KIN_WORK_RPC_SCOPES } from "./kinWork.ts";
 import { KinDocsRpcs, KIN_DOCS_RPC_SCOPES } from "./kinDocs.ts";
+import { KinFilesRpcs, KIN_FILES_RPC_SCOPES } from "./kinFiles.ts";
 import { KinDealRpcs, KIN_DEAL_RPC_SCOPES } from "./kinDeals.ts";
 import { KinImportRpcs, KIN_IMPORT_RPC_SCOPES } from "./kinImport.ts";
 import { KinNumbersRpcs, KIN_NUMBERS_RPC_SCOPES } from "./kinNumbers.ts";
@@ -45,10 +47,13 @@ import { KinMoneyLiveRpcs, KIN_MONEY_LIVE_RPC_SCOPES } from "./kinMoneyLive.ts";
 import { KinRefreshRpcs, KIN_REFRESH_RPC_SCOPES } from "./kinRefresh.ts";
 import { KinPulseRpcs, KIN_PULSE_RPC_SCOPES } from "./kinPulse.ts";
 import { KinOpenRpcs, KIN_OPEN_RPC_SCOPES } from "./kinOpen.ts";
+import { KinBankSenderRpcs, KIN_BANK_SENDER_RPC_SCOPES } from "./kinBankSenders.ts";
 import { KinRecommendationRpcs, KIN_RECOMMENDATION_RPC_SCOPES } from "./kinRecommendations.ts";
 import { KinHostRpcs, KIN_HOST_RPC_SCOPES } from "./kinHostCare.ts";
 import { KinWatchRpcs, KIN_WATCH_RPC_SCOPES } from "./kinWatches.ts";
 import { KinBillRpcs, KIN_BILL_RPC_SCOPES } from "./kinBills.ts";
+import { KinBillSenderRpcs } from "./kinBillSenders.ts";
+import { KinAppRpcs, KIN_APP_RPC_SCOPES } from "./kinApp.ts";
 import {
   KinChatError,
   KinChatRpcs,
@@ -63,10 +68,15 @@ import { KinPeopleRpcs, KIN_PEOPLE_RPC_SCOPES } from "./kinPeople.ts";
 import { KinTasksKeyRpcs, KIN_TASKS_KEY_RPC_SCOPES } from "./kinTasksKey.ts";
 import { KinVisualRpcs, KIN_VISUAL_RPC_SCOPES } from "./kinVisual.ts";
 import { KinConnectionRpcs, KIN_CONNECTION_RPC_SCOPES } from "./kinConnections.ts";
+import { KIN_MAIL_RULE_RPC_SCOPES, KinMailRuleRpcs } from "./kinMailRules.ts";
 import { KinSocialRpcs, KIN_SOCIAL_RPC_SCOPES } from "./kinSocial.ts";
 import { KinPicturesRpcs, KIN_PICTURES_RPC_SCOPES } from "./kinPictures.ts";
 import { KinOwnerTimeZone, KinOwnerTimeZoneGetInput, KinOwnerTimeZoneRead } from "./kinTriggers.ts";
 import { EnvironmentAuthorizationError, AuthKinChatScope } from "./auth.ts";
+import type { KIN_CHAT_WS_METHODS } from "./kinChat.ts";
+import type { KIN_DOCS_WS_METHODS } from "./kinDocs.ts";
+import type { KIN_PUSH_WS_METHODS } from "./kinPush.ts";
+import type { KIN_WORK_WS_METHODS } from "./kinWork.ts";
 
 const KinError = Schema.Union([KinChatError, EnvironmentAuthorizationError]);
 const KinBudgetRpcs = [
@@ -199,6 +209,15 @@ export const KinChatAndBudgetRpcs = [
   ...KinTimeZoneRpcs,
   ...KinVisualRpcs,
 ] as const;
+export type KinSubscriptionRpcTag =
+  | (typeof KIN_CHAT_WS_METHODS)["chatsSubscribe" | "chatSubscribe"]
+  | typeof KIN_DOCS_WS_METHODS.subscribe
+  | typeof KIN_WORK_WS_METHODS.subscribe
+  | "kin.refreshes.subscribe"
+  | "kin.pulse.subscribe"
+  | "kin.money.subscribe"
+  | "kin.open.subscribe"
+  | (typeof KIN_PUSH_WS_METHODS)["watch" | "desktopNotices"];
 export const KinRpcs = [
   ...KinChatAndBudgetRpcs,
   ...KinApprovalRpcs,
@@ -208,6 +227,7 @@ export const KinRpcs = [
   ...KinDealRpcs,
   ...KinImportRpcs,
   ...KinDocsRpcs,
+  ...KinFilesRpcs,
   ...KinFinanceRpcs,
   ...KinNumbersRpcs,
   ...KinMoneyAnswerRpcs,
@@ -218,25 +238,37 @@ export const KinRpcs = [
   ...KinShellRpcs,
   ...KinTasksKeyRpcs,
   ...KinConnectionRpcs,
+  ...KinMailRuleRpcs,
   ...KinSocialRpcs,
   ...KinPicturesRpcs,
   ...KinRefreshRpcs,
   ...KinPulseRpcs,
   ...KinOpenRpcs,
   ...KinRecommendationRpcs,
+  ...KinBankSenderRpcs,
+  ...KinBillSenderRpcs,
   ...KinHostRpcs,
   ...KinWatchRpcs,
   ...KinBillRpcs,
+  ...KinAppRpcs,
 ] as const;
+
+// Phone presence expires unless the client acknowledges each heartbeat.
+const ACK_PACED_STREAMS: ReadonlySet<string> = new Set(["kin.push.watch"]);
+export const KIN_STREAM_METHODS = KinRpcs.filter(
+  (rpc) => RpcSchema.isStreamSchema(rpc.successSchema) && !ACK_PACED_STREAMS.has(rpc._tag),
+).map((rpc) => rpc._tag);
 export const KIN_RPC_SCOPES = {
   ...KIN_CHAT_RPC_SCOPES,
   ...KIN_APPROVAL_RPC_SCOPES,
   ...KIN_LEVEL_RPC_SCOPES,
   ...KIN_MEMORY_RPC_SCOPES,
   ...KIN_WORK_RPC_SCOPES,
+  ...KIN_BANK_SENDER_RPC_SCOPES,
   ...KIN_DEAL_RPC_SCOPES,
   ...KIN_IMPORT_RPC_SCOPES,
   ...KIN_DOCS_RPC_SCOPES,
+  ...KIN_FILES_RPC_SCOPES,
   ...KIN_FINANCE_RPC_SCOPES,
   ...KIN_NUMBERS_RPC_SCOPES,
   ...KIN_MONEY_ANSWER_RPC_SCOPES,
@@ -248,6 +280,7 @@ export const KIN_RPC_SCOPES = {
   ...KIN_TASKS_KEY_RPC_SCOPES,
   ...KIN_VISUAL_RPC_SCOPES,
   ...KIN_CONNECTION_RPC_SCOPES,
+  ...KIN_MAIL_RULE_RPC_SCOPES,
   ...KIN_SOCIAL_RPC_SCOPES,
   ...KIN_PICTURES_RPC_SCOPES,
   ...KIN_REFRESH_RPC_SCOPES,
@@ -289,13 +322,14 @@ export const KIN_RPC_SCOPES = {
   "kin.groups.setCompany": AuthKinChatScope,
   "kin.triggers.getTimeZone": AuthKinChatScope,
   "kin.triggers.setTimeZone": AuthKinChatScope,
+  ...KIN_APP_RPC_SCOPES,
 } as const;
 
 /**
  * Who may call each Kin method, from the caller's stored kind (`kin_people.access`): `person` is
  * anyone in the org, the service deciding the rest; `owner_level` the owner or a co-owner;
- * `org_owner` the owner alone. Every Kin method takes the Kin session scope, so this is the gate
- * the server applies before the handler and the clients read to offer a control.
+ * `org_owner` the owner alone, for changes to owners or co-owners. The server applies this
+ * gate in addition to the method's scope; clients read it to offer a control.
  */
 export type KinRpcAccess = "person" | "owner_level" | "org_owner";
 const KIN_RPC_ACCESS = {
@@ -310,8 +344,12 @@ const KIN_RPC_ACCESS = {
   "kin.chat.working": "person",
   "kin.chat.subscribe": "person",
   "kin.chat.history": "person",
+  "kin.chat.pins": "person",
+  "kin.chat.pin": "person",
+  "kin.chat.unpin": "person",
   "kin.messages.send": "person",
   "kin.messages.markRead": "person",
+  "kin.asks.get": "person",
   "kin.widgets.act": "person",
   "kin.messages.react": "person",
   "kin.groups.create": "owner_level",
@@ -370,9 +408,12 @@ const KIN_RPC_ACCESS = {
   "kin.memory.forget": "owner_level",
   "kin.memory.restore": "owner_level",
   "kin.memory.setTeamMemory": "owner_level",
+  "kin.memory.readRules": "owner_level",
+  "kin.memory.saveRules": "owner_level",
   "kin.work.summary": "person",
   "kin.work.list": "person",
   "kin.work.get": "person",
+  "kin.work.looked": "person",
   "kin.work.subscribe": "person",
   "kin.work.create": "person",
   "kin.work.assign": "person",
@@ -448,10 +489,33 @@ const KIN_RPC_ACCESS = {
   "kin.docs.startWhatWeSell": "owner_level",
   // The owner level, or the lead of the doc's project: the service decides from stored rows.
   "kin.docs.editSection": "person",
+  "kin.docs.readers": "person",
   // A teammate's own draft card, in their own chat with the agent: the service decides from stored rows.
   "kin.docs.sendUp": "person",
   // Whoever may change the doc by hand: the service decides from stored rows.
   "kin.docs.delete": "person",
+  // Files: a person reaches what their folders' audiences give them, and `KinFiles` decides each
+  // item from stored rows; what they may not see reads as not found.
+  "kin.files.list": "person",
+  "kin.files.get": "person",
+  "kin.files.search": "person",
+  "kin.files.makeFolder": "person",
+  "kin.files.upload": "person",
+  "kin.files.move": "person",
+  "kin.files.copy": "person",
+  "kin.files.rename": "person",
+  "kin.files.trash": "person",
+  "kin.files.restore": "person",
+  "kin.files.undo": "person",
+  "kin.files.activity": "person",
+  "kin.files.subscribe": "person",
+  "kin.files.chips": "person",
+  "kin.files.reach": "person",
+  // Deleting for good and who may open a folder or a file: the owner level's own tap.
+  "kin.files.emptyTrash": "owner_level",
+  "kin.files.setAudience": "owner_level",
+  "kin.files.label": "owner_level",
+  "kin.files.check": "owner_level",
   "kin.work.lists": "person",
   "kin.work.updateList": "owner_level",
   "kin.work.dates": "person",
@@ -470,8 +534,9 @@ const KIN_RPC_ACCESS = {
   "kin.work.voidPayment": "owner_level",
   "kin.work.files": "owner_level",
   "kin.work.companyProfile": "owner_level",
-  "kin.work.exportLink": "org_owner",
+  "kin.work.exportLink": "owner_level",
   "kin.work.setCompanyProfile": "owner_level",
+  "kin.work.answerCountryCard": "owner_level",
   "kin.shell.set": "owner_level",
   "kin.work.issue": "owner_level",
   "kin.work.nextNumber": "owner_level",
@@ -479,6 +544,9 @@ const KIN_RPC_ACCESS = {
   "kin.work.unvoid": "owner_level",
   "kin.work.receipts": "owner_level",
   "kin.work.makeReceipt": "owner_level",
+  "kin.work.undoCreditPayment": "owner_level",
+  "kin.work.unapplyCredit": "owner_level",
+  "kin.work.draftCreditNote": "owner_level",
   "kin.work.statementUnlock": "owner_level",
   "kin.work.statementForgetPassword": "owner_level",
   "kin.work.statementApply": "owner_level",
@@ -492,11 +560,13 @@ const KIN_RPC_ACCESS = {
   "kin.bills.list": "owner_level",
   "kin.bills.keepRead": "owner_level",
   "kin.bills.addAnyway": "owner_level",
+  "kin.bills.keepEntered": "owner_level",
   "kin.bills.dismiss": "owner_level",
   "kin.bills.readAgain": "owner_level",
   "kin.push.registerDevice": "person",
   "kin.push.unregisterDevice": "person",
   "kin.push.watch": "person",
+  "kin.push.desktopNotices": "person",
   "kin.push.reconcile": "person",
   "kin.people.listInvites": "owner_level",
   "kin.people.revokeInvite": "owner_level",
@@ -524,18 +594,31 @@ const KIN_RPC_ACCESS = {
   "kin.pulse.aside": "person",
   "kin.open.read": "person",
   "kin.open.subscribe": "person",
+  // Which mail may write Bank transactions: the owner level's, as other money settings are.
+  "kin.bankSenders.list": "owner_level",
+  "kin.bankSenders.add": "owner_level",
+  "kin.bankSenders.remove": "owner_level",
+  "kin.billSenders.list": "owner_level",
+  "kin.billSenders.approve": "owner_level",
+  "kin.billSenders.decline": "owner_level",
+  "kin.billSenders.remove": "owner_level",
+  "kin.billSenders.add": "owner_level",
+  "kin.billSenders.readSince": "owner_level",
   // What Kin suggested to the owner and his answers: his alone, as the cards are.
-  "kin.recommendations.list": "org_owner",
-  "kin.recommendations.askAgain": "org_owner",
+  "kin.recommendations.list": "owner_level",
+  "kin.recommendations.askAgain": "owner_level",
+  "kin.host.cacheDaily": "owner_level",
   "kin.host.status": "owner_level",
   "kin.host.freeSpace": "owner_level",
   "kin.host.backUpNow": "owner_level",
   "kin.host.retry": "owner_level",
   // What Kin keeps watch on: the service shows and acts on only the watches this person may see.
   "kin.watches.list": "person",
+  "kin.watches.followUps": "person",
   "kin.watches.log": "person",
   "kin.watches.look": "person",
   "kin.watches.stop": "person",
+  "kin.watches.stopFollowUp": "person",
   "kin.watches.again": "person",
   "kin.goals.list": "person",
   "kin.goals.save": "owner_level",
@@ -552,7 +635,7 @@ const KIN_RPC_ACCESS = {
   "kin.briefs.save": "person",
   "kin.people.setOwnerName": "org_owner",
   // The host CLI's own writes, from the owner's session.
-  "kin.refreshes.announce": "org_owner",
+  "kin.refreshes.announce": "owner_level",
   // Everyone reads profiles; the service decides whose a person may edit.
   "kin.people.profiles": "person",
   "kin.people.updateProfile": "person",
@@ -567,6 +650,15 @@ const KIN_RPC_ACCESS = {
   "kin.connections.update": "owner_level",
   "kin.connections.setReach": "owner_level",
   "kin.connections.remove": "owner_level",
+  "kin.mailRules.create": "owner_level",
+  "kin.mailRules.pause": "owner_level",
+  "kin.mailRules.setLimit": "owner_level",
+  "kin.mailRules.resume": "owner_level",
+  "kin.mailRules.remove": "owner_level",
+  "kin.mailRules.list": "owner_level",
+  "kin.mailRules.history": "owner_level",
+  "kin.mailRules.preview": "owner_level",
+  "kin.mailRules.runNow": "owner_level",
   "kin.connections.calls": "owner_level",
   "kin.connections.signInStart": "owner_level",
   "kin.connections.signInFinish": "owner_level",
@@ -576,6 +668,7 @@ const KIN_RPC_ACCESS = {
   "kin.connections.saveEdited": "owner_level",
   // A person's own mailbox: theirs alone to connect, see and disconnect (`KinConnections.mine`).
   "kin.connections.mine": "person",
+  "kin.connections.mineCalendar": "person",
   "kin.connections.mineSignInStart": "person",
   "kin.connections.mineSignInFinish": "person",
   "kin.connections.mineRemove": "person",
@@ -601,6 +694,9 @@ const KIN_RPC_ACCESS = {
   "kin.social.link": "owner_level",
   "kin.pictures.get": "owner_level",
   "kin.pictures.set": "owner_level",
+  // Never refused for an old phone: it is how the phone learns it must update.
+  "kin.app.requirement": "person",
+  "kin.app.builds": "owner_level",
 } as const satisfies Record<(typeof KinRpcs)[number]["_tag"], KinRpcAccess>;
 export const kinRpcAccess = (method: string): KinRpcAccess | undefined =>
   (KIN_RPC_ACCESS as Record<string, KinRpcAccess>)[method];
@@ -638,16 +734,28 @@ export const KIN_RPC_AGGREGATES = {
   "kin.pulse.aside": "kin-pulse",
   "kin.open.read": "kin-pulse",
   "kin.open.subscribe": "kin-pulse",
+  "kin.bankSenders.list": "kin-work",
+  "kin.bankSenders.add": "kin-work",
+  "kin.bankSenders.remove": "kin-work",
+  "kin.billSenders.list": "kin-work",
+  "kin.billSenders.approve": "kin-work",
+  "kin.billSenders.decline": "kin-work",
+  "kin.billSenders.remove": "kin-work",
+  "kin.billSenders.add": "kin-work",
+  "kin.billSenders.readSince": "kin-work",
   "kin.recommendations.list": "kin-recommendations",
   "kin.recommendations.askAgain": "kin-recommendations",
+  "kin.host.cacheDaily": "kin-host",
   "kin.host.status": "kin-host",
   "kin.host.freeSpace": "kin-host",
   "kin.host.backUpNow": "kin-host",
   "kin.host.retry": "kin-host",
   "kin.watches.list": "kin-watches",
+  "kin.watches.followUps": "kin-watches",
   "kin.watches.log": "kin-watches",
   "kin.watches.look": "kin-watches",
   "kin.watches.stop": "kin-watches",
+  "kin.watches.stopFollowUp": "kin-watches",
   "kin.watches.again": "kin-watches",
   "kin.goals.list": "kin-pulse",
   "kin.goals.save": "kin-pulse",
@@ -702,8 +810,12 @@ export const KIN_RPC_AGGREGATES = {
   "kin.groups.setCompany": "kin-chat",
   "kin.chat.subscribe": "kin-chat",
   "kin.chat.history": "kin-chat",
+  "kin.chat.pins": "kin-chat",
+  "kin.chat.pin": "kin-chat",
+  "kin.chat.unpin": "kin-chat",
   "kin.messages.send": "kin-chat",
   "kin.messages.markRead": "kin-chat",
+  "kin.asks.get": "kin-chat",
   "kin.widgets.act": "kin-chat",
   "kin.messages.react": "kin-chat",
   "kin.approvals.list": "kin-approvals",
@@ -727,6 +839,8 @@ export const KIN_RPC_AGGREGATES = {
   "kin.memory.forget": "kin-memory",
   "kin.memory.restore": "kin-memory",
   "kin.memory.setTeamMemory": "kin-memory",
+  "kin.memory.readRules": "kin-memory",
+  "kin.memory.saveRules": "kin-memory",
   "kin.docs.list": "kin-docs",
   "kin.docs.get": "kin-docs",
   "kin.docs.history": "kin-docs",
@@ -744,11 +858,32 @@ export const KIN_RPC_AGGREGATES = {
   "kin.docs.setDefaultRecipe": "kin-docs",
   "kin.docs.startWhatWeSell": "kin-docs",
   "kin.docs.editSection": "kin-docs",
+  "kin.docs.readers": "kin-docs",
   "kin.docs.sendUp": "kin-docs",
   "kin.docs.delete": "kin-docs",
+  "kin.files.list": "kin-files",
+  "kin.files.get": "kin-files",
+  "kin.files.search": "kin-files",
+  "kin.files.makeFolder": "kin-files",
+  "kin.files.upload": "kin-files",
+  "kin.files.move": "kin-files",
+  "kin.files.copy": "kin-files",
+  "kin.files.rename": "kin-files",
+  "kin.files.trash": "kin-files",
+  "kin.files.restore": "kin-files",
+  "kin.files.emptyTrash": "kin-files",
+  "kin.files.setAudience": "kin-files",
+  "kin.files.label": "kin-files",
+  "kin.files.undo": "kin-files",
+  "kin.files.activity": "kin-files",
+  "kin.files.subscribe": "kin-files",
+  "kin.files.chips": "kin-files",
+  "kin.files.reach": "kin-files",
+  "kin.files.check": "kin-files",
   "kin.work.summary": "kin-work",
   "kin.work.list": "kin-work",
   "kin.work.get": "kin-work",
+  "kin.work.looked": "kin-work",
   "kin.work.subscribe": "kin-work",
   "kin.work.create": "kin-work",
   "kin.work.assign": "kin-work",
@@ -807,6 +942,7 @@ export const KIN_RPC_AGGREGATES = {
   "kin.work.companyProfile": "kin-work",
   "kin.work.exportLink": "kin-work",
   "kin.work.setCompanyProfile": "kin-work",
+  "kin.work.answerCountryCard": "kin-work",
   "kin.shell.set": "kin-work",
   "kin.work.issue": "kin-work",
   "kin.work.void": "kin-work",
@@ -814,6 +950,9 @@ export const KIN_RPC_AGGREGATES = {
   "kin.work.nextNumber": "kin-work",
   "kin.work.receipts": "kin-work",
   "kin.work.makeReceipt": "kin-work",
+  "kin.work.undoCreditPayment": "kin-work",
+  "kin.work.unapplyCredit": "kin-work",
+  "kin.work.draftCreditNote": "kin-work",
   "kin.work.cash": "kin-work",
   "kin.money.subscribe": "kin-work",
   "kin.work.outlook": "kin-work",
@@ -837,11 +976,13 @@ export const KIN_RPC_AGGREGATES = {
   "kin.bills.list": "kin-work",
   "kin.bills.keepRead": "kin-work",
   "kin.bills.addAnyway": "kin-work",
+  "kin.bills.keepEntered": "kin-work",
   "kin.bills.dismiss": "kin-work",
   "kin.bills.readAgain": "kin-work",
   "kin.push.registerDevice": "kin-push",
   "kin.push.unregisterDevice": "kin-push",
   "kin.push.watch": "kin-push",
+  "kin.push.desktopNotices": "kin-push",
   "kin.push.reconcile": "kin-push",
   "kin.visuals.hosts.list": "kin-chat",
   "kin.visuals.hosts.allow": "kin-chat",
@@ -858,6 +999,15 @@ export const KIN_RPC_AGGREGATES = {
   "kin.connections.update": "kin-connections",
   "kin.connections.setReach": "kin-connections",
   "kin.connections.remove": "kin-connections",
+  "kin.mailRules.create": "kin-connections",
+  "kin.mailRules.pause": "kin-connections",
+  "kin.mailRules.setLimit": "kin-connections",
+  "kin.mailRules.resume": "kin-connections",
+  "kin.mailRules.remove": "kin-connections",
+  "kin.mailRules.list": "kin-connections",
+  "kin.mailRules.history": "kin-connections",
+  "kin.mailRules.preview": "kin-connections",
+  "kin.mailRules.runNow": "kin-connections",
   "kin.connections.calls": "kin-connections",
   "kin.connections.signInStart": "kin-connections",
   "kin.connections.signInFinish": "kin-connections",
@@ -866,6 +1016,7 @@ export const KIN_RPC_AGGREGATES = {
   "kin.connections.sendEdited": "kin-connections",
   "kin.connections.saveEdited": "kin-connections",
   "kin.connections.mine": "kin-connections",
+  "kin.connections.mineCalendar": "kin-connections",
   "kin.connections.mineSignInStart": "kin-connections",
   "kin.connections.mineSignInFinish": "kin-connections",
   "kin.connections.mineRemove": "kin-connections",
@@ -890,4 +1041,6 @@ export const KIN_RPC_AGGREGATES = {
   "kin.social.link": "kin-connections",
   "kin.pictures.get": "kin-connections",
   "kin.pictures.set": "kin-connections",
+  "kin.app.requirement": "kin-app",
+  "kin.app.builds": "kin-app",
 } as const;

@@ -1,3 +1,4 @@
+import { KIN_CLIENT_PAGE } from "@t3tools/client-runtime/kin/kinWorkClients";
 import { KIN_MARKETING } from "@t3tools/client-runtime/kin/kinMarketing";
 import {
   KIN_DEAL_NUMBERS,
@@ -89,6 +90,7 @@ import { useNowMinuteMs } from "./useKinClock";
 import { useKinDeals, useKinDealSend, useKinDealStages } from "./useKinDeals";
 import { useKinHomeCurrency, useKinRates } from "./useKinMoney";
 import { useKinDealsStart, useKinOwnerLevel } from "./useKinOwnerLevel";
+import { useKinSectionNamed } from "./useKinShell";
 import type { KinWorkChoices, KinWorkDirectory, KinWorkTarget } from "./useKinWork";
 
 const TONE: Record<KinDealNextView["tone"], string> = {
@@ -363,6 +365,7 @@ export function KinDealsTab(
   },
 ) {
   const ownerLevel = useKinOwnerLevel(props.environmentId);
+  const named = useKinSectionNamed(props.environmentId);
   const start = useKinDealsStart(props.environmentId);
   const [chosen, setFilter] = useState<KinDealsFilter | null>(null);
   const query = kinDealsQuery(props.orgId, chosen, start, props.directory.names.me);
@@ -470,6 +473,7 @@ export function KinDealsTab(
       {empty ? (
         <KinWorkNotice
           {...nothing}
+          detail={named(nothing.detail)}
           action={
             props.onNew === null || filter.state !== "open" ? undefined : (
               <Button size="sm" onClick={props.onNew}>
@@ -1021,15 +1025,28 @@ export function KinClientDeals(
     readonly directory: KinWorkDirectory;
     readonly onOpen: (key: KinRecordKey) => void;
     readonly onNew: (() => void) | null;
+    /** One counted row that unfolds in place, as a client's page shows its deals. */
+    readonly fold?: boolean;
   },
 ) {
   const { state } = useKinDeals(props, { orgId: props.orgId, party: props.party.key });
   const now = new Date(useNowMinuteMs());
   if (state._tag !== "ready") return null;
   const section = kinDealsSection(state.value.deals, props.directory.names, now, props.party.key);
+  const first = section.rows[0];
   return (
     <KinWorkSection
       title={KIN_DEALS.section}
+      {...(props.fold === true
+        ? {
+            fold: {
+              summary:
+                first === undefined
+                  ? KIN_DEALS.sectionNone
+                  : KIN_CLIENT_PAGE.dealsSummary(first, state.value.deals.length),
+            },
+          }
+        : {})}
       action={
         state.value.canCreate && !props.closed && props.onNew !== null ? (
           <Button size="xs" variant="ghost" onClick={props.onNew}>
@@ -1137,6 +1154,7 @@ export function KinDealNewDialog(
   },
 ) {
   const ownerLevel = useKinOwnerLevel(props.environmentId);
+  const named = useKinSectionNamed(props.environmentId);
   const home = useKinHomeCurrency(props) ?? "USD";
   const send = useKinDealSend(props);
   const [requestId] = useState(randomUUID);
@@ -1230,7 +1248,7 @@ export function KinDealNewDialog(
         <KinPlaceCombobox
           target={props}
           noun="client"
-          label={KIN_DEALS.clientField}
+          label={named(KIN_DEALS.clientField)}
           value={party}
           choices={props.choices.clients}
           onChange={setParty}

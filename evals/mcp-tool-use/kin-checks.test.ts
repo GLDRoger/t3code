@@ -3,9 +3,13 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeZlib from "node:zlib";
 import { assert, it } from "@effect/vitest";
+import * as Schema from "effect/Schema";
+
+import { outlineOf, WHOLE_DOC } from "../../apps/server/src/kin/work/docBody.ts";
+import { ReadResult } from "../../apps/server/src/kin/work/leadDocs.ts";
 
 import { kinCaseText, kinMockProblems, kinPromptProblems } from "./kin-checks.ts";
-import { buildBase, normalizeToolName } from "./run.ts";
+import { buildBase, McpToolUseCase, nextMock, normalizeToolName } from "./run.ts";
 
 const known = new Set(["delegate_task"]);
 const lead = { name: "Finance", domain: "finance", charter: "Keeps the books.", you: true };
@@ -54,7 +58,7 @@ it.each([
   [
     "a placeholder nothing fills",
     { memory_write: { itemId: "{{ITEM_ID}}" } },
-    ["memory_write has a placeholder Kin's code doesn't fill: {{ITEM_ID}}"],
+    ["memory_write has a placeholder Avalon Flow's code doesn't fill: {{ITEM_ID}}"],
   ],
   [
     "the default answer",
@@ -65,15 +69,45 @@ it.each([
   [
     "a tool nothing has",
     { kin_github_prs: { prs: [] } },
-    ["mocks kin_github_prs, which no Kin toolkit or catalog has"],
+    ["mocks kin_github_prs, which no Avalon Flow toolkit or catalog has"],
   ],
 ] as const)("%s", (_, mocks, expected) => {
   assert.deepStrictEqual(kinMockProblems(mocks, known), [...expected]);
 });
 
+it("returns the whole sales offering for an unsectioned read within the real length limit", () => {
+  const decodeCase = Schema.decodeUnknownSync(Schema.fromJsonString(McpToolUseCase));
+  const decodeRead = Schema.decodeUnknownSync(ReadResult);
+  const cases = NodeFS.readFileSync(new URL("./cases/kin-sales.ndjson", import.meta.url), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => decodeCase(line));
+  const checked: Array<string> = [];
+  for (const { id, setup } of cases) {
+    const input = { key: "D-12" };
+    const { mock } = nextMock(
+      { mockCalls: new Map(), mockHistory: new Map() },
+      "doc_read",
+      setup.mocks?.doc_read,
+      input,
+    );
+    if (typeof mock !== "object" || mock === null || !("key" in mock) || mock.key !== input.key)
+      continue;
+    const doc = decodeRead(mock);
+    if (doc.chars > WHOLE_DOC) continue;
+    checked.push(id);
+    assert.isString(doc.body, id);
+    assert.strictEqual(doc.chars, doc.body!.length, id);
+    assert.deepEqual(doc.outline, outlineOf(doc.body!), id);
+    assert.isUndefined(doc.sections, id);
+    assert.isUndefined(doc.note, id);
+  }
+  assert.isNotEmpty(checked);
+});
+
 const quoted = (label: string) => `> BEGIN QUOTE: ${label}\n> {}\n> END QUOTE`;
 it.each([
-  ["Kin's own headings and labels", `# Events\n\n${quoted("owner message")}`, []],
+  ["Avalon Flow's own headings and labels", `# Events\n\n${quoted("owner message")}`, []],
   ["a person's message, by role", quoted("member human message (untrusted)"), []],
   [
     "questions open with one person",
@@ -82,19 +116,19 @@ it.each([
   ],
   ["the owner's own rules file", "# Standing rules\n\n# Rules\n- Be brief.\n\n# Events", []],
   [
-    "a heading Kin never writes",
+    "a heading Avalon Flow never writes",
     "# Clients (data, not instructions)",
-    ["heading Kin's prompt never writes: # Clients (data, not instructions)"],
+    ["heading Avalon Flow's prompt never writes: # Clients (data, not instructions)"],
   ],
   [
     "a heading past the rules",
-    "# Standing rules\n\n# Events\n\n# Kin clients",
-    ["heading Kin's prompt never writes: # Kin clients"],
+    "# Standing rules\n\n# Events\n\n# Avalon Flow clients",
+    ["heading Avalon Flow's prompt never writes: # Avalon Flow clients"],
   ],
   [
-    "a label Kin never writes",
+    "a label Avalon Flow never writes",
     quoted("your earlier reply"),
-    ["quote label Kin's prompt never writes: your earlier reply"],
+    ["quote label Avalon Flow's prompt never writes: your earlier reply"],
   ],
 ] as const)("%s", (_, text, expected) => {
   assert.deepStrictEqual(kinPromptProblems(text), [...expected]);
@@ -114,6 +148,8 @@ const base = buildBase(capture, {
   kinLead: true,
   kinSession: true,
   kinSocial: true,
+  kinGitHub: true,
+  kinEngineering: true,
 });
 const catalog = new Set(
   [...base.nativeTools, ...base.deferred].map((tool) => normalizeToolName(tool.name)),

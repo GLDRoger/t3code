@@ -1,3 +1,32 @@
+import * as ScheduledTasks from "../triggers/scheduledTasks.ts";
+import * as KinTriggerInbox from "../triggers/KinTriggerInbox.ts";
+import * as LeadDelivery from "../lead/LeadDelivery.ts";
+import * as Memory from "../memory/Memory.ts";
+import * as Scheduler from "../../scheduling/Scheduler.ts";
+import * as CheckIns from "../pulse/checkIns.ts";
+import * as DateTime from "effect/DateTime";
+import { leadProjectId } from "../lead/leadProject.ts";
+import * as KinSchedules from "../triggers/kinSchedules.ts";
+import { nativeScheduler } from "../triggers/kinSchedules.testkit.ts";
+import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import * as UsageService from "../../usage/UsageService.ts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as ClaudeAdapter from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import * as CodexAdapter from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import { provideDeterministicTestRuntime } from "../../orchestration-v2/testkit/DeterministicRuntime.ts";
+import { cacheSessionsOf, KinCacheSessions, recordCopyRequest } from "../host/cacheSessions.ts";
+import { savedScope, storedRoster } from "../host/sessionRoster.ts";
+import * as Stream from "effect/Stream";
+import { KinWorkspace } from "../gendocs/workspace.ts";
+import {
+  harnessWith,
+  harborviewChanged,
+  seedCarry,
+  selection,
+  wake,
+} from "../lead/WakeupRunner.testkit.ts";
+import { kinAdapters } from "../lead/turn/providers/infrastructure.ts";
+import { KinSessionContext } from "../lead/turn/sessionContext.ts";
 import { presetDefinition } from "../work/registers.ts";
 import * as KinShell from "../shell/KinShell.ts";
 import { EnvironmentThemeService } from "../../environmentTheme.ts";
@@ -8,32 +37,57 @@ import { pairSession } from "../auth/ProofKeySessions.testkit.ts";
 import { FetchHttpClient } from "effect/http";
 import { ProcessRunner } from "../../processRunner.ts";
 import { ProviderInstanceRegistry } from "../../provider/ProviderInstanceRegistry.ts";
-import { authorityLayerWithDatabase, startAgentWakeup } from "../chat/WakeupAuthority.testkit.ts";
+import {
+  authorityLayerWithDatabase,
+  endAgentWakeups,
+  startAgentWakeup,
+} from "../chat/WakeupAuthority.testkit.ts";
+import * as KinEventQueue from "../lead/KinEventQueue.ts";
 import * as KinPersistence from "../persistence/KinPersistence.ts";
 import { McpProviderSessions } from "@t3tools/provider-core/server/McpProviderSessions";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
+import { assert, expect, it } from "@effect/vitest";
 import {
   AuthSessionId,
   AuthStandardClientScopes,
   EnvironmentId,
+  EventId,
   KinAgentId,
+  KinMemoryItemId,
   KinOrgId,
+  KinPersonId,
+  KIN_TEAM_ROOM_TEAM_ID,
+  KIN_CHARACTER_SEATS,
+  KinWakeupId,
+  KinWidgetId,
+  DEFAULT_SERVER_SETTINGS,
   ProviderInstanceId,
+  ProviderSessionId,
   ThreadId,
 } from "@t3tools/contracts";
-import { McpServer, Tool, Toolkit } from "effect/ai";
-import { KinAgentSessions } from "./layer.ts";
+import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
+import { KinAgentSessions } from "./KinAgentSessions.ts";
 import * as KinIssuedTokens from "./KinIssuedTokens.ts";
-import { REMOTE_REFUSAL, TASK_LIMIT_REFUSAL, WORKER_REFUSAL } from "./KinToolGate.ts";
+import {
+  REMOTE_REFUSAL,
+  TASK_LIMIT_REFUSAL,
+  WORKER_REFUSAL,
+  workerPolicy,
+  helperModelHost,
+} from "./KinToolGate.ts";
+import { McpInvocationContext } from "../../mcp/McpInvocationContext.ts";
+import { layerToolPolicy } from "../../mcp/McpToolPolicy.ts";
+import { layerPolicy } from "./toolPolicy.ts";
+import { TOOL_CALL, TOOL_SEARCH } from "../../mcp/McpToolExposure.ts";
+import { TASKS_KEY_TOOLS } from "../tasksKey/mcp.ts";
 import { OUTSIDE_REFUSAL, OUTSIDE_TOOLS } from "../lead/OutsideContent.ts";
 import { SHARED_REFUSAL } from "../lead/Audience.ts";
 import { KinBudget } from "../lead/KinBudget.ts";
 import { SHARED_TOOLS, sharedToolAllowed, toolAdmitted } from "../lead/SharedTools.ts";
 import { isSocialTool } from "../social/mcp.ts";
 import { LEAD_T3_TOOLS } from "../lead/t3Tools.ts";
-import { visibleOnKinEndpoint } from "../lead/AgentSession.ts";
+import { isT3Tool, visibleOnKinEndpoint } from "../lead/AgentSession.ts";
 import { BILLS_THREAD_PREFIX, BILLS_TOOLS } from "../lead/billsOnly.ts";
 import { REVIEW_REFUSAL, REVIEW_THREAD_PREFIX, REVIEW_TOOLS } from "../lead/outsideReview.ts";
 import {
@@ -53,8 +107,9 @@ import {
 } from "../questions/approval.ts";
 import { KinLeadToolkit } from "../lead/mcp/tools.ts";
 import { kinInstructions } from "../lead/turn/session.ts";
-import { instructions } from "../lead/instructions.ts";
-import { KIN_ALWAYS_LOADED } from "../lead/deferredTools.ts";
+import { renderInstructions } from "../lead/instructions.ts";
+import { instructionPlacement } from "../lead/turn/providers/provider.ts";
+import { KIN_CLAUDE_ALWAYS_LOADED } from "../lead/deferredTools.ts";
 import * as FileSystem from "effect/FileSystem";
 import { KinChatToolkit, handlers } from "./KinChatToolkit.ts";
 import contextBudget from "./agentContextBudget.json" with { type: "json" };
@@ -65,6 +120,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
+import * as Clock from "effect/Clock";
 import * as TestClock from "effect/testing/TestClock";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -79,9 +135,10 @@ import {
 import * as NetAddress from "effect/net/NetAddress";
 import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
 import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import { OrchestratorMcpFailure, ScheduledTaskError, ScheduledTaskId } from "@t3tools/contracts";
 import * as McpSessions from "../../mcp/McpSessionRegistry.ts";
 import * as Sqlite from "../../persistence/Sqlite.ts";
+import { traceSqlRouting } from "../../persistence/testkit/SqliteRouting.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 import * as Kin from "../layer.ts";
 import { ServerActivation } from "../../serverActivation.ts";
@@ -102,12 +159,20 @@ import { TaskFolders } from "../../workspace/TaskFolders.ts";
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
 import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import { PreviewAutomationBroker } from "../../mcp/PreviewAutomationBroker.ts";
-import { OrchestratorV2 } from "../../orchestration-v2/Orchestrator.ts";
+import {
+  OrchestratorProjectionError,
+  OrchestratorV2,
+} from "../../orchestration-v2/Orchestrator.ts";
 import { OrchestrationEventStore } from "../../persistence/OrchestrationEventStore.ts";
 import { ProviderAdapterRegistryV2 } from "../../orchestration-v2/ProviderAdapterRegistry.ts";
 import { ThreadLaunchService } from "../../orchestration-v2/ThreadLaunchService.ts";
 import { ThreadManagementService } from "../../orchestration-v2/ThreadManagementService.ts";
 import { ThreadSearch } from "../../orchestration-v2/ThreadSearch.ts";
+import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
+import { ThreadImportService } from "../../orchestration-v2/ThreadImportService.ts";
+import * as ThreadViewers from "../../orchestration-v2/ThreadViewers.ts";
+import * as HandoffTestkit from "../../peer/handoff/ThreadHandoff.testkit.ts";
+import { HostResources } from "../../resourceTelemetry/HostResources.ts";
 import { PeerForwarding } from "../../peer/PeerForwarding.ts";
 import { PeerLinkRequests } from "../../peer/PeerLinkRequests.ts";
 import { PeerLinks } from "../../peer/PeerLinks.ts";
@@ -123,6 +188,7 @@ import { ProjectSetupScriptRunner } from "../../project/ProjectSetupScriptRunner
 import { PullRequestReviewGuideService } from "../../pullRequest/PullRequestReviewGuideService.ts";
 import { PullRequestService } from "../../pullRequest/PullRequestService.ts";
 import { ScheduledTaskService } from "../../scheduledTasks/ScheduledTaskService.ts";
+import { projection } from "../triggers/threadProjection.testkit.ts";
 import { SecretRequests } from "../../secrets/SecretRequests.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { SourceControlRepositoryService } from "../../sourceControl/SourceControlRepositoryService.ts";
@@ -158,9 +224,21 @@ const OUTSIDE_THE_WORK = [
   "t3_thread_launch",
   "request_secret",
 ];
+const OVER_PIN =
+  "Over its pin in agentContextBudget.json: raise the pin to the measured value and say why in the PR. Before you add text, run the evals that cover it (evals/README.md).";
+/** Each measured byte figure over its pin, or without one: a pin is a ceiling, not the size. */
+const overPin = (
+  measured: Readonly<Record<string, number>>,
+  pinned: Readonly<Record<string, number>>,
+) =>
+  Object.entries(measured).flatMap(([key, bytes]) => {
+    const pin = pinned[key];
+    return pin === undefined || bytes > pin ? [`${key}: ${bytes} > ${pin ?? "no pin"}`] : [];
+  });
 /** Listed only with linked environments on, which this server has off. */
 const OUTSIDE_THE_WORK_UNLISTED = ["t3_environment_link"];
 const SCHEDULED_TASKS_REACHED = "Invented: the scheduled-task service was reached";
+const KIN_SCHEDULE_ID = ScheduledTaskId.make("scheduled-task:kin:webhook:github-app");
 /** What reached another machine: a forwarded call, or a task sent there. */
 const forwarded: Array<string> = [];
 const forwardedTo = (what: string) =>
@@ -181,6 +259,60 @@ const t3Composition = McpHttpServer.toolkitRegistration(
   }),
 ).pipe(Layer.provideMerge(McpHttpServer.layer));
 const serverConfig = ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-context-budget-" });
+const serverSettings = ServerSettings.layerTest();
+const scheduledTasks = Layer.mock(ScheduledTaskService)({
+  list: () =>
+    Effect.succeed({
+      tasks: [
+        {
+          id: KIN_SCHEDULE_ID,
+          title: "Invented check",
+          prompt: "Check the build",
+          enabled: true,
+          schedule: { type: "webhook", signature: null },
+          projectId: liveThreadShell(ThreadId.make("ordinary-thread")).projectId,
+          threadId: null,
+          workspaceStrategy: { type: "root" },
+          modelSelection: selection,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          createdBy: "system",
+          creationSource: "server",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          nextRunAt: null,
+          lastRunAt: null,
+          lastRunStatus: "never",
+          lastRunError: null,
+          runCount: 0,
+        },
+      ],
+    }),
+  runNow: ({ id }) =>
+    Effect.fail(new ScheduledTaskError({ taskId: id, message: SCHEDULED_TASKS_REACHED })),
+  upsert: (input) => {
+    if (input.commandId === undefined || input.schedule.type !== "fixed_time")
+      return Effect.die(SCHEDULED_TASKS_REACHED);
+    const now = "2026-01-01T00:00:00.000Z";
+    return Effect.succeed({
+      task: {
+        ...input,
+        id: ScheduledTaskId.make(`scheduled-task:${input.commandId}`),
+        schedule: input.schedule,
+        threadId: null,
+        createdBy: input.createdBy ?? "system",
+        creationSource: input.creationSource ?? "server",
+        createdAt: now,
+        updatedAt: now,
+        nextRunAt: null,
+        lastRunAt: null,
+        lastRunStatus: "never",
+        lastRunError: null,
+        runCount: 0,
+      },
+    });
+  },
+});
 const toolHandlerServices = Layer.mergeAll(
   VcsProcess.layer,
   Layer.mock(AssetSigner)({}),
@@ -189,7 +321,10 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(GitVcsDriver)({}),
   Layer.mock(GitWorkflowService)({}),
   Layer.mock(ManagedProjectFolders)({ namedProjectsRoot: "" }),
-  Layer.mock(McpProviderSessions)({ toolResultEpoch: () => Effect.succeed(0) }),
+  Layer.mock(McpProviderSessions)({
+    toolResultEpoch: () => Effect.succeed(0),
+    recordToolResult: () => Effect.void,
+  }),
   Layer.mock(OrchestrationEventStore)({}),
   Layer.mock(PeerForwarding)({ call: () => forwardedTo("call") }),
   Layer.mock(EnvironmentThemeService)({}),
@@ -218,31 +353,42 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(PullRequestService)({}),
   Layer.mock(RemoteDelegation)({ delegate: () => forwardedTo("delegate") }),
   Layer.mock(RepositoryIdentityResolver)({}),
-  Layer.mock(ScheduledTaskService)({
-    list: () => Effect.die(SCHEDULED_TASKS_REACHED),
-    upsert: () => Effect.die(SCHEDULED_TASKS_REACHED),
-  }),
   Layer.mock(SecretRequests)({}),
   serverConfig,
   Layer.mock(ServerEnvironment)({
     getEnvironmentId: Effect.succeed(EnvironmentId.make("environment")),
   }),
   Layer.mock(ServerSecretStore)({}),
-  ServerSettings.layerTest(),
+  serverSettings,
   Layer.mock(SourceControlRepositoryService)({}),
-  Layer.mock(ThreadLaunchService)({}),
+  Layer.mock(ThreadLaunchService)({
+    launch: (input) => {
+      const inbox = projection(KinOrgId.make("fixture"));
+      return input.commandId.startsWith("kin:schedule-inbox:")
+        ? Effect.succeed({ threadId: inbox.thread.id, projection: inbox, resumed: false })
+        : Effect.die("Unexpected launch in the MCP composition fixture");
+    },
+  }),
+  Layer.mock(UsageService.UsageService)({}),
   Layer.mock(ThreadManagementService)({
     getThreadShell: (id) => Effect.succeed(liveThreadShell(id)),
   }),
   Layer.mock(ThreadSearch)({}),
   Layer.mock(VcsStatusBroadcaster)({}),
+  Layer.mock(HostResources)({}),
+  ThreadViewers.layer,
+  Layer.mock(ThreadImportService)({}),
+  // Upstream's MCP server reads a thread's shell on every request; this test has none.
+  Layer.mock(ProjectionStore.ProjectionStoreV2)({ getThreadShell: () => Effect.succeed(null) }),
+  HandoffTestkit.layerUnused,
 ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
-it.effect.each([true, false])(
-  "production composition shares identity and gates the endpoint (enabled=%s)",
-  (enabled) =>
+it.effect.each(["enabled", "disabled", "run-now"] as const)(
+  "production composition shares identity and gates the endpoint (%s)",
+  (mode) =>
     Effect.scoped(
       Effect.gen(function* () {
+        const enabled = mode !== "disabled";
         const runnerStarts = yield* Queue.unbounded<void>();
         // GitHub's login is the stand-in, never this machine's own gh (`KIN_DEV_FAKE_GITHUB`).
         const fs = yield* FileSystem.FileSystem;
@@ -250,17 +396,36 @@ it.effect.each([true, false])(
         for (const dir of ["state", "home", "config"]) yield* fs.makeDirectory(`${github}/${dir}`);
         yield* fs.copyFile(`${import.meta.dirname}/../connections/fakeGh.sh`, `${github}/gh`);
         yield* fs.chmod(`${github}/gh`, 0o755);
-        const ready =
-          yield* Deferred.make<
-            Context.Context<
-              | Kin.KinServer
-              | KinAgentSessions
-              | KinIssuedTokens.KinIssuedTokens
-              | McpSessions.McpSessionRegistry
-              | SqlClient.SqlClient
-              | OrchestratorV2
-            >
-          >();
+        type Composed =
+          | Kin.KinServer
+          | KinAgentSessions
+          | KinIssuedTokens.KinIssuedTokens
+          | McpSessions.McpSessionRegistry
+          | SqlClient.SqlClient
+          | OrchestratorV2
+          | ClaudeAdapter.ClaudeAgentSdkQueryRunner
+          | KinSessionContext
+          | ServerConfig
+          | ScheduledTaskService
+          | ThreadLaunchService
+          | ThreadManagementService
+          | ProjectService;
+        const ready = yield* Deferred.make<Context.Context<Composed>>();
+        const offered: ClaudeAdapter.ClaudeAgentSdkQueryOptions[] = [];
+        const adapters = kinAdapters(
+          Layer.mock(ClaudeAdapter.ClaudeAgentSdkQueryRunner)({
+            open: ({ options }) =>
+              Effect.sync(() => offered.push(options)).pipe(
+                Effect.andThen(
+                  new ClaudeAdapter.ClaudeAgentSdkQueryRunnerError({
+                    method: "open",
+                    cause: "The composition fixture never opens an SDK process",
+                  }),
+                ),
+              ),
+          }),
+          Layer.mock(CodexAdapter.CodexAppServerClientFactory)({}),
+        );
         let tokenLookups = 0;
         let tokenClock = 0;
         const baseRegistry = Layer.effect(
@@ -275,20 +440,24 @@ it.effect.each([true, false])(
             })),
           ),
         );
+        const native = nativeScheduler(
+          "kin-default",
+          "lead",
+          { launches: [], sends: [] },
+          new Map(),
+        );
         const routes = Layer.merge(
           Kin.mcpLayer(t3Composition),
           Layer.effectDiscard(
-            Effect.context<
-              | Kin.KinServer
-              | KinAgentSessions
-              | KinIssuedTokens.KinIssuedTokens
-              | McpSessions.McpSessionRegistry
-              | SqlClient.SqlClient
-              | OrchestratorV2
-            >().pipe(Effect.flatMap((context) => Deferred.succeed(ready, context))),
+            Effect.context<Composed>().pipe(
+              Effect.flatMap((context) => Deferred.succeed(ready, context)),
+            ),
           ),
         ).pipe(
-          Layer.provideMerge(Kin.mcpRegistryLayer(baseRegistry)),
+          Layer.provideMerge(adapters),
+          // Production builds the registry before the native scheduler is in scope.
+          Layer.provide(mode === "run-now" ? native : scheduledTasks),
+          Layer.provideMerge(Kin.mcpRegistryLayer(baseRegistry, serverSettings)),
           Layer.provideMerge(
             authorityLayerWithDatabase(
               KinPersistence.layer.pipe(
@@ -321,12 +490,14 @@ it.effect.each([true, false])(
               }),
             ),
           ),
+          Layer.provide(NodeCrypto.layer),
         );
         const http = yield* HttpRouter.toHttpEffect(routes);
         // The wake-up runner, the chat wake bridge, the worker tracker, the finished-task watch,
-        // the Work import, the issued amounts check, archiving earlier projects, and offline notices.
-        if (enabled) yield* Queue.takeN(runnerStarts, 8);
-        assert.strictEqual(yield* Queue.size(runnerStarts), 0);
+        // the Work import, the issued amounts check, archiving earlier projects, offline notices,
+        // the document toolchain warm-up, and the scheduler's tick with its look in Sent.
+        if (mode !== "run-now")
+          assert.strictEqual(yield* Queue.size(runnerStarts), enabled ? 11 : 0);
         const services = yield* Deferred.await(ready);
         const kin = Context.get(services, Kin.KinServer);
         const registry = Context.get(services, McpSessions.McpSessionRegistry);
@@ -334,11 +505,12 @@ it.effect.each([true, false])(
         const request = (
           path: string,
           token: string,
-          method: string,
+          method: string | ReadonlyArray<unknown>,
           params: unknown,
           session?: string,
           extra: Record<string, string> = {},
           server = http,
+          verb = "POST",
         ) =>
           Effect.gen(function* () {
             const sent = yield* Deferred.make<HttpServerResponse.HttpServerResponse>();
@@ -360,7 +532,7 @@ it.effect.each([true, false])(
                 HttpServerRequest.HttpServerRequest,
                 HttpServerRequest.fromWeb(
                   new Request(`http://localhost${path}`, {
-                    method: "POST",
+                    method: verb,
                     headers: {
                       authorization: token,
                       "content-type": "application/json",
@@ -368,7 +540,20 @@ it.effect.each([true, false])(
                       ...(session ? { "mcp-session-id": session } : {}),
                       ...extra,
                     },
-                    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+                    ...(verb === "POST"
+                      ? {
+                          body: JSON.stringify(
+                            typeof method !== "string"
+                              ? method
+                              : {
+                                  jsonrpc: "2.0",
+                                  ...(method.startsWith("notifications/") ? {} : { id: 1 }),
+                                  method,
+                                  params,
+                                },
+                          ),
+                        }
+                      : {}),
                   }),
                 ),
               ),
@@ -445,6 +630,225 @@ it.effect.each([true, false])(
           return;
         }
         assert.isTrue(enabled);
+        if (mode === "run-now") {
+          const person = Context.get(kin.services.value, KinIdentity).owner;
+          const agentId = KinAgentId.make("lead");
+          const chatService = Context.get(kin.services.value, KinChatService);
+          const sql = Context.get(kin.services.value, SqlClient.SqlClient);
+          const orgId = person.orgId;
+          yield* sql`INSERT INTO kin_agents (agent_id, org_id, display_name, role, owner_person_id, created_at)
+            VALUES (${agentId}, ${orgId}, 'Sample lead', 'lead', ${person.personId}, '1970-01-01T00:00:00.000Z')`;
+          const chat = yield* chatService.createDirect(person, { orgId, agentId });
+          yield* sql`INSERT INTO kin_leads (agent_id, org_id, name, level, level_since, models_json, worker_projects_json, owner_chat_id)
+            VALUES (${agentId}, ${orgId}, 'Sample lead', 'L1', 0, ${JSON.stringify(selection)}, '[]', ${chat.chatId})`;
+          const scheduleId = KinMemoryItemId.make("checkin-weekly");
+          yield* Effect.gen(function* () {
+            const schedules = yield* KinSchedules.KinSchedules;
+            yield* schedules.save({
+              orgId,
+              agentId,
+              scheduleId,
+              chatId: chat.chatId,
+              title: "Sample check-in",
+              prompt: "Report a fixture count.",
+              existing: false,
+              saidBy: person.personId,
+              sourceEvent: "test:weekly",
+              every: { at: "12:00", days: [0, 1, 2, 3, 4, 5, 6] },
+              checkIn: true,
+              now: yield* Clock.currentTimeMillis,
+            });
+          }).pipe(
+            Effect.provide(KinSchedules.layer),
+            Effect.provide(services),
+            Effect.provide(kin.services.value),
+          );
+          const inbox = yield* KinSchedules.readSchedule(sql, orgId, scheduleId);
+          assert.isDefined(inbox);
+          const inboxId = inbox!.inboxThreadId;
+          const store = yield* ProjectionStore.ProjectionStoreV2.pipe(
+            Effect.provide(ProjectionStore.layer),
+            Effect.provideService(SqlClient.SqlClient, sql),
+            Effect.provide(NodeCrypto.layer),
+          );
+          const at = yield* DateTime.now;
+          yield* store.apply({
+            id: EventId.make("fixture-scheduled-inbox-created"),
+            type: "thread.created",
+            threadId: inboxId,
+            occurredAt: at,
+            payload: {
+              id: inboxId,
+              projectId: leadProjectId(orgId, agentId),
+              title: "Fixture scheduled inbox",
+              providerInstanceId: selection.instanceId,
+              modelSelection: selection,
+              runtimeMode: "approval-required",
+              interactionMode: "plan",
+              createdBy: "system",
+              creationSource: "server",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: inboxId },
+              forkedFrom: null,
+              createdAt: at,
+              updatedAt: at,
+              archivedAt: at,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          const requested = yield* CheckIns.act([person], {
+            orgId,
+            scheduleId,
+            action: "run_now",
+          }).pipe(Effect.provide(services), Effect.provide(kin.services.value));
+          assert.isTrue(requested.checkIns[0]?.runNowPending);
+          const routing = traceSqlRouting();
+          yield* Effect.gen(function* () {
+            const schedules = yield* ScheduledTasks.KinScheduledTasks;
+            yield* schedules.reconcile(orgId);
+            yield* schedules.reconcile(orgId);
+          }).pipe(
+            Effect.provide(
+              ScheduledTasks.layerWithHandler.pipe(
+                Layer.provide(
+                  Layer.mock(ThreadManagementService)({
+                    getThreadShell: (threadId) =>
+                      store
+                        .getThreadShell(threadId)
+                        .pipe(
+                          Effect.mapError(
+                            (cause) => new OrchestratorProjectionError({ threadId, cause }),
+                          ),
+                        ),
+                  }),
+                ),
+                Layer.provide(LeadDelivery.serviceLayer),
+                Layer.provide(KinTriggerInbox.layer),
+                Layer.provide(Layer.mock(Memory.Memory)({})),
+                Layer.provide(Layer.mock(Scheduler.Scheduler)({ register: () => Effect.void })),
+              ),
+            ),
+            Effect.provide(services),
+            Effect.provide(kin.services.value),
+            routing.trace,
+          );
+          const shellReads = routing.queries.filter(
+            ({ query }) =>
+              query.includes("FROM orchestration_v2_projection_threads t") &&
+              query.includes("t.thread_id = ?"),
+          );
+          assert.deepEqual(
+            shellReads.map(({ connection }) => connection),
+            ["writer"],
+          );
+          const taskId = KinSchedules.scheduleTaskId(orgId, scheduleId);
+          const fires = yield* sql<{ fireId: string; done: number }>`SELECT fire_id AS "fireId",
+            consumed_at IS NOT NULL AS done FROM kin_trigger_inbox WHERE org_id = ${orgId}
+              AND fire_id LIKE ${`ns:${taskId}:%`} ORDER BY fire_id`;
+          assert.lengthOf(fires, 1);
+          assert.match(fires[0]!.fireId, /:tap:[^:]+:manual$/);
+          assert.equal(fires[0]!.done, 1);
+          assert.deepStrictEqual(
+            yield* sql`SELECT tag FROM kin_events
+            WHERE org_id = ${orgId} AND dedupe_key = ${`checkin:${scheduleId}:${fires[0]!.fireId}`}
+            ORDER BY event_id`,
+            [{ tag: "pulse" }],
+          );
+
+          assert.include(
+            (yield* Context.get(services, ScheduledTaskService).list()).tasks.find(
+              (task) => task.id === taskId,
+            ),
+            { lastRunAt: null, runCount: 0 },
+          );
+          return;
+        }
+        const runnerContext = Context.getOption(kin.services.value, KinSessionContext).pipe(
+          Option.getOrThrow,
+        );
+        assert.strictEqual(runnerContext, Context.get(services, KinSessionContext));
+        const claude = Context.get(services, ClaudeAdapter.ClaudeAgentSdkQueryRunner);
+        const { stateDir } = Context.get(services, ServerConfig);
+        const reads: Array<string | undefined> = [];
+        yield* Effect.gen(function* () {
+          yield* seedCarry;
+          yield* wake("tidewater-first");
+          yield* harborviewChanged();
+          yield* wake("tidewater-second");
+        }).pipe(
+          Effect.provide(
+            harnessWith(
+              {
+                settings: { kinSessionCarry: true },
+                beforeTurn: ({ threadId, runOrdinal }) =>
+                  Effect.gen(function* () {
+                    if (runOrdinal !== 2) return;
+                    yield* claude
+                      .open({
+                        threadId,
+                        providerSessionId: ProviderSessionId.make("carry-fixture"),
+                        options: ClaudeAdapter.makeClaudeQueryOptions({
+                          modelSelection: selection,
+                          nativeThreadId: "tidewater",
+                          resume: true,
+                          cwd: `${stateDir}/kin/memory-read`,
+                          attachmentsDir: stateDir,
+                          environment: {
+                            PATH: "/usr/bin",
+                            HOME: stateDir,
+                            CLAUDE_CONFIG_DIR: stateDir,
+                          },
+                        }),
+                      })
+                      .pipe(Effect.ignore);
+                    const [hook] = offered[0]?.hooks?.UserPromptSubmit?.at(-1)?.hooks ?? [];
+                    assert.isDefined(hook);
+                    const result = yield* Effect.promise(() =>
+                      hook!(
+                        {
+                          hook_event_name: "UserPromptSubmit",
+                          session_id: "tidewater",
+                          transcript_path: "/fixture",
+                          cwd: stateDir,
+                          prompt: "Tidewater message",
+                        },
+                        undefined,
+                        { signal: new AbortController().signal },
+                      ),
+                    );
+                    reads.push(
+                      "hookSpecificOutput" in result &&
+                        result.hookSpecificOutput?.hookEventName === "UserPromptSubmit"
+                        ? result.hookSpecificOutput.additionalContext
+                        : undefined,
+                    );
+                  }).pipe(Effect.provideService(HostProcess.Environment, { PATH: "/usr/bin" })),
+              },
+              Layer.merge(
+                Layer.mock(KinAgentSessions)({
+                  recordToolList: () => {},
+                  lastToolList: () => "a".repeat(64),
+                }),
+                Layer.mock(KinWorkspace)({ recipes: () => Effect.succeed([]) }),
+              ),
+            ),
+            { local: true },
+          ),
+          // The fake runtime has no native transcript; run the real hook with its provider probe.
+          Effect.provideService(KinSessionContext, {
+            ...runnerContext,
+            present: () => Effect.succeed(true),
+          }),
+          provideDeterministicTestRuntime,
+        );
+        assert.lengthOf(reads, 1);
+        assert.isString(reads[0]);
+        assert.include(reads[0], "Harborview Cold Storage");
         const identity = Context.get(kin.services.value, KinIdentity);
         // The company the running server creates starts with its country not chosen.
         assert.deepInclude(
@@ -518,15 +922,367 @@ it.effect.each([true, false])(
           {},
           initialized.headers["mcp-session-id"],
         );
-        const toolNames = decodeToolList(
-          yield* Effect.promise(() => HttpServerResponse.toWeb(toolList).text()),
-        ).result.tools.map((tool) => tool.name);
+        const ownerListSha = Context.get(services, KinAgentSessions).lastToolList(threadId);
+        const ownerRoster = yield* bodyOf(toolList);
+        const toolNames = decodeToolList(ownerRoster).result.tools.map((tool) => tool.name);
         // The owner's own thread: Kin's tools and T3's, GitHub connected or not.
-        assert.includeMembers(toolNames, ["kin_chat_read", "delegate_task"]);
+        assert.includeMembers(toolNames, ["kin_chat_read", "delegate_task", "kin_place"]);
         // Asked to watch a number, an agent searching its tools finds the one that proposes it.
         assert.includeMembers(toolNames, ["numbers_read", "number_record", "numbers_watch"]);
         for (const name of ["schedule_task", "t3_thread_launch", "create_threads"])
           assert.notInclude(toolNames, name);
+        const cache = cacheSessionsOf(kin)!;
+        const kinSessions = Context.get(services, KinAgentSessions);
+        const upkeepRoster = Effect.fn(function* (
+          thread: ThreadId,
+          bearer: string,
+          ownSession: string | undefined,
+        ) {
+          const params = {
+            _meta: {
+              "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+              "io.modelcontextprotocol/clientCapabilities": {},
+              "io.modelcontextprotocol/clientInfo": { name: "test", version: "1" },
+            },
+          };
+          const stateless = (token: string, method: string, session?: string) =>
+            request("/kin/mcp", token, method, params, session, {
+              "mcp-method": method,
+              "mcp-protocol-version": "2026-07-28",
+            });
+          const ownDiscovery = yield* stateless(bearer, "server/discover");
+          assert.equal(ownDiscovery.status, 200);
+          const discovery = yield* bodyOf(ownDiscovery);
+          const own = yield* stateless(bearer, "tools/list");
+          assert.equal(own.status, 200);
+          const roster = yield* bodyOf(own);
+          if (thread !== threadId)
+            assert.notInclude(
+              decodeToolList(roster).result.tools.map((tool) => tool.name),
+              "delegate_task",
+            );
+          const scope = yield* kinSessions.resolveAgent(bearer.replace(/^Bearer /, ""));
+          assert.isDefined(scope);
+          const sha = kinSessions.lastToolList(thread);
+          assert.isString(sha);
+          if (thread === threadId)
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                const lease = yield* cache.lease({ scope: scope!, sha: sha! });
+                const credential = `Bearer ${lease.token}`;
+                const call = {
+                  ...params,
+                  name: "kin_chat_read",
+                  arguments: { chatId: chat.chatId },
+                };
+                const headers = {
+                  "mcp-method": "tools/call",
+                  "mcp-name": call.name,
+                  "mcp-protocol-version": "2026-07-28",
+                };
+                assert.equal(
+                  (yield* request("/kin/mcp", credential, "tools/call", call, undefined, headers))
+                    .status,
+                  403,
+                );
+                const batch = [{ jsonrpc: "2.0", id: 1, method: "tools/call", params: call }];
+                assert.equal(
+                  (yield* request("/kin/mcp", credential, batch, {}, undefined, headers)).status,
+                  403,
+                );
+                const real = yield* request(
+                  "/kin/mcp",
+                  bearer,
+                  "tools/call",
+                  call,
+                  undefined,
+                  headers,
+                );
+                assert.equal(real.status, 200);
+                assert.include(yield* bodyOf(real), '"isError":false');
+              }),
+            );
+          yield* endAgentWakeups({
+            orgId: person.orgId,
+            threadId: thread,
+            status: "completed",
+          }).pipe(Effect.provide(KinEventQueue.layer), Effect.provide(services));
+          assert.equal((yield* request("/kin/mcp", bearer, "initialize", initialize)).status, 403);
+          const cacheToken = yield* Effect.gen(function* () {
+            const lease = yield* cache.lease({ scope: scope!, sha: sha! });
+            const credential = `Bearer ${lease.token}`;
+            const discover = yield* stateless(credential, "server/discover");
+            expect
+              .soft(discover.status, "lease negotiates the seat's stateless protocol")
+              .toBe(200);
+            if (discover.status === 200) {
+              assert.isUndefined(discover.headers["mcp-session-id"]);
+              assert.strictEqual(yield* bodyOf(discover), discovery);
+            }
+            const list = () => stateless(credential, "tools/list");
+            const listed = yield* list();
+            expect
+              .soft(listed.status, thread === threadId ? "owner roster" : "confined roster")
+              .toBe(200);
+            if (listed.status === 200) {
+              assert.strictEqual(yield* bodyOf(listed), roster);
+              assert.isTrue(yield* Deferred.await(lease.ready));
+            }
+            for (const method of [
+              "tools/call",
+              "ping",
+              "resources/list",
+              "prompts/list",
+              "events/subscribe",
+              "subscriptions/listen",
+            ])
+              assert.equal((yield* stateless(credential, method)).status, 403, method);
+            const batch = [{ jsonrpc: "2.0", id: 1, method: "tools/list", params }];
+            assert.equal(
+              (yield* request("/kin/mcp", credential, batch, {}, undefined, {
+                "mcp-method": "tools/list",
+                "mcp-protocol-version": "2026-07-28",
+              })).status,
+              403,
+            );
+            assert.equal(
+              (yield* request("/kin/mcp", credential, "", {}, undefined, {}, http, "GET")).status,
+              403,
+            );
+            assert.equal((yield* stateless(credential, "tools/list", ownSession)).status, 403);
+            assert.equal((yield* stateless(credential, "server/discover", ownSession)).status, 403);
+            assert.equal(
+              (yield* request("/kin/mcp", credential, "tools/list", {}, undefined, {
+                "mcp-protocol-version": "2026-07-28",
+                "mcp-method": "tools/call",
+              })).status,
+              403,
+            );
+            assert.equal(
+              (yield* request("/mcp", credential, "server/discover", params, undefined, {
+                "mcp-method": "server/discover",
+                "mcp-protocol-version": "2026-07-28",
+              })).status,
+              401,
+            );
+            const terminate = (session: string | undefined) =>
+              request("/kin/mcp", credential, "", {}, session, {}, http, "DELETE");
+            assert.equal((yield* terminate(ownSession)).status, 403);
+            assert.equal((yield* terminate(undefined)).status, 403);
+            const init = yield* request("/kin/mcp", credential, "initialize", initialize);
+            assert.equal(init.status, 200);
+            const session = init.headers["mcp-session-id"];
+            assert.isString(session);
+            assert.equal(
+              (yield* request("/kin/mcp", credential, "notifications/initialized", {}, session))
+                .status,
+              202,
+            );
+            const legacyList = () => request("/kin/mcp", credential, "tools/list", {}, session);
+            assert.equal(
+              (yield* legacyList()).status,
+              409,
+              "different protocol bytes still fail closed",
+            );
+            if (thread === threadId) {
+              yield* sql`UPDATE kin_agents SET paused_at = '1970-01-01T00:00:00.000Z'
+                WHERE org_id = ${person.orgId} AND agent_id = ${agentId}`;
+              const paused = yield* list();
+              yield* sql`UPDATE kin_agents SET paused_at = NULL, retired_at = '1970-01-01T00:00:00.000Z'
+                WHERE org_id = ${person.orgId} AND agent_id = ${agentId}`;
+              const retired = yield* list();
+              assert.deepEqual(
+                [paused.status, retired.status],
+                [403, 403],
+                "paused and retired leases",
+              );
+              assert.equal((yield* terminate(session)).status, 204);
+              yield* sql`UPDATE kin_agents SET retired_at = NULL
+                WHERE org_id = ${person.orgId} AND agent_id = ${agentId}`;
+            } else {
+              assert.equal((yield* terminate(session)).status, 204);
+            }
+            assert.equal((yield* legacyList()).status, 404);
+            return credential;
+          }).pipe(Effect.scoped);
+          assert.equal(
+            (yield* request("/kin/mcp", cacheToken, "initialize", initialize)).status,
+            401,
+          );
+        });
+        yield* upkeepRoster(
+          threadId,
+          issued.config.authorizationHeader,
+          initialized.headers["mcp-session-id"],
+        );
+        // With no warm template (a restart, a cold small parent), an answered copy leaves keep-warm
+        // a template built from its launch. The copy's thread ends with its wake, so the template
+        // must lease the parent's thread, as today's template from the owner thread does (above).
+        yield* Effect.gen(function* () {
+          const copyThread = ThreadId.make("kin:owner-fork:copy");
+          yield* identity.registerAgentThread({
+            orgId: person.orgId,
+            agentId,
+            threadId: copyThread,
+          });
+          yield* startAgentWakeup({ orgId: person.orgId, agentId, threadId: copyThread }).pipe(
+            Effect.provide(services),
+          );
+          const copyIssued = yield* registry.issue({
+            threadId: copyThread,
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          });
+          const unused = Effect.die("unexpected SDK operation");
+          // The copy's launch, observed as the Claude provider observes a fork.
+          const copyQuery = yield* cache.observeQuery(
+            {
+              options: {
+                model: "claude-opus-5-5",
+                sessionId: "invented-copy",
+                resume: "invented-parent",
+                forkSession: true,
+                tools: [],
+                permissionMode: "default",
+                mcpServers: {
+                  "t3-code": {
+                    type: "http",
+                    url: copyIssued.config.endpoint,
+                    headers: { Authorization: copyIssued.config.authorizationHeader },
+                  },
+                },
+              },
+              threadId: copyThread,
+              seat: "owner",
+              block: {
+                type: "text",
+                text: "Invented instructions",
+                cache_control: { type: "ephemeral", ttl: "1h" },
+              },
+            },
+            DEFAULT_SERVER_SETTINGS,
+            {
+              offer: () => Effect.void,
+              messages: Stream.make({
+                type: "stream_event",
+                parent_tool_use_id: null,
+                event: {
+                  type: "message_start",
+                  message: {
+                    id: "invented",
+                    usage: {
+                      cache_read_input_tokens: 31_000,
+                      cache_creation_input_tokens: 100,
+                      input_tokens: 4,
+                      output_tokens: 1,
+                    },
+                  },
+                },
+              } as SDKMessage),
+              setModel: () => unused,
+              applyFlagSettings: () => unused,
+              setPermissionMode: () => unused,
+              renameSession: () => unused,
+              stopTask: () => unused,
+              backgroundTasks: () => unused,
+              mcpServerStatus: unused,
+              readMcpResource: () => unused,
+              mcpAuthenticate: () => unused,
+              mcpSubmitOAuthCallbackUrl: () => unused,
+              reconnectMcpServer: () => unused,
+              callMcpTool: () => unused,
+              listPermissionRules: unused,
+              interrupt: unused,
+              close: unused,
+            } satisfies ClaudeAdapter.ClaudeAgentSdkQuerySession,
+          );
+          // The copy lists its tools before its first request, as the provider waits for them.
+          const copyInit = yield* request(
+            "/kin/mcp",
+            copyIssued.config.authorizationHeader,
+            "initialize",
+            initialize,
+          );
+          assert.equal(copyInit.status, 200);
+          assert.equal(
+            (yield* request(
+              "/kin/mcp",
+              copyIssued.config.authorizationHeader,
+              "tools/list",
+              {},
+              copyInit.headers["mcp-session-id"],
+            )).status,
+            200,
+          );
+          // Its request is answered: the first frame measures its read.
+          yield* copyQuery.offer({
+            type: "user",
+            message: { role: "user", content: "Invented outside event" },
+            session_id: "invented-copy",
+            parent_tool_use_id: null,
+          });
+          yield* Stream.runDrain(copyQuery.messages);
+          const wakeupId = KinWakeupId.make("copy-wake");
+          const at = yield* Clock.currentTimeMillis;
+          // As WakeupRunner.capture records an answered copy, with no parent template.
+          const read = yield* cache.recordTurn({
+            orgId: person.orgId,
+            agentId,
+            wakeupId,
+            threadId: copyThread,
+            lastRequestAt: at,
+          });
+          const part = {
+            orgId: person.orgId,
+            agentId,
+            seat: "owner" as const,
+            model: "claude-opus-5-5",
+            fingerprint: "invented-parent-part",
+          };
+          const parentScope = yield* kinSessions.resolveAgent(
+            issued.config.authorizationHeader.replace(/^Bearer /, ""),
+          );
+          // The parent's roster as WakeupRunner saves it with the parent's session: from the tool
+          // list its provider took during its wake.
+          const saved = storedRoster(parentScope!, issued.config.endpoint, ownerListSha!);
+          yield* recordCopyRequest(
+            part,
+            { wakeupId, startedAt: at, lastRequestAt: at, read },
+            copyThread,
+            { scope: savedScope(saved, DEFAULT_SERVER_SETTINGS), sha: saved.sha },
+          ).pipe(Effect.provideService(KinCacheSessions, cache));
+          // Then, as WakeupRunner.endDisposable does once the wake is over.
+          yield* endAgentWakeups({
+            orgId: person.orgId,
+            threadId: copyThread,
+            status: "completed",
+          }).pipe(Effect.provide(KinEventQueue.layer), Effect.provide(services));
+          yield* identity.endAgentThread({ orgId: person.orgId, threadId: copyThread });
+          const template = cache.current(part, "{}", DEFAULT_SERVER_SETTINGS);
+          assert.isDefined(template, "the copy's launch stands in as the parent's template");
+          assert.equal(template!.scope.thread.threadId, threadId);
+          // Fifty minutes on, keep-warm's ping opens the template's lease (sessionUpkeepQuery.send).
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const lease = yield* cache.lease(template!);
+              const credential = `Bearer ${lease.token}`;
+              const init = yield* request("/kin/mcp", credential, "initialize", initialize);
+              const session = init.headers["mcp-session-id"];
+              yield* request("/kin/mcp", credential, "notifications/initialized", {}, session);
+              const listed = yield* request("/kin/mcp", credential, "tools/list", {}, session);
+              const ready = (yield* Deferred.isDone(lease.ready))
+                ? yield* Deferred.await(lease.ready)
+                : undefined;
+              assert.deepEqual(
+                [init.status, listed.status, ready],
+                [200, 200, true],
+                "keep-warm's ping after a copy reaches the parent's tool list",
+              );
+            }),
+          );
+        }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+        yield* startAgentWakeup({ orgId: person.orgId, agentId, threadId }).pipe(
+          Effect.provide(services),
+        );
         // Nothing a lead asks for goes to another machine, where Kin's checks don't follow it.
         const leadCall = (name: string, args: unknown) =>
           request(
@@ -538,6 +1294,11 @@ it.effect.each([true, false])(
           ).pipe(Effect.flatMap(bodyOf));
         yield* sql`UPDATE kin_leads SET thread_id = ${threadId}
           WHERE org_id = ${person.orgId} AND agent_id = ${agentId}`;
+        const place = yield* leadCall("kin_place", { about: "set the country" });
+        assert.include(place, '"say":"Settings › Company details"');
+        assert.include(place, '"reach":"yes"');
+        const overlongPlace = yield* leadCall("kin_place", { about: "x".repeat(81) });
+        assert.property(JSON.parse(overlongPlace), "error");
         const client = yield* OwnerClients.createParty([person], {
           orgId: person.orgId,
           name: "Invented Shell Client",
@@ -756,6 +1517,9 @@ it.effect.each([true, false])(
           VALUES (${person.orgId}, 'invoices', 'Invoices', 'BL', 0, ${JSON.stringify(presetDefinition("invoices", "GBP"))}),
           (${person.orgId}, 'board', 'Board', 'INV', 0, ${JSON.stringify({ ...presetDefinition("dates", "GBP"), noun: "note" })}),
           (${person.orgId}, 'bank-ledger', 'Bank transactions', 'BKX', 0, ${JSON.stringify(presetDefinition("dates", "GBP"))})`;
+        // Money's by Kin's mark, not by its name.
+        yield* sql`UPDATE kin_registers SET bank_register = 1
+          WHERE org_id = ${person.orgId} AND register_id = 'bank-ledger'`;
         for (const [list, key, number] of [
           ["invoices", "BL-4", "INV/26-27/003"],
           ["invoices", "BL-5", "RETAINED"],
@@ -937,7 +1701,7 @@ it.effect.each([true, false])(
         };
         assert.include(
           yield* leadCall("delegate_task", unknownModel),
-          "Kin didn't start this task",
+          "Avalon Flow didn't start this task",
         );
         assert.notInclude(
           yield* leadCall("t3_thread_read", { environmentId: "environment", threadId }),
@@ -978,9 +1742,15 @@ it.effect.each([true, false])(
             )
               reviewListed.push(name);
           assert.sameMembers(reviewListed, [...REVIEW_TOOLS]);
-          // A bills turn's thread lists only `bill_read`, before any seat hides it (`SEAT_HOME`).
+          // Bills tools list for any lead in a bills thread, regardless of seat.
           const billsListed: Array<string> = [];
-          for (const name of new Set([...toolNames, ...kinGitHub, ...LEAD_T3_TOOLS, "bill_read"]))
+          for (const name of new Set([
+            ...toolNames,
+            ...kinGitHub,
+            ...LEAD_T3_TOOLS,
+            "bill_read",
+            "bill_cut",
+          ]))
             if (
               yield* visibleOnKinEndpoint(name, ThreadId.make(`${BILLS_THREAD_PREFIX}lead`)).pipe(
                 Effect.provideService(Kin.KinServer, signedIn),
@@ -1050,6 +1820,17 @@ it.effect.each([true, false])(
         const engineering = yield* seatList("engineering");
         // Listed by name only, as the provider defers it, beside the other number tools.
         assert.notInclude(engineering.upFront, "numbers_watch");
+        assert.notInclude(engineering.upFront, "kin_place");
+        assert.include(engineering.names, "kin_ask");
+        assert.include(engineering.names, "money_propose");
+        assert.notInclude(engineering.upFront, "money_propose");
+        assert.notInclude(engineering.names, "kin_ask_person");
+        assert.notInclude(engineering.names, "kin_ask_close");
+        assert.isAtMost(
+          engineering.upFrontBytes,
+          contextBudget.kinLeadAlwaysLoadedToolBytes,
+          OVER_PIN,
+        );
         const seats = {
           finance: yield* seatList("finance"),
           social: yield* seatList("social"),
@@ -1090,7 +1871,11 @@ it.effect.each([true, false])(
         const homed = [
           "statement_read",
           "statement_rows",
+          "bills_list",
+          "bill_set",
+          "bill_recut",
           "money_query",
+          "money_in_check",
           "money_summary",
           "payment_record",
           "budget_set",
@@ -1117,9 +1902,11 @@ it.effect.each([true, false])(
             homed.filter((name) => seat.names.includes(name)),
             [],
           );
-        // One core loads up front in every seat; a seat that leaves money and the pipeline to
-        // another loads the core without them.
-        assert.sameMembers(engineering.upFront, [...KIN_ALWAYS_LOADED]);
+        // One marker set across seats; hiding a tool from a seat hides its schema too.
+        assert.sameMembers(engineering.upFront, [
+          ...KIN_CLAUDE_ALWAYS_LOADED,
+          "t3_background_wait",
+        ]);
         for (const seat of Object.values(seats))
           assert.deepStrictEqual(
             { upFront: seat.upFront, bytes: seat.upFrontBytes },
@@ -1135,19 +1922,18 @@ it.effect.each([true, false])(
         yield* sql`UPDATE kin_agents SET retired_at = '1970-01-02T00:00:00.000Z'
           WHERE agent_id IN ('finance-lead', 'sales-lead')`;
         assert.includeMembers((yield* seatList("social")).names, homed);
-        assert.deepStrictEqual(
-          {
-            engineering: engineering.bytes,
-            finance: seats.finance.bytes,
-            social: seats.social.bytes,
-            support: seats.support.bytes,
-            shared: engineering.sharedBytes,
-            engineeringBesideFinanceAndSales: beside.engineering.bytes,
-            socialBesideFinanceAndSales: beside.social.bytes,
-          },
-          contextBudget.kinLeadToolListJsonBytes,
-        );
-        assert.strictEqual(engineering.upFrontBytes, contextBudget.kinLeadAlwaysLoadedToolBytes);
+        const listBytes = {
+          engineering: engineering.bytes,
+          finance: seats.finance.bytes,
+          social: seats.social.bytes,
+          support: seats.support.bytes,
+          shared: engineering.sharedBytes,
+          engineeringBesideFinanceAndSales: beside.engineering.bytes,
+          socialBesideFinanceAndSales: beside.social.bytes,
+        };
+        expect
+          .soft(overPin(listBytes, contextBudget.kinLeadToolListJsonBytes), OVER_PIN)
+          .toEqual([]);
         yield* sql`UPDATE kin_leads SET domain = 'engineering' WHERE agent_id = ${agentId}`;
         // A provider caches its request from the tool list on: one agent's wake-ups, and agents
         // of one seat kind beside the same seats, are served the same bytes whatever happened between.
@@ -1200,11 +1986,31 @@ it.effect.each([true, false])(
           Effect.provide(services),
         );
         const served = [...new Set([...servedNames, ...kinGitHub, ...LEAD_T3_TOOLS])];
+        assert.strictEqual(Reflect.get(SHARED_TOOLS, "mail_rule"), "refused");
         assert.sameMembers(served, Object.keys(SHARED_TOOLS));
         // And once the turn read a connected service's text; connections stay out of shared turns.
+        assert.strictEqual(Reflect.get(OUTSIDE_TOOLS, "mail_rule"), "refused");
         assert.sameMembers(served, Object.keys(OUTSIDE_TOOLS));
         // A shared thread lists only what a shared turn may run.
         const sharedThread = ThreadId.make("kin-shared:lead-group");
+        yield* identity.registerAgentThread({
+          orgId: person.orgId,
+          agentId,
+          threadId: sharedThread,
+        });
+        yield* startAgentWakeup({ orgId: person.orgId, agentId, threadId: sharedThread }).pipe(
+          Effect.provide(services),
+        );
+        const confinedBearer = (yield* registry.issue({
+          threadId: sharedThread,
+          providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+        })).config.authorizationHeader;
+        const confinedInit = yield* request("/kin/mcp", confinedBearer, "initialize", initialize);
+        assert.equal(confinedInit.status, 200);
+        yield* upkeepRoster(sharedThread, confinedBearer, confinedInit.headers["mcp-session-id"]);
+        yield* startAgentWakeup({ orgId: person.orgId, agentId, threadId }).pipe(
+          Effect.provide(services),
+        );
         for (const name of ["kin_chat_post", "records_query", "kin_relay", "kin_defer"])
           assert.isTrue(yield* visibleOnKinEndpoint(name, sharedThread), name);
         for (const name of [
@@ -1212,6 +2018,7 @@ it.effect.each([true, false])(
           "statement_read",
           "kin_issue",
           "kin_tool_added_later",
+          "mail_rule",
           "social_draft",
         ])
           assert.isFalse(yield* visibleOnKinEndpoint(name, sharedThread), name);
@@ -1283,6 +2090,7 @@ it.effect.each([true, false])(
                 ),
               ),
             ),
+            Layer.provide(scheduledTasks),
             Layer.provide(toolHandlerServices),
             Layer.provide(
               Layer.mock(HttpServer.HttpServer)({
@@ -1301,6 +2109,9 @@ it.effect.each([true, false])(
           yield* plainOff.call("t3_added_later", {}),
         );
         assert.notInclude(yield* plain.call("list_scheduled_tasks", {}), WORKER_REFUSAL);
+        const fenced = yield* plain.call("run_scheduled_task_now", { taskId: KIN_SCHEDULE_ID });
+        assert.include(fenced, "is managed by Avalon Flow");
+        assert.notInclude(fenced, SCHEDULED_TASKS_REACHED);
         const deferred = { "t3-tool-exposure": "deferred" };
         const query = { query: "schedule_task request_secret create_threads t3_added_later" };
         const plainFound = yield* (yield* open(
@@ -1358,11 +2169,11 @@ it.effect.each([true, false])(
         );
         assert.include(
           yield* worker.call("delegate_task", unknownModel),
-          "Kin didn't start this task",
+          "Avalon Flow didn't start this task",
         );
         assert.notInclude(
           yield* plain.call("delegate_task", unknownModel),
-          "Kin didn't start this task",
+          "Avalon Flow didn't start this task",
         );
         // Nor does anything a worker asks for.
         const workerBefore = forwarded.length;
@@ -1384,6 +2195,146 @@ it.effect.each([true, false])(
         for (const name of [...OUTSIDE_THE_WORK, "t3_added_later"])
           assert.notInclude(found, `"${name}"`);
         assert.include(yield* deferring.list, "t3_thread_read");
+        const proxy = yield* open("/mcp", workerIssued.config.authorizationHeader, {
+          "t3-tool-exposure": "deferred-proxy",
+        });
+        assert.include(yield* proxy.list, TOOL_CALL);
+        assert.notInclude(yield* worker.list, TOOL_CALL);
+        const proxiedSearch = yield* proxy.call(TOOL_SEARCH, {
+          query: "t3_thread_read schedule_task request_secret t3_added_later",
+        });
+        assert.include(proxiedSearch, "t3_thread_read");
+        for (const hidden of ["schedule_task", "request_secret", "t3_added_later"])
+          assert.notInclude(proxiedSearch, `"${hidden}"`);
+        for (const [name, args] of [
+          ["t3_thread_read", { threadId }],
+          ["schedule_task", {}],
+          ["delegate_task", unknownModel],
+          ...elsewhere,
+        ] as const)
+          assert.strictEqual(
+            yield* proxy.call(TOOL_CALL, { name, arguments: args }),
+            yield* proxy.call(name, args),
+            name,
+          );
+        for (const args of [
+          {},
+          { name: "" },
+          { name: 42 },
+          { name: TOOL_CALL },
+          { name: TOOL_SEARCH },
+          { name: "tool_that_is_not_registered" },
+          { name: "t3_thread_read", arguments: [] },
+          { name: "t3_thread_read", arguments: null },
+          { name: "t3_thread_read", arguments: "not an object" },
+        ])
+          assert.include(yield* proxy.call(TOOL_CALL, args), WORKER_REFUSAL);
+
+        // Inert handlers let every registered name reach the real gate without starting work.
+        const probePolicy = workerPolicy(kin.services.value, yield* helperModelHost);
+        const catalog = yield* Layer.build(withInProcessToolServer(McpHttpServer.layerTools));
+        const t3Names = Context.get(catalog, McpServer.McpServer).tools.map(
+          ({ tool }) => tool.name,
+        );
+        t3Names.push("t3_added_later");
+        const allNames = [
+          ...new Set([...t3Names, ...Object.keys(SHARED_TOOLS), ...TASKS_KEY_TOOLS]),
+        ].toSorted();
+        const probeToolkit = Toolkit.make(
+          ...t3Names.map((name) =>
+            Tool.make(name, {
+              success: Schema.Struct({ reached: Schema.Boolean }),
+              failure: OrchestratorMcpFailure,
+              failureMode: "return",
+            }),
+          ),
+        );
+        const registerProbe = McpHttpServer.toolkitRegistration(
+          probeToolkit,
+          McpToolAccess.toLayer(
+            probeToolkit,
+            Object.fromEntries(
+              t3Names.map((name) => [
+                name,
+                McpToolAccess.reads(() => Effect.succeed({ reached: true })),
+              ]),
+            ),
+          ),
+        );
+        const gateServer = yield* Layer.build(
+          Layer.mergeAll(registerProbe, McpHttpServer.layerToolSearch, layerToolPolicy).pipe(
+            Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+            Layer.provide(layerPolicy(probePolicy)),
+          ),
+        );
+        const probe = Context.get(gateServer, McpServer.McpServer);
+        const probeClient = McpSchema.McpServerClient.of({
+          clientId: 1,
+          clientCapabilities: {},
+          clientInfo: initialize.clientInfo,
+          protocolVersion: "2025-06-18",
+          initializePayload: initialize,
+          getClient: Effect.die("unused"),
+        });
+        const scope = {
+          environmentId: EnvironmentId.make("environment"),
+          requestNamespace: "a5",
+          issuedAt: 0,
+          capabilities: new Set<never>(),
+          client: undefined,
+          thread: {
+            threadId: ThreadId.make("worker-thread"),
+            providerSessionId: ProviderSessionId.make("a5"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+        };
+        const probeCall = (name: string, args: Record<string, unknown>) =>
+          probe
+            .callTool({ name, arguments: args })
+            .pipe(
+              Effect.provideService(McpInvocationContext, scope),
+              Effect.provideService(McpSchema.McpServerClient, probeClient),
+              Effect.result,
+            );
+        for (const domain of [...KIN_CHARACTER_SEATS, "content", "support", "sales", "tech-lead"]) {
+          yield* sql`UPDATE kin_leads SET domain = ${domain} WHERE agent_id = ${agentId}`;
+          for (const name of allNames) {
+            const direct = yield* probeCall(name, {});
+            const carrier = yield* probeCall(TOOL_CALL, { name, arguments: {} });
+            assert.strictEqual(carrier._tag, direct._tag, `${domain}: ${name}`);
+            if (t3Names.includes(name))
+              assert.deepStrictEqual(carrier, direct, `${domain}: ${name}`);
+          }
+        }
+        // An engineering colleague in the company lends this lead's helpers nothing.
+        yield* sql`INSERT INTO kin_agents (agent_id, org_id, display_name, role, owner_person_id, created_at) VALUES ('lead-engineer', ${person.orgId}, 'Engineer', 'lead', ${person.personId}, '1970-01-01T00:00:00.000Z')`;
+        yield* sql`INSERT INTO kin_leads (agent_id, org_id, name, level, level_since, models_json, worker_projects_json, owner_chat_id, domain)
+          VALUES ('lead-engineer', ${person.orgId}, 'Engineer', 'L1', 0, '{}', '[]', ${chat.chatId}, 'engineering')`;
+        yield* sql`UPDATE kin_leads SET domain = 'finance' WHERE agent_id = ${agentId}`;
+        for (const issuedTo of [workerIssued, yield* issueFor("nested-thread")]) {
+          const token = issuedTo.config.authorizationHeader;
+          const helper = yield* open("/mcp", token);
+          assert.notInclude(yield* helper.list, "t3_project_delete");
+          assert.include(yield* helper.list, "delegate_task");
+          const helperProxy = yield* open("/mcp", token, {
+            "t3-tool-exposure": "deferred-proxy",
+          });
+          assert.notInclude(
+            yield* helperProxy.call(TOOL_SEARCH, { query: "t3_project_delete" }),
+            '"t3_project_delete"',
+          );
+          const name = "t3_project_delete";
+          const args = { projectId: "invented-project" };
+          const refusal = yield* helperProxy.call(name, args);
+          assert.include(refusal, WORKER_REFUSAL);
+          assert.strictEqual(
+            yield* helperProxy.call(TOOL_CALL, { name, arguments: args }),
+            refusal,
+          );
+        }
+        yield* sql`DELETE FROM kin_leads WHERE agent_id = 'lead-engineer'`;
+        yield* sql`DELETE FROM kin_agents WHERE agent_id = 'lead-engineer'`;
+        yield* sql`UPDATE kin_leads SET domain = 'engineering' WHERE agent_id = ${agentId}`;
         // Its own tasks count against the owner's daily limit, as the lead's do.
         const budget = Context.get(kin.services.value, KinBudget);
         yield* budget.set([person], {
@@ -1483,6 +2434,7 @@ it.effect.each([true, false])(
         ]);
         for (const name of ["schedule_task", "t3_thread_launch", "create_threads"])
           assert.notInclude(connected.names, name);
+        expect.soft(connected.names).toContain("mail_rule");
         assert.sameMembers(
           [...new Set([...connected.names, ...kinGitHub, ...LEAD_T3_TOOLS])],
           Object.keys(SHARED_TOOLS).filter((name) => !isSocialTool(name)),
@@ -1499,6 +2451,23 @@ it.effect.each([true, false])(
           yield* Effect.promise(() => HttpServerResponse.toWeb(steered).text()),
           OUTSIDE_REFUSAL,
         );
+        const mailRuleFromOutside = yield* request(
+          "/kin/mcp",
+          issued.config.authorizationHeader,
+          "tools/call",
+          {
+            name: "mail_rule",
+            arguments: {
+              sourceEventId: "event-from-mail",
+              connectionId: "conn-juniper-orders",
+              agentId,
+              match: { from: [], subjectHas: [], withFile: true, classes: null },
+              what: "File the order.",
+            },
+          },
+          connected.session,
+        );
+        assert.include(yield* bodyOf(mailRuleFromOutside), OUTSIDE_REFUSAL);
         // A connection call passes the gate: the service runs a closed read or draws a card.
         const drafted = yield* request(
           "/kin/mcp",
@@ -1929,6 +2898,10 @@ it.effect.each([true, false])(
         for (const name of LEAD_T3_TOOLS)
           assert.isFalse(yield* visibleOnKinEndpoint(name, ThreadId.make("kin-shared:lead-group")));
         const agentSessions = Context.get(services, KinAgentSessions);
+        const servedToolListSha = agentSessions.lastToolList(threadId);
+        assert.match(servedToolListSha ?? "", /^[a-f0-9]{64}$/);
+        agentSessions.recordToolList(threadId, "other-credential", "a".repeat(64));
+        assert.strictEqual(agentSessions.lastToolList(threadId), servedToolListSha);
         assert.isUndefined(yield* registry.resolve(issued.config.authorizationHeader.slice(7)));
         const caller = yield* agentSessions.resolveAgent(
           issued.config.authorizationHeader.slice(7),
@@ -1938,12 +2911,501 @@ it.effect.each([true, false])(
         const rows = yield* chatService.read(agent, { chatId: chat.chatId });
         assert.lengthOf(rows, 1);
         assert.strictEqual(rows[0]?.author._tag, "agent");
+        yield* sql`INSERT INTO kin_connections (org_id, connection_id, preset, label, kind,
+          url_host, auth, reach, state, created_at, updated_at)
+          VALUES (${person.orgId}, 'conn-juniper-orders', 'google', 'Juniper orders', 'builtin',
+            'gmail.googleapis.com', 'oauth', 'closed', 'active', 1, 1)`;
+        const message = yield* chatService.send(person, {
+          chatId: chat.chatId,
+          body: "Set up a mail rule for Juniper Cold Chain orders with a file. Check the inbox every morning at 9.",
+          clientMessageId: "msg-juniper-orders",
+        });
+        const wakeupId = running!.wakeupId;
+        yield* sql`UPDATE kin_leads SET thread_id = ${threadId} WHERE agent_id = ${agentId}`;
+        yield* sql`UPDATE kin_events SET wakeup_id = NULL WHERE wakeup_id = ${wakeupId}`;
+        yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = ${wakeupId}`;
+        yield* sql`UPDATE kin_wakeups SET audience = 'owner_only', shared_since = NULL, aborted_at = NULL
+          WHERE wakeup_id = ${wakeupId}`;
+        const sourceEventId = "event-juniper-orders";
+        yield* sql`INSERT INTO kin_events (event_id, org_id, agent_id, tag, priority, json, received_at,
+          queued_at, state, wakeup_id) VALUES (${sourceEventId}, ${person.orgId}, ${agentId},
+          'chat.message', 'P1', ${JSON.stringify({
+            _tag: "chat.message",
+            orgId: person.orgId,
+            agentId,
+            eventId: sourceEventId,
+            receivedAt: "1970-01-01T00:00:00.000Z",
+            dedupeKey: null,
+            chatId: chat.chatId,
+            messageId: message.messageId,
+            provenance: message.author,
+          })}, 0, 0, 'claimed', ${wakeupId})`;
+        yield* sql`INSERT INTO kin_wakeup_outside_reads (org_id, wakeup_id, read_at, source)
+          VALUES (${person.orgId}, ${wakeupId}, 0, 'mail:invented')`;
+        const choices = {
+          question: "Which order?",
+          answers: [{ label: "Juniper" }, { label: "Neither" }],
+        };
+        expect
+          .soft(yield* call("kin_ask", { ...choices, default: "Neither" }))
+          .toContain("There's no default:");
+        expect
+          .soft(yield* call("kin_ask", { ...choices, action: { kind: "record_payment" } }))
+          .toContain("Money goes through money_propose.");
+        const laterRun = {
+          sourceEventId,
+          chatId: chat.chatId,
+          what: "Check the inbox every morning at 9.",
+          at: "09:00",
+          days: [0, 1, 2, 3, 4, 5, 6],
+        };
+        expect
+          .soft(yield* call("kin_schedule", laterRun))
+          .toContain(
+            "This turn read text from a connected service, so it can't set up a schedule now. Say what you would set up and ask the owner to type a go-ahead. Don't offer a kin_ask card: a tap can't set up a schedule. The owner's next message can.",
+          );
+        expect
+          .soft(yield* call("kin_cancel", { itemId: "earlier-routine", sourceEventId }))
+          .toContain(OUTSIDE_REFUSAL);
+        expect
+          .soft(yield* call("project_note", { key: "PRJ-1", note: "Use the new checklist." }))
+          .toContain(OUTSIDE_REFUSAL);
+        expect
+          .soft(
+            yield* call("kin_defer", {
+              sourceEventId,
+              chatId: chat.chatId,
+              what: "Follow up on the orders.",
+              onDue: "chase",
+              due: "2026-12-01T09:00:00Z",
+            }),
+          )
+          .toContain(OUTSIDE_REFUSAL);
+        yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = ${wakeupId}`;
+        yield* sql`UPDATE kin_leads SET models_json = ${JSON.stringify(selection)}
+          WHERE org_id = ${person.orgId} AND agent_id = ${agentId}`;
+        assert.include(yield* call("kin_schedule", laterRun), '"itemId":"sch-');
+        const [schedule] = yield* sql<{ owner: string }>`SELECT said_by AS owner FROM kin_schedules
+          WHERE org_id = ${person.orgId} AND source_event = ${sourceEventId} ORDER BY schedule_id`;
+        assert.equal(schedule?.owner, person.personId);
+        const propose = (args: unknown) => call("mail_rule", args);
+        const match = {
+          from: [{ address: "orders@junipercold.example" }],
+          subjectHas: ["Juniper orders"],
+          withFile: true,
+          classes: ["client"],
+        };
+        const what = `File the order. ${"Keep each line of the order. ".repeat(55)}`;
+        const proposal = {
+          sourceEventId,
+          connectionId: "conn-juniper-orders",
+          agentId,
+          match,
+          what,
+          monthlyCap: 10,
+        };
+        const cards = () => sql<{
+          widgetId: string;
+          revision: number;
+          state: string;
+          plan: string;
+        }>`
+          SELECT w.widget_id AS "widgetId", w.revision, w.state_json AS state, p.plan_json AS plan
+          FROM kin_widgets w JOIN kin_card_plans p ON p.org_id = w.org_id
+            AND p.widget_id = w.widget_id AND p.option_id = 'turn_on'
+          WHERE w.org_id = ${person.orgId} AND w.type = 'mail_rule'`;
+        const rules = () => sql<{
+          what: string;
+          matchJson: string;
+          seal: string;
+          setter: string;
+          source: string;
+          cap: number;
+          state: string;
+        }>`
+          SELECT what, match_json AS "matchJson", content_sha256 AS seal, said_by AS setter,
+            source_event AS source, monthly_cap AS cap, state
+          FROM kin_mail_rules WHERE org_id = ${person.orgId}`;
+        for (const [domain, reason] of [
+          [
+            "co.uk",
+            "Use a company domain, such as junipercold.example, instead of a public suffix.",
+          ],
+          [
+            "github.io",
+            "Use a company domain, such as junipercold.example, instead of a public suffix.",
+          ],
+          [
+            "a.ck",
+            "Use a company domain, such as junipercold.example, instead of a public suffix.",
+          ],
+          [
+            "junіpercold.example",
+            "Use a sender domain whose labels do not mix Latin, Cyrillic or Greek letters.",
+          ],
+        ]) {
+          expect
+            .soft(yield* propose({ ...proposal, match: { ...match, from: [{ domain }] } }))
+            .toContain(reason);
+        }
+        expect.soft(yield* cards()).toEqual([]);
+        expect.soft(yield* rules()).toEqual([]);
+        expect
+          .soft(yield* propose({ ...proposal, sourceEventId: "event-other-turn" }))
+          .toContain("not_allowed");
+        yield* sql`UPDATE kin_events SET tag = 'routine' WHERE event_id = ${sourceEventId}`;
+        expect.soft(yield* propose(proposal)).toContain("not_allowed");
+        yield* sql`UPDATE kin_events SET tag = 'chat.message' WHERE event_id = ${sourceEventId}`;
+        const [direct] = yield* sql<{ directKey: string }>`SELECT direct_key AS "directKey"
+          FROM kin_chats WHERE chat_id = ${chat.chatId}`;
+        for (const teamId of ["grp-juniper-orders", KIN_TEAM_ROOM_TEAM_ID]) {
+          yield* sql`UPDATE kin_chats SET kind = 'team_group', team_id = ${teamId}, direct_key = NULL
+            WHERE chat_id = ${chat.chatId}`;
+          expect
+            .soft(yield* propose(proposal))
+            .toContain(
+              "Only the owner or a co-owner can ask for a mail rule, in a message typed this turn in a direct chat with this lead, so nothing was proposed.",
+            );
+        }
+        yield* sql`UPDATE kin_chats SET kind = 'direct', team_id = NULL, direct_key = ${direct!.directKey}
+          WHERE chat_id = ${chat.chatId}`;
+        yield* sql`UPDATE kin_people SET access = 'member' WHERE person_id = ${person.personId}`;
+        expect.soft(yield* propose(proposal)).toContain("not_allowed");
+        yield* sql`UPDATE kin_people SET access = 'co_owner' WHERE person_id = ${person.personId}`;
+        const success = yield* propose(proposal);
+        expect.soft(success).toContain('"isError":false');
+        expect.soft(yield* rules()).toEqual([]);
+        const drawn = yield* cards();
+        expect.soft(drawn).toHaveLength(1);
+        if (drawn[0] !== undefined) {
+          const [card] = drawn;
+          const state = JSON.parse(card.state);
+          const expectedSeal = Buffer.from(
+            yield* Effect.promise(() =>
+              crypto.subtle.digest(
+                "SHA-256",
+                new TextEncoder().encode(JSON.stringify(match) + what),
+              ),
+            ),
+          ).toString("hex");
+          expect.soft(state).toMatchObject({
+            mailbox: { connectionId: proposal.connectionId, label: "Juniper orders" },
+            lead: { agentId, name: "Lead" },
+            match,
+            what,
+            monthlyCap: 10,
+            contentSha256: expectedSeal,
+            decision: { status: "proposed" },
+          });
+          expect
+            .soft(yield* propose({ ...proposal, sourceEventId: undefined }))
+            .toContain(card.widgetId);
+          // The mailbox by its label, and the lead left out for this one, is the same proposal.
+          expect
+            .soft(
+              yield* propose({ ...proposal, connectionId: "juniper orders", agentId: undefined }),
+            )
+            .toContain(card.widgetId);
+          // A lead knows another by name or domain, as kin_leads gives them, never by its id.
+          for (const named of ["Lead", " lead ", "engineering"])
+            expect
+              .soft(yield* propose({ ...proposal, agentId: named }), named)
+              .toContain(card.widgetId);
+          expect
+            .soft(yield* propose({ ...proposal, agentId: "Accounts" }))
+            .toContain(
+              "agentId names no active lead, so nothing was proposed. Leave agentId out for a rule that runs on you, or give one of these leads by name or domain: Lead (engineering).",
+            );
+          yield* sql`INSERT INTO kin_agents (agent_id, org_id, display_name, role, owner_person_id,
+            created_at) VALUES ('lead-second', ${person.orgId}, 'Lead', 'lead', ${person.personId},
+            '1970-01-02')`;
+          yield* sql`INSERT INTO kin_leads (agent_id, org_id, name, level, level_since, models_json,
+            worker_projects_json, owner_chat_id, domain) VALUES ('lead-second', ${person.orgId},
+            'Lead', 'L1', 0, '{}', '[]', ${chat.chatId}, 'finance')`;
+          expect.soft(yield* propose({ ...proposal, agentId })).toContain(card.widgetId);
+          expect
+            .soft(yield* propose({ ...proposal, agentId: "LEAD" }))
+            .toContain(
+              "agentId fits more than one lead, so nothing was proposed. Give one of these by a name or domain only it has: Lead (engineering), Lead (finance).",
+            );
+          yield* sql`DELETE FROM kin_leads WHERE agent_id = 'lead-second'`;
+          yield* sql`DELETE FROM kin_agents WHERE agent_id = 'lead-second'`;
+          expect.soft(yield* cards()).toEqual(drawn);
+          // A changed proposal for the same filters is a new card showing the change.
+          const changedCard = Effect.fn(function* (change: object) {
+            const before = new Set((yield* cards()).map((row) => row.widgetId));
+            expect.soft(yield* propose({ ...proposal, ...change })).not.toContain(card.widgetId);
+            const made = (yield* cards()).filter((row) => !before.has(row.widgetId));
+            expect.soft(made).toHaveLength(1);
+            return made[0]!;
+          });
+          const reworded = yield* changedCard({
+            match: { ...match, subjectHas: ["JUNIPER ORDERS"], classes: ["client", "names_money"] },
+            what: "Draft a reply.",
+          });
+          expect.soft(JSON.parse(reworded.state)).toMatchObject({ what: "Draft a reply." });
+          const capped = yield* changedCard({
+            match: { ...match, withFile: null },
+            monthlyCap: 12,
+          });
+          expect.soft(JSON.parse(capped.state)).toMatchObject({ what, monthlyCap: 12 });
+          const notNow = (row: typeof card, clientActionId: string) =>
+            chatService.act(person, {
+              widgetId: KinWidgetId.make(row.widgetId),
+              revision: row.revision,
+              actionId: "not_now",
+              clientActionId,
+            });
+          const decided = Effect.fn(function* (row: typeof card) {
+            const now = (yield* cards()).find((one) => one.widgetId === row.widgetId)!;
+            return JSON.parse(now.state).decision;
+          });
+          const action = {
+            widgetId: KinWidgetId.make(card.widgetId),
+            revision: card.revision,
+            actionId: "turn_on",
+            clientActionId: "tap-juniper-turn-on",
+          };
+          const refused = (input = action) =>
+            chatService.act(person, input).pipe(
+              Effect.flip,
+              Effect.map((error) => error.message),
+            );
+          // A change to the same filters, however spelled, closes the older card: one can be tapped.
+          const older = yield* changedCard({
+            match: { ...match, subjectHas: ["juniper credits"] },
+          });
+          const newer = yield* changedCard({
+            match: { ...match, subjectHas: ["JUNIPER CREDITS"] },
+            what: "Draft a reply.",
+          });
+          expect.soft(yield* decided(older)).toEqual({ status: "replaced" });
+          expect.soft(yield* decided(newer)).toEqual({ status: "proposed" });
+          expect
+            .soft(
+              yield* refused({
+                ...action,
+                widgetId: KinWidgetId.make(older.widgetId),
+                revision: older.revision,
+                clientActionId: "tap-juniper-replaced",
+              }),
+            )
+            .toBe("A newer mail rule card replaced this one, so nothing was turned on.");
+          const other = { ...person, personId: KinPersonId.make("person-meera-juniper") };
+          yield* sql`INSERT INTO kin_people (org_id, person_id, handle, display_name, created_at, access)
+            VALUES (${person.orgId}, ${other.personId}, 'meera', 'Meera', '1970-01-01', 'co_owner')`;
+          yield* sql`INSERT INTO kin_chat_members (org_id, chat_id, principal_kind, person_id,
+             member_id, role, joined_at) VALUES (${person.orgId}, ${chat.chatId}, 'person',
+             ${other.personId}, 'member-meera-juniper', 'member', '1970-01-01')`;
+          expect
+            .soft(
+              yield* chatService.act(other, action).pipe(
+                Effect.flip,
+                Effect.map((error) => error.message),
+              ),
+            )
+            .toBe("Only the person this mail rule card was drawn for can answer it.");
+          expect
+            .soft(yield* refused())
+            .toBe(
+              "The lead or chat on this mail rule card is no longer available, so nothing was turned on.",
+            );
+          yield* notNow(capped, "tap-juniper-capped-not-now").pipe(Effect.ignore);
+          expect.soft(yield* decided(capped)).toEqual({ status: "dismissed" });
+          yield* sql`DELETE FROM kin_chat_members WHERE member_id = 'member-meera-juniper'`;
+          expect
+            .soft(yield* refused({ ...action, revision: action.revision + 1 }))
+            .toBe("This mail rule card has changed, so open the latest card.");
+          yield* sql`UPDATE kin_people SET access = 'member' WHERE person_id = ${person.personId}`;
+          expect
+            .soft(yield* refused())
+            .toBe("Only the owner or a co-owner can answer this mail rule card.");
+          yield* sql`UPDATE kin_people SET access = 'co_owner' WHERE person_id = ${person.personId}`;
+          yield* sql`UPDATE kin_connections SET removed_at = 1 WHERE connection_id = ${proposal.connectionId}`;
+          const noMailbox =
+            "This mailbox is no longer a connected company mailbox, so nothing was turned on.";
+          expect.soft(yield* refused()).toBe(noMailbox);
+          yield* notNow(reworded, "tap-juniper-reworded-not-now").pipe(Effect.ignore);
+          expect.soft(yield* decided(reworded)).toEqual({ status: "dismissed" });
+          yield* sql`UPDATE kin_connections SET removed_at = NULL WHERE connection_id = ${proposal.connectionId}`;
+          yield* sql`UPDATE kin_connections SET person_id = ${person.personId} WHERE connection_id = ${proposal.connectionId}`;
+          expect.soft(yield* refused()).toBe(noMailbox);
+          yield* sql`UPDATE kin_connections SET person_id = NULL WHERE connection_id = ${proposal.connectionId}`;
+          yield* sql`UPDATE kin_connections SET label = 'Juniper orders desk' WHERE connection_id = ${proposal.connectionId}`;
+          expect
+            .soft(yield* refused())
+            .toBe(
+              "This mail rule card shows an old name for its mailbox or lead, so ask for a new one.",
+            );
+          yield* sql`UPDATE kin_connections SET label = 'Juniper orders' WHERE connection_id = ${proposal.connectionId}`;
+          yield* sql`UPDATE kin_widgets SET state_json = json_set(state_json, '$.what', 'Send the order.') WHERE widget_id = ${card.widgetId}`;
+          expect
+            .soft(yield* refused())
+            .toBe(
+              "This mail rule card no longer matches what Avalon Flow showed, so nothing was turned on.",
+            );
+          yield* sql`UPDATE kin_widgets SET state_json = ${card.state} WHERE widget_id = ${card.widgetId}`;
+          // The sealed plan is what the tap compares with: an edit to it turns nothing on.
+          for (const [path, value] of [
+            ["$.shown.monthlyCap", 99],
+            ["$.shown.contentSha256", "0".repeat(64)],
+            ["$.shown.lead.agentId", "lead-juniper-other"],
+          ] as const) {
+            yield* sql`UPDATE kin_card_plans SET plan_json = json_set(plan_json, ${path}, ${value})
+              WHERE widget_id = ${card.widgetId}`;
+            expect
+              .soft(yield* refused(), path)
+              .toBe(
+                "This mail rule card no longer matches what Avalon Flow showed, so nothing was turned on.",
+              );
+            yield* sql`UPDATE kin_card_plans SET plan_json = json_set(plan_json, ${path}, json_extract(${card.plan}, ${path}))
+              WHERE widget_id = ${card.widgetId}`;
+          }
+          expect.soft(yield* rules()).toEqual([]);
+          const tapped = yield* chatService.act(person, action);
+          expect.soft(yield* rules()).toEqual([
+            {
+              what,
+              matchJson: JSON.stringify(match),
+              seal: expectedSeal,
+              setter: person.personId,
+              source: tapped.messageId,
+              cap: 10,
+              state: "on",
+            },
+          ]);
+          expect
+            .soft(
+              yield* sql`SELECT event_id FROM kin_events
+            WHERE json_extract(json, '$.messageId') = ${tapped.messageId}`,
+            )
+            .toEqual([]);
+          // The same tap sent again, as an offline retry does, gets its first answer.
+          const replayed = yield* chatService.act(person, action).pipe(Effect.result);
+          expect.soft(replayed).toMatchObject({ success: { messageId: tapped.messageId } });
+          expect
+            .soft(yield* refused({ ...action, clientActionId: "tap-juniper-turn-on-again" }))
+            .toBe("This mail rule card was already answered.");
+          expect.soft(yield* rules()).toHaveLength(1);
+          // Who turned it on, by id and by name as Kin's other reads give them.
+          const [tapper] = yield* sql<{ name: string }>`SELECT display_name AS name
+            FROM kin_people WHERE person_id = ${person.personId}`;
+          expect.soft(yield* decided(card)).toEqual({
+            status: "on",
+            ruleId: expect.any(String),
+            by: { personId: person.personId, name: tapper!.name },
+          });
+          expect
+            .soft(
+              yield* propose({ ...proposal, match: { ...match, subjectHas: ["shipping orders"] } }),
+            )
+            .toContain('"isError":false');
+          const pending = (yield* cards()).find(
+            (row) =>
+              ![card, reworded, capped, older, newer].some((one) => one.widgetId === row.widgetId),
+          )!;
+          yield* chatService.act(person, {
+            ...action,
+            widgetId: KinWidgetId.make(pending.widgetId),
+            revision: pending.revision,
+            actionId: "not_now",
+            clientActionId: "tap-juniper-not-now",
+          });
+          expect
+            .soft(
+              JSON.parse((yield* cards()).find((row) => row.widgetId === pending.widgetId)!.state),
+            )
+            .toMatchObject({
+              decision: { status: "dismissed" },
+            });
+          expect.soft(yield* rules()).toHaveLength(1);
+          const finance = KinAgentId.make("lead-juniper-finance");
+          yield* sql`INSERT INTO kin_agents (agent_id, org_id, display_name, role, owner_person_id, created_at)
+            VALUES (${finance}, ${person.orgId}, 'Finance', 'lead', ${person.personId}, '1970-01-01')`;
+          const destination = yield* chatService.createDirect(person, {
+            orgId: person.orgId,
+            agentId: finance,
+          });
+          yield* sql`INSERT INTO kin_leads (agent_id, org_id, name, level, level_since, models_json,
+            worker_projects_json, owner_chat_id, domain) VALUES (${finance}, ${person.orgId},
+            'Finance', 'L1', 0, '{}', '[]', ${destination.chatId}, 'finance')`;
+          expect
+            .soft(yield* propose({ ...proposal, agentId: finance }))
+            .toContain('"isError":false');
+          const [otherLead] = yield* sql<{ widgetId: string; revision: number; state: string }>`
+            SELECT widget_id AS "widgetId", revision, state_json AS state FROM kin_widgets
+            WHERE chat_id = ${destination.chatId} AND type = 'mail_rule'`;
+          expect
+            .soft(JSON.parse(otherLead!.state))
+            .toMatchObject({ lead: { agentId: finance, name: "Finance" } });
+          yield* TestClock.adjust("25 hours");
+          expect
+            .soft(
+              yield* refused({
+                ...action,
+                widgetId: KinWidgetId.make(otherLead!.widgetId),
+                revision: otherLead!.revision,
+                clientActionId: "tap-juniper-expired",
+              }),
+            )
+            .toBe("This mail rule card has expired, so ask for a new one.");
+          expect.soft(yield* rules()).toHaveLength(1);
+          // Two taps at once turn on one rule; the other hears the card was answered.
+          const racing = yield* changedCard({ match: { ...match, subjectHas: ["cold orders"] } });
+          const race = (clientActionId: string) =>
+            chatService
+              .act(person, {
+                ...action,
+                widgetId: KinWidgetId.make(racing.widgetId),
+                revision: racing.revision,
+                clientActionId,
+              })
+              .pipe(
+                Effect.match({ onSuccess: () => "turned on", onFailure: (error) => error.message }),
+              );
+          const raced = yield* Effect.all(
+            [race("tap-juniper-race-a"), race("tap-juniper-race-b")],
+            {
+              concurrency: 2,
+            },
+          );
+          expect
+            .soft(raced.toSorted())
+            .toEqual(["This mail rule card was already answered.", "turned on"]);
+          expect.soft(yield* rules()).toHaveLength(2);
+        }
+        yield* sql`UPDATE kin_people SET access = 'owner' WHERE person_id = ${person.personId}`;
         yield* identity.endAgentThread({ orgId: person.orgId, threadId });
         assert.isUndefined(
           yield* agentSessions.resolveAgent(issued.config.authorizationHeader.slice(7)),
         );
+        yield* registry.revokeThread(threadId);
+        assert.isNull(agentSessions.lastToolList(threadId));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+const withInProcessToolServer = <A, E, R>(registrations: Layer.Layer<A, E, R>) =>
+  registrations.pipe(
+    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+    Layer.provide(Kin.layer),
+    Layer.provide(Sqlite.layerConfig),
+    Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: false }))),
+    Layer.provide(scheduledTasks),
+    Layer.provide(toolHandlerServices),
+    Layer.provide(Layer.mock(OrchestratorV2)({})),
+  );
+
+it.effect("Kin classifies every tool registered by T3's MCP layer", () =>
+  Effect.gen(function* () {
+    const mcp = yield* McpServer.McpServer;
+    const names = mcp.tools.map(({ tool }) => tool.name);
+    assert.isAbove(names.length, 50);
+    assert.deepStrictEqual(
+      names.filter((name) => !isT3Tool(name)),
+      [],
+    );
+  }).pipe(Effect.provide(withInProcessToolServer(McpHttpServer.layerTools))),
 );
 
 it.effect("measures the combined agent tool list separately from ordinary threads", () =>
@@ -1951,7 +3413,10 @@ it.effect("measures the combined agent tool list separately from ordinary thread
     const mcp = yield* McpServer.McpServer;
     const instructionsHash = Buffer.from(
       yield* Effect.promise(() =>
-        crypto.subtle.digest("SHA-256", new TextEncoder().encode(instructions)),
+        crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(renderInstructions(instructionPlacement("claudeAgent"))),
+        ),
       ),
     ).toString("hex");
     const tools = mcp.tools.map(({ tool }) => ({
@@ -1961,37 +3426,38 @@ it.effect("measures the combined agent tool list separately from ordinary thread
     }));
     const kinTools = tools.filter((tool) => Object.hasOwn(KinChatToolkit.tools, tool.name));
     assert.lengthOf(kinTools, 3);
+    const measured = {
+      mcpToolListJsonBytes: Buffer.byteLength(JSON.stringify(tools), "utf8"),
+      kinToolListJsonBytes: Buffer.byteLength(JSON.stringify(kinTools), "utf8"),
+      // The stable instruction text, by seat and independent of its role.
+      "kinInstructionsBytes.owner": Buffer.byteLength(
+        kinInstructions("owner", "claudeAgent").text,
+        "utf8",
+      ),
+      "kinInstructionsBytes.confined": Buffer.byteLength(
+        kinInstructions("confined", "claudeAgent").text,
+        "utf8",
+      ),
+    };
     assert.deepStrictEqual(
-      {
-        mcpToolListJsonBytes: Buffer.byteLength(JSON.stringify(tools), "utf8"),
-        kinToolListJsonBytes: Buffer.byteLength(JSON.stringify(kinTools), "utf8"),
-        // The system prompt every lead turn sends, by seat.
-        kinInstructionsBytes: {
-          owner: Buffer.byteLength(kinInstructions("owner", "claudeAgent"), "utf8"),
-          confined: Buffer.byteLength(kinInstructions("confined", "claudeAgent"), "utf8"),
-        },
-        // Every agent's cached prefix holds these: any edit is a cache reset a reviewer sees here.
-        kinSharedInstructionsHash: instructionsHash,
-      },
-      {
+      overPin(measured, {
         mcpToolListJsonBytes: contextBudget.mcpToolListJsonBytes,
         kinToolListJsonBytes: contextBudget.kinToolListJsonBytes,
-        kinInstructionsBytes: contextBudget.kinInstructionsBytes,
-        kinSharedInstructionsHash: contextBudget.kinSharedInstructionsHash,
-      },
+        "kinInstructionsBytes.owner": contextBudget.kinInstructionsBytes.owner,
+        "kinInstructionsBytes.confined": contextBudget.kinInstructionsBytes.confined,
+      }),
+      [],
+      OVER_PIN,
     );
+    // Every agent's cached prefix holds these: any edit is a cache reset a reviewer sees here.
+    assert.strictEqual(instructionsHash, contextBudget.kinSharedInstructionsHash);
   }).pipe(
     Effect.provide(
-      Layer.mergeAll(
-        McpHttpServer.layerTools,
-        McpHttpServer.toolkitRegistration(KinChatToolkit, handlers),
-      ).pipe(
-        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-        Layer.provide(Kin.layer),
-        Layer.provide(Sqlite.layerConfig),
-        Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ KIN_ENABLED: false }))),
-        Layer.provide(toolHandlerServices),
-        Layer.provide(Layer.mock(OrchestratorV2)({})),
+      withInProcessToolServer(
+        Layer.mergeAll(
+          McpHttpServer.layerTools,
+          McpHttpServer.toolkitRegistration(KinChatToolkit, handlers),
+        ),
       ),
     ),
   ),

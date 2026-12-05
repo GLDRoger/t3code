@@ -3,12 +3,15 @@ import * as Schema from "effect/Schema";
 
 import { AuthKinChatScope, EnvironmentAuthorizationError } from "./auth.ts";
 import { IsoDateTime, NonNegativeInt, PositiveInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { KinRequestId } from "./kinSchemas.ts";
+import { KinMonth as month } from "./kinChart.ts";
 import { KinChatError, KinOrgId, KinPersonId, KinTrimmedText } from "./kinChat.ts";
 import { KinSacCode } from "./kinFinance.ts";
 import {
   KinBankKnown,
   KinCurrency,
   KinDay,
+  KinListId,
   KinMoney,
   KinMoneyTotals,
   KinSignedMoney,
@@ -70,6 +73,70 @@ export const KinCashCurrency = Schema.Struct({
 });
 export type KinCashCurrency = typeof KinCashCurrency.Type;
 
+/** Where a figure comes from: the bank's own figure, Kin's sum on top of one, or Kin's records. */
+export const KinFigureBasis = Schema.Literals(["bank", "estimate", "recorded"]);
+export type KinFigureBasis = typeof KinFigureBasis.Type;
+/** One entry behind a figure in a person's words: what it was, its day, and its amount. */
+export const KinFigureEntry = Schema.Struct({
+  key: KinRecordKey,
+  title: Schema.String,
+  day: KinDay,
+  /** Money out, and a refund a partner received, is negative. */
+  money: KinSignedMoney,
+});
+export type KinFigureEntry = typeof KinFigureEntry.Type;
+/** What a figure is made of: entries (the first ones, `more` counting the rest) or a whole list. */
+export const KinFigureBehind = Schema.Union([
+  Schema.TaggedStruct("entries", {
+    keys: Schema.Array(KinRecordKey),
+    more: NonNegativeInt,
+    /** The first entries, one row each (an invoice paid twice is two). Absent from older hosts. */
+    rows: Schema.optional(Schema.Array(KinFigureEntry)),
+  }),
+  Schema.TaggedStruct("list", { list: KinListId }),
+]);
+export type KinFigureBehind = typeof KinFigureBehind.Type;
+/**
+ * One figure the host computed and names, self-described so a client shows it without adding up:
+ * "cash.balance", "cash.moved_since", "cash.estimate", "partners.owed" or "partners.holds".
+ */
+export const KinNamedFigure = Schema.Struct({
+  name: Schema.String,
+  /** The host's words: "HDFC Bank Account ••4821", a partner's name. */
+  label: KinTrimmedText,
+  /** The person behind a partner figure, on the owner-level cash read. */
+  partnerPersonId: Schema.optional(KinPersonId),
+  /** One per currency, never summed across currencies. */
+  values: Schema.Array(KinSignedMoney),
+  /** When the figure was true. */
+  asOf: Schema.NullOr(IsoDateTime),
+  basis: KinFigureBasis,
+  /** "bank alert", "statement", "bank", "recorded in Kin". */
+  source: Schema.optional(KinTrimmedText),
+  /** "2 expenses they paid, since 2 Oct". */
+  line: Schema.optional(KinTrimmedText),
+  parts: Schema.optional(
+    Schema.Array(Schema.Struct({ label: KinTrimmedText, values: Schema.Array(KinSignedMoney) })),
+  ),
+  behind: Schema.optional(KinFigureBehind),
+  tone: Schema.optional(Schema.Literals(["late", "look"])),
+});
+export type KinNamedFigure = typeof KinNamedFigure.Type;
+
+/** One of the bank's newest rows, or, with no bank rows, of the money Kin recorded. */
+export const KinCashRecent = Schema.Struct({
+  key: KinRecordKey,
+  title: Schema.String,
+  line: Schema.String,
+  /** Money out is negative. */
+  money: KinSignedMoney,
+  day: KinDay,
+  state: Schema.Literals(["unexplained", "explained", "ignored", "recorded"]),
+  /** A bank row's way, by the list's rule (`kinBankDirection`); unknown is shown unsigned. */
+  direction: Schema.optional(Schema.Literals(["debit", "credit", "unknown"])),
+});
+export type KinCashRecent = typeof KinCashRecent.Type;
+
 export const KinCash = Schema.Struct({
   asOf: IsoDateTime,
   today: KinDay,
@@ -92,6 +159,10 @@ export const KinCash = Schema.Struct({
   alertAccounts: Schema.optional(
     Schema.Array(Schema.Struct({ label: Schema.String, alert: KinCashAlert })),
   ),
+  /** The host's named figures for cash and partners. Absent from older hosts. */
+  figures: Schema.optional(Schema.Array(KinNamedFigure)),
+  /** At most 5, newest first. Absent from older hosts, and when there are none. */
+  recent: Schema.optional(Schema.Array(KinCashRecent)),
 });
 export type KinCash = typeof KinCash.Type;
 export const KinCashInput = Schema.Struct({ orgId: KinOrgId });
@@ -195,7 +266,6 @@ export type KinOutlook = typeof KinOutlook.Type;
 export const KinOutlookInput = Schema.Struct({ orgId: KinOrgId });
 export type KinOutlookInput = typeof KinOutlookInput.Type;
 
-const Month = Schema.String.check(Schema.isPattern(/^\d{4}-(0[1-9]|1[0-2])$/));
 const BudgetCategory = KinTrimmedText.check(Schema.isMaxLength(80));
 export const KinMoneyBudgetStatus = Schema.Literals(["ok", "near", "over"]);
 export type KinMoneyBudgetStatus = typeof KinMoneyBudgetStatus.Type;
@@ -215,12 +285,22 @@ export const KinMoneyBudget = Schema.Struct({
   notCounted: Schema.optional(
     Schema.Array(Schema.Struct({ currency: KinCurrency, spent: KinSignedMoney })),
   ),
+  /**
+   * An estimate of all of it in the home currency. `rateDays` are only days the company was paid
+   * at; `typedDays` the days of rates a person typed, and `referenceDays` of the host's reference
+   * rates, each absent when none was used.
+   */
+  about: Schema.optional(
+    Schema.Struct({
+      total: KinSignedMoney,
+      rateDays: Schema.Array(KinDay),
+      typedDays: Schema.optional(Schema.Array(KinDay)),
+      referenceDays: Schema.optional(Schema.Array(KinDay)),
+    }),
+  ),
 });
 export type KinMoneyBudget = typeof KinMoneyBudget.Type;
-export const KinMoneyBudgets = Schema.Struct({
-  month: Month,
-  budgets: Schema.Array(KinMoneyBudget),
-});
+export const KinMoneyBudgets = Schema.Struct({ month, budgets: Schema.Array(KinMoneyBudget) });
 export type KinMoneyBudgets = typeof KinMoneyBudgets.Type;
 export const KinMoneyBudgetsInput = Schema.Struct({ orgId: KinOrgId });
 export type KinMoneyBudgetsInput = typeof KinMoneyBudgetsInput.Type;
@@ -233,7 +313,7 @@ export const KinMoneyBudgetSetInput = Schema.Struct({
   limitMinor: Schema.NullOr(
     Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })),
   ),
-  clientRequestId: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
+  clientRequestId: KinRequestId,
 });
 export type KinMoneyBudgetSetInput = typeof KinMoneyBudgetSetInput.Type;
 
@@ -246,19 +326,32 @@ export const KinDocumentLine = Schema.Struct({
   unit: Schema.optional(Schema.NullOr(Schema.String.check(Schema.isMaxLength(20)))),
   /** As said, such as "₹1,200": templates read amounts the way an agent gives them. */
   rate: Schema.String.check(Schema.isMaxLength(40)),
+  taxRate: Schema.optional(
+    Schema.NullOr(
+      Schema.String.check(Schema.isPattern(/^(?:100|\d{1,2}(?:\.\d{1,3})?)$/)),
+    ).annotate({
+      description:
+        "The line's tax percent, such as 5, only when the person gave this line its own rate; 0 for no tax. Left out, the invoice's usual rate applies.",
+    }),
+  ),
 });
 export type KinDocumentLine = typeof KinDocumentLine.Type;
 export const KinEntryLinesInput = Schema.Struct({ orgId: KinOrgId, key: KinRecordKey });
 export type KinEntryLinesInput = typeof KinEntryLinesInput.Type;
-/** The lines the entry's latest document was made with; null when it had none Kin can read. */
-export const KinEntryLines = Schema.Struct({ lines: Schema.NullOr(Schema.Array(KinDocumentLine)) });
+const InvoiceGstRate = Schema.String.check(Schema.isPattern(/^(?:100|\d{1,2}(?:\.\d{1,3})?)$/));
+
+/** The lines and GST rate the entry's latest document was made with. */
+export const KinEntryLines = Schema.Struct({
+  lines: Schema.NullOr(Schema.Array(KinDocumentLine)),
+  gstRate: Schema.optional(InvoiceGstRate),
+});
 export type KinEntryLines = typeof KinEntryLines.Type;
 
 export const KinInvoiceFromQuoteInput = Schema.Struct({
   orgId: KinOrgId,
   key: KinRecordKey,
   /** The same id again returns what that request made. */
-  clientRequestId: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
+  clientRequestId: KinRequestId,
 });
 export type KinInvoiceFromQuoteInput = typeof KinInvoiceFromQuoteInput.Type;
 /** The draft invoice, once per quote, and its document made with the quote's lines. */
@@ -289,9 +382,7 @@ export const KinNewInvoiceInput = Schema.Struct({
   title: KinTrimmedText.check(Schema.isMaxLength(280)),
   lines: Schema.Array(KinDocumentLine).check(Schema.isMinLength(1), Schema.isMaxLength(50)),
   /** GST percent, in India only; elsewhere the company's own tax applies. */
-  gstRate: Schema.optional(
-    Schema.String.check(Schema.isPattern(/^(?:100|\d{1,2}(?:\.\d{1,3})?)$/)),
-  ),
+  gstRate: Schema.optional(InvoiceGstRate),
   dueOn: Schema.optional(KinDay),
   notes: Schema.optional(Schema.String.check(Schema.isMaxLength(4_000))),
   project: Schema.optional(KinRecordKey),
@@ -301,7 +392,7 @@ export const KinNewInvoiceInput = Schema.Struct({
    */
   amountConfirmed: Schema.optional(Schema.Boolean),
   /** The same id with the same details returns what that request made. */
-  clientRequestId: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
+  clientRequestId: KinRequestId,
 });
 export type KinNewInvoiceInput = typeof KinNewInvoiceInput.Type;
 
@@ -328,7 +419,7 @@ export const KinNewExpenseInput = Schema.Struct({
    * `farAbove` for the person to confirm, and true saves it. Left out, nothing is asked.
    */
   amountConfirmed: Schema.optional(Schema.Boolean),
-  clientRequestId: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
+  clientRequestId: KinRequestId,
 });
 export type KinNewExpenseInput = typeof KinNewExpenseInput.Type;
 export const KinNewExpenseResult = Schema.Struct({ expense: KinRecordKey });

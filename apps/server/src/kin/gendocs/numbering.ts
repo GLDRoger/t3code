@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KinChatError,
   type KinNumberingRule,
@@ -5,23 +6,24 @@ import {
   type KinRecordState,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { billedParty, billingClientId } from "../work/billTo.ts";
+import { billedParty, billingClientId, hasBillTo } from "../work/billTo.ts";
 import type { Documented } from "./amounts.ts";
 import { followsCodingAgent } from "../lead/OutsideContent.ts";
 import { markedKey } from "../work/keyCall.ts";
 import { companyMoney } from "../work/companyProfile.ts";
-import { KinRecords, type Writer } from "../work/KinRecords.ts";
+import { CREDIT_NOTE_TAP, CREDIT_NOTE_VOID, KinRecords, type Writer } from "../work/KinRecords.ts";
 import { KIN_OWN_REFUSAL, refuseKinOwn } from "../people/KinAccess.ts";
-import { isMoney, parseFields } from "../work/lists.ts";
+import { accountsForTax, isMoney, parseFields } from "../work/lists.ts";
 import { dayIn, financialYearOf, formatMoney } from "../work/money.ts";
 import {
   stillSuggestion,
   endOfDay,
+  issuedInvoice,
+  issuedNumber as recordRowsIssuedNumber,
   notFound,
   ownerZone,
   receiptNumbersIn,
@@ -31,6 +33,7 @@ import {
 } from "../work/recordRows.ts";
 import { playbookThreshold } from "../work/playbooks.ts";
 import { type ListDef, listDef, numberingOf, unknownList } from "../work/registers.ts";
+import { addDays } from "../dayText.ts";
 
 /**
  * Numbers a list issues (CGST Rule 46(b)): consecutive within a series, at most 16 characters of
@@ -105,16 +108,36 @@ export type Issued = {
   readonly notice?: string;
 };
 
-/** The number an entry was issued, if it has one. */
-export const issuedNumber = Effect.fn("KinNumbers.issued")(function* (
+export const issuedDetails = Effect.fn("KinNumbers.issued")(function* (
   orgId: KinOrgId,
   recordId: string,
 ) {
   const sql = yield* SqlClient.SqlClient;
-  const [row] = yield* sql<{ number: string }>`SELECT number FROM kin_issued_numbers
+  const [row] = yield* sql<{ number: string; taxByCustomer: number | null }>`SELECT number,
+    tax_by_customer AS "taxByCustomer" FROM kin_issued_numbers
     WHERE org_id = ${orgId} AND record_id = ${recordId} ORDER BY record_id`;
-  return row?.number;
+  return row;
 });
+
+/** The number an entry was issued, if it has one. */
+export const issuedNumber = (orgId: KinOrgId, recordId: string) =>
+  Effect.map(issuedDetails(orgId, recordId), (row) => row?.number);
+
+/**
+ * Whether an entry is issued: Kin numbered it, or it is an invoice printed with its number
+ * (`issuedInvoice`, the one test the write guard and the invoice-amount card use too). Only a
+ * draft is issued or priced; anything issued keeps its number and figures.
+ */
+export const alreadyIssued = Effect.fn("KinNumbers.alreadyIssued")(function* (
+  orgId: KinOrgId,
+  row: Parameters<typeof issuedInvoice>[1],
+) {
+  return (
+    (yield* issuedNumber(orgId, row.recordId)) !== undefined || (yield* issuedInvoice(orgId, row))
+  );
+});
+const issuedNumberOf = (fieldsJson: string) =>
+  recordRowsIssuedNumber(parseFields(fieldsJson).number).number;
 
 /** The series a number issued now goes in, and how far past it the old system's receipts reach. */
 const seriesToday = Effect.fn("KinNumbers.seriesToday")(function* (
@@ -133,9 +156,6 @@ const seriesToday = Effect.fn("KinNumbers.seriesToday")(function* (
     registerId === "receipts" ? yield* notedFloor(orgId, rule, year, series, startMonth) : 0;
   return { now, zone, day, year, series, floor };
 });
-
-const shiftDay = (day: string, days: number) =>
-  DateTime.formatIsoDate(DateTime.makeUnsafe(Date.parse(`${day}T00:00:00Z`) + days * 86_400_000));
 
 /**
  * Days an invoice issued with no due date is given to be paid: its client's terms when they
@@ -174,7 +194,7 @@ export const nextNumber = Effect.fn("KinNumbers.next")(function* (orgId: KinOrgI
   const def = yield* listDef(orgId, row.registerId);
   const rule = def === undefined ? undefined : numberingOf(def);
   if (def === undefined || rule === undefined || row.state === "dropped") return null;
-  if ((yield* issuedNumber(orgId, row.recordId)) !== undefined) return null;
+  if (yield* alreadyIssued(orgId, row)) return null;
   const { year, series, floor } = yield* seriesToday(orgId, def.id, rule);
   const [last] = yield* sql<{ seq: number }>`SELECT last_seq AS seq FROM kin_number_series
       WHERE org_id = ${orgId} AND register_id = ${def.id} AND series = ${series}`;
@@ -202,6 +222,8 @@ export const issue = Effect.fn("KinNumbers.issue")(function* (
     Effect.gen(function* () {
       const row = yield* records.get(orgId, key);
       if (row === undefined) return yield* notFound(key);
+      if (row.registerId === "credit_notes" && writer.creditNote !== true)
+        return yield* new KinChatError({ reason: "not_allowed", message: CREDIT_NOTE_TAP });
       const def = yield* listDef(orgId, row.registerId);
       if (def === undefined) return yield* unknownList(row.registerId);
       const rule = numberingOf(def);
@@ -209,6 +231,11 @@ export const issue = Effect.fn("KinNumbers.issue")(function* (
       const had = yield* issuedNumber(orgId, row.recordId);
       if (had !== undefined)
         return answered({ key: row.key, number: had, state: row.state, issued: false });
+      // An invoice printed with its number before Kin issued it is issued all the same.
+      if (yield* issuedInvoice(orgId, row))
+        return yield* invalid(
+          `${row.key} is already issued as ${issuedNumberOf(row.fieldsJson) ?? "its number"}, so it keeps that number and its figures. Nothing was issued.`,
+        );
       if (row.state === "dropped")
         return yield* invalid(`${row.key} is void, so it gets no number. Make a new one instead.`);
       // A suggestion takes no number in the company's series until a person keeps it.
@@ -231,7 +258,7 @@ export const issue = Effect.fn("KinNumbers.issue")(function* (
           VALUES (${orgId}, ${def.id}, ${series}, 1)
           ON CONFLICT (org_id, register_id, series) DO UPDATE SET last_seq = last_seq + 1
           RETURNING last_seq AS seq`;
-      if (next === undefined) return yield* invalid("Kin couldn't issue a number.");
+      if (next === undefined) return yield* invalid("Avalon Flow couldn't issue a number.");
       const number = formatNumber(rule, year, next.seq);
       if (number.length > MAX_NUMBER_LENGTH)
         return yield* invalid(
@@ -244,10 +271,17 @@ export const issue = Effect.fn("KinNumbers.issue")(function* (
             ? { kind: "agent", id: writer.actor.agentId }
             : undefined;
       if (by === undefined) return yield* invalid("Only the owner or an agent issues a number.");
+      const clientId = billingClientId(row);
+      const client =
+        clientId === null || !hasBillTo(def.id)
+          ? undefined
+          : yield* records.getById(orgId, clientId);
+      const taxByCustomer =
+        client !== undefined && accountsForTax(parseFields(client.fieldsJson)) ? 1 : null;
       yield* sql`INSERT INTO kin_issued_numbers (org_id, register_id, series, seq, number,
-            record_id, issued_at, issued_by_kind, issued_by_id)
+            record_id, issued_at, issued_by_kind, issued_by_id, tax_by_customer)
           VALUES (${orgId}, ${def.id}, ${series}, ${next.seq}, ${number}, ${row.recordId}, ${now},
-            ${by.kind}, ${by.id})`;
+            ${by.kind}, ${by.id}, ${taxByCustomer})`;
       if (def.fields.some((field) => field.key === "number"))
         yield* sql`UPDATE kin_records SET fields_json = json_set(fields_json, '$.number', ${number})
             WHERE org_id = ${orgId} AND record_id = ${row.recordId}`;
@@ -277,7 +311,7 @@ export const issue = Effect.fn("KinNumbers.issue")(function* (
         {
           ...(dueDays === undefined
             ? {}
-            : { dueAt: endOfDay(shiftDay(issuedDay, dueDays), zone), dueAllDay: true }),
+            : { dueAt: endOfDay(addDays(issuedDay, dueDays), zone), dueAllDay: true }),
           ...(row.state === "open" && issuedOwes(def) ? { state: "waiting" as const } : {}),
           ...(row.dateAt === null && def.builtIn === null
             ? { dateAt: endOfDay(day, zone), dateAllDay: true }
@@ -391,6 +425,8 @@ export const adopt = Effect.fn("KinNumbers.adopt")(function* (
     Effect.gen(function* () {
       const row = yield* records.get(orgId, key);
       if (row === undefined) return yield* notFound(key);
+      if (row.registerId === "credit_notes")
+        return yield* new KinChatError({ reason: "not_allowed", message: CREDIT_NOTE_TAP });
       const def = yield* listDef(orgId, row.registerId);
       if (def === undefined) return yield* unknownList(row.registerId);
       const rule = numberingOf(def);
@@ -402,7 +438,7 @@ export const adopt = Effect.fn("KinNumbers.adopt")(function* (
         return yield* invalid(`${row.key} already has the number ${had}.`);
       }
       if (!/^[A-Za-z0-9/-]{1,32}$/.test(number))
-        return yield* invalid(`${number.slice(0, 40)} isn't a number Kin can keep.`);
+        return yield* invalid(`${capText(number, 40)} isn't a number Avalon Flow can keep.`);
       const { series, seq } = seriesOf(
         rule,
         number,
@@ -418,7 +454,7 @@ export const adopt = Effect.fn("KinNumbers.adopt")(function* (
       const clash = yield* sql`SELECT 1 FROM kin_issued_numbers WHERE org_id = ${orgId}
         AND register_id = ${def.id}
         AND (number = ${number} OR (series = ${series} AND seq = ${seq})) LIMIT 1`;
-      if (clash.length > 0) return yield* invalid(`${number} is already issued in Kin.`);
+      if (clash.length > 0) return yield* invalid(`${number} is already issued in Avalon Flow.`);
       const by =
         writer.actor._tag === "person"
           ? { kind: "person", id: writer.actor.personId }
@@ -469,6 +505,7 @@ export const unvoidEntry = Effect.fn("KinNumbers.unvoid")(function* (
     Effect.gen(function* () {
       const row = yield* records.get(orgId, key);
       if (row === undefined) return yield* notFound(key);
+      if (row.registerId === "credit_notes") return yield* invalid(CREDIT_NOTE_VOID);
       const def = yield* listDef(orgId, row.registerId);
       if (def === undefined) return yield* unknownList(row.registerId);
       if (def.id === "receipts")
@@ -492,7 +529,7 @@ export const unvoidEntry = Effect.fn("KinNumbers.unvoid")(function* (
 const BY_THE_PERSON = new KinChatError({
   reason: "not_allowed",
   message:
-    "Words from a person's coding agent can't issue or void an entry: the person issues or voids it in Kin.",
+    "Words from a person's coding agent can't issue or void an entry: the person issues or voids it in Avalon Flow.",
 });
 /**
  * Issuing and voiding need a person: never a write through a coding agent's key, nor a turn that
@@ -522,6 +559,8 @@ export const voidEntry = Effect.fn("KinNumbers.void")(function* (
     Effect.gen(function* () {
       const row = yield* records.get(orgId, key);
       if (row === undefined) return yield* notFound(key);
+      if (row.registerId === "credit_notes" && writer.creditNote !== true)
+        return yield* new KinChatError({ reason: "not_allowed", message: CREDIT_NOTE_TAP });
       const def = yield* listDef(orgId, row.registerId);
       if (def === undefined) return yield* unknownList(row.registerId);
       if (numberingOf(def) === undefined || !def.states.includes("dropped"))

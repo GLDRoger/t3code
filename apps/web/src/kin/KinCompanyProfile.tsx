@@ -30,6 +30,7 @@ import { Textarea } from "../components/ui/textarea";
 import { useAtomCommand } from "../state/use-atom-command";
 import { readPreparedConnection } from "../state/session";
 import { KinBrandSection } from "./KinBrand";
+import { KinCountryCombobox } from "./KinCountryCombobox";
 import { KinTemplatesSection } from "./KinTemplates";
 import { kinNewLeadTarget } from "./KinNewLeadButton";
 import { kinClient } from "./kinClient";
@@ -134,6 +135,8 @@ function Profile(
   const companyFacts = [...facts(company), ...facts(tax)];
   // No way to be paid at all reads as one "Bank account" fact, not a Not set per field.
   const bankFacts = (bank?.rows ?? []).every((row) => row.missing) ? [] : facts(bank);
+  // No legal name yet: the one job here is to fill these in.
+  const blank = (company?.rows ?? []).every((row) => row.id !== "legalName" || row.missing);
   return (
     <>
       <KinSettingsSection
@@ -142,8 +145,12 @@ function Profile(
         searchId={searchableSetting("company-details").id}
         action={
           canEdit ? (
-            <Button size="xs" variant="outline" onClick={() => setEditing(true)}>
-              {KIN_SETTINGS_COPY.edit}
+            <Button
+              size="xs"
+              variant={blank ? "default" : "outline"}
+              onClick={() => setEditing(true)}
+            >
+              {blank ? KIN_COMPANY_SETTINGS.add : KIN_SETTINGS_COPY.edit}
             </Button>
           ) : undefined
         }
@@ -151,13 +158,22 @@ function Profile(
         <KinSettingsFacts
           facts={[
             ...(companyFacts.length === 0
-              ? [{ label: KIN_COMPANY_SETTINGS.legalName, value: KIN_COMPANY_SETTINGS.notSet }]
+              ? [
+                  {
+                    label: KIN_COMPANY_SETTINGS.legalName,
+                    value: (
+                      <span className="text-muted-foreground">{KIN_COMPANY_SETTINGS.notSet}</span>
+                    ),
+                  },
+                ]
               : companyFacts),
             ...(bankFacts.length === 0
               ? [
                   {
                     label: KIN_COMPANY_SETTINGS.bank,
-                    value: KIN_COMPANY_SETTINGS.notSet,
+                    value: (
+                      <span className="text-muted-foreground">{KIN_COMPANY_SETTINGS.notSet}</span>
+                    ),
                     attention: KIN_COMPANY_SETTINGS.bankNeeded,
                   },
                 ]
@@ -209,7 +225,6 @@ function ProfileDialog(
     props.onClose();
   };
   const suggestion = kinCompanyCountrySuggestion(draft, region, waiting);
-  const typedCountry = draft.country.trim().toUpperCase();
   return (
     <KinSettingsFormDialog
       title={KIN_COMPANY_SETTINGS.editTitle}
@@ -241,11 +256,7 @@ function ProfileDialog(
             const help =
               fieldProblem === undefined ? (
                 field.id === "country" ? (
-                  /^[A-Z]{2}$/.test(typedCountry) ? (
-                    kinCountryName(typedCountry)
-                  ) : (
-                    KIN_COMPANY_SETTINGS.countryHelp
-                  )
+                  KIN_COMPANY_SETTINGS.countryHelp
                 ) : undefined
               ) : (
                 <span className="text-destructive-foreground">{fieldProblem}</span>
@@ -262,7 +273,18 @@ function ProfileDialog(
                   };
                   return (
                     <>
-                      {field.multiline ? (
+                      {field.id === "country" ? (
+                        <KinCountryCombobox
+                          id={ids.control}
+                          value={draft.country}
+                          placeholder={field.placeholder}
+                          disabled={saving}
+                          invalid={fieldProblem !== undefined}
+                          onChange={(country) =>
+                            setDraft(kinCompanyDraftEdit(draft, "country", country))
+                          }
+                        />
+                      ) : field.multiline ? (
                         <Textarea
                           {...shared}
                           rows={3}
@@ -329,7 +351,7 @@ function KinCompanyChoice(props: {
   );
 }
 
-/** Download everything: the owner's alone. The zip streams over HTTP straight to disk. */
+/** Download everything: the owner and co-owners. The zip streams over HTTP straight to disk. */
 export function KinCompanyExportSection(props: KinWorkTarget) {
   const { environmentId, orgId } = props;
   const allowed = useAtomValue(kinClient.exportLink.permissionAtom(environmentId));

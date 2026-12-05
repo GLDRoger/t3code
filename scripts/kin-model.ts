@@ -6,6 +6,7 @@
 //   node scripts/kin-model.ts <name> --chart <file.md>    also draw the statechart to <file.md>
 //   node scripts/kin-model.ts <name> --broken <variant>   check a deliberately broken variant
 //   node scripts/kin-model.ts <name> --variants           every broken variant must break its rule
+//   node scripts/kin-model.ts <name> --bound <bound>      check with a larger bound the view names
 //   node scripts/kin-model.ts <name> --if-java            skip, and pass, when no Java is installed
 //
 // TLC is the pinned tla2tools.jar, fetched once into ~/.cache/kin-model (or $KIN_MODEL_CACHE) and
@@ -24,7 +25,7 @@ const MISE_JAVA = "java@temurin-21";
 
 const ROOT = NodePath.resolve(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)), "..");
 
-/** The files each model stands for (its README's Covers), so `check:changed` runs it on a change. */
+/** The files each model stands for (its README's Covers), so a change to one asks to re-confirm it. */
 export const MODEL_COVERS: Readonly<Record<string, ReadonlyArray<string>>> = {
   send: [
     "apps/server/src/kin/connections/ConnectionsService.ts",
@@ -44,7 +45,9 @@ export const MODEL_COVERS: Readonly<Record<string, ReadonlyArray<string>>> = {
     "apps/server/src/kin/pulse/nudge.ts",
     "apps/server/src/kin/lead/ChatSharing.ts",
     "apps/server/src/kin/lead/Audience.ts",
+    "apps/server/src/kin/lead/sessionCarry.ts",
     "apps/server/src/kin/chat/KinGroups.ts",
+    "apps/server/src/kin/people/KinPeople.ts",
   ],
   checkin: [
     "apps/server/src/scheduledTasks/Schedule.ts",
@@ -67,6 +70,8 @@ export const MODEL_COVERS: Readonly<Record<string, ReadonlyArray<string>>> = {
     "apps/server/src/kin/lead/Handoff.ts",
     "apps/server/src/kin/work/assignNotices.ts",
     "apps/server/src/kin/pulse/nudge.ts",
+    "apps/server/src/kin/pulse/factCards.ts",
+    "apps/server/src/kin/pulse/factCardTaps.ts",
   ],
   money: [
     "apps/server/src/kin/gendocs/receiptProposals.ts",
@@ -97,6 +102,7 @@ export const MODEL_COVERS: Readonly<Record<string, ReadonlyArray<string>>> = {
   tasks: [
     "apps/server/src/kin/work/KinRecords.ts",
     "apps/server/src/kin/work/leadWork.ts",
+    "apps/server/src/kin/work/recordRows.ts",
     "apps/server/src/kin/work/ownerWork.ts",
     "apps/server/src/kin/work/assignNotices.ts",
     "apps/server/src/kin/work/teamView.ts",
@@ -132,20 +138,26 @@ export const MODEL_COVERS: Readonly<Record<string, ReadonlyArray<string>>> = {
     "apps/server/src/kin/social/cards.ts",
     "apps/server/src/kin/social/rows.ts",
   ],
+  ask: [
+    "apps/server/src/kin/questions/KinAsks.ts",
+    "apps/server/src/kin/questions/openQuestions.ts",
+    "apps/server/src/kin/widgets/cardPlans.ts",
+    "apps/server/src/kin/widgets/cardActions.ts",
+  ],
 };
-/** The models a change touches: a covered file, the model's own folder, or this runner. */
+/**
+ * The models a change can break: its own folder or this runner. TLC reads only the spec, so a
+ * change to covered code cannot fail a model; `modelsToReconfirm` names those instead.
+ */
 export const modelsFor = (files: ReadonlyArray<string>) =>
   Object.keys(MODEL_COVERS).filter((name) =>
     files.some(
-      (file) =>
-        MODEL_COVERS[name]!.includes(file) ||
-        file.startsWith(`verification/kin/${name}/`) ||
-        file === "scripts/kin-model.ts",
+      (file) => file.startsWith(`verification/kin/${name}/`) || file === "scripts/kin-model.ts",
     ),
   );
 /**
- * Models a change selects through their covered code while their own folder is untouched. TLC
- * reads only the spec, so their pass says nothing about the change until someone re-confirms it.
+ * Models whose covered code changed while their own folder is untouched: a reminder to re-confirm
+ * them against the change, which fails nothing.
  */
 export const modelsToReconfirm = (files: ReadonlyArray<string>) =>
   Object.keys(MODEL_COVERS).filter(
@@ -171,6 +183,8 @@ export interface View {
   readonly step: (action: string, from: Vars, to: Vars) => string | null;
   /** Smaller constants for drawing a chart whose full graph is too large to draw. */
   readonly chartConstants?: Readonly<Record<string, string>>;
+  /** Named larger bounds (constants to set), checked only when asked for with `--bound`. */
+  readonly bounds?: Readonly<Record<string, Readonly<Record<string, string>>>>;
   /** Several smaller charts in place of one, each its own lens on the same graph. */
   readonly charts?: ReadonlyArray<Pick<View, "title" | "guide" | "state" | "step">>;
 }
@@ -389,8 +403,14 @@ const tlcJar = async () => {
   const bytes = Buffer.from(await response.arrayBuffer());
   const sha = NodeCrypto.createHash("sha256").update(bytes).digest("hex");
   if (sha !== TLC_SHA256) throw new Error(`${TLC_URL} has sha256 ${sha}, expected ${TLC_SHA256}.`);
-  NodeFS.writeFileSync(`${jar}.part`, bytes);
-  NodeFS.renameSync(`${jar}.part`, jar);
+  const download = NodeFS.mkdtempSync(NodePath.join(cacheDir(), "download-"));
+  try {
+    const part = NodePath.join(download, "tla2tools.jar");
+    NodeFS.writeFileSync(part, bytes);
+    NodeFS.renameSync(part, jar);
+  } finally {
+    NodeFS.rmSync(download, { recursive: true, force: true });
+  }
   return jar;
 };
 
@@ -474,6 +494,14 @@ const configWith = (config: string, keep: ReadonlyArray<string>, broken: string)
     })
     .map((line) => line.replace(/^(\s*Broken\s*=\s*)"[^"]*"/, `$1"${broken}"`))
     .join("\n");
+
+/** The config with some constants set to other values. */
+const withConstants = (config: string, constants: Readonly<Record<string, string>>) =>
+  Object.entries(constants).reduce(
+    (text, [name, value]) =>
+      text.replace(new RegExp(`^(\\s*${name}\\s*=\\s*).*$`, "m"), `$1${value}`),
+    config,
+  );
 
 const runTlc = async (
   model: Model,
@@ -669,7 +697,7 @@ const main = async (args: ReadonlyArray<string>) => {
   const name = args[0];
   if (name === undefined || name.startsWith("-")) {
     console.error(
-      "Usage: node scripts/kin-model.ts <name> [--chart <file.md>] [--broken <variant>] [--variants]",
+      "Usage: node scripts/kin-model.ts <name> [--chart <file.md>] [--broken <variant>] [--variants] [--bound <bound>]",
     );
     return 2;
   }
@@ -681,7 +709,17 @@ const main = async (args: ReadonlyArray<string>) => {
       return 0;
     }
   }
-  const model = await loadModel(name);
+  const loaded = await loadModel(name);
+  const bound = argValue(args, "--bound");
+  const constants = bound === undefined ? undefined : loaded.view.bounds?.[bound];
+  if (bound !== undefined && constants === undefined)
+    throw new Error(
+      `No bound ${bound}; bounds: ${Object.keys(loaded.view.bounds ?? {}).join(", ") || "none"}.`,
+    );
+  const model =
+    constants === undefined
+      ? loaded
+      : { ...loaded, config: withConstants(loaded.config, constants) };
   const { view } = model;
   const started = performance.now();
 
@@ -714,18 +752,16 @@ const main = async (args: ReadonlyArray<string>) => {
     throw new Error(
       `No variant ${broken}; variants: ${view.variants.map((one) => one.name).join(", ")}.`,
     );
-  console.log(`${view.title}${broken === "none" ? "" : `  [broken: ${broken}]`}\n`);
+  console.log(
+    `${view.title}${broken === "none" ? "" : `  [broken: ${broken}]`}${bound === undefined ? "" : `  [bound: ${bound}]`}\n`,
+  );
   const results = await checkRules(model, broken);
   for (const result of results) for (const line of say(view, result)) console.log(line);
   const failed = results.filter((one) => one.verdict._tag !== "pass");
 
   const chartPath = argValue(args, "--chart");
   if (chartPath !== undefined) {
-    const drawn = Object.entries(view.chartConstants ?? {}).reduce(
-      (config, [name, value]) =>
-        config.replace(new RegExp(`^(\\s*${name}\\s*=\\s*).*$`, "m"), `$1${value}`),
-      configWith(model.config, [], broken),
-    );
+    const drawn = withConstants(configWith(model.config, [], broken), view.chartConstants ?? {});
     const { verdict, dot } = await runTlc(model, drawn, true);
     if (dot === null) throw new Error(`TLC drew no state graph: ${JSON.stringify(verdict)}`);
     const breaking = failed.flatMap((one) =>
@@ -799,3 +835,14 @@ if (import.meta.main)
       process.exit(2);
     },
   );
+
+/** Splits the models a local check would run from the ones `CHECK_CHANGED_SKIP_MODELS` names. */
+export const splitSkippedModels = (models: ReadonlyArray<string>, skip: string) => {
+  const named = new Set(
+    skip.split(",").flatMap((name) => (name.trim() === "" ? [] : [name.trim()])),
+  );
+  return {
+    run: models.filter((name) => !named.has(name)),
+    skipped: models.filter((name) => named.has(name)),
+  };
+};

@@ -1,5 +1,3 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- A decision's id is a synchronous hash of its card or discussion.
-import * as NodeCrypto from "node:crypto";
 import {
   KinChoiceCardState,
   KinMemoryItemId,
@@ -12,7 +10,9 @@ import {
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { oneLine } from "../text.ts";
 import { STILL_OPEN } from "../questions/openQuestions.ts";
+import { shortHash } from "../shortHash.ts";
 import type { KinDecision } from "./MemoryWriter.ts";
 
 /**
@@ -23,11 +23,8 @@ import type { KinDecision } from "./MemoryWriter.ts";
 
 const TITLE_MAX = 240;
 const decodeChoice = Schema.decodeUnknownOption(KinChoiceCardState);
-const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
 const idOf = (orgId: KinOrgId, what: string) =>
-  KinMemoryItemId.make(
-    `decision-${NodeCrypto.createHash("sha256").update(`${orgId}\u0000${what}`).digest("hex").slice(0, 16)}`,
-  );
+  KinMemoryItemId.make(`decision-${shortHash(`${orgId}\u0000${what}`, 16)}`);
 const chatSource = (chatId: KinChatId, messageId: KinMessageId) =>
   `kin:chat:${chatId}:message:${messageId}`;
 

@@ -36,6 +36,8 @@ import {
 import { kinZonedDayStart } from "./kinDates.ts";
 import type { KinWorkLive } from "./kinWorkStream.ts";
 
+export const KIN_UNDO_MS = 8_000;
+
 const HOUR_MS = 3_600_000;
 
 /** One thing the owner does to a task. */
@@ -244,6 +246,24 @@ export const kinWorkListNotice = (
     : null;
 };
 
+/** A list notice names its task by title, never by its code; unknown here, it says just what happened. */
+export const kinWorkNoticeLine = (
+  notice: Pick<KinWorkNotice, "key" | "text">,
+  records: ReadonlyArray<Pick<KinRecord, "key" | "title">>,
+) => {
+  const title = records.find((record) => record.key === notice.key)?.title;
+  return title === undefined ? notice.text : `${title}: ${notice.text}`;
+};
+
+/**
+ * Closing a task (Mark done) and re-dating it offer their Undo in a toast; the other ways back,
+ * such as a removed step, stay on the screen beside what changed.
+ */
+export const kinWorkUndoInToast = (notice: KinWorkNotice | null) =>
+  notice !== null &&
+  notice.kind === "saved" &&
+  (notice.undo?.type === "dueBack" || notice.undo?.type === "state");
+
 /** What a task's own screen says about it: nothing once a later change, such as Give to, is held. */
 export const kinWorkItemNotice = (
   state: KinWorkChangesState,
@@ -290,7 +310,12 @@ export const kinWorkTakeLabel = (
 ) => (kinWorkGaveIt(record, names) ? KIN_WORK_COPY.takeBack : KIN_WORK_COPY.take);
 
 /** What happened, in a few words, once the host says it did. */
-function savedText(record: KinRecord, action: KinWorkAction, names: KinWorkNames): string {
+function savedText(
+  record: KinRecord,
+  action: KinWorkAction,
+  names: KinWorkNames,
+  named: (text: string) => string,
+): string {
   const holder = kinWorkName(record.owner, names);
   const told = stops(record, action) ? ` ${holder} was told to stop.` : "";
   switch (action.type) {
@@ -323,7 +348,7 @@ function savedText(record: KinRecord, action: KinWorkAction, names: KinWorkNames
       if (action.project != null) return `Now in ${action.project.title}.`;
       if (action.side !== undefined)
         return action.side === "theirs" ? "Marked as theirs to do." : "Marked as ours to do.";
-      return action.party === null ? "Taken off its client." : "Taken out of its project.";
+      return action.party === null ? named("Taken off its client.") : "Taken out of its project.";
     case "private":
       return action.private ? "Kept private." : "No longer private.";
     case "repeat":
@@ -479,6 +504,8 @@ export function createKinWorkChanges(options: {
   readonly onChange: (state: KinWorkChangesState) => void;
   /** Answers shared with the task's other screens: read before sending, written on success. */
   readonly answers?: KinWorkAnswers;
+  /** Kin's words about clients in the company's own name for them (`kinSectionNamed`). */
+  readonly named?: (text: string) => string;
 }) {
   const { orgId } = options;
   let state = kinWorkChangesStart(options.editing);
@@ -597,7 +624,7 @@ export function createKinWorkChanges(options: {
             : {
                 key,
                 kind: "saved",
-                text: savedText(record, action, names),
+                text: savedText(record, action, names, options.named ?? String),
                 undo: undoOf(record, action),
               },
       });

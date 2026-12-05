@@ -3,9 +3,10 @@ import * as Schema from "effect/Schema";
 
 import { AuthKinChatScope, EnvironmentAuthorizationError } from "./auth.ts";
 import { NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { KinRequestId } from "./kinSchemas.ts";
 import { KinAgentId, KinChatError, KinOrgId, KinPersonId } from "./kinChat.ts";
 import { CanonicalUtcTimestamp, KinMemoryItemId } from "./kinLead.ts";
-import { KinCurrency, KinDay } from "./kinMoney.ts";
+import { KinCurrency, KinDay, KinMoney } from "./kinMoney.ts";
 import { KinRecordId, KinRecordKey } from "./kinWork.ts";
 
 /**
@@ -50,6 +51,7 @@ const KIN_PULSE_SENSES = [
   "holder_removed",
   "statement_missing",
   "bank_alerts_unreadable",
+  "bank_sender_waiting",
   "deal_no_next_step",
   "deal_quiet",
   "deal_date_passed",
@@ -61,6 +63,9 @@ const KIN_PULSE_SENSES = [
   ...KIN_PROMISE_SENSES,
   "payment_seen",
   "repaid_seen",
+  "mail_gap",
+  "bill_due",
+  "bill_paid_seen",
 ] as const;
 /**
  * Senses newer than the first phones: a screen read sends them only to a client that lists them
@@ -70,6 +75,7 @@ export const KIN_PULSE_LATER_SENSES = [
   "holder_removed",
   "statement_missing",
   "bank_alerts_unreadable",
+  "bank_sender_waiting",
   "deal_no_next_step",
   "deal_quiet",
   "deal_date_passed",
@@ -81,6 +87,9 @@ export const KIN_PULSE_LATER_SENSES = [
   ...KIN_PROMISE_SENSES,
   "payment_seen",
   "repaid_seen",
+  "mail_gap",
+  "bill_due",
+  "bill_paid_seen",
 ] as const;
 export const KinPulseSense = Schema.Literals(KIN_PULSE_SENSES);
 export type KinPulseSense = typeof KinPulseSense.Type;
@@ -168,6 +177,7 @@ export const KinPulseFact = Schema.Struct({
       "pull_request",
       "bank",
       "overflow",
+      "mailbox",
     ]),
     /** A record's key (INV-4), a task's thread, an agent id, a budget id, or owner/name#12 (PR). */
     key: TrimmedNonEmptyString,
@@ -364,6 +374,18 @@ export const KinGoal = Schema.Struct({
   unit: Schema.optional(Schema.String),
   target: Schema.Finite,
   current: Schema.Finite,
+  notCounted: Schema.optional(
+    Schema.Array(Schema.Struct({ currency: KinCurrency, received: KinMoney })),
+  ),
+  /** As a budget's: `rateDays` are only days the company was paid at; the others name their source. */
+  about: Schema.optional(
+    Schema.Struct({
+      total: KinMoney,
+      rateDays: Schema.Array(KinDay),
+      typedDays: Schema.optional(Schema.Array(KinDay)),
+      referenceDays: Schema.optional(Schema.Array(KinDay)),
+    }),
+  ),
   /** Where a straight line from start to target stands today. */
   expected: Schema.Finite,
   startsOn: KinDay,
@@ -397,7 +419,7 @@ export const KinGoalSaveInput = Schema.Struct({
   startsOn: KinDay,
   dueOn: KinDay,
   state: Schema.optional(Schema.Literals(["open", "done", "dropped"])),
-  clientRequestId: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
+  clientRequestId: KinRequestId,
 });
 export type KinGoalSaveInput = typeof KinGoalSaveInput.Type;
 

@@ -5,11 +5,13 @@ import {
   type KinOrgId,
   type KinPersonId,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { proposalWaits } from "../connections/ConnectionRows.ts";
 import { MAIL_TOOL } from "../connections/MailProvider.ts";
 import { ownerLevel } from "../people/KinAccess.ts";
 import { formatMoneyPlain } from "../work/money.ts";
@@ -18,7 +20,13 @@ import { fold } from "../work/nameMatch.ts";
 import { countedEntry, owedInvoices, ownerZone } from "../work/recordRows.ts";
 import { KIN_OWNER_LEVEL, type KinViewer, seenBy, viewerOfPeople } from "../work/teamView.ts";
 import { invoiceAsides } from "./invoiceAsides.ts";
-import { UNREADABLE_BANK_ALERTS_KEY, unreadableBankAlerts } from "./senses/bank.ts";
+import {
+  BANK_SENDER_WAITING,
+  bankBriefLine,
+  bankSenderWaiting,
+  UNREADABLE_BANK_ALERTS_KEY,
+  unreadableBankAlerts,
+} from "./senses/bank.ts";
 import { daysText, elapsed } from "./senses/shared.ts";
 import { thresholds, toMs } from "./thresholds.ts";
 
@@ -93,6 +101,7 @@ const reminderClauses = Effect.fn("KinMorningMoney.reminders")(function* (input:
   readonly noun: "reminder" | "follow-up";
 }) {
   const sql = yield* SqlClient.SqlClient;
+  const now = yield* Clock.currentTimeMillis;
   const since = new Map(input.entries.map((one) => [one.recordId, one.since]));
   if (since.size === 0) return new Map<string, string>();
   const rows = (yield* sql<{
@@ -108,7 +117,7 @@ const reminderClauses = Effect.fn("KinMorningMoney.reminders")(function* (input:
     LEFT JOIN kin_agents a ON a.org_id = k.org_id AND a.agent_id = k.agent_id
     WHERE k.org_id = ${input.orgId} AND k.entry_record_id IN ${sql.in([...since.keys()])}
       AND c.person_id IS NULL AND k.tool_name IN ${sql.in([MAIL_TOOL.send, MAIL_TOOL.reply])}
-      AND (k.state = 'sent' AND k.done_at IS NOT NULL ${input.cards ? sql`OR k.state = 'open'` : sql``})
+      AND (k.state = 'sent' AND k.done_at IS NOT NULL ${input.cards ? sql`OR ${proposalWaits(sql, "k", now)}` : sql``})
     ORDER BY at DESC, k.rowid DESC`).filter((row) => row.at > since.get(row.recordId)!);
   const card = new Map<string, (typeof rows)[number]>();
   const sent = new Map<string, number>();
@@ -146,7 +155,7 @@ const reminderClauses = Effect.fn("KinMorningMoney.reminders")(function* (input:
         ? `a ${input.noun}${to === "" ? "" : ` to ${to}`} waits on your Confirm${open.agent === null ? "" : ` in ${open.agent}'s chat`}`
         : went !== undefined
           ? `${input.noun} sent ${formatKinWhen(went, "day", { zone, locale: KIN_TEXT_LOCALE }).replace(/,/g, "")}`
-          : `no ${input.noun} sent through Kin yet`,
+          : `no ${input.noun} sent through Avalon Flow yet`,
     );
   }
   return clauses;
@@ -177,12 +186,21 @@ export const morningMoneyLines = Effect.fn("KinMorningMoney.lines")(function* (i
   const bankLines: Array<string> = [];
   if (
     input.viewer._tag === "ownerLevel" &&
-    input.offeredFacts?.has(UNREADABLE_BANK_ALERTS_KEY) &&
+    input.offeredFacts !== undefined &&
     KinShell.sectionOn(shell, "money")
   ) {
-    const alert = yield* unreadableBankAlerts({ orgId, at: now, zone: yield* ownerZone(orgId) });
-    if (alert !== undefined && !saysName(null, alert.subject.title))
-      bankLines.push(`${alert.subject.title}. ${alert.consequence}`);
+    if (input.offeredFacts.has(UNREADABLE_BANK_ALERTS_KEY)) {
+      const alert = yield* unreadableBankAlerts({ orgId, at: now, zone: yield* ownerZone(orgId) });
+      const line = alert === undefined ? undefined : bankBriefLine(alert);
+      if (alert !== undefined && line !== undefined && !saysName(null, alert.subject.title))
+        bankLines.push(line);
+    }
+    if ([...input.offeredFacts].some((key) => key.startsWith(`${BANK_SENDER_WAITING}:`))) {
+      for (const fact of yield* bankSenderWaiting({ orgId, at: now })) {
+        const line = bankBriefLine(fact);
+        if (line !== undefined && input.offeredFacts.has(fact.key)) bankLines.push(line);
+      }
+    }
   }
   if (!KinShell.sectionOn(shell, "invoices")) return bankLines;
   const shown = <T>(

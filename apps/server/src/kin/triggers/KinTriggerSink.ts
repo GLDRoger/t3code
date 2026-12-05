@@ -1,9 +1,8 @@
 import * as DevClock from "../DevClock.ts";
 import * as KinEnabled from "../KinEnabled.ts";
-import { type CommandId, KinTriggerFireId, KinTriggerFired } from "@t3tools/contracts";
+import type { CommandId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -13,13 +12,16 @@ import { OrchestratorCommandRejectedError } from "../../orchestration-v2/Orchest
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
-import { leadProjectId } from "../lead/leadProject.ts";
 import * as KinPersistence from "../persistence/KinPersistence.ts";
 import * as KinTriggerInbox from "./KinTriggerInbox.ts";
 import * as KinSchedules from "./kinSchedules.ts";
+import {
+  lastNativeTapAt,
+  matchesNativeInbox,
+  matchesNativeTask,
+  nativeFire,
+} from "./nativeFire.ts";
 import { KIN_SCHEDULE_TASK_PREFIX, KIN_TASK_PREFIX } from "./taskIds.ts";
-
-const decodeFire = Schema.decodeEffect(KinTriggerFired);
 
 export class KinTriggerSinkRefused extends Schema.TaggedError<KinTriggerSinkRefused>()(
   "KinTriggerSinkRefused",
@@ -57,7 +59,7 @@ const refusedLaunch = (input: ThreadLaunchService.ThreadLaunchInput, why: string
           operation: "dispatch-message",
           commandId: input.commandId,
           projectId: input.projectId,
-          cause: new Error(`Kin scheduled task refused: ${why}`),
+          cause: new Error(`Avalon Flow scheduled task refused: ${why}`),
         }),
       ),
     ),
@@ -75,7 +77,7 @@ const refusedSend = (
         new OrchestratorCommandRejectedError({
           commandId: input.commandId,
           commandType,
-          cause: new Error(`Kin scheduled task refused: ${why}`),
+          cause: new Error(`Avalon Flow scheduled task refused: ${why}`),
         }),
       ),
     ),
@@ -163,32 +165,26 @@ const make = Effect.gen(function* () {
       task === undefined ||
       run === null ||
       !input.commandId.startsWith(`scheduled-task:${taskId}:`) ||
-      task.threadId !== null ||
-      (task.threadMode ?? "new_thread") !== "new_thread" ||
       task.projectId !== input.projectId ||
-      task.projectId !== leadProjectId(schedule.orgId, schedule.agentId) ||
-      !["fixed_time", "interval", "once"].includes(task.scheduleType ?? "")
+      !matchesNativeTask(schedule, task)
     )
       return yield* refuse(taskId, "not_kin_shape");
     const projection = yield* threads.getThreadProjection(schedule.inboxThreadId);
-    if (projection.thread.projectId !== input.projectId || projection.thread.deletedAt !== null)
-      return yield* refuse(taskId, "not_kin_shape");
+    if (!matchesNativeInbox(task, projection.thread)) return yield* refuse(taskId, "not_kin_shape");
     const now = yield* Clock.currentTimeMillis;
     const startedAt = Number(run[1]);
-    yield* inbox.put(
-      yield* decodeFire({
-        fireId: KinTriggerFireId.make(`ns:${taskId}:${run[1]}:${run[2]}`),
-        orgId: schedule.orgId,
-        dueAt: DateTime.formatIso(DateTime.makeUnsafe(startedAt)),
-        firedAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
-        lateByMs: Math.max(0, now - startedAt),
-        payload: {
-          kind: "time",
-          triggerId: `native:${schedule.scheduleId}`,
-          subject: { type: "scheduled_task", itemId: schedule.scheduleId },
-        },
+    const slot = task.nextRunAt === null ? NaN : Date.parse(task.nextRunAt);
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        // Main's manual dispatch moved past due slots, but left a future fixed-time slot alone.
+        if (
+          run[2] === "scheduled" &&
+          slot <= startedAt &&
+          (yield* lastNativeTapAt(sql, schedule, slot, startedAt)) !== null
+        )
+          return;
+        yield* inbox.put(yield* nativeFire(schedule, `${run[1]}:${run[2]}`, startedAt, now), now);
       }),
-      now,
     );
     return { threadId: schedule.inboxThreadId, projection, resumed: false };
   });
@@ -271,7 +267,7 @@ export function wrapTaskDispatch<E, R, E2, R2>(
             return yield* new OrchestratorCommandRejectedError({
               commandId: input.commandId,
               commandType: "kin.trigger.bound_source",
-              cause: new Error("Kin trigger sources must stay unbound new_thread tasks"),
+              cause: new Error("Avalon Flow trigger sources must stay unbound new_thread tasks"),
             });
           }),
         });
@@ -285,7 +281,7 @@ export function wrapTaskDispatch<E, R, E2, R2>(
         Layer.effectDiscard(
           KinEnabled.KinEnabled.pipe(Effect.flatMap((config) => config.reportFailure(cause))),
         ),
-        refusingKinTasks("Kin is unavailable"),
+        refusingKinTasks("Avalon Flow is unavailable"),
       ),
     ),
     Layer.provide(Layer.mergeAll(inner, threads)),
@@ -305,12 +301,12 @@ export function wrapTaskDispatch<E, R, E2, R2>(
           config.enabled
             ? wrapped.pipe(
                 Layer.catchCause((cause) =>
-                  refusing("Kin is unavailable").pipe(
+                  refusing("Avalon Flow is unavailable").pipe(
                     Layer.provideMerge(Layer.effectDiscard(config.reportFailure(cause))),
                   ),
                 ),
               )
-            : refusing("Kin is off"),
+            : refusing("Avalon Flow is off"),
       ),
     ),
   ).pipe(

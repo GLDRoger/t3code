@@ -1,3 +1,4 @@
+import { formatWorkingTimer } from "@t3tools/client-runtime/kin/kinWorkingTimer";
 import { kinFailureText } from "@t3tools/client-runtime/kin/kinAnswers";
 import {
   KIN_WORKING_COPY,
@@ -7,7 +8,6 @@ import {
 import { kinAgentAvatar } from "@t3tools/client-runtime/kin/kinScreenState";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { KinOrgId, type EnvironmentId, type KinWakeupId } from "@t3tools/contracts";
-import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import { AsyncResult } from "effect/reactivity";
 import { useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
@@ -17,6 +17,7 @@ import { SymbolView } from "../../../components/ui/AppSymbol";
 import * as Dialog from "../../../components/ui/Dialog";
 import { IconButton } from "../../../components/ui/IconButton";
 import { Sheet } from "../../../components/ui/Sheet";
+import { m } from "../../../i18n/messages";
 import { cn } from "../../../lib/cn";
 import { useAtomCommand } from "../../../state/use-atom-command";
 import { useVisibleSecondClock } from "../../threads/use-visible-second-clock";
@@ -36,7 +37,12 @@ export interface KinWorkingStop {
 }
 
 /** One stop path for the pill and the sheet: `kin.lead.interrupt`, which the host allows or refuses. */
-export function useKinWorkingStop(environmentId: EnvironmentId, orgId: string): KinWorkingStop {
+export function useKinWorkingStop(
+  environmentId: EnvironmentId,
+  orgId: string,
+  /** Told first when a stop is confirmed, before it goes to the host. */
+  onStopping?: (wakeupId: string) => void,
+): KinWorkingStop {
   const interrupt = useAtomCommand(kinClient.leadInterrupt, { reportFailure: false });
   const [stopping, setStopping] = useState<string | null>(null);
   const [failed, setFailed] = useState<KinWorkingStop["failed"]>(null);
@@ -68,7 +74,10 @@ export function useKinWorkingStop(environmentId: EnvironmentId, orgId: string): 
         message: KIN_WORKING_COPY.stopMessage,
         confirmText: KIN_WORKING_COPY.stop,
         destructive: true,
-        onConfirm: () => void stop(item, wakeupId, failure),
+        onConfirm: () => {
+          onStopping?.(wakeupId);
+          void stop(item, wakeupId, failure);
+        },
       });
     },
   };
@@ -76,6 +85,7 @@ export function useKinWorkingStop(environmentId: EnvironmentId, orgId: string): 
 
 /** "Working now": each thing working for this chat, its stop where the host has one. */
 export function KinWorkingSheet(props: {
+  readonly environmentId: EnvironmentId;
   readonly items: ReadonlyArray<KinWorkingItem>;
   readonly canInterrupt: boolean;
   readonly stop: KinWorkingStop;
@@ -90,6 +100,7 @@ export function KinWorkingSheet(props: {
           <KinWorkingRow
             key={item.key}
             item={item}
+            environmentId={props.environmentId}
             now={now}
             stoppable={kinWorkingStoppable(item, props.canInterrupt)}
             stop={props.stop}
@@ -103,14 +114,15 @@ export function KinWorkingSheet(props: {
 
 function KinWorkingRow(props: {
   readonly item: KinWorkingItem;
+  readonly environmentId: EnvironmentId;
   readonly now: number;
   readonly stoppable: boolean;
   readonly stop: KinWorkingStop;
   readonly onOpen: (item: KinWorkingItem) => void;
 }) {
   const { item, stop } = props;
-  const since = item.since === null ? Number.NaN : Date.parse(item.since);
-  const elapsed = Number.isNaN(since) ? null : formatDuration(Math.max(0, props.now - since));
+  const elapsed =
+    item.since === null ? null : formatWorkingTimer(item.since, props.environmentId, props.now, m);
   const stopping = item.wakeupId !== null && stop.stopping === item.wakeupId;
   const failed = stop.failed?.key === item.key ? stop.failed.text : null;
   const row = (

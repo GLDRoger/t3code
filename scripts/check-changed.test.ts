@@ -18,7 +18,7 @@ import * as TestClock from "effect/testing/TestClock";
 import {
   comparisonBase,
   defaultConcurrency,
-  crossFileTests,
+  docReaderTests,
   gitLines,
   ignoredCheckInputs,
   runSteps,
@@ -43,43 +43,10 @@ describe("check:changed", () => {
     assert.isTrue(
       decide(["docs/user/t3-connect-troubleshooting.md"], packages, false).outputs.test_server,
     );
-    assert.deepStrictEqual(crossFileTests(["docs/user/t3-connect-troubleshooting.md"]), [
+    assert.deepStrictEqual(docReaderTests(["docs/user/t3-connect-troubleshooting.md"]), [
       "apps/server/src/cloud/ConnectReachability.test.ts",
     ]);
     assert.deepStrictEqual(decide(["docs/user/install.md"], packages, false).affected, []);
-  });
-
-  it.each([
-    ["apps/server/src/kin/persistence/migrations/K203_Watches.ts", ["leaver", "budgets"]],
-    ["apps/server/src/kin/persistence/KinMigrations.ts", ["leaver", "budgets"]],
-    ["apps/server/src/kin/work/mcp/docTools.ts", ["budgets"]],
-    ["apps/server/src/kin/work/leadWork.ts", ["budgets"]],
-    ["apps/server/src/kin/mcp/agentContextBudget.json", ["budgets"]],
-    ["apps/server/src/mcp/toolkits/thread/tools.ts", ["budgets"]],
-    ["packages/contracts/src/kinChat.ts", ["budgets"]],
-    ["packages/shared/src/kinVisual.ts", ["budgets"]],
-    ["apps/web/src/components/sidebar/SidebarThreadRow.tsx", []],
-    ["apps/mobile/src/features/chats/widgets/KinVisual.tsx", ["phone"]],
-    ["packages/client-runtime/src/mcpApps/host.ts", ["phone"]],
-    ["apps/server/src/kin/people/leaver.test.ts", []],
-  ] as const)("runs cross-file checks for %s", (file, checks) => {
-    const tests = {
-      leaver: ["apps/server/src/kin/people/leaver.test.ts"],
-      phone: [
-        "apps/mobile/src/features/chats/contract/mcpAppWebView.kin-contract.test.ts",
-        "apps/mobile/src/features/chats/widgets/kinVisualMessage.test.ts",
-      ],
-      budgets: [
-        "apps/server/src/kin/lead/deferredTools.test.ts",
-        "apps/server/src/kin/mcp/layer.test.ts",
-      ],
-    };
-    if (checks.some((check) => check === "phone"))
-      assert.include(decide([file], readWorkspace(), false).affected, "@t3tools/mobile");
-    assert.deepStrictEqual(
-      crossFileTests([file]),
-      checks.flatMap((check) => tests[check]),
-    );
   });
 
   it.effect(
@@ -189,8 +156,23 @@ describe("check:changed", () => {
         vitestTests: ["apps/server/src/ws.test.ts", "scripts/check-changed.test.ts"],
         nodeTests: [
           ".github/scripts/ci-changes.test.cjs",
-          ".github\\scripts\\thread-transfer-report.test.cjs",
+          ".github/scripts/thread-transfer-report.test.cjs",
         ],
+      },
+    );
+  });
+
+  it("passes each test once when git and the sibling scan spell it with different separators", () => {
+    assert.deepStrictEqual(
+      splitTests([
+        "scripts/check-changed.test.ts",
+        NodePath.win32.join("scripts", "check-changed.test.ts"),
+        ".github/scripts/ci-changes.test.cjs",
+        NodePath.win32.join(".github", "scripts", "ci-changes.test.cjs"),
+      ]),
+      {
+        vitestTests: ["scripts/check-changed.test.ts"],
+        nodeTests: [".github/scripts/ci-changes.test.cjs"],
       },
     );
   });
@@ -202,6 +184,10 @@ describe("check:changed", () => {
           ChildProcessSpawner.makeHandle({
             pid: ChildProcessSpawner.ProcessId(1),
             exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(exitCode)),
+            exitStatus: Effect.succeed({
+              _tag: "Exited",
+              code: ChildProcessSpawner.ExitCode(exitCode),
+            }),
             isRunning: Effect.succeed(false),
             kill: () => Effect.void,
             unref: Effect.succeed(Effect.void),
@@ -355,18 +341,6 @@ it.each(["upstream", "team/upstream"])(
   },
 );
 
-it("compares a Kin branch against the fork's kin when that is closer than any main", async () => {
-  using project = fixture({ origin: "A", upstream: "A" });
-  NodeChildProcess.execFileSync(
-    "git",
-    ["update-ref", "refs/remotes/origin/kin", project.commits.B!],
-    { cwd: project.root, env },
-  );
-  const result = await compare(project.root, Option.none());
-  assert.strictEqual(result.base, project.commits.B);
-  assert.strictEqual(result.ref, "origin/kin");
-});
-
 it("compares against an explicit ref instead of the closest remote main", async () => {
   using project = fixture({ origin: "A", upstream: "B" });
   const result = await compare(project.root, Option.some("origin/main"));
@@ -412,7 +386,7 @@ it("lists the ignored inputs that main's pathspecs list, without entering node_m
   assert.deepStrictEqual(await inFixture(ignoredCheckInputs(project.root)), old);
 });
 
-function launcherFixture(extraFiles: Record<string, string> = {}) {
+function launcherFixture() {
   const root = NodeFS.realpathSync(
     NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3 checks & (fixture) ")),
   );
@@ -424,6 +398,7 @@ function launcherFixture(extraFiles: Record<string, string> = {}) {
   for (const file of [
     "scripts/check-changed.ts",
     "scripts/check-changed-command.ts",
+    "scripts/check-changed.kin.ts",
     "scripts/kin-branch-checks.ts",
     "scripts/kin-model.ts",
     ".github/scripts/ci-changes.cjs",
@@ -432,16 +407,7 @@ function launcherFixture(extraFiles: Record<string, string> = {}) {
   }
   write(".gitignore", "node_modules/\nrecords/\n");
   write("pnpm-workspace.yaml", "packages:\n  - packages/*\n");
-  write(
-    "package.json",
-    JSON.stringify({
-      type: "module",
-      scripts: {
-        "knip:check:files": "knip --include files",
-        "knip:check:exports": "knip --exports",
-      },
-    }),
-  );
+  write("package.json", JSON.stringify({ type: "module" }));
   write("packages/example/package.json", JSON.stringify({ name: "example" }));
   const source = "packages/example/space & (draft) %PATH% ! 研究.ts";
   write(source, "export const value = 1;\n");
@@ -478,7 +444,6 @@ function launcherFixture(extraFiles: Record<string, string> = {}) {
       "junction",
     );
   }
-  for (const [file, content] of Object.entries(extraFiles)) write(file, content);
   const git = (...args: Array<string>) =>
     NodeChildProcess.execFileSync("git", args, { cwd: root, stdio: "pipe", env });
   git("init");
@@ -519,45 +484,6 @@ function launcherFixture(extraFiles: Record<string, string> = {}) {
   };
 }
 
-const pulse = "apps/server/src/kin/pulse";
-const pulseSource = `${pulse}/weekMeasure.ts`;
-const pulseHelper = `${pulse}/weekMeasure.testkit.ts`;
-const measureTest = `${pulse}/weekMeasure.test.ts`;
-const weeklyTest = `${pulse}/weekly.test.ts`;
-
-it.each([
-  { changed: pulseSource, pulseTests: [measureTest] },
-  { changed: pulseHelper, pulseTests: [measureTest, weeklyTest] },
-])("selects the tests for $changed", ({ changed, pulseTests }) => {
-  const fromRepo = (file: string) =>
-    NodeFS.readFileSync(NodePath.join(import.meta.dirname, "..", file), "utf8");
-  using project = launcherFixture({
-    "pnpm-workspace.yaml": "packages:\n  - apps/*\n  - packages/*\n",
-    "apps/server/package.json": JSON.stringify({ name: "@t3tools/server" }),
-    ...Object.fromEntries(
-      [pulseSource, pulseHelper, measureTest, weeklyTest].map((file) => [file, fromRepo(file)]),
-    ),
-  });
-  project.write(changed, fromRepo(changed) + "\n");
-  const result = project.run();
-  expect(result.status, result.stdout + result.stderr).toBe(0);
-  const tests = project
-    .calls()
-    .find(({ args }) => args[0] === "test")
-    ?.args.slice(3);
-  expect(tests?.sort()).toEqual(
-    [
-      ...pulseTests,
-      "apps/server/src/kin/lead/deferredTools.test.ts",
-      "apps/server/src/kin/mcp/layer.test.ts",
-      "apps/server/src/kin/wireBudget.test.ts",
-      "apps/server/src/kin/work/counted.test.ts",
-      "apps/server/src/kin/featureMap/featureMap.test.ts",
-      "evals/mcp-tool-use/kin-checks.test.ts",
-    ].sort(),
-  );
-});
-
 it("checks changed source paths through the Windows launcher", () => {
   using project = launcherFixture();
   project.write(project.source, "export const value = 2;\n");
@@ -587,9 +513,7 @@ it("lints an Astro component and runs knip when only it changed", () => {
     "--no-error-on-unmatched-pattern",
     page,
   ]);
-  const commands = calls.map(({ args }) => args);
-  expect(commands).toContainEqual(["exec", "knip", "--include", "files"]);
-  expect(commands).toContainEqual(["exec", "knip", "--exports"]);
+  expect(calls.map(({ args }) => args)).toContainEqual(["run", "knip:check"]);
 });
 
 it.each(["install", "lint"])("reports a failing %s step with its output", (step) => {

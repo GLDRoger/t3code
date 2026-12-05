@@ -20,6 +20,7 @@ import { MONEY_LISTS } from "../work/keyGuard.ts";
 import * as Records from "../work/KinRecords.ts";
 import { create, keyedWrite } from "../work/ownerWork.ts";
 import { defineList, presetDefinition, proposalFor } from "../work/registers.ts";
+import { ensureBankList } from "../work/statements/bankList.ts";
 import * as Acts from "./acts.ts";
 import { waitingRows } from "./acts.ts";
 import { TASKS_KEY_TOOLS } from "./mcp.ts";
@@ -104,7 +105,7 @@ it.effect(
       const refused = <A, R>(write: Effect.Effect<A, { readonly message: string }, R>) =>
         Effect.flip(write).pipe(Effect.map((error) => error.message));
       const sentence =
-        "A coding agent's key never deletes or archives anything, nor records or changes money: the person does that in Kin.";
+        "A coding agent's key never deletes or archives anything, nor records or changes money: the person does that in Avalon Flow.";
       // Each of the review's calls, at the repository with a key-marked writer: nothing changes.
       for (const [rowKey, patch] of [
         [bill.key, { state: "done" as const }],
@@ -166,6 +167,7 @@ it.effect("each of the six groups is tried through a key, directly and the indir
       "archive",
       "void",
       "record_expense",
+      "money_in_check",
       "read_chat",
     ])
       assert.notInclude(
@@ -219,6 +221,47 @@ it.effect("each of the six groups is tried through a key, directly and the indir
       "not_found",
     );
     void records;
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("the bank's list is no company list to a key, however it is named or shaped", () =>
+  Effect.gen(function* () {
+    const { orgId, key, make, stateOf } = yield* setup;
+    // The owner's own list, with no money field, once named as the bank: Kin adopts and marks it.
+    yield* defineList(
+      orgId,
+      yield* proposalFor(orgId, {
+        name: "Invented ledger",
+        prefix: "LDG",
+        fields: [{ label: "Note", type: "text" }],
+      }),
+      0,
+    );
+    const people = [(yield* KinIdentity).owner];
+    const named = (name: string) =>
+      Effect.gen(function* () {
+        const def = (yield* lists(people, { orgId })).lists.find(
+          (one) => one.list === "invented_ledger",
+        );
+        yield* updateList(people, { orgId, list: "invented_ledger", rev: def!.rev, name });
+      });
+    yield* named("Bank transactions");
+    const bank = yield* ensureBankList(orgId, 0);
+    assert.strictEqual(bank.id, "invented_ledger");
+    yield* named("Invented ledger");
+    const line = yield* make("bank line", { list: bank.id });
+    const before = yield* stateOf(line.key);
+    assert.isFalse((yield* Acts.listLists(key)).lists.some((one) => one.list === bank.id));
+    assert.strictEqual(yield* reason(Acts.listEntries(key, { list: bank.id })), "not_found");
+    assert.strictEqual(
+      yield* reason(Acts.addEntry(key, { list: bank.id, title: "Invented" })),
+      "not_found",
+    );
+    assert.strictEqual(
+      yield* reason(Acts.updateEntry(key, { key: KinRecordKey.make(line.key), title: "Invented" })),
+      "not_found",
+    );
+    assert.deepStrictEqual(yield* stateOf(line.key), before);
   }).pipe(Effect.provide(layer)),
 );
 
@@ -469,17 +512,21 @@ const reach: Readonly<Record<string, ReadonlyArray<string> | string>> = {
   "kin.chats.subscribe": "not a person action (screens only: live chat list)",
   "kin.chats.createDirect": ["ask_agent"],
   "kin.chats.withPerson":
-    "not reached yet: direct chat with a teammate; ask_agent reaches Kin's agents only",
+    "not reached yet: direct chat with a teammate; ask_agent reaches Avalon Flow's agents only",
   "kin.chats.mute": "not a person action (screens only: notification preference of a screen)",
   "kin.chats.pin": "not a person action (screens only: screen ordering preference)",
   "kin.chats.clear": "stays in the app: 6 (deleting or archiving)",
   "kin.chat.members": "not a person action (screens only: member list of an open chat)",
+  "kin.chat.pins": "not a person action (screens only: pinned sources in an open chat)",
+  "kin.chat.pin": "stays in the app: 1 (pinning a live card)",
+  "kin.chat.unpin": "stays in the app: 1 (unpinning a live card)",
   "kin.chat.working": "not a person action (screens only: live 'agent is working' line)",
   "kin.chat.subscribe": "not a person action (screens only: live chat stream)",
   "kin.chat.history":
     "not reached yet: an agent's words and a chat's history can carry private entries",
   "kin.messages.send": ["ask_agent"],
   "kin.messages.markRead": "not a person action (screens only: read receipts)",
+  "kin.asks.get": "stays in the app: 1 (reads the signed-in person's ask)",
   "kin.widgets.act": "stays in the app: 1 (tapping a card)",
   "kin.messages.react":
     "stays in the app: 1 (tapping a card) (a reaction is an answer to an agent's ask)",
@@ -539,10 +586,13 @@ const reach: Readonly<Record<string, ReadonlyArray<string> | string>> = {
   "kin.memory.forget": "stays in the app: 6 (deleting or archiving)",
   "kin.memory.restore":
     "not reached yet: forgetting ends the sharing approval and search_memory only reads current lines",
+  "kin.memory.readRules": "stays in the app: 5 (host, company sections and settings)",
+  "kin.memory.saveRules": "stays in the app: 5 (host, company sections and settings)",
   "kin.memory.setTeamMemory": "stays in the app: 5 (host, company sections and settings)",
   "kin.work.summary": "not a person action (screens only: Tasks screen counts)",
   "kin.work.list": ["list_tasks", "list_my_tasks", "list_invoices", "list_entries"],
   "kin.work.get": ["get_task", "open_invoice"],
+  "kin.work.looked": "stays in the app: a person opened the screen",
   "kin.work.subscribe": "not a person action (screens only: live Tasks stream)",
   "kin.work.create": ["create_task", "add_promise", "add_entry"],
   "kin.work.assign": ["update_task"],
@@ -611,9 +661,40 @@ const reach: Readonly<Record<string, ReadonlyArray<string> | string>> = {
   "kin.docs.setDefaultRecipe": "stays in the app: 5 (host, company sections and settings)",
   "kin.docs.startWhatWeSell": "stays in the app: 5 (host, company sections and settings)",
   "kin.docs.editSection": ["write_doc"],
+  "kin.docs.readers": "stays in the app: 3 (access to documents)",
   "kin.docs.sendUp":
     "not reached yet: sending a draft doc up to an agent; ask_agent is the nearest",
   "kin.docs.delete": "stays in the app: 6 (deleting or archiving)",
+  "kin.files.list":
+    "not reached yet: Files through a key comes with its agent tools, decided there",
+  "kin.files.get": "not reached yet: Files through a key comes with its agent tools, decided there",
+  "kin.files.search":
+    "not reached yet: Files through a key comes with its agent tools, decided there",
+  "kin.files.makeFolder":
+    "not reached yet: Files through a key comes with its agent tools, decided there",
+  "kin.files.upload":
+    "not reached yet: Files through a key comes with its agent tools, decided there",
+  "kin.files.move":
+    "not reached yet: Files through a key comes with its agent tools, decided there",
+  "kin.files.copy":
+    "not reached yet: Files through a key comes with its agent tools, decided there",
+  "kin.files.rename":
+    "not reached yet: Files through a key comes with its agent tools, decided there",
+  "kin.files.trash":
+    "not reached yet: Files through a key comes with its agent tools, decided there",
+  "kin.files.restore":
+    "not reached yet: Files through a key comes with its agent tools, decided there",
+  "kin.files.undo":
+    "not reached yet: Files through a key comes with its agent tools, decided there",
+  "kin.files.activity":
+    "not reached yet: Files through a key comes with its agent tools, decided there",
+  "kin.files.subscribe": "not a person action (screens only: live Files stream)",
+  "kin.files.chips": "not a person action (screens only: drawing a mentioned file for its reader)",
+  "kin.files.reach": "not a person action (screens only: who can't open a file before sending it)",
+  "kin.files.emptyTrash": "stays in the app: 6 (deleting or archiving)",
+  "kin.files.setAudience": "stays in the app: 3 (access to documents)",
+  "kin.files.label": "stays in the app: 3 (access to documents)",
+  "kin.files.check": "stays in the app: 5 (host, company sections and settings)",
   "kin.work.lists": ["list_lists"],
   "kin.work.updateList":
     "stays in the app: 5 (host, company sections and settings) (a list's definition)",
@@ -634,11 +715,15 @@ const reach: Readonly<Record<string, ReadonlyArray<string> | string>> = {
   "kin.work.matchPartner": "not reached yet: matching an import's partner to a person; not exposed",
   "kin.work.recordPayment": "stays in the app: 2 (money or mail leaving, money paid/received)",
   "kin.work.voidPayment": "stays in the app: 2 (money or mail leaving, money paid/received)",
+  "kin.work.undoCreditPayment": "stays in the app: 2 (money or mail leaving, money paid/received)",
+  "kin.work.unapplyCredit": "stays in the app: 2 (money or mail leaving, money paid/received)",
+  "kin.work.draftCreditNote": "not reached yet: drafting a credit note on an invoice; not exposed",
   "kin.work.files": "not a person action (screens only: file picker for a form)",
   "kin.work.companyProfile": "not a person action (screens only: Settings → Company)",
   "kin.work.exportLink":
     "stays in the app: 2 (money or mail leaving, money paid/received) (data leaving as a download)",
   "kin.work.setCompanyProfile": "stays in the app: 5 (host, company sections and settings)",
+  "kin.work.answerCountryCard": "stays in the app: 5 (company country is an owner-level setting)",
   "kin.shell.set": "stays in the app: 5 (host, company sections and settings)",
   "kin.work.issue":
     "stays in the app: 2 (money or mail leaving, money paid/received) (numbering and issuing)",
@@ -662,10 +747,12 @@ const reach: Readonly<Record<string, ReadonlyArray<string> | string>> = {
   "kin.bills.list": "not a person action (screens only: Money bills list)",
   "kin.bills.keepRead": "stays in the app: 2 (money)",
   "kin.bills.addAnyway": "stays in the app: 2 (money)",
+  "kin.bills.keepEntered": "stays in the app: 2 (money)",
   "kin.bills.dismiss": "stays in the app: 6 (deleting or archiving)",
   "kin.bills.readAgain": "not reached yet: reading bills again; not exposed",
   "kin.push.registerDevice": "not a person action (screens only: this device's notifications)",
   "kin.push.unregisterDevice": "not a person action (screens only: this device's notifications)",
+  "kin.push.desktopNotices": "not a person action (screens only: notification stream)",
   "kin.push.watch": "not a person action (screens only: notification stream)",
   "kin.people.listInvites": "stays in the app: 3 (people, roles, switches, invitations, removing)",
   "kin.people.revokeInvite": "stays in the app: 3 (people, roles, switches, invitations, removing)",
@@ -689,15 +776,27 @@ const reach: Readonly<Record<string, ReadonlyArray<string> | string>> = {
   "kin.pulse.aside": "stays in the app: 1 (tapping a card) (setting a Pulse item aside)",
   "kin.open.read": ["list_waiting"],
   "kin.open.subscribe": "not a person action (screens only: live Needs you stream)",
+  "kin.bankSenders.list": "not a person action (screens only: Settings → Bank alert addresses)",
+  "kin.bankSenders.add": "stays in the app: 5 (host, company sections and settings)",
+  "kin.bankSenders.remove": "stays in the app: 5 (host, company sections and settings)",
+  "kin.billSenders.list": "not a person action (screens only: Settings → Billing senders)",
+  "kin.billSenders.approve": "stays in the app: 5 (host, company sections and settings)",
+  "kin.billSenders.decline": "stays in the app: 5 (host, company sections and settings)",
+  "kin.billSenders.remove": "stays in the app: 5 (host, company sections and settings)",
+  "kin.billSenders.add": "stays in the app: 5 (host, company sections and settings)",
+  "kin.billSenders.readSince": "stays in the app: 5 (host, company sections and settings)",
   "kin.recommendations.list": "not a person action (screens only: Settings → Recommendations)",
   "kin.recommendations.askAgain": "stays in the app: 5 (host, company sections and settings)",
+  "kin.host.cacheDaily": "not a person action (owner-only Usage read)",
   "kin.host.status": "not a person action (screens only: host screen)",
   "kin.host.freeSpace": "stays in the app: 5 (host, company sections and settings)",
   "kin.host.backUpNow": "stays in the app: 5 (host, company sections and settings)",
   "kin.host.retry": "stays in the app: 5 (host, company sections and settings)",
-  "kin.watches.list": "not a person action (screens only: Kin keeps watch screen)",
+  "kin.watches.followUps": "not a person action (screens only: What Avalon Flow checked)",
+  "kin.watches.list": "not a person action (screens only: Avalon Flow keeps watch screen)",
   "kin.watches.log": "not a person action (screens only: watch log)",
   "kin.watches.look": "not a person action (screens only: watch detail)",
+  "kin.watches.stopFollowUp": "stays in the app: 6 (stopping follow-ups)",
   "kin.watches.stop": "stays in the app: 6 (deleting or archiving)",
   "kin.watches.again": ["restart_watch"],
   "kin.goals.list": "not a person action (screens only: goals screen)",
@@ -729,6 +828,15 @@ const reach: Readonly<Record<string, ReadonlyArray<string> | string>> = {
   "kin.connections.update": "stays in the app: 4 (connections, sign-ins, keys)",
   "kin.connections.setReach": "stays in the app: 4 (connections, sign-ins, keys)",
   "kin.connections.remove": "stays in the app: 4 (connections, sign-ins, keys) / 6",
+  "kin.mailRules.create": "stays in the app: 4 (connections, sign-ins, keys)",
+  "kin.mailRules.pause": "stays in the app: 4 (connections, sign-ins, keys)",
+  "kin.mailRules.setLimit": "stays in the app: 4 (connections, sign-ins, keys)",
+  "kin.mailRules.resume": "stays in the app: 4 (connections, sign-ins, keys)",
+  "kin.mailRules.remove": "stays in the app: 4 (connections, sign-ins, keys)",
+  "kin.mailRules.list": "stays in the app: 4 (connections, sign-ins, keys)",
+  "kin.mailRules.history": "stays in the app: 4 (connections, sign-ins, keys)",
+  "kin.mailRules.preview": "stays in the app: 4 (connections, sign-ins, keys)",
+  "kin.mailRules.runNow": "stays in the app: 4 (connections, sign-ins, keys)",
   "kin.connections.calls": "stays in the app: 4 (connections, sign-ins, keys)",
   "kin.connections.signInStart": "stays in the app: 4 (connections, sign-ins, keys)",
   "kin.connections.signInFinish": "stays in the app: 4 (connections, sign-ins, keys)",
@@ -740,6 +848,8 @@ const reach: Readonly<Record<string, ReadonlyArray<string> | string>> = {
   "kin.connections.mine": "stays in the app: 4 (connections, sign-ins, keys)",
   "kin.connections.mineSignInStart": "stays in the app: 4 (connections, sign-ins, keys)",
   "kin.connections.mineSignInFinish": "stays in the app: 4 (connections, sign-ins, keys)",
+  "kin.connections.mineCalendar":
+    "not a person action (screens only: calendar events beside Dates)",
   "kin.connections.mineRemove": "stays in the app: 4 (connections, sign-ins, keys) / 6",
   "kin.connections.moveMailbox": "stays in the app: 4 (connections, sign-ins, keys)",
   "kin.github.connect.status": "stays in the app: 4 (connections, sign-ins, keys)",
@@ -763,6 +873,8 @@ const reach: Readonly<Record<string, ReadonlyArray<string> | string>> = {
   "kin.pictures.get": "not a person action (screens only: agent pictures)",
   "kin.pictures.set": "stays in the app: 5 (host, company sections and settings)",
   "kin.push.reconcile": "not a person action (screens only: refresh device push state)",
+  "kin.app.requirement": "not a person action (screens only: whether this phone app is new enough)",
+  "kin.app.builds": "not a person action (screens only: which phone apps are in use)",
 };
 
 it("the reach table covers every Kin RPC and names exactly the coding agent tools", () => {

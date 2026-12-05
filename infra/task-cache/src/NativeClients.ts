@@ -5,7 +5,9 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { developerIdentity } from "./developerAuth.ts";
 
-export const routePrefix = "/projects/t3code/native-clients/";
+import { projectPath, upstreamCache } from "./cacheDeployment.ts";
+
+export const nativeRoutePrefix = (project: string) => `${projectPath(project)}/native-clients/`;
 
 export class NativeClientsError extends Schema.TaggedError<NativeClientsError>()(
   "NativeClientsError",
@@ -15,6 +17,7 @@ export class NativeClientsError extends Schema.TaggedError<NativeClientsError>()
 export class Bindings extends Context.Service<
   Bindings,
   {
+    readonly project?: string;
     readonly CLIENTS: Cloudflare.R2Bucket;
     readonly developerKeys: string;
     readonly readerKeys: string;
@@ -45,6 +48,8 @@ const digestPattern = /^[a-f0-9]{64}$/;
 
 const make = Effect.gen(function* () {
   const bindings = yield* Bindings;
+  const project = bindings.project ?? upstreamCache.project;
+  const routePrefix = nativeRoutePrefix(project);
 
   const r2 = <A>(run: () => Promise<A>) =>
     Effect.tryPromise({
@@ -56,7 +61,7 @@ const make = Effect.gen(function* () {
   const limit = Effect.fn("NativeClients.limit")(function* (writing: boolean) {
     const allowed = yield* r2(() =>
       (writing ? bindings.storeLimit : bindings.readLimit).limit({
-        key: writing ? "t3code:native-store" : "t3code:native-read",
+        key: `${project}:native-${writing ? "store" : "read"}`,
       }),
     );
     if (!allowed.success)

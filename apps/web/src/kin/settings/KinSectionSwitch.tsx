@@ -1,5 +1,6 @@
 import {
   KIN_LIST_SECTIONS,
+  KIN_PLACE_DOCK,
   KIN_SECTION_SWITCHES,
   KIN_SECTIONS_PAGE,
   KIN_SWITCHABLE_SECTIONS,
@@ -13,18 +14,24 @@ import {
   kinSectionSwitchOn,
   kinDockRoom,
   kinListSectionDocked,
+  kinPlaceDockDetail,
+  kinPlaceDockLabel,
+  kinPlaceDockSwitch,
   kinListCanBeSection,
   kinListSectionId,
   kinListSections,
+  type KinDockPlace,
   type KinListSection,
   type KinSectionChange,
   type KinSwitchableSection,
 } from "@t3tools/client-runtime/kin/kinShell";
 import { kinFailureText, kinRetryText } from "@t3tools/client-runtime/kin/kinAnswers";
+import { kinHeldFollowUps, kinHeldFollowUpsLine } from "@t3tools/client-runtime/kin/kinWatches";
 import { KIN_SET_UP, kinSetUpChief } from "@t3tools/client-runtime/kin/kinSetUp";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { KIN_SET_UP_MESSAGE_PREFIX, type EnvironmentId, type KinShell } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
+import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
 import { useState, type ReactNode } from "react";
 
@@ -48,47 +55,27 @@ import type { KinWorkTarget } from "../useKinWork";
 import { KinSettingsField, KinSettingsFormDialog } from "./KinSettingsControls";
 import { KinSettingsLoading, KinSettingsRow, KinSettingsSection } from "./KinSettingsLayout";
 import { runKinCommand } from "@t3tools/client-runtime/kin/kinRunCommand";
+import {
+  kinFollowUpsAtom,
+  useKinHeldShell,
+  type KinHeldShell,
+} from "@t3tools/client-runtime/kin/react/kinShellHooks";
 
-/**
- * The shell as this page holds it: the host's, or a save's answer until `kin.access.me` reads it
- * back, so a switch never flicks back to the tapped-away state. Null while the host hasn't said;
- * undefined from a host older than sections.
- */
 function useHeldShell(target: KinWorkTarget) {
-  const shell = useKinShell(target.environmentId);
-  const set = useKinSectionSet(target);
-  const [saved, setSaved] = useState<KinShell | null>(null);
-  const held =
-    shell === undefined
-      ? undefined
-      : shell === null || (saved !== null && saved.rev > shell.rev)
-        ? saved
-        : shell;
-  return {
-    held,
-    /** Saves one change; the host's words on failure, null once saved. */
-    change: async (from: KinShell, change: KinSectionChange): Promise<string | null> => {
-      const outcome = await set(from, change);
-      if (outcome.ok) {
-        setSaved(outcome.value);
-        return null;
-      }
-      // Changed elsewhere: the host's answer is read again, so drop ours.
-      if (outcome.changed) setSaved(null);
-      return outcome.problem;
-    },
-  };
+  return useKinHeldShell(useKinShell(target.environmentId), useKinSectionSet(target), () =>
+    appAtomRegistry.refresh(kinFollowUpsAtom(kinClient, target)),
+  );
 }
-
-type Held = ReturnType<typeof useHeldShell>;
 
 /** One section's switch row in its own card, with its failure said under it, in place. */
 function KinSectionRow(props: {
   readonly id: KinSwitchableSection;
-  readonly held: Held;
+  readonly held: KinHeldShell;
   readonly shell: KinShell;
   /** The section's own name as the title (Sections), or its switch's sentence (its own page). */
   readonly titled: "name" | "sentence";
+  /** How many follow-ups this section holds back while off (Sections only). */
+  readonly waiting?: string | null;
   readonly children?: ReactNode;
 }) {
   const words = KIN_SECTION_SWITCHES[props.id];
@@ -103,12 +90,28 @@ function KinSectionRow(props: {
       // Its own page says nothing is deleted; Sections says it once, above every row.
       (props.titled === "sentence" ? `${words.detail} ${words.kept}` : words.detail),
   );
+  const send = async (change: KinSectionChange) => {
+    setBusy(true);
+    setProblem(null);
+    setProblem(await props.held.change(props.shell, change));
+    setBusy(false);
+  };
+  const id = props.id;
   return (
     <KinSettingsSection problem={problem}>
       <KinSettingsRow
         title={title}
         wrap
-        detail={detail}
+        detail={
+          on || props.waiting == null ? (
+            detail
+          ) : (
+            <>
+              {detail}
+              <span className="block">{props.waiting}</span>
+            </>
+          )
+        }
         control={
           <Switch
             aria-label={title}
@@ -117,24 +120,74 @@ function KinSectionRow(props: {
             checked={on}
             // Held off by another section: the line says which; nothing to send from here.
             disabled={busy || heldOff !== null}
-            onCheckedChange={async (next) => {
-              setBusy(true);
-              setProblem(null);
-              setProblem(await props.held.change(props.shell, { id: props.id, on: next }));
-              setBusy(false);
-            }}
+            onCheckedChange={(next) => void send({ id: props.id, on: next })}
           />
         }
       />
+      {/* Its place in the phone's dock, on Sections only. */}
+      {props.titled === "name" && (id === "money" || id === "clients") ? (
+        <KinPlaceDockRow id={id} shell={props.shell} busy={busy} onChange={send} />
+      ) : null}
       {props.children}
+    </KinSettingsSection>
+  );
+}
+
+/** The dock switch of Money, Clients or Docs: off while the section is, or while the dock is full. */
+function KinPlaceDockRow(props: {
+  readonly id: KinDockPlace;
+  readonly shell: KinShell;
+  readonly busy: boolean;
+  readonly onChange: (change: KinSectionChange) => void;
+}) {
+  const dock = kinPlaceDockSwitch(props.shell, props.id);
+  const detail = dock.full ? KIN_PLACE_DOCK.full : kinPlaceDockDetail(props.shell, props.id);
+  const label = kinPlaceDockLabel(props.shell, props.id);
+  return (
+    <KinSettingsRow
+      title={label}
+      wrap
+      detail={detail}
+      control={
+        <Switch
+          aria-label={label}
+          aria-busy={props.busy}
+          aria-description={detail}
+          checked={dock.docked}
+          disabled={props.busy || dock.disabled}
+          onCheckedChange={(next) => props.onChange({ id: props.id, dock: next })}
+        />
+      }
+    />
+  );
+}
+
+/** Docs is always on: on Sections it has only its place in the phone's dock. */
+function KinDocsDockSection(props: { readonly held: KinHeldShell; readonly shell: KinShell }) {
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  return (
+    <KinSettingsSection problem={problem}>
+      <KinSettingsRow title={kinSectionName(props.shell, "docs")} />
+      <KinPlaceDockRow
+        id="docs"
+        shell={props.shell}
+        busy={busy}
+        onChange={async (change) => {
+          setBusy(true);
+          setProblem(null);
+          setProblem(await props.held.change(props.shell, change));
+          setBusy(false);
+        }}
+      />
     </KinSettingsSection>
   );
 }
 
 /**
  * A section's switch alone, for the owner level only, on that section's own page (Settings ›
- * Deals): what turning it off does, that nothing is deleted, and that older phone apps keep the
- * place. Nothing shows to anyone else, or on an older host.
+ * Deals): what turning it off does, and that nothing is deleted. Nothing shows to anyone else,
+ * or on an older host.
  */
 export function KinSectionSwitch(props: KinWorkTarget & { readonly id: KinSwitchableSection }) {
   const may = useKinSectionCanSet(props.environmentId);
@@ -149,15 +202,12 @@ export function KinSectionSwitch(props: KinWorkTarget & { readonly id: KinSwitch
       ) : (
         <KinSectionRow id={props.id} held={held} shell={held.held} titled="sentence" />
       )}
-      <p className="text-pretty px-1 text-xs text-muted-foreground">
-        {KIN_SECTION_SWITCHES[props.id].olderPhones}
-      </p>
     </div>
   );
 }
 
-/** Clients' own name: "Call it…", and the way back to Kin's. */
-function KinSectionRenameRow(props: { readonly held: Held; readonly shell: KinShell }) {
+/** Clients' own name, as it reads now, with Rename and the way back to Kin's. */
+function KinSectionRenameRow(props: { readonly held: KinHeldShell; readonly shell: KinShell }) {
   const words = KIN_SECTIONS_PAGE.rename;
   const renamed = kinSectionRenamed(props.shell);
   const [editing, setEditing] = useState(false);
@@ -176,11 +226,7 @@ function KinSectionRenameRow(props: { readonly held: Held; readonly shell: KinSh
       <KinSettingsRow
         title={words.title}
         wrap
-        detail={
-          renamed
-            ? `${kinSectionName(props.shell, "clients")}, one ${kinSectionNoun(props.shell, "clients")}`
-            : words.detail
-        }
+        detail={`${kinSectionName(props.shell, "clients")}, one ${kinSectionNoun(props.shell, "clients")}`}
         control={
           <>
             {renamed ? (
@@ -197,7 +243,7 @@ function KinSectionRenameRow(props: { readonly held: Held; readonly shell: KinSh
                 setEditing(true);
               }}
             >
-              {renamed ? "Change" : "Rename"}
+              {words.rename}
             </Button>
           </>
         }
@@ -279,11 +325,16 @@ function KinSectionRenameDialog(props: {
 
 /**
  * Settings › Sections: each section the company can switch, with Clients' own name. The owner
- * level only; Docs is always on, so it isn't listed.
+ * level only; Docs is always on, so it has only its dock switch.
  */
 export function KinSectionsSettings(props: KinWorkTarget) {
   const may = useKinSectionCanSet(props.environmentId);
   const held = useHeldShell(props);
+  // A failed read says nothing extra; the switches still work.
+  const waiting = kinHeldFollowUps(
+    Option.getOrNull(AsyncResult.value(useAtomValue(kinFollowUpsAtom(kinClient, props))))
+      ?.followUps ?? [],
+  );
   // The host sets sections for the owner level only; anyone else reaching the address sees none.
   if (!may) return null;
   if (held.held === undefined)
@@ -303,16 +354,21 @@ export function KinSectionsSettings(props: KinWorkTarget) {
       ) : (
         <>
           {KIN_SWITCHABLE_SECTIONS.map((id) => (
-            <KinSectionRow key={id} id={id} held={held} shell={shell} titled="name">
+            <KinSectionRow
+              key={id}
+              id={id}
+              held={held}
+              shell={shell}
+              titled="name"
+              waiting={kinHeldFollowUpsLine(waiting[id])}
+            >
               {id === "clients" ? <KinSectionRenameRow held={held} shell={shell} /> : null}
             </KinSectionRow>
           ))}
+          <KinDocsDockSection held={held} shell={shell} />
           <KinListSectionsSettings {...props} held={held} shell={shell} />
         </>
       )}
-      <p className="text-pretty px-1 text-xs text-muted-foreground">
-        {KIN_SECTIONS_PAGE.olderPhones}
-      </p>
     </>
   );
 }
@@ -396,7 +452,7 @@ export function KinSectionInactive(props: {
  * there is room, and the way out of the sidebar; then the way to show another list as one.
  */
 function KinListSectionsSettings(
-  props: KinWorkTarget & { readonly held: Held; readonly shell: KinShell },
+  props: KinWorkTarget & { readonly held: KinHeldShell; readonly shell: KinShell },
 ) {
   const lists = useKinLists(props, { enabled: true });
   const defs = kinListsOf(lists);
@@ -438,7 +494,7 @@ function KinListSectionsSettings(
 function KinListSectionRows(props: {
   readonly section: KinListSection;
   readonly name: string;
-  readonly held: Held;
+  readonly held: KinHeldShell;
   readonly shell: KinShell;
 }) {
   const { section } = props;
@@ -502,7 +558,7 @@ function KinListSectionRows(props: {
 
 function KinListSectionAdd(props: {
   readonly offered: ReadonlyArray<{ readonly list: string; readonly name: string }>;
-  readonly held: Held;
+  readonly held: KinHeldShell;
   readonly shell: KinShell;
 }) {
   const [picked, setPicked] = useState<string | null>(null);

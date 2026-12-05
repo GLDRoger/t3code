@@ -1,16 +1,26 @@
-import type { HookCallbackMatcher } from "@anthropic-ai/claude-agent-sdk";
+import type { HookCallback, HookCallbackMatcher } from "@anthropic-ai/claude-agent-sdk";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
 
 import * as ClaudeAdapterV2 from "../../../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { ServerSettingsService } from "../../../../serverSettings.ts";
 import {
   type AuthSettings,
   makeConfiner,
   sessionEnvironment,
   withConfinementHook,
 } from "../../../claudeConfinement.ts";
-import { type KinSessionPlan, KinSessions } from "../session.ts";
+import { cacheSessionsOf } from "../../../host/cacheSessions.ts";
+import { KinServer } from "../../../KinServer.ts";
+import { GITHUB_GUARD_UNAVAILABLE_MESSAGE, type KinSessionPlan, KinSessions } from "../session.ts";
+import * as SessionContext from "../sessionContext.ts";
+import { OWNER_FORK_THREAD_PREFIX } from "../../sessionAudience.ts";
+import { cachedOpeningPrompt } from "./claudeOpeningBlock.ts";
+import { shellOutsideRead, webHost } from "../shellOutsideRead.ts";
 import type { KinProvider } from "./provider.ts";
 
 const DRIVER = "claudeAgent";
@@ -53,6 +63,20 @@ export const OWNER_SEAT_OFF = [
   "RemoteTrigger",
 ];
 
+export const OWNER_SEAT_NATIVE_TOOLS = ["Bash", "Read", "Edit", "Write", "WebSearch"] as const;
+
+export const OWNER_SEAT_NO_SUBAGENTS = [
+  "Agent",
+  "Task",
+  "Workflow",
+  "ListAgents",
+  "ReportFindings",
+  "SendMessage",
+  "TaskStop",
+  "DesignSync",
+  "Skill",
+] as const;
+
 /** What it posts ends with its own signature (`ghSign.ts`), not Claude Code's footer. */
 const NO_PROVIDER_FOOTER = {
   attribution: { commit: "", pr: "", sessionUrl: false },
@@ -62,26 +86,120 @@ const NO_PROVIDER_FOOTER = {
 type Options = ClaudeAdapterV2.ClaudeAgentSdkQueryOptions;
 
 /**
- * Kin's core carries `anthropic/alwaysLoad` from registration (`deferredTools.ts`) and loads up
- * front; with ToolSearch on, Claude Code holds every other MCP tool back until it is searched for.
+ * With ToolSearch on, Claude Code defers MCP tools without `anthropic/alwaysLoad`;
+ * Kin's registration controls those markers independently of mounting the server.
  */
 const kinTools = (options: Options, plan: KinSessionPlan) =>
   options.mcpServers === undefined || !plan.toolSearch
     ? { search: "false" as const, mcpServers: undefined }
     : { search: "true" as const, mcpServers: options.mcpServers };
 
+const nativeTools = (plan: KinSessionPlan, search: boolean) => {
+  if (plan.seat === "delegated") return undefined;
+  const lookup = search ? ["ToolSearch"] : [];
+  switch (plan.abilities) {
+    case "shellAndFiles":
+      return [...OWNER_SEAT_NATIVE_TOOLS, ...lookup];
+    case "lookup":
+      return [...lookup, CONFINED_SEARCH];
+    case "none":
+      return lookup;
+  }
+};
+
+// Claude Code 2.1.330 spills long per-hook output to disk before joining SessionStart
+// contexts with a newline. Use existing line breaks, so the joined text is byte-identical.
+const instructionHookEntries = (text: string) => {
+  const entries: string[] = [];
+  let start = 0;
+  while (text.length - start > 4_000) {
+    const end = text.lastIndexOf("\n", start + 4_000);
+    if (end <= start) break; // A single over-limit line fails the rendered hook budget test.
+    entries.push(text.slice(start, end));
+    start = end + 1;
+  }
+  entries.push(text.slice(start));
+  return entries;
+};
+
+const sessionContextHooks = (
+  hooks: NonNullable<Options["hooks"]>,
+  prepared: () => ReturnType<SessionContext.KinSessionContext["Service"]["forThread"]>,
+  take: () => string | undefined,
+  logCompaction: (summaryLength: number) => Promise<void>,
+  leadingInstructions: string | undefined,
+): NonNullable<Options["hooks"]> => {
+  const append = (
+    event: "SessionStart" | "UserPromptSubmit" | "PreCompact" | "PostCompact",
+    ...callbacks: ReadonlyArray<HookCallback>
+  ): HookCallbackMatcher[] => [
+    ...(hooks[event] ?? []),
+    { onFailure: "continue", hooks: [...callbacks] },
+  ];
+  const instructions =
+    leadingInstructions === undefined ? [] : instructionHookEntries(leadingInstructions);
+  const contextOutput = (additionalContext: string) => ({
+    hookSpecificOutput: { hookEventName: "SessionStart" as const, additionalContext },
+  });
+  return {
+    ...hooks,
+    SessionStart: append(
+      "SessionStart",
+      // Compaction and /clear both drop block 0, the only place these seats hold the rules.
+      ...instructions.map(
+        (entry): HookCallback =>
+          async (input) =>
+            input.hook_event_name === "SessionStart" &&
+            (input.source === "compact" || input.source === "clear")
+              ? contextOutput(entry)
+              : {},
+      ),
+      async (input) => {
+        if (
+          input.hook_event_name !== "SessionStart" ||
+          (input.source !== "startup" && input.source !== "compact")
+        )
+          return {};
+        const standing = prepared()?.standing;
+        return standing
+          ? contextOutput(
+              input.source === "compact" && instructions.length > 0 ? `\n${standing}` : standing,
+            )
+          : {};
+      },
+    ),
+    UserPromptSubmit: append("UserPromptSubmit", async (input) => {
+      if (input.hook_event_name !== "UserPromptSubmit") return {};
+      const delta = take();
+      return delta
+        ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: delta } }
+        : {};
+    }),
+    PreCompact: append("PreCompact", async () => ({})),
+    PostCompact: append("PostCompact", async (input) => {
+      if (input.hook_event_name === "PostCompact")
+        await logCompaction(input.compact_summary.length);
+      return {};
+    }),
+  };
+};
+
 /**
  * One Kin session on Claude: no settings file (memory might carry a `CLAUDE.md`, `.mcp.json` or
- * hooks; the user's settings carry plugins and env), only the owner's model credentials, Kin's
- * instructions as the whole system prompt, and a PreToolUse hook that asks the plan per call.
+ * hooks; the user's settings carry plugins and env), only the owner's model credentials, and a
+ * PreToolUse hook that asks the plan per call.
  */
 const apply = (
   options: Options,
   plan: KinSessionPlan,
   session: {
-    readonly hook: HookCallbackMatcher;
+    readonly hook: HookCallbackMatcher | undefined;
     readonly auth: AuthSettings;
     readonly environment: NodeJS.ProcessEnv;
+    readonly context: SessionContext.KinSessionContext["Service"] | undefined;
+    readonly logCompaction: (summaryLength: number) => Promise<void>;
+    readonly leadingInstructions: string | undefined;
+    readonly forkShortCache: boolean;
   },
 ): Options => {
   // Narrow, never widen: a dream's `[]` stays `[]` whichever wrapper runs first.
@@ -89,19 +207,27 @@ const apply = (
   const { settings, env } = options;
   const environment = sessionEnvironment(env ?? session.environment);
   const loading = kinTools(options, plan);
+  const tools = nativeTools(plan, loading.search === "true");
   const confined = plan.seat === "confined";
+  const owner = plan.seat === "owner";
+  const conversational = owner || (confined && plan.abilities === "lookup");
+  const hooks =
+    session.hook === undefined ? undefined : withConfinementHook(options.hooks, session.hook);
   return {
     ...options,
     settingSources: [],
     ...(plan.instructions === undefined
       ? {}
-      : { systemPrompt: { type: "custom" as const, prompt: plan.instructions, snapshot: false } }),
+      : {
+          systemPrompt: {
+            type: "custom" as const,
+            // Empty custom text suppresses T3's default append without adding a Kin system block.
+            prompt: session.leadingInstructions === undefined ? plan.instructions.text : "",
+          },
+        }),
+    ...(tools === undefined ? {} : { tools }),
     ...(confined
       ? {
-          tools: [
-            ...(loading.search === "true" ? ["ToolSearch"] : []),
-            ...(plan.nativeSearch ? [CONFINED_SEARCH] : []),
-          ],
           disallowedTools: [
             ...new Set([
               ...(options.disallowedTools ?? []),
@@ -109,13 +235,34 @@ const apply = (
             ]),
           ],
         }
-      : plan.seat === "owner"
-        ? { disallowedTools: [...new Set([...(options.disallowedTools ?? []), ...OWNER_SEAT_OFF])] }
+      : owner
+        ? {
+            disallowedTools: [
+              ...new Set([
+                ...(options.disallowedTools ?? []),
+                ...OWNER_SEAT_OFF,
+                ...OWNER_SEAT_NO_SUBAGENTS,
+              ]),
+            ],
+          }
         : {}),
     ...(loading.mcpServers === undefined ? {} : { mcpServers: loading.mcpServers }),
     // The user's own MCP servers and plugins could hand a lead a shell again.
     strictMcpConfig: true,
-    hooks: withConfinementHook(options.hooks, session.hook),
+    ...(hooks === undefined
+      ? {}
+      : {
+          hooks:
+            owner || session.leadingInstructions !== undefined
+              ? sessionContextHooks(
+                  hooks,
+                  () => (owner ? session.context?.forThread(plan.thread) : undefined),
+                  () => (owner ? session.context?.take(plan.thread) : undefined),
+                  session.logCompaction,
+                  session.leadingInstructions,
+                )
+              : hooks,
+        }),
     // A settings file path can't take keys.
     ...(typeof settings === "string"
       ? {}
@@ -124,9 +271,13 @@ const apply = (
             ...session.auth,
             ...settings,
             ...(confined ? {} : NO_PROVIDER_FOOTER),
+            ...(owner
+              ? { disableBundledSkills: true, disableWorkflows: true, disableAgentView: true }
+              : {}),
             // Its folder is named after the host's account: a lead never sees it (G07).
             autoMemoryEnabled: false,
             autoDreamEnabled: false,
+            ...(plan.seat === "owner" ? { idleCompaction: false } : {}),
             env: { ...session.auth.env, ...settings?.env, ENABLE_TOOL_SEARCH: loading.search },
           },
         }),
@@ -140,8 +291,12 @@ const apply = (
           }),
       ENABLE_TOOL_SEARCH: loading.search,
       CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
-      // Every wake-up is a fresh session: its first request otherwise may go out before Kin's
-      // tools are listed, and a different tool block misses the prompt cache.
+      ...(session.forkShortCache && plan.thread.startsWith(OWNER_FORK_THREAD_PREFIX)
+        ? { CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" }
+        : conversational && environment.CLAUDE_CODE_PROMPT_CACHE_TTL === undefined
+          ? { CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" }
+          : {}),
+      // Wait for Kin's tools before the first request; a different tool block misses the cache.
       ...(plan.seat === "delegated" ? {} : { MCP_CONNECTION_NONBLOCKING: "0" }),
     },
   };
@@ -159,13 +314,6 @@ const WEB_READS: ReadonlySet<string> = new Set([
   ...capabilities.webSearch,
   ...capabilities.webFetch,
 ]);
-/** The host of a page fetch's `url`; a search has none. */
-const hostOf = (input: unknown) => {
-  const url =
-    typeof input === "object" && input !== null ? (input as { url?: unknown }).url : undefined;
-  return typeof url === "string" && URL.canParse(url) ? new URL(url).hostname : undefined;
-};
-
 /**
  * The plan's decision as a PreToolUse hook. It runs in this process before Claude Code's
  * permission modes, so its deny holds under bypassPermissions too; `block` refuses the call if the
@@ -187,13 +335,32 @@ const decisionHook = (plan: KinSessionPlan): HookCallbackMatcher => ({
       if (kinTool && plan.seat !== "delegated") return {};
       const reason = await Effect.runPromise(plan.refusal);
       if (reason !== undefined) return refused(reason);
-      if (!WEB_READS.has(input.tool_name)) return {};
-      // What it reads is outside text: the turn is marked before the result reaches the model.
-      const marked = await Effect.runPromise(plan.webRead(hostOf(input.tool_input)));
+      if (input.tool_name === "Read" && plan.fileRead !== undefined) {
+        const file = (input.tool_input as { file_path?: unknown } | undefined)?.file_path;
+        const marked = await Effect.runPromise(plan.fileRead(file));
+        return marked === undefined ? {} : refused(marked);
+      }
+      const toolInput = input.tool_input as { command?: unknown; url?: unknown } | undefined;
+      const shellRead =
+        (input.tool_name === "Monitor" ||
+          capabilities.shell.some((tool) => tool === input.tool_name)) &&
+        typeof toolInput?.command === "string"
+          ? shellOutsideRead(toolInput.command)
+          : undefined;
+      if (shellRead === undefined && !WEB_READS.has(input.tool_name)) return {};
+      const marked = await Effect.runPromise(
+        plan.webRead(shellRead?.host ?? webHost(toolInput?.url)),
+      );
       return marked === undefined ? {} : refused(marked);
     },
   ],
 });
+
+class ClaudeGitHubGuardUnavailable extends ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError {
+  override get message() {
+    return GITHUB_GUARD_UNAVAILABLE_MESSAGE;
+  }
+}
 
 const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunner, E, R>) =>
   Layer.effect(
@@ -203,28 +370,156 @@ const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunn
       const sessions = yield* KinSessions;
       if (!sessions.enabled) return runner;
       const confiner = yield* makeConfiner();
+      const path = yield* Path.Path;
+      const context = Option.getOrUndefined(
+        yield* Effect.serviceOption(SessionContext.KinSessionContext),
+      );
+      const settings = yield* Effect.serviceOption(ServerSettingsService);
+      const cache = cacheSessionsOf(Option.getOrUndefined(yield* Effect.serviceOption(KinServer)));
+      let reportedMissingContext = false;
+      const runHook = Effect.runPromiseWith(yield* Effect.context<never>());
       return ClaudeAdapterV2.ClaudeAgentSdkQueryRunner.of({
         ...runner,
         open: Effect.fn("KinClaude.open")(function* (input) {
+          const forkThread = input.threadId.startsWith(OWNER_FORK_THREAD_PREFIX);
+          const disposable = forkThread ? context?.disposable(input.threadId) : undefined;
           const environment = yield* HostProcess.Environment;
-          const plan = yield* sessions.plan({
-            threadId: input.threadId,
-            cwd: input.options.cwd,
-            driver: DRIVER,
-            path: (input.options.env ?? environment).PATH,
-            // Claude Code turns its ToolSearch off for a model without tool_reference blocks and
-            // then lists every tool up front, so a deferred tool stays reachable on any model.
-            toolLookup: true,
-          });
+          const plan = yield* sessions
+            .plan({
+              threadId: input.threadId,
+              cwd: input.options.cwd,
+              driver: DRIVER,
+              path: (input.options.env ?? environment).PATH,
+              // Claude Code turns its ToolSearch off for a model without tool_reference blocks and
+              // then lists every tool up front, so a deferred tool stays reachable on any model.
+              toolLookup: true,
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) => new ClaudeGitHubGuardUnavailable({ method: "open", cause }),
+              ),
+            );
+          if (forkThread && (disposable === undefined || plan?.seat !== "owner"))
+            return yield* new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
+              method: "open",
+              cause: { _tag: "KinDisposableWakeNotPrepared" },
+            });
           if (plan === undefined) return yield* runner.open(input);
-          return yield* runner.open({
-            ...input,
-            options: apply(input.options, plan, {
-              hook: decisionHook(plan),
-              auth: yield* confiner.ownerAuth(input.options.env),
-              environment,
-            }),
+          if (
+            plan.seat === "owner" &&
+            context === undefined &&
+            !reportedMissingContext &&
+            Option.isSome(settings)
+          ) {
+            const carryEnabled = yield* settings.value.getSettings.pipe(
+              Effect.map(({ kinSessionCarry }) => kinSessionCarry),
+              Effect.orElseSucceed(() => false),
+            );
+            if (carryEnabled && !reportedMissingContext) {
+              reportedMissingContext = true;
+              yield* Effect.logError("Kin Claude owner seat is missing KinSessionContext");
+            }
+          }
+          const leadingInstructions =
+            plan.instructions?.placement === "leadingBlock" ? plan.instructions.text : undefined;
+          const host =
+            forkThread && Option.isSome(settings)
+              ? yield* settings.value.getSettings.pipe(Effect.option)
+              : Option.none();
+          const forkSource =
+            forkThread && plan.seat === "owner" && input.options.sessionId !== undefined
+              ? context?.takeForkSource(input.threadId)
+              : undefined;
+          const chosenId = input.options.sessionId;
+          const options = apply(input.options, plan, {
+            hook: decisionHook(plan),
+            auth: yield* confiner.ownerAuth(input.options.env),
+            environment,
+            context,
+            leadingInstructions,
+            forkShortCache: Option.exists(host, (settings) => settings.kinForkShortCache),
+            logCompaction: (summaryLength) =>
+              runHook(
+                Effect.logDebug("kin.claude.compact_summary", {
+                  threadId: plan.thread,
+                  summaryLength,
+                }),
+              ),
           });
+          if (
+            (plan.seat === "owner" || (plan.seat === "confined" && plan.abilities === "lookup")) &&
+            context !== undefined
+          ) {
+            const home = options.env?.HOME ?? (yield* HostProcess.HomeDirectory);
+            const configured = options.env?.CLAUDE_CONFIG_DIR?.trim();
+            const root = configured
+              ? path.resolve(options.cwd ?? ".", configured)
+              : path.join(home, ".claude");
+            context.trackConfig(plan.thread, path.join(root, "projects"));
+          }
+          const ttl = options.env?.CLAUDE_CODE_PROMPT_CACHE_TTL;
+          const block =
+            leadingInstructions === undefined
+              ? undefined
+              : {
+                  type: "text" as const,
+                  text: leadingInstructions,
+                  cache_control: {
+                    type: "ephemeral" as const,
+                    ...(ttl === "5m" || ttl === "1h" ? { ttl } : {}),
+                  },
+                };
+          const open = (options: Options) => {
+            const makePromptMapper = cachedOpeningPrompt(block, options.resume);
+            return runner
+              .open({
+                ...input,
+                options,
+                ...(makePromptMapper === undefined ? {} : { makePromptMapper }),
+              })
+              .pipe(Effect.map((query) => ({ query, options })));
+          };
+          // Opened again for the same turn, a copy resumes the session it made, so the turn goes as
+          // it would to the owner chat's warm session; it is never re-sent as a fresh briefing.
+          const resumeCopy = (copy: string) => {
+            const { sessionId: _sessionId, forkSession: _forkSession, ...rest } = options;
+            return open({ ...rest, resume: copy });
+          };
+          const opened = yield* chosenId !== undefined && disposable?.forked === true
+            ? forkSource === undefined || forkSource === chosenId
+              ? resumeCopy(chosenId)
+              : open({
+                  ...options,
+                  sessionId: chosenId,
+                  resume: forkSource,
+                  forkSession: true,
+                }).pipe(
+                  Effect.catchIf(
+                    (error) => Predicate.isTagged(error.cause, "ClaudeQueryStartupExitError"),
+                    () => resumeCopy(chosenId),
+                  ),
+                )
+            : open(options);
+          const { query } = opened;
+          if (
+            cache === undefined ||
+            (block === undefined && !forkThread) ||
+            (plan.seat !== "owner" && plan.seat !== "confined") ||
+            Option.isNone(settings)
+          )
+            return query;
+          const current = forkThread ? host : yield* settings.value.getSettings.pipe(Effect.option);
+          if (Option.isNone(current)) return query;
+          return yield* cache.observeQuery(
+            {
+              options: opened.options,
+              block,
+              threadId: plan.thread,
+              seat: plan.seat,
+            },
+            current.value,
+            query,
+          );
         }),
       });
     }),
@@ -232,6 +527,8 @@ const install = <E, R>(base: Layer.Layer<ClaudeAdapterV2.ClaudeAgentSdkQueryRunn
 
 export const claude = {
   driver: DRIVER,
+  lookup: "provider",
+  turnContextBeside: true,
   capabilities,
   install,
 } satisfies KinProvider<ClaudeAdapterV2.ClaudeAgentSdkQueryRunner>;

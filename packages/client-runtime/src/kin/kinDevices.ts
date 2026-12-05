@@ -20,7 +20,7 @@ export const KIN_DEVICES_COPY = {
     "Each device stays signed in for 30 days from when it was linked. Then link it again here.",
   empty: "No devices linked yet.",
   link: "Link a device",
-  linkDetail: `Works once, for ${KIN_DEVICE_LINK_TTL_MINUTES} minutes. Making a new one cancels this one.`,
+  linkDetail: `Makes a one-time link that works for ${KIN_DEVICE_LINK_TTL_MINUTES} minutes.`,
   replaces: "Making a new one cancels this one.",
   renew: "Make a new link",
   dropped:
@@ -28,7 +28,7 @@ export const KIN_DEVICES_COPY = {
   scan: "Scan this with the new phone, or open the link in the new browser.",
   expired: "This link has run out",
   expiredDetail: `Links work for ${KIN_DEVICE_LINK_TTL_MINUTES} minutes. Make a new one for the device.`,
-  limit: `You have ${KIN_DEVICE_LIMIT} devices linked, the most Kin allows. Remove one you no longer use, then link the new one.`,
+  limit: `You have ${KIN_DEVICE_LIMIT} devices linked, the most Avalon Flow allows. Remove one you no longer use, then link the new one.`,
   remove: "Remove",
   thisDevice: "This device",
   ownerFooter: "Removing a device signs it out right away.",

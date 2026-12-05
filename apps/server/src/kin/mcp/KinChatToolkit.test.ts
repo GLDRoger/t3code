@@ -35,6 +35,7 @@ import { McpSchema, McpServer } from "effect/ai";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
 import * as McpSessions from "../../mcp/McpSessionRegistry.ts";
+import { KinAgentSessions } from "./KinAgentSessions.ts";
 import * as KinMcp from "./layer.ts";
 import { KinLeadToolkit } from "../lead/mcp/tools.ts";
 import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
@@ -59,6 +60,7 @@ import { KinBudget } from "../lead/KinBudget.ts";
 import { toolAdmitted } from "../lead/SharedTools.ts";
 import { KinLevelGate } from "../lead/LevelGate.ts";
 import { KinChatToolkit, handlers, agentServices } from "./KinChatToolkit.ts";
+import { advertisedJsonSchema } from "../../mcp/advertisedJsonSchema.ts";
 
 const threadId = ThreadId.make("lead-thread");
 const agentId = KinAgentId.make("lead");
@@ -213,6 +215,60 @@ const seed = Effect.fn("test.seed")(function* (notice = false, level = "L1") {
   return { identity, chatService, person, chat, sql };
 });
 
+// Files' fields are not the agent's yet: its chat tools keep their released shapes, the switch on
+// or off. With the switch off, a mention stored while it was on reads as none, agents included.
+const layerWith = (config: Record<string, unknown>) =>
+  Layer.merge(registration, KinMcp.registry(fakeRegistry)).pipe(
+    Layer.provideMerge(runtime(config)),
+    Layer.provideMerge(authorityLayer),
+    Layer.provideMerge(liveThreads),
+  );
+it("advertises the agent's kin_chat_post without Files' fields", () => {
+  const post = advertisedJsonSchema(KinChatToolkit.tools.kin_chat_post);
+  assert.notProperty(post.properties as object, "fileRefs");
+});
+it.effect.each([
+  ["off", false],
+  ["on", true],
+] as const)("gives an agent the released message shape with Files %s", ([, filesOn]) =>
+  Effect.gen(function* () {
+    const { chat, sql } = yield* seed();
+    // A mention as a host with Files on stores it.
+    yield* sql`UPDATE kin_messages SET file_refs_json = '[{"id":"F-1"}]'
+        WHERE client_message_id = 'send:seed-human'`;
+    const { agent, read } = yield* agentServices.pipe(
+      Effect.provideService(McpInvocationContext, scope),
+    );
+    const held = (yield* read(agent, { chatId: chat.chatId })).find(
+      (message) => message.body === "Owner question",
+    );
+    assert.deepStrictEqual(held?.fileRefs, filesOn ? [{ id: "F-1" }] : undefined);
+    const posted = yield* call("kin_chat_post", {
+      chatId: chat.chatId,
+      body: "Evidence",
+      intent: "evidence",
+      clientMessageId: "files-shape",
+    });
+    const listed = yield* call("kin_chat_read", { chatId: chat.chatId });
+    for (const result of [posted, listed]) {
+      assert.isFalse(result.isError);
+      const json = JSON.stringify(result);
+      assert.include(json, "authorRole");
+      assert.notInclude(json, "fileRefs");
+      assert.notInclude(json, '"files"');
+      assert.notInclude(json, '\\"files\\"');
+    }
+    // Nothing stored was dropped: the mention is still there for when Files is on.
+    const [stored] = yield* sql<{ refs: string | null }>`SELECT file_refs_json AS refs
+        FROM kin_messages WHERE client_message_id = 'send:seed-human'`;
+    assert.strictEqual(stored?.refs, '[{"id":"F-1"}]');
+  }).pipe(
+    Effect.provide(
+      layerWith(filesOn ? { KIN_ENABLED: true, KIN_FILES_ENABLED: true } : { KIN_ENABLED: true }),
+    ),
+  ),
+);
+
 it.effect(
   "shares WS identity, stores agent authors, reads roles, and preserves retry identity",
   () =>
@@ -278,12 +334,14 @@ it.effect(
       const result = yield* call("kin_chat_read", { chatId: chat.chatId });
       assert.isFalse(result.isError);
       assert.include(JSON.stringify(result), "authorRole");
-      const refused = yield* call("kin_widget_upsert", {
-        chatId: chat.chatId,
-        type: "approval",
-        state: {},
-      }).pipe(Effect.result);
-      assert.strictEqual(refused._tag, "Failure");
+      for (const type of ["approval", "money_in_check"]) {
+        const refused = yield* call("kin_widget_upsert", {
+          chatId: chat.chatId,
+          type,
+          state: {},
+        }).pipe(Effect.result);
+        assert.strictEqual(refused._tag, "Failure", type);
+      }
       const create = yield* call("kin_widget_upsert", {
         chatId: chat.chatId,
         type: "task",
@@ -944,10 +1002,14 @@ it.effect("admits only active provider agents at /kin/mcp", () =>
           Layer.provide(Layer.succeed(Kin.KinServer, kin)),
           Layer.provide(
             Layer.effect(
-              KinMcp.KinAgentSessions,
+              KinAgentSessions,
               Effect.gen(function* () {
                 const registry = yield* McpSessions.McpSessionRegistry;
-                return { resolveAgent: registry.resolve };
+                return {
+                  resolveAgent: registry.resolve,
+                  recordToolList: () => {},
+                  lastToolList: () => null,
+                };
               }),
             ).pipe(Layer.provideMerge(authRegistry)),
           ),
@@ -1000,7 +1062,7 @@ it.effect("invalidates credentials when registration changes their endpoint", ()
     const agent = yield* registry.issue(thread);
     assert.strictEqual(agent.config.endpoint, "http://127.0.0.1:43123/kin/mcp");
     assert.isUndefined(yield* resolve(agent));
-    const agents = yield* KinMcp.KinAgentSessions;
+    const agents = yield* KinAgentSessions;
     assert.isDefined(yield* agents.resolveAgent(agent.config.authorizationHeader.slice(7)));
     yield* identity.endAgentThread({ orgId: person.orgId, threadId });
     assert.isUndefined(yield* resolve(agent));
@@ -1112,7 +1174,7 @@ it.effect(
         failureOf(yield* sendFloor({ ...post, replyTo: KinMessageId.make("foreign-message") })),
         {
           reason: "not_found",
-          message: "Kin record not found.",
+          message: "Avalon Flow record not found.",
         },
       );
       for (const corrupt of [
@@ -1294,7 +1356,7 @@ it.effect(
             floorGrant: foreignGrant.token,
           }),
         ),
-        { reason: "not_found", message: "Kin record not found." },
+        { reason: "not_found", message: "Avalon Flow record not found." },
       );
       yield* sql`UPDATE kin_floor_grants SET agent_id = ${agentId}, chat_id = ${chat.chatId} WHERE org_id = ${person.orgId} AND token = ${fresh.token}`;
       assert.isFalse((yield* sendFloor({ ...post, floorGrant: fresh.token }))._tag === "Failure");

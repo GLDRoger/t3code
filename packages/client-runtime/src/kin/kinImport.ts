@@ -2,6 +2,7 @@ import {
   formatKinWhen,
   KIN_CURRENCY_CODES,
   KIN_IMPORT_MAX_FILE_BYTES,
+  kinBytesText,
   type KinImportApplied,
   type KinImportCheck,
   type KinImportClientDecision,
@@ -15,12 +16,14 @@ import {
   type KinImportTarget,
   type KinImportUndone,
   type KinImportUpload,
+  type KinShell,
   KinChatError,
 } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import * as Schema from "effect/Schema";
 
 import { squashAtomCommandFailure, type AtomCommandResult } from "../state/runtime.ts";
+import { kinSectionNamed } from "./kinShell.ts";
 
 /** Every word the import screens show, on the web and the phone alike. */
 export const KIN_IMPORT = {
@@ -32,13 +35,15 @@ export const KIN_IMPORT = {
   drop: "Drop a file here, or",
   choose: "choose one",
   chooseFile: "Choose a file",
+  /** A file shared into Kin from another app, read only when this is pressed. */
+  checkFile: (name: string) => `Check ${name}`,
   limits: "CSV, up to 50,000 rows",
   earlier: "Earlier imports",
   noneEarlier: "Nothing imported yet.",
   undo: "Undo this import",
   undoing: "Taking the import away…",
   reading: "Reading the file…",
-  columnsIntro: "Kin matched your columns by their names. Change any that are wrong.",
+  columnsIntro: "Avalon Flow matched your columns by their names. Change any that are wrong.",
   yourColumn: "Your column",
   unnamed: "(no header)",
   firstValue: "First value",
@@ -55,22 +60,22 @@ export const KIN_IMPORT = {
   monthFirst: "Month first",
   whatWillHappen: "What will happen",
   matchesTitle: "Matches what you have",
-  matchesHint: "Kin adds what's new to the one you have and changes nothing you typed",
+  matchesHint: "Avalon Flow adds what's new to the one you have and changes nothing you typed",
   inFile: "In the file",
-  inKin: "Already in Kin",
+  inKin: "Already in Avalon Flow",
   matchedBy: "Matched by",
   sameCompany: "Same company",
   newOne: "A new one",
   leaveOut: "Leave these rows out",
   decide: "Decide",
   needLook: "Need a look",
-  keeps: "Kin keeps your",
+  keeps: "Avalon Flow keeps your",
   leftOut: "Left out",
   back: "Back",
   import: "Import",
   decideFirst: "Decide the rows marked Decide first.",
   imported: "Imported",
-  noticed: "What Kin noticed",
+  noticed: "What Avalon Flow noticed",
   openDeals: "Open the Deals board",
   undoAfter:
     "Undo removes what this import made that nobody has changed since. It stays possible from Clients → Add → Import a file.",
@@ -132,11 +137,10 @@ export const kinImportCurrencies = (home: string): ReadonlyArray<string> => [
   ...[...KIN_CURRENCY_CODES].filter((code) => code !== home).sort(),
 ];
 
-const MB = 1024 * 1024;
 /** Said before the file is sent, in the host's own sentence. */
 export const kinImportTooBig = (bytes: number) =>
   bytes > KIN_IMPORT_MAX_FILE_BYTES
-    ? `The file is over ${KIN_IMPORT_MAX_FILE_BYTES / MB} MB; Kin takes up to ${KIN_IMPORT_MAX_FILE_BYTES / MB} MB at a time. Split it into smaller files and import each.`
+    ? `The file is over ${kinBytesText(KIN_IMPORT_MAX_FILE_BYTES)}; Avalon Flow takes up to ${kinBytesText(KIN_IMPORT_MAX_FILE_BYTES)} at a time. Split it into smaller files and import each.`
     : null;
 
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -201,12 +205,12 @@ export const kinImportStoppedLines = (run: KinImportRun) => [
   ...(run.stopped === undefined
     ? []
     : [
-        `Stopped after ${number(run.stopped.done)} of ${plural(run.stopped.of, "row", "rows")} when Kin stopped. Import the file again to bring in the rest, or undo what came in.`,
+        `Stopped after ${number(run.stopped.done)} of ${plural(run.stopped.of, "row", "rows")} when Avalon Flow stopped. Import the file again to bring in the rest, or undo what came in.`,
       ]),
   ...(run.undoStopped === undefined || run.undone !== null
     ? []
     : [
-        `The undo stopped after ${number(run.undoStopped.done)} of ${plural(run.undoStopped.of, "record", "records")} when Kin stopped. Undo it again to take the rest away.`,
+        `The undo stopped after ${number(run.undoStopped.done)} of ${plural(run.undoStopped.of, "record", "records")} when Avalon Flow stopped. Undo it again to take the rest away.`,
       ]),
 ];
 export const kinImportFileLine = (name: string, rows: number) =>
@@ -276,9 +280,14 @@ export const kinImportNeedsLook = (check: KinImportCheck) =>
   check.stages.reduce((sum, one) => sum + one.rows, 0) +
   check.ownersUnknown;
 
-export const kinImportTiles = (check: KinImportCheck) => [
+export const kinImportTiles = (check: KinImportCheck, shell?: KinShell | null) => [
   { id: "prospects", value: check.will.prospects, label: "new prospects", alert: false },
-  { id: "clients", value: check.will.clients, label: "new clients", alert: false },
+  {
+    id: "clients",
+    value: check.will.clients,
+    label: kinSectionNamed(shell, "new clients"),
+    alert: false,
+  },
   { id: "contacts", value: check.will.contacts, label: "new contacts", alert: false },
   { id: "deals", value: check.will.deals, label: "new deals", alert: false },
   { id: "matched", value: check.matched, label: "match what you have", alert: false },
@@ -307,17 +316,22 @@ export const kinImportLeftOutLine = (item: KinImportLeftOut) =>
 export const kinImportMoreLine = (more: number) =>
   more === 0 ? null : `And ${plural(more, "more line", "more lines")}.`;
 
-const countsParts = (counts: {
-  readonly prospects?: number;
-  readonly clients: number;
-  readonly contacts: number;
-  readonly deals: number;
-  readonly other?: number;
-}) => [
+const countsParts = (
+  counts: {
+    readonly prospects?: number;
+    readonly clients: number;
+    readonly contacts: number;
+    readonly deals: number;
+    readonly other?: number;
+  },
+  shell: KinShell | null | undefined,
+) => [
   ...(counts.prospects === undefined || counts.prospects === 0
     ? []
     : [plural(counts.prospects, "prospect", "prospects")]),
-  ...(counts.clients === 0 ? [] : [plural(counts.clients, "client", "clients")]),
+  ...(counts.clients === 0
+    ? []
+    : [kinSectionNamed(shell, plural(counts.clients, "client", "clients"))]),
   ...(counts.contacts === 0 ? [] : [plural(counts.contacts, "contact", "contacts")]),
   ...(counts.deals === 0 ? [] : [plural(counts.deals, "deal", "deals")]),
   ...(counts.other === undefined || counts.other === 0
@@ -325,18 +339,18 @@ const countsParts = (counts: {
     : [plural(counts.other, "other entry", "other entries")]),
 ];
 
-export const kinImportDoneLine = (applied: KinImportApplied) => {
-  const added = countsParts(applied.added);
+export const kinImportDoneLine = (applied: KinImportApplied, shell?: KinShell | null) => {
+  const added = countsParts(applied.added, shell);
   const total =
     applied.added.prospects + applied.added.clients + applied.added.contacts + applied.added.deals;
   return [
     added.length === 0
-      ? "Nothing new: everything in the file is already in Kin."
-      : `${listed(added)} ${total === 1 ? "is" : "are"} in Kin.`,
+      ? "Nothing new: everything in the file is already in Avalon Flow."
+      : `${listed(added)} ${total === 1 ? "is" : "are"} in Avalon Flow.`,
     ...(applied.matched === 0 ? [] : [`${number(applied.matched)} matched what you had.`]),
   ].join(" ");
 };
-export const kinImportNoticed = (applied: KinImportApplied) => [
+export const kinImportNoticed = (applied: KinImportApplied, shell?: KinShell | null) => [
   ...(applied.noticed.noNextStep === 0
     ? []
     : [
@@ -350,18 +364,24 @@ export const kinImportNoticed = (applied: KinImportApplied) => [
   ...(applied.filled === 0
     ? []
     : [
-        `Filled in empty fields on ${plural(applied.filled, "client or contact", "clients and contacts")} you had; nothing you typed changed.`,
+        kinSectionNamed(
+          shell,
+          `Filled in empty fields on ${plural(applied.filled, "client or contact", "clients and contacts")} you had; nothing you typed changed.`,
+        ),
       ]),
 ];
 
-export const kinImportUndoneLines = (undone: KinImportUndone) => {
-  const removed = countsParts(undone.removed);
+export const kinImportUndoneLines = (undone: KinImportUndone, shell?: KinShell | null) => {
+  const removed = countsParts(undone.removed, shell);
   return [
     removed.length === 0 ? "Nothing was left to take away." : `Removed ${listed(removed)}.`,
     ...(undone.restored === 0
       ? []
       : [
-          `Emptied what it filled in on ${plural(undone.restored, "client or contact", "clients and contacts")}.`,
+          kinSectionNamed(
+            shell,
+            `Emptied what it filled in on ${plural(undone.restored, "client or contact", "clients and contacts")}.`,
+          ),
         ]),
     ...undone.kept.map((one) => `${one.key} stays: ${one.reason}.`),
   ];
@@ -370,10 +390,13 @@ export const kinImportUndoneLines = (undone: KinImportUndone) => {
 /** A day in the reader's own zone. */
 const day = (iso: string) => formatKinWhen(Date.parse(iso), "date");
 /** One earlier import: its file, who ran it, when, and what it added. */
-export const kinImportRunLine = (run: KinImportRun, by: string) =>
-  [run.file ?? run.batch, by, day(run.at), listed(countsParts(run.added)) || "nothing added"].join(
-    " · ",
-  );
+export const kinImportRunLine = (run: KinImportRun, by: string, shell?: KinShell | null) =>
+  [
+    run.file ?? run.batch,
+    by,
+    day(run.at),
+    listed(countsParts(run.added, shell)) || "nothing added",
+  ].join(" · ");
 /** Why a batch has no Undo: it was taken away already. */
 export const kinImportUndoneLine = (run: KinImportRun, by: (personId: string) => string) =>
   run.undone === null

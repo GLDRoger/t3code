@@ -5,9 +5,10 @@ import {
   KIN_RETIRED_LABEL,
   kinAgentGroups,
 } from "@t3tools/client-runtime/kin/kinAgentRetire";
-import { kinDomainLabel, KIN_AGENTS_COPY } from "@t3tools/client-runtime/kin/kinLeadPresentation";
+import { kinAgentRowLine, KIN_AGENTS_COPY } from "@t3tools/client-runtime/kin/kinLeadPresentation";
 import { KIN_DAILY_LIMIT, kinDailyLimitWaiting } from "@t3tools/client-runtime/kin/kinBudget";
 import { kinCount } from "@t3tools/client-runtime/kin/kinCount";
+import { kinAgentAvatar } from "@t3tools/client-runtime/kin/kinScreenState";
 import { KIN_SET_UP_ON_COMPUTER } from "@t3tools/client-runtime/kin/kinNavigation";
 import {
   KIN_TEAM_AGENT_COPY,
@@ -28,6 +29,8 @@ import { AppBar } from "../../components/ui/AppBar";
 import { AppText as Text } from "../../components/ui/AppText";
 import * as Dialog from "../../components/ui/Dialog";
 import { EmptyState } from "../../components/ui/EmptyState";
+import { KinAvatar } from "./components/KinAvatar";
+import { KinClearUpdatesSection } from "./components/KinClearUpdatesSection";
 import { KinLoadFailed } from "./components/KinLoadFailed";
 import { KinFoldSection } from "./components/KinWorkPieces";
 import { ListRow } from "../../components/ui/ListRow";
@@ -153,13 +156,13 @@ function KinAgentsBody(props: { readonly environmentId: EnvironmentId; readonly 
           {...(add === undefined ? {} : { actionLabel: "New agent", onAction: add })}
         />
       ) : (
-        <ListSection footer="Open an agent to see what it's doing, change what it's for, or choose who can message it.">
+        <ListSection>
           {agents.map((agent) => (
             <ListRow
               key={agent.agentId}
-              icon="robot"
+              leading={<KinAvatar avatar={kinAgentAvatar(agent.agentId)} size="small" />}
               label={agent.name}
-              description={[kinDomainLabel(agent.domain), held.get(agent.agentId) ?? null]
+              description={[kinAgentRowLine(agent), held.get(agent.agentId) ?? null]
                 .filter((line) => line !== null)
                 .join("\n")}
               {...(agent.paused !== undefined
@@ -184,7 +187,7 @@ function KinAgentsBody(props: { readonly environmentId: EnvironmentId; readonly 
           {retired.map((agent) => (
             <ListRow
               key={agent.agentId}
-              icon="robot"
+              leading={<KinAvatar avatar={kinAgentAvatar(agent.agentId)} size="small" />}
               label={agent.name}
               description={kinRetiredWhenNow(agent.retired?.at)}
               detail={retire.busy === agent.agentId ? "Restoring…" : KIN_RESTORE_ACTION}
@@ -203,6 +206,7 @@ function KinAgentsBody(props: { readonly environmentId: EnvironmentId; readonly 
           {KIN_SET_UP_ON_COMPUTER.agents}
         </Text>
       ) : null}
+      <KinClearUpdatesSection environmentId={environmentId} />
     </KinAgentsFrame>
   );
 }

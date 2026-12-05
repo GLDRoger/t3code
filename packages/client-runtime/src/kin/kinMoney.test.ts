@@ -1,11 +1,13 @@
 import {
+  KinChatError,
   KinListId,
   KinOrgId,
   KinRecordId,
-  type KinCash,
   type KinListDefinition,
   type KinMoneySummary,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -17,16 +19,28 @@ import {
   kinCompanyGlance,
   kinCompanyInput,
   kinCompanyRead,
+  kinCountries,
+  kinCountryChoices,
+  kinCountryCodeOf,
+  kinCountryAskLine,
+  kinCountryCardRegion,
   kinCountryName,
 } from "./kinCompanyProfile.ts";
-import { kinDatesMonth, kinMonthWindow, kinZonedDayStart } from "./kinDates.ts";
-import { kinListFilterParam, kinListQuery } from "./kinLists.ts";
+import {
+  kinDatesMonth,
+  kinMonthWeekdays,
+  kinMonthWindow,
+  kinReadDates,
+  kinWeekStartsOn,
+  kinZonedDayStart,
+} from "./kinDates.ts";
+import { KIN_LIST_DEFAULT_FILTER, kinListFilterParam, kinListQuery } from "./kinLists.ts";
 import {
   KIN_MONEY_BLOCKS,
-  kinCashEmpty,
   kinListSettingsOnPhone,
   kinMoneyAgent,
   kinMoneyHeadline,
+  kinMoneyListChips,
   kinMoneyView,
 } from "./kinMoney.ts";
 
@@ -140,6 +154,22 @@ describe("the Money summary", () => {
     expect(
       kinMoneyView({ ...summary, owed: { ...summary.owed, byClientMore: 12 } }, []).clientsMore,
     ).toBe("12 more clients");
+    // A company that renamed Clients reads its own word in Kin's rows, never in a client's name.
+    const patients = {
+      rev: 1,
+      sections: [{ id: "clients" as const, on: true, name: "Patients", noun: "patient" }],
+    };
+    const typed = {
+      ...summary.owed,
+      byClient: [{ ...summary.owed.byClient[0]!, party: null }],
+      byClientMore: 1,
+    };
+    const renamed = kinMoneyView({ ...summary, owed: typed }, [], patients);
+    expect([renamed.clients[0]!.name, renamed.clientsMore]).toEqual([
+      "No patient",
+      "1 more patient",
+    ]);
+    expect(kinMoneyView(summary, [], patients).clients[0]!.name).toBe("Acme Foods");
     // TDS stands on its own, never inside Received.
     expect([view.tdsDeducted, view.yearTdsDeducted]).toEqual([null, null]);
     const withTds = kinMoneyView(
@@ -150,8 +180,79 @@ describe("the Money summary", () => {
       },
       [list("invoices")],
     );
-    expect(withTds.tdsDeducted).toMatchObject({ label: "TDS deducted", lines: ["₹10,000"] });
+    expect(withTds.tdsDeducted).toMatchObject({ label: "Tax withheld", lines: ["₹10,000"] });
     expect(withTds.received.lines).toEqual(view.received.lines);
+    // Bills to pay stand beside what is owed, and open kept To-pay expenses.
+    expect([view.toPay, view.dueSoon]).toEqual([null, null]);
+    const withBills = kinMoneyView(
+      {
+        ...summary,
+        toPay: {
+          total: [...inr(1_500_000), { minor: 20_000, currency: "USD" }],
+          dueSoon: inr(1_500_000),
+          bills: 3,
+          dueSoonBills: 2,
+          lateBills: 1,
+        },
+      },
+      [list("invoices"), list("expenses")],
+    );
+    expect(withBills.toPay).toMatchObject({
+      label: "To pay",
+      lines: ["₹15,000", "$200"],
+      note: "3 bills",
+      late: false,
+      open: { list: "expenses", filter: expect.objectContaining({ show: "open", kept: true }) },
+    });
+    expect(withBills.dueSoon).toMatchObject({
+      label: "Due within 7 days",
+      lines: ["₹15,000"],
+      note: "1 late",
+      late: true,
+      open: { list: "expenses", filter: expect.objectContaining({ show: "open", kept: true }) },
+    });
+    expect(
+      kinListQuery(KinOrgId.make("org"), KinListId.make("expenses"), withBills.toPay!.open!.filter),
+    ).toMatchObject({ states: ["open"], kept: true });
+    const notLate = kinMoneyView(
+      {
+        ...summary,
+        toPay: {
+          total: inr(500_000),
+          dueSoon: inr(500_000),
+          bills: 1,
+          dueSoonBills: 1,
+          lateBills: 0,
+        },
+      },
+      [],
+    );
+    expect(notLate.toPay).toMatchObject({ note: "1 bill", open: null });
+    expect(notLate.dueSoon).toMatchObject({ note: "1 bill", late: false, open: null });
+    const noneSoon = kinMoneyView(
+      {
+        ...summary,
+        owed: { total: [], overdue: [], invoices: 0, overdueInvoices: 0, byClient: [] },
+        received: { thisMonth: [], lastMonth: [] },
+        receivedThisFinancialYear: [],
+        spent: {
+          thisMonth: { total: [], byCategory: [] },
+          lastMonth: { total: [], byCategory: [] },
+        },
+        spentThisFinancialYear: [],
+        series: [],
+        toPay: {
+          total: inr(500_000),
+          dueSoon: [],
+          bills: 1,
+          dueSoonBills: 0,
+          lateBills: 0,
+        },
+      },
+      [],
+    );
+    expect(noneSoon.empty).toBe(false);
+    expect(noneSoon.dueSoon).toMatchObject({ lines: ["Nothing"], note: null, late: false });
     expect(kinMoneyHeadline(summary)[0]).toBe("₹2,10,000 and $2,500 owed to us");
     // Past the newest suggestions shown, each list's rest opens on its suggestions only.
     const suggesting = kinMoneyView(
@@ -183,6 +284,27 @@ describe("the Money summary", () => {
     ]);
   });
 
+  it("opens every expense from one row that says what went out this month", () => {
+    const expenses = { ...list("expenses"), name: "Expenses" as KinListDefinition["name"] };
+    const one = kinMoneyView(summary, [expenses]).expenses;
+    expect(one).toEqual({
+      label: "Expenses",
+      summary: "₹48,210 spent this month",
+      open: { list: "expenses", filter: KIN_LIST_DEFAULT_FILTER },
+    });
+    const spent = (total: KinMoneySummary["spent"]["thisMonth"]["total"]) =>
+      kinMoneyView(
+        { ...summary, spent: { ...summary.spent, thisMonth: { total, byCategory: [] } } },
+        [expenses],
+      ).expenses?.summary;
+    expect(spent([...inr(4_821_000), { minor: 12_000, currency: "USD" }])).toBe(
+      "₹48,210 and $120 spent this month",
+    );
+    expect(spent([])).toBe("Nothing spent this month");
+    // No Expenses list to open, no row.
+    expect(kinMoneyView(summary, [list("invoices")]).expenses).toBeNull();
+  });
+
   it("names and opens the company's own financial year", () => {
     const calendar = kinMoneyView(
       { ...summary, financialYear: "FY2026", financialYearStartMonth: 1 },
@@ -210,35 +332,8 @@ describe("the Money summary", () => {
     expect(kinMoneyAgent(leads.slice(0, 2))?.name).toBe("Chief of staff");
   });
 
-  it("puts this month right after who owes us, and an empty bank in one line", () => {
-    expect(KIN_MONEY_BLOCKS.slice(0, 3)).toEqual(["owed", "month", "suggested"]);
-    const cash: KinCash = {
-      asOf: "2026-11-12T06:00:00.000Z",
-      today: "2026-11-12",
-      timeZone: "Asia/Kolkata",
-      known: false,
-      accounts: [],
-      notOfRecord: [],
-      byCurrency: [],
-    };
-    expect(kinCashEmpty(cash)).toBe(true);
-    expect(kinCashEmpty({ ...cash, bankKnown: { through: null } })).toBe(true);
-    // Anything Kin knows of the bank keeps the whole block.
-    expect(kinCashEmpty({ ...cash, bankKnown: { through: "2026-10-31" } })).toBe(false);
-    expect(
-      kinCashEmpty({
-        ...cash,
-        notOfRecord: [
-          {
-            label: "Invented current account",
-            kind: "account",
-            balance: { minor: 100, currency: "INR" },
-            on: "2026-10-31",
-            standing: "not yet confirmed",
-          },
-        ],
-      }),
-    ).toBe(false);
+  it("opens on the bank and its lines before what is owed", () => {
+    expect(KIN_MONEY_BLOCKS.slice(0, 3)).toEqual(["bank", "recent", "owed"]);
   });
 
   it("keeps the settings of Kin's own money lists for the computer", () => {
@@ -252,6 +347,17 @@ describe("the Money summary", () => {
 });
 
 describe("dates", () => {
+  it.each([
+    [new KinChatError({ reason: "not_allowed", message: "Money is off." }), "refused"],
+    [new Error("socket closed"), "failed"],
+  ])("distinguishes a Dates read failure: %s", async (error, tag) => {
+    const result = await kinReadDates(async () => AsyncResult.failure(Cause.fail(error)), {
+      orgId: KinOrgId.make("org-tidewater"),
+      ...kinMonthWindow("2026-12", "UTC"),
+    });
+    expect(result).toEqual({ _tag: tag });
+  });
+
   it("starts a month where the owner is, whatever zone the device is in", () => {
     expect(kinZonedDayStart("2026-11-01", "Asia/Kolkata").toISOString()).toBe(
       "2026-10-31T18:30:00.000Z",
@@ -262,19 +368,36 @@ describe("dates", () => {
     });
   });
 
-  it("lays a month out in whole weeks from Monday", () => {
-    const names = { people: new Map(), agents: new Map(), me: null, zone: "Asia/Kolkata" };
-    // @effect-diagnostics-next-line globalDate:off
-    const { weeks } = kinDatesMonth("2026-11", [], names, new Date("2026-11-12T06:00:00.000Z"));
-    expect(weeks).toHaveLength(6);
-    expect(weeks[0]!.map((cell) => cell.number)).toEqual([26, 27, 28, 29, 30, 31, 1]);
-    expect(
-      weeks
-        .flat()
-        .filter((cell) => cell.today)
-        .map((cell) => cell.day),
-    ).toEqual(["2026-11-12"]);
-  });
+  it.each([
+    ["en-GB", "Mon", [26, 27, 28, 29, 30, 31, 1], 6, 3],
+    ["en-US", "Sun", [1, 2, 3, 4, 5, 6, 7], 5, 4],
+  ] as const)(
+    "lays a month out in whole weeks from %s's first day",
+    (locale, head, first, count, at) => {
+      const names = { people: new Map(), agents: new Map(), me: null, zone: "Asia/Kolkata" };
+      const { weeks } = kinDatesMonth(
+        "2026-11",
+        [],
+        names,
+        // @effect-diagnostics-next-line globalDate:off
+        new Date("2026-11-12T06:00:00.000Z"),
+        undefined,
+        kinWeekStartsOn(locale),
+      );
+      expect(weeks).toHaveLength(count);
+      expect(kinMonthWeekdays(weeks)[0]).toBe(head);
+      expect(weeks[0]!.map((cell) => cell.number)).toEqual(first);
+      // Thursday 12 November sits under Thursday either way.
+      expect(weeks.flat().findIndex((cell) => cell.day === "2026-11-12") % 7).toBe(at);
+      expect(kinMonthWeekdays(weeks)[at]).toBe("Thu");
+      expect(
+        weeks
+          .flat()
+          .filter((cell) => cell.today)
+          .map((cell) => cell.day),
+      ).toEqual(["2026-11-12"]);
+    },
+  );
 });
 
 describe("company details", () => {
@@ -441,12 +564,44 @@ describe("company details", () => {
     });
     // A company that never saved its details is offered this device's country, and only it.
     const unsaved = { ...(uk as object), rev: 0 } as never;
-    expect(kinCompanyDraftOf(unsaved, "US").country).toBe("US");
-    expect(kinCompanyDraftOf(uk, "US").country).toBe("GB");
+    expect(kinCompanyDraftOf(unsaved, "US").country).toBe("United States");
+    expect(kinCompanyDraftOf(uk, "US").country).toBe("United Kingdom");
     expect(kinCompanyInput("org" as never, unsaved, kinCompanyDraftOf(unsaved, "US"))).toEqual({
       ok: true,
       input: { orgId: "org", rev: 0, country: "US" },
     });
+    // Any real country works by name (ignoring case and accents) or code; non-countries are refused.
+    expect(
+      kinCompanyInput("org" as never, profile, {
+        ...kinCompanyDraftOf(profile),
+        country: "United Kingdom",
+      }),
+    ).toEqual({ ok: true, input: { orgId: "org", rev: 4, country: "GB" } });
+    expect(kinCompanyInput("org" as never, uk, { ...ukDraft, country: "Japan" })).toEqual({
+      ok: true,
+      input: { orgId: "org", rev: 4, country: "JP" },
+    });
+    expect(kinCompanyInput("org" as never, uk, { ...ukDraft, country: "reunion" })).toEqual({
+      ok: true,
+      input: { orgId: "org", rev: 4, country: "RE" },
+    });
+    expect(kinCompanyInput("org" as never, uk, { ...ukDraft, country: "cote d'ivoire" })).toEqual({
+      ok: true,
+      input: { orgId: "org", rev: 4, country: "CI" },
+    });
+    expect(fields(kinCompanyEditSections(uk, { ...ukDraft, country: "India" }))).toContain("gstin");
+    for (const bad of ["ZZ", "EU", "UN", "XA", "XB", "Atlantis"])
+      expect(kinCompanyInput("org" as never, uk, { ...ukDraft, country: bad })).toEqual({
+        ok: false,
+        problems: { country: "Pick a country from the list, or type its name or code." },
+      });
+    const codes = new Set(kinCountries().map((one) => one.code));
+    expect(["IN", "GB", "US", "JP", "RE"].every((code) => codes.has(code))).toBe(true);
+    expect(["ZZ", "EU", "EZ", "UN", "XA", "XB", "QO"].some((code) => codes.has(code))).toBe(false);
+    expect(kinCountryChoices("gb")[0]?.code).toBe("GB");
+    expect(kinCountryChoices("United Kingdom").map((one) => one.code)).toEqual(["GB"]);
+    expect(kinCountryChoices("reunion")[0]?.code).toBe("RE");
+    expect(kinCountryCodeOf("UK")).toBe("GB");
     // A new company still waiting on its country only takes the device's with a tap: saving just
     // an address saves the address and leaves it waiting.
     const waiting = { ...(profile as object), country: null, rev: 0 } as never;
@@ -459,6 +614,29 @@ describe("company details", () => {
     expect(offer?.label).toBe("Use India?");
     // Settings reads the country by its name, and keeps a code no device can name.
     expect([kinCountryName("GB"), kinCountryName("QQ")]).toEqual(["United Kingdom", "QQ"]);
+    // A country card closes with one line per answer, the country named as Settings names it.
+    for (const [answered, line] of [
+      [{ _tag: "chose", by: "Meera", country: "US" }, "Meera chose United States."],
+      [
+        { _tag: "not_now", by: "Rhea", round: 1 },
+        "Rhea said not now. Avalon Flow asks again in 30 days.",
+      ],
+      [
+        { _tag: "not_now", by: "Meera", round: 2 },
+        "Meera said not now. Avalon Flow won't ask again; Settings, Company details has it.",
+      ],
+      [{ _tag: "set", country: "GB" }, "Set to United Kingdom in Settings."],
+    ] as const)
+      expect(kinCountryAskLine(answered)).toBe(line);
+    // The card offers what the company's records say, then the device's only where they allow it.
+    for (const [fits, device, offered] of [
+      [null, "US", "US"],
+      [["IN"], "US", "IN"],
+      [["US", "EC", "SV"], "SV", "SV"],
+      [["US", "EC", "SV"], "IN", null],
+      [["IN"], null, "IN"],
+    ] as const)
+      expect(kinCountryCardRegion(fits, device)).toBe(offered);
     expect(kinCompanyInput("org" as never, waiting, offer!.accept())).toEqual({
       ok: true,
       input: { orgId: "org", rev: 0, country: "IN" },
@@ -502,5 +680,60 @@ describe("company details", () => {
     const tax = glance(nz).find((section) => section.title === "Tax")?.rows;
     expect(tax).toEqual(["Country: New Zealand", "Tax charged: Invented levy at 15%"]);
     expect(JSON.stringify(glance(nz))).not.toMatch(/GST|IFSC/);
+  });
+});
+
+describe("Money's list tabs", () => {
+  const tabs = (def: KinListDefinition, filter = KIN_LIST_DEFAULT_FILTER) =>
+    kinMoneyListChips(def, filter, "2026-11")?.map((chip) => ({
+      label: chip.label,
+      selected: chip.selected,
+    }));
+
+  it("names Invoices and Quotes by what a person looks for, each one of today's status filters", () => {
+    expect(tabs(list("invoices"))).toEqual([
+      { label: "Owing", selected: false },
+      { label: "Drafts", selected: false },
+      { label: "Paid", selected: false },
+      { label: "All", selected: true },
+    ]);
+    const owing = kinMoneyListChips(list("invoices"), KIN_LIST_DEFAULT_FILTER, "2026-11")?.[0];
+    expect(owing?.filter).toEqual({ ...KIN_LIST_DEFAULT_FILTER, show: "waiting" });
+    expect(tabs(list("quotes"), { ...KIN_LIST_DEFAULT_FILTER, show: "waiting" })).toEqual([
+      { label: "Waiting", selected: true },
+      { label: "Accepted", selected: false },
+      { label: "Closed", selected: false },
+      { label: "All", selected: false },
+    ]);
+  });
+
+  it("gives Expenses this month's spending as a tab, the same filter Money's figure opens", () => {
+    const expenses = { ...list("expenses"), states: ["open", "done", "dropped"] as const };
+    const chips = kinMoneyListChips(expenses as never, KIN_LIST_DEFAULT_FILTER, "2026-11") ?? [];
+    expect(chips.map((chip) => chip.label)).toEqual(["To pay", "November", "All"]);
+    const month = chips[1]!.filter;
+    expect(month).toMatchObject({ show: "done", spent: { from: "2026-11-01", to: "2026-11-30" } });
+    expect(tabs(expenses as never, month)?.map((chip) => chip.selected)).toEqual([
+      false,
+      true,
+      false,
+    ]);
+    // Leaving the month for To pay drops the month with it.
+    expect(chips[0]!.filter).toMatchObject({ show: "open", spent: null });
+  });
+
+  it("keeps a narrowing no tab names on its own chip while it is on", () => {
+    const invoices = { ...list("invoices"), dueLabel: "Due" } as KinListDefinition;
+    expect(tabs(invoices, { ...KIN_LIST_DEFAULT_FILTER, late: true })).toEqual([
+      { label: "Owing", selected: false },
+      { label: "Drafts", selected: false },
+      { label: "Paid", selected: false },
+      { label: "All", selected: false },
+      { label: "Overdue", selected: true },
+    ]);
+  });
+
+  it("leaves every other list to its own status chips", () => {
+    expect(kinMoneyListChips(list("vendors"), KIN_LIST_DEFAULT_FILTER, "2026-11")).toBeNull();
   });
 });

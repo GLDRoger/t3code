@@ -27,7 +27,7 @@ export type KinFeedFollowEvent =
   | { readonly type: "drag-begin" }
   | { readonly type: "jump-to-end" }
   /** The chat brings a message it was opened on into view; like a scroll, it lets go of the end. */
-  | { readonly type: "land" };
+  | { readonly type: "land"; readonly seq?: number };
 
 /** What the chat held when it opened counts as seen. */
 export const initialKinFeedFollow = (latestSeq: number): KinFeedFollow => ({
@@ -42,6 +42,22 @@ export const kinFollowsEnd = (state: KinFeedFollow) => state.following && !state
 /** Following, and the list reads off its end: re-pin, since the list skips it during its opening scroll. */
 export const kinRepinsEnd = (state: KinFeedFollow, isAtEnd: boolean) =>
   !isAtEnd && kinFollowsEnd(state);
+
+/**
+ * Whether the reader is at the end. A control that hides there (the round button, "New messages")
+ * makes `room` under the last row; reaching that room is arriving, so the room goes before the
+ * finger scrolls into it. `released` is the content length when it went: until the list measures
+ * the smaller content, the reader still counts as there.
+ */
+export const kinFeedAtEnd = (
+  list: {
+    readonly isAtEnd: boolean;
+    readonly distanceFromEnd: number;
+    readonly contentLength: number;
+  },
+  room: number,
+  released: number | null,
+) => list.isAtEnd || list.distanceFromEnd <= room || list.contentLength === released;
 
 /** Returns `state` itself when nothing changes, so scroll events cost no render. */
 export function resolveKinFeedFollow(
@@ -73,10 +89,12 @@ export function resolveKinFeedFollow(
         : { ...state, holding: false };
     case "drag-begin":
       return state.holding ? { ...state, holding: false } : state;
-    case "land":
-      return state.following || state.holding
-        ? { ...state, following: false, away: false, holding: false }
+    case "land": {
+      const seenSeq = event.seq === undefined ? state.seenSeq : Math.max(state.seenSeq, event.seq);
+      return state.following || state.holding || seenSeq !== state.seenSeq
+        ? { ...state, following: false, away: false, holding: false, seenSeq }
         : state;
+    }
     case "jump-to-end":
       return kinFollowsEnd(state) && !state.away
         ? state

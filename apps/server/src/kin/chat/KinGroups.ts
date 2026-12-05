@@ -37,8 +37,14 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
+import { cutText, oneLine } from "../text.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
-import { freezeMovedCard, onPersonJoined, settleCards, tellStopped } from "../lead/ChatSharing.ts";
+import {
+  finishPersonJoin,
+  freezeMovedCard,
+  onPersonJoined,
+  settleCards,
+} from "../lead/ChatSharing.ts";
 import { KinStop } from "../lead/KinStop.ts";
 import * as Reach from "../lead/Reach.ts";
 import { ownerLevel } from "../people/KinAccess.ts";
@@ -121,7 +127,10 @@ const decodeCreate = Schema.decodeEffect(KinChatsCreateGroupInput);
 const decodeRename = Schema.decodeEffect(KinGroupRenameInput);
 const decodeChatId = Schema.decodeEffect(KinChatId);
 const decodeMemberId = Schema.decodeEffect(KinMemberId);
-const notFound = new KinChatError({ reason: "not_found", message: "Kin record not found." });
+const notFound = new KinChatError({
+  reason: "not_found",
+  message: "Avalon Flow record not found.",
+});
 const ownerOnly = new KinChatError({
   reason: "not_allowed",
   message: "Only the person who made a group can change it.",
@@ -130,11 +139,6 @@ const invalid = (message: string) => new KinChatError({ reason: "invalid_state",
 const CHAT_EVENT_TAGS = ["chat.message", "widget.action", "chat.reaction"] as const;
 const COMPANY_OFF = `${KIN_COMPANY_CHAT_TEAM_ID}:off`;
 const COMPANY_TITLE = "Company chat";
-
-const openingWords = (body: string) => {
-  const line = body.replace(/\s+/g, " ").trim();
-  return line.length <= 80 ? line : `${line.slice(0, 79).trimEnd()}…`;
-};
 
 /** The company chat while it is on, and who answers there by default. */
 export const companyChatOf = Effect.fn("KinGroups.companyChatOf")(function* (orgId: KinOrgId) {
@@ -271,8 +275,8 @@ const make = Effect.gen(function* () {
 
   /**
    * In the join's transaction (`onPersonJoined`): no turn that may hold the owner's context, or
-   * read the chat before it was shared, continues once someone else can read it. What was asked
-   * there before stays the owner's: unanswered, it expires and the chat hears once who didn't.
+   * read the chat before it was shared, continues once someone else can read it. Unanswered asks
+   * below the new reader's history floor expire and the chat gets one plain line.
    */
   const shareWith = Effect.fn("KinGroups.shareWith")(function* (
     chat: Pick<KinChat, "orgId" | "chatId">,
@@ -313,41 +317,13 @@ const make = Effect.gen(function* () {
           SqlError: (cause) => Effect.fail(toPersistenceSqlError("KinGroups.freezeCard")(cause)),
         }),
       );
-    if (shared.expired.length > 0 && Option.isSome(presence)) {
-      const line = presence.value;
-      yield* sql.afterCommit(
-        Effect.forEach(
-          new Set(shared.expired.map((row) => row.agentId)),
-          (id) =>
-            syncQueued(line, chat.orgId, KinAgentId.make(id)).pipe(
-              Effect.provideService(SqlClient.SqlClient, sql),
-            ),
-          { discard: true },
-        ),
-      );
-    }
-    if (shared.stopped.length > 0)
-      yield* sql.afterCommit(
-        withChat(tellStopped({ ...chat, lines: shared.stopped })).pipe(
-          Effect.ignore({ log: "Warn", message: "KinGroups.tellStopped" }),
-        ),
-      );
-    if (shared.threads.length > 0)
-      yield* sql.afterCommit(
-        Effect.forEach(
-          shared.threads,
-          (threadId) =>
-            identity.endAgentThread({ orgId: chat.orgId, threadId }).pipe(Effect.ignore),
-          { discard: true },
-        ),
-      );
-    if (shared.turns.length === 0 || Option.isNone(stop)) return;
-    yield* sql.afterCommit(
-      stop.value.abortTurns(
-        chat.orgId,
-        shared.turns.map((turn) => KinWakeupId.make(turn.wakeupId)),
-      ),
-    );
+    yield* finishPersonJoin(chat, shared, {
+      identity,
+      repo,
+      hub,
+      ...(Option.isSome(stop) ? { stop: stop.value } : {}),
+      ...(Option.isSome(presence) ? { presence: presence.value } : {}),
+    }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
   });
 
   /** Tells everyone still in the chat that who is in it, its name or its lead changed. */
@@ -660,7 +636,7 @@ const make = Effect.gen(function* () {
           chatId: row.toChatId !== null && row.inTarget === 1 ? KinChatId.make(row.toChatId) : null,
           wakeupId: row.wakeupId === null ? null : KinWakeupId.make(row.wakeupId),
           state: row.wakeupId === null ? ("queued" as const) : ("running" as const),
-          asked: openingWords(row.body),
+          asked: cutText(oneLine(row.body), 80, { trimEnd: true }),
           since: DateTime.formatIso(DateTime.makeUnsafe(row.since)),
         })),
       };

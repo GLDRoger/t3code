@@ -40,7 +40,7 @@ import { Notice } from "../../components/ui/Notice";
 import { SearchField } from "../../components/ui/SearchField";
 import { useNowMinuteMs } from "../../lib/clock";
 import { KinCountryFirstField } from "./components/KinCountryFirst";
-import { KinMonthGrid } from "./components/KinMonthGrid";
+import { KinMonthGrid, kinPhoneWeekStartsOn } from "./components/KinMonthGrid";
 import { KinWorkFrame, KinWorkLoading, KinWorkTextField } from "./components/KinWorkPieces";
 import { kinClient } from "./state/kinClient";
 import {
@@ -59,6 +59,7 @@ import {
 } from "./state/useKinWork";
 import { KinLoadFailed } from "./components/KinLoadFailed";
 import { useKinGate } from "./state/useKinHost";
+import { useKinShell } from "./state/useKinShell";
 import { KinGateView } from "./components/KinWorkPieces";
 
 const FIELD = "field:";
@@ -195,6 +196,7 @@ function TypedEdit(
 ) {
   const { item, entry, field } = props;
   const changes = useKinEntryChanges(props, props.itemKey);
+  const shell = useKinShell(props.environmentId);
   const amount = entry.amountEdit;
   const currency = amount?.currency ?? KIN_DEFAULT_HOME_CURRENCY;
   const [text, setText] = useState(field === null ? (amount?.draft ?? "") : field.draft);
@@ -221,7 +223,9 @@ function TypedEdit(
       if (saved) props.onClose();
     };
     const question =
-      field === null ? kinIssuedAmountQuestion(item, checked.value as KinMoney | null) : null;
+      field === null
+        ? kinIssuedAmountQuestion(item, checked.value as KinMoney | null, shell)
+        : null;
     if (question === null) return keep();
     Dialog.confirm({
       title: question.title,
@@ -289,7 +293,7 @@ function DayEdit(
   const changes = useKinEntryChanges(props, props.itemKey);
   const now = new Date(useNowMinuteMs());
   const [month, setMonth] = useState((props.day ?? kinWorkDayOf(now)).slice(0, 7));
-  const grid = kinDatesMonth(month, [], names, now);
+  const grid = kinDatesMonth(month, [], names, now, undefined, kinPhoneWeekStartsOn());
   const keep = async (day: string | null) => {
     const saved = await changes.update(
       item.rev,

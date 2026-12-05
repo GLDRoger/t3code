@@ -1,3 +1,6 @@
+import { cutText } from "../text.ts";
+import { STORED_UPDATE_PREFIX } from "../reply/turnVoice.ts";
+import { filesSwitch } from "../files/switch.ts";
 import { ACTIVE_RUN_STATUSES } from "../../orchestration-v2/ThreadManagementService.ts";
 import type { McpThreadCaller } from "../../mcp/McpInvocationContext.ts";
 import { wakeupOfRuns } from "./wakeupRuns.ts";
@@ -26,6 +29,7 @@ import {
   KinMessageRelay,
   KinMessageWhen,
   KinMessageWithdrawn,
+  KinMessageFileRef,
   KinMessageRef,
   type KinMessageRefInput,
   KIN_MESSAGE_REFS_CAP,
@@ -57,10 +61,13 @@ import { isOrgOwner } from "../lead/orgState.ts";
 import { sectionsOf } from "../work/docBody.ts";
 import { sensitiveNow } from "../work/recordRows.ts";
 import { viewVersionVisible } from "../work/teamView.ts";
-import { encodeNames, nameKeys, nameThreads, withLinks } from "./messageLinks.ts";
+import { encodeNames, linkAccessStamp, nameKeys, nameThreads, withLinks } from "./messageLinks.ts";
 import { messageForViewer } from "./messageView.ts";
-import { chatShared, readableBy, readableFrom, recordJoin } from "./sharing.ts";
+import { dismissedArrivalSql } from "./arrivalNotes.ts";
+import { keySentSql } from "./keySent.ts";
+import { chatShared, readableBy, readableFrom, recordJoin, visibleToPeople } from "./sharing.ts";
 import { accessSql } from "../people/KinAccess.ts";
+import { REFUSAL_WORDS } from "../refusalWords.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 import * as SqlSchema from "effect/sql/SqlSchema";
@@ -109,7 +116,8 @@ type MemberScope = ChatScope & { readonly memberId: KinMemberId };
  * (`onPersonJoined`, `settleCards`), so no commit order puts them above a new member's floor.
  */
 export type WriteAudience = "owner" | "chat";
-const PRIVATE_WRITE_REFUSED = "Kin withheld this: someone besides the owner reads that chat.";
+const PRIVATE_WRITE_REFUSED =
+  "Avalon Flow withheld this: someone besides the owner reads that chat.";
 export const isPrivateWriteRefused = (error: unknown) =>
   isKinChatError(error) && error.message === PRIVATE_WRITE_REFUSED;
 type Audience = { readonly audience: WriteAudience };
@@ -120,11 +128,12 @@ type InsertMessage = Omit<KinMessage, "seq" | "authorRole" | "clientMessageId" |
   readonly caller?: McpThreadCaller | undefined;
   // The reply bridge posts for a wake-up it resolved itself; its running row is the authority.
   readonly wakeupId?: KinWakeupId | undefined;
-  readonly placeReplyFigures?: true | undefined;
+  readonly placeReplyFigures?: true | "named" | undefined;
+  readonly recordWakeup?: true | undefined;
   /** Pictures Kin drew for this agent: each doc version is read here, in the write's transaction. */
   readonly pictureRefs?: ReadonlyArray<PictureDoc> | undefined;
   // Only Kin itself (worker task cards, a failed send's mail again) posts outside a wake-up.
-  readonly serverPosted?: true;
+  readonly serverPosted?: true | "mail_rule";
   /** Shown in the chat, but never pushed and never counted as unread or on the badge. */
   readonly silent?: true;
   readonly clientMessageId: {
@@ -147,6 +156,28 @@ const decodeWidgetText = Schema.decodeEffect(
 );
 const decodeWidgetFeed = Schema.decodeEffect(KinWidget.fields.feed);
 const decodeBody = Schema.decodeEffect(KinMessage.fields.body);
+const CONTINUATION_SUFFIX = /~b(?:[2-9]|[1-9][0-9]+)$/;
+
+export const replyGroupKey = (key: string | null) =>
+  key !== null && /^(?:send:)?(?:reply:|kin-send:)/.test(key)
+    ? key.replace(CONTINUATION_SUFFIX, "")
+    : null;
+
+export const isContinuation = (sql: SqlClient.SqlClient, alias: "m" | "reply") => {
+  const key = sql(`${alias}.client_message_id`);
+  return sql`COALESCE((
+    (${key} GLOB 'send:reply:*' OR ${key} GLOB 'send:kin-send:*')
+    AND (${key} GLOB '*~b[2-9]' OR ${key} GLOB '*~b[1-9][0-9]*')
+  ), 0)`;
+};
+
+export const replyGroupKeySql = (sql: SqlClient.SqlClient, alias: "m" | "reply") => {
+  const key = sql(`${alias}.client_message_id`);
+  return sql`CASE WHEN ${sql(`${alias}.silent`)} = 1 AND ${isContinuation(sql, alias)}
+    THEN substr(${key}, 1, length(rtrim(${key}, '0123456789')) - 2)
+    ELSE ${key} END`;
+};
+
 const decodeHistory = Schema.decodeEffect(KinChatHistoryInput);
 const decodeSeq = Schema.decodeEffect(NonNegativeInt);
 const decodeResume = Schema.decodeEffect(
@@ -179,9 +210,21 @@ const AgentIdentityRow = Schema.Struct({
   ...KinAgent.fields,
   retiredAt: Schema.NullOr(IsoDateTime),
 });
+const AgentActivityRow = Schema.Struct({
+  ...AgentIdentityRow.fields,
+  pausedAt: Schema.NullOr(IsoDateTime),
+});
 const agentColumns = `agent_id AS "agentId", org_id AS "orgId", display_name AS "displayName", role AS "role", owner_person_id AS "ownerPersonId"`;
 const ChatRow = KinChat;
 const chatColumns = `org_id AS "orgId", chat_id AS "chatId", kind AS "kind", title AS "title", team_id AS "teamId", last_seq AS "lastSeq", last_message_at AS "lastMessageAt", created_at AS "createdAt", archived_at AS "archivedAt", lead_agent_id AS "leadAgentId"`;
+const PreviewCandidate = Schema.Struct({
+  chatId: KinChatId,
+  messageId: KinMessageId,
+  seq: KinMessage.fields.seq,
+  status: KinMessage.fields.status,
+  systemWidgetId: Schema.NullOr(KinWidgetId),
+  systemText: Schema.NullOr(Schema.String),
+});
 const MemberRow = Schema.Struct({
   ...KinChatMember.fields,
   principal: Schema.fromJsonString(KinChatMember.fields.principal),
@@ -240,9 +283,14 @@ const figureBlock = (figure: typeof StoredFigure.Type) => {
 };
 const StoredRefs = Schema.Array(KinMessageRef);
 const encodeRefs = Schema.encodeEffect(Schema.fromJsonString(StoredRefs));
+// A mention keeps only each file's id; its name and place are worked out per reader at read time.
+const StoredFileRefs = Schema.Array(KinMessageFileRef);
+const encodeFileRefs = Schema.encodeEffect(Schema.fromJsonString(StoredFileRefs));
 const {
   attachments: _attachments,
   refs: _refs,
+  fileRefs: _fileRefs,
+  files: _files,
   discussionId: _discussionId,
   discussionOpen: _discussionOpen,
   relay: _relay,
@@ -253,24 +301,37 @@ const {
   form: _form,
   turnChanges: _turnChanges,
   withdrawn: _withdrawn,
+  sourceWakeupId: _sourceWakeupId,
+  lapsedQuestion: _lapsedQuestion,
+  ordinaryTurnAsk: _ordinaryTurnAsk,
+  askRef: _askRef,
   ...messageRowFields
 } = KinMessage.fields;
 const encodeRelay = Schema.encodeEffect(Schema.fromJsonString(KinMessageRelay));
 const encodeOrigin = Schema.encodeEffect(Schema.fromJsonString(KinMessageOrigin));
 const encodeWhen = Schema.encodeEffect(Schema.fromJsonString(KinMessageWhen));
+const AskRefJson = Schema.fromJsonString(KinMessage.fields.askRef.schema);
+const encodeAskRef = Schema.encodeEffect(AskRefJson);
 const MessageRow = Schema.Struct({
   ...messageRowFields,
+  storedAskRef: Schema.NullOr(AskRefJson),
   storedDiscussionId: Schema.NullOr(KinDiscussionId),
   storedDiscussionOpen: Schema.NullOr(Schema.Number),
   storedRelay: Schema.NullOr(Schema.fromJsonString(KinMessageRelay)),
   storedOrigin: Schema.NullOr(Schema.fromJsonString(KinMessageOrigin)),
   storedWhen: Schema.NullOr(Schema.fromJsonString(KinMessageWhen)),
   storedWithdrawn: Schema.NullOr(Schema.fromJsonString(KinMessageWithdrawn)),
+  storedLapsedQuestion: Schema.NullOr(
+    Schema.fromJsonString(KinMessage.fields.lapsedQuestion.schema),
+  ),
   storedClientMessageId: Schema.NullOr(Schema.String),
+  storedOrdinaryTurnAsk: Schema.Literals([0, 1]),
   storedAttachments: Schema.NullOr(Schema.fromJsonString(StoredAttachments)),
   storedRefs: Schema.NullOr(Schema.fromJsonString(StoredRefs)),
+  storedFileRefs: Schema.NullOr(Schema.fromJsonString(StoredFileRefs)),
   storedEmbeds: Schema.NullOr(Schema.fromJsonString(StoredEmbeds)),
   storedForm: Schema.NullOr(Schema.Literal("brief")),
+  storedSourceWakeupId: Schema.NullOr(KinWakeupId),
   author: Schema.fromJsonString(KinMessage.fields.author),
   mentions: Schema.fromJsonString(KinMessage.fields.mentions),
 }).pipe(
@@ -279,29 +340,44 @@ const MessageRow = Schema.Struct({
     SchemaTransformation.transform({
       decode: ({
         storedClientMessageId,
+        storedAskRef,
+        storedOrdinaryTurnAsk,
         storedAttachments,
         storedRefs,
+        storedFileRefs,
         storedDiscussionId,
         storedDiscussionOpen,
         storedRelay,
         storedOrigin,
         storedWhen,
         storedWithdrawn,
+        storedLapsedQuestion,
         storedForm,
         storedEmbeds,
+        storedSourceWakeupId,
         ...message
       }): KinMessage => ({
         ...message,
+        ...(storedAskRef === null ? {} : { askRef: storedAskRef }),
+        ...(storedSourceWakeupId === null ? {} : { sourceWakeupId: storedSourceWakeupId }),
         ...(storedWhen === null ? {} : { when: storedWhen }),
         ...(storedWithdrawn === null ? {} : { withdrawn: storedWithdrawn }),
+        ...(storedLapsedQuestion === null ? {} : { lapsedQuestion: storedLapsedQuestion }),
         ...(storedDiscussionId === null ? {} : { discussionId: storedDiscussionId }),
         ...(storedDiscussionOpen === null ? {} : { discussionOpen: storedDiscussionOpen === 1 }),
         ...(storedRelay === null ? {} : { relay: storedRelay }),
         ...(storedOrigin === null ? {} : { origin: storedOrigin }),
         ...(storedEmbeds === null ? {} : { embeds: storedEmbeds }),
         ...(storedForm === null ? {} : { form: storedForm }),
+        ...(message.author._tag === "agent" &&
+        storedSourceWakeupId !== null &&
+        storedClientMessageId?.startsWith(STORED_UPDATE_PREFIX)
+          ? { progress: true }
+          : {}),
+        ...(storedOrdinaryTurnAsk === 1 ? { ordinaryTurnAsk: true } : {}),
         ...(storedAttachments === null ? {} : { attachments: storedAttachments }),
         ...(storedRefs === null ? {} : { refs: storedRefs }),
+        ...(storedFileRefs === null ? {} : { fileRefs: storedFileRefs }),
         ...(storedClientMessageId?.startsWith("send:")
           ? { clientMessageId: storedClientMessageId.slice(5) }
           : {}),
@@ -309,6 +385,8 @@ const MessageRow = Schema.Struct({
       encode: ({
         attachments,
         refs,
+        fileRefs,
+        files: _files,
         discussionId,
         discussionOpen: _open,
         relay,
@@ -317,13 +395,20 @@ const MessageRow = Schema.Struct({
         links: _links,
         turnChanges: _turnChanges,
         withdrawn,
+        lapsedQuestion,
         form,
         embeds,
+        sourceWakeupId,
+        ordinaryTurnAsk: _ask,
+        askRef,
         ...message
       }) => ({
         ...message,
+        storedAskRef: askRef ?? null,
         storedWhen: when ?? null,
+        storedSourceWakeupId: sourceWakeupId ?? null,
         storedWithdrawn: withdrawn === undefined ? null : { why: withdrawn.why, at: withdrawn.at },
+        storedLapsedQuestion: lapsedQuestion ?? null,
         storedDiscussionId: discussionId ?? null,
         storedDiscussionOpen: null,
         storedRelay: relay ?? null,
@@ -332,16 +417,46 @@ const MessageRow = Schema.Struct({
         storedForm: form ?? null,
         storedAttachments: attachments ?? null,
         storedRefs: refs ?? null,
+        storedFileRefs: fileRefs ?? null,
+        storedOrdinaryTurnAsk: 0,
         storedClientMessageId:
           message.clientMessageId === undefined ? null : `send:${message.clientMessageId}`,
       }),
     }),
   ),
 );
-const messageColumns = `org_id AS "orgId", chat_id AS "chatId", message_id AS "messageId", seq AS "seq", change_seq AS "changeSeq", client_message_id AS "storedClientMessageId", author_role AS "authorRole", kind AS "kind", body AS "body", attachments_json AS "storedAttachments", refs_json AS "storedRefs", form AS "storedForm", embeds_json AS "storedEmbeds", intent AS "intent", mentions_json AS "mentions", reply_to AS "replyTo", widget_id AS "widgetId", floor_run_id AS "floorRunId", status AS "status", sent_by AS "sentBy", created_at AS "createdAt", edited_at AS "editedAt", discussion_id AS "storedDiscussionId", (SELECT 1 - final FROM kin_discussions d WHERE d.org_id = kin_messages.org_id AND d.discussion_id = kin_messages.discussion_id) AS "storedDiscussionOpen", relay_json AS "storedRelay", origin_json AS "storedOrigin", when_json AS "storedWhen", withdrawn_json AS "storedWithdrawn", CASE author_kind WHEN 'human' THEN json_object('_tag', 'human', 'personId', author_person_id, 'memberId', author_member_id)
+// kin_ask mints this for its own lane; the Team room and executable options never wait.
+const ordinaryTurnAskSql = `kin_messages.author_kind = 'agent'
+ AND kin_messages.source_wakeup_id IS NOT NULL AND kin_messages.kind = 'text'
+ AND kin_messages.intent = 'question' AND kin_messages.widget_id GLOB 'choice:*'
+ AND instr(kin_messages.client_message_id, 'send:kin-ask:' || kin_messages.source_wakeup_id || ':') = 1
+ AND NOT EXISTS (SELECT 1 FROM kin_chats c WHERE c.org_id = kin_messages.org_id
+   AND c.chat_id = kin_messages.chat_id AND c.team_id = '${KIN_TEAM_ROOM_TEAM_ID}')
+ AND NOT EXISTS (SELECT 1 FROM kin_widgets w, json_each(w.state_json, '$.options') o
+   WHERE w.org_id = kin_messages.org_id AND w.widget_id = kin_messages.widget_id
+     AND w.type = 'choice' AND json_type(w.state_json, o.fullkey || '.action') = 'object')`;
+
+export const latestOwnTextAtSql = (
+  sql: SqlClient.SqlClient,
+  scope: {
+    readonly orgId: Statement.Fragment;
+    readonly chatId: Statement.Fragment;
+    readonly personId: Statement.Fragment;
+  },
+  since: string | Statement.Fragment,
+  through: string,
+) => sql`SELECT created_at FROM kin_messages
+    WHERE org_id = ${scope.orgId} AND chat_id = ${scope.chatId} AND author_person_id = ${scope.personId}
+      AND author_kind = 'human' AND kind = 'text' AND status = 'posted' AND origin_json IS NULL
+      AND NOT ${sql.literal(keySentSql("client_message_id"))}
+      AND created_at > ${since} AND created_at <= ${through}
+    ORDER BY created_at DESC LIMIT 1`;
+
+const messageColumns = `file_refs_json AS "storedFileRefs", ask_ref_json AS "storedAskRef", org_id AS "orgId", chat_id AS "chatId", message_id AS "messageId", seq AS "seq", change_seq AS "changeSeq", client_message_id AS "storedClientMessageId", author_role AS "authorRole", kind AS "kind", body AS "body", attachments_json AS "storedAttachments", refs_json AS "storedRefs", form AS "storedForm", embeds_json AS "storedEmbeds", intent AS "intent", mentions_json AS "mentions", reply_to AS "replyTo", widget_id AS "widgetId", floor_run_id AS "floorRunId", status AS "status", sent_by AS "sentBy", created_at AS "createdAt", edited_at AS "editedAt", discussion_id AS "storedDiscussionId", (SELECT 1 - final FROM kin_discussions d WHERE d.org_id = kin_messages.org_id AND d.discussion_id = kin_messages.discussion_id) AS "storedDiscussionOpen", relay_json AS "storedRelay", origin_json AS "storedOrigin", when_json AS "storedWhen", withdrawn_json AS "storedWithdrawn", lapsed_question_json AS "storedLapsedQuestion", CASE author_kind WHEN 'human' THEN json_object('_tag', 'human', 'personId', author_person_id, 'memberId', author_member_id)
  WHEN 'agent' THEN json_object('_tag', 'agent', 'agentId', author_agent_id, 'memberId', author_member_id,
  'ownerPersonId', author_owner_person_id, 'threadId', author_thread_id)
- ELSE json_object('_tag', author_kind) END AS author`;
+ ELSE json_object('_tag', author_kind) END AS author, source_wakeup_id AS "storedSourceWakeupId",
+ CASE WHEN ${ordinaryTurnAskSql} THEN 1 ELSE 0 END AS "storedOrdinaryTurnAsk"`;
 const WidgetRow = Schema.Struct({
   ...KinWidget.fields,
   state: Schema.fromJsonString(KinWidget.fields.state),
@@ -357,8 +472,13 @@ const WaitingRow = KinWaitingItem;
 const waitingBaseColumns = `waiting_id AS "waitingId", org_id AS "orgId", person_id AS "personId", chat_id AS "chatId", message_id AS "messageId", widget_id AS "widgetId", reason AS "reason", created_at AS "createdAt", resolved_at AS "resolvedAt", resolution AS "resolution"`;
 // A card's question names what is waiting, as its message (a card's body is empty) cannot.
 // An agent's open question on the card adds what it does on which day unless answered.
-const waitingColumns = `${waitingBaseColumns}, (SELECT json_extract(g.state_json, '$.question') FROM kin_widgets g WHERE g.widget_id = kin_waiting.widget_id) AS "question",
- (SELECT json_object('agent', COALESCE(l.name, a.display_name, q.agent_id),
+const waitingColumns = `${waitingBaseColumns},
+ (SELECT a.ask_id FROM kin_asks a WHERE a.org_id = kin_waiting.org_id
+    AND a.widget_id = kin_waiting.widget_id) AS "askId",
+ (SELECT CASE WHEN a.recipient = 'owner_level' THEN 'Owner or co-owner'
+    WHEN a.due_woken_at IS NOT NULL THEN 'Due' ELSE 'Waiting' END FROM kin_asks a
+    WHERE a.org_id = kin_waiting.org_id AND a.widget_id = kin_waiting.widget_id) AS "status", (SELECT json_extract(g.state_json, '$.question') FROM kin_widgets g WHERE g.widget_id = kin_waiting.widget_id) AS "question",
+ COALESCE((SELECT json_object('agent', COALESCE(l.name, a.display_name, q.agent_id),
    'default', CASE WHEN q.safe = 1 THEN q.default_label END,
    'by', strftime('%Y-%m-%dT%H:%M:%fZ', q.due_at / 1000.0, 'unixepoch'),
    'revision', g.revision,
@@ -369,7 +489,19 @@ const waitingColumns = `${waitingBaseColumns}, (SELECT json_extract(g.state_json
   LEFT JOIN kin_leads l ON l.org_id = q.org_id AND l.agent_id = q.agent_id
   LEFT JOIN kin_agents a ON a.org_id = q.org_id AND a.agent_id = q.agent_id
   WHERE q.org_id = kin_waiting.org_id AND q.state = 'open'
-    AND (q.widget_id = kin_waiting.widget_id OR q.raise_widget_id = kin_waiting.widget_id)) AS "ask",
+    AND (q.widget_id = kin_waiting.widget_id OR q.raise_widget_id = kin_waiting.widget_id)),
+ (SELECT json_object('agent', a.agent_name, 'default', NULL,
+   'by', strftime('%Y-%m-%dT%H:%M:%fZ', a.due_at / 1000.0, 'unixepoch'),
+   'revision', g.revision,
+   'options', json((SELECT json_group_array(json_object('optionId', json_extract(o.value, '$.optionId'),
+     'label', json_extract(o.value, '$.label'))) FROM json_each(g.state_json, '$.options') o)))
+  FROM kin_asks a JOIN kin_widgets g ON g.org_id = a.org_id AND g.widget_id = a.widget_id
+  WHERE a.org_id = kin_waiting.org_id AND a.widget_id = kin_waiting.widget_id
+    AND a.ending IS NULL)) AS "ask",
+ (SELECT json_object('agentId', author_agent_id, 'wakeupId', source_wakeup_id)
+  FROM kin_messages WHERE org_id = kin_waiting.org_id AND chat_id = kin_waiting.chat_id
+    AND message_id = kin_waiting.message_id AND widget_id = kin_waiting.widget_id
+    AND kin_waiting.reason <> 'approval' AND ${ordinaryTurnAskSql}) AS "ordinaryTurnAsk",
  (SELECT CASE WHEN json_extract(g.state_json, '$.send.action') IN ('email', 'reply') THEN 'mail'
     WHEN EXISTS (SELECT 1 FROM kin_questions q WHERE q.org_id = g.org_id AND q.draft_json IS NOT NULL
       AND (q.widget_id = g.widget_id OR q.raise_widget_id = g.widget_id)) THEN 'draft' END
@@ -380,6 +512,11 @@ const waitingColumns = `${waitingBaseColumns}, (SELECT json_extract(g.state_json
     AND json_extract(g.state_json, '$.send') IS NULL) AS "about"`;
 const WaitingAskRow = Schema.Struct({
   ...KinWaitingItem.fields,
+  askId: Schema.optional(Schema.NullOr(KinWaitingItem.fields.askId.schema)),
+  status: Schema.optional(Schema.NullOr(KinWaitingItem.fields.status.schema)),
+  ordinaryTurnAsk: Schema.NullOr(
+    Schema.fromJsonString(KinWaitingItem.fields.ordinaryTurnAsk.schema),
+  ),
   ask: Schema.optional(Schema.NullOr(Schema.fromJsonString(KinWaitingAsk))),
   card: Schema.optional(Schema.NullOr(KinWaitingItem.fields.card)),
   about: Schema.optional(
@@ -413,14 +550,17 @@ const excerptOf = (about: {
     .slice(0, EXCERPT_LINES)
     .join("\n");
   if (lines === "") return undefined;
-  return lines.length <= EXCERPT_CHARS ? lines : `${lines.slice(0, EXCERPT_CHARS - 1).trimEnd()}…`;
+  return cutText(lines, EXCERPT_CHARS, { trimEnd: true });
 };
 const withoutNoQuestion = ({
   question,
   ask,
+  ordinaryTurnAsk,
   card,
   about,
   waitsForName,
+  askId,
+  status,
   ...item
 }: typeof WaitingAskRow.Type): KinWaitingItem => {
   const excerpt = about == null ? undefined : excerptOf(about);
@@ -428,8 +568,11 @@ const withoutNoQuestion = ({
     ...item,
     ...(question == null ? {} : { question }),
     ...(ask == null ? {} : { ask }),
+    ...(ordinaryTurnAsk === null ? {} : { ordinaryTurnAsk }),
     ...(card == null ? {} : { card }),
     ...(excerpt === undefined ? {} : { excerpt }),
+    ...(askId == null ? {} : { askId }),
+    ...(status == null ? {} : { status }),
     ...(waitsForName == null ? {} : { waitsFor: { personId: item.personId, name: waitsForName } }),
   };
 };
@@ -459,7 +602,7 @@ export class KinChatRepository extends Context.Service<
     ) => Effect.Effect<Option.Option<KinPerson>, RepositoryError>;
     readonly getAgent: (
       input: Scope & { readonly agentId: KinAgentId },
-    ) => Effect.Effect<Option.Option<typeof AgentIdentityRow.Type>, RepositoryError>;
+    ) => Effect.Effect<Option.Option<typeof AgentActivityRow.Type>, RepositoryError>;
     readonly getChat: (
       input: Scope & { readonly chatId: KinChatId },
     ) => Effect.Effect<Option.Option<KinChat>, RepositoryError>;
@@ -468,6 +611,14 @@ export class KinChatRepository extends Context.Service<
     ) => Effect.Effect<Option.Option<KinChatMember>, RepositoryError>;
     readonly getMessage: (
       input: Scope & { readonly messageId: KinMessageId },
+    ) => Effect.Effect<Option.Option<KinMessage>, RepositoryError>;
+    readonly markLapsedQuestion: (
+      input: ChatScope & {
+        readonly messageId: KinMessageId;
+        readonly personId: KinPersonId;
+        readonly agentId: KinAgentId;
+        readonly lapse: NonNullable<KinMessage["lapsedQuestion"]>;
+      },
     ) => Effect.Effect<Option.Option<KinMessage>, RepositoryError>;
     /** The chat whose message carries a stored file, unless that message was deleted. */
     readonly attachmentChat: (
@@ -528,17 +679,46 @@ export class KinChatRepository extends Context.Service<
       RepositoryError
     >;
     readonly listAllOrgs: () => Effect.Effect<ReadonlyArray<KinOrg>, RepositoryError>;
-    readonly listPeople: (input: Scope) => Effect.Effect<ReadonlyArray<KinPerson>, RepositoryError>;
+    readonly listPeople: (
+      input: Scope & { readonly personIds?: ReadonlyArray<KinPersonId> },
+    ) => Effect.Effect<ReadonlyArray<KinPerson>, RepositoryError>;
     readonly listAgents: (
       input: Scope,
     ) => Effect.Effect<
       ReadonlyArray<KinAgent & { readonly retiredAt: IsoDateTime | null }>,
       RepositoryError
     >;
-    readonly listChats: (input: Scope) => Effect.Effect<ReadonlyArray<KinChat>, RepositoryError>;
+    readonly listChats: (
+      input: Scope & { readonly chatIds?: ReadonlyArray<KinChatId> },
+    ) => Effect.Effect<ReadonlyArray<KinChat>, RepositoryError>;
     readonly listMembers: (
       input: ChatScope,
     ) => Effect.Effect<ReadonlyArray<KinChatMember>, RepositoryError>;
+    readonly listMembersInChats: (
+      input: Scope & { readonly chatIds: ReadonlyArray<KinChatId> },
+    ) => Effect.Effect<ReadonlyArray<KinChatMember>, RepositoryError>;
+    readonly listWidgetsById: (
+      input: Scope & { readonly widgetIds: ReadonlyArray<KinWidgetId> },
+    ) => Effect.Effect<ReadonlyArray<KinWidget>, RepositoryError>;
+    readonly previewCandidates: (
+      input: Scope & {
+        readonly personId: KinPersonId;
+        readonly chatIds: ReadonlyArray<KinChatId>;
+        readonly limit: number;
+      },
+    ) => Effect.Effect<ReadonlyArray<typeof PreviewCandidate.Type>, RepositoryError>;
+    readonly previewMessages: (
+      input: Scope & {
+        readonly personId: KinPersonId;
+        readonly messageIds: ReadonlyArray<KinMessageId>;
+      },
+    ) => Effect.Effect<ReadonlyArray<KinMessage>, RepositoryError>;
+    readonly peopleActivity: (
+      input: Scope & { readonly chatIds: ReadonlyArray<KinChatId> },
+    ) => Effect.Effect<
+      ReadonlyArray<{ chatId: KinChatId; at: KinChat["lastMessageAt"] }>,
+      RepositoryError
+    >;
     readonly listMembersByPerson: (
       input: Scope & { readonly personId: KinPersonId },
     ) => Effect.Effect<ReadonlyArray<KinChatMember>, RepositoryError>;
@@ -559,10 +739,12 @@ export class KinChatRepository extends Context.Service<
         readonly memberId: KinMemberId;
         readonly afterSeq: number;
         readonly afterChangeSeq?: number | undefined;
+        readonly includeAccessStamp?: boolean;
       },
     ) => Effect.Effect<
       {
         readonly reset: boolean;
+        readonly accessStamp?: string;
         /** The reset is a clear made after the caller's cursor: nothing it holds survives. */
         readonly cleared?: boolean;
         /** The chat's `last_seq` at its last clear; 0 when it never was. */
@@ -575,6 +757,9 @@ export class KinChatRepository extends Context.Service<
       RepositoryError
     >;
     readonly listOpenWaiting: (
+      input: Scope & { readonly personId: KinPersonId },
+    ) => Effect.Effect<ReadonlyArray<KinWaitingItem>, RepositoryError>;
+    readonly listOpenWaitingRelayedBy: (
       input: Scope & { readonly personId: KinPersonId },
     ) => Effect.Effect<ReadonlyArray<KinWaitingItem>, RepositoryError>;
     /** What waits on the owner that this viewer, a co-owner, may see (`ownersWaiting`). */
@@ -656,6 +841,8 @@ export class KinChatRepository extends Context.Service<
         readonly lead?: true;
         /** The body is the page as stored with these lines in its Money section (`kinPageWithLines`). */
         readonly money?: ReadonlyArray<string>;
+        /** Refused once anything but Kin's own lines follows it in its chat. */
+        readonly onlyIfLast?: true;
       },
     ) => Effect.Effect<KinMessage, RepositoryError>;
     readonly history: (
@@ -663,8 +850,6 @@ export class KinChatRepository extends Context.Service<
         KinChatHistoryInput & {
           readonly viewerMemberId?: KinMemberId;
           readonly receipts?: false;
-          /** The caller links the messages it keeps, as a chat list does once for all its rows. */
-          readonly links?: false;
         },
     ) => Effect.Effect<KinChatHistoryResult, RepositoryError>;
     readonly messagesAfter: (
@@ -743,6 +928,7 @@ export class KinChatRepository extends Context.Service<
         readonly agentIds: ReadonlyArray<KinAgentId>;
         /** A suggestion of Kin's waiting here ended unanswered (`kin_recommendations`). */
         readonly endedSuggestion: boolean;
+        readonly removedPins: boolean;
       },
       RepositoryError
     >;
@@ -756,7 +942,7 @@ const requireRecord = Effect.fnUntraced(function* <A, E, R>(
   const record = yield* effect;
   return Option.isSome(record)
     ? record.value
-    : yield* new KinChatError({ reason: "not_found", message: "Kin record not found." });
+    : yield* new KinChatError({ reason: "not_found", message: "Avalon Flow record not found." });
 });
 const sameRefs = (
   stored: ReadonlyArray<KinMessageRefInput>,
@@ -772,17 +958,26 @@ const sameRefs = (
 const refRefused = (message: string) => new KinChatError({ reason: "not_allowed", message });
 
 const make = Effect.gen(function* () {
+  // Files dark: a mention stored while it was on reads as none, for everyone, and stays stored.
+  const columns = (yield* filesSwitch)
+    ? messageColumns
+    : messageColumns.replace('file_refs_json AS "storedFileRefs"', 'NULL AS "storedFileRefs"');
   const sql = yield* SqlClient.SqlClient;
+  const idsIn = (ids: ReadonlyArray<string>) =>
+    sql`(SELECT value FROM json_each(${JSON.stringify(ids)}))`;
+  const historyStatus = (owner: Statement.Fragment, memberId: string | Statement.Fragment | null) =>
+    sql`(${owner} OR status NOT IN ('suggested', 'dismissed') OR author_member_id = ${memberId})`;
   const linked = (...args: Parameters<typeof withLinks>) =>
     withLinks(...args).pipe(Effect.provideService(SqlClient.SqlClient, sql));
   // People read an agent's helper threads and entries by their names, never a link or a key.
-  const named_ = (orgId: KinOrgId, chatId: KinChatId, body: string) =>
+  const named_ = (orgId: KinOrgId, chatId: KinChatId, body: string, max = Infinity) =>
     nameThreads(orgId, chatId, body).pipe(
       Effect.flatMap((worded) => nameKeys(orgId, chatId, worded)),
-      Effect.map((named) => ({
-        body: named.body,
-        json: named.names.length === 0 ? null : encodeNames(named.names),
-      })),
+      Effect.map((named) =>
+        named.body.length > max
+          ? { body, json: null }
+          : { body: named.body, json: named.names.length === 0 ? null : encodeNames(named.names) },
+      ),
       Effect.provideService(SqlClient.SqlClient, sql),
     );
   const keepNames = (orgId: KinOrgId, messageId: string, json: string | null) =>
@@ -842,7 +1037,10 @@ const make = Effect.gen(function* () {
               ref.version,
             ).pipe(Effect.provideService(SqlClient.SqlClient, sql)))));
       if (doc === undefined || !seen)
-        return yield* new KinChatError({ reason: "not_found", message: "Kin record not found." });
+        return yield* new KinChatError({
+          reason: "not_found",
+          message: "Avalon Flow record not found.",
+        });
       if (doc.sensitive === 1 && others.length > 0)
         return yield* refRefused("That doc is sensitive: point at it in a chat only you read.");
       const section =
@@ -850,7 +1048,10 @@ const make = Effect.gen(function* () {
           ? undefined
           : sectionsOf(doc.body).find((part) => part.id === ref.section);
       if (ref.section !== null && section === undefined)
-        return yield* new KinChatError({ reason: "not_found", message: "Kin record not found." });
+        return yield* new KinChatError({
+          reason: "not_found",
+          message: "Avalon Flow record not found.",
+        });
       resolved.push({
         ...ref,
         title: doc.title as KinMessageRef["title"],
@@ -885,9 +1086,10 @@ const make = Effect.gen(function* () {
     function (input: Scope & { readonly agentId: KinAgentId }) {
       return SqlSchema.findOneOption({
         Request: Schema.Unknown,
-        Result: AgentIdentityRow,
+        Result: AgentActivityRow,
         execute: () =>
-          sql`SELECT ${sql.literal(agentColumns)}, retired_at AS "retiredAt" FROM kin_agents WHERE org_id = ${input.orgId} AND agent_id = ${input.agentId}`,
+          sql`SELECT ${sql.literal(agentColumns)}, retired_at AS "retiredAt", paused_at AS "pausedAt"
+            FROM kin_agents WHERE org_id = ${input.orgId} AND agent_id = ${input.agentId}`,
       })(input).pipe(NodeSqliteClient.readOnly);
     },
     Effect.mapError(toRepositoryError("KinChatRepository.getAgent")),
@@ -920,7 +1122,7 @@ const make = Effect.gen(function* () {
         Request: Schema.Unknown,
         Result: MessageRow,
         execute: () =>
-          sql`SELECT ${sql.literal(messageColumns)} FROM kin_messages WHERE org_id = ${input.orgId} AND message_id = ${input.messageId}`,
+          sql`SELECT ${sql.literal(columns)} FROM kin_messages WHERE org_id = ${input.orgId} AND message_id = ${input.messageId}`,
       })(input).pipe(NodeSqliteClient.readOnly);
     },
     Effect.mapError(toRepositoryError("KinChatRepository.getMessage")),
@@ -967,15 +1169,21 @@ const make = Effect.gen(function* () {
   /**
    * The one rule for seeing what waits on someone else: a co-owner, not removed, sees the owner's
    * open asks in chats he is still in, to look at only. A mention is between people, and a card
-   * already waiting on her shows once, as hers. Nobody else gets a row.
+   * already waiting on her shows once, as hers. Nobody else gets a row. An ask addressed to the
+   * owner level is hers to answer too, so it comes without `waitsFor`.
    */
   const ownersWaiting = (input: Scope & { readonly personId: KinPersonId }) =>
     sql`SELECT ${sql.literal(waitingColumns)},
         (SELECT p.display_name FROM kin_people p WHERE p.org_id = kin_waiting.org_id
-          AND p.person_id = kin_waiting.person_id) AS "waitsForName"
+          AND p.person_id = kin_waiting.person_id
+          AND NOT EXISTS (SELECT 1 FROM kin_asks a WHERE a.org_id = kin_waiting.org_id
+            AND a.widget_id = kin_waiting.widget_id AND a.recipient = 'owner_level'))
+          AS "waitsForName"
       FROM kin_waiting
       WHERE org_id = ${input.orgId} AND resolved_at IS NULL AND reason <> 'mention'
         AND person_id <> ${input.personId} AND ${coOwnerViewer(input)}
+        AND NOT EXISTS (SELECT 1 FROM kin_asks a WHERE a.org_id = kin_waiting.org_id
+          AND a.widget_id = kin_waiting.widget_id AND a.recipient = 'person')
         AND EXISTS (SELECT 1 FROM kin_people o WHERE o.org_id = kin_waiting.org_id
           AND o.person_id = kin_waiting.person_id AND o.removed_at IS NULL
           AND ${sql.literal(accessSql("o"))} = 'owner')
@@ -1031,6 +1239,7 @@ const make = Effect.gen(function* () {
           AND m.created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', w.started_at / 1000.0, 'unixepoch')
         WHERE w.org_id = ${input.orgId} AND w.agent_id = ${input.agentId}
           AND w.thread_id = ${input.threadId} AND w.status = 'running'
+          AND NOT ${isContinuation(sql, "m")}
         GROUP BY w.wakeup_id ORDER BY w.wakeup_id LIMIT 1`;
       return { messages: rows[0]?.messages ?? 0, chars: rows[0]?.chars ?? 0 };
     },
@@ -1111,7 +1320,11 @@ const make = Effect.gen(function* () {
     Effect.mapError(toRepositoryError("KinChatRepository.replyCard")),
   );
   const placeFigures = Effect.fn("KinChatRepository.placeFigures")(function* (
-    input: ReplyScope & { readonly body: string; readonly previous?: KinMessage },
+    input: ReplyScope & {
+      readonly body: string;
+      readonly previous?: KinMessage;
+      readonly namedOnly?: boolean;
+    },
   ) {
     const { body: prior = "", embeds: existing = [] } = input.previous ?? {};
     const figures = yield* decodeFigures(
@@ -1121,13 +1334,16 @@ const make = Effect.gen(function* () {
         AND kind <> 'picture'
       ORDER BY created_at, rowid`,
     );
-    const pictures = yield* decodePictures(
-      yield* sql`SELECT figure_id AS id, embed_json AS picture, attachment_id AS "attachmentId"
+    const pictures =
+      input.namedOnly === true
+        ? []
+        : yield* decodePictures(
+            yield* sql`SELECT figure_id AS id, embed_json AS picture, attachment_id AS "attachmentId"
       FROM kin_turn_figures WHERE org_id = ${input.orgId} AND wakeup_id = ${input.wakeupId}
         AND agent_id = ${input.agentId} AND chat_id = ${input.chatId} AND message_id IS NULL
         AND kind = 'picture'
       ORDER BY created_at, rowid`,
-    );
+          );
     const tail = input.body
       .slice(prior.length)
       .replace(/^([ ]{0,3}(?:`{3,}|~{3,})[ \t]*)kin_(?:chart|visual)\b/gm, "$1text");
@@ -1158,9 +1374,10 @@ const make = Effect.gen(function* () {
         accept(body.slice(0, at) + block + body.slice(at + stripped.length), figure);
       at += (next ? block.length : stripped.length) + 1;
     }
-    for (const figure of figures)
-      if (!placed.has(figure.id))
-        accept(`${body}${body === "" ? "" : "\n\n"}${figureBlock(figure)}`, figure);
+    if (input.namedOnly !== true)
+      for (const figure of figures)
+        if (!placed.has(figure.id))
+          accept(`${body}${body === "" ? "" : "\n\n"}${figureBlock(figure)}`, figure);
     const ordered = kinDocBlocks(body).flatMap((block) => {
       const figure = placed.get(block.content);
       return figure === undefined ? [] : [figure];
@@ -1185,7 +1402,10 @@ const make = Effect.gen(function* () {
         WHERE r.org_id = ${orgId} AND r.key = ${doc.key} AND r.register_id = 'docs'
         ORDER BY r.record_id`;
       if (row === undefined)
-        return yield* new KinChatError({ reason: "not_found", message: "Kin record not found." });
+        return yield* new KinChatError({
+          reason: "not_found",
+          message: "Avalon Flow record not found.",
+        });
       refs.push({
         _tag: "doc",
         key: doc.key,
@@ -1294,7 +1514,7 @@ const make = Effect.gen(function* () {
             if (message.chatId !== input.chatId)
               return yield* new KinChatError({
                 reason: "not_found",
-                message: "Kin record not found.",
+                message: "Avalon Flow record not found.",
               });
           }
           if (input.widgetId !== null) {
@@ -1304,7 +1524,7 @@ const make = Effect.gen(function* () {
             if (widget.chatId !== input.chatId)
               return yield* new KinChatError({
                 reason: "not_found",
-                message: "Kin record not found.",
+                message: "Avalon Flow record not found.",
               });
           }
           const approvalWidgets =
@@ -1331,7 +1551,7 @@ const make = Effect.gen(function* () {
             if (existing.value.orgId !== input.orgId)
               return yield* new KinChatError({
                 reason: "not_found",
-                message: "Kin record not found.",
+                message: "Avalon Flow record not found.",
               });
             if (
               !(
@@ -1348,7 +1568,7 @@ const make = Effect.gen(function* () {
             )
               return yield* new KinChatError({
                 reason: "not_allowed",
-                message: "Kin waiting identity conflict.",
+                message: "Avalon Flow waiting identity conflict.",
               });
             return true;
           }
@@ -1412,6 +1632,21 @@ const make = Effect.gen(function* () {
     getChat: chatOne,
     getMember: memberOne,
     getMessage: messageOne,
+    markLapsedQuestion: Effect.fn("KinChatRepository.markLapsedQuestion")(
+      function* (input) {
+        const changed = yield* sql`UPDATE kin_messages SET
+            lapsed_question_json = json_object('question', ${input.lapse.question}, 'at', ${input.lapse.at})
+          WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId}
+            AND message_id = ${input.messageId} AND author_agent_id = ${input.agentId}
+            AND status = 'posted'
+            AND EXISTS (SELECT 1 FROM kin_chat_members
+              WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId}
+                AND person_id = ${input.personId} AND left_at IS NULL)
+          RETURNING message_id`;
+        return changed.length === 0 ? Option.none() : yield* messageOne(input);
+      },
+      Effect.mapError(toRepositoryError("KinChatRepository.markLapsedQuestion")),
+    ),
     attachmentChat,
     chatFiles: Effect.fn("KinChatRepository.chatFiles")(
       function (input) {
@@ -1433,7 +1668,10 @@ const make = Effect.gen(function* () {
       function* (input) {
         const message = yield* requireRecord(messageOne(input));
         if (message.chatId !== input.chatId)
-          return yield* new KinChatError({ reason: "not_found", message: "Kin record not found." });
+          return yield* new KinChatError({
+            reason: "not_found",
+            message: "Avalon Flow record not found.",
+          });
         yield* sql`INSERT INTO kin_message_attachments (attachment_id, org_id, chat_id, message_id)
  VALUES (${input.attachmentId}, ${input.orgId}, ${input.chatId}, ${input.messageId})`;
       },
@@ -1474,15 +1712,18 @@ const make = Effect.gen(function* () {
         if (Option.isNone(org))
           return yield* new KinIdentityBootstrapError({
             message:
-              "Kin tables contain an unknown org instead of reserved org `kin-default`; restore the reserved identity or recreate the Kin tables.",
+              "Avalon Flow tables contain an unknown org instead of reserved org `kin-default`; restore the reserved identity or recreate the tables.",
           });
         const owner = yield* personOne({ orgId, personId });
         if (Option.isNone(owner))
           return yield* new KinIdentityBootstrapError({
             message:
-              "Kin org `kin-default` exists without owner person `kin-default-owner`; restore it or recreate the Kin tables.",
+              "Avalon Flow org `kin-default` exists without owner person `kin-default-owner`; restore it or recreate the tables.",
           });
-        if (org.value.name !== input.orgName || owner.value.handle !== input.ownerHandle)
+        const matchesOrgName =
+          org.value.name === input.orgName ||
+          (org.value.name === "Kin" && input.orgName === "Avalon Flow");
+        if (!matchesOrgName || owner.value.handle !== input.ownerHandle)
           yield* Effect.logInfo(
             "Kin identity configuration differs from stored org name or owner handle; keeping stored identity.",
           );
@@ -1538,7 +1779,9 @@ const make = Effect.gen(function* () {
           Request: Schema.Unknown,
           Result: PersonRow,
           execute: () =>
-            sql`SELECT ${sql.literal(personColumns)} FROM kin_people WHERE org_id = ${input.orgId} ORDER BY handle, person_id`,
+            sql`SELECT ${sql.literal(personColumns)} FROM kin_people WHERE org_id = ${input.orgId}
+              ${input.personIds === undefined ? sql`` : sql`AND person_id IN ${idsIn(input.personIds)}`}
+              ORDER BY handle, person_id`,
         })(input).pipe(NodeSqliteClient.readOnly);
       },
       Effect.mapError(toRepositoryError("KinChatRepository.listPeople")),
@@ -1560,7 +1803,9 @@ const make = Effect.gen(function* () {
           Request: Schema.Unknown,
           Result: ChatRow,
           execute: () =>
-            sql`SELECT ${sql.literal(chatColumns)} FROM kin_chats WHERE org_id = ${input.orgId} ORDER BY last_message_at DESC, chat_id`,
+            sql`SELECT ${sql.literal(chatColumns)} FROM kin_chats WHERE org_id = ${input.orgId}
+              ${input.chatIds === undefined ? sql`` : sql`AND chat_id IN ${idsIn(input.chatIds)}`}
+              ORDER BY last_message_at DESC, chat_id`,
         })(input).pipe(NodeSqliteClient.readOnly);
       },
       Effect.mapError(toRepositoryError("KinChatRepository.listChats")),
@@ -1575,6 +1820,100 @@ const make = Effect.gen(function* () {
         })(input).pipe(NodeSqliteClient.readOnly);
       },
       Effect.mapError(toRepositoryError("KinChatRepository.listMembers")),
+    ),
+    listMembersInChats: Effect.fn("KinChatRepository.listMembersInChats")(
+      function* (input) {
+        return yield* SqlSchema.findAll({
+          Request: Schema.Unknown,
+          Result: MemberRow,
+          execute: () =>
+            sql`SELECT ${sql.literal(memberColumns)} FROM kin_chat_members
+              WHERE org_id = ${input.orgId} AND chat_id IN ${idsIn(input.chatIds)}
+              ORDER BY chat_id, joined_at, member_id`,
+        })(input).pipe(NodeSqliteClient.readOnly);
+      },
+      Effect.mapError(toRepositoryError("KinChatRepository.listMembersInChats")),
+    ),
+    listWidgetsById: Effect.fn("KinChatRepository.listWidgetsById")(
+      function* (input) {
+        return yield* SqlSchema.findAll({
+          Request: Schema.Unknown,
+          Result: WidgetRow,
+          execute: () =>
+            sql`SELECT ${sql.literal(widgetColumns)} FROM kin_widgets
+              WHERE org_id = ${input.orgId} AND widget_id IN ${idsIn(input.widgetIds)}
+              ORDER BY widget_id`,
+        })(input).pipe(NodeSqliteClient.readOnly);
+      },
+      Effect.mapError(toRepositoryError("KinChatRepository.listWidgetsById")),
+    ),
+    previewCandidates: Effect.fn("KinChatRepository.previewCandidates")(
+      function* (input) {
+        return yield* SqlSchema.findAll({
+          Request: Schema.Unknown,
+          Result: PreviewCandidate,
+          // The correlated LIMIT bounds each chat's history read, even for very long chats.
+          execute: () =>
+            sql`SELECT chat_id AS "chatId", message_id AS "messageId", seq, status,
+              CASE WHEN author_kind = 'system' THEN widget_id END AS "systemWidgetId",
+              CASE WHEN author_kind = 'system' AND widget_id IS NULL AND withdrawn_json IS NULL
+                THEN body END AS "systemText"
+              FROM kin_messages
+              WHERE org_id = ${input.orgId} AND message_id IN (
+                SELECT picked.value
+                FROM kin_chat_members reader
+                JOIN kin_chats c ON c.org_id = reader.org_id AND c.chat_id = reader.chat_id
+                CROSS JOIN json_each((
+                  SELECT json_group_array(message_id) FROM (
+                    SELECT message_id FROM kin_messages
+                    WHERE org_id = reader.org_id AND chat_id = reader.chat_id AND seq <= c.last_seq
+                      AND ${historyStatus(sql`reader.role = 'owner'`, sql`reader.member_id`)}
+                      AND ${readableFrom(sql, input.orgId, sql`COALESCE(reader.joined_seq, 0)`)}
+                      AND NOT ${dismissedArrivalSql(sql)}
+                    ORDER BY seq DESC LIMIT ${input.limit}
+                  )
+                )) picked
+                WHERE reader.org_id = ${input.orgId} AND reader.person_id = ${input.personId}
+                  AND reader.principal_kind = 'person' AND reader.left_at IS NULL
+                  AND reader.chat_id IN ${idsIn(input.chatIds)}
+              )
+              ORDER BY chat_id, seq DESC`,
+        })(input).pipe(NodeSqliteClient.readOnly);
+      },
+      Effect.mapError(toRepositoryError("KinChatRepository.previewCandidates")),
+    ),
+    previewMessages: Effect.fn("KinChatRepository.previewMessages")(
+      function* (input) {
+        const rows = yield* SqlSchema.findAll({
+          Request: Schema.Unknown,
+          Result: MessageRow,
+          execute: () =>
+            sql`SELECT ${sql.literal(columns)} FROM kin_messages
+              WHERE org_id = ${input.orgId} AND message_id IN ${idsIn(input.messageIds)}
+              ORDER BY chat_id, seq DESC`,
+        })(input).pipe(NodeSqliteClient.readOnly);
+        return rows.map((row) =>
+          messageForViewer(row, { _tag: "person", personId: input.personId }),
+        );
+      },
+      Effect.mapError(toRepositoryError("KinChatRepository.previewMessages")),
+    ),
+    peopleActivity: Effect.fn("KinChatRepository.peopleActivity")(
+      function* (input) {
+        return yield* sql<{ chatId: KinChatId; at: KinChat["lastMessageAt"] }>`
+          SELECT c.chat_id AS "chatId", (
+            SELECT created_at FROM kin_messages
+            WHERE org_id = c.org_id AND chat_id = c.chat_id AND seq < c.last_seq
+              AND ${visibleToPeople(sql)}
+            ORDER BY seq DESC LIMIT 1
+          ) AS at
+          FROM kin_chats c JOIN kin_messages tail
+            ON tail.org_id = c.org_id AND tail.chat_id = c.chat_id AND tail.seq = c.last_seq
+          WHERE c.org_id = ${input.orgId} AND c.chat_id IN ${idsIn(input.chatIds)}
+            AND NOT ${visibleToPeople(sql, "tail")}
+          ORDER BY c.chat_id`.pipe(NodeSqliteClient.readOnly);
+      },
+      Effect.mapError(toRepositoryError("KinChatRepository.peopleActivity")),
     ),
     listMembersByPerson: Effect.fn("KinChatRepository.listMembersByPerson")(
       function* (input) {
@@ -1634,7 +1973,10 @@ const make = Effect.gen(function* () {
       function* (input) {
         const member = yield* requireRecord(memberOne(input));
         if (member.chatId !== input.chatId || member.leftAt !== null)
-          return yield* new KinChatError({ reason: "not_found", message: "Kin record not found." });
+          return yield* new KinChatError({
+            reason: "not_found",
+            message: "Avalon Flow record not found.",
+          });
         const chat = yield* requireRecord(chatOne(input));
         const counters = yield* sql<{
           change_seq: number;
@@ -1659,19 +2001,21 @@ const make = Effect.gen(function* () {
           };
         // Without a change cursor, replay only new messages; change_seq runs ahead of seq.
         const afterChangeSeq = input.afterChangeSeq ?? lastChangeSeq;
-        const visible = sql`(${member.role === "owner" ? 1 : 0} = 1 OR status NOT IN ('suggested', 'dismissed') OR author_member_id = ${member.memberId}) AND ${readableBy(sql, input.orgId, member.memberId)}`;
+        const visible = sql`(${member.role === "owner" ? 1 : 0} = 1 OR status NOT IN ('suggested', 'dismissed') OR author_member_id = ${member.memberId})`;
+        const arrival = member.principal._tag === "person" ? dismissedArrivalSql(sql) : sql`0`;
+        const readable = readableBy(sql, input.orgId, member.memberId);
         const messages = yield* SqlSchema.findAll({
           Request: Schema.Unknown,
           Result: MessageRow,
           execute: () =>
-            sql`SELECT ${sql.literal(messageColumns)} FROM kin_messages
+            sql`SELECT ${sql.literal(columns)} FROM kin_messages
               WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId} AND message_id IN (
                 SELECT message_id FROM (SELECT message_id FROM kin_messages
-                  WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId} AND seq > ${input.afterSeq} AND ${visible}
+                  WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId} AND seq > ${input.afterSeq} AND ${visible} AND ${readable} AND NOT ${arrival}
                   ORDER BY seq LIMIT 201)
                 UNION
                 SELECT message_id FROM (SELECT message_id FROM kin_messages
-                  WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId} AND change_seq > ${afterChangeSeq} AND ${visible}
+                  WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId} AND change_seq > ${afterChangeSeq} AND (${visible} OR ${arrival}) AND ${readable}
                   ORDER BY change_seq, seq LIMIT 201)
               ) ORDER BY seq LIMIT 201`,
         })(input);
@@ -1693,8 +2037,15 @@ const make = Effect.gen(function* () {
                 execute: () =>
                   sql`SELECT ${sql.literal(widgetColumns)} FROM kin_widgets WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId} AND (message_id IN ${sql.in(messages.map((m) => m.messageId))} OR widget_id IN ${sql.in(messages.flatMap((m) => (m.widgetId === null ? [] : [m.widgetId])))}) ORDER BY message_id, widget_id`,
               })(input);
+        const accessStamp =
+          input.includeAccessStamp === true && member.principal._tag === "person"
+            ? yield* linkAccessStamp(input.orgId, member.principal.personId).pipe(
+                Effect.provideService(SqlClient.SqlClient, sql),
+              )
+            : undefined;
         return {
           reset: false,
+          ...(accessStamp === undefined ? {} : { accessStamp }),
           messages: yield* linked(
             input.orgId,
             member.principal,
@@ -1722,6 +2073,24 @@ const make = Effect.gen(function* () {
         );
       },
       Effect.mapError(toRepositoryError("KinChatRepository.listOpenWaiting")),
+    ),
+    listOpenWaitingRelayedBy: Effect.fn("KinChatRepository.listOpenWaitingRelayedBy")(
+      function* (input) {
+        return yield* SqlSchema.findAll({
+          Request: Schema.Unknown,
+          Result: WaitingRow,
+          execute: () =>
+            sql`SELECT ${sql.literal(waitingBaseColumns)} FROM kin_waiting
+              WHERE org_id = ${input.orgId} AND person_id <> ${input.personId}
+                AND reason = 'question' AND widget_id IS NULL AND resolved_at IS NULL
+                AND EXISTS (SELECT 1 FROM kin_messages m WHERE m.org_id = kin_waiting.org_id
+                  AND m.message_id = kin_waiting.message_id AND m.chat_id = kin_waiting.chat_id
+                  AND json_extract(m.relay_json, '$.kind') = 'sent_by'
+                  AND json_extract(m.relay_json, '$.personId') = ${input.personId})
+              ORDER BY created_at, waiting_id`,
+        })(input).pipe(NodeSqliteClient.readOnly);
+      },
+      Effect.mapError(toRepositoryError("KinChatRepository.listOpenWaitingRelayedBy")),
     ),
     listOwnersOpenWaiting: Effect.fn("KinChatRepository.listOwnersOpenWaiting")(
       function* (input) {
@@ -1780,7 +2149,7 @@ const make = Effect.gen(function* () {
         if (input.leftAt !== null)
           return yield* new KinChatError({
             reason: "invalid_state",
-            message: "New Kin members must be active.",
+            message: "New Avalon Flow members must be active.",
           });
         return yield* sql.withTransaction(
           Effect.gen(function* () {
@@ -1809,7 +2178,7 @@ const make = Effect.gen(function* () {
             if (existing.some((member) => member.orgId !== input.orgId))
               return yield* new KinChatError({
                 reason: "not_found",
-                message: "Kin record not found.",
+                message: "Avalon Flow record not found.",
               });
             if (input.role === "owner") {
               if (input.principal._tag !== "person")
@@ -1839,7 +2208,7 @@ const make = Effect.gen(function* () {
               )
                 return yield* new KinChatError({
                   reason: "not_allowed",
-                  message: "Kin member identity conflict.",
+                  message: "Avalon Flow member identity conflict.",
                 });
               if (member.leftAt === null) {
                 if (
@@ -1849,7 +2218,7 @@ const make = Effect.gen(function* () {
                 )
                   return yield* new KinChatError({
                     reason: "not_allowed",
-                    message: "Kin member identity conflict.",
+                    message: "Avalon Flow member identity conflict.",
                   });
                 return member;
               }
@@ -1924,7 +2293,7 @@ const make = Effect.gen(function* () {
         if (input.endedAt !== null)
           return yield* new KinChatError({
             reason: "invalid_state",
-            message: "New Kin agent threads must be active.",
+            message: "New Avalon Flow agent threads must be active.",
           });
         return yield* sql.withTransaction(
           Effect.gen(function* () {
@@ -1934,7 +2303,7 @@ const make = Effect.gen(function* () {
             if (agent.retiredAt !== null)
               return yield* new KinChatError({
                 reason: "not_allowed",
-                message: "Retired Kin agents cannot register threads.",
+                message: "Retired Avalon Flow agents cannot register threads.",
               });
             const existing = yield* SqlSchema.findOneOption({
               Request: Schema.Unknown,
@@ -1946,7 +2315,7 @@ const make = Effect.gen(function* () {
               if (existing.value.orgId !== input.orgId)
                 return yield* new KinChatError({
                   reason: "not_found",
-                  message: "Kin record not found.",
+                  message: "Avalon Flow record not found.",
                 });
               if (
                 existing.value.agentId !== input.agentId ||
@@ -1955,7 +2324,7 @@ const make = Effect.gen(function* () {
               )
                 return yield* new KinChatError({
                   reason: "not_allowed",
-                  message: "Kin agent thread identity conflict.",
+                  message: "Avalon Flow agent thread identity conflict.",
                 });
               return existing.value;
             }
@@ -1973,7 +2342,7 @@ const make = Effect.gen(function* () {
         if ((input.kind === "direct") !== (input.directKey !== null))
           return yield* new KinChatError({
             reason: "invalid_state",
-            message: "Kin chat kind and direct key must agree.",
+            message: "Avalon Flow chat kind and direct key must agree.",
           });
         return yield* sql.withTransaction(
           Effect.gen(function* () {
@@ -2012,7 +2381,7 @@ const make = Effect.gen(function* () {
         return SqlSchema.findOneOption({
           Request: Schema.Unknown,
           Result: MessageRow,
-          execute: () => sql`SELECT ${sql.literal(messageColumns)} FROM kin_messages
+          execute: () => sql`SELECT ${sql.literal(columns)} FROM kin_messages
  WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId} AND author_member_id = ${input.memberId}
  AND client_message_id = ${`${input.kind}:${input.clientId}`}`,
         })(input).pipe(NodeSqliteClient.readOnly);
@@ -2046,16 +2415,20 @@ const make = Effect.gen(function* () {
                 message.body !== "" &&
                 (yield* sql`SELECT 1 FROM kin_messages
                 WHERE org_id = ${input.orgId} AND message_id = ${input.messageId} AND source_wakeup_id = ${input.wakeupId}`)
-                  .length === 0)
+                  .length === 0) ||
+              (input.onlyIfLast === true &&
+                (yield* sql`SELECT 1 FROM kin_messages WHERE org_id = ${input.orgId}
+                  AND chat_id = ${input.chatId} AND seq > ${message.seq} AND author_kind <> 'system'
+                  LIMIT 1`).length > 0)
             )
               return yield* new KinChatError({
                 reason: "not_found",
-                message: "Kin record not found.",
+                message: "Avalon Flow record not found.",
               });
             if (!(yield* wakeupRunning(input)))
               return yield* new KinChatError({
                 reason: "not_allowed",
-                message: "Kin wake-up is not running.",
+                message: "Avalon Flow wake-up is not running.",
               });
             yield* ownerOnly(input.audience, input);
             if (input.lead === true || input.money !== undefined) {
@@ -2069,7 +2442,12 @@ const make = Effect.gen(function* () {
                 : yield* briefForm({ ...input, kind: message.kind, author: message.author });
             const shaped = briefed(kept, input.body, message.body);
             const placed = yield* placeFigures({ ...input, body: shaped.body, previous: message });
-            const named = yield* named_(input.orgId, input.chatId, placed.body);
+            const named = yield* named_(
+              input.orgId,
+              input.chatId,
+              placed.body,
+              KIN_MESSAGE_BODY_MAX_LENGTH,
+            );
             yield* sql`UPDATE kin_messages SET body = ${named.body}, form = ${shaped.form},
               embeds_json = ${placed.embeds.length === 0 ? null : yield* encodeEmbeds(placed.embeds)}
               WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId} AND message_id = ${input.messageId}`;
@@ -2127,7 +2505,7 @@ const make = Effect.gen(function* () {
               )
                 return yield* new KinChatError({
                   reason: "not_found",
-                  message: "Kin record not found.",
+                  message: "Avalon Flow record not found.",
                 });
             }
             if (memberId !== null && clientId !== null) {
@@ -2135,7 +2513,7 @@ const make = Effect.gen(function* () {
                 Request: Schema.Unknown,
                 Result: MessageRow,
                 execute:
-                  () => sql`SELECT ${sql.literal(messageColumns)} FROM kin_messages WHERE org_id = ${input.orgId}
+                  () => sql`SELECT ${sql.literal(columns)} FROM kin_messages WHERE org_id = ${input.orgId}
  AND chat_id = ${input.chatId} AND author_member_id = ${memberId} AND client_message_id = ${clientId}`,
               })(input);
               if (Option.isSome(existing)) {
@@ -2155,7 +2533,7 @@ const make = Effect.gen(function* () {
                 )
                   return yield* new KinChatError({
                     reason: "not_allowed",
-                    message: "Kin message author identity conflict.",
+                    message: "Avalon Flow message author identity conflict.",
                   });
                 if (
                   // The brief's page is stored under the heading Kin gave it (`briefed`).
@@ -2173,7 +2551,7 @@ const make = Effect.gen(function* () {
                 )
                   return yield* new KinChatError({
                     reason: "not_allowed",
-                    message: "Kin message retry conflict.",
+                    message: "Avalon Flow message retry conflict.",
                   });
                 return existing.value;
               }
@@ -2181,30 +2559,33 @@ const make = Effect.gen(function* () {
             if (member !== null && member.leftAt !== null)
               return yield* new KinChatError({
                 reason: "not_found",
-                message: "Kin record not found.",
+                message: "Avalon Flow record not found.",
               });
             const agent =
               author._tag === "agent"
                 ? yield* requireRecord(agentOne({ orgId: input.orgId, agentId: author.agentId }))
                 : null;
             if (author._tag === "agent" && agent !== null) {
-              const thread = yield* requireRecord(
-                agentThreadOne({ orgId: input.orgId, threadId: author.threadId }),
-              );
-              if (
-                agent.ownerPersonId !== author.ownerPersonId ||
-                thread.agentId !== agent.agentId ||
-                thread.endedAt !== null ||
-                agent.retiredAt !== null
-              )
+              if (agent.ownerPersonId !== author.ownerPersonId || agent.retiredAt !== null)
                 return yield* new KinChatError({
                   reason: "not_found",
-                  message: "Kin record not found.",
+                  message: "Avalon Flow record not found.",
                 });
+              // Kin may post a mail rule proposal before its destination lead has run a turn.
+              if (input.serverPosted !== "mail_rule") {
+                const thread = yield* requireRecord(
+                  agentThreadOne({ orgId: input.orgId, threadId: author.threadId }),
+                );
+                if (thread.agentId !== agent.agentId || thread.endedAt !== null)
+                  return yield* new KinChatError({
+                    reason: "not_found",
+                    message: "Avalon Flow record not found.",
+                  });
+              }
             }
             if (
               author._tag === "agent" &&
-              input.serverPosted !== true &&
+              input.serverPosted === undefined &&
               !(input.wakeupId !== undefined
                 ? yield* wakeupRunning({
                     orgId: input.orgId,
@@ -2222,7 +2603,7 @@ const make = Effect.gen(function* () {
             )
               return yield* new KinChatError({
                 reason: "not_allowed",
-                message: "Kin wake-up is not running.",
+                message: "Avalon Flow wake-up is not running.",
               });
             if (input.replyTo !== null) {
               const reply = yield* requireRecord(
@@ -2231,7 +2612,7 @@ const make = Effect.gen(function* () {
               if (reply.chatId !== input.chatId)
                 return yield* new KinChatError({
                   reason: "not_found",
-                  message: "Kin record not found.",
+                  message: "Avalon Flow record not found.",
                 });
             }
             if (input.widgetId !== null) {
@@ -2241,7 +2622,7 @@ const make = Effect.gen(function* () {
               if (widget.chatId !== input.chatId)
                 return yield* new KinChatError({
                   reason: "not_found",
-                  message: "Kin record not found.",
+                  message: "Avalon Flow record not found.",
                 });
             }
             if (input.sentBy !== null) {
@@ -2263,7 +2644,7 @@ const make = Effect.gen(function* () {
               if (mentioned.chatId !== input.chatId || mentioned.leftAt !== null)
                 return yield* new KinChatError({
                   reason: "not_found",
-                  message: "Kin record not found.",
+                  message: "Avalon Flow record not found.",
                 });
             }
             yield* ownerOnly(input.audience, input);
@@ -2285,12 +2666,13 @@ const make = Effect.gen(function* () {
               author._tag === "agent" &&
               input.kind === "text" &&
               input.wakeupId !== undefined &&
-              input.placeReplyFigures === true &&
+              input.placeReplyFigures !== undefined &&
               body !== "" &&
               input.widgetId === null
                 ? yield* placeFigures({
                     ...input,
                     body,
+                    namedOnly: input.placeReplyFigures === "named",
                     agentId: author.agentId,
                     threadId: author.threadId,
                     wakeupId: input.wakeupId,
@@ -2313,12 +2695,17 @@ const make = Effect.gen(function* () {
             // People read an entry by its name, not Kin's key for it.
             const named =
               author._tag === "agent" && input.kind === "text"
-                ? yield* named_(input.orgId, input.chatId, placed.body)
+                ? yield* named_(
+                    input.orgId,
+                    input.chatId,
+                    placed.body,
+                    input.placeReplyFigures === undefined ? undefined : KIN_MESSAGE_BODY_MAX_LENGTH,
+                  )
                 : { body: placed.body, json: null };
             const inserted =
               yield* sql`INSERT INTO kin_messages (message_id, org_id, chat_id, seq, author_kind, author_person_id, author_agent_id,
  author_owner_person_id, author_thread_id, author_member_id, author_role, kind, body, attachments_json, refs_json, intent, mentions_json, reply_to,
- widget_id, floor_run_id, status, sent_by, client_message_id, created_at, edited_at, silent, form, discussion_id, relay_json, origin_json, when_json, embeds_json, source_wakeup_id)
+ widget_id, floor_run_id, status, sent_by, client_message_id, created_at, edited_at, silent, form, discussion_id, relay_json, origin_json, when_json, embeds_json, source_wakeup_id, ask_ref_json, file_refs_json)
  VALUES (${input.messageId}, ${input.orgId}, ${input.chatId}, ${seq}, ${author._tag},
  ${member?.principal._tag === "person" ? member.principal.personId : null}, ${member?.principal._tag === "agent" ? member.principal.agentId : null},
  ${agent?.ownerPersonId ?? null}, ${author._tag === "agent" ? author.threadId : null},
@@ -2328,12 +2715,14 @@ const make = Effect.gen(function* () {
  ${input.relay === undefined ? null : yield* encodeRelay(input.relay)},
  ${input.origin === undefined ? null : yield* encodeOrigin(input.origin)},
  ${input.when === undefined ? null : yield* encodeWhen(input.when)},
- ${placed.embeds.length === 0 ? null : yield* encodeEmbeds(placed.embeds)}, ${(input.body === "" || input.placeReplyFigures === true) && author._tag === "agent" ? (input.wakeupId ?? null) : null})
+ ${placed.embeds.length === 0 ? null : yield* encodeEmbeds(placed.embeds)}, ${(input.body === "" || input.placeReplyFigures !== undefined || input.recordWakeup === true) && author._tag === "agent" ? (input.wakeupId ?? null) : null},
+ ${input.askRef === undefined ? null : yield* encodeAskRef(input.askRef)},
+ ${input.fileRefs === undefined || input.fileRefs.length === 0 ? null : yield* encodeFileRefs(input.fileRefs.map(({ id }) => ({ id })))})
  ON CONFLICT DO NOTHING RETURNING message_id`;
             if (inserted.length === 0)
               return yield* new KinChatError({
                 reason: "not_found",
-                message: "Kin record not found.",
+                message: "Avalon Flow record not found.",
               });
             yield* keepNames(input.orgId, input.messageId, named.json);
             yield* keepFigures(input, placed.figures);
@@ -2362,28 +2751,26 @@ const make = Effect.gen(function* () {
               if (viewer !== null && (viewer.chatId !== input.chatId || viewer.leftAt !== null))
                 return yield* new KinChatError({
                   reason: "not_found",
-                  message: "Kin record not found.",
+                  message: "Avalon Flow record not found.",
                 });
               const rows = yield* SqlSchema.findAll({
                 Request: Schema.Unknown,
                 Result: MessageRow,
                 execute:
-                  () => sql`SELECT ${sql.literal(messageColumns)} FROM kin_messages WHERE org_id = ${input.orgId}
+                  () => sql`SELECT ${sql.literal(columns)} FROM kin_messages WHERE org_id = ${input.orgId}
  AND chat_id = ${input.chatId} AND seq < ${request.beforeSeq}
- AND (${viewer === null || viewer.role === "owner" ? 1 : 0} = 1 OR status NOT IN ('suggested', 'dismissed') OR author_member_id = ${viewer?.memberId ?? null})
+ AND ${historyStatus(viewer === null || viewer.role === "owner" ? sql`1` : sql`0`, viewer?.memberId ?? null)}
  AND ${readableBy(sql, input.orgId, viewer?.memberId)}
+ AND NOT ${viewer?.principal._tag === "person" ? dismissedArrivalSql(sql) : sql`0`}
  ORDER BY seq DESC LIMIT ${request.limit + 1}`,
               })(input);
               const shaped = rows
                 .slice(0, request.limit)
                 .reverse()
                 .map((m) => messageForViewer(m, viewer?.principal));
-              const messages =
-                input.links === false
-                  ? shaped
-                  : yield* linked(input.orgId, viewer?.principal, shaped, {
-                      receipts: input.receipts !== false,
-                    });
+              const messages = yield* linked(input.orgId, viewer?.principal, shaped, {
+                receipts: input.receipts !== false,
+              });
               const widgets =
                 messages.length === 0
                   ? []
@@ -2414,7 +2801,7 @@ const make = Effect.gen(function* () {
           Request: Schema.Unknown,
           Result: MessageRow,
           execute:
-            () => sql`SELECT ${sql.literal(messageColumns)} FROM kin_messages WHERE org_id = ${input.orgId}
+            () => sql`SELECT ${sql.literal(columns)} FROM kin_messages WHERE org_id = ${input.orgId}
  AND chat_id = ${input.chatId} AND seq > ${request.afterSeq}${input.beforeSeq === undefined ? sql`` : sql` AND seq < ${input.beforeSeq}`}
  AND (${input.viewerMemberId ?? null} IS NULL OR status NOT IN ('suggested', 'dismissed') OR author_member_id = ${input.viewerMemberId ?? null} OR EXISTS (SELECT 1 FROM kin_chat_members WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId} AND member_id = ${input.viewerMemberId ?? null} AND role = 'owner'))
  AND ${readableBy(sql, input.orgId, input.viewerMemberId, input.fromHistoryFloor === true ? input.chatId : undefined)} ORDER BY seq ${input.latest === true ? sql`DESC` : sql`ASC`} LIMIT ${request.limit}`,
@@ -2440,7 +2827,10 @@ const make = Effect.gen(function* () {
         yield* ownerOnly(input.audience, input);
         const message = yield* requireRecord(messageOne(input));
         if (message.chatId !== input.chatId)
-          return yield* new KinChatError({ reason: "not_found", message: "Kin record not found." });
+          return yield* new KinChatError({
+            reason: "not_found",
+            message: "Avalon Flow record not found.",
+          });
         yield* validateWidgetReferences(input);
         const state = yield* encodeWidgetState(input.state);
         const awaiting = yield* encodeAwaiting(input.awaiting);
@@ -2452,7 +2842,10 @@ const make = Effect.gen(function* () {
  ${input.feed?.kind ?? null}, ${input.feed?.key ?? null}, ${awaiting}, ${input.pinnedAt}, ${input.closedAt}, ${input.updatedAt})
  ON CONFLICT DO NOTHING RETURNING widget_id`;
         if (inserted.length === 0)
-          return yield* new KinChatError({ reason: "not_found", message: "Kin record not found." });
+          return yield* new KinChatError({
+            reason: "not_found",
+            message: "Avalon Flow record not found.",
+          });
         yield* sql`UPDATE kin_messages SET widget_id = ${input.widgetId}
  WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId} AND message_id = ${input.messageId} AND widget_id IS NULL`;
       },
@@ -2483,7 +2876,7 @@ const make = Effect.gen(function* () {
             if (Option.isNone(updated))
               return yield* new KinChatError({
                 reason: "widget_changed",
-                message: "This card changed or was answered. Look at it again.",
+                message: REFUSAL_WORDS.cardChanged,
               });
             return updated.value;
           }),
@@ -2508,7 +2901,10 @@ const make = Effect.gen(function* () {
         const seq = yield* decodeSeq(input.seq);
         const member = yield* requireRecord(memberOne(input));
         if (member.chatId !== input.chatId)
-          return yield* new KinChatError({ reason: "not_found", message: "Kin record not found." });
+          return yield* new KinChatError({
+            reason: "not_found",
+            message: "Avalon Flow record not found.",
+          });
         const capped = sql`MIN(${seq}, (SELECT last_seq FROM kin_chats WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId}))`;
         yield* sql`INSERT INTO kin_read_state (org_id, chat_id, member_id, last_read_seq, answered_seq, updated_at)
  VALUES (${input.orgId}, ${input.chatId}, ${input.memberId}, ${capped}, ${input.answered === true ? capped : 0}, ${input.updatedAt})
@@ -2643,6 +3039,8 @@ const make = Effect.gen(function* () {
         yield* sql`DELETE FROM kin_widgets WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId}`;
         yield* sql`DELETE FROM kin_turn_figures WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId}`;
         yield* sql`DELETE FROM kin_messages WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId}`;
+        const pins = yield* sql`DELETE FROM kin_chat_pins
+          WHERE org_id = ${input.orgId} AND chat_id = ${input.chatId} RETURNING pin_id`;
         // `last_seq` keeps counting: members' read and join positions are seqs of this chat.
         const [counters] = yield* sql<{ lastSeq: number; lastChangeSeq: number }>`
           UPDATE kin_chats SET last_message_at = NULL, change_seq = change_seq + 1,
@@ -2662,6 +3060,7 @@ const make = Effect.gen(function* () {
           abortedWakeupIds: aborted.map((row) => KinWakeupId.make(row.wakeupId)),
           agentIds: [...new Set(dropped.map((row) => KinAgentId.make(row.agentId)))],
           endedSuggestion: ended.length > 0,
+          removedPins: pins.length > 0,
         };
       },
       (effect) => sql.withTransaction(effect),

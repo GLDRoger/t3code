@@ -1,10 +1,10 @@
 import type { KinAgentId, KinOrgId } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { heldWork } from "./KinBudget.ts";
 import { DAY_MS } from "../durations.ts";
+import { iso } from "../dayText.ts";
 
 /**
  * What a lead started and where it stands now, read from Kin's own rows at turn time, so the
@@ -12,7 +12,7 @@ import { DAY_MS } from "../durations.ts";
  */
 
 export const STARTED_RULE =
-  "Where the tasks you started (task is the id task_cancel takes), the requests you passed on, the entries you gave others and anything waiting on the daily limit stand now, as Kin's records have them. Say only what this shows; when something you mention isn't here, check before you say where it stands. completed means a task finished, not what it found: read its result with task_status before you report it.";
+  "Where the tasks you started (task is the id task_cancel takes), the requests you passed on, the entries you gave others and anything waiting on the daily limit stand now, as Avalon Flow's records have them. Say only what this shows; when something you mention isn't here, check before you say where it stands. completed means a task finished, not what it found: read its result with task_status before you report it.";
 const TASKS_CAP = 8;
 const HANDOFFS_CAP = 5;
 const ASSIGNED_CAP = 8;
@@ -24,7 +24,6 @@ const cut = (text: string) => {
     ? chars.join("")
     : `${chars.slice(0, SUMMARY_CHARS - 1).join("")}…`;
 };
-const iso = (at: number) => DateTime.formatIso(DateTime.makeUnsafe(at));
 // A hand-off's event: queued is not picked up yet, claimed is being worked on.
 const HANDOFF_STATE: Record<string, string> = {
   queued: "not picked up yet",

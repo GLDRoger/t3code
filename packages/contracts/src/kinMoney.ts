@@ -27,29 +27,28 @@ export type KinSignedMoney = typeof KinSignedMoney.Type;
 /** One figure per currency, home first, then by code; an empty list is nothing. */
 export const KinMoneyTotals = Schema.Array(KinSignedMoney);
 export type KinMoneyTotals = typeof KinMoneyTotals.Type;
-/**
- * Totals in more than one currency as one figure in `home`, at the rates the owner set: an
- * estimate, never an exact figure. `missing` has no rate and is left out of `total`.
- */
-export const KinMoneyAbout = Schema.Struct({
-  home: KinCurrency,
-  total: KinSignedMoney,
-  missing: Schema.Array(KinCurrency),
-});
-export type KinMoneyAbout = typeof KinMoneyAbout.Type;
-
 /** A built-in list (`work`, `clients`, `expenses`) or one defined in chat. */
 export const KinListId = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9_]{1,39}$/));
 export type KinListId = typeof KinListId.Type;
-/** A real calendar day as YYYY-MM-DD from year 1000: `Date.parse` takes 30 February as 2 March. */
-export const isCalendarDay = (value: string) => {
-  const match = /^([1-9]\d{3})-(\d{2})-(\d{2})$/.exec(value);
+const ISO_DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
+export const KinDayShape = Schema.String.check(Schema.isPattern(ISO_DAY));
+
+const isFourDigitCalendarDay = (value: string) => {
+  const match = ISO_DAY.exec(value);
   if (match === null) return false;
   const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
   const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
   const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
   return days !== undefined && day >= 1 && day <= days;
 };
+/** A real calendar day as YYYY-MM-DD from year 1000: `Date.parse` takes 30 February as 2 March. */
+export const isCalendarDay = (value: string) => value[0] !== "0" && isFourDigitCalendarDay(value);
+
+/** Some wire contracts already accept the full four-digit year range. */
+export const KinFourDigitDay = KinDayShape.check(
+  Schema.makeFilter(isFourDigitCalendarDay, { expected: "a real YYYY-MM-DD calendar date" }),
+);
+
 /** An ISO day or time as epoch ms, NaN unless it parses and its day is real. */
 export const calendarTimeMillis = (value: string) =>
   isCalendarDay(value.slice(0, 10)) &&
@@ -57,11 +56,24 @@ export const calendarTimeMillis = (value: string) =>
     ? Date.parse(value)
     : Number.NaN;
 /** A calendar day in the owner's time zone. */
-export const KinDay = Schema.String.check(
-  Schema.isPattern(/^\d{4}-\d{2}-\d{2}$/),
+export const KinDay = KinDayShape.check(
   Schema.makeFilter(isCalendarDay, { expected: "a real YYYY-MM-DD calendar date" }),
 );
 export type KinDay = typeof KinDay.Type;
+/**
+ * Totals in more than one currency as one figure in `home`: an estimate, never an exact figure.
+ * `missing` has no rate and is left out of `total`. Once the host holds reference rates for it,
+ * `basis` says whose rates it used (a person's, the reference's, or both) and `asOf` the oldest
+ * reference day among them; absent, every rate is one a person typed, as on older hosts.
+ */
+export const KinMoneyAbout = Schema.Struct({
+  home: KinCurrency,
+  total: KinSignedMoney,
+  missing: Schema.Array(KinCurrency),
+  basis: Schema.optional(Schema.Literals(["mine", "reference", "mixed"])),
+  asOf: Schema.optional(KinDay),
+});
+export type KinMoneyAbout = typeof KinMoneyAbout.Type;
 
 /**
  * When a repeating entry closes, Kin creates the next one, once: a month, a quarter or a year
@@ -127,8 +139,17 @@ export type KinPaymentSource = typeof KinPaymentSource.Type;
 export const KinBankKnown = Schema.Struct({ through: Schema.NullOr(KinDay) });
 export type KinBankKnown = typeof KinBankKnown.Type;
 export const KinPayment = Schema.Struct({
+  creditNote: Schema.optionalKey(Schema.Struct({ key: Schema.String, number: Schema.String })),
+  splitCredit: Schema.optionalKey(Schema.String),
+  appliedCredit: Schema.optionalKey(Schema.String),
+  /** Set from a client's credit; voided, it went back to that credit rather than being taken back. */
+  fromCredit: Schema.optionalKey(Schema.Literal(true)),
+  /** The payment this one replaced. */
+  corrects: Schema.optionalKey(Schema.String),
   paymentId: TrimmedNonEmptyString,
   amount: KinMoney,
+  received: Schema.optionalKey(KinMoney),
+  rate: Schema.optionalKey(Schema.String),
   paidOn: KinDay,
   note: Schema.String,
   recordedAt: IsoDateTime,

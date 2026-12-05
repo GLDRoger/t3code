@@ -20,10 +20,11 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
-import * as Sqlite from "../../persistence/Sqlite.ts";
+import * as ArrivalStore from "../arrivals/ArrivalStore.ts";
 import { KinChatHub } from "../chat/KinChatHub.ts";
 import { KinChatService } from "../chat/KinChatService.ts";
 import * as Chat from "../chat/layer.ts";
+import { KinDeferralGithubReader } from "../triggers/deferralGithub.ts";
 import { deliverHeld } from "../triggers/heldDelivery.ts";
 import { reholdAfter } from "../triggers/quietHold.ts";
 import { holderBody } from "./holderNotice.ts";
@@ -41,12 +42,16 @@ import {
   DRAFT_CHASE,
   DRAFT_DEAL,
   DRAFT_DOCUMENT,
+  DRAFT_MEETING_OUTCOME,
   DRAFT_MEETING_PREP,
   docHeadStart,
   draftWakeGone,
   DRAFT_FROM_MAILBOX,
   draftWakeText,
+  PROPOSE_PLAN,
+  PROPOSE_STEP,
 } from "./draftWake.ts";
+import { RoutineHasNowState } from "./nowState.ts";
 import { buildPulseSection } from "./prompt.ts";
 import { screenFacts } from "./people.ts";
 import { factSig, markTold, untold } from "./told.ts";
@@ -54,10 +59,14 @@ import { offTurnTexts } from "./senses/numbers.ts";
 import { wakeHeldUntil } from "./prepareWake.ts";
 import { morningMoneyLines } from "./morningMoney.ts";
 import { KIN_OWNER_LEVEL, viewerOfPeople } from "../work/teamView.ts";
+import { repaidShortLine } from "./senses/bank.ts";
 import { projectLastMoved } from "./senses/projects.ts";
 import { buildWeeklySection, wantsWeekly, WEEK_FIGURES_TITLE, weeklyFigures } from "./weekly.ts";
 import { ensureBankList } from "../work/statements/bankList.ts";
+import { UNREAD_ALERT_MARKER } from "../work/statements/bankAlerts.ts";
 import { formatMoneyPlain } from "../work/money.ts";
+import { makeMigratedSqliteLayer } from "../persistence/migratedSqlite.testkit.ts";
+import { withFixtureClock } from "../fixtureClock.testkit.ts";
 
 // Invented org, people, entries and money only; nothing here reads a real database.
 const orgId = KinOrgId.make("org");
@@ -71,10 +80,11 @@ const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 const stamp = "2026-10-01T00:00:00.000Z";
 
+const sqlite = makeMigratedSqliteLayer();
 const layer = KinShell.layer.pipe(
   Layer.provideMerge(KinEventQueue.layer),
   Layer.provideMerge(KinPersistence.layer),
-  Layer.provideMerge(Sqlite.layerMemory),
+  Layer.provideMerge(sqlite),
 );
 
 interface Entry {
@@ -360,7 +370,7 @@ const keyed = (facts: ReadonlyArray<KinPulseFact>, sense: string, subject: strin
   facts.filter((fact) => fact.sense === sense && fact.subject.key === subject);
 
 // One row per sense: the subject it is about and the instant it becomes true.
-const SENSES: ReadonlyArray<readonly [string, string, number]> = [
+const SENSES: ReadonlyArray<readonly [string, string, number, string?, string?]> = [
   ["task_late", "W-1", B + 10 * DAY],
   ["task_due_soon", "W-2", B + 20 * DAY - 24 * HOUR],
   ["task_stalled", "W-3", B + 3 * DAY],
@@ -394,12 +404,21 @@ const SENSES: ReadonlyArray<readonly [string, string, number]> = [
   ["meeting_passed", "W-14", B + 5 * DAY + 2 * HOUR],
   // C-2's silence counts from P-4, the project we finished for them, not from its creation.
   ["client_cold", "C-2", B + 40 * DAY],
+  [
+    "bill_due",
+    "EXP-90",
+    B + 26 * DAY,
+    "bill_due:EXP-90:soon=2026-11-30",
+    "₹450 to Acme Hosting, due today. It is marked paid by an owner-level tap on its page in Money.",
+  ],
+  ["bill_due", "EXP-90", B + 30 * DAY, "bill_due:EXP-90:due=2026-11-30"],
+  ["bill_paid_seen", "BNK-90", B + 26 * DAY],
 ];
 
 const decodeEvent = Schema.decodeUnknownSync(KinEvent);
 
 /** Chat services too, for the notices Kin posts itself. */
-const chatLayer = Chat.layer.pipe(Layer.provideMerge(Sqlite.layerMemory));
+const chatLayer = Chat.layer.pipe(Layer.provideMerge(sqlite), withFixtureClock(B));
 
 /** Meera may message the Chief of staff. */
 const letMate = Effect.gen(function* () {
@@ -439,16 +458,172 @@ const holderWakes = Effect.fn("test.holderWakes")(function* () {
 });
 
 describe("KinPulse", () => {
+  it.effect("tells a recent mailbox gap once, only to readers who can see the mailbox", () =>
+    Effect.gen(function* () {
+      yield* seed;
+      const sql = yield* SqlClient.SqlClient;
+      const zone = "Asia/Kolkata";
+      yield* sql`UPDATE kin_trigger_settings SET time_zone = ${zone} WHERE org_id = ${orgId}`;
+      yield* sql`INSERT INTO kin_connections (org_id, connection_id, preset, label, kind,
+          url_host, auth, reach, state, account_label, created_at, updated_at, person_id, removed_at)
+        VALUES (${orgId}, 'company', 'google', 'Company mail', 'builtin', 'google.example',
+          'oauth', 'closed', 'active', 'rhea@tidewater.example', 1, 1, NULL, NULL),
+          (${orgId}, 'own', 'google', 'Own mail', 'builtin', 'google.example',
+          'oauth', 'closed', 'active', NULL, 1, 1, ${mate}, NULL),
+          (${orgId}, 'removed', 'google', 'Removed mail', 'builtin', 'google.example',
+          'oauth', 'closed', 'active', NULL, 1, 1, ${mate}, 2)`;
+      const from = Date.UTC(2026, 10, 25, 3, 30);
+      const to = from + 5 * HOUR;
+      const at = to + MINUTE;
+      for (const connection of ["company", "own", "removed"])
+        yield* ArrivalStore.gap(orgId, connection, { from, to }, "Feed gap");
+      yield* ArrivalStore.gap(
+        orgId,
+        "company",
+        { from: from - 7 * DAY, to: to - 7 * DAY },
+        "Old gap",
+      );
+      const [stored] = yield* sql<{ id: string }>`SELECT arrival_id AS id FROM kin_arrivals
+        WHERE org_id = ${orgId} AND connection_id = 'company' AND noticed_at = ${to}
+        ORDER BY arrival_id`;
+
+      const gaps = (viewer?: KinPulse.Viewer) =>
+        read(at, viewer).pipe(
+          Effect.map(({ facts }) => facts.filter((fact) => fact.key.startsWith("mail_gap:"))),
+        );
+      const ownerGaps = yield* gaps();
+      assert.lengthOf(ownerGaps, 2);
+      const line =
+        "Not read 25 Nov, 09:00–14:00. Checking approved senders' mail now; other mail from then hasn't been looked at.";
+      const company = ownerGaps.find((fact) => fact.key === `mail_gap:${stored!.id}`)!;
+      assert.include(company, {
+        sense: "mail_gap",
+        family: "system",
+        wake: "brief",
+        consequence: line,
+      });
+      assert.deepStrictEqual(company.actor, { _tag: "owner" });
+      assert.strictEqual(DateTime.toEpochMillis(company.since), to);
+
+      const personal = yield* gaps({ _tag: "people", people: [mate] });
+      assert.lengthOf(personal, 1);
+      assert.deepStrictEqual(personal[0]!.actor, { _tag: "person", personId: mate });
+      assert.strictEqual(personal[0]!.subject.title, "Own mail");
+      assert.includeDeepMembers(ownerGaps, personal);
+      assert.isEmpty(yield* gaps({ _tag: "people", people: [KinPersonId.make("zoya")] }));
+      assert.isEmpty(yield* gaps({ _tag: "people", people: [mate, owner] }));
+      assert.isEmpty(yield* gaps({ _tag: "people", people: [mate], excludeOwnMail: true }));
+      assert.isEmpty(screenFacts(ownerGaps, undefined));
+      assert.lengthOf(screenFacts(ownerGaps, ["mail_gap"]), 2);
+
+      const checkIn = yield* buildPulseSection({
+        orgId,
+        agentId: chief,
+        now: at,
+        wokeFor: [],
+        checkIn: new Set([company.key]),
+      });
+      assert.strictEqual(checkIn?.byProject[0]?.facts[0]?.consequence, line);
+      const told = { orgId, personId: owner, at, zone, facts: [company], anyState: true };
+      assert.lengthOf(yield* untold(told), 1);
+      yield* markTold({ ...told, eventId: "mail-gap-checkin" });
+      const next = (yield* read(at + DAY)).facts.filter((fact) => fact.key === company.key);
+      assert.lengthOf(next, 1);
+      assert.isEmpty(yield* untold({ ...told, at: at + DAY, facts: next }));
+
+      // "I've got it" holds for as long as the gap is shown, not the usual 3 days.
+      const handled = yield* KinPulse.handle({
+        orgId,
+        at,
+        viewer: { _tag: "owner" },
+        by: { _tag: "person", personId: owner },
+        factKey: company.key,
+        action: "got_it",
+      });
+      assert.strictEqual(DateTime.toEpochMillis(handled.handled!.until!), to + 7 * DAY);
+      const later = (yield* read(at + KinPulse.GOT_IT_MS)).facts.find(
+        (fact) => fact.key === company.key,
+      );
+      assert.isNotNull(later?.handled);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("an afternoon check-in has live state while an ordinary pulse turn has none", () =>
+    Effect.gen(function* () {
+      yield* seed;
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE kin_people SET access = 'owner' WHERE org_id = ${orgId} AND person_id = ${owner}`;
+      const input = { orgId, agentId: chief, now: Date.parse("2026-11-09T15:00:00Z"), wokeFor: [] };
+      assert.isUndefined(yield* buildPulseSection({ ...input, checkIn: new Set() }));
+      yield* sql`INSERT INTO kin_connections (org_id, connection_id, preset, label, kind, url_host,
+          auth, reach, state, account_label, created_at, updated_at, person_id)
+        VALUES (${orgId}, 'accounts', 'google', 'Accounts', 'builtin', 'gmail.googleapis.com',
+          'oauth', 'closed', 'active', 'accounts@tidewater.example', 0, 0, NULL)`;
+      yield* sql`UPDATE kin_people SET access = 'member' WHERE org_id = ${orgId} AND person_id = ${owner}`;
+      assert.isUndefined(yield* buildPulseSection({ ...input, checkIn: new Set() }));
+      yield* sql`UPDATE kin_people SET access = 'owner' WHERE org_id = ${orgId} AND person_id = ${owner}`;
+      const quiet = yield* buildPulseSection({ ...input, checkIn: new Set() });
+      assert.deepStrictEqual(quiet?.now, {
+        at: "Mon 9 Nov, 15:00",
+        lines: ["Accounts (accounts@tidewater.example): signed in"],
+      });
+
+      yield* sql`INSERT INTO kin_record_links (org_id, record_id, kind, target, relation, created_at)
+        VALUES (${orgId}, 'r-W-5', 'pull_request', 'https://github.com/tidewater/app/pull/41', 'relates', 0),
+               (${orgId}, 'r-W-8', 'pull_request', 'https://github.com/tidewater/app/pull/45', 'relates', 0)`;
+      const [shown] = keyed((yield* read(input.now)).facts, "theirs_late", "W-5");
+      assert.isDefined(shown);
+      const section = buildPulseSection({ ...input, checkIn: new Set([shown.key]) });
+      const afternoon = yield* section.pipe(
+        Effect.provideService(KinDeferralGithubReader, {
+          readRepo: (_org, _repo, numbers) =>
+            Effect.sync(() => {
+              assert.deepStrictEqual(numbers, [41]);
+              return new Map([
+                [41, { state: "merged", author: "zoya-dev", assignees: [], linkedPrs: [] }],
+              ]);
+            }),
+        }),
+      );
+      assert.deepStrictEqual(afternoon?.now?.lines, [
+        "Accounts (accounts@tidewater.example): signed in",
+        "tidewater/app#41 by zoya-dev: merged",
+      ]);
+      const morningPulse = yield* section.pipe(Effect.provideService(RoutineHasNowState, true));
+      assert.deepStrictEqual(morningPulse?.byProject, afternoon?.byProject);
+      assert.notProperty(morningPulse, "now");
+      const ordinary = yield* buildPulseSection({ ...input, wokeFor: [shown.key] });
+      assert.isDefined(ordinary);
+      assert.notProperty(ordinary, "now");
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("each sense is absent a minute before its line and present at it", () =>
     Effect.gen(function* () {
       yield* seed;
-      for (const [sense, subject, at] of SENSES) {
-        assert.lengthOf(
-          keyed((yield* read(at - MINUTE)).facts, sense, subject),
-          0,
-          `${sense} early`,
-        );
-        assert.lengthOf(keyed((yield* read(at)).facts, sense, subject), 1, `${sense} at its line`);
+      yield* ensureBankList(orgId, B);
+      yield* insert({
+        id: "EXP-90",
+        list: "expenses",
+        dueAt: B + 30 * DAY - 1,
+        amount: 450_00,
+        fields: '{"vendor":"Acme Hosting"}',
+      });
+      yield* insert({
+        id: "BNK-90",
+        list: "bank_transactions",
+        title: "Acme Hosting",
+        dateAt: B + 26 * DAY,
+        amount: 450_00,
+        fields: '{"direction":"debit"}',
+      });
+      for (const [sense, subject, at, key, onDueDay] of SENSES) {
+        const matching = (facts: ReadonlyArray<KinPulseFact>) =>
+          keyed(facts, sense, subject).filter((fact) => key === undefined || key === fact.key);
+        assert.lengthOf(matching((yield* read(at - MINUTE)).facts), 0, `${sense} early`);
+        assert.lengthOf(matching((yield* read(at)).facts), 1, `${sense} at its line`);
+        if (onDueDay !== undefined)
+          assert.strictEqual(matching((yield* read(at + 3 * DAY)).facts)[0]?.consequence, onDueDay);
       }
       const sql = yield* SqlClient.SqlClient;
       yield* sql`INSERT INTO kin_events (event_id, org_id, agent_id, tag, priority, json,
@@ -484,7 +659,7 @@ describe("KinPulse", () => {
         (fact) => fact.sense === "renewal_due" && fact.scope.projectKey === "P-1",
       );
       assert.deepStrictEqual(renewals.map((fact) => fact.subject.key).toSorted(), ["DT-2", "DT-3"]);
-      // A suggested repeating invoice's next draft names no amount and waits on Keep.
+      // A suggested repeating invoice's next draft names no amount and is not yet kept.
       yield* insert({
         id: "INV-17",
         list: "invoices",
@@ -494,7 +669,7 @@ describe("KinPulse", () => {
         dateAt: B + 15 * DAY,
       });
       const [retainer] = keyed((yield* read(B + 10 * DAY)).facts, "retainer_due", "INV-17");
-      assert.match(retainer!.consequence, /; it is still a draft that waits on Keep\.$/);
+      assert.match(retainer!.consequence, /; it is still a draft, suggested and not yet kept\.$/);
       assert.notInclude(retainer!.consequence, "12,345");
 
       // V27: our own task under a client is a late task, not something we owe the client.
@@ -973,7 +1148,7 @@ describe("KinPulse", () => {
       yield* promised("W-52", dev);
       yield* sql`UPDATE kin_people SET removed_at = 0 WHERE person_id = ${dev}`;
       const line =
-        "W-42 Homepage mockups, which Zoya promised you by Tue 3 Nov, is late. Kin has told Zoya.";
+        "W-42 Homepage mockups, which Zoya promised you by Tue 3 Nov, is late. Avalon Flow has told Zoya.";
       const late = (days: number) => B + (2 + days) * DAY + 12 * HOUR;
       for (const at of [late(1), late(2), late(3), late(6), late(7)]) {
         yield* TestClock.setTime(at);
@@ -1174,6 +1349,91 @@ describe("KinPulse", () => {
       }).pipe(Effect.provide(chatLayer)),
   );
 
+  // E2: a company mailbox's Confirm card is an ask to the owners; the ask ends (expired, moot,
+  // replaced) while its kin_connection_asks row stays 'open', so a reader reads the ask's state.
+  it.effect("a company mail card whose ask expired no longer stands for the late task", () =>
+    Effect.gen(function* () {
+      yield* salesDay;
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO kin_connections (org_id, connection_id, preset, label, kind,
+            url_host, auth, reach, state, account_label, created_at, updated_at, person_id)
+          VALUES (${orgId}, 'conn-mate', 'google', 'meera@invented.example', 'builtin',
+            'gmail.googleapis.com', 'oauth', 'closed', 'active', 'meera@invented.example', 0, 0,
+            ${mate})`;
+      yield* sql`INSERT INTO kin_connections (org_id, connection_id, preset, label, kind,
+            url_host, auth, reach, state, account_label, created_at, updated_at)
+          VALUES (${orgId}, 'conn-co', 'google', 'hello@invented.example', 'builtin',
+            'gmail.googleapis.com', 'oauth', 'closed', 'active', 'hello@invented.example', 0, 0)`;
+      const key = `task_late:W-30:due=${B + 2 * DAY}`;
+      const drafted = Effect.fn("test.drafted")(function* (at: number) {
+        yield* TestClock.setTime(at);
+        return (yield* KinPulse.tick(orgId, at)).drafted.map((one) => one.key);
+      });
+      // A company mail for W-30 waits on its Confirm card, an ask to the owners: it stands.
+      yield* sql`INSERT INTO kin_connection_asks (org_id, ask_id, connection_id, tool_name,
+            pin_digest, payload_json, agent_id, wakeup_id, chat_id, entry_record_id, proposed_at,
+            widget_id)
+          VALUES (${orgId}, 'ask-co', 'conn-co', 'mail_send', 'p', '{}', ${growth}, 'w', 'c',
+            'r-W-30', 0, 'card-co')`;
+      yield* sql`INSERT INTO kin_asks (org_id, ask_id, serial, agent_id, asker_chat_id,
+            person_id, recipient, chat_id, widget_id, request_key, about_json, question, due_at,
+            expires_at, asked_at, agent_name, person_name, chat_name, buttons_json, protected)
+          VALUES (${orgId}, 'ASK-PRB2', 902, ${growth}, 'c', ${owner}, 'owner_level', 'c-owner',
+            'card-co', '["host","card-co"]', '[]', 'Send this mail?', ${NOON_LA + DAY},
+            ${NOON_LA + 8 * DAY}, ${NOON_LA - DAY}, 'Growth', 'the owners', 'Growth',
+            '["Confirm","Cancel"]', 1)`;
+      assert.deepStrictEqual(yield* drafted(NOON_LA), []);
+      // Its ask expired with nothing sent (the row stays 'open', as E2 leaves it): no card is
+      // open on W-30 any more, so the chase is drafted.
+      yield* sql`UPDATE kin_asks SET ending = 'expired', ended_at = ${NOON_LA}
+          WHERE widget_id = 'card-co'`;
+      yield* sql`DELETE FROM kin_pulse_told WHERE person_id = ${`draft:${mate}`}`;
+      assert.deepStrictEqual(yield* drafted(NOON_LA + HOUR), [key]);
+    }).pipe(Effect.provide(chatLayer)),
+  );
+
+  it.effect("with the dead card's row gone, the same tick drafts the chase", () =>
+    Effect.gen(function* () {
+      yield* salesDay;
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO kin_connections (org_id, connection_id, preset, label, kind,
+            url_host, auth, reach, state, account_label, created_at, updated_at, person_id)
+          VALUES (${orgId}, 'conn-mate', 'google', 'meera@invented.example', 'builtin',
+            'gmail.googleapis.com', 'oauth', 'closed', 'active', 'meera@invented.example', 0, 0,
+            ${mate})`;
+      yield* sql`INSERT INTO kin_connections (org_id, connection_id, preset, label, kind,
+            url_host, auth, reach, state, account_label, created_at, updated_at)
+          VALUES (${orgId}, 'conn-co', 'google', 'hello@invented.example', 'builtin',
+            'gmail.googleapis.com', 'oauth', 'closed', 'active', 'hello@invented.example', 0, 0)`;
+      const key = `task_late:W-30:due=${B + 2 * DAY}`;
+      const drafted = Effect.fn("test.drafted")(function* (at: number) {
+        yield* TestClock.setTime(at);
+        return (yield* KinPulse.tick(orgId, at)).drafted.map((one) => one.key);
+      });
+      // A company mail for W-30 waits on its Confirm card, an ask to the owners: it stands.
+      yield* sql`INSERT INTO kin_connection_asks (org_id, ask_id, connection_id, tool_name,
+            pin_digest, payload_json, agent_id, wakeup_id, chat_id, entry_record_id, proposed_at,
+            widget_id)
+          VALUES (${orgId}, 'ask-co', 'conn-co', 'mail_send', 'p', '{}', ${growth}, 'w', 'c',
+            'r-W-30', 0, 'card-co')`;
+      yield* sql`INSERT INTO kin_asks (org_id, ask_id, serial, agent_id, asker_chat_id,
+            person_id, recipient, chat_id, widget_id, request_key, about_json, question, due_at,
+            expires_at, asked_at, agent_name, person_name, chat_name, buttons_json, protected)
+          VALUES (${orgId}, 'ASK-PRB2', 902, ${growth}, 'c', ${owner}, 'owner_level', 'c-owner',
+            'card-co', '["host","card-co"]', '[]', 'Send this mail?', ${NOON_LA + DAY},
+            ${NOON_LA + 8 * DAY}, ${NOON_LA - DAY}, 'Growth', 'the owners', 'Growth',
+            '["Confirm","Cancel"]', 1)`;
+      assert.deepStrictEqual(yield* drafted(NOON_LA), []);
+      // Its ask expired with nothing sent (the row stays 'open', as E2 leaves it): no card is
+      // open on W-30 any more, so the chase is drafted.
+      yield* sql`UPDATE kin_asks SET ending = 'expired', ended_at = ${NOON_LA}
+          WHERE widget_id = 'card-co'`;
+      yield* sql`DELETE FROM kin_connection_asks WHERE ask_id = 'ask-co'`;
+      yield* sql`DELETE FROM kin_pulse_told WHERE person_id = ${`draft:${mate}`}`;
+      assert.deepStrictEqual(yield* drafted(NOON_LA + HOUR), [key]);
+    }).pipe(Effect.provide(chatLayer)),
+  );
+
   it.effect("our own late follow-up is not drafted again within 3 days of its mail going", () =>
     Effect.gen(function* () {
       yield* salesDay;
@@ -1330,6 +1590,295 @@ describe("KinPulse", () => {
     }).pipe(Effect.provide(chatLayer)),
   );
 
+  it.effect(
+    "a deal or prospect with no next step gets one suggested to whoever looks after it, and none for 14 days after Not this",
+    () =>
+      Effect.gen(function* () {
+        yield* salesDay;
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE kin_records SET state = 'done' WHERE record_id = 'r-W-30'`;
+        yield* sql`UPDATE kin_people SET access = 'owner' WHERE person_id = ${owner}`;
+        yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, built_in, created_at)
+          VALUES (${orgId}, 'deals', 'deals', 'DL', 1, 0)`;
+        yield* sql`UPDATE kin_records SET owner_kind = 'person', owner_id = ${mate}
+          WHERE record_id = 'r-C-1'`;
+        const fresh = NOON_LA - 2 * DAY;
+        // Hers, moved two days ago; the Chief of staff's on her client, quiet for a month; the Chief
+        // of staff's on a client nobody looks after (the owner's); and her prospect.
+        yield* insert({
+          id: "DL-1",
+          list: "deals",
+          title: "Lumen pilot",
+          ownerKind: "person",
+          ownerId: mate,
+          partyId: "r-C-1",
+          createdAt: fresh,
+          fields: '{"stage":"proposal"}',
+        });
+        yield* insert({ id: "DL-2", list: "deals", title: "Lumen refit", partyId: "r-C-1" });
+        yield* insert({ id: "DL-3", list: "deals", partyId: "r-C-2", createdAt: fresh });
+        yield* insert({
+          id: "C-5",
+          list: "clients",
+          category: "prospect",
+          title: "Tidewater Freight",
+          ownerKind: "person",
+          ownerId: mate,
+          createdAt: fresh,
+        });
+        yield* sql`INSERT INTO kin_record_comments (org_id, comment_id, record_id, seq, body,
+            author_kind, author_id, request_hash, created_at)
+          VALUES (${orgId}, 'cm-1', 'r-DL-1', 1, 'Demo done; Ravi asked for the pilot proposal.',
+            'person', ${mate}, 'cm-1', ${fresh})`;
+        const step = (key: string, since: number) => `deal_no_next_step:${key}:${since}`;
+        const drafted = Effect.fn("test.drafted")(function* (at: number) {
+          yield* TestClock.setTime(at);
+          return (yield* KinPulse.tick(orgId, at)).drafted
+            .filter((one) => one.key.startsWith("deal_"))
+            .toSorted((a, b) => (a.key < b.key ? -1 : 1));
+        });
+        // A quiet deal keeps its drafted mail, which suggests a step itself.
+        assert.deepStrictEqual(yield* drafted(NOON_LA), [
+          { personId: mate, key: step("C-5", fresh) },
+          { personId: mate, key: step("DL-1", fresh) },
+          { personId: owner, key: step("DL-3", fresh) },
+          { personId: mate, key: `deal_quiet:DL-2:${B - 30 * DAY}` },
+        ]);
+        const events = yield* draftEvents;
+        const wakeOf = (key: string) => events.find((one) => one.factKeys[0] === key)!;
+        assert.strictEqual(wakeOf(step("DL-1", fresh)).agentId, growth);
+        const read = yield* draftWakeText(orgId, wakeOf(step("DL-1", fresh)));
+        assert.strictEqual(read?.text, PROPOSE_STEP("Meera", true));
+        assert.deepStrictEqual(read?.data, {
+          deal: "DL-1",
+          title: "Lumen pilot",
+          client: "Lumen",
+          stage: "Proposal",
+          lastContacts: [],
+          lastComment: "Demo done; Ravi asked for the pilot proposal.",
+        });
+        const prospect = yield* draftWakeText(orgId, wakeOf(step("C-5", fresh)));
+        assert.strictEqual(prospect?.text, PROPOSE_STEP("Meera", false));
+        assert.deepStrictEqual(prospect?.data, {
+          prospect: "C-5",
+          title: "Tidewater Freight",
+          lastContacts: [],
+        });
+        // Once a stretch with no step: the next passes and days add nothing.
+        assert.deepStrictEqual(yield* drafted(NOON_LA + HOUR), []);
+        assert.deepStrictEqual(yield* drafted(NOON_LA + DAY), []);
+        // The agent's step is a step; dropping it starts a new stretch at once.
+        yield* insert({
+          id: "W-50",
+          ownerKind: "person",
+          ownerId: mate,
+          partyId: "r-C-1",
+          createdAt: NOON_LA + DAY,
+        });
+        yield* sql`UPDATE kin_records SET created_by_kind = 'agent' WHERE record_id = 'r-W-50'`;
+        yield* sql`INSERT INTO kin_record_links (org_id, record_id, kind, target, relation,
+            created_at)
+          VALUES (${orgId}, 'r-W-50', 'record', 'r-DL-1', 'relates', ${NOON_LA + DAY})`;
+        yield* drafted(NOON_LA + DAY + HOUR);
+        const standing = sql<{ key: string }>`SELECT fact_key AS key FROM kin_pulse_facts
+          WHERE org_id = ${orgId} AND sense = 'deal_no_next_step'
+            AND subject_record_id = 'r-DL-1' AND cleared_at IS NULL ORDER BY fact_key`;
+        assert.deepStrictEqual(yield* standing, []);
+        const dropped = NOON_LA + 2 * DAY;
+        yield* sql`UPDATE kin_records SET state = 'dropped', closed_at = ${dropped},
+            updated_at = ${dropped}
+          WHERE record_id = 'r-W-50'`;
+        assert.deepStrictEqual(yield* drafted(dropped + MINUTE), []);
+        assert.deepStrictEqual(yield* standing, [{ key: step("DL-1", dropped) }]);
+        // Fourteen days it is left alone (a note keeps it from going quiet meanwhile).
+        yield* sql`INSERT INTO kin_record_comments (org_id, comment_id, record_id, seq, body,
+            author_kind, author_id, request_hash, created_at)
+          VALUES (${orgId}, 'cm-2', 'r-DL-1', 2, 'Ravi is back next week.', 'person', ${mate},
+            'cm-2', ${dropped + 10 * DAY})`;
+        assert.deepStrictEqual(yield* drafted(dropped + 13 * DAY), []);
+        assert.deepStrictEqual(yield* drafted(dropped + 14 * DAY + HOUR), [
+          { personId: mate, key: step("DL-1", dropped) },
+        ]);
+        // Deals off for the company: no step for a deal or a prospect.
+        yield* insert({
+          id: "DL-4",
+          list: "deals",
+          ownerKind: "person",
+          ownerId: mate,
+          partyId: "r-C-1",
+          createdAt: dropped + 20 * DAY,
+        });
+        yield* sql`INSERT INTO kin_company_shell VALUES (${orgId}, '[{"id":"deals","on":false}]',
+            1, ${owner}, 0)`;
+        assert.deepStrictEqual(yield* drafted(dropped + 22 * DAY), []);
+      }).pipe(Effect.provide(chatLayer)),
+  );
+
+  it.effect(
+    "a project with no plan gets its owner a suggested breakdown once, and none for 14 days after one is dropped",
+    () =>
+      Effect.gen(function* () {
+        yield* seed;
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE kin_people SET access = 'owner' WHERE person_id = ${owner}`;
+        // P-2 is Finance's, with notes and a linked doc; P-1 is a retainer.
+        yield* sql`UPDATE kin_records SET owner_id = ${finance},
+            notes = 'Dashboard for the depots: login, live map, weekly export.',
+            fields_json = ${JSON.stringify({ billing: "fixed", members: [`person:${mate}`] })}
+          WHERE record_id = 'r-P-2'`;
+        yield* insert({ id: "D-9", list: "docs", title: "Dashboard brief" });
+        yield* sql`INSERT INTO kin_record_links (org_id, record_id, kind, target, relation,
+            created_at)
+          VALUES (${orgId}, 'r-D-9', 'record', 'r-P-2', 'relates', 0)`;
+        const key = "project_no_plan:P-2";
+        const at = B + 3 * DAY + 12 * HOUR;
+        const drafted = Effect.fn("test.drafted")(function* (when: number) {
+          yield* TestClock.setTime(when);
+          return (yield* KinPulse.tick(orgId, when)).drafted.filter((one) =>
+            one.key.startsWith("project_no_plan:"),
+          );
+        });
+        assert.deepStrictEqual(yield* drafted(at), [{ personId: owner, key }]);
+        const [made] = (yield* draftEvents).filter((one) => one.factKeys[0] === key);
+        assert.strictEqual(made?.agentId, finance);
+        const read = yield* draftWakeText(orgId, made!);
+        assert.strictEqual(read?.text, PROPOSE_PLAN("Arjun"));
+        assert.deepStrictEqual(read?.data, {
+          project: "P-2",
+          title: "Invented P-2",
+          notes: "Dashboard for the depots: login, live map, weekly export.",
+          docs: [{ key: "D-9", title: "Dashboard brief" }],
+          members: ["fin", "Meera"],
+        });
+        // Its turn files no doc: it makes tasks.
+        yield* sql`INSERT INTO kin_wakeups (wakeup_id, org_id, agent_id, thread_id, model,
+            started_at, status, event_ids)
+          VALUES ('w-plan', ${orgId}, ${finance}, 't-plan', 'test', 0, 'running', '[]')`;
+        yield* sql`UPDATE kin_events SET wakeup_id = 'w-plan' WHERE event_id = ${made!.eventId}`;
+        assert.isUndefined(yield* docHeadStart(orgId, finance, "w-plan"));
+        assert.deepStrictEqual(yield* drafted(at + DAY), []);
+        // The agent's tasks are a plan; dropping the last brings the fact back, and 14 days
+        // pass before another breakdown.
+        yield* insert({ id: "W-60", projectId: "P-2", createdAt: at + DAY });
+        yield* sql`UPDATE kin_records SET created_by_kind = 'agent' WHERE record_id = 'r-W-60'`;
+        yield* drafted(at + DAY + HOUR);
+        const dropped = at + 2 * DAY;
+        yield* sql`UPDATE kin_records SET state = 'dropped', closed_at = ${dropped}
+          WHERE record_id = 'r-W-60'`;
+        assert.deepStrictEqual(yield* drafted(dropped + MINUTE), []);
+        assert.deepStrictEqual(yield* drafted(dropped + 13 * DAY), []);
+        // The agent task's rest expires first; only the legacy decline can extend it.
+        const declined = dropped + DAY;
+        yield* insert({
+          id: "W-61",
+          projectId: "P-2",
+          state: "dropped",
+          confirmed: 0,
+          createdAt: at,
+          closedAt: declined,
+        });
+        assert.deepStrictEqual(yield* drafted(dropped + 14 * DAY + HOUR), []);
+        assert.deepStrictEqual(yield* drafted(declined + 14 * DAY + HOUR), [
+          { personId: owner, key },
+        ]);
+      }).pipe(Effect.provide(chatLayer)),
+  );
+
+  it.effect(
+    "a client meeting that passed asks its holder once how it went, while no question or card stands for it",
+    () =>
+      Effect.gen(function* () {
+        yield* salesDay;
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE kin_records SET state = 'done' WHERE record_id = 'r-W-30'`;
+        yield* sql`UPDATE kin_people SET access = 'owner' WHERE person_id = ${owner}`;
+        const held = NOON_LA - 20 * HOUR;
+        const meeting = (id: string, kind: string, by: string, partyId?: string) =>
+          insert({
+            id,
+            title: "Pilot review with Lumen",
+            category: "meeting",
+            ownerKind: kind,
+            ownerId: by,
+            dateAt: held,
+            ...(partyId === undefined ? {} : { partyId }),
+            fields: JSON.stringify({ attendees: [`person:${mate}`, `person:${owner}`] }),
+          });
+        // Hers with Lumen; his, which she was in; hers with no client; the Chief of staff's.
+        yield* meeting("W-40", "person", mate, "r-C-1");
+        yield* meeting("W-41", "person", owner, "r-C-1");
+        yield* meeting("W-42", "person", mate);
+        yield* meeting("W-43", "agent", chief, "r-C-1");
+        const passed = (id: string) => `meeting_passed:${id}:at=${held}`;
+        const drafted = Effect.fn("test.drafted")(function* (at: number) {
+          yield* TestClock.setTime(at);
+          return (yield* KinPulse.tick(orgId, at)).drafted.filter((one) =>
+            one.key.startsWith("meeting_passed:"),
+          );
+        });
+        // Each holder alone, whoever else was in it.
+        assert.sameDeepMembers(yield* drafted(NOON_LA), [
+          { personId: mate, key: passed("W-40") },
+          { personId: owner, key: passed("W-41") },
+        ]);
+        const made = (yield* draftEvents).find((one) => one.factKeys[0] === passed("W-40"))!;
+        assert.strictEqual(made.agentId, growth);
+        const read = yield* draftWakeText(orgId, made);
+        // No mailbox of hers: call notes for the follow-up.
+        assert.strictEqual(
+          read?.text,
+          DRAFT_MEETING_OUTCOME(
+            "Meera",
+            { key: "W-40", title: "Pilot review with Lumen" },
+            undefined,
+          ),
+        );
+        assert.deepStrictEqual(read?.data, {
+          meeting: "W-40",
+          title: "Pilot review with Lumen",
+          at: "Tue 3 Nov, 16:00",
+          attendees: ["Meera", "Arjun"],
+          client: "Lumen",
+          writeTo: { name: "Ravi Menon", email: "ravi@lumen.example" },
+          mailbox: "none connected",
+        });
+        yield* sql`INSERT INTO kin_connections (org_id, connection_id, preset, label, kind,
+            url_host, auth, reach, state, account_label, created_at, updated_at, person_id)
+          VALUES (${orgId}, 'conn-mate', 'google', 'meera@invented.example', 'builtin',
+            'gmail.googleapis.com', 'oauth', 'closed', 'active', 'meera@invented.example', 0, 0,
+            ${mate})`;
+        assert.strictEqual(
+          (yield* draftWakeText(orgId, made))?.text,
+          DRAFT_MEETING_OUTCOME(
+            "Meera",
+            { key: "W-40", title: "Pilot review with Lumen" },
+            { to: "Ravi Menon", from: ["meera@invented.example"] },
+          ),
+        );
+        // An open question about it, or a mail card on it, stands for it as the turn starts.
+        yield* sql`INSERT INTO kin_questions (question_id, org_id, agent_id, person_id, chat_id,
+            kind, question, safe, about, asked_at, due_at, act_at, state)
+          VALUES ('q-1', ${orgId}, ${growth}, ${mate}, 'c', 'choice', 'How did it go?', 0, 'W-40',
+            0, 0, 0, 'open')`;
+        assert.isUndefined(yield* draftWakeText(orgId, made));
+        yield* sql`UPDATE kin_questions SET state = 'answered'`;
+        yield* sql`INSERT INTO kin_connection_asks (org_id, ask_id, connection_id, tool_name,
+            pin_digest, payload_json, agent_id, wakeup_id, chat_id, entry_record_id, proposed_at)
+          VALUES (${orgId}, 'ask-1', 'conn-mate', 'mail_send', 'p', '{}', ${growth}, 'w', 'c',
+            'r-W-40', 0)`;
+        assert.isUndefined(yield* draftWakeText(orgId, made));
+        yield* sql`DELETE FROM kin_connection_asks`;
+        assert.isDefined(yield* draftWakeText(orgId, made));
+        // Asked once: later passes and days add nothing, nor does its wake a day late.
+        assert.deepStrictEqual(yield* drafted(NOON_LA + HOUR), []);
+        assert.deepStrictEqual(yield* drafted(NOON_LA + DAY), []);
+        assert.isUndefined(yield* draftWakeText(orgId, made));
+        // Its outcome noted: nothing more.
+        yield* sql`UPDATE kin_records SET state = 'done' WHERE record_id = 'r-W-40'`;
+        assert.deepStrictEqual(yield* drafted(NOON_LA + DAY + HOUR), []);
+      }).pipe(Effect.provide(chatLayer)),
+  );
+
   it.effect("a wake checks again as it starts: holder, quiet hours, cards, a private client", () =>
     Effect.gen(function* () {
       yield* salesDay;
@@ -1407,8 +1956,9 @@ describe("KinPulse", () => {
       });
       yield* TestClock.setTime(NOON_LA);
       const ticked = yield* KinPulse.tick(orgId, NOON_LA);
+      // The seed's unplanned P-2 is his too; this is about tasks.
       assert.deepStrictEqual(
-        ticked.drafted.map((one) => one.personId),
+        ticked.drafted.filter((one) => one.key.startsWith("task_")).map((one) => one.personId),
         [owner],
       );
     }).pipe(Effect.provide(chatLayer)),
@@ -2544,7 +3094,7 @@ describe("KinPulse", () => {
       assert.match(hers, /^Your meeting (with .+ )?was /);
       assert.match(
         keyed((yield* read(at)).facts, "meeting_passed", "W-14")[0]!.consequence,
-        /^Meeting with Meera was /,
+        /^Meeting with Meera was .+ Ask how it went, then add the outcome/,
       );
       yield* sql`UPDATE kin_records SET team_shared = 1 WHERE record_id = 'r-W-14'`;
       const outside = (yield* read(at, { _tag: "people", people: [KinPersonId.make("other")] }))
@@ -2584,7 +3134,10 @@ describe("KinPulse", () => {
       yield* sql`UPDATE kin_people SET removed_at = ${at} WHERE person_id = ${mate}`;
       const removed = keyed((yield* read(at)).facts, "holder_removed", "W-8")[0];
       assert.deepStrictEqual(removed?.actor, { _tag: "owner" });
-      assert.match(removed?.consequence ?? "", /^Held by .+, whose access was removed\./);
+      assert.match(
+        removed?.consequence ?? "",
+        /^Held by (.+), whose access was removed\. Give it to someone else, or give \1 access again in Settings → Team\.$/,
+      );
       assert.notInclude(
         (yield* read(at, { _tag: "people", people: [mate] })).facts.map((fact) => fact.sense),
         "holder_removed",
@@ -2717,7 +3270,7 @@ describe("KinPulse", () => {
           ),
         );
       const advice =
-        "Money may have arrived that is not in Bank transactions. Open the mail to see the amount; it can be recorded by hand.";
+        "Money may have moved that is not in Bank transactions. Open the mail to see the amount; it can be recorded by hand.";
       assert.isEmpty(yield* facts());
       yield* insertAlert("old", at - 15 * DAY);
       yield* insertAlert("future", at + DAY);
@@ -2744,6 +3297,19 @@ describe("KinPulse", () => {
       assert.equal(two?.subject.title, "2 bank alerts could not be read");
       assert.equal(two?.consequence, `Sent between Tue 17 Nov and Thu 19 Nov. ${advice}`);
       assert.notEqual(factSig(one!, at, zone), factSig(two!, at, zone));
+      yield* sql`UPDATE kin_bank_alerts SET reference = ${UNREAD_ALERT_MARKER}
+        WHERE org_id = ${orgId} AND alert_id = 'second'`;
+      assert.equal(
+        (yield* facts())[0]?.consequence,
+        `Sent between Tue 17 Nov and Thu 19 Nov. No model was available to read 1 of them. ${advice}`,
+      );
+      yield* sql`UPDATE kin_bank_alerts SET reference = ${UNREAD_ALERT_MARKER}
+        WHERE org_id = ${orgId} AND alert_id = 'first'`;
+      assert.equal(
+        (yield* facts())[0]?.consequence,
+        `Sent between Tue 17 Nov and Thu 19 Nov. No model was available to read them. ${advice}`,
+      );
+      yield* sql`UPDATE kin_bank_alerts SET reference = NULL WHERE org_id = ${orgId}`;
 
       const told = { orgId, personId: owner, at, zone };
       yield* markTold({ ...told, eventId: "first-checkin", facts: [one!] });
@@ -2860,7 +3426,7 @@ describe("KinPulse", () => {
           },
           scope: {},
           consequence:
-            "BNK-2, ₹95,000 received 9 Nov, fits 2 open invoices equally, and Kin can't tell which: INV/26-27/020 (INV-20): same amount from Harbourline Logistics; INV/26-27/021 (INV-21): same amount from Harbourline Logistics. Nothing is recorded until the owner says which.",
+            "BNK-2, ₹95,000 received 9 Nov, fits 2 open invoices equally, and Avalon Flow can't tell which: INV/26-27/020 (INV-20): same amount from Harbourline Logistics; INV/26-27/021 (INV-21): same amount from Harbourline Logistics. Nothing is recorded until one is chosen on a card.",
         });
         assert.notInclude((yield* KinPulse.tick(orgId, at + 2 * MINUTE)).woken, both!.key);
         assert.lengthOf(yield* wakes, 1);
@@ -2885,12 +3451,12 @@ describe("KinPulse", () => {
         yield* credit("BNK-3", 95_000, 9, "NEFT CR-HARBOURLINE LOGISTICS-INV/26-27/020");
         assert.strictEqual(
           (yield* factOf("BNK-2"))!.consequence,
-          "BNK-2, ₹95,000 received 9 Nov, looks like this invoice's payment: same amount from Harbourline Logistics. BNK-3 (₹95,000, 10 Nov) fits this invoice as well. It isn't recorded as paid until the owner confirms.",
+          "BNK-2, ₹95,000 received 9 Nov, looks like this invoice's payment: same amount from Harbourline Logistics. BNK-3 (₹95,000, 10 Nov) could also be this invoice's payment. It isn't recorded as paid until the owner confirms.",
         );
         const third = yield* factOf("BNK-3");
         assert.strictEqual(
           third!.consequence,
-          "BNK-3, ₹95,000 received 10 Nov, looks like this invoice's payment: cites INV/26-27/020. BNK-2 (₹95,000, 9 Nov) fits this invoice as well. It isn't recorded as paid until the owner confirms.",
+          "BNK-3, ₹95,000 received 10 Nov, looks like this invoice's payment: cites INV/26-27/020. BNK-2 (₹95,000, 9 Nov) could also be this invoice's payment. It isn't recorded as paid until the owner confirms.",
         );
 
         // The owner says it isn't: told no more, and no wake, whatever invoices come later.
@@ -2935,6 +3501,27 @@ describe("KinPulse", () => {
         assert.isUndefined(yield* factOf("BNK-9"));
       }).pipe(Effect.provide(layer)),
   );
+
+  it("a short repayment's line names what is still owed, four keys at most", () => {
+    const line = (keys: ReadonlyArray<string>) =>
+      repaidShortLine({
+        key: "BNK-14",
+        amountMinor: 4_000_00,
+        currency: "INR",
+        date: "2026-11-20",
+        partner: "Meera Rao",
+        owedMinor: 23_500_00,
+        owedKeys: keys,
+      });
+    assert.strictEqual(
+      line(["EXP-31"]),
+      "BNK-14, ₹4,000 paid 20 Nov, names Meera Rao and may not match what is still owed to Meera Rao: EXP-31 (₹23,500 over 1 expense). Not checked, so Avalon Flow marks nothing; the owner or a co-owner marks what it repaid on that expense in Money.",
+    );
+    assert.include(
+      line(["EXP-1", "EXP-2", "EXP-3", "EXP-4", "EXP-5", "EXP-6"]),
+      ": EXP-1, EXP-2, EXP-3, EXP-4 and 2 more (₹23,500 over 6 expenses).",
+    );
+  });
 
   it.effect(
     "a debit that pays a partner back exactly wakes Finance once; a short one is a line",
@@ -2988,22 +3575,23 @@ describe("KinPulse", () => {
           },
           scope: {},
           consequence:
-            "BNK-9, ₹12,400 paid 24 Nov, names Meera and adds up exactly to their 3 oldest owed expenses: EXP-4, EXP-7 and EXP-9. They aren't marked repaid until the owner confirms.",
+            "BNK-9, ₹12,400 paid 24 Nov, names Meera and adds up exactly to their 3 oldest owed expenses: EXP-4, EXP-7 and EXP-9. They aren't marked repaid until it is confirmed on a card.",
           actor: { _tag: "agent", agentId: finance },
           sensitive: true,
           wake: "now",
           handled: null,
         });
         // One that doesn't add up is told once, as a line: Kin marks nothing and offers no card.
-        assert.deepInclude(
-          facts.find((fact) => fact.key === "repaid_seen:BNK-11:short")!,
-          {
-            consequence:
-              "BNK-11, ₹9,000 paid 25 Nov, names Meera but doesn't add up to their oldest owed expenses (₹12,400 over 3 expenses), so Kin marks nothing. Mark what it repaid on the expenses in Money.",
-            actor: { _tag: "agent", agentId: finance },
-            wake: "brief",
-          },
-        );
+        const short = facts.find((fact) => fact.key === "repaid_seen:BNK-11:short")!;
+        // Kin hasn't looked at what it repaid, so the line says so instead of reading as a finding.
+        assert.include(short.consequence, "Not checked");
+        assert.notInclude(short.consequence, "doesn't add up");
+        assert.deepInclude(short, {
+          consequence:
+            "BNK-11, ₹9,000 paid 25 Nov, names Meera and may not match what is still owed to Meera: EXP-4, EXP-7 and EXP-9 (₹12,400 over 3 expenses). Not checked, so Avalon Flow marks nothing; the owner or a co-owner marks what it repaid on those expenses in Money.",
+          actor: { _tag: "agent", agentId: finance },
+          wake: "brief",
+        });
         assert.lengthOf(facts, 2);
         // Only owner-level people hear of it, and only a build that knows the sense shows it.
         assert.isEmpty(yield* seen({ _tag: "people", people: [mate] }));
@@ -3035,7 +3623,7 @@ describe("KinPulse", () => {
       yield* sql`INSERT INTO kin_bank_alerts (org_id, alert_id, connection_id, thread_id, sent_at, seen_at, outcome)
         VALUES (${orgId}, 'invented-alert', 'invented-connection', 'invented-thread', ${B}, ${B}, 'unparsed')`;
       const title = "1 bank alert could not be read";
-      const expected = `${title}. Sent Sun 1 Nov. Money may have arrived that is not in Bank transactions. Open the mail to see the amount; it can be recorded by hand.`;
+      const expected = `${title}. Sent Sun 1 Nov. Money may have moved that is not in Bank transactions. Open the mail to see the amount; it can be recorded by hand.`;
       const input = { orgId, now: B, viewer: KIN_OWNER_LEVEL };
       const offered = { ...input, offeredFacts: new Set(["bank_alerts_unreadable"]) };
       assert.isEmpty(yield* morningMoneyLines(input));
@@ -3048,6 +3636,13 @@ describe("KinPulse", () => {
   it.effect("goals count their progress from Kin's rows, and money goals only for money", () =>
     Effect.gen(function* () {
       yield* seed;
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, built_in, created_at)
+        VALUES (${orgId}, 'receipts', 'Receipts', 'RCT', 1, 0) ON CONFLICT DO NOTHING`;
+      yield* insert({ id: "RCT-1", list: "receipts", state: "done" });
+      yield* sql`INSERT INTO kin_record_payments (org_id, payment_id, record_id, amount_minor, currency,
+          paid_on, origin_key, created_at, created_by_kind)
+        VALUES (${orgId}, 'pay-eur', 'r-RCT-1', 76_800, 'EUR', '2026-11-12', 'pay-eur', 0, 'person')`;
       const at = B + 15 * DAY;
       const { goals } = yield* goalsNow(orgId, at, { money: true });
       const by = new Map(goals.map((one) => [one.key, one]));
@@ -3078,12 +3673,14 @@ describe("KinPulse", () => {
       assert.isTrue(nextWeek.some((line) => line.includes("W-20")));
       // The weekly brief's figures lead with goals, then overdue money from the same rows.
       const week = yield* weeklyFigures({ orgId, now: at });
-      assert.match(week, /^Goals:\n- G-1 .*₹1,00,000 of ₹10,00,000.*behind$/m);
+      assert.match(
+        week,
+        /^Goals:\n- G-1 .*₹1,00,000 of ₹10,00,000.*behind, plus €768\.00 received in other currencies that this goal doesn't count$/m,
+      );
       assert.match(week, /^- INV-1:.*unpaid, overdue for \d+ days; no mail with it on record$/m);
       assert.notMatch(week, /INV-7|INV-8/);
       assert.match(week, /^- Still to come in: ₹1,97,000\.00$/m);
       // Run 4: the brief called a reminder sent 45 s earlier a draft. Its lines read the record.
-      const sql = yield* SqlClient.SqlClient;
       yield* sql`INSERT INTO kin_connections (org_id, connection_id, label, kind, url_host, auth,
           reach, state, created_at, updated_at)
         VALUES (${orgId}, 'mail', 'Outlook', 'remote', 'graph.example', 'none', 'open', 'active', 1, 1)`;
@@ -3202,6 +3799,128 @@ describe("KinPulse", () => {
       assert.include(named, "Open quotes:\n- Q 2026 7 (QT-1): €600,000.00, sent, no answer yet");
       assert.include(named, "Invoices not yet due:\n- AM/26-27/002 (INV-9): ₹2,000.00 due");
     }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("a reply whose Confirm card's ask expired no longer waits on the owner's Confirm", () =>
+    Effect.gen(function* () {
+      yield* seed;
+      const sql = yield* SqlClient.SqlClient;
+      const at = B + 15 * DAY;
+      yield* sql`INSERT INTO kin_connections (org_id, connection_id, label, kind, url_host, auth,
+            reach, state, created_at, updated_at)
+          VALUES (${orgId}, 'mail', 'Outlook', 'remote', 'graph.example', 'none', 'open', 'active', 1, 1)`;
+      const ask = (id: string, state: string, doneAt: number | null, attachments: unknown[]) =>
+        sql`INSERT INTO kin_connection_asks (org_id, ask_id, connection_id, tool_name, pin_digest,
+              payload_json, agent_id, wakeup_id, chat_id, state, result_json, proposed_at, done_at,
+              widget_id)
+            VALUES (${orgId}, ${id}, 'mail', ${attachments.length > 0 ? "mail_send" : "mail_reply"},
+              'pin', ${JSON.stringify({
+                _tag: "email",
+                from: { address: "hello@studio.example", name: null },
+                to: ["accounts@client.example"],
+                cc: [],
+                subject: "Invoice INV-1",
+                body: "Attached.",
+                threadId: attachments.length > 0 ? null : "t-1",
+                inReplyTo: null,
+                references: null,
+                attachments,
+              })}, ${finance}, 'w', 'c', ${state},
+              ${state === "sent" ? JSON.stringify({ threadId: "t-1" }) : null}, 0, ${doneAt},
+              ${`card-${id}`})`;
+      yield* ask("invoice", "sent", B, [
+        {
+          key: "D-1",
+          recordId: "r-D-1",
+          version: 1,
+          attachmentId: "a",
+          sha256: "s",
+          name: "INV-1.pdf",
+          mimeType: "application/pdf",
+          bytes: 1,
+          label: null,
+          entryRecordId: "r-INV-1",
+        },
+      ]);
+      const overdueLine = Effect.map(weeklyFigures({ orgId, now: at }), (now) =>
+        now.split("\n").find((line) => line.startsWith("- INV-1:")),
+      );
+      yield* ask("draft", "open", null, []);
+      assert.match(String(yield* overdueLine), /a reply waits on the owner's Confirm$/);
+      // Its card is an ask to the owners (E2), and that ask expired with nothing sent.
+      yield* sql`INSERT INTO kin_asks (org_id, ask_id, serial, agent_id, asker_chat_id, person_id,
+            recipient, chat_id, widget_id, request_key, about_json, question, due_at, expires_at,
+            asked_at, agent_name, person_name, chat_name, buttons_json, protected, ending, ended_at)
+          VALUES (${orgId}, 'ASK-PRB1', 901, ${finance}, 'c', ${owner}, 'owner_level', 'c-owner',
+            'card-draft', '["host","card-draft"]', '[]', 'Send this reply?', ${at - 9 * DAY},
+            ${at - 2 * DAY}, ${at - 10 * DAY}, 'Finance', 'the owners', 'Finance',
+            '["Confirm","Cancel"]', 1, 'expired', ${at - 2 * DAY})`;
+      assert.notMatch(String(yield* overdueLine), /a reply waits on the owner's Confirm/);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "a reply whose card from before asks lapsed after a day no longer waits on the owner's Confirm",
+    () =>
+      Effect.gen(function* () {
+        yield* seed;
+        const sql = yield* SqlClient.SqlClient;
+        const at = B + 15 * DAY;
+        yield* sql`INSERT INTO kin_connections (org_id, connection_id, label, kind, url_host, auth,
+            reach, state, created_at, updated_at)
+          VALUES (${orgId}, 'mail', 'Outlook', 'remote', 'graph.example', 'none', 'open', 'active', 1, 1)`;
+        const ask = (id: string, state: string, doneAt: number | null, attachments: unknown[]) =>
+          sql`INSERT INTO kin_connection_asks (org_id, ask_id, connection_id, tool_name, pin_digest,
+              payload_json, agent_id, wakeup_id, chat_id, state, result_json, proposed_at, done_at,
+              widget_id)
+            VALUES (${orgId}, ${id}, 'mail', ${attachments.length > 0 ? "mail_send" : "mail_reply"},
+              'pin', ${JSON.stringify({
+                _tag: "email",
+                from: { address: "hello@studio.example", name: null },
+                to: ["accounts@client.example"],
+                cc: [],
+                subject: "Invoice INV-1",
+                body: "Attached.",
+                threadId: attachments.length > 0 ? null : "t-1",
+                inReplyTo: null,
+                references: null,
+                attachments,
+              })}, ${finance}, 'w', 'c', ${state},
+              ${state === "sent" ? JSON.stringify({ threadId: "t-1" }) : null}, 0, ${doneAt},
+              ${`card-${id}`})`;
+        yield* ask("invoice", "sent", B, [
+          {
+            key: "D-1",
+            recordId: "r-D-1",
+            version: 1,
+            attachmentId: "a",
+            sha256: "s",
+            name: "INV-1.pdf",
+            mimeType: "application/pdf",
+            bytes: 1,
+            label: null,
+            entryRecordId: "r-INV-1",
+          },
+        ]);
+        const overdueLine = Effect.map(weeklyFigures({ orgId, now: at }), (now) =>
+          now.split("\n").find((line) => line.startsWith("- INV-1:")),
+        );
+        yield* ask("draft", "open", null, []);
+        assert.match(String(yield* overdueLine), /a reply waits on the owner's Confirm$/);
+        // Its card is from before asks: unanswered, it took taps for a day after it was posted.
+        yield* sql`INSERT INTO kin_chats (chat_id, org_id, kind, direct_key, last_seq, created_at)
+          VALUES ('c', ${orgId}, 'direct', 'lapsed-card', 1, ${stamp})`;
+        yield* sql`INSERT INTO kin_messages (message_id, org_id, chat_id, seq, author_kind,
+            author_role, kind, body, mentions_json, status, created_at)
+          VALUES ('m-card-draft', ${orgId}, 'c', 1, 'system', 'member', 'text', '', '[]', 'posted',
+            ${stamp})`;
+        yield* sql`INSERT INTO kin_widgets (widget_id, org_id, chat_id, message_id, widget_class,
+            type, revision, state_json, awaiting_json, updated_at)
+          VALUES ('card-draft', ${orgId}, 'c', 'm-card-draft', 'native', 'choice', 1,
+            '{"question":"Send this reply?","options":[],"answer":null}', '[]',
+            ${DateTime.formatIso(DateTime.makeUnsafe(at - 2 * DAY))})`;
+        assert.notMatch(String(yield* overdueLine), /a reply waits on the owner's Confirm/);
+      }).pipe(Effect.provide(layer)),
   );
 
   it.effect(
@@ -3366,8 +4085,13 @@ describe("watched numbers", () => {
           [first, second].map((key) => ({ agent: finance, factKeys: [key], origin: undefined })),
         );
         assert.deepStrictEqual(yield* offTurnTexts(orgId, [second], noon(34)), [
-          '"Daily users" (G-11) is 980 "users" as of 2026-11-02, below its limit of 1,000 "users". Look at what moved (numbers_read gives the days before), then do the first useful thing yourself: a suggested task, a mail drafted on a Confirm card, or a list entry. Post one line to the owner saying what moved and what you drafted. Don\'t ask a question and don\'t assign anyone.',
+          '"Daily users" (G-11) is 980 "users" as of 2026-11-02, below its limit of 1,000 "users". Look at what moved (numbers_read gives the days before), then do the first useful thing yourself: a task, a mail drafted on a Confirm card, or a list entry. Post one line to the owner saying what moved and what you drafted. Don\'t ask a question and don\'t assign anyone.',
         ]);
+        // Numbers have no screen: agents read the fact, and no person's Needs you shows it.
+        const owners = yield* KinPulse.read({ orgId, at: noon(34), viewer: { _tag: "owner" } });
+        const off = owners.facts.filter((fact) => fact.sense === "number_off");
+        assert.lengthOf(off, 1);
+        assert.isEmpty(screenFacts(off, ["number_off", "number_stale"]));
       }).pipe(Effect.provide(layer)),
   );
 
@@ -3446,6 +4170,13 @@ describe("watched numbers", () => {
           feed: { source: SOURCE, every: "day", at: "08:00" },
           base: "invented",
         })}, 0, NULL, 0, 0)`;
+      yield* sql`INSERT INTO scheduled_tasks (task_id, title, prompt, enabled, schedule_json,
+          project_id, workspace_strategy_json, model_selection_json, runtime_mode,
+          interaction_mode, created_by, creation_source, created_at, updated_at, last_run_status,
+          run_count)
+        VALUES ('task-feed', 'Invented feed', ${SOURCE}, 1,
+          '{"type":"fixed_time","timeOfDay":"08:00"}', 'project', '{}', '{}', 'approval-required',
+          'plan', 'system', 'server', ${stamp}, ${stamp}, 'never', 0)`;
       yield* sql`INSERT INTO kin_schedules (task_id, org_id, schedule_id, agent_id, chat_id,
           source_event, said_by, audience, content_sha256, inbox_thread_id, created_at, updated_at)
         VALUES ('task-feed', ${orgId}, 'feed-invented', ${finance}, ${`chat-${finance}`},
@@ -3574,12 +4305,12 @@ describe("list sections", () => {
           {
             key: late,
             actor: { _tag: "person", personId: mate },
-            consequence: "Was due 2026-11-02, 2 days ago.",
+            consequence: "Booked for: 2026-11-02, passed 2 days ago.",
           },
           {
             key: soon,
             actor: { _tag: "agent", agentId: chief },
-            consequence: "Due 2026-11-04, in 11 hours.",
+            consequence: "Booked for: 2026-11-04, in 11 hours.",
           },
         ]);
         // The holder sees it on their own screen too.
@@ -3599,7 +4330,7 @@ describe("list sections", () => {
         assert.deepStrictEqual(yield* mateNotices, [
           [
             "2 things need you:",
-            "• BK-1 Invented BK-1, was due 2026-11-02, 2 days ago",
+            "• BK-1 Invented BK-1, booked for: 2026-11-02, passed 2 days ago",
             "• W-8 Invented W-8, was due yesterday",
           ].join("\n"),
         ]);
@@ -3635,7 +4366,7 @@ describe("list sections", () => {
           (yield* mateNotices).at(-1),
           [
             "2 things need you:",
-            "• BK-1 Invented BK-1, was due 2026-11-02, 4 days ago. Still open since 2026-11-02.",
+            "• BK-1 Invented BK-1, booked for: 2026-11-02, passed 4 days ago. Still open since 2026-11-02.",
             "• W-8 Invented W-8, was due 3 days ago. Still open since 2026-11-03.",
           ].join("\n"),
         );

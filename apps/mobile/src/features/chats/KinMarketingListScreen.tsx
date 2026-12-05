@@ -40,6 +40,7 @@ import { KinDealRowButton } from "./KinDealsList";
 import { KinExportListRow } from "./KinMarketing";
 import { kinClient } from "./state/kinClient";
 import { useKinDeals } from "./state/useKinDeals";
+import { useKinSectionNamed } from "./state/useKinShell";
 import { useKinWorkLink } from "./state/kinWorkLink";
 import {
   useKinClientsList,
@@ -58,6 +59,8 @@ export type KinMarketingListParams = {
   readonly title: string;
   readonly tag?: string;
   readonly campaign?: string;
+  /** One client's contacts, every one, from its page. */
+  readonly party?: string;
   readonly deals?: "open" | "won";
   /** With `cameFrom`, the clients and prospects that came from there. */
   readonly cameFrom?: string;
@@ -110,9 +113,11 @@ export function KinMarketingListScreen({ route }: StaticScreenProps<KinMarketing
             <ContactList
               {...target}
               input={
-                params.campaign !== undefined
-                  ? { orgId: target.orgId, campaign: params.campaign }
-                  : { orgId: target.orgId, tag: params.tag ?? "" }
+                params.party !== undefined
+                  ? { orgId: target.orgId, party: params.party }
+                  : params.campaign !== undefined
+                    ? { orgId: target.orgId, campaign: params.campaign }
+                    : { orgId: target.orgId, tag: params.tag ?? "" }
               }
             />
           )}
@@ -124,6 +129,7 @@ export function KinMarketingListScreen({ route }: StaticScreenProps<KinMarketing
 
 function ContactList(props: KinWorkTarget & { readonly input: KinContactListInput }) {
   const navigation = useNavigation();
+  const named = useKinSectionNamed(props.environmentId);
   const result = useAtomValue(
     kinClient.workContactList({ environmentId: props.environmentId, input: props.input }),
   );
@@ -154,7 +160,7 @@ function ContactList(props: KinWorkTarget & { readonly input: KinContactListInpu
           <EmptyState
             variant="plain"
             title={KIN_MARKETING.listEmpty}
-            detail={KIN_MARKETING.listEmptyDetail}
+            detail={named(KIN_MARKETING.listEmptyDetail)}
           />
         ) : (
           view.rows.map((row) => (
@@ -226,6 +232,7 @@ function CampaignDeals(props: KinWorkTarget & { readonly input: KinDealsInput })
 
 function CameFromList(props: KinWorkTarget & { readonly filter: KinClientsFilter }) {
   const navigation = useNavigation();
+  const named = useKinSectionNamed(props.environmentId);
   const work = useKinWork(props);
   const directory = useKinWorkDirectory(props, true);
   const now = new Date(useNowMinuteMs());
@@ -252,8 +259,8 @@ function CameFromList(props: KinWorkTarget & { readonly filter: KinClientsFilter
         {state.records.length === 0 ? (
           <EmptyState
             variant="plain"
-            title={KIN_MARKETING.cameFromEmpty}
-            detail={KIN_MARKETING.cameFromEmptyDetail}
+            title={named(KIN_MARKETING.cameFromEmpty)}
+            detail={named(KIN_MARKETING.cameFromEmptyDetail)}
           />
         ) : (
           state.records.map((record) => {

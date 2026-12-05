@@ -1,3 +1,4 @@
+import { capText, cutText } from "../text.ts";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import type { KinOrgId, KinAgentId, MemoryTrust } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -89,8 +90,12 @@ import { turnSensitive } from "../work/sensitiveReads.ts";
 import { TurnEvent } from "./eventIds.ts";
 import {
   OUTSIDE_REFUSAL,
+  OUTSIDE_SCHEDULE_REFUSAL,
   followsOutsideRead,
   outsideRead,
+  outsideToolAllowed,
+  recordSetup,
+  setUpHere,
   snapshotSource,
 } from "./OutsideContent.ts";
 import { validZone } from "../triggers/quietHold.ts";
@@ -101,6 +106,7 @@ import { pauseTriggers } from "../triggers/KinTriggerStore.ts";
 import { DAY_MS } from "../durations.ts";
 import { keySentSql } from "../chat/keySent.ts";
 import { ownTypedSql } from "./awaySet.ts";
+import { knownArguments } from "../mcp/knownArguments.ts";
 
 const text = Schema.String.check(Schema.isMaxLength(100_000));
 const date = Schema.String.check(
@@ -113,6 +119,9 @@ const deferDue = date.check(
 );
 const itemId = KinMemoryItemId.check(Schema.isPattern(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,199}$/));
 export const SearchInput = Schema.Struct({
+  text: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(200))).annotate({
+    description: "Words to find in an item's title or body, any case.",
+  }),
   kind: Schema.optional(MemoryItemFrontMatter.fields.kind),
   status: Schema.optional(MemoryItemFrontMatter.fields.status),
   dueBefore: Schema.optional(date),
@@ -136,16 +145,40 @@ const {
   for_chat: _forChat,
   ...writableFields
 } = MemoryItemFrontMatter.fields;
+const WriteItem = Schema.Struct({
+  ...writableFields,
+  recorded_at: Schema.optional(writableFields.recorded_at),
+  valid_from: Schema.optional(writableFields.valid_from),
+  invalid_at: Schema.optional(writableFields.invalid_at),
+  superseded_by: Schema.optional(writableFields.superseded_by),
+  source: Schema.optional(writableFields.source),
+  said_by: Schema.optional(writableFields.said_by),
+  links: Schema.optional(writableFields.links),
+  sender_mail_voice: writableFields.sender_mail_voice.annotate({
+    description:
+      "true only when the person telling you describes their own mail style (greeting, sign-off, tone); drafts in their name follow it. Not for anyone else's, such as a client's.",
+  }),
+  id: Schema.optional(itemId),
+  chat: Schema.optional(KinChatId),
+  review_by: Schema.optional(MemoryItemFrontMatter.fields.review_by),
+  body: text,
+  sensitive: Schema.Boolean,
+});
+// A read head can be sent back on a write. Its server-owned values still come from Kin.
+const legacyServerFields = [
+  "source_event",
+  "quote",
+  "shared_by",
+  "shared_from",
+  "for_chat",
+  "orgId",
+  "path",
+];
 export const WriteInput = Schema.Struct({
   op: Schema.Literals(["create", "update", "supersede", "invalidate"]),
-  item: Schema.Struct({
-    ...writableFields,
-    id: Schema.optional(itemId),
-    chat: Schema.optional(KinChatId),
-    review_by: Schema.optional(MemoryItemFrontMatter.fields.review_by),
-    body: text,
-    sensitive: Schema.Boolean,
-  }),
+  item: knownArguments("Memory item", WriteItem, legacyServerFields).pipe(
+    Schema.decodeTo(Schema.toType(WriteItem)),
+  ),
   sourceEventId: TurnEvent,
   // Checked against that event's message, never trusted as sent (`MemoryWriter`).
   quote: Schema.optional(Schema.String.check(Schema.isMaxLength(QUOTE_MAX))),
@@ -158,7 +191,10 @@ export const DeferInput = Schema.Struct({
   itemId: Schema.optional(itemId),
   what: TrimmedNonEmptyString.check(Schema.isMaxLength(8000)),
   due: deferDue,
-  onDue: Schema.Literals(["remind", "start", "ask", "chase"]),
+  onDue: Schema.Literals(["remind", "start", "ask", "chase"]).annotate({
+    description:
+      "What happens when it comes due. remind: you are woken to remind them of it; nothing starts. start: Avalon Flow asks on a card whether to start it, move it or cancel it; nothing starts on its own. Work meant to begin then is start, never remind.",
+  }),
   ask: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(200))).annotate({
     description:
       "With onDue ask or chase: the person you will ask or chase when it comes due, by name; omit it when that is whoever asked you.",
@@ -269,7 +305,8 @@ const denied = () =>
   new KinChatError({ reason: "not_allowed", message: "Agent operation is not allowed." });
 /** A request the lead can fix: the message says what to change. */
 const invalid = (message: string) => new KinChatError({ reason: "not_allowed", message });
-const missing = () => new KinChatError({ reason: "not_found", message: "Kin record not found." });
+const missing = () =>
+  new KinChatError({ reason: "not_found", message: "Avalon Flow record not found." });
 const SECRET_REFUSAL =
   "That holds an actual password, key or token, which is never saved. Save where it is kept instead.";
 // The one refusal for anything a shared turn may not save, so it never tells what it can't see.
@@ -281,7 +318,7 @@ const TEAM_OWN_ITEMS =
   "From a chat other people read you can change only what was saved from this same chat.";
 const TEAM_SOURCE = "sourceEventId must be the message, in this chat, of the person who said it.";
 const OTHERS_REMINDER =
-  "Another agent's reminder: use kin_cancel, which works on the owner's word in his own chat with you.";
+  "Another agent's reminder: use kin_cancel, which works on the owner's word in their own chat with you.";
 const TEAM_CAP_REFUSAL =
   "That is as much as can be saved from one person's messages today, so it was not saved.";
 const TEAM_FILTERS = "From a chat other people read, search memory only by kind or linksTo.";
@@ -299,7 +336,8 @@ const SHARED_BYTES_PER_DAY = 20_000;
 const busy = () =>
   new KinChatError({
     reason: "unavailable",
-    message: "Memory is busy finishing another wake-up. Try the same call again in a moment.",
+    message:
+      "Not saved yet: memory is busy saving other work. Try the same call again in a moment; nothing retries it on its own. If it stays busy, your reply opens by saying it isn't saved because memory was busy, and asks for it again in a moment; never say it is noted, kept or kept in mind, or that you will save it later.",
   });
 // Writer rejections about the caller rather than the request.
 const authorityRejections = new Set([
@@ -312,6 +350,18 @@ const authorityRejections = new Set([
   "Invalid dream branch",
   "Invalid undo target",
 ]);
+// Writer refusals a lead's write can meet, as words it can pass on; others keep the writer's.
+const WRITE_REFUSALS: Readonly<Record<string, string>> = {
+  "Cannot overwrite malformed recorded item":
+    "Not saved: the note already saved under this id is damaged and can't be read, so Avalon Flow won't write over it. Save this as a new item instead, leaving out id, and tell the person the old note is still there, damaged, until whoever looks after Avalon Flow repairs it.",
+  "Supersession requires the same source and kind":
+    "Not saved: the item it would replace is closed, of another kind or came from somewhere else, so that item still stands. Update it instead, or save this as a new item; then your reply says the old one still stands beside it.",
+};
+const UNAVAILABLE = "Avalon Flow memory is unavailable.";
+const WRITE_UNAVAILABLE =
+  "Not saved: Avalon Flow memory is unavailable right now, and nothing retries this on its own. Your reply opens by saying it isn't saved because memory isn't working just now; never say it is noted, kept or kept in mind, or that you will save it later, unless you set a reminder to try again.";
+const WRITE_DENIED =
+  "Not saved: Avalon Flow doesn't let this turn change memory, and nothing retries it. Your reply opens by saying it isn't saved because Avalon Flow didn't let it be saved here; never say it is noted, kept or kept in mind.";
 const TITLES_SHOWN = 5;
 const isChatError = Schema.is(KinChatError);
 const isNotFound = Schema.is(Memory.MemoryNotFound);
@@ -332,7 +382,7 @@ const failure = (error: unknown) => {
     const more = error.shared.slice(TITLES_SHOWN).map((item) => item.id);
     const listed = error.shared
       .slice(0, TITLES_SHOWN)
-      .map((item) => `${item.id} ${JSON.stringify(item.title.slice(0, 80))}`)
+      .map((item) => `${item.id} ${JSON.stringify(capText(item.title, 80))}`)
       .join(", ");
     return new KinChatError({
       reason: "conflict",
@@ -345,13 +395,22 @@ const failure = (error: unknown) => {
   }
   if (isRejected(error)) {
     if (error.reason === "Another wake-up owns the writer") return busy();
-    return authorityRejections.has(error.reason)
-      ? denied()
-      : invalid(`Memory write refused: ${error.reason}.`);
+    if (authorityRejections.has(error.reason)) return denied();
+    const words = WRITE_REFUSALS[error.reason];
+    return invalid(words ?? `Memory write refused: ${error.reason}.`);
   }
   if (isItemError(error)) return invalid(`Memory item is malformed: ${error.reason}.`);
   if (isQueryError(error)) return invalid("Memory search filters are invalid.");
-  return new KinChatError({ reason: "unavailable", message: "Kin memory is unavailable." });
+  return new KinChatError({ reason: "unavailable", message: UNAVAILABLE });
+};
+// A write memory couldn't take, or this turn may not make, says first that nothing was saved.
+const writeFailure = (error: unknown) => {
+  const refused = failure(error);
+  if (refused.message === UNAVAILABLE)
+    return new KinChatError({ reason: refused.reason, message: WRITE_UNAVAILABLE });
+  if (refused.message === denied().message)
+    return new KinChatError({ reason: refused.reason, message: WRITE_DENIED });
+  return refused;
 };
 const decodeEvent = Schema.decodeUnknownEffect(Schema.fromJsonString(KinEvent));
 
@@ -438,19 +497,23 @@ export const authority = Layer.effect(
               return yield* new Writer.MemoryWriteRejected({ reason: "Unknown source person" });
             const [said] =
               event._tag === "chat.message"
-                ? yield* sql<{ body: string; copied: number }>`SELECT body,
-                      origin_json IS NOT NULL AS copied FROM kin_messages
+                ? yield* sql<{ body: string; copied: number; keyed: number }>`SELECT body,
+                      origin_json IS NOT NULL AS copied,
+                      ${sql.literal(keySentSql("client_message_id"))} AS keyed FROM kin_messages
                     WHERE org_id = ${orgId} AND chat_id = ${event.chatId}
                       AND message_id = ${event.messageId} AND status = 'posted'`
                 : [];
             sources.set(event.eventId, {
               ...(said === undefined ? {} : { text: said.body }),
               saidBy: person?.handle ?? (who._tag === "agent" ? who.agentId : "external"),
-              // A copy Kin passed on (`origin`) is their request, never the owner side's own word.
+              // A copy Kin passed on (`origin`) is their request, never the owner side's own word;
+              // what their coding agent sent through its key is outside text.
               trust: person
-                ? (person.role === "owner" || person.level === 1) && said?.copied !== 1
-                  ? "owner"
-                  : "member"
+                ? said?.keyed === 1
+                  ? "external"
+                  : (person.role === "owner" || person.level === 1) && said?.copied !== 1
+                    ? "owner"
+                    : "member"
                 : who._tag === "agent"
                   ? "agent"
                   : "external",
@@ -479,8 +542,8 @@ export const authority = Layer.effect(
               row.startedAt < serverStartedAt &&
               (yield* sql`SELECT 1 FROM kin_lead_tool_calls WHERE org_id = ${orgId} AND wakeup_id = ${wakeupId}
                 -- A schedule is saved, and a review posted, when its call runs; neither waits for the turn's end.
-                AND call_key NOT LIKE 'schedule:%' AND call_key NOT LIKE 'github-review:%' LIMIT 1`)
-                .length > 0,
+                AND call_key NOT LIKE 'schedule:%' AND call_key NOT LIKE 'github-review:%'
+                AND call_key NOT LIKE 'setup:%' LIMIT 1`).length > 0,
           };
         },
         Effect.mapError((error) =>
@@ -938,6 +1001,13 @@ const make = Effect.gen(function* () {
     if (setter !== undefined && setter.personId !== asker.person) return undefined;
     return { chatId: KinChatId.make(head.chat), by: maker.by, asker: asker.name };
   });
+  const checkCancel = Effect.fn("LeadMemory.checkCancel")(function* (
+    ctx: Effect.Success<ReturnType<typeof resolve>>,
+    itemId: KinMemoryItemId,
+  ) {
+    if (!(yield* outsideToolAllowed(ctx, "kin_cancel", { itemId }).pipe(provideSql)))
+      return yield* invalid(OUTSIDE_REFUSAL);
+  });
   /**
    * Only the lead that set an item up cancels it, asked from the chat it was set up in or that
    * lead's owner chat, or another lead's on the owner's word (`ownersOther`). The run stops in the
@@ -954,7 +1024,17 @@ const make = Effect.gen(function* () {
     // A turn someone else reads learns nothing of an item that isn't its asker's own reminder.
     const sharedTurn = (yield* effectiveAudience(ctx).pipe(provideSql)) !== "owner_only";
     // The view triggers arm from, so the lead cancels what would fire, whichever branch holds it.
-    const read = yield* Effect.exit(memory.readItemQuietly(ctx.orgId, itemId, "triggers"));
+    const staged = (yield* setUpHere(ctx, itemId, "deferral").pipe(provideSql))
+      ? yield* writer.stagedDeferral(ctx.orgId, ctx.wakeupId, itemId)
+      : undefined;
+    // An armed item with the same id cannot stand in for a staged deferral after it is gone.
+    if (staged === undefined && (yield* outsideRead(ctx).pipe(provideSql)))
+      return yield* invalid(OUTSIDE_REFUSAL);
+    const read = yield* Effect.exit(
+      staged === undefined
+        ? memory.readItemQuietly(ctx.orgId, itemId, "triggers")
+        : Effect.succeed(staged),
+    );
     if (Exit.isFailure(read) && sharedTurn) return yield* invalid(SHARED_REFUSAL);
     const item = yield* read;
     const head = item.head;
@@ -976,6 +1056,9 @@ const make = Effect.gen(function* () {
     const allowed = yield* sql.withTransaction(
       Effect.gen(function* () {
         // Checked again where the run stops: a join may have aborted the turn since `notes`.
+        if (staged === undefined && (yield* outsideRead(ctx).pipe(provideSql)))
+          return yield* invalid(OUTSIDE_REFUSAL);
+        yield* checkCancel(ctx, itemId);
         if (yield* aborted(ctx).pipe(provideSql)) return "shared" as const;
         const shared =
           (yield* effectiveAudience(ctx).pipe(Effect.provideService(SqlClient.SqlClient, sql))) !==
@@ -999,6 +1082,7 @@ const make = Effect.gen(function* () {
           );
           if (asked !== undefined && asked.chatId !== head.chat) return false;
         }
+        if (staged !== undefined) return { outcome: "stopped" as const };
         const now = yield* Clock.currentTimeMillis;
         if (head.every !== undefined) {
           yield* pauseTriggers(ctx.orgId, [scheduledTaskTriggerId(itemId)], now).pipe(
@@ -1035,6 +1119,14 @@ const make = Effect.gen(function* () {
       ...(head.due === null ? {} : { due: head.due }),
       note: cancelNote(allowed),
     };
+    if (staged !== undefined) {
+      const digest = yield* hash({ cancel: itemId, sourceEventId });
+      yield* writer.dropStagedDeferral(ctx.orgId, ctx.wakeupId, itemId);
+      // An identical retry of the setup must not stage the cancelled deferral again.
+      yield* sql`UPDATE kin_lead_tool_calls SET request_hash = ${digest}
+        WHERE org_id = ${ctx.orgId} AND wakeup_id = ${ctx.wakeupId} AND call_key = ${`item:${itemId}`}`;
+      return { ...cancelled, told: Effect.void };
+    }
     // Already cancelled, or past stopping: a cancel that stopped nothing changes nothing.
     if (already || allowed.outcome === "handed_off") return { ...cancelled, told: Effect.void };
     const { orgId: _org, path, ...frontMatter } = head;
@@ -1209,8 +1301,8 @@ const make = Effect.gen(function* () {
         message: "Use kin_defer to write deferrals.",
       });
     yield* checkSource(ctx, input.sourceEventId);
-    const { body, sensitive: asked, ...fields } = input.item;
-    const content = contentOf({ head: fields, body });
+    const { body, sensitive: asked, ...given } = input.item;
+    const content = contentOf({ head: { ...given, links: given.links ?? [] }, body });
     // The quote is judged with the item's words: it is stored beside them.
     const judged = input.quote === undefined ? content : `${content}\n${input.quote}`;
     if (looksLikeSecret(judged)) return yield* invalid(SECRET_REFUSAL);
@@ -1218,7 +1310,7 @@ const make = Effect.gen(function* () {
     const notMemory = writeRefusal(input, yield* Clock.currentTimeMillis);
     if (notMemory !== undefined) return yield* invalid(notMemory);
     const shared = audience !== "owner_only";
-    if (shared && (fields.kind !== "claim" || input.op === "supersede"))
+    if (shared && (given.kind !== "claim" || input.op === "supersede"))
       return yield* invalid(TEAM_CLAIMS_ONLY);
     // A chat other people read never stores, or says anything about, what is the owner's alone.
     if (shared && (asked || mustBeSensitive(judged))) return yield* invalid(TEAM_REFUSAL);
@@ -1227,12 +1319,12 @@ const make = Effect.gen(function* () {
     // Only the owner's own stored message, cited as this write's source, is the owner's say-so.
     const owner = (yield* ownerSaid(ctx, input.sourceEventId))?.person;
     const capped = shared && owner === undefined ? from?.person : undefined;
-    if (input.op === "supersede" && (!input.supersedes || input.supersedes === fields.id))
+    if (input.op === "supersede" && (!input.supersedes || input.supersedes === given.id))
       return yield* invalid("supersede needs `supersedes` naming another item's id.");
     if (input.op !== "supersede" && input.supersedes !== undefined)
       return yield* invalid("Only the supersede op takes `supersedes`.");
     const current = yield* memory
-      .readItemQuietly(ctx.orgId, fields.id, { lead: ctx.agentId })
+      .readItemQuietly(ctx.orgId, given.id, { lead: ctx.agentId })
       .pipe(Effect.asSome, Effect.catchTags({ MemoryNotFound: () => Effect.succeedNone }));
     const known = yield* storedLabels(ctx.orgId).pipe(provideSql);
     // Only what this turn can see may be named, so `besides` never tells what is there.
@@ -1258,6 +1350,30 @@ const make = Effect.gen(function* () {
         : Option.none();
     const stored =
       input.op === "create" || current._tag === "None" ? undefined : current.value.head;
+    const source =
+      given.source !== undefined && given.said_by !== undefined
+        ? undefined
+        : (yield* writerAuthority.resolve(ctx.orgId, ctx.wakeupId)).sources.get(
+            input.sourceEventId,
+          );
+    if ((given.source === undefined || given.said_by === undefined) && source === undefined)
+      return yield* missing();
+    const recorded = DateTime.formatIso(DateTime.makeUnsafe(ctx.startedAt));
+    const useStored = input.op === "update" || input.op === "invalidate" ? stored : undefined;
+    const fields = {
+      ...given,
+      recorded_at: given.recorded_at ?? useStored?.recorded_at ?? recorded,
+      valid_from: given.valid_from ?? useStored?.valid_from ?? recorded,
+      invalid_at:
+        given.invalid_at === undefined ? (useStored?.invalid_at ?? null) : given.invalid_at,
+      superseded_by:
+        given.superseded_by === undefined
+          ? (useStored?.superseded_by ?? null)
+          : given.superseded_by,
+      source: given.source ?? source?.source,
+      said_by: given.said_by ?? source?.saidBy,
+      links: given.links ?? useStored?.links ?? [],
+    };
     const sensitiveBefore = (head: MemoryItemHead) => isSensitive(head, known);
     // Only ever more sensitive here: an item the owner alone had stays theirs through an update
     // or a replacement, and `label` is the one way to let the team know it.
@@ -1313,7 +1429,7 @@ const make = Effect.gen(function* () {
         );
     } else if (fields.chat !== undefined)
       return yield* invalid("Only deferrals carry `chat`. Leave it out.");
-    if (input.op === "invalidate" && fields.invalid_at === null)
+    if (input.op === "invalidate" && given.invalid_at == null)
       return yield* invalid("invalidate needs `invalid_at`.");
     const folder = fields.kind === "person" ? "people" : `${fields.kind}s`;
     const path = current._tag === "Some" ? current.value.head.path : `${folder}/${fields.id}.md`;
@@ -1393,10 +1509,12 @@ const make = Effect.gen(function* () {
         )
           return yield* invalid(TEAM_FILTERS);
         // Filtered before the limit and the duplicate flag, so neither counts what is left out.
+        const needle = input.text?.toLowerCase();
         const visible = (yield* visibleItems(ctx, audience)).filter(
-          ({ head }) =>
-            (input.kind === undefined || head.kind === input.kind) &&
-            (input.linksTo === undefined || head.links.includes(input.linksTo)),
+          (item) =>
+            (input.kind === undefined || item.head.kind === input.kind) &&
+            (input.linksTo === undefined || item.head.links.includes(input.linksTo)) &&
+            (needle === undefined || Memory.matchesMemoryText(item, needle)),
         );
         const counts = new Map<string, number>();
         for (const { head } of visible) counts.set(head.id, (counts.get(head.id) ?? 0) + 1);
@@ -1414,6 +1532,7 @@ const make = Effect.gen(function* () {
           ...(input.dueAfter === undefined ? {} : { dueAfter: input.dueAfter }),
           ...(input.reviewOverdue === undefined ? {} : { reviewOverdue: input.reviewOverdue }),
           ...(input.saidBy === undefined ? {} : { saidBy: input.saidBy }),
+          ...(input.text === undefined ? {} : { text: input.text }),
           ...(input.linksTo === undefined ? {} : { linksTo: input.linksTo }),
         },
         { lead: ctx.agentId },
@@ -1446,10 +1565,7 @@ const make = Effect.gen(function* () {
         ...(item.what === undefined
           ? {}
           : {
-              what:
-                item.what.length <= SEARCH_WHAT_CHARS
-                  ? item.what
-                  : `${item.what.slice(0, SEARCH_WHAT_CHARS - 1)}…`,
+              what: cutText(item.what, SEARCH_WHAT_CHARS),
             }),
         status: item.status,
         due: item.due,
@@ -1500,7 +1616,7 @@ const make = Effect.gen(function* () {
           return yield* stage(now.ctx, now.audience, { ...input, item: { ...input.item, id } });
         }),
       );
-    }, Effect.mapError(failure)),
+    }, Effect.mapError(writeFailure)),
     label: Effect.fn("LeadMemory.label")(function* (scope, input) {
       const ctx = yield* notes(scope);
       return yield* locked(
@@ -1567,6 +1683,8 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           // Again under the lock: a join may have aborted the turn since.
           const { ctx, chatId, forChat } = yield* reminderTurn(scope, input);
+          if (!(yield* outsideToolAllowed(ctx, "kin_defer", input).pipe(provideSql)))
+            return yield* invalid(OUTSIDE_REFUSAL);
           yield* checkSource(ctx, input.sourceEventId);
           const source = (yield* writerAuthority.resolve(ctx.orgId, ctx.wakeupId)).sources.get(
             input.sourceEventId,
@@ -1586,6 +1704,7 @@ const make = Effect.gen(function* () {
           const retried =
             input.replaces !== undefined &&
             (yield* receipted(ctx, `item:${id}`, { ...input, itemId: id }));
+          if (input.replaces !== undefined && !retried) yield* checkCancel(ctx, input.replaces);
           const replaced =
             input.replaces === undefined || retried
               ? undefined
@@ -1627,15 +1746,19 @@ const make = Effect.gen(function* () {
             { ...input, itemId: id },
             writer.stage(ctx.orgId, ctx.wakeupId, {
               path: `deferrals/${id}.md`,
+              createOnly: true,
               content: `---\n${stringify(fields)}---\n${input.what}\n`,
               sourceEventId: input.sourceEventId,
             }),
           );
+          yield* recordSetup(ctx, id, "deferral").pipe(provideSql);
           if (cut !== undefined) yield* cut.told;
           // What it was set up after, as of now: a later read in this turn is not its source.
           yield* snapshotSource(ctx, id).pipe(provideSql);
-          if (replaced !== undefined && replaced.deletedAt === null)
+          if (replaced !== undefined && replaced.deletedAt === null) {
+            yield* checkCancel(ctx, replaced.scheduleId);
             yield* schedules.cancel(ctx.orgId, replaced.scheduleId);
+          }
           const other = asked !== undefined && asked !== source.saidBy;
           const scheduled =
             input.onDue === "remind"
@@ -1671,7 +1794,7 @@ const make = Effect.gen(function* () {
           const to = person === undefined ? "" : ` ${person.name}`;
           const set = {
             reminder: "a reminder",
-            // A due start asks first while LEAD-11's stop switch is unbuilt (`KinDeferralStopSwitch`).
+            // A due start always asks first; nothing starts deferred work without a person's tap.
             start: "a card asking to start, move or cancel it",
             ask_follow_up: `a follow-up to ask${to}`,
             due_card: "a card asking to start, move or cancel it",
@@ -1680,7 +1803,7 @@ const make = Effect.gen(function* () {
           return {
             itemId: id,
             scheduled,
-            note: `No question was posted. Planned for its due time: ${set}; Kin checks then who and what still stand.${
+            note: `No question was posted. Planned for its due time: ${set}; Avalon Flow checks then who and what still stand.${
               scheduled === "start" || scheduled === "due_card"
                 ? " Nothing starts on its own then, so confirm that they will be asked, not that it will start."
                 : ""
@@ -1700,6 +1823,8 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           // Again under the lock: a join may have aborted the turn since.
           const { ctx, chatId, forChat } = yield* routineTurn(scope, input);
+          if (!(yield* outsideToolAllowed(ctx, "kin_schedule", input).pipe(provideSql)))
+            return yield* invalid(OUTSIDE_SCHEDULE_REFUSAL);
           // A feed of watched numbers is the numbers card's to change, and its ids are its own.
           if (
             input.replaces !== undefined &&
@@ -1711,7 +1836,9 @@ const make = Effect.gen(function* () {
               "That schedule fetches watched numbers. Change it with numbers_watch, or archive the number to stop it.",
             );
           if (input.itemId !== undefined && isFeedSchedule(input.itemId))
-            return yield* invalid("That id is a feed's. Leave itemId out and Kin picks one.");
+            return yield* invalid(
+              "That id is a feed's. Leave itemId out and Avalon Flow picks one.",
+            );
           yield* checkSource(ctx, input.sourceEventId);
           const source = (yield* writerAuthority.resolve(ctx.orgId, ctx.wakeupId)).sources.get(
             input.sourceEventId,
@@ -1727,7 +1854,7 @@ const make = Effect.gen(function* () {
             return yield* invalid(
               "Only the owner's own message can set up a scheduled task. Ask the owner to say what to run and when.",
             );
-          const [message] = yield* sql<{ body: string }>`SELECT body FROM kin_messages
+          const [message] = yield* sql`SELECT 1 FROM kin_messages
             WHERE org_id = ${ctx.orgId} AND message_id = ${decoded.messageId}
               AND chat_id = ${decoded.chatId} ORDER BY message_id`;
           const [chat] =
@@ -1764,7 +1891,7 @@ const make = Effect.gen(function* () {
                   ...(forChat ? { audience: "shared" as const } : {}),
                   sourceEvent: input.sourceEventId,
                   saidBy: owner.person,
-                  title: input.title ?? input.what.slice(0, 120),
+                  title: input.title ?? capText(input.what, 120),
                   prompt: input.what,
                   every: onHostClock(input.at, days, zone, KinSchedules.hostTimeZone(), now),
                   ownerTime: { at: input.at, days },
@@ -1774,6 +1901,17 @@ const make = Effect.gen(function* () {
                 }),
               ),
             );
+          const saveNew = Effect.fn("LeadMemory.saveNewSchedule")(function* (
+            kept?: KinSchedules.KinSchedule,
+          ) {
+            if (
+              (yield* KinSchedules.readSchedule(sql, ctx.orgId, id)) !== undefined &&
+              !(yield* setUpHere(ctx, id, "schedule").pipe(provideSql))
+            )
+              return yield* new Writer.MemoryConflict({ existingId: id });
+            yield* save(id, false, kept);
+            yield* recordSetup(ctx, id, "schedule").pipe(provideSql);
+          });
           const replaced =
             input.replaces === undefined
               ? undefined
@@ -1788,7 +1926,7 @@ const make = Effect.gen(function* () {
               ctx,
               `schedule:${id}`,
               { ...input, itemId: id },
-              save(id, false, replaced).pipe(
+              saveNew(replaced).pipe(
                 Effect.andThen(schedules.cancel(ctx.orgId, replaced.scheduleId)),
               ),
             );
@@ -1811,7 +1949,7 @@ const make = Effect.gen(function* () {
             input.replaces === undefined
               ? undefined
               : yield* cancelOwn(ctx, input.replaces, input.sourceEventId, true);
-          yield* receipt(ctx, `schedule:${id}`, { ...input, itemId: id }, save(id, false));
+          yield* receipt(ctx, `schedule:${id}`, { ...input, itemId: id }, saveNew());
           if (cut !== undefined) yield* cut.told;
           yield* snapshotSource(ctx, id).pipe(provideSql);
           return { itemId: id };
@@ -1826,6 +1964,7 @@ const make = Effect.gen(function* () {
         ctx.agentId,
         Effect.gen(function* () {
           const { ctx } = yield* turn(scope);
+          yield* checkCancel(ctx, input.itemId);
           const schedule = yield* KinSchedules.readSchedule(sql, ctx.orgId, input.itemId);
           if (schedule === undefined) {
             const { told: _told, ...cancelled } = yield* cancelOwn(
@@ -1838,7 +1977,10 @@ const make = Effect.gen(function* () {
           yield* ownSchedule(ctx, schedule, input.sourceEventId, true);
           // Read first: the cancel deletes the native task, and Kin's tick then its row.
           const task = yield* KinSchedules.readNativeTask(sql, schedule.taskId);
-          if (schedule.deletedAt === null) yield* schedules.cancel(ctx.orgId, schedule.scheduleId);
+          if (schedule.deletedAt === null) {
+            yield* checkCancel(ctx, schedule.scheduleId);
+            yield* schedules.cancel(ctx.orgId, schedule.scheduleId);
+          }
           const source = (yield* writerAuthority.resolve(ctx.orgId, ctx.wakeupId)).sources.get(
             input.sourceEventId,
           );

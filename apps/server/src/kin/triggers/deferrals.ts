@@ -1,4 +1,6 @@
+import { sha256Hex } from "../shortHash.ts";
 import { KIN_OWNER_LEVEL } from "../work/teamView.ts";
+import { reminderLateNoteMs } from "../handler/stale.ts";
 import {
   type KinAuthor,
   KinChatId,
@@ -19,8 +21,6 @@ import {
 } from "@t3tools/contracts";
 import * as KinShell from "../shell/KinShell.ts";
 import { looksLikeRecordReference, resolveSections } from "../shell/sections.ts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous fingerprint hash.
-import * as NodeCrypto from "node:crypto";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -34,14 +34,15 @@ import * as Repository from "../chat/KinChatRepository.ts";
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
 import * as KinLevels from "../lead/KinLevels.ts";
 import { cardAudience } from "../lead/LeadDelivery.ts";
-import { type DeferralSource, firingOrigin } from "./deferralOrigin.ts";
+import { type DeferralSource, askerOf, firingOrigin } from "./deferralOrigin.ts";
+import { settleStandingReminder } from "./standingReminder.ts";
 import { CHIEF_OF_STAFF_DOMAIN, liveLead } from "../lead/orgLeads.ts";
 import { memoryDateMillis } from "../memory/frontMatter.ts";
 import { GithubLinkState, githubRef } from "./deferralGithub.ts";
+import { iso } from "../dayText.ts";
 
 export const HEADS_UP_MS = 30 * 60_000;
-export const GRACE_MS = 30 * 60_000;
-export const LATE_NOTE_MS = 10 * 60_000;
+
 export type OnDue = KinDeferralCard["onDue"];
 export type DeferralPhase = "heads_up" | "due";
 
@@ -89,7 +90,9 @@ export const DeferralSnapshot = Schema.Struct({
   supersededBy: Schema.NullOr(KinMemoryItemId),
   links: Schema.Array(Schema.String),
   github: Schema.optional(Schema.NullOr(Schema.Array(GithubLinkState))),
-  /** The re-armed due fire's instant while the run is in `grace`. */
+  /** Kin did not fire it: a person had this record set aside. */
+  skipped: Schema.optional(Schema.Struct({ record: Schema.String, at: Schema.Number })),
+  /** Retained for decoding old snapshots; no new grace fires are armed. */
   graceEndsAt: Schema.optional(Schema.Number),
   /** The re-armed due fire's instant while a reminder is `snoozed`. */
   snoozedUntil: Schema.optional(Schema.Number),
@@ -111,21 +114,19 @@ export const deferralFingerprint = (item: {
   readonly head: MemoryItemHead;
   readonly body: string;
 }) =>
-  NodeCrypto.createHash("sha256")
-    .update(
-      JSON.stringify([
-        item.head.title,
-        item.head.what ?? null,
-        item.body,
-        item.head.links,
-        item.head.due,
-        item.head.on_due ?? null,
-        item.head.status,
-        item.head.invalid_at,
-        item.head.superseded_by,
-      ]),
-    )
-    .digest("hex");
+  sha256Hex(
+    JSON.stringify([
+      item.head.title,
+      item.head.what ?? null,
+      item.body,
+      item.head.links,
+      item.head.due,
+      item.head.on_due ?? null,
+      item.head.status,
+      item.head.invalid_at,
+      item.head.superseded_by,
+    ]),
+  );
 /** Whether a committed item still stands as an open deferral a tap may act on. */
 export const deferralOpen = (head: MemoryItemHead) =>
   head.kind === "deferral" &&
@@ -184,7 +185,7 @@ export function snapshotChanges(
   return changes;
 }
 
-// Starts ask first until LEAD-11's stop switch exists (`KinDeferralStopSwitch`).
+// A due start always asks first.
 const then: Record<OnDue, string> = {
   start: "I'll ask you to start it then.",
   remind: "I'll remind you then.",
@@ -208,8 +209,10 @@ export function ownerTime(at: number, now: number, clock: TextClock): string {
     : ownerDateTime(at, clock);
 }
 
+const isLate = (dueAt: number, now: number) => now - dueAt > reminderLateNoteMs;
+
 export const lateNote = (dueAt: number, now: number, clock: TextClock) =>
-  now - dueAt > LATE_NOTE_MS ? ` This was due at ${ownerTime(dueAt, now, clock)}.` : "";
+  isLate(dueAt, now) ? ` This was due at ${ownerTime(dueAt, now, clock)}.` : "";
 
 /** Next Monday 09:00 owner time, strictly after today, as a front-matter date-time. */
 export function nextMondayDue(now: number, timeZone: string): string {
@@ -225,8 +228,7 @@ export function nextMondayDue(now: number, timeZone: string): string {
   return DateTime.formatIsoOffset(monday);
 }
 
-// LEAD-11's stop switch isn't built; until it is every org reads as stopped, so
-// silence never starts work. A person's own [Start now] is not silence: it doesn't read this.
+// With no switch supplied, automatic starts fail closed. A person's [Start now] doesn't read this.
 export const KinDeferralStopSwitch = Context.Reference<{
   readonly isStopped: (orgId: KinOrgId) => Effect.Effect<boolean>;
 }>("t3/kin/triggers/deferrals/KinDeferralStopSwitch", {
@@ -238,7 +240,6 @@ export const startsAtLevel = (level: string) => level === "L2" || level === "L3"
 
 /** What a deferral's due work is traced back by: the chat it names and the event it came from. */
 
-const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const decodeEvent = Schema.decodeUnknownEffect(KinEvent);
 
 /**
@@ -307,17 +308,38 @@ export const makeDeferralCards = Effect.gen(function* () {
     readonly orgId: KinOrgId;
     readonly itemId: KinMemoryItemId;
     readonly state: KinDeferralCard;
+    readonly saidBy?: string | undefined;
+    readonly sharedReminder?: boolean;
     readonly chatId: KinChatId | null;
     readonly now: number;
   }) {
-    const { orgId, state } = input;
+    const { orgId } = input;
     const widgetId = KinWidgetId.make(deferralWidgetId(orgId, input.itemId));
     const existing = yield* repo.getWidget({ orgId, widgetId });
+    const chatId = Option.isSome(existing) ? existing.value.chatId : input.chatId;
+    if (chatId === null) return false;
+    let { state } = input;
+    const audience = input.sharedReminder === true ? cardAudience(state) : "owner";
+    if (input.saidBy !== undefined) {
+      const asker = yield* askerOf(sql, orgId, input.saidBy);
+      if (asker !== undefined) {
+        const [chat] = yield* sql<{ personId: string | null }>`SELECT
+            coalesce(a.owner_person_id, substr(c.direct_key, 1, instr(c.direct_key, ':') - 1)) AS "personId"
+          FROM kin_chats c
+          LEFT JOIN kin_leads l ON l.org_id = c.org_id AND l.owner_chat_id = c.chat_id
+          LEFT JOIN kin_agents a ON a.org_id = l.org_id AND a.agent_id = l.agent_id
+          WHERE c.org_id = ${orgId} AND c.chat_id = ${chatId} ORDER BY l.agent_id`;
+        // Only a direct chat has its own person. A group's card names no one here: `askedBy` makes
+        // a card the room's own when the group is shared (`ChatSharing.settleCards`).
+        const own = chat?.personId ?? null;
+        if (own !== null && own !== asker.personId) state = { ...state, askedBy: asker };
+      }
+    }
     const at = iso(input.now);
     if (Option.isSome(existing)) {
       const widget = yield* repo.updateWidget({
         ...existing.value,
-        audience: cardAudience(state),
+        audience,
         expectedRevision: existing.value.revision,
         state,
         closedAt: null,
@@ -326,11 +348,10 @@ export const makeDeferralCards = Effect.gen(function* () {
       yield* publish({ type: "widget.updated", orgId, widget });
       return true;
     }
-    if (input.chatId === null) return false;
     const message = yield* repo.insertMessage({
       orgId,
-      chatId: input.chatId,
-      audience: cardAudience(state),
+      chatId,
+      audience,
       messageId: KinMessageId.make(widgetId),
       author: { _tag: "system" },
       kind: "system",
@@ -348,7 +369,7 @@ export const makeDeferralCards = Effect.gen(function* () {
     });
     const widget = {
       orgId,
-      chatId: input.chatId,
+      chatId,
       messageId: message.messageId,
       widgetId,
       widgetClass: "native" as const,
@@ -361,13 +382,52 @@ export const makeDeferralCards = Effect.gen(function* () {
       closedAt: null,
       updatedAt: at,
     };
-    yield* repo.insertWidget({ ...widget, audience: cardAudience(state) });
+    yield* repo.insertWidget({ ...widget, audience });
     // The insert links the message to the card; clients only attach a card through that link.
     yield* publish({ type: "message.posted", orgId, message: { ...message, widgetId } });
     yield* publish({ type: "widget.updated", orgId, widget: { ...widget, revision: 1 } });
     return true;
   });
-  return { write, publish };
+  const close = Effect.fn("Deferrals.closeCard")(function* (input: {
+    readonly orgId: KinOrgId;
+    readonly itemId: KinMemoryItemId;
+    readonly now: number;
+    readonly closed: KinDeferralCard["closed"];
+    readonly fired?: true;
+  }) {
+    const { orgId, itemId } = input;
+    const widgetId = KinWidgetId.make(deferralWidgetId(orgId, itemId));
+    const existing = yield* repo.getWidget({ orgId, widgetId });
+    if (Option.isNone(existing)) return;
+    const at = iso(input.now);
+    if (input.closed === "done" || input.closed === "undone" || input.closed === "cancelled") {
+      yield* settleStandingReminder(
+        { orgId, widgetId, at },
+        input.closed === "done" ? "done" : "undone",
+      ).pipe(
+        Effect.provideService(Repository.KinChatRepository, repo),
+        Effect.provideService(SqlClient.SqlClient, sql),
+        (effect) =>
+          Option.isSome(hub) ? Effect.provideService(effect, KinChatHub, hub.value) : effect,
+      );
+    }
+    if (existing.value.closedAt !== null) return;
+    const previous = existing.value.state;
+    const state =
+      typeof previous === "object" && previous !== null
+        ? { ...previous, closed: input.closed, ...(input.fired ? { actions: [] } : {}) }
+        : previous;
+    const widget = yield* repo.updateWidget({
+      ...existing.value,
+      audience: "chat",
+      state,
+      expectedRevision: existing.value.revision,
+      closedAt: at,
+      updatedAt: at,
+    });
+    yield* publish({ type: "widget.updated", orgId, widget });
+  });
+  return { write, close, publish };
 });
 
 export const hex = (value: string) =>
@@ -375,19 +435,23 @@ export const hex = (value: string) =>
     "",
   );
 
+export function deferralRecordReferences(title: string, links: ReadonlyArray<string> = []) {
+  const mentioned =
+    title.match(
+      /(?<![\w/-])(?:[A-Z][A-Z0-9]{0,7}-[1-9]\d{0,8}|[A-Z0-9-]+(?:\/[A-Z0-9-]+)+)(?![\w/-])/gi,
+    ) ?? [];
+  return new Set([
+    ...links.map((value) => value.trim()).filter((value) => looksLikeRecordReference(value, true)),
+    ...mentioned.filter((value) => looksLikeRecordReference(value)),
+  ]);
+}
+
 export const deferredSectionOff = Effect.fn("Deferrals.sectionOff")(function* (
   orgId: KinOrgId,
   title: string,
   links: ReadonlyArray<string> = [],
 ) {
-  const mentioned =
-    title.match(
-      /(?<![\w/-])(?:[A-Z][A-Z0-9]{0,7}-[1-9]\d{0,8}|[A-Z0-9-]+(?:\/[A-Z0-9-]+)+)(?![\w/-])/gi,
-    ) ?? [];
-  const references = new Set([
-    ...links.map((value) => value.trim()).filter((value) => looksLikeRecordReference(value, true)),
-    ...mentioned.filter((value) => looksLikeRecordReference(value)),
-  ]);
+  const references = deferralRecordReferences(title, links);
   if (references.size === 0) return false;
   const shell = yield* KinShell.get(orgId);
   if (KinShell.builtInsOn(shell)) return false;
@@ -419,7 +483,9 @@ export const makeDeferralStarter = Effect.gen(function* () {
     /** The run state the caller read in this transaction. */
     readonly from: string;
     /** The item: its maker gets the work (`promiserLead`), capped by where it was asked from. */
-    readonly item: (DeferralSource & { readonly links?: ReadonlyArray<string> }) | undefined;
+    readonly item:
+      | (DeferralSource & { readonly links?: ReadonlyArray<string>; readonly said_by?: string })
+      | undefined;
     /** A start after a dropped one (`DeferralSnapshot.restarts`). */
     readonly restarts?: number;
   }) {
@@ -481,12 +547,15 @@ export const makeDeferralStarter = Effect.gen(function* () {
           }),
         }),
       );
+    const { note: _note, lateSince: _lateSince, ...state } = input.card;
     yield* cards.write({
       orgId,
       itemId,
+      saidBy: input.item?.said_by,
       // Its turn may still wait on the day's budget, so the card says who was asked, not that it ran.
       state: {
-        ...input.card,
+        ...state,
+        closed: "started",
         text: `Asked ${lead.name} to start it.`,
         phase: "started",
         actions: [],
@@ -500,13 +569,13 @@ export const makeDeferralStarter = Effect.gen(function* () {
 });
 
 /** The asked card's words under its title: what a tap does, and why Kin won't or can't start it. */
-export function askText(input: {
+export function askCopy(input: {
   readonly dueAt: number;
   readonly now: number;
   readonly clock: TextClock;
   readonly startable: boolean;
   readonly why: ReadonlyArray<string>;
-}): string {
+}) {
   const taps = input.startable
     ? "Tap Start now to start it, Monday to move it, or Cancel."
     : "Tap Monday to move it, or Cancel.";
@@ -516,8 +585,17 @@ export function askText(input: {
       : input.startable
         ? ` I won't start it on my own: ${input.why.join("; ")}.`
         : ` I can't start it now: ${input.why.join("; ")}.`;
-  return `Due at ${ownerTime(input.dueAt, input.now, input.clock)}. ${taps}${reason}${lateNote(input.dueAt, input.now, input.clock)}`;
+  const note = taps + reason;
+  return {
+    text: `Due at ${ownerTime(input.dueAt, input.now, input.clock)}. ${note}${lateNote(input.dueAt, input.now, input.clock)}`,
+    note,
+    ...(isLate(input.dueAt, input.now) ? { lateSince: iso(input.dueAt) } : {}),
+  };
 }
+
+/** An explicit terminal status in memory supplies the close reason. */
+export const memoryCloseReason = (head: MemoryItemHead | undefined) =>
+  head?.status === "done" || head?.status === "cancelled" ? head.status : undefined;
 
 /** Whether an agent is paused: a person's [Start now] never queues work for it then. */
 export const agentPaused = Effect.fn("Deferrals.agentPaused")(function* (
@@ -537,7 +615,6 @@ export const agentPaused = Effect.fn("Deferrals.agentPaused")(function* (
  */
 export const makeDeferralRedraw = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
-  const repo = yield* Repository.KinChatRepository;
   const cards = yield* makeDeferralCards;
   const encodeSnapshot = Schema.encodeEffect(Schema.fromJsonString(DeferralSnapshot));
   return Effect.fn("Deferrals.redraw")(function* (input: {
@@ -555,21 +632,8 @@ export const makeDeferralRedraw = Effect.gen(function* () {
     readonly now: number;
   }) {
     const { orgId, itemId, run, item, now } = input;
-    const widgetId = KinWidgetId.make(deferralWidgetId(orgId, itemId));
-    if (item === undefined || !deferralOpen(item.head)) {
-      const existing = yield* repo.getWidget({ orgId, widgetId });
-      if (Option.isNone(existing) || existing.value.closedAt !== null) return;
-      const at = iso(now);
-      const widget = yield* repo.updateWidget({
-        ...existing.value,
-        // Closing writes no words.
-        audience: "chat",
-        expectedRevision: existing.value.revision,
-        closedAt: at,
-        updatedAt: at,
-      });
-      return yield* cards.publish({ type: "widget.updated", orgId, widget });
-    }
+    if (item === undefined || !deferralOpen(item.head))
+      return yield* cards.close({ orgId, itemId, now, closed: memoryCloseReason(item?.head) });
     const lead = yield* deferralLead(sql, orgId, item.head);
     const snapshot: DeferralSnapshot = {
       ...run.snapshot,
@@ -591,12 +655,13 @@ export const makeDeferralRedraw = Effect.gen(function* () {
     yield* cards.write({
       orgId,
       itemId,
+      saidBy: item.head.said_by,
       state: {
         itemId,
         title: item.head.title,
         dueAt: iso(run.dueAt),
         onDue: run.onDue,
-        text: askText({
+        ...askCopy({
           dueAt: run.dueAt,
           now,
           clock: input.clock,

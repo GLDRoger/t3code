@@ -18,7 +18,7 @@ import {
 } from "@t3tools/client-runtime/kin/kinProfiles";
 import { kinFormTyped } from "@t3tools/client-runtime/kin/kinWorkForms";
 import { kinFeedViewer } from "@t3tools/client-runtime/kin/kinChatFeed";
-import { KIN_TIME_ZONE_PLACEHOLDER, kinZoneLabel } from "@t3tools/client-runtime/kin/kinTimeZone";
+import { kinZoneLabel } from "@t3tools/client-runtime/kin/kinTimeZone";
 import type {
   EnvironmentId,
   KinAttachment,
@@ -31,7 +31,6 @@ import { KIN_PERSON_TASKS } from "@t3tools/client-runtime/kin/kinTasksList";
 import { MessageSquareIcon } from "lucide-react";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
-import { Blobatar } from "@blobatar/react";
 import { kinAwayLine } from "@t3tools/client-runtime/kin/kinAway";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
@@ -52,7 +51,7 @@ import { prepareImageForAttachment } from "../lib/imageCompression";
 import { randomUUID } from "../lib/utils";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { useAtomCommand } from "../state/use-atom-command";
-import { KinAvatar } from "./KinAvatar";
+import { KinAvatar, KinInitials } from "./KinAvatar";
 import { KinAwayRow } from "./KinAway";
 import { KinGithubLoginRow } from "./KinGithubLogin";
 import { useOpenKinPeopleChat } from "./KinPeopleChat";
@@ -61,6 +60,7 @@ import type { KIN_PROFILE_SETTINGS_SEARCH_ITEMS } from "./kinSettingsSearch";
 
 type KinProfileSearchId = (typeof KIN_PROFILE_SETTINGS_SEARCH_ITEMS)[number]["id"];
 import { KinTasksKeysSection } from "./KinTasksKeys";
+import { KinTimeZoneCombobox } from "./KinTimeZoneCombobox";
 import { useKinOwnerLevelKnown } from "./useKinOwnerLevel";
 import { KIN_DIALOG_PARTS, KIN_SHEET_PARTS } from "./kinOverlayParts";
 import { KinMyDevices } from "./KinDevices";
@@ -367,6 +367,7 @@ export function KinProfileBody(props: KinProfileTarget & { readonly afterProfile
         holding={holding}
         mine={mine}
         mayEdit={mayEdit}
+        ownerLevel={ownerLevel === true}
         onEdit={setEditing}
       />
       {editing === null ? null : (
@@ -422,6 +423,7 @@ function KinProfileRows(props: {
   readonly profile: KinPersonProfile;
   readonly holding: KinProfileHolding;
   readonly mayEdit: boolean;
+  readonly ownerLevel: boolean;
   readonly onEdit: (focus: KinProfileFocus) => void;
 }) {
   const { profile, mine, mayEdit } = props;
@@ -441,14 +443,22 @@ function KinProfileRows(props: {
     title: string,
     value: string,
     searchId?: KinProfileSearchId,
-  ) => (
-    <KinSettingsRow
-      title={title}
-      detail={value}
-      {...(searchId === undefined ? {} : found(searchId))}
-      {...opens(focus, title, value)}
-    />
-  );
+  ) => {
+    const open = opens(focus, title, value);
+    // An empty value this reader can fill says how, so the values that are set stand out.
+    const shown =
+      value === KIN_PROFILE_COPY.rowEmpty && "onOpen" in open
+        ? KIN_PROFILE_COPY.addOf(title)
+        : value;
+    return (
+      <KinSettingsRow
+        title={title}
+        detail={shown}
+        {...(searchId === undefined ? {} : found(searchId))}
+        {...open}
+      />
+    );
+  };
   const awayShows = mayEdit || kinAwayLine(profile, { mine }) !== null;
   return (
     <KinSettingsSection>
@@ -504,20 +514,13 @@ function KinProfileRows(props: {
           orgId={props.orgId}
           profile={profile}
           mine={mine}
+          editable={props.ownerLevel}
           {...found("kin-github-username")}
         />
       )}
     </KinSettingsSection>
   );
 }
-
-const timeZones = (() => {
-  try {
-    return Intl.supportedValuesOf("timeZone");
-  } catch {
-    return [];
-  }
-})();
 
 /** A picture picked in the form: uploaded already, claimed by the host only when the form saves. */
 interface PickedPicture {
@@ -605,7 +608,11 @@ function KinProfileForm(props: {
           <div role="group" aria-labelledby={ids.label} className="flex items-center gap-4">
             {picture == null ? (
               picture === null ? (
-                <Blobatar name={kinPersonSeed(profile.personId)} size={72} alt="" />
+                <KinInitials
+                  seed={kinPersonSeed(profile.personId)}
+                  name={profile.displayName}
+                  size={72}
+                />
               ) : (
                 <KinAvatar
                   avatar={{ kind: "person", seed: kinPersonSeed(profile.personId) }}
@@ -763,20 +770,11 @@ function KinProfileForm(props: {
       </KinSettingsField>
       <KinSettingsField label={KIN_PROFILE_COPY.timeZoneLabel}>
         {(ids) => (
-          <>
-            <Input
-              id={ids.control}
-              list={`${ids.control}-zones`}
-              value={draft.timeZone}
-              placeholder={KIN_TIME_ZONE_PLACEHOLDER}
-              onChange={(event) => set({ timeZone: event.target.value })}
-            />
-            <datalist id={`${ids.control}-zones`}>
-              {timeZones.map((zone) => (
-                <option key={zone} value={zone} />
-              ))}
-            </datalist>
-          </>
+          <KinTimeZoneCombobox
+            id={ids.control}
+            value={draft.timeZone}
+            onChange={(timeZone) => set({ timeZone })}
+          />
         )}
       </KinSettingsField>
       {props.mine ? (

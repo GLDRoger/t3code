@@ -8,21 +8,75 @@ import {
   type KinChatId,
   type KinAgentId,
   type KinChatSummary,
+  type KinPersonId,
   type KinWaitingItem,
   type KinWaitingReason,
   kinWhenFormat,
 } from "@t3tools/contracts";
+import { msg } from "gt-i18n";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 import type { AsyncResult } from "effect/reactivity";
 
 import type { SupervisorConnectionState } from "../connection/model.ts";
 import { kinRetiredAgentIds } from "./kinAgentRetire.ts";
+import { KIN_RETRY } from "./kinAnswers.ts";
 import type { KinSynced } from "./kinStreams.ts";
-import { kinHostLink, type KinHost } from "./kinHost.ts";
+import { kinHostLink, type KinHost, type KinRouteHost } from "./kinHost.ts";
 import { kinMessageGistMarkdown } from "./kinMessagePage.ts";
 import { kinTapText } from "./kinTap.ts";
-import type { KinInboxRow, KinInboxState } from "./kinInboxModel.ts";
+import {
+  kinCountedWaiting,
+  kinWaitingChat,
+  type KinInboxRow,
+  type KinInboxState,
+} from "./kinInboxModel.ts";
+import { kinWaitingAskHeld } from "./kinLive.ts";
+
+const CONNECT_A_SERVER = msg("Connect a server");
+
+/** No server with Kin on this device, and where the link to connect one comes from. */
+export const KIN_NO_HOST = {
+  title: msg("No server with Avalon Flow"),
+  detail: msg("Connect to a server that runs Avalon Flow to see your chats."),
+  action: CONNECT_A_SERVER,
+  linkFrom: msg(
+    "Ask whoever runs your team's Avalon Flow to make a join link in Settings → Team → Add teammate → Make link, then paste it into Host and leave the code blank.",
+  ),
+  linkFromBrowser: msg(
+    "Ask whoever runs your team's Avalon Flow to make a join link in Settings → Team → Add teammate → Make link, then open it in your browser.",
+  ),
+};
+
+/**
+ * A chat or the chat list that can't open, in the same words on web and phone. A Kin-only phone
+ * (no servers to manage) and a teammate (access, not pairing) keep their own sentences.
+ */
+export const KIN_DEAD_END: Record<
+  "noHost" | "unpaired" | "unauthorized" | "noIdentity",
+  {
+    readonly title: string;
+    readonly detail: string;
+    readonly action?: string;
+    readonly linkFrom?: string;
+    readonly linkFromBrowser?: string;
+  }
+> = {
+  noHost: KIN_NO_HOST,
+  unpaired: {
+    title: msg("Not connected to this chat's server"),
+    detail: msg("Connect to the server this chat is on to open it."),
+    action: CONNECT_A_SERVER,
+  },
+  unauthorized: {
+    title: msg("Signed out of Avalon Flow here"),
+    detail: msg("Connect again to the server that runs Avalon Flow."),
+  },
+  noIdentity: {
+    title: msg("You're not in Avalon Flow on this server yet"),
+    detail: msg("Ask whoever runs it to add you, then come back."),
+  },
+};
 
 /** What a Kin screen reading the inbox shows. */
 export type KinInboxScreenState =
@@ -53,7 +107,9 @@ const isAuthorizationError = Schema.is(EnvironmentAuthorizationError);
 
 function causeMessage(cause: Cause.Cause<unknown>): string {
   const error = Cause.squash(cause);
-  return error instanceof Error && error.message.length > 0 ? error.message : "Kin didn't answer.";
+  return error instanceof Error && error.message.length > 0
+    ? error.message
+    : "Avalon Flow didn't answer.";
 }
 
 /** `inbox` is null until a host is known. */
@@ -71,7 +127,7 @@ export function kinInboxScreenState(
   }
   // A transient probe failure says nothing about Kin, so a live or cached inbox still shows.
   if (host.probe._tag === "error" && inbox?._tag !== "Success") {
-    return { _tag: "error", message: "Couldn't reach Kin.", retry: "orgs" };
+    return { _tag: "error", message: "Couldn't reach Avalon Flow.", retry: "orgs" };
   }
   const offline = kinHostLink(host) === "offline";
   if (inbox === null || inbox._tag === "Initial") {
@@ -91,6 +147,18 @@ export function kinInboxScreenState(
   if (isAuthorizationError(Cause.squash(inbox.cause))) return { _tag: "unauthorized" };
   return { _tag: "error", message: causeMessage(inbox.cause), retry: "inbox" };
 }
+
+/** How long a load spins before it says it's taking long and offers to try again. */
+export const KIN_SLOW_LOAD_MS = 10_000;
+
+export const KIN_SLOW_LOAD_COPY = {
+  line: "This is taking longer than usual.",
+  retry: KIN_RETRY,
+} as const;
+
+/** A load that began at `startedAtMs`, as it stands at `nowMs`. */
+export const kinLoadPhase = (startedAtMs: number, nowMs: number): "loading" | "slow" =>
+  nowMs - startedAtMs >= KIN_SLOW_LOAD_MS ? "slow" : "loading";
 
 type KinReadyScreenState = Extract<KinInboxScreenState, { readonly _tag: "ready" }>;
 
@@ -207,7 +275,7 @@ const emptyKinDirectory: KinDirectory = {
   retiredAgents: new Set(),
 };
 
-export function kinDirectory(host: KinHost): KinDirectory {
+export function kinDirectory(host: KinHost | KinRouteHost): KinDirectory {
   if (host._tag !== "host") return emptyKinDirectory;
   const { probe } = host;
   if (probe._tag !== "ready" && probe._tag !== "noIdentity") return emptyKinDirectory;
@@ -221,6 +289,17 @@ export function kinDirectory(host: KinHost): KinDirectory {
     me: new Set(probe.orgs.me.map((me) => me.personId)),
     retiredAgents: kinRetiredAgentIds(probe.orgs),
   };
+}
+
+/**
+ * The viewer's own person in a company, as the host knows them; null before it says. A co-owner's
+ * owner-level ask waits on the owner's row, but she answers it as herself.
+ */
+export function kinMeIn(host: KinHost | KinRouteHost, orgId: string): KinPersonId | null {
+  if (host._tag !== "host") return null;
+  const { probe } = host;
+  if (probe._tag !== "ready" && probe._tag !== "noIdentity") return null;
+  return probe.orgs.me.find((me) => me.orgId === orgId)?.personId ?? null;
 }
 
 export interface KinChatRowView {
@@ -238,12 +317,15 @@ export interface KinChatRowView {
 }
 
 /**
- * A blobatar is drawn from `seed`, an id rather than a name, so a rename keeps the face and web
- * and mobile draw the same one.
+ * An agent or group is a blobatar drawn from `seed`, an id rather than a name, so a rename keeps
+ * the face and web and mobile draw the same one. A person is their chosen picture, else their
+ * initials on a colour from `seed`; both are looked up by `seed` in the org's profiles.
  */
 export interface KinAvatarView {
   readonly kind: "agent" | "person" | "group";
   readonly seed: string;
+  /** A person's name as this row knows it, for their initials where no profile names them yet. */
+  readonly name?: string;
 }
 
 /** An agent's avatar, the same wherever it shows: a chat row, the chat's title, its status line. */
@@ -258,12 +340,15 @@ export function kinAvatarView(
   counterpart: KinChatSummary["members"][number] | null,
 ): KinAvatarView {
   const principal = counterpart?.principal;
-  if (kinIsPeopleChat(chat) && principal?._tag === "person")
-    return { kind: "person", seed: `person:${principal.personId}` };
+  const person = (personId: string): KinAvatarView => ({
+    kind: "person",
+    seed: `person:${personId}`,
+  });
+  if (kinIsPeopleChat(chat) && principal?._tag === "person") return person(principal.personId);
   if (chat.kind === "team_group" || chat.kind === "project_group") {
     return { kind: "group", seed: `chat:${chat.chatId}` };
   }
-  if (principal?._tag === "person") return { kind: "person", seed: `person:${principal.personId}` };
+  if (principal?._tag === "person") return person(principal.personId);
   if (principal?._tag === "agent") return kinAgentAvatar(principal.agentId);
   return { kind: "agent", seed: `chat:${chat.chatId}` };
 }
@@ -456,9 +541,9 @@ export const KIN_WAITS_FOR_COPY = {
 } as const;
 
 /** What a read-only row shows once opened: the draft's first lines, its answers, whose it is. */
-export function kinWaitsForDetail(item: KinWaitingItem): ReadonlyArray<string> {
+export function kinWaitsForDetail(item: KinWaitingItem, asking = false): ReadonlyArray<string> {
   if (item.waitsFor === undefined) return [];
-  const labels = item.ask?.options.map((option) => option.label) ?? [];
+  const labels = asking ? [] : (item.ask?.options.map((option) => option.label) ?? []);
   return [
     ...(item.excerpt === undefined ? [] : [item.excerpt]),
     ...(labels.length === 0 ? [] : [KIN_WAITS_FOR_COPY.answers(labels)]),
@@ -482,11 +567,13 @@ export interface KinWaitingBannerView {
 export function kinWaitingBannerView(
   waiting: ReadonlyArray<KinWaitingItem>,
   waitsFor: ReadonlyArray<{ readonly name: string; readonly items: ReadonlyArray<unknown> }> = [],
+  chats: ReadonlyArray<KinChatSummary> = [],
 ): KinWaitingBannerView | null {
   const others = waitsFor.filter((group) => group.items.length > 0);
   if (waiting.length === 0 && others.length === 0) return null;
+  const counted = kinCountedWaiting(waiting, chats);
   const counts = new Map<KinWaitingKind, number>();
-  for (const item of waiting) {
+  for (const item of counted) {
     const kind = kinWaitingKind(item);
     counts.set(kind, (counts.get(kind) ?? 0) + 1);
   }
@@ -494,17 +581,22 @@ export function kinWaitingBannerView(
   const parts = named.map(
     ([kind, count]) => `${count} ${WAITING_KIND_NOUNS[kind][count === 1 ? 0 : 1]}`,
   );
-  const rest = waiting.length - named.reduce((sum, [, count]) => sum + count, 0);
+  const rest = counted.length - named.reduce((sum, [, count]) => sum + count, 0);
   const theirs = others.map((group) => KIN_WAITS_FOR_COPY.inBanner(group.items.length, group.name));
-  const items = waiting.length === 1 ? "1 item" : `${waiting.length} items`;
+  const items = counted.length === 1 ? "1 item" : `${counted.length} items`;
   const mine =
-    waiting.length === 0
-      ? "nothing on you"
+    counted.length === 0
+      ? waiting.length === 0
+        ? "nothing on you"
+        : null
       : `${items}: ${parts.join(", ")}${rest > 0 ? `, and ${rest} more` : ""}`;
   return {
-    count: waiting.length,
+    count: counted.length,
     summary: [...parts, ...(rest > 0 ? [`${rest} more`] : []), ...theirs].join(" · "),
-    accessibilityLabel: [`Waiting on you, ${mine}`, ...theirs].join(". "),
+    accessibilityLabel: [
+      mine === null ? "Waiting on you" : `Waiting on you, ${mine}`,
+      ...theirs,
+    ].join(". "),
   };
 }
 
@@ -567,10 +659,13 @@ export interface KinWaitingRowView {
   readonly chatTitle: string;
   /** The message that asks, when the inbox carries it; items have no text of their own. */
   readonly text: string | null;
+  readonly asking: string | null;
   /** The first lines of what it asks about, such as a draft; null without them. */
   readonly excerpt: string | null;
   /** "Waits for Rhea Rao" on what waits on someone else: shown read-only, never answered here. */
   readonly waitsFor: string | null;
+  /** Whether the row's chat is one the viewer is in; an owner-level ask a co-owner answers isn't. */
+  readonly opensChat: boolean;
   readonly createdAt: string;
 }
 
@@ -579,7 +674,7 @@ export function kinWaitingRowView(
   chats: ReadonlyArray<KinChatSummary>,
   agentNames: ReadonlyMap<string, string>,
 ): KinWaitingRowView {
-  const chat = chats.find((held) => held.chatId === item.chatId);
+  const chat = kinWaitingChat(item, chats);
   const last = chat?.lastMessage ?? null;
   const message = last !== null && last.messageId === item.messageId ? last : null;
   return {
@@ -592,8 +687,10 @@ export function kinWaitingRowView(
       (message === null || message.status === "deleted" || message.body === ""
         ? null
         : message.body),
+    asking: kinWaitingAskHeld(item, chat?.activeWakeups) ? "Asking now…" : null,
     excerpt: item.excerpt ?? null,
     waitsFor: item.waitsFor === undefined ? null : KIN_WAITS_FOR_COPY.row(item.waitsFor.name),
+    opensChat: chat !== undefined,
     createdAt: item.createdAt,
   };
 }

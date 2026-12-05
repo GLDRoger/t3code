@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import { KinChatError, type KinWorkPrincipal } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -71,7 +72,7 @@ export const whoNamed = Effect.fn("KinTasksKey.whoNamed")(function* (
   const agent = agents.find((one) => one.name.trim().toLowerCase() === agentName);
   if (agent !== undefined)
     return { _tag: "agent", agentId: agent.agentId } satisfies KinWorkPrincipal;
-  const short = typed.trim().slice(0, 60);
+  const short = capText(typed.trim(), 60);
   if (shown?.mark === "agent")
     return yield* new KinChatError({
       reason: "not_found",

@@ -1,9 +1,10 @@
+import { cutText } from "../text.ts";
 import { KinWidgetId, type KinAgentId, type KinOrgId, type KinPersonId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import type { KinChatService } from "../chat/KinChatService.ts";
+import type { KinChatService } from "../chat/KinChatServiceKey.ts";
 import * as Docs from "../work/docs.ts";
 import type { Writer } from "../work/KinRecords.ts";
 import { type CharacterMoney, defaultCharacterFor, shippedLines } from "./characterDefaults.ts";
@@ -83,7 +84,7 @@ export const colleagueLine = (character: Pick<Character, "name" | "kin" | "body"
     parseCharacter(character.body).colleagues ??
     (character.kin === undefined ? undefined : parseCharacter(character.kin).colleagues);
   const line = (said ?? "").replace(/\s+/g, " ");
-  return `- ${character.name}: ${line.length <= LINE_CAP ? line : `${line.slice(0, LINE_CAP - 1)}…`}`;
+  return `- ${character.name}: ${cutText(line, LINE_CAP)}`;
 };
 
 const HEADING = /^#{1,6}\s/;
@@ -167,7 +168,9 @@ export const seedCharacters = Effect.fn("KinCharacters.seed")(function* (orgId: 
         body: fixed === undefined ? starterCharacter(lead.name, lead.domain, lead.charter) : "",
         owner: { _tag: "agent", agentId: lead.agentId as KinAgentId },
         summary:
-          fixed === undefined ? "Kin's starter character" : "Your part, empty until you write it",
+          fixed === undefined
+            ? "Avalon Flow's starter character"
+            : "Your part, empty until you write it",
         kind: "other",
         company: true,
         sensitive: true,
@@ -301,7 +304,7 @@ export const splitCharacters = Effect.fn("KinCharacters.split")(function* (
           { key: doc.key },
           {
             body: own,
-            summary: "Kept your own lines; Kin's part is now separate",
+            summary: "Kept your own lines; Avalon Flow's part is now separate",
             originKey: `kin-character-split:${doc.agentId}`,
             atVersion: doc.version,
           },
@@ -325,7 +328,7 @@ export const splitCharacters = Effect.fn("KinCharacters.split")(function* (
           widgetId,
           outcome: {
             title: "Closed",
-            text: `${lead?.name ?? "This agent"} now has Kin's part and yours; nothing to choose.`,
+            text: `${lead?.name ?? "This agent"} now has Avalon Flow's part and yours; nothing to choose.`,
           },
         });
       }

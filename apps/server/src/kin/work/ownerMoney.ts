@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   type KinMakeReceiptInput,
   type KinReceiptsInput,
@@ -9,6 +10,7 @@ import {
   type KinCompanyProfileSetInput,
   type KinDatesInput,
   type KinIssueInput,
+  type KinDraftCreditNoteInput,
   type KinListsInput,
   type KinListUpdateInput,
   type KinMoney,
@@ -31,25 +33,33 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
-import type { PersonIdentity } from "../chat/KinIdentity.ts";
+import { KinIdentity, type PersonIdentity } from "../chat/KinIdentity.ts";
 import { readableFrom } from "../chat/sharing.ts";
-import { remakeForEntry } from "../gendocs/make.ts";
+import { remakeForEntry, WriteTransactionRenderKind } from "../gendocs/make.ts";
 import { issueEntry } from "../gendocs/amounts.ts";
 import * as Numbers from "../gendocs/numbering.ts";
-import { listReceipts, makeReceipt as makeReceiptFor } from "../gendocs/receipts.ts";
+import * as CreditNotes from "../gendocs/creditNotes.ts";
+import { undo } from "./statements/creditPayment.ts";
+import { listReceipts, makeReceipt as makeReceiptFor, unsetAgainst } from "../gendocs/receipts.ts";
 import { readProfile, setProfile, waitingOnCountry } from "./companyProfile.ts";
 import { wakeRefused } from "./countryWake.ts";
 import { KinRecords } from "./KinRecords.ts";
 import { dates as datesView, moneySummary } from "./moneyViews.ts";
-import { found, ownerWriter, placeRefusals, theOwner } from "./ownerWork.ts";
+import { asViewer, found, ownerAtSave, ownerWriter, placeRefusals, theOwner } from "./ownerWork.ts";
+import { lookaheadPage } from "./page.ts";
 import { chatLinksFor, iso, workFailure } from "./recordRows.ts";
+import { findBankList } from "./statements/bankList.ts";
 import {
   allLists,
+  checkWatch,
   encodeDefinition,
   type FieldDef,
+  isBankRegister,
   isUnissuedDraft,
   listDef,
   openCounts,
+  remindTarget,
+  sectionOptionsRefusal,
   storedCategoryLabels,
   teamListChange,
   teamListRefusal,
@@ -75,6 +85,8 @@ export const lists = Effect.fn("KinMoney.lists")(function* (
   const shared = team === undefined ? new Set<string>() : yield* teamLists(input.orgId);
   if (refused.money && shared.size === 0) return yield* noMoney;
   const all = yield* allLists(input.orgId);
+  // Only owner-level readers learn which list statements go to; a teammate never gets that list.
+  const bank = team === undefined ? (yield* findBankList(input.orgId))?.id : undefined;
   const open = yield* openCounts(
     input.orgId,
     team === undefined ? KIN_OWNER_LEVEL : viewerOfPeople([team]),
@@ -94,7 +106,7 @@ export const lists = Effect.fn("KinMoney.lists")(function* (
           shared.has(def.id) ||
           (!refused.money && def.builtIn === null && open.has(def.id)),
       )
-      .map((def) => toDefinition(def, open.get(def.id) ?? 0, input.accept)),
+      .map((def) => toDefinition(def, open.get(def.id) ?? 0, input.accept, def.id === bank)),
     billToByName: true,
   };
 }, workFailure);
@@ -109,7 +121,7 @@ export const updateList = Effect.fn("KinMoney.updateList")(function* (
     Effect.gen(function* () {
       yield* theOwner(people, input.orgId);
       if (input.team === true) {
-        const reserved = teamListRefusal(input.list, input.list);
+        const reserved = teamListRefusal(input.list, false);
         if (reserved !== undefined) return yield* reserved;
       }
       const def = yield* listDef(input.orgId, input.list);
@@ -147,7 +159,11 @@ export const updateList = Effect.fn("KinMoney.updateList")(function* (
             : null;
       const name = input.name ?? def.name;
       if ((input.team ?? def.team) === true) {
-        const refused = teamListRefusal(def.id, name, def.sensitive);
+        const refused = teamListRefusal(
+          def.id,
+          yield* isBankRegister(input.orgId, def.id),
+          def.sensitive,
+        );
         if (refused !== undefined) return yield* refused;
       }
       const team = teamListChange(def, input.team, now);
@@ -160,7 +176,7 @@ export const updateList = Effect.fn("KinMoney.updateList")(function* (
         (category) => !def.categories.includes(category),
       );
       if (unlisted.length > 0)
-        return yield* invalid(`${def.name} has no category ${unlisted.join(", ").slice(0, 80)}.`);
+        return yield* invalid(`${def.name} has no category ${capText(unlisted.join(", "), 80)}.`);
       const categoryLabels = storedCategoryLabels(def.id, {
         ...def.categoryLabels,
         ...input.categoryLabels,
@@ -182,6 +198,44 @@ export const updateList = Effect.fn("KinMoney.updateList")(function* (
             `Some ${def.name} entries have payments. Take those back first, then turn this off.`,
           );
       }
+      const sectionRefused = yield* sectionOptionsRefusal(input.orgId, def.id, {
+        remindOn: input.remindOn,
+        check: input.check,
+      });
+      if (sectionRefused !== undefined) return yield* sectionRefused;
+      const {
+        id: _id,
+        builtIn: _builtIn,
+        name: _name,
+        prefix: _prefix,
+        archivedAt: _archivedAt,
+        rev: _rev,
+        categoryLabels: _labels,
+        payments: _payments,
+        remindOn: previousReminder,
+        check: previousCheck,
+        ...definition
+      } = def;
+      const reminder =
+        input.remindOn === undefined
+          ? previousReminder
+          : input.remindOn === null
+            ? undefined
+            : remindTarget(fields, def, input.remindOn);
+      const check = input.check === undefined ? previousCheck : (input.check ?? undefined);
+      const next = {
+        ...definition,
+        ...team,
+        fields,
+        stateLabels,
+        ...(reminder === undefined || reminder === "due" ? {} : { remindOn: reminder }),
+        ...(check === undefined ? {} : { check }),
+        ...(numbering === undefined ? {} : { numbering }),
+        ...(Object.keys(categoryLabels).length === 0 ? {} : { categoryLabels }),
+        ...(payments ? { payments: true as const } : {}),
+      };
+      const watchRefused = checkWatch(next);
+      if (watchRefused !== undefined) return yield* watchRefused;
       const sameLabels = (a: Readonly<Record<string, string>>, b: typeof a) =>
         Object.keys(a).length === Object.keys(b).length &&
         Object.entries(a).every(([key, label]) => b[key] === label);
@@ -194,6 +248,10 @@ export const updateList = Effect.fn("KinMoney.updateList")(function* (
         archivedAt !== def.archivedAt ||
         fields.length !== def.fields.length ||
         fields.some((one, index) => one.retired !== def.fields[index]?.retired) ||
+        def.remindOn !== next.remindOn ||
+        def.check?.field !== next.check?.field ||
+        def.check?.below !== next.check?.below ||
+        def.check?.above !== next.check?.above ||
         numbering?.prefix !== def.numbering?.prefix ||
         numbering?.series !== def.numbering?.series ||
         numbering?.width !== def.numbering?.width;
@@ -203,37 +261,20 @@ export const updateList = Effect.fn("KinMoney.updateList")(function* (
             reason: "conflict",
             message: `${def.name} changed since you read it; it is at revision ${def.rev} now.`,
           });
-        const {
-          id: _id,
-          builtIn: _builtIn,
-          name: _name,
-          prefix: _prefix,
-          archivedAt: _archivedAt,
-          rev: _rev,
-          categoryLabels: _labels,
-          payments: _payments,
-          ...definition
-        } = def;
-        const next = {
-          ...definition,
-          ...team,
-          fields,
-          stateLabels,
-          ...(Object.keys(categoryLabels).length === 0 ? {} : { categoryLabels }),
-          ...(payments ? { payments: true as const } : {}),
-        };
         yield* sql`UPDATE kin_registers SET name = ${name}, archived_at = ${archivedAt},
-            definition_json = ${yield* encodeDefinition({
-              ...next,
-              ...(numbering === undefined ? {} : { numbering }),
-            })},
+            definition_json = ${yield* encodeDefinition(next)},
             rev = rev + 1
           WHERE org_id = ${input.orgId} AND register_id = ${def.id}`;
         yield* (yield* KinRefreshObserver).touch(input.orgId, "workLists");
       }
-      const next = yield* listDef(input.orgId, def.id);
-      if (next === undefined) return yield* unknownList(def.id);
-      return toDefinition(next, (yield* openCounts(input.orgId, KIN_OWNER_LEVEL)).get(def.id) ?? 0);
+      const stored = yield* listDef(input.orgId, def.id);
+      if (stored === undefined) return yield* unknownList(def.id);
+      return toDefinition(
+        stored,
+        (yield* openCounts(input.orgId, KIN_OWNER_LEVEL)).get(def.id) ?? 0,
+        input.accept,
+        (yield* findBankList(input.orgId))?.id === def.id,
+      );
     }),
   );
 }, workFailure);
@@ -347,55 +388,71 @@ export const moneyViewer = (orgId: KinOrgId, personId: KinPersonId) =>
  * The owner's Issue tap: the entry's number from its list's series, the same one if asked twice.
  * On a quote it is Mark sent, so a draft quote also reads sent.
  */
-export const issue = Effect.fn("KinMoney.issue")(function* (
-  people: ReadonlyArray<PersonIdentity>,
-  input: KinIssueInput,
-) {
-  const person = yield* theOwner(people, input.orgId);
-  const writer = ownerWriter(person);
-  const sql = yield* SqlClient.SqlClient;
-  const records = yield* KinRecords;
-  const issued = yield* sql.withTransaction(
-    Effect.gen(function* () {
-      const issued = yield* issueEntry(input.orgId, writer, input.key);
-      if (issued.number === null || issued.state !== "open") return issued;
-      if ((yield* records.get(input.orgId, issued.key))?.registerId !== "quotes") return issued;
-      const sent = yield* records.update(input.orgId, writer, issued.key, { state: "waiting" });
-      return { ...issued, state: sent.state };
-    }),
-  );
-  const remade =
-    issued.number !== null && issued.state !== "dropped"
-      ? yield* remakeForEntry({
-          orgId: input.orgId,
-          entryKey: issued.key,
-          requester: { _tag: "owner", personId: person.personId, writer },
-          admit: Effect.void,
-        })
-      : { documents: [], problems: [] };
-  return {
-    ...issued,
-    documents: remade.documents.map((doc) => ({
-      key: KinRecordKey.make(doc.key),
-      title: doc.title,
-      version: doc.version,
-    })),
-    problems: remade.problems,
-  };
-}, workFailure);
+export const issue = Effect.fn("KinMoney.issue")(
+  function* (people: ReadonlyArray<PersonIdentity>, input: KinIssueInput) {
+    const person = yield* theOwner(people, input.orgId);
+    const writer = ownerWriter(person);
+    const records = yield* KinRecords;
+    const notes = yield* CreditNotes.CreditNotes;
+    return yield* asViewer(
+      person,
+      Effect.gen(function* () {
+        const issueAndMarkSent = Effect.gen(function* () {
+          if ((yield* records.get(input.orgId, input.key))?.registerId === "credit_notes")
+            return yield* notes.issue(input.orgId, writer, input.key);
+          const issued = yield* issueEntry(input.orgId, writer, input.key);
+          if (issued.number === null || issued.state !== "open") return issued;
+          if ((yield* records.get(input.orgId, issued.key))?.registerId !== "quotes") return issued;
+          const sent = yield* records.update(input.orgId, writer, issued.key, { state: "waiting" });
+          return { ...issued, state: sent.state };
+        });
+        const issued = yield* issueAndMarkSent;
+        const remade =
+          issued.number !== null && issued.state !== "dropped"
+            ? yield* remakeForEntry({
+                orgId: input.orgId,
+                entryKey: issued.key,
+                requester: { _tag: "owner", personId: person.personId, writer },
+                admit: ownerAtSave(person, (yield* KinIdentity).owner),
+              }).pipe(Effect.provideService(WriteTransactionRenderKind, "issued-entry"))
+            : { documents: [], problems: [] };
+        return {
+          ...issued,
+          documents: remade.documents.map((doc) => ({
+            key: KinRecordKey.make(doc.key),
+            title: doc.title,
+            version: doc.version,
+          })),
+          problems: remade.problems,
+        };
+      }),
+    );
+  },
+  (effect) => effect.pipe(Effect.provide(CreditNotes.layer), workFailure),
+);
+
+const withoutDocuments = <A extends object>(entry: A) => ({
+  ...entry,
+  documents: [],
+  problems: [],
+});
 
 /** The owner's Void tap: kept with its number, so the series stays complete. */
-export const voidEntry = Effect.fn("KinMoney.void")(function* (
-  people: ReadonlyArray<PersonIdentity>,
-  input: KinVoidInput,
-) {
-  const person = yield* theOwner(people, input.orgId);
-  return {
-    ...(yield* Numbers.voidEntry(input.orgId, ownerWriter(person), input.key)),
-    documents: [],
-    problems: [],
-  };
-}, workFailure);
+export const voidEntry = Effect.fn("KinMoney.void")(
+  function* (people: ReadonlyArray<PersonIdentity>, input: KinVoidInput) {
+    const person = yield* theOwner(people, input.orgId);
+    const records = yield* KinRecords;
+    const row = yield* records.get(input.orgId, input.key);
+    const notes = yield* CreditNotes.CreditNotes;
+    const writer = ownerWriter(person);
+    const write =
+      row?.registerId === "credit_notes"
+        ? notes.voidEntry(input.orgId, writer, input.key)
+        : Numbers.voidEntry(input.orgId, writer, input.key);
+    return withoutDocuments(yield* asViewer(person, write));
+  },
+  (effect) => effect.pipe(Effect.provide(CreditNotes.layer), workFailure),
+);
 
 /** The owner's Undo void: back to owed, or paid, with the number it had. */
 export const unvoidEntry = Effect.fn("KinMoney.unvoid")(function* (
@@ -403,11 +460,8 @@ export const unvoidEntry = Effect.fn("KinMoney.unvoid")(function* (
   input: KinVoidInput,
 ) {
   const person = yield* theOwner(people, input.orgId);
-  return {
-    ...(yield* Numbers.unvoidEntry(input.orgId, ownerWriter(person), input.key)),
-    documents: [],
-    problems: [],
-  };
+  const write = Numbers.unvoidEntry(input.orgId, ownerWriter(person), input.key);
+  return withoutDocuments(yield* asViewer(person, write));
 }, workFailure);
 
 /** What Issue's confirmation shows: the number it would give now, which a concurrent issue may take. */
@@ -425,7 +479,6 @@ export const recordPayment = Effect.fn("KinMoney.recordPayment")(function* (
 ) {
   const person = yield* theOwner(people, input.orgId);
   const records = yield* KinRecords;
-  const sql = yield* SqlClient.SqlClient;
   // A draft invoice isn't owed until it is issued, so nothing can be paid on it yet.
   const entry = yield* records.get(input.orgId, input.key);
   if (entry !== undefined && (yield* isUnissuedDraft(input.orgId, entry)))
@@ -445,7 +498,8 @@ export const recordPayment = Effect.fn("KinMoney.recordPayment")(function* (
       .pipe(Effect.map(({ row }) => row));
   const { tds } = input;
   // The cash and the TDS are recorded together or not at all.
-  const row = yield* sql.withTransaction(
+  const row = yield* asViewer(
+    person,
     tds === undefined
       ? pay(input.amount, false)
       : input.amount.minor === 0
@@ -466,11 +520,9 @@ export const voidPayment = Effect.fn("KinMoney.voidPayment")(function* (
   const person = yield* theOwner(people, input.orgId);
   const records = yield* KinRecords;
   yield* found(input.orgId, input);
-  const row = yield* records.voidPayment(
-    input.orgId,
-    ownerWriter(person),
-    input.key,
-    input.paymentId,
+  const row = yield* asViewer(
+    person,
+    records.voidPayment(input.orgId, ownerWriter(person), input.key, input.paymentId),
   );
   return yield* chatLinksFor(
     input.orgId,
@@ -522,8 +574,9 @@ export const readableFiles = Effect.fn("KinMoney.readableFiles")(function* (
         WHERE json_extract(j.value, '$.id') = a.attachment_id
           AND instr(lower(json_extract(j.value, '$.name')), ${text}) > 0))
     ORDER BY kin_messages.created_at DESC, a.attachment_id LIMIT ${limit + 1} OFFSET ${offset}`;
+  const { items, nextCursor } = lookaheadPage(rows, limit, () => `o:${offset + limit}`);
   return {
-    files: rows.slice(0, limit).flatMap((row): ReadonlyArray<KinWorkFile> => {
+    files: items.flatMap((row): ReadonlyArray<KinWorkFile> => {
       const found = Option.getOrElse(decodeAttachments(row.json ?? "[]"), () => []).find(
         (attachment) => attachment.id === row.id,
       );
@@ -540,7 +593,7 @@ export const readableFiles = Effect.fn("KinMoney.readableFiles")(function* (
             },
           ];
     }),
-    nextCursor: rows.length > limit ? `o:${offset + limit}` : null,
+    nextCursor,
   };
 });
 
@@ -558,8 +611,8 @@ export const setCompanyProfile = Effect.fn("KinMoney.setCompanyProfile")(functio
 ) {
   const person = yield* theOwner(people, input.orgId);
   const { orgId, rev, ...patch } = input;
-  const sql = yield* SqlClient.SqlClient;
-  return yield* sql.withTransaction(
+  return yield* asViewer(
+    person,
     Effect.gen(function* () {
       const before = yield* waitingOnCountry(orgId);
       const saved = yield* setProfile(
@@ -609,12 +662,40 @@ export const makeReceipt = Effect.fn("KinMoney.makeReceipt")(function* (
           },
     against: input.against,
     extras: { towards: input.towards, mode: input.mode, reference: input.reference },
-    admit: Effect.void,
+    admit: ownerAtSave(person, (yield* KinIdentity).owner),
   });
   if (made.receipt === undefined)
     return yield* new KinChatError({
       reason: "unavailable",
-      message: "Kin couldn't read the receipt.",
+      message: "Avalon Flow couldn't read the receipt.",
     });
   return { receipt: made.receipt, problems: made.problems };
 }, workFailure);
+
+export const undoCreditPayment = Effect.fn("KinMoney.undoCreditPayment")(function* (
+  people: ReadonlyArray<PersonIdentity>,
+  input: KinIssueInput,
+) {
+  const person = yield* theOwner(people, input.orgId);
+  const result = yield* undo(input.orgId, ownerWriter(person), input.key);
+  return { key: KinRecordKey.make(result.key) };
+}, workFailure);
+
+export const unapplyCredit = Effect.fn("KinMoney.unapplyCredit")(function* (
+  people: ReadonlyArray<PersonIdentity>,
+  input: KinIssueInput,
+) {
+  const person = yield* theOwner(people, input.orgId);
+  const result = yield* unsetAgainst(input.orgId, ownerWriter(person), input.key);
+  return { key: KinRecordKey.make(result.key) };
+}, workFailure);
+
+export const draftCreditNote = Effect.fn("KinMoney.draftCreditNote")(
+  function* (people: ReadonlyArray<PersonIdentity>, input: KinDraftCreditNoteInput) {
+    const person = yield* theOwner(people, input.orgId);
+    const notes = yield* CreditNotes.CreditNotes;
+    const { row } = yield* notes.draft(input.orgId, ownerWriter(person), input);
+    return { key: KinRecordKey.make(row.key) };
+  },
+  (effect) => effect.pipe(Effect.provide(CreditNotes.layer), workFailure),
+);

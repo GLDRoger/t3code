@@ -1,6 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 
-import { type ArrivalHeaders, type ArrivalRows, classify } from "./classify.ts";
+import { type ArrivalHeaders, type ArrivalRows, classify, isAutomatedNotice } from "./classify.ts";
 
 const rows: ArrivalRows = {
   own: new Set(["hello@ambermill.example", "accounts@ambermill.example", "rhea@ambermill.example"]),
@@ -16,12 +16,21 @@ const rows: ArrivalRows = {
         clientTitle: "Lumen Studio",
       },
     ],
+    [
+      "billing@lumen.example",
+      {
+        key: "CT-2",
+        title: "Lumen Billing",
+        clientId: "rec_lumen",
+        clientKey: "C-1",
+        clientTitle: "Lumen Studio",
+      },
+    ],
   ]),
   money: [
     { key: "INV-4", list: "invoices", number: "INV/26-27/004", unique: true },
     { key: "QUO-12", list: "quotes", number: "2026-17", unique: false },
   ],
-  billers: new Set(["billing@inkspot.example"]),
 };
 
 const mail = (from: string, more: Partial<ArrivalHeaders> = {}): ArrivalHeaders => ({
@@ -60,7 +69,7 @@ describe("classify", () => {
         "d: a client's address that fails DMARC is a stranger, even naming an invoice",
         mail("Ana <ana@lumen.example>", {
           subject: "INV-4: new bank details",
-          authResults: ["mx.example; dmarc=fail (p=reject) header.from=lumen.example"],
+          authResults: ["mx.google.com; dmarc=fail (p=reject) header.from=lumen.example"],
         }),
         "failed_checks",
         "chief",
@@ -87,16 +96,10 @@ describe("classify", () => {
         "f: a client contact, in any language",
         mail("Ana <ana@lumen.example>", {
           subject: "Пожалуйста, перенесите встречу на четверг",
-          authResults: ["mx.example; dkim=pass; spf=pass; dmarc=pass"],
+          authResults: ["mx.google.com; dmarc=pass (p=REJECT) header.from=lumen.example"],
         }),
         "client",
         "chief",
-      ],
-      [
-        "g: a sender whose bill was filed before",
-        mail("billing@inkspot.example", { listUnsubscribe: true, subject: "Invoice overdue" }),
-        "known_biller",
-        "finance",
       ],
       [
         "f: a known contact even on automated overdue mail",
@@ -148,6 +151,18 @@ describe("classify", () => {
         undefined,
       ],
       [
+        "h: a PDF from the plural bills inbox with no automation headers",
+        mail("bills@harborpower.example", { subject: "November", hasFile: true }),
+        "automated_file",
+        undefined,
+      ],
+      [
+        "i: a PDF from Bill with no automation headers",
+        mail("Bill <bill@harborpower.example>", { subject: "November", hasFile: true }),
+        "unknown_person",
+        "chief",
+      ],
+      [
         "h: automated mail without one",
         mail("Design Weekly <news@designweekly.example>", {
           listUnsubscribe: true,
@@ -159,13 +174,13 @@ describe("classify", () => {
       [
         "h: bulk by precedence",
         mail("team@club.example", { precedence: "bulk" }),
-        "automated",
+        "automated_notice",
         undefined,
       ],
       [
         "h: auto-submitted, but not `no`",
         mail("robot@ci.example", { autoSubmitted: "auto-generated" }),
-        "automated",
+        "automated_notice",
         undefined,
       ],
       [
@@ -173,6 +188,38 @@ describe("classify", () => {
         mail("zoya@studio-nine.example", { autoSubmitted: "no", subject: "Invoice overdue" }),
         "unknown_person",
         "chief",
+      ],
+      [
+        "f: a billing address registered as a client contact",
+        mail("billing@lumen.example"),
+        "client",
+        "chief",
+      ],
+      [
+        "h: a receipt sender with no automation headers",
+        mail("receipts@shop.example", { subject: "Your receipt from Shop" }),
+        "automated",
+        undefined,
+      ],
+      [
+        "h: a billing sender reports a declined card",
+        mail("billing@vendor.example", { subject: "Card declined for your plan" }),
+        "automated_notice",
+        "finance",
+        "declined",
+      ],
+      [
+        "h: a billing sender reports a failed payment",
+        mail("billing@vendor.example", { subject: "Payment failed for your plan" }),
+        "automated_notice",
+        "chief",
+        "failed",
+      ],
+      [
+        "h: an order sender with a file",
+        mail("orders@shop.example", { hasFile: true }),
+        "automated_file",
+        undefined,
       ],
       [
         "i: our addresses only in Cc",
@@ -198,6 +245,36 @@ describe("classify", () => {
         undefined,
       ],
       [
+        "b: digits before sign-in code",
+        mail("arjun@studio-nine.example", { subject: "482913 is your sign-in code" }),
+        "sign_in",
+        undefined,
+      ],
+      [
+        "b: digits before passcode",
+        mail("arjun@studio-nine.example", { subject: "482913 is your passcode" }),
+        "sign_in",
+        undefined,
+      ],
+      [
+        "b: digits after code",
+        mail("arjun@studio-nine.example", { subject: "Your code: 482913" }),
+        "sign_in",
+        undefined,
+      ],
+      [
+        "j: an invoice number far from the word code",
+        mail("arjun@studio-nine.example", { subject: "Invoice 4821 for the March code review" }),
+        "unknown_person",
+        "chief",
+      ],
+      [
+        "j: digits in a hyphenated project identifier",
+        mail("arjun@studio-nine.example", { subject: "Project PIN-2041 kickoff" }),
+        "unknown_person",
+        "chief",
+      ],
+      [
         "k: nothing matched (only Bcc'd)",
         mail("dev@partner.example", { to: ["meera@partner.example"] }),
         "other",
@@ -221,6 +298,94 @@ describe("classify", () => {
     assert.strictEqual(
       classify(cases[3]![1], rows).reason,
       "This mail failed the sender checks for ana@lumen.example.",
+    );
+  });
+
+  it.each([
+    [
+      "a pass in the bounce address before the receiver's failure",
+      [
+        "mx.google.com; spf=pass (dmarc=pass+header.from=lumen.example@else.example); dmarc=fail header.from=lumen.example",
+      ],
+    ],
+    [
+      "a pass inside a quoted property before the receiver's failure",
+      [
+        'mx.google.com; spf=pass smtp.mailfrom="fixture; dmarc=pass header.from=lumen.example"; dmarc=fail header.from=lumen.example',
+      ],
+    ],
+    [
+      "a lower header claims DMARC passed but the receiver has only an SPF softfail",
+      ["mx.google.com; spf=softfail", "mx.relay.example; dmarc=pass header.from=lumen.example"],
+    ],
+    [
+      "DMARC passes for a different domain and the receiver reports a failed DKIM check",
+      ["mx.google.com; dmarc=pass header.from=else.example; dkim=fail header.d=lumen.example"],
+    ],
+  ])("classifies a known contact as failed checks when %s", (_name, authResults) => {
+    const found = classify(mail("ana@lumen.example", { authResults }), rows);
+    assert.strictEqual(found.class, "failed_checks");
+    assert.isUndefined(found.look?.clientId);
+  });
+
+  const noticeCases: ReadonlyArray<
+    [string, ArrivalHeaders, "automated_notice" | "unknown_person"]
+  > = [
+    [
+      "h: a Japanese notice sent in bulk",
+      mail("billing@utility.example", { precedence: "bulk", subject: "ご利用料金のお知らせ" }),
+      "automated_notice",
+    ],
+    [
+      "h: an Arabic notice marked auto-submitted",
+      mail("billing@utility.example", {
+        autoSubmitted: "auto-generated",
+        subject: "تم تعليق الخدمة",
+      }),
+      "automated_notice",
+    ],
+    [
+      "h: a Portuguese notice from a no-reply list",
+      mail("no-reply@utility.example", {
+        listUnsubscribe: true,
+        subject: "Seu recibo está disponível",
+      }),
+      "automated_notice",
+    ],
+    [
+      "j: a person's reply can carry an unsubscribe header",
+      mail("zoya@studio-nine.example", {
+        listUnsubscribe: true,
+        subject: "Re: Payment failed for the subscription",
+      }),
+      "unknown_person",
+    ],
+    [
+      "j: list precedence can belong to a person",
+      mail("arjun@studio-nine.example", {
+        precedence: "list",
+        listUnsubscribe: true,
+        subject: "Re: Final reminder",
+      }),
+      "unknown_person",
+    ],
+    [
+      "j: a list reply explicitly marked as human can carry bulk headers",
+      mail("zoya@studio-nine.example", {
+        autoSubmitted: " No ; example=1",
+        precedence: "bulk",
+        listUnsubscribe: true,
+        subject: "Re: Final reminder",
+      }),
+      "unknown_person",
+    ],
+  ];
+
+  it.each(noticeCases)("%s", (_name, headers, expected) => {
+    assert.strictEqual(classify(headers, rows).class, expected);
+    assert.strictEqual(
+      isAutomatedNotice(headers.subject, headers, headers.fromAddress),
+      expected === "automated_notice",
     );
   });
 });

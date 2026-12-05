@@ -1,4 +1,5 @@
 import { keyRequestSql } from "../chat/keySent.ts";
+import { shortHash } from "../shortHash.ts";
 import {
   KinChatError,
   KinRecordId,
@@ -6,8 +7,6 @@ import {
   type KinOrgId,
   type KinTouchKind,
 } from "@t3tools/contracts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash, as `paymentIdFor`.
-import * as NodeCrypto from "node:crypto";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
@@ -141,6 +140,25 @@ export const touchesOf = Effect.fn("KinTouches.of")(function* (
   return rows.map(toTouch);
 });
 
+/**
+ * A client's newest contacts, with how many its log holds for this viewer: counted in the same
+ * query as the rows, so the count is only ever of what this reader sees.
+ */
+export const touchesCounted = Effect.fn("KinTouches.counted")(function* (
+  orgId: KinOrgId,
+  partyId: string,
+  now: number,
+  limit: number,
+  viewer: KinViewer = KIN_OWNER_LEVEL,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<TouchSql & { readonly matching: number }>`SELECT *,
+      COUNT(*) OVER () AS matching
+    FROM (${touchUnion(sql, orgId, [partyId], now, viewer)})
+    ORDER BY at DESC, id LIMIT ${limit}`;
+  return { touches: rows.map(toTouch), total: rows[0]?.matching ?? 0 };
+});
+
 /** Each client's last contact and its kind; clients with none are absent. */
 const newestContacts = Effect.fn("KinTouches.newest")(function* (
   orgId: KinOrgId,
@@ -225,7 +243,7 @@ export const logTouch = Effect.fn("KinTouches.log")(function* (
       reason: "invalid_state",
       message: "Contact is logged when it happened, not ahead of time.",
     });
-  const touchId = `tch_${NodeCrypto.createHash("sha256").update(`${orgId.length}:${orgId}${input.originKey}`).digest("hex").slice(0, 20)}`;
+  const touchId = `tch_${shortHash(`${orgId.length}:${orgId}${input.originKey}`, 20)}`;
   yield* sql`INSERT INTO kin_client_touches (org_id, touch_id, party_id, at, kind, person_id,
       note, logged_by_kind, logged_by_id, origin_key, created_at)
     VALUES (${orgId}, ${touchId}, ${input.partyId}, ${input.at}, ${input.kind},
@@ -431,9 +449,11 @@ export const touchesBetween = Effect.fn("KinTouches.between")(function* (
   until: number,
 ) {
   const sql = yield* SqlClient.SqlClient;
-  const rows = yield* sql<TouchSql & { clientKey: string; clientName: string }>`
+  const rows = yield* sql<TouchSql & { clientKey: string; clientName: string; keyed: number }>`
     SELECT u."partyId", u.id, u.at, u.kind, u.note, u.who, u.logged, u."byKind", u."byName",
-      u."recordId", u.key, u.title, c.key AS "clientKey", c.title AS "clientName"
+      u."recordId", u.key, u.title, c.key AS "clientKey", c.title AS "clientName",
+      EXISTS (SELECT 1 FROM kin_client_touches t WHERE t.org_id = ${orgId} AND t.touch_id = u.id
+        AND ${sql.literal(keyRequestSql("t.origin_key"))}) AS keyed
     FROM (${touchUnion(sql, orgId, "all", until, KIN_OWNER_LEVEL)}) u
     JOIN kin_records c ON c.org_id = ${orgId} AND c.record_id = u."partyId"
     WHERE (u.at > ${from} OR u.recorded > ${from}) AND u.recorded <= ${until}
@@ -442,5 +462,7 @@ export const touchesBetween = Effect.fn("KinTouches.between")(function* (
     ...toTouch(row),
     client: { key: row.clientKey, name: row.clientName },
     by: row.byKind === null ? null : { kind: row.byKind, name: row.byName ?? "someone" },
+    /** Logged through a person's coding-agent key: that agent's words, not the person's. */
+    keyed: row.keyed === 1,
   }));
 });

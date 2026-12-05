@@ -39,13 +39,11 @@ it.layer(layer)("KinWorkspace", (it) => {
     Effect.gen(function* () {
       const workspace = yield* Workspace.KinWorkspace;
       const recipes = yield* workspace.recipes(orgId);
-      assert.deepStrictEqual(recipes.map((recipe) => recipe.name).sort(), [
-        "accountant-pack",
-        "invoice",
-        "quotation",
-        "receipt",
-        "report",
-      ]);
+      const starters = Object.keys(STARTER_FILES).flatMap(
+        (file) => /^recipes\/([^/]+)\/RECIPE\.md$/.exec(file)?.[1] ?? [],
+      );
+      assert.deepStrictEqual(recipes.map((recipe) => recipe.name).sort(), starters.sort());
+      assert.include(starters, "credit-note");
       assert.deepStrictEqual(recipes[0]!.changed, { _tag: "starter" });
     }),
   );
@@ -164,7 +162,7 @@ it.layer(layer)("KinWorkspace", (it) => {
         assert.match(reasons[1]!, /never commits/);
         assert.match(reasons[2]!, /doesn't read/);
         assert.match(reasons[3]!, /names other, not report/);
-        assert.match(reasons[4]!, /commits Kin didn't make/);
+        assert.match(reasons[4]!, /commits Avalon Flow didn't make/);
         assert.strictEqual(reasons[5], "unchanged");
         const report = (yield* workspace.recipes(orgId)).find((recipe) => recipe.name === "report");
         assert.deepStrictEqual(report?.changed, { _tag: "starter" });
@@ -238,7 +236,7 @@ it.layer(layer)("KinWorkspace", (it) => {
       );
       assert.match(
         unrendered._tag === "refused" ? unrendered.reason : unrendered._tag,
-        /can't be kept, so Kin left the recipe as it is: invoice\.pdf: an invented error/,
+        /can't be kept, so Avalon Flow left the recipe as it is: invoice\.pdf: an invented error/,
       );
       assert.strictEqual(samples.at(-1), STARTER_FILES["recipes/invoice/sample.json"]);
       assert.strictEqual((yield* described("invoice"))!.description, "Change 2.");
@@ -355,15 +353,24 @@ it.layer(layer)("KinWorkspace", (it) => {
         "---\nname: report\ntitle: Report\ndescription: Old.\noutputs: [report.pdf]\n---\nOld.\n",
       );
       yield* fs.writeFileString(`${root}/recipes/report/build.mjs`, "export {};\n");
+      // And a starter that came later: this company's history has never had it.
+      yield* git(root, "checkout", "-q", "--orphan", "older");
+      yield* git(root, "rm", "-rqf", "--ignore-unmatch", "recipes/credit-note");
       yield* git(root, "add", "--all");
       yield* git(root, "commit", "-qm", "Kin's starter recipes");
-      const upgraded = yield* Effect.gen(function* () {
+      yield* git(root, "branch", "-M", "main");
+      const listed = yield* Effect.gen(function* () {
         const fresh = yield* Workspace.KinWorkspace;
-        return (yield* fresh.recipes(older)).find((one) => one.name === "report");
+        return yield* fresh.recipes(older);
       }).pipe(Effect.provide(Layer.fresh(Workspace.layer)));
+      const upgraded = listed.find((one) => one.name === "report");
       assert.deepStrictEqual(
-        [upgraded?.description, yield* fs.exists(`${root}/recipes/report/build.mjs`)],
-        [/^description: (.*)$/m.exec(STARTER_FILES["recipes/report/RECIPE.md"]!)![1], false],
+        [
+          upgraded?.description,
+          yield* fs.exists(`${root}/recipes/report/build.mjs`),
+          listed.some((one) => one.name === "credit-note"),
+        ],
+        [/^description: (.*)$/m.exec(STARTER_FILES["recipes/report/RECIPE.md"]!)![1], false, true],
       );
     }),
   );

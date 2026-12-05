@@ -18,12 +18,15 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { cutLine } from "../text.ts";
 import type { PendingUploadOwner } from "../../assets/AttachmentUpload.ts";
 import { KinAttachmentStore } from "../chat/KinAttachmentStore.ts";
+import { OUTSIDE_REFUSAL, outsideToolAllowed } from "../lead/OutsideContent.ts";
 import { ownerLevel } from "../people/KinAccess.ts";
 import type { PersonIdentity } from "../chat/KinIdentity.ts";
 import { alsoOnPeople, type AssignNotice, tellPeople } from "./assignNotices.ts";
 import { KinRecords } from "./KinRecords.ts";
+import { changesPage } from "./ownerWork.ts";
 import { KinToolText } from "./leadSchemas.ts";
 import { admitted, leadTool, type Lead, namer, viewOf, viewWriter, writerFor } from "./leadWork.ts";
 import { type CodingAgentConnection, connectionReaches } from "./codingAgent.ts";
@@ -53,10 +56,6 @@ import { isClosed, isSuggestion, notFound, workFailure } from "./recordRows.ts";
 import { viewVisible } from "./teamView.ts";
 
 const NOTICE_WORDS = 280;
-const oneLine = (text: string, max: number) => {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
-};
 
 /**
  * A person says something on an entry they see, with files they just uploaded. When an agent
@@ -155,7 +154,7 @@ const commentNotices = Effect.fn("KinWorkComments.notices")(function* (
         : alsoOnPeople(row)),
     ].filter((one): one is string => one !== null && one !== author),
   );
-  const why = oneLine(body, NOTICE_WORDS);
+  const why = cutLine(body, NOTICE_WORDS);
   const notices: Array<AssignNotice> = [];
   for (const reader of readers) {
     const personId = KinPersonId.make(reader);
@@ -213,9 +212,19 @@ export const page = Effect.fn("KinWorkComments.page")(function* (
   )
     return yield* notFound(input.key);
   const shown = yield* commentsPage(input.orgId, row.recordId, input.beforeSeq).pipe(workFailure);
+  const changes =
+    input.changesBeforeSeq === undefined
+      ? null
+      : yield* changesPage(people, {
+          orgId: input.orgId,
+          key: input.key,
+          beforeSeq: input.changesBeforeSeq,
+        });
   return {
     comments: shown.comments.map((one) => withCanRemove(viewer, one)),
     older: shown.older,
+    olderCount: shown.olderCount,
+    ...(changes === null ? {} : { changes: changes.changes, olderChanges: changes.older }),
   };
 });
 
@@ -387,6 +396,8 @@ export const NoteResult = Schema.Struct({
 /** A lead sets or clears a project's note for every task, as its owner level may. */
 const runNote = Effect.fnUntraced(function* (lead: Lead, input: typeof NoteInput.Type) {
   yield* admitted(lead, "project_note", input);
+  if (!(yield* outsideToolAllowed(lead, "project_note", input)))
+    return yield* new KinChatError({ reason: "not_allowed", message: OUTSIDE_REFUSAL });
   const body = input.note ?? "";
   const written = yield* projectNoteBy(yield* actingFor(lead), {
     orgId: lead.orgId,

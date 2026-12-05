@@ -13,6 +13,7 @@ import * as Layer from "effect/Layer";
 
 import { ServerConfig } from "../../config.ts";
 import * as Vcs from "../../vcs/VcsProcess.ts";
+import { runCapped } from "../runCapped.ts";
 import { decodeProblem } from "./brand.ts";
 import { sampleInputs } from "./recipeLabels.ts";
 import * as Render from "./render.ts";
@@ -88,29 +89,13 @@ const render = (
 const reason = (rendered: Render.Rendered) =>
   rendered._tag === "failed" ? rendered.reason : "made a file";
 
-it.live("stops a child at the time cap and at the output cap, and gives it no environment", () =>
+it.live("caps Typst wrapper CPU time wherever the host allows it", () =>
   Effect.gen(function* () {
-    const run = (script: string, timeoutMs = 10_000) =>
-      Render.runCapped({
-        command: "/bin/sh",
-        args: ["-c", script],
-        env: {},
-        cwd: "/",
-        timeoutMs,
-        maxStdout: 1000,
-      });
-    assert.strictEqual((yield* run("sleep 30", 200))._tag, "timedOut");
-    assert.strictEqual((yield* run("while :; do echo xxxxxxxxxxxxxxxx; done"))._tag, "tooLarge");
-    // What the child started goes with it: a run ends only once nothing holds its output open, so
-    // returning at all means the day-long sleep it left behind was stopped too.
-    assert.strictEqual((yield* run("sleep 86400 & sleep 86400", 200))._tag, "timedOut");
-    assert.strictEqual((yield* run("sleep 86400 & head -c 4000 /dev/zero; wait"))._tag, "tooLarge");
-    // Processor time is capped too, wherever the host allows it.
     const limited = Render.limitedCommand("/bin/sh", ["-c", "while :; do :; done"], {
       cpuSeconds: 1,
       addressSpaceKiB: undefined,
     });
-    const spun = yield* Render.runCapped({
+    const spun = yield* runCapped({
       ...limited,
       env: {},
       cwd: "/",
@@ -124,7 +109,7 @@ it.live("stops a child at the time cap and at the output cap, and gives it no en
         cpuSeconds: 1,
         addressSpaceKiB: undefined,
       });
-      const held = yield* Render.runCapped({
+      const held = yield* runCapped({
         ...deaf,
         env: {},
         cwd: "/",
@@ -133,13 +118,6 @@ it.live("stops a child at the time cap and at the output cap, and gives it no en
       });
       assert.deepStrictEqual(held._tag === "exited" ? held.signal : held._tag, "SIGKILL");
     }
-    const exited = yield* run("printf '%s' \"$HOME$USER$T3CODE_HOME\"; echo broken >&2; exit 3");
-    assert.deepStrictEqual(
-      exited._tag === "exited"
-        ? [exited.code, new TextDecoder().decode(exited.stdout), exited.stderr.trim()]
-        : [],
-      [3, "", "broken"],
-    );
   }),
 );
 
@@ -195,7 +173,7 @@ it.layer(layerOf())("KinDocRenderer", (it) => {
           "accounts-2026-10.xlsx",
           "sales-register-2026-10.csv",
           "receipts-2026-10.csv",
-          "tds-2026-10.csv",
+          "tax-withheld-2026-10.csv",
           "expenses-2026-10.csv",
           "unpaid-expenses-2026-10.csv",
           "owed-to-partners-2026-10.csv",
@@ -279,7 +257,7 @@ it.layer(layerOf())("KinDocRenderer", (it) => {
         const absolute = yield* commitRecipe("absolute", { "template.typ": '#read("/etc/hosts")' });
         assert.match(reason(yield* render(absolute)), /not found|does not exist/i);
         const broken = yield* commitRecipe("broken", { "template.typ": "#let x = (" });
-        assert.match(reason(yield* render(broken)), /^probe\.pdf: template\.typ:1:/);
+        assert.match(reason(yield* render(broken)), /^probe\.pdf: template\.typ line 1:/);
       }),
   );
 
@@ -362,7 +340,7 @@ it.layer(layerOf())("KinDocRenderer", (it) => {
           `${root}/recipe/template.typ`,
           '#import "@preview/cetz:0.3.0": *\nhello',
         );
-        const run = yield* Render.runCapped({
+        const run = yield* runCapped({
           command: typst!,
           args: Render.typstArgs({ root, output: "probe.pdf", creationTimestamp: 0 }),
           env: Render.typstEnv(`http://127.0.0.1:${port}`),

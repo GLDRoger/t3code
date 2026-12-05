@@ -7,68 +7,85 @@ import {
 } from "@t3tools/client-runtime/kin/kinAnswers";
 import {
   KIN_BILLS,
+  kinBillBatchItems,
   kinBillBatchSentence,
-  kinBillCounts,
   kinBillExpenseStart,
-  kinBillRowView,
-  kinBillsButton,
+  kinBillFileRefusal,
+  kinBillAsFile,
+  kinBillFixStart,
+  kinBillIsPdf,
+  kinBillName,
+  kinBillReviewCounts,
+  kinBillRowViews,
   kinBillsCanKeepAll,
-  kinBillsOutcome,
-  kinBillUploadBatch,
-  kinBillUploadText,
+  kinBillsUnreadAgain,
   type KinBillAction,
+  type KinBillBatchItem,
+  type KinBillField,
   type KinBillRowView,
   type KinBillTone,
 } from "@t3tools/client-runtime/kin/kinBills";
 import { kinCategoryLabel } from "@t3tools/client-runtime/kin/kinLists";
+import { kinWorkRefused } from "@t3tools/client-runtime/kin/kinWork";
+import { KIN_CHAT_PHOTO_MAX_EDGE } from "@t3tools/client-runtime/kin/kinPhotoFit";
 import {
   EnvironmentId,
   KIN_DEFAULT_HOME_CURRENCY,
   KinOrgId,
-  type KinAttachment,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  type KinFileRef,
 } from "@t3tools/contracts";
+import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/attachments";
 import { Image as ExpoImage } from "expo-image";
-import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { memo, useState } from "react";
-import { Pressable, View } from "react-native";
+import { memo, useEffect, useRef, useState } from "react";
+import { Pressable, useWindowDimensions, View } from "react-native";
 
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { AppBar } from "../../components/ui/AppBar";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
+import * as Dialog from "../../components/ui/Dialog";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { FilePreviewModal, type FilePreviewSource } from "../../components/ui/FilePreviewModal";
-import { IconButton } from "../../components/ui/IconButton";
-import { ListRow } from "../../components/ui/ListRow";
-import { ListSection } from "../../components/ui/ListSection";
 import { Notice } from "../../components/ui/Notice";
 import { ScreenContent } from "../../components/ui/ScreenContent";
+import { useBarOverlap } from "../../components/ui/useBarInset";
 import { assetImageSource } from "../../lib/assetImageSource";
+import { cn } from "../../lib/cn";
 import { useNowMinuteMs } from "../../lib/clock";
 import {
   convertPastedImagesToAttachments,
-  pickComposerFiles,
-  pickComposerMedia,
-  type DraftComposerAttachment,
+  createComposerFileAttachment,
 } from "../../lib/composerImages";
-import { beginForegroundHandoff } from "../../lib/foreground-handoff";
 import { useAssetUrl } from "../../state/assets";
-import { uploadComposerAttachmentShared } from "../../state/composer-attachment-uploads";
+import { KinAddressSentence } from "./components/KinSenderAddress";
+import { kinWholeWords } from "./components/kinTextGrows";
 import { KinWorkFrame, KinWorkLoading } from "./components/KinWorkPieces";
-import { kinBillChoices, kinExpenseParamsOfBill } from "./state/kinBillsPick";
+import { forgetKinSharedFile } from "./kinSharedFileInbox";
+import type { KinSharedFile } from "./state/kinSharedFile";
+import { kinBillFixParamsOf, kinExpenseParamsOfBill } from "./state/kinBillsPick";
 import { useKinHomeCurrency, useKinLists, kinListsOf } from "./state/useKinMoney";
 import {
   useKinBillActions,
   useKinBillBatch,
-  useKinBillBatches,
-  useKinBillsAdd,
+  useKinBillBatchesList,
+  useKinBillReader,
+  useKinCanScanBills,
 } from "./state/useKinBills";
+import { useKinOpenBillsChat } from "./state/useKinOpenChat";
 import type { KinWorkTarget } from "./state/useKinWork";
 
-export type KinBillsAddParams = { readonly environmentId: string; readonly orgId: string };
+export type KinBillsAddParams = {
+  readonly environmentId: string;
+  readonly orgId: string;
+  /** A file shared into Kin from another app (`kinSharedFileInbox`), picked as if picked here. */
+  readonly file?: string;
+  readonly fileName?: string;
+  readonly fileType?: string;
+};
 export type KinBillsParams = {
   readonly environmentId: string;
   readonly orgId: string;
@@ -84,41 +101,10 @@ const targetOf = (params: KinBillsAddParams): KinWorkTarget | null => {
   return environmentId === null || orgId === null ? null : { environmentId, orgId };
 };
 
-/** One bill's bytes through the composer's upload path; the host claims it on the add. */
-async function uploadBill(
-  environmentId: EnvironmentId,
-  draft: DraftComposerAttachment,
-  name: string,
-): Promise<KinAttachment> {
-  const id = await Effect.runPromise(uploadComposerAttachmentShared(environmentId, draft));
-  const { mimeType, sizeBytes } = draft;
-  return draft.type === "image"
-    ? { type: "image", id, name, mimeType, sizeBytes }
-    : { type: "file", id, name, mimeType, sizeBytes };
-}
-
-/** A photo of a bill from the camera, through the same path a pasted photo takes. */
-async function takeBillPhoto(number: number) {
-  const picker = await import("expo-image-picker");
-  const allowed = await picker.requestCameraPermissionsAsync();
-  if (!allowed.granted) return { photo: null, error: KIN_BILLS.cameraRefused };
-  const endHandoff = beginForegroundHandoff();
-  let taken: Awaited<ReturnType<typeof picker.launchCameraAsync>>;
-  try {
-    taken = await picker.launchCameraAsync({ mediaTypes: ["images"], quality: 1, base64: false });
-  } finally {
-    endHandoff();
-  }
-  const asset = taken.canceled ? undefined : taken.assets[0];
-  if (asset === undefined) return { photo: null, error: null };
-  const converted = await convertPastedImagesToAttachments({ uris: [asset.uri] });
-  const [photo] = converted.attachments;
-  if (photo === undefined) return { photo: null, error: converted.error };
-  const extension = photo.mimeType === "image/png" ? "png" : "jpg";
-  return { photo: { ...photo, name: `bill-photo-${number}.${extension}` }, error: null };
-}
-
-/** Money's Add › Bills on the phone: from the photo library, files or the camera, then one add. */
+/**
+ * A photo or PDF shared into Kin from another app: it goes in the box of the chat bills are added
+ * in, as a picked one would, with "Bills to add" ready to send. The old Add bills screen is gone.
+ */
 export function KinBillsAddScreen({ route }: StaticScreenProps<KinBillsAddParams>) {
   const navigation = useNavigation();
   const target = targetOf(route.params);
@@ -128,179 +114,75 @@ export function KinBillsAddScreen({ route }: StaticScreenProps<KinBillsAddParams
         <EmptyState variant="plain" {...KIN_BILLS.gone} />
       </KinWorkFrame>
     );
-  return <AddBills {...target} />;
+  const { file, fileName, fileType } = route.params;
+  const shared =
+    file === undefined
+      ? null
+      : { uri: file, name: fileName ?? "file", mimeType: fileType ?? "application/octet-stream" };
+  return <OpenBillsChat {...target} shared={shared} />;
 }
 
-function AddBills(props: KinWorkTarget) {
-  const navigation = useNavigation();
-  const { environmentId } = props;
-  const adding = useKinBillsAdd<DraftComposerAttachment>(props, (draft, name) =>
-    uploadBill(environmentId, draft, name),
-  );
-  const [picking, setPicking] = useState<string | null>(null);
-  const { state } = adding;
-  const busy = state.phase !== "choosing";
-  const button = kinBillsButton(state);
-  const outcome = kinBillsOutcome(state);
-  const held = state.files.filter(
-    (file) =>
-      file.upload._tag !== "added" &&
-      file.upload._tag !== "already" &&
-      file.upload._tag !== "refused",
-  ).length;
-  const review = (batch: string) =>
-    navigation.dispatch(
-      StackActions.replace("KinBills", {
-        environmentId: String(environmentId),
-        orgId: String(props.orgId),
-        batch,
-      }),
-    );
-  const openExpense = (task: string) =>
-    navigation.dispatch(
-      StackActions.replace("KinWorkItem", {
-        environmentId: String(environmentId),
-        orgId: String(props.orgId),
-        task,
-      }),
-    );
-  const take = async (from: "library" | "files" | "camera") => {
-    setPicking(null);
-    if (from === "camera") {
-      const taken = await takeBillPhoto(state.files.length + 1);
-      if (taken.photo !== null) adding.choose(kinBillChoices([taken.photo]));
-      return setPicking(taken.error);
+/** A shared file as the chat's own picker hands one over; the system's copy goes once Kin holds its own. */
+async function sharedAttachment(shared: KinSharedFile) {
+  try {
+    const refused = kinBillFileRefusal(shared);
+    if (refused !== null) return { attachment: null, error: refused };
+    if (shared.mimeType.startsWith("image/")) {
+      const { attachments, error } = await convertPastedImagesToAttachments({
+        uris: [shared.uri],
+        maxEdge: KIN_CHAT_PHOTO_MAX_EDGE,
+      });
+      const [photo] = attachments;
+      return photo === undefined
+        ? { attachment: null, error: error ?? KIN_BILLS.uploadFailed }
+        : { attachment: { ...photo, name: shared.name }, error: null };
     }
-    const picked =
-      from === "library"
-        ? await pickComposerMedia({ existingCount: held }).then((result) => ({
-            files: result.attachments,
-            error: result.error,
-          }))
-        : await pickComposerFiles({ existingCount: held });
-    if (picked.files.length > 0) adding.choose(kinBillChoices(picked.files));
-    setPicking(picked.error);
-  };
-  const send = async () => {
-    const done = await adding.send();
-    if (done?.close === true && done.review !== null) review(done.review);
-  };
-  const problem = state.problem ?? picking;
+    const attachment = await createComposerFileAttachment({
+      uri: shared.uri,
+      name: shared.name,
+      mimeType: shared.mimeType,
+      sizeBytes: null,
+      maxBytes: clampFileAttachmentUploadBytes(PROVIDER_SEND_TURN_MAX_FILE_BYTES),
+    });
+    return { attachment, error: null };
+  } catch (cause) {
+    return {
+      attachment: null,
+      error: cause instanceof Error ? cause.message : KIN_BILLS.uploadFailed,
+    };
+  } finally {
+    await forgetKinSharedFile(shared.uri);
+  }
+}
+
+function OpenBillsChat(props: KinWorkTarget & { readonly shared: KinSharedFile | null }) {
+  const navigation = useNavigation();
+  const reader = useKinBillReader(props);
+  const openBills = useKinOpenBillsChat();
+  const [failed, setFailed] = useState<string | null>(null);
+  const opened = useRef(false);
+  const { environmentId, orgId, shared } = props;
+  const problem = reader === null ? KIN_BILLS.noReader : failed;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the file another app shared into Kin from disk once the agents are known, then leaves for that agent's chat
+  useEffect(() => {
+    if (reader == null || opened.current) return;
+    opened.current = true;
+    void (async () => {
+      const taken = shared === null ? null : await sharedAttachment(shared);
+      if (taken !== null && taken.attachment === null) return setFailed(taken.error);
+      const refused = await openBills(environmentId, orgId, reader.agentId, {
+        replace: true,
+        ...(taken?.attachment == null ? {} : { attachments: [taken.attachment] }),
+      });
+      if (refused !== null) setFailed(refused);
+    })();
+  }, [reader, shared, environmentId, orgId, openBills]);
   return (
-    <KinWorkFrame
-      title={KIN_BILLS.title}
-      showTop={problem}
-      onClose={() => {
-        if (!busy) navigation.goBack();
-      }}
-      confirm={{
-        label: button.label,
-        onPress: () => void send(),
-        loading: busy,
-        disabled: button.disabled,
-      }}
-    >
-      <Text textRole="footnote" className="px-2 text-foreground-muted">
-        {KIN_BILLS.hint}
-      </Text>
-      {problem === null ? null : <Notice message={problem} tone="danger" />}
-      <ListSection>
-        <ListRow
-          icon="photo"
-          label={KIN_BILLS.photoLibrary}
-          disabled={busy}
-          onPress={() => void take("library")}
-        />
-        <ListRow
-          icon="folder"
-          label={KIN_BILLS.files}
-          disabled={busy}
-          onPress={() => void take("files")}
-        />
-        <ListRow
-          icon="camera"
-          label={KIN_BILLS.takePhoto}
-          disabled={busy}
-          onPress={() => void take("camera")}
-        />
-      </ListSection>
-      {state.files.length === 0 ? null : (
-        <ListSection title={KIN_BILLS.chosen}>
-          {state.files.map((file) => {
-            const wrong = file.upload._tag === "failed" || file.upload._tag === "refused";
-            const removable =
-              !busy &&
-              file.upload._tag !== "added" &&
-              file.upload._tag !== "already" &&
-              file.upload._tag !== "uploading";
-            const earlier = kinBillUploadBatch(file.upload);
-            return (
-              <View
-                key={file.id}
-                className="min-h-12 flex-row items-center gap-3 bg-grouped-card px-4 py-2"
-              >
-                <View className="flex-1 gap-0.5">
-                  <Text textRole="body" numberOfLines={1} className="text-foreground">
-                    {file.name}
-                  </Text>
-                  <Text
-                    textRole="footnote"
-                    className={wrong ? "text-danger-foreground" : "text-foreground-muted"}
-                  >
-                    {kinBillUploadText(file.upload)}
-                  </Text>
-                </View>
-                {earlier === null ? null : (
-                  <Button
-                    size="compact"
-                    tone="text"
-                    label={KIN_BILLS.review}
-                    accessibilityLabel={`${KIN_BILLS.review} ${file.name}`}
-                    disabled={busy}
-                    onPress={() => review(earlier)}
-                  />
-                )}
-                {removable ? (
-                  <IconButton
-                    icon="xmark"
-                    accessibilityLabel={`${KIN_BILLS.remove} ${file.name}`}
-                    onPress={() => adding.remove(file.id)}
-                  />
-                ) : null}
-              </View>
-            );
-          })}
-        </ListSection>
-      )}
-      {outcome === null || (outcome.lines.length === 0 && outcome.dropped.length === 0) ? null : (
-        <View className="gap-1 px-2" accessibilityLiveRegion="polite">
-          {outcome.lines.map((line) => (
-            <Text key={line} textRole="footnote" className="text-foreground-muted">
-              {line}
-            </Text>
-          ))}
-          {outcome.dropped.map((one) => (
-            <View key={one.key} className="gap-1">
-              <Text textRole="footnote" className="text-foreground-muted">
-                {one.text}
-              </Text>
-              <Button
-                size="compact"
-                tone="text"
-                label={KIN_BILLS.open(one.expense)}
-                disabled={busy}
-                onPress={() => openExpense(one.expense)}
-              />
-            </View>
-          ))}
-        </View>
-      )}
-      {outcome?.review == null ? null : (
-        <Button
-          tone="secondary"
-          label={KIN_BILLS.review}
-          onPress={() => review(outcome.review ?? "")}
-        />
+    <KinWorkFrame title={KIN_BILLS.title} onClose={() => navigation.goBack()}>
+      {problem === null ? (
+        <KinWorkLoading label="Opening the chat" />
+      ) : (
+        <Notice message={problem} tone="danger" />
       )}
     </KinWorkFrame>
   );
@@ -312,7 +194,7 @@ export function KinBillsScreen({ route }: StaticScreenProps<KinBillsParams>) {
   const target = targetOf(route.params);
   if (target === null)
     return (
-      <Frame title={KIN_BILLS.added} onBack={() => navigation.goBack()}>
+      <Frame title={KIN_BILLS.scanned} onBack={() => navigation.goBack()}>
         <EmptyState variant="plain" {...KIN_BILLS.gone} />
       </Frame>
     );
@@ -344,6 +226,12 @@ function Frame(props: {
   );
 }
 
+/** What isn't a list starts below the bar, which iOS draws over the screen's top. */
+function UnderBar(props: { readonly children: React.ReactNode }) {
+  const bar = useBarOverlap();
+  return <View style={{ paddingTop: bar }}>{props.children}</View>;
+}
+
 function Failed(props: { readonly cause: unknown; readonly onRetry: () => void }) {
   const failure = kinFailure(props.cause, `${KIN_BILLS.loadFailed}.`);
   return (
@@ -358,9 +246,27 @@ function Failed(props: { readonly cause: unknown; readonly onRetry: () => void }
   );
 }
 
+/** The empty page's way in: the same chat Money's Add › Scan bills opens, for who may add bills. */
+function ScanBills(props: KinWorkTarget) {
+  const reader = useKinBillReader(props);
+  const openBills = useKinOpenBillsChat();
+  if (!useKinCanScanBills(props) || reader == null) return null;
+  return (
+    <Button
+      tone="primary"
+      label={KIN_BILLS.add}
+      onPress={() =>
+        void openBills(props.environmentId, props.orgId, reader.agentId).then((problem) => {
+          if (problem !== null) Dialog.alert(problem);
+        })
+      }
+    />
+  );
+}
+
 function Batches(props: KinWorkTarget) {
   const navigation = useNavigation();
-  const { state, refresh } = useKinBillBatches(props);
+  const { allowed, state, list } = useKinBillBatchesList(props);
   const now = new Date(useNowMinuteMs());
   const back = () => navigation.goBack();
   const open = (batch: string) =>
@@ -372,34 +278,99 @@ function Batches(props: KinWorkTarget) {
       }),
     );
   return (
-    <Frame title={KIN_BILLS.added} onBack={back} onRefresh={refresh}>
-      {state._tag === "refused" ? (
-        <EmptyState variant="plain" {...KIN_BILLS.onlyOwner} />
-      ) : state._tag === "loading" ? (
-        <KinWorkLoading label="Loading bills" />
-      ) : state._tag !== "ready" ? (
-        <Failed cause={state._tag === "failed" ? state.cause : null} onRetry={refresh} />
-      ) : state.value.batches.length === 0 ? (
-        <EmptyState variant="plain" {...KIN_BILLS.none} />
+    <Frame title={KIN_BILLS.scanned} onBack={back} onRefresh={list.refresh}>
+      {!allowed || (state.failed !== null && kinWorkRefused(state.failed)) ? (
+        <UnderBar>
+          <EmptyState variant="plain" {...KIN_BILLS.onlyOwner} />
+        </UnderBar>
+      ) : state.loading ? (
+        <UnderBar>
+          <KinWorkLoading label="Loading bills" />
+        </UnderBar>
+      ) : state.failed !== null ? (
+        <UnderBar>
+          <Failed cause={state.failed} onRetry={list.refresh} />
+        </UnderBar>
+      ) : state.records.length === 0 ? (
+        <UnderBar>
+          <EmptyState variant="plain" {...KIN_BILLS.none} action={<ScanBills {...props} />} />
+        </UnderBar>
       ) : (
-        <NativeScrollView
+        <LegendList<KinBillBatchItem>
+          renderScrollComponent={NativeScrollView}
           className="flex-1"
           contentInsetAdjustmentBehavior="automatic"
-          contentContainerStyle={{ padding: 16, paddingBottom: 48 }}
-        >
-          <ListSection>
-            {state.value.batches.map((batch) => (
-              <ListRow
-                key={batch.batchId}
-                label={KIN_BILLS.batchTitle(batch.addedAt, now)}
-                description={kinBillBatchSentence(batch.states, batch.bills)}
-                onPress={() => open(batch.batchId)}
+          contentContainerStyle={{ paddingBottom: 48 }}
+          data={kinBillBatchItems(state.records)}
+          keyExtractor={(item) => item.id}
+          getItemType={(item) => item.kind}
+          estimatedItemSize={76}
+          recycleItems
+          onEndReached={() => void list.loadMore()}
+          onEndReachedThreshold={0.5}
+          renderItem={({ item }) =>
+            item.kind === "head" ? (
+              <Text textRole="footnote" className="px-5 pb-1.5 pt-5 text-foreground-muted">
+                {item.label}
+              </Text>
+            ) : (
+              <BatchLine
+                title={KIN_BILLS.batchTitle(item.batch.addedAt, now)}
+                line={kinBillBatchSentence(item.batch.states, item.batch.bills)}
+                needs={item.needs}
+                onPress={() => open(item.batch.batchId)}
               />
-            ))}
-          </ListSection>
-        </NativeScrollView>
+            )
+          }
+          ListFooterComponent={
+            state.moreFailed ? (
+              <View className="px-4 pt-3">
+                <Button
+                  tone="secondary"
+                  size="compact"
+                  label={KIN_RETRY}
+                  loading={state.loadingMore}
+                  disabled={state.loadingMore}
+                  onPress={() => void list.loadMore()}
+                />
+              </View>
+            ) : null
+          }
+        />
       )}
     </Frame>
+  );
+}
+
+/** One batch: when it was added, and what its bills wait on, in orange while one waits on someone. */
+function BatchLine(props: {
+  readonly title: string;
+  readonly line: string;
+  readonly needs: boolean;
+  readonly onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`${props.title}. ${props.line}`}
+      onPress={props.onPress}
+      className="min-h-16 flex-row items-center gap-3 border-b border-border-subtle px-5 py-3 active:opacity-60"
+    >
+      <View className="min-w-0 flex-1 gap-0.5">
+        <Text textRole="body" className="text-foreground">
+          {props.title}
+        </Text>
+        <Text
+          textRole="footnote"
+          className={
+            props.needs ? "font-t3-medium text-warning-foreground" : "text-foreground-muted"
+          }
+        >
+          {props.line}
+        </Text>
+      </View>
+      <SymbolView name="chevron.right" size={13} tintColorClassName="accent-icon-muted" />
+    </Pressable>
   );
 }
 
@@ -414,12 +385,10 @@ function Review(props: KinWorkTarget & { readonly batchId: string }) {
   const now = new Date(useNowMinuteMs());
   const [preview, setPreview] = useState<FilePreviewSource | null>(null);
   const skipped = actions.kept?.skipped;
-  const views = rows.map((row) =>
-    kinBillRowView(row, {
-      categoryLabel: (category) => kinCategoryLabel(category, expenses),
-      ...(skipped === undefined ? {} : { skipped }),
-    }),
-  );
+  const views = kinBillRowViews(rows, {
+    categoryLabel: (category) => kinCategoryLabel(category, expenses),
+    ...(skipped === undefined ? {} : { skipped }),
+  });
   const base = { environmentId: String(environmentId), orgId: String(orgId) };
   const openKey = (task: string) => navigation.navigate("KinWorkItem", { ...base, task });
   const run = (view: KinBillRowView, action: KinBillAction) => {
@@ -441,29 +410,46 @@ function Review(props: KinWorkTarget & { readonly batchId: string }) {
           kinExpenseParamsOfBill(
             base,
             kinBillExpenseStart(view.row, home, expenses?.categories ?? []),
-            view.file.name,
+            kinBillName(view.row),
+          ),
+        );
+      case "fix":
+        return navigation.navigate(
+          "KinBillFix",
+          kinBillFixParamsOf(
+            base,
+            {
+              sha256: view.row.sha256,
+              name: kinBillName(view.row),
+              file: view.file,
+              picture: view.picture,
+            },
+            kinBillFixStart(view.row, home, expenses?.categories ?? []),
           ),
         );
     }
   };
-  const title = batch === null ? KIN_BILLS.added : KIN_BILLS.batchTitle(batch.addedAt, now);
+  const title = batch === null ? KIN_BILLS.scanned : KIN_BILLS.batchTitle(batch.addedAt, now);
   const back = () => navigation.goBack();
   if (state._tag !== "ready")
     return (
       <Frame title={title} onBack={back} onRefresh={refresh}>
-        {state._tag === "refused" ? (
-          <EmptyState variant="plain" {...KIN_BILLS.onlyOwner} />
-        ) : state._tag === "gone" ? (
-          <EmptyState variant="plain" {...KIN_BILLS.gone} />
-        ) : state._tag === "loading" ? (
-          <KinWorkLoading label="Loading bills" />
-        ) : (
-          <Failed cause={state.cause} onRetry={refresh} />
-        )}
+        <UnderBar>
+          {state._tag === "refused" ? (
+            <EmptyState variant="plain" {...KIN_BILLS.onlyOwner} />
+          ) : state._tag === "gone" ? (
+            <EmptyState variant="plain" {...KIN_BILLS.gone} />
+          ) : state._tag === "loading" ? (
+            <KinWorkLoading label="Loading bills" />
+          ) : (
+            <Failed cause={state.cause} onRetry={refresh} />
+          )}
+        </UnderBar>
       </Frame>
     );
-  const counts = batch?.states ?? kinBillCounts(rows);
+  const counts = kinBillReviewCounts(batch?.states ?? null, rows);
   const canKeepAll = actions.allowed && kinBillsCanKeepAll(counts);
+  const unread = kinBillsUnreadAgain(views);
   return (
     <Frame title={title} onBack={back} onRefresh={refresh}>
       <LegendList<KinBillRowView>
@@ -489,6 +475,15 @@ function Review(props: KinWorkTarget & { readonly batchId: string }) {
                 disabled={!canKeepAll || actions.busy !== null}
                 loading={actions.busy === "all"}
                 onPress={() => void actions.keepAll()}
+              />
+            ) : null}
+            {actions.allowed && unread.length > 0 ? (
+              <Button
+                tone="secondary"
+                label={KIN_BILLS.readUnreadAgain(unread.length)}
+                disabled={actions.busy !== null}
+                loading={actions.busy === "again"}
+                onPress={() => void actions.readUnreadAgain(unread)}
               />
             ) : null}
             {actions.kept === null ? null : (
@@ -526,8 +521,12 @@ const TONE: Record<KinBillTone, string> = {
   muted: "text-foreground-muted",
   active: "text-foreground",
   attention: "text-warning-foreground",
-  done: "text-success-foreground",
+  // The phone's themes have no success colour; an unknown class draws black, unreadable in dark.
+  done: "text-foreground-secondary",
 };
+// From this text size a field's label goes above its value, so neither breaks mid-word.
+const LARGE_TEXT_SCALE = 1.5;
+const WHOLE_FIELDS: ReadonlySet<KinBillField["key"]> = new Set(["number", "amount"]);
 
 const CHANGES: ReadonlySet<KinBillAction> = new Set([
   "keep",
@@ -537,6 +536,7 @@ const CHANGES: ReadonlySet<KinBillAction> = new Set([
   "byHand",
   "readAgain",
   "edit",
+  "fix",
 ]);
 
 const label = (view: KinBillRowView, action: KinBillAction) =>
@@ -546,44 +546,75 @@ const label = (view: KinBillRowView, action: KinBillAction) =>
       ? KIN_BILLS.open(view.expense?.key ?? "")
       : KIN_BILLS.action[action];
 
-/** A bill's file at a fixed size: a photo from the host's signed address, a PDF as its tile. */
-function BillThumb(props: {
-  readonly view: KinBillRowView;
+/**
+ * A bill's file: a photo from the host's signed address, drawn small on a row or large enough to
+ * read on its form, opening the original on a tap; a PDF as its tile, or its row on the form.
+ */
+export function KinBillPicture(props: {
+  readonly file: Pick<KinFileRef, "attachmentId" | "name" | "mimeType">;
+  readonly picture: Pick<KinFileRef, "attachmentId" | "name" | "mimeType">;
+  readonly name: string;
   readonly environmentId: EnvironmentId;
+  readonly large?: boolean;
   readonly onPreview: (source: FilePreviewSource) => void;
 }) {
-  const { file, pdf } = props.view;
+  const { file, picture, name, large } = props;
+  const pdf = kinBillIsPdf(file);
+  const asFile = kinBillAsFile(file);
   const resource = {
     _tag: "attachment" as const,
     attachmentId: file.attachmentId,
     fileName: file.name,
     mimeType: pdf ? "application/pdf" : file.mimeType,
   };
-  // A PDF opens from the host when tapped; only a photo draws from it here.
-  const uri = useAssetUrl(props.environmentId, pdf ? null : resource);
+  const shown = {
+    _tag: "attachment" as const,
+    attachmentId: picture.attachmentId,
+    fileName: picture.name,
+    mimeType: picture.mimeType,
+  };
+  const uri = useAssetUrl(props.environmentId, asFile ? null : shown);
+  const open = () =>
+    props.onPreview({
+      kind: pdf ? "pdf" : asFile ? "document" : "image",
+      name,
+      mimeType: resource.mimeType,
+      environmentId: props.environmentId,
+      resource,
+    });
+  if (large && asFile)
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`Open ${name}`}
+        onPress={open}
+        className="min-h-11 flex-row items-center gap-3 rounded-xl border border-border bg-card px-4 py-3 active:opacity-70"
+      >
+        <SymbolView name="doc.text" size={20} tintColorClassName="accent-icon-muted" />
+        <Text textRole="body" className="flex-1 text-foreground">
+          {name}
+        </Text>
+      </Pressable>
+    );
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`Open ${file.name}`}
-      onPress={() =>
-        props.onPreview({
-          kind: pdf ? "pdf" : "image",
-          name: file.name,
-          mimeType: resource.mimeType,
-          environmentId: props.environmentId,
-          resource,
-        })
-      }
-      className="size-16 items-center justify-center overflow-hidden rounded-xl border border-border bg-subtle-strong active:opacity-70"
+      accessibilityLabel={`Open ${name}`}
+      onPress={open}
+      className={cn(
+        "items-center justify-center overflow-hidden rounded-xl border border-border bg-subtle-strong active:opacity-70",
+        large ? "h-72 w-full" : "size-16",
+      )}
     >
-      {pdf ? (
+      {asFile ? (
         <SymbolView name="doc.text" size={22} tintColorClassName="accent-icon-muted" />
       ) : uri === null ? null : (
         <ExpoImage
-          source={assetImageSource(props.environmentId, resource, uri)}
-          style={{ width: 64, height: 64 }}
-          contentFit="cover"
-          recyclingKey={file.attachmentId}
+          source={assetImageSource(props.environmentId, shown, uri)}
+          style={large ? { width: "100%", height: "100%" } : { width: 64, height: 64 }}
+          contentFit={large ? "contain" : "cover"}
+          contentPosition="top"
+          recyclingKey={picture.attachmentId}
           accessibilityIgnoresInvertColors
         />
       )}
@@ -604,9 +635,16 @@ const BillRow = memo(function BillRow(props: {
   const { view } = props;
   const taps = view.actions.filter((action) => props.canChange || !CHANGES.has(action));
   const note = view.problem ?? view.skipped;
+  const stacked = useWindowDimensions().fontScale >= LARGE_TEXT_SCALE;
   return (
     <View accessible={false} className="flex-row gap-3 border-b border-border px-4 py-3">
-      <BillThumb view={view} environmentId={props.environmentId} onPreview={props.onPreview} />
+      <KinBillPicture
+        file={view.file}
+        picture={view.picture}
+        name={kinBillName(view.row)}
+        environmentId={props.environmentId}
+        onPreview={props.onPreview}
+      />
       <View className="flex-1 gap-1.5">
         <Text
           textRole="body"
@@ -617,16 +655,40 @@ const BillRow = memo(function BillRow(props: {
         </Text>
         <View className="gap-0.5">
           {view.fields.map((field) => (
-            <View key={field.key} className="min-h-4 flex-row gap-3">
-              <Text textRole="footnote" className="w-28 text-foreground-muted">
+            <View key={field.key} className={stacked ? "min-h-4" : "min-h-4 flex-row gap-3"}>
+              <Text
+                textRole="footnote"
+                className={stacked ? "text-foreground-muted" : "w-28 text-foreground-muted"}
+              >
                 {field.label}
               </Text>
-              <Text textRole="footnote" numberOfLines={1} className="flex-1 text-foreground">
+              <Text
+                textRole="footnote"
+                {...(!stacked
+                  ? { numberOfLines: 1 }
+                  : WHOLE_FIELDS.has(field.key)
+                    ? // A bill number or amount shrinks to fit rather than breaking mid-number.
+                      kinWholeWords(field.value ?? "", true)
+                    : {})}
+                className={stacked ? "text-foreground" : "flex-1 text-foreground"}
+              >
                 {field.value ?? ""}
               </Text>
             </View>
           ))}
         </View>
+        {view.currencyNote === null ? null : (
+          <Text textRole="footnote" className="text-foreground-muted">
+            {view.currencyNote}
+          </Text>
+        )}
+        {view.mailLine === null ? null : (
+          <KinAddressSentence
+            text={view.mailLine}
+            textRole="footnote"
+            className="text-foreground-muted"
+          />
+        )}
         <Text textRole="footnote" className="min-h-4 text-foreground-muted">
           {note ?? ""}
         </Text>
@@ -644,9 +706,13 @@ const BillRow = memo(function BillRow(props: {
             <Button
               key={action}
               size="compact"
-              tone={action === "keep" || action === "addAnyway" ? "secondary" : "text"}
+              tone={
+                action === "keep" || action === "addAnyway" || action === "fix"
+                  ? "secondary"
+                  : "text"
+              }
               label={label(view, action)}
-              accessibilityLabel={`${label(view, action)}: ${view.file.name}`}
+              accessibilityLabel={`${label(view, action)}: ${view.name}`}
               disabled={props.busy && CHANGES.has(action)}
               onPress={() => props.onAction(view, action)}
             />

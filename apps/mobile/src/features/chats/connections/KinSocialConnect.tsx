@@ -37,6 +37,7 @@ import { SecretTextInput } from "../../../components/ui/SecretTextInput";
 import { tryCopyTextWithHaptic } from "../../../lib/copyTextWithHaptic";
 import { useAtomCommand } from "../../../state/use-atom-command";
 import { kinClient } from "../state/kinClient";
+import { useKinSectionNamed } from "../state/useKinShell";
 import {
   decodeConnectionsTarget,
   KinConnectionsMissing,
@@ -89,6 +90,7 @@ export function KinSocialSection(props: {
     props.target.environmentId,
     props.target.orgId,
   );
+  const named = useKinSectionNamed(props.target.environmentId);
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   if (view === null)
@@ -122,7 +124,7 @@ export function KinSocialSection(props: {
   return (
     <View className="gap-2">
       {problem === null ? null : <ErrorBanner message={problem} />}
-      <ListSection title={COPY.title} footer={rows.length === 0 ? COPY.empty : COPY.intro}>
+      <ListSection title={COPY.title} footer={rows.length === 0 ? COPY.empty : named(COPY.intro)}>
         {rows.map((row) => (
           <View key={row.groupId}>
             <ListRow
@@ -135,12 +137,14 @@ export function KinSocialSection(props: {
               }
             />
             <ListActionRow
+              tone="accent"
               label={row.linkLabel}
               onPress={() =>
                 navigation.navigate("KinSocialLink", { ...props.params, groupId: row.groupId })
               }
             />
             <ListActionRow
+              tone="accent"
               label={row.tone === "error" ? COPY.reconnect : COPY.refresh}
               loading={busy === row.groupId}
               onPress={() =>
@@ -157,6 +161,7 @@ export function KinSocialSection(props: {
         ))}
         {canAdd ? (
           <ListActionRow
+            tone="accent"
             label={COPY.add}
             onPress={() => navigation.navigate("KinSocialConnect", props.params)}
           />
@@ -182,6 +187,7 @@ function ConnectSheet(props: {
 }) {
   const navigation = useNavigation();
   const { result, view, actions } = useSocial(props.target.environmentId, props.target.orgId);
+  const named = useKinSectionNamed(props.target.environmentId);
   const rekey =
     props.groupId === null || view === null
       ? null
@@ -263,7 +269,7 @@ function ConnectSheet(props: {
           ) : (
             <>
               <Text textRole="body" className="px-2 text-foreground-muted">
-                {COPY.intro}
+                {named(COPY.intro)}
               </Text>
               {problem === null ? null : <ErrorBanner message={problem} />}
               {checked === null ? (
@@ -271,7 +277,7 @@ function ConnectSheet(props: {
                   {rekey === null ? (
                     <ListSection
                       title={COPY.whose}
-                      footer={choices.length === 0 ? COPY.noClients : undefined}
+                      footer={choices.length === 0 ? named(COPY.noClients) : undefined}
                     >
                       {choices.map((choice, index) => (
                         <ListRow
@@ -297,6 +303,7 @@ function ConnectSheet(props: {
                         />
                       </View>
                       <ListActionRow
+                        tone="accent"
                         label={COPY.openService(view.service.label)}
                         onPress={() => void Linking.openURL(view.service.keyUrl)}
                       />
@@ -348,6 +355,7 @@ export function KinSocialLinkScreen({ route }: StaticScreenProps<KinSocialParams
 function LinkSheet(props: { readonly target: KinConnectionsTarget; readonly groupId: string }) {
   const navigation = useNavigation();
   const { view, actions } = useSocial(props.target.environmentId, props.target.orgId);
+  const named = useKinSectionNamed(props.target.environmentId);
   const row =
     view === null
       ? null
@@ -399,7 +407,7 @@ function LinkSheet(props: { readonly target: KinConnectionsTarget; readonly grou
           ) : (
             <>
               <Text textRole="body" className="px-2 text-foreground-muted">
-                {row.kind === "client" ? COPY.forwardLink : COPY.openSignedIn}
+                {row.kind === "client" ? named(COPY.forwardLink) : COPY.openSignedIn}
               </Text>
               {problem === null ? null : <ErrorBanner message={problem} />}
               {made === null ? (
@@ -421,11 +429,13 @@ function LinkSheet(props: { readonly target: KinConnectionsTarget; readonly grou
                     </Text>
                   </View>
                   <ListActionRow
+                    tone="accent"
                     label={COPY.share}
                     // Closing the share sheet without sending is not a failure.
                     onPress={() => void Share.share({ message: made.url }).catch(() => undefined)}
                   />
                   <ListActionRow
+                    tone="accent"
                     label={COPY.copy}
                     onPress={() => void tryCopyTextWithHaptic(made.url, { target: "link" })}
                   />

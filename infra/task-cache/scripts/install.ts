@@ -155,6 +155,12 @@ if (
     "Use an HTTPS cache endpoint without embedded credentials, query, or fragment (HTTP is only allowed on loopback).",
   );
 endpoint = url.href.replace(/\/$/, "");
+if (url.protocol === "https:") {
+  const { isAvalonCheckout } = await import("../src/remoteCache.ts");
+  const { isCheckoutCacheEndpoint } = await import("../src/cacheDeployment.ts");
+  if (!isCheckoutCacheEndpoint(isAvalonCheckout(root), endpoint))
+    throw new Error("Use the deployed Avalon Flow cache endpoint.");
+}
 const response = await fetch(`${endpoint}/telemetry`, {
   method: "POST",
   headers: {
@@ -215,6 +221,7 @@ await NodeFSP.writeFile(NodePath.join(installed, "package.json"), '{"type":"modu
 for (const file of [
   "runHook.ts",
   "remoteCache.ts",
+  "cacheDeployment.ts",
   "flush.ts",
   "telemetry.ts",
   "nativeHook.js",

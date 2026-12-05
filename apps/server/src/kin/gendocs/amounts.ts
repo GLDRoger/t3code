@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { KinChatService } from "../chat/KinChatService.ts";
+import { KinChatService } from "../chat/KinChatServiceKey.ts";
 import { CHIEF_OF_STAFF_DOMAIN, liveLead } from "../lead/orgLeads.ts";
 import { KinRecords, type Writer } from "../work/KinRecords.ts";
 import { isMoney, parseFields } from "../work/lists.ts";
@@ -90,7 +90,7 @@ const documented = Effect.fn("KinDocAmounts.documented")(function* (
     if ("error" in figures)
       return {
         _tag: "refused",
-        reason: `Kin can't work out what its ${recipe.name} document comes to: ${figures.error}.`,
+        reason: `Avalon Flow can't work out what its ${recipe.name} document comes to: ${figures.error}.`,
       } satisfies Documented;
     if (
       found !== undefined &&
@@ -126,7 +126,7 @@ export const pricedByDocuments = Effect.fn("KinDocAmounts.pricedByDocuments")(fu
   orgId: KinOrgId,
   entry: RecordRow,
 ) {
-  if ((yield* Numbers.issuedNumber(orgId, entry.recordId)) !== undefined) return false;
+  if (yield* Numbers.alreadyIssued(orgId, entry)) return false;
   if (entry.amountMinor === null) return true;
   const now = yield* documented(orgId, unpriced(entry)).pipe(
     Effect.catchIf(isChatError, () => Effect.undefined),
@@ -155,7 +155,7 @@ export const priceDraft = Effect.fn("KinDocAmounts.priceDraft")(function* (
   const records = yield* KinRecords;
   const row = yield* records.get(orgId, key);
   if (row === undefined || row.state === "dropped") return;
-  if ((yield* Numbers.issuedNumber(orgId, row.recordId)) !== undefined) return;
+  if (yield* Numbers.alreadyIssued(orgId, row)) return;
   const def = yield* listDef(orgId, row.registerId);
   // A receipt's amount is what was received, never its document's.
   if (def === undefined || !def.amount || def.id === "receipts") return;
@@ -245,9 +245,7 @@ export const issueEntry = Effect.fn("KinDocAmounts.issue")(function* (
     Effect.gen(function* () {
       const row = yield* (yield* KinRecords).get(orgId, key);
       const figures =
-        row === undefined ||
-        row.state === "dropped" ||
-        (yield* Numbers.issuedNumber(orgId, row.recordId)) !== undefined
+        row === undefined || row.state === "dropped" || (yield* Numbers.alreadyIssued(orgId, row))
           ? undefined
           : yield* documented(orgId, row);
       return yield* Numbers.issue(orgId, writer, key, figures);
@@ -272,7 +270,7 @@ const believed = Effect.fn("KinDocAmounts.believed")(function* (orgId: KinOrgId,
   const now = yield* documented(orgId, entry).pipe(Effect.orElseSucceed(() => undefined));
   return now?._tag === "figures"
     ? `Its document comes to ${formatMoney(now.figures.total)} with today's details, which may not be what it showed when it was issued: confirm that, or tell your agent the right amount, and it records it.`
-    : "Kin can't tell its amount from a document: tell your agent its amount, and it records it.";
+    : "Avalon Flow can't tell its amount from a document: tell your agent its amount, and it records it.";
 });
 
 /**

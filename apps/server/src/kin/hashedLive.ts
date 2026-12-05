@@ -1,5 +1,6 @@
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
 
 /**
@@ -34,8 +35,8 @@ export const hashedLive = <Held, Change extends object, Snapshot>(spec: {
   readonly held: string | undefined;
   readonly hash: (held: Held) => string;
   readonly snapshot: (held: Held, hash: string) => Snapshot;
-  /** What differs from `before` in `next`, or null when nothing a screen shows does. */
-  readonly diff: (before: Held, next: Held) => Change | null;
+  /** What moved, a whole replacement if a patch cannot express it, or null when unchanged. */
+  readonly diff: (before: Held, next: Held) => Change | { readonly replacement: Held } | null;
   /** `before` with `change` applied, as the client applies it. */
   readonly apply: (before: Held, change: Change) => Held;
 }) => {
@@ -49,6 +50,11 @@ export const hashedLive = <Held, Change extends object, Snapshot>(spec: {
     if (sent === null) return [first(built)];
     const change = spec.diff(sent.held, built);
     if (change === null) return [];
+    if ("replacement" in change) {
+      const held = change.replacement;
+      sent = { held };
+      return [spec.snapshot(held, spec.hash(held))];
+    }
     const held = spec.apply(sent.held, change);
     sent = { held };
     return [{ ...change, _tag: "changed", hash: spec.hash(held) }];
@@ -85,4 +91,28 @@ export const coalesced = <D, A, E, R, E2, R2>(
     ),
     Stream.flattenIterable,
   );
+};
+
+export const settledSignals = <Key>(wait: Duration.Input) => {
+  const hubs = new Map<Key, PubSub.PubSub<void>>();
+  return {
+    subscribe: Effect.fn("SettledSignals.subscribe")(function* (key: Key) {
+      const created = hubs.get(key) ?? (yield* PubSub.sliding<void>(1));
+      const hub = hubs.get(key) ?? created;
+      hubs.set(key, hub);
+      const subscription = yield* PubSub.subscribe(hub);
+      return PubSub.take(subscription).pipe(
+        Effect.andThen(Effect.sleep(wait)),
+        Effect.andThen(PubSub.takeUpTo(subscription, 1)),
+      );
+    }),
+    publish: (key: Key) =>
+      Effect.suspend(() => {
+        const hub = hubs.get(key);
+        return hub === undefined ? Effect.void : PubSub.publish(hub, undefined).pipe(Effect.asVoid);
+      }),
+    shutdown: Effect.suspend(() =>
+      Effect.forEach(hubs.values(), PubSub.shutdown, { discard: true }),
+    ),
+  };
 };

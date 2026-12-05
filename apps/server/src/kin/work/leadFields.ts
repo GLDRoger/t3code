@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KinAttachment,
   KinChatError,
@@ -20,19 +21,25 @@ import { describe, type ListDef, typedText } from "./registers.ts";
  * names this turn's own messages carry. Types are checked again where the entry is written.
  */
 
+const fieldKey = Schema.String.check(Schema.isMaxLength(40));
+const fieldDescription =
+  "The list's own fields by key: text, a choice, a day, a person as owner is named, a client or project, an amount as said, or file names from this turn. null clears one.";
+
 export const FieldInputs = Schema.Record(
-  Schema.String.check(Schema.isMaxLength(40)),
+  fieldKey,
   Schema.NullOr(
     Schema.Union([
       Schema.String.check(Schema.isMaxLength(500)),
+      Schema.Finite,
       Schema.Array(Schema.String.check(Schema.isMaxLength(200))).check(Schema.isMaxLength(10)),
     ]),
   ),
-).annotate({
-  description:
-    'The list\'s own fields by key, as list_define named them: text, a choice, a day (2026-11-20), "you"/"me" (whoever asked)/"owner"/an agentId, a client or project, an amount (4,200.50 or 12k), or file names from this turn\'s messages. null clears one.',
-});
+).annotate({ description: fieldDescription });
 export type FieldInputs = typeof FieldInputs.Type;
+
+export const RawRecordFields = Schema.Record(fieldKey, Schema.Unknown).annotate({
+  description: fieldDescription,
+});
 
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 const decodeAttachments = Schema.decodeUnknownOption(
@@ -83,12 +90,13 @@ export const typedFields = Effect.fn("KinWorkTools.typedFields")(function* (
   const out: Record<string, FieldValue | null> = {};
   for (const [key, raw] of Object.entries(input)) {
     const spec = def.fields.find((one) => one.key === key);
-    if (spec === undefined || raw === null) {
+    const value = typeof raw === "number" ? String(raw) : raw;
+    if (spec === undefined || value === null) {
       // Unknown keys are refused, with the list's fields, where the entry is written.
-      out[key] = raw === null ? null : typeof raw === "string" ? raw : [...raw];
+      out[key] = value === null ? null : typeof value === "string" ? value : [...value];
       continue;
     }
-    const text = typeof raw === "string" ? raw.trim() : raw.join(", ");
+    const text = typeof value === "string" ? value.trim() : value.join(", ");
     const wrong = invalid(`${spec.label} takes ${describe(spec)}.`);
     switch (spec.type) {
       case "text":
@@ -124,7 +132,7 @@ export const typedFields = Effect.fn("KinWorkTools.typedFields")(function* (
         break;
       }
       case "file": {
-        const names = typeof raw === "string" ? [raw] : raw;
+        const names = typeof value === "string" ? [value] : value;
         const files = yield* resolve.files();
         const ids = [];
         for (const name of names) {
@@ -133,7 +141,7 @@ export const typedFields = Effect.fn("KinWorkTools.typedFields")(function* (
             return yield* invalid(
               files.length === 0
                 ? "This turn's messages carry no files to keep."
-                : `No file ${name.slice(0, 80)} on this turn's messages; they carry ${files.map((one) => one.name).join(", ")}.`,
+                : `No file ${capText(name, 80)} on this turn's messages; they carry ${files.map((one) => one.name).join(", ")}.`,
             );
           ids.push(file.id);
         }

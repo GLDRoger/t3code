@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 // @effect-diagnostics nodeBuiltinImport:off -- a bounded, streaming inflate of each part; Effect has no zlib.
 import * as NodeZlib from "node:zlib";
 
@@ -19,7 +20,7 @@ export const ZIP_CAPS = {
 export type ZipCaps = { readonly [Cap in keyof typeof ZIP_CAPS]: number };
 
 /** Past a cap: one sentence for all four, so no caller tells them apart. */
-export const ZIP_TOO_LARGE = "unpacks to more than Kin reads in one file";
+export const ZIP_TOO_LARGE = "unpacks to more than Avalon Flow reads in one file";
 /** Below this a part may pack as tightly as it likes: a page of spaces is not a bomb. */
 const RATIO_FLOOR = 1024 * 1024;
 const COMMENT_BYTES = 1024;
@@ -58,7 +59,7 @@ export const refuse = (reason: string): never => {
   throw new Refusal(reason);
 };
 
-const quoted = (name: string) => JSON.stringify(name.slice(0, 80));
+const quoted = (name: string) => JSON.stringify(capText(name, 80));
 
 const decodeName = (bytes: Uint8Array) => {
   try {
@@ -138,7 +139,8 @@ const directory = (bytes: Buffer, caps: ZipCaps) => {
     const next = at + 46 + nameLength + extraLength + commentLength;
     if (next > end) return refuse("has a broken ZIP directory");
     if ((flags & 0x0001) !== 0 || (flags & 0x0040) !== 0) return refuse("has an encrypted part");
-    if (method !== 0 && method !== 8) return refuse("has a part packed in a way Kin doesn't read");
+    if (method !== 0 && method !== 8)
+      return refuse("has a part packed in a way Avalon Flow doesn't read");
     if (packed === 0xffffffff || entrySize === 0xffffffff || offset === 0xffffffff)
       return refuse("has a ZIP64 part");
     const name = headerName(

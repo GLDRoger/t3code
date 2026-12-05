@@ -1,38 +1,81 @@
 import {
-  kinDraftGoesWith,
+  kinComposerDraftGoesWith,
+  kinComposerDraftKey,
   kinDraftJoin,
   kinDraftPrefill,
+  KIN_COMPOSER_DRAFT_PREFIX,
 } from "@t3tools/client-runtime/kin/kinDraft";
 import type { EnvironmentId } from "@t3tools/contracts";
+import { collectComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { Atom } from "effect/reactivity";
 
-import { DraftId, useComposerDraftStore } from "../composerDraftStore";
+import {
+  type ComposerThreadDraftState,
+  DraftId,
+  useComposerDraftStore,
+} from "../composerDraftStore";
+import { ensureInlineContextReferences } from "../lib/composerContextReferences";
+import { fileContextReference } from "../lib/composerContextRecords";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 
-const draftKeys = new Set<string>();
-
-/** Every Kin host uses the same org id, so the environment keeps two hosts' drafts apart. */
-/** A Kin chat's files wait in the thread composer's draft store, under a key no thread has. */
-const KIN_ATTACHMENT_PREFIX = "kin:";
+/** A Kin chat's words and files sit in T3's composer drafts, which outlast a reload, as on the phone. */
 export const kinAttachmentTarget = (draftKey: string) =>
-  DraftId.make(`${KIN_ATTACHMENT_PREFIX}${draftKey}`);
-
-export const kinDraftAtom = Atom.family((key: string) => {
-  draftKeys.add(key);
-  return Atom.make("").pipe(Atom.keepAlive, Atom.withLabel("kin:draft"));
-});
+  DraftId.make(kinComposerDraftKey(draftKey));
 
 /**
- * Drafts' text lives only in memory, so a reload would lose it; a chat's pictures and files
- * persist, but one still being written to storage, or a file, would not come back whole.
+ * The words a person typed in a Kin box. Kin attaches files without inline links, but T3's store
+ * appends one per file when it restores a saved draft; the box has no chips, so those are cut off
+ * again. Only a tail the restore would have appended goes, so pasted links and spacing stay.
  */
-export function hasUnsentKinDraft(): boolean {
-  for (const key of draftKeys) {
-    if (appAtomRegistry.get(kinDraftAtom(key)).trim().length > 0) return true;
+function kinTypedDraftText(
+  draft: Pick<ComposerThreadDraftState, "prompt" | "files"> | undefined,
+): string {
+  if (draft === undefined) return "";
+  const { prompt, files } = draft;
+  if (files.length === 0 || !prompt.includes("](t3-context:")) return prompt;
+  const occurrences = collectComposerContextReferences(prompt);
+  const linked = new Set<string>(occurrences.map((occurrence) => occurrence.contextId));
+  // Files attached since the restore have no link, and the restore never added one for them.
+  const references = files
+    .map(fileContextReference)
+    .filter((reference) => linked.has(reference.contextId));
+  const own = new Set(references.map((reference) => reference.contextId));
+  for (const occurrence of occurrences) {
+    if (!own.has(occurrence.contextId)) continue;
+    // The restore puts a space before a link only when the words end without one.
+    const cuts = prompt[occurrence.start - 1] === " " ? [occurrence.start - 1] : [];
+    for (const cut of [...cuts, occurrence.start]) {
+      const typed = prompt.slice(0, cut);
+      if (ensureInlineContextReferences(typed, references) === prompt) return typed;
+    }
   }
+  return prompt;
+}
+
+const draftText = (state: ReturnType<typeof useComposerDraftStore.getState>, draftKey: string) =>
+  kinTypedDraftText(state.draftsByThreadKey[kinComposerDraftKey(draftKey)]);
+
+export const kinDraftAtom = Atom.family((key: string) =>
+  Atom.writable(
+    (get) => {
+      get.addFinalizer(
+        useComposerDraftStore.subscribe((state, previous) => {
+          const text = draftText(state, key);
+          if (text !== draftText(previous, key)) get.setSelf(text);
+        }),
+      );
+      return draftText(useComposerDraftStore.getState(), key);
+    },
+    (_ctx, text: string) =>
+      useComposerDraftStore.getState().setPrompt(kinAttachmentTarget(key), text),
+  ).pipe(Atom.keepAlive, Atom.withLabel("kin:draft")),
+);
+
+/** A picture or file still being written to storage, or a file, would not come back whole. */
+export function hasUnsentKinDraft(): boolean {
   for (const [key, draft] of Object.entries(useComposerDraftStore.getState().draftsByThreadKey)) {
-    if (key.startsWith(KIN_ATTACHMENT_PREFIX) && draft.images.length + draft.files.length > 0)
-      return true;
+    if (!key.startsWith(KIN_COMPOSER_DRAFT_PREFIX)) continue;
+    if (draft.prompt.trim().length > 0 || draft.images.length + draft.files.length > 0) return true;
   }
   return false;
 }
@@ -40,46 +83,9 @@ export { kinDraftKey } from "@t3tools/client-runtime/kin/kinDraft";
 
 /** A host removed from this browser takes its unsent drafts with it (`kinDraftGoesWith`). */
 export function clearKinDraftsEnvironment(environmentId: EnvironmentId) {
-  for (const key of draftKeys) {
-    if (kinDraftGoesWith(key, environmentId)) appAtomRegistry.set(kinDraftAtom(key), "");
-  }
-}
-
-const CARRIED_DRAFTS_KEY = "t3code:kin:carried-drafts";
-
-/** Keeps every unsent draft for the reload that follows; `restoreCarriedKinDrafts` puts them back. */
-export function carryKinDraftsAcrossReload() {
-  const drafts: Record<string, string> = {};
-  for (const key of draftKeys) {
-    const text = appAtomRegistry.get(kinDraftAtom(key));
-    if (text.trim().length > 0) drafts[key] = text;
-  }
-  try {
-    window.sessionStorage.setItem(CARRIED_DRAFTS_KEY, JSON.stringify(drafts));
-  } catch {
-    // Without storage there is nothing to carry them in.
-  }
-}
-
-/** A reload Kin didn't ask for (code a new build replaced) that still keeps every unsent draft. */
-export function reloadKeepingKinDrafts() {
-  carryKinDraftsAcrossReload();
-  window.location.reload();
-}
-
-export function restoreCarriedKinDrafts() {
-  let carried: unknown;
-  try {
-    const raw = window.sessionStorage.getItem(CARRIED_DRAFTS_KEY);
-    if (raw === null) return;
-    window.sessionStorage.removeItem(CARRIED_DRAFTS_KEY);
-    carried = JSON.parse(raw);
-  } catch {
-    return;
-  }
-  if (typeof carried !== "object" || carried === null) return;
-  for (const [key, text] of Object.entries(carried)) {
-    if (typeof text === "string") restoreDraft(key, text);
+  const store = useComposerDraftStore.getState();
+  for (const key of Object.keys(store.draftsByThreadKey)) {
+    if (kinComposerDraftGoesWith(key, environmentId)) store.clearComposerContent(DraftId.make(key));
   }
 }
 
@@ -99,5 +105,3 @@ export function restoreDraft(key: string, body: string) {
   const atom = kinDraftAtom(key);
   appAtomRegistry.set(atom, kinDraftJoin(appAtomRegistry.get(atom), body));
 }
-
-if (typeof window !== "undefined") restoreCarriedKinDrafts();

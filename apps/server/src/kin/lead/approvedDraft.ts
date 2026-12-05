@@ -32,7 +32,8 @@ export const approvedWords = (tool: string) =>
     ? "Nothing was made: send the approved draft word for word and nothing else, its own To, Cc and Subject lines at the top, if any, as the mail's addresses and subject, and the rest as its body."
     : `Nothing was made: put the approved draft's whole text in ${WORDS_IN[tool] ?? "it"} word for word, and nothing else, as the owner approved it.`;
 /** A proposal or client terms: Kin wrote it in the owner's Approve (`writeApproved`). */
-export const WRITTEN_ITSELF = "Kin wrote this one itself when it was approved: it is in Docs.";
+export const WRITTEN_ITSELF =
+  "Avalon Flow wrote this one itself when it was approved: it is in Docs.";
 /** An approved quote or invoice is one entry. */
 export const ONE_ENTRY =
   "Nothing was made: the approved draft is one entry, so make it with one row.";
@@ -136,7 +137,7 @@ const verdict = Effect.fn("KinApprovedDraft.verdict")(function* (
 ) {
   const of = yield* approvalOf(turn);
   if (of._tag === "none") return undefined;
-  if (APPROVED_READS.has(name)) return ALLOWED;
+  if (name === "kin_skip" || name === "kin_send" || APPROVED_READS.has(name)) return ALLOWED;
   if (of._tag === "invalid") return APPROVED_REFUSAL;
   if (APPROVED_ASKS.has(name)) return ALLOWED;
   const { draft, made } = of.approval;

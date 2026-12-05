@@ -4,9 +4,11 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../components/
 import { SidebarInset } from "../components/ui/sidebar";
 import { WorkspaceBreadcrumb, WorkspaceBreadcrumbItem } from "../components/WorkspaceBreadcrumb";
 import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
+import { KinDesktopAlerts } from "./KinDesktopAlerts";
 import { hasDesktopWindowChrome } from "./kinDesktopWindow";
 import { KinAgentPageHost } from "./KinAgentPage";
 import { KinChatList } from "./KinChatList";
+import { KinConnectServer } from "./KinConnectServer";
 import { KinGroupDialogHost } from "./KinGroupDialog";
 import { KinLeadDialogHost } from "./KinLeadDialog";
 import { KinNewLeadButton } from "./KinNewLeadButton";
@@ -14,19 +16,21 @@ import { startKinOutbox } from "./kinOutbox";
 import { KinPicturesHost } from "./kinPictures";
 import { KinProfileSheetHost } from "./KinProfileSheet";
 import { KinPeoplePickerHost } from "./KinPeopleChat";
-import { KinMessageAlerts } from "./KinNotifications";
+import { KinAlertNotice, KinMessageAlerts } from "./KinNotifications";
 import { KinToday } from "./KinToday";
 import { KinUpdatedLine } from "./KinUpdatedLine";
 import { KinSettingsButton, KinSettingsModalHost } from "./KinSettingsView";
 import { kinNewLeadTarget } from "./KinNewLeadButton";
 import { useKinHost } from "./useKinHost";
+import { kinWaitingWatcher } from "./kinWaitingWatcher";
 
 /** Kin's page: the open chat. The chat list is the app sidebar (see `KinSidebar`). */
 export function KinPage() {
   startKinOutbox();
+  kinWaitingWatcher.start();
   return (
     <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
-      <KinUpdatedLine />
+      <KinUpdatedLine otherwise={<KinAlertNotice />} />
       <Outlet />
       <KinLeadDialogHost />
       <KinAgentPageHost />
@@ -35,6 +39,7 @@ export function KinPage() {
       <KinProfileSheetHost />
       <KinPeoplePickerHost />
       <KinMessageAlerts />
+      {hasDesktopWindowChrome && <KinDesktopAlerts />}
       <KinSettingsModalHost />
     </SidebarInset>
   );
@@ -54,11 +59,12 @@ const noChat = (
  * a wide one already shows it in the sidebar, so the page shows what needs you.
  */
 export function KinNoChat() {
-  const target = kinNewLeadTarget(useKinHost());
+  const host = useKinHost();
+  const target = kinNewLeadTarget(host);
   return (
     <>
       <WorkspacePageHeader electron={hasDesktopWindowChrome}>
-        <WorkspaceBreadcrumb ariaLabel="Kin" className="md:hidden">
+        <WorkspaceBreadcrumb ariaLabel="Avalon Flow" className="md:hidden">
           <WorkspaceBreadcrumbItem current>
             <h1 className="truncate">Chats</h1>
           </WorkspaceBreadcrumbItem>
@@ -68,11 +74,16 @@ export function KinNoChat() {
           <KinNewLeadButton />
         </div>
       </WorkspacePageHeader>
-      <nav aria-label="Kin chats" className="min-h-0 flex-1 overflow-y-auto px-2 pb-2 md:hidden">
+      <nav
+        aria-label="Avalon Flow chats"
+        className="min-h-0 flex-1 overflow-y-auto px-2 pb-2 md:hidden"
+      >
         <KinChatList />
       </nav>
       <div className="hidden min-h-0 flex-1 overflow-y-auto md:flex">
-        {target === null ? (
+        {host._tag === "none" ? (
+          <KinConnectServer />
+        ) : target === null ? (
           noChat
         ) : (
           <KinToday environmentId={target.environmentId} orgId={target.orgId} fallback={noChat} />

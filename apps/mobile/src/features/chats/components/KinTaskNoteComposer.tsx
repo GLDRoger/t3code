@@ -44,6 +44,10 @@ import { SendActionButton } from "../../threads/ThreadComposer";
 import { kinClient } from "../state/kinClient";
 import { kinAttachmentFailure } from "../state/kinAttachmentFailure";
 import { kinDraftKey } from "../state/kinDraftKey";
+import { useKinDraftFilesBesideText } from "../state/useKinDraftFilesBesideText";
+
+/** The note box's text scale cap: "Add a note…" stays whole beside its two buttons. */
+const NOTE_MAX_FONT_SCALE = 2;
 
 const NOTE_SEND: ComposerSendPresentation = {
   label: KIN_TASK_NOTE_COPY.send,
@@ -67,6 +71,7 @@ export function KinTaskNoteComposer(props: {
   const { environmentId, orgId, itemKey } = props;
   const draftKey = kinDraftKey(environmentId, orgId, `task-${itemKey}`);
   const draft = useComposerDraft(draftKey);
+  useKinDraftFilesBesideText(draftKey, draft);
   const serverConfig = useServerConfigs().get(environmentId) ?? null;
   const comment = useAtomCommand(kinClient.workComment, { reportFailure: false });
   const [sending, setSending] = useState(false);
@@ -234,6 +239,7 @@ export function KinTaskNoteComposer(props: {
               multiline
               onChangeText={(text) => setComposerDraftText(draftKey, text)}
               placeholder={KIN_TASK_RECORD.addNote}
+              maxFontSizeMultiplier={NOTE_MAX_FONT_SCALE}
               placeholderTextColorClassName="accent-placeholder"
               textAlignVertical="center"
               className="max-h-28 min-h-9 py-1.5 font-sans text-base text-foreground"
