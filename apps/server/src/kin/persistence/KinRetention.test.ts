@@ -46,8 +46,15 @@ it.layer(layer)("Kin retention", (it) => {
         yield* sql`INSERT INTO kin_bank_alerts (org_id, alert_id, connection_id, thread_id, sent_at,
           outcome, seen_at) VALUES ('ambermill', ${id}, 'inbox', ${id}, ${now - days * DAY},
           ${outcome}, ${now - days * DAY})`;
+      for (const days of [8, 7, 6])
+        yield* sql`INSERT INTO kin_gate_hits (at, rule, attempted, place, org_id)
+          VALUES (${now - days * DAY}, 'role', 'kin.example', 'member', 'ambermill')`;
       yield* TestClock.setTime(now);
       yield* KinRetention.prune();
+      assert.deepStrictEqual(yield* sql`SELECT at FROM kin_gate_hits ORDER BY at`, [
+        { at: now - 7 * DAY },
+        { at: now - 6 * DAY },
+      ]);
       assert.deepStrictEqual(
         (yield* sql<{
           id: string;

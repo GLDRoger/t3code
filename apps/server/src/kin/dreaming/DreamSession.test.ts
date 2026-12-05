@@ -281,3 +281,21 @@ it.effect.each([
     provideDeterministicTestRuntime,
   ),
 );
+
+it.effect("skips an unsupported model and can still run the same dream on a supported one", () =>
+  Effect.gen(function* () {
+    const session = yield* DreamSession.DreamSession;
+    const refused = yield* session.run({ ...turn, model: codex }).pipe(Effect.flip);
+    assert.instanceOf(refused, DreamSession.DreamRefused);
+    assert.strictEqual(
+      refused.message,
+      "Dreams run only on Claude, and codex is a codex instance.",
+    );
+    assert.strictEqual((yield* session.run(turn)).status, "completed");
+  }).pipe(
+    Effect.provide(
+      DreamSession.layer.pipe(Layer.provideMerge(orchestrationHarness({ claude: true }))),
+    ),
+    provideDeterministicTestRuntime,
+  ),
+);

@@ -1015,7 +1015,7 @@ it.effect("a departing co-owner's mail rules pause and the owner hears once", ()
 );
 
 it.effect(
-  "picture counts and settings keep the leaver's and the retired agent's names: they are the company's billing and audit history",
+  "historical picture and block records keep their actors after removal and retirement",
   () =>
     run((ctx) =>
       Effect.gen(function* () {
@@ -1025,7 +1025,10 @@ it.effect(
         yield* sql`INSERT INTO kin_picture_counts (org_id, count_id, month, agent_id, person_id,
             count, state, at)
           VALUES (${orgId}, 'pic-zoya', '1970-01', ${chief}, ${zoyaId}, 2, 'made', 1)`;
+        yield* sql`INSERT INTO kin_gate_hits (at, rule, attempted, place, org_id, agent_id, person_id)
+          VALUES (1, 'hold.quiet', 'notice', 'chat', ${orgId}, ${chief}, ${zoyaId})`;
         const kept = Effect.all([
+          sql`SELECT agent_id, person_id FROM kin_gate_hits WHERE org_id = ${orgId} ORDER BY at`,
           sql`SELECT agent_id, person_id, count FROM kin_picture_counts WHERE org_id = ${orgId}`,
           sql`SELECT updated_by FROM kin_picture_settings WHERE org_id = ${orgId}`,
         ]);
@@ -1035,6 +1038,7 @@ it.effect(
         yield* Retirement.retire({ orgId, agentId: chief, retiredAt: at, now: 1 }, ctx.chats);
         assert.deepStrictEqual(yield* kept, before);
         assert.deepStrictEqual(before, [
+          [{ agent_id: chief, person_id: zoyaId }],
           [{ agent_id: chief, person_id: zoyaId, count: 2 }],
           [{ updated_by: zoyaId }],
         ]);
@@ -1230,6 +1234,8 @@ const HOLDS_SOMEONE: Record<string, string> = {
   kin_floor_grants: "agent_id",
   kin_floor_notices: "agent_id",
   kin_floor_runs: "opened_by",
+  // Block history grants no authority; its actor IDs age out with the seven-day row.
+  kin_gate_hits: "agent_id person_id",
   kin_github_handled: "agent_id",
   kin_handoffs: "from_agent_id to_agent_id",
   kin_held_posts: "agent_id person_id",

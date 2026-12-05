@@ -38,6 +38,7 @@ import { ownerOnlyWakeup, wakeupRun } from "../../Audience.testkit.ts";
 import {
   delegatedFromLead,
   fullSessionRefusal,
+  recordRefusal,
   leadNameOf,
   webSearchRefusal,
   visibleOnKinEndpoint,
@@ -932,6 +933,8 @@ it.effect(
       const services = Context.make(
         KinAgentSessionPolicy,
         KinAgentSessionPolicy.of({
+          recordRefusal: (...args) =>
+            recordRefusal(...args).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
           refusal: (threadId) =>
             fullSessionRefusal(threadId).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
           webSearch: (threadId, host) =>
@@ -1145,6 +1148,10 @@ it.effect(
         audience = 'owner_only' WHERE wakeup_id = 'wake-full'`;
       assert.isTrue(yield* allows("Bash", shell));
       assert.isTrue(yield* allows("Edit", { file_path: "/work/x/README.md" }));
+      const hits = sql<
+        { at: number } & Record<string, unknown>
+      >`SELECT * FROM kin_gate_hits WHERE org_id = ${orgId} ORDER BY rowid`;
+      assert.isEmpty(yield* hits);
       // Its own page fetch or web search is outside text: the turn is marked before it runs, by
       // the page's host, and reads on as any outside-read turn does.
       const read = Effect.gen(function* () {
@@ -1348,8 +1355,32 @@ it.effect(
         const mark = yield* read;
         expect.soft(mark !== undefined, command).toBe(outside);
       }
+      yield* sql`DELETE FROM kin_gate_hits`;
       assert.isTrue(yield* allows("WebFetch", { url: "https://example.com/pricing?x=1" }));
-      assert.isFalse(yield* allows("Bash", shell));
+      assert.isEmpty(yield* hits);
+      const command = "printf invented-shell-argument";
+      assert.isFalse(yield* allows("Bash", { command }));
+      const rows = yield* hits;
+      assert.isNumber(rows[0]?.at);
+      assert.deepStrictEqual(
+        rows.map(({ at: _at, ...row }) => row),
+        [
+          {
+            rule: "session.outside",
+            attempted: "Bash",
+            place: "owner",
+            org_id: orgId,
+            agent_id: agentId,
+            person_id: null,
+            wakeup_id: "wake-full",
+          },
+        ],
+      );
+      assert.notInclude(JSON.stringify(yield* sql`SELECT * FROM kin_gate_hits`), command);
+      yield* sql`CREATE TRIGGER test_fail_block BEFORE INSERT ON kin_gate_hits BEGIN SELECT RAISE(ABORT, 'fixture'); END`;
+      assert.isFalse(yield* allows("Bash", { command }));
+      assert.deepStrictEqual(yield* hits, rows);
+      yield* sql`DROP TRIGGER test_fail_block`;
       assert.deepStrictEqual(yield* read, [{ k: "web", host: "example.com" }]);
       assert.isTrue(yield* allows("WebSearch", { query: "invented vendor" }));
       assert.deepStrictEqual(yield* read, [{ k: "web" }]);
