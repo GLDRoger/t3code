@@ -2955,26 +2955,19 @@ it.effect("backs off a failing fire and warns once", () => {
 it.effect("sweeps pings once a minute unless a chase just put one", () => {
   const chase = makeDeferral("def-c", { on_due: "chase", owner: "owner" });
   const items = [chase];
-  let sweeps = 0;
-  const query = () => (org: typeof orgId) =>
-    Effect.sync(() => {
-      sweeps++;
-      return items
-        .filter((entry) => entry.orgId === org)
-        .map((entry) => ({ ...entry, duplicate: false }));
-    });
   return Effect.gen(function* () {
     yield* setup();
     const sql = yield* SqlClient.SqlClient;
     const service = yield* TriggerService.KinTriggerService;
     yield* service.syncItem(chase);
+    yield* tick(dueAt - 5_000);
     yield* tick(dueAt);
     assert.equal((yield* runOf("def-c"))?.state, "chased");
-    assert.equal(sweeps, 1);
-    yield* tick(dueAt + 5_000);
-    assert.equal(sweeps, 1);
-    yield* tick(dueAt + 65_000);
-    assert.equal(sweeps, 2);
+    assert.lengthOf(
+      yield* sql`SELECT item_id FROM kin_ping_ledger WHERE org_id = ${orgId}
+        AND item_id = ${chase.id} ORDER BY day`,
+      1,
+    );
 
     // Re-chasing with a new due while the first ping is pending asks instead.
     items[0] = makeDeferral("def-c", {
@@ -2983,16 +2976,22 @@ it.effect("sweeps pings once a minute unless a chase just put one", () => {
       due: "2026-11-14T09:00+05:30",
     });
     assert.equal(yield* service.syncItem(items[0]), "armed");
-    yield* tick(dueAt + 24 * 60 * 60_000);
+    const nextDay = dueAt + 24 * 60 * 60_000;
+    yield* tick(nextDay);
     assert.equal((yield* runOf("def-c"))?.state, "asked");
     assert.include((yield* cardOf("def-c")).text, "I couldn't chase owner");
-    assert.equal(sweeps, 3);
 
-    // An undecodable inbox row fails the drain, but the sweep still runs.
+    items[0] = { ...items[0]!, status: "done" };
+    const stopped = sql<{ at: number | null }>`SELECT stopped_at AS at FROM kin_ping_items
+      WHERE org_id = ${orgId} AND item_id = ${chase.id} ORDER BY person`;
+    yield* tick(nextDay + 5_000);
+    assert.deepStrictEqual(yield* stopped, [{ at: null }]);
+
+    // An undecodable inbox row fails the drain, but the sweep still closes the completed chase.
     yield* sql`INSERT INTO kin_trigger_inbox (fire_id, org_id, payload_json, received_at)
       VALUES ('bad', ${orgId}, '{"payload":{"subject":{"type":"deferral"}}}', 0)`;
-    const failed = yield* tick(dueAt + 24 * 60 * 60_000 + 65_000).pipe(Effect.flip);
+    const failed = yield* tick(nextDay + 65_000).pipe(Effect.flip);
     assert.equal(failed._tag, "KinDeferralFlowError");
-    assert.equal(sweeps, 4);
-  }).pipe(Effect.provide(layerFor(items, { query })));
+    assert.deepStrictEqual(yield* stopped, [{ at: nextDay + 65_000 }]);
+  }).pipe(Effect.provide(layerFor(items)));
 });

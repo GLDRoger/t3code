@@ -72,7 +72,6 @@ const fireWarning = (fireId: KinTriggerFireId) =>
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const ticks = yield* Scheduler.Scheduler;
-  const inbox = yield* Inbox.KinTriggerInbox;
   const task = yield* makeTask;
   const nativeTask = yield* makeNativeTask();
   const native: Kind = {
@@ -92,7 +91,7 @@ const make = Effect.gen(function* () {
     kind: Kind,
     fire: KinTriggerFired,
     now: number,
-    attempt?: number,
+    attempt: number,
   ) {
     const prepared = yield* Effect.result(kind.prepare(fire, now));
     const act: Act | undefined =
@@ -102,30 +101,21 @@ const make = Effect.gen(function* () {
       Effect.gen(function* (): Effect.fn.Return<Committed | undefined, FireError> {
         const { orgId, fireId } = fire;
         if (!(yield* Inbox.fireOpen(sql, orgId, fireId))) return undefined;
-        if (attempt !== undefined) {
-          const [current] = yield* sql<{ attempts: number; retryAt: number | null }>`
+        const [current] = yield* sql<{ attempts: number; retryAt: number | null }>`
           SELECT attempts, retry_at AS "retryAt" FROM kin_trigger_inbox
           WHERE org_id = ${orgId} AND fire_id = ${fireId}`;
-          if (current?.attempts !== attempt || (current.retryAt !== null && current.retryAt > now))
-            return undefined;
-        }
+        if (current?.attempts !== attempt || (current.retryAt !== null && current.retryAt > now))
+          return undefined;
         // Roll back a failed act before recording its retry in the enclosing transaction.
         const acted = yield* sql.withTransaction(act).pipe(Effect.result);
         if (acted._tag === "Success") {
           if (acted.success === undefined) return undefined;
           const { afterCommit, ...outcome } = acted.success;
-          // Native runs used to leave the P1 retry and outcome columns alone.
-          const consumedAt = attempt === undefined ? yield* Clock.currentTimeMillis : now;
-          const result =
-            attempt === undefined
-              ? sql``
-              : sql`, outcome_json = ${yield* encodeOutcome(outcome)}, retry_at = NULL`;
-          yield* sql`UPDATE kin_trigger_inbox SET consumed_at = ${consumedAt} ${result}
+          yield* sql`UPDATE kin_trigger_inbox SET consumed_at = ${now},
+              outcome_json = ${yield* encodeOutcome(outcome)}, retry_at = NULL
               WHERE org_id = ${orgId} AND fire_id = ${fireId}`;
           return afterCommit === undefined ? {} : { afterCommit };
         }
-        // This source retries on its next tick without a deadline or a notice.
-        if (attempt === undefined) return yield* Effect.fail(acted.failure);
         const attempts = attempt + 1;
         const dueAt = Date.parse(fire.dueAt);
         const permanent = isPermanent(acted.failure);
@@ -165,19 +155,28 @@ const make = Effect.gen(function* () {
     if (committed?.afterCommit !== undefined) yield* committed.afterCommit;
     return committed !== undefined;
   });
+  const decodePending = (
+    orgId: KinOrgId,
+    row: { readonly payload: string; readonly fireId: KinTriggerFireId },
+  ) =>
+    decodeFire(row.payload).pipe(
+      Effect.filterOrFail(
+        (fire) => fire.orgId === orgId && fire.fireId === row.fireId,
+        () => undefined,
+      ),
+    );
   const drainNative = Effect.fn("KinHandler.drainNative")(
     function* (orgId: KinOrgId) {
       const now = yield* Clock.currentTimeMillis;
       // Keep the native pass's order and quota independent of reminders and memory tasks.
-      const fires = yield* inbox.listPending(orgId, 100, "native_scheduled_task");
-      for (const fire of fires) {
-        if (fire.orgId !== orgId) continue;
-        yield* processFire(native, fire, now).pipe(
+      const fires = yield* Inbox.listPendingHandlerRows(sql, orgId, now, 100, undefined, true);
+      for (const row of fires)
+        yield* decodePending(orgId, row).pipe(
+          Effect.flatMap((fire) => processFire(native, fire, now, row.attempts)),
           Effect.catch((cause) =>
-            Effect.logWarning(native.failureMessage, { orgId, fireId: fire.fireId, cause }),
+            Effect.logWarning(native.failureMessage, { orgId, fireId: row.fireId, cause }),
           ),
         );
-      }
     },
     (effect, orgId) =>
       effect.pipe(Effect.mapError((cause) => new KinHandlerError({ orgId, cause }))),
@@ -193,11 +192,7 @@ const make = Effect.gen(function* () {
         if (fires.length === 0) break;
         after = fires.at(-1)?.fireId;
         const decoded = yield* Effect.forEach(fires, (row) =>
-          decodeFire(row.payload).pipe(
-            Effect.filterOrFail(
-              (fire) => fire.orgId === orgId && fire.fireId === row.fireId,
-              () => undefined,
-            ),
+          decodePending(orgId, row).pipe(
             Effect.map((fire) => [{ row, fire }]),
             Effect.catch(() => fireWarning(row.fireId).pipe(Effect.as([]))),
           ),

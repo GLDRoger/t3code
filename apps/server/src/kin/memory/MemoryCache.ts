@@ -1,9 +1,4 @@
-import {
-  KinTrigger,
-  type KinMemoryItemId,
-  type KinOrgId,
-  type MemoryItemHead,
-} from "@t3tools/contracts";
+import { type KinMemoryItemId, type KinOrgId, type MemoryItemHead } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -12,7 +7,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
-import { unsetOwnerZone } from "../work/recordRows.ts";
+import { readOwnerZone } from "../work/recordRows.ts";
 
 export interface MemoryItem {
   readonly head: MemoryItemHead;
@@ -44,23 +39,18 @@ export class MemoryCache extends Context.Service<
   }
 >()("t3/kin/memory/MemoryCache") {}
 
-const decodeTimeZone = Schema.decodeUnknownEffect(KinTrigger.fields.timeZone);
-
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const readOwnerTimeZone = Effect.fn("MemoryCache.readOwnerTimeZone")(function* (
     orgId: KinOrgId,
   ): Effect.fn.Return<OwnerTimeZone> {
-    // oxlint-disable-next-line t3code/kin-zoned-time -- the prompt omits a zone it can't read or decode, not the host's
-    const result = yield* sql<{ time_zone: unknown }>`
-      SELECT time_zone FROM kin_trigger_settings WHERE org_id = ${orgId} ORDER BY org_id
-    `.pipe(Effect.mapError(toPersistenceSqlError("MemoryCache.readOwnerTimeZone")), Effect.result);
+    const result = yield* readOwnerZone(orgId).pipe(
+      Effect.provideService(SqlClient.SqlClient, sql),
+      Effect.result,
+    );
     if (result._tag === "Failure") return { _tag: "unavailable" };
-    if (result.success.length === 0) return { _tag: "zone", zone: unsetOwnerZone() };
-    const decoded = yield* decodeTimeZone(result.success[0]?.time_zone).pipe(Effect.result);
-    return decoded._tag === "Success"
-      ? { _tag: "zone", zone: decoded.success }
-      : { _tag: "invalid" };
+    if (result.success.source === "invalid") return { _tag: "invalid" };
+    return { _tag: "zone", zone: result.success.zone };
   });
   return MemoryCache.of({
     readOwnerTimeZone,
@@ -77,13 +67,17 @@ const make = Effect.gen(function* () {
       );
     }),
     ownerTimeZone: Effect.fn("MemoryCache.ownerTimeZone")(function* (orgId) {
-      const result = yield* readOwnerTimeZone(orgId);
-      if (result._tag === "zone") return result.zone;
-      if (result._tag === "invalid")
-        yield* Effect.logWarning("Invalid memory owner time zone; using UTC", { orgId });
-      if (result._tag === "unavailable")
+      const result = yield* readOwnerZone(orgId).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+        Effect.result,
+      );
+      if (result._tag === "Failure") {
         yield* Effect.logWarning("Could not load memory owner time zone; using UTC", { orgId });
-      return "UTC";
+        return "UTC";
+      }
+      if (result.success.source === "invalid")
+        yield* Effect.logWarning("Invalid owner time zone; using the host's zone", { orgId });
+      return result.success.zone;
     }),
     lastReads: Effect.fn("MemoryCache.lastReads")(function* (orgId) {
       const rows = yield* sql<{ item_id: string; last_read_at: number }>`
