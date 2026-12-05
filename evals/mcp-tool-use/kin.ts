@@ -289,6 +289,15 @@ export { kinInstructions, kinLeadInstructions };
 
 const T3_PREFIX = "mcp__t3-code__";
 const isT3Name = (name: string) => name.startsWith(T3_PREFIX) || name.startsWith("mcp__t3_code__");
+// Claude Code clips MCP descriptions for the API, not for its local search index.
+export const claudeToolDefinition = (tool: ApiTool) => {
+  const { name, description } = tool;
+  return (isT3Name(name) || name.startsWith(KIN_KEY_PREFIX)) &&
+    typeof description === "string" &&
+    description.length > 4096
+    ? { ...tool, description: `${description.slice(0, 4096)}… [truncated]` }
+    : tool;
+};
 const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 export const text = (value: string): Block => ({ type: "text", text: value });

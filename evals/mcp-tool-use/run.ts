@@ -2918,17 +2918,6 @@ export const failedEarly = (expect: McpToolUseCase["expect"], run: SampleRun, pa
     pasted,
   ).some((check) => !check.pass && SETTLED.test(check.check));
 
-// Claude Code clips MCP descriptions for the API, not for its local search index.
-const claudeToolDefinitions = (tools: ReadonlyArray<ApiTool>) =>
-  tools.map((tool) => {
-    const { name, description } = tool;
-    return (isT3Name(name) || name.startsWith(Kin.KIN_KEY_PREFIX)) &&
-      typeof description === "string" &&
-      description.length > 4096
-      ? { ...tool, description: `${description.slice(0, 4096)}… [truncated]` }
-      : tool;
-  });
-
 export const requestBody = (
   { base, tools }: Sample,
   effort: string,
@@ -2937,6 +2926,7 @@ export const requestBody = (
   session = false,
 ) => {
   const markedTail = session || base.kinPlacement !== undefined;
+  const systemCache = markedTail ? SessionWire.KIN_SESSION_CACHE : { type: "ephemeral" };
   return {
     model: base.model,
     max_tokens: 16_000,
@@ -2946,14 +2936,9 @@ export const requestBody = (
     ...(gateway || markedTail ? {} : { cache_control: { type: "ephemeral" } }),
     // Like Claude Code, cache the shared system prompt so every sample reuses it.
     system: base.system.map((block, i) =>
-      i === base.system.length - 1
-        ? {
-            ...block,
-            cache_control: markedTail ? SessionWire.KIN_SESSION_CACHE : { type: "ephemeral" },
-          }
-        : block,
+      i === base.system.length - 1 ? { ...block, cache_control: systemCache } : block,
     ),
-    tools: claudeToolDefinitions(tools),
+    tools: tools.map(Kin.claudeToolDefinition),
     messages: markedTail ? SessionWire.kinSessionWireMessages(messages) : messages,
   };
 };
