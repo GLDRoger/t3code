@@ -147,7 +147,7 @@ export interface GuardRails {
 }
 
 /** The same guard rails, whatever commit each pins: re-pinning alone is never worth a PR. */
-export const sameGuardRails = (a: GuardRails, b: GuardRails) =>
+const sameGuardRails = (a: GuardRails, b: GuardRails) =>
   a.codeowners === b.codeowners && withoutPin(a.workflow) === withoutPin(b.workflow);
 
 /**
