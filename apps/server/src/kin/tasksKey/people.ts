@@ -63,37 +63,24 @@ export const listPeople = Effect.fn("KinTasksKey.people")(function* (holder: Tas
 export const whoNamed = Effect.fn("KinTasksKey.whoNamed")(function* (
   holder: TasksKeyHolder,
   typed: string,
-  peopleOnly = false,
 ) {
   if (YOU.test(typed.trim()))
     return { _tag: "person", personId: holder.personId } satisfies KinWorkPrincipal;
   const shown = shownName(typed);
-  if (!peopleOnly) {
-    const agentName = (shown?.mark === "agent" ? shown.name : typed).trim().toLowerCase();
-    const agents = yield* messageable(personOf(holder)).pipe(workFailure);
-    const agent = agents.find((one) => one.name.trim().toLowerCase() === agentName);
-    if (agent !== undefined)
-      return { _tag: "agent", agentId: agent.agentId } satisfies KinWorkPrincipal;
-  }
+  const agentName = (shown?.mark === "agent" ? shown.name : typed).trim().toLowerCase();
+  const agents = yield* messageable(personOf(holder)).pipe(workFailure);
+  const agent = agents.find((one) => one.name.trim().toLowerCase() === agentName);
+  if (agent !== undefined)
+    return { _tag: "agent", agentId: agent.agentId } satisfies KinWorkPrincipal;
   const short = capText(typed.trim(), 60);
   if (shown?.mark === "agent")
     return yield* new KinChatError({
       reason: "not_found",
       message: `No agent called ${short} that you may message. list_people names who is.`,
     });
-  const named = yield* personNamed(holder.orgId, typed).pipe(workFailure);
-  // A key that cannot reach agents must not slide an agent's name onto a person with a close one.
-  const base = (shown === null ? typed : shown.name).trim().toLowerCase();
-  const slid =
-    peopleOnly &&
-    named._tag === "found" &&
-    ![base, typed.trim().toLowerCase()].includes(named.item.name.trim().toLowerCase()) &&
-    (yield* messageable(personOf(holder)).pipe(workFailure)).some(
-      (one) => one.name.trim().toLowerCase() === base,
-    );
-  if (named._tag === "found" && !slid)
-    return { _tag: "person", personId: named.item.id } satisfies KinWorkPrincipal;
-  const person = named._tag === "found" ? { _tag: "none" as const, nearest: [named.item] } : named;
+  const person = yield* personNamed(holder.orgId, typed).pipe(workFailure);
+  if (person._tag === "found")
+    return { _tag: "person", personId: person.item.id } satisfies KinWorkPrincipal;
   return yield* new KinChatError({
     reason: person._tag === "ambiguous" ? "invalid_state" : "not_found",
     message:
