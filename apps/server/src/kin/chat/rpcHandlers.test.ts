@@ -360,8 +360,8 @@ it.effect("serves revision-checked company settings only to the owner level", ()
       const handlers = yield* asPerson(id);
       for (const call of [callSet(handlers, change), handlers[getTag]({ orgId })]) {
         const failure = yield* Effect.flip(call);
-        assert.instanceOf(failure, EnvironmentAuthorizationError);
         assert.strictEqual(failure.message, "Only the owner or a co-owner can do that.");
+        assert.instanceOf(failure, EnvironmentAuthorizationError);
       }
     }
     assert.deepStrictEqual(yield* owner[getTag]({ orgId }), {
@@ -371,8 +371,8 @@ it.effect("serves revision-checked company settings only to the owner level", ()
     });
     for (const value of [49, 96, "50", 50.5]) {
       const failure = yield* Effect.flip(callSet(owner, { ...change, value }));
-      assert.instanceOf(failure, EnvironmentAuthorizationError);
       assert.strictEqual(failure.message, "Avalon Flow couldn't read that request.");
+      assert.instanceOf(failure, EnvironmentAuthorizationError);
     }
     assert.include(yield* Effect.flip(callSet(owner, { ...change, key: "futureSetting" })), {
       message: "Avalon Flow couldn't read that request.",
