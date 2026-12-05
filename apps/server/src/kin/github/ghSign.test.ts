@@ -460,6 +460,12 @@ describe("the gh a Kin agent's shell runs", () => {
       "--json",
       "body",
     ]);
+    expect(shell.argsOf(run(["pr", "diff", "2"], AGENT))).toEqual([
+      "pr",
+      "diff",
+      "2",
+      "--allow-escape-sequences",
+    ]);
     expect(
       shell.sentOf(run(["api", "-X", "PATCH", "repos/a/b/pulls/2", "-f", "title=Rename"])),
     ).toEqual({ title: "Rename" });
