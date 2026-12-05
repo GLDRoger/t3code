@@ -1,6 +1,5 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- short synchronous hashes for the provider/MCP seam.
 import * as NodeCrypto from "node:crypto";
-import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import type {
   KinAgentId,
   KinOrgId,
@@ -24,13 +23,14 @@ import type {
 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { KinServer } from "../KinServer.ts";
 import { OWNER_FORK_THREAD_PREFIX } from "../lead/sessionAudience.ts";
+import { claudePromptCache } from "../lead/turn/providers/claudePromptCache.ts";
 import { instructionVersion } from "../lead/instructions.ts";
 import { sdkCostOf, totalsOf, type SessionUsage } from "./sessionUsage.ts";
 import { sha256Hex as hash } from "../shortHash.ts";
 import { storedRoster } from "./sessionRoster.ts";
 import { recordUse, type CachePart, type CacheUsage } from "./cacheParts.ts";
 
-export const CACHE_LIFETIME_MS = 60 * 60_000;
+export const CACHE_LIFETIME_MS = claudePromptCache.lifetimeMs;
 const hashJson = (value: unknown) => hash(JSON.stringify(value));
 
 export interface LeadingBlock {
@@ -88,22 +88,6 @@ const configHash = (settings: ServerSettings) => hash(JSON.stringify(settings.pr
 
 const slot = ({ orgId, agentId, seat }: Pick<CachePart, "orgId" | "agentId" | "seat">) =>
   JSON.stringify([orgId, agentId, seat]);
-
-const measure = (message: SDKMessage) => {
-  if (
-    message.type !== "stream_event" ||
-    message.parent_tool_use_id !== null ||
-    message.event?.type !== "message_start"
-  )
-    return undefined;
-  const usage = message.event.message?.usage;
-  if (usage == null) return undefined;
-  return {
-    read: usage?.cache_read_input_tokens ?? 0,
-    written: usage?.cache_creation_input_tokens ?? 0,
-    input: usage?.input_tokens ?? 0,
-  };
-};
 
 const make = () => {
   const prepared = new Map<ThreadId, Prepared>();
@@ -214,7 +198,7 @@ const make = () => {
                   cost: sdkCostOf(message.total_cost_usd),
                 };
               if (entry.offeredAt === undefined || entry.observed !== undefined) return;
-              const usage = measure(message);
+              const usage = claudePromptCache.readCounts(message);
               if (usage === undefined) return;
               entry.observed = {
                 startedAt: entry.offeredAt,

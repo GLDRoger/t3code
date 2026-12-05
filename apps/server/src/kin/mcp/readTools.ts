@@ -5,6 +5,7 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { toolCallAround } from "./toolPolicy.ts";
+import * as KinBlocks from "../blocks/KinBlocks.ts";
 import { KinServer } from "../KinServer.ts";
 import { heldOutsideMarks, markOutside, type OutsideMark } from "../lead/OutsideContent.ts";
 import { heldSensitiveMarks, sensitiveShown, type SensitiveMark } from "../work/sensitiveReads.ts";
@@ -41,11 +42,13 @@ export const layer = toolCallAround((effect, { target }) =>
     : Effect.gen(function* () {
         const marks: Array<SensitiveMark> = [];
         const outside: Array<OutsideMark> = [];
+        const blocks: Array<KinBlocks.BlockHit> = [];
         const exit = yield* Effect.exit(
           NodeSqliteClient.readOnly(
             effect.pipe(
               Effect.provideService(heldSensitiveMarks, marks),
               Effect.provideService(heldOutsideMarks, outside),
+              Effect.provideService(KinBlocks.heldBlocks, blocks),
             ),
           ),
         );
@@ -68,6 +71,20 @@ export const layer = toolCallAround((effect, { target }) =>
             ),
             Effect.orDie,
           );
+        }
+        if (blocks.length > 0) {
+          const services = Option.flatMap(
+            yield* Effect.serviceOption(KinServer),
+            (one) => one.services,
+          );
+          // A refusal stands whether or not it could be counted.
+          if (Option.isSome(services))
+            yield* Effect.forEach(blocks, KinBlocks.record, { discard: true }).pipe(
+              Effect.provideService(
+                SqlClient.SqlClient,
+                Context.get(services.value, SqlClient.SqlClient),
+              ),
+            );
         }
         return yield* exit;
       }),

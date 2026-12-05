@@ -267,6 +267,7 @@ export const noticeHolder = Effect.fn("KinPulse.noticeHolder")(function* (input:
       body,
       audience: "chat",
       at: held.at,
+      quiet: held.why,
     });
     return messageId;
   }

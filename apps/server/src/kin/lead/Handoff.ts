@@ -1238,6 +1238,8 @@ const make = Effect.gen(function* () {
             body,
             audience: "chat",
             at: held.at,
+            quiet: held.why,
+            wakeupId: ctx.wakeupId,
             waits: true,
             agentId: ctx.agentId,
             relay,
