@@ -7,16 +7,16 @@
   },
   "kinSharedInstructionsHash": "8b295bd14c77902a23573019bd866eb0b098c7d5442c6cb669c23ad271d6d889",
   "kinLeadToolListJsonBytes": {
-    "engineering": 146811,
-    "engineeringBesideFinanceAndSales": 126625,
-    "finance": 126001,
-    "shared": 72244,
-    "social": 128762,
-    "socialBesideFinanceAndSales": 108576,
-    "support": 126001
+    "engineering": 147013,
+    "engineeringBesideFinanceAndSales": 126827,
+    "finance": 126203,
+    "shared": 72449,
+    "social": 128964,
+    "socialBesideFinanceAndSales": 108778,
+    "support": 126203
   },
   "kinLeadOwnerNativeTools": ["Bash", "Read", "Edit", "Write", "WebSearch"],
-  "kinLeadAlwaysLoadedToolBytes": 28765,
+  "kinLeadAlwaysLoadedToolBytes": 28970,
   "kinLeadToolBytes": {
     "agent_update": {
       "desc": 91,
@@ -355,8 +355,8 @@
       "schema": 208
     },
     "record_create": {
-      "desc": 2853,
-      "schema": 4416
+      "desc": 2931,
+      "schema": 4452
     },
     "record_get": {
       "desc": 1000,
@@ -371,8 +371,8 @@
       "schema": 158
     },
     "record_update": {
-      "desc": 1347,
-      "schema": 3992
+      "desc": 1402,
+      "schema": 4028
     },
     "records_query": {
       "desc": 932,

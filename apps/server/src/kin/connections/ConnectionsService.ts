@@ -4225,7 +4225,10 @@ const make = Effect.gen(function* () {
           ),
         );
     }
-    const called: Prepared =
+    const {
+      prepared: called,
+      picked,
+    }: { readonly prepared: Prepared; readonly picked: string | null } =
       provider !== undefined
         ? yield* prepareMail({
             provider,
@@ -4246,7 +4249,7 @@ const make = Effect.gen(function* () {
               ),
             ),
           )
-        : { _tag: "call", args };
+        : { prepared: { _tag: "call", args }, picked: null };
     if (
       row.personId != null &&
       (yield* confirmRefusal(turn.orgId, row, row.personId, called).pipe(provideSql)) !== null
@@ -4609,7 +4612,9 @@ const make = Effect.gen(function* () {
         const older = new Set(replaced).size;
         const where = posted === "elsewhere" ? ` ${CARD_IN_OWNER_CHAT}` : "";
         const note0 = `${asked} ${buttonsOn(sendOptions, card.send)}${where}`;
-        const note = older === 0 ? note0 : `${note0} ${REPLACED(older)}`;
+        const note = [note0, older === 0 ? null : REPLACED(older), picked]
+          .filter((part) => part !== null)
+          .join(" ");
         const names = [...new Set(savedOver.map((one) => one.name))].join(" and ");
         return savedOver.length === 0
           ? { note }

@@ -52,6 +52,7 @@ const dialog = (editing: KinContact | null) => (
       orgId={KinOrgId.make("ambermill")}
       party={{ key: KinRecordKey.make("C-1"), title: "Lumen Grove Clinics" }}
       editing={editing}
+      owner={false}
       onSaved={() => {}}
       onClose={() => {}}
     />
