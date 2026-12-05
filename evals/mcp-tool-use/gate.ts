@@ -265,6 +265,9 @@ export const NOT_GRADER: ReadonlySet<string> = new Set([
   "trim-capture.ts",
   "estimate.ts",
   "kin-checks.ts",
+  "kin-first-reader.ts",
+  "kin-first-reader-adapter.ts",
+  "kin-first-reader-grade.ts",
 ]);
 export const graderSourcesForRun = () =>
   NodeFS.readdirSync(import.meta.dirname)

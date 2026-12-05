@@ -14,7 +14,7 @@ import { TextGeneration } from "../../apps/server/src/textGeneration/TextGenerat
 import { approxTokens } from "./estimate.ts";
 import { gradeReader, ReaderCase, type Sample } from "./kin-first-reader-grade.ts";
 
-const defaultCases = new URL("./cases/kin-first-reader.ndjson", import.meta.url);
+const defaultCases = new URL("./kin-first-reader-cases.ndjson", import.meta.url);
 const decodeCase = Schema.decodeUnknownSync(Schema.fromJsonString(ReaderCase), {
   onExcessProperty: "error",
 });
