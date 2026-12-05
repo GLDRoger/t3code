@@ -1,12 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Tests inspect and remove real filesystem fixtures.
 import * as NodeFS from "node:fs";
-import * as NodeModule from "node:module";
-import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { vi } from "vite-plus/test";
 
 import * as KinPersistence from "../../persistence/KinPersistence.ts";
 import { makeMigratedSqliteLayer } from "../../persistence/migratedSqlite.testkit.ts";
@@ -17,30 +14,10 @@ export const database = () =>
   KinPersistence.layer.pipe(Layer.provideMerge(makeMigratedSqliteLayer()));
 
 export const fixture = Effect.gen(function* () {
-  const prefix = (name: string) => NodePath.join(NodeOS.tmpdir(), name);
-  const stateDir = yield* Effect.acquireRelease(
-    Effect.sync(() => NodeFS.mkdtempSync(prefix("kin-files-model-"))),
-    (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
-  );
-  const mkdtemp = NodeFS.mkdtempSync;
-  const mutableFS: typeof NodeFS = NodeModule.createRequire(import.meta.url)("node:fs");
-  const useScopedState = vi
-    .spyOn(mutableFS, "mkdtempSync")
-    .mockImplementation((path, options) =>
-      path === prefix("kin-files-test-") ? stateDir : mkdtemp(path, options),
-    );
-  NodeModule.syncBuiltinESMExports();
-  const sample = yield* setup.pipe(
-    Effect.ensuring(
-      Effect.sync(() => {
-        useScopedState.mockRestore();
-        NodeModule.syncBuiltinESMExports();
-      }),
-    ),
-  );
+  const sample = yield* setup;
+  const { stateDir, sql } = sample;
   const attachmentsDir = NodePath.join(stateDir, "attachments");
   const restart = make({ stateDir, attachmentsDir });
-  const { sql } = sample;
   const addDoc = Effect.gen(function* () {
     yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, created_at)
       VALUES (${orgId}, 'docs', 'Docs', 'D', 1)`;
@@ -62,24 +39,23 @@ export type Fixture = Effect.Success<typeof fixture>;
 export const actors = { owner, member } as const;
 
 const namePairs = [
-  ["Case.txt", "case.txt"],
-  ["Café.txt", "Cafe\u0301.txt"],
-  ["Straße.txt", "STRASSE.txt"],
-  ["οδος.txt", "οδοσ.txt"],
+  ["Case.txt", "case.txt", "case (2).txt", "foldsCase"],
+  ["Café.txt", "Cafe\u0301.txt", "Café (2).txt", "foldsUnicodeForm"],
+  ["Straße.txt", "STRASSE.txt", "STRASSE (2).txt", "foldsSharpS"],
+  ["οδος.txt", "οδοσ.txt", "οδοσ (2).txt", undefined],
 ] as const;
 
 export function probeNames(stateDir: string) {
   const dir = NodeFS.mkdtempSync(NodePath.join(stateDir, "names-"));
   try {
-    return namePairs.map(([first, other]) => {
+    return namePairs.map(([first, other, numbered, capability]) => {
       const path = NodePath.join(dir, first);
       NodeFS.writeFileSync(path, "probe", { flag: "wx" });
       const alternate = NodePath.join(dir, other);
-      const aliases =
-        NodeFS.existsSync(alternate) && NodeFS.readFileSync(alternate, "utf8") === "probe";
+      const aliases = NodeFS.existsSync(alternate);
       const listed = NodeFS.readdirSync(dir);
       NodeFS.unlinkSync(path);
-      return { first, other, aliases, listed };
+      return { first, other, numbered, capability, aliases, listed };
     });
   } finally {
     NodeFS.rmSync(dir, { recursive: true, force: true });

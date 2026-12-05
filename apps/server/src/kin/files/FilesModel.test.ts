@@ -1,12 +1,12 @@
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 
 import { database, fixture, probeNames, tree } from "./model/fixture.testkit.ts";
 import { replay, type Divergence } from "./model/replay.testkit.ts";
 import { generate, type Command } from "./model/spec.testkit.ts";
 import { member, orgId, owner } from "./files.testkit.ts";
-import { nameKey, suffixed } from "./names.ts";
 
 const fresh = database();
 const run = (commands: ReadonlyArray<Command>) => replay(commands).pipe(Effect.provide(fresh));
@@ -66,23 +66,20 @@ it.effect("keeps portable spellings separate without losing either upload", () =
     const sample = yield* fixture;
     const { files, roleOf, upload, onDisk } = sample;
     const company = yield* roleOf("company");
-    for (const probe of probeNames(sample.stateDir).slice(0, 2)) {
+    const disk = Option.getOrThrow(yield* files.own.diskNames(orgId));
+    for (const probe of probeNames(sample.stateDir)) {
       assert.deepStrictEqual(
         probe.listed.map((name) => name.normalize("NFC")),
         [probe.first],
       );
+      if (probe.capability !== undefined) assert.strictEqual(disk[probe.capability], probe.aliases);
       const first = yield* upload(owner, company, probe.first, "First");
       const second = yield* upload(member, company, probe.other, "Second");
       const byContents = new Map(tree(onDisk("Company")).map(([name, , text]) => [text, name]));
-      const foldsInFiles = nameKey(probe.first) === nameKey(probe.other);
       assert.notStrictEqual(first.id, second.id);
       assert.strictEqual(byContents.get("First"), probe.first);
-      assert.strictEqual(
-        byContents.get("Second"),
-        probe.aliases || foldsInFiles
-          ? suffixed(probe.other.normalize("NFC"), second.id)
-          : probe.other.normalize("NFC"),
-      );
+      assert.strictEqual(second.name, probe.numbered);
+      assert.strictEqual(byContents.get("Second"), probe.numbered);
       yield* files.trash(orgId, owner, [first.id, second.id]);
     }
   }).pipe(Effect.provide(fresh)),

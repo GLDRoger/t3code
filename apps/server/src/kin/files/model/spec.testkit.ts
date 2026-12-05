@@ -1,4 +1,4 @@
-import { checkName, nameKey, suffixed } from "../names.ts";
+import { checkName, nameKey, numbered, suffixed } from "../names.ts";
 
 export type Actor = "owner" | "member";
 type Label = "owners" | "team" | null;
@@ -105,16 +105,22 @@ export class FilesModel {
     return actor === "owner" || this.reach(entry) === "team";
   }
 
-  place(entry: Entry) {
-    const qualified = [...this.entries.values()].some(
-      (other) =>
-        other.id !== entry.id &&
-        other.parent === entry.parent &&
-        other.trashGate === null &&
-        !other.qualified &&
-        nameKey(other.name) === nameKey(entry.name),
+  place(entry: Entry, actor?: Actor, numberClashes = false) {
+    const siblings = [...this.entries.values()].filter(
+      (other) => other.id !== entry.id && other.parent === entry.parent && other.trashGate === null,
     );
-    this.entries.set(entry.id, { ...entry, qualified });
+    const matching = (name: string) =>
+      siblings.filter((other) => nameKey(other.name) === nameKey(name));
+    const visibleClash = (name: string) =>
+      actor !== undefined && matching(name).some((other) => this.sees(actor, other));
+    let name = entry.name;
+    if (numberClashes) {
+      for (let n = 2; visibleClash(name); n++) name = numbered(entry.name, n);
+    } else if (visibleClash(name)) {
+      return false;
+    }
+    this.entries.set(entry.id, { ...entry, name, qualified: matching(name).length > 0 });
+    return true;
   }
 
   descendants(entry: Entry) {
@@ -145,14 +151,18 @@ export class FilesModel {
       case "folder":
       case "upload": {
         const made = folder(step, command.parent, name!, null);
-        if (command.op === "upload") this.versions.add(command.text);
-        this.place(command.op === "folder" ? made : { ...made, kind: "file", text: command.text });
+        if (command.op === "upload") {
+          this.place({ ...made, kind: "file", text: command.text }, actor, true);
+          this.versions.add(command.text);
+        } else if (!this.place(made, actor)) {
+          return "invalid_state";
+        }
         break;
       }
       case "rename": {
         const before = entry!;
         if (name === before.name) break;
-        this.place({ ...before, name: name! });
+        if (!this.place({ ...before, name: name! }, actor)) return "invalid_state";
         this.renames.set(step, { before, after: this.entries.get(before.id)! });
         break;
       }
@@ -166,11 +176,11 @@ export class FilesModel {
           id: command.op === "copy" ? step : before.id,
           parent: command.parent,
         };
-        this.place(
+        const landed =
           this.reach(before) === "owners" && this.reach(there) === "team"
-            ? { ...there, label: "owners" }
-            : there,
-        );
+            ? { ...there, label: "owners" as const }
+            : there;
+        if (!this.place(landed, actor, command.op === "copy")) return "invalid_state";
         break;
       }
       case "replace": {
@@ -201,12 +211,12 @@ export class FilesModel {
         const slot = chain.findIndex((part) => part.trashGate !== null);
         const home = chain[slot - 1]!;
         const there = { ...before, parent: home.id, trashGate: null };
-        this.place(
+        const landed =
           home.id !== before.parent ||
-            (before.trashGate === "owners" && this.reach(there) === "team")
-            ? { ...there, label: "owners" }
-            : there,
-        );
+          (before.trashGate === "owners" && this.reach(there) === "team")
+            ? { ...there, label: "owners" as const }
+            : there;
+        if (!this.place(landed, actor)) return "invalid_state";
         break;
       }
       case "empty": {
@@ -231,7 +241,7 @@ export class FilesModel {
         const current = this.entries.get(rename.after.id);
         if (current === undefined || !this.sees(actor, current)) return "not_found";
         if (rename.used || current !== rename.after) return "invalid_state";
-        this.place({ ...current, name: rename.before.name });
+        if (!this.place({ ...current, name: rename.before.name }, actor)) return "invalid_state";
         this.renames.set(command.batch, { ...rename, used: true });
         break;
       }

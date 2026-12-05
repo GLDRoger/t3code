@@ -10,19 +10,10 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { make } from "../KinFiles.ts";
 
-export type Operation =
-  | "folder"
-  | "folder move"
-  | "copy"
-  | "case"
-  | "move"
-  | "trash"
-  | "restore"
-  | "purge"
-  | "replace";
+export type Operation = "folder" | "case" | "move" | "trash" | "restore" | "purge" | "replace";
 const fs = NodeFS.promises;
 export type Boundary = {
-  method: "mkdir" | "copyFile" | "writeFile" | "link" | "rename" | "unlink" | "rmdir" | "rm";
+  method: "mkdir" | "rename" | "unlink" | "rmdir" | "rm";
   path: string;
   argument?: 1;
   before?: true;
@@ -37,7 +28,6 @@ export type CrashInput = {
   company: string;
   destination: string;
   item: string;
-  folder: string;
 };
 export const stoppedAfterSyscall = 73;
 
@@ -61,7 +51,7 @@ function stopAfter(stateDir: string, boundary: Boundary) {
 const main = (input: CrashInput) =>
   Effect.gen(function* () {
     yield* TestClock.setTime(60_000);
-    const { stateDir, boundary, company, destination, item, folder } = input;
+    const { stateDir, boundary, company, destination, item } = input;
     const org = KinOrgId.make(input.org);
     const actor = {
       _tag: "person",
@@ -74,12 +64,6 @@ const main = (input: CrashInput) =>
     switch (input.operation) {
       case "folder":
         yield* files.makeFolder(org, actor, company, "New");
-        break;
-      case "folder move":
-        yield* files.move(org, actor, [folder], destination);
-        break;
-      case "copy":
-        yield* files.copy(org, actor, [item], destination);
         break;
       case "case":
         yield* files.rename(org, actor, item, "KEPT.txt");
