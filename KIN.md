@@ -3,10 +3,51 @@
 `main` is the trunk for Avalon Flow: the place where a team's people and AI agents work together in chats, built on this fork of [T3 Code](https://github.com/pingdotgg/t3code). New to Avalon Flow? Start with the [handover brief](docs/kin/KT.md). The design is in [docs/kin/DESIGN.md](docs/kin/DESIGN.md), the phase 1 plan in [docs/kin/PLAN.md](docs/kin/PLAN.md) and the specs in [docs/kin/specs/](docs/kin/specs/). The mistakes a check now refuses, and which check, are in [docs/kin/RULES.md](docs/kin/RULES.md). The earlier lineages design and code are kept at the tag `archive/kin-lineages-2026-11-07`.
 
 - Avalon Flow work lands on the fork's `main` (`origin/main` or `mine/main`, depending on your remote name). T3 Code's branch is `upstream/main`; never reset the fork's `main` to it.
-- Put Avalon Flow code in its own files (`packages/contracts/src/kinChat.ts`, `apps/server/src/kin/`, `apps/mobile/src/features/chats/`, `apps/web/src/kin/`). Touch shared upstream files only with the smallest hook you can, such as one line in a layer list or a route map.
 - **Don't rename upstream's text in source.** T3 Code's own files keep T3 Code's name, so merges never conflict over branding. `scripts/kin-brand.ts` rewrites that text at build time from `branding/rules.yaml`, and applies Avalon Flow's icons and app identities (below).
 - **Avalon Flow's own text says Avalon Flow in source.** What a person reads in Avalon Flow's own files (screens, notices, terminal output, host set-up text, docs) uses the name directly.
 - **Identifiers keep `kin`.** The product was called Kin, and its identifiers keep that name: the `kin` terminal command and `t3 kin` subcommands, folder and file names (`apps/server/src/kin/`, `docs/kin/`, this file), `KIN_*` environment variables, `kin_*` tool names, `kin://` links, bundle ids, `~/.kin`, branch prefixes such as `kin/write/`, script names (`scripts/kin-brand.ts`, `pnpm kin:*`), the `/kin` call and the `kin` label on GitHub. Don't rename them.
+
+## Rules for anyone changing this repository (people and agents)
+
+We fork T3 Code and merge from it regularly; every line of ours inside T3's files and every dependency that differs from T3's is a future merge conflict.
+
+A file that exists at `upstreamBase` in [scripts/kin-t3-footprint.json](scripts/kin-t3-footprint.json) and does not match a `kinOwned` glob is T3's. Files matching `kinOwned` are ours; a new path outside those globs is unclaimed. Check the fork's changes to a path with `git diff --numstat --no-renames <upstreamBase> HEAD -- <path>` using that recorded commit, and check the path against `kinOwned`.
+
+- Do not add our lines to T3's files. Put the code in a file of ours (a sibling `<name>.kin.test.ts` for tests) and leave at most one hook: an import, one list entry, or one call.
+- Do not add new files outside our folders. Put them under a `kinOwned` path.
+- Do not add, remove, or upgrade dependencies, change pinned versions, or edit the lockfile, `pnpm-workspace.yaml`, or patches. Take dependency upgrades with the next merge from T3.
+- Do not upgrade a T3 dependency to fix a T3 bug. Record the bug in an Avalon Flow issue and wait for an upstream fix or report it upstream with the owner's permission. Post nothing on T3's repository without the owner's word.
+- Do not copy a helper that already exists. Use `packages/client-runtime/src/kin/` for logic shared by web and phone, `packages/contracts` for wire types, and one server service per job.
+- Do not name a model provider or model outside a provider adapter. Use the shared provider interface.
+- Do not bake in a country, currency, tax rule, or mail service. Use team settings or the configured service.
+- Do not change text a model reads without running the comparison in [evals/README.md](evals/README.md).
+- Do not link to another repository’s issue, pull request, or discussion in a PR body, commit message, or comment. Write the project name and number in plain words instead (for example, “TanStack Router issue 7805”); links and cross-repository shorthand post backlinks on their pages.
+- Do not send a screen change for review without before-and-after pictures, or a short recording for motion, in the pull request.
+
+### When you genuinely must
+
+- **Grow a known T3 file:** write `T3 growth: <why>` in the PR body. Name the invariant the upstream entry point has to own and why a hook cannot preserve it.
+- **Touch a previously untouched T3 file:** add its exact path to `knownT3Files` in [scripts/kin-t3-footprint.json](scripts/kin-t3-footprint.json) in the same PR. Explain why that file must hold the hook or be removed.
+- **Add a file outside our folders:** add the exact path or narrowest matching glob to `kinOwned` in the same JSON file and PR. Explain what discovery or build rule requires that placement.
+- **Change a dependency:** write `Dependency change: <why>` in the PR body. Name the advisory for a security fix that cannot wait for T3, or show that only our code uses the dependency and that you checked its need, source, and upkeep.
+- **Touch screen files without changing what people see:** write `No visual change: <why>` in the PR body (or use `no-visual-change`). Explain what stayed the same, such as a refactor that leaves rendering and interaction unchanged.
+
+- **Name a vendor in feature code:** write `Vendor name: <why>` in the PR body. Explain what the shared interface cannot express.
+- **Bake a regional value into feature code:** write `Region: <why>` in the PR body. Explain why team settings or the region module cannot supply it.
+- **Change text a model reads:** write `Eval comparison: <result or why not needed>` in the PR body. Summarize the comparison verdict or explain why it would not measure a behavior change.
+
+Put each body explanation on one line with a reason after the colon. The `reminders-acknowledged` label lets all reminders pass while keeping their findings visible. An acknowledgement is a statement a reviewer will read, not a way to skip thinking.
+
+| Reminder                | Fires when                                                                                                                                                | Label                   | How to pass                                                                                          |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------- | ---------------------------------------------------------------------------------------------------- |
+| New T3 territory        | A first fork edit to or removal of an unlisted T3 file, or a new file outside our folders                                                                 | `t3-file-new`           | Move the code, or update `knownT3Files` or `kinOwned` as above.                                      |
+| Known T3 file grew      | One known T3 file gains more than five fork-diff lines (added plus deleted relative to T3, compared with the PR base)                                     | `t3-file-grew`          | Leave a hook instead, or write `T3 growth: <why>`.                                                   |
+| Missing screen evidence | UI source, styles, translations, or assets change without visual evidence; tests and stories do not count                                                 | `needs-screenshots`     | Add images or a recording, write `No visual change: <why>`, or add `no-visual-change`.               |
+| Dependency change       | A lockfile, workspace file, root `patches/` file, or dependency settings in a `package.json` change; changes brought by a marked upstream sync are exempt | `dependency-change`     | Keep T3's dependencies or write `Dependency change: <why>`.                                          |
+| External reference      | A PR body or fork commit references another repository’s issue, PR, or discussion                                                                         | `external-reference`    | Use plain words instead. For an already-pushed commit, acknowledge it and fix the wording next time. |
+| Vendor named            | Our code gains a provider, model, or mail service name or a vendor comparison outside its adapter                                                         | `vendor-named`          | Use the shared interface, or write `Vendor name: <why>`.                                             |
+| Region baked in         | Our code gains a regional value outside the region and currency modules                                                                                   | `region-baked`          | Read team settings or the region module, or write `Region: <why>`.                                   |
+| Model text unmeasured   | A tool description, required list, or agent instructions change without an eval comparison note                                                           | `model-text-unmeasured` | Write `Eval comparison: <result or why not needed>`.                                                 |
 
 ## Branding at build time
 
@@ -47,7 +88,7 @@ No upstream secrets exist here. CI's task cache token is optional, so CI runs wi
 
 ## Syncing upstream
 
-A sync takes hours, not minutes. Measured from the merge commit to the merged sync PR (elapsed time, not hours worked): 339 upstream commits on 20 Nov conflicted in 34 files and 60 hunks and took 3.4 hours; 2,212 on 17 Nov conflicted in 63 files and 148 hunks and took 6.2 hours. That is about an hour plus two minutes a conflicting hunk, so a week of upstream (about 1,300 commits) costs about six hours. The hunks are Avalon Flow's lines inside T3's files, most of them Avalon Flow's cases in T3's test files and Avalon Flow's part of the eval runner. Sync often, since the hunks grow with the commits taken, and move Avalon Flow's code out of T3's files (the footprint rule in [RULES.md](docs/kin/RULES.md)): each move is a conflict the next sync doesn't have.
+A sync takes hours, not minutes. Measured from the merge commit to the merged sync PR (elapsed time, not hours worked): 339 upstream commits on 20 Nov conflicted in 34 files and 60 hunks and took 3.4 hours; 2,212 on 17 Nov conflicted in 63 files and 148 hunks and took 6.2 hours. That is about an hour plus two minutes a conflicting hunk, so a week of upstream (about 1,300 commits) costs about six hours. The hunks are Avalon Flow's lines inside T3's files, most of them Avalon Flow's cases in T3's test files and Avalon Flow's part of the eval runner. Sync often, since the hunks grow with the commits taken, and move Avalon Flow's code out of T3's files (see the rules above): each move is a conflict the next sync doesn't have.
 
 ```sh
 git fetch origin
@@ -55,6 +96,9 @@ git fetch upstream
 git switch -c "sync/upstream-$(git rev-parse --short upstream/main)" origin/main
 git merge upstream/main -m "Merge upstream/main into main" -m "Sync-upstream: $(git rev-parse --short upstream/main)"
 sed -i.bak -E 's/runs-on: blacksmith-[0-9]+vcpu-macos-[0-9]+/runs-on: macos-26/' .github/workflows/ci.yml .github/workflows/mobile-fingerprint-check.yml && sed -i.bak -E 's/runs-on: blacksmith-[0-9]+vcpu-ubuntu-2404/runs-on: ubuntu-24.04/' .github/workflows/mobile-fingerprint-check.yml && rm .github/workflows/*.bak
+# Set upstreamBase in scripts/kin-t3-footprint.json to the full second-parent ID from git rev-parse HEAD^2.
+node scripts/kin-pr-reminders.mjs --write-known HEAD # Run at the sync merge, before further fork edits.
+# Commit scripts/kin-t3-footprint.json with the new baseline and exemptions.
 vp i
 vp run check:changed upstream/main
 (cd apps/server && vp test run kin-contract)

@@ -169,14 +169,8 @@ export const diskMessage = (failure: DiskFailure, done = "nothing was changed") 
 // for these before it lets go of the folders, so nothing is written after they are gone.
 const inFlight = new Set<Promise<unknown>>();
 export const diskSettled = Effect.promise(() => Promise.allSettled(inFlight));
-/** Disk work that finishes in the background still counts until it has. */
-const track = (work: Promise<unknown>) => {
-  inFlight.add(work);
-  const done = () => void inFlight.delete(work);
-  work.then(done, done);
-};
-export const disk = <A>(label: string, run: () => Promise<A>) =>
-  Effect.tryPromise({
+export const disk = <A>(label: string, run: () => Promise<A>, waitForCompletion = false) => {
+  const work = Effect.tryPromise({
     try: () => {
       const step = run();
       inFlight.add(step);
@@ -188,13 +182,16 @@ export const disk = <A>(label: string, run: () => Promise<A>) =>
       _tag: "DiskFailure",
       code: (cause as NodeJS.ErrnoException | undefined)?.code,
     }),
-  }).pipe(
-    Effect.timeoutOrElse({
-      duration: DISK_STEP,
-      orElse: () => Effect.fail<DiskFailure>({ _tag: "DiskFailure", code: "TIMEOUT" }),
-    }),
-    Effect.withSpan(`KinFiles.disk.${label}`),
-  );
+  }).pipe(Effect.withSpan(`KinFiles.disk.${label}`));
+  return waitForCompletion
+    ? work
+    : work.pipe(
+        Effect.timeoutOrElse({
+          duration: DISK_STEP,
+          orElse: () => Effect.fail<DiskFailure>({ _tag: "DiskFailure", code: "TIMEOUT" }),
+        }),
+      );
+};
 export const asChatError = (failure: DiskFailure) => invalid(diskMessage(failure));
 
 const sha256Of = (path: string) =>
@@ -313,6 +310,27 @@ export function build(
       if (cause.code === "ENOENT") return undefined;
       throw cause;
     });
+  type Inode = Pick<NodeFS.Stats, "dev" | "ino">;
+  const sameInode = (actual: Inode | undefined, expected: Inode) =>
+    actual?.dev === expected.dev && actual.ino === expected.ino;
+  const parentAt = async (target: string) => {
+    const path = NodePath.dirname(target);
+    const info = await lstatOrNone(path);
+    if (info?.isDirectory() !== true) return undefined;
+    if ((await NodeFS.promises.realpath(path)).normalize("NFC") !== path.normalize("NFC"))
+      return undefined;
+    return info;
+  };
+  const parentOf = async (target: string) => {
+    const parent = await parentAt(target);
+    if (parent === undefined) throw fail("ENOENT");
+    return parent;
+  };
+  const placedAt = async (target: string, parent: Inode, item: Inode) => {
+    if (!sameInode(await parentAt(target), parent)) return undefined;
+    const there = await lstatOrNone(target);
+    return sameInode(there, item) ? there : undefined;
+  };
   // The host's state folder is the one trusted root; it may itself sit behind a link.
   let trusted: Promise<string> | undefined;
   /**
@@ -381,21 +399,27 @@ export function build(
     const temp = NodePath.join(staging, `${TEMP_PREFIX}${NodeCrypto.randomUUID()}`);
     try {
       await write(temp);
+      const info = await NodeFS.promises.lstat(temp);
       await NodeFS.promises.link(temp, target);
+      return info;
     } finally {
       await NodeFS.promises.rm(temp, { force: true });
     }
-    return (await NodeFS.promises.lstat(target)).ino;
   };
   const cloneTo = (source: string) => (temp: string) =>
     NodeFS.promises.copyFile(source, temp, NodeFS.constants.COPYFILE_FICLONE);
   /**
    * Moves an item from one real path to another and never over anything there, a file by a link
-   * and a folder only into an empty name; on any failure the item is back where it was. A
-   * case-only rename goes the same way, through a temp name beside it.
+   * and a folder only into an empty name. A case-only rename goes through a temp name beside it.
    */
-  const relocateNow = async (orgId: KinOrgId, from: string, to: string) => {
-    const info = await NodeFS.promises.lstat(from);
+  const relocateNow = async (
+    orgId: KinOrgId,
+    from: string,
+    to: string,
+    info: NodeFS.Stats,
+    fromParent: Inode,
+    toParent: Inode,
+  ) => {
     if (info.isSymbolicLink()) throw fail("LINK");
     // Never makes the target's folder: one that is gone stays gone.
     const caseOnly =
@@ -408,11 +432,18 @@ export function build(
         NodePath.dirname(from),
         `${TEMP_PREFIX}${NodeCrypto.randomUUID()}`,
       );
+      const existing = await lstatOrNone(to);
+      if (existing !== undefined && !sameInode(existing, info)) throw fail("EEXIST");
       await NodeFS.promises.rename(from, temp);
-      await NodeFS.promises.rename(temp, to).catch(async (cause: unknown) => {
-        await NodeFS.promises.rename(temp, from).catch(() => undefined);
+      try {
+        if (!(await placedAt(temp, fromParent, info))) throw fail("ESTALE");
+        if ((await lstatOrNone(to)) !== undefined) throw fail("EEXIST");
+        await NodeFS.promises.rename(temp, to);
+      } catch (cause) {
+        if ((await placedAt(temp, fromParent, info)) && (await lstatOrNone(from)) === undefined)
+          await NodeFS.promises.rename(temp, from).catch(() => undefined);
         throw cause;
-      });
+      }
       return;
     }
     if (info.isDirectory()) {
@@ -423,20 +454,55 @@ export function build(
     // A file is linked at its new name, never over anything; its old name then goes out of the
     // tree at once (into staging) and is dropped there.
     await NodeFS.promises.link(from, to);
+    if (!(await placedAt(to, toParent, info))) {
+      const there = await lstatOrNone(to).catch(() => undefined);
+      if (
+        there !== undefined &&
+        sameInode(there, info) &&
+        there.nlink > 1 &&
+        (await parentAt(to)) !== undefined
+      )
+        await NodeFS.promises.unlink(to).catch(() => undefined);
+      throw fail("ESTALE");
+    }
     const staging = await anchor({ kind: "staging", orgId, parts: [] });
     const gone = NodePath.join(staging, `${TEMP_PREFIX}${NodeCrypto.randomUUID()}`);
-    await NodeFS.promises.rename(from, gone).catch(async (cause: NodeJS.ErrnoException) => {
-      if (cause.code === "EXDEV") return NodeFS.promises.unlink(from);
-      await NodeFS.promises.unlink(to).catch(() => undefined);
+    try {
+      if (!(await placedAt(from, fromParent, info))) throw fail("ESTALE");
+      await NodeFS.promises.rename(from, gone);
+    } catch (cause) {
+      if (
+        (cause as NodeJS.ErrnoException).code === "EXDEV" &&
+        (await placedAt(to, toParent, info)) &&
+        (await placedAt(from, fromParent, info))
+      )
+        return NodeFS.promises.unlink(from);
+      const there = await placedAt(to, toParent, info);
+      if (there !== undefined && there.nlink > 1)
+        await NodeFS.promises.unlink(to).catch(() => undefined);
       throw cause;
-    });
+    }
     await NodeFS.promises.unlink(gone).catch(() => undefined);
   };
   /** An item moved from `from` to `to` as a step's act, with its way back. */
   const relocating = (orgId: KinOrgId, from: string, to: string) => async () => {
-    await relocateNow(orgId, from, to);
-    // Back only while no later change owns the item; one that does has moved it on since.
-    return (late: Late) => (late.stale ? Promise.resolve() : relocateNow(orgId, to, from));
+    const info = await NodeFS.promises.lstat(from);
+    const fromParent = await parentOf(from);
+    const toParent =
+      NodePath.dirname(to) === NodePath.dirname(from) ? fromParent : await parentOf(to);
+    await relocateNow(orgId, from, to, info, fromParent, toParent);
+    return async (late: Late) => {
+      const placed = late.rollback.path(to);
+      const original = late.rollback.path(from);
+      if (
+        !(await placedAt(placed, toParent, info)) ||
+        !sameInode(await parentAt(original), fromParent) ||
+        late.stale
+      )
+        return;
+      await relocateNow(orgId, placed, original, info, toParent, fromParent);
+      if (info.isDirectory()) late.rollback.moved(placed, original);
+    };
   };
   /** Deleting for good happens only in Kin's Trash folder, at a slot that is no link. */
   const dropEmptySlot = (orgId: KinOrgId, fileId: string) =>
@@ -653,19 +719,17 @@ export function build(
   type Step = {
     readonly onDisk: Effect.Effect<void, KinChatError>;
     /** Told the run gave up before its commit: disk work that lands later undoes itself. */
-    readonly giveUp?: () => void;
-    /** Its disk work, while it is still running. */
-    readonly inFlight?: () => Promise<unknown> | undefined;
+    readonly giveUp?: (afterPutBack: Promise<Rollback>) => void;
     /** The items whose place on disk it changes, fenced once the run commits. */
     readonly touches?: ReadonlyArray<Touch>;
-    readonly putBack: Effect.Effect<void, DiskFailure>;
+    readonly putBack: (rollback: Rollback) => Effect.Effect<void, DiskFailure>;
     readonly index: Effect.Effect<void, KinChatError | SqlError>;
     /** Tidying once the index has taken the change; it never undoes anything. */
     readonly settle?: Effect.Effect<void>;
   };
   const indexOnly = (index: Step["index"]): Step => ({
     onDisk: Effect.void,
-    putBack: Effect.void,
+    putBack: () => Effect.void,
     index,
   });
   /**
@@ -750,8 +814,17 @@ export function build(
    * A step given up on reads it before acting again: a later change owns the item now.
    */
   const fences = new Map<string, { readonly gen: number; readonly path: string }>();
-  /** What a late step knows when it goes back: whether its items changed since, and where. */
-  type Late = { readonly stale: boolean; readonly now: (key: string) => string | undefined };
+  const backing = new Set<Promise<Rollback>>();
+  type Rollback = {
+    readonly path: (path: string) => string;
+    readonly moved: (from: string, to: string) => void;
+    readonly retryAfterLate: Array<() => Promise<unknown>>;
+  };
+  type Late = {
+    readonly stale: boolean;
+    readonly now: (key: string) => string | undefined;
+    readonly rollback: Rollback;
+  };
   /**
    * A step's disk work: `act` does it and returns its way back. Given up on while still going
    * (a timeout, an interrupted tap), it lands later and goes back by itself, unless a later
@@ -762,68 +835,98 @@ export function build(
     act: () => Promise<((late: Late) => Promise<unknown>) | undefined>,
     touches: ReadonlyArray<Touch>,
     failed: (failure: DiskFailure) => KinChatError = asChatError,
-  ): Pick<Step, "onDisk" | "giveUp" | "inFlight" | "touches" | "putBack"> => {
+  ): Pick<Step, "onDisk" | "giveUp" | "touches" | "putBack"> => {
     const seen = touches.map((one) => fences.get(one.key)?.gen ?? 0);
-    const late = (): Late => ({
-      stale: touches.some((one, n) => (fences.get(one.key)?.gen ?? 0) !== seen[n]),
+    const late = (rollback: Rollback): Late => ({
+      get stale() {
+        return touches.some((one, n) => (fences.get(one.key)?.gen ?? 0) !== seen[n]);
+      },
       now: (key) => fences.get(key)?.path,
+      rollback,
     });
-    let gaveUp = false;
+    let afterPutBack: Promise<Rollback> | undefined;
     let undo: ((late: Late) => Promise<unknown>) | undefined;
-    let running: Promise<unknown> | undefined;
-    let settled = false;
     return {
-      onDisk: disk(
-        label,
-        () =>
-          (running = (async () => {
-            const back = await act();
-            if (back === undefined) return;
-            if (gaveUp) await back(late());
-            else undo = back;
-          })().finally(() => void (settled = true))),
-      ).pipe(Effect.mapError(failed)),
-      giveUp: () => void (gaveUp = true),
-      inFlight: () => (settled ? undefined : running),
+      onDisk: disk(label, async () => {
+        const back = await act();
+        if (back === undefined) return;
+        if (afterPutBack === undefined) {
+          undo = back;
+          return;
+        }
+        const rollback = await afterPutBack;
+        try {
+          await back(late(rollback));
+        } finally {
+          for (const retry of rollback.retryAfterLate) await retry().catch(() => undefined);
+        }
+      }).pipe(Effect.mapError(failed)),
+      giveUp: (done) => void (afterPutBack = done),
       touches,
-      putBack: Effect.suspend(() => {
-        const back = undo;
-        undo = undefined;
-        return back === undefined
-          ? Effect.void
-          : disk(`${label}.back`, () => back(late())).pipe(Effect.asVoid);
-      }),
+      putBack: (rollback) =>
+        Effect.suspend(() => {
+          const back = undo;
+          undo = undefined;
+          if (back === undefined) return Effect.void;
+          const reverse = () => back(late(rollback));
+          return disk(
+            `${label}.back`,
+            async () => {
+              try {
+                await reverse();
+              } catch (cause) {
+                if ((cause as NodeJS.ErrnoException).code === "ENOTEMPTY")
+                  rollback.retryAfterLate.push(reverse);
+                throw cause;
+              }
+            },
+            true,
+          );
+        }),
     };
   };
-  /**
-   * Runs a change whole or not at all on one decision, the commit: before it any failure puts
-   * everything back (after a step still landing, under the lock, without holding the answer);
-   * after it nothing goes back and only `settle` runs, interrupted or not.
-   */
   const run = Effect.fn("KinFiles.run")(function* (steps: ReadonlyArray<Step>) {
     let committed = false;
-    const back: Effect.Effect<void> = Effect.forEach(
-      steps.toReversed(),
-      (step) =>
-        step.putBack.pipe(
-          Effect.catchCause((cause) =>
-            Effect.logWarning("Kin couldn't put a file back after a failed change.", cause),
-          ),
+    // A late child can land inside a folder this same rollback put back. Follow only our moves.
+    const restored: Array<{ from: string; to: string }> = [];
+    const rollback: Rollback = {
+      path: (path) =>
+        restored.reduce(
+          (at, { from, to }) =>
+            at.startsWith(`${from}${NodePath.sep}`) ? to + at.slice(from.length) : at,
+          path,
         ),
-      { discard: true },
-    );
-    const putBack = Effect.suspend((): Effect.Effect<void> => {
-      for (const step of steps) step.giveUp?.();
-      const landing = steps.flatMap((step) => step.inFlight?.() ?? []);
-      if (landing.length === 0) return back;
-      const done = Promise.withResolvers<void>();
-      track(done.promise);
-      return Effect.promise(() => Promise.allSettled(landing)).pipe(
-        Effect.andThen(lock.withPermits(1)(back)),
-        Effect.ensuring(Effect.sync(() => done.resolve())),
-        Effect.forkDetach,
-        Effect.asVoid,
+      moved: (from, to) => void restored.push({ from, to }),
+      retryAfterLate: [],
+    };
+    const putBack = Effect.gen(function* () {
+      const done = Promise.withResolvers<Rollback>();
+      for (const step of steps) step.giveUp?.(done.promise);
+      // A timed-out wait still leaves work for later changes and shutdown to wait for.
+      backing.add(done.promise);
+      inFlight.add(done.promise);
+      yield* Effect.forEach(
+        steps.toReversed(),
+        (step) =>
+          step
+            .putBack(rollback)
+            .pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Kin couldn't put a file back after a failed change.", cause),
+              ),
+            ),
+        { discard: true },
+      ).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            backing.delete(done.promise);
+            inFlight.delete(done.promise);
+            done.resolve(rollback);
+          }),
+        ),
+        Effect.forkDetach({ startImmediately: true }),
       );
+      yield* Effect.promise(() => done.promise).pipe(Effect.timeoutOption(DISK_STEP));
     });
     const settle = Effect.suspend(() =>
       committed
@@ -879,7 +982,21 @@ export function build(
       : !viewer.all
         ? Effect.fail(refused(OWNERS_ONLY))
         : Effect.void;
-  const lockedChange = <A, E, R>(effect: Effect.Effect<A, E, R>) => lock.withPermits(1)(effect);
+  const lockedChange = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    lock.withPermits(1)(
+      Effect.suspend(() =>
+        backing.size === 0
+          ? effect
+          : Effect.promise(() => Promise.allSettled(backing)).pipe(
+              // A put-back that never returns must not leave later changes unanswered.
+              Effect.timeoutOrElse({
+                duration: DISK_STEP,
+                orElse: () => Effect.fail(asChatError({ _tag: "DiskFailure", code: "TIMEOUT" })),
+              }),
+              Effect.andThen(effect),
+            ),
+      ),
+    );
 
   /**
    * Who below the owner level may open each item, as it stands or as a change would leave it:
@@ -1129,6 +1246,7 @@ export function build(
     steps: ReadonlyArray<Step>,
     verdict: Verdict,
     proposal: Proposal,
+    ids: ReadonlyArray<string>,
   ) {
     if (verdict._tag !== "go" || verdict.recheck === undefined) {
       yield* run(steps);
@@ -1142,10 +1260,11 @@ export function build(
       ),
     );
     if (!replanned) return undefined;
-    // Asked again as they stand now: an asker no longer at the owner level is refused.
+    const viewer = yield* viewerOf(proposal.orgId, proposal.actor);
+    for (const id of ids) yield* seen(proposal.orgId, viewer, id);
     const again = yield* checkChange({
       ...proposal,
-      viewer: yield* viewerOf(proposal.orgId, proposal.actor),
+      viewer,
       ...(proposal.ask === undefined ? {} : { ask: { key: proposal.ask.key } }),
     });
     return again._tag === "wider" ? again : yield* replan;
@@ -1374,16 +1493,33 @@ export function build(
           diskAct(
             "mkdir",
             async () => {
-              await NodeFS.promises.mkdir(target, { recursive: fields.role != null });
-              return () => NodeFS.promises.rmdir(target);
+              const recursive = fields.role != null;
+              const missingParent =
+                recursive && (await lstatOrNone(NodePath.dirname(target))) === undefined;
+              const before = missingParent ? undefined : await parentOf(target);
+              const made = await NodeFS.promises.mkdir(target, { recursive });
+              if (recursive && made === undefined) return;
+              const parent = before ?? (await parentOf(target));
+              const folder = await NodeFS.promises.lstat(target);
+              return async (late: Late) => {
+                const placed = late.rollback.path(target);
+                if ((await placedAt(placed, parent, folder)) && !late.stale)
+                  await NodeFS.promises.rmdir(placed);
+              };
             },
             [touch(orgId, fileId, target)],
           )
         : diskAct(
             "place",
             async () => {
-              inode = await placeNow(orgId, target, cloneTo(source.path));
-              return () => NodeFS.promises.rm(target, { force: true });
+              const parent = await parentOf(target);
+              const info = await placeNow(orgId, target, cloneTo(source.path));
+              inode = info.ino;
+              return async (late: Late) => {
+                const placed = late.rollback.path(target);
+                if ((await placedAt(placed, parent, info)) && !late.stale)
+                  await NodeFS.promises.unlink(placed);
+              };
             },
             [touch(orgId, fileId, target)],
           )),
@@ -1900,7 +2036,7 @@ export function build(
     });
     draft.steps.push({
       ...(from === target
-        ? { onDisk: Effect.void, putBack: Effect.void }
+        ? { onDisk: Effect.void, putBack: () => Effect.void }
         : diskAct("relocate", relocating(orgId, from, target), [touch(orgId, row.fileId, target)])),
       index: Effect.gen(function* () {
         const at = yield* Clock.currentTimeMillis;
@@ -2053,7 +2189,7 @@ export function build(
             });
             out.push(row.fileId);
           }
-          const again = yield* runPlanned(draft.steps, verdict, proposal);
+          const again = yield* runPlanned(draft.steps, verdict, proposal, [toId, ...ids]);
           if (again !== undefined) return again satisfies KinFilesChangeResult;
           return changed(batchId, yield* itemsOf(orgId, viewer, out));
         }),
@@ -2484,14 +2620,24 @@ export function build(
         async () => {
           const slot = await anchor({ kind: "trash", orgId, parts: [row.fileId] });
           const aside = await anchor({ kind: "trash", orgId, parts: [hold, row.fileId] });
-          if ((await lstatOrNone(slot)) === undefined) return undefined;
+          const info = await lstatOrNone(slot);
+          if (info === undefined) return;
+          const slotParent = await parentOf(slot);
           await NodeFS.promises.mkdir(NodePath.dirname(aside), { recursive: true });
+          const holdParent = await parentOf(aside);
           await NodeFS.promises.rename(slot, aside);
           // Not once a later purge owns the item: the sweep reclaims what is left set aside.
           return async (late: Late) => {
-            if (late.stale) return;
+            if (
+              !(await placedAt(aside, holdParent, info)) ||
+              !sameInode(await parentAt(slot), slotParent) ||
+              (await lstatOrNone(slot)) !== undefined ||
+              late.stale
+            )
+              return;
             await NodeFS.promises.rename(aside, slot);
-            await NodeFS.promises.rmdir(NodePath.dirname(aside)).catch(() => undefined);
+            if (sameInode(await parentAt(aside), holdParent))
+              await NodeFS.promises.rmdir(NodePath.dirname(aside)).catch(() => undefined);
           };
         },
         [touch(orgId, row.fileId, `${hold}/${row.fileId}`)],
@@ -2651,7 +2797,7 @@ export function build(
         if (row.audience !== audience) {
           const draft = draftOf(orgId);
           planLabel(draft, actor, batchId, chain, audience);
-          const again = yield* runPlanned(draft.steps, verdict, proposal);
+          const again = yield* runPlanned(draft.steps, verdict, proposal, [id]);
           if (again !== undefined) return again satisfies KinFilesChangeResult;
         }
         return changed(batchId, yield* itemsOf(orgId, viewer, [id]));
@@ -2745,6 +2891,7 @@ export function build(
         const draft = draftOf(orgId);
         const undoId = newBatch();
         const gather: Gather = { outcomes: [], rows: new Map() };
+        const destinations = new Map<string, ReadonlyArray<Row>>();
         // Trash's own narrowing of what it kept out goes back with the move that made it needed.
         const keptLabel = new Map(
           steps.flatMap((step) =>
@@ -2779,10 +2926,10 @@ export function build(
                 return yield* stale;
               const back = yield* chainNow(draft, step.fromParent ?? "");
               if (back.length === 0 || trashedIn(back)) return yield* notFound;
-              if (!(yield* seenNow(draft, viewer, [back])).has(back.at(-1)!.fileId))
-                return yield* notFound;
-              const name = step.fromName!;
               const parentId = back.at(-1)!.fileId;
+              if (!(yield* seenNow(draft, viewer, [back])).has(parentId)) return yield* notFound;
+              destinations.set(parentId, back);
+              const name = step.fromName!;
               const label = keptLabel.get(step.fileId);
               if (label !== undefined && row.audience !== label.afterAudience) return yield* stale;
               const audience = label === undefined ? row.audience : label.beforeAudience;
@@ -2863,7 +3010,14 @@ export function build(
               (error) => error === replan,
               () =>
                 Effect.gen(function* () {
-                  yield* guardWiden(actor, yield* viewerOf(orgId, actor));
+                  const liveViewer = yield* viewerOf(orgId, actor);
+                  if (
+                    (yield* visible(orgId, liveViewer, asked)).size !== asked.length ||
+                    (yield* seenNow(draft, liveViewer, [...destinations.values()])).size !==
+                      destinations.size
+                  )
+                    return yield* notFound;
+                  yield* guardWiden(actor, liveViewer);
                   return yield* bindPlan(
                     orgId,
                     actor,
@@ -2922,10 +3076,11 @@ export function build(
           // Written in staging, never beside the target, then renamed over it in one step.
           const staging = await anchor({ kind: "staging", orgId, parts: [] });
           const temp = NodePath.join(staging, `${TEMP_PREFIX}${NodeCrypto.randomUUID()}`);
-          let landed: number;
+          const parent = await parentOf(target);
+          let landed: NodeFS.Stats;
           try {
             await NodeFS.promises.copyFile(source, temp, NodeFS.constants.COPYFILE_FICLONE);
-            landed = (await NodeFS.promises.lstat(temp)).ino;
+            landed = await NodeFS.promises.lstat(temp);
             await NodeFS.promises.rename(temp, target);
           } catch (cause) {
             await NodeFS.promises.rm(temp, { force: true }).catch(() => undefined);
@@ -2934,13 +3089,13 @@ export function build(
           return async (late: Late) => {
             // A later change owns the file: never write over it. Only a landing of this step's
             // own at a name the file no longer has is taken away again.
+            const placed = late.rollback.path(target);
+            if (!(await placedAt(placed, parent, landed))) return;
             if (late.stale) {
-              if (late.now(item.key) === target) return;
-              const there = await lstatOrNone(target);
-              if (there?.ino === landed) await NodeFS.promises.unlink(target);
+              if (late.now(item.key) !== placed) await NodeFS.promises.unlink(placed);
               return;
             }
-            if (previous !== undefined) await NodeFS.promises.copyFile(previous.path, target);
+            if (previous !== undefined) await NodeFS.promises.copyFile(previous.path, placed);
           };
         },
         [item],
