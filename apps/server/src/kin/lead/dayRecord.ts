@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import { automationTouched, throughTasksOnly } from "../tasksKey/taskAutomation.ts";
 
 import { oneLine } from "../text.ts";
 import { sentMail } from "../connections/Sending.ts";
@@ -127,6 +128,7 @@ export const dayRecord = Effect.fn("KinDayRecord.read")(function* (input: {
       c.coding_agent_key IS NOT NULL AS "codingAgent"
     FROM kin_record_changes c JOIN kin_records r ON r.org_id = c.org_id AND r.record_id = c.record_id
     WHERE c.org_id = ${orgId} AND c.at >= ${from} AND c.at < ${until} AND ${seenBy(sql, viewer)}
+      AND NOT ${automationTouched(sql, sql`r.org_id`, sql`r.record_id`)}
     ORDER BY c.seq`;
   const finished: Array<string> = [];
   const changed: Array<string> = [];
@@ -193,6 +195,8 @@ export const dayRecord = Effect.fn("KinDayRecord.read")(function* (input: {
     FROM kin_record_comments k JOIN kin_records r ON r.org_id = k.org_id AND r.record_id = k.record_id
     WHERE k.org_id = ${orgId} AND k.created_at >= ${from} AND k.created_at < ${until}
       AND k.removed_at IS NULL AND ${seenBy(sql, viewer)}
+      AND NOT ${throughTasksOnly(sql, sql`k.coding_agent_key`)}
+      AND NOT ${automationTouched(sql, sql`r.org_id`, sql`r.record_id`)}
     ORDER BY k.created_at, k.comment_id`;
   for (const comment of comments) {
     const name = nameOf(comment.authorKind, comment.authorId);

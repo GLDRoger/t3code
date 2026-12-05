@@ -69,6 +69,7 @@ import {
 } from "./told.ts";
 import { visibleOverflow } from "./senses/capped.ts";
 import { draftWakes } from "./draftWake.ts";
+import { hasAutomationTouch } from "../tasksKey/taskAutomation.ts";
 import { factCards } from "./factCards.ts";
 import { reviewWakes } from "./reviewWake.ts";
 import {
@@ -218,6 +219,11 @@ const withStored = (
   };
 };
 
+const mayWakeForFact = (orgId: KinOrgId, fact: SensedFact) =>
+  fact.sense === "client_waiting_on_us" && fact.subject.recordId !== undefined
+    ? hasAutomationTouch(orgId, fact.subject.recordId).pipe(Effect.map((touched) => !touched))
+    : Effect.succeed(true);
+
 /**
  * Of `keys`, the facts that would wake their agent now, sensed afresh rather than read from the
  * last tick: on, due to wake (a renewal at its draft stage), not handled and not set aside.
@@ -229,8 +235,9 @@ export const standingNow = Effect.fn("KinPulse.standingNow")(function* (
 ) {
   const wanted = new Set(keys);
   if (wanted.size === 0) return [];
-  const sensed = (yield* sense(orgId, at)).filter(
-    (fact) => wanted.has(fact.key) && fact.wake === "now",
+  const sensed = yield* Effect.filter(
+    (yield* sense(orgId, at)).filter((fact) => wanted.has(fact.key) && fact.wake === "now"),
+    (fact) => mayWakeForFact(orgId, fact),
   );
   if (sensed.length === 0) return [];
   const shell = yield* KinShell.get(orgId);
@@ -615,7 +622,7 @@ const tellHolders = Effect.fn("KinPulse.tellHolders")(function* (
     [];
   const wakes = new Map<KinAgentId, Array<{ to: string; facts: ReadonlyArray<KinPulseFact> }>>();
   for (const [to, entry] of parties) {
-    const tell = yield* untold({
+    let tell = yield* untold({
       orgId,
       personId: to,
       facts: entry.facts,
@@ -624,9 +631,20 @@ const tellHolders = Effect.fn("KinPulse.tellHolders")(function* (
       anyState: true,
     });
     if (tell.length === 0) continue;
-    if (to.startsWith("agent:") || to === chiefOwner?.personId) {
-      wakes.set(entry.agentId, [...(wakes.get(entry.agentId) ?? []), { to, facts: tell }]);
-      continue;
+    const toAgent = to.startsWith("agent:");
+    if (toAgent || to === chiefOwner?.personId) {
+      const byAgent: Array<KinPulseFact> = [];
+      const byCode: Array<KinPulseFact> = [];
+      for (const fact of tell) {
+        const recordId = fact.subject.recordId;
+        if (recordId !== undefined && (yield* hasAutomationTouch(orgId, recordId)))
+          byCode.push(fact);
+        else byAgent.push(fact);
+      }
+      if (byAgent.length > 0)
+        wakes.set(entry.agentId, [...(wakes.get(entry.agentId) ?? []), { to, facts: byAgent }]);
+      if (toAgent || byCode.length === 0) continue;
+      tell = byCode;
     }
     // Anyone else's own late work has one right message: Kin writes it, no agent turn.
     const personId = KinPersonId.make(to);
@@ -945,6 +963,7 @@ export const tick = Effect.fn("KinPulse.tick")(function* (orgId: KinOrgId, at: n
         if (quiet(fact, shell, onDeals)) continue;
         const row = stored.get(fact.key);
         if (fact.wake !== "now" || fact.actor._tag !== "agent") continue;
+        if (!(yield* mayWakeForFact(orgId, fact))) continue;
         if (row === undefined || handledOf(row, at, fact) !== null) continue;
         const personId = agentParty(fact.actor.agentId);
         const delivery = {

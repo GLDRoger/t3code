@@ -28,6 +28,7 @@ import { directKey } from "../lead/LeadAccess.ts";
 import { isOwnerLevelSql, ownerLevel } from "../people/KinAccess.ts";
 import { touchesOf } from "../work/touches.ts";
 import * as KinShell from "../shell/KinShell.ts";
+import { hasAutomationTouch, throughTasksOnly } from "../tasksKey/taskAutomation.ts";
 import { personQuietUntil, validZone } from "../triggers/quietHold.ts";
 import { fieldList, parseFields } from "../work/lists.ts";
 import { DEFAULT_STAGES, stagesOf } from "../work/dealStages.ts";
@@ -455,14 +456,15 @@ const stillUnplanned = Effect.fnUntraced(function* (
 });
 
 /** How to draft the follow-up `factKey` names on `recordId` for `personId` now, if still wanted. */
-const stillWanted = (
+const stillWanted = Effect.fnUntraced(function* (
   orgId: KinOrgId,
   personId: KinPersonId,
   factKey: string,
   recordId: string,
   at: number,
-) =>
-  DEAL_FOLLOW_UPS.has(senseOf(factKey))
+) {
+  if (yield* hasAutomationTouch(orgId, recordId)) return undefined;
+  return yield* DEAL_FOLLOW_UPS.has(senseOf(factKey))
     ? stillQuiet(orgId, personId, factKey, recordId, at)
     : PROPOSALS.has(senseOf(factKey))
       ? stillUnplanned(orgId, personId, factKey, recordId, at)
@@ -471,6 +473,7 @@ const stillWanted = (
         : senseOf(factKey) === "meeting_passed"
           ? stillPassed(orgId, personId, factKey, recordId, at)
           : stillDue(orgId, personId, recordId, at);
+});
 
 /**
  * A person's own task that is due (`stillDue`): one wake, in their own chat, of the first agent
@@ -957,7 +960,7 @@ export const DRAFT_DOCUMENT = (name: string) =>
  * what their own screens show: the task, and its client, contact and last comment where they may
  * see them. Undefined when the wake should do nothing.
  */
-export const draftWakeText = Effect.fn("KinPulse.draftWakeText")(function* (
+const readDraftWake = Effect.fn("KinPulse.draftWakeText")(function* (
   orgId: KinOrgId,
   event: Extract<KinEvent, { readonly _tag: "pulse" }>,
 ) {
@@ -999,6 +1002,7 @@ export const draftWakeText = Effect.fn("KinPulse.draftWakeText")(function* (
       : { from: addresses.length === 1 ? addresses[0]! : addresses };
   const [said] = yield* sql<{ text: string }>`SELECT m.body AS text FROM kin_record_comments m
     WHERE m.org_id = ${orgId} AND m.record_id = ${fact.recordId} AND m.removed_at IS NULL
+      AND NOT ${throughTasksOnly(sql, sql`m.coding_agent_key`)}
     ORDER BY m.seq DESC LIMIT 1`;
   const lastComment =
     said === undefined ? {} : { lastComment: Array.from(said.text.trim()).slice(0, 200).join("") };
@@ -1127,6 +1131,12 @@ export const draftWakeText = Effect.fn("KinPulse.draftWakeText")(function* (
     },
   };
 });
+
+// The eligibility check and the content it authorizes must come from one snapshot.
+export const draftWakeText = (
+  orgId: KinOrgId,
+  event: Extract<KinEvent, { readonly _tag: "pulse" }>,
+) => Effect.flatMap(SqlClient.SqlClient, (sql) => sql.withTransaction(readDraftWake(orgId, event)));
 
 /**
  * A prep note's wake: the meeting, who is coming, what is open with its client that they see (ours

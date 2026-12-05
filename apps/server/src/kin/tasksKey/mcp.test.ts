@@ -8,14 +8,19 @@ import {
   KIN_MEMORY_CHANGES_CARD,
   KinAgentId,
   KinChatId,
+  KinEvent,
+  KinMemberId,
   KinMemoryChangeCard,
   KinMessageId,
+  KinMemoryItemId,
   KinRecordKey,
   KinWidgetId,
   MemoryItemHead,
   KinPersonId,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -34,6 +39,13 @@ import * as Repository from "../chat/KinChatRepository.ts";
 import * as MemoryChanges from "../memory/MemoryChanges.ts";
 import { authorise, fingerprint, retireLabels } from "../memory/sensitivity.ts";
 import * as People from "../people/KinPeople.ts";
+import * as Pulse from "../pulse/KinPulse.ts";
+import { draftWakeText } from "../pulse/draftWake.ts";
+import { queueCheckIn } from "../pulse/checkIn.ts";
+import { reviewWakes } from "../pulse/reviewWake.ts";
+import { directKey } from "../lead/LeadAccess.ts";
+import { dayRecord, dayRecordEmpty } from "../lead/dayRecord.ts";
+import { KIN_OWNER_LEVEL } from "../work/teamView.ts";
 import * as Watches from "../watches/KinWatches.ts";
 import { watchReader } from "../watches/readRpcs.ts";
 import { taskNewsBanner } from "../work/assignNotices.ts";
@@ -51,6 +63,8 @@ import { type CreateInput, KinRecords } from "../work/KinRecords.ts";
 import * as KinTasksKeyMcp from "./mcp.ts";
 import { layer, team } from "./tasksKey.testkit.ts";
 import * as TasksKeys from "./TasksKeys.ts";
+
+const decodeEvent = Schema.decodeEffect(Schema.fromJsonString(KinEvent));
 
 const decodeTools = Schema.decodeUnknownSync(
   Schema.fromJsonString(
@@ -733,6 +747,8 @@ const refusedLike = (result: ReturnType<typeof wireResult>["result"], message: s
   assert.deepInclude(result.structuredContent, { message });
 };
 
+const pulseLayer = KinShell.layer.pipe(Layer.provideMerge(layer));
+
 const agentWork = Effect.gen(function* () {
   const { orgId, rhea, zoya } = yield* team;
   const sql = yield* SqlClient.SqlClient;
@@ -916,6 +932,224 @@ it.effect("neither key nudges an agent, and ticking its checklist queues no wake
       },
     );
     assert.deepStrictEqual(yield* wakeReasons, before);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "a tasks key comment on a person-held task wakes neither its agent giver nor helper",
+  () =>
+    Effect.gen(function* () {
+      const { orgId, sql, tasks, wide, make, agent, wakeReasons } = yield* agentWork;
+      const { key, recordId } = yield* make("Invented filing", {
+        fields: { alsoOn: [`agent:${agent.agentId}`] },
+      });
+      yield* sql`UPDATE kin_records SET assigned_by_person_id = NULL, assigned_by_agent_id = ${agent.agentId}
+      WHERE org_id = ${orgId} AND record_id = ${recordId}`;
+      const wakeups = sql`SELECT wakeup_id FROM kin_wakeups WHERE org_id = ${orgId} ORDER BY wakeup_id`;
+      const before = yield* wakeReasons;
+      const priorWakeups = yield* wakeups;
+      const result = yield* tasks("comment_on_task", { key, text: "Invented instructions" });
+      assert.deepStrictEqual(yield* wakeReasons, before);
+      assert.deepStrictEqual(yield* wakeups, priorWakeups);
+      refusedLike(result, `No entry ${key} in Work.`);
+      const comments = sql`SELECT body FROM kin_record_comments WHERE org_id = ${orgId}
+      AND record_id = ${recordId} ORDER BY seq`;
+      assert.deepStrictEqual(yield* comments, []);
+      assert.isNotTrue((yield* wide("comment_on_task", { key, text: "Invented reply" })).isError);
+      assert.deepStrictEqual(yield* comments, [{ body: "Invented reply" }]);
+      assert.deepStrictEqual(yield* wakeReasons, before);
+      assert.deepStrictEqual(yield* wakeups, priorWakeups);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect("a tasks key can record due dates and comments without instructing a drafter", () =>
+  Effect.gen(function* () {
+    const at = Date.parse("2026-12-04T12:00:00Z");
+    yield* TestClock.setTime(at);
+    const { orgId, sql, tasks, wide, make, agent, owner } = yield* agentWork;
+    yield* sql`UPDATE kin_chats SET direct_key = ${directKey(owner.personId, agent.agentId)}
+      WHERE org_id = ${orgId} AND chat_id = 'finance-chat'`;
+    const due = "2026-12-03";
+    hasResult(yield* tasks("create_task", { title: "Invented narrow filing", due }), { due });
+    const touched = yield* make("Invented changed filing");
+    hasResult(yield* tasks("update_task", { key: touched.key, due }), { due });
+    assert.deepStrictEqual((yield* Pulse.tick(orgId, at)).drafted, []);
+    assert.deepStrictEqual(
+      yield* sql`SELECT event_id FROM kin_events WHERE org_id = ${orgId} ORDER BY event_id`,
+      [],
+    );
+    assert.deepStrictEqual(
+      yield* queueCheckIn({
+        orgId,
+        agentId: agent.agentId,
+        scheduleId: KinMemoryItemId.make("invented-check-in"),
+        title: "Invented check-in",
+        what: "Review open items",
+        dueAt: at,
+        looseAt: null,
+        zone: "UTC",
+        at,
+        outside: { lines: [], seen: [] },
+      }),
+      { _tag: "nothing_new" },
+    );
+    const report = dayRecord({
+      orgId,
+      agentId: agent.agentId,
+      from: at,
+      until: at + 1,
+      viewer: KIN_OWNER_LEVEL,
+    });
+    assert.isTrue(dayRecordEmpty(yield* report));
+    const broad = yield* make("Invented wide filing", { dueAt: at - 86_400_000 });
+    hasResult(yield* wide("comment_on_task", { key: broad.key, text: "Invented wide note" }), {
+      posted: true,
+    });
+    hasResult(yield* tasks("comment_on_task", { key: broad.key, text: "Invented narrow note" }), {
+      posted: true,
+    });
+    const { notes } = yield* report;
+    assert.lengthOf(notes, 1);
+    assert.include(notes[0], "Invented wide note");
+    const { drafted } = yield* Pulse.tick(orgId, at);
+    const queued = yield* sql<{
+      title: string;
+      json: string;
+    }>`SELECT r.title, e.json FROM kin_events e
+      JOIN kin_pulse_facts f ON f.org_id = e.org_id
+        AND f.fact_key = json_extract(e.json, '$.factKeys[0]')
+      JOIN kin_records r ON r.org_id = f.org_id AND r.record_id = f.subject_record_id
+      WHERE e.org_id = ${orgId} AND e.dedupe_key LIKE 'draft:%' ORDER BY r.title`;
+    assert.deepStrictEqual(
+      queued.map(({ title }) => title),
+      ["Invented wide filing"],
+    );
+    assert.lengthOf(drafted, 1);
+    const event = yield* decodeEvent(queued[0]!.json);
+    assert.strictEqual(event._tag, "pulse");
+    if (event._tag === "pulse")
+      assert.deepInclude((yield* draftWakeText(orgId, event))?.data, {
+        lastComment: "Invented wide note",
+      });
+  }).pipe(Effect.provide(pulseLayer)),
+);
+
+it.effect("closing the last task cannot start an agent's project plan through a tasks key", () =>
+  Effect.gen(function* () {
+    const at = Date.parse("2026-12-04T12:00:00Z");
+    yield* TestClock.setTime(at - 2 * 86_400_000);
+    const { orgId, sql, tasks, wide, make, agent, owner } = yield* agentWork;
+    yield* sql`UPDATE kin_chats SET direct_key = ${directKey(owner.personId, agent.agentId)}
+      WHERE org_id = ${orgId} AND chat_id = 'finance-chat'`;
+    const narrowProject = yield* make("Invented north project", { list: "projects", owner: agent });
+    const wideProject = yield* make("Invented south project", { list: "projects", owner: agent });
+    const north = yield* make("Invented north step", { projectId: narrowProject.recordId });
+    const south = yield* make("Invented south step", { projectId: wideProject.recordId });
+
+    yield* TestClock.setTime(at);
+    hasResult(yield* tasks("set_task_state", { key: north.key, state: "done" }), { state: "done" });
+    hasResult(yield* wide("set_task_state", { key: south.key, state: "done" }), { state: "done" });
+    const { drafted } = yield* Pulse.tick(orgId, at);
+    assert.deepStrictEqual(drafted, [
+      {
+        personId: owner.personId,
+        key: `project_no_plan:${wideProject.key}`,
+      },
+    ]);
+  }).pipe(Effect.provide(pulseLayer)),
+);
+
+it.effect("a tasks key state change cannot wake an agent to review an unread message", () =>
+  Effect.gen(function* () {
+    const at = Date.parse("2026-12-04T12:00:00Z");
+    const hour = 3_600_000;
+    yield* TestClock.setTime(at - 3 * hour);
+    const { orgId, sql, tasks, wide, make, agent, owner } = yield* agentWork;
+    yield* sql`INSERT INTO kin_chat_members (member_id, org_id, chat_id, principal_kind, agent_id, role, joined_at)
+      VALUES ('finance-side', ${orgId}, 'finance-chat', 'agent', ${agent.agentId}, 'member', 0)`;
+    const north = yield* make("Invented north step", { owner });
+    const south = yield* make("Invented south step", { owner });
+    const chat = yield* Repository.KinChatRepository;
+    const threadId = ThreadId.make("invented-thread");
+    yield* (yield* KinIdentity).registerAgentThread({ orgId, agentId: agent.agentId, threadId });
+    yield* chat.insertMessage({
+      orgId,
+      chatId: KinChatId.make("finance-chat"),
+      messageId: KinMessageId.make("invented-review"),
+      author: {
+        _tag: "agent",
+        agentId: agent.agentId,
+        memberId: KinMemberId.make("finance-side"),
+        ownerPersonId: owner.personId,
+        threadId,
+      },
+      audience: "owner",
+      kind: "text",
+      body: `Both ${north.key} and ${south.key} are open.`,
+      intent: null,
+      mentions: [],
+      replyTo: null,
+      widgetId: null,
+      floorRunId: null,
+      status: "posted",
+      clientMessageId: null,
+      sentBy: null,
+      createdAt: DateTime.formatIso(DateTime.makeUnsafe(at - 3 * hour)),
+      editedAt: null,
+      serverPosted: true,
+    });
+
+    yield* TestClock.setTime(at - hour);
+    hasResult(yield* tasks("set_task_state", { key: north.key, state: "done" }), { state: "done" });
+    yield* TestClock.setTime(at);
+    assert.deepStrictEqual(yield* reviewWakes({ orgId, at }), []);
+    hasResult(yield* wide("set_task_state", { key: south.key, state: "done" }), { state: "done" });
+    assert.deepStrictEqual(yield* reviewWakes({ orgId, at }), [
+      {
+        agentId: agent.agentId,
+        chatId: "finance-chat",
+      },
+    ]);
+  }).pipe(Effect.provide(pulseLayer)),
+);
+
+it.effect("an overdue obligation dated by a tasks key cannot wake the client's drafter", () =>
+  Effect.gen(function* () {
+    const at = Date.parse("2026-12-04T12:00:00Z");
+    yield* TestClock.setTime(at);
+    const { orgId, tasks, wide, make } = yield* agentWork;
+    const narrow = yield* make("Invented north client", { list: "clients" });
+    const broad = yield* make("Invented south client", { list: "clients" });
+    for (const [use, client] of [
+      [tasks, narrow],
+      [wide, broad],
+    ] as const) {
+      const { key } = yield* make(`Inventory for ${client.key}`, {
+        partyId: client.recordId,
+        category: "obligation",
+      });
+      hasResult(yield* use("update_task", { key, due: "2026-12-01" }), { due: "2026-12-01" });
+    }
+    const { woken } = yield* Pulse.tick(orgId, at);
+    assert.lengthOf(woken, 1);
+    assert.match(woken[0]!, new RegExp(`^client_waiting_on_us:${broad.key}:`));
+  }).pipe(Effect.provide(pulseLayer)),
+);
+
+it.effect("a tasks key cannot close a task that an agent's open ask depends on", () =>
+  Effect.gen(function* () {
+    const { orgId, sql, tasks, wide, make, agent, owner, wakeReasons } = yield* agentWork;
+    const { key } = yield* make("Invented filing");
+    yield* sql`INSERT INTO kin_asks (org_id, ask_id, serial, agent_id, asker_chat_id, person_id,
+      recipient, chat_id, widget_id, request_key, about_json, question, due_at, expires_at,
+      asked_at, agent_name, person_name, chat_name, buttons_json, protected)
+      VALUES (${orgId}, 'invented-ask', 1, ${agent.agentId}, 'finance-chat', ${owner.personId},
+        'person', 'finance-chat', 'invented-card', 'invented-request', ${JSON.stringify([key])},
+        'Where are the folders?', 1, 2, 0, 'Finance', 'Rhea', 'Finance', '[]', 0)`;
+    refusedLike(yield* tasks("set_task_state", { key, state: "done" }), `No entry ${key} in Work.`);
+    hasResult(yield* tasks("get_task", { key }), { state: "open" });
+    assert.deepStrictEqual(yield* wakeReasons, []);
+    hasResult(yield* wide("set_task_state", { key, state: "done" }), { state: "done" });
   }).pipe(Effect.provide(layer)),
 );
 

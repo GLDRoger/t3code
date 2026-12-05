@@ -36,6 +36,7 @@ import { openDeclines, reserveDeclines } from "./declines.ts";
 import { leftOpen, reserveLeft } from "./leftForCheckIn.ts";
 import { markTold, toldBy, untold } from "./told.ts";
 import * as KinShell from "../shell/KinShell.ts";
+import { automationTouched, isBlockedFact } from "../tasksKey/taskAutomation.ts";
 import { sectionOfList } from "../shell/sections.ts";
 import { agentQuietUntil } from "../triggers/quietHold.ts";
 import { DAY_MS, MINUTE_MS } from "../durations.ts";
@@ -143,7 +144,8 @@ const hasDueToday = Effect.fn("KinPulse.checkInDueToday")(function* (
   const from = startOfDay(day, zone);
   const through = endOfDay(day, zone);
   const rows = yield* sql<{ listId: string }>`SELECT DISTINCT register_id AS "listId"
-    FROM kin_records WHERE org_id = ${orgId} AND state IN ('open', 'doing', 'waiting')
+    FROM kin_records r WHERE r.org_id = ${orgId} AND r.state IN ('open', 'doing', 'waiting')
+      AND NOT ${automationTouched(sql, sql`r.org_id`, sql`r.record_id`)}
       AND (due_at BETWEEN ${from} AND ${through}
         OR (register_id = 'work' AND category = 'meeting' AND date_at BETWEEN ${from} AND ${through}))
     ORDER BY register_id`;
@@ -298,9 +300,13 @@ export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
     input.scheduleId === MORNING || input.manualId !== undefined
       ? new Set<string>()
       : yield* importedSince(orgId, fresh, startOfDay(dayIn(at, company), company));
-  const tell = fresh.filter(
-    (fact) => fact.subject.recordId === undefined || !imported.has(fact.subject.recordId),
-  );
+  const tell = yield* Effect.filter(fresh, (fact) => {
+    const recordId = fact.subject.recordId;
+    if (recordId !== undefined && imported.has(recordId)) return Effect.succeed(false);
+    return input.manualId === undefined
+      ? isBlockedFact(orgId, fact).pipe(Effect.map((blocked) => !blocked))
+      : Effect.succeed(true);
+  });
   const left = yield* leftOpen(orgId, input.agentId, agent.owner);
   const declines = { ...told, replacing: heldPast.map(({ eventId }) => eventId) };
   if (

@@ -9,6 +9,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import { automationTouched, blockedFact } from "../tasksKey/taskAutomation.ts";
 
 import { isContinuation } from "../chat/KinChatRepository.ts";
 import { shortHash } from "../shortHash.ts";
@@ -158,6 +159,7 @@ const reviewChanges = Effect.fn("KinReview.changes")(function* (input: {
         AND c.record_id = r.record_id
       WHERE r.org_id = ${orgId} AND r.key IN ${sql.in([...since.keys()])}
         AND ${seenBy(sql, viewer)}
+        AND NOT ${automationTouched(sql, sql`r.org_id`, sql`r.record_id`)}
         AND EXISTS (SELECT 1 FROM json_each(c.fields_json) f
           WHERE json_extract(f.value, '$.field') = 'state')
       GROUP BY r.record_id ORDER BY r.key`;
@@ -194,6 +196,7 @@ const reviewChanges = Effect.fn("KinReview.changes")(function* (input: {
         OR f.fact_key IN (SELECT t.fact_key FROM kin_pulse_told t
           WHERE t.org_id = e.org_id AND t.event_id = e.event_id))
     WHERE m.org_id = ${orgId} AND m.message_id IN ${sql.in(ids)}
+      AND NOT ${blockedFact(sql, sql`f.org_id`, sql`f.subject_record_id`, sql`f.sense`)}
     ORDER BY m.message_id`;
   const cleared = facts
     .filter((row) => row.clearedAt > (posted.get(row.messageId) ?? Infinity))

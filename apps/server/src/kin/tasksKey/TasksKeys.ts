@@ -28,12 +28,13 @@ import { isOwnerHimself, ownerLevel } from "../people/KinAccess.ts";
 import { workFailure } from "../work/recordRows.ts";
 import { isTasksKey, TasksKeyAudience } from "./audience.ts";
 import { iso } from "../dayText.ts";
+import { TASKS_ONLY_SUBJECT } from "./taskAutomation.ts";
 
 /** The session subject used by keys issued before reach was selectable. */
 export const KIN_TASKS_KEY_SUBJECT = "kin-coding-agent";
 // The old endpoint refuses the new subject, so rolling back can't widen a tasks key.
 const subjectForReach = {
-  tasks: "kin-coding-agent-tasks",
+  tasks: TASKS_ONLY_SUBJECT,
   everything: KIN_TASKS_KEY_SUBJECT,
 } satisfies Record<KinTasksKeyReach, string>;
 const reachOf = (subject: string): KinTasksKeyReach =>
@@ -98,7 +99,8 @@ const liveKeyRow = (sql: SqlClient.SqlClient, now: number) =>
 
 export const live = (sql: SqlClient.SqlClient, now: number) =>
   sql`${liveKeyRow(sql, now)}
-    AND EXISTS (SELECT 1 FROM auth_sessions a WHERE a.session_id = k.session_id AND a.revoked_at IS NULL)`;
+    AND EXISTS (SELECT 1 FROM auth_sessions a WHERE a.session_id = k.session_id AND a.revoked_at IS NULL
+      AND a.subject IN (${subjectForReach.tasks}, ${subjectForReach.everything}))`;
 
 const liveKeys = Effect.fn("KinTasksKeys.liveKeys")(function* (
   orgId: KinOrgId,

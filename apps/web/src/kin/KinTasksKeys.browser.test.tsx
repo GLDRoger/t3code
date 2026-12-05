@@ -188,7 +188,7 @@ describe("coding agent keys on your own profile", () => {
     await userEvent.type(page.getByLabelText("What is it for?"), "Build box");
     await userEvent.keyboard("{Tab}{ArrowDown}");
     await expect.element(reach.getByRole("radio", { name: /Everything you can do/ })).toBeChecked();
-    // The host has the last word: an older one ignores the choice and makes a full key.
+    // The result and list reflect what the host issued, not what the form requested.
     host.answers = "tasks";
     await userEvent.click(page.getByRole("button", { name: "Make key" }));
     expect(host.sent).toEqual(["everything"]);

@@ -166,10 +166,10 @@ it.effect("a person makes keys only for themself, three at most, even two at onc
   }).pipe(Effect.provide(layer)),
 );
 
-it.effect("a session subject that key admission refuses is omitted from the key list", () =>
+it.effect("a session subject that key admission refuses is neither shown nor counted", () =>
   Effect.gen(function* () {
-    const { orgId, rhea } = yield* team;
-    const { key } = yield* TasksKeys.issue(rhea.app, { orgId });
+    const { orgId, zoya } = yield* team;
+    const { key } = yield* TasksKeys.issue(zoya.app, { orgId });
     const odd = yield* (yield* EnvironmentAuth).issueSession({
       subject: "browser",
       scopes: [AuthKinTasksScope],
@@ -177,10 +177,16 @@ it.effect("a session subject that key admission refuses is omitted from the key 
     const sql = yield* SqlClient.SqlClient;
     yield* sql`INSERT INTO kin_tasks_keys (session_id, org_id, person_id, label, created_at,
         expires_at, made_by_session_id)
-      VALUES (${odd.sessionId}, ${orgId}, ${rhea.personId}, 'Invented odd key', 0,
-        ${odd.expiresAt.epochMilliseconds}, ${rhea.app.sessionId})`;
+      VALUES (${odd.sessionId}, ${orgId}, ${zoya.personId}, 'Invented odd key', 0,
+        ${odd.expiresAt.epochMilliseconds}, ${zoya.app.sessionId})`;
     assert.isTrue(Option.isNone(yield* TasksKeys.admit(odd.token)));
-    assert.deepStrictEqual((yield* TasksKeys.list(rhea.app, { orgId })).keys, [key]);
+    assert.deepStrictEqual((yield* TasksKeys.list(zoya.app, { orgId })).keys, [key]);
+    const people = yield* People.KinPeople;
+    const { devices } = yield* people.listDevices(zoya.app, { orgId, personId: zoya.personId });
+    assert.strictEqual(devices.find((one) => one.sessionId === zoya.app.sessionId)?.keysMade, 1);
+    yield* TasksKeys.issue(zoya.app, { orgId });
+    yield* TasksKeys.issue(zoya.app, { orgId });
+    assert.strictEqual(yield* reason(TasksKeys.issue(zoya.app, { orgId })), "limit");
   }).pipe(Effect.provide(layer)),
 );
 
@@ -1117,6 +1123,12 @@ it.effect(
         (yield* listMine(key)).tasks.map((one) => one.key),
         weekly.key,
       );
+
+      const [repeatChange] = yield* sql<{ key: string }>`SELECT c.coding_agent_key AS key
+        FROM kin_record_changes c JOIN kin_records r ON r.org_id = c.org_id AND r.record_id = c.record_id
+        WHERE r.org_id = ${orgId} AND r.origin_key = ${`repeat:${weekly.recordId}`} AND c.kind = 'created'
+        ORDER BY c.seq`;
+      assert.strictEqual(repeatChange?.key, key.sessionId);
 
       // Every device she was let in on revoked, the key's maker kept: no screen, so no key.
       yield* sql`UPDATE kin_session_bindings SET revoked_at = 1 WHERE person_id = ${zoya.personId}`;

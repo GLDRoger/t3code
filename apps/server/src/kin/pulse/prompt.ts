@@ -14,6 +14,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import { blockedFact } from "../tasksKey/taskAutomation.ts";
 
 import { sentMail, type SentMail } from "../connections/Sending.ts";
 import { DAY_MS } from "../durations.ts";
@@ -108,12 +109,21 @@ export const buildPulseSection = Effect.fn("KinLeadPrompt.pulse")(function* (inp
   const wokeFor = input.wokeFor.filter(
     (key) => !KinPulse.quiet({ sense: key.split(":")[0] ?? "" }, shell),
   );
-  const woke = new Set(wokeFor);
+  const sql = yield* SqlClient.SqlClient;
+  const blocked = new Set(
+    wokeFor.length === 0
+      ? []
+      : (yield* sql<{ key: string }>`SELECT f.fact_key AS key
+    FROM kin_pulse_facts f WHERE f.org_id = ${input.orgId} AND f.fact_key IN ${sql.in(wokeFor)}
+      AND ${blockedFact(sql, sql`f.org_id`, sql`f.subject_record_id`, sql`f.sense`)} ORDER BY key`).map(
+          ({ key }) => key,
+        ),
+  );
+  const woke = new Set(wokeFor.filter((key) => !blocked.has(key)));
   const open = new Set(all.facts.map((fact) => fact.key));
-  const gone = wokeFor.filter((key) => !open.has(key));
+  const gone = [...woke].filter((key) => !open.has(key));
   const setAside =
     tell === undefined ? [] : (yield* givenDeclines(input.orgId, input.now, tell)).map(declineLine);
-  const sql = yield* SqlClient.SqlClient;
   const [checkInOwner] =
     checkIn && !(yield* RoutineHasNowState)
       ? yield* sql<{ id: string }>`SELECT a.owner_person_id AS id FROM kin_agents a

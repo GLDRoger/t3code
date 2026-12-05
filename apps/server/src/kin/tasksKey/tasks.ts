@@ -150,20 +150,53 @@ export const commentMine = Effect.fn("KinTasksKey.comment")(function* (
   input: { readonly key: string; readonly text: string },
 ) {
   const { connection } = asPerson(holder);
-  const written = yield* taskWrite(holder, input.key, (people) =>
-    comment(
-      people,
-      {
-        orgId: holder.orgId,
-        key: input.key,
-        body: input.text,
-        clientRequestId: `key:${holder.sessionId}:${requestHashOf(input.text, [])}`,
-      },
-      undefined,
-      connection,
-    ),
+  const written = yield* taskWrite(
+    holder,
+    input.key,
+    (people) =>
+      comment(
+        people,
+        {
+          orgId: holder.orgId,
+          key: input.key,
+          body: input.text,
+          clientRequestId: `key:${holder.sessionId}:${requestHashOf(input.text, [])}`,
+        },
+        undefined,
+        connection,
+      ),
+    (row) =>
+      Effect.succeed(row.ownerKind !== "agent" && row.assignedByAgent === null && !agentHelps(row)),
   );
   return commentResult(input.key, written.created);
+});
+
+const agentHelps = (row: RecordRow) =>
+  fieldList(parseFields(row.fieldsJson), "alsoOn").some(
+    (text) => storedPrincipal(text)?._tag === "agent",
+  );
+
+const allowsState = Effect.fn("KinTasksKey.allowsState")(function* (
+  holder: TasksKeyHolder,
+  row: RecordRow,
+  state: TaskState,
+) {
+  if (isClosed(row.state) === isClosed(state)) return true;
+  if (row.ownerKind === "agent" || agentHelps(row)) return false;
+  if (!isClosed(state)) return true;
+  // Closing an entry can also close cards and wake the agent whose ask was made moot.
+  const sql = yield* SqlClient.SqlClient;
+  const [linked] = yield* sql`SELECT 1 WHERE
+    EXISTS (SELECT 1 FROM kin_asks a, json_each(a.about_json) ref
+      WHERE a.org_id = ${holder.orgId} AND a.ending IS NULL AND ref.value = ${row.key})
+    OR EXISTS (SELECT 1 FROM kin_questions q WHERE q.org_id = ${holder.orgId} AND q.state = 'open'
+      AND instr(' ' || q.about || ' ', ${` ${row.key} `}) > 0)
+    OR EXISTS (SELECT 1 FROM kin_widgets w JOIN kin_card_plans p
+      ON p.org_id = w.org_id AND p.widget_id = w.widget_id AND p.chat_id = w.chat_id
+      WHERE w.org_id = ${holder.orgId} AND w.type = 'choice' AND w.closed_at IS NULL
+        AND p.ran_message_id IS NULL AND COALESCE(json_extract(p.plan_json, '$.recordId'),
+          json_extract(p.plan_json, '$.final.recordId')) = ${row.recordId})`.pipe(workFailure);
+  return linked === undefined;
 });
 
 /** Starts, finishes or reopens a task the person holds, as them, through this key. */
@@ -182,8 +215,7 @@ export const setStateMine = Effect.fn("KinTasksKey.setState")(function* (
         sql.withTransaction,
         workFailure,
       ),
-    (row) =>
-      Effect.succeed(row.ownerKind !== "agent" || isClosed(row.state) === isClosed(input.state)),
+    (row) => allowsState(holder, row, input.state),
   );
 });
 
@@ -253,7 +285,7 @@ const taskWrite = <A, R>(
   holder: LiveTasksKey,
   key: string,
   run: (people: ReadonlyArray<PersonIdentity>) => Effect.Effect<A, KinChatError, R>,
-  allows: TaskGuard = (row) => Effect.succeed(row.ownerKind !== "agent"),
+  allows: TaskGuard,
 ) => (holder.reach === "tasks" ? withTask(holder, key, run, allows) : run(asPerson(holder).people));
 
 export const tickTaskStep = Effect.fn("KinTasksKey.tickTaskStep")(function* (
@@ -386,9 +418,7 @@ export const updateTask = Effect.fn("KinTasksKey.updateTask")(function* (
       }),
     Effect.fnUntraced(function* (row) {
       if (row.ownerKind === "agent" && (changesInstructions || to !== undefined)) return false;
-      const helpers = fieldList(parseFields(row.fieldsJson), "alsoOn");
-      const hasAgent = helpers.some((text) => storedPrincipal(text)?._tag === "agent");
-      if (hasAgent && (changesInstructions || alsoOn !== undefined)) return false;
+      if (agentHelps(row) && (changesInstructions || alsoOn !== undefined)) return false;
       if (!changesInstructions) return true;
       // Pending turns read the current task, even if it was handed to a person in the meantime.
       const sql = yield* SqlClient.SqlClient;

@@ -1,3 +1,4 @@
+import { throughTasksOnly } from "../tasksKey/taskAutomation.ts";
 import { capText, cutText } from "../text.ts";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import {
@@ -2344,6 +2345,9 @@ const make = Effect.gen(function* () {
     const amount = amountOf(row);
     // On gated lists, the closer and the source still decide whether the next one is kept.
     const keptNext = yield* startsKept(orgId, writer, row.registerId, { from: row.recordId });
+    const key = yield* markedKey(writer);
+    const [narrow] =
+      key === undefined ? [] : yield* sql`SELECT 1 WHERE ${throughTasksOnly(sql, sql`${key}`)}`;
     yield* insert(
       orgId,
       {
@@ -2351,6 +2355,7 @@ const make = Effect.gen(function* () {
         via: writer.via,
         ...(writer.chatId === undefined ? {} : { chatId: writer.chatId }),
         askedBy: row.assignedBy === null ? null : KinPersonId.make(row.assignedBy),
+        ...(key === undefined || narrow === undefined ? {} : { codingAgentKey: key }),
       },
       {
         list: row.registerId,
