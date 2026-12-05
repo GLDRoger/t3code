@@ -1,7 +1,6 @@
+import { sha256Hex } from "../shortHash.ts";
 import { registerToolkit } from "./registerToolkit.ts";
 import type { ThreadId } from "@t3tools/contracts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous diagnostic hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import { McpProtocol } from "effect/ai";
@@ -63,7 +62,7 @@ const toolList = Effect.fn("KinMcp.toolList")(function* (
   if (Option.isNone(encoded)) return;
   const served = encoded.value;
   return {
-    toolListSha256: NodeCrypto.createHash("sha256").update(served).digest("hex"),
+    toolListSha256: sha256Hex(served),
     toolListBytes: new TextEncoder().encode(served).length,
     tools: result.tools.length,
   };

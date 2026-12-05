@@ -1,5 +1,5 @@
+import { sha256Hex } from "../shortHash.ts";
 // @effect-diagnostics nodeBuiltinImport:off -- a file's sha256 over bytes already read; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import {
   type ChatAttachment,
@@ -141,8 +141,7 @@ const retryConflict = new KinChatError({
   message: "This request was already made with something else.",
 });
 
-const sha256 = (bytes: Uint8Array | string) =>
-  NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+const sha256 = (bytes: Uint8Array | string) => sha256Hex(bytes);
 const billWidgetId = (batchId: string) => KinWidgetId.make(`bills:${batchId}`);
 const batchIdFor = (key: string) => `b-${sha256(key).slice(0, 24)}`;
 

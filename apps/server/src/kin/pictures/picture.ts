@@ -1,6 +1,5 @@
+import { sha256Hex } from "../shortHash.ts";
 import { capText } from "../text.ts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous content hash; Digest would add a service to every caller.
-import * as NodeCrypto from "node:crypto";
 
 import {
   KinChatError,
@@ -79,8 +78,7 @@ export const UNASKED_AFTER_OUTSIDE =
 export const COUNT_RANGE = "count is a whole number from 1 to 4, so nothing was made.";
 
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
-const sha256 = (value: string | Uint8Array) =>
-  NodeCrypto.createHash("sha256").update(value).digest("hex");
+const sha256 = sha256Hex;
 const fileName = (title: string, extension: string, index = 0) =>
   `${
     title

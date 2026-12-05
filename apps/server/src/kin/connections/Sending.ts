@@ -1,3 +1,4 @@
+import { sha256Hex } from "../shortHash.ts";
 // @effect-diagnostics nodeBuiltinImport:off -- a stored file's hash, and a MIME boundary.
 import * as NodeCrypto from "node:crypto";
 
@@ -988,7 +989,7 @@ const filesOf = Effect.fn("KinSending.files")(function* (attachments: ReadonlyAr
         Effect.orElseSucceed(() => ({ error: "the file can't be read" }) as const),
       );
       if ("error" in stored) return yield* refused(`${attachment.name}: ${stored.error}.`);
-      const sha256 = NodeCrypto.createHash("sha256").update(stored.bytes).digest("hex");
+      const sha256 = sha256Hex(stored.bytes);
       if (sha256 !== attachment.sha256)
         return yield* refused(`${attachment.name} is not the file the card showed.`);
       return { attachment, bytes: stored.bytes };

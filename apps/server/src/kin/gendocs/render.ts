@@ -1,7 +1,7 @@
+import { sha256Hex } from "../shortHash.ts";
 import { capText } from "../text.ts";
 // @effect-diagnostics nodeBuiltinImport:off -- Typst's PDF is binary on stdout, read with a running byte cap and an environment built from nothing, which ProcessRunner can't express.
 import * as NodeChildProcess from "node:child_process";
-import * as NodeCrypto from "node:crypto";
 
 import { KinChatError, type KinOrgId } from "@t3tools/contracts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
@@ -295,7 +295,7 @@ const taken = (name: string, bytes: Uint8Array): Taken => {
             ? "image/png"
             : "application/pdf",
     bytes,
-    sha256: NodeCrypto.createHash("sha256").update(bytes).digest("hex"),
+    sha256: sha256Hex(bytes),
     pages: extension === "pdf" ? pdfPages(bytes) : null,
   };
 };

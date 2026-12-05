@@ -1,3 +1,4 @@
+import { sha256Hex } from "../shortHash.ts";
 import {
   formatKinWhen,
   KIN_DOC_CARD,
@@ -23,8 +24,6 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import { WEEK_MS as DISMISSAL_WINDOW_MS } from "../durations.ts";
 import { cutLine, quoteLine } from "../text.ts";
@@ -139,7 +138,7 @@ const OptionsJson = Schema.fromJsonString(
 const decodeOptions = Schema.decodeUnknownOption(OptionsJson);
 const encodeOptions = Schema.encodeEffect(OptionsJson);
 const decodeEvent = Schema.decodeUnknownEffect(KinEvent);
-const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
+const hash = sha256Hex;
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const refuse = (message: string) => new KinChatError({ reason: "invalid_state", message });
 

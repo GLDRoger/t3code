@@ -1,6 +1,5 @@
+import { sha256Hex } from "../shortHash.ts";
 import { capText } from "../text.ts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous content hash; Digest would add a service to every caller.
-import * as NodeCrypto from "node:crypto";
 import { KinChatError, KinWorkerId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -56,7 +55,7 @@ import { type CheckedRecipe, jobWorktree, KinWorkspace, type VerifyChange } from
 
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 const denied = (message: string) => new KinChatError({ reason: "not_allowed", message });
-const sha256 = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
+const sha256 = sha256Hex;
 /** A recipe for a document of money or terms: what it is written from is private whatever it reads. */
 const MONEY_RECIPE = /quote|invoice|receipt|statement|contract|proposal/i;
 type Result = typeof DocumentResult.Type;

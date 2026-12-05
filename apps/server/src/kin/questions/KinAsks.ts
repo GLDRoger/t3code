@@ -1,3 +1,4 @@
+import { sha256Hex } from "../shortHash.ts";
 import { capText } from "../text.ts";
 import {
   KIN_ASK_BLOCKS_VERSION,
@@ -343,9 +344,7 @@ const make = Effect.gen(function* () {
                     : encodePlan(one.plan).pipe(Effect.orDie),
                 ),
           ];
-    const hash = NodeCrypto.createHash("sha256")
-      .update(stableStringify([input.askerChatId ?? null, recipient, content]))
-      .digest("hex");
+    const hash = sha256Hex(stableStringify([input.askerChatId ?? null, recipient, content]));
     const lane = input.source === "agent" ? input.wakeupId : (input.askerChatId ?? "");
     const key = yield* encodeStrings([makerOf(input), lane, input.clientId, hash]);
     const [row] = yield* sql<AskRow>`SELECT ${sql.literal(columns)} FROM kin_asks

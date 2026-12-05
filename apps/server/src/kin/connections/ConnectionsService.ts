@@ -1,7 +1,7 @@
 import { capText } from "../text.ts";
 import { McpSchema } from "effect/ai";
 import { pauseMailRulesFor } from "../arrivals/ruleLifecycle.ts";
-import { shortHash } from "../shortHash.ts";
+import { sha256Hex, shortHash } from "../shortHash.ts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- random ids for rows and secret names.
 import * as NodeCrypto from "node:crypto";
 import {
@@ -2266,10 +2266,7 @@ const make = Effect.gen(function* () {
           events.push({
             ...event,
             connectionId,
-            id:
-              event.id.length <= 200
-                ? event.id
-                : NodeCrypto.createHash("sha256").update(event.id).digest("hex"),
+            id: event.id.length <= 200 ? event.id : sha256Hex(event.id),
             title: event.title == null ? null : capText(event.title, 300),
           });
         }
@@ -3589,17 +3586,9 @@ const make = Effect.gen(function* () {
     const asker = yield* admit;
     const origin =
       "mail-attachment:" +
-      NodeCrypto.createHash("sha256")
-        .update(
-          toJson([
-            row.connectionId,
-            row.accountLabel,
-            row.personId ?? null,
-            messageId,
-            attachmentId,
-          ]),
-        )
-        .digest("hex");
+      sha256Hex(
+        toJson([row.connectionId, row.accountLabel, row.personId ?? null, messageId, attachmentId]),
+      );
     const docServices = <A, E>(effect: Effect.Effect<A, E, KinRecords | SqlClient.SqlClient>) =>
       effect.pipe(provideSql, Effect.provideService(KinRecords, records));
     const answer = (doc: Docs.Written) =>
@@ -3627,7 +3616,7 @@ const make = Effect.gen(function* () {
     const path = yield* Path.Path.pipe(Effect.provide(files));
     const config = yield* ServerConfig.pipe(Effect.provide(files));
     const extension = attachmentFileExtension(file.name);
-    const sha256 = NodeCrypto.createHash("sha256").update(file.bytes).digest("hex");
+    const sha256 = sha256Hex(file.bytes);
     const base = createDeterministicAttachmentId(
       KIN_MAIL_FILE_OWNER,
       toJson([orgId, origin, sha256]),

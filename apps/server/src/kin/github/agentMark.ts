@@ -1,5 +1,5 @@
+import { sha256Hex } from "../shortHash.ts";
 // @effect-diagnostics nodeBuiltinImport:off - a plain synchronous hash, as the agent's gh computes it.
-import * as NodeCrypto from "node:crypto";
 
 /**
  * Everything a Kin agent posts on GitHub ends with one visible line naming the agent and a hidden
@@ -32,8 +32,7 @@ export function signed(body: string, agentName: string): string {
  * The key an agent's gh records for each text it sends (`ghPolicy.ts`), signed or not, so the watch
  * knows the agent's own words even when GitHub shows them without the marker.
  */
-export const postKey = (text: string) =>
-  NodeCrypto.createHash("sha256").update(text.replace(/\r\n?/g, "\n").trim()).digest("hex");
+export const postKey = (text: string) => sha256Hex(text.replace(/\r\n?/g, "\n").trim());
 
 /** Each `[at, key]` line of an `agent-posts.log`, `at` in unix seconds. */
 export const agentPostLines = (log: string): ReadonlyArray<readonly [number, string]> =>

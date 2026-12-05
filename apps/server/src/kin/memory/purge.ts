@@ -1,5 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- The plan digest must match the grant's sha256 content target.
-import * as NodeCrypto from "node:crypto";
+import { sha256Hex } from "../shortHash.ts";
 import {
   KinOrgId,
   type KinActionTarget,
@@ -177,7 +176,7 @@ const isPattern = (pattern: string) =>
   !/[\u0000-\u001f\u007f]/.test(pattern) &&
   !pattern.includes("==>");
 
-const sha256 = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
+const sha256 = sha256Hex;
 const planFilePath = /^purge-plans\/[a-f0-9]{64}\.json$/;
 
 /** The stored plan file and the action target that binds it, from one serialization. */

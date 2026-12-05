@@ -1,5 +1,5 @@
+import { sha256Hex } from "../../shortHash.ts";
 // @effect-diagnostics nodeBuiltinImport:off -- hash the bytes already in hand, as Bills does.
-import * as NodeCrypto from "node:crypto";
 
 import {
   formatKinWhen,
@@ -227,7 +227,7 @@ const readOne = Effect.fn("KinBillMail.readOne")(function* (
         mimeType: extension === "pdf" ? "application/pdf" : "text/plain",
         sizeBytes: bytes.byteLength,
       },
-      sha256: NodeCrypto.createHash("sha256").update(bytes).digest("hex"),
+      sha256: sha256Hex(bytes),
     } satisfies File;
   }, Effect.uninterruptible);
 
