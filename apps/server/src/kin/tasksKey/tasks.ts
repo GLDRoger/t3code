@@ -19,6 +19,7 @@ import {
 } from "../work/codingAgent.ts";
 import { CodingAgentCall } from "../work/keyCall.ts";
 import { KinRecords, requestHashOf as entryHashOf } from "../work/KinRecords.ts";
+import { fieldList, parseFields } from "../work/lists.ts";
 import * as Clients from "../work/ownerClients.ts";
 import {
   connectionViewer,
@@ -34,11 +35,11 @@ import {
   updateAndGive,
 } from "../work/ownerWork.ts";
 import { requestHashOf } from "../work/recordComments.ts";
-import { notFound, workFailure } from "../work/recordRows.ts";
+import { notFound, type RecordRow, storedPrincipal, workFailure } from "../work/recordRows.ts";
 import { comment } from "../work/workComments.ts";
 import { commentResult, MATERIAL, taskRows, taskSheet } from "../you/projection.ts";
 import { whoNamed } from "./people.ts";
-import type { TasksKeyHolder } from "./TasksKeys.ts";
+import type { LiveTasksKey, TasksKeyHolder } from "./TasksKeys.ts";
 
 /** The states a coding agent may set: start, finish, or put a task back to open. */
 export type TaskState = Extract<KinRecordState, "open" | "doing" | "done">;
@@ -139,39 +140,39 @@ export const getMine = Effect.fn("KinTasksKey.get")(function* (
  * The same words again from this key are the same comment.
  */
 export const commentMine = Effect.fn("KinTasksKey.comment")(function* (
-  holder: TasksKeyHolder,
+  holder: LiveTasksKey,
   input: { readonly key: string; readonly text: string },
 ) {
-  const { connection, people } = asPerson(holder);
-  const written = yield* comment(
-    people,
-    {
-      orgId: holder.orgId,
-      key: input.key,
-      body: input.text,
-      clientRequestId: `key:${holder.sessionId}:${requestHashOf(input.text, [])}`,
-    },
-    undefined,
-    connection,
+  const { connection } = asPerson(holder);
+  const written = yield* taskWrite(holder, input.key, (people) =>
+    comment(
+      people,
+      {
+        orgId: holder.orgId,
+        key: input.key,
+        body: input.text,
+        clientRequestId: `key:${holder.sessionId}:${requestHashOf(input.text, [])}`,
+      },
+      undefined,
+      connection,
+    ),
   );
   return commentResult(input.key, written.created);
 });
 
 /** Starts, finishes or reopens a task the person holds, as them, through this key. */
 export const setStateMine = Effect.fn("KinTasksKey.setState")(function* (
-  holder: TasksKeyHolder,
+  holder: LiveTasksKey,
   input: { readonly key: string; readonly state: TaskState },
 ) {
   const sql = yield* SqlClient.SqlClient;
-  const { connection, people } = asPerson(holder);
-  return yield* update(
-    people,
-    { orgId: holder.orgId, key: input.key, state: input.state },
-    connection,
-  ).pipe(
-    Effect.flatMap((sheet) => taskSheet(connection, sheet)),
-    sql.withTransaction,
-    workFailure,
+  const { connection } = asPerson(holder);
+  return yield* taskWrite(holder, input.key, (people) =>
+    update(people, { orgId: holder.orgId, key: input.key, state: input.state }, connection).pipe(
+      Effect.flatMap((sheet) => taskSheet(connection, sheet)),
+      sql.withTransaction,
+      workFailure,
+    ),
   );
 });
 
@@ -216,9 +217,32 @@ export const listSeenBy = Effect.fn("KinTasksKey.listSeen")(function* (
   return { ...rows, next: page.nextCursor };
 });
 
+const checkTaskParticipant = (holder: LiveTasksKey, participant: KinWorkPrincipal | RecordRow) => {
+  if (holder.reach !== "tasks") return Effect.void;
+  const agent =
+    "_tag" in participant
+      ? participant._tag === "agent"
+      : participant.ownerKind === "agent" ||
+        participant.assignedByAgent !== null ||
+        participant.waitingOnKind === "agent" ||
+        participant.handedBackKind === "agent" ||
+        fieldList(parseFields(participant.fieldsJson), "alsoOn").some(
+          (text) => storedPrincipal(text)?._tag === "agent",
+        );
+  return agent
+    ? Effect.fail(
+        new KinChatError({
+          reason: "not_allowed",
+          message:
+            "A tasks key can't give work to an agent. Use a key for everything, or do this in Avalon Flow.",
+        }),
+      )
+    : Effect.void;
+};
+
 const withTask = <A, R>(
-  holder: TasksKeyHolder,
-  key: KinRecordKey,
+  holder: LiveTasksKey,
+  key: string,
   run: (people: ReadonlyArray<PersonIdentity>) => Effect.Effect<A, KinChatError, R>,
 ) =>
   keyed(holder, (people) =>
@@ -229,12 +253,19 @@ const withTask = <A, R>(
         !(yield* connectionReaches(asPerson(holder).connection, row.recordId).pipe(workFailure))
       )
         return yield* notFound(key);
+      yield* checkTaskParticipant(holder, row);
       return yield* run(people);
     }),
   );
 
+const taskWrite = <A, R>(
+  holder: LiveTasksKey,
+  key: string,
+  run: (people: ReadonlyArray<PersonIdentity>) => Effect.Effect<A, KinChatError, R>,
+) => (holder.reach === "tasks" ? withTask(holder, key, run) : run(asPerson(holder).people));
+
 export const tickTaskStep = Effect.fn("KinTasksKey.tickTaskStep")(function* (
-  holder: TasksKeyHolder,
+  holder: LiveTasksKey,
   input: Omit<KinWorkTickStepInput, "orgId">,
 ) {
   const task = yield* withTask(holder, input.key, (people) =>
@@ -244,7 +275,7 @@ export const tickTaskStep = Effect.fn("KinTasksKey.tickTaskStep")(function* (
 });
 
 export const handTaskBack = Effect.fn("KinTasksKey.handTaskBack")(function* (
-  holder: TasksKeyHolder,
+  holder: LiveTasksKey,
   input: Omit<KinWorkHandBackInput, "orgId">,
 ) {
   return yield* withTask(holder, input.key, (people) =>
@@ -253,21 +284,34 @@ export const handTaskBack = Effect.fn("KinTasksKey.handTaskBack")(function* (
 });
 
 export const nudgeTask = Effect.fn("KinTasksKey.nudgeTask")(function* (
-  holder: TasksKeyHolder,
+  holder: LiveTasksKey,
   key: KinRecordKey,
 ) {
   return yield* withTask(holder, key, (people) => nudge(people, { orgId: holder.orgId, key }));
 });
 
+const assignmentName = (holder: LiveTasksKey, name: string) =>
+  whoNamed(holder, name).pipe(Effect.tap((who) => checkTaskParticipant(holder, who)));
+
 export const handOverTasks = Effect.fn("KinTasksKey.handOverTasks")(function* (
-  holder: TasksKeyHolder,
+  holder: LiveTasksKey,
   input: { readonly from: string; readonly to: string },
 ) {
   return yield* keyed(holder, (people) =>
     Effect.gen(function* () {
-      const from = yield* whoNamed(holder, input.from);
-      const to = yield* whoNamed(holder, input.to);
-      return yield* handOver(people, { orgId: holder.orgId, from, to });
+      const from = yield* assignmentName(holder, input.from);
+      const to = yield* assignmentName(holder, input.to);
+      const request = { orgId: holder.orgId, from, to };
+      if (holder.reach === "tasks") {
+        const { keys } = yield* handOver(people, { ...request, dryRun: true });
+        const records = yield* KinRecords;
+        for (const key of keys) {
+          const row = yield* records.get(holder.orgId, key);
+          if (row === undefined) return yield* notFound(key);
+          yield* checkTaskParticipant(holder, row);
+        }
+      }
+      return yield* handOver(people, request);
     }),
   );
 });
@@ -284,20 +328,22 @@ export type TaskFields = {
   readonly due?: string | null | undefined;
   readonly alsoOn?: ReadonlyArray<string> | undefined;
 };
-const principals = (holder: TasksKeyHolder, names: ReadonlyArray<string> | undefined) =>
-  names === undefined ? Effect.undefined : Effect.forEach(names, (name) => whoNamed(holder, name));
+const principals = (holder: LiveTasksKey, names: ReadonlyArray<string> | undefined) =>
+  names === undefined
+    ? Effect.undefined
+    : Effect.forEach(names, (name) => assignmentName(holder, name));
 
 /**
  * A new task, as the person makes one in the app: given to a holder by name (the person when
  * none), who is told as from the app. The same request again from this key is the same task.
  */
 export const createTask = Effect.fn("KinTasksKey.createTask")(function* (
-  holder: TasksKeyHolder,
+  holder: LiveTasksKey,
   input: TaskFields & { readonly title: string; readonly holder?: string | undefined },
 ) {
   const { connection, people } = asPerson(holder);
   const owner: KinWorkPrincipal | undefined =
-    input.holder === undefined ? undefined : yield* whoNamed(holder, input.holder);
+    input.holder === undefined ? undefined : yield* assignmentName(holder, input.holder);
   const alsoOn = yield* principals(holder, input.alsoOn);
   const project = yield* reachable(holder, input.project);
   const party = yield* reachable(holder, input.client);
@@ -323,11 +369,11 @@ export const createTask = Effect.fn("KinTasksKey.createTask")(function* (
  * given to is told as from the app. A field left out stays as it is.
  */
 export const updateTask = Effect.fn("KinTasksKey.updateTask")(function* (
-  holder: TasksKeyHolder,
+  holder: LiveTasksKey,
   input: TaskFields & { readonly key: KinRecordKey; readonly holder?: string | undefined },
 ) {
-  const { connection, people } = asPerson(holder);
-  const to = input.holder === undefined ? undefined : yield* whoNamed(holder, input.holder);
+  const { connection } = asPerson(holder);
+  const to = input.holder === undefined ? undefined : yield* assignmentName(holder, input.holder);
   const alsoOn = yield* principals(holder, input.alsoOn);
   const project = yield* reachable(holder, input.project);
   const party = yield* reachable(holder, input.client);
@@ -344,10 +390,12 @@ export const updateTask = Effect.fn("KinTasksKey.updateTask")(function* (
       reason: "invalid_state",
       message: "Nothing to change: give a field to change or someone to give it to.",
     });
-  yield* updateAndGive(people, { orgId: holder.orgId, key: input.key, ...patch }, to, {
-    ...connection,
-    names: named(project, party),
-  }).pipe(workFailure);
+  yield* taskWrite(holder, input.key, (people) =>
+    updateAndGive(people, { orgId: holder.orgId, key: input.key, ...patch }, to, {
+      ...connection,
+      names: named(project, party),
+    }),
+  ).pipe(workFailure);
   return yield* sheetOf(holder, input.key);
 });
 
