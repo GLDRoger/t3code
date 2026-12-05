@@ -219,6 +219,29 @@ describe("Files puts back a failed change", () => {
       assert.strictEqual(read(target), "inner");
     }));
 
+  test("a late move removes its extra link from a recreated destination", () =>
+    Effect.gen(function* () {
+      const { files, company, dest, a, b, onDisk } = yield* moveSample;
+      const target = onDisk("Company", "Dest", "B.txt");
+      const gate = holdLink(target);
+      try {
+        const move = yield* files.move(orgId, owner, [a.id, b.id], dest.id).pipe(Effect.forkChild);
+        yield* Effect.promise(() => gate.started.promise);
+        yield* TestClock.adjust("31 seconds");
+        assert.strictEqual((yield* Fiber.await(move))._tag, "Failure");
+        itemOf(yield* files.rename(orgId, owner, dest.id, "Old"));
+        const fresh = itemOf(yield* files.makeFolder(orgId, owner, company, "Dest"));
+        itemOf(yield* files.setAudience(orgId, owner, fresh.id, "owners"));
+      } finally {
+        gate.release.resolve();
+        yield* diskSettled;
+        gate.spy.mockRestore();
+      }
+      assert.strictEqual(read(onDisk("Company", "B.txt")), "bravo");
+      assert.deepStrictEqual((yield* files.check(orgId, owner)).problems, []);
+      assert.isUndefined(read(target));
+    }));
+
   test("put-back leaves a replacement inode in place", () =>
     Effect.gen(function* () {
       const { files, dest, a, b, onDisk } = yield* moveSample;

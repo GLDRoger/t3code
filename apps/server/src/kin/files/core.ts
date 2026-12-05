@@ -454,7 +454,12 @@ export function build(
     // A file is linked at its new name, never over anything; its old name then goes out of the
     // tree at once (into staging) and is dropped there.
     await NodeFS.promises.link(from, to);
-    if (!(await placedAt(to, toParent, info))) throw fail("ESTALE");
+    if (!(await placedAt(to, toParent, info))) {
+      const there = await lstatOrNone(to).catch(() => undefined);
+      if (there !== undefined && sameInode(there, info) && there.nlink > 1)
+        await NodeFS.promises.unlink(to).catch(() => undefined);
+      throw fail("ESTALE");
+    }
     const staging = await anchor({ kind: "staging", orgId, parts: [] });
     const gone = NodePath.join(staging, `${TEMP_PREFIX}${NodeCrypto.randomUUID()}`);
     try {
