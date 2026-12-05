@@ -28,7 +28,8 @@ import { directKey } from "../lead/LeadAccess.ts";
 import { isOwnerLevelSql, ownerLevel } from "../people/KinAccess.ts";
 import { touchesOf } from "../work/touches.ts";
 import * as KinShell from "../shell/KinShell.ts";
-import { hasAutomationTouch, throughTasksOnly } from "../tasksKey/taskAutomation.ts";
+import { derivedFactStillStands } from "./KinPulse.ts";
+import { taskHeld } from "../tasksKey/taskAutomation.ts";
 import { personQuietUntil, validZone } from "../triggers/quietHold.ts";
 import { fieldList, parseFields } from "../work/lists.ts";
 import { DEFAULT_STAGES, stagesOf } from "../work/dealStages.ts";
@@ -163,7 +164,7 @@ const stillDue = Effect.fnUntraced(function* (
       AND p.removed_at IS NULL
     LEFT JOIN kin_records pr ON pr.org_id = r.org_id AND pr.record_id = r.project_id
     WHERE r.org_id = ${orgId} AND r.record_id = ${recordId} AND r.register_id = 'work'
-      AND r.state NOT IN ('done', 'dropped')
+      AND r.task_automation_hold IS NULL AND r.state NOT IN ('done', 'dropped')
       AND r.owner_kind = 'person' AND r.owner_id = ${personId}
       AND ${seenBy(sql, viewer)}`;
   if (row === undefined || row.dueAt === null) return undefined;
@@ -298,7 +299,7 @@ const stillAhead = Effect.fnUntraced(function* (
       AND p.removed_at IS NULL
     LEFT JOIN kin_records pr ON pr.org_id = m.org_id AND pr.record_id = m.project_id
     WHERE m.org_id = ${orgId} AND m.record_id = ${meetingId} AND m.register_id = 'work'
-      AND m.category = 'meeting' AND m.state NOT IN ('done', 'dropped')
+      AND m.task_automation_hold IS NULL AND m.category = 'meeting' AND m.state NOT IN ('done', 'dropped')
       AND m.date_at > ${at + PREP_BEFORE_MS}
       AND m.owner_kind = 'person' AND m.owner_id = ${personId}
       AND m.record_id IN (SELECT r.record_id FROM kin_records r WHERE r.org_id = ${orgId}
@@ -354,7 +355,7 @@ const stillPassed = Effect.fnUntraced(function* (
       AND p.removed_at IS NULL
     LEFT JOIN kin_records pr ON pr.org_id = m.org_id AND pr.record_id = m.project_id
     WHERE m.org_id = ${orgId} AND m.record_id = ${meetingId} AND m.register_id = 'work'
-      AND m.category = 'meeting' AND m.state NOT IN ('done', 'dropped') AND m.date_at <= ${at}
+      AND m.task_automation_hold IS NULL AND m.category = 'meeting' AND m.state NOT IN ('done', 'dropped') AND m.date_at <= ${at}
       AND m.owner_kind = 'person' AND m.owner_id = ${personId}
       AND m.record_id IN (SELECT r.record_id FROM kin_records r WHERE r.org_id = ${orgId}
         AND r.record_id = ${meetingId} AND ${seenBy(sql, viewer)} AND NOT ${labelledNow(sql)})`;
@@ -417,7 +418,7 @@ const stillUnplanned = Effect.fnUntraced(function* (
             AND l.kind = 'record' AND l.target = r.record_id))) AS declined,
       MAX(r.created_at, COALESCE((SELECT MAX(t.closed_at) FROM kin_records t
         WHERE t.org_id = r.org_id AND t.project_id = r.record_id
-          AND t.register_id IN ('work', 'milestones')), 0)) AS since
+          AND t.register_id IN ('work', 'milestones') AND t.task_automation_hold IS NULL), 0)) AS since
     FROM kin_records r
     LEFT JOIN kin_records cl ON cl.org_id = r.org_id AND cl.record_id = r.party_id
     JOIN kin_people p ON p.org_id = r.org_id AND p.person_id = ${personId}
@@ -462,8 +463,14 @@ const stillWanted = Effect.fnUntraced(function* (
   factKey: string,
   recordId: string,
   at: number,
+  recheckDerived = false,
 ) {
-  if (yield* hasAutomationTouch(orgId, recordId)) return undefined;
+  if (
+    recheckDerived &&
+    (PROPOSALS.has(senseOf(factKey)) || senseOf(factKey) === "deal_quiet") &&
+    !(yield* derivedFactStillStands(orgId, factKey, at))
+  )
+    return undefined;
   return yield* DEAL_FOLLOW_UPS.has(senseOf(factKey))
     ? stillQuiet(orgId, personId, factKey, recordId, at)
     : PROPOSALS.has(senseOf(factKey))
@@ -807,7 +814,30 @@ export const draftWakeGone = Effect.fn("KinPulse.draftWakeGone")(function* (
     FROM kin_pulse_facts WHERE org_id = ${orgId} AND fact_key = ${event.factKeys[0] ?? ""}`;
   if (fact?.recordId == null) return true;
   const at = yield* DateTime.now.pipe(Effect.map(DateTime.toEpochMillis));
-  const still = yield* stillWanted(orgId, personId, event.factKeys[0] ?? "", fact.recordId, at);
+  const key = event.factKeys[0] ?? "";
+  const [suppressed] =
+    yield* sql`SELECT 1 WHERE ${taskHeld(sql, sql`${orgId}`, sql`${fact.recordId}`)}`;
+  if (
+    suppressed !== undefined ||
+    ((PROPOSALS.has(senseOf(key)) || senseOf(key) === "deal_quiet") &&
+      !(yield* derivedFactStillStands(orgId, key, at)))
+  ) {
+    yield* sql.withTransaction(
+      freeSlot(orgId, personId, event.eventId).pipe(
+        Effect.andThen(sql`UPDATE kin_events SET dedupe_key = NULL WHERE org_id = ${orgId}
+        AND event_id = ${event.eventId} AND state = 'claimed'`),
+      ),
+    );
+    return true;
+  }
+  const still = yield* stillWanted(
+    orgId,
+    personId,
+    event.factKeys[0] ?? "",
+    fact.recordId,
+    at,
+    true,
+  );
   if (
     still !== undefined &&
     (yield* mayDraft(orgId, personId, fact.recordId, still.path, event.agentId))
@@ -972,7 +1002,7 @@ const readDraftWake = Effect.fn("KinPulse.draftWakeText")(function* (
   if (fact?.recordId == null) return undefined;
   const at = yield* DateTime.now.pipe(Effect.map(DateTime.toEpochMillis));
   const factKey = event.factKeys[0] ?? "";
-  const still = yield* stillWanted(orgId, personId, factKey, fact.recordId, at);
+  const still = yield* stillWanted(orgId, personId, factKey, fact.recordId, at, true);
   if (still === undefined) return undefined;
   const { zone } = still;
   if (!(yield* mayDraft(orgId, personId, fact.recordId, still.path, event.agentId)))
@@ -1002,7 +1032,6 @@ const readDraftWake = Effect.fn("KinPulse.draftWakeText")(function* (
       : { from: addresses.length === 1 ? addresses[0]! : addresses };
   const [said] = yield* sql<{ text: string }>`SELECT m.body AS text FROM kin_record_comments m
     WHERE m.org_id = ${orgId} AND m.record_id = ${fact.recordId} AND m.removed_at IS NULL
-      AND NOT ${throughTasksOnly(sql, sql`m.coding_agent_key`)}
     ORDER BY m.seq DESC LIMIT 1`;
   const lastComment =
     said === undefined ? {} : { lastComment: Array.from(said.text.trim()).slice(0, 200).join("") };

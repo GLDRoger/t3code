@@ -1,3 +1,4 @@
+import { type TaskRead, taskPresent, taskValue } from "../tasksKey/taskAutomation.ts";
 import { keyRequestSql } from "../chat/keySent.ts";
 import { shortHash } from "../shortHash.ts";
 import {
@@ -71,7 +72,9 @@ const touchUnion = (
   partyIds: ReadonlyArray<string> | "all" | { readonly within: Statement.Fragment },
   now: number,
   viewer: KinViewer,
+  mode: TaskRead = "display",
 ) => {
+  const party = taskValue(mode, sql, sql`r`, "party_id");
   const seen = crmSeenBy(sql, viewer);
   const of = (column: Statement.Fragment) =>
     partyIds === "all"
@@ -86,16 +89,17 @@ const touchUnion = (
     ${loggedRows(sql)}
     WHERE t.org_id = ${orgId} AND t.removed_at IS NULL AND ${of(sql`t.party_id`)}
     UNION ALL
-    SELECT r.party_id, 'record:' || r.key, ${issued},
+    SELECT ${party}, 'record:' || r.key, ${issued},
       CASE r.register_id WHEN 'invoices' THEN 'invoice' WHEN 'quotes' THEN 'quote'
         ELSE 'meeting' END,
       r.title, NULL, 0, NULL, NULL, r.record_id, r.key, r.title,
       json_extract(r.fields_json, '$.number'), ${issued}
     FROM kin_records r
-    WHERE r.org_id = ${orgId} AND ${of(sql`r.party_id`)} AND (
+    WHERE r.org_id = ${orgId} AND ${of(party)} AND (
       (r.register_id IN ('invoices', 'quotes') AND r.state IN ('waiting', 'done')
         AND ${keptEntry(sql)})
-      OR (r.category = 'meeting' AND r.state != 'dropped' AND r.date_at IS NOT NULL))
+      OR (r.category = 'meeting' AND ${taskPresent(mode, sql, sql`r`)}
+        AND ${taskValue(mode, sql, sql`r`, "state")} != 'dropped' AND r.date_at IS NOT NULL))
       AND ${seen}
     UNION ALL
     SELECT r.party_id, 'payment:' || p.payment_id, ${paidAt(sql)}, 'payment', r.title, NULL, 0,
@@ -166,13 +170,14 @@ const newestContacts = Effect.fn("KinTouches.newest")(function* (
   now: number,
   viewer: KinViewer,
   sections = { invoices: true, money: true },
+  mode: TaskRead = "display",
 ) {
   if (partyIds.length === 0) return new Map<string, { at: number; kind: TouchSql["kind"] }>();
   const sql = yield* SqlClient.SqlClient;
   // SQLite takes the bare `kind` from the row MAX(at) picks.
   const rows = yield* sql<{ partyId: string; at: number; kind: TouchSql["kind"] }>`SELECT
       "partyId", MAX(at) AS at, kind
-    FROM (${touchUnion(sql, orgId, partyIds, now, viewer)})
+    FROM (${touchUnion(sql, orgId, partyIds, now, viewer, mode)})
     WHERE (${sections.invoices} OR kind NOT IN ('invoice', 'quote'))
       AND (${sections.money} OR kind != 'payment')
     GROUP BY "partyId" ORDER BY "partyId"`;
@@ -195,8 +200,9 @@ export const lastContacts = Effect.fn("KinTouches.last")(function* (
   partyIds: ReadonlyArray<string>,
   now: number,
   viewer: KinViewer = KIN_OWNER_LEVEL,
+  mode: TaskRead = "display",
 ) {
-  const newest = yield* newestContacts(orgId, partyIds, now, viewer);
+  const newest = yield* newestContacts(orgId, partyIds, now, viewer, undefined, mode);
   return new Map([...newest].map(([partyId, one]) => [partyId, one.at]));
 });
 
@@ -322,8 +328,11 @@ export type ClientSense = {
 export const clientRows = Effect.fn("KinTouches.clientRows")(function* (
   orgId: KinOrgId,
   now: number,
+  mode: TaskRead = "display",
 ) {
   const sql = yield* SqlClient.SqlClient;
+  const due = taskValue(mode, sql, sql`t`, "due_at");
+  const party = taskValue(mode, sql, sql`t`, "party_id");
   return yield* sql<{
     partyId: string;
     key: string;
@@ -345,10 +354,10 @@ export const clientRows = Effect.fn("KinTouches.clientRows")(function* (
       FROM kin_records WHERE org_id = ${orgId} AND register_id = 'projects'
         AND state IN ('done', 'open')
       GROUP BY party_id) p ON p.party_id = c.record_id
-    LEFT JOIN (SELECT party_id, MIN(due_at) AS due_at FROM kin_records
+    LEFT JOIN (SELECT ${party} AS party_id, MIN(${due}) AS due_at FROM kin_records t
       WHERE org_id = ${orgId} AND register_id = 'work' AND side = 'ours'
-        AND category = 'obligation' AND state IN ('open', 'doing', 'waiting') AND due_at < ${now}
-      GROUP BY party_id) w ON w.party_id = c.record_id
+        AND category = 'obligation' AND ${taskPresent(mode, sql, sql`t`)} AND ${taskValue(mode, sql, sql`t`, "state")} IN ('open', 'doing', 'waiting') AND ${due} < ${now}
+      GROUP BY ${party}) w ON w.party_id = c.record_id
     WHERE c.org_id = ${orgId} AND c.register_id = 'clients' AND c.state = 'open'
       AND COALESCE(c.category, 'client') IN ('client', 'prospect')
     ORDER BY c.key`;
@@ -364,8 +373,9 @@ export const clientSenses = Effect.fn("KinTouches.senses")(function* (
   orgId: KinOrgId,
   now: number,
   sections?: { readonly invoices: boolean; readonly money: boolean },
+  mode: TaskRead = "display",
 ) {
-  const clients = yield* clientRows(orgId, now);
+  const clients = yield* clientRows(orgId, now, mode);
   const lookup = yield* playbookThresholds(orgId);
   const last = yield* newestContacts(
     orgId,
@@ -373,6 +383,7 @@ export const clientSenses = Effect.fn("KinTouches.senses")(function* (
     now,
     KIN_OWNER_LEVEL,
     sections,
+    mode,
   );
   const senses: Array<ClientSense> = [];
   for (const client of clients) {

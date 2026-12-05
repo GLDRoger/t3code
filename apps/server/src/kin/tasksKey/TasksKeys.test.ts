@@ -1124,11 +1124,15 @@ it.effect(
         weekly.key,
       );
 
-      const [repeatChange] = yield* sql<{ key: string }>`SELECT c.coding_agent_key AS key
+      const [repeatChange] = yield* sql<{
+        key: string;
+        hold: string;
+      }>`SELECT c.coding_agent_key AS key,
+        json_extract(r.task_automation_hold, '$.session') AS hold
         FROM kin_record_changes c JOIN kin_records r ON r.org_id = c.org_id AND r.record_id = c.record_id
         WHERE r.org_id = ${orgId} AND r.origin_key = ${`repeat:${weekly.recordId}`} AND c.kind = 'created'
         ORDER BY c.seq`;
-      assert.strictEqual(repeatChange?.key, key.sessionId);
+      assert.deepStrictEqual(repeatChange, { key: key.sessionId, hold: key.sessionId });
 
       // Every device she was let in on revoked, the key's maker kept: no screen, so no key.
       yield* sql`UPDATE kin_session_bindings SET revoked_at = 1 WHERE person_id = ${zoya.personId}`;

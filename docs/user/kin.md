@@ -314,6 +314,11 @@ you. New keys default to **Tasks only**. They can read, create, update, and comm
 reach. They can also tick task steps, hand tasks back or over, and nudge holders under the same rules
 as you in Avalon Flow. Tasks-only keys cannot give work to agents or message them through tasks.
 
+A change made with a **Tasks only** key won't start an Avalon Flow agent or have one prepare a
+draft for that task. The task still shows up in your check-ins. To let agents act on it again,
+change that same task yourself in Avalon Flow. Changes made with an **Everything you can do** key
+behave as before, including turning agent help for the task back on.
+
 **Everything you can do** has the reach of keys made before this choice was added. It also covers
 adding and changing clients, contacts, deals, promises and entries on the team's lists, logging
 contact with a client, adding links to entries, writing a new version of a doc, recording a watched

@@ -14,7 +14,6 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import { blockedFact } from "../tasksKey/taskAutomation.ts";
 
 import { sentMail, type SentMail } from "../connections/Sending.ts";
 import { DAY_MS } from "../durations.ts";
@@ -110,17 +109,22 @@ export const buildPulseSection = Effect.fn("KinLeadPrompt.pulse")(function* (inp
     (key) => !KinPulse.quiet({ sense: key.split(":")[0] ?? "" }, shell),
   );
   const sql = yield* SqlClient.SqlClient;
-  const blocked = new Set(
-    wokeFor.length === 0
-      ? []
-      : (yield* sql<{ key: string }>`SELECT f.fact_key AS key
-    FROM kin_pulse_facts f WHERE f.org_id = ${input.orgId} AND f.fact_key IN ${sql.in(wokeFor)}
-      AND ${blockedFact(sql, sql`f.org_id`, sql`f.subject_record_id`, sql`f.sense`)} ORDER BY key`).map(
-          ({ key }) => key,
-        ),
-  );
+  const blocked = yield* KinPulse.blockedWakeFacts(input.orgId, wokeFor, input.now);
   const woke = new Set(wokeFor.filter((key) => !blocked.has(key)));
-  const open = new Set(all.facts.map((fact) => fact.key));
+  const alternatives = yield* KinPulse.wakeAliases({
+    orgId: input.orgId,
+    at: input.now,
+    shell,
+    facts: all.facts,
+    keys: new Set([...woke, ...(tell ?? [])]),
+  });
+  const episode = (fact: KinPulseFact) => `${fact.sense}:${fact.subject.recordId ?? fact.key}`;
+  const shownEpisodes = new Set(all.facts.map(episode));
+  const visible = [
+    ...all.facts,
+    ...alternatives.filter((fact) => woke.has(fact.key) || !shownEpisodes.has(episode(fact))),
+  ];
+  const open = new Set(visible.map((fact) => fact.key));
   const gone = [...woke].filter((key) => !open.has(key));
   const setAside =
     tell === undefined ? [] : (yield* givenDeclines(input.orgId, input.now, tell)).map(declineLine);
@@ -131,9 +135,9 @@ export const buildPulseSection = Effect.fn("KinLeadPrompt.pulse")(function* (inp
           AND ${sql.literal(ownerLevelSql("a.org_id", "a.owner_person_id"))}`
       : [];
   const quiet =
-    (checkIn ? all.facts.length : all.total) === 0 && gone.length === 0 && setAside.length === 0;
+    (checkIn ? visible.length : all.total) === 0 && gone.length === 0 && setAside.length === 0;
   if (quiet && checkInOwner === undefined) return undefined;
-  const shown = all.facts
+  const shown = visible
     .toSorted((a, b) => Number(woke.has(b.key)) - Number(woke.has(a.key)))
     .slice(0, checkIn ? CHECK_IN_CAP : SECTION_CAP);
   const zone = yield* ownerZone(input.orgId);
@@ -238,7 +242,7 @@ export const buildPulseSection = Effect.fn("KinLeadPrompt.pulse")(function* (inp
   return {
     ...(now === undefined ? {} : { now }),
     asOf: timeIn(DateTime.toEpochMillis(all.asOf), zone),
-    total: checkIn ? all.facts.length : all.total,
+    total: checkIn ? visible.length : all.total,
     ...(team.length === 0 ? {} : { teamHours: team }),
     ...(starts.mail === undefined ? {} : { mailFrom: starts.mail }),
     ...(!checkIn && all.total > shown.length

@@ -1,4 +1,4 @@
-import { throughTasksOnly } from "../tasksKey/taskAutomation.ts";
+import { throughTasksOnly, writeTaskHold } from "../tasksKey/taskAutomation.ts";
 import { capText, cutText } from "../text.ts";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import {
@@ -1173,6 +1173,14 @@ const make = Effect.gen(function* () {
     team?: TeamScope,
   ) {
     const values = yield* changeValues(orgId, writer, row, kind, fields, now);
+    if (kind !== "updated")
+      yield* writeTaskHold(
+        orgId,
+        row.recordId,
+        writer.actor._tag,
+        values.coding_agent_key ?? undefined,
+        kind === "created",
+      ).pipe(provideSql);
     const [change] = yield* sql<{ seq: number }>`INSERT INTO kin_record_changes
       ${sql.insert(values)} RETURNING seq`;
     const seq = change?.seq ?? 0;
@@ -3463,6 +3471,13 @@ const make = Effect.gen(function* () {
           ...(changesIndirectRows && dependents.length > 0 ? { dependents } : {}),
           joined,
         };
+        if (list === "work")
+          yield* writeTaskHold(
+            orgId,
+            row.recordId,
+            writer.actor._tag,
+            yield* markedKey(writer),
+          ).pipe(provideSql);
         // Each update rewrites only the fields it changed, so two changes to one entry both land.
         yield* sql`UPDATE kin_records SET ${sql.csv(sets)}
           WHERE org_id = ${orgId} AND record_id = ${row.recordId}`;

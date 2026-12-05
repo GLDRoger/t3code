@@ -1,3 +1,5 @@
+import { markedKey } from "./keyCall.ts";
+import { writeTaskHold } from "../tasksKey/taskAutomation.ts";
 import {
   KIN_WORK_MOVE_PLACES,
   KinAgentId,
@@ -301,48 +303,51 @@ export const nudge = Effect.fn("KinWork.nudge")(function* (
   viewer: { readonly person: PersonIdentity; readonly teammate: boolean },
   input: KinWorkNudgeInput,
 ) {
-  const { orgId } = input;
-  const me = viewer.person.personId;
-  const records = yield* KinRecords;
-  const row = yield* records.get(orgId, input.key);
-  if (row === undefined || row.registerId !== "work") return yield* notFound(input.key);
-  if (
-    viewer.teammate &&
-    !(yield* teamVisible(orgId, me, [row.recordId]).pipe(workFailure)).has(row.recordId)
-  )
-    return yield* notFound(input.key);
-  if (isClosed(row.state)) return yield* refuse("That task is already closed.");
-  if (row.ownerKind !== "person" || row.ownerId === me)
-    return yield* refuse("Only a person holding a task can be asked where it stands.");
   const sql = yield* SqlClient.SqlClient;
-  const [asked] = yield* sql<{ askedBy: string | null }>`SELECT COALESCE(r.asked_by_person_id,
-      CASE WHEN r.created_by_kind = 'person' THEN r.created_by_id END,
-      r.assigned_by_person_id) AS "askedBy"
-    FROM kin_records r WHERE r.org_id = ${orgId} AND r.record_id = ${row.recordId}`.pipe(
-    workFailure,
-  );
-  if (viewer.teammate && asked?.askedBy !== me)
-    return yield* refuse("Only whoever asked for it, or an owner, can ask where it stands.");
-  const now = yield* Clock.currentTimeMillis;
-  const day = dayIn(now, yield* ownerZone(orgId).pipe(workFailure));
-  const messageId = nudgeMessageId(orgId, row.recordId, me, day);
-  const before = (yield* nudgesSent(orgId, [messageId]).pipe(workFailure)).get(messageId);
-  if (before !== undefined) return { key: row.key, nudgedAt: iso(before), already: true };
-  const holder = KinPersonId.make(row.ownerId);
-  const told = yield* tellOnTasks(
-    {
-      orgId,
-      personId: me,
-      agentId: yield* teamAgent(orgId).pipe(workFailure),
-      change: `nudge:${messageId}`,
-      key: messageId,
-    },
-    [{ personId: holder, kind: "nudged", row, why: null }],
-  ).pipe(workFailure);
-  if (!told.has(holder))
-    return yield* refuse("Avalon Flow couldn't reach them in a chat just now.");
-  // No entry changed, so their open Tasks hears of it from here, as the row now reads.
-  yield* records.announce(orgId, [row.recordId]);
-  const sent = (yield* nudgesSent(orgId, [messageId]).pipe(workFailure)).get(messageId) ?? now;
-  return { key: row.key, nudgedAt: iso(sent), already: false };
+  return yield* Effect.gen(function* () {
+    const { orgId } = input;
+    const me = viewer.person.personId;
+    const records = yield* KinRecords;
+    const row = yield* records.get(orgId, input.key);
+    if (row === undefined || row.registerId !== "work") return yield* notFound(input.key);
+    if (
+      viewer.teammate &&
+      !(yield* teamVisible(orgId, me, [row.recordId]).pipe(workFailure)).has(row.recordId)
+    )
+      return yield* notFound(input.key);
+    if (isClosed(row.state)) return yield* refuse("That task is already closed.");
+    if (row.ownerKind !== "person" || row.ownerId === me)
+      return yield* refuse("Only a person holding a task can be asked where it stands.");
+    const [asked] = yield* sql<{ askedBy: string | null }>`SELECT COALESCE(r.asked_by_person_id,
+        CASE WHEN r.created_by_kind = 'person' THEN r.created_by_id END,
+        r.assigned_by_person_id) AS "askedBy"
+      FROM kin_records r WHERE r.org_id = ${orgId} AND r.record_id = ${row.recordId}`.pipe(
+      workFailure,
+    );
+    if (viewer.teammate && asked?.askedBy !== me)
+      return yield* refuse("Only whoever asked for it, or an owner, can ask where it stands.");
+    const now = yield* Clock.currentTimeMillis;
+    const day = dayIn(now, yield* ownerZone(orgId).pipe(workFailure));
+    const messageId = nudgeMessageId(orgId, row.recordId, me, day);
+    const before = (yield* nudgesSent(orgId, [messageId]).pipe(workFailure)).get(messageId);
+    if (before !== undefined) return { key: row.key, nudgedAt: iso(before), already: true };
+    const holder = KinPersonId.make(row.ownerId);
+    const told = yield* tellOnTasks(
+      {
+        orgId,
+        personId: me,
+        agentId: yield* teamAgent(orgId).pipe(workFailure),
+        change: `nudge:${messageId}`,
+        key: messageId,
+      },
+      [{ personId: holder, kind: "nudged", row, why: null }],
+    ).pipe(workFailure);
+    if (!told.has(holder))
+      return yield* refuse("Avalon Flow couldn't reach them in a chat just now.");
+    yield* writeTaskHold(orgId, row.recordId, "person", yield* markedKey({})).pipe(workFailure);
+    // No entry changed, so their open Tasks hears of it from here, as the row now reads.
+    yield* records.announce(orgId, [row.recordId]);
+    const sent = (yield* nudgesSent(orgId, [messageId]).pipe(workFailure)).get(messageId) ?? now;
+    return { key: row.key, nudgedAt: iso(sent), already: false };
+  }).pipe(sql.withTransaction, workFailure);
 });

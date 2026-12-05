@@ -6,10 +6,11 @@ import {
   KinPersonId,
   type KinOrgId,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import { automationTouched, blockedFact } from "../tasksKey/taskAutomation.ts";
+import { heldTasks, taskHeld, taskValue } from "../tasksKey/taskAutomation.ts";
 
 import { isContinuation } from "../chat/KinChatRepository.ts";
 import { shortHash } from "../shortHash.ts";
@@ -141,7 +142,7 @@ const reviewChanges = Effect.fn("KinReview.changes")(function* (input: {
         AND m.message_id IN ${sql.in(namedIds)} AND instr(lower(m.body), lower(r.title)) > 0)
       -- A title two entries share names neither, whoever may read the other.
       AND NOT EXISTS (SELECT 1 FROM kin_records t WHERE t.org_id = r.org_id
-        AND t.record_id <> r.record_id AND lower(t.title) = lower(r.title))
+        AND t.record_id <> r.record_id AND lower(${taskValue("before", sql, sql`t`, "title")}) = lower(r.title))
     ORDER BY r.key`;
   for (const row of titled)
     for (const one of messages) if (namesTitle(one.body, row.title)) note(row.key, one.createdAt);
@@ -159,7 +160,7 @@ const reviewChanges = Effect.fn("KinReview.changes")(function* (input: {
         AND c.record_id = r.record_id
       WHERE r.org_id = ${orgId} AND r.key IN ${sql.in([...since.keys()])}
         AND ${seenBy(sql, viewer)}
-        AND NOT ${automationTouched(sql, sql`r.org_id`, sql`r.record_id`)}
+        AND r.task_automation_hold IS NULL
         AND EXISTS (SELECT 1 FROM json_each(c.fields_json) f
           WHERE json_extract(f.value, '$.field') = 'state')
       GROUP BY r.record_id ORDER BY r.key`;
@@ -196,7 +197,8 @@ const reviewChanges = Effect.fn("KinReview.changes")(function* (input: {
         OR f.fact_key IN (SELECT t.fact_key FROM kin_pulse_told t
           WHERE t.org_id = e.org_id AND t.event_id = e.event_id))
     WHERE m.org_id = ${orgId} AND m.message_id IN ${sql.in(ids)}
-      AND NOT ${blockedFact(sql, sql`f.org_id`, sql`f.subject_record_id`, sql`f.sense`)}
+      AND COALESCE(json_extract(f.scope_json, '$.displayOnly'), 0) = 0
+      AND NOT ${taskHeld(sql, sql`f.org_id`, sql`f.subject_record_id`)}
     ORDER BY m.message_id`;
   const cleared = facts
     .filter((row) => row.clearedAt > (posted.get(row.messageId) ?? Infinity))
@@ -341,7 +343,21 @@ export const reviewStillDue = Effect.fn("KinReview.stillDue")(function* (
   event: Extract<KinEvent, { readonly _tag: "pulse" }>,
 ) {
   if (event.chatId === undefined) return false;
-  return (yield* unreadByChat(orgId, event.agentId, event.chatId)).length > 0;
+  const [group] = yield* unreadByChat(orgId, event.agentId, event.chatId);
+  if (group === undefined) return false;
+  if ((yield* heldTasks(orgId)).length === 0) return true;
+  const at = yield* Clock.currentTimeMillis;
+  const change = changedAt(
+    yield* reviewChanges({
+      orgId,
+      chatId: event.chatId,
+      messages: group.messages,
+      at,
+      viewer: group.viewer,
+    }),
+  );
+  const queuedFor = Number(event.dedupeKey?.split(":").at(-1));
+  return change !== undefined && (!Number.isFinite(queuedFor) || change >= queuedFor);
 });
 
 const REVIEW_KEY = (agentId: string, chatId: string) => `review:${agentId}:${chatId}:`;

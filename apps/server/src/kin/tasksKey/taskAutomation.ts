@@ -1,5 +1,6 @@
-import type { KinOrgId, KinPulseFact } from "@t3tools/contracts";
+import type { KinOrgId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { Fragment } from "effect/sql/Statement";
 
@@ -9,74 +10,93 @@ export const throughTasksOnly = (sql: SqlClient.SqlClient, key: Fragment) =>
   sql`EXISTS (SELECT 1 FROM auth_sessions narrow
     WHERE narrow.session_id = ${key} AND narrow.subject = ${TASKS_ONLY_SUBJECT})`;
 
-const narrowChanges = (sql: SqlClient.SqlClient) =>
-  sql`c.coding_agent_key IS NOT NULL AND ${throughTasksOnly(sql, sql`c.coding_agent_key`)}`;
+export const taskHeld = (sql: SqlClient.SqlClient, org: Fragment, subject: Fragment) =>
+  sql`EXISTS (SELECT 1 FROM kin_records t WHERE t.org_id = ${org} AND t.record_id = ${subject}
+    AND t.task_automation_hold IS NOT NULL)`;
 
-const hasNarrowKey = (sql: SqlClient.SqlClient, org: Fragment) =>
-  sql`EXISTS (SELECT 1 FROM kin_tasks_keys k WHERE k.org_id = ${org}
-    AND ${throughTasksOnly(sql, sql`k.session_id`)})`;
-
-// Detaching a task can leave its former project or client without a next step.
-const relatedTaskTouched = (sql: SqlClient.SqlClient) =>
-  sql`${hasNarrowKey(sql, sql`s.org_id`)} AND EXISTS (
-      SELECT 1 FROM kin_records w JOIN kin_record_changes c
-        ON c.org_id = w.org_id AND c.record_id = w.record_id
-      WHERE w.org_id = s.org_id AND w.register_id = 'work' AND ${narrowChanges(sql)}
-        AND (w.project_id = s.record_id OR w.party_id = s.record_id
-          OR (s.register_id = 'milestones' AND json_extract(w.fields_json, '$.milestone') = s.key)
-          OR EXISTS (SELECT 1 FROM kin_record_links l
-            WHERE l.org_id = w.org_id AND l.kind = 'record'
-              AND l.record_id = w.record_id AND l.target = s.record_id)
-          OR (s.register_id IN ('projects', 'clients') AND EXISTS (
-            SELECT 1 FROM json_each(c.fields_json) f
-            WHERE json_extract(f.value, '$.field') IN ('project', 'party')
-              AND json_extract(f.value, '$.from') = s.key))
-        )
-    )`;
-
-/** Task data is not authority for its own wake or an automatic wake derived from that task. */
-export const automationTouched = (sql: SqlClient.SqlClient, org: Fragment, subject: Fragment) =>
-  sql`EXISTS (SELECT 1 FROM kin_records s WHERE s.org_id = ${org} AND s.record_id = ${subject}
-    AND CASE
-      WHEN s.register_id = 'work' THEN EXISTS (
-        SELECT 1 FROM kin_record_changes c
-        WHERE c.org_id = s.org_id AND c.record_id = s.record_id AND ${narrowChanges(sql)}
-      )
-      WHEN s.register_id IN ('projects', 'clients', 'deals', 'milestones') THEN ${relatedTaskTouched(sql)}
-      ELSE 0
-    END)`;
-
-export const hasAutomationTouch = Effect.fn("KinTasksKey.hasAutomationTouch")(function* (
+export const writeTaskHold = Effect.fn("KinTasksKey.writeTaskHold")(function* (
   orgId: KinOrgId,
-  subject: string,
+  recordId: string,
+  actor: string,
+  key: string | undefined,
+  created = false,
 ) {
+  if (key === undefined && actor !== "person") return;
   const sql = yield* SqlClient.SqlClient;
-  const [hit] =
-    yield* sql`SELECT 1 WHERE ${automationTouched(sql, sql`${orgId}`, sql`${subject}`)}`;
-  return hit !== undefined;
+  // The last authorized task state can veto an absence claim, but it cannot authorize a wake.
+  const before = created
+    ? sql`json_object()`
+    : sql`json_object('before', json_object(
+        'title', title, 'state', state, 'project_id', project_id, 'party_id', party_id, 'due_at', due_at,
+        'closed_at', closed_at, 'updated_at', updated_at, 'owner_id', owner_id, 'owner_kind', owner_kind))`;
+  if (
+    key !== undefined &&
+    (yield* sql`SELECT 1 WHERE ${throughTasksOnly(sql, sql`${key}`)}`).length > 0
+  )
+    yield* sql`UPDATE kin_records SET task_automation_hold =
+        json_set(COALESCE(task_automation_hold, ${before}), '$.session', ${key})
+      WHERE org_id = ${orgId} AND record_id = ${recordId} AND register_id = 'work'`;
+  else if (actor === "person" || key !== undefined)
+    yield* sql`UPDATE kin_records SET task_automation_hold = NULL
+      WHERE org_id = ${orgId} AND record_id = ${recordId} AND task_automation_hold IS NOT NULL`;
 });
 
-// An overflow counter has no source row. It can still be shown, but can't authorize a wake.
-export const blockedFact = (
+export const heldTasks = Effect.fn("KinTasksKey.heldTasks")(function* (orgId: KinOrgId) {
+  const sql = yield* SqlClient.SqlClient;
+  return yield* sql<{
+    recordId: string;
+    projectId: string | null;
+    partyId: string | null;
+  }>`SELECT record_id AS "recordId",
+      CASE WHEN json_extract(task_automation_hold, '$.before.state') IN ('open', 'doing', 'waiting')
+        THEN json_extract(task_automation_hold, '$.before.project_id') END AS "projectId",
+      CASE WHEN side = 'ours' AND json_extract(task_automation_hold, '$.before.state') IN ('open', 'doing', 'waiting')
+        THEN json_extract(task_automation_hold, '$.before.party_id') END AS "partyId"
+    FROM kin_records WHERE org_id = ${orgId} AND register_id = 'work'
+      AND task_automation_hold IS NOT NULL ORDER BY record_id`;
+});
+
+const encodeAnchors = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
+
+export const taskAnchors = (
   sql: SqlClient.SqlClient,
-  org: Fragment,
-  subject: Fragment,
-  sense: Fragment,
+  recordId: Fragment,
+  ids: ReadonlyArray<string>,
 ) =>
-  sql`CASE WHEN ${sense} = 'sense_overflow' THEN ${hasNarrowKey(sql, org)}
-    ELSE ${automationTouched(sql, org, subject)} END`;
+  ids.length === 0
+    ? Effect.succeed(sql`0`)
+    : encodeAnchors(ids).pipe(
+        Effect.orDie,
+        Effect.map((json) => sql`${recordId} IN (SELECT value FROM json_each(${json}))`),
+      );
 
-export const isBlockedFact = Effect.fn("KinTasksKey.isBlockedFact")(function* (
-  orgId: KinOrgId,
-  fact: Pick<KinPulseFact, "sense" | "subject">,
-) {
-  if (fact.sense !== "sense_overflow" && fact.subject.recordId === undefined) return false;
-  const sql = yield* SqlClient.SqlClient;
-  const [hit] = yield* sql`SELECT 1 WHERE ${blockedFact(
-    sql,
-    sql`${orgId}`,
-    sql`${fact.subject.recordId ?? null}`,
-    sql`${fact.sense}`,
-  )}`;
-  return hit !== undefined;
-});
+export type TaskRead = "display" | "wake" | "before";
+
+export const taskPresent = (mode: TaskRead, sql: SqlClient.SqlClient, alias: Fragment) => {
+  if (mode === "display") return sql`1`;
+  return mode === "wake"
+    ? sql`${alias}.task_automation_hold IS NULL`
+    : sql`(${alias}.task_automation_hold IS NULL OR json_type(${alias}.task_automation_hold, '$.before') = 'object')`;
+};
+
+export const taskValue = (
+  mode: TaskRead,
+  sql: SqlClient.SqlClient,
+  alias: Fragment,
+  column:
+    | "title"
+    | "state"
+    | "project_id"
+    | "party_id"
+    | "due_at"
+    | "closed_at"
+    | "updated_at"
+    | "owner_kind"
+    | "owner_id",
+) => {
+  const current = sql`${alias}.${sql(column)}`;
+  return mode === "before"
+    ? sql`CASE WHEN ${alias}.task_automation_hold IS NULL THEN ${current}
+    ELSE json_extract(${alias}.task_automation_hold, ${`$.before.${column}`}) END`
+    : current;
+};

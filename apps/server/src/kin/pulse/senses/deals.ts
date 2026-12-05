@@ -1,3 +1,4 @@
+import { taskAnchors, taskPresent, taskValue } from "../../tasksKey/taskAutomation.ts";
 import {
   formatKinWhen,
   KIN_PROMISE_SENSES,
@@ -11,6 +12,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { cappedRows } from "./capped.ts";
 
 import { lastContacts } from "../../work/touches.ts";
+import { KIN_OWNER_LEVEL } from "../../work/teamView.ts";
 import { DAY_MS, thresholds } from "../thresholds.ts";
 import { daysAgoText, daysText, iso, type SenseContext, type SensedFact } from "./shared.ts";
 
@@ -70,6 +72,12 @@ export const dealSenses = Effect.fn("KinPulse.dealSenses")(function* (ctx: Sense
   const sql = yield* SqlClient.SqlClient;
   const { orgId, at } = ctx;
   const facts: Array<SensedFact> = [];
+  const mode = ctx.taskRead ?? "display";
+  const stepPresent = taskPresent(mode, sql, sql`w`);
+  const stepState = taskValue(mode, sql, sql`w`, "state");
+
+  const closed = taskValue(mode, sql, sql`w`, "closed_at");
+  const moved = taskValue(mode, sql, sql`w`, "updated_at");
   const deals = yield* cappedRows<DealRow>(
     ctx,
     facts,
@@ -89,15 +97,16 @@ export const dealSenses = Effect.fn("KinPulse.dealSenses")(function* (ctx: Sense
         AND w.record_id = l.record_id
         WHERE l.org_id = d.org_id AND l.kind = 'record' AND l.target = d.record_id
           AND w.register_id = 'work' AND w.side = 'ours'
-          AND w.state NOT IN ('done', 'dropped')) AS steps,
-      (SELECT MAX(w.closed_at) FROM kin_record_links l JOIN kin_records w ON w.org_id = l.org_id
+          AND (${stepPresent} AND ${stepState} NOT IN ('done', 'dropped')
+            ${ctx.automation === undefined ? sql`` : sql`OR json_extract(w.task_automation_hold, '$.before.state') IN ('open', 'doing', 'waiting')`})) AS steps,
+      (SELECT MAX(${closed}) FROM kin_record_links l JOIN kin_records w ON w.org_id = l.org_id
         AND w.record_id = l.record_id
         WHERE l.org_id = d.org_id AND l.kind = 'record' AND l.target = d.record_id
-          AND w.register_id = 'work') AS "stepClosedAt",
-      (SELECT MAX(w.updated_at) FROM kin_record_links l JOIN kin_records w ON w.org_id = l.org_id
+          AND w.register_id = 'work' AND ${stepPresent}) AS "stepClosedAt",
+      (SELECT MAX(${moved}) FROM kin_record_links l JOIN kin_records w ON w.org_id = l.org_id
         AND w.record_id = l.record_id
         WHERE l.org_id = d.org_id AND l.kind = 'record' AND l.target = d.record_id
-          AND w.register_id = 'work') AS "stepChangedAt",
+          AND w.register_id = 'work' AND ${stepPresent}) AS "stepChangedAt",
       (SELECT MAX(m.created_at) FROM kin_record_comments m
         WHERE m.org_id = d.org_id AND m.record_id = d.record_id AND m.removed_at IS NULL)
         AS "commentAt"
@@ -107,6 +116,7 @@ export const dealSenses = Effect.fn("KinPulse.dealSenses")(function* (ctx: Sense
     ORDER BY d.created_at, d.key`,
   );
   // A prospect's next step is any open entry of ours for it (`crm.ts` `next`), deal or none.
+  const anchoredOpen = yield* taskAnchors(sql, sql`c.record_id`, ctx.automation?.openClients ?? []);
   const prospects = yield* cappedRows<ProspectRow>(
     ctx,
     facts,
@@ -120,16 +130,17 @@ export const dealSenses = Effect.fn("KinPulse.dealSenses")(function* (ctx: Sense
     sql`SELECT c.record_id AS "recordId", c.key, c.title,
       c.owner_kind AS "ownerKind", c.owner_id AS "ownerId", c.created_at AS "createdAt",
       c.sensitive,
-      (SELECT MAX(w.closed_at) FROM kin_records w WHERE w.org_id = c.org_id
-        AND w.party_id = c.record_id AND w.register_id = 'work') AS "stepClosedAt"
+      (SELECT MAX(${closed}) FROM kin_records w WHERE w.org_id = c.org_id
+        AND w.party_id = c.record_id AND w.register_id = 'work' AND ${stepPresent}) AS "stepClosedAt"
     FROM kin_records c
     WHERE c.org_id = ${orgId} AND c.register_id = 'clients' AND c.category = 'prospect'
       AND c.state <> 'dropped'
+      AND NOT ${anchoredOpen}
       AND NOT EXISTS (SELECT 1 FROM kin_records d WHERE d.org_id = c.org_id
         AND d.register_id = 'deals' AND d.party_id = c.record_id AND d.state = 'open')
       AND NOT EXISTS (SELECT 1 FROM kin_records w WHERE w.org_id = c.org_id
         AND w.register_id = 'work' AND w.party_id = c.record_id AND w.side = 'ours'
-        AND w.state NOT IN ('done', 'dropped'))
+        AND ${taskPresent(mode === "before" ? "wake" : mode, sql, sql`w`)} AND w.state NOT IN ('done', 'dropped'))
     ORDER BY c.created_at, c.key`,
   );
   if (deals.length === 0 && prospects.length === 0) return [];
@@ -140,7 +151,13 @@ export const dealSenses = Effect.fn("KinPulse.dealSenses")(function* (ctx: Sense
     ),
   );
   const limits = yield* thresholds(orgId);
-  const contacts = yield* lastContacts(orgId, [...new Set(deals.map((deal) => deal.clientId))], at);
+  const contacts = yield* lastContacts(
+    orgId,
+    [...new Set(deals.map((deal) => deal.clientId))],
+    at,
+    KIN_OWNER_LEVEL,
+    mode,
+  );
   const quiet = limits("deal_quiet_days");
   for (const deal of deals) {
     const named = `${deal.title} for ${deal.clientTitle}`;

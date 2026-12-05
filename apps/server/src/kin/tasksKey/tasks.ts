@@ -188,7 +188,7 @@ const allowsState = Effect.fn("KinTasksKey.allowsState")(function* (
   const sql = yield* SqlClient.SqlClient;
   const [linked] = yield* sql`SELECT 1 WHERE
     EXISTS (SELECT 1 FROM kin_asks a, json_each(a.about_json) ref
-      WHERE a.org_id = ${holder.orgId} AND a.ending IS NULL AND ref.value = ${row.key})
+      WHERE a.org_id = ${holder.orgId} AND a.ending IS NULL AND ref.value = ${row.key.toUpperCase()})
     OR EXISTS (SELECT 1 FROM kin_questions q WHERE q.org_id = ${holder.orgId} AND q.state = 'open'
       AND instr(' ' || q.about || ' ', ${` ${row.key} `}) > 0)
     OR EXISTS (SELECT 1 FROM kin_widgets w JOIN kin_card_plans p

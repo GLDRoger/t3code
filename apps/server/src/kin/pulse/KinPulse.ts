@@ -69,7 +69,7 @@ import {
 } from "./told.ts";
 import { visibleOverflow } from "./senses/capped.ts";
 import { draftWakes } from "./draftWake.ts";
-import { hasAutomationTouch } from "../tasksKey/taskAutomation.ts";
+import { heldTasks, taskHeld } from "../tasksKey/taskAutomation.ts";
 import { factCards } from "./factCards.ts";
 import { reviewWakes } from "./reviewWake.ts";
 import {
@@ -97,7 +97,14 @@ const TICK_EVERY_MS = 15 * 60_000;
 const OUTSIDE_EVERY_MS = 3 * 60_000;
 const READ_CAP = 50;
 const decodeEvent = Schema.decodeUnknownEffect(KinEvent);
-const encodeScope = Schema.encodeEffect(Schema.fromJsonString(KinPulseFact.fields.scope));
+const encodeScope = Schema.encodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      ...KinPulseFact.fields.scope.fields,
+      displayOnly: Schema.optional(Schema.Boolean),
+    }),
+  ),
+);
 const encodeTickRows = Schema.encodeEffect(
   Schema.fromJsonString(
     Schema.Array(
@@ -149,25 +156,117 @@ export const context = Effect.fn("KinPulse.context")(function* (orgId: KinOrgId,
   } satisfies SenseContext;
 });
 
-/** Every sense over the org's rows as of `ctx.at`, before handling and viewers. */
-const senseIn = Effect.fn("KinPulse.sense")(function* (ctx: SenseContext) {
-  const facts = [
-    ...(yield* workSenses(ctx)),
+const sharedSenses = Effect.fnUntraced(function* (ctx: SenseContext) {
+  return [
     ...(yield* moneySenses(ctx)),
     ...(yield* systemSenses(ctx)),
-    ...(yield* clientSenses(ctx)),
     ...(yield* goalSenses(ctx)),
     ...(yield* numberSenses(ctx)),
+  ];
+});
+
+const relatedSenses = Effect.fnUntraced(function* (ctx: SenseContext) {
+  return [
+    ...(yield* clientSenses(ctx)),
     ...(yield* projectSenses(ctx)),
     ...(yield* dealSenses(ctx)),
   ];
-  return facts.toSorted(
+});
+
+const taskSenses = Effect.fnUntraced(function* (ctx: SenseContext) {
+  return [...(yield* workSenses(ctx)), ...(yield* relatedSenses(ctx))];
+});
+
+const sortFacts = (facts: ReadonlyArray<SensedFact>) =>
+  facts.toSorted(
     (a, b) =>
       Number(b.sense === "sense_overflow") - Number(a.sense === "sense_overflow") ||
       DateTime.toEpochMillis(a.since) - DateTime.toEpochMillis(b.since) ||
       (a.key < b.key ? -1 : 1),
   );
+
+/** Every sense over the org's rows as of `ctx.at`, before handling and viewers. */
+const senseIn = Effect.fn("KinPulse.sense")(function* (ctx: SenseContext) {
+  return sortFacts([...(yield* sharedSenses(ctx)), ...(yield* taskSenses(ctx))]);
 });
+
+const automationContext = (
+  ctx: SenseContext,
+  held: Effect.Success<ReturnType<typeof heldTasks>>,
+  taskRead: "wake" | "before" = "wake",
+) =>
+  ({
+    ...ctx,
+    taskRead,
+    automation: {
+      openProjects: [...new Set(held.flatMap(({ projectId }) => projectId ?? []))],
+      openClients: [...new Set(held.flatMap(({ partyId }) => partyId ?? []))],
+    },
+  }) satisfies SenseContext;
+
+const SILENCE_SENSES = new Set(["client_quiet", "client_cold", "deal_quiet", "project_quiet"]);
+const scopeOfFact = (fact: SensedFact) => `${fact.sense}:${fact.subject.recordId}`;
+
+const taskWakeSenses = Effect.fnUntraced(function* (
+  ctx: SenseContext,
+  held: Effect.Success<ReturnType<typeof heldTasks>>,
+) {
+  const wakes = yield* taskSenses(automationContext(ctx, held));
+  if (!wakes.some((fact) => SILENCE_SENSES.has(fact.sense))) return wakes;
+  // Forgetting someone's last contact or update isn't evidence that a client or project went quiet.
+  const prior = new Set(
+    (yield* relatedSenses(automationContext(ctx, held, "before"))).map(scopeOfFact),
+  );
+  return wakes.filter((fact) => !SILENCE_SENSES.has(fact.sense) || prior.has(scopeOfFact(fact)));
+});
+
+const senseForWake = Effect.fn("KinPulse.senseForWake")(function* (orgId: KinOrgId, at: number) {
+  const ctx = yield* context(orgId, at);
+  const held = yield* heldTasks(orgId);
+  return held.length === 0
+    ? yield* senseIn(ctx)
+    : sortFacts([...(yield* sharedSenses(ctx)), ...(yield* taskWakeSenses(ctx, held))]);
+});
+
+export const derivedFactStillStands = Effect.fn("KinPulse.derivedFactStillStands")(function* (
+  orgId: KinOrgId,
+  key: string,
+  at: number,
+) {
+  const held = yield* heldTasks(orgId);
+  if (held.length === 0) return true;
+  const ctx = automationContext(yield* context(orgId, at), held);
+  const facts = yield* key.startsWith("project_") ? projectSenses(ctx) : dealSenses(ctx);
+  return facts.some((fact) => fact.key === key);
+});
+export const blockedWakeFacts = Effect.fn("KinPulse.blockedWakeFacts")(function* (
+  orgId: KinOrgId,
+  keys: ReadonlyArray<string>,
+  at: number,
+) {
+  const blocked = new Set<string>();
+  if (keys.length === 0) return blocked;
+  const sql = yield* SqlClient.SqlClient;
+  const stored = yield* sql<{ key: string }>`SELECT f.fact_key AS key FROM kin_pulse_facts f
+    WHERE f.org_id = ${orgId} AND f.fact_key IN ${sql.in(keys)}
+      AND ${taskHeld(sql, sql`f.org_id`, sql`f.subject_record_id`)} ORDER BY f.fact_key`;
+  for (const { key } of stored) blocked.add(key);
+  const clients = keys.filter((key) => key.startsWith("client_waiting_on_us:"));
+  if (clients.length > 0) {
+    const held = yield* heldTasks(orgId);
+    if (held.length === 0) return blocked;
+    const ctx = yield* context(orgId, at);
+    const safe = new Set((yield* clientSenses(automationContext(ctx, held))).map(({ key }) => key));
+    const possible = clients.filter((key) => !safe.has(key));
+    if (possible.length === 0) return blocked;
+    const visible = yield* clientSenses(ctx);
+    const before = yield* clientSenses(automationContext(ctx, held, "before"));
+    const episodes = new Set([...visible, ...before].map(({ key }) => key));
+    for (const key of possible) if (episodes.has(key)) blocked.add(key);
+  }
+  return blocked;
+});
+
 const sense = (orgId: KinOrgId, at: number) => context(orgId, at).pipe(Effect.flatMap(senseIn));
 
 /** A hold reads as handled for clients that know nothing of holds, with `aside` for those that do. */
@@ -219,11 +318,6 @@ const withStored = (
   };
 };
 
-const mayWakeForFact = (orgId: KinOrgId, fact: SensedFact) =>
-  fact.sense === "client_waiting_on_us" && fact.subject.recordId !== undefined
-    ? hasAutomationTouch(orgId, fact.subject.recordId).pipe(Effect.map((touched) => !touched))
-    : Effect.succeed(true);
-
 /**
  * Of `keys`, the facts that would wake their agent now, sensed afresh rather than read from the
  * last tick: on, due to wake (a renewal at its draft stage), not handled and not set aside.
@@ -235,9 +329,8 @@ export const standingNow = Effect.fn("KinPulse.standingNow")(function* (
 ) {
   const wanted = new Set(keys);
   if (wanted.size === 0) return [];
-  const sensed = yield* Effect.filter(
-    (yield* sense(orgId, at)).filter((fact) => wanted.has(fact.key) && fact.wake === "now"),
-    (fact) => mayWakeForFact(orgId, fact),
+  const sensed = (yield* senseForWake(orgId, at)).filter(
+    (fact) => wanted.has(fact.key) && fact.wake === "now",
   );
   if (sensed.length === 0) return [];
   const shell = yield* KinShell.get(orgId);
@@ -470,6 +563,7 @@ export const read = Effect.fn("KinPulse.read")(function* (input: {
   readonly scope?: KinPulseScope | undefined;
   readonly includeHandled?: boolean | undefined;
   readonly excludeOverflow?: boolean | undefined;
+  readonly forWake?: boolean | undefined;
   /** What is set aside, without the facts it covers: for an agent asked about one. */
   readonly withAside?: boolean | undefined;
   /** The person reading, for "by you" and "on your word". */
@@ -482,7 +576,8 @@ export const read = Effect.fn("KinPulse.read")(function* (input: {
 }) {
   const { orgId, at, scope } = input;
   const shell = input.shell ?? (yield* KinShell.getForDisplay(orgId));
-  const current = input.sensed ?? (yield* sense(orgId, at));
+  const current =
+    input.sensed ?? (yield* input.forWake ? senseForWake(orgId, at) : sense(orgId, at));
   const sensed = input.excludeOverflow
     ? current.filter((fact) => fact.sense !== "sense_overflow")
     : current;
@@ -544,6 +639,29 @@ export const read = Effect.fn("KinPulse.read")(function* (input: {
   };
 });
 
+export const wakeAliases = Effect.fn("KinPulse.wakeAliases")(function* (input: {
+  readonly orgId: KinOrgId;
+  readonly at: number;
+  readonly facts: ReadonlyArray<KinPulseFact>;
+  readonly keys: ReadonlySet<string>;
+  readonly shell?: Shell | undefined;
+  readonly includeHandled?: boolean | undefined;
+}) {
+  const shown = new Set(input.facts.map(({ key }) => key));
+  const missing = new Set([...input.keys].filter((key) => !shown.has(key)));
+  if (missing.size === 0) return [];
+  return (yield* read({
+    orgId: input.orgId,
+    at: input.at,
+    shell: input.shell,
+    viewer: { _tag: "owner" },
+    includeHandled: input.includeHandled,
+    factKeys: missing,
+    forWake: true,
+    limit: 200,
+  })).facts;
+});
+
 /** What each org's last tick sensed, hashed: the server's own memory, gone on restart. */
 const lastSensed = new Map<KinOrgId, string>();
 const ENTRY_SENSES = new Set<string>(["entry_late", "entry_check"]);
@@ -560,6 +678,8 @@ const tellHolders = Effect.fn("KinPulse.tellHolders")(function* (
   stored: ReadonlyMap<string, StoredRow>,
   holds: ReadonlyArray<Hold>,
   shell: Shell,
+  heldIds: ReadonlySet<string>,
+  wakeKeys: ReadonlySet<string>,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const queue = yield* KinEventQueue.KinEventQueue;
@@ -637,7 +757,7 @@ const tellHolders = Effect.fn("KinPulse.tellHolders")(function* (
       const byCode: Array<KinPulseFact> = [];
       for (const fact of tell) {
         const recordId = fact.subject.recordId;
-        if (recordId !== undefined && (yield* hasAutomationTouch(orgId, recordId)))
+        if ((recordId !== undefined && heldIds.has(recordId)) || !wakeKeys.has(fact.key))
           byCode.push(fact);
         else byAgent.push(fact);
       }
@@ -871,7 +991,9 @@ export const tick = Effect.fn("KinPulse.tick")(function* (orgId: KinOrgId, at: n
   const refreshes = yield* KinRefreshObserver;
   // Sensed from committed rows before the transaction, on a reader: off the writer it needs.
   const ctx = yield* context(orgId, at).pipe(NodeSqliteClient.readOnly);
-  const facts = yield* senseIn(ctx).pipe(NodeSqliteClient.readOnly);
+  const shared = yield* sharedSenses(ctx).pipe(NodeSqliteClient.readOnly);
+  const work = yield* taskSenses(ctx).pipe(NodeSqliteClient.readOnly);
+  const facts = sortFacts([...shared, ...work]);
   const sensedText = yield* encodeSensed(
     facts.map((fact) => (fact.sense === "sense_overflow" ? { ...fact, since: iso(0) } : fact)),
   );
@@ -879,10 +1001,21 @@ export const tick = Effect.fn("KinPulse.tick")(function* (orgId: KinOrgId, at: n
   const result = yield* sql.withTransaction(
     Effect.gen(function* () {
       const shell = yield* KinShell.get(orgId);
+      const held = yield* heldTasks(orgId);
+      const heldIds = new Set(held.map(({ recordId }) => recordId));
+      const wakes =
+        held.length === 0 ? facts : sortFacts([...shared, ...(yield* taskWakeSenses(ctx, held))]);
+      const wakeKeys = new Set(wakes.map(({ key }) => key));
+      const current =
+        held.length === 0
+          ? facts
+          : [...new Map([...facts, ...wakes].map((fact) => [fact.key, fact])).values()];
       // Set-wise over one JSON array: a tick can sense thousands of facts.
       const rows = yield* encodeTickRows(
-        yield* Effect.forEach(facts, (fact) =>
-          encodeScope(fact.scope).pipe(
+        yield* Effect.forEach(current, (fact) =>
+          encodeScope(
+            wakeKeys.has(fact.key) ? fact.scope : { ...fact.scope, displayOnly: true },
+          ).pipe(
             Effect.map((scope) => ({
               key: fact.key,
               sense: fact.sense,
@@ -907,16 +1040,29 @@ export const tick = Effect.fn("KinPulse.tick")(function* (orgId: KinOrgId, at: n
       if (reopened.length > 0)
         yield* sql`DELETE FROM kin_pulse_told WHERE org_id = ${orgId}
           AND fact_key IN (SELECT value FROM json_each(${yield* encodeKeys(reopened.map((row) => row.key))}))`;
-      yield* sql`UPDATE kin_pulse_facts SET last_seen_at = ${at}
-        WHERE org_id = ${orgId} AND fact_key IN (${sensedKeys})`;
-      const cleared = yield* sql<{ fact_key: string }>`UPDATE kin_pulse_facts SET cleared_at = ${at}
+      yield* sql`UPDATE kin_pulse_facts AS f
+        SET last_seen_at = ${at}, scope_json = json_extract(r.value, '$.scope')
+        FROM json_each(${rows}) r
+        WHERE f.org_id = ${orgId} AND f.fact_key = json_extract(r.value, '$.key')`;
+      const cleared = yield* sql<{ key: string }>`UPDATE kin_pulse_facts SET cleared_at = ${at}
         WHERE org_id = ${orgId} AND cleared_at IS NULL AND last_seen_at < ${at}
-        RETURNING fact_key`;
+        RETURNING fact_key AS key`;
+      if (cleared.length > 0 && held.length > 0) {
+        // Removing a held input must not turn "this stopped being true" into a new review wake.
+        const keys = new Set(cleared.map(({ key }) => key));
+        const prior = (yield* taskSenses(automationContext(ctx, held, "before")))
+          .filter((fact) => keys.has(fact.key))
+          .map((fact) => fact.key);
+        if (prior.length > 0)
+          yield* sql`UPDATE kin_pulse_facts SET scope_json = json_set(scope_json, '$.displayOnly', 1)
+            WHERE org_id = ${orgId} AND fact_key IN
+              (SELECT value FROM json_each(${yield* encodeKeys(prior)}))`;
+      }
       const moved = inserted.length + reopened.length + cleared.length;
 
       const stored = yield* storedRows(
         orgId,
-        facts.map((fact) => fact.key),
+        current.map((fact) => fact.key),
       );
       const holds = yield* liveHolds(orgId, at);
       // Owner-level screens read Needs attention again only on this topic, so any change to what
@@ -934,7 +1080,7 @@ export const tick = Effect.fn("KinPulse.tick")(function* (orgId: KinOrgId, at: n
       const muted = facts.filter((fact) => quiet(fact, shell, onDeals));
       if (muted.length > 0) yield* markQuiet(ctx, muted);
       const woken: Array<string> = [];
-      const latestWakeKeys = facts.flatMap((fact) => {
+      const latestWakeKeys = wakes.flatMap((fact) => {
         const wokeAt = stored.get(fact.key)?.wokeAt;
         return fact.wake === "now" && wokeAt != null && !quiet(fact, shell, onDeals)
           ? [`${fact.key}:${wokeAt}`]
@@ -959,11 +1105,10 @@ export const tick = Effect.fn("KinPulse.tick")(function* (orgId: KinOrgId, at: n
             AND dedupe_key IN ${sql.in(latestWakeKeys.slice(start, start + 500))}
           ORDER BY dedupe_key`)
           failedWakes.add(row.key);
-      for (const fact of facts) {
+      for (const fact of wakes) {
         if (quiet(fact, shell, onDeals)) continue;
         const row = stored.get(fact.key);
         if (fact.wake !== "now" || fact.actor._tag !== "agent") continue;
-        if (!(yield* mayWakeForFact(orgId, fact))) continue;
         if (row === undefined || handledOf(row, at, fact) !== null) continue;
         const personId = agentParty(fact.actor.agentId);
         const delivery = {
@@ -1037,29 +1182,31 @@ export const tick = Effect.fn("KinPulse.tick")(function* (orgId: KinOrgId, at: n
         sees: (personId) => visibleTo(orgId, { _tag: "people", people: [personId] }, facts, shell),
         shell,
       });
-      const told = yield* tellHolders(ctx, facts, stored, holds, shell);
-      const open = facts.flatMap((sensed): Array<KinPulseFact> => {
-        const {
-          yours: _yours,
-          quietForMs: _quietForMs,
-          section: _section,
-          overflow: _overflow,
-          extraSection: _extraSection,
-          paymentChoice: _paymentChoice,
-          ...fact
-        } = sensed;
-        const handled = handledOf(stored.get(fact.key), at, sensed);
-        const aside =
-          asideOf(fact, holds, { _tag: "owner" }) !== undefined ||
-          (fact.actor._tag === "person" &&
-            asideOf(fact, holds, { _tag: "people", people: [fact.actor.personId] }) !== undefined);
-        return handled === null && !aside ? [{ ...fact, handled }] : [];
-      });
+      const told = yield* tellHolders(ctx, current, stored, holds, shell, heldIds, wakeKeys);
+      const openFacts = (some: ReadonlyArray<SensedFact>) =>
+        some.flatMap((sensed): Array<KinPulseFact> => {
+          const {
+            yours: _yours,
+            quietForMs: _quietForMs,
+            section: _section,
+            overflow: _overflow,
+            extraSection: _extraSection,
+            paymentChoice: _paymentChoice,
+            ...fact
+          } = sensed;
+          const handled = handledOf(stored.get(fact.key), at, sensed);
+          const aside =
+            asideOf(fact, holds, { _tag: "owner" }) !== undefined ||
+            (fact.actor._tag === "person" &&
+              asideOf(fact, holds, { _tag: "people", people: [fact.actor.personId] }) !==
+                undefined);
+          return handled === null && !aside ? [{ ...fact, handled }] : [];
+        });
       // What only a person can answer: one tap on Kin's own card (`factCards.ts`).
       yield* factCards({
         ctx,
         sensed: facts,
-        open: open.filter((fact) => !quiet(fact, shell, onDeals)),
+        open: openFacts(facts).filter((fact) => !quiet(fact, shell, onDeals)),
         sees: (personId, some) =>
           visibleTo(orgId, { _tag: "people", people: [personId] }, some, shell),
       });
@@ -1071,7 +1218,7 @@ export const tick = Effect.fn("KinPulse.tick")(function* (orgId: KinOrgId, at: n
       // A person's own task, due now: an agent makes its first piece for them (`draftWake.ts`).
       const drafted = yield* draftWakes({
         ctx,
-        open,
+        open: openFacts(wakes),
         sees: (personId, some) => visibleTo(orgId, { _tag: "people", people: [personId] }, some),
       });
       // An agent's unread messages whose subject moved on: one wake to keep them true.
@@ -1083,7 +1230,7 @@ export const tick = Effect.fn("KinPulse.tick")(function* (orgId: KinOrgId, at: n
           keepTick(orgId, at, facts);
         }),
       );
-      gone = cleared.map((row) => row.fact_key);
+      gone = cleared.map((row) => row.key);
       return {
         facts: facts.length,
         cleared: cleared.length,

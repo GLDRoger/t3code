@@ -69,6 +69,8 @@ import { ghApiLayer, KinGitHubApi } from "../github/GitHubWatch.ts";
 import { askedReviewMayStart } from "../github/reviewAsk.ts";
 import { reviewStillDue } from "../pulse/reviewWake.ts";
 import { offTurnTexts } from "../pulse/senses/numbers.ts";
+import { blockedWakeFacts } from "../pulse/KinPulse.ts";
+import { calendarWakeHeld } from "../pulse/outside.ts";
 import { isPrepareWake, prepareWakeText, wakeHeldUntil } from "../pulse/prepareWake.ts";
 import { reportRuleWordingChanged } from "../arrivals/ruleWake.ts";
 import { holdRuleWake } from "../arrivals/ruleRunStore.ts";
@@ -770,6 +772,27 @@ const make = Effect.gen(function* () {
         return !(yield* reviewStillDue(orgId, event));
       // A person's own task: no longer theirs and due, or this agent may no longer draft it.
       if (event._tag === "pulse" && isDraftWake(event)) return yield* draftWakeGone(orgId, event);
+      if (event._tag === "pulse" && event.checkIn === undefined) {
+        if (yield* calendarWakeHeld(orgId, event.outside ?? [])) return true;
+        if (event.factKeys.length > 0) {
+          const at = yield* Clock.currentTimeMillis;
+          const gone = yield* sql.withTransaction(
+            Effect.gen(function* () {
+              const blocked = yield* blockedWakeFacts(orgId, event.factKeys, at).pipe(provideSql);
+              if (blocked.size === 0) return false;
+              yield* sql`DELETE FROM kin_pulse_told WHERE org_id = ${orgId}
+              AND event_id = ${event.eventId} AND fact_key IN ${sql.in([...blocked])}`;
+              yield* sql`UPDATE kin_pulse_facts SET woke_at = NULL WHERE org_id = ${orgId}
+              AND fact_key IN ${sql.in([...blocked])} AND woke_at = ${DateTime.toEpochMillis(event.receivedAt)}`;
+              return (
+                event.factKeys.every((key) => blocked.has(key)) &&
+                (event.outside?.length ?? 0) === 0
+              );
+            }),
+          );
+          if (gone) return true;
+        }
+      }
       // Bills someone added, every one answered or taken back since they were queued.
       if (event._tag === "bills.read")
         return !(yield* Bills.stillToRead(orgId, event.bills).pipe(provideSql));

@@ -36,7 +36,7 @@ import { openDeclines, reserveDeclines } from "./declines.ts";
 import { leftOpen, reserveLeft } from "./leftForCheckIn.ts";
 import { markTold, toldBy, untold } from "./told.ts";
 import * as KinShell from "../shell/KinShell.ts";
-import { automationTouched, isBlockedFact } from "../tasksKey/taskAutomation.ts";
+import { heldTasks } from "../tasksKey/taskAutomation.ts";
 import { sectionOfList } from "../shell/sections.ts";
 import { agentQuietUntil } from "../triggers/quietHold.ts";
 import { DAY_MS, MINUTE_MS } from "../durations.ts";
@@ -134,7 +134,7 @@ export const coveredToday = Effect.fn("KinPulse.coveredToday")(function* (input:
       : ("morning" as const);
 });
 
-const hasDueToday = Effect.fn("KinPulse.checkInDueToday")(function* (
+const hasWakeDueToday = Effect.fn("KinPulse.checkInDueToday")(function* (
   orgId: KinOrgId,
   day: string,
   zone: string,
@@ -145,7 +145,7 @@ const hasDueToday = Effect.fn("KinPulse.checkInDueToday")(function* (
   const through = endOfDay(day, zone);
   const rows = yield* sql<{ listId: string }>`SELECT DISTINCT register_id AS "listId"
     FROM kin_records r WHERE r.org_id = ${orgId} AND r.state IN ('open', 'doing', 'waiting')
-      AND NOT ${automationTouched(sql, sql`r.org_id`, sql`r.record_id`)}
+      AND r.task_automation_hold IS NULL
       AND (due_at BETWEEN ${from} AND ${through}
         OR (register_id = 'work' AND category = 'meeting' AND date_at BETWEEN ${from} AND ${through}))
     ORDER BY register_id`;
@@ -160,7 +160,7 @@ const hasDueToday = Effect.fn("KinPulse.checkInDueToday")(function* (
  * With nothing untold a slot can skip; Run now tells every open fact. `slot`,
  * the host day, keys the event; `day`, the company's, is what the fold and the evening go by.
  */
-export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
+const readAndQueueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
   readonly orgId: KinOrgId;
   readonly agentId: KinAgentId;
   readonly scheduleId: KinMemoryItemId;
@@ -178,6 +178,7 @@ export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
   readonly outside: OutsideRead;
   readonly sumUp?: boolean;
 }) {
+  const sql = yield* SqlClient.SqlClient;
   const queue = yield* KinEventQueue.KinEventQueue;
   const { orgId, at } = input;
   // Only open facts: one in hand or set aside is not news, and comes back as news when it ends.
@@ -186,7 +187,6 @@ export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
   const slot = input.manualId ?? dayIn(input.dueAt, input.zone);
   const dedupeKey = `checkin:${input.scheduleId}:${slot}`;
   const eventId = KinEventId.make(`pulse-${sha(`${orgId}\0${dedupeKey}`).slice(0, 32)}`);
-  const sql = yield* SqlClient.SqlClient;
   const company = yield* ownerZone(orgId);
   // The minute is picked in the window as it stands that day, never from a late start: a run
   // that starts after its minute fires at once.
@@ -300,17 +300,33 @@ export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
     input.scheduleId === MORNING || input.manualId !== undefined
       ? new Set<string>()
       : yield* importedSince(orgId, fresh, startOfDay(dayIn(at, company), company));
-  const tell = yield* Effect.filter(fresh, (fact) => {
-    const recordId = fact.subject.recordId;
-    if (recordId !== undefined && imported.has(recordId)) return Effect.succeed(false);
-    return input.manualId === undefined
-      ? isBlockedFact(orgId, fact).pipe(Effect.map((blocked) => !blocked))
-      : Effect.succeed(true);
-  });
+  const notImported = (fact: (typeof fresh)[number]) =>
+    fact.subject.recordId === undefined || !imported.has(fact.subject.recordId);
+  const tell = fresh.filter(notImported);
+  const eligible =
+    input.manualId === undefined && (yield* heldTasks(orgId)).length > 0
+      ? (yield* KinPulse.read({
+          orgId,
+          at,
+          viewer: { _tag: "owner" },
+          limit: 200,
+          forWake: true,
+        })).facts
+      : undefined;
+  const canWake =
+    eligible === undefined
+      ? tell
+      : (yield* untold({ ...told, facts: eligible.filter(notImported) })).concat(
+          eligible.filter((fact) => theirs.has(fact.key) && notImported(fact)),
+        );
+  const given =
+    eligible === undefined
+      ? tell
+      : [...new Map([...tell, ...canWake].map((fact) => [fact.key, fact])).values()];
   const left = yield* leftOpen(orgId, input.agentId, agent.owner);
   const declines = { ...told, replacing: heldPast.map(({ eventId }) => eventId) };
   if (
-    tell.length === 0 &&
+    canWake.length === 0 &&
     sent.length === 0 &&
     left.length === 0 &&
     input.scheduleId !== WEEKLY &&
@@ -327,7 +343,7 @@ export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
     if (!workingMorning && !manualBrief) {
       const due =
         day !== undefined && (input.scheduleId === MORNING || input.scheduleId === EVENING)
-          ? yield* hasDueToday(orgId, day, company)
+          ? yield* hasWakeDueToday(orgId, day, company)
           : false;
       if (!due && input.sumUp !== true) return { _tag: "nothing_new" } as const;
     }
@@ -396,7 +412,7 @@ export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
                   itemSource(orgId, input.scheduleId, schedule?.sourceEvent),
                 ),
                 Effect.flatMap((source) => stampEvent(orgId, eventId, source)),
-                Effect.andThen(markTold({ ...told, eventId, facts: tell })),
+                Effect.andThen(markTold({ ...told, eventId, facts: given })),
                 Effect.andThen(reserveLeft({ ...told, eventId, holdIds: left })),
                 Effect.andThen(reserveDeclines({ ...declines, eventId })),
                 Effect.andThen(
@@ -417,8 +433,11 @@ export const queueCheckIn = Effect.fn("KinPulse.checkIn")(function* (input: {
   );
   return {
     _tag: queued,
-    facts: tell.length,
+    facts: given.length,
     outside: sent.length,
     notBefore: notBefore ?? at,
   } as const;
 });
+
+export const queueCheckIn = (input: Parameters<typeof readAndQueueCheckIn>[0]) =>
+  Effect.flatMap(SqlClient.SqlClient, (sql) => sql.withTransaction(readAndQueueCheckIn(input)));

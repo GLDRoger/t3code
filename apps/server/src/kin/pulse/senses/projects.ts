@@ -1,3 +1,4 @@
+import { taskAnchors, taskPresent, taskValue } from "../../tasksKey/taskAutomation.ts";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import { cappedRows } from "./capped.ts";
@@ -81,12 +82,17 @@ const meetingWho = (
  * entries' are read apart, entries first (CROSS JOIN keeps that order): one OR over both made
  * SQLite walk every change in the org once per project.
  */
-export const projectLastMoved = (sql: SqlClient.SqlClient) => sql`MAX(
+export const projectLastMoved = (
+  sql: SqlClient.SqlClient,
+  mode: SenseContext["taskRead"] = "display",
+) =>
+  sql`MAX(
     COALESCE((SELECT MAX(ch.at) FROM kin_record_changes ch
       WHERE ch.org_id = r.org_id AND ch.record_id = r.record_id), -1),
     COALESCE((SELECT MAX(ch.at) FROM kin_records t
       CROSS JOIN kin_record_changes ch ON ch.org_id = t.org_id AND ch.record_id = t.record_id
-      WHERE t.org_id = r.org_id AND t.project_id = r.record_id), -1))`;
+      WHERE t.org_id = r.org_id AND t.project_id = r.record_id
+        AND ${taskPresent(mode, sql, sql`t`)}), -1))`;
 
 export const projectSenses = Effect.fn("KinPulse.projectSenses")(function* (ctx: SenseContext) {
   const sql = yield* SqlClient.SqlClient;
@@ -97,6 +103,17 @@ export const projectSenses = Effect.fn("KinPulse.projectSenses")(function* (ctx:
   const followUp = limits("meeting_follow_up_hours");
   const soon = limits("due_soon_hours");
 
+  const mode = ctx.taskRead ?? "display";
+  const anchoredOpen = yield* taskAnchors(
+    sql,
+    sql`r.record_id`,
+    ctx.automation?.openProjects ?? [],
+  );
+  const openWork = sql`EXISTS (SELECT 1 FROM kin_records t WHERE t.org_id = r.org_id
+    AND t.project_id = r.record_id AND t.register_id IN ('milestones', 'work')
+    AND ${taskPresent(mode === "before" ? "wake" : mode, sql, sql`t`)}
+    AND t.state IN ${sql.in(OPEN)})`;
+  const taskState = taskValue(mode, sql, sql`t`, "state");
   // milestone_late and milestone_at_risk: the spine's own rule, on open milestones of open projects.
   const milestones = yield* cappedRows<EntryRow>(
     ctx,
@@ -116,10 +133,10 @@ export const projectSenses = Effect.fn("KinPulse.projectSenses")(function* (ctx:
     milestones.length === 0
       ? []
       : yield* sql<{ milestone: string; state: string; dueAt: number | null }>`SELECT
-          json_extract(fields_json, '$.milestone') AS milestone, state, due_at AS "dueAt"
-        FROM kin_records WHERE org_id = ${orgId} AND register_id = 'work'
+          json_extract(fields_json, '$.milestone') AS milestone, ${taskState} AS state, ${taskValue(mode, sql, sql`t`, "due_at")} AS "dueAt"
+        FROM kin_records t WHERE org_id = ${orgId} AND register_id = 'work' AND ${taskPresent(mode, sql, sql`t`)}
           AND json_extract(fields_json, '$.milestone') IN ${sql.in(milestones.map((row) => row.key))}
-          AND state <> 'dropped'
+          AND ${taskState} <> 'dropped'
         ORDER BY key`;
   for (const row of milestones) {
     const mine = tasks
@@ -172,10 +189,8 @@ export const projectSenses = Effect.fn("KinPulse.projectSenses")(function* (ctx:
       json_extract(r.fields_json, '$.billing') AS billing
     FROM ${entryJoins(sql)}
     WHERE r.org_id = ${orgId} AND r.register_id = 'projects' AND r.state = 'open'
-      AND r.created_at <= ${at - PLAN_GRACE_MS}
-      AND NOT EXISTS (SELECT 1 FROM kin_records t WHERE t.org_id = r.org_id
-        AND t.project_id = r.record_id AND t.register_id IN ('milestones', 'work')
-        AND t.state IN ${sql.in(OPEN)})
+      AND NOT ${anchoredOpen} AND r.created_at <= ${at - PLAN_GRACE_MS}
+      AND NOT ${openWork}
     ORDER BY r.created_at, r.key`,
   );
   for (const row of unplanned) {
@@ -207,12 +222,22 @@ export const projectSenses = Effect.fn("KinPulse.projectSenses")(function* (ctx:
     },
     sql`SELECT * FROM (
     SELECT ${entryColumns(sql)},
-      ${projectLastMoved(sql)} AS "lastAt"
+      ${
+        mode === "before"
+          ? sql`MAX(${projectLastMoved(sql, "wake")}, COALESCE(prior.at, -1))`
+          : projectLastMoved(sql, mode)
+      } AS "lastAt"
     FROM ${entryJoins(sql)}
+    ${
+      mode === "before"
+        ? sql`LEFT JOIN (SELECT json_extract(task_automation_hold, '$.before.project_id') AS id,
+        MAX(json_extract(task_automation_hold, '$.before.updated_at')) AS at
+      FROM kin_records WHERE org_id = ${orgId} AND register_id = 'work'
+        AND task_automation_hold IS NOT NULL GROUP BY id) prior ON prior.id = r.record_id`
+        : sql``
+    }
     WHERE r.org_id = ${orgId} AND r.register_id = 'projects' AND r.state = 'open'
-      AND EXISTS (SELECT 1 FROM kin_records t WHERE t.org_id = r.org_id
-        AND t.project_id = r.record_id AND t.register_id IN ('milestones', 'work')
-        AND t.state IN ${sql.in(OPEN)}))
+      AND (${openWork} ${mode === "before" ? sql`OR ${anchoredOpen}` : sql``}))
     WHERE "lastAt" >= 0 AND "lastAt" <= ${at - DAY_MS}
     ORDER BY "lastAt", key`,
   );
@@ -246,7 +271,7 @@ export const projectSenses = Effect.fn("KinPulse.projectSenses")(function* (ctx:
       access: "work",
     },
     sql`${selectRecords(sql, undefined, false)}
-    WHERE r.org_id = ${orgId} AND r.register_id = 'work' AND r.state IN ${sql.in(OPEN)}
+    WHERE r.org_id = ${orgId} AND r.register_id = 'work' AND ${taskPresent(mode, sql, sql`r`)} AND ${taskValue(mode, sql, sql`r`, "state")} IN ${sql.in(OPEN)}
       AND json_extract(r.fields_json, '$.fromDoc') IS NOT NULL AND r.updated_at <= ${at}
     ORDER BY r.key`,
   );
@@ -286,8 +311,8 @@ export const projectSenses = Effect.fn("KinPulse.projectSenses")(function* (ctx:
     sql`SELECT ${entryColumns(sql)},
       r.fields_json AS "fieldsJson"
     FROM ${entryJoins(sql)}
-    WHERE r.org_id = ${orgId} AND r.register_id = 'work' AND r.category = 'meeting'
-      AND r.state IN ${sql.in(OPEN)} AND r.date_at IS NOT NULL
+    WHERE r.org_id = ${orgId} AND r.register_id = 'work' AND ${taskPresent(mode, sql, sql`r`)} AND r.category = 'meeting'
+      AND ${taskValue(mode, sql, sql`r`, "state")} IN ${sql.in(OPEN)} AND r.date_at IS NOT NULL
       AND r.date_at > ${at - MEETING_LOOKBACK_MS} AND r.date_at <= ${at + toMs(soon)}
     ORDER BY r.date_at, r.key`,
   );

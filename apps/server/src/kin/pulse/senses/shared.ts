@@ -13,6 +13,8 @@ import * as DateTime from "effect/DateTime";
 import { billingClientFromProject } from "../../work/billTo.ts";
 import type * as SqlClient from "effect/sql/SqlClient";
 
+import type { Fragment } from "effect/sql/Statement";
+import type { TaskRead } from "../../tasksKey/taskAutomation.ts";
 import type { CreditMatch } from "../../work/statements/invoiceCredits.ts";
 import type { Overflow } from "./capped.ts";
 import type { SectionId } from "../../shell/sections.ts";
@@ -32,6 +34,11 @@ export interface SenseContext {
   /** The Tech agent (engineering), else the Chief of staff. */
   readonly tech: KinAgentId | undefined;
   readonly liveAgents: ReadonlySet<string>;
+  readonly taskRead?: TaskRead;
+  readonly automation?: {
+    readonly openProjects: ReadonlyArray<string>;
+    readonly openClients: ReadonlyArray<string>;
+  };
 }
 
 /**
@@ -75,8 +82,11 @@ export interface EntryRow {
   readonly number: unknown;
 }
 
-export const entryColumns = (sql: SqlClient.SqlClient) => sql`r.record_id AS "recordId", r.key,
-  r.title, r.owner_kind AS "ownerKind", r.owner_id AS "ownerId", r.due_at AS "dueAt",
+export const entryColumns = (
+  sql: SqlClient.SqlClient,
+  dueAt: Fragment = sql`r.due_at`,
+) => sql`r.record_id AS "recordId", r.key,
+  r.title, r.owner_kind AS "ownerKind", r.owner_id AS "ownerId", ${dueAt} AS "dueAt",
   r.date_at AS "dateAt", r.created_at AS "createdAt", r.updated_at AS "updatedAt",
   r.amount_minor AS "amountMinor", r.currency, ${labelledNow(sql)} AS sensitive,
   p.key AS "projectKey", p.title AS "projectTitle", c.key AS "clientKey", c.title AS "clientTitle",

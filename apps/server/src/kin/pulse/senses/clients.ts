@@ -47,7 +47,7 @@ export const clientSenses = Effect.fn("KinPulse.clientSenses")(function* (ctx: S
     : money
       ? "calls, meetings, mail and payments"
       : "calls, meetings and mail";
-  const sensed = yield* Touches.clientSenses(ctx.orgId, ctx.at, { invoices, money });
+  const sensed = yield* Touches.clientSenses(ctx.orgId, ctx.at, { invoices, money }, ctx.taskRead);
   return sensed.map((one): SensedFact => ({
     sense: one.sense,
     family: "work",

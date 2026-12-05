@@ -1,3 +1,4 @@
+import { taskPresent, taskValue } from "../../tasksKey/taskAutomation.ts";
 import { KinAgentId, type KinOrgId, KinPersonId, type KinPulseActor } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -62,6 +63,19 @@ export const workSenses = Effect.fn("KinPulse.workSenses")(function* (ctx: Sense
   const stalled = limits("stalled_after_days");
   const waiting = limits("waiting_too_long_days");
 
+  const mode = ctx.taskRead ?? "display";
+  const present = taskPresent(mode, sql, sql`r`);
+  const state = taskValue(mode, sql, sql`r`, "state");
+  const dueAt = taskValue(mode, sql, sql`r`, "due_at");
+  const ownerKind = taskValue(mode, sql, sql`r`, "owner_kind");
+  const ownerId = taskValue(mode, sql, sql`r`, "owner_id");
+  const lastChanged = sql`COALESCE((SELECT MAX(ch.at) FROM kin_record_changes ch
+    WHERE ch.org_id = r.org_id AND ch.record_id = r.record_id), r.updated_at)`;
+  const beforeChange = (change: typeof lastChanged) =>
+    mode === "before"
+      ? sql`CASE WHEN r.task_automation_hold IS NULL THEN ${change}
+        ELSE ${taskValue(mode, sql, sql`r`, "updated_at")} END`
+      : change;
   // task_late and theirs_late: an open entry whose due date and grace have passed.
   const late = yield* cappedRows<EntryRow & { side: string }>(
     ctx,
@@ -72,11 +86,11 @@ export const workSenses = Effect.fn("KinPulse.workSenses")(function* (ctx: Sense
       access: "work",
       cap: SENSE_CAP * 2,
     },
-    sql`SELECT ${entryColumns(sql)}, r.side
+    sql`SELECT ${entryColumns(sql, dueAt)}, r.side
     FROM ${entryJoins(sql)}
-    WHERE r.org_id = ${orgId} AND r.register_id = 'work' AND r.state IN ${sql.in(OPEN)}
-      AND r.due_at IS NOT NULL AND r.due_at <= ${at - toMs(grace)}
-    ORDER BY r.due_at, r.key`,
+    WHERE r.org_id = ${orgId} AND r.register_id = 'work' AND ${present} AND ${state} IN ${sql.in(OPEN)}
+      AND ${dueAt} IS NOT NULL AND ${dueAt} <= ${at - toMs(grace)}
+    ORDER BY ${dueAt}, r.key`,
   );
   // A holder away right now: their late task says until when, so nobody chases them meanwhile.
   const awayRows = yield* sql<{ personId: string; name: string; day: string; zone: string | null }>`
@@ -112,10 +126,10 @@ export const workSenses = Effect.fn("KinPulse.workSenses")(function* (ctx: Sense
       plural: "tasks due soon",
       access: "work",
     },
-    sql`SELECT ${entryColumns(sql)} FROM ${entryJoins(sql)}
-    WHERE r.org_id = ${orgId} AND r.register_id = 'work' AND r.side = 'ours' AND r.state = 'open'
-      AND r.due_at IS NOT NULL AND r.due_at > ${at} AND r.due_at <= ${at + toMs(soon)}
-    ORDER BY r.due_at, r.key`,
+    sql`SELECT ${entryColumns(sql, dueAt)} FROM ${entryJoins(sql)}
+    WHERE r.org_id = ${orgId} AND r.register_id = 'work' AND ${present} AND r.side = 'ours' AND ${state} = 'open'
+      AND ${dueAt} IS NOT NULL AND ${dueAt} > ${at} AND ${dueAt} <= ${at + toMs(soon)}
+    ORDER BY ${dueAt}, r.key`,
   );
   for (const row of due) {
     const left = elapsed(at, row.dueAt!, "hours");
@@ -144,9 +158,9 @@ export const workSenses = Effect.fn("KinPulse.workSenses")(function* (ctx: Sense
     sql`
     SELECT ${entryColumns(sql)}, h.display_name AS holder, h.removed_at AS "removedAt"
     FROM ${entryJoins(sql)}
-    JOIN kin_people h ON h.org_id = r.org_id AND r.owner_kind = 'person'
-      AND h.person_id = r.owner_id AND h.removed_at IS NOT NULL
-    WHERE r.org_id = ${orgId} AND r.register_id = 'work' AND r.state IN ${sql.in(OPEN)}
+    JOIN kin_people h ON h.org_id = r.org_id AND ${ownerKind} = 'person'
+      AND h.person_id = ${ownerId} AND h.removed_at IS NOT NULL
+    WHERE r.org_id = ${orgId} AND r.register_id = 'work' AND ${present} AND ${state} IN ${sql.in(OPEN)}
     ORDER BY h.removed_at, r.key`,
   );
   for (const row of orphaned)
@@ -171,10 +185,9 @@ export const workSenses = Effect.fn("KinPulse.workSenses")(function* (ctx: Sense
       access: "work",
     },
     sql`SELECT * FROM (SELECT ${entryColumns(sql)},
-      COALESCE((SELECT MAX(ch.at) FROM kin_record_changes ch
-        WHERE ch.org_id = r.org_id AND ch.record_id = r.record_id), r.updated_at) AS "lastAt"
+      ${beforeChange(lastChanged)} AS "lastAt"
     FROM ${entryJoins(sql)}
-    WHERE r.org_id = ${orgId} AND r.register_id = 'work' AND r.state = 'doing')
+    WHERE r.org_id = ${orgId} AND r.register_id = 'work' AND ${present} AND ${state} = 'doing')
     WHERE "lastAt" <= ${at - toMs(stalled)}
     ORDER BY "lastAt", key`,
   );
@@ -203,7 +216,7 @@ export const workSenses = Effect.fn("KinPulse.workSenses")(function* (ctx: Sense
       plural: "tasks waiting on someone",
       access: "work",
     },
-    sql`SELECT * FROM (SELECT ${entryColumns(sql)}, ${waitingSince(sql, "r")} AS since,
+    sql`SELECT * FROM (SELECT ${entryColumns(sql)}, ${beforeChange(waitingSince(sql, "r"))} AS since,
       r.waiting_on_kind AS "onKind", r.waiting_on_id AS "onId",
       COALESCE(wp.display_name, wa.display_name) AS "onName"
     FROM ${entryJoins(sql)}
@@ -211,7 +224,7 @@ export const workSenses = Effect.fn("KinPulse.workSenses")(function* (ctx: Sense
       AND wp.person_id = r.waiting_on_id
     LEFT JOIN kin_agents wa ON r.waiting_on_kind = 'agent' AND wa.org_id = r.org_id
       AND wa.agent_id = r.waiting_on_id
-    WHERE r.org_id = ${orgId} AND r.register_id = 'work' AND r.state = 'waiting')
+    WHERE r.org_id = ${orgId} AND r.register_id = 'work' AND ${present} AND ${state} = 'waiting')
     WHERE since <= ${at - toMs(waiting)}
     ORDER BY since, key`,
   );
@@ -250,8 +263,8 @@ export const workSenses = Effect.fn("KinPulse.workSenses")(function* (ctx: Sense
       access: "work",
     },
     sql`SELECT ${entryColumns(sql)} FROM ${entryJoins(sql)}
-    WHERE r.org_id = ${orgId} AND r.register_id = 'work' AND r.confirmed = 0
-      AND r.state IN ${sql.in(OPEN)} AND r.created_at <= ${at - DAY_MS}
+    WHERE r.org_id = ${orgId} AND r.register_id = 'work' AND ${present} AND r.confirmed = 0
+      AND ${state} IN ${sql.in(OPEN)} AND r.created_at <= ${at - DAY_MS}
     ORDER BY r.created_at, r.key`,
   );
   for (const row of suggested)

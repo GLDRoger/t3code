@@ -3312,10 +3312,10 @@ describe("Kin migrations", () => {
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* sql`DROP TABLE kin_provider_plan_notices`;
-      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id = 254`;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 254`;
       yield* sql`INSERT INTO kin_orgs (org_id, name, created_at) VALUES ('tidewater', 'Tidewater Freight', 1)`;
       const schema = yield* kinSchema;
-      assert.deepStrictEqual(yield* runKinMigrations(), [[254, "ProviderPlanNotices"]]);
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(254));
       assert.deepStrictEqual(
         (yield* kinSchema).filter(({ name }) => name !== "kin_provider_plan_notices"),
         schema,
@@ -3324,11 +3324,36 @@ describe("Kin migrations", () => {
       assert.isEmpty(yield* notices);
       yield* sql`INSERT INTO kin_provider_plan_notices VALUES ('tidewater', 'codex', 'opaque', 'weekly', 100, 42)`;
       const before = yield* notices;
-      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id = 254`;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 254`;
       assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(254));
       assert.deepStrictEqual(yield* notices, before);
       assert.deepStrictEqual(yield* runKinMigrations(), []);
     }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "K255 gives existing tasks no automation hold and preserves a later hold on rerun",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`ALTER TABLE kin_records DROP COLUMN task_automation_hold`;
+        yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 255`;
+        yield* sql`INSERT INTO kin_orgs (org_id, name, created_at) VALUES ('invented', 'Invented', 1)`;
+        yield* sql`INSERT INTO kin_registers (org_id, register_id, name, key_prefix, built_in, created_at)
+        VALUES ('invented', 'work', 'Work', 'W', 1, 0)`;
+        yield* sql`INSERT INTO kin_records (org_id, record_id, register_id, key, title, state,
+        owner_kind, owner_id, created_by_kind, origin_key, created_at, updated_at)
+        VALUES ('invented', 'task', 'work', 'W-1', 'Invented task', 'open', 'person',
+          'invented-person', 'person', 'invented-task', 0, 0)`;
+        const task = sql`SELECT task_automation_hold AS hold FROM kin_records WHERE org_id = 'invented'`;
+        assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(255));
+        assert.deepStrictEqual(yield* task, [{ hold: null }]);
+        yield* sql`UPDATE kin_records SET task_automation_hold = '{"session":"invented-session"}'
+        WHERE org_id = 'invented'`;
+        yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 255`;
+        assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(255));
+        assert.deepStrictEqual(yield* task, [{ hold: '{"session":"invented-session"}' }]);
+      }).pipe(Effect.provide(layer)),
   );
 
   it.effect(

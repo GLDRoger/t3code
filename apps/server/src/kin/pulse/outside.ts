@@ -13,7 +13,6 @@ import {
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import { automationTouched } from "../tasksKey/taskAutomation.ts";
 
 import type { KinConnectionActivity, KinConnections } from "../connections/ConnectionsService.ts";
 import * as KinShell from "../shell/KinShell.ts";
@@ -220,6 +219,7 @@ export type Matched = PlaybookMatch | RuleMatch;
 export const matchLines = Effect.fn("KinPulseOutside.match")(function* (
   orgId: KinOrgId,
   lines: ReadonlyArray<KinPulseOutsideLine>,
+  forWake = false,
 ) {
   const sql = yield* SqlClient.SqlClient;
   if (lines.length === 0) return [];
@@ -227,7 +227,7 @@ export const matchLines = Effect.fn("KinPulseOutside.match")(function* (
       title, register_id AS "registerId" FROM kin_records r
     WHERE r.org_id = ${orgId} AND r.state IN ('open', 'doing', 'waiting')
       AND (r.register_id = 'clients' OR (r.register_id = 'work' AND r.category = 'meeting'
-        AND NOT ${automationTouched(sql, sql`r.org_id`, sql`r.record_id`)}))
+        AND ${forWake ? sql`r.task_automation_hold IS NULL` : sql`1`}))
     ORDER BY key`;
   const matched: Array<Matched> = [];
   for (const line of lines) {
@@ -255,6 +255,22 @@ export const matchLines = Effect.fn("KinPulseOutside.match")(function* (
       });
   }
   return matched;
+});
+
+export const calendarWakeHeld = Effect.fn("KinPulseOutside.calendarWakeHeld")(function* (
+  orgId: KinOrgId,
+  lines: ReadonlyArray<KinPulseOutsideLine>,
+) {
+  const keys = lines.flatMap((line) => {
+    const key =
+      line.source === "calendar" ? /^meeting (\S+) /.exec(line.matched ?? "")?.[1] : undefined;
+    return key === undefined ? [] : [key];
+  });
+  if (keys.length === 0 || keys.length !== lines.length) return false;
+  const sql = yield* SqlClient.SqlClient;
+  const held = yield* sql<{ key: string }>`SELECT key FROM kin_records WHERE org_id = ${orgId}
+    AND register_id = 'work' AND key IN ${sql.in(keys)} AND task_automation_hold IS NOT NULL ORDER BY key`;
+  return held.length === new Set(keys).size;
 });
 
 export const markMailLines = Effect.fn("KinPulseOutside.markMailLines")(function* (
@@ -302,11 +318,17 @@ export const poll = Effect.fn("KinPulseOutside.poll")(function* (
   source: OutsideSource,
 ) {
   const { lines } = yield* source.read(orgId);
-  const matched = yield* matchLines(
-    orgId,
-    lines.filter((line) => line.source === "calendar"),
+  const sql = yield* SqlClient.SqlClient;
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const matched = yield* matchLines(
+        orgId,
+        lines.filter((line) => line.source === "calendar"),
+        true,
+      );
+      return (yield* wakeMatches(orgId, at, matched)).map((wake) => wake.lineId);
+    }),
   );
-  return (yield* wakeMatches(orgId, at, matched)).map((wake) => wake.lineId);
 });
 
 export const wakeMatches = Effect.fn("KinPulseOutside.wakeMatches")(function* (

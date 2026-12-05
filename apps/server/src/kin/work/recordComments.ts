@@ -1,3 +1,4 @@
+import { writeTaskHold } from "../tasksKey/taskAutomation.ts";
 import { sha256Hex } from "../shortHash.ts";
 import {
   KIN_CODING_AGENT_UNNAMED,
@@ -267,6 +268,7 @@ export const insertComment = Effect.fn("KinRecordComments.insert")(function* <E>
       reason: "invalid_state",
       message: "A comment needs words or a file.",
     });
+  const codingAgentKey = yield* markedKey(input);
   const [inserted] = yield* sql<CommentRow>`INSERT INTO kin_record_comments (org_id, comment_id,
       record_id, seq, author_kind, author_id, asked_by_person_id, body, files_json, request_hash,
       created_at, coding_agent_key)
@@ -276,7 +278,7 @@ export const insertComment = Effect.fn("KinRecordComments.insert")(function* <E>
       ${input.author._tag}, ${authorId(input.author)},
       ${input.author._tag === "agent" ? input.author.askedBy : null}, ${input.body},
       ${yield* encodeFiles(input.files)}, ${input.requestHash}, ${input.now},
-      ${(yield* markedKey(input)) ?? null})
+      ${codingAgentKey ?? null})
     ON CONFLICT DO NOTHING
     RETURNING ${sql.literal(COLUMNS)}`;
   if (inserted === undefined)
@@ -288,6 +290,7 @@ export const insertComment = Effect.fn("KinRecordComments.insert")(function* <E>
     yield* sql`INSERT INTO kin_record_comment_files (org_id, attachment_id, comment_id)
       VALUES (${input.orgId}, ${file.id.toLowerCase()}, ${commentId})
       ON CONFLICT DO NOTHING`;
+  yield* writeTaskHold(input.orgId, record.recordId, input.author._tag, codingAgentKey);
   return { comment: toComment(inserted), recordId: record.recordId, created: true };
 });
 
@@ -323,6 +326,7 @@ export const removeComment = Effect.fn("KinRecordComments.remove")(function* (in
     RETURNING ${sql.literal(COLUMNS)}`;
   yield* sql`DELETE FROM kin_record_comment_files
     WHERE org_id = ${input.orgId} AND comment_id = ${row.commentId}`;
+  if (removed !== undefined) yield* writeTaskHold(input.orgId, row.recordId, "person", undefined);
   return { comment: toComment(removed ?? row), files };
 });
 

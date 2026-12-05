@@ -2201,17 +2201,30 @@ const make = Effect.gen(function* () {
               wakeupId: wake.wakeupId,
               chatId: wake.lane.chatId,
               completed: input.rescue && !stopped,
-              readFacts: (factKeys) =>
-                Effect.flatMap(Clock.currentTimeMillis, (at) =>
-                  KinPulse.read({
-                    orgId: wake.orgId,
+              readFacts: Effect.fn("KinReplyBridge.checkInFacts")(function* (
+                factKeys: ReadonlySet<string>,
+              ) {
+                const at = yield* Clock.currentTimeMillis;
+                const orgId = wake.orgId;
+                const { facts } = yield* KinPulse.read({
+                  orgId,
+                  at,
+                  viewer: { _tag: "owner" },
+                  includeHandled: true,
+                  factKeys,
+                  limit: 200,
+                });
+                return [
+                  ...facts,
+                  ...(yield* KinPulse.wakeAliases({
+                    orgId,
                     at,
-                    viewer: { _tag: "owner" },
+                    facts,
+                    keys: factKeys,
                     includeHandled: true,
-                    factKeys,
-                    limit: 200,
-                  }),
-                ).pipe(Effect.map((read) => read.facts)),
+                  })),
+                ];
+              }),
             }).pipe(
               Effect.provideService(SqlClient.SqlClient, sql),
               // The reply stands; a fact left reserved is only offered a check-in late.
