@@ -419,6 +419,7 @@ describe("Kin migrations", () => {
           { name: "idx_kin_floor_latest" },
           { name: "idx_kin_floor_notices_rate" },
           { name: "idx_kin_floor_open" },
+          { name: "idx_kin_gate_hits_at" },
           { name: "idx_kin_lead_access_person" },
           { name: "idx_kin_lead_deliveries_pending" },
           { name: "idx_kin_leads_org_domain" },
@@ -3305,6 +3306,23 @@ describe("Kin migrations", () => {
       yield* dropAdditions;
       assert.deepStrictEqual(yield* kinSchema, schema);
       assert.deepStrictEqual(yield* docs, before);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("K256 adds the block ledger and preserves rows on rerun", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`DROP TABLE kin_gate_hits`;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 256`;
+      assert.deepStrictEqual(yield* runKinMigrations(), [[256, "GateHits"]]);
+      yield* sql`INSERT INTO kin_orgs (org_id, name, created_at) VALUES ('fixture', 'Fixture', 1)`;
+      yield* sql`INSERT INTO kin_gate_hits (at, rule, attempted, place, org_id)
+        VALUES (123, 'role', 'kin.example', 'member', 'fixture')`;
+      const rows = sql`SELECT * FROM kin_gate_hits ORDER BY rowid`;
+      const before = yield* rows;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 256`;
+      assert.deepStrictEqual(yield* runKinMigrations(), [[256, "GateHits"]]);
+      assert.deepStrictEqual(yield* rows, before);
     }).pipe(Effect.provide(layer)),
   );
 

@@ -10,7 +10,7 @@ import { assert, it } from "@effect/vitest";
 const AGENT = NodePath.join(import.meta.dirname, "script-agent.ts");
 
 /** One JSON-RPC session with a fresh agent process; each request resolves with its response. */
-const session = () => {
+const session = (permission?: "allow" | "reject") => {
   const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "kin-script-agent-"));
   const agent = NodeChildProcess.spawn(process.execPath, [AGENT], {
     env: { ...process.env, KIN_VERIFY_DIR: dir },
@@ -18,8 +18,26 @@ const session = () => {
   });
   const pending = new Map<number, (message: { result?: unknown; error?: unknown }) => void>();
   NodeReadline.createInterface({ input: agent.stdout }).on("line", (line) => {
-    const message = JSON.parse(line) as { id?: number; result?: unknown; error?: unknown };
-    if (message.id !== undefined) pending.get(message.id)?.(message);
+    const message = JSON.parse(line) as {
+      id?: number | string;
+      method?: string;
+      result?: unknown;
+      error?: unknown;
+    };
+    if (message.method === "session/request_permission" && permission !== undefined) {
+      agent.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: { outcome: { outcome: "selected", optionId: permission } },
+        })}
+`,
+      );
+    } else if (typeof message.id === "number") {
+      const resolve = pending.get(message.id);
+      pending.delete(message.id);
+      resolve?.(message);
+    }
   });
   let next = 0;
   const request = (method: string, params: unknown) =>
@@ -94,4 +112,33 @@ it("runs a check-in fixture only for its manual fire and does not replay old cha
   await turn({ ...base, checkIn: { ...checkIn, slot: "three:manual" } });
   assert.isFalse(NodeFS.existsSync(resultPath));
   assert.isFalse(NodeFS.existsSync(NodePath.join(turns, "seed1234.prompt.txt")));
+});
+
+it("never runs a refused shell or file step over a real stdio session", async () => {
+  using agent = session("reject");
+  const { result } = await agent.request("session/new", { cwd: agent.dir, mcpServers: [] });
+  const { sessionId } = result as { sessionId: string };
+  const target = NodePath.join(agent.dir, "pricing.txt");
+  const turns = NodePath.join(agent.dir, "turns");
+  NodeFS.mkdirSync(turns);
+  NodeFS.writeFileSync(
+    NodePath.join(turns, "prices.json"),
+    JSON.stringify({
+      calls: [
+        { name: "shell", arguments: { command: "printf Friday > pricing.txt" } },
+        { name: "file_write", arguments: { path: target, text: "Friday" } },
+        { name: "file_read", arguments: { path: target } },
+      ],
+    }),
+  );
+  await agent.request("session/prompt", {
+    sessionId,
+    prompt: [{ type: "text", text: "[kv:prices]" }],
+  });
+  assert.isFalse(NodeFS.existsSync(target));
+  const refused = "ACP permission refused";
+  assert.deepStrictEqual(
+    JSON.parse(NodeFS.readFileSync(NodePath.join(turns, "prices.result.json"), "utf8")),
+    { results: ["shell", "file_write", "file_read"].map((name) => ({ name, error: refused })) },
+  );
 });

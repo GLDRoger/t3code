@@ -1,4 +1,5 @@
 import * as Handler from "../handler/KinHandler.ts";
+import { KinDeferralSweep } from "../handler/kinds/deferral.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
@@ -25,11 +26,13 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as Sqlite from "../../persistence/Sqlite.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as Vcs from "../../vcs/VcsProcess.ts";
 import * as Chat from "../chat/KinChatService.ts";
@@ -99,11 +102,12 @@ const layerFor = <E = never>(
   items: ReadonlyArray<MemoryItemHead>,
   options: Parameters<typeof fixture<E>>[1] = {},
 ) =>
-  Layer.mergeAll(DeferralFlow.layer, Handler.layer, attachItems).pipe(
+  Layer.mergeAll(Handler.layer, attachItems).pipe(
+    Layer.provideMerge(DeferralFlow.layer),
     Layer.provideMerge(TriggerService.layer),
     Layer.provideMerge(LeadDelivery.layer),
     Layer.provideMerge(Budget.layer.pipe(Layer.provide(MemoryCache.layer))),
-    Layer.provideMerge(fixture(items, { ...options, sqlite })),
+    Layer.provideMerge(fixture(items, { sqlite, ...options })),
     withFixtureClock(startsAt),
   );
 
@@ -131,8 +135,8 @@ const setup = Effect.fn("test.deferralFlowSetup")(function* (level = "L2") {
 const tick = Effect.fn("test.deferralTick")(function* (at: number) {
   yield* TestClock.setTime(at);
   yield* (yield* TriggerScheduler.KinTriggerScheduler).runDue();
-  yield* (yield* DeferralFlow.KinDeferralFlow).drain(orgId);
   yield* (yield* Handler.KinHandler).drain(orgId);
+  yield* (yield* KinDeferralSweep).sweep(orgId);
 });
 
 const runOf = Effect.fn("test.deferralRun")(function* (itemId: string) {
@@ -1327,7 +1331,6 @@ it.effect("drops queued fires for disarmed or moved deferrals", () => {
     const moved = makeDeferral("def-2", { on_due: "remind", due: "2026-11-14T09:00+05:30" });
     items[1] = moved;
     assert.equal(yield* service.syncItem(moved), "armed");
-    yield* (yield* DeferralFlow.KinDeferralFlow).drain(orgId);
     yield* (yield* Handler.KinHandler).drain(orgId);
     assert.lengthOf(yield* pendingFires(), 0);
     assert.equal((yield* runOf("def-1"))?.state, "disarmed");
@@ -2952,15 +2955,125 @@ it.effect("backs off a failing fire and warns once", () => {
   );
 });
 
+const failingAsk = makeDeferral("def-failing-ask", { on_due: "ask" });
+
+const failDecisionRun = Effect.fn("test.failDecisionRun")(function* () {
+  yield* setup();
+  yield* (yield* TriggerService.KinTriggerService).syncItem(failingAsk);
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`CREATE TEMP TRIGGER fail_decision_run BEFORE UPDATE OF state ON kin_deferral_runs
+    WHEN NEW.state = 'asked' AND NEW.item_id = 'def-failing-ask'
+    BEGIN SELECT RAISE(ABORT, 'fixture failure'); END`;
+});
+
+const decisionRetry = Effect.fn("test.decisionRetry")(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const [row] = yield* sql<{ attempts: number; retryAt: number | null; outcome: string | null }>`
+    SELECT attempts, retry_at AS "retryAt", outcome_json AS outcome FROM kin_trigger_inbox
+    WHERE org_id = ${orgId} AND json_extract(payload_json, '$.payload.subject.itemId') = ${failingAsk.id}
+    ORDER BY fire_id`;
+  return row;
+});
+
+it.effect(
+  "retries a failing decision deferral and leaves one owner system notice when it gives up",
+  () =>
+    Effect.gen(function* () {
+      yield* failDecisionRun();
+      yield* tick(dueAt);
+      assert.deepStrictEqual(yield* decisionRetry(), {
+        attempts: 1,
+        retryAt: dueAt + 60_000,
+        outcome: null,
+      });
+      yield* tick(dueAt + 5_000);
+      assert.equal((yield* decisionRetry())?.attempts, 1);
+      yield* tick(dueAt + 60_000);
+      assert.deepStrictEqual(yield* decisionRetry(), {
+        attempts: 2,
+        retryAt: dueAt + 180_000,
+        outcome: null,
+      });
+      const lastTry = dueAt + 24 * 60 * 60_000 + 1;
+      yield* tick(lastTry);
+      assert.deepStrictEqual(yield* decisionRetry(), {
+        attempts: 3,
+        retryAt: null,
+        outcome: '{"outcome":"failed","reason":"time passed"}',
+      });
+      assert.equal((yield* runOf(failingAsk.id))?.state, "armed");
+      yield* tick(lastTry + 60_000);
+      const sql = yield* SqlClient.SqlClient;
+      const notices = yield* sql<{
+        kind: string;
+        authorKind: string;
+        chatId: string;
+        body: string;
+      }>`
+      SELECT kind, author_kind AS "authorKind", chat_id AS "chatId", body FROM kin_messages
+      WHERE org_id = ${orgId} AND message_id LIKE 'deferral-failed:%' ORDER BY message_id`;
+      assert.lengthOf(notices, 1);
+      assert.deepInclude(notices[0], { kind: "system", authorKind: "system", chatId: "chat-a" });
+      assert.include(notices[0]?.body, "I couldn't handle the deferral def-failing-ask due ");
+    }).pipe(Effect.provide(layerFor([failingAsk]))),
+);
+
+it.effect("a rebuilt handler respects the pending deferral retry and runs it when due", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "decision-retry-" });
+    const database = Sqlite.layerFromPath(path.join(dir, "state.sqlite")).pipe(
+      Layer.provide(NodeServices.layer),
+      Layer.orDie,
+    );
+    const runtime = layerFor([failingAsk], { sqlite: database });
+    yield* Effect.gen(function* () {
+      yield* failDecisionRun();
+      yield* tick(dueAt);
+    }).pipe(Effect.provide(runtime));
+
+    yield* Effect.gen(function* () {
+      yield* tick(dueAt + 5_000);
+      assert.deepStrictEqual(yield* decisionRetry(), {
+        attempts: 1,
+        retryAt: dueAt + 60_000,
+        outcome: null,
+      });
+      assert.equal((yield* runOf(failingAsk.id))?.state, "armed");
+      yield* tick(dueAt + 60_000);
+      assert.deepStrictEqual(yield* decisionRetry(), {
+        attempts: 1,
+        retryAt: null,
+        outcome: '{"outcome":"posted"}',
+      });
+      assert.equal((yield* runOf(failingAsk.id))?.state, "asked");
+    }).pipe(Effect.provide(runtime));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("sweeps pings once a minute unless a chase just put one", () => {
   const chase = makeDeferral("def-c", { on_due: "chase", owner: "owner" });
   const items = [chase];
+  const jobs: Effect.Effect<void>[] = [];
+  const register: Scheduler.Scheduler["Service"]["register"] = <E, R>(
+    name: string,
+    work: Effect.Effect<void, E, R>,
+  ) =>
+    Effect.gen(function* () {
+      if (name !== "kin-deferral-sweep") return;
+      const context = yield* Effect.context<R>();
+      jobs.push(work.pipe(Effect.provideContext(context), Effect.orDie));
+    });
   return Effect.gen(function* () {
     yield* setup();
     const sql = yield* SqlClient.SqlClient;
     const service = yield* TriggerService.KinTriggerService;
     yield* service.syncItem(chase);
-    yield* tick(dueAt - 5_000);
+    assert.lengthOf(jobs, 1);
+    const sweep = jobs[0]!;
+    yield* TestClock.setTime(dueAt - 5_000);
+    yield* sweep;
     yield* tick(dueAt);
     assert.equal((yield* runOf("def-c"))?.state, "chased");
     assert.lengthOf(
@@ -2984,14 +3097,15 @@ it.effect("sweeps pings once a minute unless a chase just put one", () => {
     items[0] = { ...items[0]!, status: "done" };
     const stopped = sql<{ at: number | null }>`SELECT stopped_at AS at FROM kin_ping_items
       WHERE org_id = ${orgId} AND item_id = ${chase.id} ORDER BY person`;
-    yield* tick(nextDay + 5_000);
+    yield* TestClock.setTime(nextDay + 5_000);
+    yield* sweep;
     assert.deepStrictEqual(yield* stopped, [{ at: null }]);
 
-    // An undecodable inbox row fails the drain, but the sweep still closes the completed chase.
+    // The standalone sweep closes the completed chase even with a malformed inbox row.
     yield* sql`INSERT INTO kin_trigger_inbox (fire_id, org_id, payload_json, received_at)
       VALUES ('bad', ${orgId}, '{"payload":{"subject":{"type":"deferral"}}}', 0)`;
-    const failed = yield* tick(nextDay + 65_000).pipe(Effect.flip);
-    assert.equal(failed._tag, "KinDeferralFlowError");
+    yield* TestClock.setTime(nextDay + 65_000);
+    yield* sweep;
     assert.deepStrictEqual(yield* stopped, [{ at: nextDay + 65_000 }]);
-  }).pipe(Effect.provide(layerFor(items)));
+  }).pipe(Effect.provide(layerFor(items, { register })));
 });

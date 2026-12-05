@@ -21,6 +21,7 @@ class ToolCallRefused extends Schema.Error<ToolCallRefused>("t3/mcp/ToolCallRefu
 const toolCallGateFn =
   <R>(
     refusal: (name: string, args: unknown) => Effect.Effect<string | undefined, never, R>,
+    record?: (name: string) => Effect.Effect<void>,
   ): McpServer.middleware.Fn<never, McpSchema.McpErrorBase | ToolCallRefused, R> =>
   (effect, { method, target, payload }) =>
     method !== "tools/call"
@@ -29,6 +30,9 @@ const toolCallGateFn =
           target,
           Predicate.hasProperty(payload, "arguments") ? payload.arguments : undefined,
         ).pipe(
+          Effect.tap((message) =>
+            message === undefined ? Effect.void : (record?.(target) ?? Effect.void),
+          ),
           Effect.flatMap((message) =>
             message === undefined ? effect : Effect.fail(new ToolCallRefused({ message })),
           ),
@@ -45,12 +49,15 @@ export const toolCallAround = <E extends McpSchema.McpErrorBase, R>(
 export const toolCallGate = <R>(
   admit: (name: string, args: unknown) => Effect.Effect<boolean, never, R>,
   refusal: string | ((args: unknown, name: string) => string),
+  record?: (name: string) => Effect.Effect<void>,
 ) =>
   McpServer.middleware()(
-    toolCallGateFn((name, args) =>
-      Effect.map(admit(name, args), (admitted) =>
-        admitted ? undefined : typeof refusal === "string" ? refusal : refusal(args, name),
-      ),
+    toolCallGateFn(
+      (name, args) =>
+        Effect.map(admit(name, args), (admitted) =>
+          admitted ? undefined : typeof refusal === "string" ? refusal : refusal(args, name),
+        ),
+      record,
     ),
     { global: true },
   );
@@ -61,7 +68,12 @@ export const toolCallRefusal = <R, CallR>(
     never,
     R
   >,
-) => McpServer.middleware()(Effect.map(make, toolCallGateFn), { global: true });
+  record?: (name: string) => Effect.Effect<void>,
+) =>
+  McpServer.middleware()(
+    Effect.map(make, (refusal) => toolCallGateFn(refusal, record)),
+    { global: true },
+  );
 
 export const providersOffered = (offered: ProvidersOffered) =>
   toolCallAround((effect) => Effect.provideService(effect, McpProvidersOffered, offered));

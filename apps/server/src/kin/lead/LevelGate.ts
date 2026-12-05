@@ -589,6 +589,8 @@ const make = Effect.gen(function* () {
                 body: input.body,
                 audience: "chat",
                 at: held.at,
+                quiet: input.notBefore === undefined ? held.why : undefined,
+                wakeupId: agent.wakeupId,
                 agentId: agent.agentId,
                 relay: input.relay,
               }),

@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { WEEK_MS } from "../durations.ts";
 import { prunePushSent } from "../push/KinPushTopics.ts";
 import { pruneHeldAlerts } from "../work/statements/bankSenderRows.ts";
 import { pruneLooks } from "../watches/KinWatches.ts";
@@ -36,6 +37,8 @@ export const prune = Effect.fn("KinRetention.prune")(function* () {
   yield* pruneHeldAlerts(now);
   // What pushes told each person of keeps 7 days (`push/KinPushTopics.ts`).
   yield* prunePushSent(yield* Clock.currentTimeMillis);
+  // Daily upkeep prunes block records for every org.
+  yield* sql`DELETE FROM kin_gate_hits WHERE at < ${now - WEEK_MS}`;
 });
 
 /** Pruned at start and daily. */
