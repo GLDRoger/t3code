@@ -100,6 +100,7 @@ export const KIN_MAIL_RULES = {
     "Choose the lead that runs it from now on. Its runs post in your chat with that lead.",
   resumeNoLeads: "There's no active lead to run it. Add or restore a lead first.",
   leadLabel: "Lead",
+  leadChoose: "Choose a lead",
   changedTitle: "Changed outside Avalon Flow",
   pageWhat: "What the lead is asked to do",
   facts: {
