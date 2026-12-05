@@ -6,7 +6,7 @@ import * as NodeURL from "node:url";
 
 import { expect, it } from "vite-plus/test";
 
-import { remindersFor, upstreamBaseProblem } from "./kin-pr-reminders.mjs";
+import { neutralFindings, remindersFor, upstreamBaseProblem } from "./kin-pr-reminders.mjs";
 
 const clean = "apps/server/src/clean.ts";
 const known = "apps/server/src/known.ts";
@@ -234,6 +234,206 @@ it.each([
   expect(result.ok).toBe(bypassed);
 });
 
+const vendor = "vendor-named";
+const region = "region-baked";
+const model = "model-text-unmeasured";
+const tool = "apps/server/src/kin/work/mcp/tools.ts";
+const instructions = "apps/server/src/kin/lead/instructions.ts";
+const neutralConfig = JSON.parse(
+  NodeFS.readFileSync(new URL("./kin-t3-footprint.json", import.meta.url), "utf8"),
+).neutralReminders;
+const diffSource = (after, before = "") => ({
+  before,
+  after,
+  removed: before ? before.split("\n").map((_, index) => index + 1) : [],
+  added: after ? after.split("\n").map((_, index) => index + 1) : [],
+});
+
+it.each([
+  ["a gained vendor", ours, diffSource('const call = "Claude"'), [vendor], "claude (+1)"],
+  [
+    "a gained model ID",
+    ours,
+    diffSource('const call = "gpt-6.2-demo"'),
+    [vendor],
+    "gpt-6.2-demo (+1)",
+  ],
+  [
+    "another occurrence of a vendor",
+    ours,
+    diffSource('"Claude Claude"', '"claude"'),
+    [vendor],
+    "claude (+1)",
+  ],
+  ["a moved vendor", ours, diffSource('\nconst next = "claude"', 'const prior = "Claude"'), []],
+  ["a deleted vendor", ours, diffSource("", 'const call = "Claude"'), []],
+  [
+    "vendor in adapter",
+    "apps/server/src/kin/lead/turn/providers/example.ts",
+    diffSource('"Claude"'),
+    [],
+  ],
+  [
+    "vendor in mail adapter",
+    "apps/server/src/kin/connections/Google.ts",
+    diffSource('"Gmail"'),
+    [],
+  ],
+  ["vendor in test", "apps/server/src/kin/example.test.ts", diffSource('"Claude"'), []],
+  ["vendor in upstream", outside, diffSource('"Claude"'), []],
+  ["vendor in comments", ours, diffSource("// Claude\n/*\nOpenAI\n*/"), []],
+  ["unquoted ambiguous vendor", ours, diffSource("cursor.connectionId; gmail;"), []],
+  ["quoted ambiguous vendor", ours, diffSource("const kind = `Cursor`"), [vendor], "cursor (+1)"],
+  ["mail name in a quote", ours, diffSource('const name = "Use Gmail"'), [vendor], "gmail (+1)"],
+  [
+    "vendor literal comparison",
+    ours,
+    diffSource('provider.driver === "claudeAgent"'),
+    [vendor],
+    "claudeagent (+1)",
+  ],
+  [
+    "vendor comparison counted once",
+    ours,
+    diffSource('provider.driver === "cursor"'),
+    [vendor],
+    "cursor (+1)",
+  ],
+  ["comparison with an unrelated literal", ours, diffSource('kind === "active"'), []],
+  ["region gain", ours, diffSource('const currency = "INR"'), [region], "INR (+1)"],
+  ["currency symbol gain", ours, diffSource('const amount = "£2"'), [region], "£ (+1)"],
+  [
+    "region gain counts independent terms",
+    ours,
+    diffSource('"USD"', '"INR"'),
+    [region],
+    "USD (+1)",
+  ],
+  ["region moves", ours, diffSource('\nconst next = "GST"', 'const prior = "GST"'), []],
+  ["region in comment", ours, diffSource("// INR\n/* India */"), []],
+  ["region in region module", "apps/server/src/kin/work/region.ts", diffSource('"INR"'), []],
+  ["region in fixture", "apps/server/src/kin/__fixtures__/demo.ts", diffSource('"INR"'), []],
+  ["region in story", "apps/server/src/kin/demo.story.tsx", diffSource('"INR"'), []],
+  [
+    "region and vendor in translation",
+    "apps/server/src/kin/i18n/translations/en.ts",
+    diffSource('"INR Claude"'),
+    [],
+  ],
+  ["region and vendor in docs", "apps/server/src/kin/demo.md", diffSource('"INR Claude"'), []],
+  ["tool description", tool, diffSource('description: "Read work",'), [model]],
+  ["tool description removal", tool, diffSource("", 'description: "Read work",'), [model]],
+  [
+    "multiline description",
+    tool,
+    {
+      before: 'description:\n  "Read work",',
+      after: 'description:\n  "Read open work",',
+      removed: [2],
+      added: [2],
+    },
+    [model],
+  ],
+  [
+    "tool required fields",
+    "apps/server/src/kin/connections/MailTools.ts",
+    diffSource('required: ["body"]'),
+    [model],
+  ],
+  [
+    "multiline required list",
+    tool,
+    {
+      before: 'required: [\n  "name",\n]',
+      after: 'required: [\n  "title",\n]',
+      removed: [2],
+      added: [2],
+    },
+    [model],
+  ],
+  [
+    "agent instructions",
+    instructions,
+    {
+      before: "const instructions = `Start here.\nRead.\n`",
+      after: "const instructions = `Start here.\nRead first.\n`",
+      removed: [2],
+      added: [2],
+    },
+    [model],
+  ],
+  ["tool description in ordinary feature code", ours, diffSource('description: "Read work"'), []],
+  [
+    "tool description in test",
+    "apps/server/src/kin/work/mcp/tools.test.ts",
+    diffSource('description: "Read work"'),
+    [],
+  ],
+  ["tool description in comment", tool, diffSource('// description: "Read work"'), []],
+  ["other field in tool code", tool, diffSource("limit: 4"), []],
+])("%s", (_title, file, sides, fired, info) => {
+  const result = run({
+    changes: [change(file)],
+    pr: { body: "" },
+    neutral: new Map([
+      [file, neutralFindings({ ...config, neutralReminders: neutralConfig }, file, sides)],
+    ]),
+  });
+  expect(result.reminders.map(({ label }) => label)).toEqual(fired);
+  expect(result.ok).toBe(fired.length === 0);
+  if (info) expect(result.output).toContain(`${file}: ${info}`);
+});
+
+it.each([
+  ["Vendor name: a display name", [], [vendor]],
+  ["Region: a sample input", [], [region]],
+  ["Eval comparison: no cases regressed", [], [model]],
+  ["Vendor name:  \nRegion:  \nEval comparison:  \nnext line", [], []],
+  ["", ["reminders-acknowledged"], [vendor, region, model]],
+])("bypasses only the explained reminders: %j", (body, labels, bypassed) => {
+  const input = {
+    changes: [change(tool)],
+    neutral: new Map([
+      [
+        tool,
+        neutralFindings(
+          { ...config, neutralReminders: neutralConfig },
+          tool,
+          diffSource('description: "Claude INR",'),
+        ),
+      ],
+    ]),
+  };
+  const result = run({ ...input, pr: { body, labels } });
+  expect(result.reminders).toEqual(
+    [vendor, region, model].map((label) => ({
+      label,
+      bypassed: bypassed.includes(label),
+    })),
+  );
+  expect(result.ok).toBe(bypassed.length === 3);
+});
+
+it("prints model text as an informational note locally", () => {
+  const result = run({
+    changes: [change(tool)],
+    neutral: new Map([
+      [
+        tool,
+        neutralFindings(
+          { ...config, neutralReminders: neutralConfig },
+          tool,
+          diffSource('description: "Read work"'),
+        ),
+      ],
+    ]),
+  });
+  expect(result.reminders).toEqual([]);
+  expect(result.ok).toBe(true);
+  expect(result.output).toContain("add Eval comparison:");
+  expect(result.output).toContain(tool);
+});
+
 it.each([
   [undefined, "upstreamBase is missing"],
   ["abc", "must be a full upstream commit ID"],
@@ -273,7 +473,10 @@ it("checks actual revisions, writes JSON and rebases a marked upstream sync", ()
     );
   const policy = "scripts/kin-t3-footprint.json";
   const writeConfig = (upstreamBase, knownT3Files) =>
-    write(policy, JSON.stringify({ ...config, upstreamBase, knownT3Files }));
+    write(
+      policy,
+      JSON.stringify({ ...config, upstreamBase, knownT3Files, neutralReminders: neutralConfig }),
+    );
   try {
     git("init", "-b", "fork");
     git("config", "user.name", "Fixture Bot");
@@ -304,6 +507,9 @@ it("checks actual revisions, writes JSON and rebases a marked upstream sync", ()
     write(known, "upstream\nfork hook\nplus\none\ntwo\nthree\nfour\nfive\n");
     git("mv", ours, outside);
     git("rm", clean);
+    const unusual = "apps/server/src/kin/a b\twork.ts";
+    write(unusual, 'const display = "Claude INR";\n');
+    write(tool, 'description: "Read work",\n');
     const head = commit("PR changes other/repo#12 and fixture/avalon-flow#13");
     write("pr.json", JSON.stringify({ headRefOid: head, body: "", labels: [] }));
     git("switch", "base");
@@ -311,12 +517,18 @@ it("checks actual revisions, writes JSON and rebases a marked upstream sync", ()
     expect(rejected.status).toBe(1);
     expect(rejected.stdout).toContain(clean);
     expect(rejected.stdout).toContain(screen);
+    expect(rejected.stdout).toContain(JSON.stringify(unusual) + ": claude (+1)");
+    expect(rejected.stdout).toContain(JSON.stringify(unusual) + ": INR (+1)");
+    expect(rejected.stdout).toContain(tool);
     expect(rejected.stdout).toContain(`commit ${head.slice(0, 12)}: other/repo#12`);
     expect(rejected.stdout).not.toContain("fixture/avalon-flow#13");
     expect(rejected.stdout).not.toContain("other/repo#10");
     expect(rejected.stdout).toContain("the backlink already exists once pushed");
     expect(JSON.parse(NodeFS.readFileSync(NodePath.join(cwd, "result.json"), "utf8"))).toEqual(
-      [t3, grew, screenshots, external].map((label) => ({ label, bypassed: false })),
+      [t3, grew, screenshots, external, vendor, region, model].map((label) => ({
+        label,
+        bypassed: false,
+      })),
     );
     expect(NodeFS.readFileSync(env.GITHUB_STEP_SUMMARY, "utf8")).toContain("Fix:");
     write(
@@ -396,6 +608,7 @@ it("checks actual revisions, writes JSON and rebases a marked upstream sync", ()
     write("apps/web/src/UpstreamOnly.tsx", "new upstream screen\n");
     write("pnpm-lock.yaml", "synced lock\n");
     writeManifest({ dependencies: { demo: "2" } });
+    write(tool, 'description: "Gemini GBP",\n');
     const nextUpstream = commit("Upstream screen and dependencies other/repo#14");
     git("switch", "base");
     git(
@@ -421,14 +634,23 @@ it("checks actual revisions, writes JSON and rebases a marked upstream sync", ()
     expect(passed.stdout).not.toContain("needs before-and-after screenshots");
     expect(passed.stdout).not.toContain(dependency);
     expect(passed.stdout).not.toContain(external);
+    for (const label of [vendor, region, model]) expect(passed.stdout).not.toContain(label);
+    expect(passed.stdout).not.toContain("changes model-facing text");
     writeManifest({ dependencies: { demo: "3" } });
     write(clean, "upstream\npost-sync fork hook\n");
-    commit("First fork change after sync");
+    write(tool, 'description: "Gemini GBP and Claude USD",\n');
+    const afterSync = commit("First fork change after sync");
+    write("pr.json", JSON.stringify({ headRefOid: afterSync, body: "", labels: [] }));
     expect(cli(base).stdout).toContain(t3);
-    const postSync = cli(base);
+    const postSync = cli(base, "pr.json");
     expect(postSync.stdout).toContain(dependency);
     expect(postSync.stdout).toContain(`${manifest}: demo`);
     expect(postSync.status).toBe(1);
+    for (const label of [vendor, region, model]) expect(postSync.stdout).toContain(label);
+    expect(postSync.stdout).toContain("claude (+1)");
+    expect(postSync.stdout).toContain("USD (+1)");
+    expect(postSync.stdout).not.toContain("gemini (+1)");
+    expect(postSync.stdout).not.toContain("GBP (+1)");
   } finally {
     NodeFS.rmSync(cwd, { recursive: true, force: true });
   }
