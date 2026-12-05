@@ -83,6 +83,7 @@ import {
 const COPY_MAX_BYTES = 100 * 1024 * 1024;
 /** One disk step for a tap; past it the tap says so and the check looks again. An assumption. */
 const DISK_STEP = Duration.seconds(30);
+const TRASH_MIN_RUNNING = Duration.toNanosUnsafe(Duration.days(1));
 /** Rows read at a time while passing over what a viewer can't see. */
 const PAGE = 200;
 const TRASH_PAGE = 500;
@@ -219,6 +220,7 @@ export function build(
   sql: SqlClient.SqlClient,
   store: Option.Option<KinAttachmentStore["Service"]>,
   lock: Semaphore.Semaphore,
+  started: { readonly wall: number; readonly monotonic: bigint } | undefined,
 ) {
   const rootDir = (orgId: KinOrgId) =>
     NodePath.join(roots.stateDir, "kin", "files", shortHash(orgId, 24));
@@ -2350,6 +2352,8 @@ export function build(
    * nobody puts in Trash what they can't see, and nothing says it was there. Each such move is
    * the asker's change in the same batch, so Undo puts it back; moved up, none is any wider.
    */
+  const trashedSince = new Map<string, bigint>();
+  const trashKey = (orgId: KinOrgId, fileId: string) => `${orgId}/${fileId}`;
   const planTrash = Effect.fn("KinFiles.planTrash")(function* (
     draft: Draft,
     actor: FilesActor,
@@ -2409,6 +2413,10 @@ export function build(
       ),
       index: Effect.gen(function* () {
         const at = yield* Clock.currentTimeMillis;
+        const observedAt = yield* Clock.monotonicTimeNanos;
+        yield* sql.afterCommit(
+          Effect.sync(() => void trashedSince.set(trashKey(orgId, row.fileId), observedAt)),
+        );
         const by = actorColumns(actor);
         yield* sql`UPDATE kin_files SET trashed_at = ${at}, trashed_by_kind = ${by.kind},
             trashed_by_id = ${by.id}, trashed_by_key = ${by.key}, trashed_reach_json = ${reach}
@@ -2558,6 +2566,9 @@ export function build(
             disk_name = ${name}, disk_key = ${storedNameKey(name)}, audience = ${audience},
             role = ${role}
           WHERE org_id = ${orgId} AND file_id = ${row.fileId}`;
+        yield* sql.afterCommit(
+          Effect.sync(() => void trashedSince.delete(trashKey(orgId, row.fileId))),
+        );
         yield* touched(orgId, row.fileId, actor, at);
         yield* record(
           orgId,
@@ -3060,6 +3071,11 @@ export function build(
     }));
     const aside = disk("hold", () => anchor({ kind: "trash", orgId, parts: [hold] }));
     const settle = aside.pipe(
+      Effect.tap(() =>
+        Effect.sync(() => {
+          for (const row of rows) trashedSince.delete(trashKey(orgId, row.fileId));
+        }),
+      ),
       Effect.tap((path) =>
         Effect.sync(() =>
           reclaimable.set(path, {
@@ -3105,15 +3121,28 @@ export function build(
       }),
     );
   });
-  /** Time's own deletion: what has been in Trash 30 days. Nothing else empties it. */
   const purgeExpired = Effect.fn("KinFiles.purgeExpired")(function* (orgId: KinOrgId) {
+    if (started === undefined) return 0;
     return yield* lockedChange(
       Effect.gen(function* () {
         yield* recoverHolds(orgId);
-        const now = yield* Clock.currentTimeMillis;
-        const rows = yield* rowsBy(
-          sql`f.org_id = ${orgId} AND f.trashed_at IS NOT NULL AND f.trashed_at <= ${now - TRASH_MS}`,
-        );
+        const wall = yield* Clock.currentTimeMillis;
+        const monotonic = yield* Clock.monotonicTimeNanos;
+        const elapsed = monotonic - started.monotonic;
+        // A correction may slow expiry, but cannot advance the wall clock beyond observed uptime.
+        const now = Math.min(wall, started.wall + Number(elapsed / 1_000_000n));
+        const rows =
+          elapsed < TRASH_MIN_RUNNING
+            ? []
+            : (yield* rowsBy(
+                sql`f.org_id = ${orgId} AND f.trashed_at IS NOT NULL AND f.trashed_at <= ${now - TRASH_MS}
+            ORDER BY f.trashed_at, f.serial`,
+              )).filter(
+                (row) =>
+                  monotonic -
+                    (trashedSince.get(trashKey(orgId, row.fileId)) ?? started.monotonic) >=
+                  TRASH_MIN_RUNNING,
+              );
         const removed = rows.length === 0 ? 0 : yield* purge(orgId, { _tag: "system" }, rows);
         yield* dropUnusedCopies(orgId);
         return removed;
