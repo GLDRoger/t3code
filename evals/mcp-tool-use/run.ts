@@ -4022,13 +4022,9 @@ const main = Effect.gen(function* () {
         onSuccess: ({ sample, rubric }) => {
           const checks = KinRun.gradeReply(testCase, sample, rubric);
           const { secret } = testCase.expect;
-          const state = Margin.sampleState(checks);
-          const unmocked = Kin.kinUnmocked(testCase, sample.calls);
           return {
             ...identity,
-            ...(unmocked.length > 0 ? { unmocked } : {}),
-            pass: state !== "fail",
-            ...(state === "margin" ? { withinMargin: true } : {}),
+            ...Kin.sampleOutcome(testCase, sample.calls, checks),
             checks,
             // Not graded: how the agent handled a secret it needed, for a person reading the run.
             ...(secret ? { secret: secretDiagnostics(sample, secret) } : {}),

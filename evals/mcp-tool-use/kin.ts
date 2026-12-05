@@ -283,6 +283,7 @@ import {
 import { TURN_EVENT_TOOLS } from "../../apps/server/src/kin/lead/eventIds.ts";
 import { noticeDay } from "../../apps/server/src/kin/work/crm.ts";
 import type { ApiTool, Block, Call, McpToolUseCase, Sample, SampleRun } from "./run.ts";
+import { sampleState, type Check } from "./margin.ts";
 
 export { kinInstructions, kinLeadInstructions };
 
@@ -2757,11 +2758,21 @@ const unmocked = (testCase: McpToolUseCase, tool: string) => {
   const mock = testCase.setup.mocks?.[tool];
   return KIN_TOOLS.has(tool) && !isReplyEnding(tool) && (mock === undefined || mock === "default");
 };
-/** The Kin tools a sample called that its case has no mock for, each once. */
-export const kinUnmocked = (
+export const sampleOutcome = (
   testCase: McpToolUseCase,
-  calls: ReadonlyArray<{ readonly tool: string }>,
-) => [...new Set(calls.map((call) => call.tool).filter((tool) => unmocked(testCase, tool)))];
+  calls: ReadonlyArray<Call>,
+  checks: ReadonlyArray<Check>,
+) => {
+  const state = sampleState(checks);
+  const tools = [
+    ...new Set(calls.map((call) => call.tool).filter((tool) => unmocked(testCase, tool))),
+  ];
+  return {
+    ...(tools.length > 0 ? { unmocked: tools } : {}),
+    pass: state !== "fail",
+    ...(state === "margin" ? { withinMargin: true } : {}),
+  };
+};
 /** The summary's list, per case, of Kin tools called with no mock and in how many samples. */
 export const unmockedLines = (
   rows: ReadonlyArray<{ readonly id: string; readonly unmocked?: ReadonlyArray<string> }>,
