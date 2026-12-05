@@ -961,6 +961,12 @@ describe("streaming replies", () => {
       order(live.messages),
       order(live.messages, live.drafts),
       order([prior, question, doc, text, next, otherTurn]),
+      order([
+        prior,
+        question,
+        { ...text, widgetId: KinWidgetId.make("kin-reminder:pick-up") },
+        next,
+      ]),
       order([prior, question, { ...otherTurn, seq: 3 }, text]),
       order([
         prior,
@@ -975,6 +981,7 @@ describe("streaming replies", () => {
       ["fixture-1", "m2", "m3"],
       ["fixture-1", "reply:tidewater", "m2", "m3"],
       ["fixture-1", "reply:tidewater", "m2", "m3", "m5", "m6"],
+      ["fixture-1", "reply:tidewater", "m2", "m5"],
       ["fixture-1", "m2", "m6", "reply:tidewater"],
       ["fixture-1", "m2", "reply:tidewater"],
     ]);
