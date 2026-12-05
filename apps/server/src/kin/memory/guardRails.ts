@@ -147,8 +147,12 @@ export interface GuardRails {
 }
 
 /** The same guard rails, whatever commit each pins: re-pinning alone is never worth a PR. */
-export const sameGuardRails = (a: GuardRails, b: GuardRails) =>
+const sameGuardRails = (a: GuardRails, b: GuardRails) =>
   a.codeowners === b.codeowners && withoutPin(a.workflow) === withoutPin(b.workflow);
+
+/** Equal for two sets of guard rails that differ at most in the commit they pin. */
+export const guardRailsKeyOf = (files: GuardRails) =>
+  `${files.codeowners}\u0000${withoutPin(files.workflow)}`;
 
 /**
  * What the remote's guard rails should become: `current` when they already match, `unowned` when

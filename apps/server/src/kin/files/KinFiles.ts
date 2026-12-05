@@ -1,4 +1,5 @@
 import type { KinOrgId } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -28,7 +29,10 @@ export const make = Effect.fn("KinFiles.make")(function* (roots: FilesRoots, on 
   const sql = yield* SqlClient.SqlClient;
   const store = yield* Effect.serviceOption(KinAttachmentStore);
   const lock = yield* Semaphore.make(1);
-  return { ...withUpkeep(build(roots, sql, store, lock)), on };
+  const started = on
+    ? { wall: yield* Clock.currentTimeMillis, monotonic: yield* Clock.monotonicTimeNanos }
+    : undefined;
+  return { ...withUpkeep(build(roots, sql, store, lock, started)), on };
 });
 
 /** The service, and the Docs mirror it gives every doc write on this host. */

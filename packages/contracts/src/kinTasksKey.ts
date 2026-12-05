@@ -15,6 +15,9 @@ export const KIN_TASKS_KEY_PATH = "/kin/you/mcp";
 /** Live keys one person may hold at once. */
 export const KIN_TASKS_KEY_LIMIT = 3;
 
+export const KinTasksKeyReach = Schema.Literals(["tasks", "everything"]);
+export type KinTasksKeyReach = typeof KinTasksKeyReach.Type;
+
 /** One coding-agent key as its holder and the owner see it; never its secret. */
 export const KinTasksKey = Schema.Struct({
   sessionId: AuthSessionId,
@@ -25,6 +28,7 @@ export const KinTasksKey = Schema.Struct({
   lastUsedAt: Schema.NullOr(IsoDateTime),
   /** Whether the reader may remove it; absent from an older host. */
   canRevoke: Schema.optional(Schema.Boolean),
+  reach: Schema.optional(KinTasksKeyReach),
 });
 export type KinTasksKey = typeof KinTasksKey.Type;
 
@@ -32,6 +36,7 @@ export type KinTasksKey = typeof KinTasksKey.Type;
 export const KinTasksKeysIssueInput = Schema.Struct({
   orgId: KinOrgId,
   label: Schema.optional(KinTrimmedText.check(Schema.isMaxLength(60))),
+  reach: Schema.optional(KinTasksKeyReach),
 });
 export type KinTasksKeysIssueInput = typeof KinTasksKeysIssueInput.Type;
 /** The public address a coding agent anywhere reaches this host by, when the host knows one. */

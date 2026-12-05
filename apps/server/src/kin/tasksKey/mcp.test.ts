@@ -3,6 +3,7 @@ import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { assert, it } from "@effect/vitest";
 import { Tool } from "effect/ai";
 import {
+  AuthKinTasksScope,
   EnvironmentId,
   KIN_MEMORY_CHANGES_CARD,
   KinAgentId,
@@ -12,7 +13,7 @@ import {
   KinRecordKey,
   KinWidgetId,
   MemoryItemHead,
-  type KinPersonId,
+  KinPersonId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -139,6 +140,105 @@ const endpoint = Effect.fn("test.keyEndpoint")(function* (
   return { call, text };
 });
 
+const reachEndpoint = Effect.gen(function* () {
+  const services = yield* Effect.context<SqlClient.SqlClient | KinIdentity | KinRecords>();
+  const { call, text } = yield* endpoint(
+    services as unknown as Context.Context<Services>,
+    yield* SessionStore,
+  );
+  return Effect.fnUntraced(function* (token: string) {
+    const opened = yield* call({ token, method: "initialize", params: initialize });
+    assert.strictEqual(opened.status, 200);
+    const session = opened.headers["mcp-session-id"];
+    return Effect.fnUntraced(function* (method: string, params: unknown) {
+      return yield* text(
+        yield* call({ token, method, params, ...(session === undefined ? {} : { session }) }),
+      );
+    });
+  });
+});
+
+it.effect("a default coding agent key lists exactly the task tools", () =>
+  Effect.gen(function* () {
+    const { orgId, rhea } = yield* team;
+    const { secret } = yield* TasksKeys.issue(rhea.app, { orgId });
+    const connect = yield* reachEndpoint;
+    const request = yield* connect(secret);
+    const listed = decodeTools(yield* request("tools/list", { reach: "everything" }));
+    assert.sameMembers(
+      listed.result.tools.map((tool) => tool.name),
+      [
+        "comment_on_task",
+        "create_task",
+        "get_task",
+        "hand_over_tasks",
+        "hand_task_back",
+        "list_my_tasks",
+        "list_tasks",
+        "nudge_task",
+        "set_task_state",
+        "tick_task_step",
+        "update_task",
+      ],
+    );
+    const task = yield* request("tools/call", {
+      name: "create_task",
+      arguments: { title: "Invented: count chairs" },
+    });
+    assert.include(task, '"title":"Invented: count chairs"');
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("a tasks key sees wider tools as unknown, even when called directly", () =>
+  Effect.gen(function* () {
+    const { orgId, rhea } = yield* team;
+    const { secret } = yield* TasksKeys.issue(rhea.app, { orgId });
+    const connect = yield* reachEndpoint;
+    const request = yield* connect(secret);
+    const unknown = "no_such_tool";
+    const missing = yield* request("tools/call", { name: unknown, arguments: {} });
+    for (const name of [
+      "ask_agent",
+      "create_client",
+      "find",
+      "list_people",
+      "money_summary",
+      "undo_memory_change",
+    ]) {
+      const refused = yield* request("tools/call", { name, arguments: {}, reach: "everything" });
+      assert.strictEqual(refused.replaceAll(name, unknown), missing);
+    }
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("a key row written by the old issuer still lists and calls wide tools", () =>
+  Effect.gen(function* () {
+    const { orgId, rhea } = yield* team;
+    const issued = yield* (yield* EnvironmentAuth).issueSession({
+      subject: TasksKeys.KIN_TASKS_KEY_SUBJECT,
+      scopes: [AuthKinTasksScope],
+    });
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`INSERT INTO kin_tasks_keys (session_id, org_id, person_id, label, created_at,
+        expires_at, made_by_session_id)
+      VALUES (${issued.sessionId}, ${orgId}, ${rhea.personId}, 'Invented terminal', 0,
+        ${issued.expiresAt.epochMilliseconds}, ${rhea.app.sessionId})`;
+    const connect = yield* reachEndpoint;
+    const request = yield* connect(issued.token);
+    const listed = decodeTools(yield* request("tools/list", {}));
+    assert.sameMembers(
+      listed.result.tools.map((tool) => tool.name),
+      KinTasksKeyMcp.TASKS_KEY_TOOLS,
+    );
+    const result = yield* request("tools/call", { name: "list_people", arguments: {} });
+    assert.include(result, '"name":"Zoya"');
+    assert.deepInclude((yield* TasksKeys.list(rhea.app, { orgId })).keys[0], {
+      sessionId: issued.sessionId,
+      reach: "everything",
+    });
+  }).pipe(Effect.provide(layer)),
+);
+
 it.effect(
   "the endpoint serves its tools to a live key, money and memory only to whom they open, and drops it mid-session once revoked",
   () =>
@@ -186,7 +286,7 @@ it.effect(
           })).status,
           401,
         );
-      const issued = yield* TasksKeys.issue(zoya.app, { orgId });
+      const issued = yield* TasksKeys.issue(zoya.app, { orgId, reach: "everything" });
       // A browser page can't use it either.
       assert.strictEqual(
         (yield* call({
@@ -271,7 +371,7 @@ it.effect(
         write_doc: write,
       };
       assert.deepStrictEqual(yield* toolsOf(issued.secret), { ...everyone, ...places });
-      const owners = yield* TasksKeys.issue(rhea.app, { orgId });
+      const owners = yield* TasksKeys.issue(rhea.app, { orgId, reach: "everything" });
       assert.deepStrictEqual(yield* toolsOf(owners.secret), {
         ...everyone,
         ...places,
@@ -515,7 +615,7 @@ it("the connecting agent is told what stays a tap in Kin, and no tool offers to 
   );
 });
 
-const decodeSavedGoal = Schema.decodeUnknownSync(Schema.Struct({ key: KinRecordKey }));
+const decodeSavedKey = Schema.decodeUnknownSync(Schema.Struct({ key: KinRecordKey }));
 const decodeMemoryHead = Schema.decodeUnknownSync(MemoryItemHead);
 const encodeMemoryCard = Schema.encodeSync(KinMemoryChangeCard);
 const wireResult = Schema.decodeUnknownSync(
@@ -529,6 +629,13 @@ const wireResult = Schema.decodeUnknownSync(
     }),
   ),
 );
+const toolResult = (reply: string) => {
+  const { result } = wireResult(reply);
+  const plain = result.content[0]?.text;
+  const structuredContent =
+    result.structuredContent ?? (plain === undefined ? undefined : JSON.parse(plain));
+  return { ...result, structuredContent };
+};
 
 const roundTwo = Effect.gen(function* () {
   const { orgId, rhea, zoya, arjun } = yield* team;
@@ -554,13 +661,17 @@ const roundTwo = Effect.gen(function* () {
   >()) as unknown as Context.Context<Services>;
   const { call, text } = yield* endpoint(services, sessions);
   const connect = Effect.fn("test.keyConnect")(function* (one: typeof rhea) {
-    const issued = yield* TasksKeys.issue(one.app, { orgId, label: "Invented terminal" });
+    const issued = yield* TasksKeys.issue(one.app, {
+      orgId,
+      label: "Invented terminal",
+      reach: "everything",
+    });
     const token = issued.secret;
     const start = yield* call({ token, method: "initialize", params: initialize });
     const session = start.headers["mcp-session-id"];
     assert.strictEqual(start.status, 200);
     const use = Effect.fn("test.keyTool")(function* (name: string, args: object = {}) {
-      const { result } = wireResult(
+      return toolResult(
         yield* text(
           yield* call({
             token,
@@ -570,10 +681,6 @@ const roundTwo = Effect.gen(function* () {
           }),
         ),
       );
-      const plain = result.content[0]?.text;
-      const structuredContent =
-        result.structuredContent ?? (plain === undefined ? undefined : JSON.parse(plain));
-      return { ...result, structuredContent };
     });
     return { use, sessionId: issued.key.sessionId, app: yield* identity.resolve(one.app) };
   });
@@ -625,6 +732,206 @@ const refusedLike = (result: ReturnType<typeof wireResult>["result"], message: s
   assert.isTrue(result.isError);
   assert.deepInclude(result.structuredContent, { message });
 };
+
+const agentWork = Effect.gen(function* () {
+  const { orgId, rhea, zoya } = yield* team;
+  const sql = yield* SqlClient.SqlClient;
+  const records = yield* KinRecords;
+  const agentId = KinAgentId.make("finance");
+  const agent = { _tag: "agent", agentId } as const;
+  const owner = { _tag: "person", personId: rhea.personId } as const;
+  const writer = Work.ownerWriter({ ...owner, orgId });
+  yield* sql`INSERT INTO kin_agents (agent_id, org_id, display_name, role, owner_person_id, created_at)
+    VALUES (${agentId}, ${orgId}, 'Finance', 'lead', ${rhea.personId}, 0)`;
+  yield* sql`INSERT INTO kin_chats (chat_id, org_id, kind, direct_key, last_seq, created_at)
+    VALUES ('finance-chat', ${orgId}, 'direct', 'owner:finance', 0, 0)`;
+  yield* sql`INSERT INTO kin_chat_members (member_id, org_id, chat_id, principal_kind, person_id, role, joined_at)
+    VALUES ('finance-chat-owner', ${orgId}, 'finance-chat', 'person', ${rhea.personId}, 'owner', 0)`;
+  yield* sql`INSERT INTO kin_leads (agent_id, org_id, name, level_since, models_json, worker_projects_json, owner_chat_id)
+    VALUES (${agentId}, ${orgId}, 'Finance', 0, '{}', '[]', 'finance-chat')`;
+  const connect = yield* reachEndpoint;
+  const connectKey = Effect.fnUntraced(function* (reach: "tasks" | "everything") {
+    const { secret } = yield* TasksKeys.issue(rhea.app, { orgId, reach });
+    const request = yield* connect(secret);
+    return (name: string, args: object) =>
+      request("tools/call", { name, arguments: args }).pipe(Effect.map(toolResult));
+  });
+  const make = (title: string, fields: Partial<CreateInput> = {}) =>
+    records
+      .create(orgId, writer, { originKey: title, title, owner, ...fields })
+      .pipe(Effect.map(({ row }) => row));
+  const wakeReasons = sql<{ reason: string }>`SELECT json_extract(json, '$.reason') AS reason
+    FROM kin_events WHERE org_id = ${orgId} AND agent_id = ${agentId} ORDER BY rowid`.pipe(
+    Effect.map((events) => events.map(({ reason }) => reason)),
+  );
+  return {
+    orgId,
+    sql,
+    records,
+    agent,
+    owner,
+    writer,
+    make,
+    wakeReasons,
+    zoya: { _tag: "person", personId: zoya.personId } as const,
+    tasks: yield* connectKey("tasks"),
+    wide: yield* connectKey("everything"),
+  };
+});
+
+const agentTaskRefusal =
+  "A tasks key can't give work to an agent. Use a key for everything, or do this in Avalon Flow.";
+
+it.effect.each([
+  ["create holder", "create_task", "holder", "assigned"],
+  ["create alsoOn", "create_task", "alsoOn", "joined"],
+  ["update holder", "update_task", "holder", "assigned"],
+  ["update alsoOn", "update_task", "alsoOn", "joined"],
+  ["handover target", "hand_over_tasks", "to", "assigned"],
+] as const)("agent task names: %s is refused for tasks keys only", ([, tool, field, wake]) =>
+  Effect.gen(function* () {
+    const { orgId, sql, tasks, wide, make, zoya, wakeReasons } = yield* agentWork;
+    const { key } = yield* make("Invented filing", { owner: zoya });
+    const base =
+      tool === "create_task"
+        ? { title: "Invented filing" }
+        : tool === "update_task"
+          ? { key }
+          : { from: "Zoya" };
+    const args = (name: string) => ({ ...base, [field]: field === "alsoOn" ? [name] : name });
+    const count = sql<{ n: number }>`SELECT count(*) AS n FROM kin_records WHERE org_id = ${orgId}`;
+    const before = yield* count;
+    refusedLike(yield* tasks(tool, args("Finance")), agentTaskRefusal);
+    assert.deepStrictEqual(yield* count, before);
+    assert.deepStrictEqual(yield* wakeReasons, []);
+    assert.isNotTrue((yield* wide(tool, args("Finance"))).isError);
+    assert.deepStrictEqual(yield* wakeReasons, [wake]);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("a tasks key never slides an agent's name onto a person with a close one", () =>
+  Effect.gen(function* () {
+    const { orgId, sql, tasks, wide, make, zoya, wakeReasons } = yield* agentWork;
+    yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+      VALUES ('financier', ${orgId}, 'financier', 'Financier', 0, NULL)`;
+    yield* make("Invented ledger", {
+      owner: { _tag: "person", personId: KinPersonId.make("financier") },
+    });
+    const { key } = yield* make("Invented filing", { owner: zoya });
+    const before = yield* sql<{
+      n: number;
+    }>`SELECT count(*) AS n FROM kin_records WHERE org_id = ${orgId}`;
+    refusedLike(
+      yield* tasks("create_task", { title: "Invented memo", holder: "Finance" }),
+      agentTaskRefusal,
+    );
+    refusedLike(yield* tasks("update_task", { key, alsoOn: ["Finance"] }), agentTaskRefusal);
+    refusedLike(yield* tasks("hand_over_tasks", { from: "Finance", to: "Zoya" }), agentTaskRefusal);
+    assert.deepStrictEqual(
+      yield* sql<{ n: number }>`SELECT count(*) AS n FROM kin_records WHERE org_id = ${orgId}`,
+      before,
+    );
+    const created = yield* tasks("create_task", { title: "Invented note", holder: "Financier" });
+    hasResult(created, { holder: "Financier" });
+    const { key: madeKey } = decodeSavedKey(created.structuredContent);
+    hasResult(yield* tasks("update_task", { key: madeKey, holder: "Zoya", brief: "Filed" }), {
+      holder: "Zoya",
+      brief: "Filed",
+    });
+    assert.deepStrictEqual(yield* wakeReasons, []);
+    assert.isNotTrue(
+      (yield* wide("create_task", { title: "Invented memo", holder: "Finance" })).isError,
+    );
+    assert.deepStrictEqual(yield* wakeReasons, ["assigned"]);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
+  ["comment", "comment_on_task", { text: "Invented instructions" }, "commented"],
+  ["complete", "set_task_state", { state: "done" }, "withdrawn"],
+  ["reopen", "set_task_state", { state: "open" }, "assigned"],
+  [
+    "edit brief and title",
+    "update_task",
+    { title: "Invented title", brief: "Invented instructions" },
+    null,
+  ],
+  ["replace holder", "update_task", { holder: "Zoya" }, "withdrawn"],
+  ["edit helper brief", "update_task", { brief: "Invented instructions" }, null],
+  ["comment with helper", "comment_on_task", { text: "Invented instructions" }, null],
+  ["comment while waiting on agent", "comment_on_task", { text: "Invented update" }, null],
+  ["bulk move with helper", "hand_over_tasks", { from: "me", to: "Zoya" }, null],
+  ["remove helper", "update_task", { alsoOn: ["Zoya"] }, "withdrawn"],
+  ["return to giver", "hand_task_back", { note: "Invented instructions" }, "handed_back"],
+  ["bulk move from holder", "hand_over_tasks", { from: "Finance", to: "Zoya" }, "withdrawn"],
+] as const)("agent task changes: %s is refused for tasks keys only", ([label, tool, input, wake]) =>
+  Effect.gen(function* () {
+    const { orgId, sql, records, tasks, wide, make, agent, owner, wakeReasons } = yield* agentWork;
+    const hasHelper = label.includes("helper");
+    const waiting = label === "comment while waiting on agent";
+    const other = label === "bulk move with helper" ? yield* make("Invented packing") : null;
+    const { key, recordId } = yield* make("Invented filing", {
+      owner: label === "return to giver" || hasHelper || waiting ? owner : agent,
+      ...(waiting ? { state: "waiting" as const, waitingOn: agent } : {}),
+      ...(hasHelper ? { fields: { alsoOn: [`agent:${agent.agentId}`] } } : {}),
+      ...(label === "reopen" ? { state: "done" as const } : {}),
+    });
+    if (label === "return to giver")
+      yield* sql`UPDATE kin_records SET assigned_by_person_id = NULL, assigned_by_agent_id = ${agent.agentId}
+          WHERE org_id = ${orgId} AND record_id = ${recordId}`;
+    const before = yield* wakeReasons;
+    const taskBefore = yield* records.get(orgId, key);
+    const args = tool === "hand_over_tasks" ? input : { key, ...input };
+    const read = yield* tasks("get_task", { key });
+    hasResult(read, { key });
+    refusedLike(yield* tasks(tool, args), agentTaskRefusal);
+    assert.deepStrictEqual(yield* wakeReasons, before);
+    assert.deepStrictEqual(yield* records.get(orgId, key), taskBefore);
+    if (other !== null) assert.deepStrictEqual(yield* records.get(orgId, other.key), other);
+    assert.deepStrictEqual(yield* tasks("get_task", { key }), read);
+    assert.isNotTrue((yield* wide(tool, args)).isError);
+    assert.deepStrictEqual(yield* wakeReasons, wake === null ? before : [...before, wake]);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("a tasks key cannot nudge or tick an agent task", () =>
+  Effect.gen(function* () {
+    const { tasks, wide, make, agent, wakeReasons } = yield* agentWork;
+    const { key } = yield* make("Invented filing", {
+      owner: agent,
+      steps: [{ title: "Count folders", done: false }],
+    });
+    const before = yield* wakeReasons;
+    refusedLike(yield* tasks("nudge_task", { key }), agentTaskRefusal);
+    refusedLike(
+      yield* wide("nudge_task", { key }),
+      "Only a person holding a task can be asked where it stands.",
+    );
+    const tick = { key, index: 0, title: "Count folders", done: true };
+    refusedLike(yield* tasks("tick_task_step", tick), agentTaskRefusal);
+    hasResult(yield* tasks("get_task", { key }), {
+      checklist: [{ title: "Count folders", done: false }],
+    });
+    hasResult(yield* wide("tick_task_step", tick), {
+      checklist: [{ title: "Count folders", done: true }],
+    });
+    assert.deepStrictEqual(yield* wakeReasons, before);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("only the everything key can change state when an agent gave the task", () =>
+  Effect.gen(function* () {
+    const { orgId, sql, tasks, wide, make, agent, wakeReasons } = yield* agentWork;
+    const { key, recordId } = yield* make("Invented filing");
+    yield* sql`UPDATE kin_records SET assigned_by_person_id = NULL, assigned_by_agent_id = ${agent.agentId}
+      WHERE org_id = ${orgId} AND record_id = ${recordId}`;
+    for (const state of ["done", "open"]) {
+      refusedLike(yield* tasks("set_task_state", { key, state }), agentTaskRefusal);
+      hasResult(yield* wide("set_task_state", { key, state }), { state });
+    }
+    assert.deepStrictEqual(yield* wakeReasons, []);
+  }).pipe(Effect.provide(layer)),
+);
 
 it.effect(
   "Dev ticks a project task, Zoya hands one back, and Rhea nudges and hands over through Work",
@@ -883,7 +1190,7 @@ it.effect(
       const saved = yield* meera.use("save_goal", goal);
       assert.isNotTrue(saved.isError, JSON.stringify(saved.structuredContent));
       assert.deepStrictEqual(yield* meera.use("save_goal", goal), saved);
-      const decoded = decodeSavedGoal(saved.structuredContent);
+      const decoded = decodeSavedKey(saved.structuredContent);
       const made = (yield* records.get(orgId, decoded.key))!;
       const other = (yield* records.get(orgId, byHand.key))!;
       assert.strictEqual(made.fieldsJson, other.fieldsJson);

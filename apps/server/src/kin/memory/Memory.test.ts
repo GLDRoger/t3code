@@ -30,7 +30,7 @@ import { devMemoryRepository } from "./devMemory.ts";
 import * as ServerConfig from "../../config.ts";
 import { fixtureItem } from "./__fixtures__/items.ts";
 import { fakeRepository } from "./__fixtures__/repository.ts";
-import { unsetOwnerZone } from "../work/recordRows.ts";
+import { ownerZone, unsetOwnerZone } from "../work/recordRows.ts";
 
 const memoryRecoveryLayer = Layer.succeed(Memory.MemoryRecoveryHooks, {
   notify: (notice) => Effect.logWarning("Memory recovery", notice),
@@ -48,6 +48,23 @@ const databaseLayer = Layer.effectDiscard(
     }
   }),
 ).pipe(Layer.provideMerge(KinPersistence.layer.pipe(Layer.provideMerge(Sqlite.layerMemory))));
+
+it.effect("memory and Work use the saved owner zone or the host zone", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const cache = yield* MemoryCache.MemoryCache;
+    const host = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const readBoth = Effect.all([cache.ownerTimeZone(orgA), ownerZone(orgA)]);
+    expect(yield* readBoth).toEqual([host, host]);
+    yield* sql`INSERT INTO kin_trigger_settings VALUES
+      (${orgA}, 'Asia/Kolkata', '08:30', '18:30', '03:00', 0, 1, '09:00', '{"from":"22:00","to":"07:00"}')`;
+    expect(yield* readBoth).toEqual(["Asia/Kolkata", "Asia/Kolkata"]);
+    yield* sql`UPDATE kin_trigger_settings SET time_zone = 'Invented/Invalid' WHERE org_id = ${orgA}`;
+    expect(yield* readBoth).toEqual([host, host]);
+    yield* sql`DROP TABLE kin_trigger_settings`;
+    expect(yield* readBoth).toEqual(["UTC", host]);
+  }).pipe(Effect.provide(MemoryCache.layer.pipe(Layer.provideMerge(databaseLayer)))),
+);
 
 const configLayer = (baseDirectory: string, repoUrl: string) =>
   Layer.succeed(MemoryConfig.MemoryConfig, {
@@ -740,10 +757,10 @@ it.effect(
         );
 
         const sql = yield* SqlClient.SqlClient;
-        yield* sql`UPDATE kin_trigger_settings SET time_zone = 'UTC' WHERE org_id = ${orgA}`;
+        yield* sql`UPDATE kin_trigger_settings SET time_zone = ${unsetOwnerZone()} WHERE org_id = ${orgA}`;
         yield* memory.record(orgA, "main", yield* memory.anchor(orgA, "main"), repository.commit());
         yield* memory.prepareWakeup(orgA);
-        const utcIndex = yield* memory.readIndex(orgA);
+        const hostIndex = yield* memory.readIndex(orgA);
         yield* Effect.gen(function* () {
           const cache = yield* MemoryCache.MemoryCache;
           for (const row of [
@@ -770,11 +787,11 @@ it.effect(
               repository.commit(),
             );
             yield* memory.prepareWakeup(orgA);
-            if (row.expected._tag !== "zone") expect(yield* memory.readIndex(orgA)).toBe(utcIndex);
+            if (row.expected._tag !== "zone") expect(yield* memory.readIndex(orgA)).toBe(hostIndex);
           }
-          expect(
-            messages.some((message) => message.includes("Invalid memory owner time zone")),
-          ).toBe(true);
+          expect(messages.some((message) => message.includes("Invalid owner time zone"))).toBe(
+            true,
+          );
           yield* sql`DROP TABLE kin_trigger_settings`;
           expect(yield* cache.readOwnerTimeZone(orgA)).toEqual({ _tag: "unavailable" });
         }).pipe(Effect.provide(MemoryCache.layer));
@@ -783,7 +800,9 @@ it.effect(
         yield* memory.prepareWakeup(orgA);
         expect(yield* memory.readIndex(orgA)).toContain("As of ");
         expect(
-          messages.some((message) => message.includes("Could not load memory owner time zone")),
+          messages.some((message) =>
+            message.includes("Could not load memory owner time zone; using UTC"),
+          ),
         ).toBe(true);
         expect(
           messages.some((message) => message.includes("Could not load memory read history")),
