@@ -86,7 +86,13 @@ describe("kin release check", () => {
   it("runs every lifecycle script: run-all's list is the scripts folder, less the five that aren't", () => {
     const dir = NodePath.resolve(import.meta.dirname, "../.agents/skills/verify-kin/scripts");
     // github-events drove a shell that skipped the session rules; it is out until rewritten.
-    const notLifecycle = ["lib", "run-all", "card-gallery", "provider-conformance", "github-events"];
+    const notLifecycle = [
+      "lib",
+      "run-all",
+      "card-gallery",
+      "provider-conformance",
+      "github-events",
+    ];
     const files = NodeFS.readdirSync(dir)
       .filter((file) => file.endsWith(".sh"))
       .map((file) => file.slice(0, -3))
