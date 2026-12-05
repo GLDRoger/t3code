@@ -1,4 +1,9 @@
-import type { EnvironmentId, KinFilesListInput, KinFilesSubscribeInput } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  KinFilesListInput,
+  KinFilesListResult,
+  KinFilesSubscribeInput,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -56,7 +61,7 @@ export function makeKinFilesClient<R, ER>(
       staleTimeMs: 30_000,
       refreshTrigger: (
         target: { readonly environmentId: EnvironmentId; readonly input: KinFilesListInput },
-        query,
+        query: Atom.Atom<AsyncResult.AsyncResult<KinFilesListResult, unknown>>,
       ) => revOf(target.environmentId, { orgId: target.input.orgId }, query),
     }),
     get: createKinRpcCommand(runtime, { label: "kin:files:get", tag: "kin.files.get" }),
