@@ -196,6 +196,7 @@
     ],
     "regionSymbols": ["£", "¥", "€", "₹"],
     "modelToolFiles": [
+      "apps/server/src/kin/**/mcp.ts",
       "apps/server/src/kin/**/mcp/**/*.ts",
       "apps/server/src/kin/connections/MailTools.ts"
     ],
