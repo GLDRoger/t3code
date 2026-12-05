@@ -347,16 +347,18 @@ export function KinFilesPage(
           input: { orgId, parentId: folder.id, attachments },
         });
         const said = settle("upload", answer, null);
-        if (said !== null) return setProblem(said);
+        if (said !== null) {
+          setProblem(said);
+          break;
+        }
       }
     } catch (cause) {
       setProblem(
         cause instanceof Error && cause.message !== "" ? cause.message : m(KIN_FILES.uploadFailed),
       );
-    } finally {
-      for (const id of held) releaseAttachmentUpload(id);
-      setBusy(null);
     }
+    for (const id of held) releaseAttachmentUpload(id);
+    setBusy(null);
   };
 
   const search = (text: string) => {
