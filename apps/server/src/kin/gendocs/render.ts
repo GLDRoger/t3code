@@ -1,11 +1,8 @@
 import { sha256Hex } from "../shortHash.ts";
 import { capText } from "../text.ts";
-// @effect-diagnostics nodeBuiltinImport:off -- Typst's PDF is binary on stdout, read with a running byte cap and an environment built from nothing, which ProcessRunner can't express.
-import * as NodeChildProcess from "node:child_process";
 
 import { KinChatError, type KinOrgId } from "@t3tools/contracts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -15,6 +12,7 @@ import * as Schema from "effect/Schema";
 
 import { createDeterministicAttachmentId } from "../../attachmentStore.ts";
 import { ServerConfig } from "../../config.ts";
+import { runCapped } from "../runCapped.ts";
 import { logoPath } from "./brand.ts";
 import { computeData, type TaxRegime } from "./compute.ts";
 import type { Recipe, Value } from "./recipe.ts";
@@ -41,7 +39,6 @@ export const RENDER_LIMITS: {
   cpuSeconds: 60,
   addressSpaceKiB: 4 * 1024 * 1024,
 };
-const STDERR_BYTES = 64 * 1024;
 
 export type Rendered =
   | {
@@ -150,18 +147,6 @@ export const typstEnv = (proxy = "http://127.0.0.1:9"): Readonly<Record<string, 
   all_proxy: proxy,
 });
 
-type Run =
-  | {
-      readonly _tag: "exited";
-      readonly code: number;
-      readonly signal: NodeJS.Signals | null;
-      readonly stdout: Uint8Array;
-      readonly stderr: string;
-    }
-  | { readonly _tag: "timedOut" }
-  | { readonly _tag: "tooLarge" }
-  | { readonly _tag: "notStarted"; readonly message: string };
-
 /**
  * Runs `command` with processor time capped, and, with no systemd scope to hold its memory, its
  * address space too. Each is the host's to refuse: macOS refuses an address-space limit, so there
@@ -182,79 +167,6 @@ export const limitedCommand = (
     ...args,
   ],
 });
-
-/**
- * One child in its own process group, the whole group killed at the time or output cap, or when the
- * caller is interrupted, so nothing it started outlives it holding its output open.
- */
-export const runCapped = (input: {
-  readonly command: string;
-  readonly args: ReadonlyArray<string>;
-  readonly env: Readonly<Record<string, string>>;
-  readonly cwd: string;
-  readonly timeoutMs: number;
-  readonly maxStdout: number;
-}) =>
-  Effect.flatMap(HostProcess.Platform, (platform) =>
-    Effect.callback<Run>((resume) => {
-      const grouped = platform !== "win32";
-      const child = NodeChildProcess.spawn(input.command, [...input.args], {
-        cwd: input.cwd,
-        env: { ...input.env },
-        shell: false,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-        detached: grouped,
-      });
-      const killGroup = () => {
-        try {
-          if (child.pid !== undefined && grouped) process.kill(-child.pid, "SIGKILL");
-        } catch {
-          // The group is already gone.
-        }
-        child.kill("SIGKILL");
-      };
-      const chunks: Array<Buffer> = [];
-      let size = 0;
-      let stderr = "";
-      let settled: Run | undefined;
-      const settle = (run: Run) => {
-        if (settled !== undefined) return;
-        settled = run;
-        if (run._tag !== "exited") killGroup();
-      };
-      // @effect-diagnostics-next-line globalTimersInEffect:off -- a plain callback around a Node child, outside any fiber.
-      const timer = setTimeout(() => settle({ _tag: "timedOut" }), input.timeoutMs);
-      child.stdout.on("data", (chunk: Buffer) => {
-        size += chunk.length;
-        if (size > input.maxStdout) return settle({ _tag: "tooLarge" });
-        chunks.push(chunk);
-      });
-      child.stderr.on("data", (chunk: Buffer) => {
-        if (stderr.length < STDERR_BYTES) stderr += chunk.toString("utf8");
-      });
-      child.on("error", (error) => {
-        clearTimeout(timer);
-        settle({ _tag: "notStarted", message: error.message });
-        resume(Effect.succeed(settled!));
-      });
-      child.on("close", (code, signal) => {
-        clearTimeout(timer);
-        settle({
-          _tag: "exited",
-          code: code ?? -1,
-          signal,
-          stdout: new Uint8Array(Buffer.concat(chunks, Math.min(size, input.maxStdout))),
-          stderr,
-        });
-        resume(Effect.succeed(settled!));
-      });
-      return Effect.sync(() => {
-        clearTimeout(timer);
-        killGroup();
-      });
-    }),
-  );
 
 /** Typst's error text without the folder it ran in, for the agent and the owner. */
 const plainError = (stderr: string, root: string) =>
@@ -464,7 +376,7 @@ export const makeLayer = (limits: typeof RENDER_LIMITS = RENDER_LIMITS) =>
                 });
                 const run = yield* compile(binary, root, args);
                 switch (run._tag) {
-                  case "notStarted":
+                  case "processError":
                     return yield* new KinChatError({
                       reason: "unavailable",
                       message: "Avalon Flow couldn't run Typst on this host. Nothing was made.",

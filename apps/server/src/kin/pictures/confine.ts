@@ -7,7 +7,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Predicate from "effect/Predicate";
 
-import { runCapped } from "../gendocs/render.ts";
+import { runCapped } from "../runCapped.ts";
 
 // Linux, no root: setpriv's Landlock (read the system and the browser, write one folder, no home)
 // and seccomp (no socket, no leaving the group) hold every process, so Chrome's sandbox, which
