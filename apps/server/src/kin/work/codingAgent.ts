@@ -67,12 +67,13 @@ export const connectionLive = Effect.fn("KinCodingAgent.live")(function* (
  * the calling tool's own kind. Task tools use the app's privacy rules; promise and entry tools
  * still withhold private and dropped records.
  */
+// Work stores the default task category as NULL.
 const kindSql = (kind: NonNullable<CodingAgentConnection["kind"]>) =>
   kind === "entry"
     ? companyListSql("r")
     : kind === "promise"
       ? "(r.register_id = 'work' AND r.category = 'obligation')"
-      : "r.register_id = 'work'";
+      : "(r.register_id = 'work' AND COALESCE(r.category, 'task') = 'task')";
 
 export const connectionReaches = Effect.fn("KinCodingAgent.reaches")(function* (
   connection: CodingAgentConnection,
@@ -83,7 +84,8 @@ export const connectionReaches = Effect.fn("KinCodingAgent.reaches")(function* (
   const found = yield* sql`SELECT 1 FROM kin_records r
     WHERE r.org_id = ${connection.orgId} AND r.record_id = ${recordId}
       AND ${sql.literal(kindSql(kind))}
-      ${kind === "task" ? sql`` : sql`AND r.state <> 'dropped' AND NOT ${keyWithheld(sql)}`}`;
+      AND r.state <> 'dropped'
+      ${kind === "task" ? sql`` : sql`AND NOT ${keyWithheld(sql)}`}`;
   return found.length > 0;
 });
 

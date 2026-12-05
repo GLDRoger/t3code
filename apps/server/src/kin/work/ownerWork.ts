@@ -261,7 +261,7 @@ const parseCursor = (cursor: string | undefined) => {
       });
 };
 
-const missing = (key: string, list: ListName) =>
+export const missingWorkReference = (key: string, list: ListName) =>
   new KinChatError({
     reason: "not_found",
     message: `No ${LISTS[list].noun} ${key.slice(0, 40)} in Work.`,
@@ -278,7 +278,7 @@ export const inList = Effect.fn("KinWork.inList")(function* (
   // Work's edits also reach the lists defined in chat, whose own fields are typed there.
   const inIt =
     row !== undefined && (row.registerId === list || (list === "work" && workEdits(row)));
-  if (row === undefined || !inIt) return yield* missing(key, list);
+  if (row === undefined || !inIt) return yield* missingWorkReference(key, list);
   return row;
 });
 /** Work's own edits reach this entry: a task, a milestone, or a list defined in chat. */
@@ -380,13 +380,14 @@ const refId = Effect.fn("KinWork.refId")(function* (
         (yield* teamClients(orgId, viewer.person.personId, [row.recordId]).pipe(workFailure)).has(
           row.recordId,
         );
-      return reached ? row.recordId : yield* missing(key, list);
+      return reached ? row.recordId : yield* missingWorkReference(key, list);
     }
-    if (row === undefined || row.registerId !== "projects") return yield* missing(key, list);
+    if (row === undefined || row.registerId !== "projects")
+      return yield* missingWorkReference(key, list);
     if ((yield* ledIds(viewer)).has(row.recordId)) return row.recordId;
     // One they are on is no secret to them: say who files tasks there, not that it is gone.
     const on = yield* inProject(orgId, viewer.person.personId, row.recordId).pipe(workFailure);
-    return yield* on ? notTheirProject : missing(key, list);
+    return yield* on ? notTheirProject : missingWorkReference(key, list);
   }
   if (key === null) return null;
   return (yield* inList(orgId, key, list)).recordId;

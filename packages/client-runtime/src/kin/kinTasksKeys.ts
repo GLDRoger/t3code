@@ -76,11 +76,11 @@ export const KIN_TASKS_KEYS_COPY = {
   done: "Done",
   madeTitle: (label: string) => `Key made: ${label}`,
   once: "Copy it now. Avalon Flow won't show this key again. If you lose it, remove it and make another.",
-  can: "With it, your coding agent can read the tasks you hold, add comments to them, and set them to to-do, in progress or done. It can also read the projects, clients and docs you can see in Avalon Flow, money if you have Money, and, for owners and co-owners, team memory.",
+  can: "Your coding agent can work on tasks as you do in Work, including your tasks on private projects. It can also read the projects, clients and docs you can see in Avalon Flow, money if you have Money, and, for owners and co-owners, team memory.",
   tasksCan:
-    "With it, your coding agent can read the tasks you hold, comment on them, change them and hand them over. It can't reach your clients, money, documents, memory, people's details or agents.",
+    "Your coding agent can work on tasks as you do in Work, including your tasks on private projects. A task shows its project's key even if you can't open that project. This key can't open projects or reach your clients, money, docs, memory, people's details or agents.",
   cannot:
-    "It can't change anything else, reach anyone else's tasks or your chats, or read anything you can't see yourself. Anything marked private, and everything under a private client or project, stays in Avalon Flow.",
+    "A task shows its project's key even if you can't open that project. Other entries marked private, or under a private client or project, stay out of every key.",
   keyLabel: "Key",
   addressLabel: "Address",
   setupTitle: "Set up your coding agent",

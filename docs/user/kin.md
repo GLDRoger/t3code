@@ -329,8 +329,10 @@ mail out of the company, recording or changing money (an invoice draft aside), p
 access, connections, sign-ins and keys, updates, backups and company settings, and deleting or
 archiving anything.
 
-Clients, projects, tasks, deals, docs and money entries marked private, and everything under a
-private client or project, stay in Avalon Flow: no key reads them, whoever holds it, the owner's included.
+Task tools follow what you can see and do in Work, including your tasks on private projects. A task
+shows its project's key even if you can't open that project. Other entries marked private, including
+projects, clients, docs and money entries, stay out of every key, as do other entries under a private
+client or project.
 Money lists such as invoices and expenses keep every entry private from people without Money; that
 default alone doesn't hide an entry from your key, but marking one private yourself does. A key's
 Money figures leave those entries out and say when they did.

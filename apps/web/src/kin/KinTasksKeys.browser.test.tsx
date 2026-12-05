@@ -194,6 +194,12 @@ describe("coding agent keys on your own profile", () => {
     expect(host.sent).toEqual(["everything"]);
     const dialog = page.getByRole("dialog");
     await expect.element(dialog.getByText("Tasks only", { exact: true })).toBeVisible();
+    await expect
+      .element(dialog.getByText("including your tasks on private projects", { exact: false }))
+      .toBeVisible();
+    await expect
+      .element(dialog.getByText("even if you can't open that project", { exact: false }))
+      .toBeVisible();
     await userEvent.click(dialog.getByRole("button", { name: "Done" }));
     await expect.element(page.getByText("Tasks only · Made", { exact: false })).toBeVisible();
   });

@@ -106,8 +106,8 @@ describe("kinTasksKeyMade", () => {
     expect(panel.addressNote).toBeNull();
     expect(panel.lines).toEqual([
       "Copy it now. Avalon Flow won't show this key again. If you lose it, remove it and make another.",
-      "With it, your coding agent can read the tasks you hold, add comments to them, and set them to to-do, in progress or done. It can also read the projects, clients and docs you can see in Avalon Flow, money if you have Money, and, for owners and co-owners, team memory.",
-      "It can't change anything else, reach anyone else's tasks or your chats, or read anything you can't see yourself. Anything marked private, and everything under a private client or project, stays in Avalon Flow.",
+      "Your coding agent can work on tasks as you do in Work, including your tasks on private projects. It can also read the projects, clients and docs you can see in Avalon Flow, money if you have Money, and, for owners and co-owners, team memory.",
+      "A task shows its project's key even if you can't open that project. Other entries marked private, or under a private client or project, stay out of every key.",
       `Expires ${formatKinTime(new Date(key().expiresAt), new Date(key().createdAt))}, in 30 days. Make a new key then to keep going.`,
     ]);
     expect(panel.setups.map((setup) => [setup.agent, setup.text])).toEqual([

@@ -1988,8 +1988,9 @@ features:
       budgets, restart watches and save goals using the app's permissions. It sends the person's words to their agents in their own direct chats (marked as
       from their coding agent, never counted as their own word, answering nothing), and no agent's
       reply comes back through the key. Task tools follow the person's Work permissions, including
-      for private tasks. The other tools still leave out private entries and entries under a private
-      client or project. A tool whose section is off or whose switch the person lacks is not listed. Answering cards, money or mail leaving the company,
+      for private tasks. A task row names its project by key even if the person can't open the
+      project. The other tools still leave out private entries and entries under a private client
+      or project. A tool whose section is off or whose switch the person lacks is not listed. Answering cards, money or mail leaving the company,
       people and access, connections and keys, the host and settings, and deleting or archiving have
       no tool, and the repository refuses any key-marked write that drops anything or touches a
       money list but making an invoice draft: the server's MCP instructions say so. The key shows
