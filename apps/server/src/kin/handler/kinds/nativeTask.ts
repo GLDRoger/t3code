@@ -29,7 +29,7 @@ import { hex } from "../../triggers/deferrals.ts";
 import * as KinSchedules from "../../triggers/kinSchedules.ts";
 import { budgetAllows } from "../admit.ts";
 import { makeCheckIn } from "./checkIn.ts";
-import { notice, scheduledTaskWidgetId } from "./task.ts";
+import { notice, scheduledTaskWidgetId, taskFallback } from "./task.ts";
 
 const decodeEvent = Schema.decodeUnknownEffect(KinEvent);
 const decodeCard = Schema.decodeUnknownEffect(KinScheduledTaskCard);
@@ -303,7 +303,7 @@ export const makeNativeTask = Effect.fn("KinHandler.makeNativeTask")(function* (
           type: "scheduled_task",
           state: running,
         },
-        fallbackBody: `${lead.name} couldn't finish "${title}" this time.`,
+        fallbackBody: taskFallback(lead.name, title),
         deadlineAt: now + LeadDelivery.DELIVERY_DEADLINE_MS.scheduled_task,
       });
       yield* settleCard(running.lastRun);
@@ -311,8 +311,42 @@ export const makeNativeTask = Effect.fn("KinHandler.makeNativeTask")(function* (
     });
   });
 
+  const failureRecipient = Effect.fn("KinHandler.nativeFailureRecipient")(function* (
+    fire: KinTriggerFired,
+  ) {
+    const { orgId, payload } = fire;
+    if (payload.kind !== "time" || payload.subject.type !== "scheduled_task") return;
+    const row = yield* KinSchedules.readSchedule(sql, orgId, payload.subject.itemId);
+    if (row === undefined || row.deletedAt !== null) return;
+    const lead = yield* scheduleLead(sql, orgId, row.agentId);
+    if (lead === undefined) return;
+    const chatId =
+      row.checkIn === 1
+        ? lead.ownerChatId
+        : yield* cardChatFor(sql, orgId, row.chatId, lead.ownerChatId);
+    if (chatId === null) return;
+    return { chatId, lead, taskId: row.taskId, itemId: payload.subject.itemId };
+  });
+  const giveUp = Effect.fn("KinHandler.giveUpNative")(function* (
+    fire: KinTriggerFired,
+    now: number,
+  ) {
+    const recipient = yield* failureRecipient(fire);
+    if (recipient === undefined) return;
+    const { chatId, lead, taskId, itemId } = recipient;
+    const task = yield* KinSchedules.readNativeTask(sql, taskId);
+    yield* postNotice(
+      fire.orgId,
+      chatId,
+      fire.fireId,
+      taskFallback(lead.name, task?.title ?? itemId),
+      now,
+    );
+  });
+
   return {
     prepare,
+    giveUp,
     failureMessage: "Kin scheduled run failed",
   } as const;
 });

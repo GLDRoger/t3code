@@ -91,13 +91,13 @@ import {
   updateProject,
   updateTask,
 } from "./tasks.ts";
-import { admit, type TasksKeyHolder } from "./TasksKeys.ts";
+import { admit, type LiveTasksKey, type TasksKeyHolder } from "./TasksKeys.ts";
 
 /** Who this request's key acts as, and Kin's services: provided per request by `auth` below. */
 class TasksKeyCaller extends Context.Service<
   TasksKeyCaller,
   {
-    readonly holder: TasksKeyHolder;
+    readonly holder: LiveTasksKey;
     readonly services: Context.Context<Services>;
     /** The host's files, where a document is made, as Kin's own MCP gives them. */
     readonly files: Option.Option<Context.Context<FileSystem.FileSystem | ServerConfig>>;
@@ -1135,6 +1135,19 @@ export const TasksKeyToolkit = Toolkit.make(
     .annotate(Tool.OpenWorld, false),
 );
 export const TASKS_KEY_TOOLS = Object.keys(TasksKeyToolkit.tools);
+const TASKS_ONLY_TOOLS = new Set<string>([
+  "list_tasks",
+  "create_task",
+  "update_task",
+  "list_my_tasks",
+  "get_task",
+  "comment_on_task",
+  "set_task_state",
+  "tick_task_step",
+  "hand_task_back",
+  "nudge_task",
+  "hand_over_tasks",
+] satisfies ReadonlyArray<keyof typeof TasksKeyToolkit.tools>);
 
 /** The one standing line an outside agent reads on connecting: who it acts as, and what it can't. */
 export const TASKS_KEY_INSTRUCTIONS =
@@ -1209,7 +1222,7 @@ const requireSection = Effect.fn("KinTasksKeyTools.requireSection")(function* (
 // exists only per request. Without `auth` in front there is none, and every call fails.
 // Every answer passes here: text a reader can't see but a model reads is taken out of it.
 const asHolder = Effect.fnUntraced(function* <A, R>(
-  run: (holder: TasksKeyHolder) => Effect.Effect<A, KinChatError, R>,
+  run: (holder: LiveTasksKey) => Effect.Effect<A, KinChatError, R>,
 ) {
   const caller = yield* Effect.serviceOption(TasksKeyCaller);
   if (Option.isNone(caller)) return yield* unavailable;
@@ -1561,6 +1574,10 @@ const handlers = McpToolAccess.toLayer(TasksKeyToolkit, {
 // Untraced: it runs for every tool on each list and call.
 const listed = toolVisibility(
   Effect.fnUntraced(function* (name, method) {
+    const caller = yield* Effect.serviceOption(TasksKeyCaller);
+    if (Option.isNone(caller)) return false;
+    if (caller.value.holder.reach === "tasks" && !TASKS_ONLY_TOOLS.has(name)) return false;
+
     const gate =
       GATED[name] ?? (OWNER_LISTED.has(name) && method !== "tools/call" ? readsMemory : undefined);
     // New owner tools let the app service explain a direct refusal using its usual wording.
@@ -1613,7 +1630,7 @@ const auth = HttpRouter.middleware<{ provides: TasksKeyCaller }>()<
       const holder = yield* admit(parseBearerToken(request) ?? "").pipe(
         Effect.provideContext(services),
         Effect.provideService(SessionStore, sessions.value),
-        Effect.orElseSucceed(() => Option.none<TasksKeyHolder>()),
+        Effect.orElseSucceed(() => Option.none<LiveTasksKey>()),
       );
       if (Option.isNone(holder)) return refused;
       return yield* effect.pipe(

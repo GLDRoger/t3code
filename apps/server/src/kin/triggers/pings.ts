@@ -6,7 +6,6 @@ import {
   KinMessageId,
   KinOrgId,
   KinPersonId,
-  KinTriggerSettings,
   KinWaitingId,
   type MemoryItemHead,
 } from "@t3tools/contracts";
@@ -26,7 +25,7 @@ import * as Memory from "../memory/Memory.ts";
 import * as Cache from "../memory/MemoryCache.ts";
 import { chatShared } from "../chat/sharing.ts";
 import { reaches, storedLabels } from "../memory/sensitivity.ts";
-import { isQuiet, KIN_DEFAULT_QUIET_HOURS } from "./quietHours.ts";
+import { personQuietUntil } from "./quietHold.ts";
 import { retiredOwnerChat } from "../lead/Retirement.ts";
 import { keySentSql } from "../chat/keySent.ts";
 
@@ -48,10 +47,6 @@ type Request = typeof Request.Type;
 const decodeRequest = Schema.decodeUnknownEffect(Request);
 const encodeRequest = Schema.encodeEffect(Schema.fromJsonString(Request));
 const decodeStored = Schema.decodeUnknownEffect(Schema.fromJsonString(Request));
-const decodeQuiet = Schema.decodeUnknownOption(KinTriggerSettings.fields.quietHours);
-const decodeJsonQuiet = Schema.decodeUnknownOption(
-  Schema.fromJsonString(KinTriggerSettings.fields.quietHours),
-);
 const decodeMessageId = Schema.decodeUnknownEffect(KinMessageId);
 const decodeWaitingId = Schema.decodeUnknownEffect(KinWaitingId);
 const missing = new KinChatError({ reason: "not_found", message: "Avalon Flow record not found." });
@@ -93,16 +88,6 @@ function ownerDay(now: number, zone: string) {
   const p = localParts(now, zone);
   return `${p.year}-${String(p.month).padStart(2, "0")}-${String(p.day).padStart(2, "0")}`;
 }
-function validZone(zone: string | undefined, fallback: string) {
-  if (zone === undefined) return fallback;
-  try {
-    DateTime.makeZonedUnsafe(0, { timeZone: zone });
-    return zone;
-  } catch {
-    return fallback;
-  }
-}
-
 export function quoted(value: string) {
   const content = Array.from(value.replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu, " "))
     .slice(0, 500)
@@ -213,19 +198,12 @@ const make = Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
         const zone = yield* cache.ownerTimeZone(orgId);
         const day = ownerDay(now, zone);
-        const settings = yield* sql<{
-          quiet_hours_json: string;
-        }>`SELECT quiet_hours_json FROM kin_trigger_settings WHERE org_id = ${orgId} ORDER BY org_id`;
-        const defaultHours = decodeJsonQuiet(settings[0]?.quiet_hours_json);
-        const hours = defaultHours._tag === "Some" ? defaultHours.value : KIN_DEFAULT_QUIET_HOURS;
-        const people = yield* memory.query(orgId, { kind: "person", excludeInvalid: true });
         const candidates: Array<{
           row: Row;
           request: Request;
           item: Cache.MemoryItem | null;
           closed: boolean;
           handle: string;
-          quiet: boolean;
         }> = [];
         for (const row of rows) {
           const result = yield* Effect.gen(function* () {
@@ -238,21 +216,12 @@ const make = Effect.gen(function* () {
             const person = yield* sql<{
               handle: string;
             }>`SELECT handle FROM kin_people WHERE org_id = ${orgId} AND person_id = ${r.person} ORDER BY person_id`;
-            const profile = people.find(
-              (p) => !p.duplicate && p.path === `people/${person[0]?.handle}.md`,
-            );
-            const personalHours = decodeQuiet(profile?.quiet_hours);
             return {
               row,
               request: r,
               item,
               closed: item === null || item.head.status !== "open" || item.head.invalid_at !== null,
               handle: person[0]?.handle ?? "member",
-              quiet: isQuiet(
-                now,
-                validZone(profile?.tz, zone),
-                personalHours._tag === "Some" ? personalHours.value : hours,
-              ),
             };
           }).pipe(Effect.result);
           if (result._tag === "Failure") {
@@ -337,6 +306,11 @@ const make = Effect.gen(function* () {
               batches.set(key, batch);
             }
             for (const candidates of batches.values()) {
+              const person = candidates[0]!.request.person;
+              const quiet =
+                (yield* personQuietUntil(orgId, person, now).pipe(
+                  Effect.provideService(SqlClient.SqlClient, sql),
+                )) !== undefined;
               const batch = [];
               let body = "Reminder: next step below.";
               for (const candidate of candidates) {
@@ -368,7 +342,7 @@ const make = Effect.gen(function* () {
                   escalatedAt = now;
                   yield* sql`INSERT INTO kin_ping_escalations (org_id, item_id, waiting_id, escalated_at) VALUES (${orgId}, ${r.itemId}, ${notice.waiting.waitingId}, ${now}) ON CONFLICT DO NOTHING RETURNING item_id`;
                 }
-                if (candidate.quiet) continue;
+                if (quiet) continue;
                 const sent =
                   yield* sql`SELECT item_id FROM kin_ping_ledger WHERE org_id = ${orgId} AND person = ${r.person} AND item_id = ${r.itemId} AND day = ${day} ORDER BY item_id`;
                 if (!sent.length) {

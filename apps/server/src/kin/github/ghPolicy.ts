@@ -676,6 +676,9 @@ const main = (args) => {
     refuse(group === "issue" ? unknown("gh issue artifact " + third) : NO_SETTINGS);
   }
   const verdict = commands[second];
+  // gh 2.103 refuses a diff holding a raw ESC byte (a colour code in a fixture is enough) unless told otherwise.
+  if (group === "pr" && second === "diff" && !args.includes("--allow-escape-sequences"))
+    return run([...args, "--allow-escape-sequences"]);
   if (verdict === "read") return run(args);
   if (verdict === "merge") refuse(NO_MERGE);
   if (verdict === "settings") refuse(NO_SETTINGS);

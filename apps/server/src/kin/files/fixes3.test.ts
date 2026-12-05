@@ -146,6 +146,7 @@ describe("Files, fix 3", () => {
         FROM slots`;
       const made = itemOf(yield* files.makeFolder(orgId, member, company, "Duplicate"));
       assert.strictEqual(made.name, "Duplicate");
+      yield* files.trash(orgId, member, [made.id]);
       // Moved in beside them too: one step, and only the disk name carries the item's own id.
       const loose = itemOf(
         yield* files.makeFolder(orgId, member, yield* roleOf("unfiled"), "Duplicate"),
@@ -279,7 +280,10 @@ describe("Files, fix 3", () => {
         (yield* files.move(orgId, owner, [pay.id], company, "widen", planOf(copied)))._tag,
         "wider",
       );
-      itemOf(yield* files.copy(orgId, owner, [pay.id], company, "widen", planOf(copied)));
+      const copy = itemOf(
+        yield* files.copy(orgId, owner, [pay.id], company, "widen", planOf(copied)),
+      );
+      yield* files.rename(orgId, owner, copy.id, "Copy of Pay.txt");
       const moved = yield* files.move(orgId, owner, [pay.id], company);
       const batch = batchOf(
         yield* files.move(orgId, owner, [pay.id], company, "widen", planOf(moved)),
@@ -385,7 +389,11 @@ describe("Files, fix 3's review pass", () => {
       const spy = vi
         .spyOn(NodeFS.promises, "rm")
         .mockImplementation(async (...args: Parameters<typeof rm>) => {
-          if (!failed && NodePath.basename(String(args[0])).startsWith(".kin-purge-")) {
+          if (
+            !failed &&
+            String(args[0]).includes(".kin-purge-") &&
+            String(args[0]).endsWith(".txt")
+          ) {
             failed = true;
             throw Object.assign(new Error("invented busy disk"), { code: "EBUSY" });
           }
@@ -393,6 +401,7 @@ describe("Files, fix 3's review pass", () => {
         });
       assert.deepStrictEqual(yield* t.files.emptyTrash(orgId, owner, 2), { removed: 2 });
       spy.mockRestore();
+      assert.isTrue(failed);
       assert.notDeepEqual(NodeFS.readdirSync(t.base), []);
       // The sweep's expiry pass reclaims it; so would the next Empty Trash.
       yield* t.files.purgeExpired(orgId);
