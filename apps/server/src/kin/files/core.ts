@@ -814,7 +814,7 @@ export function build(
    * A step given up on reads it before acting again: a later change owns the item now.
    */
   const fences = new Map<string, { readonly gen: number; readonly path: string }>();
-  const backing = new Set<Promise<Rollback>>();
+  const backing = new Set<Promise<unknown>>();
   type Rollback = {
     readonly path: (path: string) => string;
     readonly moved: (from: string, to: string) => void;
@@ -846,22 +846,36 @@ export function build(
     });
     let afterPutBack: Promise<Rollback> | undefined;
     let undo: ((late: Late) => Promise<unknown>) | undefined;
+    let pending: Promise<void> | undefined;
+    const perform = async () => {
+      const back = await act();
+      if (back === undefined) return;
+      if (afterPutBack === undefined) {
+        undo = back;
+        return;
+      }
+      const rollback = await afterPutBack;
+      try {
+        await back(late(rollback));
+      } finally {
+        for (const retry of rollback.retryAfterLate.splice(0)) await retry().catch(() => undefined);
+      }
+    };
     return {
-      onDisk: disk(label, async () => {
-        const back = await act();
-        if (back === undefined) return;
-        if (afterPutBack === undefined) {
-          undo = back;
-          return;
-        }
-        const rollback = await afterPutBack;
-        try {
-          await back(late(rollback));
-        } finally {
-          for (const retry of rollback.retryAfterLate) await retry().catch(() => undefined);
-        }
+      onDisk: disk(label, () => {
+        const work = perform();
+        pending = work;
+        const settled = () => {
+          backing.delete(work);
+          pending = undefined;
+        };
+        void work.then(settled, settled);
+        return work;
       }).pipe(Effect.mapError(failed)),
-      giveUp: (done) => void (afterPutBack = done),
+      giveUp: (done) => {
+        afterPutBack = done;
+        if (pending !== undefined) backing.add(pending);
+      },
       touches,
       putBack: (rollback) =>
         Effect.suspend(() => {
