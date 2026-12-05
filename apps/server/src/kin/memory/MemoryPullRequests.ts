@@ -125,6 +125,7 @@ export interface OpenMemoryPullRequest {
   readonly url: string;
   readonly branch: string;
   readonly head: string;
+  readonly base: string;
 }
 
 /**
@@ -541,6 +542,7 @@ export const make = Effect.fn("MemoryPullRequests.make")(function* (options: {
         url: pull.html_url,
         branch: pull.head.ref,
         head: pull.head.sha,
+        base: pull.base.ref,
       }));
     return { pulls, complete };
   });

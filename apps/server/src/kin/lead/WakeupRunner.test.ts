@@ -4099,6 +4099,7 @@ describe("WakeupRunner", () => {
     "off",
     "running",
     "too cold",
+    "provider without a warm cache",
   ] as const)("compaction keeps a single warm receipt and respects %s", (scenario) => {
     const oldRule = "Use the old Tidewater code.";
     const newRule = "Use the new Juniper code.";
@@ -4141,6 +4142,9 @@ describe("WakeupRunner", () => {
       if (scenario === "running")
         yield* sql`INSERT INTO kin_wakeups (wakeup_id,org_id,agent_id,model,started_at,status,event_ids)
           VALUES ('other-turn',${orgId},${agentId},${selection.model},9999999,'running','[]')`;
+      if (scenario === "provider without a warm cache")
+        yield* sql`UPDATE kin_leads SET models_json = ${JSON.stringify(blockedBackgroundSelection)}
+          WHERE org_id = ${orgId} AND agent_id = ${agentId}`;
       yield* TestClock.adjust(scenario === "too cold" ? "56 minutes" : "52 minutes");
       let requests = 0;
       const runCompaction = SessionCompaction.check({
@@ -4220,6 +4224,9 @@ describe("WakeupRunner", () => {
     }).pipe(
       Effect.provide(
         carryHarness({
+          ...(scenario === "provider without a warm cache"
+            ? { settings: { kinNonClaudeAgents: true } }
+            : {}),
           includeRulebook: true,
           standingRules: () => rules,
           standingParts: () => [standingPart],

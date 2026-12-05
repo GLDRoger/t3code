@@ -24,9 +24,9 @@ import { memoryIdentity } from "./memoryIdentity.ts";
 import { isCheckoutPath, isItemPath } from "./checkoutPaths.ts";
 import {
   CODEOWNERS_PATH,
+  guardRailsKeyOf,
   guardRailsUpdate,
   MEMORY_CHECK_PATH,
-  sameGuardRails,
   type GuardRails,
 } from "./guardRails.ts";
 import { kinShapeFailure } from "./lint.ts";
@@ -38,6 +38,7 @@ import type { MemoryWriteFailure } from "./writeFailure.ts";
 const GUARD_RAILS_REF = "refs/kin/guard-rails";
 const STANDING_RULES_BATCH = "refs/kin/standing-rules-batch";
 const GUARD_RAILS_BRANCH = `${WRITE_BRANCH_PREFIX}guard-rails/`;
+const guardRailsBranch = (sha: string) => `${GUARD_RAILS_BRANCH}${sha.slice(0, 12)}`;
 // Left by servers from before Kin wrote every memory folder alone; folded in once at start.
 const LEGACY_REVIEW_REFS = "refs/kin/review/";
 const LEGACY_REVIEW_BRANCH = /-review$/;
@@ -168,13 +169,25 @@ const make = Effect.gen(function* () {
     yield* recovery.notify({ orgId, ...notice });
   });
   /** Blob ids of GitHub's guard-rail files: what must change before an owner-held refusal can lift. */
-  const guardRailsKey = (orgId: KinOrgId, writer: string, head: string) =>
-    git(orgId, writer, ["ls-tree", head, "--", CODEOWNERS_PATH, MEMORY_CHECK_PATH]);
   const fileAt = (orgId: KinOrgId, writer: string, commit: string, path: string) =>
     gitRaw(orgId, writer, ["cat-file", "blob", `${commit}:${path}`]).pipe(
       Effect.option,
       Effect.map(Option.getOrUndefined),
     );
+  const guardRailsTree = (orgId: KinOrgId, writer: string, head: string) =>
+    git(orgId, writer, ["ls-tree", head, "--", CODEOWNERS_PATH, MEMORY_CHECK_PATH]);
+  // A deploy changes only the pinned commit, which must not look like a new proposal to the owner.
+  const guardRailsKey = Effect.fn("MemoryLander.guardRailsKey")(function* (
+    orgId: KinOrgId,
+    writer: string,
+    head: string,
+  ) {
+    const codeowners = yield* fileAt(orgId, writer, head, CODEOWNERS_PATH);
+    const workflow = yield* fileAt(orgId, writer, head, MEMORY_CHECK_PATH);
+    return codeowners === undefined || workflow === undefined
+      ? undefined
+      : guardRailsKeyOf({ codeowners, workflow });
+  });
 
   const refuse = Effect.fn("MemoryLander.refuse")(function* (
     orgId: KinOrgId,
@@ -249,6 +262,66 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const reconcileGuardRails = Effect.fn("MemoryLander.reconcileGuardRails")(function* (
+    orgId: KinOrgId,
+    writer: string,
+    remote: string,
+    target: NonNullable<ReturnType<typeof githubRepo>>,
+    wanted: string | undefined,
+  ) {
+    if (Option.isNone(pullRequests)) return undefined;
+    const { pulls, complete } = yield* pullRequests.value.openPulls({ orgId, repo: target.github });
+    if (!complete)
+      return yield* new MemorySyncConflict({
+        orgId,
+        operation: "land",
+        reason: "GitHub did not list all open memory pull requests",
+      });
+
+    let adopted: string | undefined;
+    for (const pull of pulls) {
+      if (!pull.branch.startsWith(GUARD_RAILS_BRANCH)) continue;
+      if (
+        wanted !== undefined &&
+        adopted === undefined &&
+        pull.base === main &&
+        /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(pull.head) &&
+        pull.branch === guardRailsBranch(pull.head)
+      ) {
+        yield* git(orgId, writer, ["fetch", "--", target.repoUrl, pull.head]);
+        const parents = yield* git(orgId, writer, ["show", "-s", "--format=%P", pull.head]);
+        if (
+          /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(parents) &&
+          (yield* guardRailsKey(orgId, writer, pull.head)) === wanted &&
+          (yield* git(orgId, writer, ["merge-base", "--is-ancestor", parents, remote]).pipe(
+            Effect.isSuccess,
+          )) &&
+          (yield* git(orgId, writer, [
+            "diff-tree",
+            "-r",
+            "--name-only",
+            parents,
+            pull.head,
+            "--",
+            `:(exclude)${CODEOWNERS_PATH}`,
+            `:(exclude)${MEMORY_CHECK_PATH}`,
+          ])) === ""
+        ) {
+          adopted = pull.head;
+          continue;
+        }
+      }
+      yield* pullRequests.value.close({
+        orgId,
+        repo: target.github,
+        number: pull.number,
+        reason: "no memory write is waiting on it",
+      });
+    }
+    if (adopted !== undefined) yield* git(orgId, writer, ["update-ref", GUARD_RAILS_REF, adopted]);
+    return adopted;
+  });
+
   /**
    * Proposes this server's guard rails when GitHub's differ, as one PR only the owner can approve
    * (Kin never loosens its own rules), and merges it once GitHub allows. `waiting` while it can't.
@@ -258,6 +331,7 @@ const make = Effect.gen(function* () {
     writer: string,
     remote: string,
     target: NonNullable<ReturnType<typeof githubRepo>>,
+    atStart: boolean,
   ) {
     if (Option.isNone(pullRequests)) return "current" as const;
     const update = guardRailsUpdate(
@@ -284,30 +358,56 @@ const make = Effect.gen(function* () {
         told.add(`${orgId}\u0000guard-rails:${why}`);
         yield* Effect.logWarning(`Kin proposes no memory guard-rails update: ${why}`, { orgId });
       }
-      if (recorded !== undefined && update._tag === "current")
-        yield* git(orgId, writer, ["update-ref", "-d", GUARD_RAILS_REF, recorded]);
+      if (update._tag === "current") {
+        if (atStart || recorded !== undefined)
+          yield* reconcileGuardRails(orgId, writer, remote, target, undefined).pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("Could not clean up obsolete memory guard-rails PRs", {
+                orgId,
+                errorTag: error._tag,
+              }),
+            ),
+          );
+        if (recorded !== undefined)
+          yield* git(orgId, writer, ["update-ref", "-d", GUARD_RAILS_REF, recorded]);
+      }
       upgrading.delete(orgId);
       return "current" as const;
     }
-    // The recorded commit stays the PR's head while it proposes the same files, whatever it pins.
-    let commit = recorded;
-    if (commit !== undefined) {
-      const proposed = {
-        codeowners: (yield* fileAt(orgId, writer, commit, CODEOWNERS_PATH)) ?? "",
-        workflow: (yield* fileAt(orgId, writer, commit, MEMORY_CHECK_PATH)) ?? "",
-      };
-      if (!sameGuardRails(proposed, update.files)) commit = undefined;
-    }
-    if (commit !== undefined && declined.has(commit)) return "waiting" as const;
     upgrading.add(orgId);
-    const branchOf = (sha: string) => `${GUARD_RAILS_BRANCH}${sha.slice(0, 12)}`;
+    const wanted = guardRailsKeyOf(update.files);
+    const matching =
+      recorded !== undefined && (yield* guardRailsKey(orgId, writer, recorded)) === wanted
+        ? recorded
+        : undefined;
+    let commit = matching;
+    if (matching === undefined || !tried.has(matching)) {
+      const found = yield* reconcileGuardRails(orgId, writer, remote, target, wanted).pipe(
+        Effect.result,
+      );
+      if (found._tag === "Failure") {
+        yield* Effect.logWarning("Could not look for an open memory guard-rails PR", {
+          orgId,
+          errorTag: found.failure._tag,
+        });
+        // Publishing blind could open a second request beside one GitHub did not list.
+        if (matching === undefined) {
+          upgrading.delete(orgId);
+          return "waiting" as const;
+        }
+      } else commit = found.success ?? matching;
+    }
+    if (commit !== undefined && declined.has(commit)) {
+      upgrading.delete(orgId);
+      return "waiting" as const;
+    }
     const publish = Effect.gen(function* () {
       const built = yield* guardRailsCommit(orgId, writer, remote, update.files);
       const pushed = yield* git(orgId, writer, [
         "push",
         "--",
         target.repoUrl,
-        `${built}:refs/heads/${branchOf(built)}`,
+        `${built}:refs/heads/${guardRailsBranch(built)}`,
       ]).pipe(Effect.result);
       if (pushed._tag === "Failure") return undefined;
       yield* git(orgId, writer, ["update-ref", GUARD_RAILS_REF, built]);
@@ -319,7 +419,7 @@ const make = Effect.gen(function* () {
         .land({
           orgId,
           repo: target.github,
-          branch: branchOf(sha),
+          branch: guardRailsBranch(sha),
           base: main,
           sha,
           title: "kin: bring the memory repo's guard rails up to date",
@@ -337,7 +437,7 @@ const make = Effect.gen(function* () {
       return "waiting" as const;
     }
     let landed = yield* attempt(commit);
-    // A PR closed before this run, such as by a restart's sweep, is offered again once, fresh.
+    // A PR the owner closed before this run is offered again once, fresh.
     if (landed._tag === "Success" && landed.success._tag === "closed" && !tried.has(commit)) {
       const fresh = yield* publish;
       if (fresh !== undefined) {
@@ -352,7 +452,7 @@ const make = Effect.gen(function* () {
       if (failure.url !== undefined)
         yield* git(orgId, writer, ["update-ref", "-d", GUARD_RAILS_REF, commit]);
       yield* tellOwner(orgId, `guard-rails:${commit}:${failure.reason}`, {
-        branch: branchOf(commit),
+        branch: guardRailsBranch(commit),
         reason: `Avalon Flow's guard-rails PR did not merge: ${failure.reason}${failure.url ? ` (${failure.url})` : ""}`,
       });
       return "waiting" as const;
@@ -364,7 +464,7 @@ const make = Effect.gen(function* () {
         "push",
         "--",
         target.repoUrl,
-        `:refs/heads/${branchOf(commit)}`,
+        `:refs/heads/${guardRailsBranch(commit)}`,
       ]).pipe(
         Effect.catch(() =>
           Effect.logWarning("Could not delete a merged guard-rails branch", { orgId }),
@@ -381,7 +481,7 @@ const make = Effect.gen(function* () {
       declined.add(commit);
       upgrading.delete(orgId);
       yield* tellOwner(orgId, `guard-rails:${commit}:closed`, {
-        branch: branchOf(commit),
+        branch: guardRailsBranch(commit),
         reason: `Avalon Flow's guard-rails PR was closed without merging (${outcome.url})`,
         owner: `The change to the memory repo's rules on GitHub was closed without merging, so some memory stays on this server only. Avalon Flow offers it again after its next restart: ${outcome.url}`,
       });
@@ -392,7 +492,7 @@ const make = Effect.gen(function* () {
       orgId,
       `guard-rails:${commit}:${outcome.waitsOnOwner ? "review" : outcome.reason}`,
       {
-        branch: branchOf(commit),
+        branch: guardRailsBranch(commit),
         reason: `Avalon Flow's guard-rails PR waits: ${outcome.reason} (${outcome.url})`,
         // Asked when Kin opened it; a restart finding it still unapproved asks nothing new.
         ...(askedBefore
@@ -576,12 +676,13 @@ const make = Effect.gen(function* () {
     orgId: KinOrgId,
     target: NonNullable<ReturnType<typeof githubRepo>>,
     state: NonNullable<Effect.Success<ReturnType<typeof memory.landingState>>>,
+    atStart: boolean,
   ) {
     if (Option.isNone(pullRequests)) return { _tag: "idle" } as const;
     const { writer, local, remote } = state;
     const waitingRules = yield* rulesBatch(orgId, writer);
     if (remote !== undefined && remote.descends) {
-      const upgrade = yield* upgradeGuardRails(orgId, writer, remote.head, target);
+      const upgrade = yield* upgradeGuardRails(orgId, writer, remote.head, target, atStart);
       // GitHub's head moved: the next batch starts from a fresh sync.
       if (upgrade === "merged") return { _tag: "upgraded" } as const;
     }
@@ -593,7 +694,7 @@ const make = Effect.gen(function* () {
     }
     const held = Option.isSome(waitingRules) ? undefined : stuck.get(orgId);
     if (held?.owner !== undefined && remote !== undefined) {
-      if ((yield* guardRailsKey(orgId, writer, remote.head)) === held.owner)
+      if ((yield* guardRailsTree(orgId, writer, remote.head)) === held.owner)
         return { _tag: "waiting" } as const;
     } else if (held?.local === local) return { _tag: "waiting" } as const;
     if (remote === undefined)
@@ -682,7 +783,7 @@ const make = Effect.gen(function* () {
       // guard-rail files (such as the guard-rails PR merging) or a restart does.
       return yield* refuse(orgId, local, reason, {
         ...(url === undefined ? {} : { url }),
-        owner: yield* guardRailsKey(orgId, writer, remote.head),
+        owner: yield* guardRailsTree(orgId, writer, remote.head),
         // The guard-rails PR's own notice already asks the owner for what clears this.
         ...(upgrading.has(orgId) ? {} : { failure: "review-needed" as const }),
       });
@@ -768,7 +869,7 @@ const make = Effect.gen(function* () {
         const state = yield* memory.landingState(orgId);
         if (state === undefined) return { _tag: "idle" } as const;
         attempted = state.local;
-        return yield* landOnce(orgId, target, state);
+        return yield* landOnce(orgId, target, state, atStart && batch === 0);
       }).pipe(
         Effect.catchCauseIf(
           (cause) => !Cause.hasInterruptsOnly(cause),
@@ -805,25 +906,15 @@ const make = Effect.gen(function* () {
     const { writer } = yield* memory
       .ensureCheckouts(orgId)
       .pipe(Effect.mapError((cause) => new MemoryError({ orgId, operation: "sweep", cause })));
-    const proposal = yield* git(orgId, writer, [
-      "rev-parse",
-      "--verify",
-      "--quiet",
-      GUARD_RAILS_REF,
-    ]).pipe(Effect.option);
     const waitingRules = yield* rulesBatch(orgId, writer);
     if (Option.isSome(waitingRules)) reviewingRules.add(orgId);
     const { pulls: open } = yield* pullRequests.value
       .openPulls({ orgId, repo: target.github })
       .pipe(Effect.mapError(refused));
     for (const pull of open) {
-      const kept = Option.exists(
-        proposal,
-        (sha) => pull.head === sha && pull.branch === `${GUARD_RAILS_BRANCH}${sha.slice(0, 12)}`,
-      );
-      // Old review PRs are the fold-in's to close, once it has kept what they hold.
+      // The lander compares guard-rail content against the fresh default head before closing it.
       if (
-        kept ||
+        pull.branch.startsWith(GUARD_RAILS_BRANCH) ||
         LEGACY_REVIEW_BRANCH.test(pull.branch) ||
         Option.exists(
           waitingRules,

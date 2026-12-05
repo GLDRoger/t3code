@@ -1,4 +1,4 @@
-import type { HookCallback, HookCallbackMatcher } from "@anthropic-ai/claude-agent-sdk";
+import type { HookCallback, HookCallbackMatcher, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -14,6 +14,8 @@ import {
   sessionEnvironment,
   withConfinementHook,
 } from "../../../claudeConfinement.ts";
+import { claudeQueryRunner } from "../../../dreaming/DreamIsolation.ts";
+import { claudePromptCache } from "./claudePromptCache.ts";
 import { cacheSessionsOf } from "../../../host/cacheSessions.ts";
 import { KinServer } from "../../../KinServer.ts";
 import { GITHUB_GUARD_UNAVAILABLE_MESSAGE, type KinSessionPlan, KinSessions } from "../session.ts";
@@ -529,6 +531,9 @@ export const claude = {
   driver: DRIVER,
   lookup: "provider",
   turnContextBeside: true,
+  instructionPlacement: "leadingBlock",
+  backgroundRun: claudeQueryRunner,
+  promptCache: claudePromptCache,
   capabilities,
   install,
-} satisfies KinProvider<ClaudeAdapterV2.ClaudeAgentSdkQueryRunner>;
+} satisfies KinProvider<ClaudeAdapterV2.ClaudeAgentSdkQueryRunner, SDKMessage>;

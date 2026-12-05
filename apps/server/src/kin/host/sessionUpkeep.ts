@@ -14,7 +14,8 @@ import { ServerSettingsService } from "../../serverSettings.ts";
 import { KinBudget } from "../lead/KinBudget.ts";
 import { KinDevClock } from "../DevClock.ts";
 import { DAY_MS, MINUTE_MS } from "../durations.ts";
-import { instructionPlacement } from "../lead/turn/providers/provider.ts";
+import { driverOf } from "../lead/leadModels.ts";
+import { kinProviderOf } from "../lead/turn/providers.ts";
 import type { CachePart } from "./cacheParts.ts";
 import { tick as compactIdleSessions } from "./sessionCompaction.ts";
 import { PingUsage, send, type Ping } from "./sessionUpkeepQuery.ts";
@@ -179,7 +180,7 @@ export const check = Effect.fn("KinSessionUpkeep.check")(function* (input: {
   readonly ping: SendPing;
   readonly wallMillis?: Effect.Effect<number>;
 }) {
-  if (!input.enabled || instructionPlacement("claudeAgent", input.placement) === "system") return;
+  if (!input.enabled || input.placement === "system") return;
   const sql = yield* SqlClient.SqlClient;
   const budget = yield* KinBudget;
   const time = input.wallMillis ?? Clock.currentTimeMillis;
@@ -297,7 +298,15 @@ export const layer = Layer.effectDiscard(
           Effect.provideService(KinCacheSessions, cache),
         );
         const settings = yield* server.getSettings;
-        const current = (part: Candidate) => cache.current(part, part.modelsJson, settings);
+        const current = (part: Candidate, host = settings) => {
+          const session = cache.current(part, part.modelsJson, host);
+          if (session === undefined) return undefined;
+          const driver = driverOf(host, {
+            instanceId: session.scope.thread.providerInstanceId,
+            model: part.model,
+          });
+          return kinProviderOf(driver)?.promptCache === undefined ? undefined : session;
+        };
         yield* check({
           enabled: settings.kinSessionUpkeep,
           placement: settings.kinInstructionPlacement,
@@ -317,8 +326,7 @@ export const layer = Layer.effectDiscard(
                     (value) =>
                       value.kinSessionUpkeep &&
                       value.kinInstructionPlacement !== "system" &&
-                      cache.current(part, part.modelsJson, value)?.part.fingerprint ===
-                        part.fingerprint,
+                      current(part, value)?.part.fingerprint === part.fingerprint,
                   ) && (yield* stillDue)
                 );
               }),
