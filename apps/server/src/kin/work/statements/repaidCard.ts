@@ -16,6 +16,7 @@ import type { KinRecords, Writer } from "../KinRecords.ts";
 import { fieldText, parseFields } from "../lists.ts";
 import { formatMoney } from "../money.ts";
 import { endOfDay, ownerZone } from "../recordRows.ts";
+import { checkRepaymentUndo } from "../partnersOwed.ts";
 import { REIMBURSEMENT, REPAID_ON } from "../reimbursement.ts";
 import { bankStates, findBankList } from "./bankList.ts";
 import { shortDay } from "./bankKnown.ts";
@@ -401,6 +402,7 @@ export const undoRepaid = Effect.fn("KinRepaidCard.undo")(function* (
   records: KinRecords["Service"],
 ) {
   yield* undoRefused(orgId, plan, records);
+  yield* checkRepaymentUndo(orgId, plan.expenses);
   for (const one of plan.expenses) {
     if (
       one.evidence &&
