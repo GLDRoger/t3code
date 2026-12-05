@@ -26,6 +26,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -47,7 +48,7 @@ import * as MailRules from "./KinMailRules.ts";
 import { sealPlans } from "../widgets/cardPlans.ts";
 import { mailRuleTap } from "./mailRuleTap.ts";
 import { prepareMailRule } from "./ruleDraft.ts";
-import { holdRuleWake } from "./ruleRunStore.ts";
+import { holdRuleWake, refundRuleWakes } from "./ruleRunStore.ts";
 import { monthlyMailRuleLimit, recordMailRuleWake } from "./ruleLimit.ts";
 import { pauseMailRulesFor } from "./ruleLifecycle.ts";
 import {
@@ -688,6 +689,55 @@ it.effect("shows when a run started after a paused automatic wake", () =>
     yield* sql.withTransaction(holdRuleWake(orgId, manual.eventId, wakeupId, "paused"));
     assert.isUndefined((yield* getRule).lastRanAt);
   }).pipe(Effect.scoped, Effect.provide(withChats)),
+);
+
+it.effect.each(["list", "count", "flush", "refund"] as const)(
+  "mail rules do not use a host zone when the zone read fails: %s",
+  (operation) =>
+    Effect.gen(function* () {
+      const sql = yield* seed();
+      const rules = yield* MailRules.KinMailRules;
+      const now = Date.parse("2026-11-27T12:00:00Z");
+      yield* TestClock.setTime(now);
+      yield* sql`UPDATE kin_people SET time_zone = 'UTC', hold_outside_hours = 0 WHERE person_id = ${meera}`;
+      const rule = yield* rules.createFromTap(owners, tap);
+      const ref = { orgId, ruleId: rule.ruleId };
+      yield* sql`INSERT INTO kin_arrivals (org_id, arrival_id, connection_id, message_id, from_address,
+        received_at, noticed_at, class, state, sender_check)
+        VALUES ('org', 'fixture', 'mail', 'fixture', 'bill@juniper.example',
+          ${now}, ${now}, 'known_biller', 'settled', 'passed')`;
+      const matches = yield* matchingRules(orgId, connectionId);
+      yield* claimRuleMail(matches[0]!.rule, "fixture", null, "match", null);
+      const flush = sql.withTransaction(flushRuleMail(matches, now));
+      const eventIds = yield* Effect.gen(function* () {
+        if (operation !== "refund") return [];
+        yield* flush;
+        const rows = yield* sql<{ id: string }>`SELECT event_id AS id FROM kin_mail_rule_runs
+          WHERE org_id = ${orgId} ORDER BY event_id`;
+        assert.lengthOf(rows, 1);
+        return rows.map(({ id }) => id);
+      });
+      const stored = sql`SELECT fired FROM kin_mail_rules WHERE org_id = ${orgId} ORDER BY rule_id`;
+      const before = yield* stored;
+      const failZone: Statement.Transformer = (statement) =>
+        Effect.succeed(
+          /SELECT time_zone AS zone\s+FROM kin_trigger_settings/.test(statement.compile()[0])
+            ? sql.unsafe("SELECT * FROM missing_zone_fixture")
+            : statement,
+        );
+      const read = {
+        list: Effect.asVoid(rules.list(owners, { orgId })),
+        count: Effect.asVoid(sql.withTransaction(recordMailRuleWake(ref, now))),
+        flush,
+        refund: sql.withTransaction(refundRuleWakes(orgId, eventIds)),
+      }[operation];
+      const failure = yield* read.pipe(
+        Effect.provideService(Statement.CurrentTransformer, failZone),
+        Effect.result,
+      );
+      assert.strictEqual(failure._tag, "Failure");
+      assert.deepStrictEqual(yield* stored, before);
+    }).pipe(Effect.provide(fixture)),
 );
 
 it.effect("refuses limit changes for a teammate and for a proposed or removed rule", () =>

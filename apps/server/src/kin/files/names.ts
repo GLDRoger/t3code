@@ -11,7 +11,19 @@ export const MAX_CHAIN = MAX_DEPTH + 1;
 
 export type NameRefusal = { readonly refused: string };
 
-export const nameKey = (name: string) => name.normalize("NFKC").toLowerCase().normalize("NFKC");
+// The persisted uniqueness index still uses the legacy key so existing colliding rows stay intact.
+export const storedNameKey = (name: string) =>
+  name.normalize("NFKC").toLowerCase().normalize("NFKC");
+
+// Per-scalar casing (no contextual final sigma), equivalent to Unicode 17 default full folding.
+const fullFold = (letter: string) =>
+  letter === "ı"
+    ? letter
+    : /\p{Script=Cherokee}/u.test(letter)
+      ? letter.toUpperCase()
+      : letter.toUpperCase().toLowerCase().toUpperCase().toLowerCase();
+export const nameKey = (name: string) =>
+  Array.from(name.normalize("NFKC"), fullFold).join("").normalize("NFKC");
 
 /** The name as stored (composed), or why it can't be one. */
 export const checkName = (raw: string): string | NameRefusal => {

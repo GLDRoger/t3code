@@ -777,6 +777,8 @@ describe("KinPings", () => {
       yield* seed;
       const pings = yield* Pings.KinPings;
       const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE kin_people SET quiet_hours_json = '{"from":"00:00","to":"00:00"}'
+        WHERE org_id = ${orgId} AND person_id = ${person}`;
       yield* pings.put(request);
       for (const time of ["2026-11-01T04:30:00Z", "2026-11-02T04:30:00Z"]) {
         yield* TestClock.setTime(Date.parse(time));
@@ -800,7 +802,7 @@ describe("KinPings", () => {
         yield* sql`SELECT waiting_id FROM kin_waiting WHERE org_id = ${orgId} ORDER BY waiting_id`,
         1,
       );
-    }).pipe(Effect.provide(layer({ quiet_hours: { from: "00:00", to: "00:00" } }))),
+    }).pipe(Effect.provide(layer())),
   );
 
   it.effect.each([
@@ -836,11 +838,28 @@ describe("KinPings", () => {
       profile: { tz: "Invalid/Zone" },
     },
     { name: "missing person file", time: "2026-03-08T03:00:00Z", quiet: true, profile: undefined },
+    {
+      name: "Profile holds even when memory disables quiet hours",
+      time: "2026-03-08T13:00:00Z",
+      quiet: true,
+      profile: { quiet_hours: { from: "08:00", to: "10:00" } },
+      memoryProfile: { quiet_hours: { from: "00:00", to: "00:00" } },
+    },
+    {
+      name: "Profile allows a chase even when memory says to hold it",
+      time: "2026-03-08T13:00:00Z",
+      quiet: false,
+      profile: { quiet_hours: { from: "00:00", to: "00:00" } },
+      memoryProfile: { quiet_hours: { from: "08:00", to: "10:00" } },
+    },
   ])("$name", (scenario) =>
     Effect.gen(function* () {
       yield* seed;
       const pings = yield* Pings.KinPings;
       const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE kin_people SET time_zone = ${scenario.profile?.tz ?? null},
+        quiet_hours_json = ${scenario.profile?.quiet_hours === undefined ? null : JSON.stringify(scenario.profile.quiet_hours)}
+        WHERE org_id = ${orgId} AND person_id = ${person}`;
       yield* TestClock.setTime(Date.parse(scenario.time));
       yield* pings.put(request);
       yield* pings.sweep(orgId);
@@ -859,6 +878,6 @@ describe("KinPings", () => {
         }>`SELECT day FROM kin_ping_ledger WHERE org_id = ${orgId} ORDER BY day`;
         assert.deepStrictEqual(ledger, [{ day: "2026-03-08" }]);
       }
-    }).pipe(Effect.provide(layer(scenario.profile))),
+    }).pipe(Effect.provide(layer(scenario.memoryProfile))),
   );
 });

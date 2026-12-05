@@ -22,7 +22,7 @@ import { KinChatRepository } from "../chat/KinChatRepository.ts";
 import { MINUTE_MS } from "../durations.ts";
 import { mailLine, wakeMatches } from "../pulse/outside.ts";
 import { textLocale } from "../work/companyProfile.ts";
-import { readOwnerZone } from "../work/recordRows.ts";
+import { requireOwnerZone } from "../work/recordRows.ts";
 import { companyRuleMailbox, directRuleLead, ruleSetter } from "./ruleAccess.ts";
 import { mailRuleContentHash } from "./ruleContent.ts";
 import { holdRuleMail, pendingRuleMail } from "./ruleLifecycle.ts";
@@ -263,7 +263,7 @@ const flush = Effect.fn("KinMailRules.flush")(function* (rule: WakeRule, at: num
     yield* holdRuleMail(rule.orgId, [rule.ruleId], "held_paused", destination.held, at);
     return yield* mailRulesMoved(rule.orgId);
   }
-  const zone = yield* readOwnerZone(rule.orgId);
+  const zone = yield* requireOwnerZone(rule.orgId);
   const limit = monthlyMailRuleLimit(rule, at, zone);
   if (limit.atLimit) {
     yield* holdRuleMail(rule.orgId, [rule.ruleId], "held_cap", "monthly_limit", at);
