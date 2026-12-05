@@ -179,6 +179,7 @@ export const KinDocRow = Schema.Struct({
   deleted: Schema.optional(Schema.Struct({ at: IsoDateTime, by: KinWorkActor })),
   /** This viewer may delete it, or bring it back (`kin.docs.delete`); the host decides again. */
   deletable: Schema.optional(Schema.Literal(true)),
+  fileable: Schema.optional(Schema.Literal(true)),
   /** The company's What we sell, pinned first in Docs. */
   whatWeSell: Schema.optional(Schema.Literal(true)),
   /** An agent's character, which its page changes; the phone's Docs leaves it out. */

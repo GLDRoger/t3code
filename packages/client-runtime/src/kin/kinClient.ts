@@ -2,6 +2,7 @@ import {
   KIN_PULSE_LATER_SENSES,
   KIN_CHAT_WS_METHODS,
   KIN_PEOPLE_WS_METHODS,
+  KinChatError,
   type EnvironmentId,
   type KinBillsListInput,
   type KinChatHistoryInput,
@@ -72,6 +73,7 @@ import {
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as PubSub from "effect/PubSub";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { Atom, AtomRegistry } from "effect/reactivity";
 
@@ -89,6 +91,7 @@ import {
   refreshKinAccessMe,
   retryKinAccess,
 } from "./kinAccess.ts";
+import { KIN_BUSY } from "./kinAnswers.ts";
 import { readKinAskInPlace } from "./kinAskBlocks.ts";
 import { previousKinDay } from "./kinCacheDaily.ts";
 import { KIN_DOCS_LABEL, kinDocsLiveStream } from "./kinDocsStream.ts";
@@ -131,6 +134,7 @@ import { makeKinWatches } from "./kinWatches.ts";
 
 /** A dropped connection can leave a read pending; "Load earlier" fails after this and offers Retry. */
 const KIN_HISTORY_PAGE_TIMEOUT = Duration.seconds(20);
+const isKinChatError = Schema.is(KinChatError);
 
 const currentEnvironmentId = EnvironmentSupervisor.EnvironmentSupervisor.pipe(
   Effect.map((supervisor) => supervisor.target.environmentId),
@@ -1152,7 +1156,7 @@ export function makeKinClient<R, ER>(
       tag: KIN_PEOPLE_WS_METHODS.peopleSetPlaces,
       concurrency: { mode: "singleFlight", key: ({ input }) => input.personId },
     }),
-    /** A GitHub username, set by the owner level; null clears it, which anyone may do for their own. */
+    /** A person's GitHub username; null clears it. */
     personSetGithubLogin: createKinRpcCommand(runtime, {
       label: "kin:person:set-github-login",
       tag: KIN_PEOPLE_WS_METHODS.peopleSetGithubLogin,
@@ -1770,12 +1774,31 @@ export function makeKinClient<R, ER>(
      */
     workChoices: createKinQueryAtomFamily(runtime, {
       label: "kin:work:choices",
-      execute: Effect.fn("KinClient.workChoices")(function* (input: { readonly orgId: KinOrgId }) {
+      execute: Effect.fn("KinClient.workChoices")(function* (input: {
+        readonly orgId: KinOrgId;
+        readonly forTask?: true;
+      }) {
+        const projectInput = { ...input, limit: 100 };
+        const clientsForWork = readWorkClients({ orgId: input.orgId, limit: 100 });
         const [clients, projects, done] = yield* Effect.all(
           [
-            readWorkClients({ orgId: input.orgId, limit: 100 }),
-            readWorkProjects({ orgId: input.orgId, limit: 100 }),
-            readWorkProjects({ orgId: input.orgId, state: "done", limit: 100 }),
+            input.forTask === true
+              ? clientsForWork.pipe(
+                  Effect.matchEffect({
+                    onSuccess: Effect.succeed,
+                    onFailure: (error) =>
+                      isKinChatError(error)
+                        ? error.reason === "not_allowed"
+                          ? Effect.succeed({ parties: [] })
+                          : Effect.fail(error)
+                        : Effect.fail(
+                            new KinChatError({ reason: "unavailable", message: KIN_BUSY }),
+                          ),
+                  }),
+                )
+              : clientsForWork,
+            readWorkProjects(projectInput),
+            readWorkProjects({ ...projectInput, state: "done" }),
           ],
           { concurrency: 3 },
         );

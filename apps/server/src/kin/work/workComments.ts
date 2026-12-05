@@ -25,6 +25,7 @@ import { OUTSIDE_REFUSAL, outsideToolAllowed } from "../lead/OutsideContent.ts";
 import { ownerLevel } from "../people/KinAccess.ts";
 import type { PersonIdentity } from "../chat/KinIdentity.ts";
 import { alsoOnPeople, type AssignNotice, tellPeople } from "./assignNotices.ts";
+import { CodingAgentCall } from "./keyCall.ts";
 import { KinRecords } from "./KinRecords.ts";
 import { changesPage } from "./ownerWork.ts";
 import { KinToolText } from "./leadSchemas.ts";
@@ -53,7 +54,7 @@ import {
   writeProjectNote,
 } from "./recordComments.ts";
 import { isClosed, isSuggestion, notFound, workFailure } from "./recordRows.ts";
-import { viewVisible } from "./teamView.ts";
+import { mayLeadWriteProject, viewVisible } from "./teamView.ts";
 
 const NOTICE_WORDS = 280;
 
@@ -242,15 +243,20 @@ const projectNoteBy = Effect.fn("KinWorkComments.projectNote")(function* (
     let owners = by.viewers.length > 0;
     for (const viewer of by.viewers)
       owners = owners && (yield* ownerLevel(input.orgId, viewer.person.personId));
-    if (!owners || author._tag === "system")
+    const project = yield* (yield* KinRecords).get(input.orgId, input.key);
+    const leads =
+      !owners &&
+      author._tag === "person" &&
+      project !== undefined &&
+      (yield* CodingAgentCall) === undefined &&
+      (yield* mayLeadWriteProject(input.orgId, author.personId, project));
+    if ((!owners && !leads) || author._tag === "system")
       return yield* new KinChatError({
         reason: "not_allowed",
         message: "Only an owner can change a project's note for every task.",
       });
-    const [project] = yield* sql<{ recordId: string }>`SELECT record_id AS "recordId"
-      FROM kin_records WHERE org_id = ${input.orgId} AND key = ${input.key}
-        AND register_id = 'projects'`;
-    if (project === undefined) return yield* notFound(input.key);
+    if (project === undefined || project.registerId !== "projects")
+      return yield* notFound(input.key);
     yield* writeProjectNote({
       orgId: input.orgId,
       projectId: project.recordId,

@@ -1,9 +1,13 @@
+import { kinAccessMeAtom } from "@t3tools/client-runtime/kin/kinAccess";
+import { connectionAtomRuntime } from "../connection/runtime";
+import { useKinOwnerLevel } from "./useKinOwnerLevel";
 import { useAtomValue } from "@effect/atom-react";
 import {
   KIN_DOC_HOMES,
   KIN_DOC_KIND_LABELS,
   kinDocFileDraft,
   kinDocFileInput,
+  kinDocFilingProjects,
   type KinDocFileDraft,
 } from "@t3tools/client-runtime/kin/kinDocs";
 import { kinListSend } from "@t3tools/client-runtime/kin/kinLists";
@@ -51,6 +55,10 @@ export function KinDocFileDialog(
 ) {
   const { environmentId, orgId, doc } = props;
   const ids = { home: useId(), project: useId(), kind: useId() };
+  const ownerLevel = useKinOwnerLevel(environmentId);
+  const access = useAtomValue(kinAccessMeAtom(connectionAtomRuntime, environmentId));
+  const led = ownerLevel ? null : new Set<string>(access?.leads?.map((one) => one.key));
+  const allowed = useAtomValue(kinClient.docFile.permissionAtom(environmentId));
   const file = useAtomCommand(kinClient.docFile, { reportFailure: false });
   const held = Option.getOrNull(
     AsyncResult.value(useAtomValue(kinWorkChoicesAtom({ environmentId, orgId }))),
@@ -64,11 +72,13 @@ export function KinDocFileDialog(
   const clients = clientsOn
     ? (held?.clients ?? []).filter((one) => one.active && one.kind === "client")
     : [];
-  const projects = (held?.projects ?? []).filter(
-    (one) =>
-      one.state === "open" &&
-      (draft.home === "none" ? one.party === null : one.party?.key === draft.home),
+  const projects = kinDocFilingProjects(
+    held?.projects ?? [],
+    led,
+    draft.home,
+    doc.party?.key ?? null,
   );
+  const canSave = allowed && (ownerLevel || projects.some((one) => one.key === draft.project));
   const homes = [
     { value: "company", label: KIN_DOC_HOMES.company },
     ...clients.map((one) => ({ value: String(one.key), label: one.name })),
@@ -84,11 +94,12 @@ export function KinDocFileDialog(
         doc.project?.title ??
         draft.project);
   const save = async () => {
+    if (!canSave) return;
     setBusy(true);
     setProblem(null);
     const outcome = await kinListSend({
       online: () => kinHostConnected(environmentId),
-      send: () => file({ environmentId, input: kinDocFileInput(orgId, doc, draft) }),
+      send: () => file({ environmentId, input: kinDocFileInput(orgId, doc, draft, !ownerLevel) }),
     });
     setBusy(false);
     if (!outcome.ok) return setProblem(outcome.problem);
@@ -120,28 +131,31 @@ export function KinDocFileDialog(
                   <AlertDescription>{problem}</AlertDescription>
                 </Alert>
               )}
-              <div className="flex flex-col gap-1.5">
-                <Label htmlFor={ids.home}>{KIN_DOC_HOMES.home}</Label>
-                <Select
-                  value={draft.home}
-                  onValueChange={(value) =>
-                    setDraft({ ...draft, home: String(value), project: null })
-                  }
-                >
-                  <SelectTrigger id={ids.home} className="w-full min-w-0">
-                    <SelectValue>{homeLabel}</SelectValue>
-                  </SelectTrigger>
-                  <SelectPopup alignItemWithTrigger={false}>
-                    {homes.map((home) => (
-                      <SelectItem key={home.value} value={home.value}>
-                        {home.label}
-                      </SelectItem>
-                    ))}
-                  </SelectPopup>
-                </Select>
-              </div>
-              {draft.home === "company" ||
-              (projects.length === 0 && draft.project === null) ? null : (
+              {!ownerLevel ? null : (
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor={ids.home}>{KIN_DOC_HOMES.home}</Label>
+                  <Select
+                    value={draft.home}
+                    onValueChange={(value) =>
+                      setDraft({ ...draft, home: String(value), project: null })
+                    }
+                  >
+                    <SelectTrigger id={ids.home} className="w-full min-w-0">
+                      <SelectValue>{homeLabel}</SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup alignItemWithTrigger={false}>
+                      {homes.map((home) => (
+                        <SelectItem key={home.value} value={home.value}>
+                          {home.label}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
+                </div>
+              )}
+              {ownerLevel &&
+              (draft.home === "company" ||
+                (projects.length === 0 && draft.project === null)) ? null : (
                 <div className="flex flex-col gap-1.5">
                   <Label htmlFor={ids.project}>Project</Label>
                   <Select
@@ -154,7 +168,7 @@ export function KinDocFileDialog(
                       <SelectValue>{projectLabel}</SelectValue>
                     </SelectTrigger>
                     <SelectPopup alignItemWithTrigger={false}>
-                      <SelectItem value={NO_PROJECT}>No project</SelectItem>
+                      {ownerLevel ? <SelectItem value={NO_PROJECT}>No project</SelectItem> : null}
                       {projects.map((project) => (
                         <SelectItem key={project.key} value={project.key}>
                           {project.name}
@@ -164,34 +178,36 @@ export function KinDocFileDialog(
                   </Select>
                 </div>
               )}
-              <div className="flex flex-col gap-1.5">
-                <Label htmlFor={ids.kind}>{KIN_DOC_HOMES.kind}</Label>
-                <Select
-                  value={draft.kind}
-                  onValueChange={(value) => {
-                    const kind = KIN_DOC_KINDS.find((one) => one === value);
-                    if (kind !== undefined) setDraft({ ...draft, kind });
-                  }}
-                >
-                  <SelectTrigger id={ids.kind} className="w-full min-w-0">
-                    <SelectValue>{KIN_DOC_KIND_LABELS[draft.kind].one}</SelectValue>
-                  </SelectTrigger>
-                  <SelectPopup alignItemWithTrigger={false}>
-                    {KIN_DOC_KINDS.map((kind) => (
-                      <SelectItem key={kind} value={kind}>
-                        {KIN_DOC_KIND_LABELS[kind].one}
-                      </SelectItem>
-                    ))}
-                  </SelectPopup>
-                </Select>
-              </div>
+              {!ownerLevel ? null : (
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor={ids.kind}>{KIN_DOC_HOMES.kind}</Label>
+                  <Select
+                    value={draft.kind}
+                    onValueChange={(value) => {
+                      const kind = KIN_DOC_KINDS.find((one) => one === value);
+                      if (kind !== undefined) setDraft({ ...draft, kind });
+                    }}
+                  >
+                    <SelectTrigger id={ids.kind} className="w-full min-w-0">
+                      <SelectValue>{KIN_DOC_KIND_LABELS[draft.kind].one}</SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup alignItemWithTrigger={false}>
+                      {KIN_DOC_KINDS.map((kind) => (
+                        <SelectItem key={kind} value={kind}>
+                          {KIN_DOC_KIND_LABELS[kind].one}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
+                </div>
+              )}
             </div>
           </DialogPanel>
           <DialogFooter>
             <Button type="button" variant="outline" disabled={busy} onClick={props.onClose}>
               Cancel
             </Button>
-            <Button type="submit" disabled={busy} aria-busy={busy}>
+            <Button type="submit" disabled={busy || !canSave} aria-busy={busy}>
               Save
             </Button>
           </DialogFooter>

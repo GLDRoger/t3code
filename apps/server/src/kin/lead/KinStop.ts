@@ -46,7 +46,7 @@ import { KinPresence, syncQueued } from "../reply/KinPresence.ts";
 import type * as Routines from "../triggers/routines.ts";
 import { KinHostCare } from "../host/KinHostCare.ts";
 import { checkLeadNoticeNow } from "../hostBackup.ts";
-import { laneFor } from "../reply/replyLane.ts";
+import { laneFor, stopStarter } from "../reply/replyLane.ts";
 import * as Queue from "./KinEventQueue.ts";
 import { hashedEventId } from "./eventIds.ts";
 import { isOrgOwner, isOrgPaused, STOP_REASON } from "./orgState.ts";
@@ -91,6 +91,10 @@ const notFound = new KinChatError({
 const notAllowed = new KinChatError({
   reason: "not_allowed",
   message: "Only the owner or a co-owner can stop or resume Avalon Flow.",
+});
+const notTheirTurn = new KinChatError({
+  reason: "not_allowed",
+  message: "You can't do that here.",
 });
 const invalid = new KinChatError({
   reason: "invalid_state",
@@ -145,7 +149,7 @@ export class KinStop extends Context.Service<
       personId: KinPersonId,
     ) => Effect.Effect<void>;
     readonly settleStopped: (orgId: KinOrgId, wakeupId: KinWakeupId) => Effect.Effect<void>;
-    /** Owner only: the presence line's Stop on one wake-up. Its events are not retried. */
+    /** Stop one wake-up. Its events are not retried. */
     readonly interrupt: (
       people: ReadonlyArray<PersonIdentity>,
       input: KinLeadInterruptInput,
@@ -596,7 +600,12 @@ const make = Effect.gen(function* () {
         ),
     ),
     interrupt: Effect.fn("KinStop.interrupt")(function* (people, input) {
-      const person = yield* owner(people, input.orgId);
+      const person = yield* member(people, input.orgId);
+      yield* Effect.gen(function* () {
+        if (yield* isOrgOwner(input.orgId, person.personId)) return;
+        const starter = yield* stopStarter(input.orgId, input.wakeupId);
+        if (starter?.personId !== person.personId) return yield* notTheirTurn;
+      }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
       if (attached?.interrupt === undefined) return yield* unavailable;
       const lane = yield* heldLane(input.orgId, input.wakeupId);
       const outcome = yield* attached
@@ -834,7 +843,14 @@ export const makeFanOut = Effect.fn("KinStop.makeFanOut")(function* (
           AND thread_id IS NOT NULL AND (${quietCard ? 1 : 0} = 0 OR aborted_at IS NULL)
         ORDER BY wakeup_id`.pipe(Effect.mapError(failed));
       if (row === undefined) {
-        if (quietCard) return false;
+        if (
+          quietCard ||
+          !(yield* isOrgOwner(orgId, personId).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+            Effect.mapError(failed),
+          ))
+        )
+          return false;
         // Not running: a turn a trouble holds for later is dropped instead, and its notice redrawn.
         const dropped = yield* queue.dropHeld(orgId, wakeupId).pipe(Effect.mapError(failed));
         if (dropped > 0 && Option.isSome(care)) yield* care.value.refresh(orgId);
@@ -861,7 +877,10 @@ export const makeFanOut = Effect.fn("KinStop.makeFanOut")(function* (
       const requested = yield* Effect.gen(function* () {
         const marked = yield* sql.withTransaction(
           Effect.gen(function* () {
-            if (!quietCard && !(yield* isOrgOwner(orgId, personId))) return false;
+            if (!quietCard && !(yield* isOrgOwner(orgId, personId))) {
+              const starter = yield* stopStarter(orgId, wakeupId);
+              if (starter?.personId !== personId) return false;
+            }
             if (yield* Queue.wasPersonStopped({ orgId, wakeupId })) return false;
             // A run with nowhere to say so is still stopped; it only gets no line.
             const lane = Option.getOrUndefined(

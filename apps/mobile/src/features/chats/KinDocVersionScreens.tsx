@@ -104,7 +104,11 @@ function KinDocChanges(
   const { names } = useKinWorkDirectory(target, true);
   const now = new Date(useNowMinuteMs());
   const doc = useKinDoc(target, key, to);
-  const restore = useKinDocRestore(target, key);
+  const restore = useKinDocRestore(
+    target,
+    key,
+    doc.state._tag === "ready" ? doc.state.value : null,
+  );
   const atom = kinClient.docDiff({
     environmentId,
     input: { orgId, key, ...(to === null ? {} : { to }), ...(from === null ? {} : { from }) },
@@ -251,7 +255,7 @@ function KinDocHistory(props: KinWorkTarget & { readonly docKey: KinRecordKey })
   const doc = useKinDoc(target, key, null);
   const held: KinDocDetail | null = doc.state._tag === "ready" ? doc.state.value : null;
   const { state, list } = useKinDocHistory(target, key, held?.seq ?? null);
-  const restore = useKinDocRestore(target, key);
+  const restore = useKinDocRestore(target, key, held);
   const latest = held?.latest.version ?? state.records[0]?.version ?? 0;
   const go = (version: number, action: string) => {
     const base = { environmentId, orgId, doc: key };

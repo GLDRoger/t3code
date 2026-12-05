@@ -995,14 +995,14 @@ describe("kinShortFormFold", () => {
 });
 
 describe("kinNewTaskChoices", () => {
-  it("offers a teammate only the projects they lead and no client, as the host takes them", () => {
+  it("offers a teammate the visible projects and no client, as the host takes them", () => {
     const p1 = { key: KinRecordKey.make("P-1") };
     const p2 = { key: KinRecordKey.make("P-2") };
     const choices = { clients: ["C-1"], projects: [p1, p2] };
     const leads = [{ key: p1.key }] as never;
     expect(kinNewTaskChoices(choices, { access: "member", leads })).toEqual({
       clients: [],
-      projects: [p1],
+      projects: [p1, p2],
     });
     for (const access of ["owner", "co_owner"] as const)
       expect(kinNewTaskChoices(choices, { access, leads: [] })).toBe(choices);
@@ -1012,7 +1012,7 @@ describe("kinNewTaskChoices", () => {
     // With Clients on, any client they see goes on their own task.
     expect(
       kinNewTaskChoices(choices, { access: "member", leads, places: { clients: true } as never }),
-    ).toEqual({ clients: ["C-1"], projects: [p1] });
+    ).toEqual({ clients: ["C-1"], projects: [p1, p2] });
     // A task's page moves it only into a project its picker may offer, found by search too.
     expect(kinTaskProjectsAllowed({ access: "member", leads })).toEqual(new Set(["P-1"]));
     expect(kinTaskProjectsAllowed({ access: "co_owner", leads })).toBeNull();

@@ -75,6 +75,7 @@ import {
   crmSeenBy,
   crmVisible,
   inProject,
+  mayLeadWriteProject,
   placesOf,
   teamClients,
   teamRecordIn,
@@ -221,7 +222,15 @@ export const projects = Effect.fn("KinWork.projects")(function* (
   input: KinProjectsInput,
   options: ThroughKey = {},
 ) {
-  const viewer = scoped(yield* reader(people, input.orgId), options);
+  const forTask = input.forTask === true && options.keyed !== true;
+  const view = forTask
+    ? yield* viewerOf(people, input.orgId).pipe(
+        Effect.map((viewer) =>
+          viewer.teammate ? viewerOfPeople([viewer.person.personId]) : KIN_OWNER_LEVEL,
+        ),
+      )
+    : yield* reader(people, input.orgId);
+  const viewer = scoped(view, options);
   const { now, seq } = yield* asOf(input.orgId, viewer);
   const party =
     input.party === undefined
@@ -236,7 +245,7 @@ export const projects = Effect.fn("KinWork.projects")(function* (
           ),
         );
   const page = yield* read(
-    Crm.projects(input.orgId, now, { ...input, partyId: party?.recordId }, viewer),
+    Crm.projects(input.orgId, now, { ...input, forTask, partyId: party?.recordId }, viewer),
   );
   return {
     projects: page.rows,
@@ -392,6 +401,7 @@ export const project = Effect.fn("KinWork.project")(function* (
   // Its people are the owner's, a co-owner's and its lead's to change (`teamGuard`).
   const leads =
     row.ownerKind === "person" && row.ownerId === person.person.personId && row.sensitive === 0;
+  const edits = !person.teammate || (yield* read(mayLeadWriteProject(input.orgId, personId, row)));
   const note = yield* read(projectNoteOf(input.orgId, row.recordId));
   // A campaign's results are Clients' own: counted for those who read Clients, as they see it.
   const results =
@@ -403,7 +413,11 @@ export const project = Effect.fn("KinWork.project")(function* (
     ...(mark === undefined ? {} : { lookedAt: mark === null ? null : iso(mark) }),
     ...(note === undefined ? {} : { note: keyNamedFor(person, note) }),
     ...(results === undefined ? {} : { results }),
-    can: { people: !person.teammate || leads, note: !person.teammate },
+    can: {
+      people: !person.teammate || leads,
+      ...(person.teammate && edits ? { edit: true } : {}),
+      note: edits,
+    },
   };
 });
 
@@ -721,10 +735,8 @@ const memberParty = Effect.fn("KinWork.crm.memberParty")(function* (
 });
 const defines = (input: object, keys: ReadonlyArray<string>) =>
   keys.some((key) => (input as Record<string, unknown>)[key] !== undefined);
-const projectOut = (row: RecordRow) =>
-  read(
-    Effect.flatMap(Clock.currentTimeMillis, (now) => Crm.projectDetail(row, now, KIN_OWNER_LEVEL)),
-  );
+const projectOut = (row: RecordRow, viewer: KinViewer = KIN_OWNER_LEVEL) =>
+  read(Effect.flatMap(Clock.currentTimeMillis, (now) => Crm.projectDetail(row, now, viewer)));
 
 /**
  * What a member adds in Clients, on their own screen or through their agent: a prospect they look
@@ -1159,36 +1171,64 @@ export const updateProject = Effect.fn("KinWork.updateProject")(function* (
   people: ReadonlyArray<PersonIdentity>,
   input: KinProjectUpdateInput,
 ) {
-  const person = yield* theOwner(people, input.orgId);
-  const partyId =
-    input.party === undefined
-      ? undefined
-      : input.party === null
-        ? null
-        : (yield* inList(input.orgId, input.party, "clients")).recordId;
-  const before = yield* inList(input.orgId, input.key, "projects");
-  const row = yield* saved(
-    person,
-    input.orgId,
-    input.key,
-    "projects",
-    {
-      ...defined({
-        title: input.name,
-        owner: input.owner,
-        notes: input.notes,
-        sensitive: input.sensitive,
-        state: input.state,
-        partyId,
-      }),
-      ...(yield* targetOf(input.orgId, input.targetAt, input.targetAllDay)),
-      ...campaignOf(input.campaign),
-      fields: fieldsOf({ repos: input.repos, ...spineFields(input) }),
-    },
-    input.rev,
+  const viewer = yield* viewerOf(people, input.orgId);
+  const { person } = viewer;
+  const { before, row } = yield* asViewer(
+    viewer,
+    Effect.gen(function* () {
+      if (
+        viewer.teammate &&
+        ((yield* CodingAgentCall) !== undefined ||
+          input.owner !== undefined ||
+          input.members !== undefined ||
+          input.sensitive !== undefined ||
+          input.party !== undefined ||
+          input.state !== undefined ||
+          input.billing !== undefined ||
+          input.value !== undefined ||
+          input.renewsOn !== undefined ||
+          input.noticeDays !== undefined)
+      )
+        return yield* ownerOnly;
+      const before = yield* inList(input.orgId, input.key, "projects");
+      if (viewer.teammate && !(yield* mayLeadWriteProject(input.orgId, person.personId, before))) {
+        const visible = yield* inProject(input.orgId, person.personId, before.recordId);
+        return yield* visible ? ownerOnly : notFound(input.key);
+      }
+      const partyId =
+        input.party === undefined
+          ? undefined
+          : input.party === null
+            ? null
+            : (yield* inList(input.orgId, input.party, "clients")).recordId;
+      const row = yield* saved(
+        person,
+        input.orgId,
+        input.key,
+        "projects",
+        {
+          ...defined({
+            title: input.name,
+            owner: input.owner,
+            notes: input.notes,
+            sensitive: input.sensitive,
+            state: input.state,
+            partyId,
+          }),
+          ...(yield* targetOf(input.orgId, input.targetAt, input.targetAllDay)),
+          ...campaignOf(input.campaign),
+          fields: fieldsOf({ repos: input.repos, ...spineFields(input) }),
+        },
+        input.rev,
+      );
+      return { before, row };
+    }),
   );
   yield* tellMoved(person, before, row);
-  return yield* projectOut(row);
+  return yield* projectOut(
+    row,
+    viewer.teammate ? viewerOfPeople([person.personId]) : KIN_OWNER_LEVEL,
+  );
 });
 
 /**

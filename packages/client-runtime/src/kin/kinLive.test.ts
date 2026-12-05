@@ -1,4 +1,5 @@
 // @effect-diagnostics globalDate:off - Fixtures build ISO times relative to a fixed clock.
+import { KinPersonId } from "@t3tools/contracts";
 import type { KinAgentId, KinPresence, KinWakeupId, KinWaitingItem } from "@t3tools/contracts";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -100,13 +101,15 @@ describe("kinWorkingLines", () => {
     expect(lines(entry === null ? [] : [entry])).toEqual(expected);
   });
 
-  it("offers Stop only for the viewer's own lead in a direct chat", () => {
+  it("offers Stop for a teammate only on the turn they started", () => {
+    const personId = KinPersonId.make("invented-member");
     const zoya = kinMayStopAgent({
       canInterrupt: true,
       direct: true,
       ownedAgentId: null,
       retired: false,
       ownerLevel: false,
+      personId,
     });
     const retired = kinMayStopAgent({
       canInterrupt: true,
@@ -116,6 +119,10 @@ describe("kinWorkingLines", () => {
       ownerLevel: true,
     });
     expect(lines([presence()], zoya)).toEqual([[ada, "Thinking", "none"]]);
+    const own = presence({ startedByPersonId: personId });
+    const another = presence({ startedByPersonId: KinPersonId.make("invented-peer") });
+    expect(lines([own], zoya)).toEqual([[ada, "Thinking", "offer"]]);
+    expect(lines([another], zoya)).toEqual([[ada, "Thinking", "none"]]);
     expect(lines([presence()], retired)).toEqual([[ada, "Thinking", "none"]]);
   });
 

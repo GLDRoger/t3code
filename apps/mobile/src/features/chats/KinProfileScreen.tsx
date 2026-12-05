@@ -1,3 +1,5 @@
+import { useAtomValue } from "@effect/atom-react";
+import { useGT } from "gt-react-native";
 import { KIN_PEOPLE_CHAT } from "@t3tools/client-runtime/kin/kinPeopleChat";
 import { useOpenKinPeopleChat } from "./KinPeoplePickScreen";
 import { KinTimeZonePicker } from "./components/KinTimeZonePicker";
@@ -5,6 +7,9 @@ import { useNavigation, usePreventRemove, type StaticScreenProps } from "@react-
 import { kinFeedViewer } from "@t3tools/client-runtime/kin/kinChatFeed";
 import {
   KIN_DAY_LABELS,
+  KIN_GITHUB_LOGIN,
+  kinGithubLoginInput,
+  kinGithubLoginFailure,
   KIN_PROFILE_COPY,
   KIN_PROFILE_NAME_MAX,
   KIN_PROFILE_SKILLS_MAX,
@@ -225,6 +230,14 @@ export function KinProfileScreen({ route }: StaticScreenProps<KinProfileParams>)
           />
         )}
       </View>
+      {!target.mine || profile.githubLogin === undefined ? null : (
+        <KinGithubUsername
+          environmentId={target.environmentId}
+          orgId={target.orgId}
+          profile={profile}
+          mayEdit={target.mayEdit}
+        />
+      )}
       {target.mine ? (
         <>
           <KinAwaySection
@@ -274,6 +287,107 @@ export function KinProfileScreen({ route }: StaticScreenProps<KinProfileParams>)
         </>
       )}
     </Frame>
+  );
+}
+
+function KinGithubUsername(props: {
+  readonly environmentId: EnvironmentId;
+  readonly orgId: KinOrgId;
+  readonly profile: KinPersonProfile;
+  readonly mayEdit: boolean;
+}) {
+  const gt = useGT();
+  const cancel = gt`Cancel`;
+  const allowed = useAtomValue(kinClient.personSetGithubLogin.permissionAtom(props.environmentId));
+  const setLogin = useAtomCommand(kinClient.personSetGithubLogin, { reportFailure: false });
+  const [draft, setDraft] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const copy = KIN_GITHUB_LOGIN;
+  const login = props.profile.githubLogin ?? null;
+  const editing = allowed && props.mayEdit && draft !== null;
+  const save = async (typed: string) => {
+    const checked = kinGithubLoginInput(typed);
+    if (!checked.ok) return setProblem(checked.problem);
+    setBusy(true);
+    setProblem(null);
+    const outcome = await setLogin({
+      environmentId: props.environmentId,
+      input: { orgId: props.orgId, personId: props.profile.personId, githubLogin: checked.login },
+    });
+    setBusy(false);
+    if (AsyncResult.isSuccess(outcome)) setDraft(null);
+    else setProblem(kinGithubLoginFailure(squashAtomCommandFailure(outcome)));
+  };
+  return (
+    <ListSection title={copy.label} footer={copy.mineHint}>
+      {editing ? (
+        <View className="gap-2.5 px-4 py-3">
+          <TextInput
+            accessibilityLabel={copy.label}
+            autoCapitalize="none"
+            autoCorrect={false}
+            autoFocus
+            editable={!busy}
+            value={draft}
+            onChangeText={(value) => {
+              setDraft(value);
+              setProblem(null);
+            }}
+            className="min-h-11 font-sans text-base text-foreground"
+          />
+          {problem === null ? null : <ErrorBanner message={problem} />}
+          <View className="flex-row flex-wrap gap-2">
+            <Button
+              tone="primary"
+              size="compact"
+              label={copy.saveUsername}
+              loading={busy}
+              disabled={busy || draft.trim() === ""}
+              onPress={() => void save(draft)}
+            />
+            <Button
+              tone="text"
+              size="compact"
+              label={cancel}
+              disabled={busy}
+              onPress={() => {
+                setDraft(null);
+                setProblem(null);
+              }}
+            />
+            {login === null ? null : (
+              <Button
+                tone="danger"
+                size="compact"
+                label={copy.remove}
+                disabled={busy}
+                onPress={() =>
+                  Dialog.alert(copy.removeTitle, copy.removeDetail(true), [
+                    { text: cancel, style: "cancel" },
+                    {
+                      text: copy.remove,
+                      style: "destructive",
+                      onPress: () => {
+                        void save("");
+                      },
+                    },
+                  ])
+                }
+              />
+            )}
+          </View>
+        </View>
+      ) : allowed && props.mayEdit ? (
+        <ListActionRow
+          label={login ?? copy.none}
+          accessibilityLabel={copy.label}
+          onPress={() => setDraft(login ?? "")}
+        />
+      ) : (
+        <ListRowLayout label={login ?? copy.none} />
+      )}
+    </ListSection>
   );
 }
 

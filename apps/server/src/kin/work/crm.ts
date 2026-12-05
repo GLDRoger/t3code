@@ -57,6 +57,7 @@ import {
   keyedAs,
   personSees,
   personSeesAs,
+  projectOpensAs,
   seenBy,
   seesProjectTerms,
   teamChangeFields,
@@ -620,6 +621,7 @@ export const projects = Effect.fn("KinCrm.projects")(function* (
   now: number,
   input: {
     readonly partyId?: string | undefined;
+    readonly forTask?: boolean;
     readonly state?: KinProjectState | undefined;
     readonly text?: string | undefined;
     readonly person?: string | undefined;
@@ -636,7 +638,11 @@ export const projects = Effect.fn("KinCrm.projects")(function* (
   const where = [
     ...(viewer._tag === "ownerLevel"
       ? []
-      : viewer.people.map((person) => personSeesAs(sql, person, "p"))),
+      : viewer.people.map((person) =>
+          input.forTask === true
+            ? projectOpensAs(sql, person, "p")
+            : personSeesAs(sql, person, "p"),
+        )),
     keyedAs(sql, viewer, "p"),
     sql`p.state = ${input.state ?? "open"}`,
     ...(input.partyId === undefined ? [] : [sql`p.party_id = ${input.partyId}`]),

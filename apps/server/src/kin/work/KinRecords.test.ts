@@ -1879,7 +1879,7 @@ it.effect(
       ];
       for (const error of refused) assert.include(error, { reason: "not_allowed" });
       // Every Work method declares whether a member reaches it: tasks, and the Clients and Money
-      // reads, where the service shows them only their view; every other write is owner-level.
+      // reads and writes, where the service checks the row; money writes here stay owner-level.
       const teammate = new Set([
         "kin.work.parties",
         "kin.work.party",
@@ -1912,6 +1912,8 @@ it.effect(
         "kin.work.linkRemove",
         // Its lead too; the service refuses anyone else (`teamGuard`).
         "kin.work.projectPeople",
+        "kin.work.updateProject",
+        "kin.work.projectNote",
         // A member with the Clients switch on; the service checks each call (`memberParty`).
         "kin.work.history",
         "kin.work.createParty",

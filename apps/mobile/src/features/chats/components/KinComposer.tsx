@@ -184,7 +184,7 @@ export function KinComposer({
   /** What an empty composer's Stop can end; null where this person can stop nothing here. */
   readonly stop: {
     readonly presence: ReadonlyArray<KinPresence>;
-    readonly mayStop: (agentId: string) => boolean;
+    readonly mayStop: (agentId: string, presence?: KinPresence) => boolean;
     readonly stops: ReadonlyMap<string, KinStopState>;
     readonly agentNames: ReadonlyMap<string, string>;
     readonly onStop: (wakeupId: string) => void;

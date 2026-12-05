@@ -791,6 +791,7 @@ export type KinPresenceState = typeof KinPresenceState.Type;
 export const KinPresence = Schema.Struct({
   agentId: KinAgentId,
   wakeupId: Schema.NullOr(KinWakeupId),
+  startedByPersonId: Schema.optionalKey(KinPersonId),
   state: KinPresenceState,
   // What the agent is doing, from the server's fixed table ("Reading memory", "Setting a
   // reminder") or a refusal ("Couldn't post: limit"); never model or user text. At most 60.

@@ -45,6 +45,7 @@ export function KinWorkPlacePicker(given: {
   readonly done?: ReadonlyArray<KinWorkRef>;
   /** The only keys this viewer may pick (`kinTaskProjectsAllowed`); null or absent for any. */
   readonly only?: ReadonlySet<string> | null;
+  readonly forTask?: boolean;
   readonly disabled: boolean;
   readonly onPick: (ref: KinWorkRef | null) => void;
   /** Whether "None" is offered: the host may let a value change but not be cleared. */
@@ -76,6 +77,7 @@ export function KinWorkPlacePicker(given: {
     props.target,
     props.noun === "client" ? "clients" : "projects",
     props.done !== undefined,
+    props.forTask,
   );
   const query = search.state.text;
   const view = kinPickerSearchView({

@@ -23,6 +23,7 @@ import { useNowMinuteMs } from "../../lib/clock";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { KinMissingLink, KinWorkProblemNotice } from "./components/KinWorkPieces";
 import { KinPeoplePicker } from "./components/KinPeoplePicker";
+import { useKinIsOwnerLevel } from "./state/kinChatOnly";
 import { kinClient } from "./state/kinClient";
 import { kinHostConnected } from "./state/useKinHost";
 import { useKinProjectPage, useKinWorkDirectory, type KinWorkTarget } from "./state/useKinWork";
@@ -72,6 +73,7 @@ function KinProjectLeadChoices(props: KinWorkTarget & { readonly projectKey: Kin
   const navigation = useNavigation();
   const { environmentId, orgId } = props;
   const target = { environmentId, orgId };
+  const ownerLevel = useKinIsOwnerLevel(environmentId);
   const { state, refresh } = useKinProjectPage(target, props.projectKey);
   const directory = useKinWorkDirectory(target, true);
   const update = useAtomCommand(kinClient.workProjectUpdate, { reportFailure: false });
@@ -79,6 +81,8 @@ function KinProjectLeadChoices(props: KinWorkTarget & { readonly projectKey: Kin
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<KinWorkFormProblem | null>(null);
   const [picked, setPicked] = useState<KinPersonId | null>(null);
+  if (!ownerLevel)
+    return <KinMissingLink title="This link doesn't name a project" kind="project" />;
   if (state._tag !== "ready") {
     return state._tag === "loading" ? (
       <View className="items-center py-12">

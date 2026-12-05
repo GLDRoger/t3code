@@ -844,6 +844,7 @@ export type KinPickerSearch = ReturnType<typeof createKinPickerSearch>;
 
 /** What a picker searches: whose host, which company, and clients or projects. */
 export interface KinPickerSearchTarget {
+  readonly forTask?: boolean;
   readonly environmentId: EnvironmentId;
   readonly orgId: KinOrgId;
   readonly kind: "clients" | "projects";
@@ -857,7 +858,13 @@ export interface KinPickerSearchTarget {
 export function createKinPickerSearchSlot<S>(create: (target: KinPickerSearchTarget) => S) {
   let held: { readonly key: string; readonly search: S } | null = null;
   return (target: KinPickerSearchTarget) => {
-    const key = JSON.stringify([target.environmentId, target.orgId, target.kind, target.done]);
+    const key = JSON.stringify([
+      target.environmentId,
+      target.orgId,
+      target.kind,
+      target.done,
+      target.forTask === true,
+    ]);
     if (held?.key !== key) held = { key, search: create(target) };
     return held.search;
   };

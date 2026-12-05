@@ -705,7 +705,7 @@ export const KIN_PLACES = [
       "lead": "both",
       "member": "both"
     },
-    "note": "It asks what, who and when; repeats, with, client, project and notes wait under More. Give it to is the people picker on the web, and five likely people plus Someone else… on the phone. The web Due is a date button with a calendar.",
+    "note": "It asks what, who and when; repeats, with, client, project and notes wait under More. Give it to is the people picker on the web, and five likely people plus Someone else… on the phone. The web Due is a date button with a calendar. Teammates can add a task in any project they are on.",
     "form": true
   },
   {
@@ -1377,7 +1377,7 @@ export const KIN_PLACES = [
       "lead": "both",
       "member": "both"
     },
-    "note": "Its people list its tasks as they see them; a task marked Private stays out.",
+    "note": "Its people list its tasks as they see them; a task marked Private stays out. The lead can edit their project's details and pin a note. Money and access controls stay with the owner level.",
     "form": false
   },
   {
@@ -1803,7 +1803,7 @@ export const KIN_PLACES = [
       "lead": "both",
       "member": "both"
     },
-    "note": "Restoring is owner-level.",
+    "note": "The owner level can restore a version; a project lead can restore versions they see on their own project.",
     "form": false
   },
   {
@@ -1842,10 +1842,10 @@ export const KIN_PLACES = [
     "roles": {
       "owner": "both",
       "co_owner": "both",
-      "lead": "none",
+      "lead": "both",
       "member": "none"
     },
-    "note": "",
+    "note": "A project lead can file a doc they see in a project they lead, without changing its kind or sharing settings.",
     "form": true
   },
   {
@@ -2080,7 +2080,7 @@ export const KIN_PLACES = [
       "lead": "none",
       "member": "none"
     },
-    "note": "While agents are stopped, every chat with an agent says so above the box, for every member (a member cannot stop or resume them), and it follows the switch without a reload. On the web it is the first card on Agents. On the phone it is a Settings row, and still on Company details too.",
+    "note": "While agents are stopped, every chat with an agent says so above the box, for every member (only owners and co-owners can use the company-wide switch), and it follows the switch without a reload. Teammates can stop a turn they started from their chat. On the web it is the first card on Agents. On the phone it is a Settings row, and still on Company details too.",
     "form": false
   },
   {
@@ -2698,14 +2698,18 @@ export const KIN_PLACES = [
       "section:GitHub username",
       "dialog:GitHub username"
     ],
-    "phone": [],
+    "phone": [
+      "tab:chats",
+      "KinProfile",
+      "section:GitHub username"
+    ],
     "roles": {
-      "owner": "web",
-      "co_owner": "web",
-      "lead": "web",
-      "member": "web"
+      "owner": "both",
+      "co_owner": "both",
+      "lead": "both",
+      "member": "both"
     },
-    "note": "The owner and co-owners set it, their own and a teammate's; a member or lead sees their own read-only, saying who sets it, and the host lets them only clear it. The host sends it only on a profile its reader may change and refuses one another person already has, without saying whose. Settings → Profile on the web shows the same row. Agents can't set it: people_update has no field for it.",
+    "note": "Anyone can set, change or clear their own username. The host refuses one another person already has, without saying whose. Settings → Profile on web and phone shows the same row. Agents can't set it: people_update has no field for it.",
     "form": false
   },
   {

@@ -192,6 +192,7 @@ describe("KinStop", () => {
   // QA: Stop pressed twice answered true both times, so a client couldn't tell it was done.
   it.effect.each([
     ["an owner's stop answers true once, then says who stopped it only when it ends", "stop"],
+    ["a member stops their own turn, but a chat peer cannot stop it", "member"],
     ["a card stop force-stops the run after the interrupt is ignored for 30 seconds", "card"],
     ["a reply that completes before the interrupt takes effect is not called stopped", "complete"],
     ["a stopped run posts once when its reply wind-down fails", "wind-down"],
@@ -276,8 +277,39 @@ describe("KinStop", () => {
           ),
         );
         yield* stop.attach(fanOut);
-        yield* queue.enqueue(event("work"));
-        yield* queue.enqueue(event("more-work"));
+        const memberId = KinPersonId.make("invented-member");
+        const peerId = KinPersonId.make("invented-peer");
+        const member = [{ _tag: "person" as const, orgId, personId: memberId }];
+        if (mode === "member") {
+          const chatId = KinChatId.make("owner-chat");
+          const createdAt = DateTime.formatIso(yield* DateTime.now);
+          for (const [id, name] of [
+            [memberId, "Invented Member"],
+            [peerId, "Invented Peer"],
+          ] as const) {
+            yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at)
+              VALUES (${id}, ${orgId}, ${id}, ${name}, ${createdAt})`;
+            yield* sql`INSERT INTO kin_chat_members
+              (member_id, org_id, chat_id, principal_kind, person_id, role, joined_at)
+              VALUES (${id}, ${orgId}, ${chatId}, 'person', ${id}, 'member', ${createdAt})`;
+          }
+          const messageId = KinMessageId.make("invented-ask");
+          yield* sql`UPDATE kin_chats SET last_seq = 1 WHERE org_id = ${orgId} AND chat_id = ${chatId}`;
+          yield* sql`INSERT INTO kin_messages (message_id, org_id, chat_id, seq, author_kind,
+            author_person_id, author_member_id, author_role, kind, body, mentions_json, status, created_at)
+            VALUES (${messageId}, ${orgId}, ${chatId}, 1, 'human', ${memberId}, ${memberId},
+              'member', 'text', 'Check this.', '[]', 'posted', ${createdAt})`;
+          yield* queue.enqueue({
+            ...event("work"),
+            _tag: "chat.message",
+            provenance: { _tag: "human", personId: memberId, memberId: KinMemberId.make(memberId) },
+            chatId,
+            messageId,
+          });
+        } else {
+          yield* queue.enqueue(event("work"));
+          yield* queue.enqueue(event("more-work"));
+        }
         const run = yield* runner.runOnce(orgId, agentId).pipe(Effect.exit, Effect.forkChild);
         yield* TestClock.adjust("20 seconds");
         const threadId = yield* Queue.take(entered);
@@ -349,8 +381,31 @@ describe("KinStop", () => {
           assert.deepStrictEqual(forceStops, ["tasks", "agent"]);
           yield* Deferred.succeed(interrupt, undefined);
         } else {
-          assert.deepStrictEqual(yield* stop.interrupt(owner, input), { interrupted: true });
-          assert.deepStrictEqual(yield* stop.interrupt(owner, input), { interrupted: false });
+          if (mode === "member") {
+            assert.propertyVal(
+              yield* stop
+                .interrupt([{ _tag: "person", orgId, personId: peerId }], input)
+                .pipe(Effect.flip),
+              "reason",
+              "not_allowed",
+            );
+            assert.propertyVal(
+              yield* stop.pause(member, { orgId }).pipe(Effect.flip),
+              "reason",
+              "not_allowed",
+            );
+            yield* sql`UPDATE kin_chat_members SET left_at = ${DateTime.formatIso(yield* DateTime.now)}
+              WHERE org_id = ${orgId} AND person_id = ${memberId}`;
+            assert.propertyVal(
+              yield* stop.interrupt(member, input).pipe(Effect.flip),
+              "reason",
+              "not_allowed",
+            );
+            yield* sql`UPDATE kin_chat_members SET left_at = NULL WHERE org_id = ${orgId} AND person_id = ${memberId}`;
+          }
+          const stopping = mode === "member" ? member : owner;
+          assert.deepStrictEqual(yield* stop.interrupt(stopping, input), { interrupted: true });
+          assert.deepStrictEqual(yield* stop.interrupt(stopping, input), { interrupted: false });
           if (mode === "stop") {
             const other = KinPersonId.make("co-owner");
             yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
@@ -418,14 +473,20 @@ describe("KinStop", () => {
           [{ status: mode === "wind-down" ? "failed" : "interrupted" }],
         );
         assert.deepStrictEqual(
-          yield* sql`SELECT chat_id, body FROM kin_messages WHERE org_id = ${orgId} ORDER BY seq`,
-          [{ chat_id: "owner-chat", body: "Owner stopped Lead." }],
+          yield* sql`SELECT chat_id, body FROM kin_messages WHERE org_id = ${orgId} AND author_kind = 'system' ORDER BY seq`,
+          [
+            {
+              chat_id: "owner-chat",
+              body: mode === "member" ? "Invented Member stopped Lead." : "Owner stopped Lead.",
+            },
+          ],
         );
         assert.isEmpty(
           yield* sql`SELECT 1 FROM kin_events WHERE org_id = ${orgId}
           AND json_type(json, '$._stopRequest') IS NOT NULL ORDER BY event_id`,
         );
         // Its batch is over: not split to run alone, no try spent, nothing held for a trouble.
+        if (mode === "member") return;
         assert.deepStrictEqual(
           yield* sql`SELECT event_id, state, attempts, json_extract(json, '$._retryAlone') AS alone,
             held_by, json_extract(json, '$._personStopped') AS stopped FROM kin_events WHERE org_id = ${orgId} ORDER BY event_id`,

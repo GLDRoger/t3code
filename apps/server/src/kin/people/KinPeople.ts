@@ -1426,15 +1426,14 @@ export const make = Effect.gen(function* () {
     session: AuthenticatedSession,
     input: KinPeopleSetGithubLoginInput,
   ) {
-    const caller = (yield* identity.resolve(session)).find((p) => p.orgId === input.orgId);
-    if (caller === undefined) return yield* missing;
     return yield* sql
       .withTransaction(
         Effect.gen(function* () {
+          const caller = (yield* identity.resolve(session)).find((p) => p.orgId === input.orgId);
+          if (caller === undefined) return yield* missing;
           yield* person(input.orgId, input.personId);
           const own = caller.personId === input.personId;
-          if ((!own || input.githubLogin !== null) && !(yield* level(input.orgId, caller.personId)))
-            return yield* denied;
+          if (!own && !(yield* level(input.orgId, caller.personId))) return yield* denied;
           if (!own) yield* mayActOn(caller, input.orgId, input.personId);
 
           if (input.githubLogin !== null) {

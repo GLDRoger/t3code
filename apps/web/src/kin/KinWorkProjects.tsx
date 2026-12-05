@@ -181,7 +181,9 @@ function ProjectPage(
     lookedUpTo === null ? null : { recordId: page.project.recordId, upTo: lookedUpTo },
     pageVisible && !props.pageStale,
   );
-  const canChange = useAtomValue(kinClient.workProjectUpdate.permissionAtom(environmentId));
+  const mayUpdate = useAtomValue(kinClient.workProjectUpdate.permissionAtom(environmentId));
+  const canChange = ownerLevel && mayUpdate;
+  const canEdit = mayUpdate && (ownerLevel || page.can?.edit === true);
   const canNote = useAtomValue(kinClient.workProjectNote.permissionAtom(environmentId));
   const dealsOn = useKinSectionOn(environmentId, "deals");
   const update = useAtomCommand(kinClient.workProjectUpdate, { reportFailure: false });
@@ -244,7 +246,7 @@ function ProjectPage(
   const addTask =
     props.onAddTask === null || view.closed !== null || !view.adds
       ? null
-      : () => props.onAddTask?.(kinWorkDraftFor({ party, project: view.ref }));
+      : () => props.onAddTask?.(kinWorkDraftFor({ project: view.ref }));
   const leadRow = view.people.some((row) => row.lead);
   const changeLead = canChange ? () => setChoosingLead(true) : null;
   return (
@@ -293,7 +295,7 @@ function ProjectPage(
                   record={{ key: view.key, title: view.name }}
                   disabled={busy}
                 />
-                {canChange ? (
+                {canEdit ? (
                   <Button
                     size="sm"
                     variant="outline"
@@ -818,11 +820,12 @@ function ProjectPage(
           recordTitle={view.name}
         />
       ) : null}
-      {editing ? (
+      {editing && canEdit ? (
         <KinProjectDialog
           environmentId={environmentId}
           orgId={orgId}
           editing={{ project: page.project, targetDay: view.targetDay }}
+          detailsOnly={!ownerLevel}
           party={null}
           choices={props.choices}
           onSaved={() => {

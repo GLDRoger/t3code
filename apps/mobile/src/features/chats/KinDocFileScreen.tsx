@@ -1,3 +1,6 @@
+import { kinAccessMeAtom } from "@t3tools/client-runtime/kin/kinAccess";
+import { connectionAtomRuntime } from "../../connection/runtime";
+import { useKinIsOwnerLevel } from "./state/kinChatOnly";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import {
@@ -6,6 +9,7 @@ import {
   KIN_DOC_KIND_LABELS,
   kinDocFileDraft,
   kinDocFileInput,
+  kinDocFilingProjects,
   type KinDocFileDraft,
 } from "@t3tools/client-runtime/kin/kinDocs";
 import { kinListSend } from "@t3tools/client-runtime/kin/kinLists";
@@ -52,6 +56,7 @@ function Frame(props: {
   readonly onClose: () => void;
   readonly onSave?: () => void;
   readonly saving?: boolean;
+  readonly disabled?: boolean;
   readonly children: React.ReactNode;
 }) {
   return (
@@ -69,7 +74,7 @@ function Frame(props: {
               tone="primary"
               label="Save"
               loading={props.saving === true}
-              disabled={props.saving === true}
+              disabled={props.saving === true || props.disabled === true}
               onPress={props.onSave}
             />
           )}
@@ -117,6 +122,10 @@ function KinDocFileForm(
   props: KinWorkTarget & { readonly doc: KinDocDetail; readonly onDone: () => void },
 ) {
   const { environmentId, orgId, doc } = props;
+  const ownerLevel = useKinIsOwnerLevel(environmentId);
+  const access = useAtomValue(kinAccessMeAtom(connectionAtomRuntime, environmentId));
+  const led = ownerLevel ? null : new Set<string>(access?.leads?.map((one) => one.key));
+  const allowed = useAtomValue(kinClient.docFile.permissionAtom(environmentId));
   const file = useAtomCommand(kinClient.docFile, { reportFailure: false });
   const held = Option.getOrNull(
     AsyncResult.value(useAtomValue(kinWorkChoicesAtom({ environmentId, orgId }))),
@@ -129,17 +138,22 @@ function KinDocFileForm(
   const [draft, setDraft] = useState<KinDocFileDraft>(() => kinDocFileDraft(doc));
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
-  const projects = (held?.projects ?? []).filter(
-    (one) =>
-      one.state === "open" &&
-      (draft.home === "none" ? one.party === null : one.party?.key === draft.home),
+  const projects = kinDocFilingProjects(
+    held?.projects ?? [],
+    led,
+    draft.home,
+    doc.party?.key ?? null,
   );
+  const canSave =
+    allowed &&
+    (ownerLevel || (doc.fileable === true && projects.some((one) => one.key === draft.project)));
   const save = async () => {
+    if (!canSave) return;
     setSaving(true);
     setProblem(null);
     const outcome = await kinListSend({
       online: () => kinHostConnected(environmentId),
-      send: () => file({ environmentId, input: kinDocFileInput(orgId, doc, draft) }),
+      send: () => file({ environmentId, input: kinDocFileInput(orgId, doc, draft, !ownerLevel) }),
     });
     setSaving(false);
     if (!outcome.ok) return setProblem(outcome.problem);
@@ -151,43 +165,49 @@ function KinDocFileForm(
     { value: "none", label: "No client" },
   ];
   return (
-    <Frame onClose={props.onDone} onSave={() => void save()} saving={saving}>
+    <Frame onClose={props.onDone} onSave={() => void save()} saving={saving} disabled={!canSave}>
       {problem === null ? null : <ErrorBanner message={problem} />}
-      <ListSection title={KIN_DOC_HOMES.home}>
-        {homes.map((home, index) => (
-          <ListChoiceRow
-            key={home.value}
-            label={home.label}
-            separated={index > 0}
-            selected={draft.home === home.value}
-            onPress={() => setDraft({ ...draft, home: home.value, project: null })}
-          />
-        ))}
-      </ListSection>
-      {draft.home === "company" || projects.length === 0 ? null : (
-        <ListSection title="Project">
-          {[{ key: null, name: "No project" }, ...projects].map((project, index) => (
+      {!ownerLevel ? null : (
+        <ListSection title={KIN_DOC_HOMES.home}>
+          {homes.map((home, index) => (
             <ListChoiceRow
-              key={String(project.key)}
-              label={project.name}
+              key={home.value}
+              label={home.label}
               separated={index > 0}
-              selected={draft.project === project.key}
-              onPress={() => setDraft({ ...draft, project: project.key })}
+              selected={draft.home === home.value}
+              onPress={() => setDraft({ ...draft, home: home.value, project: null })}
             />
           ))}
         </ListSection>
       )}
-      <ListSection title={KIN_DOC_HOMES.kind}>
-        {KIN_DOC_KINDS.map((kind, index) => (
-          <ListChoiceRow
-            key={kind}
-            label={KIN_DOC_KIND_LABELS[kind].one}
-            separated={index > 0}
-            selected={draft.kind === kind}
-            onPress={() => setDraft({ ...draft, kind })}
-          />
-        ))}
-      </ListSection>
+      {ownerLevel && (draft.home === "company" || projects.length === 0) ? null : (
+        <ListSection title="Project">
+          {(ownerLevel ? [{ key: null, name: "No project" }, ...projects] : projects).map(
+            (project, index) => (
+              <ListChoiceRow
+                key={String(project.key)}
+                label={project.name}
+                separated={index > 0}
+                selected={draft.project === project.key}
+                onPress={() => setDraft({ ...draft, project: project.key })}
+              />
+            ),
+          )}
+        </ListSection>
+      )}
+      {!ownerLevel ? null : (
+        <ListSection title={KIN_DOC_HOMES.kind}>
+          {KIN_DOC_KINDS.map((kind, index) => (
+            <ListChoiceRow
+              key={kind}
+              label={KIN_DOC_KIND_LABELS[kind].one}
+              separated={index > 0}
+              selected={draft.kind === kind}
+              onPress={() => setDraft({ ...draft, kind })}
+            />
+          ))}
+        </ListSection>
+      )}
     </Frame>
   );
 }

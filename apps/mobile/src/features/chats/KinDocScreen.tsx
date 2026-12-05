@@ -37,6 +37,7 @@ import {
   kinDocPrevious,
   kinDocPrivacy,
   kinDocRef,
+  kinDocProjectRestorable,
   kinDocRestoreOutcome,
   kinDocSections,
   kinPendingRefAtom,
@@ -248,9 +249,15 @@ function KinDocStates(props: DocTarget) {
 }
 
 /** Restores a version after asking, and says in words why it couldn't when it can't. */
-export function useKinDocRestore(target: KinWorkTarget, key: KinRecordKey) {
+export function useKinDocRestore(
+  target: KinWorkTarget,
+  key: KinRecordKey,
+  doc: KinDocDetail | null,
+) {
   const { environmentId, orgId } = target;
-  const allowed = useAtomValue(kinClient.docRestore.permissionAtom(environmentId));
+  const ownerLevel = useKinIsOwnerLevel(environmentId);
+  const permitted = useAtomValue(kinClient.docRestore.permissionAtom(environmentId));
+  const allowed = permitted && (ownerLevel || kinDocProjectRestorable(doc));
   const send = useAtomCommand(kinClient.docRestore, { reportFailure: false });
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
@@ -378,7 +385,7 @@ function KinDocBody(
     : kinDocSinceLooked(doc, pinnedLook?.lookedAt, pinnedLook?.sinceLooked, names, now);
   const styles = useMarkdownPreviewStyles();
   const openLink = useOpenPullRequest();
-  const restore = useKinDocRestore(target, doc.key);
+  const restore = useKinDocRestore(target, doc.key, doc);
   const edit = useKinDocEdit(target, props.onRefresh);
   const canRender = useAtomValue(kinClient.docRender.permissionAtom(environmentId));
   const render = useAtomCommand(kinClient.docRender, { reportFailure: false });
@@ -414,11 +421,12 @@ function KinDocBody(
   const label = useKinDocLabel(target, doc);
   const deleting = useKinDocDelete(target);
   const mayDelete = deleting.allowed && doc.deletable === true;
-  const canFile = useAtomValue(kinClient.docFile.permissionAtom(environmentId));
+  const ownerLevel = useKinIsOwnerLevel(environmentId);
+  const mayFile = useAtomValue(kinClient.docFile.permissionAtom(environmentId));
+  const canFile = mayFile && (ownerLevel || doc.fileable === true);
   const fileIt = () => navigation.navigate("KinDocFile", { environmentId, orgId, doc: doc.key });
   const kind = kinDocKindOf(doc);
   const chats = inbox.state._tag === "ready" ? inbox.state.inbox.value.chats : [];
-  const ownerLevel = useKinIsOwnerLevel(environmentId);
   const leads = useAtomValue(kinClient.leads({ environmentId, input: { orgId } }));
   const held = Option.getOrNull(AsyncResult.value(leads));
   // A teammate who doesn't chat with the doc's agent suggests through the team agent.

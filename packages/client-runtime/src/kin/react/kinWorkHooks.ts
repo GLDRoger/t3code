@@ -587,17 +587,19 @@ export function makeKinWorkHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinWorkUse
     return Option.getOrNull(AsyncResult.value(useAtomValue(atom)));
   }
 
-  const kinWorkChoicesAtom = ({ environmentId, orgId }: KinScreenTarget) =>
-    kinClient.workChoices({ environmentId, input: { orgId } });
+  const kinWorkChoicesAtom = ({ environmentId, orgId }: KinScreenTarget, forTask = false) =>
+    kinClient.workChoices({ environmentId, input: forTask ? { orgId, forTask: true } : { orgId } });
 
   /** The clients and projects a task can be put under. `enabled` is off on a host without them. */
   /** The client and project pickers' choices: none while the company has Clients off. */
-  function useKinWorkChoices(target: KinScreenTarget, enabled: boolean) {
+  function useKinWorkChoices(target: KinScreenTarget, enabled: boolean, forTask = false) {
     const clientsOn = kinSectionOn(
       useAtomValue(kinAccessMeAtom(app.runtime, target.environmentId))?.shell,
       "clients",
     );
-    const result = useAtomValue(enabled && clientsOn ? kinWorkChoicesAtom(target) : noChoicesAtom);
+    const result = useAtomValue(
+      enabled && clientsOn ? kinWorkChoicesAtom(target, forTask) : noChoicesAtom,
+    );
     const held = Option.getOrNull(AsyncResult.value(result));
     return {
       clients: (held?.clients ?? []).map(kinWorkRefOf),
@@ -612,6 +614,7 @@ export function makeKinWorkHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinWorkUse
     { environmentId, orgId }: KinScreenTarget,
     kind: "clients" | "projects",
     done: boolean,
+    forTask = false,
   ) {
     const [shown, setShown] = useState<{
       readonly search: KinPickerSearch | null;
@@ -629,7 +632,7 @@ export function makeKinWorkHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinWorkUse
           readProjects: (input) =>
             runKinCommand(registry, kinClient.workProjects, {
               environmentId: target.environmentId,
-              input,
+              input: target.forTask ? { ...input, forTask: true } : input,
             }),
           onChange: (state) => setShown({ search, state }),
           schedule: kinSchedule,
@@ -637,7 +640,7 @@ export function makeKinWorkHooks<R, ER>(app: KinHookApp<R, ER>, uses: KinWorkUse
         return search;
       }),
     );
-    const search = slot({ environmentId, orgId, kind, done });
+    const search = slot({ environmentId, orgId, kind, done, forTask });
     // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- abandons a pending or in-flight search when the picker leaves or its target changes
     useEffect(() => search.dispose, [search]);
     return {

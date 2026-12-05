@@ -7,6 +7,7 @@ import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime"
 import type { EnvironmentId, KinOrgId, KinPersonProfile } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import { useState } from "react";
+import { useAtomValue } from "@effect/atom-react";
 
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
@@ -23,29 +24,15 @@ export function KinGithubLoginRow(props: {
   readonly orgId: KinOrgId;
   readonly profile: KinPersonProfile;
   readonly mine: boolean;
-  /** The owner or a co-owner reads it: only they set a username. */
   readonly editable: boolean;
   /** The settings search id that lands on this row. */
   readonly searchId?: string;
 }) {
   const { profile } = props;
   const [editing, setEditing] = useKinFormOpen();
+  const allowed = useAtomValue(kinClient.personSetGithubLogin.permissionAtom(props.environmentId));
   if (profile.githubLogin === undefined) return null;
   const login = profile.githubLogin;
-  if (!props.editable)
-    return (
-      <KinSettingsRow
-        {...(props.searchId === undefined ? {} : { searchId: props.searchId })}
-        title={KIN_GITHUB_LOGIN.label}
-        wrap
-        detail={
-          <>
-            <span className="block">{login ?? KIN_GITHUB_LOGIN.none}</span>
-            <span className="block">{KIN_GITHUB_LOGIN.ownerSets}</span>
-          </>
-        }
-      />
-    );
   return (
     <>
       <KinSettingsRow
@@ -53,9 +40,9 @@ export function KinGithubLoginRow(props: {
         title={KIN_GITHUB_LOGIN.label}
         detail={login ?? KIN_GITHUB_LOGIN.none}
         openLabel={`${KIN_GITHUB_LOGIN.label}: ${login ?? KIN_GITHUB_LOGIN.none}`}
-        onOpen={() => setEditing(true)}
+        {...(allowed && props.editable ? { onOpen: () => setEditing(true) } : {})}
       />
-      {editing ? (
+      {allowed && props.editable && editing ? (
         <KinGithubLoginDialog {...props} login={login} onClose={() => setEditing(false)} />
       ) : null}
     </>

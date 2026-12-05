@@ -522,6 +522,25 @@ export const placesOf = Effect.fn("KinTeamView.placesOf")(function* (
   };
 });
 
+export const mayLeadWriteProject = Effect.fn("KinTeamView.mayLeadWriteProject")(function* (
+  orgId: KinOrgId,
+  personId: KinPersonId,
+  row: Pick<RecordRow, "registerId" | "ownerKind" | "ownerId" | "sensitive" | "inheritedSensitive">,
+) {
+  if (
+    row.registerId !== "projects" ||
+    row.ownerKind !== "person" ||
+    row.ownerId !== personId ||
+    row.sensitive !== 0 ||
+    row.inheritedSensitive !== 0
+  )
+    return false;
+  const sql = yield* SqlClient.SqlClient;
+  const [active] = yield* sql`SELECT 1 FROM kin_people
+    WHERE org_id = ${orgId} AND person_id = ${personId} AND removed_at IS NULL`;
+  return active !== undefined;
+});
+
 /** The projects this person leads, by name. */
 export const ledProjects = Effect.fn("KinTeamView.ledProjects")(function* (
   orgId: KinOrgId,
@@ -928,6 +947,10 @@ const leadWrites = (sql: SqlClient.SqlClient, personId: KinPersonId) =>
 export const projectOpensFor = (sql: SqlClient.SqlClient, personId: KinPersonId) =>
   sql`(r.register_id = 'projects' AND r.sensitive = 0
     AND ${projectPerson(sql, personId, sql`r.record_id`)})`;
+
+export const projectOpensAs = (sql: SqlClient.SqlClient, personId: KinPersonId, alias: string) =>
+  sql`EXISTS (SELECT 1 FROM kin_records r WHERE r.org_id = ${sql(alias)}.org_id
+    AND r.record_id = ${sql(alias)}.record_id AND ${projectOpensFor(sql, personId)})`;
 
 /** Whether this person leads, is a member of, or holds a task in this unlabelled project. */
 export const inProject = Effect.fn("KinTeamView.inProject")(function* (
@@ -1362,9 +1385,17 @@ export const teamGuard = Effect.fn("KinTeamView.guard")(function* (
     }
     return;
   }
+  const input: TeamWrite["input"] = yield* promiseParts(orgId, personId, write);
+  const project = input.projectId;
+  const onProject =
+    !write.changes &&
+    input.list === undefined &&
+    typeof project === "string" &&
+    !facts.led.has(project as KinRecordId) &&
+    (yield* inProject(orgId, personId, project));
   const refused = teamRule(facts, {
     ...write,
-    input: yield* promiseParts(orgId, personId, write),
+    input: onProject ? { ...input, projectId: undefined } : input,
   });
   if (refused === WITH_REFUSED && facts.seen != null) {
     const sql = yield* SqlClient.SqlClient;

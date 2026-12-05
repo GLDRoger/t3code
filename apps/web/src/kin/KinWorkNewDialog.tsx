@@ -25,7 +25,6 @@ import {
   KIN_SHORT_FORMS,
   kinNewTaskChoices,
   kinShortFormFold,
-  kinTaskProjectsAllowed,
 } from "@t3tools/client-runtime/kin/kinWorkClients";
 import { KIN_PEOPLE_PICKER } from "@t3tools/client-runtime/kin/kinWorkList";
 import {
@@ -362,10 +361,10 @@ export function KinWorkNewDialog(
                         <KinPlaceCombobox
                           target={{ environmentId, orgId }}
                           noun="project"
+                          forTask
                           label={KIN_WORK_NEW_COPY.projectLabel}
                           value={draft.project}
                           choices={choices.projects}
-                          only={kinTaskProjectsAllowed(me)}
                           onChange={(project) => setDraft({ ...draft, project })}
                         />
                       )}

@@ -24,6 +24,7 @@ import {
   type KinMessageRefInput,
   type KinOrgId,
   type KinPersonId,
+  type KinRecordKey,
   type KinSearchHit,
   type KinMessageLinkTarget,
   type KinSearchKind,
@@ -782,11 +783,50 @@ export const kinDocFileDraft = (
   home: row.company === true ? "company" : (row.party?.key ?? "none"),
   project: row.project?.key ?? null,
 });
+export const kinDocProjectRestorable = (doc: Pick<KinDocDetail, "editable" | "kind"> | null) =>
+  doc?.editable === true && doc.kind !== "quote" && doc.kind !== "proposal";
+
+export function kinDocFilingProjects<
+  P extends {
+    readonly key: KinRecordKey;
+    readonly state: string;
+    readonly party: { readonly key: string } | null;
+    readonly sensitive: boolean;
+    readonly sensitiveInherited: boolean;
+  },
+>(
+  projects: ReadonlyArray<P>,
+  led: ReadonlySet<string> | null,
+  home: string,
+  party: string | null,
+): ReadonlyArray<P> {
+  return projects.filter(
+    (one) =>
+      one.state === "open" &&
+      (led === null
+        ? home === "none"
+          ? one.party === null
+          : one.party?.key === home
+        : led.has(one.key) &&
+          !one.sensitive &&
+          !one.sensitiveInherited &&
+          (party === null || one.party?.key === party)),
+  );
+}
+
 export function kinDocFileInput(
   orgId: KinOrgId,
   row: Pick<KinDocListRow, "key" | "rev">,
   draft: KinDocFileDraft,
+  projectOnly = false,
 ): KinDocFileInput {
+  if (projectOnly)
+    return {
+      orgId,
+      key: row.key,
+      rev: row.rev,
+      project: draft.project as KinDocFileInput["key"] | null,
+    };
   const company = draft.home === "company";
   return {
     orgId,

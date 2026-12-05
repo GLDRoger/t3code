@@ -1,6 +1,7 @@
 import {
   KIN_TEAM_ROOM_TEAM_ID,
   KinChatId,
+  KinPersonId,
   type KinEvent,
   type KinOrgId,
   type KinAgentId,
@@ -9,6 +10,7 @@ import {
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import { keySentSql } from "../chat/keySent.ts";
 import { owedNotice } from "../floor/KinFloor.ts";
 import { CHAT_ANSWER_TAGS } from "../lead/Audience.ts";
 import { billsOnly } from "../lead/billsOnly.ts";
@@ -47,6 +49,36 @@ const turnAsked = (sql: SqlClient.SqlClient, row: "e" | "w") =>
       AND h.agent_id = ${sql.literal(`${row}.agent_id`)}
       AND h.wakeup_id = ${sql.literal(`${row}.wakeup_id`)}
       AND h.tag IN ${sql.in(PERSON_TAGS)})`;
+
+export const stopStarter = Effect.fn("KinReplyBridge.stopStarter")(function* (
+  orgId: KinOrgId,
+  wakeupId: KinWakeupId,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  // Steering appends event ids; only the original first event can give Stop authority.
+  const [starter] = yield* sql<{ personId: KinPersonId; chatId: KinChatId }>`SELECT
+      cm.person_id AS "personId", c.chat_id AS "chatId"
+    FROM kin_wakeups w
+    JOIN kin_events e ON e.org_id = w.org_id AND e.agent_id = w.agent_id
+      AND e.event_id = json_extract(w.event_ids, '$[0]')
+    JOIN kin_chats c ON c.org_id = e.org_id AND c.chat_id = json_extract(e.json, '$.chatId')
+      AND c.archived_at IS NULL
+    LEFT JOIN kin_messages m ON m.org_id = e.org_id AND m.chat_id = c.chat_id
+      AND m.message_id = json_extract(e.json, '$.messageId') AND m.author_kind = 'human'
+      AND NOT ${sql.literal(keySentSql("m.client_message_id"))}
+      AND COALESCE(m.client_message_id, '') NOT LIKE 'send:private:%'
+    JOIN kin_chat_members cm ON cm.org_id = c.org_id AND cm.chat_id = c.chat_id AND cm.left_at IS NULL
+      AND cm.principal_kind = 'person' AND cm.person_id = CASE
+        WHEN e.tag IN ('chat.message', 'widget.action') THEN m.author_person_id
+        WHEN e.tag = 'chat.reaction' AND json_extract(e.json, '$.provenance._tag') = 'human'
+          THEN json_extract(e.json, '$.provenance.personId')
+        END
+    JOIN kin_people p ON p.org_id = cm.org_id AND p.person_id = cm.person_id AND p.removed_at IS NULL
+    WHERE w.org_id = ${orgId} AND w.wakeup_id = ${wakeupId} AND w.aborted_at IS NULL
+      AND json_extract(e.json, '$.origin') IS NULL
+    ORDER BY cm.member_id LIMIT 1`;
+  return starter;
+});
 
 /** The lane of a running wake-up, from its stored events; `kin_ask` posts its card there too. */
 export const laneFor = Effect.fn("KinReplyBridge.lane")(
