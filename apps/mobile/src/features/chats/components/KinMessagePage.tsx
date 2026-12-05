@@ -135,8 +135,15 @@ function KinPageText(props: PageText & { readonly markdown: string }) {
 }
 
 /** One titled part of a page; tapping its heading folds it away and back. */
-function KinPageSection(props: PageText & { readonly title: string; readonly markdown: string }) {
-  const [open, setOpen] = useState(true);
+function KinPageSection(
+  props: PageText & {
+    readonly title: string;
+    readonly markdown: string;
+    /** Past a long page's cut: it starts folded, as a heading row like the others. */
+    readonly folded?: boolean;
+  },
+) {
+  const [open, setOpen] = useState(props.folded !== true);
   return (
     <View className="gap-1.5 border-t border-border-subtle pt-3">
       <Pressable
@@ -163,11 +170,12 @@ function KinPageSection(props: PageText & { readonly title: string; readonly mar
   );
 }
 
+const KIN_PAGE_READ_MORE = "Read more";
+
 /**
- * An agent's long or structured message as a page across the chat: no bubble, its sections under
- * real headings, each folding on its own, its figures in place, a long one cut between sections
- * with a Read more naming the rest. A brief opens with its greeting set large in a serif italic,
- * and the date. The turn's card, when it has one, closes the page.
+ * An agent's long message as a page: sections under headings that fold, figures in place, a long
+ * page's later sections folded, a too-tall first one cut with a Read more. A brief opens with its
+ * greeting in a large serif italic and the date; the turn's card, when it has one, closes it.
  */
 export function KinMessagePage(
   props: PageText & {
@@ -179,8 +187,10 @@ export function KinMessagePage(
   const [expanded, setExpanded] = useState(false);
   const view = kinPageView(props.body, head !== null);
   const cut = expanded ? null : kinPageCut(props.body, head !== null);
-  // Sections below the cut aren't mounted, so no frame loads there.
-  const sections = cut === null ? view.sections : view.sections.slice(0, cut.shown);
+  // Sections past the cut start folded, so no frame loads in them until opened.
+  const shown = cut === null ? view.sections.length : cut.shown;
+  const sectionKey = (section: (typeof view.sections)[number]) =>
+    `${section.title}:${section.markdown.slice(0, 48)}`;
   return (
     <View className="w-full gap-3">
       <View
@@ -207,16 +217,16 @@ export function KinMessagePage(
           </View>
         )}
         {view.lead === null ? null : <KinPageText {...text} markdown={view.lead} />}
-        {sections.map((section) => (
+        {view.sections.slice(0, shown).map((section) => (
           <KinPageSection
-            key={`${section.title}:${section.markdown.slice(0, 48)}`}
+            key={sectionKey(section)}
             {...text}
             title={section.title}
             markdown={section.markdown}
           />
         ))}
       </View>
-      {cut === null ? null : (
+      {cut?.clip === true ? (
         <Pressable
           accessibilityRole="button"
           onPress={() => setExpanded(true)}
@@ -224,10 +234,19 @@ export function KinMessagePage(
           className="min-h-11 justify-center self-start active:opacity-60"
         >
           <Text textRole="body" className="font-t3-medium text-primary">
-            {cut.label}
+            {KIN_PAGE_READ_MORE}
           </Text>
         </Pressable>
-      )}
+      ) : null}
+      {view.sections.slice(shown).map((section) => (
+        <KinPageSection
+          key={sectionKey(section)}
+          {...text}
+          title={section.title}
+          markdown={section.markdown}
+          folded
+        />
+      ))}
       {foot === undefined || foot === null ? null : <View className="pt-1">{foot}</View>}
     </View>
   );

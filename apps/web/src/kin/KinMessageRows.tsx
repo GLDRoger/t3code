@@ -258,6 +258,7 @@ export function KinMessageRow(props: {
         viewerPersonId={props.viewerPersonId}
         heldFor={props.heldFor}
         readOnly={props.readOnly === true}
+        direct={props.direct}
       />
     ) : (
       <KinCardGroup

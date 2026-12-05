@@ -72,7 +72,9 @@ import {
 import {
   kinHasAskBlocks,
   kinAskEnded,
+  kinAskForShown,
   kinAskTapInput,
+  kinAskWordsOnTap,
   kinAskWidgetView,
   type KinAskButtonView,
   type KinAskFilled,
@@ -83,6 +85,7 @@ import {
   kinActionFailureNotice,
   kinCardStatusAfter,
   kinDeferralActInput,
+  kinDeferralActionRows,
   kinDeferralCountdown,
   visibleKinCardStatus,
   type KinCardNotice,
@@ -156,6 +159,7 @@ import {
   KinAskFor,
   KinAskInputs,
   KinAskShows,
+  KinAskWordsBox,
   useKinAskViewer,
 } from "./KinAskBlocks";
 import { KinConfirm } from "./KinConfirm";
@@ -249,6 +253,8 @@ export const KinCard = memo(function KinCard(props: {
   readonly readOnly?: boolean;
   /** After a tap here: a card read in place gets no newer card on this chat's stream. */
   readonly onTapped?: () => void;
+  /** The card sits in a direct chat, where a question for the reader alone needn't say so. */
+  readonly direct?: boolean;
 }) {
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
   const ownerLevel = useKinOwnerLevelKnown(props.environmentId);
@@ -277,6 +283,7 @@ export const KinCard = memo(function KinCard(props: {
           viewerPersonId={props.viewerPersonId}
           ownerLevel={ownerLevel}
           onTapped={props.onTapped}
+          direct={props.direct === true}
         />
       );
     case "country":
@@ -723,10 +730,14 @@ function KinChoiceCard(props: {
   /** Whether the viewer is owner-level, for a settled card's Undo; undefined until known. */
   readonly ownerLevel: boolean | undefined;
   readonly onTapped?: (() => void) | undefined;
+  /** In a direct chat, a card for the reader alone doesn't say whom it is for. */
+  readonly direct?: boolean;
 }) {
   const { choice, environmentId } = props;
   const blocks = props.ask?.kind === "blocks" && choice.send === null ? props.ask : null;
   const [filled, setFilled] = useState<KinAskFilled>({});
+  const wordsOnTap = blocks === null ? null : kinAskWordsOnTap(blocks);
+  const [wordsOpen, setWordsOpen] = useState(false);
   const [uploading, setUploading] = useState<ReadonlySet<string>>(new Set());
   const nowMs = useNowMinuteMs();
   const canAct = useAtomValue(kinClient.widgetAction.permissionAtom(environmentId));
@@ -995,7 +1006,8 @@ function KinChoiceCard(props: {
         }}
         onClose={() => setAsking(null)}
       />
-      {blocks === null ? null : (
+      {blocks === null ||
+      !kinAskForShown(blocks.addressedTo, props.viewerPersonId, props.direct === true) ? null : (
         <KinAskFor
           addressedTo={blocks.addressedTo}
           environmentId={environmentId}
@@ -1099,7 +1111,7 @@ function KinChoiceCard(props: {
           {status?.behind === true ? null : (
             <>
               <KinAskInputs
-                ask={blocks.ask}
+                ask={wordsOnTap === null ? blocks.ask : []}
                 filled={filled}
                 disabled={pending !== null || !blocks.mayTap}
                 environmentId={environmentId}
@@ -1124,26 +1136,46 @@ function KinChoiceCard(props: {
                 buttons={blocks.buttons}
                 pending={pending}
                 disabled={uploading.size > 0}
-                onTap={(button) => void tapAsk(blocks, button)}
-              />
+                opens={
+                  wordsOnTap === null ? null : { buttonId: wordsOnTap.button.id, open: wordsOpen }
+                }
+                onTap={(button) =>
+                  button.id === wordsOnTap?.button.id
+                    ? setWordsOpen((open) => !open)
+                    : void tapAsk(blocks, button)
+                }
+                dismiss={
+                  dismissible ? (
+                    <Button
+                      variant="ghost-muted"
+                      size="xs"
+                      aria-label={KIN_CHOICE_DISMISS_COPY.dismissName}
+                      disabled={pending !== null}
+                      onClick={() => void dismiss()}
+                    >
+                      {KIN_CHOICE_DISMISS_COPY.dismiss}
+                    </Button>
+                  ) : null
+                }
+              >
+                {wordsOnTap === null || !wordsOpen ? null : (
+                  <KinAskWordsBox
+                    label={wordsOnTap.input.label}
+                    value={filled[wordsOnTap.input.id] ?? ""}
+                    sending={pending === wordsOnTap.button.id}
+                    onChange={(value) =>
+                      setFilled((current) => ({ ...current, [wordsOnTap.input.id]: value }))
+                    }
+                    onCancel={() => setWordsOpen(false)}
+                    onSend={() => void tapAsk(blocks, wordsOnTap.button)}
+                  />
+                )}
+              </KinAskButtons>
             </>
           )}
           {blocks.status === null ? null : (
             <p className="text-xs text-muted-foreground">{blocks.status}</p>
           )}
-          {dismissible ? (
-            <div className="flex">
-              <Button
-                variant="ghost-muted"
-                size="xs"
-                aria-label={KIN_CHOICE_DISMISS_COPY.dismissName}
-                disabled={pending !== null}
-                onClick={() => void dismiss()}
-              >
-                {KIN_CHOICE_DISMISS_COPY.dismiss}
-              </Button>
-            </div>
-          ) : null}
         </>
       ) : (
         <>
@@ -1708,6 +1740,7 @@ function KinDeferralCard(props: {
   const [pending, setPending] = useState<KinDeferralActionId | null>(null);
   const [lastStatus, setLastStatus] = useState<KinCardStatus | null>(null);
   const status = visibleKinCardStatus(lastStatus, deferral.revision);
+  const actionRows = kinDeferralActionRows(deferral.actions);
 
   const press = async (actionId: KinDeferralActionId) => {
     if (pending !== null) return;
@@ -1756,8 +1789,8 @@ function KinDeferralCard(props: {
       {deferral.actions.length === 0 ? null : !canAct ? (
         <p className="text-xs text-muted-foreground">{CANT_ACT_TEXT}</p>
       ) : (
-        <div className="flex flex-wrap gap-1.5 pt-1">
-          {deferral.actions.map((action) => (
+        <div className="grid grid-cols-2 gap-1.5 pt-1 sm:flex sm:flex-wrap">
+          {actionRows.grid.map((action) => (
             <Button
               key={action.id}
               variant="outline"
@@ -1769,6 +1802,20 @@ function KinDeferralCard(props: {
             >
               {action.label}
             </Button>
+          ))}
+          {actionRows.quiet.map((action) => (
+            <div key={action.id} className="col-span-2 flex justify-center sm:contents">
+              <Button
+                variant="ghost"
+                size="sm"
+                aria-label={action.accessibilityLabel}
+                aria-busy={pending === action.id}
+                disabled={status?.holding === true || pending !== null}
+                onClick={() => void press(action.id)}
+              >
+                {action.label}
+              </Button>
+            </div>
           ))}
         </div>
       )}

@@ -228,6 +228,47 @@ export const KIN_ASK_FOR_COPY = {
   forYou: "For you",
 } as const;
 
+/** Whether the card names whom it asks: not to the one person it asks, in their direct chat. */
+export function kinAskForShown(
+  addressedTo: KinAskAddressee,
+  viewerPersonId: KinPersonId | null,
+  direct: boolean,
+): boolean {
+  return !(
+    direct &&
+    viewerPersonId !== null &&
+    addressedTo.kind === "person" &&
+    addressedTo.personIds.length === 1 &&
+    addressedTo.personIds[0] === viewerPersonId
+  );
+}
+
+export const KIN_ASK_WORDS_COPY = {
+  send: "Send",
+  cancel: "Cancel",
+  placeholder: "Your answer",
+  openHint: "Opens a box for your own words",
+} as const;
+
+/**
+ * A card whose only input is its words ("Something else"): the box stays shut until that one
+ * submit button is tapped, then opens under the buttons with its own Send. Null for any other.
+ */
+export function kinAskWordsOnTap(
+  view: Pick<Extract<KinAskView, { kind: "blocks" }>, "ask" | "buttons">,
+): {
+  readonly input: Extract<KinAskInputView, { kind: "words" }>;
+  readonly button: KinAskButtonView;
+} | null {
+  const inputs = view.ask.filter((input) => input.kind !== "fallback");
+  const submits = view.buttons.filter((button) => button.does === "submit");
+  const [input] = inputs;
+  const [button] = submits;
+  return inputs.length === 1 && input?.kind === "words" && submits.length === 1 && button
+    ? { input, button }
+    : null;
+}
+
 /**
  * One card's view for web and phone alike: its blocks when this build draws them, else `legacy`
  * for the question and options. Only the host's words are drawn; the host decides every tap.

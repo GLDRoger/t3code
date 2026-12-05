@@ -97,6 +97,7 @@ import {
   type KinComposerHandle,
 } from "./components/KinComposer";
 import { KinFoldLine } from "./components/KinFoldLine";
+import { KinScrollToEnd } from "./components/KinScrollToEnd";
 import { askForKinNotifications } from "./notifications/installKinNotifications";
 import { kinStackWithoutChat } from "./state/kinChatStack";
 import { resetRootStack } from "../../lib/root-stack-reset";
@@ -2082,7 +2083,7 @@ function KinChatFeed(props: {
             status={workingStatus}
             devicePreview={null}
             browserPreview={null}
-            showScrollToEnd={showScrollToEnd}
+            showScrollToEnd={false}
             onScrollToEnd={jumpToEnd}
             agents={null}
             onOpenAgents={openWorking}
@@ -2090,6 +2091,13 @@ function KinChatFeed(props: {
             queueLabel={waiting.count}
             onOpenQueue={() => setWaitingOpen(true)}
           />
+          {showScrollToEnd ? (
+            <KinScrollToEnd
+              colorScheme={themeAppearance}
+              lift={pillShown ? FLOATING_WORKING_CONTROL_COVERAGE : 0}
+              onPress={jumpToEnd}
+            />
+          ) : null}
           {unseen > 0 ? (
             // Out of the overlay's measured height, so the pill never moves the feed.
             <View
@@ -2227,9 +2235,9 @@ function useMarkdownStyleIn(
   return { ...base, color: text, strongColor: text };
 }
 
-// Messages fade under the floating bar instead of meeting it at a hard edge.
+// A hard edge backs the bar, so the words scrolling under it never sit behind its title.
 const KIN_FEED_EDGE_EFFECTS = {
-  top: "soft",
+  top: "hard",
   bottom: "hidden",
   left: "hidden",
   right: "hidden",

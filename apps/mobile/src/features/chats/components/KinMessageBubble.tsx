@@ -324,6 +324,7 @@ function KinMessageBubbleRow(props: {
         onOpenLink={props.onLinkPress}
         heldFor={props.heldFor ?? null}
         readOnly={props.readOnly === true}
+        direct={props.direct}
         {...(props.agentNames === undefined ? {} : { agentNames: props.agentNames })}
         {...longPress}
       />

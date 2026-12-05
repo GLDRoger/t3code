@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   KIN_ASK_FOR_COPY,
+  KIN_ASK_WORDS_COPY,
   type KinAskAddressee,
   type KinAskButtonView,
   type KinAskFilled,
@@ -12,7 +13,7 @@ import type { EnvironmentId, KinOrgId, KinPersonId } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import * as Option from "effect/Option";
 import { FileTextIcon, PaperclipIcon } from "lucide-react";
-import { Fragment, useId, useRef, useState } from "react";
+import { Fragment, type ReactNode, useId, useRef, useState } from "react";
 
 import { useAssetUrls } from "../assets/assetUrls";
 import { Button } from "../components/ui/button";
@@ -376,8 +377,15 @@ export function KinAskButtons(props: {
   /** Nothing may be tapped right now, such as while a file uploads or the card is being re-read. */
   readonly disabled: boolean;
   readonly onTap: (button: KinAskButtonView) => void;
+  /** The button that opens the words box (`kinAskWordsOnTap`), and whether it is open. */
+  readonly opens?: { readonly buttonId: string; readonly open: boolean } | null;
+  /** Dismiss: at the row's start on a wide screen, last when the buttons stack. */
+  readonly dismiss?: ReactNode;
+  /** What follows the buttons: the words box. */
+  readonly children?: ReactNode;
 }) {
   const prefix = useId();
+  const opens = props.opens ?? null;
   const lineId = (button: KinAskButtonView) => `${prefix}-${button.id}`;
   return (
     <div className="flex flex-col gap-1.5 pt-1">
@@ -389,12 +397,18 @@ export function KinAskButtons(props: {
         ),
       )}
       <div className="flex flex-col gap-1.5 sm:flex-row sm:flex-wrap sm:justify-end">
+        {props.dismiss === undefined || props.dismiss === null ? null : (
+          <div className="order-last flex justify-center sm:order-first sm:mr-auto">
+            {props.dismiss}
+          </div>
+        )}
         {props.buttons.map((button) => (
           <Button
             key={button.id}
             variant={button.main ? "default" : "outline"}
             size="sm-multiline"
             aria-busy={props.pending === button.id}
+            aria-expanded={opens?.buttonId === button.id ? opens.open : undefined}
             aria-describedby={button.line === null ? undefined : lineId(button)}
             disabled={props.disabled || props.pending !== null || !button.mayTap}
             onClick={() => props.onTap(button)}
@@ -402,6 +416,46 @@ export function KinAskButtons(props: {
             {button.label}
           </Button>
         ))}
+      </div>
+      {props.children}
+    </div>
+  );
+}
+
+/** The "Something else" box, opened under the buttons: the words, then Cancel and Send. */
+export function KinAskWordsBox(props: {
+  readonly label: string;
+  readonly value: string;
+  readonly sending: boolean;
+  readonly onChange: (value: string) => void;
+  readonly onCancel: () => void;
+  readonly onSend: () => void;
+}) {
+  return (
+    <div className="flex flex-col gap-1.5 pt-1">
+      <Textarea
+        aria-label={props.label}
+        placeholder={KIN_ASK_WORDS_COPY.placeholder}
+        value={props.value}
+        disabled={props.sending}
+        autoFocus
+        onChange={(event) => props.onChange(event.currentTarget.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") props.onCancel();
+        }}
+      />
+      <div className="flex justify-end gap-1.5">
+        <Button variant="ghost" size="sm" disabled={props.sending} onClick={props.onCancel}>
+          {KIN_ASK_WORDS_COPY.cancel}
+        </Button>
+        <Button
+          size="sm"
+          aria-busy={props.sending}
+          disabled={props.sending || props.value.trim() === ""}
+          onClick={props.onSend}
+        >
+          {KIN_ASK_WORDS_COPY.send}
+        </Button>
       </div>
     </div>
   );
