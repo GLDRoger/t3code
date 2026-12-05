@@ -345,6 +345,28 @@ export class MemoryWriter extends Context.Service<
     readonly stripQuotes: (orgId: KinOrgId) => Effect.Effect<void, Failure>;
   }
 >()("t3/kin/memory/MemoryWriter") {}
+export class MemoryShadowRescueWriter extends Context.Service<
+  MemoryShadowRescueWriter,
+  {
+    readonly allowsPath: (
+      orgId: KinOrgId,
+      writer: string,
+      path: string,
+    ) => Effect.Effect<boolean, MemoryError>;
+    readonly publish: (
+      orgId: KinOrgId,
+      input: {
+        readonly writer: string;
+        readonly repoUrl: string;
+        readonly head: string;
+        readonly headFiles: ReadonlyMap<string, Buffer>;
+        readonly files: ReadonlyMap<string, string>;
+        readonly message: string;
+      },
+    ) => Effect.Effect<string, Failure>;
+  }
+>()("t3/kin/memory/MemoryWriter/MemoryShadowRescueWriter") {}
+
 const dreamBranch = /^dream\/\d{4}-\d{2}-\d{2}$/;
 const folders = [
   "objectives",
@@ -361,7 +383,11 @@ const retired = (head: {
   readonly invalid_at: string | null;
   readonly superseded_by: string | null;
 }) => head.invalid_at !== null || head.superseded_by !== null;
-const make = Effect.gen(function* () {
+const make = Effect.fn("MemoryWriter.make")(function* (runtime?: {
+  authority: MemoryWriterAuthority["Service"];
+  hooks: MemoryWriterHooks["Service"];
+  lander: MemoryLander.MemoryLander["Service"];
+}) {
   const memory = yield* Memory;
   const sql = yield* SqlClient.SqlClient;
   const refresh = yield* KinRefreshObserver;
@@ -378,9 +404,6 @@ const make = Effect.gen(function* () {
   const unquotedHeads = new Map<string, string>();
   const recovery = yield* MemoryRecoveryHooks;
   // Shadow branches whose last push was refused; the owner hears once until a push lands.
-  const authority = yield* MemoryWriterAuthority;
-  const hooks = yield* MemoryWriterHooks;
-  const lander = yield* MemoryLander.MemoryLander;
   const scanner = yield* KinSecretScan;
   const fs = yield* FileSystem.FileSystem;
   const vcs = yield* VcsProcess;
@@ -862,6 +885,7 @@ const make = Effect.gen(function* () {
       readonly message: string;
       /** Runs in the transaction that records the new head. */
       readonly landed?: (commit: string) => Effect.Effect<void, Failure>;
+      readonly publishOnly?: true;
     },
   ) {
     const { writer, branch, head, headFiles } = input;
@@ -896,13 +920,16 @@ const make = Effect.gen(function* () {
     if (findings.length) return yield* new MemorySecretBlocked({ orgId, findings });
     const commit = yield* writeCommit(orgId, writer, head, headFiles, changes, input.message);
     if (onMain && mainWrites === "pull_request") {
+      if (runtime === undefined || input.publishOnly) return yield* refuseMainWrite(orgId);
       yield* git(orgId, writer, ["update-ref", `refs/heads/${branch}`, commit, head]);
       yield* record(commit);
-      yield* lander.signal(orgId);
+      yield* runtime.lander.signal(orgId);
     } else {
       // Push first, so a rejected push leaves the local branch where it was.
       yield* git(orgId, writer, [
         "push",
+        // The new commit is a child of head. The exact lease also rejects a remote rewind.
+        ...(input.publishOnly ? [`--force-with-lease=refs/heads/${branch}:${head}`] : []),
         "--",
         input.repoUrl,
         `${commit}:refs/heads/${branch}`,
@@ -916,6 +943,7 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
+      if (input.publishOnly) return commit;
       yield* git(orgId, writer, ["update-ref", `refs/heads/${branch}`, commit, head]);
       yield* record(commit);
     }
@@ -1183,7 +1211,32 @@ const make = Effect.gen(function* () {
     if (supersessionHash !== undefined) state.supersessions.set(change.path, supersessionHash);
     state.changes.set(change.path, change);
   });
-  return MemoryWriter.of({
+  const rescue = MemoryShadowRescueWriter.of({
+    allowsPath: Effect.fn("MemoryShadowRescueWriter.allowsPath")((orgId, writer, path) =>
+      safePath(orgId, writer, path).pipe(
+        Effect.as(true),
+        Effect.catchTags({ MemoryWriteRejected: () => Effect.succeed(false) }),
+      ),
+    ),
+    publish: Effect.fn("MemoryShadowRescueWriter.publish")((orgId, input) =>
+      locked(
+        orgId,
+        Effect.gen(function* () {
+          if (mainWrites !== "direct") return yield* refuseMainWrite(orgId);
+          yield* refuseDuringPurge(orgId);
+          return yield* ownerCommit(orgId, {
+            ...input,
+            branch: config.defaultBranch ?? "main",
+            publishOnly: true,
+          });
+        }),
+      ),
+    ),
+  });
+
+  if (runtime === undefined) return { rescue };
+  const { authority, hooks, lander } = runtime;
+  const writerService = MemoryWriter.of({
     stage: Effect.fn("MemoryWriter.stage")((orgId, wakeupId, change) =>
       observedWrite(
         orgId,
@@ -2077,8 +2130,23 @@ const make = Effect.gen(function* () {
       ),
     ),
   });
+  return { writerService, rescue };
 });
-export const layer = Layer.effect(MemoryWriter, make).pipe(
-  Layer.provide(MemoryCache.layer),
-  Layer.provideMerge(MemoryLander.layer),
-);
+export const layer = Layer.effect(
+  MemoryWriter,
+  Effect.gen(function* () {
+    const service = yield* make({
+      authority: yield* MemoryWriterAuthority,
+      hooks: yield* MemoryWriterHooks,
+      lander: yield* MemoryLander.MemoryLander,
+    });
+    if (service.writerService === undefined)
+      return yield* Effect.die("Memory writer requires runtime services");
+    return service.writerService;
+  }),
+).pipe(Layer.provide(MemoryCache.layer), Layer.provideMerge(MemoryLander.layer));
+
+export const shadowRescueLayer = Layer.effect(
+  MemoryShadowRescueWriter,
+  make().pipe(Effect.map(({ rescue }) => rescue)),
+).pipe(Layer.provide(MemoryCache.layer));

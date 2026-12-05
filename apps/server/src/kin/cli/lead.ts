@@ -29,6 +29,7 @@ import type * as Provision from "../lead/KinLeadProvision.ts";
 import { announceToServer, cliChanges } from "./announce.ts";
 import { characterCommand } from "./characterCommand.ts";
 import { importCommand } from "./importCommand.ts";
+import { shadowRescueCommand } from "./shadowRescueCommand.ts";
 import { statementCommand } from "./statementCommand.ts";
 import { pulseCommand } from "./pulseCommand.ts";
 
@@ -321,5 +322,6 @@ export const kinCommand = Command.make("kin").pipe(
     peopleCommand,
     pulseCommand,
     statementCommand,
+    shadowRescueCommand,
   ]),
 );

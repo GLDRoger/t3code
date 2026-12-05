@@ -89,14 +89,14 @@ const credential = Effect.fn("MemoryConfig.credential")(function* (
   return Option.getOrUndefined(value);
 });
 
-export const layer = (
+export const layerForState = (
+  stateDir: string,
   repositories: ReadonlyArray<{ readonly orgId: KinOrgId; readonly repoUrl: string }>,
   options: { readonly directMainPush?: boolean } = {},
 ) =>
   Layer.effect(
     MemoryConfig,
     Effect.gen(function* () {
-      const config = yield* ServerConfig;
       const path = yield* Path.Path;
       // Only memory git reads these; a server-wide GIT_SSH_COMMAND would reach every agent's git.
       const credentialHelper = yield* credential(
@@ -126,7 +126,7 @@ export const layer = (
         }),
       );
       return MemoryConfig.of({
-        baseDirectory: path.join(config.stateDir, "kin"),
+        baseDirectory: path.join(stateDir, "kin"),
         ...(credentialHelper === undefined ? {} : { credentialHelper }),
         ...(sshCommand === undefined ? {} : { sshCommand }),
         directMainPush,
@@ -136,6 +136,14 @@ export const layer = (
         repositories: configured,
       });
     }),
+  );
+
+export const layer = (
+  repositories: ReadonlyArray<{ readonly orgId: KinOrgId; readonly repoUrl: string }>,
+  options: { readonly directMainPush?: boolean } = {},
+) =>
+  Layer.unwrap(
+    Effect.map(ServerConfig, ({ stateDir }) => layerForState(stateDir, repositories, options)),
   );
 
 export const configuredRepositories = Config.schema(
