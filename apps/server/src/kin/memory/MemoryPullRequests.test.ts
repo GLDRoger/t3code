@@ -684,13 +684,15 @@ it.effect.each(scenarios)("memory writes through PRs: %s", (scenario) =>
           if (operation === "online-copy") landingEpisodes.push({ failure, link });
         }),
     });
-    const config = Layer.succeed(MemoryConfig, {
+    // A deploy between two runs changes only this.
+    let runningBuild = buildCommit;
+    const config = Layer.sync(MemoryConfig, () => ({
       baseDirectory: root,
-      ...(scenario === "code-owner-refusal" ? {} : { buildCommit }),
+      ...(scenario === "code-owner-refusal" ? {} : { buildCommit: runningBuild }),
       repositories: [
         { orgId, repoUrl: remote, path: "state", ...(offGitHub ? {} : { githubRepo: repo }) },
       ],
-    });
+    }));
     const auth = Layer.succeed(Writer.MemoryWriterAuthority, {
       resolve: (_org, wakeupId) =>
         Effect.succeed({
@@ -770,6 +772,7 @@ it.effect.each(scenarios)("memory writes through PRs: %s", (scenario) =>
           const memory = yield* Memory.Memory;
           const { writer } = yield* memory.ensureCheckouts(orgId);
           yield* git(writer, ["update-ref", "-d", "refs/kin/guard-rails"]);
+          runningBuild = "3".repeat(40);
         }
       }).pipe(Effect.provide(writerLayer));
 

@@ -150,6 +150,10 @@ export interface GuardRails {
 const sameGuardRails = (a: GuardRails, b: GuardRails) =>
   a.codeowners === b.codeowners && withoutPin(a.workflow) === withoutPin(b.workflow);
 
+/** Equal for two sets of guard rails that differ at most in the commit they pin. */
+export const guardRailsKeyOf = (files: GuardRails) =>
+  `${files.codeowners}\u0000${withoutPin(files.workflow)}`;
+
 /**
  * What the remote's guard rails should become: `current` when they already match, `unowned` when
  * its CODEOWNERS names no owner Kin could carry over (Kin never picks one), else the new files.

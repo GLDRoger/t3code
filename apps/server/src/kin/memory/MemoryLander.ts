@@ -24,6 +24,7 @@ import { memoryIdentity } from "./memoryIdentity.ts";
 import { isCheckoutPath, isItemPath } from "./checkoutPaths.ts";
 import {
   CODEOWNERS_PATH,
+  guardRailsKeyOf,
   guardRailsUpdate,
   MEMORY_CHECK_PATH,
   type GuardRails,
@@ -168,13 +169,25 @@ const make = Effect.gen(function* () {
     yield* recovery.notify({ orgId, ...notice });
   });
   /** Blob ids of GitHub's guard-rail files: what must change before an owner-held refusal can lift. */
-  const guardRailsKey = (orgId: KinOrgId, writer: string, head: string) =>
-    git(orgId, writer, ["ls-tree", head, "--", CODEOWNERS_PATH, MEMORY_CHECK_PATH]);
   const fileAt = (orgId: KinOrgId, writer: string, commit: string, path: string) =>
     gitRaw(orgId, writer, ["cat-file", "blob", `${commit}:${path}`]).pipe(
       Effect.option,
       Effect.map(Option.getOrUndefined),
     );
+  const guardRailsTree = (orgId: KinOrgId, writer: string, head: string) =>
+    git(orgId, writer, ["ls-tree", head, "--", CODEOWNERS_PATH, MEMORY_CHECK_PATH]);
+  // A deploy changes only the pinned commit, which must not look like a new proposal to the owner.
+  const guardRailsKey = Effect.fn("MemoryLander.guardRailsKey")(function* (
+    orgId: KinOrgId,
+    writer: string,
+    head: string,
+  ) {
+    const codeowners = yield* fileAt(orgId, writer, head, CODEOWNERS_PATH);
+    const workflow = yield* fileAt(orgId, writer, head, MEMORY_CHECK_PATH);
+    return codeowners === undefined || workflow === undefined
+      ? undefined
+      : guardRailsKeyOf({ codeowners, workflow });
+  });
 
   const refuse = Effect.fn("MemoryLander.refuse")(function* (
     orgId: KinOrgId,
@@ -362,23 +375,28 @@ const make = Effect.gen(function* () {
       return "current" as const;
     }
     upgrading.add(orgId);
-    const wanted = (yield* Effect.forEach(
-      [
-        [CODEOWNERS_PATH, update.files.codeowners],
-        [MEMORY_CHECK_PATH, update.files.workflow],
-      ] as const,
-      ([path, content]) =>
-        git(orgId, writer, ["hash-object", "--no-filters", "--stdin"], {}, content).pipe(
-          Effect.map((sha) => `100644 blob ${sha}\t${path}`),
-        ),
-    )).join("\n");
+    const wanted = guardRailsKeyOf(update.files);
     const matching =
       recorded !== undefined && (yield* guardRailsKey(orgId, writer, recorded)) === wanted
         ? recorded
         : undefined;
     let commit = matching;
-    if (matching === undefined || !tried.has(matching))
-      commit = (yield* reconcileGuardRails(orgId, writer, remote, target, wanted)) ?? matching;
+    if (matching === undefined || !tried.has(matching)) {
+      const found = yield* reconcileGuardRails(orgId, writer, remote, target, wanted).pipe(
+        Effect.result,
+      );
+      if (found._tag === "Failure") {
+        yield* Effect.logWarning("Could not look for an open memory guard-rails PR", {
+          orgId,
+          errorTag: found.failure._tag,
+        });
+        // Publishing blind could open a second request beside one GitHub did not list.
+        if (matching === undefined) {
+          upgrading.delete(orgId);
+          return "waiting" as const;
+        }
+      } else commit = found.success ?? matching;
+    }
     if (commit !== undefined && declined.has(commit)) {
       upgrading.delete(orgId);
       return "waiting" as const;
@@ -676,7 +694,7 @@ const make = Effect.gen(function* () {
     }
     const held = Option.isSome(waitingRules) ? undefined : stuck.get(orgId);
     if (held?.owner !== undefined && remote !== undefined) {
-      if ((yield* guardRailsKey(orgId, writer, remote.head)) === held.owner)
+      if ((yield* guardRailsTree(orgId, writer, remote.head)) === held.owner)
         return { _tag: "waiting" } as const;
     } else if (held?.local === local) return { _tag: "waiting" } as const;
     if (remote === undefined)
@@ -765,7 +783,7 @@ const make = Effect.gen(function* () {
       // guard-rail files (such as the guard-rails PR merging) or a restart does.
       return yield* refuse(orgId, local, reason, {
         ...(url === undefined ? {} : { url }),
-        owner: yield* guardRailsKey(orgId, writer, remote.head),
+        owner: yield* guardRailsTree(orgId, writer, remote.head),
         // The guard-rails PR's own notice already asks the owner for what clears this.
         ...(upgrading.has(orgId) ? {} : { failure: "review-needed" as const }),
       });
