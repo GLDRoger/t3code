@@ -27,7 +27,22 @@ jobs:
           filter: blob:none
           sparse-checkout: /scripts/kin-pr-reminders.mjs
           sparse-checkout-cone-mode: false
-          persist-credentials: false
+      # `persist-credentials: false` fails here: its cleanup runs `git submodule foreach`,
+      # which stops at the vendored gitlinks under .repos (no .gitmodules entry).
+      - name: Drop checkout credentials
+        run: |
+          git config --local --get-regexp '^includeif\..*\.path$' | while read -r key file; do
+            rm -f "$file"
+            git config --local --unset-all "$key"
+          done
+          git config --local --name-only --get-regexp '^http\..*\.extraheader$' | while read -r key; do
+            git config --local --unset-all "$key"
+          done
+          rm -f "$RUNNER_TEMP"/git-credentials-*.config
+          if git config --local --get-regexp 'extraheader|includeif' || ls "$RUNNER_TEMP"/git-credentials-*.config 2>/dev/null; then
+            echo "::error::checkout credentials are still present"
+            exit 1
+          fi
       - name: Check the pull request
         id: check
         env:
