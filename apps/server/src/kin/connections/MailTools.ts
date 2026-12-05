@@ -1,3 +1,4 @@
+import { capText, cutText } from "../text.ts";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Mime from "effect/http/Mime";
@@ -411,9 +412,10 @@ const receivedBy = (mailbox: Mailbox, message: MailMessage) =>
 const shownText = (subject: string, text: string) =>
   looksLikeSignInMail(subject, text)
     ? WITHHELD
-    : text.length > MESSAGE_CHARS
-      ? `${text.slice(0, MESSAGE_CHARS)}\n[cut: ${text.length - MESSAGE_CHARS} more characters]`
-      : text;
+    : cutText(text, MESSAGE_CHARS, {
+        boundary: "codeUnit",
+        mark: (omitted) => `\n[cut: ${omitted} more characters]`,
+      });
 
 /** A thread in one line: its first subject, its latest sender and preview. */
 const threadSummary = (mailbox: Mailbox) => (messages: ReadonlyArray<MailMessage>) => {
@@ -432,7 +434,7 @@ const threadSummary = (mailbox: Mailbox) => (messages: ReadonlyArray<MailMessage
     unread: messages.some((message) => message.unread),
     preview: looksLikeSignInMail(first.subject, last.preview)
       ? WITHHELD
-      : last.preview.slice(0, PREVIEW_CHARS),
+      : capText(last.preview, PREVIEW_CHARS),
   };
 };
 
@@ -589,8 +591,8 @@ const replyTarget = Effect.fn("KinMail.replyTarget")(function* (
     // A follow-up to the account's own message goes from the address that sent it.
     receivedAt: mine(last) ? last.fromAddress : receivedBy(mailbox, last),
     thread: {
-      subject: subject.slice(0, 400),
-      replyingTo: who.slice(0, 400),
+      subject: capText(subject, 400),
+      replyingTo: capText(who, 400),
       date: last.date === null ? null : last.date.slice(0, 100),
       lines: withheld ? "" : firstLines(body),
     },

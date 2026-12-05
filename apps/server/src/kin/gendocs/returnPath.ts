@@ -1,5 +1,6 @@
+import { sha256Hex } from "../shortHash.ts";
+import { capText } from "../text.ts";
 // @effect-diagnostics nodeBuiltinImport:off -- a file is opened with O_NOFOLLOW and read through that descriptor, which Effect's FileSystem can't express.
-import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
@@ -333,7 +334,7 @@ export const takeOutputs = Effect.fn("KinGenDocs.takeOutputs")(function* (input:
     readonly extension: Extension;
   }> = [];
   for (const ref of input.named) {
-    const shown = ref.trim().slice(0, 120);
+    const shown = capText(ref.trim(), 120);
     const name = outputName(ref);
     if (name === undefined) {
       refused.push({ name: shown, reason: "it isn't a plain file name in out/" });
@@ -392,7 +393,7 @@ export const takeOutputs = Effect.fn("KinGenDocs.takeOutputs")(function* (input:
       extension: one.extension,
       mimeType: MIME_TYPES[one.extension],
       bytes: read.bytes,
-      sha256: NodeCrypto.createHash("sha256").update(read.bytes).digest("hex"),
+      sha256: sha256Hex(read.bytes),
       pages: one.extension === "pdf" ? pdfPages(read.bytes) : null,
     });
   }
@@ -414,7 +415,7 @@ export const takeFile = Effect.fn("KinGenDocs.takeFile")(function* (
 ) {
   const name = NodePath.basename(file.trim());
   const refuse = (reason: string, retry?: string): Refused => ({
-    name: name.slice(0, 120),
+    name: capText(name, 120),
     reason,
     ...(retry === undefined ? {} : { retry }),
   });
@@ -444,7 +445,7 @@ export const takeFile = Effect.fn("KinGenDocs.takeFile")(function* (
     extension,
     mimeType: MIME_TYPES[extension],
     bytes: read.bytes,
-    sha256: NodeCrypto.createHash("sha256").update(read.bytes).digest("hex"),
+    sha256: sha256Hex(read.bytes),
     pages: extension === "pdf" ? pdfPages(read.bytes) : null,
   } satisfies Taken;
 });

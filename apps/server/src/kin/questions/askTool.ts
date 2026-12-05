@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KIN_ASK_BLOCKS_VERSION,
   KinChatError,
@@ -445,7 +446,7 @@ export const askQuestion = Effect.fn("KinAskTool.ask")(function* (
   const blocks: KinAskBlocks = {
     v: KIN_ASK_BLOCKS_VERSION,
     show: input.detail?.trim()
-      ? [{ type: "text", text: input.detail, fallback: input.detail.slice(0, 600) }]
+      ? [{ type: "text", text: input.detail, fallback: capText(input.detail, 600) }]
       : [],
     ask:
       input.fill?.map(({ label, value }, index) => ({

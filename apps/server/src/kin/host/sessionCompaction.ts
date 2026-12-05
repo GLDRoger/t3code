@@ -1,5 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- same synchronous digest as the wake-up stamp.
-import * as NodeCrypto from "node:crypto";
+import { sha256Hex } from "../shortHash.ts";
 import {
   KinLead,
   KinWakeupId,
@@ -168,9 +167,9 @@ export const check = Effect.fn("KinSessionCompaction.check")(function* (input: C
               wallNow: time,
               stopRevision: refresh?.stopRevision(orgId) ?? 0,
               compactAtTokens: settings.kinSessionCompactAtTokens,
-              instructionsSha: NodeCrypto.createHash("sha256")
-                .update(leadThreadInstructions(threadId, driver, settings.kinInstructionPlacement))
-                .digest("hex"),
+              instructionsSha: sha256Hex(
+                leadThreadInstructions(threadId, driver, settings.kinInstructionPlacement),
+              ),
             },
           );
           if (

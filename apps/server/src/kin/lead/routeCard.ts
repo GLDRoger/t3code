@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   type KinAgentId,
   KinChatError,
@@ -56,7 +57,7 @@ export const routeShown = (plan: Pick<RoutePlan, "answer" | "personName" | "agen
     };
   const label = `Let ${plan.personName} talk to ${plan.agentName}`;
   return {
-    label: label.length <= LABEL_MAX ? label : `Let them talk to ${plan.agentName}`.slice(0, 80),
+    label: label.length <= LABEL_MAX ? label : capText(`Let them talk to ${plan.agentName}`, 80),
     line: `Let ${plan.personName} message ${plan.agentName}, and pass this request on`,
   };
 };

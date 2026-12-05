@@ -1,3 +1,4 @@
+import { capText } from "../../text.ts";
 import {
   formatKinMoney,
   formatKinWhen,
@@ -562,7 +563,7 @@ const billPaidSeenSenses = Effect.fn("KinPulse.billPaidSeenSenses")(function* (
         plain(debit.amountMinor, debit.currency),
         shortDay(debit.date),
         bill.key,
-        (bill.vendor ?? bill.title).slice(0, 200),
+        capText(bill.vendor ?? bill.title, 200),
         bill.due === null ? "No date" : shortDay(bill.due),
       ),
       actor: agentOrOwner(ctx.finance),

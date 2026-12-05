@@ -7,11 +7,13 @@ import type {
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
+import { useState } from "react";
 
 import { kinListSend } from "../kinLists.ts";
 import {
   kinMailRulePermissions,
   kinMailRuleResumeSend,
+  kinMailRuleSettle,
   type KinMailRuleLead,
 } from "../kinMailRules.ts";
 import type { KinScreenTarget } from "../kinScreenReads.ts";
@@ -71,5 +73,17 @@ export function makeKinMailRulesHooks<R, ER>(app: KinHookApp<R, ER>) {
     };
   }
 
-  return { useMailRulePermissions, useMailRuleLeads, useMailRuleSends };
+  /** One send at a time: `busy` names the one running, `problem` the last one's failure. */
+  function useMailRuleSettle(reload: () => void) {
+    const [busy, setBusy] = useState<string | null>(null);
+    const [problem, setProblem] = useState<string | null>(null);
+    const settle = async (
+      key: string,
+      failed: string,
+      send: () => Promise<{ readonly ok: true } | { readonly ok: false; readonly problem: string }>,
+    ) => busy === null && kinMailRuleSettle({ key, failed, send, setBusy, setProblem, reload });
+    return { busy, problem, settle };
+  }
+
+  return { useMailRulePermissions, useMailRuleLeads, useMailRuleSends, useMailRuleSettle };
 }

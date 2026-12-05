@@ -1,3 +1,4 @@
+import { sha256Hex } from "../shortHash.ts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- pure, synchronous content hashes (git's blob id among them); Digest would add a service.
 import * as NodeCrypto from "node:crypto";
 import { KinChatError, type KinOrgId } from "@t3tools/contracts";
@@ -112,7 +113,7 @@ export const checkReferences = Effect.fn("KinDocReferences.check")(function* (
       name: plainName(file.name, index, kind.extension, taken),
       mimeType: kind.mimeType,
       bytes: read.bytes.length,
-      sha256: NodeCrypto.createHash("sha256").update(read.bytes).digest("hex"),
+      sha256: sha256Hex(read.bytes),
       blob: gitBlobId(read.bytes),
     });
   }
@@ -132,7 +133,7 @@ export const copyReferences = Effect.fn("KinDocReferences.copy")(function* (
   for (const reference of references) {
     const read = yield* readStoredFile(reference.attachmentId, REFERENCE_CAPS.bytes);
     if ("error" in read) return yield* invalid(`A reference is gone: ${read.error}. ${NOTHING}`);
-    if (NodeCrypto.createHash("sha256").update(read.bytes).digest("hex") !== reference.sha256)
+    if (sha256Hex(read.bytes) !== reference.sha256)
       return yield* invalid(`A reference changed since it was checked. ${NOTHING}`);
     const target = path.join(folder, reference.name);
     yield* fs.writeFile(target, read.bytes, { flag: "wx", mode: 0o444 });

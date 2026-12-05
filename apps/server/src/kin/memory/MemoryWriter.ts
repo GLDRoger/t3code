@@ -1,5 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Supersession fingerprints compare in-process strings synchronously.
-import * as NodeCrypto from "node:crypto";
+import { sha256Hex } from "../shortHash.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
 import { toPersistenceSqlError, type PersistenceSqlError } from "../../persistence/Errors.ts";
 import * as Cause from "effect/Cause";
@@ -1027,9 +1026,7 @@ const make = Effect.gen(function* () {
         ? undefined
         : items.find((item) => item.id === change.supersedes);
     const supersessionHash =
-      change.supersedes === undefined
-        ? undefined
-        : NodeCrypto.createHash("sha256").update(stringify(change)).digest("hex");
+      change.supersedes === undefined ? undefined : sha256Hex(stringify(change));
     if (
       superseded?.status === "superseded" &&
       superseded.superseded_by === fm.id &&

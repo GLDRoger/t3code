@@ -1,3 +1,4 @@
+import { capText } from "../../text.ts";
 import {
   formatKinWhen,
   KIN_TEXT_LOCALE,
@@ -459,7 +460,7 @@ export const moneySenses = Effect.fn("KinPulse.moneySenses")(function* (ctx: Sen
         measure: measure(Math.abs(days), { value: 3, unit: "days", from: { _tag: "default" } }),
         consequence: billDueConsequence(
           amount,
-          (row.vendor ?? row.title).slice(0, 200),
+          capText(row.vendor ?? row.title, 200),
           day,
           Math.abs(days),
           late,

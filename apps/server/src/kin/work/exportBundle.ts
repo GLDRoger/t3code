@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   formatKinMoney,
   KIN_EXPORT_HOLDS,
@@ -332,7 +333,7 @@ const make = Effect.fn("KinExport.make")(function* (
     format: "kin-import",
     version: 1,
     batch: "kin-export",
-    ...some("source", (org?.name ?? "").slice(0, 60).trim()),
+    ...some("source", capText(org?.name ?? "", 60).trim()),
     ...(defined.length === 0 ? {} : { lists: defined.map(listSpec) }),
   };
   const clientRows = pages(["clients"], false).pipe(

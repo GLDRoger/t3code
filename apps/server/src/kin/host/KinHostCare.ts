@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   formatKinWhen,
   KIN_HOST_USAGE_PARTS,
@@ -896,7 +897,7 @@ const make = Effect.gen(function* () {
             const troubleId = yield* openOrGet(orgId, input.cause, now);
             yield* stopped(orgId, troubleId, input.agentId);
             yield* sql`UPDATE kin_troubles SET
-                detail = COALESCE(${input.detail?.slice(0, 600) ?? null}, detail),
+                detail = COALESCE(${input.detail === undefined ? null : capText(input.detail, 600)}, detail),
                 reset_at = COALESCE(${input.resetAt ?? null}, reset_at)
               WHERE org_id = ${orgId} AND trouble_id = ${troubleId}`;
             const held = yield* queue.hold(orgId, input.agentId, troubleId, input.eventIds);

@@ -60,8 +60,13 @@ export const kinCarrySchema = <Call extends Schema.Top>(call: Call) =>
     }),
   );
 
-export const earlierCalls = (testCase: McpToolUseCase) =>
+const earlierCalls = (testCase: McpToolUseCase) =>
   (testCase.setup.carry?.earlier ?? []).flatMap((turn) => turn.toolCalls ?? []);
+
+export const priorToolCalls = (testCase: McpToolUseCase, includeCarry = true) => [
+  ...(testCase.setup.priorTurns ?? []).flatMap((turn) => turn.toolCalls ?? []),
+  ...(includeCarry ? earlierCalls(testCase) : []),
+];
 
 const checkCarry = ({ id, setup }: McpToolUseCase) => {
   const carry = setup.carry;

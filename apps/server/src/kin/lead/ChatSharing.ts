@@ -1,5 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a synchronous notice id that does not expose the fenced message id.
-import * as NodeCrypto from "node:crypto";
+import { sha256Hex } from "../shortHash.ts";
 
 import {
   KinCardAsker,
@@ -180,7 +179,7 @@ const stoppedLines = Effect.fnUntraced(function* (
       break;
     }
   }
-  const hash = NodeCrypto.createHash("sha256").update(messageIds.join("\n")).digest("hex");
+  const hash = sha256Hex(messageIds.join("\n"));
   return [
     {
       messageId: KinMessageId.make(`kin-join-stopped:${hash}`),

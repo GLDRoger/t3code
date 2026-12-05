@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import type { KinMailAddress } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -665,7 +666,7 @@ const microsoftSendAs = Effect.fn("KinMicrosoft.sendAs")(function* (
   token: string,
 ) {
   const me = yield* profile(http, token);
-  const name = text(field(me, "displayName"))?.trim().slice(0, 200) || null;
+  const name = capText(text(field(me, "displayName"))?.trim() ?? "", 200) || null;
   const own = accountOf(me);
   const proxies = list(field(me, "proxyAddresses")).flatMap((entry) => {
     const match = /^smtp:(.+)$/i.exec(text(entry) ?? "");

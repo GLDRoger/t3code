@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import { formatKinMoney, KIN_GST_STATES, kinCurrency, KinDocumentLine } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
@@ -74,7 +75,7 @@ const fraction = (value: unknown): { readonly num: bigint; readonly den: bigint 
   const text = typeof value === "number" ? String(value) : value;
   const match =
     typeof text === "string" ? /^\s*(-?)(\d{1,15})(?:\.(\d{1,9}))?\s*$/.exec(text) : null;
-  if (match === null) return fail(`${String(text).slice(0, 40)} isn't a number`);
+  if (match === null) return fail(`${capText(String(text), 40)} isn't a number`);
   const digits = match[3] ?? "";
   return {
     num: BigInt(`${match[1]}${match[2]}${digits}`),

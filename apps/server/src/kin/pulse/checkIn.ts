@@ -1,3 +1,4 @@
+import { sha256Hex } from "../shortHash.ts";
 import {
   KinEvent,
   KinEventId,
@@ -13,8 +14,6 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 
 import * as KinEventQueue from "../lead/KinEventQueue.ts";
 import { itemSource, stampEvent } from "../lead/OutsideContent.ts";
@@ -41,7 +40,7 @@ import { sectionOfList } from "../shell/sections.ts";
 import { agentQuietUntil } from "../triggers/quietHold.ts";
 import { DAY_MS, MINUTE_MS } from "../durations.ts";
 
-const sha = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
+const sha = sha256Hex;
 
 /**
  * How far into its window a loose slot fires: fixed per schedule and day, so a restart that

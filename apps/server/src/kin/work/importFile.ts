@@ -1,5 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous hash of the file; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
+import { sha256Hex } from "../shortHash.ts";
 import { cutText } from "../text.ts";
 
 import {
@@ -1186,7 +1185,7 @@ const decodeBase64 = (file: KinImportFile) => {
     return invalid("The file didn't arrive whole. Choose it again.");
   return new Uint8Array(Buffer.from(file.data, "base64"));
 };
-const hashOf = (bytes: Uint8Array) => NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+const hashOf = sha256Hex;
 const FILE_GONE = new KinChatError({
   reason: "not_found",
   message: "Avalon Flow no longer has this file. Choose it again.",

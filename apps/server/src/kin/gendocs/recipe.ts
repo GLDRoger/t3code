@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   isCalendarDay,
   KIN_DEFAULT_HOME_CURRENCY,
@@ -441,7 +442,7 @@ const agentTable = (
     if (typeof row !== "object" || row === null || Array.isArray(row))
       return { error: "each row an object" };
     const extra = Object.keys(row).find((column) => !Object.hasOwn(input.columns, column));
-    if (extra !== undefined) return { error: `no column ${extra.slice(0, 40)}` };
+    if (extra !== undefined) return { error: `no column ${capText(extra, 40)}` };
     const out: Record<string, string | number | boolean | Money | null> = {};
     for (const [column, type] of Object.entries(input.columns)) {
       const cell: unknown = Reflect.get(row, column);

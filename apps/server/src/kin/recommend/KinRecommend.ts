@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KIN_CHOICE_CARD_TTL_MS,
   KinAgentId,
@@ -263,7 +264,7 @@ export const tick = Effect.fn("KinRecommend.tick")(function* (orgId: KinOrgId, a
         best.rule === BANK_SENDER_RULE
           ? yield* bankSenderCard(chat, orgId, lead, thread.threadId, {
               recId,
-              question: best.ask.slice(0, 240),
+              question: capText(best.ask, 240),
               detail,
               labels: shown.map((one) => one.label),
               plans,
@@ -280,7 +281,7 @@ export const tick = Effect.fn("KinRecommend.tick")(function* (orgId: KinOrgId, a
               // An hour past the run-out, so `closeRanOut` ends it in its own words; it only backs it.
               expiresAt: at + KIN_CHOICE_CARD_TTL_MS + HOUR_MS,
               render: () => ({
-                question: best.ask.slice(0, 240),
+                question: capText(best.ask, 240),
                 detail,
                 options: shown.map((one) => ({ label: one.label, kind: undefined })),
                 plans: plans.map((plan, index) => ({ plan, ...shown[index]! })),

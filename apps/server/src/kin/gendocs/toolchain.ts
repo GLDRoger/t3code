@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import { KinChatError } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
@@ -235,7 +236,7 @@ export const layer = Layer.effect(
         });
         if (unpacked.code !== 0)
           return yield* unavailable(
-            `Avalon Flow couldn't unpack Typst: ${unpacked.stderr.trim().slice(0, 200) || "tar failed"}. The host needs tar with xz.`,
+            `Avalon Flow couldn't unpack Typst: ${capText(unpacked.stderr.trim(), 200) || "tar failed"}. The host needs tar with xz.`,
           );
         // What tar made, looked at before anything in it runs: no links, and within the cap.
         let size = 0;

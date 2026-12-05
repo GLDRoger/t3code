@@ -1,3 +1,5 @@
+import { cutText } from "../text.ts";
+
 /** The most of a message body a lead is shown; past it the prompt cuts the text. */
 export const messageBodyLimit = 8_000;
 const textFieldLimit = 2_000;
@@ -6,7 +8,10 @@ const cut = (field: string, limit: number) => {
   if (field.length <= limit) return field;
   const code = field.charCodeAt(limit - 1);
   const end = code >= 0xd800 && code <= 0xdbff ? limit - 1 : limit;
-  return `${field.slice(0, end)}…[truncated ${field.length - end} chars]`;
+  return cutText(field, end, {
+    boundary: "codeUnit",
+    mark: (omitted) => `…[truncated ${omitted} chars]`,
+  });
 };
 
 // Markup, control, format (bidi, zero-width) and line-separator characters.

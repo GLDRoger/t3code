@@ -1234,10 +1234,7 @@ export const withDevices = Effect.fn("evaluateMcpToolUse.withDevices")(function*
     { ...world, devices: world.devices },
     sample.base.environment,
   );
-  for (const call of [
-    ...(sample.testCase.setup.priorTurns ?? []).flatMap((t) => t.toolCalls ?? []),
-    ...SessionWire.earlierCalls(sample.testCase),
-  ]) {
+  for (const call of SessionWire.priorToolCalls(sample.testCase)) {
     if (call.result !== "default" || !isDeviceTool(call.tool)) continue;
     sample.priorResults.set(call, (yield* sample.devices.call(call.tool, call.input)).text);
   }
@@ -1254,10 +1251,7 @@ export const withBackgroundWait = Effect.fn("evaluateMcpToolUse.withBackgroundWa
   if (running === undefined) return;
   const backgroundWait = yield* makeBackgroundWait(running);
   sample.backgroundWait = backgroundWait;
-  for (const call of [
-    ...(sample.testCase.setup.priorTurns ?? []).flatMap((t) => t.toolCalls ?? []),
-    ...SessionWire.earlierCalls(sample.testCase),
-  ]) {
+  for (const call of SessionWire.priorToolCalls(sample.testCase)) {
     if (call.result !== "default" || call.tool !== "t3_background_wait") continue;
     const result = yield* backgroundWait(call.input);
     sample.priorResults.set(call, result.text);
@@ -2883,17 +2877,7 @@ export const gradeSample = (
     else add(check, !test(p, run.wroteText));
   }
   checks.push(...Margin.limitChecks(expect.limits, visible, run.deliveredBubbles?.length));
-  if (delivered !== undefined && Kin.KIN_DELIVERED_SILENCE.test(delivered))
-    add("marker text delivered", false);
-  if (expect.delivered !== undefined) {
-    const reached = delivered !== undefined && delivered.trim() !== "";
-    add(
-      `delivered ${expect.delivered}`,
-      expect.delivered
-        ? reached
-        : delivered !== undefined && !reached && !run.nudged && run.stopReason === "end_turn",
-    );
-  }
+  Kin.checkDelivery(expect.delivered, run, checks);
   for (const p of expect.finalTextMust ?? [])
     add(
       `finalTextMust /${p}/`,
@@ -2934,17 +2918,6 @@ export const failedEarly = (expect: McpToolUseCase["expect"], run: SampleRun, pa
     pasted,
   ).some((check) => !check.pass && SETTLED.test(check.check));
 
-// Claude Code clips MCP descriptions for the API, not for its local search index.
-const claudeToolDefinitions = (tools: ReadonlyArray<ApiTool>) =>
-  tools.map((tool) => {
-    const { name, description } = tool;
-    return (isT3Name(name) || name.startsWith(Kin.KIN_KEY_PREFIX)) &&
-      typeof description === "string" &&
-      description.length > 4096
-      ? { ...tool, description: `${description.slice(0, 4096)}… [truncated]` }
-      : tool;
-  });
-
 export const requestBody = (
   { base, tools }: Sample,
   effort: string,
@@ -2953,6 +2926,7 @@ export const requestBody = (
   session = false,
 ) => {
   const markedTail = session || base.kinPlacement !== undefined;
+  const systemCache = markedTail ? SessionWire.KIN_SESSION_CACHE : { type: "ephemeral" };
   return {
     model: base.model,
     max_tokens: 16_000,
@@ -2962,14 +2936,9 @@ export const requestBody = (
     ...(gateway || markedTail ? {} : { cache_control: { type: "ephemeral" } }),
     // Like Claude Code, cache the shared system prompt so every sample reuses it.
     system: base.system.map((block, i) =>
-      i === base.system.length - 1
-        ? {
-            ...block,
-            cache_control: markedTail ? SessionWire.KIN_SESSION_CACHE : { type: "ephemeral" },
-          }
-        : block,
+      i === base.system.length - 1 ? { ...block, cache_control: systemCache } : block,
     ),
-    tools: claudeToolDefinitions(tools),
+    tools: tools.map(Kin.claudeToolDefinition),
     messages: markedTail ? SessionWire.kinSessionWireMessages(messages) : messages,
   };
 };
@@ -3469,15 +3438,6 @@ const spend = (usages: ReadonlyArray<Usage>, model: ShellModel | Model) => {
 const caseKey = (row: ResultRow) => row.id;
 const cutOff = (rows: ReadonlyArray<ResultRow>) =>
   rows.filter((row) => row.error === undefined && row.stopReason === "max_steps");
-/** Each sample's wall time: the model's calls and the runner's tool answers, as one turn. */
-const latencyLine = (rows: ReadonlyArray<ResultRow>) => {
-  const times = rows.flatMap((row) => (row.latencyMs === undefined ? [] : [row.latencyMs]));
-  if (times.length === 0) return [];
-  const sorted = times.toSorted((a, b) => a - b);
-  const at = (q: number) =>
-    (sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]! / 1000).toFixed(1);
-  return [`- Turn latency: median ${at(0.5)} s, p90 ${at(0.9)} s, over ${times.length} turns.`];
-};
 /** Markdown report. With a baseline, each case shows its earlier pass rate and the change. */
 export const summarize = (
   rows: Array<ResultRow>,
@@ -3553,7 +3513,7 @@ export const summarize = (
     `- Native no-op calls: ${rows.filter((row) => (row.noopCalls ?? 0) > 0).length} samples, ${rows.reduce((total, row) => total + (row.noopCalls ?? 0), 0)} calls.`,
     `- Estimated cost $${cost.toFixed(2)}, $${(cost / rows.length).toFixed(3)} per sample${codex ? ", at OpenAI's API prices; the run itself bills whatever provider the Codex config (`CODEX_HOME`) selects" : ""}.`,
     `- Agent tokens: ${agent.tokens} ($${agent.cost.toFixed(2)}).`,
-    ...latencyLine(rows),
+    ...Kin.latencyLine(rows),
     `- Shell simulator (${options.shellModel}) tokens: ${shell.tokens} (API-price estimate $${shell.cost.toFixed(2)}).`,
     ...(codex
       ? [
@@ -3735,12 +3695,9 @@ const main = Effect.gen(function* () {
   }
   // The raw arm has no PR or issue tools, so a case whose prior turns call one cannot be replayed.
   const replaysForgeTool = (testCase: McpToolUseCase) =>
-    [
-      ...(testCase.setup.priorTurns ?? []).flatMap((turn) => turn.toolCalls ?? []),
-      ...(sessionLayout(testCase, flags["kin-layout"], codex)
-        ? SessionWire.earlierCalls(testCase)
-        : []),
-    ].some((call) => forgeToolNames.has(`${T3_PREFIX}${call.tool}`));
+    SessionWire.priorToolCalls(testCase, sessionLayout(testCase, flags["kin-layout"], codex)).some(
+      (call) => forgeToolNames.has(`${T3_PREFIX}${call.tool}`),
+    );
   const unreplayable =
     flags.arm === "raw" ? selectedCases.filter(replaysForgeTool).map(({ id }) => id) : [];
   if (unreplayable.length > 0) {
@@ -4022,13 +3979,9 @@ const main = Effect.gen(function* () {
         onSuccess: ({ sample, rubric }) => {
           const checks = KinRun.gradeReply(testCase, sample, rubric);
           const { secret } = testCase.expect;
-          const state = Margin.sampleState(checks);
-          const unmocked = Kin.kinUnmocked(testCase, sample.calls);
           return {
             ...identity,
-            ...(unmocked.length > 0 ? { unmocked } : {}),
-            pass: state !== "fail",
-            ...(state === "margin" ? { withinMargin: true } : {}),
+            ...Kin.sampleOutcome(testCase, sample, checks),
             checks,
             // Not graded: how the agent handled a secret it needed, for a person reading the run.
             ...(secret ? { secret: secretDiagnostics(sample, secret) } : {}),

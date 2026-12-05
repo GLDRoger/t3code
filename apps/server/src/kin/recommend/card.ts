@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KinAgentId,
   KinChatError,
@@ -26,7 +27,7 @@ const NOT_NOW = "Not now";
 const LEFT_AS_IS = "You left it as it is. Settings, under Recommendations, can ask again.";
 
 const labelled = (label: string, fallback: string) =>
-  label.length <= LABEL_MAX ? label : fallback.slice(0, LABEL_MAX);
+  label.length <= LABEL_MAX ? label : capText(fallback, LABEL_MAX);
 
 /** The verb on Do it, from the stored names. */
 const doLabel = (change: RecommendChange) => {

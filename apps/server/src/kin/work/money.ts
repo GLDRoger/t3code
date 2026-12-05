@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   formatKinMoney,
   isKinCurrency,
@@ -40,7 +41,7 @@ export const parseAmount = (
   const read = parseKinMoney(text, fallback);
   if (!("money" in read)) return { error: invalid(read.error) };
   return read.money.minor < 0 && !refund
-    ? { error: invalid(`${text.slice(0, 40)} is below zero; only an expense can be, as a refund.`) }
+    ? { error: invalid(`${capText(text, 40)} is below zero; only an expense can be, as a refund.`) }
     : read;
 };
 

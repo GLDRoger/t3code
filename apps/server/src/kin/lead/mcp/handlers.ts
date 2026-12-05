@@ -1,6 +1,6 @@
+import { sha256Hex } from "../../shortHash.ts";
+import { capText } from "../../text.ts";
 import { UPDATE_REFUSALS } from "../../reply/turnVoice.ts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous retry-key hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
 import { KinChatError, KinWakeupId } from "@t3tools/contracts";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as Clock from "effect/Clock";
@@ -152,7 +152,7 @@ export const handlers = McpToolAccess.toLayer(KinLeadToolkit, {
           message: "Avalon Flow record not found.",
         });
       // An identical call in the same wake-up is a retry and returns the same card.
-      const key = NodeCrypto.createHash("sha256").update(stableStringify(input)).digest("hex");
+      const key = sha256Hex(stableStringify(input));
       const result = yield* (yield* KinLevelGate).chart(
         { ...lead, wakeupId },
         {
@@ -182,7 +182,7 @@ export const handlers = McpToolAccess.toLayer(KinLeadToolkit, {
           message: "Avalon Flow record not found.",
         });
       // An identical call in the same wake-up is a retry and returns the same card.
-      const key = NodeCrypto.createHash("sha256").update(stableStringify(input)).digest("hex");
+      const key = sha256Hex(stableStringify(input));
       const result = yield* (yield* KinLevelGate).visual(
         { ...lead, wakeupId },
         {
@@ -230,7 +230,7 @@ export const handlers = McpToolAccess.toLayer(KinLeadToolkit, {
           Effect.mapError(() => notRunning),
         );
         return yield* bridge.value.skip({
-          ...(input.note === undefined ? {} : { note: input.note.slice(0, 280) }),
+          ...(input.note === undefined ? {} : { note: capText(input.note, 280) }),
           orgId,
           wakeupId: KinWakeupId.make(wakeupId),
         });

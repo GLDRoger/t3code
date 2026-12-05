@@ -558,7 +558,7 @@ text:
     from: '"$RUNNER_FILE" auth pairing create'
     to: 'T3CODE_TELEMETRY_ENABLED=false "$RUNNER_FILE" auth pairing create'
   # Telemetry is off by default (kinBrandGuards.ts); with no default key or host, turning it on
-  # needs Kin's own T3CODE_POSTHOG_KEY and T3CODE_POSTHOG_HOST, so nothing reaches T3's project.
+  # needs Avalon Flow's own T3CODE_TELEMETRY_KEY and T3CODE_TELEMETRY_HOST, so nothing reaches T3's project.
   - files: [apps/server/src/telemetry/AnalyticsService.ts]
     from: phc_XOWci4oZP4VvLiEyrFqkFjP4CZn55mjYYBMREK5Wd6m
     to: ""
@@ -1301,8 +1301,7 @@ scopes:
 
   host:
     reason: >-
-      Source-built host startup grace and recovery guidance in the journal, web app and
-      exports. Keep the upstream hosted sign-in and approval URLs and runtime identities.
+      Source-built host startup grace, recovery guidance and opt-in usage statistics. Keep the upstream hosted sign-in and approval URLs and runtime identities.
     files:
       - apps/server/src/cloud/CliTokenManager.ts
       - apps/server/src/cloud/CloudLink.ts
@@ -1314,6 +1313,7 @@ scopes:
       - apps/server/src/persistence/DatabaseMaintenance.ts
       - apps/server/src/serverOwnership.ts
       - apps/server/src/startupAccess.ts
+      - apps/server/src/telemetry/AnalyticsService.ts
       - apps/web/src/browser/ServerBrowserSurface.tsx
       - apps/web/src/components/HostedEmptyState.tsx
       - apps/web/src/components/InstallT3Commands.tsx

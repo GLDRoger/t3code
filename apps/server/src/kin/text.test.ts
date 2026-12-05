@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { cutLine, cutText, oneLine } from "./text.ts";
+import { capText, cutLine, cutText, oneLine } from "./text.ts";
 
 describe("cutText", () => {
   it.each([60, 80, 100, 112, 120, 160, 200, 240, 280, 300, 600, 4_000])(
@@ -25,6 +25,15 @@ describe("cutText", () => {
     const prefix = "x".repeat(limit - 1);
     expect(cutText(prefix + " xy", limit, { mark: "", trimEnd: true })).toBe(prefix);
   });
+
+  it.each(["ABCD", "A\r\nB", "A👩‍💻B", "Ae\u0301B"])(
+    "preserves the legacy field prefix of %j at every cutoff",
+    (text) => {
+      for (let max = 0; max <= text.length + 1; max++) {
+        expect(capText(text, max)).toBe(text.slice(0, max));
+      }
+    },
+  );
 
   it.each([80, 280, 600])("appends an ellipsis beyond the %i-unit prefix", (limit) => {
     const prefix = "x".repeat(limit);

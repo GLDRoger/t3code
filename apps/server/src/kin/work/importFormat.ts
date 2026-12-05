@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   calendarTimeMillis,
   KinCurrency,
@@ -40,7 +41,7 @@ const amount = (plain: RegExp) =>
     Schema.makeFilter(
       (value) =>
         plain.test(ungroup(value)) ||
-        `The amount ${JSON.stringify(value.slice(0, 40))} isn't a number Avalon Flow can read.`,
+        `The amount ${JSON.stringify(capText(value, 40))} isn't a number Avalon Flow can read.`,
     ),
   ).pipe(
     Schema.decodeTo(

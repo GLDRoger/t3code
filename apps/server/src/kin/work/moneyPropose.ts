@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import { KIN_ASK_BLOCKS_VERSION, type KinAskBlocks, KinTrimmedText } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -131,7 +132,7 @@ export const proposeMoney = (
       );
       const detail =
         facts.length > 0
-          ? [prepared.line, ...facts].join("\n").slice(0, 2000)
+          ? capText([prepared.line, ...facts].join("\n"), 2000)
           : hasLongFacts
             ? prepared.line
             : undefined;
@@ -144,7 +145,7 @@ export const proposeMoney = (
                 {
                   type: "text" as const,
                   text: prepared.line,
-                  fallback: prepared.line.slice(0, 600),
+                  fallback: capText(prepared.line, 600),
                 },
               ]
             : []),

@@ -1,6 +1,3 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous diagnostic hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
-
 import {
   CommandId,
   DEFAULT_KIN_BACKGROUND_MODEL_SELECTION,
@@ -49,7 +46,7 @@ import { isSqlError } from "effect/sql/SqlError";
 
 import { reconnect } from "../followDomainEvents.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
-import { shortHash } from "../shortHash.ts";
+import { sha256Hex, shortHash } from "../shortHash.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
@@ -1264,11 +1261,9 @@ const make = Effect.gen(function* () {
         instructionsSha256:
           driver === undefined
             ? null
-            : NodeCrypto.createHash("sha256")
-                .update(
-                  leadThreadInstructions(threadId, driver, hostSettings.kinInstructionPlacement),
-                )
-                .digest("hex"),
+            : sha256Hex(
+                leadThreadInstructions(threadId, driver, hostSettings.kinInstructionPlacement),
+              ),
         providerTurns: providerTurns.length,
         contextTokens,
         lastRequestAt,
@@ -2898,15 +2893,13 @@ const make = Effect.gen(function* () {
                 instructionsSha:
                   driver === undefined
                     ? null
-                    : NodeCrypto.createHash("sha256")
-                        .update(
-                          leadThreadInstructions(
-                            carryThreadId,
-                            driver,
-                            hostSettings.kinInstructionPlacement,
-                          ),
-                        )
-                        .digest("hex"),
+                    : sha256Hex(
+                        leadThreadInstructions(
+                          carryThreadId,
+                          driver,
+                          hostSettings.kinInstructionPlacement,
+                        ),
+                      ),
                 summaryAvailable:
                   !confinedClaude && stored?.summary != null && stored.summaryAt !== null,
                 toolListSha,

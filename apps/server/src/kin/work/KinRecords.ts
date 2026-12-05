@@ -1,6 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
-import { cutText } from "../text.ts";
+import { capText, cutText } from "../text.ts";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import {
   KIN_RECORDS_PAGE_CAP,
@@ -42,7 +40,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { isSqlError } from "effect/sql/SqlError";
 
 import { KinRefreshObserver, KinWorkRefresh } from "../chat/KinRefreshHub.ts";
-import { shortHash } from "../shortHash.ts";
+import { sha256Hex, shortHash } from "../shortHash.ts";
 import type { ClosedSubject } from "../open/closeSubject.ts";
 import { hashedEventId } from "../lead/eventIds.ts";
 import { KinEventQueue } from "../lead/KinEventQueue.ts";
@@ -630,7 +628,7 @@ const conflict = (key: string, rev: number) =>
   });
 /** What a person's create asked for, without the id it was sent under. */
 export const requestHashOf = ({ clientRequestId: _, ...request }: { clientRequestId: string }) =>
-  NodeCrypto.createHash("sha256").update(stableStringify(request)).digest("hex");
+  sha256Hex(stableStringify(request));
 const recordIdFor = (orgId: string, originKey: string) =>
   KinRecordId.make(`rec_${shortHash(`${orgId.length}:${orgId}${originKey}`, 24)}`);
 const shown = (value: string | number | boolean | null | undefined) =>
@@ -876,7 +874,7 @@ const checkInput = (
   const vendor = input.fields?.vendor;
   if (def.id === "expenses" && typeof vendor === "string" && notAVendor(vendor))
     return invalid(
-      `"${vendor.slice(0, 60)}" is not a vendor: give who was paid, as the receipt or bill names them, or leave vendor off.`,
+      `"${capText(vendor, 60)}" is not a vendor: give who was paid, as the receipt or bill names them, or leave vendor off.`,
     );
   return input.fields === undefined ? undefined : checkFields(def, input.fields);
 };
@@ -1838,7 +1836,7 @@ const make = Effect.gen(function* () {
         });
       const error = {
         reason: "conflict" as const,
-        message: `There is already ${withArticle(LISTS[list].noun)} named ${title.slice(0, 80)}: ${row.key}.`,
+        message: `There is already ${withArticle(LISTS[list].noun)} named ${capText(title, 80)}: ${row.key}.`,
       };
       return yield* row.sensitive === 1 ? new SensitiveRefusal(error) : new KinChatError(error);
     }

@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import { knownArguments } from "../mcp/knownArguments.ts";
 import * as KinShell from "../shell/KinShell.ts";
 import {
@@ -1167,7 +1168,7 @@ const runBudget = Effect.fnUntraced(function* (lead: Lead, input: typeof BudgetI
       : expenses.categories.find((one) => one.toLowerCase() === input.category!.toLowerCase());
   if (category === undefined)
     return yield* invalid(
-      `Expenses have no category ${input.category!.slice(0, 60)}. They have: ${expenses.categories.join(", ")}.`,
+      `Expenses have no category ${capText(input.category!, 60)}. They have: ${expenses.categories.join(", ")}.`,
     );
   const projectId = (yield* refOrNull(lead, input.project, "projects")) ?? null;
   const parsed =

@@ -1,5 +1,5 @@
+import { sha256Hex } from "../shortHash.ts";
 // @effect-diagnostics nodeBuiltinImport:off -- a synchronous SHA-256 for the hash chain.
-import * as NodeCrypto from "node:crypto";
 
 import {
   KinAuditEntry,
@@ -39,9 +39,7 @@ const decodeEntryOption = Schema.decodeUnknownOption(KinAuditEntry);
 
 /** Spec section 11: sha256(prevHash ‖ stableStringify(entry without hash)). */
 export const kinAuditHash = (unhashed: { readonly prevHash: string }): string =>
-  NodeCrypto.createHash("sha256")
-    .update(unhashed.prevHash + stableStringify(unhashed))
-    .digest("hex");
+  sha256Hex(unhashed.prevHash + stableStringify(unhashed));
 
 type AuditRow = {
   readonly id: string;

@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import { KinPersonId, type KinOrgId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -58,7 +59,7 @@ export const personMiss = (
   typed: string,
   match: Exclude<Effect.Success<ReturnType<typeof personNamed>>, { readonly _tag: "found" }>,
 ) => {
-  const shown = typed.trim().slice(0, 60);
+  const shown = capText(typed.trim(), 60);
   if (match._tag === "ambiguous")
     return `${match.items.length} people answer to ${shown}: ${match.items
       .slice(0, 6)

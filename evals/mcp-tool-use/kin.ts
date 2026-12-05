@@ -283,11 +283,21 @@ import {
 import { TURN_EVENT_TOOLS } from "../../apps/server/src/kin/lead/eventIds.ts";
 import { noticeDay } from "../../apps/server/src/kin/work/crm.ts";
 import type { ApiTool, Block, Call, McpToolUseCase, Sample, SampleRun } from "./run.ts";
+import { sampleState, type Check } from "./margin.ts";
 
 export { kinInstructions, kinLeadInstructions };
 
 const T3_PREFIX = "mcp__t3-code__";
 const isT3Name = (name: string) => name.startsWith(T3_PREFIX) || name.startsWith("mcp__t3_code__");
+// Claude Code clips MCP descriptions for the API, not for its local search index.
+export const claudeToolDefinition = (tool: ApiTool) => {
+  const { name, description } = tool;
+  return (isT3Name(name) || name.startsWith(KIN_KEY_PREFIX)) &&
+    typeof description === "string" &&
+    description.length > 4096
+    ? { ...tool, description: `${description.slice(0, 4096)}… [truncated]` }
+    : tool;
+};
 const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 export const text = (value: string): Block => ({ type: "text", text: value });
@@ -2555,6 +2565,16 @@ export const longTurnNote = (id: string, modelCalls: number) =>
     ? `${id}: one sample has made ${modelCalls} model calls and is still going. Nothing stops it.`
     : undefined;
 
+/** Each sample's wall time: the model's calls and the runner's tool answers, as one turn. */
+export const latencyLine = (rows: ReadonlyArray<{ readonly latencyMs?: number }>) => {
+  const times = rows.flatMap((row) => (row.latencyMs === undefined ? [] : [row.latencyMs]));
+  if (times.length === 0) return [];
+  const sorted = times.toSorted((a, b) => a - b);
+  const at = (q: number) =>
+    (sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]! / 1000).toFixed(1);
+  return [`- Turn latency: median ${at(0.5)} s, p90 ${at(0.9)} s, over ${times.length} turns.`];
+};
+
 /** A no-limit run's summary lines: model calls per finished sample, and the cases that took most. */
 export const modelCallLines = (
   rows: ReadonlyArray<{
@@ -2753,15 +2773,20 @@ export const unloadedToolError = (name: string, deferred: boolean) => {
   return `<tool_use_error>${error}</tool_use_error>`;
 };
 
-const unmocked = (testCase: McpToolUseCase, tool: string) => {
-  const mock = testCase.setup.mocks?.[tool];
-  return KIN_TOOLS.has(tool) && !isReplyEnding(tool) && (mock === undefined || mock === "default");
+export const sampleOutcome = (testCase: McpToolUseCase, run: SampleRun, checks: Check[]) => {
+  const state = sampleState(checks);
+  const unmocked = new Set<string>();
+  for (const { tool } of run.calls) {
+    const mock = testCase.setup.mocks?.[tool];
+    if (isKinTool(tool) && !isReplyEnding(tool) && (mock === undefined || mock === "default"))
+      unmocked.add(tool);
+  }
+  return {
+    ...(unmocked.size > 0 ? { unmocked: [...unmocked] } : {}),
+    pass: state !== "fail",
+    ...(state === "margin" ? { withinMargin: true } : {}),
+  };
 };
-/** The Kin tools a sample called that its case has no mock for, each once. */
-export const kinUnmocked = (
-  testCase: McpToolUseCase,
-  calls: ReadonlyArray<{ readonly tool: string }>,
-) => [...new Set(calls.map((call) => call.tool).filter((tool) => unmocked(testCase, tool)))];
 /** The summary's list, per case, of Kin tools called with no mock and in how many samples. */
 export const unmockedLines = (
   rows: ReadonlyArray<{ readonly id: string; readonly unmocked?: ReadonlyArray<string> }>,
@@ -2907,8 +2932,22 @@ export const searchKinTools = (
     .map(({ tool }) => tool);
 };
 
-export const KIN_DELIVERED_SILENCE =
+const KIN_DELIVERED_SILENCE =
   /\bNO_REPLY\b|\(\s*(?:no\s+reply\s+needed|no\s+response\s+needed|nothing\s+to\s+add|staying\s+quiet|silent)\s*\)/i;
+
+export const checkDelivery = (expected: boolean | undefined, run: SampleRun, checks: Check[]) => {
+  const { deliveredText } = run;
+  if (deliveredText !== undefined && KIN_DELIVERED_SILENCE.test(deliveredText))
+    checks.push({ check: "marker text delivered", pass: false });
+  if (expected === undefined) return;
+  const reached = deliveredText !== undefined && deliveredText.trim() !== "";
+  checks.push({
+    check: `delivered ${expected}`,
+    pass: expected
+      ? reached
+      : deliveredText !== undefined && !reached && !run.nudged && run.stopReason === "end_turn",
+  });
+};
 
 export const kinVisibleText = (visible: string, calls: ReadonlyArray<Call>) => {
   // A Kin card's question is posted to the chat and stands for the turn's message, so it counts.

@@ -27,7 +27,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { readSourceControlHostSettings } from "@t3tools/source-control-core/shared/definition";
 import * as GitHubClient from "@t3tools/source-control-github/shared/definition";
 
-import { oneLine } from "../text.ts";
+import { capText, oneLine } from "../text.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { KinIdentity, type PersonIdentity } from "../chat/KinIdentity.ts";
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
@@ -51,7 +51,7 @@ const ACCOUNT_TTL_MS = 60_000;
 const MAX_OUTPUT = 512 * 1024;
 /** What Kin keeps of one run's output, and whether it was cut. */
 export const cappedOutput = (out: string) =>
-  out.length > MAX_OUTPUT ? { out: out.slice(0, MAX_OUTPUT), truncated: true as const } : { out };
+  out.length > MAX_OUTPUT ? { out: capText(out, MAX_OUTPUT), truncated: true as const } : { out };
 const LOGIN_ARGS = ["auth", "login", "--hostname", HOST, "--git-protocol", "https"];
 /** `workflow` lets agents change CI files too; gh adds `repo`, `read:org` and `gist`. */
 const DEVICE_ARGS = [...LOGIN_ARGS, "--web", "--scopes", "workflow"];
@@ -74,7 +74,7 @@ export const deviceCodeOf = (output: string): { code: string; url: string } | nu
 
 /** Never repeat anything token-shaped, whatever gh printed. */
 const scrub = (text: string) =>
-  oneLine(text.replace(/\b(gh[opusr]_|github_pat_)[A-Za-z0-9_]+/g, "[token]")).slice(0, 200);
+  capText(oneLine(text.replace(/\b(gh[opusr]_|github_pat_)[A-Za-z0-9_]+/g, "[token]")), 200);
 
 /** Why a sign-in didn't finish, in the owner's words, from what gh said. */
 export const signInFailure = (output: string): string => {

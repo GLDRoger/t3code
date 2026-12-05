@@ -1,5 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous page hash; Digest would add a service.
-import * as NodeCrypto from "node:crypto";
+import { sha256Hex } from "../shortHash.ts";
 import { KinChatError, type KinDocEmbed, type KinOrgId } from "@t3tools/contracts";
 import { kinDocBlocks, type KinDocBlock } from "@t3tools/shared/kinDocBlocks";
 import { KIN_VISUAL_FILE_SCHEME, kinVisualFileReferences } from "@t3tools/shared/kinVisual";
@@ -23,7 +22,7 @@ import type { Writer } from "./KinRecords.ts";
 
 const invalid = (message: string) => new KinChatError({ reason: "invalid_state", message });
 const decodeChart = Schema.decodeUnknownEffect(Schema.fromJsonString(ChartInput));
-const hashOf = (html: string) => NodeCrypto.createHash("sha256").update(html).digest("hex");
+const hashOf = sha256Hex;
 const page = (block: KinDocBlock) => visualPage({ title: block.info, html: block.content });
 const chart = (block: KinDocBlock) =>
   decodeChart(block.content).pipe(

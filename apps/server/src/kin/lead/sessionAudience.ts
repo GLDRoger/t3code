@@ -1,5 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- only the fingerprint is saved.
-import * as NodeCrypto from "node:crypto";
+import { sha256Hex } from "../shortHash.ts";
 import { KinPersonId, type KinAgentId, type KinOrgId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -10,8 +9,7 @@ import { accessSql } from "../people/KinAccess.ts";
 import { shellFor } from "../shell/listSections.ts";
 import { KIN_OWNER_LEVEL, viewerOfPeople } from "../work/teamView.ts";
 
-const sessionDigest = (data: unknown) =>
-  NodeCrypto.createHash("sha256").update(JSON.stringify(data)).digest("hex");
+const sessionDigest = (data: unknown) => sha256Hex(JSON.stringify(data));
 
 export const sessionAudience = Effect.fn("KinSessionAudience.read")(
   function* (orgId: KinOrgId, chatId: string) {

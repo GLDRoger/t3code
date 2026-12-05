@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import type {
   KinGitHubGuardProblem,
   KinGitHubGuardSetInput,
@@ -101,7 +102,7 @@ const decodeCreated = Schema.decodeUnknownOption(Schema.Struct({ id: Schema.Numb
 const messageOf = (answer: ApiAnswer) =>
   Option.match(decodeMessage(answer.body), {
     onNone: () => null,
-    onSome: ({ message }) => message.slice(0, 200),
+    onSome: ({ message }) => capText(message, 200),
   });
 
 /** GitHub's refusal, by kind; its plan refusal is the only 403 that says "to enable this feature". */

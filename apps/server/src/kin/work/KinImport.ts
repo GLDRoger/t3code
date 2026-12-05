@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KinChatError,
   type KinMoney,
@@ -333,7 +334,7 @@ const make = Effect.gen(function* () {
     if (scan.header === undefined) return yield* invalid("The file is empty.");
     const doc = yield* decodeHeader(scan.header).pipe(
       Effect.mapError((error) =>
-        invalid(`The first line isn't a kin-import header: ${error.message.slice(0, 1_000)}`),
+        invalid(`The first line isn't a kin-import header: ${capText(error.message, 1_000)}`),
       ),
     );
     watched.batch = doc.batch;
@@ -1386,7 +1387,7 @@ const make = Effect.gen(function* () {
           line,
           "file",
           null,
-          `This line doesn't fit the format: ${decoded.failure.slice(0, 500)}`,
+          `This line doesn't fit the format: ${capText(decoded.failure, 500)}`,
         );
       const one = decoded.row;
       if ("client" in one) {
