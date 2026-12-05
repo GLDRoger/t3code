@@ -175,6 +175,7 @@ import BankRegister from "./migrations/K251_BankRegister.ts";
 import Files from "./migrations/K252_Files.ts";
 import TriggerOutcomes from "./migrations/K253_TriggerOutcomes.ts";
 import ProviderPlanNotices from "./migrations/K254_ProviderPlanNotices.ts";
+import FileDevice from "./migrations/K255_FileDevice.ts";
 
 import * as Effect from "effect/Effect";
 import * as Migrator from "effect/sql/Migrator";
@@ -431,6 +432,7 @@ const migrations = {
   "252_Files": Files,
   "253_TriggerOutcomes": TriggerOutcomes,
   "254_ProviderPlanNotices": ProviderPlanNotices,
+  "255_FileDevice": FileDevice,
 };
 const loader = Migrator.fromRecord(migrations);
 
@@ -456,6 +458,13 @@ const refuseSkippedMigrations = Effect.fn("KinMigrations.refuseSkipped")(functio
   );
   const latest = Math.max(0, ...applied.keys());
   const registered = yield* loader;
+  const newest = registered.at(-1)?.[0] ?? 0;
+  if (latest > newest) {
+    return yield* new Migrator.MigrationError({
+      kind: "BadState",
+      message: `This database was last used by a newer Avalon Flow (migration ${latest}). This build knows up to ${newest}. Update Avalon Flow, or restore the backup taken before the update.`,
+    });
+  }
   const skipped = registered.filter(([id]) => id < latest && !applied.has(id));
   // Two branches can take the same number; the Migrator would treat the second as already run.
   const renamed = registered.filter(([id, name]) => applied.has(id) && applied.get(id) !== name);

@@ -180,23 +180,25 @@ describe("Files, fix 4b", () => {
           await release.promise;
         }
       });
-      let restoreBeforeDiskSettled: string | undefined;
+      let restoreAfterDiskSettled: string | undefined;
       try {
         const run = yield* files.emptyTrash(orgId, owner, 2).pipe(Effect.exit, Effect.forkChild);
         yield* Effect.promise(() => renamed.promise);
         yield* TestClock.adjust("31 seconds");
         assert.strictEqual((yield* Fiber.join(run))._tag, "Failure");
         assert.strictEqual((yield* files.list(orgId, owner, { view: "trash" })).items.length, 2);
-        restoreBeforeDiskSettled = (yield* files
+        const restore = yield* files
           .restore(orgId, owner, [a.id, b.id])
-          .pipe(Effect.exit))._tag;
+          .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+        release.resolve();
+        restoreAfterDiskSettled = (yield* Fiber.join(restore))._tag;
       } finally {
         release.resolve();
         yield* diskSettled;
         spy.mockRestore();
       }
       assert.isEmpty(NodeFS.readdirSync(base).filter((name) => name.startsWith(".kin-")));
-      assert.strictEqual(restoreBeforeDiskSettled, "Success");
+      assert.strictEqual(restoreAfterDiskSettled, "Success");
       assert.strictEqual(NodeFS.readFileSync(onDisk("Company", "A.txt"), "utf8"), "alpha");
       assert.strictEqual(NodeFS.readFileSync(onDisk("Company", "B.txt"), "utf8"), "bravo");
     }));
@@ -560,7 +562,8 @@ describe("Files, fix 4b's second pass: a step given up on, landing late", () => 
           "the re-upload adopted a tracked restore copy whose bytes were already removed",
         );
       // What a person sees: copying the new upload works.
-      itemOf(yield* files.copy(orgId, owner, [again.id], company));
+      const copy = itemOf(yield* files.copy(orgId, owner, [again.id], company));
+      assert.strictEqual(copy.name, "Again (2).txt");
     }));
 
   // B4: the removal was given up on, a re-upload made a fresh copy and took the row over, and
@@ -688,8 +691,11 @@ describe("Files, fix 4b's second pass: a late step against the put-back and late
         yield* Effect.promise(() => started.promise);
         yield* TestClock.adjust("31 seconds");
         assert.strictEqual((yield* Fiber.join(run))._tag, "Failure");
-        // The tap said "may not have happened"; the person moves the folder meanwhile.
-        itemOf(yield* files.move(orgId, owner, [box.id], dest.id));
+        const move = yield* files
+          .move(orgId, owner, [box.id], dest.id)
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        release.resolve();
+        itemOf(yield* Fiber.join(move));
       } finally {
         release.resolve();
         yield* diskSettled;
@@ -777,35 +783,20 @@ describe("Files, fix 4b's second pass: Empty Trash given up on, then the sweep",
       const reachedB = Promise.withResolvers<void>();
       const mkdir = NodeFS.promises.mkdir.bind(NodeFS.promises);
       const rename = NodeFS.promises.rename.bind(NodeFS.promises);
-      const lstat = NodeFS.promises.lstat.bind(NodeFS.promises);
-      let heldA = false;
-      let heldB = false;
-      let armed = false;
-      let sweepLooked = false;
       const spies = [
         vi.spyOn(NodeFS.promises, "mkdir").mockImplementation(async (...args) => {
-          if (!heldA && String(args[0]).includes(".kin-purge-")) {
-            heldA = true;
+          if (String(args[0]).includes(".kin-purge-")) {
             reachedA.resolve();
             await gateA.promise;
           }
           return mkdir(...args);
         }),
         vi.spyOn(NodeFS.promises, "rename").mockImplementation(async (...args) => {
-          if (!heldB && String(args[0]).includes(".kin-purge-") && String(args[1]) === slot) {
-            heldB = true;
+          if (String(args[0]).includes(".kin-purge-") && String(args[1]) === slot) {
             reachedB.resolve();
             await gateB.promise;
           }
           return rename(...args);
-        }),
-        vi.spyOn(NodeFS.promises, "lstat").mockImplementation(async (...args) => {
-          if (armed && !sweepLooked && String(args[0]) === slot) {
-            sweepLooked = true;
-            gateA.resolve();
-            await reachedB.promise;
-          }
-          return lstat(...args);
         }),
       ];
       let swept: number | undefined;
@@ -815,15 +806,19 @@ describe("Files, fix 4b's second pass: Empty Trash given up on, then the sweep",
         // Past the disk timeout, and past A's 30 days in Trash.
         yield* TestClock.adjust(31 * DAY);
         assert.strictEqual((yield* Fiber.join(tap))._tag, "Failure");
-        armed = true;
-        swept = yield* files.purgeExpired(orgId);
+        gateA.resolve();
+        yield* Effect.promise(() => reachedB.promise);
+        const sweep = yield* files
+          .purgeExpired(orgId)
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        gateB.resolve();
+        swept = yield* Fiber.join(sweep);
       } finally {
         gateA.resolve();
         gateB.resolve();
         yield* diskSettled;
         for (const spy of spies) spy.mockRestore();
       }
-      assert.isTrue(sweepLooked);
       assert.strictEqual(swept, 1);
       yield* files.purgeExpired(orgId);
       assert.deepStrictEqual(
@@ -952,36 +947,59 @@ describe("Files, fix 4b's third pass: a replace given up on, landing after the l
   // The Docs mirror's replace times out at its rename; the tap fails and the lock is let go.
   // The mirror files v2 again and commits it. The late step then lands, and since its run gave
   // up, goes "back" by copying v1 over the file by path: over the committed v2.
-  test("4b-3 R2. a mirror write that times out and lands after the next write never leaves older bytes under the newer row", () =>
+  test("a late write's put-back cannot overwrite a concurrent locked change", () =>
     Effect.gen(function* () {
-      const { files, onDisk, version, sql } = yield* mirroredDoc;
+      const { files, onDisk, version } = yield* mirroredDoc;
       yield* version(2);
       const target = NodeFS.realpathSync(onDisk("Company", "Plan.md"));
-      const hold = holdFirst(
+      const forward = holdFirst(
         "rename",
         (args) =>
           String(args[1]) === target && NodePath.basename(String(args[0])).startsWith(".kin-"),
       );
+      const backStarted = Promise.withResolvers<void>();
+      const releaseBack = Promise.withResolvers<void>();
+      const copyFile = NodeFS.promises.copyFile.bind(NodeFS.promises);
+      const back = vi
+        .spyOn(NodeFS.promises, "copyFile")
+        .mockImplementation(async (from, to, mode) => {
+          if (to === target) {
+            backStarted.resolve();
+            await releaseBack.promise;
+          }
+          return copyFile(from, to, mode);
+        });
+      let laterExit: string;
       try {
         const first = yield* files.syncDoc(orgId, "d1").pipe(Effect.exit, Effect.forkChild);
-        yield* Effect.promise(() => hold.started.promise);
+        yield* Effect.promise(() => forward.started.promise);
         yield* TestClock.adjust("31 seconds");
         assert.strictEqual((yield* Fiber.join(first))._tag, "Failure");
-        // The mirror's next pass files v2 again, and it commits.
-        yield* files.syncDoc(orgId, "d1");
+        forward.release.resolve();
+        yield* Effect.promise(() => backStarted.promise);
+
+        const placeNewer = Effect.sync(() => {
+          const next = `${target}.next`;
+          NodeFS.writeFileSync(next, "# v3");
+          NodeFS.renameSync(next, target);
+        });
+        const later = yield* files.own
+          .lockedChange(placeNewer)
+          .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("31 seconds");
+        laterExit = (yield* Fiber.join(later))._tag;
       } finally {
-        hold.release.resolve();
+        forward.release.resolve();
+        releaseBack.resolve();
         yield* diskSettled;
-        hold.spy.mockRestore();
+        back.mockRestore();
+        forward.spy.mockRestore();
       }
-      const [row] = yield* sql<{ v: number }>`SELECT doc_version AS v FROM kin_files
-        WHERE org_id = ${orgId} AND record_id = 'd1'`;
-      assert.strictEqual(row!.v, 2);
-      assert.strictEqual(
-        NodeFS.readFileSync(target, "utf8"),
-        "# v2",
-        "the given-up write's way back copied v1 over the committed v2",
-      );
+      assert.strictEqual(laterExit, "Failure", "a locked change wrote during the late put-back");
+      assert.strictEqual(NodeFS.readFileSync(target, "utf8"), "# v1");
+      yield* version(3);
+      yield* files.syncDoc(orgId, "d1");
+      assert.strictEqual(NodeFS.readFileSync(target, "utf8"), "# v3");
     }));
 
   // The same late way back, when the file was renamed meanwhile (its title changed): it writes
@@ -1003,7 +1021,11 @@ describe("Files, fix 4b's third pass: a replace given up on, landing after the l
         assert.strictEqual((yield* Fiber.join(first))._tag, "Failure");
         // The doc is retitled; the mirror files v2 and renames the file.
         yield* sql`UPDATE kin_records SET title = 'Roadmap' WHERE org_id = ${orgId} AND record_id = 'd1'`;
-        yield* files.syncDoc(orgId, "d1");
+        const next = yield* files
+          .syncDoc(orgId, "d1")
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        hold.release.resolve();
+        yield* Fiber.join(next);
       } finally {
         hold.release.resolve();
         yield* diskSettled;

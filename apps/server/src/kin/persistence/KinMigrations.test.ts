@@ -3312,10 +3312,10 @@ describe("Kin migrations", () => {
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* sql`DROP TABLE kin_provider_plan_notices`;
-      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id = 254`;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 254`;
       yield* sql`INSERT INTO kin_orgs (org_id, name, created_at) VALUES ('tidewater', 'Tidewater Freight', 1)`;
       const schema = yield* kinSchema;
-      assert.deepStrictEqual(yield* runKinMigrations(), [[254, "ProviderPlanNotices"]]);
+      assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(254));
       assert.deepStrictEqual(
         (yield* kinSchema).filter(({ name }) => name !== "kin_provider_plan_notices"),
         schema,
@@ -3324,7 +3324,7 @@ describe("Kin migrations", () => {
       assert.isEmpty(yield* notices);
       yield* sql`INSERT INTO kin_provider_plan_notices VALUES ('tidewater', 'codex', 'opaque', 'weekly', 100, 42)`;
       const before = yield* notices;
-      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id = 254`;
+      yield* sql`DELETE FROM kin_sql_migrations WHERE migration_id >= 254`;
       assert.deepStrictEqual(yield* runKinMigrations(), kinMigrationsFrom(254));
       assert.deepStrictEqual(yield* notices, before);
       assert.deepStrictEqual(yield* runKinMigrations(), []);
@@ -3513,6 +3513,39 @@ describe("Kin migrations", () => {
       assert.deepStrictEqual(yield* rows, [
         { paused: 0, stop_managed: 1, last_alive_at: 12000000, offline_notices_json: pending },
       ]);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("refuses a database from a newer build without writing to it", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runKinMigrations();
+      const newest = kinMigrations.at(-1)![0];
+      const newer = newest + 1;
+      yield* sql`INSERT INTO kin_sql_migrations (migration_id, name) VALUES (${newer}, 'FutureMigration')`;
+      const history = yield* kinHistory;
+      const writes = sql`SELECT total_changes(), schema_version FROM pragma_schema_version`;
+
+      const before = yield* writes;
+      const exit = yield* Effect.exit(runKinMigrations());
+      assert.isTrue(Exit.isFailure(exit));
+      assert.include(
+        String(exit),
+        `This database was last used by a newer Avalon Flow (migration ${newer}). This build knows up to ${newest}. Update Avalon Flow, or restore the backup taken before the update.`,
+      );
+      assert.deepStrictEqual(yield* writes, before);
+      assert.deepStrictEqual(yield* kinHistory, history);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("accepts a database already at the newest registered migration", () =>
+    Effect.gen(function* () {
+      yield* runKinMigrations();
+      const history = yield* kinHistory;
+
+      assert.strictEqual(history.at(-1)?.migration_id, kinMigrations.at(-1)![0]);
+      assert.deepStrictEqual(yield* runKinMigrations(), []);
+      assert.deepStrictEqual(yield* kinHistory, history);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 

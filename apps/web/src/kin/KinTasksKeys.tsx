@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { kinFailureText } from "@t3tools/client-runtime/kin/kinAnswers";
 import {
   KIN_TASKS_KEY_LABEL_MAX,
+  KIN_TASKS_KEY_REACHES,
   KIN_TASKS_KEYS_COPY,
   kinTasksKeyGuide,
   kinTasksKeyLabelCheck,
@@ -16,6 +17,7 @@ import type {
   EnvironmentId,
   KinOrgId,
   KinPersonId,
+  KinTasksKeyReach,
   KinTasksKeysIssueResult,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -36,6 +38,7 @@ import {
 } from "../components/ui/dialog";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
+import { Radio, RadioGroup } from "../components/ui/radio-group";
 import { Textarea } from "../components/ui/textarea";
 import { namedClipboardTarget, useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -191,7 +194,7 @@ export function KinTasksKeysSection(
               <KinSettingsRow
                 key={row.sessionId}
                 title={row.label}
-                detail={row.line}
+                detail={`${row.reach} · ${row.line}`}
                 control={
                   canRemove && row.canRemove ? (
                     <Button
@@ -261,9 +264,11 @@ function KinTasksKeyDialog(props: {
   const issue = useAtomCommand(kinClient.tasksKeyIssue, { reportFailure: false });
   const [made, setMade] = useState<KinTasksKeysIssueResult | null>(null);
   const [label, setLabel] = useState("");
+  const [reach, setReach] = useState<KinTasksKeyReach>("tasks");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const labelId = useId();
+  const reachId = useId();
   const checked = kinTasksKeyLabelCheck(label);
 
   const make = async () => {
@@ -272,7 +277,7 @@ function KinTasksKeyDialog(props: {
     setProblem(null);
     const outcome = await issue({
       environmentId: props.environmentId,
-      input: { orgId: props.orgId, label: checked.label },
+      input: { orgId: props.orgId, label: checked.label, reach },
     });
     setBusy(false);
     if (AsyncResult.isSuccess(outcome)) {
@@ -300,7 +305,7 @@ function KinTasksKeyDialog(props: {
           >
             <DialogHeader>
               <DialogTitle>{KIN_TASKS_KEYS_COPY.makeTitle}</DialogTitle>
-              <DialogDescription>{KIN_TASKS_KEYS_COPY.can}</DialogDescription>
+              <DialogDescription>{KIN_TASKS_KEYS_COPY.intro}</DialogDescription>
             </DialogHeader>
             <DialogPanel>
               <div className="flex flex-col gap-4">
@@ -315,6 +320,35 @@ function KinTasksKeyDialog(props: {
                     onChange={(event) => setLabel(event.target.value)}
                   />
                   <p className="text-xs text-muted-foreground">{KIN_TASKS_KEYS_COPY.labelHint}</p>
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <Label id={reachId} render={<span />}>
+                    {KIN_TASKS_KEYS_COPY.reachTitle}
+                  </Label>
+                  <RadioGroup
+                    aria-labelledby={reachId}
+                    value={reach}
+                    disabled={busy}
+                    onValueChange={(value) =>
+                      setReach(value === "everything" ? "everything" : "tasks")
+                    }
+                  >
+                    {KIN_TASKS_KEY_REACHES.map((choice) => (
+                      <label
+                        key={choice.reach}
+                        className="flex min-h-11 cursor-pointer items-start gap-3 rounded-md px-2 py-2 hover:bg-accent"
+                      >
+                        <span className="mt-0.5 flex">
+                          <Radio value={choice.reach} />
+                        </span>
+                        <span className="flex flex-col gap-0.5">
+                          <span className="text-sm text-foreground">{choice.label}</span>
+                          <span className="text-xs text-muted-foreground">{choice.hint}</span>
+                        </span>
+                      </label>
+                    ))}
+                  </RadioGroup>
+                  <p className="text-xs text-muted-foreground">{KIN_TASKS_KEYS_COPY.reachFixed}</p>
                 </div>
                 {problem === null ? null : (
                   <Alert variant="error">
@@ -373,6 +407,7 @@ function KinTasksKeyOnce(props: {
           </Alert>
         ) : (
           <div className="flex flex-col gap-4">
+            <p className="text-sm font-medium text-foreground">{panel.reach}</p>
             {panel.lines.slice(1).map((line) => (
               <p key={line} className="text-sm text-muted-foreground">
                 {line}

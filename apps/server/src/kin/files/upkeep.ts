@@ -9,7 +9,6 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
-import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 
 import { resolveAttachmentPathById } from "../../attachmentStore.ts";
@@ -57,7 +56,7 @@ export const withUpkeep = (core: FilesCore) => {
   const folderFor = Effect.fn("KinFiles.folderFor")(function* (
     orgId: KinOrgId,
     role: string,
-  ): Effect.fn.Return<string, KinChatError | SqlError, SqlClient.SqlClient> {
+  ): Effect.fn.Return<string, KinChatError | SqlError> {
     const root = yield* rootOf(orgId);
     const made = starting.find((folder) => folder.role === role);
     if (made !== undefined) {

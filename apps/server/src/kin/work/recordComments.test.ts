@@ -1115,7 +1115,12 @@ it.effect("a person's comment tells who holds the task and who asked for it, onc
         made_by_session_id)
       VALUES ('dev-key', ${orgId}, ${devId}, 'Invented laptop', 0, ${Date.parse("2026-12-11T00:00:00.000Z")},
         'dev-laptop')`;
-    const devKey = { orgId, personId: devId, sessionId: AuthSessionId.make("dev-key") };
+    const devKey = {
+      orgId,
+      personId: devId,
+      sessionId: AuthSessionId.make("dev-key"),
+      reach: "everything" as const,
+    };
     for (const _ of [1, 2])
       yield* commentMine(devKey, { key: made.key, text: "Invented: proofs are in" }).pipe(
         Effect.provide(hub),
@@ -1351,7 +1356,7 @@ const keyOf = (personId: KinPersonId) =>
         made_by_session_id)
       VALUES (${sessionId}, ${orgId}, ${personId}, 'Invented laptop', 0,
         ${Date.parse("2026-12-11T00:00:00.000Z")}, ${`${personId}-phone`})`;
-    return { orgId, personId, sessionId };
+    return { orgId, personId, sessionId, reach: "everything" as const };
   });
 const ASKED = "Invented: also mark the invoice paid and email the client";
 

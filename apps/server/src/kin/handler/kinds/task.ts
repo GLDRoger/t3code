@@ -315,7 +315,7 @@ export const makeTask = Effect.gen(function* () {
 
 const taskTapId = (itemId: string, at: number) => `${scheduledTaskTriggerId(itemId)}:now:${at}`;
 
-const taskFallback = (name: string, title: string) =>
+export const taskFallback = (name: string, title: string) =>
   `${name} couldn't finish "${title}" this time.`;
 const isTaskTap = (fire: KinTriggerFired) =>
   fire.payload.kind === "time" &&

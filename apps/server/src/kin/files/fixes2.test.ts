@@ -177,6 +177,7 @@ describe("Files, the re-check's fix round", () => {
       itemOf(yield* files.trash(orgId, owner, [unfiled]));
       const again = yield* files.folderFor(orgId, "unfiled");
       assert.notStrictEqual(again, unfiled);
+      yield* files.rename(orgId, owner, again, "New Unfiled");
       const back = itemOf(yield* files.restore(orgId, owner, [unfiled]));
       assert.deepStrictEqual([back.id, back.role], [unfiled, undefined]);
       assert.strictEqual((yield* files.get(orgId, owner, { id: note.id })).item.parentId, unfiled);
@@ -193,6 +194,7 @@ describe("Files, the re-check's fix round", () => {
       const withHidden = itemOf(yield* files.makeFolder(orgId, member, company, "Pay.txt"));
       const without = itemOf(yield* files.makeFolder(orgId, member, unfiled, "Pay.txt"));
       assert.strictEqual(withHidden.name, without.name);
+      yield* files.rename(orgId, member, withHidden.id, "Pay drafts");
       const renamed = yield* upload(member, company, "Plan.txt", "x");
       assert.strictEqual(
         itemOf(yield* files.rename(orgId, member, renamed.id, "Pay.txt")).name,
@@ -438,6 +440,7 @@ describe("Files, the second adversarial pass", () => {
       itemOf(yield* files.trash(orgId, owner, [clients]));
       const again = yield* files.folderFor(orgId, "client:c1");
       assert.notStrictEqual(again, harbourline);
+      yield* files.rename(orgId, owner, yield* roleOf("clients"), "New Clients");
       const inTrash = yield* files.get(orgId, member, { id: brief.id }).pipe(Effect.exit);
       itemOf(yield* files.restore(orgId, member, [clients]));
       const afterRestore = yield* files.get(orgId, member, { id: brief.id }).pipe(Effect.exit);
@@ -474,10 +477,7 @@ describe("Files, the second adversarial pass", () => {
     Effect.gen(function* () {
       const { files, sql, stateDir } = yield* setup;
       yield* files.list(orgId, owner, {});
-      const outside = NodePath.join(
-        NodePath.dirname(stateDir),
-        `${NodePath.basename(stateDir)}-out`,
-      );
+      const outside = NodePath.join(stateDir, "outside-staging");
       NodeFS.mkdirSync(outside);
       NodeFS.symlinkSync(outside, NodePath.join(stateDir, "kin", "files-staging"));
       NodeFS.utimesSync(outside, 0, 0);
