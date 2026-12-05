@@ -65,6 +65,7 @@ export type Row = {
   readonly role: string | null;
   readonly recordId: string | null;
   readonly docKey: string | null;
+  readonly sourceKey: string | null;
   readonly docVersion: number | null;
   readonly sha256: string | null;
   readonly bytes: number | null;
@@ -86,7 +87,7 @@ const ROW = `f.file_id AS "fileId", f.serial, f.kind, f.parent_id AS "parentId",
   f.disk_name AS "diskName", f.device, f.inode, f.trashed_reach_json AS "trashedReach",
   f.audience, f.owners_only AS "ownersOnly", f.role, f.record_id AS "recordId",
   (SELECT d.key FROM kin_records d WHERE d.org_id = f.org_id AND d.record_id = f.record_id) AS "docKey",
-  f.doc_version AS "docVersion", f.sha256, f.bytes, f.mime_type AS "mimeType", f.untrusted,
+  f.source_key AS "sourceKey", f.doc_version AS "docVersion", f.sha256, f.bytes, f.mime_type AS "mimeType", f.untrusted,
   f.changed_at AS "changedAt", f.changed_by_kind AS "changedByKind", f.changed_by_id AS "changedById",
   f.changed_by_key AS "changedByKey", f.trashed_at AS "trashedAt",
   f.trashed_by_kind AS "trashedByKind", f.trashed_by_id AS "trashedById",

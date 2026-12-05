@@ -85,6 +85,7 @@ const COPY_MAX_BYTES = 100 * 1024 * 1024;
 const DISK_STEP = Duration.seconds(30);
 /** Rows read at a time while passing over what a viewer can't see. */
 const PAGE = 200;
+const TRASH_PAGE = 500;
 
 const notFound = new KinChatError({
   reason: "not_found",
@@ -99,7 +100,7 @@ export const OUTSIDE_FILES =
 const OWNERS_ONLY = "Only the owner or a co-owner can do that, from their own Avalon Flow app.";
 /** Money and From mail, and every folder under their roles: the owners' by rule, wherever they go. */
 export const ownersRole = (role: string) =>
-  role === "money" || role.startsWith("money.") || role === "mail";
+  role === "found" || role === "money" || role.startsWith("money.") || role === "mail";
 export const OWNERS_ALWAYS = "Money and From mail stay the owners' only, wherever they are.";
 const DOC_IN_DOCS = "Rename, delete or bring back an Avalon Flow document in Docs for now.";
 const TOP = "The top of Files can't be changed.";
@@ -324,6 +325,8 @@ export function build(
     actual?.dev === expected.dev && actual.ino === expected.ino;
   const matchesRow = (info: NodeFS.Stats | undefined, row: Row) =>
     info !== undefined &&
+    Number.isSafeInteger(info.dev) &&
+    Number.isSafeInteger(info.ino) &&
     String(info.dev) === row.device &&
     String(info.ino) === row.inode &&
     (row.kind === "folder" ? info.isDirectory() : info.isFile());
@@ -1399,7 +1402,7 @@ export function build(
     parent: ReadonlyArray<Row>,
     name: string,
     fileId: string,
-    roleFolder = false,
+    mode: "change" | "role" | "found" = "change",
   ) {
     const parentId = parent.at(-1)!.fileId;
     const stored = yield* rowsBy(sql`f.org_id = ${draft.orgId} AND f.parent_id = ${parentId}
@@ -1414,7 +1417,7 @@ export function build(
     const matching = siblings.filter(
       (row) => nameKey(row.name) === key || nameKey(row.diskName) === key,
     );
-    if (!roleFolder && draft.viewer !== undefined && matching.length > 0) {
+    if (mode === "change" && draft.viewer !== undefined && matching.length > 0) {
       const shown = yield* visible(
         draft.orgId,
         draft.viewer,
@@ -1435,7 +1438,7 @@ export function build(
     const foreign = new Set(
       entries.filter((entry) => !tracked.has(entry.normalize("NFC"))).map(nameKey),
     );
-    if (foreign.has(key)) return yield* nameTaken;
+    if (foreign.has(key) && mode !== "found") return yield* nameTaken;
 
     // A hidden sibling must not change the visible name or the success of the operation.
     const claimed = new Set(siblings.flatMap((row) => [nameKey(row.name), nameKey(row.diskName)]));
@@ -1461,6 +1464,7 @@ export function build(
     role: null,
     recordId: null,
     docKey: null,
+    sourceKey: null,
     docVersion: null,
     sha256: null,
     bytes: null,
@@ -1531,7 +1535,13 @@ export function build(
     const fileId = yield* freshId(draft);
     if (fields.role !== undefined && fields.role !== null)
       yield* planRelease(draft, actor, fields.role, fileId);
-    const diskName = yield* freeDiskName(draft, parent, fields.name, fileId, fields.role != null);
+    const diskName = yield* freeDiskName(
+      draft,
+      parent,
+      fields.name,
+      fileId,
+      fields.role === "found" ? "found" : fields.role == null ? "change" : "role",
+    );
     const name = fields.role == null ? fields.name : diskName;
     const target = NodePath.join(yield* placeOf(orgId, parent), diskName);
     const untrusted = fields.untrusted === true || (yield* readOutside(orgId, actor));
@@ -1746,6 +1756,17 @@ export function build(
     }
     return out;
   });
+  const listedTrash = Effect.fn("KinFiles.listedTrash")((orgId: KinOrgId, viewer: Viewer) =>
+    firstVisible(
+      orgId,
+      viewer,
+      (offset) => sql<{ fileId: string }>`SELECT file_id AS "fileId" FROM kin_files
+        WHERE org_id = ${orgId} AND trashed_at IS NOT NULL
+        ORDER BY trashed_at DESC, serial DESC LIMIT ${PAGE} OFFSET ${offset}`,
+      TRASH_PAGE,
+      () => true,
+    ),
+  );
   const list = Effect.fn("KinFiles.list")(function* (
     orgId: KinOrgId,
     actor: FilesActor,
@@ -1760,15 +1781,7 @@ export function build(
     if (input.view !== undefined) {
       const chains =
         input.view === "trash"
-          ? yield* firstVisible(
-              orgId,
-              viewer,
-              (offset) => sql<{ fileId: string }>`SELECT file_id AS "fileId" FROM kin_files
-                WHERE org_id = ${orgId} AND trashed_at IS NOT NULL
-                ORDER BY trashed_at DESC, serial DESC LIMIT ${PAGE} OFFSET ${offset}`,
-              500,
-              () => true,
-            )
+          ? yield* listedTrash(orgId, viewer)
           : yield* firstVisible(
               orgId,
               viewer,
@@ -2639,6 +2652,208 @@ export function build(
   });
 
   const HOLD_PREFIX = `${TEMP_PREFIX}purge-`;
+  const FOUND_NAME = "Found on the computer";
+  const FOUND_SOURCE = "found:";
+  type TrashEntry = { readonly parts: ReadonlyArray<string>; readonly info: NodeFS.Stats };
+  // After a restart there is no proof left for a committed hold; keep it for the check.
+  const reclaimable = new Map<
+    string,
+    {
+      readonly entries: ReadonlyArray<{ readonly parts: ReadonlyArray<string>; readonly row: Row }>;
+      readonly slots: ReadonlyArray<string>;
+    }
+  >();
+  const removeEmpty = (path: string) =>
+    NodeFS.promises.rmdir(path).catch((cause: NodeJS.ErrnoException) => {
+      if (cause.code !== "ENOENT" && cause.code !== "ENOTEMPTY" && cause.code !== "ENOTDIR")
+        throw cause;
+    });
+  const reclaimHold = async (orgId: KinOrgId, hold: string) => {
+    const base = await anchor({ kind: "trash", orgId, parts: [hold] });
+    const authorization = reclaimable.get(base);
+    if (authorization !== undefined) {
+      for (const { parts, row } of authorization.entries.toReversed()) {
+        const path = await anchor({ kind: "trash", orgId, parts: [hold, ...parts] });
+        if (!matchesRow(await lstatOrNone(path), row)) continue;
+        if (row.kind === "folder") await removeEmpty(path);
+        else await NodeFS.promises.rm(path, { force: true });
+      }
+      for (const id of authorization.slots)
+        await removeEmpty(await anchor({ kind: "trash", orgId, parts: [hold, id] }));
+      reclaimable.delete(base);
+    }
+    await removeEmpty(base);
+  };
+  const scanTrash = (orgId: KinOrgId, id: string) =>
+    disk("scanTrash", async () => {
+      const slot = await anchor({ kind: "trash", orgId, parts: [id] });
+      if ((await lstatOrNone(slot))?.isDirectory() !== true) return [];
+      const entries: Array<TrashEntry> = [];
+      const visit = async (dir: string, parts: ReadonlyArray<string>) => {
+        for (const name of (await NodeFS.promises.readdir(dir)).toSorted()) {
+          const path = NodePath.join(dir, name);
+          const info = await lstatOrNone(path);
+          if (info === undefined) continue;
+          const next = [...parts, name];
+          entries.push({ parts: next, info });
+          if (info.isDirectory()) await visit(path, next);
+        }
+      };
+      await visit(slot, [id]);
+      return entries;
+    }).pipe(Effect.mapError(asChatError));
+  const planFound = Effect.fn("KinFiles.planFound")(function* (
+    draft: Draft,
+    parent: ReadonlyArray<Row>,
+    batchId: string,
+    entries: ReadonlyArray<TrashEntry>,
+    known: ReadonlyMap<string, Row>,
+  ) {
+    const { orgId } = draft;
+    const system: FilesActor = { _tag: "system" };
+    const first = entries[0]!;
+    const firstPath = NodePath.join(...first.parts);
+    const fileId = known.get(firstPath)?.fileId ?? (yield* freshId(draft));
+    const rawName = first.parts.at(-1)!;
+    const checked = checkName(rawName);
+    const targetName = yield* freeDiskName(
+      draft,
+      parent,
+      typeof checked === "string" ? checked : fileNameOf(rawName, ""),
+      fileId,
+      "found",
+    );
+    const slot = yield* checkPlace({ kind: "trash", orgId, parts: [first.parts[0]!] }).pipe(
+      Effect.mapError(asChatError),
+    );
+    const from = NodePath.join(slot, ...first.parts.slice(1));
+    const target = NodePath.join(yield* placeOf(orgId, parent), targetName);
+    draft.steps.push({
+      ...diskAct(
+        "findInTrash",
+        async () => {
+          const fromParent = await parentOf(from);
+          const toParent = await parentOf(target);
+          if (!(await placedAt(from, fromParent, first.info))) throw fail("ESTALE");
+          if ((await lstatOrNone(target)) !== undefined) throw fail("EEXIST");
+          await NodeFS.promises.rename(from, target);
+          return async (late) => {
+            if (
+              !(await placedAt(target, toParent, first.info)) ||
+              !sameInode(await parentAt(from), fromParent) ||
+              (await lstatOrNone(from)) !== undefined ||
+              late.stale
+            )
+              return;
+            await NodeFS.promises.rename(target, from);
+          };
+        },
+        [touch(orgId, fileId, target)],
+      ),
+      index: Effect.void,
+    });
+
+    const indexed = new Map<string, string>();
+    const names = new Set<string>();
+    for (const entry of entries) {
+      const top = entry === first;
+      const key = NodePath.join(...entry.parts);
+      const parentId = top ? parent.at(-1)!.fileId : indexed.get(NodePath.dirname(key));
+      if (
+        parentId === undefined ||
+        parent.length + entry.parts.length - first.parts.length >= MAX_CHAIN
+      )
+        continue;
+      if (!entry.info.isDirectory() && !entry.info.isFile()) continue;
+      const diskName = top ? targetName : entry.parts.at(-1)!;
+      const name = checkName(diskName);
+      if (typeof name !== "string") continue;
+      const claim = `${parentId}/${storedNameKey(diskName)}`;
+      if (names.has(claim)) continue;
+      names.add(claim);
+      const prior = known.get(key);
+      const id = top ? fileId : (prior?.fileId ?? (yield* freshId(draft)));
+      indexed.set(key, id);
+      if (prior !== undefined) {
+        // A listed folder does not authorize deletion of these unlisted rows or their bytes.
+        const role = prior.role === null ? null : released(prior.role, id);
+        draft.rows.set(id, {
+          ...prior,
+          parentId,
+          name,
+          diskName,
+          role,
+          ownersOnly: 1,
+          audience: "owners",
+        });
+        draft.steps.push(
+          indexOnly(
+            Effect.gen(function* () {
+              const at = yield* Clock.currentTimeMillis;
+              yield* sql`UPDATE kin_files SET parent_id = ${parentId}, name = ${name},
+              name_key = ${storedNameKey(name)}, disk_name = ${diskName},
+              disk_key = ${storedNameKey(diskName)}, role = ${role},
+              owners_only = 1, audience = 'owners'
+            WHERE org_id = ${orgId} AND file_id = ${id}`;
+              yield* touched(orgId, id, system, at);
+              yield* record(
+                orgId,
+                system,
+                batchId,
+                {
+                  fileId: id,
+                  op: "move",
+                  fromParent: prior.parentId,
+                  fromName: prior.name,
+                  toParent: parentId,
+                  toName: name,
+                },
+                at,
+              );
+            }),
+          ),
+        );
+        continue;
+      }
+      const source = { path: NodePath.join(slot, ...entry.parts.slice(1)), name, linkable: false };
+      const content =
+        entry.info.isFile() && entry.info.size <= COPY_MAX_BYTES
+          ? yield* sha256Of(source.path).pipe(Effect.mapError(asChatError))
+          : undefined;
+      if (content !== undefined) yield* keepCopy(orgId, source, content);
+      const fields = {
+        fileId: id,
+        parentId,
+        kind: entry.info.isDirectory() ? ("folder" as const) : ("file" as const),
+        name,
+        diskName,
+        audience: "owners" as const,
+        ownersOnly: true,
+        sourceKey: FOUND_SOURCE + id,
+        sha256: content?.sha256 ?? null,
+        bytes: entry.info.isFile() ? (content?.bytes ?? entry.info.size) : null,
+        mimeType: entry.info.isFile() ? "application/octet-stream" : null,
+        identity: entry.info,
+        untrusted: true,
+      };
+      draft.rows.set(id, sketch({ ...fields, ownersOnly: 1, untrusted: 1 }));
+      draft.steps.push(
+        indexOnly(
+          Effect.gen(function* () {
+            const at = yield* Clock.currentTimeMillis;
+            yield* insertRow(orgId, system, fields, at);
+            yield* record(
+              orgId,
+              system,
+              batchId,
+              { fileId: id, op: "make", toParent: parentId, toName: name },
+              at,
+            );
+          }),
+        ),
+      );
+    }
+  });
   /**
    * What an earlier purge left set aside (it stopped, or the host did): back to its slot while
    * its row is in Trash, else reclaimed; and slots no trashed row names, as below. Runs under the
@@ -2665,28 +2880,20 @@ export function build(
     const rows = yield* sql<{ fileId: string; trashed: number }>`SELECT file_id AS "fileId",
         trashed_at IS NOT NULL AS trashed FROM kin_files
       WHERE org_id = ${orgId} AND file_id IN ${sql.in(ids)}`;
-    const kept = new Set(rows.map((row) => row.fileId));
     const inTrash = new Set(rows.flatMap((row) => (row.trashed === 1 ? [row.fileId] : [])));
     yield* disk("recoverHolds", async () => {
       for (const { hold, ids } of found.holds) {
         for (const id of ids) {
+          if (!inTrash.has(id)) continue;
           const aside = await anchor({ kind: "trash", orgId, parts: [hold, id] });
           const slot = await anchor({ kind: "trash", orgId, parts: [id] });
-          if (!kept.has(id)) await NodeFS.promises.rm(aside, { recursive: true, force: true });
-          else if ((await lstatOrNone(slot)) === undefined)
-            await NodeFS.promises.rename(aside, slot);
+          if ((await lstatOrNone(slot)) === undefined) await NodeFS.promises.rename(aside, slot);
         }
-        const place = await anchor({ kind: "trash", orgId, parts: [hold] });
-        await NodeFS.promises.rmdir(place).catch(() => undefined);
+        await reclaimHold(orgId, hold);
       }
-      // A slot no row is in Trash for: empty once its item came back (removed), or holding the
-      // bytes of an item since deleted for good (reclaimed). A live item's slot that still
-      // holds anything is never touched.
       for (const id of found.slots) {
         if (inTrash.has(id)) continue;
-        const slot = await anchor({ kind: "trash", orgId, parts: [id] });
-        if (kept.has(id)) await NodeFS.promises.rmdir(slot).catch(() => undefined);
-        else await NodeFS.promises.rm(slot, { recursive: true, force: true });
+        await removeEmpty(await anchor({ kind: "trash", orgId, parts: [id] }));
       }
     }).pipe(
       Effect.catchCause((cause) =>
@@ -2708,6 +2915,94 @@ export function build(
     yield* recoverHolds(orgId);
     const batchId = newBatch();
     const hold = `${HOLD_PREFIX}${NodeCrypto.randomUUID()}`;
+    const draft = draftOf(orgId);
+    const indexed = yield* rowsBy(sql`f.org_id = ${orgId} ORDER BY f.serial`);
+    const byId = new Map(indexed.map((row) => [row.fileId, row]));
+    const purging = new Set(rows.map((row) => row.fileId));
+    const expected = new Map<string, Row>();
+    const protectedIds = new Set<string>();
+    for (const row of indexed) {
+      const chain = chainIn(byId, row.fileId);
+      const slot = chain.findLastIndex((node) => node.trashedAt !== null);
+      if (slot >= 0 && purging.has(chain[slot]!.fileId)) {
+        const path = NodePath.join(
+          chain[slot]!.fileId,
+          ...chain.slice(slot).map((node) => node.diskName),
+        );
+        expected.set(path, row);
+      } else if (row.device !== null && row.inode !== null) {
+        protectedIds.add(`${row.device}/${row.inode}`);
+      }
+    }
+    const reclaim: Array<{ parts: ReadonlyArray<string>; row: Row }> = [];
+    let found: ReadonlyArray<Row> | undefined;
+    let extras = 0;
+    const known = new Map<string, Row>();
+    for (const row of rows) {
+      const entries = yield* scanTrash(orgId, row.fileId);
+      const foreign = new Map<string, Array<TrashEntry>>();
+      for (const entry of entries) {
+        const path = NodePath.join(...entry.parts);
+        const tracked = expected.get(path);
+        if (
+          tracked !== undefined &&
+          !purging.has(tracked.fileId) &&
+          matchesRow(entry.info, tracked)
+        )
+          known.set(path, tracked);
+        const under = foreign.get(NodePath.dirname(path));
+        if (under !== undefined) {
+          under.push(entry);
+          foreign.set(path, under);
+        } else if (
+          tracked !== undefined &&
+          purging.has(tracked.fileId) &&
+          matchesRow(entry.info, tracked) &&
+          !protectedIds.has(`${entry.info.dev}/${entry.info.ino}`)
+        ) {
+          reclaim.push({ parts: entry.parts, row: tracked });
+        } else {
+          foreign.set(path, [entry]);
+        }
+      }
+      for (const group of new Set(foreign.values())) {
+        if (found === undefined) {
+          const root = indexed.find((one) => one.parentId === null);
+          if (root === undefined) return yield* notFound;
+          const held = yield* roleRow(orgId, "found");
+          if (held === undefined) {
+            const folder = yield* planNew(
+              draft,
+              { _tag: "system" },
+              batchId,
+              [root],
+              {
+                kind: "folder",
+                name: FOUND_NAME,
+                audience: "owners",
+                ownersOnly: true,
+                role: "found",
+              },
+              "make",
+            );
+            found = [root, folder];
+          } else {
+            found = chainIn(byId, held.fileId);
+            const path = yield* placeOf(orgId, found);
+            if (!matchesRow(yield* statOf(path).pipe(Effect.mapError(asChatError)), held))
+              return yield* nameTaken;
+          }
+        }
+        yield* planFound(draft, found, batchId, group, known);
+        extras += group.length;
+      }
+    }
+    if (
+      [...expected.values()].some((row) => !purging.has(row.fileId) && !draft.rows.has(row.fileId))
+    )
+      return yield* invalid(
+        diskMessage({ _tag: "DiskFailure", code: "ESTALE" }, "Trash wasn't emptied"),
+      );
     const notEmptied = (failure: DiskFailure) =>
       invalid(diskMessage(failure, "Trash wasn't emptied"));
     // A staging step given up on (a slow disk, a dropped tap) still finishes on disk: the
@@ -2756,17 +3051,27 @@ export function build(
           },
           at,
         );
-        yield* sql`WITH RECURSIVE down(file_id) AS (
-              SELECT ${row.fileId}
-              UNION SELECT k.file_id FROM kin_files k JOIN down ON k.parent_id = down.file_id
-                WHERE k.org_id = ${orgId} AND k.trashed_at IS NULL
-            )
-            DELETE FROM kin_files WHERE org_id = ${orgId} AND file_id IN (SELECT file_id FROM down)`;
+        const root = indexed.find((one) => one.parentId === null);
+        if (root !== undefined)
+          yield* sql`UPDATE kin_files SET parent_id = ${root.fileId}
+            WHERE org_id = ${orgId} AND parent_id = ${row.fileId} AND trashed_at IS NOT NULL`;
+        yield* sql`DELETE FROM kin_files WHERE org_id = ${orgId} AND file_id = ${row.fileId}`;
       }),
     }));
     const aside = disk("hold", () => anchor({ kind: "trash", orgId, parts: [hold] }));
-    yield* run(steps).pipe(
-      // Put back, the hold is empty: remove it only if so, never what failed to go back.
+    const settle = aside.pipe(
+      Effect.tap((path) =>
+        Effect.sync(() =>
+          reclaimable.set(path, {
+            entries: reclaim,
+            slots: rows.map((row) => row.fileId),
+          }),
+        ),
+      ),
+      Effect.andThen(disk("reclaim", () => reclaimHold(orgId, hold))),
+      Effect.catchCause((cause) => Effect.logWarning("Kin couldn't reclaim emptied Trash.", cause)),
+    );
+    yield* run([...draft.steps, ...steps, { ...indexOnly(Effect.void), settle }]).pipe(
       Effect.onError(() =>
         aside.pipe(
           Effect.flatMap((path) => disk("dropHold", () => NodeFS.promises.rmdir(path))),
@@ -2774,13 +3079,10 @@ export function build(
         ),
       ),
     );
-    // Not reclaimed now (a busy disk), the next purge or sweep reclaims it: its rows are gone.
-    yield* aside.pipe(
-      Effect.flatMap((path) =>
-        disk("reclaim", () => NodeFS.promises.rm(path, { recursive: true, force: true })),
-      ),
-      Effect.catchCause((cause) => Effect.logWarning("Kin couldn't reclaim emptied Trash.", cause)),
-    );
+    if (extras > 0)
+      yield* Effect.logInfo("Files kept extra items from Trash under Found on the computer.", {
+        count: extras,
+      });
     yield* dropUnusedCopies(orgId);
     return rows.length;
   });
@@ -2794,7 +3096,7 @@ export function build(
     if (!isOwnTap(actor) || !viewer.all) return yield* refused(OWNERS_ONLY);
     return yield* lockedChange(
       Effect.gen(function* () {
-        const rows = yield* rowsBy(sql`f.org_id = ${orgId} AND f.trashed_at IS NOT NULL`);
+        const rows = (yield* listedTrash(orgId, viewer)).map((chain) => chain.at(-1)!);
         if (rows.length !== count)
           return yield* invalid(
             `Trash holds ${rows.length} now, not ${count}. Look again before emptying it.`,
@@ -3450,6 +3752,11 @@ export function build(
               .slice(1)
               .map((node) => node.name)
               .join(" › ") || "Files";
+      if (
+        row.sourceKey?.startsWith(FOUND_SOURCE) ||
+        chain.slice(0, -1).some((one) => one.role === "found")
+      )
+        problems.push({ id: row.fileId, path: shown, problem: "unknown" });
       const place = diskPathOf(orgId, chain);
       if (row.trashedAt === null && row.parentId !== null) {
         const dir = NodePath.join(
@@ -3535,6 +3842,23 @@ export function build(
         }
       }
     }
+    const orphaned = yield* disk("checkTrash", async () => {
+      const path = await anchor({ kind: "trash", orgId, parts: [] });
+      const ids = new Set(rows.filter((row) => row.trashedAt !== null).map((row) => row.fileId));
+      const unknown = [];
+      for (const entry of (await NodeFS.promises.readdir(path)).toSorted()) {
+        if (ids.has(entry)) continue;
+        const slot = NodePath.join(path, entry);
+        const info = await lstatOrNone(slot);
+        if (
+          info !== undefined &&
+          (!info.isDirectory() || (await NodeFS.promises.readdir(slot)).length > 0)
+        )
+          unknown.push(entry);
+      }
+      return unknown;
+    }).pipe(Effect.orElseSucceed(() => []));
+    for (const entry of orphaned) problems.push({ path: `Trash › ${entry}`, problem: "unknown" });
     return { checkedAt: iso(yield* Clock.currentTimeMillis), problems };
   });
 
