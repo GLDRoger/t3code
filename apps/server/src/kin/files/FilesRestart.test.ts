@@ -31,11 +31,11 @@ const stop = (input: CrashInput) =>
       await runProcess(process.execPath, [worker, JSON.stringify(input)], { signal });
     } catch (error) {
       if (error instanceof Error && "code" in error && error.code === stoppedAfterSyscall) return;
-      throw new Error(`Crash boundary ${input.operation} / ${input.boundary.method} was missed`, {
+      return new Error(`Crash boundary ${input.operation} / ${input.boundary.method} was missed`, {
         cause: error,
       });
     }
-    throw new Error("Crash worker exited normally");
+    return new Error("Crash worker exited normally");
   });
 
 const live = "^kin/files/[^/]+/Company/";
@@ -177,7 +177,10 @@ function disagreements(
   return problems;
 }
 
-const checkBoundary = ([operation, phase, boundary]: readonly [Operation, string, Boundary]) =>
+const checkBoundary = (
+  [operation, phase, boundary]: readonly [Operation, string, Boundary],
+  open = false,
+) =>
   Effect.gen(function* () {
     yield* TestClock.setTime(60_000);
     const sample = yield* fixture;
@@ -199,7 +202,7 @@ const checkBoundary = ([operation, phase, boundary]: readonly [Operation, string
     }
     const [db] = yield* sql<{ name: string; file: string }>`PRAGMA database_list`;
     const filename = db!.file;
-    yield* stop({
+    const missed = yield* stop({
       operation,
       boundary,
       filename,
@@ -211,6 +214,11 @@ const checkBoundary = ([operation, phase, boundary]: readonly [Operation, string
       item,
       folder,
     });
+    // A missed stop point must not count as an open row's known fault: passing makes `fails: true` report it.
+    if (missed !== undefined) {
+      if (open) return;
+      return yield* Effect.die(missed);
+    }
     yield* Effect.gen(function* () {
       const restarted = yield* sample.restart;
       const reopenedSql = yield* SqlClient.SqlClient;
@@ -274,6 +282,6 @@ it.effect.each(testCases(boundaries))("restart after $title", ({ boundary }) =>
 
 it.effect.each(testCases(openBoundaries))(
   "restart after $title",
-  ({ boundary }) => checkBoundary(boundary),
+  ({ boundary }) => checkBoundary(boundary, true),
   { fails: true },
 );

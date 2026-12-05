@@ -45,7 +45,8 @@ const seedCheck = (seed: number) =>
   });
 
 const seeds = (selection: string | undefined) => {
-  if (selection === undefined) return [1, 2, 17, 42];
+  // Together these reach every outcome kind seeds 1-500 reach, including a successful Restore and Undo.
+  if (selection === undefined) return [161, 320, 453, 159];
   const match = /^(\d+)(?:-(\d+))?$/.exec(selection);
   if (match === null) throw new Error("KIN_FILES_SEEDS expects a seed or an inclusive range");
   const start = Number(match[1]);
