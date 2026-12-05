@@ -8,7 +8,7 @@ import { KinWorkspace } from "../gendocs/workspace.ts";
 import * as KinShell from "../shell/KinShell.ts";
 import { sectionOfRegister } from "../shell/sections.ts";
 import { formatMinor } from "../work/money.ts";
-import { ownerZone } from "../work/recordRows.ts";
+import { requireOwnerZone } from "../work/recordRows.ts";
 import { allLists, type FieldDef } from "../work/registers.ts";
 import { findBankList } from "../work/statements/bankList.ts";
 
@@ -127,6 +127,6 @@ export const readSessionDefinitions = Effect.fn("KinSessionDefinitions.read")(fu
     budgets,
     recipes,
     moneyOn,
-    zone: yield* ownerZone(orgId),
+    zone: yield* requireOwnerZone(orgId),
   };
 });

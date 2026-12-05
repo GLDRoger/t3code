@@ -1484,16 +1484,21 @@ export const readOwnerZone = Effect.fn("KinRecords.readOwnerZone")(function* (or
       };
 });
 
-export const ownerZone = Effect.fn("KinRecords.ownerZone")(function* (orgId: KinOrgId) {
-  const result = yield* readOwnerZone(orgId).pipe(Effect.result);
-  if (result._tag === "Failure") {
-    yield* Effect.logWarning("Could not load owner time zone; using the host's zone", { orgId });
-    return unsetOwnerZone();
-  }
-  if (result.success.source === "invalid")
-    yield* Effect.logWarning("Invalid owner time zone; using the host's zone", { orgId });
-  return result.success.zone;
-});
+export const requireOwnerZone = Effect.fn("KinRecords.requireOwnerZone")((orgId: KinOrgId) =>
+  readOwnerZone(orgId).pipe(Effect.map(({ zone }) => zone)),
+);
+
+export const ownerZone = Effect.fn("KinRecords.ownerZone")((orgId: KinOrgId) =>
+  readOwnerZone(orgId).pipe(
+    Effect.tap(({ source }) =>
+      source === "invalid"
+        ? Effect.logWarning("Invalid owner time zone; using the host's zone", { orgId })
+        : Effect.void,
+    ),
+    Effect.map(({ zone }) => zone),
+    Effect.orElseSucceed(unsetOwnerZone),
+  ),
+);
 
 const dayStart = (day: string, zone: string) => {
   const [year, month, date] = day.split("-").map((part) => Number.parseInt(part, 10));

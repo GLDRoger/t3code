@@ -7,7 +7,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
-import { ownerZone, readOwnerZone } from "../work/recordRows.ts";
+import { readOwnerZone } from "../work/recordRows.ts";
 
 export interface MemoryItem {
   readonly head: MemoryItemHead;
@@ -66,9 +66,19 @@ const make = Effect.gen(function* () {
         Effect.mapError((cause) => new MemoryHistoryError({ orgId, cause })),
       );
     }),
-    ownerTimeZone: Effect.fn("MemoryCache.ownerTimeZone")((orgId) =>
-      ownerZone(orgId).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
-    ),
+    ownerTimeZone: Effect.fn("MemoryCache.ownerTimeZone")(function* (orgId) {
+      const result = yield* readOwnerZone(orgId).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+        Effect.result,
+      );
+      if (result._tag === "Failure") {
+        yield* Effect.logWarning("Could not load memory owner time zone; using UTC", { orgId });
+        return "UTC";
+      }
+      if (result.success.source === "invalid")
+        yield* Effect.logWarning("Invalid owner time zone; using the host's zone", { orgId });
+      return result.success.zone;
+    }),
     lastReads: Effect.fn("MemoryCache.lastReads")(function* (orgId) {
       const rows = yield* sql<{ item_id: string; last_read_at: number }>`
         SELECT item_id, last_read_at FROM kin_memory_reads WHERE org_id = ${orgId} ORDER BY item_id

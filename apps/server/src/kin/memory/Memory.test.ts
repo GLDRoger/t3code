@@ -62,7 +62,7 @@ it.effect("memory and Work use the saved owner zone or the host zone", () =>
     yield* sql`UPDATE kin_trigger_settings SET time_zone = 'Invented/Invalid' WHERE org_id = ${orgA}`;
     expect(yield* readBoth).toEqual([host, host]);
     yield* sql`DROP TABLE kin_trigger_settings`;
-    expect(yield* readBoth).toEqual([host, host]);
+    expect(yield* readBoth).toEqual(["UTC", host]);
   }).pipe(Effect.provide(MemoryCache.layer.pipe(Layer.provideMerge(databaseLayer)))),
 );
 
@@ -799,9 +799,11 @@ it.effect(
         yield* memory.record(orgA, "main", yield* memory.anchor(orgA, "main"), repository.commit());
         yield* memory.prepareWakeup(orgA);
         expect(yield* memory.readIndex(orgA)).toContain("As of ");
-        expect(messages.some((message) => message.includes("Could not load owner time zone"))).toBe(
-          true,
-        );
+        expect(
+          messages.some((message) =>
+            message.includes("Could not load memory owner time zone; using UTC"),
+          ),
+        ).toBe(true);
         expect(
           messages.some((message) => message.includes("Could not load memory read history")),
         ).toBe(true);

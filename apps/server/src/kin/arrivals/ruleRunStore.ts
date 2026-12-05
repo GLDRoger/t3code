@@ -4,7 +4,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { KinRefreshObserver } from "../chat/KinRefreshHub.ts";
-import { ownerZone } from "../work/recordRows.ts";
+import { requireOwnerZone } from "../work/recordRows.ts";
 import { monthlyMailRuleLimit } from "./ruleLimit.ts";
 
 /** Rules and their runs show in Settings; the calling service provides the observer it was built with. */
@@ -37,7 +37,7 @@ export const refundRuleWakes = Effect.fn("KinMailRules.refundWakes")(function* (
     WHERE r.org_id = ${orgId} AND r.event_id IN ${sql.in(eventIds)} AND r.state = 'woke'
       AND r.manual = 0 AND r.settled_at IS NULL`;
   if (wakes.length === 0) return;
-  const zone = yield* ownerZone(orgId);
+  const zone = yield* requireOwnerZone(orgId);
   for (const wake of wakes) {
     const { month } = monthlyMailRuleLimit(
       { month: null, fired: 0, monthlyCap: 1 },
