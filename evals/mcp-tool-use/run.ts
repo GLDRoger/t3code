@@ -1234,10 +1234,7 @@ export const withDevices = Effect.fn("evaluateMcpToolUse.withDevices")(function*
     { ...world, devices: world.devices },
     sample.base.environment,
   );
-  for (const call of [
-    ...(sample.testCase.setup.priorTurns ?? []).flatMap((t) => t.toolCalls ?? []),
-    ...SessionWire.earlierCalls(sample.testCase),
-  ]) {
+  for (const call of SessionWire.priorToolCalls(sample.testCase)) {
     if (call.result !== "default" || !isDeviceTool(call.tool)) continue;
     sample.priorResults.set(call, (yield* sample.devices.call(call.tool, call.input)).text);
   }
@@ -1254,10 +1251,7 @@ export const withBackgroundWait = Effect.fn("evaluateMcpToolUse.withBackgroundWa
   if (running === undefined) return;
   const backgroundWait = yield* makeBackgroundWait(running);
   sample.backgroundWait = backgroundWait;
-  for (const call of [
-    ...(sample.testCase.setup.priorTurns ?? []).flatMap((t) => t.toolCalls ?? []),
-    ...SessionWire.earlierCalls(sample.testCase),
-  ]) {
+  for (const call of SessionWire.priorToolCalls(sample.testCase)) {
     if (call.result !== "default" || call.tool !== "t3_background_wait") continue;
     const result = yield* backgroundWait(call.input);
     sample.priorResults.set(call, result.text);
@@ -3735,12 +3729,9 @@ const main = Effect.gen(function* () {
   }
   // The raw arm has no PR or issue tools, so a case whose prior turns call one cannot be replayed.
   const replaysForgeTool = (testCase: McpToolUseCase) =>
-    [
-      ...(testCase.setup.priorTurns ?? []).flatMap((turn) => turn.toolCalls ?? []),
-      ...(sessionLayout(testCase, flags["kin-layout"], codex)
-        ? SessionWire.earlierCalls(testCase)
-        : []),
-    ].some((call) => forgeToolNames.has(`${T3_PREFIX}${call.tool}`));
+    SessionWire.priorToolCalls(testCase, sessionLayout(testCase, flags["kin-layout"], codex)).some(
+      (call) => forgeToolNames.has(`${T3_PREFIX}${call.tool}`),
+    );
   const unreplayable =
     flags.arm === "raw" ? selectedCases.filter(replaysForgeTool).map(({ id }) => id) : [];
   if (unreplayable.length > 0) {
