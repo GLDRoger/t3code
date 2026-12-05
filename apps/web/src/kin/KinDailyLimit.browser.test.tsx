@@ -8,7 +8,7 @@ import { AppAtomRegistryProvider } from "../rpc/atomRegistry";
 import { KinDailyLimitSetting } from "./KinDailyLimit";
 
 const host = vi.hoisted(() => ({
-  limits: { leadUnits: 2_000_000, workerUnits: 6_000_000 } as KinBudgetLimits,
+  limits: { leadUnits: 5_000_000, workerUnits: 6_000_000 } as KinBudgetLimits,
   calls: [] as KinBudgetLimits[],
   show: () => {},
 }));
@@ -30,7 +30,7 @@ vi.mock(import("./kinClient"), async (importOriginal) => {
     leadUnits: 2_500_000,
     workerUnits: 40_000,
     limits: host.limits,
-    usual: { leadUnits: 2_000_000, workerUnits: 6_000_000 },
+    usual: { leadUnits: 5_000_000, workerUnits: 6_000_000 },
   });
   const read = A.make(() => R.success(budget())).pipe(A.keepAlive);
   const allowed = A.make(true);
@@ -67,7 +67,7 @@ vi.mock("../state/use-atom-command", async () => {
 });
 
 function setup() {
-  host.limits = { leadUnits: 2_000_000, workerUnits: 6_000_000 };
+  host.limits = { leadUnits: 5_000_000, workerUnits: 6_000_000 };
   host.calls.length = 0;
   host.show();
 }
@@ -88,7 +88,7 @@ describe("Settings → Daily limit", () => {
     setup();
     await using _screen = await render(setting());
     const trigger = page.getByRole("combobox", { name: "Daily limit" });
-    await expect.element(trigger).toHaveTextContent("The usual (2M units a day)");
+    await expect.element(trigger).toHaveTextContent("The usual (5M units a day)");
 
     await pick("No limit");
     const ask = page.getByRole("alertdialog");
@@ -107,11 +107,11 @@ describe("Settings → Daily limit", () => {
       .element(page.getByText("Used today: agents 2.5M units, tasks they started 40k units"))
       .toBeVisible();
 
-    await pick("Twice the usual (4M units a day)");
-    await expect.element(trigger).toHaveTextContent("Twice the usual (4M units a day)");
+    await pick("Twice the usual (10M units a day)");
+    await expect.element(trigger).toHaveTextContent("Twice the usual (10M units a day)");
     expect(page.getByRole("alertdialog").elements()).toHaveLength(0);
     expect(host.calls.at(-1)).toEqual({
-      leadUnits: 4_000_000,
+      leadUnits: 10_000_000,
       workerUnits: 12_000_000,
       teammateUnits: null,
     });

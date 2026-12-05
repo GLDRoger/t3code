@@ -126,7 +126,7 @@ const usageJsonValue = (value: unknown): unknown => {
 };
 // No limit until the owner sets one: a limit nobody chose must never hold the company back.
 const defaults: KinBudgetLimits = { leadUnits: null, workerUnits: null, teammateUnits: null };
-export const USUAL_LIMITS = { leadUnits: 2_000_000, workerUnits: 6_000_000 };
+export const USUAL_LIMITS = { leadUnits: 5_000_000, workerUnits: 6_000_000 };
 const WARN_AT = 0.8;
 const RESET_JITTER_MINUTES = 6 * 60;
 const CHAT_TAGS = ["chat.message", "widget.action", "chat.reaction"];

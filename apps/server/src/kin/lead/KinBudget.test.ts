@@ -389,7 +389,6 @@ describe("KinBudget", () => {
       yield* seed;
       const budget = yield* Budget.KinBudget;
       const sql = yield* SqlClient.SqlClient;
-      // F52: the code default was 2,000,000 units, about 47 Opus turns for the whole company.
       yield* budget.get(orgId);
       yield* sql`UPDATE kin_budget SET lead_units = 50000000, worker_units = 50000000
         WHERE org_id = ${orgId}`;
@@ -414,7 +413,7 @@ describe("KinBudget", () => {
         assert.isFalse(yield* limited);
       });
       yield* unlimited;
-      assert.deepStrictEqual(fresh.usual, Budget.USUAL_LIMITS);
+      assert.deepStrictEqual(fresh.usual, { leadUnits: 5_000_000, workerUnits: 6_000_000 });
       // Use is still counted and shown, and no limit is ever said to be near.
       yield* sql`INSERT INTO kin_wakeups (org_id, wakeup_id, agent_id, model, started_at, status, event_ids) VALUES (${orgId}, 'unlimited', ${agentId}, 'cheap', 0, 'completed', '[]')`;
       yield* budget.charge({ orgId, wakeupId: KinWakeupId.make("unlimited"), usage });
