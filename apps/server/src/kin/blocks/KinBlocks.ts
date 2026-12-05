@@ -7,16 +7,29 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { DAY_MS, WEEK_MS } from "../durations.ts";
 
+export interface BlockHit {
+  readonly rule: string;
+  readonly attempted: string;
+  readonly place: string;
+  readonly orgId: KinOrgId;
+  readonly agentId?: string | undefined;
+  readonly personId?: string | undefined;
+  readonly wakeupId?: string | undefined;
+}
+
+/** Set while a read tool runs on a reader (`mcp/readTools.ts`), which records these after it. */
+export const heldBlocks = Context.Reference<Array<BlockHit> | undefined>(
+  "t3/kin/blocks/KinBlocks/heldBlocks",
+  { defaultValue: () => undefined },
+);
+
 export const record = Effect.fn("KinBlocks.record")(
-  function* (hit: {
-    readonly rule: string;
-    readonly attempted: string;
-    readonly place: string;
-    readonly orgId: KinOrgId;
-    readonly agentId?: string | undefined;
-    readonly personId?: string | undefined;
-    readonly wakeupId?: string | undefined;
-  }) {
+  function* (hit: BlockHit) {
+    const held = yield* heldBlocks;
+    if (held !== undefined) {
+      held.push(hit);
+      return;
+    }
     const sql = yield* SqlClient.SqlClient;
     yield* sql`INSERT INTO kin_gate_hits (at, rule, attempted, place, org_id, agent_id, person_id, wakeup_id)
       VALUES (${yield* Clock.currentTimeMillis}, ${hit.rule}, ${hit.attempted}, ${hit.place},

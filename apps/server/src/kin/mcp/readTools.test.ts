@@ -544,3 +544,16 @@ it.effect("an expense a statement's Confirm made marks the turn outside-read whe
     }
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );
+
+it.effect("counts a refused read tool, though the refusal ran on a reader", () =>
+  Effect.gen(function* () {
+    yield* startOwner();
+    const sql = yield* SqlClient.SqlClient;
+    // No turn is running, so the gate refuses the read.
+    const refused = yield* call("docs_search", { query: "Grove" }).pipe(Effect.exit);
+    assert.strictEqual(refused._tag, "Failure");
+    assert.deepStrictEqual(yield* sql`SELECT attempted FROM kin_gate_hits ORDER BY at`, [
+      { attempted: "docs_search" },
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
