@@ -1,6 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- the isolated reader process is an external runtime boundary.
 import * as NodeBuffer from "node:buffer";
-import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -8,7 +7,6 @@ import * as NodeURL from "node:url";
 
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
@@ -16,6 +14,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import { limitedCommand } from "../../gendocs/render.ts";
+import { runCapped } from "../../runCapped.ts";
 import { type FileOutcome, TOO_LARGE } from "./statementFiles.ts";
 
 /**
@@ -37,7 +36,6 @@ export type ReaderLimits = {
 // under a second, under 300 MB resident. The caps leave room for real banks' PDFs, with their
 // embedded fonts, on a slow machine; two readers at once stay near 2 GB.
 export const READER_LIMITS: ReaderLimits = { heapMb: 512, timeoutMs: 30_000, residentMb: 1024 };
-const SAMPLE_MS = 250;
 const CPU_SECONDS = 60;
 // Only where no systemd scope holds it: V8 and the allocator reserve far more than they touch.
 const ADDRESS_SPACE_KIB = 8 * 1024 * 1024;
@@ -131,31 +129,6 @@ export type ReaderRun = {
   readonly peakKib: number;
 };
 
-type Ended = {
-  readonly code: number | null;
-  readonly signal: NodeJS.Signals | null;
-  readonly stdout: string;
-  readonly heapExhausted: boolean;
-  readonly stopped: Stopped | undefined;
-  readonly peakKib: number;
-};
-
-/** A process's resident memory in KiB, by its PID, or undefined once it is gone. */
-const residentKib = (platform: NodeJS.Platform, pid: number) =>
-  new Promise<number | undefined>((resolve) => {
-    if (platform === "linux")
-      return NodeFS.readFile(`/proc/${pid}/status`, "utf8", (error, text) =>
-        resolve(error ? undefined : Number(/^VmRSS:\s+(\d+)/m.exec(text)?.[1] ?? Number.NaN)),
-      );
-    if (platform === "win32") return resolve(undefined);
-    NodeChildProcess.execFile(
-      "/bin/ps",
-      ["-o", "rss=", "-p", String(pid)],
-      { timeout: 2_000, windowsHide: true },
-      (error, stdout) => resolve(error ? undefined : Number(stdout.trim())),
-    );
-  });
-
 /** What Node, or Electron run as Node, needs to start: nothing of the server's own secrets. */
 export const readerEnv = (environment: NodeJS.ProcessEnv, temp: string, heapMb: number) => {
   const kept = (name: string) => {
@@ -226,81 +199,31 @@ export const runReader = Effect.fn("KinStatements.runReader")(
             addressSpaceKiB:
               scoped.unit === undefined && platform === "linux" ? ADDRESS_SPACE_KIB : undefined,
           });
-    const finished = yield* Effect.callback<Ended>((resume, signal) => {
-      const child = NodeChildProcess.spawn(command.command, [...command.args], {
-        cwd: temp,
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-        env,
-      });
-      let stopped: Stopped | undefined;
-      let peakKib = 0;
-      const stop = (why: Stopped) => {
-        stopped ??= why;
-        child.kill("SIGKILL");
-      };
-      // Interrupted at the time limit or by its caller, the reader is killed at once.
-      signal.addEventListener("abort", () => stop("time"));
-      let sampling = false;
-      // @effect-diagnostics-next-line globalTimersInEffect:off -- a plain callback around a Node child, outside any fiber.
-      const watch = setInterval(() => {
-        if (sampling || child.pid === undefined) return;
-        sampling = true;
-        void residentKib(platform, child.pid).then((kib) => {
-          sampling = false;
-          if (kib === undefined || !Number.isFinite(kib)) return;
-          peakKib = Math.max(peakKib, kib);
-          if (kib > limits.residentMb * 1024) stop("memory");
-        });
-      }, SAMPLE_MS);
-      const stdout: Array<NodeBuffer.Buffer> = [];
-      let size = 0;
-      let stderr = "";
-      child.stdout.on("data", (chunk: NodeBuffer.Buffer) => {
-        size += chunk.byteLength;
-        if (size > OUTPUT_BYTES) stop("output");
-        else stdout.push(chunk);
-      });
-      // Only enough of stderr to tell a heap exhausted; it is never logged.
-      child.stderr.on("data", (chunk: NodeBuffer.Buffer) => {
-        if (stderr.length < 16_384) stderr += chunk.toString("utf8");
-      });
-      child.stdin.on("error", () => undefined);
-      let done = false;
-      const ended = (code: number | null, exit: NodeJS.Signals | null) => {
-        if (done) return;
-        done = true;
-        clearInterval(watch);
-        resume(
-          Effect.succeed({
-            code,
-            signal: exit,
-            stdout: stopped === undefined ? NodeBuffer.Buffer.concat(stdout).toString("utf8") : "",
-            heapExhausted: OUT_OF_MEMORY.test(stderr),
-            stopped,
-            peakKib,
-          }),
-        );
-      };
-      child.on("error", () => ended(null, null));
-      child.on("close", ended);
-      const secret = NodeBuffer.Buffer.from(
-        password === undefined ? "" : Redacted.value(password),
-        "utf8",
-      );
-      const head = NodeBuffer.Buffer.alloc(4 + secret.byteLength);
-      head.writeUInt32LE(secret.byteLength, 0);
-      secret.copy(head, 4);
-      secret.fill(0);
-      // A pipe write may hold the buffer until it drains, so it is wiped once the pipe closes.
-      child.stdin.once("close", () => head.fill(0));
-      child.stdin.write(head);
-      child.stdin.end(bytes);
-    }).pipe(
-      Effect.timeoutOption(Duration.millis(limits.timeoutMs)),
-      Effect.ensuring(scoped.unit === undefined ? Effect.void : scopes.stop(scoped.unit)),
-    );
-    if (Option.isNone(finished))
+    const ended = yield* runCapped({
+      ...command,
+      env,
+      cwd: temp,
+      timeoutMs: limits.timeoutMs,
+      deadlineWinsUntilClose: true,
+      maxStdout: OUTPUT_BYTES,
+      maxStderr: 16_384,
+      maxResidentKib: limits.residentMb * 1024,
+      stdin: {
+        bytes,
+        sensitivePrefix: () => {
+          const secret = NodeBuffer.Buffer.from(
+            password === undefined ? "" : Redacted.value(password),
+            "utf8",
+          );
+          const head = NodeBuffer.Buffer.alloc(4 + secret.byteLength);
+          head.writeUInt32LE(secret.byteLength, 0);
+          secret.copy(head, 4);
+          secret.fill(0);
+          return head;
+        },
+      },
+    }).pipe(Effect.ensuring(scoped.unit === undefined ? Effect.void : scopes.stop(scoped.unit)));
+    if (ended._tag === "timedOut")
       return {
         outcome: failed(
           `Avalon Flow stopped reading this file after ${Math.round(limits.timeoutMs / 1000)} seconds: it is too complex to read safely. Send a shorter period, or the bank's CSV or Excel download.`,
@@ -308,26 +231,36 @@ export const runReader = Effect.fn("KinStatements.runReader")(
         stopped: "time",
         peakKib: 0,
       } satisfies ReaderRun;
-    const ended = finished.value;
-    const run = (outcome: FileOutcome): ReaderRun => ({
+    const run = (outcome: FileOutcome, stopped?: Stopped): ReaderRun => ({
       outcome,
-      stopped: ended.stopped,
+      stopped,
       peakKib: ended.peakKib,
     });
+    if (ended._tag === "tooLarge")
+      return run(failed(TOO_LARGE), ended.resource === "memory" ? "memory" : "output");
+    if (ended._tag !== "exited") return run(failed(DAMAGED));
     // A kill nobody here sent is the kernel's: a scope's memory limit or the processor-time cap.
     if (
-      ended.stopped === "memory" ||
-      ended.stopped === "output" ||
-      ended.heapExhausted ||
-      (ended.stopped === undefined && (ended.signal === "SIGKILL" || ended.signal === "SIGXCPU"))
+      OUT_OF_MEMORY.test(ended.stderr) ||
+      ended.signal === "SIGKILL" ||
+      ended.signal === "SIGXCPU"
     )
       return run(failed(TOO_LARGE));
     if (ended.code !== 0) return run(failed(DAMAGED));
     return run(
-      Option.match(decodeOutcome(ended.stdout), {
-        onNone: () => failed(DAMAGED),
-        onSome: (outcome): FileOutcome => outcome,
-      }),
+      Option.match(
+        decodeOutcome(
+          NodeBuffer.Buffer.from(
+            ended.stdout.buffer,
+            ended.stdout.byteOffset,
+            ended.stdout.byteLength,
+          ).toString("utf8"),
+        ),
+        {
+          onNone: () => failed(DAMAGED),
+          onSome: (outcome): FileOutcome => outcome,
+        },
+      ),
     );
   },
   Effect.scoped,

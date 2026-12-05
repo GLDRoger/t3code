@@ -140,8 +140,74 @@ it.live("stops a child at the time cap and at the output cap, and gives it no en
         : [],
       [3, "", "broken"],
     );
+    const missing = yield* Render.runCapped({
+      command: "/nonexistent-kin-helper",
+      args: [],
+      env: {},
+      cwd: "/",
+      timeoutMs: 10_000,
+      maxStdout: 1000,
+    });
+    assert.include(missing, { _tag: "notStarted", signal: null });
   }),
 );
+
+it.live("writes string, binary, and framed input through stdin", () =>
+  Effect.gen(function* () {
+    const options = {
+      command: "/bin/cat",
+      args: [],
+      env: {},
+      cwd: "/",
+      timeoutMs: 10_000,
+      maxStdout: 1000,
+    };
+    const prefix = Uint8Array.of(1, 0, 0, 0, 42);
+    for (const [stdin, expected] of [
+      ["note", Array.from(new TextEncoder().encode("note"))],
+      [Uint8Array.of(0, 255), [0, 255]],
+      [{ sensitivePrefix: () => prefix, bytes: Uint8Array.of(0, 255) }, [1, 0, 0, 0, 42, 0, 255]],
+    ] as const) {
+      const run = yield* Render.runCapped({ ...options, stdin });
+      assert.deepStrictEqual(
+        run._tag === "exited" ? [run.code, Array.from(run.stdout)] : [run._tag],
+        [0, Array.from(expected)],
+      );
+    }
+    assert.deepStrictEqual(Array.from(prefix), [0, 0, 0, 0, 0]);
+  }),
+);
+
+it.live("reaps a helper stopped at the deadline even while its stdin write is pending", () => {
+  const options = {
+    command: "/bin/sh",
+    args: ["-c", "kill -STOP $$"],
+    env: {},
+    cwd: "/",
+    timeoutMs: 200,
+    maxStdout: 1000,
+    stdin: new Uint8Array(4 * 1024 * 1024),
+  };
+  return Effect.map(Render.runCapped(options), (run) =>
+    assert.include(run, { _tag: "timedOut", signal: "SIGKILL" }),
+  );
+});
+
+it.live("stops a helper once its sampled resident memory exceeds the supplied cap", () => {
+  const options = {
+    command: "/bin/sh",
+    args: ["-c", "kill -STOP $$"],
+    env: {},
+    cwd: "/",
+    timeoutMs: 10_000,
+    maxStdout: 1000,
+    maxResidentKib: 1,
+  };
+  return Effect.map(Render.runCapped(options), (run) => {
+    assert.include(run, { _tag: "tooLarge", resource: "memory", signal: "SIGKILL" });
+    assert.isAbove(run.peakKib, options.maxResidentKib);
+  });
+});
 
 it.layer(layerOf())("KinDocRenderer", (it) => {
   it.effect("refuses a recipe whose folder holds a link, before anything runs", () =>
@@ -279,7 +345,10 @@ it.layer(layerOf())("KinDocRenderer", (it) => {
         const absolute = yield* commitRecipe("absolute", { "template.typ": '#read("/etc/hosts")' });
         assert.match(reason(yield* render(absolute)), /not found|does not exist/i);
         const broken = yield* commitRecipe("broken", { "template.typ": "#let x = (" });
-        assert.match(reason(yield* render(broken)), /^probe\.pdf: template\.typ:1:/);
+        assert.strictEqual(
+          reason(yield* render(broken)),
+          "probe.pdf: template.typ line 1: unclosed delimiter",
+        );
       }),
   );
 
