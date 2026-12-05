@@ -296,7 +296,6 @@
   "src/kin/memory/memoryIdentity.test.ts": 2.625,
   "src/kin/memory/merge.test.ts": 0.38,
   "src/kin/memory/objects.test.ts": 2.74,
-  "src/kin/memory/purge.test.ts": 7.51,
   "src/kin/memory/quoteAccess.test.ts": 8.85,
   "src/kin/memory/secretScan.test.ts": 50.42,
   "src/kin/memory/sensitivity.test.ts": 16.41,

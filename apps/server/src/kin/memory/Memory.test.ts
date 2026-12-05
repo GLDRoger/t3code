@@ -24,19 +24,18 @@ import * as Chat from "../chat/KinChatRepository.ts";
 import { KinLeadPrompt, SESSION_CHANGES_CAP } from "../lead/LeadPrompt.ts";
 import * as MemoryCache from "./MemoryCache.ts";
 import * as MemoryConfig from "./MemoryConfig.ts";
+import * as Writer from "./MemoryWriter.ts";
+import * as Scan from "./secretScan.ts";
 import { devMemoryRepository } from "./devMemory.ts";
 import * as ServerConfig from "../../config.ts";
 import { fixtureItem } from "./__fixtures__/items.ts";
 import { fakeRepository } from "./__fixtures__/repository.ts";
 import { unsetOwnerZone } from "../work/recordRows.ts";
 
-const memoryTestLayer = Memory.layer.pipe(
-  Layer.provide(
-    Layer.succeed(Memory.MemoryRecoveryHooks, {
-      notify: (notice) => Effect.logWarning("Memory recovery", notice),
-    }),
-  ),
-);
+const memoryRecoveryLayer = Layer.succeed(Memory.MemoryRecoveryHooks, {
+  notify: (notice) => Effect.logWarning("Memory recovery", notice),
+});
+const memoryTestLayer = Memory.layer.pipe(Layer.provide(memoryRecoveryLayer));
 const orgA = KinOrgId.make("demo-a");
 const orgB = KinOrgId.make("demo-b");
 const itemId = KinMemoryItemId.make("def-001");
@@ -1068,6 +1067,94 @@ const fixtureRepository = Effect.fn("Test.fixtureRepository")(function* () {
   yield* commit(source);
   return { root, source, git, commit };
 });
+
+it.live("a marker left before the checkouts dropped blocks every writer push until reconcile", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const { root, source, git } = yield* fixtureRepository();
+    const remote = `${root}/remote.git`;
+    yield* git(root, ["clone", "--bare", "--", source, remote]);
+    const remoteGit = (args: ReadonlyArray<string>) => git(root, [`--git-dir=${remote}`, ...args]);
+    const config = configLayer(`${root}/state`, `file://${remote}`);
+    const writerLayer = Writer.layer.pipe(
+      Layer.provideMerge(memoryTestLayer.pipe(Layer.provide(config))),
+      Layer.provide(config),
+      Layer.provide(Scan.layer),
+      Layer.provide(memoryRecoveryLayer),
+      Layer.provide(Layer.succeed(Writer.MemoryWriterHooks, { notify: () => Effect.void })),
+      Layer.provide(
+        Layer.succeed(Writer.MemoryWriterAuthority, {
+          resolve: (orgId, wakeupId) =>
+            Effect.succeed({
+              orgId,
+              wakeupId,
+              agentId: KinAgentId.make("fixture-lead"),
+              level: "L1",
+              timeZone: "UTC",
+              startedAt: "2026-11-08T00:00:00.000Z",
+              eventIds: [],
+              sources: new Map(),
+            }),
+        }),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const memory = yield* Memory.Memory;
+      const writer = yield* Writer.MemoryWriter;
+      const paths = yield* memory.ensureCheckouts(orgA);
+      yield* memory.prepareWakeup(orgA);
+      const oldMain = yield* remoteGit(["rev-parse", "refs/heads/main"]);
+      // A crash after the marker rename and before the checkouts are dropped.
+      yield* fs.writeFileString(
+        `${root}/state/a/purge-in-flight`,
+        JSON.stringify({ oldHead: oldMain }),
+      );
+      expect(yield* fs.exists(paths.writer)).toBe(true);
+      const guarded = {
+        failure: {
+          _tag: "MemorySyncConflict",
+          operation: "push",
+          reason: expect.stringMatching(/purge is in flight/),
+        },
+      };
+      yield* writer.stage(orgA, "wake1", {
+        path: "claims/staged.md",
+        content: fixtureItem({
+          id: "claim-staged",
+          kind: "claim",
+          title: "Invented staged",
+          links: [],
+        }),
+      });
+      expect(
+        yield* writer.commitWakeup(orgA, "wake1", "completed").pipe(Effect.result),
+      ).toMatchObject(guarded);
+      expect(
+        yield* writer
+          .commitDream(orgA, {
+            branch: "dream/2026-11-08",
+            base: oldMain,
+            files: new Map(),
+            message: "dream",
+          })
+          .pipe(Effect.result),
+      ).toMatchObject(guarded);
+      expect(
+        yield* writer.deleteDreamBranch(orgA, "dream/2026-11-08").pipe(Effect.result),
+      ).toMatchObject(guarded);
+      expect(yield* remoteGit(["rev-parse", "refs/heads/main"])).toBe(oldMain);
+      expect(yield* remoteGit(["for-each-ref", "--format=%(refname)", "refs/heads/dream/"])).toBe(
+        "",
+      );
+
+      yield* memory.withHistoryRewrite(orgA, (history) => history.reclone());
+      expect(yield* memory.purgeInFlight(orgA)).toBeUndefined();
+    }).pipe(Effect.provide(writerLayer));
+  }).pipe(
+    Effect.provide(Layer.mergeAll(gitLayer, NodeServices.layer, databaseLayer)),
+    Effect.scoped,
+  ),
+);
 
 it.effect.each(["healthy", "slow"] as const)("turn-start memory sync with a %s remote", (speed) =>
   Effect.gen(function* () {
