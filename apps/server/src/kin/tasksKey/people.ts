@@ -80,9 +80,19 @@ export const whoNamed = Effect.fn("KinTasksKey.whoNamed")(function* (
       reason: "not_found",
       message: `No agent called ${short} that you may message. list_people names who is.`,
     });
-  const person = yield* personNamed(holder.orgId, typed).pipe(workFailure);
-  if (person._tag === "found")
-    return { _tag: "person", personId: person.item.id } satisfies KinWorkPrincipal;
+  const named = yield* personNamed(holder.orgId, typed).pipe(workFailure);
+  // A key that cannot reach agents must not slide an agent's name onto a person with a close one.
+  const base = (shown === null ? typed : shown.name).trim().toLowerCase();
+  const slid =
+    peopleOnly &&
+    named._tag === "found" &&
+    ![base, typed.trim().toLowerCase()].includes(named.item.name.trim().toLowerCase()) &&
+    (yield* messageable(personOf(holder)).pipe(workFailure)).some(
+      (one) => one.name.trim().toLowerCase() === base,
+    );
+  if (named._tag === "found" && !slid)
+    return { _tag: "person", personId: named.item.id } satisfies KinWorkPrincipal;
+  const person = named._tag === "found" ? { _tag: "none" as const, nearest: [named.item] } : named;
   return yield* new KinChatError({
     reason: person._tag === "ambiguous" ? "invalid_state" : "not_found",
     message:

@@ -13,7 +13,7 @@ import {
   KinRecordKey,
   KinWidgetId,
   MemoryItemHead,
-  type KinPersonId,
+  KinPersonId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -809,6 +809,41 @@ it.effect.each([
       assert.isNotTrue((yield* wide(tool, args("Finance"))).isError);
       assert.deepStrictEqual(yield* wakeReasons, [wake]);
     }).pipe(Effect.provide(layer)),
+);
+
+it.effect("a tasks key never slides an agent's name onto a person with a close one", () =>
+  Effect.gen(function* () {
+    const { orgId, sql, tasks, wide, make, zoya, wakeReasons } = yield* agentWork;
+    yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at, access)
+      VALUES ('financier', ${orgId}, 'financier', 'Financier', 0, NULL)`;
+    yield* make("Invented ledger", {
+      owner: { _tag: "person", personId: KinPersonId.make("financier") },
+    });
+    const { key } = yield* make("Invented filing", { owner: zoya });
+    const refusal =
+      "No one called Finance is in the company. Nearest: Financier. list_people names who is.";
+    const before = yield* sql<{
+      n: number;
+    }>`SELECT count(*) AS n FROM kin_records WHERE org_id = ${orgId}`;
+    refusedLike(
+      yield* tasks("create_task", { title: "Invented memo", holder: "Finance" }),
+      refusal,
+    );
+    refusedLike(yield* tasks("update_task", { key, alsoOn: ["Finance"] }), refusal);
+    refusedLike(yield* tasks("hand_over_tasks", { from: "Finance", to: "Zoya" }), refusal);
+    assert.deepStrictEqual(
+      yield* sql<{ n: number }>`SELECT count(*) AS n FROM kin_records WHERE org_id = ${orgId}`,
+      before,
+    );
+    hasResult(yield* tasks("create_task", { title: "Invented note", holder: "Financier" }), {
+      holder: "Financier",
+    });
+    assert.deepStrictEqual(yield* wakeReasons, []);
+    assert.isNotTrue(
+      (yield* wide("create_task", { title: "Invented memo", holder: "Finance" })).isError,
+    );
+    assert.deepStrictEqual(yield* wakeReasons, ["assigned"]);
+  }).pipe(Effect.provide(layer)),
 );
 
 it.effect.each([
