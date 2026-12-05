@@ -173,9 +173,20 @@ describe("Files puts back a failed change", () => {
           )
           .pipe(Effect.forkChild({ startImmediately: true }));
         assert.isFalse(laterRan, "a later change ran before the put-back finished");
+        yield* TestClock.adjust("31 seconds");
+        const unanswered = yield* Fiber.await(later).pipe(
+          Effect.timeoutOrElse({ duration: "1 second", orElse: () => Effect.undefined }),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* TestClock.adjust("1 second");
+        const waited = yield* Fiber.join(unanswered);
+        assert.isDefined(waited, "a later change should answer while the put-back still hangs");
+        assert.strictEqual(waited?._tag, "Failure");
+        assert.isFalse(laterRan, "a later change ran while the put-back still hung");
 
         releaseBack.resolve();
-        assert.strictEqual(yield* Fiber.join(later), "alpha");
+        const after = yield* files.own.lockedChange(Effect.sync(() => read(original)));
+        assert.strictEqual(after, "alpha");
       } finally {
         releaseBack.resolve();
         releaseForward.resolve();

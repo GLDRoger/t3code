@@ -456,7 +456,12 @@ export function build(
     await NodeFS.promises.link(from, to);
     if (!(await placedAt(to, toParent, info))) {
       const there = await lstatOrNone(to).catch(() => undefined);
-      if (there !== undefined && sameInode(there, info) && there.nlink > 1)
+      if (
+        there !== undefined &&
+        sameInode(there, info) &&
+        there.nlink > 1 &&
+        (await parentAt(to)) !== undefined
+      )
         await NodeFS.promises.unlink(to).catch(() => undefined);
       throw fail("ESTALE");
     }
@@ -982,7 +987,14 @@ export function build(
       Effect.suspend(() =>
         backing.size === 0
           ? effect
-          : Effect.promise(() => Promise.allSettled(backing)).pipe(Effect.andThen(effect)),
+          : Effect.promise(() => Promise.allSettled(backing)).pipe(
+              // A put-back that never returns must not leave later changes unanswered.
+              Effect.timeoutOrElse({
+                duration: DISK_STEP,
+                orElse: () => Effect.fail(asChatError({ _tag: "DiskFailure", code: "TIMEOUT" })),
+              }),
+              Effect.andThen(effect),
+            ),
       ),
     );
 
