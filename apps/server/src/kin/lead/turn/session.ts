@@ -70,6 +70,9 @@ export interface KinSessionPlan {
    */
   readonly toolSearch: boolean;
   readonly shell: KinShell | undefined;
+  readonly recordRefusal?:
+    | ((attempted: string, why: string | undefined) => Effect.Effect<void>)
+    | undefined;
   /** Why a built-in call is refused now, as the line the model reads; undefined admits it. */
   readonly refusal: Effect.Effect<string | undefined>;
   /** A native `Read` of this path: marks the turn when it is a bill bills_add reads. */
@@ -291,8 +294,12 @@ export class KinSessions extends Context.Service<
         const delegated =
           !isDream && Option.isSome(policy) && (yield* policy.value.delegated(thread));
         if (!isKin && !delegated) return undefined;
+        const recorder = Option.getOrUndefined(policy)?.recordRefusal;
         const base = {
           thread,
+          recordRefusal:
+            recorder &&
+            ((attempted: string, why: string | undefined) => recorder(thread, attempted, why)),
           toolSearch: input.toolLookup,
           kinUpFront: input.driver === "claudeAgent" ? KIN_CLAUDE_ALWAYS_LOADED : KIN_ALWAYS_LOADED,
           nativeSearch: true,

@@ -15,7 +15,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { fullSessionRefusal, webSearchRefusal } from "../../AgentSession.ts";
+import { fullSessionRefusal, recordRefusal, webSearchRefusal } from "../../AgentSession.ts";
 import * as ServerConfig from "../../../../config.ts";
 import * as CodexAdapterV2 from "../../../../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as Codex from "./codex.ts";
@@ -318,6 +318,8 @@ it.effect(
       const services = Context.make(
         KinAgentSessionPolicy,
         KinAgentSessionPolicy.of({
+          recordRefusal: (...args) =>
+            recordRefusal(...args).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
           refusal: (threadId) =>
             Effect.sync(() => decided++).pipe(
               Effect.andThen(fullSessionRefusal(threadId)),
@@ -542,11 +544,21 @@ it.effect(
         },
       );
       const assertOutsideRefusal = Effect.gen(function* () {
+        const hits = sql`SELECT rule, attempted, place FROM kin_gate_hits WHERE wakeup_id = 'wake-codex'`;
+        assert.isEmpty(yield* hits);
         assert.deepStrictEqual(
           yield* ask("item/commandExecution/requestApproval", command("echo hi")),
           { decision: "decline" },
         );
         assert.deepStrictEqual(steers().at(-1), refusedWith(SESSION_REFUSAL.outside));
+        assert.deepStrictEqual(yield* hits, [
+          {
+            rule: "session.outside",
+            attempted: "item/commandExecution/requestApproval",
+            place: "owner",
+          },
+        ]);
+        yield* sql`DELETE FROM kin_gate_hits WHERE wakeup_id = 'wake-codex'`;
         yield* sql`DELETE FROM kin_wakeup_outside_reads WHERE wakeup_id = 'wake-codex'`;
       });
       for (const payload of [curl, command("wget https://example.com", "sub-agent")]) {

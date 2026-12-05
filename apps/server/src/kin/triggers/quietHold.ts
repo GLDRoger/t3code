@@ -16,6 +16,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as KinBlocks from "../blocks/KinBlocks.ts";
 import type { KinChatService } from "../chat/KinChatServiceKey.ts";
 import type { WriteAudience } from "../chat/KinChatRepository.ts";
 import { turnChat } from "../lead/Audience.ts";
@@ -231,6 +232,14 @@ export const holdIfQuiet = Effect.fn("KinQuiet.hold")(function* (input: {
       audience, held_at, deliver_at)
     VALUES (${SecureRandom.uuidV4Unsafe()}, ${input.orgId}, ${input.chatId}, ${input.personId},
       ${input.kind}, ${input.body}, ${input.audience}, ${now}, ${quiet.endsAt})`;
+  if (quiet.why !== undefined)
+    yield* KinBlocks.record({
+      rule: `hold.${quiet.why}`,
+      attempted: "notice",
+      place: input.audience,
+      orgId: input.orgId,
+      personId: input.personId,
+    });
   return true;
 });
 
@@ -296,6 +305,8 @@ export const holdLine = Effect.fn("KinQuiet.holdLine")(function* (input: {
   readonly body: string;
   readonly audience: WriteAudience;
   readonly at: number;
+  readonly quiet?: "quiet" | "off" | "away" | undefined;
+  readonly wakeupId?: string | undefined;
   readonly agentId?: KinAgentId | undefined;
   readonly waits?: boolean;
   /** Another person's words the agent passes on, drawn as sent by them when it posts. */
@@ -312,6 +323,16 @@ export const holdLine = Effect.fn("KinQuiet.holdLine")(function* (input: {
       ${input.key}, ${input.body}, ${input.audience}, ${yield* Clock.currentTimeMillis},
       ${input.at}, ${input.agentId ?? null}, ${input.waits === true ? 1 : 0},
       ${input.relay === undefined ? null : yield* encodeRelay(input.relay).pipe(Effect.orDie)})`;
+  if (input.quiet !== undefined)
+    yield* KinBlocks.record({
+      rule: `hold.${input.quiet}`,
+      attempted: input.relay === undefined ? "notice" : "relay",
+      place: input.audience,
+      orgId: input.orgId,
+      personId: input.personId,
+      agentId: input.agentId,
+      wakeupId: input.wakeupId,
+    });
   return input.at;
 });
 
