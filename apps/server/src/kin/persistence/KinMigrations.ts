@@ -175,7 +175,7 @@ import BankRegister from "./migrations/K251_BankRegister.ts";
 import Files from "./migrations/K252_Files.ts";
 import TriggerOutcomes from "./migrations/K253_TriggerOutcomes.ts";
 import ProviderPlanNotices from "./migrations/K254_ProviderPlanNotices.ts";
-import CompanySettings from "./migrations/K257_CompanySettings.ts";
+import CompanySettings from "./migrations/K255_CompanySettings.ts";
 
 import * as Effect from "effect/Effect";
 import * as Migrator from "effect/sql/Migrator";
@@ -432,7 +432,7 @@ const migrations = {
   "252_Files": Files,
   "253_TriggerOutcomes": TriggerOutcomes,
   "254_ProviderPlanNotices": ProviderPlanNotices,
-  "257_CompanySettings": CompanySettings,
+  "255_CompanySettings": CompanySettings,
 };
 const loader = Migrator.fromRecord(migrations);
 
