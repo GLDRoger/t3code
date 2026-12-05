@@ -26,7 +26,7 @@ import {
   type KinRecordState,
   type KinWorkActor,
   type KinWorkPrincipal,
-  canonicalTimeZone,
+  KinTrigger,
   formatKinLate,
   formatKinWhen,
   KIN_TEXT_LOCALE,
@@ -1464,32 +1464,36 @@ export const latestSeq = Effect.fn("KinRecords.latestSeq")(function* (orgId: Kin
   return row?.seq ?? 0;
 });
 
-/** The zone Kin uses until the owner sets one: the host's, whose clock check-ins run on. */
-export const unsetOwnerZone = () => {
-  const host = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  return validZone(host) ? host : "UTC";
-};
+const decodeOwnerZone = Schema.decodeUnknownOption(KinTrigger.fields.timeZone);
 
-/** The owner's IANA zone, for all-day due dates; the host's when no valid zone is set. */
+/** The zone Kin uses until the owner sets one: the host's, whose clock check-ins run on. */
+export const unsetOwnerZone = () =>
+  Option.getOrElse(decodeOwnerZone(Intl.DateTimeFormat().resolvedOptions().timeZone), () => "UTC");
+
 export const readOwnerZone = Effect.fn("KinRecords.readOwnerZone")(function* (orgId: KinOrgId) {
   const sql = yield* SqlClient.SqlClient;
   // oxlint-disable-next-line t3code/kin-zoned-time -- this is the one owner-zone read
-  const [row] = yield* sql<{ zone: string | null }>`SELECT time_zone AS zone
+  const [row] = yield* sql<{ zone: unknown }>`SELECT time_zone AS zone
     FROM kin_trigger_settings WHERE org_id = ${orgId} ORDER BY org_id`;
-  const zone = row?.zone;
-  return zone != null && validZone(zone) ? zone : unsetOwnerZone();
+  const zone = decodeOwnerZone(row?.zone);
+  return Option.isSome(zone)
+    ? { zone: zone.value, source: "stored" as const }
+    : {
+        zone: unsetOwnerZone(),
+        source: row === undefined ? ("missing" as const) : ("invalid" as const),
+      };
 });
 
-export const ownerZone = Effect.fn("KinRecords.ownerZone")((orgId: KinOrgId) =>
-  readOwnerZone(orgId).pipe(Effect.orElseSucceed(unsetOwnerZone)),
-);
-const validZone = (zone: string) => {
-  try {
-    return canonicalTimeZone(zone) !== "";
-  } catch {
-    return false;
+export const ownerZone = Effect.fn("KinRecords.ownerZone")(function* (orgId: KinOrgId) {
+  const result = yield* readOwnerZone(orgId).pipe(Effect.result);
+  if (result._tag === "Failure") {
+    yield* Effect.logWarning("Could not load owner time zone; using the host's zone", { orgId });
+    return unsetOwnerZone();
   }
-};
+  if (result.success.source === "invalid")
+    yield* Effect.logWarning("Invalid owner time zone; using the host's zone", { orgId });
+  return result.success.zone;
+});
 
 const dayStart = (day: string, zone: string) => {
   const [year, month, date] = day.split("-").map((part) => Number.parseInt(part, 10));

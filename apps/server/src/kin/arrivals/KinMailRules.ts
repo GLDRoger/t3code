@@ -33,7 +33,7 @@ import { looksLikeSignInMail } from "../connections/MailText.ts";
 import { DAY_MS } from "../durations.ts";
 import { KinEventQueue } from "../lead/KinEventQueue.ts";
 import { ownerLevelSql } from "../people/KinAccess.ts";
-import { readOwnerZone } from "../work/recordRows.ts";
+import { ownerZone } from "../work/recordRows.ts";
 import { mailGapCatchUpOf } from "./mailGapCatchUp.ts";
 import { mailRuleContentHash } from "./ruleContent.ts";
 import { holdRuleMail, stopQueuedRuleMail } from "./ruleLifecycle.ts";
@@ -149,7 +149,7 @@ const make = Effect.gen(function* () {
   // Read once here: a caller's context, such as an RPC's, holds only the no-op default.
   const refresh = yield* KinRefreshObserver;
   const zoneFor = (orgId: KinOrgId) =>
-    readOwnerZone(orgId).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+    ownerZone(orgId).pipe(Effect.provideService(SqlClient.SqlClient, sql));
   const settle = <A, E>(effect: Effect.Effect<A, E, SqlClient.SqlClient>) =>
     effect.pipe(
       Effect.provideService(SqlClient.SqlClient, sql),
