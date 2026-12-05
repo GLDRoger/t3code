@@ -783,7 +783,8 @@ stays with the owner. **Forget** an item and agents stop using it; bring it back
 Clearing a chat or deleting a message removes any saved quotes from what your agents remember now.
 Older copies remain in your company's memory repository history and pull requests on GitHub, and in
 the server's backups for 14 days. To wipe the old copies from GitHub, create a fresh memory
-repository from the current files and delete the old repository. Server backups expire separately.
+repository from the current files, set it up the same way as the first one so agents can save to it,
+and delete the old repository. Server backups expire separately.
 
 Agents use what the team can know in chats with teammates only while **Agents use team memory in
 chats with teammates** is on, at the top of the page. It starts off when your team's Avalon Flow is new, and a change applies from the

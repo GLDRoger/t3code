@@ -34,7 +34,7 @@ export function kinClearChatBody(
   const memory =
     remembers === null
       ? ""
-      : ` What ${remembers === "group" ? "the agents remember" : `${remembers} remembers`} is kept. Anything ${remembers === "group" ? "the agents" : remembers} quoted from these messages is removed from ${remembers === "group" ? "their" : "its"} memory, but older copies stay in the history of your memory repository on GitHub.`;
+      : ` What ${remembers === "group" ? "the agents remember" : `${remembers} remembers`} is kept, except quotes from these messages. Older copies of those quotes stay in your memory repository's history on GitHub.`;
   const kept = kinClearChatKept(keptFiles);
   return `${gone}${memory}${kept === null ? "" : ` ${kept}`}`;
 }
