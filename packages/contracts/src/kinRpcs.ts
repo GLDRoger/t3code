@@ -222,6 +222,7 @@ export type KinSubscriptionRpcTag =
   | "kin.pulse.subscribe"
   | "kin.money.subscribe"
   | "kin.open.subscribe"
+  | "kin.files.subscribe"
   | (typeof KIN_PUSH_WS_METHODS)["watch" | "desktopNotices"];
 export const KinRpcs = [
   ...KinChatAndBudgetRpcs,

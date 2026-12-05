@@ -1,12 +1,15 @@
 import { useAtomValue } from "@effect/atom-react";
 import { kinAttentionBadge } from "@t3tools/client-runtime/kin/kinAttention";
 import { kinDestinationName, type KinDestination } from "@t3tools/client-runtime/kin/kinNavigation";
+import { KIN_FILES } from "@t3tools/client-runtime/kin/kinFiles";
 import { kinListSections } from "@t3tools/client-runtime/kin/kinShell";
 import { Link, useLocation } from "@tanstack/react-router";
+import { useMessages } from "gt-react";
 import {
   BanknoteIcon,
   BriefcaseBusinessIcon,
   FileTextIcon,
+  FolderIcon,
   ListChecksIcon,
   ListIcon,
   type LucideIcon,
@@ -28,6 +31,7 @@ import {
   kinListShownAt,
 } from "./kinListSwitch";
 import { useKinTasksNeedsYou } from "./useKinAttention";
+import { useKinFilesOn } from "./useKinFiles";
 import { kinHostKeptTarget, useKinHost } from "./useKinHost";
 import { useKinDestinations } from "./useKinPlaces";
 import { kinListsOf, useKinLists } from "./useKinMoney";
@@ -117,10 +121,40 @@ function KinNavList(props: KinWorkTarget) {
               </SidebarMenuItem>
             );
           })}
+          <KinNavFiles {...props} pathname={pathname} onOpen={close} />
           <KinNavListSections {...props} pathname={pathname} onOpen={close} />
         </SidebarMenu>
       </nav>
     </SidebarGroup>
+  );
+}
+
+/** Files, while the host serves it: its switch is the host's, so the nav asks the top folder. */
+function KinNavFiles(
+  props: KinWorkTarget & { readonly pathname: string; readonly onOpen: () => void },
+) {
+  const m = useMessages();
+  const on = useKinFilesOn(props) === "on";
+  if (!on) return null;
+  const active = /^\/kin\/[^/]+\/[^/]+\/files(?:$|[/?#])/.test(props.pathname);
+  return (
+    <SidebarMenuItem>
+      <SidebarMenuButton
+        isActive={active}
+        aria-current={active ? "page" : undefined}
+        data-kin-destination="files"
+        onClick={props.onOpen}
+        render={
+          <Link
+            to="/kin/$environmentId/$orgId/files"
+            params={{ environmentId: props.environmentId, orgId: props.orgId }}
+          />
+        }
+      >
+        <FolderIcon />
+        <span className="min-w-0 flex-1 truncate">{m(KIN_FILES.title)}</span>
+      </SidebarMenuButton>
+    </SidebarMenuItem>
   );
 }
 

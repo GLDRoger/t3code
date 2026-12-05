@@ -199,4 +199,24 @@ describe("startKinListTracking", () => {
     expect(on("kin-host")).toMatchObject({ params: { chatId: "chat-rhea" } });
     expect(on("other-host")).toEqual({ to: "/kin" });
   });
+
+  it("keeps Chats on the chat you left after a visit to Files", () => {
+    using stack = new DisposableStack();
+    const registry = stack.adopt(
+      AtomRegistry.make({ initialValues: [[kinHostAtom, KIN_HOST]] }),
+      (made) => made.dispose(),
+    );
+    const target = {
+      environmentId: EnvironmentId.make("kin-host"),
+      orgId: KinOrgId.make("org-ambermill"),
+    };
+    stack.defer(
+      startKinListTracking(fakeRouter("/kin/kin-host/org-ambermill/chat-rhea").router, registry),
+    );
+    stack.defer(
+      startKinListTracking(fakeRouter("/kin/kin-host/org-ambermill/files").router, registry),
+    );
+
+    expect(kinDestinationLink("chats", target)).toMatchObject({ params: { chatId: "chat-rhea" } });
+  });
 });
