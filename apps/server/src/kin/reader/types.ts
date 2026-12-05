@@ -22,7 +22,7 @@ export const OutsideItem = Schema.Struct({
 });
 export type OutsideItem = typeof OutsideItem.Type;
 
-const ReasonCode = Schema.Literals([
+export const ReasonCode = Schema.Literals([
   "asks_for_reply",
   "asks_for_work",
   "money_or_invoice",
