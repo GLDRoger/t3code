@@ -62,15 +62,18 @@ export const listPeople = Effect.fn("KinTasksKey.people")(function* (holder: Tas
 export const whoNamed = Effect.fn("KinTasksKey.whoNamed")(function* (
   holder: TasksKeyHolder,
   typed: string,
+  peopleOnly = false,
 ) {
   if (YOU.test(typed.trim()))
     return { _tag: "person", personId: holder.personId } satisfies KinWorkPrincipal;
   const shown = shownName(typed);
-  const agentName = (shown?.mark === "agent" ? shown.name : typed).trim().toLowerCase();
-  const agents = yield* messageable(personOf(holder)).pipe(workFailure);
-  const agent = agents.find((one) => one.name.trim().toLowerCase() === agentName);
-  if (agent !== undefined)
-    return { _tag: "agent", agentId: agent.agentId } satisfies KinWorkPrincipal;
+  if (!peopleOnly) {
+    const agentName = (shown?.mark === "agent" ? shown.name : typed).trim().toLowerCase();
+    const agents = yield* messageable(personOf(holder)).pipe(workFailure);
+    const agent = agents.find((one) => one.name.trim().toLowerCase() === agentName);
+    if (agent !== undefined)
+      return { _tag: "agent", agentId: agent.agentId } satisfies KinWorkPrincipal;
+  }
   const short = typed.trim().slice(0, 60);
   if (shown?.mark === "agent")
     return yield* new KinChatError({

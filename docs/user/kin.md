@@ -312,7 +312,7 @@ the figures in the quote or the invoice.
 A coding agent key lets your own coding agent, such as Claude Code, Codex or Cursor, work in Avalon Flow as
 you. New keys default to **Tasks only**. They can read, create, update, and comment on tasks you can
 reach. They can also tick task steps, hand tasks back or over, and nudge holders under the same rules
-as you in Avalon Flow.
+as you in Avalon Flow. Tasks-only keys cannot give work to agents or message them through tasks.
 
 **Everything you can do** has the reach of keys made before this choice was added. It also covers
 adding and changing clients, contacts, deals, promises and entries on the team's lists, logging

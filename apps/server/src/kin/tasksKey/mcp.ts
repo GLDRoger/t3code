@@ -1222,7 +1222,7 @@ const requireSection = Effect.fn("KinTasksKeyTools.requireSection")(function* (
 // exists only per request. Without `auth` in front there is none, and every call fails.
 // Every answer passes here: text a reader can't see but a model reads is taken out of it.
 const asHolder = Effect.fnUntraced(function* <A, R>(
-  run: (holder: TasksKeyHolder) => Effect.Effect<A, KinChatError, R>,
+  run: (holder: LiveTasksKey) => Effect.Effect<A, KinChatError, R>,
 ) {
   const caller = yield* Effect.serviceOption(TasksKeyCaller);
   if (Option.isNone(caller)) return yield* unavailable;
