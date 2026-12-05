@@ -40,7 +40,7 @@ import { companyMoney, homeCurrency } from "../companyProfile.ts";
 import { regionOf } from "../region.ts";
 import { dayIn } from "../money.ts";
 import { countedPayment, keptEntry, ownerZone } from "../recordRows.ts";
-import { partnerPayees, partnersOwed } from "../partnersOwed.ts";
+import { partnerPayees, partnersOwed, repayable } from "../partnersOwed.ts";
 import { listDef } from "../registers.ts";
 import { fundingOf } from "../reimbursement.ts";
 import { type AlertCheck, alertCheck } from "./bankAlerts.ts";
@@ -366,8 +366,9 @@ export const partnerCandidates = Effect.fn("KinStatements.partnerCandidates")(fu
   home: string,
   zone: string,
 ) {
+  const canRepay = yield* repayable(orgId);
   // A debit must name its partner; the expenses of one Kin can't name can't be told apart.
-  return (yield* partnersOwed(orgId, home))
+  const partners = (canRepay ? yield* partnersOwed(orgId, home) : [])
     .filter((partner) => partner.personId !== null || partner.address !== null)
     .flatMap((partner) =>
       [...new Set(partner.entries.map((one) => one.money.currency))].map((currency) => ({
@@ -386,6 +387,7 @@ export const partnerCandidates = Effect.fn("KinStatements.partnerCandidates")(fu
           })),
       })),
     );
+  return { partners, canRepay };
 });
 
 /** Open invoices and expenses the rows may be, with the owner's own accounts and vendors. */
@@ -435,7 +437,7 @@ const candidates = Effect.fn("KinStatements.candidates")(function* (
     WHERE org_id = ${orgId} AND register_id = 'expenses' AND state = 'done'
       AND json_extract(fields_json, '$.vendor') IS NOT NULL
     ORDER BY updated_at DESC LIMIT 500`;
-  const partners = yield* partnerCandidates(orgId, home, zone);
+  const repayments = yield* partnerCandidates(orgId, home, zone);
   const payees = yield* partnerPayees(orgId);
   const accounts = (yield* sql<{ account: string }>`SELECT DISTINCT account FROM kin_bank_statements
     WHERE org_id = ${orgId} AND account IS NOT NULL ORDER BY account`).map((row) => row.account);
@@ -445,7 +447,7 @@ const candidates = Effect.fn("KinStatements.candidates")(function* (
     bank: statement.bank,
     invoices: yield* invoiceCandidates(orgId, statementId),
     payments,
-    partners,
+    ...repayments,
     payees,
     // A partner's expense left their own account, never this one; it is repaid instead.
     expenses: expenseRows

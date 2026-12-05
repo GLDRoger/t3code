@@ -60,8 +60,10 @@ import * as LeadStatements from "../leadStatements.ts";
 import * as LeadWork from "../leadWork.ts";
 import { OPEN_INVOICE_NOTE } from "./statementCard.ts";
 import { moneySummary } from "../moneyViews.ts";
+import * as OwnerMoney from "../ownerMoney.ts";
 import * as OwnerStatements from "../ownerStatements.ts";
-import { defineList, PRESETS, presetDefinition } from "../registers.ts";
+import { defineList, listDef, PRESETS, presetDefinition } from "../registers.ts";
+import { REIMBURSEMENT, REPAID_ON } from "../reimbursement.ts";
 import { makeKinWorkHandlers } from "../rpcHandlers.ts";
 import { readStatementFile } from "./statementFiles.ts";
 import { answerCurrencyCard, recordedPayments } from "./statementReview.ts";
@@ -2636,6 +2638,94 @@ describe("bank statement safety", () => {
           ?.options.map((o) => o.note),
         [OPEN_INVOICE_NOTE, OPEN_INVOICE_NOTE],
       );
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect.each([
+    "before read",
+    "before read of a hand mark",
+    "before Confirm",
+    "before Undo",
+  ] as const)("retiring an Expenses field %s leaves the repayment safe", (when) =>
+    Effect.gen(function* () {
+      yield* seed;
+      const sql = yield* SqlClient.SqlClient;
+      const records = yield* KinRecords.KinRecords;
+      yield* sql`INSERT INTO kin_people (person_id, org_id, handle, display_name, created_at)
+          VALUES ('meera', ${orgId}, 'meera', 'Meera Rao', ${at})`;
+      const desk = yield* expense("Desk deposit", 300_000, "2026-09-05", "Lakeview Cowork");
+      yield* records.update(orgId, owner, desk.key, {
+        state: "done",
+        fields: { fundedBy: "person:meera" },
+      });
+      const beforeRead = when === "before read" || when === "before read of a hand mark";
+      if (when === "before read of a hand mark")
+        yield* records.update(orgId, owner, desk.key, {
+          fields: { [REIMBURSEMENT]: "repaid", [REPAID_ON]: "2026-10-14" },
+        });
+      const retire = Effect.gen(function* () {
+        const def = (yield* listDef(orgId, "expenses"))!;
+        yield* OwnerMoney.updateList(people, {
+          orgId,
+          list: "expenses",
+          rev: def.rev,
+          retireFields: [when === "before Undo" ? REIMBURSEMENT : REPAID_ON],
+        });
+      });
+      if (beforeRead) yield* retire;
+      const result = opened(
+        yield* read(
+          1,
+          "repay.csv",
+          csvOf([
+            ["2026-10-02", "UPI-LAKEVIEW COWORK-desk@invbank", 120_000, null],
+            ["2026-10-15", "NEFT DR-UTIB0000001-MEERA RAO-REIMB", 300_000, null],
+          ]),
+        ),
+      );
+      const { card } = yield* reviewCardOf(result.statement);
+      if (beforeRead) {
+        assert.deepStrictEqual(card.matched, []);
+        assert.match(
+          card.unmatched.find((row) => row.text.includes("MEERA RAO"))?.why ?? "",
+          /It names Meera Rao, but a repayment can't be recorded/,
+        );
+        return;
+      }
+      assert.deepStrictEqual(
+        card.matched.map((one) => one.target.key),
+        [desk.key],
+      );
+      const confirm = yield* confirmAll(card);
+      if (when === "before Confirm") yield* retire;
+      const applied = yield* OwnerStatements.apply(people, confirm);
+      if (when === "before Confirm") {
+        assert.strictEqual(applied.card.status, "applied");
+        assert.strictEqual(applied.card.unexplained, 1);
+        assert.lengthOf(
+          applied.card.result!.filter((line) => line.includes("Skipped 1 partner repayment")),
+          1,
+        );
+        assert.match(
+          applied.card.matched.find((row) => row.text.includes("MEERA RAO"))?.recorded ?? "",
+          /Reimbursement or Repaid on is retired or missing from Expenses/,
+        );
+      } else {
+        yield* retire;
+        const error = yield* Effect.flip(
+          OwnerStatements.undo(people, { orgId, statementId: result.statement }),
+        );
+        assert.match(error.message, /Nothing was undone.*Restore the repayment fields/);
+      }
+      const [entries] = yield* sql<{
+        n: number;
+      }>`SELECT count(*) AS n FROM kin_bank_statement_entries
+          WHERE org_id = ${orgId} AND statement_id = ${result.statement}`;
+      assert.strictEqual(entries!.n, when === "before Confirm" ? 1 : 2);
+      const saved = (yield* records.get(orgId, desk.key))!;
+      assert.include(JSON.parse(saved.fieldsJson), {
+        [REIMBURSEMENT]: when === "before Confirm" ? "owed" : "repaid",
+      });
     }).pipe(Effect.provide(layer)),
   );
 
