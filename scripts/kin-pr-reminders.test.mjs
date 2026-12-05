@@ -99,6 +99,11 @@ it.each([
   ],
   ["PR CSS", { changes: [change("apps/mobile/src/Look.css")], pr: { body: "" } }, [screenshots]],
   [
+    "PR shipped asset",
+    { changes: [change("apps/mobile/assets/link-icons/github.png")], pr: { body: "" } },
+    [screenshots],
+  ],
+  [
     "PR translations",
     { changes: [change("apps/desktop/src/i18n/en.ts")], pr: { body: "" } },
     [screenshots],

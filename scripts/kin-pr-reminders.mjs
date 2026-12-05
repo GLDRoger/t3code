@@ -36,7 +36,7 @@ export function upstreamBaseProblem(upstreamBase, isAncestorOfHead) {
 }
 
 const visualRoot =
-  /^(?:apps\/(?:web|mobile|desktop)\/src|apps\/marketing|packages\/client-runtime\/src)\//;
+  /^(?:apps\/(?:web|mobile|desktop)\/(?:src|assets|public)|apps\/marketing|packages\/client-runtime\/src)\//;
 const nonProduct =
   /(?:^|\/)(?:__tests__|tests?|__fixtures__|fixtures|testkit|__stories__)\/|\.(?:test|spec|testkit|fixture|stories|story)\./;
 const visualFile = /\.(?:tsx|css)$|\/(?:i18n|assets|public)\//;
