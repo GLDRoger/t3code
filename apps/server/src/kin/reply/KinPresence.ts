@@ -17,6 +17,7 @@ import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import * as Hub from "../chat/KinChatHub.ts";
 import { destination } from "../lead/Audience.ts";
 import { PHASE_LABELS } from "./classify.ts";
+import { stopStarter } from "./replyLane.ts";
 
 /** Draft deltas go out at most this often per chat. */
 const DRAFT_THROTTLE_MS = 250;
@@ -162,14 +163,29 @@ const make = Effect.gen(function* () {
     presence: Presence,
   ) {
     const current = line(orgId, chatId);
-    if (same(current.presence.get(presence.agentId), presence)) return;
-    current.presence.set(presence.agentId, presence);
+    const previous = current.presence.get(presence.agentId);
+    if (same(previous, presence)) return;
+    const starter =
+      presence.wakeupId === null || presence.wakeupId === previous?.wakeupId
+        ? undefined
+        : yield* stopStarter(orgId, presence.wakeupId).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+            Effect.orElseSucceed(() => undefined),
+          );
+    const personId =
+      previous !== undefined && previous.wakeupId === presence.wakeupId
+        ? previous.startedByPersonId
+        : starter?.chatId === chatId
+          ? starter.personId
+          : undefined;
+    const shown = personId === undefined ? presence : { ...presence, startedByPersonId: personId };
+    current.presence.set(presence.agentId, shown);
     yield* hub.publish({
       type: "presence.updated",
       orgId,
       chatId,
       agentId: presence.agentId,
-      presence,
+      presence: shown,
     });
   });
   return KinPresence.of({

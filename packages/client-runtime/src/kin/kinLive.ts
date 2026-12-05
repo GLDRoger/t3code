@@ -316,7 +316,8 @@ export type KinPresenceStop = "none" | "offer" | "urgent";
 
 /**
  * Who may stop an agent's run in this chat: in a direct chat, the person who owns its lead
- * (unless it is retired); in a group or the Team room, an owner or co-owner. The host decides.
+ * (unless it is retired); in a group or the Team room, an owner or co-owner. A chat member can
+ * also stop their own turn. The host decides.
  */
 export function kinMayStopAgent(input: {
   readonly canInterrupt: boolean;
@@ -324,19 +325,21 @@ export function kinMayStopAgent(input: {
   readonly ownedAgentId: string | null;
   readonly retired: boolean;
   readonly ownerLevel: boolean;
-}): (agentId: string) => boolean {
-  if (!input.canInterrupt) return () => false;
-  if (input.direct)
-    return (agentId) =>
-      !input.retired && input.ownedAgentId !== null && agentId === input.ownedAgentId;
-  return () => input.ownerLevel;
+  readonly personId?: string | null;
+}): (agentId: string, presence?: KinPresence) => boolean {
+  if (!input.canInterrupt || input.retired) return () => false;
+  return (agentId, presence) =>
+    (input.personId != null && presence?.startedByPersonId === input.personId) ||
+    (input.direct
+      ? input.ownedAgentId !== null && agentId === input.ownedAgentId
+      : input.ownerLevel);
 }
 
 function kinPresenceStop(
   presence: KinPresence | undefined,
-  mayStop: (agentId: string) => boolean,
+  mayStop: (agentId: string, presence?: KinPresence) => boolean,
 ): KinPresenceStop {
-  if (presence === undefined || presence.wakeupId === null || !mayStop(presence.agentId))
+  if (presence === undefined || presence.wakeupId === null || !mayStop(presence.agentId, presence))
     return "none";
   switch (presence.state) {
     case "starting":
@@ -602,7 +605,7 @@ export interface KinWorkingLine {
 export function kinWorkingLines(
   presence: ReadonlyArray<KinPresence>,
   now: number,
-  mayStop: (agentId: string) => boolean,
+  mayStop: (agentId: string, presence?: KinPresence) => boolean,
   held?: KinLabelHoldSnapshot,
 ): ReadonlyArray<KinWorkingLine> {
   const rows = presence.flatMap((entry): Array<KinWorkingLine> => {
@@ -675,7 +678,7 @@ export const KIN_SEND_HOLD_MS = 600;
  */
 export function kinComposerAction(input: {
   readonly presence: ReadonlyArray<KinPresence>;
-  readonly mayStop: (agentId: string) => boolean;
+  readonly mayStop: (agentId: string, presence?: KinPresence) => boolean;
   readonly hasContent: boolean;
   readonly stops: ReadonlyMap<string, KinStopState>;
   readonly sentAt: number | null;

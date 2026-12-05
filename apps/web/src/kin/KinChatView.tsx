@@ -510,6 +510,7 @@ export function KinChatView(props: {
             ownedAgentId,
             retired: screen.retired !== null,
             ownerLevel,
+            personId: viewer.personId,
           })}
           stopLead={
             summary === undefined
@@ -697,7 +698,7 @@ function KinChatFeed(props: {
   /** The chat's label hold, shared with the header face. */
   readonly held: KinLabelHoldSnapshot;
   /** Whether the viewer may stop this agent's run here; the host still decides. */
-  readonly mayStop: (agentId: string) => boolean;
+  readonly mayStop: (agentId: string, presence?: KinPresence) => boolean;
   readonly stopLead: ((wakeupId: string, again: boolean) => Promise<boolean>) | null;
   /** What the owner wrote this lead is for; the intro shows it before the first message. */
   readonly charter: string | null;
@@ -1976,7 +1977,7 @@ function KinComposer(props: {
 
 interface KinComposerStopProps {
   readonly presence: ReadonlyArray<KinPresence>;
-  readonly mayStop: (agentId: string) => boolean;
+  readonly mayStop: (agentId: string, presence?: KinPresence) => boolean;
   readonly stops: ReadonlyMap<string, KinStopState>;
   readonly agentNames: ReadonlyMap<string, string>;
   readonly onStop: (wakeupId: string) => void;

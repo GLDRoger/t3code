@@ -444,6 +444,7 @@ function KinLiveChat(props: {
           ownedAgentId,
           retired: screen.retired !== null,
           ownerLevel,
+          personId: viewer.personId,
         })}
         stopLead={
           environmentId === null || summary === undefined
@@ -541,7 +542,7 @@ function KinLiveChat(props: {
                 )
         }
         onRetry={retry}
-        canInterrupt={canInterrupt}
+        canInterrupt={canInterrupt && ownerLevel}
         workingChats={chats?.flatMap((chat) => (chat.working === true ? [chat.chatId] : [])) ?? []}
         readHistory={
           state._tag === "ready" && state.connected
@@ -754,7 +755,7 @@ function KinChatPage(props: {
   /** Interrupts a wake-up in this chat; null where nothing here can be stopped. */
   readonly stopLead?: StopLead | null;
   /** Whether the viewer may stop this agent's run here; the host still decides. */
-  readonly mayStop?: (agentId: string) => boolean;
+  readonly mayStop?: (agentId: string, presence?: KinPresence) => boolean;
   /** The viewer's mute for this chat's notifications; null until it can be set. */
   readonly mute?: { readonly muted: boolean; readonly toggle: () => void } | null;
   readonly state: KinChatScreenState;
@@ -1046,7 +1047,7 @@ function KinChatFeed(props: {
   readonly presence: ReadonlyArray<KinPresence>;
   /** The chat's label hold, shared with the bar's face. */
   readonly held: KinLabelHoldSnapshot;
-  readonly mayStop: (agentId: string) => boolean;
+  readonly mayStop: (agentId: string, presence?: KinPresence) => boolean;
   readonly stopLead: StopLead | null;
   readonly members: ReadonlyArray<KinChatMember>;
   readonly direct: boolean;

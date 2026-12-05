@@ -380,7 +380,7 @@ const KIN_RPC_ACCESS = {
   "kin.lead.resume": "owner_level",
   "kin.agents.defaults": "owner_level",
   "kin.agents.defaults.set": "owner_level",
-  "kin.lead.interrupt": "owner_level",
+  "kin.lead.interrupt": "person",
   "kin.lead.create": "owner_level",
   "kin.triggers.getTimeZone": "person",
   "kin.triggers.setTimeZone": "owner_level",
