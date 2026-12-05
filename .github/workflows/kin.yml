@@ -1,7 +1,7 @@
 name: Kin
 
 # Kin's branch checks (merge survival, migration numbers, instructions version, shared copy,
-# branding, People-change, T3 footprint) and the TLA+ models a change can break (its own folder or
+# branding, People-change) and the TLA+ models a change can break (its own folder or
 # the runner; TLC reads only the spec). CI's own jobs don't run them; check:changed does, on the
 # author's machine. Nightly, Kin's wire budget at a real company's size and every model's broken
 # variants.
@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      # Full history: the checks read merge bases, merged PRs and the last upstream sync.
+      # Full history: the checks read merge bases and merged PRs.
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:

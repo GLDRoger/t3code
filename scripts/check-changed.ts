@@ -356,11 +356,11 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   // Include them in the key, but skip large ignored folders that no check reads.
   // Recompute after a passing run so edits made during it are never cached as passing.
   const ci = Option.getOrElse(yield* Config.option(Config.String("CI")), () => "");
-  const tip = (yield* git(root, ["rev-parse", ref])).toString().trim();
+  const tip = (yield* git(root, ["rev-parse", ref, "HEAD"])).toString().trim();
   const inputKey = Effect.gen(function* () {
     const hash = NodeCrypto.createHash("sha256");
     // CI changes test behavior (vite.config.ts rejects .only under CI).
-    // The ref's tip too: branch checks read what landed there since the merge base.
+    // The tips too: Kin's gates read committed files and commit messages.
     hash.update(`${process.version}\0${base}\0${tip}\0${ci}\0`);
     hash.update(
       yield* git(root, [

@@ -1,4 +1,5 @@
 {
+  "upstreamBase": "fc65ae038080ae989b74f6c2a0b5b66f3d18e049",
   "kinOwned": [
     "**/*.kin.test.ts",
     "**/*.kin.test.tsx",
@@ -13,12 +14,15 @@
     "docs/kin/**",
     "verification/kin/**",
     "scripts/kin*",
+    "scripts/check-changed.kin.ts",
+    "scripts/check-changed.kin.test.ts",
     "scripts/kin*/**",
     "scripts/lib/kin*",
     "branding/**",
     "infra/kin-sign-in/**",
     ".agents/skills/verify-kin*/**",
     ".github/workflows/kin.yml",
+    ".github/workflows/kin-t3-gates.yml",
     "KIN.md",
     "docs/operations/kin-*",
     "docs/user/kin*",

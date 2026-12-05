@@ -22,11 +22,7 @@ import {
   KIN_HOOK_FILES_IN_BOTH,
   checkMigrations,
   checkSurvival,
-  checkT3Footprint,
-  standingT3Footprint,
   declarationOf,
-  explainedT3Files,
-  FOOTPRINT,
   kinBranchChecks,
   type ApprovedGuard,
   type BranchCommit,
@@ -454,135 +450,6 @@ export const { useKinDeals } = makeKinDealsHooks(kinHookApp);
           ["fix(kin): brief\n\nPeople-change: none", ["apps/web/src/kin/Brief.tsx"]],
           ["side work", ["apps/web/src/kin/Side.tsx"]],
         ],
-      );
-    }).pipe(
-      Effect.provide(NodeServices.layer),
-      Effect.ensuring(Effect.sync(() => NodeFS.rmSync(root, { recursive: true, force: true }))),
-    );
-  });
-
-  it("refuses more than ten added lines in a T3 file unless a commit says why", () => {
-    const kinOwned = [
-      "apps/server/src/kin/**",
-      "packages/contracts/src/kin*",
-      "**/*.kin.test.ts",
-      "**/*.kin.*.test.tsx",
-    ];
-    const t3 = "apps/server/src/server.ts";
-    const check = (
-      changes: ReadonlyArray<{ file: string; added: number; isNew?: boolean }>,
-      messages = "",
-    ) =>
-      checkT3Footprint({
-        changes: changes.map((change) => ({ isNew: false, ...change })),
-        kinOwned,
-        explained: explainedT3Files(messages),
-      });
-    assert.deepStrictEqual(
-      check([
-        { file: "apps/server/src/kin/lead/deep/Big.ts", added: 900 },
-        { file: "packages/contracts/src/kinHost.ts", added: 40 },
-        { file: t3, added: 10 },
-        { file: "apps/server/src/brandNew.ts", added: 300, isNew: true },
-        { file: "apps/server/src/server.kin.test.ts", added: 200 },
-        { file: "apps/web/src/components/Sidebar.kin.browser.test.tsx", added: 50 },
-        { file: "apps/web/src/routeTree.gen.ts", added: 120 },
-        { file: "pnpm-lock.yaml", added: 500 },
-      ]),
-      [],
-    );
-    // Kin's cases in T3's own test file count as Kin lines in a T3 file.
-    assert.lengthOf(check([{ file: "apps/server/src/server.test.ts", added: 11 }]), 1);
-    assert.deepStrictEqual(check([{ file: t3, added: 11 }]), [
-      `Kin adds 11 lines to T3's ${t3}. Put the code in a Kin file and reach it through a hook (an import, one list entry, one call). If it truly belongs here, say why in the commit: "T3-file: ${t3}: <why>".`,
-    ]);
-    assert.deepStrictEqual(
-      check([{ file: t3, added: 11 }], `feat(kin): x\n\nT3-file: ${t3}: the layer list grew\n`),
-      [],
-    );
-    // A line without a reason lets nothing pass.
-    assert.lengthOf(check([{ file: t3, added: 11 }], `T3-file: ${t3}:`), 1);
-
-    // What Kin already holds in T3's files is shown, not refused: largest first, tests counted.
-    const standing = (changes: ReadonlyArray<{ file: string; added: number; isNew?: boolean }>) =>
-      standingT3Footprint({
-        from: "803f21f6a5211dd83ca26e02f7382a2396338bee",
-        changes: changes.map((change) => ({ isNew: false, removed: 1, ...change })),
-        kinOwned,
-      });
-    assert.deepStrictEqual(
-      standing([
-        { file: t3, added: 4 },
-        { file: "apps/server/src/kin/lead/deep/Big.ts", added: 900 },
-        { file: "apps/server/src/brandNew.ts", added: 300, isNew: true },
-        { file: "apps/server/src/server.test.ts", added: 30 },
-        { file: "apps/web/src/routeTree.gen.ts", added: 120 },
-        { file: ".repos/effect/packages/effect/src/Effect.ts", added: 80 },
-      ]),
-      [
-        "T3 footprint since upstream 803f21f6a5: Kin adds 34 lines to 2 T3 files (30 of them in 1 test files). Largest:",
-        "  +30 -1 apps/server/src/server.test.ts",
-        `  +4 -1 ${t3}`,
-      ],
-    );
-    assert.deepStrictEqual(standing([{ file: "packages/contracts/src/kinHost.ts", added: 9 }]), []);
-  });
-
-  it.effect("counts a T3 file's lines only after the branch's last upstream sync", () => {
-    const root = NodeFS.realpathSync(
-      NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-kin-footprint-")),
-    );
-    const env = {
-      ...Object.fromEntries(
-        Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")),
-      ),
-      GIT_CONFIG_GLOBAL: NodeOS.devNull,
-      GIT_CONFIG_NOSYSTEM: "1",
-    };
-    const git = (...args: Array<string>) =>
-      NodeChildProcess.execFileSync(
-        "git",
-        ["-c", "user.name=Rhea", "-c", "user.email=rhea@ambermill.invalid", ...args],
-        { cwd: root, encoding: "utf8", env },
-      ).trim();
-    const t3 = "apps/server/src/server.ts";
-    const grow = (lines: number, message: string) => {
-      const file = NodePath.join(root, t3);
-      NodeFS.appendFileSync(
-        file,
-        Array.from(
-          { length: lines },
-          (_, n) => `export const line${message.length}_${n} = ${n};\n`,
-        ).join(""),
-      );
-      git("commit", "-q", "-am", message);
-    };
-    return Effect.gen(function* () {
-      git("init", "-q", "-b", "main");
-      NodeFS.mkdirSync(NodePath.join(root, "apps/server/src"), { recursive: true });
-      NodeFS.mkdirSync(NodePath.join(root, "scripts"), { recursive: true });
-      NodeFS.writeFileSync(NodePath.join(root, t3), "export {};\n");
-      NodeFS.writeFileSync(NodePath.join(root, FOOTPRINT), JSON.stringify({ kinOwned: [] }));
-      git("add", ".");
-      git("commit", "-q", "-m", "base");
-      git("checkout", "-q", "-b", "upstream");
-      grow(40, "upstream work");
-      git("checkout", "-q", "main");
-      git("checkout", "-q", "-b", "sync");
-      git("merge", "-q", "--no-ff", "-m", "Merge upstream\n\nSync-upstream: upstream", "upstream");
-      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const run = kinBranchChecks(root, "main", 14).pipe(
-        Effect.map(({ problems }) => problems),
-        Effect.provideService(
-          ChildProcessSpawner.ChildProcessSpawner,
-          ChildProcessSpawner.make((command) => spawner.spawn(ChildProcess.setEnv(command, env))),
-        ),
-      );
-      assert.deepStrictEqual(yield* run, []);
-      grow(11, "feat(kin): after the sync\n\nPeople-change: none");
-      assert.deepStrictEqual(
-        (yield* run).map((problem) => problem.split(".")[0]),
-        [`Kin adds 11 lines to T3's apps/server/src/server`],
       );
     }).pipe(
       Effect.provide(NodeServices.layer),

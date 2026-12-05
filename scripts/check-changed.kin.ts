@@ -4,7 +4,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
-import { MIGRATIONS, kinBranchChecks } from "./kin-branch-checks.ts";
+import { MIGRATIONS, kinBranchChecks, kinTrunk } from "./kin-branch-checks.ts";
 import { modelsFor, modelsToReconfirm, splitSkippedModels } from "./kin-model.ts";
 import type { Step } from "./check-changed.ts";
 
@@ -49,6 +49,7 @@ export const kinTests = (files: ReadonlyArray<string>, code: RegExp, test: RegEx
   if (files.some((file) => /^evals\/mcp-tool-use\/[^/]+\.(ts|txt)$/.test(file) && !test.test(file)))
     tests.push("evals/mcp-tool-use/changed/surface.test.ts");
   if (files.includes("scripts/kin-model.ts")) tests.push("scripts/check-changed.kin.test.ts");
+  if (files.includes("scripts/kin-t3-footprint.json")) tests.push("scripts/kin-t3-gates.test.mjs");
   return tests;
 };
 
@@ -75,6 +76,22 @@ export const kinChangedChecks = Effect.fn("checkChanged.kinChecks")(function* (
       ]
     : [];
 
+  const footprint =
+    kinBranch.length === 0
+      ? []
+      : [
+          {
+            name: "T3 files gate",
+            run: kinTrunk(root, ref).pipe(
+              Effect.flatMap(
+                ({ ref }) =>
+                  command("T3 files gate", ["exec", "node", "scripts/kin-t3-gates.mjs", ref]).run,
+              ),
+              Effect.catch((message) => Effect.succeed({ ok: false, output: String(message) })),
+            ),
+          },
+        ];
+
   // Kin's TLA+ models, each only when a file it stands for changed; skipped without Java.
   // CHECK_CHANGED_SKIP_MODELS names models a local run leaves to the end of a stack; CI never sets it.
   const { run: modelsToRun, skipped } = splitSkippedModels(
@@ -96,7 +113,7 @@ export const kinChangedChecks = Effect.fn("checkChanged.kinChecks")(function* (
       `  kin model ${reconfirm.join(", ")}: covered code changed, the model didn't; re-confirm it against the change (verification/kin/<name>/README.md)`,
     );
   return {
-    steps: [...kinBranch, ...kinModels],
+    steps: [...footprint, ...kinBranch, ...kinModels],
     notes,
     cacheable: skipped.length === 0,
   };
