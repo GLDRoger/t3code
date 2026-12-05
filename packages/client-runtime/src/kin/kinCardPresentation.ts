@@ -51,6 +51,7 @@ import {
   kinAskedByLine,
   kinDeferralCardView,
   kinDeferralIsBookkeeping,
+  kinSnoozeTomorrowAction,
   type KinDeferralCardView,
 } from "./kinDeferralPresentation.ts";
 import {
@@ -362,7 +363,7 @@ export function kinReminderCardView(
  * moves it only when they set it themselves: their turn may replace nothing else.
  */
 function reminderActions(card: KinReminderCard, ownerLevel: boolean | undefined) {
-  const finish = [actions.done, actions.snooze_10m, actions.snooze_1h, actions.snooze_tomorrow];
+  const finish = [actions.done, actions.snooze_10m, actions.snooze_1h, kinSnoozeTomorrowAction()];
   // A shared chat's own: its asker, the owner or a co-owner finishes it; the host says who.
   if (card.askedBy !== undefined) return finish;
   if (ownerLevel !== false || card.theirs === true) return [...finish, actions.change];

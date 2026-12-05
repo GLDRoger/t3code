@@ -7,7 +7,9 @@ import type { EnvironmentId, KinPersonId, KinSendTry } from "@t3tools/contracts"
 import { Image as ExpoImage } from "expo-image";
 import {
   kinAskEnded,
+  kinAskForShown,
   kinAskTapInput,
+  kinAskWordsOnTap,
   type KinAskButtonView,
   type KinAskFilled,
   type KinAskView,
@@ -90,6 +92,7 @@ import {
   KinAskFor,
   KinAskInputs,
   KinAskShows,
+  KinAskWordsBox,
   uploadKinAskFiles,
 } from "./KinAskBlocks";
 
@@ -576,10 +579,14 @@ export const KinChoiceCard = memo(function KinChoiceCard(props: {
   readonly ownerLevel: boolean | undefined;
   /** After a tap here: a card read by id gets no newer card on a chat's stream. */
   readonly onTapped?: () => void;
+  /** In a direct chat, a card for the reader alone doesn't say whom it is for. */
+  readonly direct?: boolean;
 }) {
   const { choice, environmentId } = props;
   const blocks = props.ask?.kind === "blocks" && choice.send === null ? props.ask : null;
   const [filled, setFilled] = useState<KinAskFilled>({});
+  const wordsOnTap = blocks === null ? null : kinAskWordsOnTap(blocks);
+  const [wordsOpen, setWordsOpen] = useState(false);
   // The shared minute tick: enough to retire an expired card, never a repaint loop.
   const nowMs = useNowMinuteMs();
   const canAct = useAtomValue(kinClient.widgetAction.permissionAtom(environmentId));
@@ -916,7 +923,8 @@ export const KinChoiceCard = memo(function KinChoiceCard(props: {
         })}
         className="gap-1.5"
       >
-        {blocks === null ? null : (
+        {blocks === null ||
+        !kinAskForShown(blocks.addressedTo, props.viewerPersonId, props.direct === true) ? null : (
           <KinAskFor
             addressedTo={blocks.addressedTo}
             environmentId={environmentId}
@@ -1050,7 +1058,7 @@ export const KinChoiceCard = memo(function KinChoiceCard(props: {
           {status?.behind === true ? null : (
             <>
               <KinAskInputs
-                ask={blocks.ask}
+                ask={wordsOnTap === null ? blocks.ask : []}
                 filled={filled}
                 disabled={pending !== null || !blocks.mayTap}
                 environmentId={environmentId}
@@ -1062,8 +1070,38 @@ export const KinChoiceCard = memo(function KinChoiceCard(props: {
                 buttons={blocks.buttons}
                 pending={pending}
                 disabled={false}
-                onTap={(button) => void tapAsk(blocks, button)}
-              />
+                opens={wordsOnTap === null ? null : { buttonId: wordsOnTap.button.id }}
+                onTap={(button) =>
+                  button.id === wordsOnTap?.button.id
+                    ? setWordsOpen((open) => !open)
+                    : void tapAsk(blocks, button)
+                }
+              >
+                {wordsOnTap === null || !wordsOpen ? null : (
+                  <KinAskWordsBox
+                    label={wordsOnTap.input.label}
+                    value={filled[wordsOnTap.input.id] ?? ""}
+                    sending={pending === wordsOnTap.button.id}
+                    onChange={(value) =>
+                      setFilled((current) => ({ ...current, [wordsOnTap.input.id]: value }))
+                    }
+                    onCancel={() => setWordsOpen(false)}
+                    onSend={() => void tapAsk(blocks, wordsOnTap.button)}
+                  />
+                )}
+                {dismissible ? (
+                  <Button
+                    label={KIN_CHOICE_DISMISS_COPY.dismiss}
+                    accessibilityLabel={KIN_CHOICE_DISMISS_COPY.dismissName}
+                    tone="text"
+                    size="compact"
+                    fullWidth
+                    loading={dismissing}
+                    disabled={pending !== null && !dismissing}
+                    onPress={() => void dismiss()}
+                  />
+                ) : null}
+              </KinAskButtons>
             </>
           )}
           {blocks.status === null ? null : (
@@ -1071,18 +1109,6 @@ export const KinChoiceCard = memo(function KinChoiceCard(props: {
               {blocks.status}
             </Text>
           )}
-          {dismissible ? (
-            <View className="flex-row">
-              <Button
-                label={KIN_CHOICE_DISMISS_COPY.dismiss}
-                accessibilityLabel={KIN_CHOICE_DISMISS_COPY.dismissName}
-                tone="text"
-                loading={dismissing}
-                disabled={pending !== null && !dismissing}
-                onPress={() => void dismiss()}
-              />
-            </View>
-          ) : null}
         </>
       ) : (
         <>
@@ -1129,6 +1155,8 @@ export const KinChoiceCard = memo(function KinChoiceCard(props: {
                 label={KIN_CHOICE_DISMISS_COPY.dismiss}
                 accessibilityLabel={KIN_CHOICE_DISMISS_COPY.dismissName}
                 tone="text"
+                size="compact"
+                fullWidth
                 loading={dismissing}
                 disabled={(pending !== null && !dismissing) || switching}
                 onPress={() => void dismiss()}

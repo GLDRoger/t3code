@@ -7,7 +7,6 @@ import { kinOwnsDirectChat } from "@t3tools/client-runtime/kin/kinClearChat";
 import { useAtomValue } from "@effect/atom-react";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import { resolveTimelineIsAtEnd } from "../components/chat/MessagesTimeline.logic";
-import { ScrollToEndButton } from "../components/chat/TimelineOverlays";
 import {
   attachTimelineViewport,
   navigationReleasesFollow,
@@ -190,6 +189,7 @@ import {
 import { deliverKinOutbox, kinLocalPreviews, kinOutbox, startKinOutbox } from "./kinOutbox";
 import {
   KIN_LAND_MARK_MS,
+  KIN_SCROLL_TO_END_LABEL,
   kinChatFeedView,
   kinChatReads,
   kinChatScreen,
@@ -1372,8 +1372,18 @@ function KinChatFeed(props: {
             </Button>
           </div>
         ) : !followsEnd && rows.length > 0 ? (
-          <div className="absolute inset-x-0 bottom-full">
-            <ScrollToEndButton bottom={6} summary={null} onScrollToEnd={jumpToEnd} />
+          // At the lane's right edge, not its centre, where it sat on the page's words.
+          <div className="pointer-events-none absolute right-4 bottom-full pb-3">
+            <Button
+              size="icon-pill"
+              variant="glass"
+              className="pointer-events-auto"
+              aria-label={KIN_SCROLL_TO_END_LABEL}
+              onPointerDown={(event) => event.preventDefault()}
+              onClick={jumpToEnd}
+            >
+              <ArrowDownIcon />
+            </Button>
           </div>
         ) : null}
         {notice === null ? (

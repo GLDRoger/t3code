@@ -18,11 +18,14 @@ import {
   kinActionFailureNotice,
   kinDeferralActInput,
   kinCardStatusAfter,
+  kinDeferralActionRows,
   kinDeferralCountdown,
+  kinFoldedTitle,
   visibleKinCardStatus,
   type KinCardNotice,
   type KinCardStatus,
   type KinCountdownKind,
+  type KinDeferralAction,
   type KinDeferralActionId,
   type KinDeferralCardView,
 } from "@t3tools/client-runtime/kin/kinDeferralPresentation";
@@ -89,10 +92,10 @@ export const KinDeferralCard = memo(function KinDeferralCard(props: {
             </Text>
             <Text
               textRole="footnote"
-              numberOfLines={titleLines(2)}
+              numberOfLines={titleLines(3)}
               className="text-foreground-muted"
             >
-              {deferral.title}
+              {kinFoldedTitle(deferral.title)}
             </Text>
           </>
         ) : (
@@ -137,11 +140,7 @@ export const KinDeferralCard = memo(function KinDeferralCard(props: {
         {deferral.eyebrow}
       </Text>
       <View accessible accessibilityLabel={deferral.accessibilityLabel} className="gap-1.5">
-        <Text
-          textRole="body"
-          numberOfLines={titleLines(4)}
-          className="font-t3-medium text-foreground"
-        >
+        <Text textRole="body" className="font-t3-medium text-foreground">
           {deferral.title}
         </Text>
         {deferral.lines.map((line) => (
@@ -168,24 +167,51 @@ export const KinDeferralCard = memo(function KinDeferralCard(props: {
           {KIN_DEVICE_COPY.cantAct("phone", "answer")}
         </Text>
       ) : (
-        <View className="flex-row flex-wrap gap-2 pt-1">
-          {deferral.actions.map((action) => (
-            <Button
-              key={action.id}
-              label={action.label}
-              accessibilityLabel={action.accessibilityLabel}
-              tone="outline"
-              size="compact"
-              loading={pending === action.id}
-              disabled={status?.holding === true || (pending !== null && pending !== action.id)}
-              onPress={() => void press(action.id)}
-            />
-          ))}
-        </View>
+        <KinDeferralActionGrid
+          actions={deferral.actions}
+          pending={pending}
+          holding={status?.holding === true}
+          onPress={(id) => void press(id)}
+        />
       )}
     </View>
   );
 });
+
+/** The card's taps two to a row; a reminder's Change follows as a quiet full-width tap. */
+function KinDeferralActionGrid(props: {
+  readonly actions: ReadonlyArray<KinDeferralAction>;
+  readonly pending: KinDeferralActionId | null;
+  readonly holding: boolean;
+  readonly onPress: (id: KinDeferralActionId) => void;
+}) {
+  const rows = kinDeferralActionRows(props.actions);
+  const button = (action: KinDeferralAction, quiet: boolean) => (
+    <Button
+      key={action.id}
+      label={action.label}
+      accessibilityLabel={action.accessibilityLabel}
+      tone={quiet ? "text" : "outline"}
+      size="compact"
+      fullWidth
+      loading={props.pending === action.id}
+      disabled={props.holding || (props.pending !== null && props.pending !== action.id)}
+      onPress={() => props.onPress(action.id)}
+    />
+  );
+  return (
+    <View className="gap-2 pt-1">
+      <View className="flex-row flex-wrap gap-2">
+        {rows.grid.map((action) => (
+          <View key={action.id} className="min-w-0 grow basis-[45%]">
+            {button(action, false)}
+          </View>
+        ))}
+      </View>
+      {rows.quiet.map((action) => button(action, true))}
+    </View>
+  );
+}
 
 /** Subscribes to the shared minute tick only while a countdown shows; never repaints faster. */
 function KinCountdownLine(props: { readonly targetMs: number; readonly kind: KinCountdownKind }) {

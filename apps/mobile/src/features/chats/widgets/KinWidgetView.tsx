@@ -62,6 +62,8 @@ export const KinWidgetView = memo(function KinWidgetView(props: {
   readonly onLongPress?: () => void;
   /** After a tap on an ask read by id, which no chat stream refreshes. */
   readonly onTapped?: () => void;
+  /** The card sits in a direct chat, where a question for the reader alone needn't say so. */
+  readonly direct?: boolean;
 }) {
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
   const access = useAtomValue(kinAccessAtom(connectionAtomRuntime, props.environmentId));
@@ -94,6 +96,7 @@ export const KinWidgetView = memo(function KinWidgetView(props: {
           environmentId={props.environmentId}
           viewerPersonId={props.viewerPersonId}
           ownerLevel={access === null ? undefined : kinOwnerLevel(access)}
+          direct={props.direct === true}
           {...(props.onTapped === undefined ? {} : { onTapped: props.onTapped })}
         />
       );

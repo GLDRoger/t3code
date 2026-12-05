@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   KIN_ASK_FOR_COPY,
+  KIN_ASK_WORDS_COPY,
   type KinAskAddressee,
   type KinAskButtonView,
   type KinAskFilled,
@@ -12,6 +13,7 @@ import type { EnvironmentId, KinOrgId, KinPersonId, KinWidgetId } from "@t3tools
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
+import type { ReactNode } from "react";
 import { TextInput, View, type KeyboardTypeOptions } from "react-native";
 
 import { ComposerAttachmentStrip } from "../../../components/ComposerAttachmentStrip";
@@ -392,7 +394,12 @@ export function KinAskButtons(props: {
   readonly pending: string | null;
   readonly disabled: boolean;
   readonly onTap: (button: KinAskButtonView) => void;
+  /** The button that opens the words box (`kinAskWordsOnTap`). */
+  readonly opens?: { readonly buttonId: string } | null;
+  /** What follows the buttons in the same stack: the words box, then Dismiss. */
+  readonly children?: ReactNode;
 }) {
+  const opens = props.opens ?? null;
   return (
     <View className="gap-2 pt-1">
       {props.buttons.map((button) => (
@@ -409,7 +416,11 @@ export function KinAskButtons(props: {
           )}
           <Button
             label={button.label}
-            {...(button.line === null ? {} : { accessibilityHint: button.line })}
+            {...(button.line !== null
+              ? { accessibilityHint: button.line }
+              : opens?.buttonId === button.id
+                ? { accessibilityHint: KIN_ASK_WORDS_COPY.openHint }
+                : {})}
             tone={button.main ? "primary" : "outline"}
             size="compact"
             fullWidth
@@ -419,6 +430,50 @@ export function KinAskButtons(props: {
           />
         </View>
       ))}
+      {props.children}
+    </View>
+  );
+}
+
+/** The "Something else" box, opened under the buttons: the words, then Cancel and Send. */
+export function KinAskWordsBox(props: {
+  readonly label: string;
+  readonly value: string;
+  readonly sending: boolean;
+  readonly onChange: (value: string) => void;
+  readonly onCancel: () => void;
+  readonly onSend: () => void;
+}) {
+  return (
+    <View className="gap-2 rounded-xl bg-subtle px-3 py-2">
+      <TextInput
+        accessibilityLabel={props.label}
+        placeholder={KIN_ASK_WORDS_COPY.placeholder}
+        value={props.value}
+        editable={!props.sending}
+        multiline
+        autoFocus
+        textAlignVertical="top"
+        onChangeText={props.onChange}
+        className="max-h-32 min-h-10 font-sans text-base text-foreground"
+      />
+      <View className="flex-row items-center justify-end gap-2">
+        <Button
+          label={KIN_ASK_WORDS_COPY.cancel}
+          tone="text"
+          size="compact"
+          disabled={props.sending}
+          onPress={props.onCancel}
+        />
+        <Button
+          label={KIN_ASK_WORDS_COPY.send}
+          tone="primary"
+          size="compact"
+          loading={props.sending}
+          disabled={props.value.trim() === ""}
+          onPress={props.onSend}
+        />
+      </View>
     </View>
   );
 }

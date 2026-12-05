@@ -220,7 +220,7 @@ const mail = (change: { revision?: number; send?: Record<string, unknown> } = {}
     updatedAt: "2026-11-19T09:00:00.000Z",
   }) as never;
 
-const view = (widget: KinWidget = mail()) => (
+const view = (widget: KinWidget = mail(), direct = false) => (
   <AppAtomRegistryProvider>
     <KinCard
       widget={widget}
@@ -228,6 +228,7 @@ const view = (widget: KinWidget = mail()) => (
       orgId="org-1"
       viewerPersonId={KinPersonId.make("rhea")}
       heldFor={null}
+      direct={direct}
     />
   </AppAtomRegistryProvider>
 );
@@ -1009,6 +1010,42 @@ describe("an ask card", () => {
       },
     ]);
     await expect.element(page.getByLabelText("Amount received")).not.toBeInTheDocument();
+  });
+
+  it("a Something else ask opens its box under the buttons on a tap, and a direct chat drops For", async () => {
+    setup();
+    const other = {
+      v: 1,
+      show: [],
+      ask: [{ type: "words", id: "words", label: "Something else", fallback: "Own words." }],
+      buttons: [
+        { id: "go", label: "Done, go ahead", main: true, does: "answer" },
+        { id: "else", label: "Something else", does: "submit" },
+      ],
+    };
+    const forRhea = oneAsk(other, { addressedTo: { kind: "person", personId: "rhea" } });
+    await using screen = await render(view(forRhea, false));
+    await expect.element(page.getByText("For Rhea Kapoor")).toBeVisible();
+    await screen.rerender(view(forRhea, true));
+    await expect.element(screen.getByText("Done, go ahead")).toBeVisible();
+    await expect.element(page.getByText("For Rhea Kapoor")).not.toBeInTheDocument();
+    await expect.element(page.getByRole("textbox")).not.toBeInTheDocument();
+    const open = page.getByRole("button", { name: "Something else" });
+    await userEvent.click(open);
+    await expect.element(open).toHaveAttribute("aria-expanded", "true");
+    const box = page.getByRole("textbox", { name: "Something else" });
+    expect(open.element().getBoundingClientRect().bottom).toBeLessThanOrEqual(
+      box.element().getBoundingClientRect().top,
+    );
+    await userEvent.click(page.getByRole("button", { name: "Cancel" }));
+    await expect.element(page.getByRole("textbox")).not.toBeInTheDocument();
+    expect(state.acted).toEqual([]);
+    await userEvent.click(open);
+    await userEvent.type(page.getByRole("textbox", { name: "Something else" }), "Hold it");
+    await userEvent.click(page.getByRole("button", { name: "Send" }));
+    expect(state.acted).toMatchObject([
+      { actionId: "submit", value: { button: "else", words: "Hold it" } },
+    ]);
   });
 
   it("a card with malformed blocks draws its legacy question and options", async () => {

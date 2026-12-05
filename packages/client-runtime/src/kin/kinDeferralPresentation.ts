@@ -133,7 +133,7 @@ export const KIN_DEFERRAL_ACTIONS: Record<KinDeferralActionId, KinDeferralAction
   },
   snooze_1h: {
     id: "snooze_1h",
-    label: "Snooze 1 h",
+    label: "Snooze 1 hour",
     accessibilityLabel: "Snooze this reminder for an hour",
     tone: "secondary",
   },
@@ -214,6 +214,45 @@ export function formatKinDeferralClock(ms: number, timeZone?: string): string {
   return formattersFor(timeZone)
     .time.format(ms)
     .replace(/^0(?=\d)/, "");
+}
+
+/** Tomorrow's snooze on the device's clock: "Tomorrow 9 AM", or "Tomorrow 9:00" on a 24-hour one. */
+export function kinSnoozeTomorrowAction(): KinDeferralAction {
+  const clock = formatKinDeferralClock(Date.UTC(2026, 0, 1, 9), "UTC");
+  const nine = /[^\d:\s]/.test(clock) ? clock.replace(":00", "") : clock;
+  return {
+    ...KIN_DEFERRAL_ACTIONS.snooze_tomorrow,
+    label: `Tomorrow ${nine}`,
+    accessibilityLabel: `Snooze this reminder to tomorrow at ${nine}`,
+  };
+}
+
+/**
+ * A card's taps as a two-column grid, then its quiet ones: on a reminder, Change sits under Done
+ * and the three snoozes, so four equal buttons never wrap into a ragged fifth.
+ */
+export function kinDeferralActionRows(actions: ReadonlyArray<KinDeferralAction>): {
+  readonly grid: ReadonlyArray<KinDeferralAction>;
+  readonly quiet: ReadonlyArray<KinDeferralAction>;
+} {
+  const snoozes = actions.some((action) => action.id.startsWith("snooze_"));
+  return snoozes
+    ? {
+        grid: actions.filter((action) => action.id !== "change"),
+        quiet: actions.filter((action) => action.id === "change"),
+      }
+    : { grid: actions, quiet: [] };
+}
+
+const FOLDED_TITLE_CHARS = 80;
+
+/** A folded card's title, cut at a word with an ellipsis rather than mid-word by the line cap. */
+export function kinFoldedTitle(title: string): string {
+  const flat = title.trim().replace(/\s+/g, " ");
+  if (flat.length <= FOLDED_TITLE_CHARS) return flat;
+  const cut = flat.slice(0, FOLDED_TITLE_CHARS);
+  const edge = cut.lastIndexOf(" ");
+  return `${(edge > 0 ? cut.slice(0, edge) : cut).replace(/[\s.,;:]+$/, "")}…`;
 }
 
 /** "Fri 13 Nov, 9:00" in the device timezone, or `timeZone` when given. */
