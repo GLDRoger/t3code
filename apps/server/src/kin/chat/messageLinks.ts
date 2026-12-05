@@ -583,10 +583,11 @@ export const withLinks = Effect.fn("KinMessageLinks.withLinks")(function* (
     said.map((message) => {
       if (message.kind !== "text" || message.status === "deleted") return message;
       // A person's own words keep their keys as typed; an agent's read as names.
+      const matches = match(message.body).filter(
+        ({ to }) => to._tag !== "chat" || to.chatId !== message.chatId,
+      );
       const links: ReadonlyArray<KinMessageLink> =
-        message.author._tag === "agent"
-          ? match(message.body)
-          : match(message.body).map(({ name: _name, ...link }) => link);
+        message.author._tag === "agent" ? matches : matches.map(({ name: _name, ...link }) => link);
       const turn = receipts.get(message.messageId);
       return {
         ...message,

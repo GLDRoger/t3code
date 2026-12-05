@@ -166,6 +166,15 @@ it.effect("links for each reader only what they may open; a hidden client leaves
         Effect.map(([one]) => one!.links ?? []),
       );
 
+    const inFinanceChat = yield* withLinks(orgId, { _tag: "person", personId: ownerId }, [
+      { ...said, chatId: KinChatId.make("finance-chat"), body: "Finance will look at W-1." },
+      { ...said, body: "Open the Finance chat." },
+    ]);
+    assert.deepStrictEqual(
+      inFinanceChat.map((one) => one.links?.map((link) => link.text)),
+      [["W-1"], ["Finance chat"]],
+    );
+
     const owner = yield* linksOf(ownerId);
     assert.deepStrictEqual(
       owner.map((link) => [link.text, link.to._tag]),
