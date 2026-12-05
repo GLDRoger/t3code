@@ -147,7 +147,7 @@ describe("Files puts back a failed change", () => {
         const answer = yield* Fiber.join(move).pipe(
           Effect.timeoutOrElse({
             duration: "31 seconds",
-            orElse: () => Effect.succeed(undefined),
+            orElse: () => Effect.undefined,
           }),
           Effect.forkChild({ startImmediately: true }),
         );
