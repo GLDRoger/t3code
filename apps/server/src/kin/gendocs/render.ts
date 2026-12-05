@@ -21,8 +21,6 @@ import { fileName, tableFiles, tableTooLarge } from "./tables.ts";
 import { KinToolchain } from "./toolchain.ts";
 import { KinWorkspace } from "./workspace.ts";
 
-export { runCapped };
-
 // Makes a recipe's files on the server, with no worker and no model. The template is agent-written,
 // so it runs as untrusted code: a fresh root holding only a copy of the recipe and the inputs, no
 // packages or network, an empty environment, its own process group, and caps on time, output and
@@ -376,7 +374,7 @@ export const makeLayer = (limits: typeof RENDER_LIMITS = RENDER_LIMITS) =>
                 });
                 const run = yield* compile(binary, root, args);
                 switch (run._tag) {
-                  case "notStarted":
+                  case "processError":
                     return yield* new KinChatError({
                       reason: "unavailable",
                       message: "Avalon Flow couldn't run Typst on this host. Nothing was made.",

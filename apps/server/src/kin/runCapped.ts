@@ -8,7 +8,7 @@ import * as Effect from "effect/Effect";
 type Stop =
   | { readonly _tag: "timedOut" }
   | { readonly _tag: "tooLarge"; readonly resource: "stdout" | "memory" }
-  | { readonly _tag: "notStarted"; readonly message: string };
+  | { readonly _tag: "processError"; readonly message: string };
 
 type Run = (
   | Stop
@@ -19,6 +19,8 @@ type Run = (
       readonly stderr: string;
     }
 ) & { readonly signal: NodeJS.Signals | null; readonly peakKib: number };
+
+const POST_KILL_GRACE_MS = 2_000;
 
 const residentKib = (platform: NodeJS.Platform, pid: number) =>
   new Promise<number | undefined>((resolve) => {
@@ -66,7 +68,15 @@ export const runCapped = Effect.fn("Kin.runCapped")(function* (input: {
       windowsHide: true,
       detached: grouped,
     });
-    const killGroup = () => {
+    let grace: ReturnType<typeof setTimeout> | undefined;
+    const killWithGrace = () => {
+      if (grace !== undefined) return;
+      // @effect-diagnostics-next-line globalTimers:off -- Descendants may keep the child's pipes open after it exits.
+      grace = setTimeout(() => {
+        child.stdin?.destroy();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }, POST_KILL_GRACE_MS);
       try {
         if (child.pid !== undefined && grouped) process.kill(-child.pid, "SIGKILL");
       } catch {
@@ -80,7 +90,7 @@ export const runCapped = Effect.fn("Kin.runCapped")(function* (input: {
     const stop = (why: Stop) => {
       if (closing || stopped !== undefined) return;
       stopped = why;
-      killGroup();
+      killWithGrace();
     };
     // @effect-diagnostics-next-line globalTimersInEffect:off -- Node's child deadline does not depend on the fiber clock.
     const timer = setTimeout(() => {
@@ -119,7 +129,7 @@ export const runCapped = Effect.fn("Kin.runCapped")(function* (input: {
     child.stderr?.on("data", (chunk: Buffer) => {
       if (stderr.length < maxStderr) stderr += chunk.toString("utf8");
     });
-    child.on("error", (error) => stop({ _tag: "notStarted", message: error.message }));
+    child.on("error", (error) => stop({ _tag: "processError", message: error.message }));
     const clearTimers = () => {
       clearTimeout(timer);
       clearInterval(watch);
@@ -127,6 +137,7 @@ export const runCapped = Effect.fn("Kin.runCapped")(function* (input: {
     const closed = new Promise<void>((resolve) => {
       child.once("close", (code, signal) => {
         clearTimers();
+        clearTimeout(grace);
         resolve();
         if (closing) return;
         closing = true;
@@ -166,7 +177,7 @@ export const runCapped = Effect.fn("Kin.runCapped")(function* (input: {
       clearTimers();
       if (!closing) {
         closing = true;
-        killGroup();
+        killWithGrace();
       }
       return closed;
     });
