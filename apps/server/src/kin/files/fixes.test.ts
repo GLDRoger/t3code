@@ -182,7 +182,7 @@ describe("Files, the first review's fix round", () => {
       );
     }));
 
-  test("6. a rename never replaces bytes on disk, even for long names", () =>
+  test("6. renaming onto a taken name never replaces bytes, and numbered uploads fit", () =>
     Effect.gen(function* () {
       const { files, roleOf, upload, onDisk } = yield* setup;
       const company = yield* roleOf("company");
@@ -206,13 +206,16 @@ describe("Files, the first review's fix round", () => {
         "unindexed too",
       );
       assert.strictEqual(NodeFS.readFileSync(onDisk("Company", "Later.txt"), "utf8"), "indexed");
-      // A taken name of 255 bytes is refused, just like any shorter name.
       const long = `${"x".repeat(251)}.txt`;
       yield* upload(owner, company, long, "one");
       assert.strictEqual(
-        (yield* failure(upload(owner, company, long, "two"))).reason,
+        (yield* failure(files.rename(orgId, owner, plan.id, long))).reason,
         "invalid_state",
       );
+      const second = yield* upload(owner, company, long, "two");
+      assert.strictEqual(second.name, `${"x".repeat(247)} (2).txt`);
+      assert.strictEqual(NodeFS.readFileSync(onDisk("Company", long), "utf8"), "one");
+      assert.strictEqual(NodeFS.readFileSync(onDisk("Company", second.name), "utf8"), "two");
     }));
 
   test("6. the check never walks into a folder that is a link", () =>

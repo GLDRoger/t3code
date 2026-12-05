@@ -562,7 +562,8 @@ describe("Files, fix 4b's second pass: a step given up on, landing late", () => 
           "the re-upload adopted a tracked restore copy whose bytes were already removed",
         );
       // What a person sees: copying the new upload works.
-      itemOf(yield* files.copy(orgId, owner, [again.id], yield* roleOf("unfiled")));
+      const copy = itemOf(yield* files.copy(orgId, owner, [again.id], company));
+      assert.strictEqual(copy.name, "Again (2).txt");
     }));
 
   // B4: the removal was given up on, a re-upload made a fresh copy and took the row over, and

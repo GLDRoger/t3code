@@ -50,6 +50,7 @@ import {
   fileNameOf,
   MAX_CHAIN,
   nameKey,
+  numbered,
   splitPath,
   storedNameKey,
   suffixed,
@@ -1393,12 +1394,12 @@ export function build(
     return false;
   });
   const nameTaken = invalid(diskMessage({ _tag: "DiskFailure", code: "EEXIST" }));
-  const freeDiskName = Effect.fn("KinFiles.freeDiskName")(function* (
+  const freeNames = Effect.fn("KinFiles.freeNames")(function* (
     draft: Draft,
     parent: ReadonlyArray<Row>,
     name: string,
     fileId: string,
-    mode: "change" | "role" | "found" = "change",
+    mode: "change" | "role" | "found" | "numbered" = "change",
   ) {
     const parentId = parent.at(-1)!.fileId;
     const stored = yield* rowsBy(sql`f.org_id = ${draft.orgId} AND f.parent_id = ${parentId}
@@ -1409,20 +1410,14 @@ export function build(
         (row) => row.parentId === parentId && row.trashedAt === null,
       ),
     ].filter((row) => row.fileId !== fileId);
-    const key = nameKey(name);
-    const matching = siblings.filter(
-      (row) => nameKey(row.name) === key || nameKey(row.diskName) === key,
-    );
-    if (mode === "change" && draft.viewer !== undefined && matching.length > 0) {
-      const shown = yield* visible(
-        draft.orgId,
-        draft.viewer,
-        matching.map((row) => row.fileId),
-      );
-      if (matching.some((row) => draft.rows.has(row.fileId) || shown.has(row.fileId)))
-        return yield* nameTaken;
+    const claimed = new Map<string, Row[]>();
+    for (const row of siblings) {
+      for (const key of new Set([nameKey(row.name), nameKey(row.diskName)])) {
+        const matches = claimed.get(key) ?? [];
+        matches.push(row);
+        claimed.set(key, matches);
+      }
     }
-
     const path = yield* placeOf(draft.orgId, parent);
     const entries = yield* disk("names", () =>
       NodeFS.promises.readdir(path).catch((cause: NodeJS.ErrnoException) => {
@@ -1434,17 +1429,40 @@ export function build(
     const foreign = new Set(
       entries.filter((entry) => !tracked.has(entry.normalize("NFC"))).map(nameKey),
     );
-    if (foreign.has(key) && mode !== "found") return yield* nameTaken;
+    const visibleClash = Effect.fnUntraced(function* (key: string) {
+      if (foreign.has(key)) return true;
+      const matching = claimed.get(key);
+      if (matching === undefined || draft.viewer === undefined) return false;
+      if (matching.some((row) => draft.rows.has(row.fileId))) return true;
+      const shown = yield* visible(
+        draft.orgId,
+        draft.viewer,
+        matching.map((row) => row.fileId),
+      );
+      return shown.size > 0;
+    });
+
+    let shownName = name;
+    if (mode === "numbered") {
+      for (let n = 2; yield* visibleClash(nameKey(shownName)); n += 1)
+        shownName = numbered(name, n);
+    } else if (
+      mode === "change"
+        ? yield* visibleClash(nameKey(name))
+        : mode === "role" && foreign.has(nameKey(name))
+    ) {
+      return yield* nameTaken;
+    }
 
     // A hidden sibling must not change the visible name or the success of the operation.
-    const claimed = new Set(siblings.flatMap((row) => [nameKey(row.name), nameKey(row.diskName)]));
     for (const candidate of [
-      name,
-      suffixed(name, fileId),
-      suffixed(name, `${fileId} ${NodeCrypto.randomBytes(4).toString("hex")}`),
+      shownName,
+      suffixed(shownName, fileId),
+      suffixed(shownName, `${fileId} ${NodeCrypto.randomBytes(4).toString("hex")}`),
     ]) {
       const folded = nameKey(candidate);
-      if (!claimed.has(folded) && !foreign.has(folded)) return candidate;
+      if (!claimed.has(folded) && !foreign.has(folded))
+        return { name: shownName, diskName: candidate };
     }
     return yield* nameTaken;
   });
@@ -1505,7 +1523,7 @@ export function build(
     batchId: string,
     parent: ReadonlyArray<Row>,
     fields: Omit<NewRow, "parentId" | "diskName" | "fileId" | "sha256" | "bytes" | "identity">,
-    op: "make" | "copy",
+    op: "make" | "copy" | "upload",
     source?: Source,
   ) {
     const { orgId } = draft;
@@ -1531,14 +1549,20 @@ export function build(
     const fileId = yield* freshId(draft);
     if (fields.role !== undefined && fields.role !== null)
       yield* planRelease(draft, actor, fields.role, fileId);
-    const diskName = yield* freeDiskName(
+    const { name: shownName, diskName } = yield* freeNames(
       draft,
       parent,
       fields.name,
       fileId,
-      fields.role === "found" ? "found" : fields.role == null ? "change" : "role",
+      fields.role === "found"
+        ? "found"
+        : fields.role != null
+          ? "role"
+          : op === "make"
+            ? "change"
+            : "numbered",
     );
-    const name = fields.role == null ? fields.name : diskName;
+    const name = fields.role == null ? shownName : diskName;
     const target = NodePath.join(yield* placeOf(orgId, parent), diskName);
     const untrusted = fields.untrusted === true || (yield* readOutside(orgId, actor));
     const row = sketch({
@@ -1614,7 +1638,7 @@ export function build(
           batchId,
           {
             fileId,
-            op,
+            op: op === "upload" ? "make" : op,
             toParent: parentId,
             toName: name,
             afterSha: content?.sha256 ?? null,
@@ -2108,7 +2132,7 @@ export function build(
             batchId,
             parent,
             { kind: "file", name, mimeType: attachment.mimeType },
-            "make",
+            "upload",
             { path, name, linkable: true },
           );
           ids.push(made.fileId);
@@ -2199,7 +2223,7 @@ export function build(
     const { orgId } = draft;
     const row = chain.at(-1)!;
     const toId = to.at(-1)!.fileId;
-    const diskName = yield* freeDiskName(draft, to, change.name, row.fileId);
+    const { diskName } = yield* freeNames(draft, to, change.name, row.fileId);
     const from = yield* placeOf(orgId, chain);
     const target = NodePath.join(yield* placeOf(orgId, to), diskName);
     draft.rows.set(row.fileId, {
@@ -2615,7 +2639,7 @@ export function build(
       row.audience !== "owners" &&
       (elsewhere || (verdict._tag === "go" && verdict.narrow.size > 0));
     const audience = narrow ? "owners" : row.audience;
-    const name = yield* freeDiskName(draft, homeChain, row.name, row.fileId);
+    const { diskName: name } = yield* freeNames(draft, homeChain, row.name, row.fileId);
     const from = yield* placeOf(orgId, chain);
     const target = NodePath.join(yield* placeOf(orgId, homeChain), name);
     draft.rows.set(row.fileId, { ...landed, diskName: name, audience });
@@ -2787,7 +2811,7 @@ export function build(
     const fileId = yield* freshId(draft);
     const rawName = first.parts.at(-1)!;
     const checked = checkName(rawName);
-    const targetName = yield* freeDiskName(
+    const { diskName: targetName } = yield* freeNames(
       draft,
       parent,
       typeof checked === "string" ? checked : fileNameOf(rawName, ""),

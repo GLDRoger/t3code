@@ -11,7 +11,7 @@ import { vi } from "vite-plus/test";
 
 import fileDevice from "../persistence/migrations/K255_FileDevice.ts";
 import { make } from "./KinFiles.ts";
-import { failure, filesTest, itemOf, orgId, owner, rhea, setup } from "./files.testkit.ts";
+import { failure, filesTest, itemOf, member, orgId, owner, rhea, setup } from "./files.testkit.ts";
 
 const test = filesTest();
 
@@ -23,9 +23,9 @@ const seedClient = Effect.fnUntraced(function* (sql: SqlClient.SqlClient) {
       VALUES (${orgId}, 'c1', 'clients', 'C-1', 'Straße', 'person', ${rhea}, 'person', 'seed:c1', 1, 1)`;
 });
 
-test("the same visible folded name can't be created twice or arrive by upload, rename, move, copy or Restore", () =>
+test("making a folder, renaming, moving and restoring still refuse visible folded clashes", () =>
   Effect.gen(function* () {
-    const { files, roleOf, upload } = yield* setup;
+    const { files, roleOf } = yield* setup;
     const company = yield* roleOf("company");
     const unfiled = yield* roleOf("unfiled");
     const other = itemOf(yield* files.makeFolder(orgId, owner, unfiled, "STRASSE"));
@@ -48,15 +48,45 @@ test("the same visible folded name can't be created twice or arrive by upload, r
       (yield* failure(files.move(orgId, owner, [source.id], company))).message,
       "already on",
     );
-    assert.include(
-      (yield* failure(files.copy(orgId, owner, [source.id], company))).message,
-      "already on",
+  }));
+
+test("copying beside the original skips a folded numbered name", () =>
+  Effect.gen(function* () {
+    const { files, roleOf, upload, onDisk } = yield* setup;
+    const company = yield* roleOf("company");
+    const original = yield* upload(owner, company, "Report.txt", "first");
+    yield* upload(owner, company, "REPORT (2).TXT", "second");
+    const copy = itemOf(yield* files.copy(orgId, owner, [original.id], company));
+    assert.strictEqual(copy.name, "Report (3).txt");
+    assert.notStrictEqual(copy.id, original.id);
+    assert.strictEqual(NodeFS.readFileSync(onDisk("Company", copy.name), "utf8"), "first");
+    assert.strictEqual(NodeFS.readFileSync(onDisk("Company", "REPORT (2).TXT"), "utf8"), "second");
+  }));
+
+test("a repeated upload takes the next folded name without exposing hidden siblings", () =>
+  Effect.gen(function* () {
+    const { files, roleOf, upload, onDisk } = yield* setup;
+    const company = yield* roleOf("company");
+    yield* upload(owner, company, "Report.txt", "first");
+    const hidden = yield* upload(owner, company, "REPORT (2).TXT", "private");
+    yield* files.label(orgId, owner, hidden.id, "owners");
+    NodeFS.writeFileSync(onDisk("Company", "REPORT (3).TXT"), "outside", { flag: "wx" });
+
+    const repeated = yield* upload(member, company, "Report.txt", "repeated");
+    assert.strictEqual(repeated.name, "Report (2).txt");
+    const bytes = yield* files.bytesFor(orgId, member, repeated.id);
+    assert.strictEqual(
+      bytes?._tag === "bytes" && NodeFS.readFileSync(bytes.path, "utf8"),
+      "repeated",
     );
-    yield* upload(owner, company, "οδος.txt", "one");
-    assert.include(
-      (yield* failure(upload(owner, company, "οδοσ.txt", "two"))).message,
-      "already on",
-    );
+    assert.isUndefined(yield* files.bytesFor(orgId, member, hidden.id));
+
+    const variant = yield* upload(owner, company, "report.txt", "variant");
+    assert.strictEqual(variant.name, "report (4).txt");
+    assert.strictEqual(NodeFS.readFileSync(onDisk("Company", variant.name), "utf8"), "variant");
+    assert.strictEqual(NodeFS.readFileSync(onDisk("Company", "Report.txt"), "utf8"), "first");
+    assert.strictEqual(NodeFS.readFileSync(onDisk("Company", "REPORT (2).TXT"), "utf8"), "private");
+    assert.strictEqual(NodeFS.readFileSync(onDisk("Company", "REPORT (3).TXT"), "utf8"), "outside");
   }));
 
 test("on a folding disk, trashing a person's folder cannot take a client's files", () =>
