@@ -1,6 +1,7 @@
 /** Listed `t3 kin` command paths, so a feedback report may name one; `feedbackSubjects.test.ts` keeps it in step. */
 export const KIN_CLI_COMMANDS: ReadonlyArray<string> = [
   "t3 kin",
+  "t3 kin blocks",
   "t3 kin lead",
   "t3 kin lead create",
   "t3 kin lead list",

@@ -1,8 +1,10 @@
 import type { ModelSelection, ServerSettings } from "@t3tools/contracts";
 
 import { driverOf } from "../lead/leadModels.ts";
+import { kinProviderOf } from "../lead/turn/providers.ts";
 
-export const isDreamDriver = (driver: string | undefined) => driver === "claudeAgent";
+export const isDreamDriver = (driver: string | undefined) =>
+  kinProviderOf(driver)?.backgroundRun !== undefined;
 
 export const modelChangeNotice = (
   settings: ServerSettings,

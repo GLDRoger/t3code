@@ -650,6 +650,8 @@ export const tellHolding = Effect.fn("KinAssignNotices.tell")(function* (
           body: lines,
           audience: "chat",
           at: held.at,
+          quiet: held.why,
+          wakeupId: turn.wakeupId,
         });
       const rest = theirs.filter((notice) => notice.kind !== "given" && !recheckWhenHeld(notice));
       for (const notice of theirs)
