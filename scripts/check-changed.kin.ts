@@ -49,7 +49,12 @@ export const kinTests = (files: ReadonlyArray<string>, code: RegExp, test: RegEx
   if (files.some((file) => /^evals\/mcp-tool-use\/[^/]+\.(ts|txt)$/.test(file) && !test.test(file)))
     tests.push("evals/mcp-tool-use/changed/surface.test.ts");
   if (files.includes("scripts/kin-model.ts")) tests.push("scripts/check-changed.kin.test.ts");
-  if (files.includes("scripts/kin-t3-footprint.json")) tests.push("scripts/kin-t3-gates.test.mjs");
+  if (
+    files.some(
+      (file) => file === "scripts/kin-t3-footprint.json" || file === "scripts/kin-pr-reminders.mjs",
+    )
+  )
+    tests.push("scripts/kin-pr-reminders.test.mjs");
   return tests;
 };
 
@@ -76,16 +81,17 @@ export const kinChangedChecks = Effect.fn("checkChanged.kinChecks")(function* (
       ]
     : [];
 
-  const footprint =
+  const reminders =
     kinBranch.length === 0
       ? []
       : [
           {
-            name: "T3 files gate",
+            name: "PR reminders",
             run: kinTrunk(root, ref).pipe(
               Effect.flatMap(
                 ({ ref }) =>
-                  command("T3 files gate", ["exec", "node", "scripts/kin-t3-gates.mjs", ref]).run,
+                  command("PR reminders", ["exec", "node", "scripts/kin-pr-reminders.mjs", ref])
+                    .run,
               ),
               Effect.catch((message) => Effect.succeed({ ok: false, output: String(message) })),
             ),
@@ -113,7 +119,7 @@ export const kinChangedChecks = Effect.fn("checkChanged.kinChecks")(function* (
       `  kin model ${reconfirm.join(", ")}: covered code changed, the model didn't; re-confirm it against the change (verification/kin/<name>/README.md)`,
     );
   return {
-    steps: [...footprint, ...kinBranch, ...kinModels],
+    steps: [...reminders, ...kinBranch, ...kinModels],
     notes,
     cacheable: skipped.length === 0,
   };

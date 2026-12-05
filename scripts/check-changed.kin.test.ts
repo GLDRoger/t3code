@@ -96,7 +96,7 @@ it.effect("keeps branch and model steps ordered when a model is skipped", () =>
 
     assert.deepStrictEqual(
       checks.steps.map(({ name }) => name),
-      ["T3 files gate", "kin branch", "kin model money"],
+      ["PR reminders", "kin branch", "kin model money"],
     );
     assert.deepStrictEqual(
       yield* checks.steps.find(({ name }) => name === "kin model money")!.run,
