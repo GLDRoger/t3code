@@ -52,15 +52,14 @@ export function kinTapLine(body: string): string {
   return title === undefined ? label : `${label} · ${title}`;
 }
 
-/**
- * A tap the card itself answers: a choice card says what was chosen or done, and a statement
- * card what it recorded or took back, so the tap needs no bubble of its own.
- */
+/** A tap whose result appears on its card rather than in a bubble. */
 export function kinTapAnswersChoice(body: string): boolean {
   const tap = Option.getOrNull(decodeTap(body));
   return (
     tap?.actionId === KIN_CHOICE_CARD_ACTION ||
     tap?.ask === true ||
-    tap?.widgetId?.startsWith("kin-statement:") === true
+    tap?.widgetId?.startsWith("kin-statement:") === true ||
+    tap?.widgetId?.startsWith("kin-reminder:") === true ||
+    tap?.widgetId?.startsWith("kin-deferral:") === true
   );
 }

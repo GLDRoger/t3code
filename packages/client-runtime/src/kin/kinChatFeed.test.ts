@@ -395,6 +395,13 @@ describe("rows", () => {
           "reminder",
           JSON.stringify({ text: 'Tapped "Done" on the reminder "Say "hi" to Sam"' }),
         ),
+        ...[
+          ["kin-reminder:one", "done"],
+          ["kin-reminder:one", "snooze_10m"],
+          ["kin-reminder:one", "change"],
+          ["kin-deferral:two", "cancel"],
+          ["kin-deferral:two", "undo"],
+        ].map(([widgetId, actionId]) => tap(actionId!, JSON.stringify({ widgetId, actionId }))),
         tap("no-text", '{"actionId":"start_now"}'),
         tap("not-json", "{broken"),
       ],
