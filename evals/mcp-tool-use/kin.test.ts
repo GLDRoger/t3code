@@ -1019,6 +1019,12 @@ it("grades Kin delivery both ways and fails silence that took a nudge", () => {
     "delivered false",
   ]);
   assert.deepEqual(failed({ delivered: false }, { ...run, nudged: true }), ["delivered false"]);
+  assert.deepEqual(failed({ delivered: false }, { ...run, stopReason: "max_steps" }), [
+    "delivered false",
+  ]);
+  assert.deepEqual(failed({ delivered: false }, { ...run, deliveredText: undefined }), [
+    "delivered false",
+  ]);
 });
 
 const skipConfig = {
