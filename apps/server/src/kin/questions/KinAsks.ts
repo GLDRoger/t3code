@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KIN_ASK_BLOCKS_VERSION,
   KIN_CHOICE_DISMISS_ACTION,
@@ -448,7 +449,7 @@ const make = Effect.gen(function* () {
     const [chat] = yield* sql<{ kind: string; title: string | null }>`SELECT kind, title
       FROM kin_chats WHERE org_id = ${row.orgId} AND chat_id = ${row.askerChatId}`;
     if (chat === undefined) return undefined;
-    return (chat.kind === "direct" ? null : chat.title)?.slice(0, 200) ?? row.agentName;
+    return chat.kind === "direct" || chat.title == null ? row.agentName : capText(chat.title, 200);
   });
 
   /** The asking chat's line says how the ask ended, never the answer. */
@@ -522,10 +523,10 @@ const make = Effect.gen(function* () {
                 ...(toldTo === undefined ? {} : { toldTo }),
                 ...(answer.saved.words === undefined
                   ? {}
-                  : { answerWords: answer.saved.words.slice(0, 2000) }),
+                  : { answerWords: capText(answer.saved.words, 2000) }),
                 decidedBy: {
                   personId: answer.saved.personId,
-                  name: answer.saved.name.slice(0, 200),
+                  name: capText(answer.saved.name, 200),
                 },
                 ...(answer.via !== "tap"
                   ? {}
@@ -611,7 +612,7 @@ const make = Effect.gen(function* () {
             ? { does: { action: action[0] } }
             : {}),
           label: sealed.label,
-          line: sealed.line.slice(0, 200),
+          line: capText(sealed.line, 200),
           ...(where.protectedAsk ? { protected: true } : {}),
         };
       }),

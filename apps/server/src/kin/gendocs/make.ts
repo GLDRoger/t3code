@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous content hash; Digest would add a service to every caller.
 import * as NodeCrypto from "node:crypto";
 import {
@@ -457,7 +458,7 @@ export const makeDocument = Effect.fn("KinDocMaker.make")(function* (request: Ma
           {
             docOrigin: `${final.docOrigin}:${file.name}`,
             originKey: `kin-doc-job:${jobId}:${file.name}`,
-            title: title.slice(0, 200),
+            title: capText(title, 200),
             summary: `Made with the ${recipe.name} recipe${final.number === null ? "" : `, ${final.number}`}${final.draft ? ", draft" : ""}`,
             owner,
             sensitive,

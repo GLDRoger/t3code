@@ -1,6 +1,6 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous id hash; Digest would add a service.
 import * as NodeCrypto from "node:crypto";
-import { cutText } from "../text.ts";
+import { capText, cutText } from "../text.ts";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import {
   KIN_RECORDS_PAGE_CAP,
@@ -876,7 +876,7 @@ const checkInput = (
   const vendor = input.fields?.vendor;
   if (def.id === "expenses" && typeof vendor === "string" && notAVendor(vendor))
     return invalid(
-      `"${vendor.slice(0, 60)}" is not a vendor: give who was paid, as the receipt or bill names them, or leave vendor off.`,
+      `"${capText(vendor, 60)}" is not a vendor: give who was paid, as the receipt or bill names them, or leave vendor off.`,
     );
   return input.fields === undefined ? undefined : checkFields(def, input.fields);
 };
@@ -1838,7 +1838,7 @@ const make = Effect.gen(function* () {
         });
       const error = {
         reason: "conflict" as const,
-        message: `There is already ${withArticle(LISTS[list].noun)} named ${title.slice(0, 80)}: ${row.key}.`,
+        message: `There is already ${withArticle(LISTS[list].noun)} named ${capText(title, 80)}: ${row.key}.`,
       };
       return yield* row.sensitive === 1 ? new SensitiveRefusal(error) : new KinChatError(error);
     }

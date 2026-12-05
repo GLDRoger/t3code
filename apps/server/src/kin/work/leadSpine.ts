@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KinChatError,
   KIN_WORK_ALSO_ON_MAX,
@@ -119,7 +120,7 @@ const milestoneRow = Effect.fn("KinLeadSpine.milestone")(function* (
   if (rows.length === 0)
     return yield* new KinChatError({
       reason: "not_found",
-      message: `No milestone ${text.slice(0, 60)}.${
+      message: `No milestone ${capText(text, 60)}.${
         match._tag === "none" && match.nearest.length > 0
           ? ` Nearest: ${match.nearest.map((one) => `${one.name} (${one.key})`).join(", ")}.`
           : ""
@@ -127,7 +128,7 @@ const milestoneRow = Effect.fn("KinLeadSpine.milestone")(function* (
     });
   if (rows.length > 1)
     return yield* invalid(
-      `Several milestones are named ${text.slice(0, 60)}: ${rows.map((row) => row.key).join(", ")}. Use the key.`,
+      `Several milestones are named ${capText(text, 60)}: ${rows.map((row) => row.key).join(", ")}. Use the key.`,
     );
   return rows[0]!;
 });
@@ -149,11 +150,13 @@ const anchorOf = Effect.fn("KinLeadSpine.anchor")(function* (
   const section = sections.find((one) => one.id === from.section);
   if (section === undefined)
     return yield* invalid(
-      `${doc.key} has no section ${from.section.slice(0, 60)}. Its sections: ${sections
-        .filter((one) => one.id !== "top")
-        .map((one) => one.id)
-        .join(", ")
-        .slice(0, 600)}.`,
+      `${doc.key} has no section ${capText(from.section, 60)}. Its sections: ${capText(
+        sections
+          .filter((one) => one.id !== "top")
+          .map((one) => one.id)
+          .join(", "),
+        600,
+      )}.`,
     );
   return { fromDoc: doc.key, fromSection: section.id, fromHash: section.hash };
 });

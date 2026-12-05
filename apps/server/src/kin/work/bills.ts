@@ -60,7 +60,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { oneLine } from "../text.ts";
+import { capText, oneLine } from "../text.ts";
 import type { PendingUploadOwner } from "../../assets/AttachmentUpload.ts";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import * as ServerConfig from "../../config.ts";
@@ -152,7 +152,7 @@ const isBillFile = (file: Pick<ChatAttachment, "type" | "mimeType" | "name">) =>
   file.type === "image" || mimeOf(file).startsWith("image/") || isPdf(file);
 const NOT_A_BILL = "Only photos and PDFs are read as bills.";
 /** A file's name as an add answers it: a chat file's may be longer than the answer carries. */
-const answerName = (name: string) => name.slice(0, 200);
+const answerName = (name: string) => capText(name, 200);
 
 /**
  * `bill_read`'s figures are plain numbers, a dot for decimals, with no more decimals than the
@@ -356,10 +356,10 @@ const fileBytes = Effect.fn("KinBills.fileBytes")(function* (attachment: ChatAtt
   const { attachmentsDir } = yield* ServerConfig.ServerConfig;
   const fs = yield* FileSystem.FileSystem;
   const path = resolveAttachmentPath({ attachmentsDir, attachment });
-  if (path === null) return yield* invalid(`${attachment.name.slice(0, 80)} couldn't be read.`);
+  if (path === null) return yield* invalid(`${capText(attachment.name, 80)} couldn't be read.`);
   return yield* fs
     .readFile(path)
-    .pipe(Effect.mapError(() => invalid(`${attachment.name.slice(0, 80)} couldn't be read.`)));
+    .pipe(Effect.mapError(() => invalid(`${capText(attachment.name, 80)} couldn't be read.`)));
 });
 
 /** Where a batch's card goes: the adder's own direct chat with the reading agent. */
@@ -960,7 +960,7 @@ const cardCorrections = Effect.fn("KinBills.cardCorrections")(function* (
           ? `${whom}'s ${fieldLabel(field)} is ${value}`
           : `${whom} have ${fieldLabel(field)} ${value}`;
     }
-    return oneLine(`You said: ${words}`).slice(0, 299) + ".";
+    return capText(oneLine(`You said: ${words}`), 299) + ".";
   });
   const extra = all.slice(10);
   return {
@@ -2464,7 +2464,7 @@ const settleRead = Effect.fn("KinBills.settleRead")(function* (
       : `${yield* agentName(orgId, row.agentId)}: ${words}`;
   const refused = answer.readable
     ? undefined
-    : (answer.paperRefusal ?? (theirs ?? COULD_NOT_READ).slice(0, 300));
+    : (answer.paperRefusal ?? capText(theirs ?? COULD_NOT_READ, 300));
   const json = answer.keepPaper
     ? row.readJson
     : yield* encodeRead({ ...paper, ...(refused === undefined ? {} : { refused }) }).pipe(
@@ -2570,7 +2570,7 @@ const printedMoney = (value: string | undefined, currency: string | undefined) =
 
 const titleOf = (vendor: string, day: string) => {
   const month = MONTHS[Number(day.slice(5, 7)) - 1] ?? "";
-  return `${vendor.trim().slice(0, 240)}, ${month} ${day.slice(0, 4)}`;
+  return `${capText(vendor.trim(), 240)}, ${month} ${day.slice(0, 4)}`;
 };
 
 /**
@@ -3249,14 +3249,14 @@ const expenseView = (record: RecordBrief, zone: string) => {
     title: record.title,
     state: record.state,
     ...(typeof record.vendor === "string" && record.vendor.trim() !== ""
-      ? { vendor: record.vendor.trim().slice(0, 200) }
+      ? { vendor: capText(record.vendor.trim(), 200) }
       : {}),
     ...(record.dateAt === null ? {} : { date: dayIn(record.dateAt, zone) }),
     ...(record.minor === null || record.currency === null
       ? {}
       : { amount: { minor: record.minor, currency: record.currency } }),
     ...(Option.isSome(tax) ? { tax: tax.value } : {}),
-    ...(record.category === null ? {} : { category: record.category.slice(0, 200) }),
+    ...(record.category === null ? {} : { category: capText(record.category, 200) }),
   };
 };
 

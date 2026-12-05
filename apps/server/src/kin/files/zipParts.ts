@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 // @effect-diagnostics nodeBuiltinImport:off -- a bounded, streaming inflate of each part; Effect has no zlib.
 import * as NodeZlib from "node:zlib";
 
@@ -58,7 +59,7 @@ export const refuse = (reason: string): never => {
   throw new Refusal(reason);
 };
 
-const quoted = (name: string) => JSON.stringify(name.slice(0, 80));
+const quoted = (name: string) => JSON.stringify(capText(name, 80));
 
 const decodeName = (bytes: Uint8Array) => {
   try {

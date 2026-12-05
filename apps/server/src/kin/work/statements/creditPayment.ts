@@ -1,4 +1,4 @@
-import { cutText } from "../../text.ts";
+import { capText, cutText } from "../../text.ts";
 import {
   KinChatError,
   type KinChoiceOutcome,
@@ -74,7 +74,7 @@ const namedInvoice = Effect.fn("KinCreditPayment.namedInvoice")(function* (
   if (row?.registerId === "invoices") return row;
   return yield* new KinChatError({
     reason: "not_found",
-    message: `No invoice ${word.slice(0, 40)}.`,
+    message: `No invoice ${capText(word, 40)}.`,
   });
 });
 

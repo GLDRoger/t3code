@@ -1,4 +1,4 @@
-import { cutText } from "../text.ts";
+import { capText, cutText } from "../text.ts";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import type { KinOrgId, KinAgentId, MemoryTrust } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -382,7 +382,7 @@ const failure = (error: unknown) => {
     const more = error.shared.slice(TITLES_SHOWN).map((item) => item.id);
     const listed = error.shared
       .slice(0, TITLES_SHOWN)
-      .map((item) => `${item.id} ${JSON.stringify(item.title.slice(0, 80))}`)
+      .map((item) => `${item.id} ${JSON.stringify(capText(item.title, 80))}`)
       .join(", ");
     return new KinChatError({
       reason: "conflict",
@@ -1891,7 +1891,7 @@ const make = Effect.gen(function* () {
                   ...(forChat ? { audience: "shared" as const } : {}),
                   sourceEvent: input.sourceEventId,
                   saidBy: owner.person,
-                  title: input.title ?? input.what.slice(0, 120),
+                  title: input.title ?? capText(input.what, 120),
                   prompt: input.what,
                   every: onHostClock(input.at, days, zone, KinSchedules.hostTimeZone(), now),
                   ownerTime: { at: input.at, days },

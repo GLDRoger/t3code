@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import { type OrchestrationV2Subagent, ThreadId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -25,9 +26,10 @@ const ENDED: ReadonlySet<OrchestrationV2Subagent["status"]> = new Set([
 ]);
 
 const titleOf = (task: OrchestrationV2Subagent) =>
-  (task.title ?? task.prompt.split("\n").find((line) => line.trim() !== "") ?? "Task")
-    .trim()
-    .slice(0, 120);
+  capText(
+    (task.title ?? task.prompt.split("\n").find((line) => line.trim() !== "") ?? "Task").trim(),
+    120,
+  );
 
 /**
  * A task an agent hands to T3 (`delegate_task`) gets a card in the chat its reply lands in

@@ -1,3 +1,4 @@
+import { capText } from "../../text.ts";
 import { UPDATE_REFUSALS } from "../../reply/turnVoice.ts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous retry-key hash; Digest would add a service.
 import * as NodeCrypto from "node:crypto";
@@ -230,7 +231,7 @@ export const handlers = McpToolAccess.toLayer(KinLeadToolkit, {
           Effect.mapError(() => notRunning),
         );
         return yield* bridge.value.skip({
-          ...(input.note === undefined ? {} : { note: input.note.slice(0, 280) }),
+          ...(input.note === undefined ? {} : { note: capText(input.note, 280) }),
           orgId,
           wakeupId: KinWakeupId.make(wakeupId),
         });

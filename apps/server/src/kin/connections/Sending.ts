@@ -19,7 +19,7 @@ import type * as HttpClient from "effect/http/HttpClient";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
-import { oneLine } from "../text.ts";
+import { capText, oneLine } from "../text.ts";
 import { chatReaders, keysIn } from "../chat/messageLinks.ts";
 import { readStoredFile } from "../gendocs/brand.ts";
 import { ownerLevel } from "../people/KinAccess.ts";
@@ -165,7 +165,7 @@ const deleteTarget = (event: MailCalendarEvent, eventId: string) => {
     );
   return Effect.succeed({
     eventId,
-    title: oneLine(event.summary ?? "").slice(0, 300) || "Untitled event",
+    title: capText(oneLine(event.summary ?? ""), 300) || "Untitled event",
     start: event.start,
     end: event.end,
     occurrence: event.recurrence === "occurrence",
@@ -208,7 +208,7 @@ const addressError = (
   const bad = values.find((value) => !accepts(value));
   return bad === undefined
     ? undefined
-    : refused(`${bad.slice(0, 80)} in ${what} isn't a plain address such as ana@example.com.`);
+    : refused(`${capText(bad, 80)} in ${what} isn't a plain address such as ana@example.com.`);
 };
 
 const checkAddresses = (values: ReadonlyArray<string>, what: string, max: number) =>
@@ -545,7 +545,7 @@ export const prepareMail = Effect.fn("KinSending.prepareMail")(function* (input:
       calendarName,
       eventId,
       current,
-      title: title.slice(0, 300),
+      title: capText(title, 300),
       start,
       end,
       timeZone: optional(args, "timeZone"),
@@ -607,7 +607,7 @@ export const prepareMail = Effect.fn("KinSending.prepareMail")(function* (input:
   const from = fromOf(input.account, input.sendAs, wanted);
   if (from === undefined && wanted !== null)
     return yield* refused(
-      `${wanted.slice(0, 80)} isn't one of ${input.account ?? "this account"}'s addresses: ${
+      `${capText(wanted, 80)} isn't one of ${input.account ?? "this account"}'s addresses: ${
         input.sendAs.map((one) => one.address).join(", ") || input.account || "none known"
       }.`,
     );
@@ -754,7 +754,7 @@ const eventTarget = (prepared: Extract<Prepared, { _tag: "event" }>, clock: Text
               : `, ${whenOf({ start: current.start, end: current.end, timeZone: null }, clock)}`
           }`,
         ]),
-  ].map((line) => line.slice(0, 400));
+  ].map((line) => capText(line, 400));
 };
 
 /** One From the owner may switch a send card to; `id` names it in the switch. */
@@ -780,8 +780,8 @@ export const sendCard = (input: {
   const card = cardOf(input);
   if (input.outside === undefined) return card;
   // The question shows on every client, also beside the send details, so the mark goes there.
-  const mark = ` Drafted after reading ${input.outside.slice(0, 80)}, so check it before you confirm.`;
-  return { ...card, question: `${card.question.slice(0, 240 - mark.length)}${mark}` };
+  const mark = ` Drafted after reading ${capText(input.outside, 80)}, so check it before you confirm.`;
+  return { ...card, question: `${capText(card.question, 240 - mark.length)}${mark}` };
 };
 const cardOf = (
   input: Omit<Parameters<typeof sendCard>[0], "outside">,
@@ -794,16 +794,17 @@ const cardOf = (
     const quoted = prepared.quoted ?? null;
     return {
       question: `Send this ${reply ? "reply" : "email"} from ${input.mail?.mailService ?? input.service}?`,
-      detail: [
-        ...(from === null ? [] : [`From: ${fromLine(from)}`]),
-        ...(input.account === null ? [] : [`Account: ${input.account}`]),
-        `To: ${prepared.to.join(", ")}`,
-        ...(prepared.cc.length === 0 ? [] : [`Cc: ${prepared.cc.join(", ")}`]),
-        `Subject: ${prepared.subject}`,
-        ...prepared.attachments.map((one) => `Attached: ${one.name}`),
-      ]
-        .join("\n")
-        .slice(0, 2000),
+      detail: capText(
+        [
+          ...(from === null ? [] : [`From: ${fromLine(from)}`]),
+          ...(input.account === null ? [] : [`Account: ${input.account}`]),
+          `To: ${prepared.to.join(", ")}`,
+          ...(prepared.cc.length === 0 ? [] : [`Cc: ${prepared.cc.join(", ")}`]),
+          `Subject: ${prepared.subject}`,
+          ...prepared.attachments.map((one) => `Attached: ${one.name}`),
+        ].join("\n"),
+        2000,
+      ),
       send: {
         service: input.mail?.mailService ?? input.service,
         action: reply ? "reply" : "email",
@@ -837,7 +838,7 @@ const cardOf = (
       plainWhen({ ...prepared, timeZone: null }, input.clock),
       `Calendar account: ${input.account}`,
       ...(prepared.calendarName && oneLine(prepared.calendarName)
-        ? [`Calendar: ${oneLine(prepared.calendarName).slice(0, 300)}`]
+        ? [`Calendar: ${capText(oneLine(prepared.calendarName), 300)}`]
         : prepared.calendarId === "primary"
           ? []
           : [`Calendar: ${oneLine(prepared.calendarId).slice(0, 300)}`]),
@@ -849,7 +850,7 @@ const cardOf = (
     const body = lines.join("\n");
     return {
       question: `${subject}?`,
-      detail: body.slice(0, 2000),
+      detail: capText(body, 2000),
       send: {
         service,
         action: "call",
@@ -880,10 +881,11 @@ const cardOf = (
           ? "Add this event and send the invitations?"
           : changing === null
             ? "Change this event and tell the guests?"
-            : `Change “${changing.slice(0, 80)}” and tell the guests?`,
-      detail: [...target, `Event: ${prepared.title}`, plainWhen(prepared, input.clock)]
-        .join("\n")
-        .slice(0, 2000),
+            : `Change “${capText(changing, 80)}” and tell the guests?`,
+      detail: capText(
+        [...target, `Event: ${prepared.title}`, plainWhen(prepared, input.clock)].join("\n"),
+        2000,
+      ),
       send: {
         service: input.mail?.calendarService ?? input.service,
         action: "event",
@@ -900,8 +902,8 @@ const cardOf = (
   }
   const args = JSON.stringify(prepared.args, null, 2);
   return {
-    question: `Run ${input.tool} on ${input.service}?`.slice(0, 240),
-    detail: args.slice(0, 2000),
+    question: capText(`Run ${input.tool} on ${input.service}?`, 240),
+    detail: capText(args, 2000),
     send: {
       service: input.service.slice(0, 80),
       action: "call",
@@ -1070,7 +1072,7 @@ export const sentToClient = Effect.fn("KinSending.sentToClient")(function* (sent
       at: sent.now,
       note:
         sent.own === undefined
-          ? sent.subject.slice(0, 300)
+          ? capText(sent.subject, 300)
           : sent.own.task === null
             ? OWN_MAIL_TOUCH
             : `${OWN_MAIL_TOUCH} (${sent.own.task})`,

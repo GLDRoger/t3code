@@ -1,3 +1,4 @@
+import { capText } from "../../text.ts";
 import { KinChatError, type KinOrgId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -326,7 +327,7 @@ const minorOf = (text: string, currency: string) => {
   return parsed.money.currency === currency
     ? parsed.money.minor
     : invalid(
-        `${text.slice(0, 40)} is in ${parsed.money.currency}; the statement is in ${currency}.`,
+        `${capText(text, 40)} is in ${parsed.money.currency}; the statement is in ${currency}.`,
       );
 };
 const negativeBalance = (text: string) => /^\s*[-(]/.test(text);

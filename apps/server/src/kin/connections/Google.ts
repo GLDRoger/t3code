@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
 import * as HttpClient from "effect/http/HttpClient";
@@ -498,7 +499,7 @@ const googleSendAs = Effect.fn("KinGoogle.sendAs")(function* (
     return [
       {
         address,
-        name: name === undefined || name === "" ? null : name.slice(0, 200),
+        name: name === undefined || name === "" ? null : capText(name, 200),
         isDefault: field(entry, "isDefault") === true,
       },
     ];

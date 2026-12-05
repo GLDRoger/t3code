@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import { KinChatError } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
@@ -159,7 +160,7 @@ export const layer = Layer.effect(
         });
         if (unpacked.code !== 0)
           return yield* unavailable(
-            `Avalon Flow couldn't unpack the GitHub CLI: ${unpacked.stderr.trim().slice(0, 200) || "tar failed"}.`,
+            `Avalon Flow couldn't unpack the GitHub CLI: ${capText(unpacked.stderr.trim(), 200) || "tar failed"}.`,
           );
         const program = path.join(scratch, member);
         if ((yield* fs.stat(program)).type !== "File")

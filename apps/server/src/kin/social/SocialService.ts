@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   calendarTimeMillis,
   KIN_SOCIAL_WEEK_CARD,
@@ -579,7 +580,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
     const group = groups.find((one) => client !== undefined && one.partyId === client.clientId);
     if (group === undefined)
       return yield* invalid(
-        `No connected social accounts for "${name.slice(0, 60)}". Connected: ${groups.map((one) => one.label).join(", ") || "none"}. For anything else, make a ready-to-post pack with social_pack.`,
+        `No connected social accounts for "${capText(name, 60)}". Connected: ${groups.map((one) => one.label).join(", ") || "none"}. For anything else, make a ready-to-post pack with social_pack.`,
       );
     return group;
   });
@@ -588,7 +589,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
     account: accounts.find((one) => one.accountId === post.accountId)?.name ?? post.platform,
     platform: post.platform,
     at: post.publishedAt,
-    caption: post.caption === null ? null : post.caption.slice(0, 160),
+    caption: post.caption === null ? null : capText(post.caption, 160),
     kind: post.mediaType,
     likes: post.likes,
     comments: post.comments,
@@ -691,7 +692,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
       where: post.whereText ?? post.accountId,
       when: whenLabel(post.atMs, { zone, locale: KIN_TEXT_LOCALE }),
       state: post.state,
-      caption: post.caption.slice(0, 80),
+      caption: capText(post.caption, 80),
     }));
     return {
       groups: out,
@@ -743,7 +744,7 @@ const make = Effect.fn("KinSocial.make")(function* (provider: SocialProvider) {
       posts: found.posts,
       recent: found.recent.map((post) => ({
         ...post,
-        caption: post.caption?.slice(0, 200) ?? null,
+        caption: post.caption == null ? null : capText(post.caption, 200),
       })),
       note: "Instagram Business and Creator accounts only; other platforms can't be looked up.",
     };

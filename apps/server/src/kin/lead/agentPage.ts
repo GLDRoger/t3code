@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   type KinAgentId,
   type KinAgentPage,
@@ -91,10 +92,10 @@ export const ownerLevelAgentPage = Effect.fn("KinAgentPage.read")(function* (inp
         ? null
         : {
             key: KinRecordKey.make(character.key),
-            body: wholeCharacter({ kin, body: character.body }).slice(0, CHARACTER_MAX),
+            body: capText(wholeCharacter({ kin, body: character.body }), CHARACTER_MAX),
           },
     kinCharacter: kin ?? null,
-    ownCharacter: character?.body.slice(0, CHARACTER_MAX) ?? "",
+    ownCharacter: capText(character?.body ?? "", CHARACTER_MAX),
     teamAgent: team === agentId,
     usedThisMonth: { turns: count(used?.turns), tokens: count(used?.tokens) },
     quietHours: Option.getOrElse(decodeQuiet(quiet?.hours), () => KIN_DEFAULT_QUIET_HOURS),

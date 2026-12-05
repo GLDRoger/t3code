@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import type { KinOrgId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -189,7 +190,7 @@ export const claim = Effect.fn("KinArrivalStore.claim")(function* (
   const state = arrived.needsLook ? "new" : "settled";
   const outcome = arrived.needsLook ? null : "nothing";
   const settledAt = arrived.needsLook ? null : now;
-  const reason = arrived.reason.slice(0, 200);
+  const reason = capText(arrived.reason, 200);
   const hasFile = arrived.hasFile === null ? null : Number(arrived.hasFile);
   const made = parked
     ? yield* sql`UPDATE kin_arrivals SET thread_id = ${arrived.threadId},
@@ -220,7 +221,7 @@ export const settleNothing = Effect.fn("KinArrivalStore.settleNothing")(function
 ) {
   const sql = yield* SqlClient.SqlClient;
   yield* sql`UPDATE kin_arrivals SET state = 'settled', outcome = 'nothing',
-      reason = ${reason.slice(0, 200)}, agent_id = NULL, event_id = NULL, settled_at = ${now},
+      reason = ${capText(reason, 200)}, agent_id = NULL, event_id = NULL, settled_at = ${now},
       retry_at = NULL
     WHERE org_id = ${orgId} AND arrival_id = ${arrivalId} AND state = 'parked'`;
 });
@@ -251,7 +252,7 @@ export const gap = Effect.fn("KinArrivalStore.gap")(function* (
       received_at, class, state, outcome, reason, settled_at, retry_at)
     VALUES (${orgId}, ${`gap_${shortHash([orgId, connectionId, String(window.from)].join("\0"), 32)}`}, ${connectionId},
       ${`gap:${window.from}`}, ${window.to}, ${window.from}, 'gap', 'settled', 'nothing',
-      ${reason.slice(0, 200)}, ${window.to}, ${window.to})
+      ${capText(reason, 200)}, ${window.to}, ${window.to})
     ON CONFLICT DO NOTHING`;
 });
 

@@ -29,7 +29,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
 import { isSqlError } from "effect/sql/SqlError";
 
-import { cutText, oneLine } from "../text.ts";
+import { capText, cutText, oneLine } from "../text.ts";
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
 import { shortHash } from "../shortHash.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
@@ -1090,7 +1090,7 @@ const make = Effect.gen(function* () {
                   agentId: ctx.agentId,
                   ownerPersonId: ctx.ownerPersonId,
                   threadId: ctx.threadId,
-                  question: (input.outcome ?? row.topic).slice(0, 240),
+                  question: capText(input.outcome ?? row.topic, 240),
                   detail: [
                     ...input.positions.map((p) => `${p.agent}: ${oneLine(p.position)}`),
                     `I lean: ${oneLine(input.lean ?? "")}`,

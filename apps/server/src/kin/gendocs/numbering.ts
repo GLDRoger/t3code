@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   KinChatError,
   type KinNumberingRule,
@@ -437,7 +438,7 @@ export const adopt = Effect.fn("KinNumbers.adopt")(function* (
         return yield* invalid(`${row.key} already has the number ${had}.`);
       }
       if (!/^[A-Za-z0-9/-]{1,32}$/.test(number))
-        return yield* invalid(`${number.slice(0, 40)} isn't a number Avalon Flow can keep.`);
+        return yield* invalid(`${capText(number, 40)} isn't a number Avalon Flow can keep.`);
       const { series, seq } = seriesOf(
         rule,
         number,

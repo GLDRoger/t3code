@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import { KinAgentId, KinChatId, KinMemoryItemId, type KinOrgId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -105,7 +106,7 @@ export const makeFeeds = Effect.fn("KinNumbers.makeFeeds")(function* (
       chatId: KinChatId.make(lead.chatId),
       sourceEvent: `${FEED_EVENT}${row.changeId}`,
       saidBy: change.by,
-      title: `Numbers from ${feed.source}`.slice(0, 120),
+      title: capText(`Numbers from ${feed.source}`, 120),
       prompt: feed.how ?? feed.source,
       every: onHostClock(
         ownerTime.at,

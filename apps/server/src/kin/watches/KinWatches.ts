@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import {
   AuthSessionId,
   type KinAgentId,
@@ -84,8 +85,8 @@ export const upsert = Effect.fn("KinWatches.upsert")(function* (input: {
             set_by_kind, latest_by, next_look_at, interval_ms, state, created_at, updated_at)
           SELECT ${orgId}, ${watchIdOf(orgId, input.kind.kind, found.sourceKey)}, ${input.kind.kind},
             ${input.kind.source}, ${found.sourceKey}, ${found.recordId}, ${found.subjectRef},
-            ${found.about.slice(0, 200)}, ${found.closesWhen.slice(0, 200)}, ${found.agentId},
-            'owner', ${found.why.slice(0, 200)}, 'code', ${found.latestBy ?? null}, ${at},
+            ${capText(found.about, 200)}, ${capText(found.closesWhen, 200)}, ${found.agentId},
+            'owner', ${capText(found.why, 200)}, 'code', ${found.latestBy ?? null}, ${at},
             ${FIRST_INTERVAL_MS}, 'open', ${at}, ${at}
           WHERE (${found.recordId} IS NULL OR EXISTS (SELECT 1 FROM kin_records
             WHERE org_id = ${orgId} AND record_id = ${found.recordId}))
@@ -273,7 +274,7 @@ export const recordRound = Effect.fn("KinWatches.recordRound")(function* (input:
       for (const look of input.looks) {
         const { watch } = look;
         const outcome = outcomeOf(look.outcome);
-        const line = lineOf(look.outcome).slice(0, 300);
+        const line = capText(lineOf(look.outcome), 300);
         const recorded = yield* sql`INSERT INTO kin_watch_looks (org_id, look_id, round_id,
             watch_id, at, why, by, outcome, did, line, evidence_json)
           SELECT ${orgId}, ${`l-${shortHash(`${roundId}\0${watch.watchId}`, 24)}`}, ${roundId},
@@ -285,7 +286,7 @@ export const recordRound = Effect.fn("KinWatches.recordRound")(function* (input:
         counts[outcome] = (counts[outcome] ?? 0) + 1;
         if (look.outcome._tag === "closed")
           yield* sql`UPDATE kin_watches SET state = 'closed', closed_at = ${at},
-              closed_how = ${look.outcome.how.slice(0, 200)}, closed_by_kind = 'code',
+              closed_how = ${capText(look.outcome.how, 200)}, closed_by_kind = 'code',
               closed_by_id = NULL, looked_at = ${at}, last_outcome = 'closed', last_line = ${line},
               asked_look_at = NULL, updated_at = ${at}
             WHERE org_id = ${orgId} AND watch_id = ${watch.watchId} AND state = 'open'`;

@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- a pure, synchronous content hash; Digest would add a service to every caller.
 import * as NodeCrypto from "node:crypto";
 import { KinChatError, KinWorkerId } from "@t3tools/contracts";
@@ -103,7 +104,7 @@ const fileTaken = Effect.fn("KinAgentFiles.file")(function* (
           {
             docOrigin: options.docOrigin(file),
             originKey: `kin-doc-file:${options.jobId}:${file.name}`,
-            title: options.title(file).slice(0, 200),
+            title: capText(options.title(file), 200),
             summary: options.summary,
             owner: { _tag: "agent", agentId: lead.agentId },
             sensitive: options.sensitive,

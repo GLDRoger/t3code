@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import { McpSchema } from "effect/ai";
 import { pauseMailRulesFor } from "../arrivals/ruleLifecycle.ts";
 import { shortHash } from "../shortHash.ts";
@@ -1156,7 +1157,7 @@ const saveReadRequired = fail(
 const usable = (tool: Parameters<typeof callable>[0]) =>
   callable(tool) && (tool.mode === "read" || tool.mode === "ask");
 
-const firstLine = (text: string | null) => (text ?? "").split("\n")[0]!.trim().slice(0, 200);
+const firstLine = (text: string | null) => capText((text ?? "").split("\n")[0]!.trim(), 200);
 /** The arguments as sent, cut at `argsBytes` of UTF-8 on a character boundary. */
 const keptArgs = (args: unknown) => {
   const json = toJson(args ?? {});
@@ -2269,7 +2270,7 @@ const make = Effect.gen(function* () {
               event.id.length <= 200
                 ? event.id
                 : NodeCrypto.createHash("sha256").update(event.id).digest("hex"),
-            title: event.title?.slice(0, 300) ?? null,
+            title: event.title == null ? null : capText(event.title, 300),
           });
         }
       }
@@ -2670,7 +2671,7 @@ const make = Effect.gen(function* () {
         "invalid_state",
         result.error === "access_denied"
           ? "The sign-in was cancelled at the service."
-          : `The service didn't finish the sign-in (${result.error.replace(/[^\w-]/g, "").slice(0, 40)}).`,
+          : `The service didn't finish the sign-in (${capText(result.error.replace(/[^\w-]/g, ""), 40)}).`,
       );
     const issuer = entry.plan.server.issuer;
     if (
@@ -4932,7 +4933,7 @@ const make = Effect.gen(function* () {
     const [named] = yield* sql<{ name: string | null }>`SELECT display_name AS name
       FROM kin_people WHERE org_id = ${orgId} AND person_id = ${personId}`;
     const name = named?.name?.trim() ?? "";
-    return { personId, name: name === "" ? "the owner" : name.slice(0, 200) };
+    return { personId, name: name === "" ? "the owner" : capText(name, 200) };
   });
 
   /**

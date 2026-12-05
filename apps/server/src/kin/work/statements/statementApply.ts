@@ -1,3 +1,4 @@
+import { capText } from "../../text.ts";
 import * as KinShell from "../../shell/KinShell.ts";
 import {
   KinChatError,
@@ -1073,7 +1074,7 @@ export const undoStatement = Effect.fn("KinStatements.undo")(function* (input: {
               ]),
           ...[...receipted.values()].slice(0, 5),
           ...(rows === 0 ? [] : ["Confirm again to apply the rows taken back."]),
-        ].map((line) => line.slice(0, 300)),
+        ].map((line) => capText(line, 300)),
       } satisfies KinStatementReviewCard;
       if (stored.reviewWidgetId !== null)
         yield* updateCard(input.orgId, stored.reviewWidgetId, next, false, [agentOwner]);

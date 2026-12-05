@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 // @effect-diagnostics nodeBuiltinImport:off -- Typst's PDF is binary on stdout, read with a running byte cap and an environment built from nothing, which ProcessRunner can't express.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
@@ -257,13 +258,15 @@ export const runCapped = (input: {
 
 /** Typst's error text without the folder it ran in, for the agent and the owner. */
 const plainError = (stderr: string, root: string) =>
-  stderr
-    .replaceAll(`${root}/recipe/`, "")
-    .replaceAll(root, "")
-    .replace(/(^|\s)recipe\//gm, "$1")
-    .replace(/^(\S+?):(\d+):\d+: (?:error|warning): /gm, "$1 line $2: ")
-    .trim()
-    .slice(0, 2000) || "Typst stopped without saying why";
+  capText(
+    stderr
+      .replaceAll(`${root}/recipe/`, "")
+      .replaceAll(root, "")
+      .replace(/(^|\s)recipe\//gm, "$1")
+      .replace(/^(\S+?):(\d+):\d+: (?:error|warning): /gm, "$1 line $2: ")
+      .trim(),
+    2000,
+  ) || "Typst stopped without saying why";
 
 const pdfPages = (bytes: Uint8Array) => {
   const count =

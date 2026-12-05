@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as CreditNotes from "../gendocs/creditNotes.ts";
 import { shortHash } from "../shortHash.ts";
@@ -1326,7 +1327,7 @@ const atOf = (text: string) => {
   const ms = calendarTimeMillis(text);
   return Number.isFinite(ms) && /T\d{2}:\d{2}/.test(text)
     ? Effect.succeed(ms)
-    : Effect.fail(invalid(`at ${text.slice(0, 40)} is not a time with its offset.`));
+    : Effect.fail(invalid(`at ${capText(text, 40)} is not a time with its offset.`));
 };
 const spineOf = Effect.fnUntraced(function* (
   lead: Lead,
@@ -1871,7 +1872,7 @@ export const refRecord = Effect.fn("KinWorkTools.refRecord")(function* (
         also:
           also.length === 0
             ? undefined
-            : `${named} also ${also.length === 1 ? "answers" : "answer"} to ${text.slice(0, 60)}; this is the ${kind} ${own.item.name} (${own.item.key}).`,
+            : `${named} also ${also.length === 1 ? "answers" : "answer"} to ${capText(text, 60)}; this is the ${kind} ${own.item.name} (${own.item.key}).`,
       };
     }
   }
@@ -1892,12 +1893,12 @@ export const refRecord = Effect.fn("KinWorkTools.refRecord")(function* (
         : new Map<string, string>();
     const fact = (row: (typeof shown)[number]) =>
       list === "clients"
-        ? [row.kind, ...(row.address === null ? [] : [row.address.split("\n")[0]!.slice(0, 60)])]
+        ? [row.kind, ...(row.address === null ? [] : [capText(row.address.split("\n")[0]!, 60)])]
         : ((client) => (client === undefined ? ["no client"] : [`for ${client}`]))(
             row.partyId === null ? undefined : clients.get(row.partyId),
           );
     return yield* invalid(
-      `Several ${list} could be ${text.slice(0, 60)}: ${shown
+      `Several ${list} could be ${capText(text, 60)}: ${shown
         .map((row) => `${row.name} (${[row.key, ...fact(row)].join(", ")})`)
         .join("; ")}. Ask which one is meant, or use the key.`,
     );
@@ -1910,8 +1911,8 @@ export const refRecord = Effect.fn("KinWorkTools.refRecord")(function* (
     reason: "not_found",
     message:
       team === undefined
-        ? `No ${LISTS[list].noun} called ${text.slice(0, 60)}.${nearest} Find it with records_query list ${list}, or create it if it's new.`
-        : `No ${LISTS[list].noun} called ${text.slice(0, 60)} that everyone in this chat may see.${nearest} Leave it off here, or ask the owner in their own chat; don't add it again.`,
+        ? `No ${LISTS[list].noun} called ${capText(text, 60)}.${nearest} Find it with records_query list ${list}, or create it if it's new.`
+        : `No ${LISTS[list].noun} called ${capText(text, 60)} that everyone in this chat may see.${nearest} Leave it off here, or ask the owner in their own chat; don't add it again.`,
   });
 });
 const resolveRef = (lead: Lead, text: string, list: "clients" | "projects") =>
@@ -2031,7 +2032,7 @@ const amountFrom = (
   if ("error" in parsed) return Effect.fail(parsed.error);
   if (currency !== undefined && parsed.money.currency !== currency)
     return Effect.fail(
-      invalid(`${amount.slice(0, 40)} is in ${parsed.money.currency}, not ${currency}.`),
+      invalid(`${capText(amount, 40)} is in ${parsed.money.currency}, not ${currency}.`),
     );
   return Effect.succeed(parsed.money);
 };
@@ -3069,7 +3070,7 @@ const runCreate = Effect.fnUntraced(function* (lead: Lead, input: typeof CreateI
   const notices: Array<AssignNotice> = [];
   const results = yield* allOrNone(
     input.records,
-    (row, index) => `Row ${index + 1} ("${row.title.slice(0, 60)}")`,
+    (row, index) => `Row ${index + 1} ("${capText(row.title, 60)}")`,
     (row) => createRow(lead, input.sourceEventId, writer, team, source, lists, row, notices),
   );
   return {
@@ -3624,8 +3625,8 @@ const dealsOpenOn = Effect.fn("KinWorkTools.dealsOpenOn")(function* (
   return yield* new Refused({
     reason: "conflict",
     message: dealOpenAlready(
-      client.slice(0, 80),
-      open.map((one) => ({ key: one.key, title: one.title.slice(0, 80) })),
+      capText(client, 80),
+      open.map((one) => ({ key: one.key, title: capText(one.title, 80) })),
     ),
   });
 });
@@ -3842,7 +3843,7 @@ export const repeatedPromise = (input: {
   readonly zone: string;
   readonly besides: string;
 }) =>
-  `${input.key} "${input.title.slice(0, 80)}" is open with the same title${input.client ? ", client" : ""} and due day${input.also}: it is tracked already, held by ${input.holder}, ${
+  `${input.key} "${capText(input.title, 80)}" is open with the same title${input.client ? ", client" : ""} and due day${input.also}: it is tracked already, held by ${input.holder}, ${
     input.dueAt === null
       ? "with no due day"
       : `due ${formatKinWhen(input.dueAt, "day", { zone: input.zone, locale: KIN_TEXT_LOCALE }).replace(/,/g, "")}`
@@ -3933,7 +3934,7 @@ const repeatsOf = Effect.fn("KinWorkTools.repeatsOf")(function* (
     )
       return [];
     const differs = [
-      ...(sameTitle ? [] : [`titled "${one.title.slice(0, 80)}"`]),
+      ...(sameTitle ? [] : [`titled "${capText(one.title, 80)}"`]),
       ...(sameDay
         ? []
         : paid !== undefined
@@ -3981,7 +3982,7 @@ const repeatsOf = Effect.fn("KinWorkTools.repeatsOf")(function* (
               zone,
               besides,
             })
-          : `${first.key} "${first.title.slice(0, 80)}" ${same}${also}. Use ${first.key}, or pass ${besides} to add another.`,
+          : `${first.key} "${capText(first.title, 80)}" ${same}${also}. Use ${first.key}, or pass ${besides} to add another.`,
     });
   }
   return {

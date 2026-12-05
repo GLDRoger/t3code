@@ -1,3 +1,4 @@
+import { capText } from "../text.ts";
 import { isEngineeringDomain, LEAD_T3_TOOLS } from "../lead/t3Tools.ts";
 import { BILL_TO_FIELDS } from "../work/billTo.ts";
 import { KIN_OWNER_LEVEL, viewerOfPeople } from "../work/teamView.ts";
@@ -339,7 +340,7 @@ const sectionRefusal = (
   const row: unknown = args.records[index];
   const named =
     Predicate.hasProperty(row, "title") && typeof row.title === "string"
-      ? ` (${JSON.stringify(row.title.slice(0, 60))})`
+      ? ` (${JSON.stringify(capText(row.title, 60))})`
       : "";
   return `Row ${index + 1}${named}: ${message} Nothing was saved.`;
 };
