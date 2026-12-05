@@ -49,10 +49,7 @@ const PendingRequest = Schema.Struct({
   orgId: KinOrgId,
   limit: Schema.Int.check(Schema.isGreaterThan(0)),
   routines: Schema.optional(
-    Schema.Union([
-      Schema.Array(KinRoutine),
-      Schema.Literals(["deferral", "decision_deferral", "scheduled_task"]),
-    ]),
+    Schema.Union([Schema.Array(KinRoutine), Schema.Literals(["deferral", "scheduled_task"])]),
   ),
   kinds: Schema.optional(Schema.Array(FireKind)),
   after: Schema.optional(KinTriggerFireId),
@@ -128,7 +125,7 @@ export class KinTriggerInbox extends Context.Service<
     readonly listPending: (
       orgId: KinOrgId,
       limit?: number,
-      subjects?: ReadonlyArray<KinRoutine> | "deferral" | "decision_deferral" | "scheduled_task",
+      subjects?: ReadonlyArray<KinRoutine> | "deferral" | "scheduled_task",
       kinds?: ReadonlyArray<FireKind>,
       after?: KinTriggerFireId,
     ) => Effect.Effect<ReadonlyArray<KinTriggerFired>, InboxError>;
@@ -161,14 +158,9 @@ const make = Effect.gen(function* () {
         ${
           routines === undefined
             ? sql``
-            : routines === "decision_deferral"
-              ? sql`AND json_extract(payload_json, '$.payload.subject.type') = 'deferral'
-                AND NOT EXISTS (SELECT 1 FROM kin_deferral_runs d
-                  WHERE d.org_id = kin_trigger_inbox.org_id AND d.on_due = 'remind'
-                    AND d.item_id = json_extract(payload_json, '$.payload.subject.itemId'))`
-              : routines === "deferral" || routines === "scheduled_task"
-                ? sql`AND json_extract(payload_json, '$.payload.subject.type') = ${routines}`
-                : sql`AND json_extract(payload_json, '$.payload.subject.routine') IN (${sql.join(",", false)(routines.map((routine) => sql`${routine}`))})`
+            : routines === "deferral" || routines === "scheduled_task"
+              ? sql`AND json_extract(payload_json, '$.payload.subject.type') = ${routines}`
+              : sql`AND json_extract(payload_json, '$.payload.subject.routine') IN (${sql.join(",", false)(routines.map((routine) => sql`${routine}`))})`
         }
         ${
           kinds === undefined
