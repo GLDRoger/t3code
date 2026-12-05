@@ -1,11 +1,10 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 import * as ServerSettings from "../../../serverSettings.ts";
-import * as TextGeneration from "../../../textGeneration/TextGeneration.ts";
+import { makeSmallModel } from "../../reader/smallModel.ts";
 
 /** @public The live reader and its eval share the same instruction. */
 export const BANK_ALERT_INSTRUCTION = `You are reading one mail from a bank. It may be an alert about one movement of money on an account. Reply with JSON only.
@@ -59,42 +58,35 @@ export const unavailableReader = BankAlertReader.of({
 
 const make = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
-  const generation = yield* TextGeneration.TextGeneration;
-  const fs = yield* FileSystem.FileSystem;
+  const askSmallModel = yield* makeSmallModel;
   return BankAlertReader.of({
     read: Effect.fn("KinBankAlertReader.read")(function* ({ subject, text }) {
-      if (generation.generateStructuredText === undefined) return yield* unavailable();
-      const { textGenerationModelSelection } = yield* settings.getSettings.pipe(
-        Effect.mapError(unavailable),
+      return yield* askSmallModel({
+        instruction: BANK_ALERT_INSTRUCTION,
+        label: "Mail",
+        data: encodeMailData({ subject, text }),
+        schema: replySchema,
+        modelSelection: settings.getSettings.pipe(
+          Effect.map((value) => value.textGenerationModelSelection),
+        ),
+        directoryPrefix: "kin-bank-alert-",
+      }).pipe(
+        Effect.catchTags({
+          SmallModelUnparsable: () => Effect.succeed("not_one_transaction" as const),
+          SmallModelUnavailable: ({ generationDetail }) =>
+            generationDetail === undefined
+              ? Effect.fail(unavailable())
+              : Effect.logWarning("Kin's bank alert reader had no model", {
+                  detail: generationDetail,
+                }).pipe(Effect.andThen(Effect.fail(unavailable()))),
+        }),
+        Effect.map((reply) =>
+          reply === "not_one_transaction" || reply.kind === "other"
+            ? ("not_one_transaction" as const)
+            : reply,
+        ),
       );
-      const cwd = yield* fs
-        .makeTempDirectoryScoped({ prefix: "kin-bank-alert-" })
-        .pipe(Effect.mapError(unavailable));
-      const mail = yield* encodeMailData({ subject, text }).pipe(Effect.mapError(unavailable));
-      return yield* generation
-        .generateStructuredText({
-          cwd,
-          prompt: `${BANK_ALERT_INSTRUCTION}\n\nMail (JSON data):\n${mail}`,
-          outputSchema: replySchema,
-          modelSelection: textGenerationModelSelection,
-        })
-        .pipe(
-          Effect.withTracerEnabled(false),
-          Effect.catchTags({
-            TextGenerationError: (error) =>
-              Schema.isSchemaError(error.cause)
-                ? Effect.succeed("not_one_transaction" as const)
-                : Effect.logWarning("Kin's bank alert reader had no model", {
-                    detail: error.detail,
-                  }).pipe(Effect.andThen(Effect.fail(unavailable()))),
-          }),
-          Effect.map((reply) =>
-            reply === "not_one_transaction" || reply.kind === "other"
-              ? ("not_one_transaction" as const)
-              : reply,
-          ),
-        );
-    }, Effect.scoped),
+    }),
   });
 });
 
