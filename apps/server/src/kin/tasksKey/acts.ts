@@ -388,7 +388,7 @@ export const addPromise = Effect.fn("KinTasksKeyActs.addPromise")(function* (
     readonly where?: string | undefined;
   },
 ) {
-  const { connection, people } = asPerson(holder);
+  const { connection, people } = asPerson(holder, "promise");
   yield* reachKey(holder, input.client);
   const deal = yield* reachable(holder, input.deal);
   const request = {
@@ -405,7 +405,7 @@ export const addPromise = Effect.fn("KinTasksKeyActs.addPromise")(function* (
     { orgId: holder.orgId, clientRequestId: requestIdOf(holder, "promise", request), ...request },
     connection,
   ).pipe(workFailure);
-  return yield* getMine(holder, made.key);
+  return yield* getMine(holder, made.key, "promise");
 });
 
 /** Only a promise: any other entry's key is not found. */

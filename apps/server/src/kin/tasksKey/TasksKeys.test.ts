@@ -288,11 +288,12 @@ it.effect("a key reaches the tasks its person's screen shows, and changes them a
       state: "open" as const,
       due: "2026-12-01T10:00:00.000Z",
       dueDay: "Tue 1 Dec 2026",
-      project: "Invented: launch",
+      project: project.key,
     };
     assert.deepStrictEqual(yield* listMine(zoyaKey), {
       tasks: [task],
       more: false,
+      next: null,
       material: MATERIAL,
     });
     // No money and no client on a task: what her Tasks screen shows of it.
@@ -737,7 +738,7 @@ const writerFor = (personId: KinPersonId) => ({
 });
 
 it.effect(
-  "nothing labelled sensitive reaches a key, whoever holds it, nor what sits under a labelled client or project",
+  "private tasks follow Work access while the other key reads leave private entries out",
   () =>
     Effect.gen(function* () {
       const { orgId, rhea, zoya, arjun } = yield* team;
@@ -768,7 +769,7 @@ it.effect(
       const underProject = yield* make("file the audit", { projectId: audit.recordId });
       const underClient = yield* make("send the quote", { partyId: client.recordId });
       const underTheirs = yield* make("book the hall", { projectId: theirs.recordId });
-      // A promise sits on its deal (`promises.ts`): kept private, the deal takes it with it.
+      // The case of a promise on a private deal is still decided by who can see it in Work.
       const owner = [{ _tag: "person" as const, orgId, personId: rhea.personId }];
       const deal = yield* Deals.create(owner, {
         orgId,
@@ -795,42 +796,19 @@ it.effect(
         rev: deal.deal.rev,
         sensitive: true,
       });
-      assert.notInclude(yield* listed, promised.key);
+      assert.include(yield* listed, promised.key);
 
-      // Labelled after the key was made, the project and the client take their tasks with them.
       yield* label(audit.key);
       yield* label(client.key);
-      assert.deepStrictEqual(yield* listMine(key), {
-        tasks: [
-          {
-            key: plain.key,
-            title: "Invented: order clay",
-            state: "open",
-            due: null,
-            project: null,
-          },
-        ],
-        more: false,
-        material: MATERIAL,
-      });
-      for (const hidden of [secret, underProject, underClient, underTheirs, promised]) {
-        assert.strictEqual(yield* reason(getMine(key, hidden.key)), "not_found");
-        assert.strictEqual(
-          yield* reason(setStateMine(key, { key: hidden.key, state: "done" })),
-          "not_found",
-        );
-        assert.strictEqual(
-          yield* reason(commentMine(key, { key: hidden.key, text: "Invented: done" })),
-          "not_found",
-        );
-        assert.strictEqual((yield* records.get(orgId, hidden.key))?.state, "open");
-        assert.lengthOf(
-          yield* sql`SELECT 1 FROM kin_record_comments WHERE record_id = ${hidden.recordId}`,
-          0,
-        );
-      }
-
-      // Every other tool too: what its person's screens show, minus what a person labelled, for
+      assert.sameMembers(yield* listed, [
+        plain.key,
+        secret.key,
+        underProject.key,
+        underClient.key,
+        underTheirs.key,
+        promised.key,
+      ]);
+      // Other tools still leave labelled entries out of each person's screen results, for
       // the owner's key, a co-owner's (Zoya), a lead's (Dev) and a member's (Arjun, no Money).
       const sessions = yield* SessionStore;
       const invite = yield* people.createInvite(rhea.app, { orgId, displayName: "Dev Malhotra" });
@@ -941,20 +919,7 @@ it.effect(
         [{ minor: 19_090_800, currency: "INR" }],
       );
       assert.strictEqual((yield* records.get(orgId, bonus.key))?.markedBy, rhea.personId);
-      const labelled = [
-        quietClient,
-        client,
-        audit,
-        theirs,
-        secret,
-        underProject,
-        underClient,
-        underTheirs,
-        rent,
-        fees,
-        bonus,
-        kilnTerms,
-      ];
+      const labelled = [quietClient, client, audit, theirs, rent, fees, bonus, kilnTerms];
       const never = [
         ...labelled.flatMap((one) => [JSON.stringify(one.key), JSON.stringify(one.title)]),
         "Invented kiln price",
@@ -975,8 +940,6 @@ it.effect(
       };
       for (const holder of Object.values(keys)) {
         const answers = [
-          yield* answer(listMine(holder)),
-          yield* answer(getMine(holder, secret.key)),
           yield* answer(listProjects(holder, {})),
           yield* answer(listProjects(holder, { text: "audit" })),
           yield* answer(listClients(holder, {})),
@@ -992,7 +955,7 @@ it.effect(
         ];
         const said = JSON.stringify(answers);
         for (const one of never) assert.notInclude(said, one);
-        for (const opened of answers.slice(7, 12))
+        for (const opened of answers.slice(5, 10))
           if (opened instanceof Error && "reason" in opened && opened.reason === "not_found")
             assert.strictEqual(JSON.stringify(opened), JSON.stringify(unknownKey));
       }
@@ -1035,18 +998,9 @@ it.effect("a key's list is soonest due first and counts only what it may show", 
           ...fields,
         })
         .pipe(Effect.map(({ row }) => row));
-    // Soonest of all, but labelled or under a labelled project: no place in the hundred, no `more`.
-    yield* make(0, { sensitive: true });
-    const quiet = (yield* records.create(orgId, writerFor(rhea.personId), {
-      originKey: "quiet audit",
-      title: "Invented: quiet audit",
-      list: "projects",
-      owner: writerFor(rhea.personId).actor,
-      sensitive: true,
-    })).row;
-    yield* make(-1, { projectId: quiet.recordId });
+    yield* make(0, { sensitive: true, owner: writerFor(rhea.personId).actor });
     const open: Array<string> = [];
-    for (let n = 1; n <= 100; n++) open.push((yield* make(n)).key);
+    for (let n = 1; n <= 100; n++) open.push((yield* make(n, { sensitive: n === 1 })).key);
     // Under way, but due last: due date orders the list, not state.
     yield* records.update(orgId, writerFor(rhea.personId), open[99]!, { state: "doing" });
     const key = yield* admitted((yield* TasksKeys.issue(zoya.app, { orgId })).secret);
@@ -1093,10 +1047,9 @@ it.effect(
       });
       yield* people.setAccess(rhea.app, { orgId, personId: zoya.personId, access: "co_owner" });
       const key = yield* admitted((yield* TasksKeys.issue(zoya.app, { orgId })).secret);
-      // A co-owner sees every project; made a member, the next call names only one she is on.
-      assert.strictEqual((yield* getMine(key, hall.key)).project, "Invented: launch");
+      assert.strictEqual((yield* getMine(key, hall.key)).project, project.key);
       yield* people.setAccess(rhea.app, { orgId, personId: zoya.personId, access: "member" });
-      assert.isNull((yield* getMine(key, hall.key)).project);
+      assert.strictEqual((yield* getMine(key, hall.key)).project, project.key);
       // A member's list is what her own Work screen gives her, held and open.
       const screen = yield* Work.list([{ _tag: "person", orgId, personId: zoya.personId }], {
         orgId,

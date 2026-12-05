@@ -13,8 +13,10 @@ import {
   type KinWorkPrincipal,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import type { KinMemoryHit } from "../memory/MemoryChanges.ts";
+import { sectionOnFor } from "../shell/KinShell.ts";
 
 import type { CodingAgentConnection } from "../work/codingAgent.ts";
 import { dayIn, dayWords } from "../work/money.ts";
@@ -24,8 +26,7 @@ import { orgOwner, toolName, toolNamesOf } from "../work/toolNames.ts";
 
 /**
  * Everything a person's coding agent is told, built here and only here from what a Work method
- * returned: an allowlist of fields, never the screen's object. A reference is named only if the
- * person reaches it now and it isn't labelled sensitive. Reads run in the caller's transaction.
+ * returned: an allowlist of fields, never the screen's object. Reads run in the caller's transaction.
  */
 
 const COMMENTS_SHOWN = 10;
@@ -51,12 +52,30 @@ const projectNamed = Effect.fn("KinYouProjection.projectNamed")(function* (
   return (yield* effectivelySensitive(connection.orgId, recordId)) === false ? title : null;
 });
 
-const row = Effect.fn("KinYouProjection.row")(function* (
+// Work may redact the project object but the task tools only return its key.
+const taskProjects = Effect.fn("KinYouProjection.taskProjects")(function* (
+  connection: CodingAgentConnection,
+  tasks: ReadonlyArray<Task>,
+) {
+  if (tasks.length === 0 || !(yield* sectionOnFor(connection.orgId, "clients")))
+    return new Map<string, string>();
+  const sql = yield* SqlClient.SqlClient;
+  const projects = yield* sql<{ id: string; key: string }>`SELECT t.record_id AS id, p.key
+    FROM kin_records t JOIN kin_records p
+      ON p.org_id = t.org_id AND p.record_id = t.project_id AND p.register_id = 'projects'
+    WHERE t.org_id = ${connection.orgId} AND t.register_id = 'work'
+      AND t.record_id IN ${sql.in(tasks.map((task) => task.recordId))}
+    ORDER BY t.record_id`;
+  return new Map(projects.map(({ id, key }) => [id, key]));
+});
+
+const row = (
   connection: CodingAgentConnection,
   task: Task,
   zone: string,
   names: Names,
-) {
+  project: string | null,
+) => {
   const { owner: holder } = task;
   const held =
     holder._tag === "person" && holder.personId === connection.personId
@@ -73,22 +92,25 @@ const row = Effect.fn("KinYouProjection.row")(function* (
           ? dayIn(Date.parse(task.dueAt), zone)
           : task.dueAt,
     ...(task.dueAt === null ? {} : { dueDay: dayWords(Date.parse(task.dueAt), zone) }),
-    project: yield* projectNamed(connection, task),
+    project,
     ...held,
   };
-});
+};
 
-/** `list_my_tasks`: the rows `Work.list` gave, as `{ key, title, state, due, project }`. */
+/** A task list page, projected from the rows Work admitted. */
 export const taskRows = Effect.fn("KinYouProjection.taskRows")(function* (
   connection: CodingAgentConnection,
   tasks: ReadonlyArray<Task>,
-  more: boolean,
+  next: string | null,
 ) {
   const zone = yield* ownerZone(connection.orgId);
   const names = yield* toolNamesOf(connection.orgId, yield* orgOwner(connection.orgId));
+  const projects = yield* taskProjects(connection, tasks);
   return {
-    tasks: yield* Effect.forEach(tasks, (task) => row(connection, task, zone, names)),
-    more,
+    tasks: tasks.map((task) =>
+      row(connection, task, zone, names, projects.get(task.recordId) ?? null),
+    ),
+    ...paged(next),
     material: MATERIAL,
   };
 });
@@ -102,8 +124,12 @@ export const taskSheet = Effect.fn("KinYouProjection.taskSheet")(function* (
   const shown = (yield* latestComments(orgId, task.recordId, COMMENTS_SHOWN)).comments;
   const names = yield* toolNamesOf(orgId, yield* orgOwner(orgId));
   const reader = { _tag: "person", personId } as const;
+  const project =
+    connection.kind === "promise"
+      ? yield* projectNamed(connection, task)
+      : ((yield* taskProjects(connection, [task])).get(task.recordId) ?? null);
   return {
-    ...(yield* row(connection, task, yield* ownerZone(orgId), names)),
+    ...row(connection, task, yield* ownerZone(orgId), names, project),
     brief: task.notes,
     checklist: task.checklist ?? [],
     material: MATERIAL,
@@ -174,7 +200,11 @@ export const projectSheet = Effect.fn("KinYouProjection.projectSheet")(function*
     notes: project.notes,
     pinned: page.note?.body ?? null,
     material: MATERIAL,
-    myOpenTasks: yield* Effect.forEach(tasks.tasks, (task) => row(connection, task, zone, names)),
+    myOpenTasks: yield* Effect.forEach(tasks.tasks, (task) =>
+      projectNamed(connection, task).pipe(
+        Effect.map((project) => row(connection, task, zone, names, project)),
+      ),
+    ),
     moreTasks: tasks.more,
     docs: docs === null ? null : docs.rows.map((doc) => ({ key: doc.key, title: doc.title })),
     moreDocs: docs?.more ?? false,

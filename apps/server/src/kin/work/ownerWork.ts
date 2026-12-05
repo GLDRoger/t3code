@@ -44,7 +44,6 @@ import {
   connectionEnded,
   connectionLive,
   connectionReaches,
-  keyHidden,
 } from "./codingAgent.ts";
 import { summaryGroups } from "./crm.ts";
 import {
@@ -75,7 +74,6 @@ import {
   endOfDay,
   isClosed,
   isSuggestion,
-  keyWithheld,
   iso,
   notFound,
   ownerOnly,
@@ -220,28 +218,10 @@ export const keyedWrite = Effect.fn("KinWork.keyedWrite")(function* <A, R>(
   const sql = yield* SqlClient.SqlClient;
   // The person as they are now, read in the write's own transaction: the write is theirs as such.
   return yield* connectionViewer([viewer.person], connection, connection.orgId).pipe(
-    Effect.tap(() => connectionNames(connection)),
     Effect.flatMap(write),
     sql.withTransaction,
     workFailure,
   );
-});
-/** In the write's transaction: every entry the call names is one the key reaches now. */
-const connectionNames = Effect.fn("KinWork.connectionNames")(function* (
-  connection: CodingAgentConnection,
-) {
-  const named = connection.names ?? [];
-  if (named.length === 0) return;
-  const sql = yield* SqlClient.SqlClient;
-  const rows = yield* sql<{ id: string; key: string }>`SELECT record_id AS id, key
-    FROM kin_records WHERE org_id = ${connection.orgId} AND key IN ${sql.in(named)}
-    ORDER BY key`.pipe(workFailure);
-  const hidden = yield* keyHidden(
-    connection.orgId,
-    rows.map((row) => row.id),
-  ).pipe(workFailure);
-  const out = rows.find((row) => hidden.has(row.id));
-  if (out !== undefined) return yield* notFound(out.key);
 });
 /** A coding agent's call: its checks and its work in one transaction. */
 const throughConnection = Effect.fn("KinWork.throughConnection")(function* <A, R>(
@@ -477,13 +457,13 @@ const teamAgent = Effect.fn("KinWork.teamAgent")(function* (
 });
 
 /**
- * With a coding agent's connection, only what its key reaches: open tasks the person holds or is
- * on and nothing labelled sensitive, soonest due first, filtered before the page is cut.
+ * With a coding agent's connection, open tasks the person holds or is on, soonest due first.
  */
 export const list = Effect.fn("KinWork.list")(function* (
   people: ReadonlyArray<PersonIdentity>,
   input: KinWorkListInput,
   connection?: CodingAgentConnection,
+  options?: { readonly withoutSensitive: boolean },
 ) {
   if (connection === undefined) {
     const viewer = yield* viewerOf(people, input.orgId);
@@ -502,7 +482,11 @@ export const list = Effect.fn("KinWork.list")(function* (
     ...(input.project === undefined ? {} : { project: input.project }),
   };
   return yield* throughConnection(people, connection, input.orgId, (viewer) =>
-    listAs(viewer, held, { order: "dueFirst", withoutSensitive: true, orAlsoOn: true }),
+    listAs(viewer, held, {
+      order: "dueFirst",
+      withoutSensitive: options?.withoutSensitive === true,
+      orAlsoOn: true,
+    }),
   );
 });
 
@@ -520,7 +504,10 @@ export const listSeen = Effect.fn("KinWork.listSeen")(function* (
   connection: CodingAgentConnection,
 ) {
   return yield* throughConnection(people, connection, input.orgId, (viewer) =>
-    listAs(viewer, input, { order: "dueFirst", withoutSensitive: true }),
+    listAs(viewer, input, {
+      order: "dueFirst",
+      withoutSensitive: input.list !== undefined && input.list !== "work",
+    }),
   );
 });
 
@@ -1547,14 +1534,11 @@ export const handOver = Effect.fn("KinWork.handOver")(function* (
       message: "Only the owner or a co-owner gives someone else's tasks away.",
     });
   const sql = yield* SqlClient.SqlClient;
-  const throughKey = (yield* CodingAgentCall) !== undefined;
-  // The holder and owner level see all their open tasks in the app. A key leaves private tasks out.
   // oxlint-disable-next-line t3code/kin-viewer-scoped-reads -- the holder's own tasks, or an owner-level caller's
   const held = yield* sql<{ key: string }>`SELECT key FROM kin_records r
     WHERE org_id = ${input.orgId} AND register_id = 'work' AND owner_kind = ${input.from._tag}
       AND owner_id = ${fromId} AND state IN ${sql.in(OPEN_STATES)}
       ${input.keys === undefined ? sql`` : sql`AND key IN ${sql.in(input.keys.length === 0 ? [""] : input.keys)}`}
-      ${throughKey ? sql`AND NOT ${keyWithheld(sql)}` : sql``}
     ORDER BY key`.pipe(workFailure);
   // The count comes before anyone is chosen, so it names no receiver to check.
   if (input.dryRun === true) return { keys: held.map((row) => row.key), kept: 0 };

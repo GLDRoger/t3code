@@ -18,7 +18,7 @@ import * as Numbers from "../numbers/KinNumbers.ts";
 import { lists, updateList } from "../work/ownerMoney.ts";
 import { MONEY_LISTS } from "../work/keyGuard.ts";
 import * as Records from "../work/KinRecords.ts";
-import { create, keyedWrite } from "../work/ownerWork.ts";
+import { keyedWrite } from "../work/ownerWork.ts";
 import { defineList, presetDefinition, proposalFor } from "../work/registers.ts";
 import { ensureBankList } from "../work/statements/bankList.ts";
 import * as Acts from "./acts.ts";
@@ -383,27 +383,8 @@ it.effect("nothing a key can't reach comes back by a side door", () =>
 
 it.effect("checks run inside the write, and one change is one transaction", () =>
   Effect.gen(function* () {
-    const { orgId, key, make, records, person, rhea, sql } = yield* setup;
-    // Decision 14: the entries a call names are checked in the write's own transaction.
-    const project = yield* make("Invented: launch", { list: "projects" });
-    yield* records.update(orgId, person(rhea.personId), project.key, { sensitive: true });
+    const { orgId, key, records } = yield* setup;
     const { connection, people } = asPerson(key);
-    assert.strictEqual(
-      yield* reason(
-        create(
-          people,
-          {
-            orgId,
-            title: "Invented: follow up",
-            project: KinRecordKey.make(project.key),
-            clientRequestId: "x",
-          },
-          { ...connection, names: [project.key] },
-        ),
-      ),
-      "not_found",
-    );
-    // ...and the write is the person's as they are now, not as they were read before it.
     const live = yield* keyedWrite({ person: people[0]!, teammate: true }, connection, (viewer) =>
       Effect.succeed(viewer.teammate),
     );
@@ -422,7 +403,6 @@ it.effect("checks run inside the write, and one change is one transaction", () =
       ),
     );
     assert.strictEqual((yield* records.get(orgId, task.key))?.title, "Invented: wrap mugs");
-    void sql;
   }).pipe(Effect.provide(layer)),
 );
 

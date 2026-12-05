@@ -11,12 +11,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import type { PersonIdentity } from "../chat/KinIdentity.ts";
 import { keySentClientId } from "../chat/keySent.ts";
-import {
-  type CodingAgentConnection,
-  connectionOf,
-  connectionReaches,
-  keyHidden,
-} from "../work/codingAgent.ts";
+import { type CodingAgentConnection, connectionOf, keyHidden } from "../work/codingAgent.ts";
 import { CodingAgentCall } from "../work/keyCall.ts";
 import { KinRecords, requestHashOf as entryHashOf } from "../work/KinRecords.ts";
 import { fieldList, parseFields } from "../work/lists.ts";
@@ -34,7 +29,7 @@ import {
   update,
   updateAndGive,
 } from "../work/ownerWork.ts";
-import { requestHashOf } from "../work/recordComments.ts";
+import { personSeesRecord, requestHashOf } from "../work/recordComments.ts";
 import { notFound, type RecordRow, storedPrincipal, workFailure } from "../work/recordRows.ts";
 import { comment } from "../work/workComments.ts";
 import { commentResult, MATERIAL, taskRows, taskSheet } from "../you/projection.ts";
@@ -107,27 +102,33 @@ const due = (day: string | null | undefined) =>
   day === undefined ? {} : day === null ? { dueAt: null } : { dueAt: day, dueAllDay: true };
 
 /** The person's open tasks, soonest due first. */
-export const listMine = Effect.fn("KinTasksKey.list")(function* (holder: TasksKeyHolder) {
-  const sql = yield* SqlClient.SqlClient;
+export const listMine = Effect.fn("KinTasksKey.list")(function* (
+  holder: TasksKeyHolder,
+  input: { readonly cursor?: string | undefined } = {},
+) {
   const { connection, people } = asPerson(holder);
-  return yield* list(people, { orgId: holder.orgId, limit: LIST_CAP }, connection).pipe(
-    Effect.flatMap((page) =>
-      "records" in page
-        ? taskRows(connection, page.records, page.nextCursor !== null)
-        : Effect.die("Work answered a coding agent's list in compact rows"),
+  return yield* taskPage(
+    connection,
+    list(
+      people,
+      {
+        orgId: holder.orgId,
+        limit: LIST_CAP,
+        ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+      },
+      connection,
     ),
-    sql.withTransaction,
-    workFailure,
   );
 });
 
-/** One task the person holds, with its brief and newest comments; any other is not found. */
+/** One task the person's Work view shows, with its brief and newest comments. */
 export const getMine = Effect.fn("KinTasksKey.get")(function* (
   holder: TasksKeyHolder,
   key: string,
+  kind: "task" | "promise" = "task",
 ) {
   const sql = yield* SqlClient.SqlClient;
-  const { connection, people } = asPerson(holder);
+  const { connection, people } = asPerson(holder, kind);
   return yield* get(people, { orgId: holder.orgId, key }, connection).pipe(
     Effect.flatMap((sheet) => taskSheet(connection, sheet)),
     sql.withTransaction,
@@ -193,28 +194,39 @@ export const listSeenBy = Effect.fn("KinTasksKey.listSeen")(function* (
     readonly cursor?: string | undefined;
   },
 ) {
-  const sql = yield* SqlClient.SqlClient;
   const { connection, people } = asPerson(holder);
   const owner = input.holder === undefined ? undefined : yield* whoNamed(holder, input.holder);
-  const project = yield* reachable(holder, input.project);
-  const page = yield* listSeen(
-    people,
-    {
-      orgId: holder.orgId,
-      limit: LIST_CAP,
-      ...(owner === undefined ? {} : { owner }),
-      ...(project === undefined ? {} : { project }),
-      ...(input.state === undefined ? { open: true } : { states: [input.state] }),
-      ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
-    },
+  return yield* taskPage(
     connection,
-  ).pipe(workFailure);
-  if (!("records" in page)) return yield* Effect.die("Work answered a key's list in compact rows");
-  const rows = yield* taskRows(connection, page.records, page.nextCursor !== null).pipe(
+    listSeen(
+      people,
+      {
+        orgId: holder.orgId,
+        limit: LIST_CAP,
+        ...(owner === undefined ? {} : { owner }),
+        ...(input.project === undefined ? {} : { project: input.project }),
+        ...(input.state === undefined ? { open: true } : { states: [input.state] }),
+        ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+      },
+      connection,
+    ),
+  );
+});
+
+const taskPage = Effect.fn("KinTasksKey.taskPage")(function* (
+  connection: CodingAgentConnection,
+  read: ReturnType<typeof list>,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  return yield* read.pipe(
+    Effect.flatMap((page) =>
+      "records" in page
+        ? taskRows(connection, page.records, page.nextCursor)
+        : Effect.die("Work answered a key's list in compact rows"),
+    ),
     sql.withTransaction,
     workFailure,
   );
-  return { ...rows, next: page.nextCursor };
 });
 
 const checkTaskParticipant = (holder: LiveTasksKey, participant: KinWorkPrincipal | RecordRow) => {
@@ -250,7 +262,8 @@ const withTask = <A, R>(
       const row = yield* (yield* KinRecords).get(holder.orgId, key);
       if (
         row === undefined ||
-        !(yield* connectionReaches(asPerson(holder).connection, row.recordId).pipe(workFailure))
+        row.registerId !== "work" ||
+        !(yield* personSeesRecord(holder.orgId, holder.personId, row.recordId).pipe(workFailure))
       )
         return yield* notFound(key);
       yield* checkTaskParticipant(holder, row);
@@ -316,10 +329,6 @@ export const handOverTasks = Effect.fn("KinTasksKey.handOverTasks")(function* (
   );
 });
 
-/** The other entries a call names, for the write's own reach check (`ownerWork.keyedWrite`). */
-const named = (...keys: ReadonlyArray<KinRecordKey | null | undefined>) =>
-  keys.filter((key): key is KinRecordKey => key !== undefined && key !== null);
-
 export type TaskFields = {
   readonly title?: string | undefined;
   readonly brief?: string | undefined;
@@ -345,8 +354,8 @@ export const createTask = Effect.fn("KinTasksKey.createTask")(function* (
   const owner: KinWorkPrincipal | undefined =
     input.holder === undefined ? undefined : yield* assignmentName(holder, input.holder);
   const alsoOn = yield* principals(holder, input.alsoOn);
-  const project = yield* reachable(holder, input.project);
-  const party = yield* reachable(holder, input.client);
+  const project = input.project;
+  const party = input.client;
   const request = {
     title: input.title,
     ...(input.brief === undefined ? {} : { notes: input.brief }),
@@ -359,7 +368,7 @@ export const createTask = Effect.fn("KinTasksKey.createTask")(function* (
   const made = yield* create(
     people,
     { orgId: holder.orgId, clientRequestId: requestIdOf(holder, "task", request), ...request },
-    { ...connection, names: named(project, party) },
+    connection,
   ).pipe(workFailure);
   return yield* sheetOf(holder, made.key);
 });
@@ -375,8 +384,8 @@ export const updateTask = Effect.fn("KinTasksKey.updateTask")(function* (
   const { connection } = asPerson(holder);
   const to = input.holder === undefined ? undefined : yield* assignmentName(holder, input.holder);
   const alsoOn = yield* principals(holder, input.alsoOn);
-  const project = yield* reachable(holder, input.project);
-  const party = yield* reachable(holder, input.client);
+  const project = input.project;
+  const party = input.client;
   const patch = {
     ...(input.title === undefined ? {} : { title: input.title }),
     ...(input.brief === undefined ? {} : { notes: input.brief }),
@@ -391,10 +400,7 @@ export const updateTask = Effect.fn("KinTasksKey.updateTask")(function* (
       message: "Nothing to change: give a field to change or someone to give it to.",
     });
   yield* taskWrite(holder, input.key, (people) =>
-    updateAndGive(people, { orgId: holder.orgId, key: input.key, ...patch }, to, {
-      ...connection,
-      names: named(project, party),
-    }),
+    updateAndGive(people, { orgId: holder.orgId, key: input.key, ...patch }, to, connection),
   ).pipe(workFailure);
   return yield* sheetOf(holder, input.key);
 });
