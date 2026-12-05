@@ -741,15 +741,15 @@ const idle = (ctx: Ctx) =>
   ctx.sql`UPDATE kin_wakeups SET status = 'completed' WHERE org_id = ${ctx.orgId}`;
 const outcomeOf = (ctx: Ctx) => Effect.map(cards(ctx), (all) => all.at(-1)!.state.outcome);
 
-const USUAL = 2_000_000;
+const USUAL = 5_000_000;
 const limits = (ctx: Ctx) =>
   ctx.sql<{ json: string }>`SELECT limits_json AS json FROM kin_budget_limits
     WHERE org_id = ${ctx.orgId}`.pipe(Effect.map((rows) => JSON.parse(rows[0]!.json) as unknown));
-/** Settings' pair for `leadUnits` (workers three times it), unless `workerUnits` says otherwise. */
+/** Settings' pair for `leadUnits` unless `workerUnits` says otherwise. */
 const setLimit = (
   ctx: Ctx,
   leadUnits: number | null,
-  workerUnits = leadUnits === null ? null : leadUnits * 3,
+  workerUnits = leadUnits === null ? null : Math.round((leadUnits / USUAL) * 6_000_000),
 ) =>
   ctx.sql`INSERT INTO kin_budget_limits (org_id, limits_json)
     VALUES (${ctx.orgId}, ${JSON.stringify({ leadUnits, workerUnits, teammateUnits: 500_000 })})

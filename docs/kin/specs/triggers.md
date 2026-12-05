@@ -196,7 +196,7 @@ armed ──heads_up fire──▶ recheck ──changed──▶ asked   (decis
 - **The recheck is code.** It reads the memory item and every GitHub link through `KinDeferralGithubReader`. Any difference from the snapshot means "changed": an issue closed, an assignee added or removed, another linked PR, or the item edited or superseded. A GitHub half that couldn't be read, at arm time or now, counts as "changed: couldn't verify". The ask names what changed.
 - **Late.** If `due` has passed when the `heads_up` fire is consumed, it is skipped. A `due` fire more than 10 minutes late notes "This was due at 9:00". A `start` due fire within the 30-minute grace window, or one with no heads-up shown, posts the heads-up card again with a grace from now: the `due` trigger re-arms at the grace end (state `grace`, `graceEndsAt` on the card and in the run's snapshot), and silence still means go. An older fire asks instead of starting. `remind`, `ask` and `chase` act at due only and carry the same note.
 - **Stale fires.** Fires wait in the inbox until the consumer handles them. It consumes, and otherwise ignores, a fire whose run row is missing or `disarmed`, whose `due_at` no longer equals the fire's due instant (a grace fire is the one exception, and only when its instant equals the recorded grace end), or whose run already left the state that fire expects.
-- **Gates.** `start` becomes `ask` below L2, with the org's stop switch on, or with no active lead. LEAD-11 isn't built, so `KinDeferralStopSwitch` defaults to stopped. With today's defaults, silence never starts work, and the confirm card says Avalon Flow will ask. [Start now] is an owner's or co-owner's tap, not a level grant: a teammate's is refused, leaving the run and card as they were.
+- **Gates.** `start` becomes `ask` below L2, with the org's stop switch on, or with no active lead. `KinDeferralStopSwitch` fails closed when no implementation is provided. In that case silence never starts work, and the confirm card says Avalon Flow will ask. [Start now] is an owner's or co-owner's tap, not a level grant: a teammate's is refused, leaving the run and card as they were.
 - **Idempotent start.** Starting sets `started` and enqueues `deferral.due` (phase `due`) for the lead to delegate, deduplicated by the due fire's id `deferral:<itemId>:due:<dueAtMs>`. A fire's event takes its time fields from the fire, so a replay enqueues the identical event; a start that finds another path's `deferral.due` under the same key counts it as already started. A replay, a grace fire and a [Start now] tap can't start two workers.
 - **States.** `armed`, `heads_up`, `grace`, `asked`, `started` (`start`); `reminded`, `asked`, `chased` (`remind`, `ask`, `chase`); `undone` (owner Undo or lead cancel); `disarmed`. A re-arm from memory returns the run to `armed`.
 - **Bring it up early.** When a message touches the topic before the due time, the lead mentions it (LEAD, using the cache). The Monday morning brief lists deferrals due this week.
@@ -380,11 +380,10 @@ The scanner checks paths as well as content, redacts paths that contain a findin
 
 Known gaps, accepted for phase 1: JWE (five-part) tokens and JWT headers longer than 2051 characters; multi-part secrets (JWT, PEM header, URL password, `KEY=value`) with only some bytes percent-encoded; lookalikes outside the folding table (for example Greek `ρ`, Cyrillic `І`/`Ј`/`к`, small caps, U+2800, combining marks inside an anchor). A file of about 1 MiB made only of long whitespace-free lines (such as one path per line) exhausts the work budget after about 15 s and fails closed, blocking that commit; realistic journals up to 1 MiB pass.
 
-### Memory history purge (not available)
+### Memory history retention
 
-[The purge implementation](../../../apps/server/src/kin/memory/purge.ts) has no registered
-handler, tool or RPC. The phone-signed flow it was designed for was retired. Don't treat removing
-a file from the current tree as erasing copies in history, forks or backups.
+Removing a file or quote from current memory does not remove older copies in repository history,
+pull requests, forks or backups.
 
 ### Upstream contract tests (gap 7)
 
@@ -458,7 +457,7 @@ Avalon Flow runs on one always-on machine, the **Avalon Flow host**. The laptop 
 - `apps/server/src/kin/triggers/KinTriggerStore.ts`, `KinTriggerScheduler.ts`, `KinTriggerService.ts`, `KinTriggerSink.ts`, `KinTriggerInbox.ts`
 - `apps/server/src/kin/github/GitHubWatch.ts`, `githubWatchStore.ts`, `githubTriggers.ts`, `agentMark.ts`, `ghSign.ts`, `eventPrompt.ts`
 - `apps/server/src/kin/triggers/githubReaders.ts`, `deferrals.ts`, `deferralFlow.ts`, `deferralGithub.ts`, `scheduledTasks.ts`, `routines.ts`, `watchdogs.ts`, `pings.ts`, `ownerCheck.ts`
-- `apps/server/src/kin/memory/freshness.ts`, `buildIndex.ts`, `secretScan.ts`, `purge.ts`
+- `apps/server/src/kin/memory/freshness.ts`, `buildIndex.ts`, `secretScan.ts`
 - `apps/server/src/kin/dreaming/DreamRunner.ts`, `DreamSession.ts`, `material.ts`, `checkDream.ts`, `classifyDream.ts`
 - `apps/server/src/kin/contract/*.kin-contract.test.ts`, `apps/mobile/src/features/chats/contract/mcpAppWebView.kin-contract.test.ts`
 - `ops/kin/host/kin-server.service`, `ops/kin/host/setup.sh` (user, linger, suspend off, and checks), `ops/kin/host/backup.sh` with `kin-backup.service`/`.timer`, `ops/kin/host/update.sh`, `ops/kin/host/restore.md`, `ops/kin/host/README.md`
@@ -481,7 +480,7 @@ Avalon Flow runs on one always-on machine, the **Avalon Flow host**. The laptop 
   - provides the `kin_defer` tool.
 - **CHAT:** `KinOrgId`; delivering messages and pings; `KinWidget` payloads `KinDeferralCard`, `KinHeadsUpCard`, `KinOwnerCheckCard`, `KinDreamReviewCard`; the chat message store for dream material; verified authors for trust checks.
 - **APPR:**
-  - action kinds `memory.dream_review`, `memory_purge`, `kin.secret_allow`;
+  - action kinds `memory.dream_review`, `kin.secret_allow`; `memory_purge` is a legacy wire value only;
   - the standing `dream:auto` delegation;
   - `KinAuditEntry`.
 - **MOB:** renders the cards above; settings for routine times, quiet hours and timezone.
@@ -501,7 +500,6 @@ Avalon Flow runs on one always-on machine, the **Avalon Flow host**. The laptop 
 - **Deferral:** unchanged recheck, then heads-up, then silence, then `started` at due. A linked issue closed before due leads to `asked`, and nothing starts. With the stop switch on, it asks. [Monday] re-arms to next Monday 09:00. A `due` fire consumed two hours late asks; a queued fire for a disarmed or moved deferral is dropped.
 - **Dream:** a dream touching `rules.md` fails, and `main` is unchanged. A dream with one journal fold and one `decisions/` change opens two PRs, and only the auto one merges.
 - **Secret scan:** a journal line holding `ghp_` plus 36 characters blocks the entire commit, and the owner gets one typed notification without the value.
-- **Purge:** on a fixture repo, the file is gone from `git log --all -p` and the recloned checkout, a tombstone exists and parses, and the returned audit input carries the old and new heads. A surviving secret fails closed before the push. A push that lands and then errors, crashes or is interrupted never republishes the old history through the next wake-up, a dream branch or a checkout cloned during the push, and `reconcile` reports `done` with a `refs/pull/*` ref still holding it. A `refs/notes/*` ref fails the purge at the clone and makes `reconcile` answer `unknown`; a wake-up that staged before the purge can't commit after it; a look-alike tombstone makes `reconcile` answer `not_done`.
 - **Contract tests:** `vp test run kin-contract` passes on today's upstream. Renaming `scheduledTaskId` in a scratch branch makes it fail.
 
 ## Tasks
@@ -526,7 +524,7 @@ Avalon Flow runs on one always-on machine, the **Avalon Flow host**. The laptop 
 | TRIG-14 | Dream split and review                                                                                          | `DreamRunner.ts`                                                          | TRIG-13                                         | The proposed signed review path is retired.                                                                                                                                                                              | backend |
 | TRIG-15 | Memory repo guard rails                                                                                         | `kin-memory`: `CODEOWNERS`, `memory-check.yml`, branch protection         | —                                               | a PR touching `.github/` or `rules.md` can't merge without owner review; a planted token fails the check                                                                                                                 | backend |
 | TRIG-16 | Secret scanner, writer hook, allowlist                                                                          | `secretScan.ts`                                                           | LEAD-3                                          | rule fixtures (one hit and one near-miss per rule) pass; commit refusal and typed owner notification tested                                                                                                              | backend |
-| TRIG-17 | Memory history purge                                                                                            | `purge.ts`                                                                | —                                               | No live handler after phone-signed approvals retired.                                                                                                                                                                    | backend |
+| TRIG-17 | Memory history rewrite                                                                                          | —                                                                         | —                                               | Retired with phone-signed approvals.                                                                                                                                                                                     | backend |
 | TRIG-18 | Server contract tests: triggers, relay, `delegate_task`, managed policy                                         | `apps/server/src/kin/contract/*`                                          | TRIG-4                                          | `cd apps/server && vp test run kin-contract` passes                                                                                                                                                                      | backend |
 | TRIG-19 | `McpAppWebView` contract test                                                                                   | `apps/mobile/src/features/chats/contract/*`                               | —                                               | `cd apps/mobile && vp test run kin-contract` passes                                                                                                                                                                      | UI      |
 | TRIG-20 | Avalon Flow host setup: systemd unit, `kin` user, `setup.sh`, `backup.sh`, verify source-build `up --connect`   | `ops/kin/host/*`                                                          | —                                               | after a reboot, the server is reachable from the phone over T3 Connect; the watch catches up on GitHub activity from while it was stopped; a restore drill from backup works                                             | backend |
@@ -539,7 +537,7 @@ Avalon Flow runs on one always-on machine, the **Avalon Flow host**. The laptop 
 4. **Memory merges are separate from approvals.** The shipped writer follows the memory repo guard rails above.
 5. **Heads-up timing.** Section 6 reads as heads-up at due, then start 30 minutes later. This spec sends the heads-up 30 minutes before due and starts at due, so "I'll start at 9:00" holds. A late wake-up gives a 30-minute grace from wake.
 6. **`INDEX.md` and its 36-hour rebuild are code**, not a lead session: cheaper, deterministic, and testable.
-7. **A purge can't remove what GitHub keeps** for PRs (`refs/pull/*`, cached diffs) or copies elsewhere. Rotation is the fix for leaked credentials; the purge cleans the repo.
+7. **History retains removed content.** GitHub keeps pull request history even after a branch rewrite. Rotate leaked credentials.
 8. **The upstream background service doesn't run a source build**, and on macOS it runs only while the user is logged in. The fork needs its own LaunchAgent and automatic login.
 
 ## Open questions

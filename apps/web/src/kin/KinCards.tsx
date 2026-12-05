@@ -109,7 +109,6 @@ import {
   type KinDocCardDraftView,
   type KinDocCardView,
 } from "@t3tools/client-runtime/kin/kinDocs";
-import { kinListedModelName } from "@t3tools/client-runtime/kin/kinLeadPresentation";
 import {
   createKinMailRuleCardActions,
   kinMailRuleCardView,
@@ -184,7 +183,7 @@ import { kinClient } from "./kinClient";
 import { kinHostConnected, useKinHostAt } from "./useKinHost";
 import { KIN_WEB_ONLY } from "./kinWebOnly";
 import { toastManager } from "../components/ui/toast";
-import { serverEnvironment } from "../state/server";
+import { useKinModelName } from "./useKinModelName";
 
 const CANT_ACT_TEXT = KIN_DEVICE_COPY.cantAct("browser", "answer");
 
@@ -234,12 +233,6 @@ function useWidgetPost(environmentId: EnvironmentId) {
       ? { ok: false as const, cause: squashAtomCommandFailure(result) }
       : { ok: true as const };
   };
-}
-
-/** A model id as Settings names it on this environment, or null where it has no name. */
-export function useKinModelName(environmentId: EnvironmentId) {
-  const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
-  return (model: string) => kinListedModelName(model, providers);
 }
 
 /**

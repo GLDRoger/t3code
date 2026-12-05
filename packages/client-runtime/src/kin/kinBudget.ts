@@ -7,7 +7,7 @@ import {
 import { kinCount } from "./kinCount.ts";
 
 // What a host that doesn't send its own usual limit means by it; choices scale both.
-const FALLBACK_USUAL = { leadUnits: 2_000_000, workerUnits: 6_000_000 };
+const FALLBACK_USUAL = { leadUnits: 5_000_000, workerUnits: 6_000_000 };
 
 export const KIN_DAILY_LIMIT = {
   title: "Daily limit",
@@ -67,11 +67,18 @@ export function kinDailyLimitChoices(budget: KinBudget | null): {
   const match = choices.find(
     (choice) =>
       choice.limits.leadUnits === leadUnits &&
-      (leadUnits !== null || choice.limits.workerUnits === workerUnits) &&
+      choice.limits.workerUnits === workerUnits &&
       (choice.value !== NO_LIMIT || (teammateUnits ?? null) === null),
   );
   if (match !== undefined) return { choices, current: match.value };
-  const custom = { value: "custom", label: KIN_DAILY_LIMIT.custom, limits: budget.limits };
+  const custom = {
+    value: "custom",
+    label:
+      leadUnits === null
+        ? KIN_DAILY_LIMIT.custom
+        : `${formatKinBudgetUnits(leadUnits)} units a day`,
+    limits: budget.limits,
+  };
   return { choices: [custom, ...choices], current: custom.value };
 }
 
