@@ -61,6 +61,10 @@ export const kinServerSettingsFields = {
   // Host-local: only the host's own settings file sets these; no client patch carries them.
   // On: live captures showed every copy reading its parent's whole cached prefix.
   kinSessionFork: on,
+  kinFirstReader: off,
+  kinFirstReaderInstructsAt: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 })).pipe(
+    withDefault(Effect.succeed(0.3)),
+  ),
   kinForkShortCache: off,
   kinSessionUpkeep: on,
   kinSessionCompactAtTokens: KinSessionCompactAtTokens.pipe(withDefault(Effect.succeed(500_000))),

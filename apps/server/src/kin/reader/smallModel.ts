@@ -22,12 +22,12 @@ export const makeSmallModel = Effect.gen(function* () {
   const generation = yield* TextGeneration.TextGeneration;
   const fs = yield* FileSystem.FileSystem;
 
-  return Effect.fn("KinSmallModel.ask")(function* <S extends Schema.Decoder<unknown>>(input: {
+  return Effect.fn("KinSmallModel.ask")(function* <S extends Schema.Decoder<unknown>, E>(input: {
     readonly instruction: string;
     readonly label: string;
     readonly data: Effect.Effect<string, Schema.SchemaError>;
     readonly schema: S;
-    readonly modelSelection: Effect.Effect<ModelSelection, unknown>;
+    readonly modelSelection: Effect.Effect<ModelSelection, E>;
     readonly directoryPrefix: string;
   }) {
     if (generation.generateStructuredText === undefined) return yield* new SmallModelUnavailable();
