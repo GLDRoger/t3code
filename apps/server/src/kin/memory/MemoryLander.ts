@@ -9,7 +9,7 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 
 import { VcsProcess } from "../../vcs/VcsProcess.ts";
-import { memoryGit } from "./git.ts";
+import { memoryGit, pushMemoryBranch } from "./git.ts";
 import {
   LANDED_REF,
   Memory,
@@ -651,12 +651,10 @@ const make = Effect.gen(function* () {
         );
     }
     const branch = `${WRITE_BRANCH_PREFIX}land/${batch.slice(0, 12)}`;
-    const pushed = yield* git(orgId, writer, [
-      "push",
-      "--",
-      target.repoUrl,
-      `${batch}:refs/heads/${branch}`,
-    ]).pipe(Effect.result);
+    const pushed = yield* provide(pushMemoryBranch(writer, target.repoUrl, branch, batch)).pipe(
+      Effect.provideService(MemoryConfig, config),
+      Effect.result,
+    );
     if (pushed._tag === "Failure")
       return yield* refuse(orgId, local, "GitHub refused Avalon Flow's push of the memory branch");
     const landed = yield* pullRequests.value

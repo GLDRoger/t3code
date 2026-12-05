@@ -1,5 +1,5 @@
 import * as NodeURL from "node:url";
-import type { VcsError } from "@t3tools/contracts";
+import { KinOrgId, KinMemoryItemId, type VcsError } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeSqlite from "@t3tools/shared/nodeSqliteClient";
@@ -14,6 +14,9 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { holdServerOwnershipLock } from "../../serverOwnership.ts";
 import * as Vcs from "../../vcs/VcsProcess.ts";
 import { runKinMigrations } from "../persistence/KinMigrations.ts";
+import { sha256Hex } from "../shortHash.ts";
+import * as Memory from "./Memory.ts";
+import * as MemoryConfig from "./MemoryConfig.ts";
 import { FIXTURE_QUOTE, fixtureItem } from "./__fixtures__/items.ts";
 import { runShadowRescue, formatShadowPlan } from "./shadowRescue.ts";
 
@@ -22,6 +25,10 @@ const cutoff = "2026-11-10T12:42:41Z";
 const shadow = "kin/shadow/fixture-lead";
 const org = "fixture-org";
 const secret = ["gh", "p_"].join("") + "aB3dE6gH9jK2mN5pQ8sT1vW4yZ7cF0iL3oR6";
+
+type RescuePlan = (
+  input: Omit<Parameters<typeof runShadowRescue>[0], "directMainPush">,
+) => ReturnType<typeof runShadowRescue>;
 
 const fixture = <A, E, R>(
   use: (input: {
@@ -34,7 +41,7 @@ const fixture = <A, E, R>(
     put: (path: string, text: string) => Effect.Effect<void, PlatformError>;
     remote: string;
     dbPath: string;
-    plan: typeof runShadowRescue;
+    plan: RescuePlan;
     cli: (
       args: ReadonlyArray<string>,
       direct?: boolean,
@@ -155,12 +162,11 @@ const fixture = <A, E, R>(
           VALUES (${id}, ${org}, 'owner-chat', ${seq}, 'human', 'owner', 'owner-member', 'owner',
             'text', 'Invented message text.', '[]', 'posted', ${at})`;
     }).pipe(Effect.provide(NodeSqlite.layer({ filename: dbPath })));
-    const plan: typeof runShadowRescue = (input) =>
-      runShadowRescue(input).pipe(
+    const plan: RescuePlan = (input) =>
+      runShadowRescue({ ...input, directMainPush: true }).pipe(
         Effect.provideService(
           ConfigProvider.ConfigProvider,
           ConfigProvider.fromUnknown({
-            KIN_MEMORY_DIRECT_PUSH: "true",
             KIN_MEMORY_REPOSITORIES: JSON.stringify([{ orgId: org, repoUrl: remote }]),
           }),
         ),
@@ -218,7 +224,7 @@ it.live(
         const text = formatShadowPlan(preview);
         const plain = yield* cli(["--agent", shadow]);
         assert.strictEqual(plain.exitCode, 0, plain.stderr);
-        assert.strictEqual(plain.stdout.trim(), text);
+        assert.strictEqual(plain.stdout.trim(), `Memory write mode: direct\n${text}`);
         for (const value of [
           "Invented fixture body.",
           "Invented title",
@@ -304,7 +310,7 @@ it.live(
     ),
 );
 
-it.live("plans while the server owns the state directory but refuses any land", () =>
+it.live("plans while the server owns the state directory but refuses land in both modes", () =>
   fixture(({ stateDir, git, remote, plan, cli }) =>
     Effect.gen(function* () {
       yield* holdServerOwnershipLock(`${stateDir}/server-runtime.json`);
@@ -314,34 +320,157 @@ it.live("plans while the server owns the state directory but refuses any land", 
       assert.strictEqual(previewFromCli.exitCode, 0, previewFromCli.stderr);
       assert.deepStrictEqual(
         JSON.parse(previewFromCli.stdout),
-        JSON.parse(JSON.stringify(preview)),
+        JSON.parse(JSON.stringify({ publishMode: "direct", ...preview })),
       );
-      const refused = yield* cli(["land", "--plan-fingerprint", preview.fingerprint, "--json"]);
-      assert.strictEqual(refused.exitCode, 2);
-      assert.deepStrictEqual(JSON.parse(refused.stderr), {
-        error: "Stop the server before landing; this state directory is owned.",
-        refused: true,
-      });
+      for (const direct of [true, false]) {
+        const refused = yield* cli(
+          ["land", "--plan-fingerprint", preview.fingerprint, "--json"],
+          direct,
+        );
+        assert.strictEqual(refused.exitCode, 2);
+        assert.deepStrictEqual(JSON.parse(refused.stderr), {
+          publishMode: direct ? "direct" : "pull-request",
+          error: "Stop the server before landing; this state directory is owned.",
+          refused: true,
+        });
+      }
       assert.strictEqual(yield* git(["rev-parse", "main"], remote), before);
     }).pipe(Effect.scoped),
   ),
 );
 
-it.live("refuses to publish through a pull-request-mode host or while a purge marker exists", () =>
+it.live("publishes one review branch and adopts the notes only after a person merges it", () =>
+  fixture(({ stateDir, cli, git, remote, dbPath }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const heads = ["for-each-ref", "--format=%(refname) %(objectname)", "refs"] as const;
+      const remoteBefore = yield* git(heads, remote);
+      const localBefore = yield* git(heads);
+      const main = yield* git(["rev-parse", "main"], remote);
+      const checksum = fs.readFile(dbPath).pipe(Effect.map(sha256Hex));
+      const dbBefore = yield* checksum;
+      const preview = yield* cli(["plan", "--json"], false);
+      assert.strictEqual(preview.exitCode, 0, preview.stderr);
+      const { fingerprint, publishMode } = JSON.parse(preview.stdout);
+      assert.strictEqual(publishMode, "pull-request");
+      const land = (approved: string, json = false) =>
+        cli(["land", "--plan-fingerprint", approved, ...(json ? ["--json"] : [])], false);
+      const stale = yield* land("0".repeat(20));
+      assert.strictEqual(stale.exitCode, 2, stale.stderr);
+      assert.include(stale.stderr, "Plan fingerprint changed");
+      assert.strictEqual(yield* git(heads, remote), remoteBefore);
+
+      const published = yield* land(fingerprint);
+      assert.strictEqual(published.exitCode, 0, published.stderr);
+      const branch = `kin/rescue/fixture-lead-${fingerprint}`;
+      assert.include(published.stdout, "Memory write mode: pull-request");
+      assert.include(published.stdout, branch);
+      assert.include(published.stdout, "Open a pull request");
+      assert.include(published.stdout, "delete");
+      const commit = yield* git(["rev-parse", branch], remote);
+      assert.include(published.stdout, commit);
+      assert.strictEqual(
+        yield* git(["rev-list", "--parents", `${main}..${branch}`], remote),
+        `${commit} ${main}`,
+      );
+      const files = [
+        "INDEX.md",
+        "people/backup.md",
+        "people/event.md",
+        "people/keep.md",
+        "people/quoted.md",
+      ];
+      assert.strictEqual(
+        yield* git(["diff", "--name-only", main, branch], remote),
+        files.join("\n"),
+      );
+      for (const path of files) assert.include(published.stdout, path);
+      assert.notInclude(published.stdout, "people/key.md");
+      assert.notInclude(published.stdout + published.stderr, "Invented fixture body.");
+      assert.notInclude(published.stdout + published.stderr, "Invented title");
+      assert.notInclude(published.stdout + published.stderr, FIXTURE_QUOTE);
+      assert.deepStrictEqual(
+        (yield* git(heads, remote)).split("\n"),
+        [...remoteBefore.split("\n"), `refs/heads/${branch} ${commit}`].sort(),
+      );
+
+      const again = yield* land(fingerprint, true);
+      assert.strictEqual(again.exitCode, 0, again.stderr);
+      assert.include(again.stdout, commit);
+      assert.propertyVal(JSON.parse(again.stdout).pullRequest, "alreadyPublished", true);
+      assert.strictEqual(yield* git(["rev-parse", branch], remote), commit);
+      assert.strictEqual(yield* git(heads), localBefore);
+      const anchors = yield* SqlClient.SqlClient.use(
+        (sql) => sql<{ branch: string; head: string }>`SELECT branch, head FROM kin_memory_heads
+          WHERE org_id = ${org} ORDER BY branch`,
+      ).pipe(Effect.provide(NodeSqlite.layer({ filename: dbPath, readonly: true })));
+      assert.deepStrictEqual(anchors, [
+        { branch: shadow, head: yield* git(["rev-parse", shadow], remote) },
+        { branch: "main", head: main },
+      ]);
+      const reviewer = `${stateDir}/reviewer`;
+      yield* git(["clone", "--no-local", remote, reviewer], stateDir);
+      yield* git(["commit", "--allow-empty", "-m", "Default advances before review"], reviewer);
+      yield* git(["push", "origin", "main"], reviewer);
+      yield* git(["fetch", "--no-tags", remote, "main"]);
+      const moved = yield* land(fingerprint);
+      assert.strictEqual(moved.exitCode, 2, moved.stderr);
+      assert.include(moved.stderr, "Plan fingerprint changed");
+      const replanned = yield* cli(["plan", "--json"], false);
+      assert.strictEqual(replanned.exitCode, 0, replanned.stderr);
+      const approved = JSON.parse(replanned.stdout).fingerprint;
+      assert.notStrictEqual(approved, fingerprint);
+      const republished = yield* land(approved, true);
+      assert.strictEqual(republished.exitCode, 0, republished.stderr);
+      const { branch: nextBranch } = JSON.parse(republished.stdout).pullRequest;
+      assert.notStrictEqual(nextBranch, branch);
+      assert.strictEqual(
+        yield* git(["rev-parse", `${nextBranch}^`], remote),
+        yield* git(["rev-parse", "main"], remote),
+      );
+      assert.strictEqual(yield* git(["rev-parse", branch], remote), commit);
+      assert.strictEqual(yield* git(heads), localBefore);
+      assert.strictEqual(yield* checksum, dbBefore);
+
+      // A separate checkout makes the merge, as a forge would.
+      yield* git(["fetch", "origin", nextBranch], reviewer);
+      yield* git(["merge", "--no-ff", "-m", "Owner merges rescue", "FETCH_HEAD"], reviewer);
+      yield* git(["push", "origin", "main"], reviewer);
+      const merged = yield* git(["rev-parse", "main"], remote);
+      const orgId = KinOrgId.make(org);
+      yield* Effect.gen(function* () {
+        const memory = yield* Memory.Memory;
+        yield* memory.syncCheckout(orgId);
+        const wakeup = yield* memory.prepareWakeup(orgId, "fixture-wake");
+        assert.strictEqual(wakeup.head, merged);
+        const kept = yield* memory.readItemQuietly(orgId, KinMemoryItemId.make("keep"));
+        assert.include(kept.body, "Invented fixture body.");
+      }).pipe(
+        Effect.provide(
+          Memory.layer.pipe(
+            Layer.provide(Layer.succeed(Memory.MemoryRecoveryHooks, { notify: () => Effect.void })),
+            Layer.provide(MemoryConfig.layerForState(stateDir, [{ orgId, repoUrl: remote }])),
+            Layer.provide(NodeSqlite.layer({ filename: dbPath })),
+          ),
+        ),
+      );
+      const after = yield* cli(["plan", "--json"], false);
+      assert.strictEqual(after.exitCode, 0, after.stderr);
+      assert.propertyVal(JSON.parse(after.stdout), "land", 0);
+    }),
+  ),
+);
+
+it.live("refuses to publish while a purge marker exists", () =>
   fixture(({ stateDir, cli, git, remote, plan }) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const main = yield* git(["rev-parse", "main"], remote);
       const preview = yield* plan({ stateDir });
-      const protectedBranch = yield* cli(
-        ["land", "--plan-fingerprint", preview.fingerprint],
-        false,
-      );
-      assert.strictEqual(protectedBranch.exitCode, 2, protectedBranch.stderr);
-      assert.include(protectedBranch.stderr, "will not bypass its pull-request policy");
       yield* fs.writeFileString(`${stateDir}/kin/${org}/purge-in-flight`, "fixture marker");
-      const refusal = yield* Effect.flip(plan({ stateDir, fingerprint: preview.fingerprint }));
-      assert.propertyVal(refusal, "reason", "A memory purge is in flight.");
+      const refusal = yield* cli(["land", "--plan-fingerprint", preview.fingerprint], false);
+      assert.strictEqual(refusal.exitCode, 2, refusal.stderr);
+      assert.include(refusal.stderr, "A memory purge is in flight.");
       assert.strictEqual(yield* git(["rev-parse", "main"], remote), main);
     }),
   ),

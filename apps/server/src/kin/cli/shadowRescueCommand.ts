@@ -47,7 +47,14 @@ export const shadowRescueCommand = Command.make("shadow-rescue", settings).pipe(
       const { runShadowRescue, formatShadowPlan, ShadowRescueRefused } = yield* Effect.promise(
         () => import("../memory/shadowRescue.ts"),
       );
+      const { configuredDirectMainPush } = yield* Effect.promise(
+        () => import("../memory/MemoryConfig.ts"),
+      );
+      let publishMode: "direct" | "pull-request" | undefined;
       const execute = Effect.gen(function* () {
+        const directMainPush = yield* configuredDirectMainPush;
+        publishMode = directMainPush ? "direct" : "pull-request";
+        if (!flags.json) yield* Console.log(`Memory write mode: ${publishMode}`);
         const fingerprint = Option.getOrUndefined(flags.fingerprint);
         if (
           flags.mode === "land"
@@ -71,8 +78,11 @@ export const shadowRescueCommand = Command.make("shadow-rescue", settings).pipe(
           org: Option.getOrUndefined(flags.org),
           agent: Option.getOrUndefined(flags.agent),
           fingerprint,
+          directMainPush,
         });
-        yield* Console.log(flags.json ? yield* encodeJson(preview) : formatShadowPlan(preview));
+        yield* Console.log(
+          flags.json ? yield* encodeJson({ publishMode, ...preview }) : formatShadowPlan(preview),
+        );
       });
       const exit = yield* Effect.exit(
         execute.pipe(Effect.provide(Logger.layer([], { mergeWithExisting: false }))),
@@ -91,7 +101,9 @@ export const shadowRescueCommand = Command.make("shadow-rescue", settings).pipe(
         detail ??
         "Rescue failed reading the state, checking the repository, or publishing. Verify the host settings and run plan again.";
       yield* Console.error(
-        flags.json ? yield* encodeJson({ error: message, refused: detail !== undefined }) : message,
+        flags.json
+          ? yield* encodeJson({ publishMode, error: message, refused: detail !== undefined })
+          : message,
       );
       return yield* new RescueExit({ code: detail === undefined ? 1 : 2 });
     }),

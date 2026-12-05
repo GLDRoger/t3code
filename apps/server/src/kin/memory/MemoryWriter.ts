@@ -33,7 +33,7 @@ import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { stringify } from "yaml";
-import { memoryGit as runMemoryGit } from "./git.ts";
+import { memoryGit as runMemoryGit, pushMemoryBranch } from "./git.ts";
 import { VcsProcess } from "../../vcs/VcsProcess.ts";
 import { gitHubApp } from "../github/KinGitHubApp.ts";
 import { MemoryConfig } from "./MemoryConfig.ts";
@@ -345,6 +345,14 @@ export class MemoryWriter extends Context.Service<
     readonly stripQuotes: (orgId: KinOrgId) => Effect.Effect<void, Failure>;
   }
 >()("t3/kin/memory/MemoryWriter") {}
+type OwnerCommit = {
+  readonly writer: string;
+  readonly head: string;
+  readonly headFiles: ReadonlyMap<string, Buffer>;
+  readonly files: ReadonlyMap<string, string>;
+  readonly message: string;
+};
+
 export class MemoryShadowRescueWriter extends Context.Service<
   MemoryShadowRescueWriter,
   {
@@ -355,15 +363,12 @@ export class MemoryShadowRescueWriter extends Context.Service<
     ) => Effect.Effect<boolean, MemoryError>;
     readonly publish: (
       orgId: KinOrgId,
-      input: {
-        readonly writer: string;
-        readonly repoUrl: string;
-        readonly head: string;
-        readonly headFiles: ReadonlyMap<string, Buffer>;
-        readonly files: ReadonlyMap<string, string>;
-        readonly message: string;
-      },
+      input: OwnerCommit & { readonly repoUrl: string },
     ) => Effect.Effect<string, Failure>;
+    readonly pushReviewBranch: (
+      orgId: KinOrgId,
+      input: OwnerCommit & { readonly repoUrl: string; readonly branch: string },
+    ) => Effect.Effect<{ commit: string; alreadyPublished: boolean }, Failure>;
   }
 >()("t3/kin/memory/MemoryWriter/MemoryShadowRescueWriter") {}
 
@@ -872,37 +877,11 @@ const make = Effect.fn("MemoryWriter.make")(function* (runtime?: {
     yield* recovery.notify({ orgId, branch: config.defaultBranch ?? "main", reason });
     return yield* new MemorySyncConflict({ orgId, operation: "push", reason });
   });
-  /** Items changed by the owner or Kin outside a wake-up, committed and landed as a wake-up's are. */
-  const ownerCommit = Effect.fn("MemoryWriter.ownerCommit")(function* (
+  const buildOwnerCommit = Effect.fn("MemoryWriter.buildOwnerCommit")(function* (
     orgId: KinOrgId,
-    input: {
-      readonly writer: string;
-      readonly repoUrl: string;
-      readonly branch: string;
-      readonly head: string;
-      readonly headFiles: ReadonlyMap<string, Buffer>;
-      readonly files: ReadonlyMap<string, string>;
-      readonly message: string;
-      /** Runs in the transaction that records the new head. */
-      readonly landed?: (commit: string) => Effect.Effect<void, Failure>;
-      readonly publishOnly?: true;
-    },
+    input: OwnerCommit,
   ) {
-    const { writer, branch, head, headFiles } = input;
-    const record = (commit: string) =>
-      input.landed === undefined
-        ? memory.record(orgId, branch, head, commit)
-        : sql
-            .withTransaction(
-              memory.record(orgId, branch, head, commit).pipe(Effect.andThen(input.landed(commit))),
-            )
-            .pipe(
-              Effect.catchTags({
-                SqlError: (cause) =>
-                  Effect.fail(toPersistenceSqlError("MemoryWriter.landed")(cause)),
-              }),
-            );
-    const onMain = branch === (config.defaultBranch ?? "main");
+    const { writer, head, headFiles } = input;
     const changes = new Map(
       [...input.files].map(([path, content]) => [path, Buffer.from(content)] as const),
     );
@@ -918,7 +897,35 @@ const make = Effect.fn("MemoryWriter.make")(function* (runtime?: {
       files: [...changes].map(([path, content]) => ({ path, content })),
     });
     if (findings.length) return yield* new MemorySecretBlocked({ orgId, findings });
-    const commit = yield* writeCommit(orgId, writer, head, headFiles, changes, input.message);
+    return yield* writeCommit(orgId, writer, head, headFiles, changes, input.message);
+  });
+  /** Items changed by the owner or Kin outside a wake-up, committed and landed as a wake-up's are. */
+  const ownerCommit = Effect.fn("MemoryWriter.ownerCommit")(function* (
+    orgId: KinOrgId,
+    input: OwnerCommit & {
+      readonly repoUrl: string;
+      readonly branch: string;
+      /** Runs in the transaction that records the new head. */
+      readonly landed?: (commit: string) => Effect.Effect<void, Failure>;
+      readonly publishOnly?: true;
+    },
+  ) {
+    const { writer, branch, head } = input;
+    const record = (commit: string) =>
+      input.landed === undefined
+        ? memory.record(orgId, branch, head, commit)
+        : sql
+            .withTransaction(
+              memory.record(orgId, branch, head, commit).pipe(Effect.andThen(input.landed(commit))),
+            )
+            .pipe(
+              Effect.catchTags({
+                SqlError: (cause) =>
+                  Effect.fail(toPersistenceSqlError("MemoryWriter.landed")(cause)),
+              }),
+            );
+    const onMain = branch === (config.defaultBranch ?? "main");
+    const commit = yield* buildOwnerCommit(orgId, input);
     if (onMain && mainWrites === "pull_request") {
       if (runtime === undefined || input.publishOnly) return yield* refuseMainWrite(orgId);
       yield* git(orgId, writer, ["update-ref", `refs/heads/${branch}`, commit, head]);
@@ -1211,6 +1218,84 @@ const make = Effect.fn("MemoryWriter.make")(function* (runtime?: {
     if (supersessionHash !== undefined) state.supersessions.set(change.path, supersessionHash);
     state.changes.set(change.path, change);
   });
+  const pushReviewBranch = Effect.fn("MemoryShadowRescueWriter.pushReviewBranch")(
+    function* (
+      orgId: KinOrgId,
+      input: OwnerCommit & { readonly repoUrl: string; readonly branch: string },
+    ) {
+      yield* refuseDuringPurge(orgId);
+      const { branch, writer, repoUrl, head } = input;
+      const ref = `refs/heads/${branch}`;
+      const existing = yield* git(orgId, writer, ["ls-remote", "--", repoUrl, ref]);
+      if (existing) {
+        const alreadyTaken = new MemorySyncConflict({
+          orgId,
+          operation: "push",
+          reason:
+            "The rescue branch already exists with a different revision. Inspect it before proceeding.",
+        });
+        const [commit, advertised] = existing.split("\t");
+        if (
+          commit === undefined ||
+          !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) ||
+          advertised !== ref
+        )
+          return yield* alreadyTaken;
+        yield* git(orgId, writer, [
+          "fetch",
+          "--no-tags",
+          "--no-auto-maintenance",
+          "--",
+          repoUrl,
+          commit,
+        ]);
+        const { parents, message } = yield* commitAt(orgId, writer, commit);
+        if (parents.length !== 1 || parents[0] !== head || message !== input.message)
+          return yield* alreadyTaken;
+        const tree = yield* treeAt(orgId, writer, commit);
+        // The generated index reflects read history and the time of the first publish.
+        const expected = new Map(
+          (yield* treeAt(orgId, writer, head)).map((entry) => [entry.relative, entry]),
+        );
+        for (const [relative, text] of input.files)
+          expected.set(relative, {
+            relative,
+            mode: "100644",
+            sha: objectHash(Buffer.from(text), head.length),
+          });
+        const index = tree.find((entry) => entry.relative === "INDEX.md");
+        if (index?.mode !== "100644") return yield* alreadyTaken;
+        expected.set("INDEX.md", index);
+        if (
+          tree.length !== expected.size ||
+          tree.some(({ relative, sha, mode }) => {
+            const wanted = expected.get(relative);
+            return wanted?.sha !== sha || wanted.mode !== mode;
+          })
+        )
+          return yield* alreadyTaken;
+        return { commit, alreadyPublished: true };
+      }
+      const commit = yield* buildOwnerCommit(orgId, input);
+      yield* pushMemoryBranch(writer, repoUrl, branch, commit, { createOnly: true }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(VcsProcess, vcs),
+        Effect.provideService(MemoryConfig, config),
+        Effect.mapError(
+          () =>
+            new MemorySyncConflict({
+              orgId,
+              operation: "push",
+              reason:
+                "The rescue branch push was refused. Rerun land with the approved fingerprint to check whether it was published.",
+            }),
+        ),
+      );
+      return { commit, alreadyPublished: false };
+    },
+    (effect, orgId) => locked(orgId, effect),
+  );
+
   const rescue = MemoryShadowRescueWriter.of({
     allowsPath: Effect.fn("MemoryShadowRescueWriter.allowsPath")((orgId, writer, path) =>
       safePath(orgId, writer, path).pipe(
@@ -1232,6 +1317,7 @@ const make = Effect.fn("MemoryWriter.make")(function* (runtime?: {
         }),
       ),
     ),
+    pushReviewBranch,
   });
 
   if (runtime === undefined) return { rescue };

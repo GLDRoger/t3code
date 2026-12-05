@@ -131,3 +131,21 @@ export const memoryGit = Effect.fn("Memory.gitHardened")(function* (
     }),
   );
 });
+
+export const pushMemoryBranch = Effect.fn("Memory.pushBranch")((
+  cwd: string,
+  url: string,
+  branch: string,
+  commit: string,
+  options?: { createOnly: true },
+) => {
+  const ref = `refs/heads/${branch}`;
+  return memoryGit(cwd, [
+    "push",
+    // An empty expected value permits creation only, never updating an existing branch.
+    ...(options?.createOnly ? [`--force-with-lease=${ref}:`] : []),
+    "--",
+    url,
+    `${commit}:${ref}`,
+  ]);
+});

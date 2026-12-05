@@ -352,6 +352,7 @@ export const runShadowRescue = Effect.fn("ShadowRescue.run")(function* (input: {
   org?: string | undefined;
   agent?: string | undefined;
   fingerprint?: string | undefined;
+  directMainPush: boolean;
 }) {
   const path = yield* Path.Path;
   const fs = yield* FileSystem.FileSystem;
@@ -362,7 +363,9 @@ export const runShadowRescue = Effect.fn("ShadowRescue.run")(function* (input: {
     Layer.provideMerge(Scan.layer),
     Layer.provideMerge(MemoryModule.layer.pipe(Layer.provide(recovery))),
     Layer.provide(recovery),
-    Layer.provideMerge(Config.layerForState(stateDir, repositories)),
+    Layer.provideMerge(
+      Config.layerForState(stateDir, repositories, { directMainPush: input.directMainPush }),
+    ),
     Layer.provideMerge(NodeSqlite.layer({ filename: dbPath, readonly: true })),
     Layer.provideMerge(Vcs.layer),
   );
@@ -384,27 +387,49 @@ export const runShadowRescue = Effect.fn("ShadowRescue.run")(function* (input: {
     if (input.fingerprint !== result.preview.fingerprint)
       return yield* refuse("Plan fingerprint changed; run plan again.");
     if (result.files.size === 0) return result.preview;
-    if (!(yield* Config.MemoryConfig).directMainPush)
-      return yield* refuse(
-        "This host does not use direct memory pushes. Rescue will not bypass its pull-request policy.",
-      );
     const publisher = yield* Writer.MemoryShadowRescueWriter;
-    const commit = yield* publisher.publish(result.orgId, {
+    const publish = {
       ...result,
       message: `kin(${result.agent}): one-time rescue of pre-cut-over shadow notes\n\nKin-Shadow-Source: ${result.tip}\nKin-Request: ${result.preview.fingerprint}\n`,
+    };
+    if (input.directMainPush) {
+      const commit = yield* publisher.publish(result.orgId, publish);
+      return { ...result.preview, commit };
+    }
+    const base = (yield* Config.MemoryConfig).defaultBranch ?? "main";
+    const branch = `kin/rescue/${result.agent}-${result.preview.fingerprint}`;
+    const { commit, alreadyPublished } = yield* publisher.pushReviewBranch(result.orgId, {
+      ...publish,
+      branch,
     });
-    return { ...result.preview, commit };
+    return {
+      ...result.preview,
+      commit,
+      pullRequest: {
+        branch,
+        base,
+        alreadyPublished,
+        files: ["INDEX.md", ...result.files.keys()],
+        merge: `Open a pull request from ${branch} into ${base} in the memory repository and merge it. The server will adopt the merge on its normal sync.`,
+        abandon:
+          "To abandon the rescue, close its pull request if opened and delete its branch. No other refs or database records changed. You can delete any earlier rescue branch you no longer intend to merge.",
+      },
+    };
   }).pipe(Effect.provide(dependencies));
 }, Effect.scoped);
 
-export const formatShadowPlan = (plan: {
-  entries: ReadonlyArray<Row>;
-  land: number;
-  skip: number;
-  fingerprint: string;
-  commit?: string | undefined;
-}) =>
-  [
+export const formatShadowPlan = (plan: Effect.Success<ReturnType<typeof runShadowRescue>>) => {
+  if ("pullRequest" in plan) {
+    const { branch, alreadyPublished, files, merge, abandon } = plan.pullRequest;
+    return [
+      `${alreadyPublished ? "Already published" : "Published"} review branch: ${branch}`,
+      `Rescue commit: ${plan.commit}`,
+      ...files.map((path) => JSON.stringify(path)),
+      merge,
+      abandon,
+    ].join("\n");
+  }
+  return [
     ...plan.entries.map(
       (row) =>
         `${row.decision}  ${JSON.stringify(row.path ?? "[redacted]")}  ${row.date}  ${row.bytes} bytes${row.reason === null ? "" : `  ${reasons[row.reason]}`}`,
@@ -413,3 +438,4 @@ export const formatShadowPlan = (plan: {
     ...(plan.commit ? [`Landed commit: ${plan.commit}`] : []),
     `Plan fingerprint: ${plan.fingerprint}`,
   ].join("\n");
+};

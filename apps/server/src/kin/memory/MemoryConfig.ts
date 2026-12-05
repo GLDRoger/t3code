@@ -89,6 +89,10 @@ const credential = Effect.fn("MemoryConfig.credential")(function* (
   return Option.getOrUndefined(value);
 });
 
+export const configuredDirectMainPush = Config.Boolean("KIN_MEMORY_DIRECT_PUSH").pipe(
+  Config.withDefault(false),
+);
+
 export const layerForState = (
   stateDir: string,
   repositories: ReadonlyArray<{ readonly orgId: KinOrgId; readonly repoUrl: string }>,
@@ -104,9 +108,7 @@ export const layerForState = (
         isCredentialHelperReference,
       );
       const sshCommand = yield* credential("KIN_MEMORY_SSH_COMMAND", isSshCommandReference);
-      const directMainPush =
-        options.directMainPush ??
-        (yield* Config.Boolean("KIN_MEMORY_DIRECT_PUSH").pipe(Config.withDefault(false)));
+      const directMainPush = options.directMainPush ?? (yield* configuredDirectMainPush);
       const buildCommit = yield* Config.option(Config.String("KIN_BUILD_COMMIT"));
       if (Option.isSome(buildCommit) && !/^[0-9a-f]{40}$/.test(buildCommit.value))
         yield* Effect.logWarning("KIN_BUILD_COMMIT is not a full commit SHA; ignoring it");
